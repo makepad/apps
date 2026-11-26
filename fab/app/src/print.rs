@@ -275,14 +275,38 @@ const SWITCHED: &str = "The printer was switched while this job was being prepar
 const WRONG_DESTINATION: &str = "Link the printer and mode this job was prepared for before starting it.";
 const SIMULATED_PRINTER: &str = "Simulated printer";
 
+struct Linked {
+    id: PrinterChoice,
+    link: fab_printer_link::PrinterLink,
+    virtual_mode: bool,
+    epoch: u64,
+    watched: Option<(String, usize)>,
+}
+
+impl Linked {
+    fn watch_heads(&mut self, model: &str, heads: usize) {
+        if self.watched.as_ref().is_some_and(|(previous, count)| previous == model && *count == heads) { return; }
+        self.link.set_heads(model, heads);
+        self.watched = Some((model.to_owned(), heads));
+    }
+}
+
+#[derive(Default)]
+pub struct Polled {
+    pub target: bool,
+    pub others: bool,
+}
+
 pub struct Printing {
     /// With the test prints chosen, the ticked ones: what slices in place of the whole plate.
     tests: Option<Arc<[piece::TestPrint]>>,
     /// The slice the person switched away from, whole plate or test prints: it shows again without
     /// slicing when they switch back. It goes when the plate changes, or at the next switch.
     kept: Option<KeptSlice>,
-    printer: Option<fab_printer_link::PrinterLink>,
-    held_virtual: bool,
+    fleet: Vec<Linked>,
+    installed_epoch: u64,
+    polled_epoch: u64,
+    published: usize,
     epoch: u64,
     simulator: Option<std::path::PathBuf>,
     /// The profiles worker serializes saves, imports and catalogue rebuilds.
@@ -388,8 +412,10 @@ pub(super) fn send_filament_control(
 impl Default for Printing {
     fn default() -> Self {
         Self {
-            printer: None,
-            held_virtual: false,
+            fleet: Vec::new(),
+            installed_epoch: 0,
+            polled_epoch: 0,
+            published: 0,
             epoch: 0,
             simulator: None,
             profiles_worker: None,
@@ -1028,8 +1054,8 @@ impl Printing {
     /// The app shuts down: the printer link closes, so a relaunch under `makepad run` does not
     /// wait for it (slice jobs run on the shared worker, which ends with the process).
     pub fn stop(&mut self) {
-        if self.printer.take().is_some() { self.epoch += 1; }
-        self.held_virtual = false;
+        if !self.fleet.is_empty() { self.epoch += 1; }
+        self.fleet.clear();
         self.profiles_worker = None;
     }
 
@@ -1184,11 +1210,11 @@ impl Printing {
                 true
             }
             PrintEvent::VirtualPrinters { saved, catalog, kept_as } => {
-                if catalog.is_some() { self.catalog = catalog.clone(); }
+                if catalog.is_some() { self.set_catalog(state, catalog.clone()); }
                 self.virtuals = Some(Arc::new(saved.clone()));
                 self.rebuild_virtual_choices(state);
                 // Restore the pick only after the profiles worker has read its mode.
-                if self.printer.is_none() {
+                if self.linked(&state.links.picked).is_none() {
                     let pick = if kept_as.is_some() {
                         PrinterChoice::None
                     } else if let Ok(name) = std::env::var("FAB_PRINTER_VIRTUAL") {
@@ -1210,7 +1236,7 @@ impl Printing {
             PrintEvent::Catalog(c) => {
                 if c.as_ref().is_some_and(|c| c.layout_revision != self.layout_revision) { return false; }
                 self.invalidate(state);
-                self.catalog = c.clone();
+                self.set_catalog(state, c.clone());
                 self.twin_choices(state);
                 match c {
                     Some(cat) => {
@@ -1244,7 +1270,7 @@ impl Printing {
             PrintEvent::ProfilesImported { summary, select, catalog } => {
                 self.invalidate(state);
                 if catalog.as_ref().is_some_and(|c| c.layout_revision == self.layout_revision) {
-                    self.catalog = catalog.clone();
+                    self.set_catalog(state, catalog.clone());
                     self.twin_choices(state);
                     state.profiles.available = true;
                 }
@@ -1459,6 +1485,12 @@ impl Printing {
                 state.follow.jobs.sort_by(|a, b| b.meta.created.total_cmp(&a.meta.created));
                 let read: Vec<String> = saved.iter().map(|(meta, s)| format!("{} {}{}", meta.id, s.state.label(), s.started.map_or(String::new(), |t| format!(" {:.0} s ago", wall - t)))).collect();
                 log!("fab jobs: {} read: {}", saved.len(), read.join(", "));
+                for entry in &self.fleet {
+                    if entry.id == state.links.picked { continue; }
+                    if let Some(snapshot) = state.printer_of(&entry.id).cloned() {
+                        fab::print::follow::reconcile_jobs(state, &entry.id, &snapshot, now);
+                    }
+                }
                 fab::print::follow::printer_changed(state, now);
                 true
             }
@@ -1543,7 +1575,7 @@ impl Printing {
     /// The job goes to the linked printer now, if the printer can take it. It's on its way then.
     fn send_job(&self, state: &mut PrintState, epoch: u64, destination: &PrinterChoice, job: fab_printer_link::safety::ValidatedJob, meta: &JobMeta, options: fab_printer_link::PrintOptions) -> Result<(), String> {
         if epoch != self.epoch || &state.links.picked != destination { return Err(SWITCHED.into()); }
-        let printer = self.printer.as_ref().ok_or("No printer is linked.")?;
+        let printer = self.linked(&state.links.picked).map(|entry| &entry.link).ok_or("No printer is linked.")?;
         let snapshot = state.target_printer().ok_or("The printer has not reported yet.")?;
         if !state.job_destination_matches(meta, snapshot) { return Err(WRONG_DESTINATION.into()); }
         printer_can_start(snapshot, &options)?;
@@ -1564,7 +1596,7 @@ impl Printing {
     /// installed profile on a worker, then it goes.
     fn start_job(&mut self, state: &mut PrintState, id: &str) -> Result<(), String> {
         if !fab_printer_link::printing_supported() { return Err(fab_printer_link::UNSUPPORTED_PRINTING.into()); }
-        if self.printer.is_none() { return Err("No printer is linked.".into()); }
+        if self.linked(&state.links.picked).is_none() { return Err("No printer is linked.".into()); }
         if state.sending.is_some() { return Err("A job is being prepared for the printer.".into()); }
         let meta = state.follow.job_of(id).filter(|j| j.state == JobState::Queued).map(|j| j.meta.clone()).ok_or("This job isn't queued any more.")?;
         let options = fab_printer_link::PrintOptions { flow_calibration: meta.flow_calibration, timelapse: meta.timelapse, plate_clear: true };
@@ -1624,7 +1656,7 @@ impl Printing {
         self.rebuild_virtual_choices(state);
         if let PrinterChoice::Real(_) = &state.links.picked {
             if !self.virtual_mode(&state.links.picked) { return; }
-            if !self.held_virtual || self.linked_virtual(state).is_none() {
+            if !self.linked(&state.links.picked).is_some_and(|entry| entry.virtual_mode) || self.linked_virtual(state).is_none() {
                 self.link_printer(state, &state.links.picked.clone());
                 return;
             }
@@ -1635,7 +1667,7 @@ impl Printing {
         };
         if twin.source != VirtualSource::Generated {
             #[cfg(not(target_arch = "wasm32"))]
-            if let (Some(link), Some(setup)) = (&self.printer, setup_of(twin, self.catalog.as_deref())) { link.set_virtual(setup); }
+            if let (Some(link), Some(setup)) = (self.linked(&state.links.picked).map(|entry| &entry.link), setup_of(twin, self.catalog.as_deref())) { link.set_virtual(setup); }
         }
     }
 
@@ -1659,7 +1691,7 @@ impl Printing {
         let saved = self.virtuals.as_ref()?;
         let record = match &state.links.picked {
             PrinterChoice::Virtual(name) => saved.printers.iter().find(|p| p.configured_for.is_none() && &p.name == name),
-            PrinterChoice::Real(config) if self.held_virtual => saved.twin_for(config),
+            PrinterChoice::Real(config) if self.linked(&state.links.picked).is_some_and(|entry| entry.virtual_mode) => saved.twin_for(config),
             _ => None,
         };
         record.filter(|p| available_virtual(p, self.catalog.as_deref()))
@@ -1755,15 +1787,26 @@ impl Printing {
         { let _ = setup; Err("Virtual printing is unavailable on this platform.") }
     }
 
+    fn linked(&self, id: &PrinterChoice) -> Option<&Linked> {
+        self.fleet.iter().find(|entry| &entry.id == id)
+    }
+
+    fn install(&mut self, state: &mut PrintState, id: &PrinterChoice, link: fab_printer_link::PrinterLink, virtual_mode: bool) {
+        self.fleet.retain(|entry| &entry.id != id);
+        state.printers.remove(id);
+        self.installed_epoch += 1;
+        self.fleet.push(Linked { id: id.clone(), link, virtual_mode, epoch: self.installed_epoch, watched: None });
+    }
+
     fn replace_link(&mut self, state: &mut PrintState, choice: &PrinterChoice, link: Option<fab_printer_link::PrinterLink>, virtual_mode: bool) {
         state.camera.update_source(choice, false, None);
-        if self.printer.is_some() || link.is_some() {
+        if self.linked(&state.links.picked).is_some() || link.is_some() {
             self.epoch += 1;
             state.print_options.plate_clear = false;
             state.confirm_print = false;
             state.confirm_stop = None;
             state.follow.confirm_start = None;
-            let stopped = if self.held_virtual && matches!(state.links.picked, PrinterChoice::Real(_)) {
+            let stopped = if self.linked(&state.links.picked).is_some_and(|entry| entry.virtual_mode) && matches!(state.links.picked, PrinterChoice::Real(_)) {
                 Some(if &state.links.picked == choice && link.is_some() && !virtual_mode {
                     "The virtual print stopped when the printer switched back to Connected."
                 } else {
@@ -1772,8 +1815,8 @@ impl Printing {
             } else { None };
             fab::print::follow::unlink_printer(state, stopped, Cx::time_now());
         }
-        self.printer = link;
-        self.held_virtual = virtual_mode;
+        self.fleet.retain(|entry| entry.id != state.links.picked);
+        if let Some(link) = link { self.install(state, choice, link, virtual_mode); }
     }
 
     /// Switch links immediately. The profiles worker remembers only an explicit pick.
@@ -1839,13 +1882,13 @@ impl Printing {
         let Some(saved) = self.virtuals.as_mut() else { return };
         let Some(stored) = Arc::make_mut(saved).printers.iter_mut().find(|p| p.name == vp.name) else { return };
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(link), Some(setup)) = (&self.printer, setup_of(&vp, self.catalog.as_deref())) { link.set_virtual(setup); }
+        if let (Some(link), Some(setup)) = (self.fleet.iter().find(|entry| entry.id == state.links.picked).map(|entry| &entry.link), setup_of(&vp, self.catalog.as_deref())) { link.set_virtual(setup); }
         state.links.layout = (vp.source == VirtualSource::Generated).then(|| virtual_controls(&vp));
         state.links.note.clear();
         *stored = vp;
         if rebuild {
             self.layout_revision += 1;
-            self.catalog = None;
+            self.set_catalog(state, None);
             self.select_virtual(state);
             self.machine = Err("Updating the virtual printer layout".into());
         }
@@ -1989,7 +2032,7 @@ impl Printing {
             }
             PrintAction::LinkPrinter(pick) => {
                 let wants_link = *pick != PrinterChoice::None;
-                let changed = state.links.picked != *pick || self.held_virtual != self.virtual_mode(pick) || self.printer.is_some() != wants_link;
+                let changed = state.links.picked != *pick || self.linked(&state.links.picked).is_some_and(|entry| entry.virtual_mode) != self.virtual_mode(pick) || self.linked(&state.links.picked).is_some() != wants_link;
                 if changed && !self.link_printer(state, pick) { return false; }
                 // A space is outside the real configuration filename alphabet.
                 let picked = pick.id().unwrap_or_else(|| "printer:No printer".into());
@@ -2040,12 +2083,12 @@ impl Printing {
                 self.keep_loadout(l, None);
             }
             PrintAction::SetVirtualSpeed(speed) => {
-                if let Some(printer) = &self.printer { printer.set_virtual_speed(*speed); }
+                if let Some(entry) = self.linked(&state.links.picked) { entry.link.set_virtual_speed(*speed); }
                 return false;
             }
             PrintAction::PrinterControl(dest, control) => {
-                if let Some(printer) = &self.printer {
-                    send_filament_control(state, dest, *control, |command| printer.send(command));
+                if let Some(entry) = self.linked(&state.links.picked) {
+                    send_filament_control(state, dest, *control, |command| entry.link.send(command));
                 } else {
                     log!("fab: ignored a printer control without a link");
                 }
@@ -2137,7 +2180,7 @@ impl Printing {
     fn send_checks(&self, state: &PrintState, options: &fab_printer_link::PrintOptions) -> Result<&Arc<Sliced>, String> {
         if !fab_printer_link::printing_supported() { return Err(fab_printer_link::UNSUPPORTED_PRINTING.into()); }
         if let Some(why) = state.print_blocker() { return Err(why); }
-        if self.printer.is_none() { return Err("No printer is linked.".into()); }
+        if self.linked(&state.links.picked).is_none() { return Err("No printer is linked.".into()); }
         if state.sending.is_some() { return Err("A job is being prepared for the printer.".into()); }
         let snapshot = state.target_printer().ok_or("The printer has not reported yet.")?;
         // A busy printer takes the job into the queue; what its start asks of the printer waits.
@@ -2253,27 +2296,63 @@ impl Printing {
         });
     }
 
-    /// Polling is an atomic check; mapping work runs only on a publication or edit.
-    /// The caller maps the colours again (`refresh_printer`) on a new report.
-    pub fn poll_printer(&mut self, state: &mut PrintState) -> bool {
-        let Some(snapshot) = self.printer.as_mut().and_then(|p| p.poll()) else { return false };
-        log_printer_change(state.printer_of(&state.links.picked).map(Arc::as_ref), &snapshot);
-        if let Some(line) = fab::print::follow::layer_line(state, &snapshot, Cx::time_now()) {
-            log!("fab printer: {line}");
+    /// On a quiet event only the global publication counter is read. A new entry also has an unread slot.
+    pub fn poll_printer(&mut self, state: &mut PrintState) -> Polled {
+        let published = fab_printer_link::published();
+        let changed = published != self.published;
+        let mut polled = Polled::default();
+        if !changed && self.polled_epoch == self.installed_epoch { return polled; }
+        self.published = published;
+        let previous_epoch = std::mem::replace(&mut self.polled_epoch, self.installed_epoch);
+        for entry in &mut self.fleet {
+            if !changed && entry.epoch <= previous_epoch { continue; }
+            let Some(snapshot) = entry.link.poll() else { continue };
+            let id = &entry.id;
+            let now = Cx::time_now();
+            log_printer_change(state.printer_of(id).map(Arc::as_ref), &snapshot);
+            if let Some(line) = fab::print::follow::layer_line(state, id, &snapshot, now) {
+                log!("fab printer: {line}");
+            }
+            let target = *id == state.links.picked;
+            state.printers.set(id, snapshot.clone());
+            if entry.watched.as_ref().is_none_or(|(model, _)| model != &snapshot.model) {
+                let heads = if target {
+                    self.machine.as_ref().ok().and_then(|m| profile_heads(&snapshot.model, &self.machine_model, m))
+                } else {
+                    self.catalog.as_ref().and_then(|c| c.heads_for(&snapshot.model))
+                };
+                entry.watch_heads(&snapshot.model, heads.unwrap_or(0));
+            }
+            if target {
+                // Monitor shows the target until M3.
+                state.camera.update_source(&entry.id, !entry.virtual_mode, Some(&snapshot));
+                fab::print::follow::printer_changed(state, now);
+                polled.target = true;
+            } else {
+                fab::print::follow::reconcile_jobs(state, &entry.id, &snapshot, now);
+                polled.others = true;
+            }
         }
-        state.camera.update_source(&state.links.picked, !self.held_virtual, Some(&snapshot));
-        state.printers.set(&state.links.picked, snapshot);
-        self.tell_printer_heads(state);
-        fab::print::follow::printer_changed(state, Cx::time_now());
-        true
+        polled
     }
 
-    /// The linked printer is watched for as many heads as its printer profile has: the
-    /// selected profile, when it is that printer's, else none.
-    fn tell_printer_heads(&self, state: &PrintState) {
-        let (Some(link), Some(snapshot)) = (&self.printer, state.printer_of(&state.links.picked)) else { return };
-        let heads = self.machine.as_ref().ok().and_then(|machine| profile_heads(&snapshot.model, &self.machine_model, machine));
-        link.set_heads(&snapshot.model, heads.unwrap_or(0));
+    /// A change of the plate's profile can change only its target's subscription.
+    fn tell_printer_heads(&mut self, state: &PrintState) {
+        let Some(snapshot) = state.target_printer() else { return };
+        if let Some(entry) = self.fleet.iter_mut().find(|entry| entry.id == state.links.picked) {
+            let heads = self.machine.as_ref().ok().and_then(|m| profile_heads(&snapshot.model, &self.machine_model, m));
+            entry.watch_heads(&snapshot.model, heads.unwrap_or(0));
+        }
+    }
+
+    fn set_catalog(&mut self, state: &PrintState, catalog: Option<Arc<Catalog>>) {
+        self.catalog = catalog;
+        for entry in self.fleet.iter_mut().filter(|entry| entry.id != state.links.picked) {
+            if let Some(snapshot) = state.printer_of(&entry.id) {
+                let heads = self.catalog.as_ref().and_then(|c| c.heads_for(&snapshot.model));
+                entry.watch_heads(&snapshot.model, heads.unwrap_or(0));
+            }
+        }
     }
 
     /// Map the print colours onto the printer's trays (the linked printer's reports, else the
@@ -3048,6 +3127,13 @@ fn catalog_in(dirs: &[std::path::PathBuf], imports: &std::path::Path, printers: 
 }
 
 impl Catalog {
+    /// Head count of the first matching filament machine in picker order, resolved by the catalogue worker.
+    fn heads_for(&self, reported: &str) -> Option<usize> {
+        self.entries.iter().filter(|e| e.kind == Kind::Machine).filter_map(|e| self.twins.get(&e.name))
+            .find(|t| matches!(&t.printer.source, VirtualSource::Twin { model, .. } if same_printer(reported, model)))
+            .map(|t| t.printer.heads)
+    }
+
     /// The default plate the model of printer preset `machine` records (reads preset files).
     fn printer_plate(&self, machine: &str) -> Option<String> {
         let model = self.store.resolve(machine).ok()?.values.str("printer_model").to_string();
@@ -5187,6 +5273,10 @@ pub fn nonplanar_preview(pv: &mut PrintPreview, plans: &[(usize, Arc<makepad_fab
 }
 
 #[cfg(test)]
+#[path = "../tests/common/second_family_profiles.rs"]
+mod second_family_profiles;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use fab_plate::{Part, PartMesh};
@@ -5366,6 +5456,173 @@ mod tests {
         }
     }
 
+    fn remap(printing: &mut Printing, state: &mut PrintState, ev: &mut Evaluated) {
+        if let Some(mapped) = printing.refresh_printer(state, Some(&Arc::new(ev.clone()))) {
+            ev.set_mapped(mapped);
+        }
+    }
+
+    #[test]
+    fn background_reports_leave_the_target_plate_and_slice_alone() {
+        use fab_printer_link::{model::Colour, PrinterLink};
+        use std::{fs, io::Write, time::Duration};
+
+        // Both the publication counter and the live slicer belong to the process.
+        const CHILD: &str = "FAB_TEST_FLEET_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("fab-fleet-{}", std::process::id()));
+            fs::create_dir(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "print::tests::background_reports_leave_the_target_plate_and_slice_alone", "--nocapture"])
+                .env(CHILD, "1").env("MAKEPAD_TEST_HOME", &home).status().unwrap();
+            fs::remove_dir_all(home).unwrap();
+            assert!(status.success(), "isolated two-printer case failed");
+            return;
+        }
+        // Waits on progress, never on the clock: each round waits for the next publication from
+        // any link, so a report that never comes leaves a hung job rather than a timing flake.
+        // The counter is read before the check, so a publication during it is never missed.
+        fn wait_for(property: &str, mut ready: impl FnMut() -> bool) {
+            let mut said = false;
+            loop {
+                let seen = fab_printer_link::published();
+                if ready() { return; }
+                if !std::mem::replace(&mut said, true) { eprintln!("fleet test: waiting until {property}"); }
+                while fab_printer_link::published() == seen { std::thread::sleep(Duration::from_millis(2)); }
+            }
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("MAKEPAD_TEST_HOME").unwrap());
+        let (a_file, b_file) = (home.join("a.jsonl"), home.join("b.jsonl"));
+        fs::write(&a_file, "@head 0 1 PLA 1969D4FF\n").unwrap();
+        fs::write(&b_file, "@head 0 1 PETG EF120AFF\n@head 3 1 TPU 16CF51FF\n").unwrap();
+        let (a, b) = (PrinterChoice::Real("A".into()), PrinterChoice::Real("B".into()));
+        let presets = virtual_printer::presets();
+        let single = presets.iter().find(|p| p.name == "two-materials").unwrap();
+        second_family_profiles::install(&home);
+        let catalog = catalog_in(&ProfileStore::default_data_dirs(), &home.join("imports"), std::slice::from_ref(single)).unwrap();
+        let mut printing = Printing { catalog: Some(Arc::new(catalog)), ..Default::default() };
+        let mut state = PrintState { settings: defaults_settings(), ..Default::default() };
+        state.links.picked = a.clone();
+        state.settings.use_installed = true;
+        state.settings.machine = single.machine_preset_name();
+        state.settings.process = virtual_printer::PROCESS.into();
+        printing.load_base_values(&mut state);
+        printing.install(&mut state, &a, PrinterLink::simulate_moonraker(a_file, &single.model()), false);
+
+        // One mesh layer in the plate's first colour is enough to map and settle a print.
+        let model = fab_model::FabModel::with_script("cube", "cube.cad.splash",
+            "use mod.fab.*\nobject(mod.model.box({size: [1.2mm 0.2mm 1.2mm]}))");
+        let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone());
+        let (_, mut plate) = model.evaluate(&mut evaluator, None).unwrap();
+        let poll = |printing: &mut Printing, state: &mut PrintState, plate: &mut Evaluated| {
+            let polled = printing.poll_printer(state);
+            if polled.target {
+                state.bump();
+                remap(printing, state, plate);
+                crate::live_slice::set_print_setup(printing.check_setup(state));
+            }
+            polled
+        };
+        let low = TrayId { ams: 0, slot: 0 };
+        let high = TrayId { ams: 3, slot: 0 };
+        wait_for("A must report its blue spool through its one watched head", || {
+            poll(&mut printing, &mut state, &mut plate);
+            state.target_printer().is_some_and(|s| s.state.extruders.len() == 1
+                && s.state.tray(low).is_some_and(|t| t.colour == Colour::parse("1969D4FF")))
+        });
+        assert!(state.colors.rows.iter().any(|r| r.used && r.pos.is_some() && r.spool().is_some()), "A must have a mapped print colour");
+
+        // Settle A's actual mapped plate through the app's slice engine and job board.
+        // The pool creates its own Cx on first use, before the slice receiver takes ownership of actions.
+        crate::live_slice::init_for_tests();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut runtime = super::slice_bench::SliceRuntime::with_events(move |event| {
+            if let Event::Actions(actions) = event {
+                for action in actions {
+                    if let Some(PrintEvent::Sliced { gen, result, seconds }) = action.downcast_ref::<PrintEvent>() {
+                        tx.send(PrintEvent::Sliced { gen: *gen, result: result.clone(), seconds: *seconds }).unwrap();
+                    }
+                }
+            }
+        });
+        runtime.withhold_paint();
+        printing.slice(&mut state, Some(&Arc::new(plate.clone())));
+        assert!(printing.slice_job.is_some(), "A's mapped plate must reach the slicer");
+        if let Some(answer) = runtime.recv_or(&rx, || crate::live_slice::latest_sliced().is_some()) {
+            printing.event(&mut state, &answer);
+        } else {
+            printing.reconcile(&mut state);
+        }
+        assert!(state.settled && matches!(state.status, SliceStatus::Done { .. }), "A must have a settled slice: {:?}", state.status);
+        let status = state.status.clone();
+        let generation = printing.gen;
+        let revisions = crate::live_slice::revisions().unwrap();
+        let input_key = crate::live_slice::slice_key(&plate);
+        assert_eq!(printing.figures_of, Some(input_key), "the saved input key must identify A's settled plate and settings");
+        let rows = state.colors.rows.clone();
+        let materials = state.settings.materials.clone();
+        let unprinted = state.unprinted.clone();
+        let moves = state.head_moves.clone();
+        let a_report = state.target_printer().unwrap().clone();
+        assert!(printing.slice_job.is_none() && printing.live_job.is_none(), "A's settled plate must have no slice jobs on the board");
+
+        // Keep B outside the fleet until it has an unread IDLE publication. A consumes the
+        // global change before install, so only a fresh entry can deliver B on the next event.
+        let b_model = second_family_profiles::model();
+        let mut link = PrinterLink::simulate_moonraker(b_file.clone(), &b_model);
+        // The pending report already has a different spool. Only the fleet can widen this watch to head four.
+        link.set_heads(&b_model, 1);
+        wait_for("B must report its one watched red spool before install", || {
+            link.poll().is_some_and(|s| s.state.gcode_state.as_deref() == Some("IDLE") && s.state.extruders.len() == 1
+                && s.state.tray(low).is_some_and(|t| t.colour == Colour::parse("EF120AFF")))
+        });
+        let published = fab_printer_link::published();
+        let mut file = fs::OpenOptions::new().append(true).open(b_file).unwrap();
+        writeln!(file, r#"{{"print_stats":{{"state":"standby","filename":"cube.gcode","info":{{"total_layer":3}}}}}}"#).unwrap();
+        wait_for("B must publish its pending IDLE report before install", || fab_printer_link::published() != published);
+        poll(&mut printing, &mut state, &mut plate);
+
+        let sent = |id: &str, pick: &PrinterChoice| CommittedJob::restored(
+            JobMeta { id: id.into(), name: "cube".into(), printer: pick.id(), layers: 3, ..Default::default() },
+            SavedState { state: JobState::Sent, ..Default::default() }, 0.0, 0.0);
+        state.follow.jobs.push(sent("a-job", &a));
+        printing.install(&mut state, &b, link, false);
+        let first = poll(&mut printing, &mut state, &mut plate);
+        let check_materials = |state: &PrintState| {
+            assert_eq!(state.colors.rows, rows, "B's report must leave A's mapped colour rows and positions unchanged");
+            assert_eq!(state.settings.materials, materials, "B's report must leave A's material settings unchanged");
+            assert_eq!(state.unprinted, unprinted, "B's report must leave A's unprinted colours unchanged");
+            assert_eq!(state.head_moves, moves, "B's report must leave A's head moves unchanged");
+        };
+        check_materials(&state);
+        assert!(first.others && !first.target, "freshly installed B must deliver its pending report without a new publication or a target remap");
+        assert_eq!(state.printer_of(&b).unwrap().state.gcode_state.as_deref(), Some("IDLE"), "B's first fleet report must be IDLE");
+        assert_eq!(state.follow.job_of("a-job").unwrap().state, JobState::Sent, "B's IDLE must leave A's job Sent");
+        wait_for("B's profile must subscribe its link to the fourth head and its green spool", || {
+            let flags = poll(&mut printing, &mut state, &mut plate);
+            check_materials(&state);
+            assert!(!flags.target, "B's subscribed-head report must only redraw");
+            state.printer_of(&b).is_some_and(|s| s.model == b_model && s.state.extruders.len() == 4
+                && s.state.tray(high).is_some_and(|t| t.colour == Colour::parse("16CF51FF")))
+        });
+        state.follow.jobs.push(sent("b-job", &b));
+        writeln!(file, r#"{{"print_stats":{{"state":"complete","filename":"cube.gcode","info":{{"total_layer":3}}}}}}"#).unwrap();
+        wait_for("B must report FINISH for the same named job", || {
+            let flags = poll(&mut printing, &mut state, &mut plate);
+            check_materials(&state);
+            assert!(!flags.target, "B's terminal report must only redraw");
+            state.printer_of(&b).unwrap().state.gcode_state.as_deref() == Some("FINISH")
+        });
+        assert_eq!(state.follow.job_of("a-job").unwrap().state, JobState::Sent, "B's same-named FINISH must leave A's job Sent");
+        assert_eq!(state.follow.job_of("b-job").unwrap().state, JobState::Finished, "B's FINISH must reconcile B's own job");
+        assert!(Arc::ptr_eq(state.target_printer().unwrap(), &a_report), "A must keep its own snapshot");
+        assert_eq!(crate::live_slice::revisions(), Some(revisions), "B must leave A's live input and served revisions unchanged");
+        assert_eq!(crate::live_slice::slice_key(&plate), input_key, "B must leave A's plate and settings input key unchanged");
+        assert_eq!(printing.gen, generation, "B must not ask for a new slice generation");
+        assert_eq!(state.status, status, "B must leave A's settled slice status unchanged");
+        assert!(state.settled && !state.stale && printing.slice_job.is_none() && printing.live_job.is_none(), "B must neither request nor start a slice for A");
+    }
+
     #[test]
     fn unavailable_configured_twin_never_starts_a_real_link() {
         const CHILD: &str = "FAB_TEST_DISCONNECTED_CHILD";
@@ -5387,13 +5644,13 @@ mod tests {
         saved.picked = pick.id();
         printing.event(&mut p, &PrintEvent::VirtualPrinters { saved: saved.clone(), catalog: None, kept_as: None });
         assert_eq!(p.links.picked, pick);
-        assert!(printing.printer.is_none() && p.links.note.contains("no saved layout"));
+        assert!(printing.fleet.is_empty() && p.links.note.contains("no saved layout"));
         let mut twin = saved.printers[0].clone();
         twin.configured_for = Some(config.into());
         twin.source = VirtualSource::Twin { preset: "unavailable".into(), model: twin.model() };
         saved.printers = vec![twin];
         printing.event(&mut p, &PrintEvent::VirtualPrinters { saved, catalog: None, kept_as: None });
-        assert!(printing.printer.is_none() && p.links.note.contains("preset is unavailable"));
+        assert!(printing.fleet.is_empty() && p.links.note.contains("preset is unavailable"));
         assert_eq!(fab_printer_link::entry_counts(), before);
     }
 
@@ -5432,13 +5689,13 @@ mod tests {
         assert_eq!(persisted.disconnected, saved.disconnected, "keep all printers disconnected across restarts");
         assert_eq!(persisted.picked, saved.picked, "keep the no-printer pick across restarts");
         assert_eq!(state.links.picked, PrinterChoice::None, "startup restores no printer");
-        assert!(printing.printer.is_none(), "handling the published modes must leave the link empty");
+        assert!(printing.fleet.is_empty(), "handling the published modes must leave the link empty");
         assert_eq!(state.links.note, "Fab could not read its saved printer settings, so it kept them as virtual_printers.txt.unreadable.2 and started fresh. No printer is linked, and your printers start in Virtual mode until you switch them to Connected.",
             "the startup note identifies the actual backup by filename");
         let pick = PrinterChoice::Real(names[1].clone());
         assert!(printing.action(&mut state, &PrintAction::LinkPrinter(pick.clone()), None), "accept an explicit configured pick");
         assert_eq!(state.links.picked, pick, "link the chosen configuration");
-        let snapshot = printing.printer.as_mut().and_then(|link| link.poll()).expect("the pick creates a printer link");
+        let snapshot = printing.fleet.iter_mut().find(|entry| entry.id == pick).and_then(|entry| entry.link.poll()).expect("the pick creates a printer link");
         assert!(snapshot.virtual_printer, "the chosen link reports a virtual printer");
         assert_eq!(fab_printer_link::entry_counts(), before, "startup and the explicit pick avoid every real printer boundary");
         std::fs::remove_dir_all(dir).unwrap();
@@ -5459,7 +5716,7 @@ mod tests {
         state.set_configured_printers(&names);
         read_printer_profiles(Some(&path), &names, |_| None, |event| { printing.event(&mut state, &event); });
         assert!(printing.virtuals.is_none(), "a failed set-aside must not publish fresh modes");
-        assert!(printing.printer.is_none(), "a failed set-aside must leave startup unlinked");
+        assert!(printing.fleet.is_empty(), "a failed set-aside must leave startup unlinked");
         assert_eq!(state.links.note, format!("Fab could not read the saved printer modes. No printer was linked. The file could not be kept aside ({kind})."),
             "explain the set-aside failure with only its I/O error kind");
         assert!(!printing.action(&mut state, &PrintAction::LinkPrinter(PrinterChoice::Real(names[0].clone())), None),
@@ -5502,7 +5759,7 @@ mod tests {
         assert!(!p.links.choices.iter().any(|(c, _)| c == &PrinterChoice::Virtual(twin.name.clone())));
         assert!(!printing.link_printer(&mut p, &PrinterChoice::Virtual(twin.name.clone())));
         assert_eq!(printing.switch_mode(&mut p, config, false), Ok(true));
-        assert!(!printing.held_virtual);
+        assert!(!printing.linked(&p.links.picked).is_some_and(|entry| entry.virtual_mode));
         assert_eq!(printing.virtuals.as_ref().unwrap().twin_for(config), Some(&twin));
         assert_eq!(printing.switch_mode(&mut p, config, true), Ok(true));
         assert_eq!(printing.linked_virtual(&p), Some(&twin));
@@ -5542,16 +5799,16 @@ mod tests {
         for p in [&forged, &filament] {
             assert!(!printing.link_printer(&mut state, &choice(p)), "an unavailable twin cannot link");
         }
-        assert!(printing.printer.is_none());
+        assert!(printing.fleet.is_empty());
         printing.event(&mut state, &PrintEvent::Catalog(Some(cat.clone())));
         assert_eq!(choices(&state), [real, choice(&filament), choice(&printers[1]), PrinterChoice::None]);
         assert_eq!(printing.virtuals.as_ref().unwrap().printers[0], filament, "the returning profile keeps its edited stock");
         assert_eq!(state.links.picked, PrinterChoice::None, "the returning twin waits for an explicit pick");
         printing.action(&mut state, &PrintAction::LinkPrinter(choice(&filament)), None);
-        assert!(printing.printer.is_some());
+        assert!(!printing.fleet.is_empty());
         assert_eq!(state.settings.machine, filament.machine_preset_name());
         printing.event(&mut state, &missing);
-        assert!(printing.printer.is_none(), "a linked twin disconnects if its preset disappears");
+        assert!(printing.fleet.is_empty(), "a linked twin disconnects if its preset disappears");
         assert_ne!(state.settings.machine, filament.machine_preset_name(), "a vanished twin's machine is not left selected");
         assert_eq!(state.links.picked, PrinterChoice::None);
         assert_eq!(printing.virtuals.as_ref().unwrap().picked.as_deref(), Some("printer:No printer"));
@@ -5707,11 +5964,6 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
             tray_colours.push(tray.colour.unwrap());
         }
         assert_eq!(tray_colours.len(), 2);
-        let remap = |printing: &mut Printing, state: &mut PrintState, ev: &mut Evaluated| {
-            if let Some(mapped) = printing.refresh_printer(state, Some(&Arc::new(ev.clone()))) {
-                ev.set_mapped(mapped);
-            }
-        };
         remap(&mut printing, &mut state, &mut ev);
         // A painted top over a solid first layer; dry travel lifts clear even on this small part.
         ev.plate.settings.extend([("filament_retraction_minimum_travel".into(), "0".into()),
@@ -7126,7 +7378,7 @@ pub(crate) mod slice_bench {
             Self::with_events(|_| {})
         }
 
-        fn with_events(mut observe: impl FnMut(&Event) + 'static) -> Self {
+        pub(super) fn with_events(mut observe: impl FnMut(&Event) + 'static) -> Self {
             use makepad_widgets::makepad_platform::makepad_hal::{Hal, OpenReq, open_flags, backend_id};
             let guard = crate::live_slice::HUB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
             let cx_guard = crate::cx_owned();

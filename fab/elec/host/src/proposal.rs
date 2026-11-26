@@ -10,7 +10,8 @@ use super::*;
 use crate::{ProposalChecks, ProposalDoc, ProposalView};
 use fab_elec_core::Diag;
 use fab_elec_lang::SpanEdit;
-use fab_elec_view::snapshot::ProposalBoard;
+use fab_elec_req::{Family, Measure, Status};
+use fab_elec_view::snapshot::{ProposalBoard, ReqSummary};
 
 type Plan = (Sources, SpanEdit);
 
@@ -21,6 +22,44 @@ pub(super) struct Candidate {
     pub(super) results: DesignResults,
     pub(super) sheets: Vec<Sheet>,
     pub(super) created: Vec<Sel>,
+}
+
+impl Candidate {
+    /// Read all present requirements, including documents the proposal did not touch. Reuse
+    /// the same unaggregated findings as the check counts. Only DRC and connectivity on a
+    /// board awaiting copper work depend on that work; ERC and other boards stay measurable.
+    fn requirements(&self, findings: &[Violation], awaiting: &[u64]) -> Option<Arc<ReqSummary>> {
+        let start = Instant::now();
+        let docs: Vec<_> = self.carry.sources.all_docs().iter().filter(|d| d.present && d.kind == DocKind::Requirements)
+            .map(|d| fab_elec_req::read(d.id, &d.text).0).collect();
+        if docs.is_empty() { return None; }
+
+        let facts = crate::req_actions::measured_facts(&self.design, findings, awaiting, Vec::new());
+        let pending: HashSet<_> = self.results.boards.iter().filter(|b| b.pending.whole || !b.pending.zones.is_empty())
+            .filter_map(|b| self.design.unit(b.unit).map(|u| u.name.as_str())).collect();
+        let report = fab_elec_req::judge_with_unavailable(&docs, &facts, |measure| match measure {
+            Measure::CaseFits(_) | Measure::Bench(_) | Measure::BenchExpect { .. } | Measure::PrintTime | Measure::PrintFilament =>
+                Some("not judged for a proposal"),
+            Measure::BoardUnrouted(u) if pending.contains(u.as_str()) => Some("board checks are still pending"),
+            Measure::Checks { family, unit, .. } if family.counts(Family::Drc) &&
+                unit.as_ref().map_or(!pending.is_empty(), |u| pending.contains(u.as_str())) => Some("board checks are still pending"),
+            _ => None,
+        });
+        let mut summary = ReqSummary { pass: report.pass, fail: report.fail, unknown: report.unknown, waived: report.waived,
+            ..Default::default() };
+        for row in report.rows {
+            match row.status {
+                Status::Fail => summary.failures.push((row.name, format!("{}, required {}", row.value.unwrap_or(row.measure), row.bound))),
+                Status::Unknown(why) => summary.unjudged.push((row.name, why)),
+                Status::Pass | Status::Waived { .. } => {}
+            }
+        }
+        let elapsed = start.elapsed();
+        if elapsed > std::time::Duration::from_millis(2) {
+            makepad_widgets_core::log!("electronics: judging proposal requirements took {:.2} ms", elapsed.as_secs_f64() * 1000.);
+        }
+        Some(Arc::new(summary))
+    }
 }
 
 fn proposal_board(board: &BoardResults) -> ProposalBoard {
@@ -147,9 +186,12 @@ impl Held {
         view.state = ProposalState::Checking;
     }
 
-    fn show_checks(&mut self, checks: Arc<ProposalChecks>) {
+    /// Checks and requirements are one decision revision, including a change only to a reason.
+    fn show_summaries(&mut self, checks: Arc<ProposalChecks>, requirements: Option<Arc<ReqSummary>>) -> bool {
+        let requirements_changed = self.view.requirements != requirements;
+        if !requirements_changed && self.view.checks.as_ref() == Some(&checks) { return false; }
         let view = Arc::make_mut(&mut self.view);
-        if let Some(old) = view.checks.as_ref().filter(|old| **old != checks) {
+        self.summary_change = if let Some(old) = &view.checks {
             let mut differences = Vec::new();
             for key in old.counts.keys().chain(checks.counts.keys()).collect::<BTreeSet<_>>() {
                 let before = old.counts.get(key).copied().unwrap_or(0);
@@ -157,17 +199,18 @@ impl Held {
                 if before != after { differences.push(format!("{:?} {:?} {before} to {after}", key.0, key.1)); }
             }
             if old.pending != checks.pending { differences.push(format!("pending {} to {}", old.pending, checks.pending)); }
-            self.summary_change = differences.join(", ");
-            view.shown += 1;
-        }
-        if view.checks.is_none() {
-            self.summary_change = match &view.by {
+            if requirements_changed { differences.push("requirement results changed".into()); }
+            differences.join(", ")
+        } else {
+            match &view.by {
                 ProposalAuthor::Peer { .. } => "the peer text now has its first verified checks",
                 ProposalAuthor::Local(_) => "the proposed text now has its first verified checks",
-            }.into();
-            view.shown += 1;
-        }
+            }.into()
+        };
+        view.shown += 1;
         view.checks = Some(checks);
+        view.requirements = requirements;
+        true
     }
 }
 
@@ -193,7 +236,7 @@ impl Engine {
         let state = if peer { ProposalState::Unchecked } else { ProposalState::Checking };
         let view = Arc::new(ProposalView {
             id, shown: 1, slot: slot.into(), label: label.into(), by, state, run: Arc::default(), docs: Arc::new(docs),
-            design: None, boards: Arc::default(), sheets: Arc::default(), created: Arc::default(), checks: None,
+            design: None, boards: Arc::default(), sheets: Arc::default(), created: Arc::default(), checks: None, requirements: None,
         });
         if peer {
             outcomes.push((ticket, Outcome::Proposed { id, shown: view.shown, checks: None }));
@@ -271,9 +314,9 @@ impl Engine {
             }
         };
         let (candidate, _) = self.verified_candidate(verified, inverse, job.before, job.libs, done.benches, &done.same_boards, done.placed, true);
-        let checks = self.candidate_checks(&candidate);
+        let (checks, requirements) = self.candidate_summaries(&candidate);
         let p = &mut self.proposals[i];
-        p.show_checks(checks.clone());
+        p.show_summaries(checks.clone(), requirements);
         let view = Arc::make_mut(&mut p.view);
         view.design = Some(candidate.design.clone());
         view.boards = Arc::new(candidate.results.boards.iter().map(proposal_board).collect());
@@ -289,14 +332,15 @@ impl Engine {
         }
     }
 
-    fn candidate_checks(&self, candidate: &Candidate) -> Arc<ProposalChecks> {
+    fn candidate_summaries(&self, candidate: &Candidate) -> (Arc<ProposalChecks>, Option<Arc<ReqSummary>>) {
         let (findings, awaiting) = self.shown_findings(&candidate.design, Some(&candidate.carry.sources), &candidate.results, &[], candidate.profiles.as_ref(), true);
+        let requirements = candidate.requirements(&findings, &awaiting);
         let pending = candidate.results.boards.iter().any(|b| b.pending.whole || !b.pending.zones.is_empty());
         let mut counts = BTreeMap::new();
         for v in findings.into_iter().filter(|v| awaiting.binary_search(&v.id).is_err()) {
             *counts.entry((v.kind, v.severity)).or_default() += 1;
         }
-        Arc::new(ProposalChecks { counts, pending })
+        (Arc::new(ProposalChecks { counts, pending }), requirements)
     }
 
     /// A fill or whole-board check that merged on a shared board also settles that board
@@ -325,11 +369,8 @@ impl Engine {
             }
             if merged || cases_changed {
                 let HeldState::Ready(candidate) = &self.proposals[i].state else { unreachable!() };
-                let checks = self.candidate_checks(candidate);
-                if self.proposals[i].view.checks.as_ref() != Some(&checks) {
-                    self.proposals[i].show_checks(checks);
-                    changed = true;
-                }
+                let (checks, requirements) = self.candidate_summaries(candidate);
+                changed |= self.proposals[i].show_summaries(checks, requirements);
             }
         }
         changed
@@ -343,6 +384,7 @@ impl Engine {
         let view = p.clear_design();
         view.state = state;
         view.checks = None;
+        view.requirements = None;
         p.state = HeldState::Unusable;
         if ticket.is_some() { self.proposal_refusal(label.clone(), diag.clone(), ticket, rejected, outcomes); }
         for (_, ticket) in presses { self.proposal_refusal(label.clone(), diag.clone(), ticket, rejected, outcomes); }
@@ -406,7 +448,7 @@ impl Engine {
         };
         let held = &self.proposals[i];
         let reason = if held.view.shown != shown {
-            Some(format!("the proposal's checks changed ({}); review revision {}", held.summary_change, held.view.shown))
+            Some(format!("the proposal changed ({}); review revision {}", held.summary_change, held.view.shown))
         } else if !accept {
             self.end_proposal(i, rejected, outcomes);
             if let Some(ticket) = ticket { outcomes.push((ticket, Outcome::Declined { id })); }

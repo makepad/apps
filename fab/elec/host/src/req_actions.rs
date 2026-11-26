@@ -5,12 +5,14 @@
 use crate::edit_actions::check_family;
 use fab_elec_circuit::{CheckKind, Violation};
 use fab_elec_core::{Diag, DocId, Sel, Severity};
+use fab_elec_design::Design;
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
 use fab_elec_lang::DocKind;
 use fab_elec_req::{BenchFacts, BenchRun, BoardMeasures, CaseFacts, CheckFacts, Facts, Family, FindingFact, Outcome, PrintFacts, Producers, ReqDoc, Report, Status, UnitFacts, Verdict};
 use fab_elec_view::instruments::bench_setup::BenchCheck;
 use fab_elec_view::{DesignSnapshot, DocsView, ReqShown};
 use makepad_widgets_core::makepad_script::syntax::write::quote;
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -186,9 +188,22 @@ pub fn requirements(docs: &DocsView) -> (Vec<ReqDoc>, Vec<Diag>) {
 /// What the design and its checks measure, from the shown state (the preview's when one is live),
 /// as `elec.check.list` reads it. The case, bench and slice producers are the app's: this marks
 /// none of them read, and lists the benches by name only ([`app_facts`] adds them).
-/// O(units + findings + benches).
+/// One pass over benches in addition to the board measures and findings below.
 pub fn design_facts(snap: &DesignSnapshot) -> Facts {
-    let design = snap.live();
+    // A finding that waits for a pour's refill is not shown yet: the checks are not current
+    // until it is, so no requirement passes on a list that may still grow.
+    let mut pending: Vec<String> = crate::edit_actions::pending_checks(snap.stale).into_iter().map(str::to_owned).collect();
+    if !snap.awaiting.is_empty() {
+        pending.push("pour refills".into());
+    }
+    let mut facts = measured_facts(snap.live(), &snap.violations.value, &snap.awaiting, pending);
+    facts.benches = snap.benches.iter().map(|bench| BenchFacts { bench: bench.out.name.clone(), run: None }).collect();
+    facts
+}
+
+/// Board measures and current, scoped findings for exactly this design. Walk each board's
+/// outline, placements and components once. Each finding looks up its unit and refill status.
+pub(crate) fn measured_facts(design: &Design, violations: &[Violation], awaiting: &[u64], pending: Vec<String>) -> Facts {
     let units = design.units.iter().map(|unit| UnitFacts {
         unit: unit.name.clone(),
         board: unit.board.as_ref().map(|board| {
@@ -197,23 +212,20 @@ pub fn design_facts(snap: &DesignSnapshot) -> Facts {
                 (f64::from(outline.max.x) - f64::from(outline.min.x)) * 1e-9,
                 (f64::from(outline.max.y) - f64::from(outline.min.y)) * 1e-9,
             ]);
+            let placed: HashSet<_> = board.placed.iter().map(|p| p.comp).collect();
+            let unplaced = unit.circuit.comps.iter()
+                .filter(|c| c.part.kind != fab_elec_parts::PartKind::PowerFlag && !placed.contains(&c.id)).count();
             BoardMeasures {
                 size,
                 layers: u32::from(board.copper_count()),
                 parts: board.placed.len() as u32,
-                unplaced: fab_elec_view::board::tray::unplaced(design, unit.id).len() as u32,
+                unplaced: unplaced as u32,
             }
         }),
     }).collect();
-    // A finding that waits for a pour's refill is not shown yet: the checks are not current
-    // until it is, so no requirement passes on a list that may still grow.
-    let mut pending: Vec<String> = crate::edit_actions::pending_checks(snap.stale).into_iter().map(str::to_owned).collect();
-    if !snap.awaiting.is_empty() {
-        pending.push("pour refills".into());
-    }
     let unit_of = |v: &Violation| v.unit.or_else(|| v.items.iter().find_map(Sel::unit)).and_then(|id| design.unit(id)).map(|u| u.name.clone());
-    let findings = snap.violations.value.iter()
-        .filter(|v| snap.awaiting.binary_search(&v.id).is_err())
+    let findings = violations.iter()
+        .filter(|v| awaiting.binary_search(&v.id).is_err())
         .map(|v| FindingFact {
             id: v.id,
             unit: unit_of(v),
@@ -233,7 +245,6 @@ pub fn design_facts(snap: &DesignSnapshot) -> Facts {
     Facts {
         units,
         checks: Some(CheckFacts { current: pending.is_empty(), pending, findings }),
-        benches: snap.benches.iter().map(|bench| BenchFacts { bench: bench.out.name.clone(), run: None }).collect(),
         ..Facts::default()
     }
 }

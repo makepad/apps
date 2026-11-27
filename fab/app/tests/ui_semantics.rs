@@ -19,6 +19,8 @@
 
 #[path = "common/view_menu.rs"]
 mod view_menu;
+#[path = "common/toolbar_search.rs"]
+mod toolbar_search;
 #[path = "common/render_mode.rs"]
 mod render_mode;
 #[path = "common/wait.rs"]
@@ -244,6 +246,10 @@ object(block)
     }
     // ---- a checkbox, in the Slicer panel ----
     app.locator(Selector::role(Role::Tab).name("Slicer")).wait_visible().click();
+    let search = toolbar_search::slicer_end(&app);
+    assert_eq!(search.role, Role::Button, "the closed search is the last tool");
+    app.locator(Selector::raw(format!("id={}", search.id.short()))).click_at_center();
+    app.locator(Selector::role(Role::Tab).name("Slicer").state("selected")).wait_visible();
     app.locator(Selector::id("search.row.input")).wait_visible().fill("supports");
     let supports = Selector::role(Role::CheckBox).name("Support and brim Supports");
     app.locator(supports.clone()).wait_visible();

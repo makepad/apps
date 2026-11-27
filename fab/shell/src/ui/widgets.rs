@@ -2013,7 +2013,7 @@ impl Widget for FabToolScroll {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct FabSearch {
     #[deref]
     view: View,
@@ -2026,11 +2026,39 @@ pub struct FabSearch {
     frame: NextFrame,
     #[rust]
     last: Option<f64>,
+    #[rust]
+    label_text: String,
+    #[rust]
+    focus_on_draw: bool,
+}
+
+impl ScriptHook for FabSearch {
+    fn on_before_apply(&mut self, _vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
+        if apply.is_reload() {
+            self.label_text.clear();
+        }
+    }
 }
 
 impl FabSearch {
     fn input(&self, cx: &Cx) -> TextInputRef {
         self.view.text_input(cx, ids!(row.input))
+    }
+
+    fn is_open(&self) -> bool {
+        self.open > 0.0 || self.to > 0.5
+    }
+
+    fn open_search(&mut self, cx: &mut Cx) {
+        self.go(cx, 1.0);
+        let input = self.input(cx);
+        input.set_visible(cx, true);
+        // On the first press the field has never drawn and has no focus area yet.
+        self.focus_on_draw = !input.area().is_valid(cx);
+        if !self.focus_on_draw {
+            input.set_key_focus(cx);
+        }
+        self.view.redraw(cx);
     }
 
     fn go(&mut self, cx: &mut Cx, to: f64) {
@@ -2043,6 +2071,28 @@ impl FabSearch {
 }
 
 impl Widget for FabSearch {
+    fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
+        use a11y_tree::{Actions, Role, States};
+        makepad_platform::a11y::set_string(&mut node.name, if self.label_text.is_empty() { "Search" } else { &self.label_text });
+        if self.is_open() {
+            node.role = Role::Group;
+            node.states = States::empty();
+            node.actions = Actions::empty();
+        } else {
+            node.role = Role::Button;
+            node.states = States::FOCUSABLE;
+            node.actions = Actions::PRESS | Actions::FOCUS;
+        }
+    }
+
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        if !self.is_open() && request.action == a11y_tree::Actions::PRESS {
+            self.open_search(cx);
+            return a11y_tree::ActionResult::Handled;
+        }
+        a11y_tree::ActionResult::Unhandled
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if let Event::NextFrame(ne) = event {
             if ne.set.contains(&self.frame) {
@@ -2076,8 +2126,7 @@ impl Widget for FabSearch {
             match event.hits(cx, self.view.area()) {
                 Hit::FingerHoverIn(_) | Hit::FingerHoverOver(_) => cx.set_cursor(MouseCursor::Hand),
                 Hit::FingerDown(fe) if fe.is_primary_hit() => {
-                    self.go(cx, 1.0);
-                    self.input(cx).set_key_focus(cx);
+                    self.open_search(cx);
                     return;
                 }
                 _ => {}
@@ -2097,8 +2146,22 @@ impl Widget for FabSearch {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let input = self.input(cx);
+        if self.label_text.is_empty() {
+            if let Some(field) = input.borrow() {
+                let mut node = a11y_tree::Node::default();
+                makepad_widgets_core::semantics::apply_overrides(&*field, None, cx, &mut node);
+                self.label_text = node.name;
+                if self.label_text.is_empty() {
+                    self.label_text.push_str(field.empty_text());
+                }
+            }
+            if self.label_text.is_empty() {
+                self.label_text.push_str("Search");
+            }
+        }
         // a search with words in it (set from outside, or kept) shows open
-        if self.to < 0.5 && !self.input(cx).text().is_empty() {
+        if self.to < 0.5 && !input.text().is_empty() {
             self.to = 1.0;
             self.open = 1.0;
         }
@@ -2107,16 +2170,77 @@ impl Widget for FabSearch {
         let rest = SEARCH_REST.min(full);
         let eased = 1.0 - (1.0 - self.open).powi(3);
         let width = rest + (full - rest) * eased;
-        let input = self.input(cx);
-        if input.visible() != (self.open > 0.0) {
-            input.set_visible(cx, self.open > 0.0);
+        if input.visible() != self.is_open() {
+            input.set_visible(cx, self.is_open());
         }
         let mut walk = walk;
         walk.margin.left += full - width;
         walk.width = Size::Fixed(width);
-        self.view.draw_walk(cx, scope, walk)
+        let step = self.view.draw_walk(cx, scope, walk);
+        if self.focus_on_draw && !step.is_step() {
+            self.focus_on_draw = false;
+            if self.to > 0.5 {
+                input.set_key_focus(cx);
+            }
+        }
+        step
     }
 }
 
 /// A search at rest: its magnifier's square, the toolbar field's height.
 const SEARCH_REST: f64 = 28.0;
+
+#[cfg(test)]
+#[test]
+fn fab_search_closed_is_named_button_and_press_opens_text_field() {
+    use makepad_widgets_core::makepad_draw::cx_draw::CxDraw;
+    use a11y_tree::{ActionArg, ActionRequest, ActionResult, Actions, Node, NodeId, Role, States};
+
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let fields = cx.with_vm(|vm| {
+        makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[makepad_widgets_fab::fab_mod]);
+        crate::theme::script_mod(vm);
+        crate::ui::script_mod_kit(vm);
+        let labelled = vm.eval(script! { mod.widgets.FabSearch{row +: {input +: {empty_text: "Filter" a11y: {label: "Search plates"}}}} });
+        let placeholder = vm.eval(script! { mod.widgets.FabSearch{row +: {input +: {empty_text: "Filter"}}} });
+        let unnamed = vm.eval(script! { mod.widgets.FabSearch{row +: {input +: {empty_text: ""}}} });
+        [labelled, placeholder, unnamed].map(|value| WidgetRef::script_from_value(vm, value))
+    });
+    let pass = DrawPass::new(&mut cx);
+    let mut list = DrawList2d::new(&mut cx);
+    let size = dvec2(160.0, 40.0);
+    pass.set_size(&mut cx, size);
+    let mut draw = |cx: &mut Cx, field: &WidgetRef| {
+        let event = DrawEvent::default();
+        let mut drawing = CxDraw::new(cx, &event);
+        let mut frame = Cx2d::new(&mut drawing);
+        frame.begin_pass(&pass, None);
+        list.begin_always(&mut frame);
+        frame.begin_root_turtle(size, Layout::flow_overlay());
+        field.draw_all(&mut frame, &mut Scope::empty());
+        frame.end_pass_sized_turtle();
+        list.end(&mut frame);
+        frame.end_pass(&pass);
+    };
+    for (field, name) in fields.iter().zip(["Search plates", "Filter", "Search"]) {
+        draw(&mut cx, field);
+        let input = field.text_input(&cx, ids!(row.input));
+        let mut node = Node::default();
+        field.borrow::<FabSearch>().unwrap().semantics(&cx, &mut node);
+        assert_eq!((node.role, node.name.as_str()), (Role::Button, name));
+        assert_eq!(node.states, States::FOCUSABLE);
+        assert!(node.actions.contains(Actions::PRESS));
+        assert!(!input.visible());
+        let press = ActionRequest { req: 1, node: NodeId::NONE, action: Actions::PRESS, arg: ActionArg::None };
+        assert_eq!(field.borrow_mut::<FabSearch>().unwrap().handle_action(&mut cx, &press, &mut Scope::empty()), ActionResult::Handled);
+        assert!(field.borrow::<FabSearch>().unwrap().is_open() && input.visible());
+        draw(&mut cx, field);
+        assert!(input.visible(), "the first frame after the press shows the field");
+        field.borrow::<FabSearch>().unwrap().semantics(&cx, &mut node);
+        assert_eq!((node.role, node.actions, node.states), (Role::Group, Actions::empty(), States::empty()));
+        input.borrow().unwrap().semantics(&cx, &mut node);
+        assert_eq!(node.role, Role::TextField);
+        field.icon(&cx, ids!(row.glyph_slot.glyph)).borrow().unwrap().semantics(&cx, &mut node);
+        assert_eq!(node.role, Role::Image);
+    }
+}

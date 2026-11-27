@@ -178,7 +178,7 @@ script_mod! {
         draw_list: uniform_buffer(draw.DrawListUniforms)
         geom: vertex_buffer(geom.QuadVertex, sdf_tiles.TileCorners)
         alpha_blend: false
-        backface_culling: false
+        cull_mode: @None
         color_format: @Rf32
         world_from_obj: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
         sun_rx: uniform(vec4(1.0, 0.0, 0.0, 0.0))

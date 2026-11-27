@@ -116,7 +116,7 @@ script_mod! {
         }
         draw_bed: mod.draw.DrawQuad{
             depth_write: true
-            backface_culling: false
+            cull_mode: @None
             alpha_blend: false
             vertex: fn() {
                 let mm = self.rect_pos + self.geom.pos * self.rect_size

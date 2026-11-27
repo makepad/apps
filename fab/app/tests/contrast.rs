@@ -118,9 +118,18 @@ fn measure(app: TestApp, sheet: &str) {
     let head = head_of(&text(&call(&app, "script", &batch).expect("script")));
     let batch = format!(r#"{{"request_id":"place","expected":{head:?},"edits":{}}}"#, Value::Str(r#"place("plate", at: [150mm 165mm])"#.to_string()).to_json());
     call(&app, "place", &batch).expect("place");
-    app.locator(Selector::role(Role::Tab).name("Features")).wait_visible().click();
+    app.locator(Selector::role(Role::Tab).name("Parts")).wait_visible().click();
+    app.locator(Selector::role(Role::Tab).name("plate")).wait_visible().click();
     // The feature rows, once two looks in a row agree on them (the layout has settled).
-    let rows_of = |app: &TestApp| -> Vec<NodeMatch> { app.widget_snapshot().nodes().into_iter().filter(|n| n.visible() && n.node.role == Role::ListItem && n.width() > 0).collect() };
+    let feature_children = |nodes: &[NodeMatch]| {
+        nodes.iter().find(|n| n.visible() && n.node.role == Role::ListItem && n.node.name == "Features").map(|f| f.children.clone())
+    };
+    let visible_row = |n: &NodeMatch| n.visible() && n.node.role == Role::ListItem && n.width() > 0 && n.height() > 0;
+    let rows_of = |app: &TestApp| -> Vec<NodeMatch> {
+        let nodes = app.widget_snapshot().nodes();
+        let Some(children) = feature_children(&nodes) else { return Vec::new(); };
+        nodes.into_iter().filter(|n| visible_row(n) && children.contains(&n.id)).collect()
+    };
     let mut rows = rows_of(&app);
     wait_poll(&app, || {
         std::thread::sleep(Duration::from_millis(50));
@@ -132,28 +141,47 @@ fn measure(app: TestApp, sheet: &str) {
         }
         Err(format!("the feature tree shows {} rows", rows.len()))
     });
+    let count = app.locator(Selector::path("editor_bar.state").name("3 features")).wait_visible().snapshot();
+    let caption = wait_poll(&app, || {
+        let n = app.locator(Selector::id("doc_state")).wait_visible().snapshot();
+        if !n.node.name.is_empty() && n.width() > 0 && n.height() > 0 { Ok(n) } else { Err("doc_state is empty".to_string()) }
+    });
+    let chevron = app.locator(Selector::path("add.chevron_slot.chevron")).wait_visible().snapshot();
+    assert!(chevron.width() > 0 && chevron.height() > 0, "the Add chevron has no box");
     let nodes = app.widget_snapshot().nodes();
-    let by_id = |id: &str| nodes.iter().find(|n| n.visible() && n.path.rsplit('.').next() == Some(id)).cloned().unwrap_or_else(|| panic!("no visible `{id}`"));
-    let count = by_id("count");
-    let caption = by_id("doc_state");
-    let chevron = by_id("chevron");
-    let parts_tab = app.locator(Selector::role(Role::Tab).name("Parts")).wait_visible().snapshot();
-    assert!(parts_tab.width() > 0 && parts_tab.height() > 0, "the Parts tab has no box");
+    let children = feature_children(&nodes).expect("the visible Features tree");
+    let rows: Vec<_> = nodes.iter().filter(|n| visible_row(n) && children.contains(&n.id)).collect();
+    let window = app.locator(Selector::role(Role::Window)).wait_visible().snapshot();
     let shot = app.screenshot();
     let frame = Frame::decode(&shot);
-    let widest = nodes.iter().map(|n| n.width()).max().unwrap_or(1) as f64;
-    let dpi = (frame.width as f64 / widest).round().max(1.0);
+    let dpi = (frame.width as f64 / window.width() as f64).round().max(1.0);
 
     let mut failed = Vec::new();
-    // The kind column: the row's first 78 points (8 in, 74 for the kind).
+    let mut checked_kinds = 0usize;
     for row in rows.iter().filter(|r| !r.node.states.contains(makepad_test::States::SELECTED)) {
-        failed.extend(check(&frame, dpi, &format!("kind of {:?}", row.node.name), row, Some(78.0), WORDS));
+        let kind = nodes.iter()
+            .find(|c| c.visible() && c.node.role == Role::StaticText && row.children.contains(&c.id) && c.width() > 0 && c.height() > 0)
+            .unwrap_or_else(|| panic!("no visible kind child for feature row {:?}", row.node.name));
+        failed.extend(check(&frame, dpi, &format!("kind {:?} of {:?}", kind.node.name, row.node.name), kind, None, WORDS));
+        checked_kinds += 1;
     }
+    assert!(checked_kinds >= 3, "expected at least 3 unselected feature kinds, checked {checked_kinds}");
     failed.extend(check(&frame, dpi, "feature count", &count, None, WORDS));
     failed.extend(check(&frame, dpi, "caption subtitle", &caption, None, WORDS));
-    failed.extend(check(&frame, dpi, "Parts tab (inactive)", &parts_tab, None, WORDS));
     failed.extend(check(&frame, dpi, "Add chevron", &chevron, None, GRAPHIC));
-    assert!(failed.is_empty(), "contrast under {sheet}: under the bar: {failed:?}; see {shot:?}");
+    app.locator(Selector::role(Role::Tab).name("Plates")).wait_visible().click();
+    wait_poll(&app, || {
+        let t = app.locator(Selector::role(Role::Tab).name("Parts")).wait_visible().snapshot();
+        if !t.node.states.contains(makepad_test::States::SELECTED) { Ok(()) } else { Err("Parts tab is still selected".to_string()) }
+    });
+    std::thread::sleep(Duration::from_millis(400)); // TabFlat active:off is 0.3s, hover:off is 0.2s
+    let parts_tab = app.locator(Selector::role(Role::Tab).name("Parts")).wait_visible().snapshot();
+    assert!(!parts_tab.node.states.contains(makepad_test::States::SELECTED), "Parts tab must be inactive");
+    assert!(parts_tab.width() > 0 && parts_tab.height() > 0, "the Parts tab has no box");
+    let shot_inactive = app.screenshot();
+    let frame_inactive = Frame::decode(&shot_inactive);
+    failed.extend(check(&frame_inactive, dpi, "Parts tab (inactive)", &parts_tab, None, WORDS));
+    assert!(failed.is_empty(), "contrast under {sheet}: under the bar: {failed:?}; see {shot:?} and {shot_inactive:?}");
 }
 
 fn run(sheet: &str) {

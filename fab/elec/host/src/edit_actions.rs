@@ -10,7 +10,7 @@ use fab_elec_lang::{board_doc::read_point_mm, map::site_text, units::parse_value
 use fab_elec_view::board::tray::placement_op;
 use fab_elec_view::{DesignSnapshot, StageFlags};
 use makepad_widgets_core::makepad_script::syntax::write::{list, quote};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 const EDIT_RETURNS: &str = "seq: int  the step it committed
@@ -491,9 +491,13 @@ pub fn design_read(design: &Design, args: &[(String, String)]) -> Result<String,
                     quote(def.map_or("", |d| &d.name)), def.is_some_and(|d| d.planned)).unwrap();
                 if let Some(role) = def.and_then(|d| d.role.as_deref()) { write!(out, " role: {}", quote(role)).unwrap(); }
                 out.push_str(" ports: [");
+                let mut ports_by_name: Option<HashMap<&str, &fab_elec_circuit::PortDef>> = None;
                 for (i, (name, nets)) in b.ports.iter().enumerate() {
                     use fab_elec_circuit::PortKind;
-                    let port = def.and_then(|d| d.ports.get(i));
+                    let port = def.and_then(|d| d.ports.get(i).filter(|p| p.name == *name).or_else(|| {
+                        ports_by_name.get_or_insert_with(|| d.ports.iter().map(|p| (p.name.as_str(), p)).collect())
+                            .get(name.as_str()).copied()
+                    }));
                     let kind = match port.map(|p| &p.kind) {
                         Some(PortKind::PowerIn) => "power_in", Some(PortKind::PowerOut) => "power_out",
                         Some(PortKind::Ground) => "ground", Some(PortKind::In) => "in", Some(PortKind::Out) => "out",

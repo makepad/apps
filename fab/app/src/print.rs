@@ -922,7 +922,8 @@ impl SliceJob {
         let make: makepad_fab_slice::live::MakeInput = Arc::new(move || built.get_or_init(|| match &source {
             SliceSource::Model(ev, swaps, moved) => {
                 let fields = crate::live_slice::edited_fields(ev, swaps);
-                let mut input = crate::live_slice::input_for(plate_id, &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames[..]), Some(&fields[..]));
+                let input = crate::live_slice::input_for(plate_id, &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames[..]), Some(&fields[..]));
+                let mut input = crate::live_slice::with_overlaps_of(input, ev);
                 if let Some((part, xf)) = moved {
                     input.place(*part, *xf);
                     let (resolve, plate, machine) = (setup.clone(), input.plate.clone(), input.machine.clone());

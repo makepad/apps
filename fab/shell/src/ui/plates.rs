@@ -242,7 +242,7 @@ script_mod! {
         draw_shade: mod.draw.FabScrollShade{}
         // the toolbar: the area's editor selector, then New plate and the search
         tools := mod.widgets.FabEditorBar{
-            new := mod.widgets.FabButtonAccent{ text: "New plate" a11y: {label: "New plate"} }
+            new := mod.widgets.FabButtonAccent{ text: "New plate" height: #(crate::ui::widgets::SEARCH_REST) a11y: {label: "New plate"} }
             search := mod.widgets.FabSearch{
                 width: Fill{min: 60}
                 row +: { input +: { empty_text: "Search plates" a11y: {label: "Search plates"} } }

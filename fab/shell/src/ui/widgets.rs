@@ -1068,7 +1068,7 @@ script_mod! {
     mod.widgets.FabSearchBase = #(FabSearch::register_widget(vm))
     mod.widgets.FabSearch = set_type_default() do mod.widgets.FabSearchBase{
         width: Fill
-        height: 28
+        height: #(SEARCH_REST)
         flow: Overlay
         row := View{
             width: Fill
@@ -2188,7 +2188,7 @@ impl Widget for FabSearch {
 }
 
 /// A search at rest: its magnifier's square, the toolbar field's height.
-const SEARCH_REST: f64 = 28.0;
+pub(crate) const SEARCH_REST: f64 = 28.0;
 
 #[cfg(test)]
 #[test]

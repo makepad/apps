@@ -859,7 +859,7 @@ impl Engine {
             .with_resolver("elec.part.add", crate::sheet_actions::part_add)
             .with_resolver("elec.part.remove", crate::sheet_actions::part_remove)
             .with_resolver("elec.part.rename", crate::sheet_actions::part_rename)
-            .with_resolver("elec.part.field", crate::sheet_actions::part_field)
+            .register("elec.part.field", ActionResolver::Authored(crate::sheet_actions::part_field))
             .with_resolver("elec.net.connect", crate::sheet_actions::net_connect)
             .with_resolver("elec.net.disconnect", crate::sheet_actions::net_disconnect)
             .with_resolver("elec.net.rename", crate::sheet_actions::net_rename)
@@ -873,7 +873,7 @@ impl Engine {
 
     pub fn with_bom_tools(self) -> Engine {
         use crate::bom_actions::*;
-        self.with_resolver(FIELD_SET.name, field_set).with_resolver(DNP_SET.name, dnp_set)
+        self.register(FIELD_SET.name, ActionResolver::Authored(field_set)).with_resolver(DNP_SET.name, dnp_set)
             .with_resolver(ALT_USE.name, alt_use).register(ALT_ADD.name, ActionResolver::Authored(alt_add))
     }
 

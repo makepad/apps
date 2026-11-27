@@ -22,8 +22,144 @@
 //! into grey on grey.
 
 use makepad_widgets_core::desktop_style::{self, DesktopStyle, StyleSheet};
-use makepad_widgets_core::theme_tokens::{mix_rgba, over, reads_on, READABLE};
+use makepad_widgets_core::theme_tokens::{mix_rgb, mix_rgba, over, reads_on, READABLE};
 use makepad_widgets_core::*;
+
+/// Every host family [`wear_host_sheet`] may load standalone.
+pub const HOST_FAMILIES: [DesktopStyle; 5] = [
+    DesktopStyle::Macos,
+    DesktopStyle::Windows,
+    DesktopStyle::Ios,
+    DesktopStyle::Android,
+    DesktopStyle::Omarchy,
+];
+
+/// Every opaque ground Fab lays chrome words or icons on, resolved from a theme.
+/// Computed once here and shared by [`script_mod`], [`toned`] and the contrast guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grounds {
+    /// `theme.color_surface_container` (opaque).
+    pub container: u32,
+    /// `brighter(container, PANEL_LIFT)` (`color_area`, `color_editor`, `color_panel`).
+    pub panel: u32,
+    /// `brighter(container, TOOLBAR_LIFT)` (`color_toolbar`).
+    pub toolbar: u32,
+    /// `theme.color_surface_container_high` over `container` (`color_topbar`, `color_statusbar`, `color_popover`, `color_float`).
+    pub high: u32,
+    /// `brighter(high, TAB_LIFT)` (`color_header`).
+    pub header: u32,
+    /// `mix_rgb(panel, high, 0.5)` (`color_editor_alt`).
+    pub editor_alt: u32,
+    /// `mix_rgb(panel, 0xffffffff, 0.063)` (`color_selection_bg`).
+    pub selection: u32,
+    /// `over(panel, 0xffffff10)` (`color_section` composited over `panel`).
+    pub section: u32,
+    /// `theme.color_inset` over `panel` (`color_input`, `color_panel_sub`, `color_num`).
+    pub inset: u32,
+    /// `theme.prop_field` over `panel` (`FabInput`, `ValueInput`, `FabButton`, engine pill).
+    pub prop_field_panel: u32,
+    /// `theme.prop_field` over `toolbar` (`FabSearch`, toolbar `FabButton`).
+    pub prop_field_toolbar: u32,
+    /// `theme.color_bg_highlight` over `container` (hover/open highlight; in legacy `Inks::GROUNDS`).
+    pub highlight: u32,
+}
+
+impl Grounds {
+    /// Resolve Fab's grounds from any theme token reader (VM, `ThemeValues`, `ThemeBlend`, or sheet).
+    pub fn from_theme(read_color: impl Fn(&str) -> Option<u32>) -> Self {
+        let container = read_color("color_surface_container").unwrap_or(0x28282aff) | 0xff;
+        let panel = brighter(container, PANEL_LIFT);
+        let toolbar = brighter(container, TOOLBAR_LIFT);
+        let high = read_color("color_surface_container_high").map_or(container, |c| over(container, c));
+        let header = brighter(high, TAB_LIFT);
+        let editor_alt = mix_rgb(panel, high, 0.5);
+        let selection = mix_rgb(panel, 0xffffffff, 0.063);
+        let section = over(panel, 0xffffff10);
+        let inset = read_color("color_inset").map_or(panel, |c| over(panel, c));
+        let prop_field = read_color("prop_field");
+        let prop_field_panel = prop_field.map_or(panel, |c| over(panel, c));
+        let prop_field_toolbar = prop_field.map_or(toolbar, |c| over(toolbar, c));
+        let highlight = read_color("color_bg_highlight").map_or(container, |c| over(container, c));
+        Self {
+            container,
+            panel,
+            toolbar,
+            high,
+            header,
+            editor_alt,
+            selection,
+            section,
+            inset,
+            prop_field_panel,
+            prop_field_toolbar,
+            highlight,
+        }
+    }
+
+    /// Every neutral chrome ground Fab lays resting words on (excludes `highlight`, which is a
+    /// saturated hover/open tint rather than a resting surface).
+    pub fn neutral_chrome(&self) -> [(&'static str, u32); 11] {
+        [
+            ("container", self.container),
+            ("panel", self.panel),
+            ("toolbar", self.toolbar),
+            ("high", self.high),
+            ("header", self.header),
+            ("editor_alt", self.editor_alt),
+            ("selection", self.selection),
+            ("section", self.section),
+            ("inset", self.inset),
+            ("prop_field(panel)", self.prop_field_panel),
+            ("prop_field(toolbar)", self.prop_field_toolbar),
+        ]
+    }
+}
+
+/// Fab's resolved chrome grounds and text inks for one theme.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub grounds: Grounds,
+    pub inks: Inks,
+}
+
+impl Palette {
+    /// Pure resolution from any theme token reader (no VM required).
+    /// `toned` is true when [`toned`] wrote Fab's host-sheet ink overrides onto the theme.
+    pub fn resolve(read_color: impl Fn(&str) -> Option<u32>, toned: bool) -> Self {
+        let grounds = Grounds::from_theme(&read_color);
+        let container = grounds.container;
+        let fit_grounds = [
+            container,
+            grounds.high,
+            read_color("color_inset").map_or(container, |c| over(container, c)),
+            grounds.highlight,
+        ];
+        let text = read_color("color_text").unwrap_or(0xffffffff);
+        let dim = read_color("color_on_surface_variant").unwrap_or(text);
+        let muted = read_color("color_text_disabled").unwrap_or(dim);
+        let inks = if toned {
+            // `toned()` chose `(body, dim)` against every neutral chrome ground of this host
+            // dark sheet; share `dim` with `muted` so kinds reach 4.5:1 as well.
+            Inks { text, dim, muted: dim }
+        } else {
+            Inks::fit(&fit_grounds, text, dim, muted)
+        };
+        Self { grounds, inks }
+    }
+
+    /// Read Fab's grounds and inks off `mod.theme` in `vm`.
+    pub fn read(vm: &mut ScriptVm) -> Self {
+        let theme = vm.module(id!(theme));
+        let read = |key: &str| vm.value(theme, LiveId::from_str(key)).as_color();
+        let toned = vm.value(theme, id!(fab_toned)).as_number().is_some();
+        Self::resolve(read, toned)
+    }
+
+    /// Inactive `FabPanelTab` / `FabUnderlineTab` ink (`mix(color_text_dim, color_text, 0.5)`).
+    pub fn inactive_tab_ink(&self) -> u32 {
+        mix_rgba(self.inks.dim, self.inks.text, 0.5)
+    }
+}
 
 /// Body text, the second voice (kinds, counts, captions, inactive tabs) and
 /// the quietest one (hints, shortcuts, chevrons, disabled controls), as
@@ -51,20 +187,7 @@ impl Inks {
 
     /// Read off the theme as it stands now (after the sheet, if any, went on).
     pub fn read(vm: &mut ScriptVm) -> Self {
-        let theme = vm.module(id!(theme));
-        let read = |key: &str| vm.value(theme, LiveId::from_str(key)).as_color();
-        let panel = read("color_surface_container").unwrap_or(0x28282aff) | 0xff;
-        let grounds: Vec<u32> = Self::GROUNDS.iter().map(|key| read(key).map_or(panel, |c| over(panel, c))).collect();
-        let text = read("color_text").unwrap_or(0xffffffff);
-        let dim = read("color_on_surface_variant").unwrap_or(text);
-        let muted = read("color_text_disabled").unwrap_or(dim);
-        let fitted = Self::fit(&grounds, text, dim, muted);
-        // Fab's own tones (`toned`) are chosen values: kept as they are, not lifted to the contrast
-        // floors as a sheet's own inks would be.
-        match (Some(text) == hex_rgba(TEXT_REST), hex_rgba(TEXT_DIM)) {
-            (true, Some(dim)) => Self { text, dim, muted: dim },
-            _ => fitted,
-        }
+        Palette::read(vm).inks
     }
 
     /// The inks for these (opaque) grounds.
@@ -94,13 +217,13 @@ fn ink_reading(grounds: &[u32], ink: u32, need: f64) -> u32 {
         .unwrap_or(end)
 }
 
-/// Fab's words on a dark sheet: at rest a step under white (`TEXT_REST`), the dimmed ones at
-/// `TEXT_DIM`, so plain white is left for what the pointer is on: every text and label ink's
-/// hover and press state lights to `TEXT_HOT`. Appended to the host's sheet before Fab wears it, so the library's own widgets
-/// (buttons, fields, tabs) take them as Fab's do. A light sheet's dark inks are left as they are.
-const TEXT_REST: &str = "#aaaaaa";
-/// Every dimmed word (labels, counts, kinds, dimensions, placeholders, inactive tabs).
-const TEXT_DIM: &str = "#666666";
+/// Darkest neutral grey for resting body text on a toned dark sheet (`#aaaaaa`, L* = 69.6);
+/// lifted on brighter dark sheets so dim stays ~10 L* below body (`toned_inks`).
+const TEXT_REST_FLOOR: u8 = 0xaa;
+/// Darkest neutral grey considered for dimmed words (`#666666`); `toned_inks` lifts this per sheet.
+const TEXT_DIM_FLOOR: u8 = 0x66;
+/// Target CIE L* step from dimmed text up to resting body text on a toned dark sheet.
+const TEXT_BODY_STEP_LSTAR: f64 = 10.0;
 const TEXT_HOT: &str = "#ffffff";
 /// Words and marks on the accent's bright face (the Print button, an active toggle).
 const TEXT_ON_ACCENT: &str = "#x000000";
@@ -119,24 +242,89 @@ fn brighter(c: u32, by: f64) -> u32 {
     ch(24) | ch(16) | ch(8) | (c & 0xff)
 }
 
-/// `"#rrggbb"` as `0xRRGGBBAA` (opaque).
-fn hex_rgba(hex: &str) -> Option<u32> {
-    u32::from_str_radix(hex.strip_prefix('#')?, 16).ok().map(|rgb| (rgb << 8) | 0xff)
+const fn grey_rgba(v: u8) -> u32 {
+    let v = v as u32;
+    (v << 24) | (v << 16) | (v << 8) | 0xff
 }
 
-fn toned(mut sheet: StyleSheet) -> StyleSheet {
+fn grey_luminance(g: u8) -> f64 {
+    let v = g as f64 / 255.0;
+    if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn grey_lstar(g: u8) -> f64 {
+    let y = grey_luminance(g);
+    if y > (6.0_f64 / 29.0).powi(3) {
+        116.0 * y.cbrt() - 16.0
+    } else {
+        (29.0_f64 / 3.0).powi(3) * y
+    }
+}
+
+fn toned_grounds(sheet: &StyleSheet) -> Grounds {
+    let container = sheet
+        .theme_color("color_surface_container")
+        .or_else(|| sheet.theme_color("color_fg_app"))
+        .unwrap_or(0x28282aff)
+        | 0xff;
+    // Matches `DERIVED_ROLES` for dark sheets (`theme_tokens.rs`): `mix(color_fg_app, #F, 0.08)`.
+    let high = sheet
+        .theme_color("color_surface_container_high")
+        .map(|c| c | 0xff)
+        .unwrap_or_else(|| mix_rgb(container, 0xffffffff, 0.08));
+    let inset = sheet.theme_color("color_inset");
+    let highlight = sheet.theme_color("color_bg_highlight");
+    Grounds::from_theme(|key| match key {
+        "color_surface_container" => Some(container),
+        "color_surface_container_high" => Some(high),
+        "color_inset" => inset,
+        // Matches what `toned()` assigns to `mod.theme.prop_field`.
+        "prop_field" => Some(0x0000002b),
+        "color_bg_highlight" => highlight,
+        _ => None,
+    })
+}
+
+/// Smallest neutral grey `dim >= TEXT_DIM_FLOOR` reaching `READABLE` (4.5:1) on every neutral
+/// chrome ground of `sheet`, and neutral grey `body >= TEXT_REST_FLOOR` closest in CIE `L*` to
+/// `L*(dim) + TEXT_BODY_STEP_LSTAR`.
+fn toned_inks(sheet: &StyleSheet) -> (u32, u32) {
+    let grounds = toned_grounds(sheet).neutral_chrome();
+    let dim_v = (TEXT_DIM_FLOOR..=0xff)
+        .find(|&g| {
+            let c = grey_rgba(g);
+            grounds.iter().all(|&(_, bg)| reads_on(bg, c) >= READABLE)
+        })
+        .unwrap_or(0xff);
+    let target_lstar = grey_lstar(dim_v) + TEXT_BODY_STEP_LSTAR;
+    let body_v = (TEXT_REST_FLOOR.max(dim_v)..=0xff)
+        .min_by(|&a, &b| {
+            let da = (grey_lstar(a) - target_lstar).abs();
+            let db = (grey_lstar(b) - target_lstar).abs();
+            da.total_cmp(&db)
+        })
+        .unwrap_or(0xff);
+    (grey_rgba(body_v), grey_rgba(dim_v))
+}
+
+pub fn toned(mut sheet: StyleSheet) -> StyleSheet {
     let light_ink = sheet.theme_color("color_text").is_some_and(|c| reads_on(0x000000ff, c) > reads_on(0xffffffff, c));
     if light_ink {
+        let (body, dim) = toned_inks(&sheet);
+        // `#x` avoids Splash reading a hex run like `8e...` / `9e...` as a scientific-notation float.
+        let body_hex = format!("#x{:06x}", body >> 8);
+        let dim_hex = format!("#x{:06x}", dim >> 8);
         let mut tones = String::from("\n// Fab: resting text under white, white on hover and press (fab::theme::toned)\n");
+        tones.push_str("mod.theme.fab_toned = 1.0\n");
         for ink in ["color_text", "color_label_inner", "color_label_outer", "color_label"] {
-            for (state, tone) in [("", TEXT_REST), ("_focus", TEXT_REST), ("_active", TEXT_REST), ("_hover", TEXT_HOT), ("_down", TEXT_HOT)] {
+            for (state, tone) in [("", body_hex.as_str()), ("_focus", body_hex.as_str()), ("_active", body_hex.as_str()), ("_hover", TEXT_HOT), ("_down", TEXT_HOT)] {
                 tones.push_str(&format!("mod.theme.{ink}{state} = {tone}\n"));
             }
         }
         // on the accent's bright face (a primary button, an active toggle): black
         tones.push_str(&format!("mod.theme.color_text_on_accent = {TEXT_ON_ACCENT}\n"));
         for ink in ["color_on_surface_variant", "color_text_meta", "color_text_disabled", "color_label_inner_disabled", "color_label_outer_disabled", "color_label_disabled"] {
-            tones.push_str(&format!("mod.theme.{ink} = {TEXT_DIM}\n"));
+            tones.push_str(&format!("mod.theme.{ink} = {dim_hex}\n"));
         }
         // The property kit's fields (number fields and sliders, dropdowns, segmented choices): a
         // shade under whatever ground they sit on (#0000002b, the section headers' were), a
@@ -193,20 +381,15 @@ pub fn follow_host_appearance(cx: &mut Cx) {
 }
 
 pub fn script_mod(vm: &mut ScriptVm) {
-    let inks = Inks::read(vm);
-    let text = ScriptValue::from_color(inks.text);
-    let dim = ScriptValue::from_color(inks.dim);
-    let muted = ScriptValue::from_color(inks.muted);
-    // the panels' ground (the lists and editors under their tabs) a step above the sheet's own
-    // rung: its colour, `PANEL_LIFT` up
-    let (panel, toolbar, header) = {
-        let theme = vm.module(id!(theme));
-        // (nil when the sheet has no such rung: the plain rung then, below)
-        let rung = vm.value(theme, id!(color_surface_container)).as_color();
-        let high = vm.value(theme, id!(color_surface_container_high)).as_color();
-        let lift = |rung: Option<u32>, by| rung.map_or(ScriptValue::NIL, |c| ScriptValue::from_color(brighter(c, by)));
-        (lift(rung, PANEL_LIFT), lift(rung, TOOLBAR_LIFT), lift(high, TAB_LIFT))
-    };
+    let palette = Palette::read(vm);
+    let text = ScriptValue::from_color(palette.inks.text);
+    let dim = ScriptValue::from_color(palette.inks.dim);
+    let muted = ScriptValue::from_color(palette.inks.muted);
+    let panel = ScriptValue::from_color(palette.grounds.panel);
+    let toolbar = ScriptValue::from_color(palette.grounds.toolbar);
+    let header = ScriptValue::from_color(palette.grounds.header);
+    let editor_alt = ScriptValue::from_color(palette.grounds.editor_alt);
+    let selection = ScriptValue::from_color(palette.grounds.selection);
     script_eval!(vm, {
         use mod.prelude.widgets.*
 
@@ -215,15 +398,15 @@ pub fn script_mod(vm: &mut ScriptVm) {
             // The shell ground the docked panels and lists show (the sheet's
             // container rung, `PANEL_LIFT` brighter), then the tab bars,
             // caption and editor bars one rung up (opaque ladder).
-            color_area: #(panel) ?? theme.color_surface_container
-            color_editor: #(panel) ?? theme.color_surface_container
-            color_editor_alt: mix(#(panel) ?? theme.color_surface_container, theme.color_surface_container_high, 0.5)
+            color_area: #(panel)
+            color_editor: #(panel)
+            color_editor_alt: #(editor_alt)
             // the tab bars (`TAB_LIFT` over the sheet's high rung)
-            color_header: #(header) ?? theme.color_surface_container_high
+            color_header: #(header)
             // the editors' toolbars (under their area's tabs) and the shown tab over each: a
             // shade above the panel ground
-            color_toolbar: #(toolbar) ?? theme.color_surface_container
-            color_panel: #(panel) ?? theme.color_surface_container
+            color_toolbar: #(toolbar)
+            color_panel: #(panel)
             color_panel_sub: theme.color_inset
             color_popover: theme.color_surface_container_high
             color_popover_border: theme.color_bevel_outset_2
@@ -266,7 +449,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
             color_accent_dim: theme.color_bg_highlight
             // a picked list row: the section headers' lighter grey (`color_section` over the panel
             // ground), opaque, so a row that mixes into it from its ground reads as that grey
-            color_selection_bg: mix(#(panel) ?? theme.color_surface_container, #xffffff, 0.063)
+            color_selection_bg: #(selection)
             color_focus_ring: theme.color_focus
             color_warning: #xe0a020
             color_error: #xe04040
@@ -349,4 +532,58 @@ pub fn script_mod(vm: &mut ScriptVm) {
         }
         true
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toned_host_sheets_hit_minimal_dim_and_ten_lstar_body_step() {
+        let expected = [
+            ("omarchy",      0xaaaaaaff_u32, 0x909090ff_u32, 0x9d9d9dff_u32),
+            ("windows-dark", 0xbbbbbbff_u32, 0xa0a0a0ff_u32, 0xaeaeaeff_u32),
+            ("macos-dark",   0xc5c5c5ff_u32, 0xaaaaaaff_u32, 0xb8b8b8ff_u32),
+            ("ios-dark",     0xaaaaaaff_u32, 0x848484ff_u32, 0x979797ff_u32),
+            ("android-dark", 0xaaaaaaff_u32, 0x909090ff_u32, 0x9d9d9dff_u32),
+        ];
+        for (id, want_body, want_dim, want_tab) in expected {
+            let base = StyleSheet::named(id).unwrap_or_else(|| panic!("missing sheet {id}"));
+            let grounds = toned_grounds(&base).neutral_chrome();
+            let out = toned(base);
+            let body = out.theme_color("color_text").expect("toned sets color_text");
+            let dim = out.theme_color("color_on_surface_variant").expect("toned sets dim");
+            assert_eq!(body, want_body, "{id}: body expected #{:06x}, got #{:06x}", want_body >> 8, body >> 8);
+            assert_eq!(dim, want_dim, "{id}: dim expected #{:06x}, got #{:06x}", want_dim >> 8, dim >> 8);
+            assert_eq!(out.theme_color("color_text_disabled"), Some(dim), "{id}: disabled ink");
+            assert_eq!(out.theme_color("color_text_meta"), Some(dim), "{id}: meta ink");
+            let (bg_g, dm_g) = ((body >> 24) as u8, (dim >> 24) as u8);
+            assert_eq!(body, grey_rgba(bg_g), "{id}: body must stay neutral grey");
+            assert_eq!(dim, grey_rgba(dm_g), "{id}: dim must stay neutral grey");
+            assert!(dm_g >= TEXT_DIM_FLOOR && bg_g >= TEXT_REST_FLOOR);
+            assert!(grey_lstar(bg_g) - grey_lstar(dm_g) >= 9.7, "{id}: body/dim gap collapsed");
+            // Minimal dim: one step darker fails READABLE on at least one neutral ground.
+            for &(_, bg) in &grounds {
+                assert!(reads_on(bg, dim) >= READABLE, "{id}: dim under {READABLE} on #{:06x}", bg >> 8);
+                assert!(reads_on(bg, body) >= READABLE, "{id}: body under {READABLE} on #{:06x}", bg >> 8);
+            }
+            if dm_g > TEXT_DIM_FLOOR {
+                let dimmer = grey_rgba(dm_g - 1);
+                assert!(
+                    grounds.iter().any(|&(_, bg)| reads_on(bg, dimmer) < READABLE),
+                    "{id}: dim #{:06x} is not minimal",
+                    dim >> 8
+                );
+            }
+            let tab = mix_rgb(dim, body, 0.5);
+            assert_eq!(tab, want_tab, "{id}: inactive tab");
+            let header = grounds.iter().find(|&&(n, _)| n == "header").unwrap().1;
+            assert!(reads_on(header, tab) >= READABLE, "{id}: inactive tab under {READABLE}");
+        }
+        for id in ["macos", "windows", "ios", "android"] {
+            let base = StyleSheet::named(id).unwrap();
+            let before = base.theme.clone();
+            assert_eq!(toned(base).theme, before, "{id}: light sheet must stay untoned");
+        }
+    }
 }

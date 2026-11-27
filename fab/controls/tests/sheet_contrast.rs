@@ -1,0 +1,174 @@
+//! Computed contrast guard and census over every registered style sheet.
+//! No app launch, no GPU, no window; resolves all 51 catalogue sheets + 3 bases via
+//! `ThemeResolver` and all 5 host dark sheets via `toned()` in a headless `Cx`.
+//! The picked-sheet and blend censuses join this file with their fixes.
+
+use fab::theme::{toned, Palette, HOST_FAMILIES};
+use makepad_widgets_core::desktop_style::{self, StyleSheet};
+use makepad_widgets_core::theme_tokens::{
+    reads_on, sheet_base, Appearance, BlendCache, BlendTheme, ThemeResolver,
+    LEGIBLE, READABLE,
+};
+use makepad_widgets_core::{Cx, ScriptVm};
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+fn register_all_sheets() {
+    // Mirrors `apps/apps/fab/app/src/main.rs`: update here if Fab registers another sheet pack.
+    makepad_widgets_sheets::register();
+}
+
+fn resolved_cache() -> &'static BlendCache {
+    static CACHE: OnceLock<BlendCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        register_all_sheets();
+        let mut resolver = ThemeResolver::new(BlendTheme::all());
+        while resolver.step() {}
+        assert!(resolver.errors().is_empty(), "ThemeResolver errors: {:?}", resolver.errors());
+        resolver.into_cache()
+    })
+}
+
+fn resolve_sheet_in_vm(sheet: StyleSheet) -> Palette {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.with_vm(|vm: &mut ScriptVm| {
+        makepad_widgets_core::theme_mod(vm);
+        desktop_style::install(vm, sheet.clone());
+        vm.capture_errors();
+        desktop_style::apply_theme(vm);
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{}: apply_theme errors: {errors:?}", sheet.name);
+        let palette = Palette::read(vm);
+        desktop_style::uninstall(vm);
+        palette
+    })
+}
+
+fn hex(rgba: u32) -> String {
+    if (rgba & 0xff) == 0xff {
+        format!("#{:06x}", rgba >> 8)
+    } else {
+        format!("#{:08x}", rgba)
+    }
+}
+
+fn check_palette(sheet_id: &str, appearance: Appearance, p: &Palette, out: &mut Vec<String>) {
+    let app = match appearance {
+        Appearance::Dark => "dark",
+        Appearance::Light => "light",
+    };
+    let all = p.grounds.neutral_chrome();
+    let kind_grounds = [
+        ("panel", p.grounds.panel),
+        ("toolbar", p.grounds.toolbar),
+        ("high", p.grounds.high),
+        ("selection", p.grounds.selection),
+        ("prop_field(panel)", p.grounds.prop_field_panel),
+        ("prop_field(toolbar)", p.grounds.prop_field_toolbar),
+    ];
+    let tab_grounds = [("header", p.grounds.header), ("toolbar", p.grounds.toolbar)];
+    let chevron_grounds = [
+        ("toolbar", p.grounds.toolbar),
+        ("high", p.grounds.high),
+        ("prop_field(toolbar)", p.grounds.prop_field_toolbar),
+        ("inset", p.grounds.inset),
+    ];
+    let checks: [(&str, u32, &[(&str, u32)], f64); 5] = [
+        ("body", p.inks.text, &all, READABLE),
+        ("dim", p.inks.dim, &all, READABLE),
+        ("kind", p.inks.muted, &kind_grounds, READABLE),
+        ("inactive_tab", p.inactive_tab_ink(), &tab_grounds, READABLE),
+        ("add_chevron", p.inks.muted, &chevron_grounds, LEGIBLE),
+    ];
+    for (element, ink, grounds, need) in checks {
+        let mut bad: Vec<(&str, u32, f64)> = grounds
+            .iter()
+            .filter_map(|&(gname, bg)| {
+                let r = reads_on(bg, ink);
+                (r < need).then_some((gname, bg, r))
+            })
+            .collect();
+        if bad.is_empty() {
+            continue;
+        }
+        bad.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let (worst_name, worst_bg, worst_r) = bad[0];
+        let extra = if bad.len() > 1 {
+            let names: Vec<&str> = bad[1..].iter().map(|b| b.0).collect();
+            format!(" (+{} more: {})", bad.len() - 1, names.join(", "))
+        } else {
+            String::new()
+        };
+        out.push(format!(
+            "{sheet_id:<22} {app:<5} {element:<12} ink={} on {worst_name}={} ratio={worst_r:.2}:1 need={need:.1}:1{extra}",
+            hex(ink),
+            hex(worst_bg),
+        ));
+    }
+}
+
+fn assert_census(label: &str, total_sheets: usize, failures: &[String]) {
+    if failures.is_empty() {
+        return;
+    }
+    let failing_sheets: BTreeSet<&str> = failures
+        .iter()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    panic!(
+        "{label}: {} of {total_sheets} sheets fell short ({} failing sheet/element rows):\n{}",
+        failing_sheets.len(),
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn registry_and_resolver_parity() {
+    let cache = resolved_cache();
+    let catalogue = desktop_style::catalogue();
+    assert!(catalogue.len() >= 51, "expected >= 51 registered sheets, got {}", catalogue.len());
+    // Every (pick, appearance) pair maps onto the catalogue, and every catalogue entry has a base.
+    let mut from_picks = BTreeSet::new();
+    for pick in desktop_style::picks() {
+        from_picks.insert(pick.with_appearance(false).id);
+        from_picks.insert(pick.with_appearance(true).id);
+    }
+    let from_catalogue: BTreeSet<&str> = catalogue.iter().map(|e| e.id).collect();
+    assert_eq!(from_picks, from_catalogue, "picks() x appearances must cover the whole catalogue");
+    for entry in &catalogue {
+        assert!(sheet_base(entry).is_some(), "{} names no base theme", entry.id);
+        assert!(cache.get(BlendTheme::Sheet(entry.id)).is_some(), "{} missing from ThemeResolver", entry.id);
+    }
+    // `ThemeResolver` matches live `theme_mod` + `apply_theme` + `Palette::read`.
+    for id in ["macos", "macos-dark", "omarchy"] {
+        let vm_pal = resolve_sheet_in_vm(StyleSheet::named(id).unwrap());
+        let values = cache.get(BlendTheme::Sheet(id)).unwrap();
+        let pure_pal = Palette::resolve(|k| values.color(k), false);
+        assert_eq!(vm_pal, pure_pal, "{id}: ThemeResolver diverged from live VM Palette::read");
+    }
+}
+
+#[test]
+fn host_sheets_meet_contrast() {
+    register_all_sheets();
+    let mut failures = Vec::new();
+    let mut checked = 0usize;
+    for family in HOST_FAMILIES {
+        let dark_entry = family.sheet(true);
+        let sheet = toned(StyleSheet::load(dark_entry));
+        let pal = resolve_sheet_in_vm(sheet);
+        let app = BlendTheme::Sheet(dark_entry.id).appearance();
+        check_palette(&format!("host:{}", dark_entry.id), app, &pal, &mut failures);
+        checked += 1;
+
+        // Light host sheets must remain untoned.
+        let light_entry = family.sheet(false);
+        if light_entry.id != dark_entry.id {
+            let raw = StyleSheet::load(light_entry);
+            let before = raw.theme.clone();
+            assert_eq!(toned(raw).theme, before, "{}: light host sheet was modified by toned()", light_entry.id);
+        }
+    }
+    assert_census("host sheets (toned)", checked, &failures);
+}

@@ -3,6 +3,7 @@
 //! snapshot when the person points at a row.
 
 use crate::{ElecLive, ReqShown, ViewAction};
+use crate::snapshot::ProposalId;
 use fab_elec_circuit::Violation;
 use fab_elec_core::Sel;
 use fab_elec_design::{Design, Focus, FocusKind, FocusOrigin};
@@ -44,6 +45,11 @@ script_mod! {
             Tip{text: "Write the brief Fab drafts requirements from" req_brief_open := Press{text: "Brief"}}
             Tip{text: "Add a requirement" open_add := Press{text: "Add" a11y_name: "Add a requirement"}}
         }
+        View{width: Fill height: Fit flow: Right align: Align{y: 0.5}
+            req_brief_draft_state := Label{width: Fill height: Fit visible: false
+                a11y: {live: @Polite}}
+            req_brief_draft_review := Press{text: "Review" visible: false}
+        }
         req_brief_shown := Label{width: Fill height: Fit visible: false}
         req_brief_box := View{
             width: Fill height: Fit flow: Down spacing: 3 visible: false
@@ -53,6 +59,7 @@ script_mod! {
             }
             View{width: Fill height: Fit flow: Right{wrap: true} spacing: 4
                 req_brief_save_tip := Tip{text: "Save the brief" req_brief_save := Press{text: "Save brief" enabled: false}}
+                req_draft_tip := Tip{text: #(NO_AI_MODEL) req_draft := Press{text: "Draft requirements" enabled: false}}
                 Tip{text: "Close the brief" req_brief_close := Press{text: "Close"}}
             }
             req_brief_refusal := Label{width: Fill height: Fit visible: false a11y: {live: @Polite} draw_text +: {color: theme.color_error}}
@@ -131,6 +138,27 @@ script_mod! {
 pub enum ReqAction {
     Run { action: &'static str, args: Vec<(String, String)>, bench: Option<String> },
     Slicer,
+    Draft,
+    Review(ProposalId),
+}
+
+pub const NO_AI_MODEL: &str = "No AI model is connected";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftView {
+    pub text: String,
+    pub review: Option<ProposalId>,
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReqDraft {
+    pub admit: Result<(), &'static str>,
+    pub view: Option<DraftView>,
+}
+
+impl Default for ReqDraft {
+    fn default() -> Self { Self { admit: Err(NO_AI_MODEL), view: None } }
 }
 
 impl ReqAction {
@@ -154,11 +182,24 @@ pub struct AddRefused {
 
 struct SavingBrief {
     words: String,
+    draft_after: bool,
     refusal: std::cell::Cell<Option<String>>,
 }
 
 #[derive(Default)]
 struct SavingBriefs(Vec<std::rc::Weak<SavingBrief>>);
+
+impl ReqDraft {
+    /// A report from the replacement electronics must never acknowledge an armed save.
+    pub fn disarm_saves(cx: &Cx) {
+        if let Some(saves) = cx.get_global_ref::<SavingBriefs>() {
+            for save in saves.0.iter().filter_map(std::rc::Weak::upgrade).filter(|s| s.draft_after) {
+                let reason = save.refusal.take().unwrap_or_else(|| "The electronics reloaded before drafting started.".into());
+                save.refusal.set(Some(reason));
+            }
+        }
+    }
+}
 
 impl AddRefused {
     pub fn post(self, cx: &mut Cx) {
@@ -489,6 +530,7 @@ pub struct ReqList {
     #[rust] pending: Option<PendingAdd>,
     #[rust] brief_open: bool,
     #[rust] brief_pending: Option<std::rc::Rc<SavingBrief>>,
+    #[rust] draft: ReqDraft,
     #[rust] units: Vec<String>,
     #[rust] design: std::sync::Weak<Design>,
     #[rust] refresh_header: bool,
@@ -509,6 +551,27 @@ impl ScriptHook for ReqList {
 }
 
 impl ReqList {
+    fn brief_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.view.button(cx, ids!(req_brief_draft_review)).clicked(actions) {
+            if let Some(id) = self.draft.view.as_ref().and_then(|v| v.review) {
+                cx.widget_action(self.widget_uid(), ReqAction::Review(id));
+            }
+        }
+        if self.view.button(cx, ids!(req_brief_open)).clicked(actions) {
+            self.set_brief_open(cx, !self.brief_open);
+        } else if self.brief_open {
+            if self.view.button(cx, ids!(req_brief_close)).clicked(actions) {
+                self.set_brief_open(cx, false);
+            } else if self.view.button(cx, ids!(req_brief_save)).clicked(actions) {
+                self.save_brief(cx, false);
+            } else if self.view.button(cx, ids!(req_draft)).clicked(actions) {
+                self.save_brief(cx, true);
+            } else if let Some(words) = self.view.text_input(cx, ids!(req_brief_input)).changed(actions) {
+                self.brief_save_state(cx, &words);
+            }
+        }
+    }
+
     fn saved_brief(&self) -> &str {
         self.shown.as_ref().and_then(|s| s.report.brief.as_ref()).map_or("", |b| b.words.as_str())
     }
@@ -525,6 +588,7 @@ impl ReqList {
     }
 
     fn show_brief(&mut self, cx: &mut Cx) {
+        self.take_brief_refusal(cx);
         let shown = self.view.label(cx, ids!(req_brief_shown));
         shown.set_visible(cx, !self.brief_open && !self.saved_brief().is_empty());
         if let Some(label) = self.shown.as_ref().and_then(|s| brief_label(&s.report)) {
@@ -532,7 +596,9 @@ impl ReqList {
             shown.set_text_color(cx, self.color_text_dim);
         }
         if self.brief_pending.as_ref().is_some_and(|save| self.matches_saved_brief(&save.words)) {
-            self.brief_pending = None;
+            if self.brief_pending.take().unwrap().draft_after {
+                cx.widget_action(self.widget_uid(), ReqAction::Draft);
+            }
         }
         if self.brief_open {
             let words = self.view.text_input(cx, ids!(req_brief_input)).text();
@@ -551,12 +617,29 @@ impl ReqList {
             else { None };
         self.view.button(cx, ids!(req_brief_save)).set_enabled(cx, reason.is_none());
         self.view.tip(cx, ids!(req_brief_save_tip)).set_text(reason.unwrap_or("Save the brief"));
+        self.draft_button(cx, words);
     }
 
-    fn save_brief(&mut self, cx: &mut Cx) {
+    fn draft_reason(&self, words: &str) -> Option<&'static str> {
+        if self.draft.view.as_ref().is_some_and(|v| !v.done) { Some("Drafting requirements from the brief") }
+        else if self.brief_pending.is_some() { Some("Saving the brief") }
+        else { self.draft.admit.err().or_else(|| words.trim().is_empty().then_some("Write the brief first")) }
+    }
+
+    fn draft_button(&self, cx: &mut Cx, words: &str) {
+        let reason = self.draft_reason(words);
+        self.view.button(cx, ids!(req_draft)).set_enabled(cx, reason.is_none());
+        self.view.tip(cx, ids!(req_draft_tip)).set_text(reason.unwrap_or("Draft requirements"));
+    }
+
+    fn save_brief(&mut self, cx: &mut Cx, draft_after: bool) {
         let words = self.view.text_input(cx, ids!(req_brief_input)).text();
-        if self.brief_pending.is_some() || self.matches_saved_brief(&words) { return; }
-        let save = std::rc::Rc::new(SavingBrief { words: words.clone(), refusal: Default::default() });
+        if self.brief_pending.is_some() || (draft_after && self.draft_reason(&words).is_some()) { return; }
+        if self.matches_saved_brief(&words) {
+            if draft_after { cx.widget_action(self.widget_uid(), ReqAction::Draft); }
+            return;
+        }
+        let save = std::rc::Rc::new(SavingBrief { words: words.clone(), draft_after, refusal: Default::default() });
         let pending = &mut cx.global::<SavingBriefs>().0;
         pending.retain(|p| p.strong_count() != 0);
         pending.push(std::rc::Rc::downgrade(&save));
@@ -705,6 +788,16 @@ impl ReqList {
 
     fn sync(&mut self, cx: &mut Cx) {
         self.take_brief_refusal(cx);
+        if let Some(draft) = cx.get_global_ref::<ReqDraft>() {
+            if *draft != self.draft || self.refresh_header {
+                self.draft.clone_from(draft);
+                let state = self.view.label(cx, ids!(req_brief_draft_state));
+                if let Some(v) = &self.draft.view { state.set_text(cx, &v.text); }
+                state.set_visible(cx, self.draft.view.is_some());
+                self.view.button(cx, ids!(req_brief_draft_review)).set_visible(cx, self.draft.view.as_ref().and_then(|v| v.review).is_some());
+                self.draft_button(cx, &self.view.text_input(cx, ids!(req_brief_input)).text());
+            }
+        }
         if self.adding { self.sync_units(cx); }
         let live = cx.get_global_ref::<ElecLive>();
         let report = live.and_then(|live| live.requirements.as_ref());
@@ -760,17 +853,7 @@ impl Widget for ReqList {
             }
         }
         if !actions.is_empty() {
-            if self.view.button(cx, ids!(req_brief_open)).clicked(&actions) {
-                self.set_brief_open(cx, !self.brief_open);
-            } else if self.brief_open {
-                if self.view.button(cx, ids!(req_brief_close)).clicked(&actions) {
-                    self.set_brief_open(cx, false);
-                } else if self.view.button(cx, ids!(req_brief_save)).clicked(&actions) {
-                    self.save_brief(cx);
-                } else if let Some(words) = self.view.text_input(cx, ids!(req_brief_input)).changed(&actions) {
-                    self.brief_save_state(cx, &words);
-                }
-            }
+            self.brief_actions(cx, &actions);
             if self.view.button(cx, ids!(open_add)).clicked(&actions) {
                 self.set_form(cx, true);
             } else if self.adding {
@@ -977,7 +1060,7 @@ brief("Light the workbench")"#;
         input.set_text(&mut cx, draft);
         editor.brief_save_state(&mut cx, draft);
         assert!(!save.disabled(&cx), "editing the saved brief enables Save");
-        let actions = cx.capture_actions(|cx| editor.save_brief(cx));
+        let actions = cx.capture_actions(|cx| editor.save_brief(cx, false));
         assert!(actions.iter().any(|a| a.as_widget_action().and_then(|a| a.action.downcast_ref::<ReqAction>())
             == Some(&catalog("elec.req.brief", &[("words", draft)]))), "Save emits the person's exact multiline words");
         assert!(save.disabled(&cx) && tip.borrow().unwrap().text == "Saving the brief", "the save stays pending until the host reports its outcome");
@@ -990,7 +1073,7 @@ brief("Light the workbench")"#;
         assert!(refusal.visible() && refusal.text() == "document changed" && !save.disabled(&cx) && input.text() == draft,
             "even when the tab missed the refusal event, its next sync explains the failure and leaves the draft ready to retry");
         editor.shown = Some(Arc::new(shown.clone()));
-        cx.capture_actions(|cx| editor.save_brief(cx));
+        cx.capture_actions(|cx| editor.save_brief(cx, false));
         input.set_text(&mut cx, "still typing");
         Arc::make_mut(editor.shown.as_mut().unwrap()).report.brief.as_mut().unwrap().words = draft.into();
         editor.show_brief(&mut cx);
@@ -1000,6 +1083,76 @@ brief("Light the workbench")"#;
         assert!(saved.visible() && saved.text() == format!("Brief: {draft}"), "closing the box shows the newly saved brief");
         editor.set_brief_open(&mut cx, true);
         assert_eq!(input.text(), draft, "reopening restores the published words verbatim");
+
+        let mut live = ElecLive::new(Arc::new(crate::snapshot::tests::snapshot(Arc::default())));
+        live.requirements = editor.shown.clone();
+        cx.set_global(live);
+        let draft_button = editor.view.widget(&cx, ids!(req_draft));
+        let review = editor.view.widget(&cx, ids!(req_brief_draft_review));
+        let state = editor.view.label(&cx, ids!(req_brief_draft_state));
+        let draft_tip = editor.view.tip(&cx, ids!(req_draft_tip));
+        let click = |editor: &mut ReqList, cx: &mut Cx, button: &WidgetRef| {
+            let pressed = cx.capture_actions(|cx| cx.widget_action(button.widget_uid(), ButtonAction::Clicked(Default::default())));
+            cx.capture_actions(|cx| editor.brief_actions(cx, &pressed)).iter()
+                .filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ReqAction>().cloned()).collect::<Vec<_>>()
+        };
+        let sent = |actions: &Actions| actions.iter().filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ReqAction>()).any(|a| a == &ReqAction::Draft);
+        input.set_text(&mut cx, " ");
+        editor.brief_save_state(&mut cx, " ");
+        assert!(draft_tip.borrow().unwrap().text == NO_AI_MODEL && editor.view.button(&cx, ids!(req_draft)).disabled(&cx),
+            "a missing model disables Draft before the empty-input reason");
+        cx.global::<ReqDraft>().admit = Ok(());
+        editor.sync(&mut cx);
+        assert_eq!(draft_tip.borrow().unwrap().text, "Write the brief first", "an available model needs a nonblank brief");
+        input.set_text(&mut cx, draft);
+        editor.brief_save_state(&mut cx, draft);
+        assert_eq!(click(&mut editor, &mut cx, &draft_button), [ReqAction::Draft], "the saved brief drafts immediately without another save");
+        let changed = "Add a power switch.";
+        input.set_text(&mut cx, changed);
+        editor.brief_save_state(&mut cx, changed);
+        let save_first = catalog("elec.req.brief", &[("words", changed)]);
+        assert_eq!(click(&mut editor, &mut cx, &draft_button), [save_first.clone()], "a changed brief only sends its save at first");
+        cx.global::<ReqDraft>().admit = Err(NO_AI_MODEL);
+        editor.sync(&mut cx);
+        assert_eq!(draft_tip.borrow().unwrap().text, "Saving the brief", "the pending save takes priority over model availability");
+        cx.global::<ReqDraft>().view = Some(DraftView { text: "Writing".into(), review: None, done: false });
+        editor.sync(&mut cx);
+        assert_eq!(draft_tip.borrow().unwrap().text, "Drafting requirements from the brief", "an in-flight draft takes priority over its pending save");
+        assert!(state.visible() && state.text() == "Writing" && !review.visible(), "working shows the engine state without a Review button");
+        AddRefused { form: ReqForm::Brief(changed.into()), why: "plate changed".into() }.post(&mut cx);
+        assert!(!sent(&cx.capture_actions(|cx| editor.sync(cx))) && refusal.text() == "plate changed" && refusal.visible(),
+            "a refused save disarms Draft and shows the refusal");
+        let publish = |cx: &mut Cx, words: &str| {
+            Arc::make_mut(cx.get_global::<ElecLive>().requirements.as_mut().unwrap()).report.brief.as_mut().unwrap().words = words.into();
+        };
+        publish(&mut cx, changed);
+        assert!(!sent(&cx.capture_actions(|cx| editor.sync(cx))), "later publication of refused words cannot start an abandoned draft");
+        *cx.global::<ReqDraft>() = ReqDraft { admit: Ok(()), view: None };
+        publish(&mut cx, draft);
+        editor.sync(&mut cx);
+        assert_eq!(click(&mut editor, &mut cx, &draft_button), [save_first], "retrying Draft saves the same brief again");
+        publish(&mut cx, "other words");
+        assert!(!sent(&cx.capture_actions(|cx| editor.sync(cx))), "a different published brief cannot release Draft");
+        publish(&mut cx, changed);
+        assert!(sent(&cx.capture_actions(|cx| editor.sync(cx))), "the matched publication sends the armed draft");
+        assert!(!sent(&cx.capture_actions(|cx| editor.sync(cx))), "a confirmed save sends Draft only once");
+        editor.set_brief_open(&mut cx, false);
+        let proposal = ProposalId(42);
+        cx.global::<ReqDraft>().view = Some(DraftView { text: "Ready: review it in the strip".into(), review: Some(proposal), done: true });
+        editor.sync(&mut cx);
+        assert!(state.visible() && state.text() == "Ready: review it in the strip" && review.visible(), "the settled proposal stays visible with the brief box closed");
+        assert_eq!(click(&mut editor, &mut cx, &review), [ReqAction::Review(proposal)], "Review names the proposal displayed beside it");
+        cx.global::<ReqDraft>().view = None;
+        editor.sync(&mut cx);
+        assert!(!state.visible() && !review.visible(), "removing the reviewed row hides both the state and Review");
+        editor.set_brief_open(&mut cx, true);
+        input.set_text(&mut cx, draft);
+        editor.brief_save_state(&mut cx, draft);
+        click(&mut editor, &mut cx, &draft_button);
+        ReqDraft::disarm_saves(&cx);
+        publish(&mut cx, draft);
+        assert!(!sent(&cx.capture_actions(|cx| editor.sync(cx))) && refusal.text() == "The electronics reloaded before drafting started.",
+            "identical words on a replacement plate cannot send the previous plate's armed draft");
 
         editor.set_form(&mut cx, true);
         let picker = editor.view.drop_down(&cx, ids!(template));

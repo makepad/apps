@@ -23,6 +23,8 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
+#[path = "common/part_editor.rs"]
+mod part_editor;
 #[path = "common/render_mode.rs"]
 mod render_mode;
 mod common;
@@ -364,6 +366,7 @@ fn the_print_plays_and_edits_under_the_slider_draw_top_down_keeping_the_plate_wh
     let whole = readout(&app).layer.expect("the layer readout").1;
     app.locator(Selector::role(Role::TreeItem).name("post")).wait_visible();
     app.locator(Selector::role(Role::TreeItem).name("post")).press();
+    part_editor::open(&app);
     let control = Selector::role(Role::SpinButton).name("Radius");
     let radius = app.locator(control.clone()).wait_visible().snapshot().node.value;
     let from = seq(&app);

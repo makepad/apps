@@ -12,6 +12,8 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
+#[path = "common/part_editor.rs"]
+mod part_editor;
 mod common;
 #[path = "common/wait.rs"]
 mod idle_wait;
@@ -179,6 +181,7 @@ fn field_parts_are_never_meshed_in_normal_use(app: TestApp) {
 
     // ---- a field part moves ----
     pick_part(&app, "Field part");
+    part_editor::open(&app);
     let (x0, _) = part_x(&app, "Field part");
     app.locator(Selector::role(Role::SpinButton).name("X")).wait_visible().set_value(x0.round() + 15.0);
     wait_until(&app, "the part to move", || (part_x(&app, "Field part").0 - (x0.round() + 15.0)).abs() < 0.5);

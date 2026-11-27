@@ -15,6 +15,8 @@
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window; screenshot
 //! pixels are layout points.
 
+#[path = "common/part_editor.rs"]
+mod part_editor;
 #[path = "common/picture.rs"]
 mod picture;
 #[path = "common/workspace_row.rs"]
@@ -262,6 +264,7 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
         app.locator(Selector::role(Role::Tab).name("Parts")).click();
     }
     app.locator(Selector::role(Role::TreeItem).name("Bud vase")).wait_visible().click();
+    part_editor::open(&app);
     app.locator(Selector::id("t_move")).wait_visible().click();
     app.locator(Selector::id("t_move")).wait_checked(true);
     let g0 = steady_gizmo(&app);
@@ -409,6 +412,7 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
     app.locator(Selector::id("t_move")).click();
     let g3 = steady_gizmo(&app);
     let (_, v3) = grab(&picture::finished_screenshot(&app)).vase(g3, 120.0, g3);
+    app.locator(Selector::role(Role::Tab).name("Parts")).click();
     app.locator(Selector::role(Role::TreeItem).name("Shelf bracket")).wait_visible().click();
     wait_within(&app, "the gizmo on the other part", Duration::from_secs(20), || gizmo(&app).is_some_and(|g| dist(g, g3) > 20.0));
     mouse(&app, "down", v3.0, v3.1);

@@ -71,7 +71,16 @@ pub const SLIDER_TOP: f64 = 300.0;
 pub const PART_SIDE_W: f64 = 300.0;
 pub const PART_SIDE_MIN_W: f64 = 240.0;
 pub const PART_SIDE_MAX_W: f64 = 640.0;
-const PART_SIDE_MIN_VIEW: f64 = 640.0;
+pub const PART_SIDE_MIN_VIEW: f64 = 640.0;
+pub const PART_SIDE_HYST: f64 = 16.0;
+/// Playback card, its margin and the space on either side of the sidebar.
+pub const PART_SIDE_CLEAR_W: f64 = 340.0;
+
+fn part_sidebar_width(preferred: f64, view_w: f64) -> f64 {
+    let max_w = (view_w - PART_SIDE_CLEAR_W).clamp(PART_SIDE_MIN_W, PART_SIDE_MAX_W);
+    preferred.clamp(PART_SIDE_MIN_W, max_w)
+}
+
 /// The Part sidebar's gap to the view's right edge.
 const PART_SIDE_RIGHT: f64 = 10.0;
 /// The playback card's width (its pad as wide, less its padding).
@@ -2035,12 +2044,12 @@ impl Widget for FabStage {
                 Hit::FingerHoverOut(_) if self.part_drag.is_none() => lit(cx, 0.0),
                 Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
                     if let Some(state) = scope.data.get::<AppState>() {
-                        self.part_drag = Some((fe.abs.x, state.ui.part_side_w));
+                        self.part_drag = Some((fe.abs.x, part_sidebar_width(state.ui.part_side_w, self.view.area().rect(cx).size.x).round()));
                     }
                 }
                 Hit::FingerMove(fe) => {
                     if let (Some((x0, w0)), Some(state)) = (self.part_drag, scope.data.get_mut::<AppState>()) {
-                        state.ui.part_side_w = (w0 + x0 - fe.abs.x).clamp(PART_SIDE_MIN_W, PART_SIDE_MAX_W);
+                        state.ui.part_side_w = part_sidebar_width(w0 + x0 - fe.abs.x, self.view.area().rect(cx).size.x);
                         self.view.redraw(cx);
                     }
                 }
@@ -2639,8 +2648,7 @@ impl Widget for FabStage {
             // Design's Part sidebar: in the lead view of Design (not its test prints, whose tests
             // take that side) while a part is picked and the view is wide enough, left of a
             // slice's layer slider; the toolbar's Part shows or puts it away
-            let wide = cx.peek_walk_turtle(walk).size.x >= PART_SIDE_MIN_VIEW;
-            let offered = lead && design && !tests_mode && wide;
+            let offered = lead && state.ui.part_side_offered;
             let picked = offered && active_part(state).is_some();
             let part_key = (offered, picked, state.ui.part_sidebar, slice);
             if self.draw_keys.part_side != Some(part_key) {
@@ -2658,8 +2666,8 @@ impl Widget for FabStage {
                 state.ui.part_side_shown = part_key.1 && part_key.2;
             }
             // its width, as dragged: the card's, and the room a slice's layer slider keeps beside it
-            let part_w = state.ui.part_side_w;
-            if self.part_w_shown != Some(part_w) {
+            let part_w = part_sidebar_width(state.ui.part_side_w, cx.peek_walk_turtle(walk).size.x).round();
+            if offered && self.part_w_shown != Some(part_w) {
                 self.part_w_shown = Some(part_w);
                 let paths: [(&[LiveId], f64); 1] = [(ids!(model_ui.part_side.part_col.part_room.part_card), part_w)];
                 for (path, w) in paths {
@@ -3023,3 +3031,14 @@ impl Widget for FabStage {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_sidebar_width_clamps_to_clear_slice_pad() {
+        for (room, expected) in [(1000.0, 550.0), (680.0, 340.0), (624.0, 284.0)] {
+            assert_eq!(part_sidebar_width(550.0, room), expected);
+        }
+    }
+}

@@ -1547,6 +1547,11 @@ pub struct UiState {
     pub tests_sidebar: bool,
     /// Design's Part sidebar in the Plate view (the plate toolbar's Part): on until put away.
     pub part_sidebar: bool,
+    /// Whether the lead Plate view hosts the Part sidebar. Each frame `FabShell::draw_walk`
+    /// decides from that view's width before `FabStage::draw_walk` reads the result.
+    pub part_side_offered: bool,
+    /// The reference point used by the position fields in either editor placement.
+    pub part_anchor: crate::ui::parts::PositionAnchor,
     /// A marquee being dragged in a Plate view: the view, and its corners (window points). The
     /// navigator sets it, the tool overlay draws it.
     pub marquee: Option<(PaneId, DVec2, DVec2)>,
@@ -1741,6 +1746,8 @@ impl Default for UiState {
             camera_pip: false,
             tests_sidebar: false,
             part_sidebar: true,
+            part_side_offered: false,
+            part_anchor: Default::default(),
             part_side_shown: false,
             marquee: None,
             part_side_w: crate::view_prefs::load_part_side_w().unwrap_or(crate::ui::stage::PART_SIDE_W).clamp(crate::ui::stage::PART_SIDE_MIN_W, crate::ui::stage::PART_SIDE_MAX_W),

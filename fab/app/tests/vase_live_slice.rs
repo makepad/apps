@@ -15,6 +15,8 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
+#[path = "common/part_editor.rs"]
+mod part_editor;
 #[path = "common/render_mode.rs"]
 mod render_mode;
 mod common;
@@ -159,6 +161,7 @@ fn follows_drags(app: TestApp, drags: &[(&str, &str, f64)]) {
         app.locator(Selector::role(Role::Tab).name("Parts")).click();
         app.locator(Selector::role(Role::TreeItem).name(object)).wait_visible().click();
         app.locator(Selector::id("t_shape")).wait_visible().click();
+        part_editor::open(&app);
         app.locator(Selector::role(Role::SpinButton).name(parameter)).wait_visible();
         // The first drag moves FIRST_PX in all: past the control's drag threshold, so it edits even
         // with a small step (3 steps of 1 px never started a drag and nothing was ever sliced). So

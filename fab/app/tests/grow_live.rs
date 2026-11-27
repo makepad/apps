@@ -6,6 +6,8 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
+#[path = "common/part_editor.rs"]
+mod part_editor;
 #[path = "common/picture.rs"]
 mod picture;
 #[path = "common/wait.rs"]
@@ -434,6 +436,7 @@ fn a_grown_part_refines_to_what_its_member_asks() {
         let mark = app.log_since(0).expect("the app's log").last_seq;
         place_grown(&app, &script(0.0));
         app.locator(Selector::role(Role::TreeItem).name("Grown")).wait_visible().click();
+        part_editor::open(&app);
         panel_says(&app, "part: settled 3 mm");
         // it settled at the level its member asks for
         said(&app, mark, "fab: part settled at 3 mm", Instant::now());
@@ -464,6 +467,7 @@ fn a_drag_follows_at_the_coarse_levels_and_refines_on_release() {
         place_grown(&app, &steered());
         app.locator(Selector::role(Role::Tab).name("Parts")).click();
         app.locator(Selector::role(Role::TreeItem).name("Grown")).wait_visible().click();
+        part_editor::open(&app);
         app.locator(Selector::id("t_shape")).wait_visible().click();
         panel_says(&app, "part: settled 3 mm");
         let before = still_grab(&app);
@@ -535,6 +539,7 @@ fn a_slender_part_says_its_solve_did_not_finish() {
         place_grown(&app, &plate);
         app.locator(Selector::role(Role::Tab).name("Parts")).click();
         app.locator(Selector::role(Role::TreeItem).name("Grown")).wait_visible().click();
+        part_editor::open(&app);
         app.locator(Selector::id("t_shape")).wait_visible().click();
         panel_says(&app, "Its force solve did not finish");
     })
@@ -579,6 +584,7 @@ fn a_saved_part_opens_as_it_settled() {
         app.locator(Selector::role(Role::Window)).wait_visible();
         app.locator(Selector::role(Role::Tab).name("Parts")).click();
         app.locator(Selector::role(Role::TreeItem).name("Grown")).wait_visible().click();
+        part_editor::open(&app);
         app.locator(Selector::id("t_shape")).wait_visible().click();
     };
 
@@ -643,6 +649,7 @@ fn with_no_ai_hub_a_grown_part_says_so() {
     run_with_config(config, |app| {
         place_grown(&app, &script(0.0));
         app.locator(Selector::role(Role::TreeItem).name("Grown")).wait_visible().click();
+        part_editor::open(&app);
         panel_says(&app, "No AI hub is running");
     })
     .unwrap();
@@ -660,6 +667,7 @@ fn a_run_that_fails_says_why_in_the_panel() {
         let far = script(0.0).replace("m.fixed(Face{at: [-96mm, 69mm, 0]})", "let nowhere = m.box({size: [1mm 1mm 1mm] at: [900mm 0 0]})\nm.fixed(nowhere)");
         place_grown(&app, &far);
         app.locator(Selector::role(Role::TreeItem).name("Grown")).wait_visible().click();
+        part_editor::open(&app);
         panel_says(&app, "could not grow");
     })
     .unwrap();

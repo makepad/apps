@@ -28,8 +28,11 @@ use fab_elec_view::instruments::logic_view::LogicScope;
 use fab_elec_view::live::controls_strip::{ControlsStripAction, ElecControlsStrip};
 use fab_elec_view::live::views::{EditOrigin, ElecEditor, ElecOutsideEdit};
 use crate::workspaces::{ListOp, ShownBy, WorkspaceDef, WorkspaceId, Workspaces};
-use crate::ui::areas::{present, AreaId, AreaTree, DockMap, DropAt, Instance, Moving, Present, Side, WorkspaceOp, GHOST_TAB};
+#[cfg(test)]
+use crate::ui::areas::present;
+use crate::ui::areas::{ AreaId, AreaTree, DockMap, DropAt, Instance, Moving, Present, Side, WorkspaceOp, GHOST_TAB};
 use crate::ui::editors::{Editor, MENU};
+use crate::ui::stage::{StageAction, PART_SIDE_HYST, PART_SIDE_MIN_VIEW};
 use crate::ui::elec_layouts as layouts;
 use crate::ui::area_notch::{Corner, CornerPhase, FabAreaNotches, NotchedArea, NubAction, DRAG_DISTANCE};
 use makepad_widgets_core::*;
@@ -690,6 +693,60 @@ const FIRST_PANE_WIDTH: f64 = 216.0;
 const FIRST_PANE_HEIGHT: f64 = 28.0;
 const SECOND_PANE_FLOOR: f64 = 50.0;
 
+/// The sash width in Fab's Dock theme.
+const DOCK_SPLITTER_W: f64 = 3.0;
+
+/// First visible stack with the lowest rank. Walks the tree without cloning its stacks.
+fn preferred_area(tree: &AreaTree, alone: Option<AreaId>,
+                  rank: &impl Fn(AreaId, &[Instance], usize) -> u8) -> Option<(u8, AreaId)> {
+    match tree {
+        AreaTree::Area { id, tabs, selected } => {
+            alone.is_none_or(|a| a == *id).then(|| (rank(*id, tabs, *selected), *id))
+        }
+        AreaTree::Split { a, b, .. } => {
+            let left = preferred_area(a, alone, rank);
+            if left.is_some_and(|(r, _)| r == 0) { return left; }
+            let right = preferred_area(b, alone, rank);
+            match (left, right) {
+                (Some((l, _)), Some((r, _))) if r < l => right,
+                _ => left.or(right),
+            }
+        }
+    }
+}
+
+fn part_host_area(tree: &AreaTree, alone: Option<AreaId>) -> Option<AreaId> {
+    preferred_area(tree, alone, &|_, tabs, selected| {
+        if tabs.iter().any(|i| i.editor == Editor::Parts) { 0 }
+        else if tabs.iter().any(|i| i.editor == Editor::Plates) { 1 }
+        else if tabs.get(selected).is_some_and(|i| i.editor != Editor::Viewport) { 2 }
+        else { 3 }
+    }).map(|(_, id)| id)
+}
+
+struct PartPlacement {
+    offered: bool,
+    want_tab: bool,
+    host: Option<AreaId>,
+    forward: bool,
+    open_sidebar: bool,
+}
+
+fn part_placement(tree: &AreaTree, width: f64, narrow: bool, alone: Option<AreaId>,
+                  mode: Option<PlateMode>, test_mode: bool, page: Option<Editor>,
+                  was_offered: bool, was_side_shown: bool, was_part_front: bool) -> PartPlacement {
+    let design = mode == Some(PlateMode::Design) && page.is_none()
+        && !tree.any_instance(&|i| i.editor == Editor::Part);
+    let threshold = if was_offered { PART_SIDE_MIN_VIEW - PART_SIDE_HYST } else { PART_SIDE_MIN_VIEW };
+    let offered = design && !test_mode && tree.lead_plate_area(alone).and_then(|area| {
+        tree.area_width(area, width, narrow, alone, DOCK_SPLITTER_W, (FIRST_PANE_WIDTH, SECOND_PANE_FLOOR))
+    }).is_some_and(|w| w >= threshold);
+    let want_tab = design && !offered;
+    let host = if want_tab { part_host_area(tree, alone) } else { None };
+    PartPlacement { offered, want_tab, host, forward: want_tab && was_side_shown,
+        open_sidebar: offered && was_part_front }
+}
+
 /// Which panels a node map shows.
 #[cfg(test)]
 fn panels_in(map: &DockMap) -> Vec<Editor> {
@@ -914,7 +971,13 @@ pub struct FabShell {
     /// The mode's editor that came forward when its mode came on, until another tab of its
     /// stack is pressed.
     #[rust]
-    extra_front: Option<Editor>,
+    extra_front: Vec<(AreaId, Editor)>,
+    #[rust]
+    part_side_offered: bool,
+    #[rust]
+    part_tab_shown: bool,
+    #[rust]
+    part_host: Option<AreaId>,
     /// View › Experimental's Arm and Scan, as the area menu offers their editors.
     #[rust]
     experimental: (bool, bool),
@@ -1277,15 +1340,30 @@ impl FabShell {
     /// The modes' editors as the stacks show them: Slice beside the parts while the slice is
     /// on, Force beside the slicer while the forces show, each in front from when its mode came on
     /// until another tab of its stack is pressed.
-    fn mode_extras(&self) -> Vec<(Editor, Editor, bool)> {
+    fn mode_extras(&self, tree: &AreaTree) -> Vec<(Editor, Editor, bool)> {
         let mut out = Vec::new();
-        if self.slice_shown {
-            out.push((Editor::Parts, Editor::Slice, self.extra_front == Some(Editor::Slice)));
-        }
-        if self.force_shown {
-            out.push((Editor::Slicer, Editor::Force, self.extra_front == Some(Editor::Force)));
+        for (shown, beside, editor) in [(self.slice_shown, Editor::Parts, Editor::Slice),
+                                        (self.force_shown, Editor::Slicer, Editor::Force)] {
+            if shown {
+                let forward = tree.showing(beside).is_some_and(|area| self.extra_front.contains(&(area, editor)));
+                out.push((beside, editor, forward));
+            }
         }
         out
+    }
+
+    fn front_extra(&mut self, area: AreaId, editor: Editor) {
+        self.extra_front.retain(|(a, e)| *a != area && *e != editor);
+        self.extra_front.push((area, editor));
+    }
+
+    fn mode_changed(&mut self, tree: &AreaTree, beside: Editor, editor: Editor, on: bool) {
+        self.extra_front.retain(|(_, e)| *e != editor);
+        if on && !tree.any_instance(&|i| i.editor == editor) {
+            if let Some(area) = tree.showing(beside) {
+                self.front_extra(area, editor);
+            }
+        }
     }
 
     /// `tree` as the dock shows it now (the modes' editors, the window's width, the area
@@ -1294,26 +1372,116 @@ impl FabShell {
         self.repeat_scopes.extend(tree.instances().into_iter().filter_map(|(_, i)| {
             (i.editor == Editor::Scope && i.n != 0).then_some(i.n)
         }));
-        let extra = self.mode_extras();
+        let extra = self.mode_extras(tree);
         let narrow = (self.narrow && self.width > 0.0).then_some(self.width);
-        present(tree, &Present { extra: &extra, ghost, narrow, maximized: self.alone(tree), page: self.page })
+        let part = self.part_host.map(|area| (area, Editor::Part, self.extra_front.contains(&(area, Editor::Part))));
+        Present { extra: &extra, ghost, narrow, maximized: self.alone(tree), page: self.page }.with_area_extra(tree, part)
     }
 
     /// The area shown alone: at a phone's width the one in use (the last pressed or picked in
     /// Areas here, else the maximized one, else the first a view fronts, else the first), else
     /// the maximized one. O(areas).
     fn alone(&self, tree: &AreaTree) -> Option<AreaId> {
-        if !self.compact {
-            return self.maximized;
+        self.alone_for(tree, self.shown.map(|(id, _)| id), self.maximized, None)
+    }
+
+    fn alone_for(&self, tree: &AreaTree, ws: Option<WorkspaceId>, maximized: Option<AreaId>,
+                 follow: Option<Editor>) -> Option<AreaId> {
+        if !self.compact { return maximized; }
+        let pressed = follow.and_then(|e| tree.showing(e)).or_else(|| {
+            self.pressed_area.filter(|(id, _)| Some(*id) == ws).map(|(_, area)| area)
+        });
+        preferred_area(tree, None, &|id, tabs, selected| {
+            if Some(id) == pressed { 0 }
+            else if Some(id) == maximized { 1 }
+            else if tabs.get(selected).is_some_and(|i| i.editor == Editor::Viewport) { 2 }
+            else if tabs.get(selected).is_some_and(|i| i.editor.keeps_corner()) { 3 }
+            else { 4 }
+        }).map(|(_, area)| area)
+    }
+
+    /// Set placement before any layout load so the dock constructs the final tab sets once.
+    /// A width-only change uses the returned flag to edit just the existing tab bar.
+    fn update_part_placement(&mut self, state: &mut AppState, upcoming: Option<&WorkspaceDef>) -> bool {
+        let fresh = upcoming.is_some_and(|d| self.shown.is_none_or(|(id, _)| id != d.id));
+        let (tree, alone) = if let Some(d) = upcoming {
+            (&d.tree, self.alone_for(&d.tree, Some(d.id), d.maximized, self.follow))
+        } else if let Some(tree) = &self.areas {
+            (tree, self.alone(tree))
+        } else {
+            return false;
+        };
+        let was_front = self.part_host.is_some_and(|a| self.extra_front.contains(&(a, Editor::Part)));
+        let next = part_placement(tree, self.width, self.narrow, alone, state.ui.mode(), state.print.test_mode,
+            self.page, !fresh && self.part_side_offered, !fresh && state.ui.part_side_shown, !fresh && was_front);
+        self.part_side_offered = next.offered;
+        state.ui.part_side_offered = next.offered;
+        if !next.offered { state.ui.part_side_shown = false; }
+        if next.open_sidebar { state.ui.part_sidebar = true; }
+        let changed = next.want_tab != self.part_tab_shown || next.host != self.part_host;
+        if changed || fresh {
+            self.extra_front.retain(|(_, e)| *e != Editor::Part);
+            if let Some(area) = next.host.filter(|_| next.forward || (!fresh && was_front)) {
+                self.front_extra(area, Editor::Part);
+            }
         }
-        let areas = tree.areas();
-        let pressed = self.pressed_area.filter(|(ws, _)| self.shown.is_some_and(|(shown, _)| shown == *ws)).map(|(_, area)| area);
-        pressed
-            .or(self.maximized)
-            .filter(|area| areas.iter().any(|(a, _)| a == area))
-            .or_else(|| areas.iter().find(|(_, i)| i.editor.keeps_corner() && i.editor.family() == Some(Family::Plate)).map(|(a, _)| *a))
-            .or_else(|| areas.iter().find(|(_, i)| i.editor.keeps_corner()).map(|(a, _)| *a))
-            .or_else(|| areas.first().map(|(a, _)| *a))
+        self.part_host = next.host;
+        self.part_tab_shown = next.want_tab;
+        changed
+    }
+
+    /// Keep the existing tab bar and every sash alive, including the one under the pointer.
+    fn sync_part_placement(&mut self, cx: &mut Cx, state: &mut AppState) {
+        if !self.update_part_placement(state, None) { return; }
+        let Some(tree) = &self.areas else { return };
+        let dock = self.view.dock(cx, ids!(main.dock));
+        let part = Editor::Part.tab();
+        if let Some(set) = self.set_of_tab(part) {
+            let area = self.area_of_set(set);
+            let underlying = area.and_then(|a| tree.instance(a));
+            if let Some(DockItem::Tabs { tabs, selected, hide_tab_bar, .. }) = self.layout.get_mut(&set) {
+                let front = tabs[*selected];
+                dock.close_tab_preserving_item(cx, part);
+                tabs.retain(|t| *t != part);
+                let restore = if front == part { underlying.map(Instance::tab) } else { Some(front) };
+                if let Some(k) = restore.and_then(|tab| tabs.iter().position(|t| *t == tab)) {
+                    *selected = k;
+                    if front == part { dock.select_tab(cx, tabs[k]); }
+                }
+                let hidden = tabs.len() == 1 && underlying.is_some_and(|i| i.editor.bare_alone());
+                if *hide_tab_bar != hidden {
+                    *hide_tab_bar = hidden;
+                    dock.set_tab_bar_hidden(cx, set, hidden);
+                }
+            }
+            self.layout.remove(&part);
+        }
+        if let Some(area) = self.part_host {
+            let set = if self.alone(tree) == Some(area) || tree.id() == area { live_id!(root) } else { area.area_live_id() };
+            if let Some(DockItem::Tabs { tabs, selected, hide_tab_bar, .. }) = self.layout.get_mut(&set) {
+                let after = tabs.iter().position(|t| *t == Editor::Parts.tab());
+                let at = after.map_or(tabs.len(), |k| k + 1);
+                let kind = Editor::Part.kind();
+                let template = live_id!(PermanentTab);
+                let name = Editor::Part.name().to_owned();
+                dock.create_tab(cx, set, part, kind, name.clone(), template, after);
+                tabs.insert(at, part);
+                if self.extra_front.contains(&(area, Editor::Part)) {
+                    *selected = at;
+                    dock.select_tab(cx, part);
+                } else if at <= *selected {
+                    *selected += 1;
+                }
+                if *hide_tab_bar {
+                    *hide_tab_bar = false;
+                    dock.set_tab_bar_hidden(cx, set, false);
+                }
+                self.layout.insert(part, DockItem::Tab { kind, name, template });
+            }
+        }
+        self.screen_stale = true;
+        self.nubs(cx);
+        dock.redraw(cx);
     }
 
     /// A signal can reach a layout without a viewport to invalidate. Request a draw then,
@@ -1621,7 +1789,7 @@ impl FabShell {
                 match layout.get(&tab) {
                     Some(DockItem::Tab { kind, .. }) if tab != GHOST_TAB => {
                         let strip = self.plate_strip && *kind == Editor::Viewport.kind();
-                        let closable = tabs.len() > 1 || area_count > 1;
+                        let closable = (tabs.len() > 1 || area_count > 1) && !self.is_transient_tab(tab);
                         let last = tabs.last().copied().filter(|_| !hide_tab_bar);
                         Some((*set, NotchedArea { tab, kind: *kind, bar: !hide_tab_bar, strip, closable, last }))
                     }
@@ -1687,7 +1855,7 @@ impl FabShell {
         if !footer.is_empty() {
             footer.push(MenuItem::sep());
         }
-        footer.push(MenuItem::new(CLOSE_TAB, "Close tab").enabled_if(tabs.len() > 1 || areas > 1));
+        footer.push(MenuItem::new(CLOSE_TAB, "Close tab").enabled_if((tabs.len() > 1 || areas > 1) && !self.is_transient_tab(tab)));
         footer.push(MenuItem::new(CLOSE_AREA, "Close area").enabled_if(areas > 1));
         self.area_menu = Some(area);
         crate::ui::popover::open_menu_columns(cx, AREA_MENU, columns, footer, anchor, MenuPlace::Below);
@@ -1758,6 +1926,11 @@ impl FabShell {
         cx.action(ShellAction::EditAreas(op));
     }
 
+    fn is_transient_tab(&self, tab: LiveId) -> bool {
+        [Editor::Part, Editor::Slice, Editor::Force].into_iter().any(|e| e.tab() == tab)
+            && self.areas.as_ref().is_some_and(|tree| !tree.any_instance(&|i| i.tab() == tab))
+    }
+
     /// A tab pressed: it is in front of its area (the tree keeps it, the file once the hand lets
     /// go); a mode's editor stays in front until another tab of its stack is pressed.
     fn tab_pressed(&mut self, cx: &mut Cx, tab: LiveId) {
@@ -1768,22 +1941,20 @@ impl FabShell {
                 }
             }
         }
-        let extra = [Editor::Slice, Editor::Force].into_iter().find(|e| e.tab() == tab && self.mode_extras().iter().any(|(_, x, _)| x == e));
-        match extra {
-            Some(editor) => self.extra_front = Some(editor),
-            None => {
-                let held = self.areas.as_ref().and_then(|tree| Some((tree.area_of_tab(tab)?, tree.instance_of_tab(tab)?)));
-                if let Some((area, instance)) = held {
-                    if self.extra_front.is_some_and(|e| self.area_of_shown_tab(e.tab()) == Some(area)) {
-                        self.extra_front = None;
-                    }
+        if let Some(area) = self.area_of_shown_tab(tab) {
+            self.extra_front.retain(|(a, _)| *a != area);
+            if self.is_transient_tab(tab) {
+                if let Some(editor) = [Editor::Part, Editor::Slice, Editor::Force].into_iter().find(|e| e.tab() == tab) {
+                    self.front_extra(area, editor);
+                }
+            } else if let Some(tree) = &mut self.areas {
+                if let Some(instance) = tree.instance_of_tab(tab) {
                     let op = WorkspaceOp::Select { area, instance };
-                    if self.areas.as_mut().is_some_and(|tree| tree.apply(op).is_ok()) {
-                        cx.action(ShellAction::EditAreas(op));
-                    }
+                    if tree.apply(op).is_ok() { cx.action(ShellAction::EditAreas(op)); }
                 }
             }
         }
+        self.screen_stale = true;
         self.nubs(cx);
     }
 
@@ -1859,6 +2030,9 @@ impl FabShell {
                     let split = self.areas.as_ref().and_then(|tree| tree.split_of_live_id(panel_id));
                     if let (Some(split), Some(tree)) = (split, self.areas.as_mut()) {
                         if tree.apply(WorkspaceOp::Resize { split, align }).is_ok() {
+                            if let Some(DockItem::Splitter { align: stored, .. }) = self.layout.get_mut(&panel_id) {
+                                *stored = align;
+                            }
                             cx.action(ShellAction::EditAreas(WorkspaceOp::Resize { split, align }));
                             // the nubs follow their areas' corners
                             self.view.widget(cx, ids!(area_nubs)).redraw(cx);
@@ -1874,6 +2048,7 @@ impl FabShell {
     /// A tab's drag began: what it moves, the tab (a mode's editor as its first instance). At a
     /// phone's width the drag only carries its ghost: nothing takes its drop.
     fn drag_tab(&mut self, tab: LiveId) {
+        if tab == Editor::Part.tab() && self.is_transient_tab(tab) { return; }
         let Some(tree) = &self.areas else { return };
         let instance = tree.instance_of_tab(tab).or_else(|| Editor::all().find(|e| e.tab() == tab).map(Instance::first));
         self.drag = instance.filter(|_| !self.compact).map(|i| AreaDrag::new(Moving::Tab(i), vec![i]));
@@ -2146,6 +2321,10 @@ impl FabShell {
     /// At a phone's width the area holding it becomes the one in use, or, held by none, the area
     /// its Reveal puts it in.
     pub fn show_panel(&mut self, cx: &mut Cx, panel: Editor) {
+        if panel == Editor::Part && !self.part_tab_shown {
+            if self.part_side_offered { cx.action(StageAction::PartSidebar(true)); }
+            return;
+        }
         if self.set_of_tab(panel.tab()).is_some() {
             self.view.dock(cx, ids!(main.dock)).select_tab(cx, panel.tab());
             self.screen_stale = true;
@@ -2459,17 +2638,18 @@ impl Widget for FabShell {
                 self.cameras_frame = Some(cx.drawing_id());
             }
             let current = state.ui.workspaces.current();
-            // the modes' editors come and go in the stacks beside the parts and the part
+            if self.shown.is_none_or(|(id, _)| id != current.id) { self.extra_front.clear(); }
+            // the modes' editors come and go beside Parts and Slicer
             let slice = state.print.play.active;
             if self.slice_shown != slice {
                 self.slice_shown = slice;
-                self.extra_front = if slice { Some(Editor::Slice) } else { self.extra_front.filter(|e| *e != Editor::Slice) };
+                self.mode_changed(&current.tree, Editor::Parts, Editor::Slice, slice);
                 relay = true;
             }
             let force = state.force_shown();
             if self.force_shown != force {
                 self.force_shown = force;
-                self.extra_front = if force { Some(Editor::Force) } else { self.extra_front.filter(|e| *e != Editor::Force) };
+                self.mode_changed(&current.tree, Editor::Slicer, Editor::Force, force);
                 relay = true;
             }
             self.experimental = (state.ui.arm_shown, state.ui.scan_shown);
@@ -2506,6 +2686,13 @@ impl Widget for FabShell {
                 self.compact = compact;
                 self.narrow = narrow;
                 relay = true;
+            }
+        }
+        if let Some(state) = scope.data.get_mut::<AppState>() {
+            if relay || want_ws.is_some() {
+                self.update_part_placement(state, want_ws.as_ref());
+            } else {
+                self.sync_part_placement(cx, state);
             }
         }
         if let Some(def) = want_ws {
@@ -2756,6 +2943,141 @@ mod tests {
         let id = of_origin(state, origin);
         assert!(state.apply_core(&ShellAction::SwitchWorkspace(id)) || state.ui.workspaces.current == id);
         shell.sync_with(cx, state);
+    }
+
+    /// The dock and the shell must agree even on tab order, selection and hidden bars.
+    fn check_dock(cx: &mut Cx, shell: &FabShell) {
+        use makepad_widgets_core::makepad_micro_serde::SerRon;
+        let dock = shell.view.dock(cx, ids!(main.dock)).clone_state().unwrap();
+        assert_eq!(dock.len(), shell.layout.len());
+        for (id, item) in &shell.layout {
+            assert_eq!(dock[id].serialize_ron(), item.serialize_ron(), "dock item {id}");
+        }
+    }
+
+    fn front_of(shell: &FabShell, editor: Editor) -> LiveId {
+        let set = shell.set_of_tab(editor.tab()).expect("editor has a tab set");
+        let DockItem::Tabs { tabs, selected, .. } = &shell.layout[&set] else { unreachable!() };
+        tabs[*selected]
+    }
+
+    #[test]
+    fn part_editor_switches_between_sidebar_and_tab_with_hysteresis_and_exclusion() {
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        let saved = state.ui.workspaces.to_ron();
+        for (width, offered, was_shown, front) in [
+            (1594.0, false, false, Editor::Parts), (1654.0, true, false, Editor::Parts),
+            (1644.0, true, false, Editor::Parts), (1634.0, false, false, Editor::Parts),
+            (1654.0, true, false, Editor::Parts), (1634.0, false, true, Editor::Part),
+        ] {
+            shell.width = width;
+            state.ui.part_side_shown = was_shown;
+            shell.sync_part_placement(&mut cx, &mut state);
+            assert_eq!(state.ui.part_side_offered, offered, "shell width {width}");
+            assert_eq!(shell.layout.contains_key(&Editor::Part.tab()), !offered);
+            assert_eq!(front_of(&shell, Editor::Parts), front.tab());
+            if !offered {
+                let set = shell.set_of_tab(Editor::Parts.tab()).unwrap();
+                assert!(matches!(&shell.layout[&set], DockItem::Tabs { tabs, .. }
+                    if tabs == &[Editor::Plates.tab(), Editor::Parts.tab(), Editor::Part.tab()]));
+                assert!(!state.ui.part_side_shown);
+            }
+            check_dock(&mut cx, &shell);
+            assert_eq!(state.ui.workspaces.to_ron(), saved, "placement never edits the saved layout");
+            assert!(!saved.split(|c: char| !c.is_alphanumeric()).any(|word| word == "Part"));
+            assert!(!state.ui.workspaces.unsaved);
+        }
+    }
+
+    #[test]
+    fn part_tab_fallback_covers_test_prints_compact_and_custom_layout_without_parts() {
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        shell.width = 1920.0;
+        for tests in [false, true, false] {
+            state.print.test_mode = tests;
+            shell.sync_part_placement(&mut cx, &mut state);
+            assert_eq!(state.ui.part_side_offered, !tests);
+            assert_eq!(shell.layout.contains_key(&Editor::Part.tab()), tests);
+            if tests { assert_eq!(shell.part_host, shell.area_of_shown_tab(Editor::Parts.tab())); }
+            check_dock(&mut cx, &shell);
+        }
+        shell.width = 560.0;
+        shell.narrow = true;
+        for (tree, host) in [
+            (AreaTree::beside(AreaTree::area(Editor::Viewport), AreaTree::area(Editor::Slicer), 0.5), Editor::Slicer),
+            (AreaTree::area(Editor::Viewport), Editor::Viewport),
+        ] {
+            let mut def = state.ui.workspaces.current().clone();
+            def.tree = tree.numbered();
+            shell.update_part_placement(&mut state, Some(&def));
+            shell.show_workspace(&mut cx, &def);
+            assert_eq!(shell.part_host, def.tree.showing(host));
+            let set = shell.set_of_tab(Editor::Part.tab()).unwrap();
+            assert!(matches!(&shell.layout[&set], DockItem::Tabs { tabs, hide_tab_bar: false, .. }
+                if tabs == &[host.tab(), Editor::Part.tab()]));
+            check_dock(&mut cx, &shell);
+        }
+        shell.compact = true;
+        shell.width = 480.0;
+        let def = state.ui.workspaces.current().clone();
+        shell.update_part_placement(&mut state, Some(&def));
+        shell.show_workspace(&mut cx, &def);
+        assert!(!state.ui.part_side_offered);
+        assert_eq!(shell.set_of_tab(Editor::Part.tab()), Some(live_id!(root)));
+        for origin in [Origin::Mechanics, Origin::Monitor] {
+            show(&mut cx, &mut shell, &mut state, origin);
+            shell.sync_part_placement(&mut cx, &mut state);
+            assert!(!state.ui.part_side_offered && !shell.layout.contains_key(&Editor::Part.tab()));
+            check_dock(&mut cx, &shell);
+        }
+    }
+
+    #[test]
+    fn part_tab_and_force_extra_front_are_independent_and_transient() {
+        use crate::ui::popover::{ui_actions, FabUiAction};
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        shell.width = 1594.0;
+        shell.force_shown = true;
+        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Slicer, Editor::Force, true);
+        shell.relayout(&mut cx);
+        shell.sync_part_placement(&mut cx, &mut state);
+        shell.drag_tab(Editor::Part.tab());
+        assert!(shell.drag.is_none());
+        let actions = cx.capture_actions(|cx| shell.show_panel(cx, Editor::Part));
+        assert!(shell_actions(&actions).next().is_none());
+        assert_eq!(front_of(&shell, Editor::Parts), Editor::Part.tab());
+        assert_eq!(front_of(&shell, Editor::Slicer), Editor::Force.tab());
+        let menu = cx.capture_actions(|cx| shell.open_area_menu(cx, Editor::Part.tab(), Rect::default(), Some(&state.ui.workspaces)));
+        assert!(ui_actions(&menu).any(|a| matches!(a, FabUiAction::OpenMenu { owner, items, .. }
+            if *owner == AREA_MENU && items.iter().any(|row| row.id == CLOSE_TAB && !row.enabled))));
+        shell.slice_shown = true;
+        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Parts, Editor::Slice, true);
+        shell.relayout(&mut cx);
+        for editor in [Editor::Force, Editor::Slice, Editor::Part] {
+            shell.view.dock(&mut cx, ids!(main.dock)).select_tab(&mut cx, editor.tab());
+            shell.tab_pressed(&mut cx, editor.tab());
+            assert_eq!(front_of(&shell, editor), editor.tab());
+            assert_eq!(front_of(&shell, Editor::Slicer), Editor::Force.tab());
+        }
+        // Removing Part while Slice is to its right must restore the real selected tab.
+        state.ui.part_sidebar = false;
+        shell.width = 1654.0;
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert!(state.ui.part_sidebar);
+        assert_eq!(front_of(&shell, Editor::Parts), Editor::Parts.tab());
+        check_dock(&mut cx, &shell);
+        let actions = cx.capture_actions(|cx| shell.show_panel(cx, Editor::Part));
+        assert!(actions.iter().any(|a| matches!(a.downcast_ref::<StageAction>(), Some(StageAction::PartSidebar(true)))));
+        assert!(shell_actions(&actions).next().is_none());
+        shell.slice_shown = false;
+        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Parts, Editor::Slice, false);
+        shell.relayout(&mut cx);
+        assert!(!shell.layout.contains_key(&Editor::Slice.tab()));
+        assert_eq!(front_of(&shell, Editor::Slicer), Editor::Force.tab());
+        check_dock(&mut cx, &shell);
     }
 
     #[test]

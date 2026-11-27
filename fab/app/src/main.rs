@@ -2760,6 +2760,7 @@ impl App {
             // Under the Test prints view the pieces stay until this plate's are made.
             if self.state.plate.whole.is_some() {
                 info.whole = Some(Arc::new(std::mem::replace(&mut info.parts, std::mem::take(&mut self.state.plate.parts))));
+                info.whole_active = self.state.plate.whole_active.take().filter(|o| info.whole_parts().iter().any(|p| p.object == *o));
             }
             self.state.plate = info;
             switch_watch::mark("plate info");
@@ -4302,6 +4303,7 @@ impl App {
     /// held them, and the plate's own scene with the elements `kept` (by name) picked again.
     fn restore_whole(&mut self, cx: &mut Cx, kept: Vec<String>) {
         let Some(whole) = self.state.plate.whole.take() else { return };
+        self.state.plate.whole_active = None;
         self.detail_plate = None;
         self.plate_revision += 1;
         self.state.plate.parts = Arc::unwrap_or_clone(whole);
@@ -4665,6 +4667,7 @@ impl App {
             // What was picked on the plate is picked again on the way back.
             let s = &self.state;
             self.test_view.selected = s.scene_state.selection.set.iter().filter_map(|e| s.scene.element(*e)).map(|e| e.name.clone()).collect();
+            self.state.plate.whole_active = fab::ui::parts::active_part(s).map(|i| s.plate.parts[i].object.clone());
             self.state.plate.whole = Some(Arc::new(std::mem::replace(&mut self.state.plate.parts, pieces)));
         } else {
             self.state.plate.parts = pieces;
@@ -5343,14 +5346,35 @@ impl App {
         cx.redraw_all();
     }
 
+    /// Show the original part's features even while the viewport holds only its cut pieces.
+    fn focus_whole_object(&mut self, cx: &mut Cx, object: &str) {
+        if self.state.plate.whole.is_none() {
+            if let Some(e) = self.state.plate.parts.iter().find(|p| p.object == object).and_then(|p| p.element) {
+                self.dispatch(cx, &ShellAction::SelectOnly(e));
+            }
+            self.follow_selection(cx);
+        } else if let Some((inst, _)) = self.program.as_ref().and_then(|(p, _)| p.object(object)) {
+            let source = &mut self.state.source;
+            if source.instance != inst.name {
+                source.instance = inst.name.clone();
+                source.file = inst.script.file.clone();
+                source.text = Arc::new(self.scripts.get(&source.file).cloned().unwrap_or_default());
+                source.features = code_edit::rows(inst);
+                source.selected = None;
+                let tab = source.tabs.iter().find(|t| t.file == source.file);
+                source.problem = tab.and_then(|t| t.problem.clone());
+                source.sites = tab.map(|t| t.sites.clone()).unwrap_or_default();
+                self.drop_ghost();
+            }
+            fab::ui::test_prints::show_rows(&mut self.state);
+        }
+    }
+
     /// A test print's row in the Test prints editor clicked: its part selected (the tree shows that
     /// script), and that one picked.
     fn pick_test_print(&mut self, cx: &mut Cx, name: &str) {
         let Some(object) = self.state.test_prints.iter().find(|t| t.name == name).map(|t| t.object.clone()) else { return };
-        if let Some(e) = self.state.plate.parts.iter().find(|p| p.object == object).and_then(|p| p.element) {
-            self.dispatch(cx, &ShellAction::SelectOnly(e));
-        }
-        self.follow_selection(cx);
+        self.focus_whole_object(cx, &object);
         let id = fab::ui::code::FeatureRow::test_print(name, &object).id;
         self.source_action(cx, &fab::ui::code::SourceAction::Select { id, reveal: false });
     }
@@ -5364,8 +5388,9 @@ impl App {
         let edit = match a {
             A::Pick { name } => return self.pick_test_print(cx, name),
             A::Add { object } => {
-                let Some(part) = self.state.plate.parts.iter().find(|p| p.object == *object) else { return };
+                let Some(part) = self.state.plate.whole_parts().iter().find(|p| p.object == *object) else { return };
                 let (lo, hi) = (part.min_mm, part.max_mm);
+                self.focus_whole_object(cx, object);
                 let taken: Vec<String> = self.state.test_prints.iter().map(|t| t.name.clone()).collect();
                 let name = fab_model::project::next_test_name(&taken);
                 self.select_after = Some(fab::ui::code::FeatureRow::test_print(&name, object).id);

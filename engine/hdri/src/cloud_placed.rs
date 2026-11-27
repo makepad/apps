@@ -598,7 +598,8 @@ impl Envelope {
         for i in 0..TURRETS {
             let r = s.turret_r0[i] * (1.0 - s.turret_taper[i] * ((y - self.base) / s.turret_span[i]).clamp(0.0, 1.0));
             let rc = CAP_SHARE * r;
-            let yc = y.clamp(self.base - 2000.0, s.turret_top[i] - rc);
+            // These bounds give the same value as clamp without its assertion, so the loop can vectorise.
+            let yc = y.max(self.base - 2000.0).min(s.turret_top[i] - rc);
             let (dx, dz, dy) = (ul - s.turret_x[i], v - s.turret_z[i], (y - yc) * (r / rc));
             dt[i] = (dx * dx + dz * dz + dy * dy).sqrt() - r;
         }

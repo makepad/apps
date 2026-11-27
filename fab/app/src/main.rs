@@ -3973,7 +3973,7 @@ impl App {
             return false;
         }
         if self.state.ui.in_mode(PlateMode::Monitor) {
-            return self.state.print.follow.shown().is_none();
+            return self.state.print.shown_choice() == &self.state.print.links.picked && self.state.print.follow.shown().is_none();
         }
         self.state.print.play.active
     }
@@ -4622,6 +4622,16 @@ impl App {
 
     fn print_action(&mut self, cx: &mut Cx, a: &fab::print::PrintAction) -> bool {
         use fab::print::PrintAction as A;
+        if matches!(a, A::ShowPrinter(_)) {
+            let wanted = self.slice_wanted();
+            self.printing.action(&mut self.state.print, a, self.plate.as_ref());
+            // Changing Monitor's view can change slice visibility. Only a plate/workspace
+            // action may turn that change into a request to start or stop the plate's slice.
+            let now_wanted = self.slice_wanted();
+            if now_wanted != wanted { self.slice_was_wanted = now_wanted; }
+            self.follow_printer(cx);
+            return true;
+        }
         if let A::TestMode(on) = a {
             self.state.print.test_mode = *on;
             if let Some(host) = &mut self.host {
@@ -6604,8 +6614,8 @@ impl AppMain for App {
         if polled.target {
             self.state.print.bump();
             self.remap();
-            self.follow_printer(cx);
         }
+        if polled.target || polled.shown { self.follow_printer(cx); }
         if polled.target || polled.others { cx.redraw_all(); }
         self.resume_monitor(cx);
         self.printing.sync_jobs(&mut self.state.print);

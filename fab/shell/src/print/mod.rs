@@ -1778,11 +1778,15 @@ impl PrintRefusals {
     }
 }
 
+#[derive(Default)]
 struct PrinterEntry {
     id: PrinterChoice,
     virtual_printer: bool,
     epoch: u64,
     report: Option<PrinterReport>,
+    heard: Option<(usize, f64)>,
+    clock: Option<follow::JobClock>,
+    terminal: Option<String>,
 }
 
 struct PrinterReport {
@@ -1830,18 +1834,20 @@ impl Printers {
     /// Bind even controls drawn before the first report to this particular link.
     pub fn install(&mut self, choice: &PrinterChoice, epoch: u64, virtual_printer: bool) {
         self.remove(choice);
-        self.0.push(PrinterEntry { id: choice.clone(), epoch, virtual_printer, report: None });
+        self.0.push(PrinterEntry { id: choice.clone(), epoch, virtual_printer, ..Default::default() });
     }
 
     pub fn set(&mut self, choice: &PrinterChoice, epoch: u64, snapshot: Arc<fab_printer_link::Snapshot>) {
         if let Some(entry) = self.0.iter_mut().find(|e| &e.id == choice) {
+            if entry.epoch != epoch {
+                *entry = PrinterEntry { id: choice.clone(), epoch, ..Default::default() };
+            }
             let handed = entry.report.take().and_then(|r| r.handed)
-                .filter(|(_, send)| entry.epoch == epoch && snapshot.job_sends < *send);
-            entry.epoch = epoch;
+                .filter(|(_, send)| snapshot.job_sends < *send);
             entry.virtual_printer = snapshot.virtual_printer;
             entry.report = Some(PrinterReport { snapshot, handed });
         } else {
-            self.0.push(PrinterEntry { id: choice.clone(), epoch, virtual_printer: snapshot.virtual_printer, report: Some(PrinterReport { snapshot, handed: None }) });
+            self.0.push(PrinterEntry { id: choice.clone(), epoch, virtual_printer: snapshot.virtual_printer, report: Some(PrinterReport { snapshot, handed: None }), ..Default::default() });
         }
     }
 
@@ -1984,6 +1990,8 @@ pub struct PrinterPicker {
 /// app's (it owns the slicer); playback is [`apply`]'s.
 #[derive(Clone, Debug)]
 pub enum PrintAction {
+    /// Show a held printer in Monitor and XR. None follows the plate target.
+    ShowPrinter(Option<PrinterChoice>),
     /// Switch the plate target from the picker that opened this menu.
     LinkPrinter(EditOwner, PrinterChoice),
     /// Choose a configured printer’s link mode.
@@ -2095,6 +2103,7 @@ pub enum PrinterControl { Pause, Resume, Stop, ClearError, CheckStorage }
 
 /// The playback half of [`PrintAction`]. Returns true when the view changed.
 pub fn apply(state: &mut PrintState, action: &PrintAction) -> bool {
+    if matches!(action, PrintAction::ShowPrinter(_)) { return false; } // Printing owns navigation and the camera.
     if let PrintAction::PickBranch(at) = action {
         let picked = at.and_then(|(i, low)| Some((state.trees.get(i)?, low))).filter(|(t, low)| (*low as usize) < t.discs.len())
             .map(|(t, low)| (t.object.clone(), t.branch_tips(low))).filter(|(_, tips)| !tips.is_empty());

@@ -94,8 +94,9 @@ pub enum PrintOutcome { Unchanged, Target, RestoredTarget, JobRows, JobPreview }
 
 impl PrintOutcome {
     fn completion(state: &mut PrintState, printer: &PrinterChoice) -> Self {
+        // The completing printer's history changed: recheck its stored report (it projects only when shown).
+        fab::print::follow::recheck_report(state, printer, Cx::time_now());
         if printer == &state.links.picked {
-            fab::print::follow::printer_changed(state, Cx::time_now());
             Self::Target
         } else {
             Self::JobRows
@@ -330,6 +331,7 @@ impl Linked {
 #[derive(Default)]
 pub struct Polled {
     pub target: bool,
+    pub shown: bool,
     pub others: bool,
 }
 
@@ -1670,9 +1672,8 @@ impl Printing {
                 let read: Vec<String> = saved.iter().map(|(meta, s)| format!("{} {}{}", meta.id, s.state.label(), s.started.map_or(String::new(), |t| format!(" {:.0} s ago", wall - t)))).collect();
                 log!("fab jobs: {} read: {}", saved.len(), read.join(", "));
                 for entry in &self.fleet {
-                    if entry.id == state.links.picked { continue; }
-                    if let Some(snapshot) = state.printer_of(&entry.id).cloned() {
-                        fab::print::follow::reconcile_jobs(state, &entry.id, &snapshot, now);
+                    if &entry.id != state.shown_choice() {
+                        fab::print::follow::recheck_report(state, &entry.id, now);
                     }
                 }
                 fab::print::follow::printer_changed(state, now);
@@ -2025,6 +2026,7 @@ impl Printing {
             "The virtual print stopped when its printer was unlinked."
         });
         fab::print::follow::unlink_printer(state, id, stopped, Cx::time_now());
+        if id == state.shown_choice() { self.update_camera(state); }
     }
 
     /// Install only this printer, in its saved mode, without changing the target.
@@ -2048,6 +2050,12 @@ impl Printing {
         }
     }
 
+    fn update_camera(&self, state: &mut PrintState) {
+        let shown = state.shown_choice().clone();
+        let held_real = self.linked(&shown).is_some_and(|e| !e.virtual_mode);
+        state.camera.update_source(&shown, held_real, state.printers.get(&shown).map(Arc::as_ref));
+    }
+
     /// Select a target. Its worker and the old target's worker can both survive the pick.
     fn link_printer(&mut self, state: &mut PrintState, choice: &PrinterChoice) -> bool {
         let previous = state.links.picked.clone();
@@ -2068,6 +2076,7 @@ impl Printing {
         state.head_moves.clear();
         state.links.picked = choice.clone();
         if &previous != choice {
+            state.shown = None;
             if let Some(snapshot) = state.printer_of(&previous) {
                 if let Some(entry) = self.fleet.iter_mut().find(|e| e.id == previous) {
                     entry.bind_background_profile(self.catalog.as_deref(), &snapshot.model);
@@ -2080,9 +2089,7 @@ impl Printing {
         state.links.disconnected = virtual_mode && matches!(choice, PrinterChoice::Real(_));
         state.links.note = unavailable.unwrap_or_default().into();
         state.links.layout = self.linked_virtual(state).filter(|p| p.source == VirtualSource::Generated).map(virtual_controls);
-        let snapshot = state.target_printer().cloned();
-        state.camera.update_source(choice, self.linked(choice).is_some_and(|entry| !entry.virtual_mode), snapshot.as_deref());
-        state.follow.heard = None;
+        self.update_camera(state);
         fab::print::follow::printer_changed(state, Cx::time_now());
         if unavailable.is_some() { state.bump(); return false; }
         if self.select_virtual(state) {
@@ -2144,6 +2151,12 @@ impl Printing {
     /// `fab::print::apply`). Returns true when the view changed.
     pub fn action(&mut self, state: &mut PrintState, action: &PrintAction, plate: Option<&Arc<Evaluated>>) -> bool {
         match action {
+            PrintAction::ShowPrinter(choice) => {
+                state.shown = choice.as_ref().filter(|p| *p != &state.links.picked).cloned();
+                self.update_camera(state);
+                fab::print::follow::printer_changed(state, Cx::time_now());
+                return false;
+            }
             PrintAction::Slice => return self.slice(state, plate),
             PrintAction::Export => return self.export(state, plate),
             // A press while the asked slice runs waits for it; anything else slices now.
@@ -2610,14 +2623,16 @@ impl Printing {
                     entry.bind_background_profile(self.catalog.as_deref(), &snapshot.model);
                 }
             }
+            let id = &entry.id;
+            fab::print::follow::reported(state, id, now);
+            if id == state.shown_choice() {
+                state.camera.update_source(id, !entry.virtual_mode, Some(&snapshot));
+                polled.shown = true;
+            }
             if target {
-                // Monitor shows the target until M3.
-                state.camera.update_source(&entry.id, !entry.virtual_mode, Some(&snapshot));
-                fab::print::follow::printer_changed(state, now);
                 polled.target = true;
             } else {
                 entry.keep_background_loadout(&snapshot, &mut self.loadouts, self.profiles_worker.as_ref());
-                fab::print::follow::reconcile_jobs(state, &entry.id, &snapshot, now);
                 polled.others = true;
             }
         }
@@ -6154,6 +6169,139 @@ mod tests {
         let answer = fleet.next(|ev| matches!(ev, PrintEvent::JobPreview { id, .. } if *id == unloaded.id));
         assert_eq!(app.printing.event(&mut app.state.print, &answer), PrintOutcome::JobPreview, "the load's answer must reach its job");
         assert!(app.state.print.follow.job_of(&unloaded.id).is_some_and(|j| !j.loading && j.unreadable.is_some()), "a missing package must end the load as unreadable");
+    }
+
+    #[test]
+    fn showing_a_held_printer_moves_the_camera_and_follower_only() {
+        use fab::ui::camera::FabPrinterCamera;
+        use fab_printer_link::Command;
+        const CHILD: &str = "FAB_TEST_SHOW_PRINTER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("fab-show-printer-{}", std::process::id()));
+            std::fs::create_dir(&home).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "print::tests::showing_a_held_printer_moves_the_camera_and_follower_only", "--nocapture"])
+                .env(CHILD, "1").env("MAKEPAD_TEST_HOME", &home).env_remove("FAB_PRINTER_VIRTUAL").status().unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+            assert!(result.success(), "shown navigation must leave the target plate alone");
+            return;
+        }
+
+        let presets = virtual_printer::presets();
+        let home = PathBuf::from(std::env::var_os("MAKEPAD_TEST_HOME").unwrap());
+        let catalog = Arc::new(catalog_in(&[], &home, &presets).unwrap());
+        let twin = catalog.twins[&presets[0].machine_preset_name()].printer.clone();
+        let mut second = twin.clone();
+        second.name = "watch".into();
+        let (a, b) = (PrinterChoice::Virtual(twin.name.clone()), PrinterChoice::Virtual(second.name.clone()));
+        let saved = Saved { printers: vec![twin, second], ..Default::default() };
+        let mut printing = Printing { virtuals: Some(Arc::new(saved)), catalog: Some(catalog), ..Default::default() };
+        let mut state = PrintState { settings: defaults_settings(), ..Default::default() };
+        assert!(printing.link_printer(&mut state, &a));
+        printing.ensure_link(&mut state, &b).unwrap();
+        let mut plate = fleet_plate(&printing);
+        wait_for("both virtual printers' stock", || {
+            poll_fleet(&mut printing, &mut state, &mut plate);
+            [&a, &b].iter().all(|id| state.printer_of(id).is_some_and(|r| r.state.trays().next().is_some()))
+        });
+        let mut fleet = settle_fleet_plate(&mut printing, &mut state, &plate);
+        // Both links hold the same model. B can run the one-layer package A just sliced.
+        let slice = printing.last.as_ref().unwrap();
+        let job = std::thread::scope(|s| s.spawn(|| {
+            let bytes = slice.settled.package_with(&|_| {}, &|| false).unwrap();
+            fab_printer_link::safety::validate_job(bytes, &slice.checked.as_ref().unwrap().profile, &slice.name).unwrap()
+        }).join().unwrap());
+        let ticket = state.ticket_for(&b).unwrap();
+        let options = state.print_options;
+        let meta = job_meta(slice, &b, state.printer_of(&b).map(Arc::as_ref), &options, Vec::new());
+        printing.send_job(&mut state, &ticket, job, &meta, options).unwrap();
+        wait_for("B's busy report before opening it", || {
+            printing.poll_printer(&mut state);
+            state.printer_of(&b).unwrap().state.busy()
+        });
+
+        let cx = &mut fleet.runtime.cx;
+        let mut app = cx.with_vm(crate::App::script_new);
+        app.printing = printing;
+        app.state.print = state;
+        app.plate = Some(Arc::new(plate));
+        app.state.apply_core(&fab::ShellAction::SetWorkspace(fab::api::Workspace::Monitor));
+        app.printing.reach = None;
+        let p = &app.state.print;
+        let (rows, materials, unprinted, status) = (p.colors.rows.clone(), p.settings.materials.clone(), p.unprinted.clone(), p.status.clone());
+        let (revisions, key, gen) = (crate::live_slice::revisions(), crate::live_slice::slice_key(app.plate.as_ref().unwrap()), app.printing.gen);
+
+        // Camera semantics holds a weak reference to its displayed view. It expires on a
+        // source change, even when both printers are virtual and neither widget has redrawn.
+        let camera = cx.with_vm(|vm| {
+            fab::theme::script_mod(vm);
+            fab::ui::script_mod_kit(vm);
+            fab::viewport::print::script_mod(vm);
+            fab::ui::camera::script_mod(vm);
+            vm.capture_errors();
+            let value = vm.eval(script! { use mod.prelude.widgets_internal.* use mod.widgets.* FabPrinterCamera{width: Fill height: Fill} });
+            let camera = WidgetRef::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty(), "the camera widget must instantiate");
+            camera
+        });
+        let pass = DrawPass::new(cx);
+        let mut list = DrawList2d::new(cx);
+        let mut draw = |cx: &mut Cx, state: &mut fab::AppState| {
+            let size = dvec2(120.0, 80.0);
+            pass.set_size(cx, size);
+            cx.redraw_all();
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut draw = CxDraw::new(cx, &event);
+            let mut frame = Cx2d::new(&mut draw);
+            frame.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut frame);
+            frame.begin_root_turtle(size, Layout::default());
+            camera.draw_all(&mut frame, &mut Scope::with_data(state));
+            frame.end_pass_sized_turtle();
+            list.end(&mut frame);
+            frame.end_pass(&pass);
+        };
+        let cached = |cx: &Cx| {
+            let mut node = makepad_widgets::makepad_platform::a11y_tree::Node::default();
+            camera.borrow::<FabPrinterCamera>().unwrap().semantics(cx, &mut node);
+            !node.value.is_empty()
+        };
+        let assert_source = |cx: &Cx, p: &mut PrintState, expected: &PrinterChoice| {
+            p.camera.update_source(expected, false, p.printers.get(expected).map(Arc::as_ref));
+            assert!(cached(cx), "reapplying the expected virtual source {expected:?} must preserve its cached view");
+        };
+        draw(cx, &mut app.state);
+        assert_source(cx, &mut app.state.print, &a);
+        let b_layer = app.state.print.printer_of(&b).unwrap().state.layer.unwrap_or(0);
+        app.handle_actions(cx, &[Box::new(PrintAction::ShowPrinter(Some(b.clone())))]);
+        assert_eq!(app.state.print.follow.reporting_printer.as_ref(), Some(&b), "navigation projects B's held report immediately");
+        assert_eq!(app.state.print.follow.job.as_ref().unwrap().layer, b_layer, "B's already running job projects its reported layer");
+        assert!(!cached(cx), "switching to B drops A's cached camera view before drawing");
+        draw(cx, &mut app.state);
+        assert_source(cx, &mut app.state.print, &b);
+        app.printing.linked(&a).unwrap().link.send(Command::CheckStorage);
+        app.printing.linked(&b).unwrap().link.send(Command::CheckStorage);
+        wait_for("both printers to publish again while watching B", || {
+            app.printing.poll_printer(&mut app.state.print);
+            [&a, &b].iter().all(|id| app.state.print.printer_of(id).unwrap().storage_files.is_some())
+        });
+        assert!(cached(cx), "polling A and B while B is shown must preserve B's cached camera");
+        assert_source(cx, &mut app.state.print, &b);
+        app.handle_actions(cx, &[Box::new(PrintAction::ShowPrinter(None))]);
+        assert_eq!(app.state.print.follow.reporting_printer.as_ref(), Some(&a), "returning projects A");
+        assert!(!cached(cx), "returning to A drops B's cached camera before drawing");
+        draw(cx, &mut app.state);
+        assert_source(cx, &mut app.state.print, &a);
+        let p = &app.state.print;
+        assert_eq!(p.colors.rows, rows, "navigation preserves the target's mapping");
+        assert_eq!(p.settings.materials, materials, "navigation preserves the target's materials");
+        assert_eq!(p.unprinted, unprinted, "navigation preserves unprinted colours");
+        assert_eq!(crate::live_slice::revisions(), revisions, "navigation preserves both live revisions");
+        assert_eq!(crate::live_slice::slice_key(app.plate.as_ref().unwrap()), key, "navigation preserves the slice key");
+        assert_eq!(app.printing.gen, gen, "navigation preserves the generation");
+        assert_eq!(p.status, status, "navigation preserves the slice status");
+        assert!(p.settled && app.printing.slice_job.is_none() && app.printing.live_job.is_none(), "navigation leaves the settled plate without a slice or live job");
+        assert!(app.printing.reach.is_none(), "navigation never remaps");
     }
 
     #[test]

@@ -27,6 +27,83 @@ use super::*;
 use fab_printer_link::JobStage;
 use std::cell::RefCell;
 
+#[derive(Clone, Copy, Debug)]
+enum LayerStart {
+    Begin,
+    Remaining(Option<f64>),
+}
+
+/// The printer's own layer anchor. It survives loading or releasing a job's preview.
+pub(super) struct JobClock {
+    job: Option<String>,
+    name: Option<String>,
+    layer: u32,
+    start: LayerStart,
+    ran: f64,
+    running: bool,
+    rate: Option<f64>,
+    print_seconds: Option<f64>,
+    synced_at: f64,
+}
+
+impl JobClock {
+    fn update(previous: Option<&Self>, job: Option<&String>, s: &fab_printer_link::model::PrinterState, now: f64) -> Self {
+        let layer = s.layer.unwrap_or(0);
+        let previous = previous.filter(|p| p.job.as_ref() == job && p.name == s.job_name);
+        let (start, ran) = match previous {
+            Some(p) if p.layer == layer => (p.start, p.ran + if p.running { (now - p.synced_at).max(0.0) } else { 0.0 }),
+            Some(p) if p.layer.checked_add(1) == Some(layer) => (LayerStart::Begin, 0.0),
+            _ if layer == 0 => (LayerStart::Begin, 0.0),
+            _ => (LayerStart::Remaining(s.remaining_minutes), 0.0),
+        };
+        let printing_stage = s.stage.is_none_or(|st| st <= 0 || st == 255);
+        Self {
+            job: job.cloned(), name: s.job_name.clone(), layer, start, ran, synced_at: now,
+            running: s.gcode_state.as_deref() == Some("RUNNING") && layer > 0 && s.print_rate.map_or(printing_stage, |rate| rate > 0.0),
+            rate: s.print_seconds.and(s.print_rate), print_seconds: s.print_seconds,
+        }
+    }
+
+    fn project(&self, s: &fab_printer_link::model::PrinterState, f: &Follow) -> PrinterJob {
+        let gcode = s.gcode_state.clone().unwrap_or_default();
+        let printing_stage = s.stage.is_none_or(|st| st <= 0 || st == 255);
+        let mut job = PrinterJob {
+            id: self.job.clone(), name: self.name.clone(),
+            stage: s.stage_name().filter(|_| !printing_stage || gcode != "RUNNING"), state: gcode,
+            layer: self.layer, total_layers: s.total_layers.filter(|t| *t > 0),
+            progress: s.progress, remaining_minutes: s.remaining_minutes,
+            synced_at: self.synced_at, running: self.running, rate: self.rate,
+            ..Default::default()
+        };
+        let copy = self.job.as_deref().and_then(|id| f.job_of(id));
+        if let Some(pv) = copy.and_then(|c| c.preview.as_ref()) {
+            let (t0, t1) = timeline::layer_span(pv, job.layer_index(pv));
+            job.limit = (t1 - 1e-3).max(t0);
+            job.time = if self.layer == 0 {
+                0.0
+            } else if let Some(exact) = self.print_seconds {
+                job.limit = job.limit.max(exact);
+                exact
+            } else {
+                let base = match self.start {
+                    LayerStart::Remaining(Some(m)) => pv.total - m * 60.0,
+                    _ => t0,
+                };
+                (base.clamp(t0, job.limit) + self.ran).min(job.limit)
+            };
+            job.preview = Some(pv.clone());
+        } else {
+            job.unmatched = Some(match copy {
+                Some(c) => c.unreadable.clone().unwrap_or_else(|| "Reading Fab's copy of this job…".into()),
+                None if !f.jobs_read => "Looking for Fab's copy of this job…".into(),
+                None if self.name.is_none() => "The printer does not say which file it prints.".into(),
+                None => "Fab has no copy of this job, so there is no slice to show.".into(),
+            });
+        }
+        job
+    }
+}
+
 /// The printer's job as Monitor shows it (rebuilt on every status report).
 #[derive(Clone, Debug, Default)]
 pub struct PrinterJob {
@@ -522,9 +599,8 @@ pub fn unlink_printer(state: &mut PrintState, printer: &PrinterChoice, stopped: 
             }
         }
     }
-    if previous.is_some() && printer == &state.links.picked {
-        state.follow.heard = None;
-        printer_changed(state, now);
+    if printer == state.shown_choice() {
+        project(state, now);
     }
 }
 
@@ -537,85 +613,62 @@ pub fn reconcile_jobs(state: &mut PrintState, printer: &PrinterChoice, report: &
     (matched, terminal)
 }
 
-/// A new printer snapshot: rebuild the job and re-anchor the playhead. Returns true while
-/// the followed nozzle keeps moving (the caller asks for frames).
+/// Match a stored snapshot again after a history or navigation change. Reusing it
+/// preserves the time of its clock sample, including an exact virtual clock.
 pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
+    let shown = state.shown_choice().clone();
+    recheck_report(state, &shown, now)
+}
+
+/// Reconcile a stored report after history changes, without dating its clock sample anew.
+pub fn recheck_report(state: &mut PrintState, printer: &PrinterChoice, now: f64) -> bool {
+    let Some((entry, snapshot)) = state.printers.installed(printer).and_then(|e| Some((e, e.report.as_ref()?.snapshot.clone()))) else {
+        return printer == state.shown_choice() && project(state, now);
+    };
+    let sampled_at = entry.heard.filter(|(id, _)| *id == Arc::as_ptr(&snapshot.state) as usize)
+        .map_or(now, |(_, at)| entry.clock.as_ref().map_or(at, |c| c.synced_at));
+    record_report(state, printer, &snapshot, sampled_at, now)
+}
+
+/// Record this incarnation's report even when another printer is on screen.
+pub fn reported(state: &mut PrintState, printer: &PrinterChoice, now: f64) -> bool {
+    let Some(snapshot) = state.printer_of(printer).cloned() else { return false };
+    record_report(state, printer, &snapshot, now, now)
+}
+
+fn record_report(state: &mut PrintState, printer: &PrinterChoice, snapshot: &fab_printer_link::Snapshot, sampled_at: f64, now: f64) -> bool {
+    let (matched, terminal) = reconcile_jobs(state, printer, snapshot, now);
+    let entry = state.printers.0.iter_mut().find(|e| &e.id == printer).unwrap();
+    let identity = Arc::as_ptr(&snapshot.state) as usize;
+    if entry.heard.is_none_or(|(last, _)| last != identity) {
+        entry.heard = Some((identity, sampled_at));
+    }
+    let id = matched.map(|i| &state.follow.jobs[i].meta.id);
+    entry.clock = snapshot.state.busy().then(|| JobClock::update(entry.clock.as_ref(), id, &snapshot.state, sampled_at));
+    let terminal = terminal.map(|i| &state.follow.jobs[i].meta.id);
+    if entry.terminal.as_ref() != terminal { entry.terminal = terminal.cloned(); }
+    printer == state.shown_choice() && project(state, now)
+}
+
+/// Place the single Monitor follower from the shown link, using geometry only here.
+pub fn project(state: &mut PrintState, now: f64) -> bool {
     let held = state.monitor_holds();
-    let printer = state.printer_of(&state.links.picked).cloned();
-    let reporting = printer.as_ref().map(|_| &state.links.picked);
+    let entry = state.printers.installed(state.shown_choice());
+    let report = entry.and_then(|e| e.report.as_ref());
+    let reporting = entry.filter(|_| report.is_some()).map(|e| &e.id);
     if state.follow.reporting_printer.as_ref() != reporting {
         state.follow.reporting_printer = reporting.cloned();
     }
-    state.follow.reporting_snapshot.clone_from(&printer);
-    let prev = state.follow.job.take();
-    if let Some(report) = printer.as_ref().map(|p| Arc::as_ptr(&p.state) as usize) {
-        if state.follow.heard.is_none_or(|(last, _)| last != report) {
-            state.follow.heard = Some((report, now));
-        }
-    }
-    if state.shown_printer().is_some_and(|p| p.state.busy()) {
-        state.follow.closed = false;
-    }
-    // How Fab's job went, frozen for its card and its view.
-    let (matched, terminal) = printer.as_ref().map(|p| {
-        let shown = state.links.picked.clone();
-        reconcile_jobs(state, &shown, p, now)
-    }).unwrap_or_default();
-    let terminal = terminal.map(|i| &state.follow.jobs[i].meta.id);
+    state.follow.reporting_snapshot = report.map(|r| r.snapshot.clone());
+    state.follow.heard = entry.and_then(|e| e.heard);
+    let terminal = entry.and_then(|e| e.terminal.as_ref());
     if state.follow.terminal_job.as_ref() != terminal {
         state.follow.terminal_job = terminal.cloned();
     }
-    let printer = printer.filter(|p| p.state.busy());
-    let job = printer.map(|p| {
-        let s = &p.state;
-        let gcode = s.gcode_state.clone().unwrap_or_default();
-        let printing_stage = s.stage.is_none_or(|st| st <= 0 || st == 255);
-        let mut job = PrinterJob {
-            name: s.job_name.clone(), state: gcode.clone(),
-            stage: s.stage_name().filter(|_| !printing_stage || gcode != "RUNNING"),
-            layer: s.layer.unwrap_or(0), total_layers: s.total_layers.filter(|t| *t > 0),
-            progress: s.progress, remaining_minutes: s.remaining_minutes,
-            // A reported clock runs while its rate says so, even through a change of filament.
-            running: gcode == "RUNNING" && s.layer.unwrap_or(0) > 0 && s.print_rate.map_or(printing_stage, |rate| rate > 0.0),
-            synced_at: now,
-            rate: s.print_seconds.and(s.print_rate),
-            ..Default::default()
-        };
-        let copy = matched.map(|i| &state.follow.jobs[i]);
-        job.id = copy.map(|c| c.meta.id.clone());
-        match copy.and_then(|c| c.preview.clone()) {
-            Some(pv) => {
-                let (t0, t1) = timeline::layer_span(&pv, job.layer_index(&pv));
-                job.limit = (t1 - 1e-3).max(t0);
-                let same_job = prev.as_ref().filter(|p| p.id == job.id && p.preview.as_ref().is_some_and(|q| Arc::ptr_eq(q, &pv)));
-                job.time = if job.layer == 0 {
-                    0.0
-                } else if let Some(exact) = s.print_seconds {
-                    // The printer's own clock: the playhead is there, and runs on from it.
-                    job.limit = job.limit.max(exact);
-                    exact
-                } else if let Some(p) = same_job.filter(|p| p.layer == job.layer) {
-                    // The same layer: the clock carries on.
-                    p.time_at(now).clamp(t0, job.limit)
-                } else if same_job.is_some_and(|p| p.layer + 1 == job.layer) {
-                    // Just started this layer.
-                    t0
-                } else {
-                    // First sight (or a jump): place it by the time left.
-                    job.remaining_minutes.map(|m| pv.total - m * 60.0).unwrap_or(t0).clamp(t0, job.limit)
-                };
-                job.preview = Some(pv);
-            }
-            None => job.unmatched = Some(match copy {
-                Some(c) => c.unreadable.clone().unwrap_or_else(|| "Reading Fab's copy of this job…".into()),
-                None if !state.follow.jobs_read => "Looking for Fab's copy of this job…".into(),
-                None if job.name.is_none() => "The printer does not say which file it prints.".into(),
-                None => "Fab has no copy of this job, so there is no slice to show.".into(),
-            }),
-        }
-        job
-    });
-    state.follow.job = job;
+    let job = entry.and_then(|e| e.clock.as_ref()).zip(report)
+        .map(|(clock, report)| clock.project(&report.snapshot.state, &state.follow));
+    if job.is_some() { state.follow.closed = false; }
+    let prev = std::mem::replace(&mut state.follow.job, job);
     if let Some(line) = match_line(prev.as_ref(), &state.follow) {
         log!("fab printer: {line}");
     }
@@ -972,6 +1025,79 @@ pub(crate) mod tests {
         assert_eq!(s.follow.job.as_ref().unwrap().rate, None);
         let text = view_text(&s, &preview());
         assert!(text.ends_with("head position estimated from Fab's slice timing"), "without a clock the head is an estimate: {text}");
+    }
+
+    #[test]
+    fn showing_a_printer_projects_its_own_clock_and_last_report() {
+        use fab_printer_link::{model::PrinterState, Snapshot};
+        let [a, b] = ["A", "B"].map(|n| PrinterChoice::Real(n.into()));
+        for exact in [false, true] {
+            let mut p = PrintState::default();
+            p.follow.monitor = true;
+            p.links.picked = a.clone();
+            p.printers.install(&a, 1, false);
+            p.printers.set(&a, 1, Arc::new(Snapshot { name: "A".into(), ..Default::default() }));
+            reported(&mut p, &a, 0.0);
+            p.printers.install(&b, 2, exact);
+            let pv = preview_of(7);
+            let mut saved = sent("block", pv.clone(), 0.0);
+            let meta = Arc::make_mut(&mut saved.meta);
+            meta.printer = b.id();
+            meta.virtual_printer = exact;
+            let id = meta.id.clone();
+            // B's geometry is still on disk throughout its running reports.
+            saved.preview = None;
+            p.follow.jobs.push(saved);
+            let snapshot = |layer, paused, seconds, remaining| Arc::new(Snapshot {
+                name: "B".into(), virtual_printer: exact, state: Arc::new(PrinterState {
+                    job_name: Some("block".into()), total_layers: Some(7), layer: Some(layer),
+                    gcode_state: Some(if paused { "PAUSE" } else { "RUNNING" }.into()),
+                    remaining_minutes: Some(remaining), print_seconds: exact.then_some(seconds),
+                    print_rate: exact.then_some(if paused { 0.0 } else { 2.0 }), ..Default::default()
+                }), ..Default::default()
+            });
+            let update = |p: &mut PrintState, report, now| {
+                p.printers.set(&b, 2, report);
+                reported(p, &b, now);
+            };
+            p.shown = Some(b.clone());
+            update(&mut p, snapshot(5, false, 52.0, 0.45), 1.0); // first-sight estimate is 80 - 27 = 53
+            update(&mut p, snapshot(5, false, 56.0, 0.4), 3.0);
+            p.shown = None;
+            printer_changed(&mut p, 3.0);
+            let paused = snapshot(5, true, 58.0, 0.4);
+            update(&mut p, paused.clone(), 5.0);
+            update(&mut p, Arc::new((*paused).clone()), 7.0); // command-only: same state Arc
+            p.follow.job_of_mut(&id).unwrap().preview = Some(pv);
+            p.shown = Some(b.clone());
+            printer_changed(&mut p, 9.0);
+            assert_eq!(p.follow.reporting_printer.as_ref(), Some(&b), "projection must use shown B, not target A");
+            let job = p.follow.job.as_ref().unwrap();
+            assert_eq!(job.layer, 5, "B's paused layer is available immediately");
+            assert_eq!(job.time, if exact { 58.0 } else { 57.0 }, "B's first-sight estimate plus four running seconds, or B's exact clock");
+            assert!(!job.running && job.time_at(12.0) == job.time_at(9.0), "B stayed paused while it was hidden");
+            assert_eq!(9.0 - p.follow.heard.unwrap().1, 4.0, "B's age counts from its state report, across commands and navigation");
+            update(&mut p, snapshot(6, false, 61.0, 0.2), 13.0);
+            let job = p.follow.job.as_ref().unwrap();
+            assert_eq!(job.time, if exact { 61.0 } else { 60.0 }, "an adjacent estimated layer starts at its beginning; an exact report wins");
+            p.shown = None;
+            printer_changed(&mut p, 14.0);
+            p.shown = Some(b.clone());
+            printer_changed(&mut p, 15.0);
+            assert_eq!(p.follow.job.as_ref().unwrap().time_at(15.0), if exact { 65.0 } else { 62.0 },
+                "reopening a running printer preserves its sample time and rate");
+
+            // set can replace an incarnation without install, even with the very same snapshot.
+            let repeated = p.shown_printer().unwrap().clone();
+            p.printers.set(&b, 3, repeated);
+            reported(&mut p, &b, 20.0);
+            assert_eq!(p.follow.heard.unwrap().1, 20.0, "new epoch must forget the previous report identity");
+            if !exact { assert_eq!(p.follow.job.as_ref().unwrap().time, 68.0, "a replacement first sees layer 6 with twelve seconds left"); }
+            p.printers.install(&b, 4, exact);
+            printer_changed(&mut p, 25.0);
+            assert!(p.follow.job.is_none() && p.follow.heard.is_none() && p.follow.reporting_printer.is_none(),
+                "showing B's replacement before its first report must clear the projection");
+        }
     }
 
     #[test]

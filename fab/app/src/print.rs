@@ -922,7 +922,8 @@ impl SliceJob {
         let make: makepad_fab_slice::live::MakeInput = Arc::new(move || built.get_or_init(|| match &source {
             SliceSource::Model(ev, swaps, moved) => {
                 let fields = crate::live_slice::edited_fields(ev, swaps);
-                let mut input = crate::live_slice::input_for(plate_id, &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames[..]), Some(&fields[..]));
+                let input = crate::live_slice::input_for(plate_id, &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames[..]), Some(&fields[..]));
+                let mut input = crate::live_slice::with_overlaps_of(input, ev);
                 if let Some((part, xf)) = moved {
                     input.place(*part, *xf);
                     let (resolve, plate, machine) = (setup.clone(), input.plate.clone(), input.machine.clone());
@@ -1612,12 +1613,12 @@ impl Printing {
                     if self.dispatch_entry(state, &send.ticket).is_err() {
                         state.print_blocked.set(&send.ticket.printer, Some(STALE_DISPATCH.into()));
                         if matches!(result, Packaged::Checked(_)) {
-                            if let Some(job) = state.follow.job_of_mut(&send.meta.id) {
-                                job.state = JobState::Queued;
+                            if let Some(i) = state.follow.jobs.position(&send.meta.id) {
+                                state.follow.jobs.at_mut(i).state = JobState::Queued;
                                 state.follow.changed(&send.meta.id);
                             }
                         } else {
-                            state.follow.jobs.retain(|j| j.meta.id != send.meta.id);
+                            state.follow.jobs.remove(&send.meta.id);
                         }
                         return PrintOutcome::completion(state, &send.ticket.printer);
                     }
@@ -1626,7 +1627,7 @@ impl Printing {
                     (Packaged::Written(path), _) => state.exported = Some(path.clone()),
                     (Packaged::Checked(_), PackageFor::Printer(send)) if send.queue => {
                         log!("fab print: {} queued", p.sliced.name);
-                        if let Some(queued) = state.follow.job_of_mut(&send.meta.id) { queued.state = JobState::Queued; }
+                        if let Some(mut queued) = state.follow.job_of_mut(&send.meta.id) { queued.state = JobState::Queued; }
                         state.print_blocked.set(&send.ticket.printer, None);
                     }
                     (Packaged::Checked(job), PackageFor::Printer(send)) => match self.send_job(state, &send.ticket, job.clone(), &send.meta, send.options) {
@@ -1637,19 +1638,19 @@ impl Printing {
                         Err(why) => {
                             log!("fab print: the package is made, the print is refused: {why}");
                             state.print_blocked.set(&send.ticket.printer, Some(why));
-                            state.follow.jobs.retain(|j| j.meta.id != send.meta.id);
+                            state.follow.jobs.remove(&send.meta.id);
                             remove_job_files(send.meta.id.clone());
                         }
                     },
                     (Packaged::Failed(why), PackageFor::Printer(send)) => {
                         log!("fab print: packaging failed: {why}");
                         state.print_blocked.set(&send.ticket.printer, Some(why.clone()));
-                        state.follow.jobs.retain(|j| j.meta.id != send.meta.id);
+                        state.follow.jobs.remove(&send.meta.id);
                     }
                     (Packaged::Stopped, PackageFor::Printer(send)) => {
                         log!("fab print: packaging stopped");
                         state.print_blocked.set(&send.ticket.printer, Some("Stopped while it was being prepared: nothing went to the printer.".into()));
-                        state.follow.jobs.retain(|j| j.meta.id != send.meta.id);
+                        state.follow.jobs.remove(&send.meta.id);
                     }
                     (Packaged::Failed(why), PackageFor::File(_)) => state.status = SliceStatus::Failed(why.clone()),
                     _ => {}
@@ -1663,10 +1664,9 @@ impl Printing {
             PrintEvent::JobsRead(saved) => {
                 let (now, wall) = (Cx::time_now(), jobs::wall_now());
                 state.follow.jobs_read = true;
-                let known: Vec<String> = state.follow.jobs.iter().map(|j| j.meta.id.clone()).collect();
-                let read = saved.iter().filter(|(meta, _)| !known.contains(&meta.id)).map(|(meta, saved)| CommittedJob::restored(meta.clone(), saved.clone(), now, wall));
-                state.follow.jobs.extend(read.collect::<Vec<_>>());
-                state.follow.jobs.sort_by(|a, b| b.meta.created.total_cmp(&a.meta.created));
+                let read = saved.iter().filter(|(meta, _)| state.follow.jobs.position(&meta.id).is_none())
+                    .map(|(meta, saved)| CommittedJob::restored(meta.clone(), saved.clone(), now, wall)).collect();
+                state.follow.jobs.merge(read);
                 let read: Vec<String> = saved.iter().map(|(meta, s)| format!("{} {}{}", meta.id, s.state.label(), s.started.map_or(String::new(), |t| format!(" {:.0} s ago", wall - t)))).collect();
                 log!("fab jobs: {} read: {}", saved.len(), read.join(", "));
                 for entry in &self.fleet {
@@ -1679,7 +1679,7 @@ impl Printing {
                 true
             }
             PrintEvent::JobPreview { id, result } => {
-                let Some(job) = state.follow.job_of_mut(id) else { return PrintOutcome::Unchanged };
+                let Some(mut job) = state.follow.job_of_mut(id) else { return PrintOutcome::Unchanged };
                 job.loading = false;
                 match result {
                     Ok(preview) => job.preview = Some(preview.clone()),
@@ -1688,6 +1688,7 @@ impl Printing {
                         job.unreadable = Some(format!("Fab's copy of this job can't be read: {why}."));
                     }
                 }
+                drop(job);
                 fab::print::follow::printer_changed(state, Cx::time_now());
                 return PrintOutcome::JobPreview;
             }
@@ -1707,7 +1708,7 @@ impl Printing {
                     Err(why) => {
                         log!("fab print: queued job {} refused: {why}", meta.name);
                         state.print_blocked.set(&ticket.printer, Some(why));
-                        if let Some(job) = state.follow.job_of_mut(id) { job.state = JobState::Queued; }
+                        if let Some(mut job) = state.follow.job_of_mut(id) { job.state = JobState::Queued; }
                     }
                 }
                 return PrintOutcome::completion(state, &ticket.printer);
@@ -1724,18 +1725,21 @@ impl Printing {
             let saves = unsaved.into_iter().filter_map(|id| state.follow.job_of(&id).filter(|j| j.state != JobState::Preparing).map(|j| (id, j.saved(now, wall)))).collect();
             writer.save(saves);
         }
-        let f = &state.follow;
-        let index = |id: Option<&str>| id.and_then(|id| f.jobs.iter().position(|j| j.meta.id == id));
-        let printing = index(f.job.as_ref().and_then(|j| j.id.as_deref()));
-        let shown = index(f.shown().map(|j| j.meta.id.as_str()));
-        let monitor = f.monitor;
-        for (i, job) in state.follow.jobs.iter_mut().enumerate() {
-            let make = printing == Some(i) || (monitor && shown == Some(i));
-            let keep = make || shown == Some(i);
-            if job.preview.is_some() && !keep {
-                job.preview = None;
+        let f = &mut state.follow;
+        let printing = f.job.as_ref().and_then(|j| j.id.as_deref()).and_then(|id| f.jobs.position(id));
+        // The shown job keeps its preview in every workspace; only Monitor asks for one to be made.
+        let shown = f.shown().and_then(|j| f.jobs.position(&j.meta.id));
+        let make_shown = shown.filter(|i| f.monitor && Some(*i) != printing);
+        // Clearing a preview may swap the last previewed id into its slot. Visit that last id first.
+        for slot in (0..f.jobs.previewed().len()).rev() {
+            let i = f.jobs.position(&f.jobs.previewed()[slot]).unwrap();
+            if Some(i) != printing && Some(i) != shown && f.jobs[i].preview.is_some() {
+                f.jobs.at_mut(i).preview = None;
             }
-            if make && job.preview.is_none() && !job.loading && job.unreadable.is_none() && job.state != JobState::Preparing {
+        }
+        for i in printing.into_iter().chain(make_shown) {
+            let mut job = f.jobs.at_mut(i);
+            if job.preview.is_none() && !job.loading && job.unreadable.is_none() && job.state != JobState::Preparing {
                 job.loading = true;
                 let (id, meta, dir) = (job.meta.id.clone(), job.meta.clone(), jobs::jobs_dir());
                 crate::live_slice::run_shown("fab job preview", move || {
@@ -1768,10 +1772,12 @@ impl Printing {
         log!("fab print: {} goes to the printer link as its send {link_send}", meta.id);
         entry.link.send(fab_printer_link::Command::Print(fab_printer_link::PrintJob { job, trays: meta.trays.clone(), used: meta.used.clone(), options }));
         state.printers.hand_to(&ticket.printer, meta.id.clone(), link_send);
-        if let Some(sent) = state.follow.job_of_mut(&meta.id) {
+        if let Some(i) = state.follow.jobs.position(&meta.id) {
+            let mut sent = state.follow.jobs.at_mut(i);
             sent.state = JobState::Sent;
             sent.restored = false;
             sent.link_send = link_send;
+            drop(sent);
             state.follow.changed(&meta.id);
         }
         Ok(())
@@ -1799,7 +1805,7 @@ impl Printing {
         let attempt = self.next_attempt();
         self.starting.push((id.to_string(), attempt));
         let now = Cx::time_now();
-        if let Some(job) = state.follow.job_of_mut(id) {
+        if let Some(mut job) = state.follow.job_of_mut(id) {
             job.state = JobState::Preparing;
             job.sent_at = now;
         }
@@ -2161,7 +2167,7 @@ impl Printing {
             }
             PrintAction::RemoveJob(id) => {
                 if state.follow.job_of(id).is_some_and(|j| j.state == JobState::Queued) {
-                    state.follow.jobs.retain(|j| j.meta.id != *id);
+                    state.follow.jobs.remove(id);
                     if state.follow.picked.as_ref() == Some(id) { state.follow.picked = None; }
                     remove_job_files(id.clone());
                 }
@@ -2176,9 +2182,9 @@ impl Printing {
                 }
                 if let Some(at) = self.starting.iter().position(|(job, _)| job == id) {
                     self.starting.remove(at);
-                    if let Some(job) = state.follow.job_of_mut(id) { job.state = JobState::Queued; }
-                } else {
-                    state.follow.jobs.retain(|job| job.meta.id != *id || job.state != JobState::Preparing);
+                    if let Some(mut job) = state.follow.job_of_mut(id) { job.state = JobState::Queued; }
+                } else if state.follow.jobs.get(id).is_some_and(|job| job.state == JobState::Preparing) {
+                    state.follow.jobs.remove(id);
                 }
                 state.print_blocked.set(&send.printer, Some("Cancelled: nothing went to the printer.".into()));
                 return false;
@@ -2250,7 +2256,7 @@ impl Printing {
                         if !meta.accepted.is_empty() {
                             log!("fab print: printed anyway: {}", jobs::accepted_line(&meta.accepted));
                         }
-                        state.follow.jobs.insert(0, CommittedJob { meta: meta.clone(), preview: Some(sliced.preview.clone()), sent_at: Cx::time_now(), ..Default::default() });
+                        state.follow.jobs.insert_newest(CommittedJob { meta: meta.clone(), preview: Some(sliced.preview.clone()), sent_at: Cx::time_now(), ..Default::default() });
                         state.follow.picked = None;
                         state.follow.closed = false;
                         state.follow.on = true;
@@ -5765,7 +5771,7 @@ mod tests {
         state.follow.jobs.push(CommittedJob { meta, ..Default::default() });
         // Deliver two UI events before the writer takes its first wake.
         for stage in [JobState::Sent, JobState::Finished] {
-            state.follow.jobs[0].state = stage;
+            state.follow.jobs.at_mut(0).state = stage;
             state.follow.changed(&id);
             printing.sync_jobs(&mut state);
         }
@@ -5993,7 +5999,7 @@ mod tests {
             if let Event::Actions(actions) = event {
                 for action in actions {
                     if let Some(event @ (PrintEvent::Sliced { .. } | PrintEvent::Packaged { .. } |
-                        PrintEvent::JobChecked { .. } | PrintEvent::JobFilesRemoved(_))) = action.downcast_ref::<PrintEvent>() {
+                        PrintEvent::JobChecked { .. } | PrintEvent::JobFilesRemoved(_) | PrintEvent::JobPreview { .. })) = action.downcast_ref::<PrintEvent>() {
                         tx.send(event.clone()).unwrap();
                     }
                 }
@@ -6115,6 +6121,29 @@ mod tests {
         assert_eq!(state.links.picked, a, "the late startup restore must pick A");
         assert_eq!(app.printing.event(state, &answer), PrintOutcome::Unchanged, "a late startup restore must discard the previous target's slice");
         assert!(app.printing.reask.is_some(), "a late startup restore must keep the interrupted slice request");
+
+        // Every event runs sync_jobs: the shown job keeps its loaded preview in every workspace,
+        // and only Monitor starts a preview load.
+        let held = |app: &crate::App, id: &str| app.state.print.follow.job_of(id).and_then(|j| j.preview.clone());
+        app.state.print.follow.picked = Some(meta.id.clone());
+        app.printing.sync_jobs(&mut app.state.print);
+        assert!(app.state.print.follow.monitor && held(&app, &meta.id).is_some_and(|p| Arc::ptr_eq(&p, &preview)), "Monitor must keep the shown job's loaded preview");
+        app.state.apply_core(&fab::ShellAction::SetWorkspace(fab::api::Workspace::Design));
+        app.printing.sync_jobs(&mut app.state.print);
+        assert!(held(&app, &meta.id).is_some_and(|p| Arc::ptr_eq(&p, &preview)), "the shown job must keep its loaded preview after leaving Monitor");
+        let unloaded = Arc::new(JobMeta { id: JobMeta::new_id("unloaded", jobs::wall_now()), printer: a.id(), virtual_printer: true, ..Default::default() });
+        app.state.print.follow.jobs.push(CommittedJob { meta: unloaded.clone(), state: JobState::Finished, ..Default::default() });
+        app.state.print.follow.picked = Some(unloaded.id.clone());
+        app.printing.sync_jobs(&mut app.state.print);
+        assert!(app.state.print.follow.job_of(&unloaded.id).is_some_and(|j| !j.loading && j.preview.is_none()), "outside Monitor no preview load may start");
+        assert!(held(&app, &meta.id).is_none(), "a job neither shown nor printing must drop its preview");
+        app.state.apply_core(&fab::ShellAction::SetWorkspace(fab::api::Workspace::Monitor));
+        app.printing.sync_jobs(&mut app.state.print);
+        assert!(app.state.print.follow.job_of(&unloaded.id).is_some_and(|j| j.loading), "Monitor must start the shown job's preview load");
+        // This job has no package: the load ends unreadable, with nothing left loading.
+        let answer = fleet.next(|ev| matches!(ev, PrintEvent::JobPreview { id, .. } if *id == unloaded.id));
+        assert_eq!(app.printing.event(&mut app.state.print, &answer), PrintOutcome::JobPreview, "the load's answer must reach its job");
+        assert!(app.state.print.follow.job_of(&unloaded.id).is_some_and(|j| !j.loading && j.unreadable.is_some()), "a missing package must end the load as unreadable");
     }
 
     #[test]

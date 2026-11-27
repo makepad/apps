@@ -1678,7 +1678,13 @@ pub fn input_for(plate_id: u64, setup: &CheckSetup, plate: Arc<Plate>, machine: 
     // Non-planar tops plan with the installed head, else the placeholder: they slice and
     // preview either way, and the print check refuses them until a measured head is installed.
     let np_head = Some(Arc::new(crate::head::boxes(&crate::head::for_slicing())));
-    LiveInput { plate_id, settings_id: setup.id_for(&plate), setup: Arc::new(move |kept| resolve.job_setup_of(&p, &m, kept)), plate, paint: Arc::new(Vec::new()), frames, machine, np_head, pieces: None }
+    LiveInput { plate_id, settings_id: setup.id_for(&plate), setup: Arc::new(move |kept| resolve.job_setup_of(&p, &m, kept)), plate, overlaps: None, paint: Arc::new(Vec::new()), frames, machine, np_head, pieces: None }
+}
+
+/// `input` with `ev`'s overlap issues ([`Evaluated::overlaps`]), bound to `ev`'s own
+/// plate id: an input built for an edit of it carries another id and checks its own.
+pub fn with_overlaps_of(input: LiveInput, ev: &Evaluated) -> LiveInput {
+    input.with_overlaps(ev.overlaps.clone(), plate_id(ev))
 }
 
 /// A model part's field as the slicer's, in the part's frame (its mesh before the plate
@@ -1735,7 +1741,9 @@ pub(super) fn send_live_plate(ev: &Arc<Evaluated>, setup: CheckSetup) -> Result<
     let inserts = ev.plate.excluded.iter().enumerate().filter_map(|(i, p)| p.insert.as_ref().map(|_| i)).collect();
     drop(hub().insert_plate.set(Arc::new(InsertPlate { id, evaluated: ev.clone(), inserts })));
     let ev = ev.clone();
-    hub().engine.set_input_with(id, settings, parts, Arc::new(move || input_for(plate_id(&ev), &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields))));
+    hub().engine.set_input_with(id, settings, parts, Arc::new(move || {
+        with_overlaps_of(input_for(id, &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields)), &ev)
+    }));
     Ok(())
 }
 
@@ -2161,7 +2169,7 @@ impl AiSlices {
 impl fab_ai::supports::SliceSource for AiSlices {
     fn input(&self, ev: &Evaluated) -> Result<(LiveInput, String), String> {
         if let Some(why) = self.setup.plate_waits(ev) { return Err(why.into()); }
-        let input = input_for(plate_id(ev), &self.setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields));
+        let input = with_overlaps_of(input_for(plate_id(ev), &self.setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields)), ev);
         let name = format!("the app's print setup: {} / {}", self.setup.calibration_names().0, self.setup.process());
         Ok((input, name))
     }
@@ -3436,7 +3444,8 @@ pub(crate) fn cpu_engine() -> (LiveEngine, std::sync::mpsc::Receiver<LiveEvent>)
 #[cfg(test)]
 pub(crate) fn sliced(ev: &Evaluated) -> Arc<makepad_fab_slice::live::PlatePaths> {
     let (engine, rx) = cpu_engine();
-    engine.set_input(input_for(plate_id(ev), &CheckSetup::fab_defaults(), Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields)));
+    let input = input_for(plate_id(ev), &CheckSetup::fab_defaults(), Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields));
+    engine.set_input(with_overlaps_of(input, ev));
     rx.iter().find_map(|e| match e {
         LiveEvent::Toolpaths { toolpaths, .. } => Some(toolpaths),
         LiveEvent::Failed { error, .. } => panic!("the plate does not slice: {error}"),
@@ -4152,7 +4161,9 @@ mod tests {
             let setup = setup(&ev);
             let make: makepad_fab_slice::live::MakeInput = {
                 let (ev, setup) = (ev.clone(), setup.clone());
-                Arc::new(move || input_for(plate_id(&ev), &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields)))
+                Arc::new(move || {
+                    with_overlaps_of(input_for(plate_id(&ev), &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields)), &ev)
+                })
             };
             let input = SliceInput { plate_id: plate_id(&ev), settings_id: setup.id_for(&ev.plate), parts: ev.plate.parts.len(), make };
             let job = PrintJob { gen: 0, settings: fab::print::PrintSettings::default(), colours: vec![[0.8; 4]], model_colours: vec![[0.8; 4]], shared_tools: Vec::new(), machine: ev.machine.clone(), name: "lost".into(), objects: Arc::from(["block".to_string()]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };

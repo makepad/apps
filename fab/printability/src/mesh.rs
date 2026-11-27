@@ -1,7 +1,7 @@
-use crate::{Footprint, Issue, Materials, ObjectStats, Report, Severity};
+use crate::{overlaps, Footprint, Issue, Materials, ObjectStats, Overlaps, Report, Severity};
 use fab_plate::{machine::{self, Machine}, Bounds, Part, PartMesh, Plate};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use makepad_fab_slicer::{
     geom::{ExPolygon, Pt, orient},
     grid::SegGrid,
@@ -146,15 +146,25 @@ pub type PartField<'a> = &'a (dyn Fn(f64, f64, f64) -> f64 + Sync);
 /// `stop` is asked between the steps of a part's checks and every [`STOP_EVERY`] facets or
 /// vertices within one: once it is true the checks end with None, telling nothing they found.
 pub fn analyse_plate_with<'f>(machine: &Machine, plate: &Plate, materials: &Materials, field: &dyn Fn(usize) -> Option<PartField<'f>>, stop: &dyn Fn() -> bool) -> Option<Report> {
+    analyse_plate_known(machine, plate, materials, field, None, stop).map(|(report, _)| report)
+}
+
+/// [`analyse_plate_with`] with reusable overlap issues. The caller vouches that
+/// `known` is from these same parts, unmoved, with the same exact surfaces where supplied.
+pub fn analyse_plate_known<'f>(machine: &Machine, plate: &Plate, materials: &Materials, field: &dyn Fn(usize) -> Option<PartField<'f>>, known: Option<&Arc<Overlaps>>, stop: &dyn Fn() -> bool) -> Option<(Report, Arc<Overlaps>)> {
     let covers = Covers::of(plate, field);
     let parts: Vec<PartAnalysis> = plate.parts.iter().enumerate().map(|(i, p)| {
         let covered = |q: [f64; 3]| covers.covered(i, q);
         analyse_part_with(machine, p, materials, field(i), covers.grouped(i).then_some(&covered as &dyn Fn([f64; 3]) -> bool), stop)
     }).collect::<Option<_>>()?;
     let mut report = combine_plate(machine, plate, materials, parts.iter());
-    report.issues.extend(crate::overlap::overlap_issues(plate, field, stop)?);
+    let overlaps = match known.filter(|o| o.judged_alike(plate, field)) {
+        Some(known) => Arc::clone(known),
+        None => Arc::new(overlaps(plate, field, stop)?),
+    };
+    report.issues.extend(overlaps.issues.iter().cloned());
     report.sort();
-    Some(report)
+    Some((report, overlaps))
 }
 
 /// How far (mm) inside a part's exact surface a point lies to count as inside it.

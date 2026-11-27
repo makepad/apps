@@ -316,6 +316,18 @@ pub enum SliceStatus {
     Failed(String),
 }
 
+/// The state of the plate's G-code export.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExportStatus {
+    #[default]
+    Idle,
+    /// Waiting for a slice to settle, or packaging and writing the file.
+    Exporting,
+    Written(std::path::PathBuf),
+    /// The local reason packaging or writing the file failed.
+    Failed(String),
+}
+
 /// One layer of the preview, a stretch of the print's time on it.
 #[derive(Clone, Copy, Debug)]
 pub struct PreviewLayer {
@@ -1226,8 +1238,8 @@ pub struct PrintState {
     pub streaming: bool,
     /// The plate's contours as edited, while its toolpaths are on their way.
     pub live_contours: Option<LiveContours>,
-    /// Where the last export went.
-    pub exported: Option<std::path::PathBuf>,
+    /// Outcome of the plate's last G-code export.
+    pub export: ExportStatus,
     /// Bumped on every change the viewport must redraw for.
     pub revision: u64,
     pub printers: Printers,
@@ -1593,7 +1605,7 @@ impl PrintState {
         self.status = shown.status;
         self.unprinted = shown.unprinted;
         self.print_check = shown.print_check;
-        self.exported = None;
+        self.export = ExportStatus::Idle;
         self.streamed = None;
         self.stale = false;
         self.stale_parts = None;

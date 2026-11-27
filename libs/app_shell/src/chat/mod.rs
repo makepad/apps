@@ -100,7 +100,8 @@ pub enum ChatOut {
 }
 
 /// What became of a line sent with a receipt ([`ChatOutbox::say_tracked`]). Every receipt hears
-/// `Queued` at most once, then ends in exactly one of `Started`, `Cancelled` or `Refused`.
+/// `Queued` at most once, then either ends in `Cancelled` or `Refused`, or reaches `Started(turn)`
+/// (after which it may still hear `Stopped` or `Failed` if the turn is cut short before finishing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatSaid {
     /// It waits behind the turn that runs.
@@ -110,6 +111,10 @@ pub enum ChatSaid {
     Started(u64),
     /// A stop dropped it before the model got it.
     Cancelled,
+    /// The person stopped the running turn (Stop, Escape, New chat, or model swap) after it started.
+    Stopped,
+    /// The running turn ended on a model error after it started.
+    Failed,
     /// It was not sent, and why.
     Refused(&'static str),
 }
@@ -222,6 +227,9 @@ pub struct ChatDock {
     log_read: usize,
     /// Lines sent with a receipt that have not started or been dropped yet.
     tracked: Vec<Tracked>,
+    /// The tracked line that is running, `(line id, receipt)`, until it stops or fails or the next
+    /// turn starts.
+    active_tracked: Option<(u64, u64)>,
 }
 
 /// A line sent with a receipt, until it starts or is dropped.
@@ -294,17 +302,33 @@ impl ChatDock {
         let mut heard = Vec::new();
         let mut started = false;
         for fate in &log[self.log_read..] {
-            let (line, said) = match *fate {
+            match *fate {
                 LineFate::Started(line) => {
                     self.turn += 1;
                     started = true;
+                    self.active_tracked = None;
                     heard.push(Heard::Turn(self.turn));
-                    (line, ChatSaid::Started(self.turn))
+                    if let Some(at) = self.tracked.iter().position(|t| t.line == line) {
+                        let receipt = self.tracked.remove(at).receipt;
+                        self.active_tracked = Some((line, receipt));
+                        heard.push(Heard::Said(receipt, ChatSaid::Started(self.turn)));
+                    }
                 }
-                LineFate::Dropped(line) => (line, ChatSaid::Cancelled),
-            };
-            if let Some(at) = self.tracked.iter().position(|t| t.line == line) {
-                heard.push(Heard::Said(self.tracked.remove(at).receipt, said));
+                LineFate::Dropped(line) => {
+                    if let Some(at) = self.tracked.iter().position(|t| t.line == line) {
+                        heard.push(Heard::Said(self.tracked.remove(at).receipt, ChatSaid::Cancelled));
+                    }
+                }
+                LineFate::Stopped(line) => {
+                    if let Some((_, receipt)) = self.active_tracked.take_if(|(active, _)| *active == line) {
+                        heard.push(Heard::Said(receipt, ChatSaid::Stopped));
+                    }
+                }
+                LineFate::Failed(line) => {
+                    if let Some((_, receipt)) = self.active_tracked.take_if(|(active, _)| *active == line) {
+                        heard.push(Heard::Said(receipt, ChatSaid::Failed));
+                    }
+                }
             }
         }
         self.log_read = log.len();
@@ -1093,9 +1117,39 @@ mod tests {
         let line = core.send_exact("draft while idle");
         host.dock.tracked.push(Tracked { line, receipt: 43, queued: false });
         pump(&mut host, &mut core, &mut cx, 1.3);
-        assert_eq!(host.said[2..], [(42, ChatSaid::Queued), (42, ChatSaid::Cancelled), (43, ChatSaid::Started(5))],
-            "a stop cancels the waiting tracked line; one sent while idle starts at once");
+        assert_eq!(host.said[2..], [(42, ChatSaid::Queued), (41, ChatSaid::Stopped), (42, ChatSaid::Cancelled), (43, ChatSaid::Started(5))],
+            "a stop ends the running tracked line, cancels the waiting one; one sent while idle starts at once");
         assert!(host.dock.tracked.is_empty(), "every receipt ended");
+
+        core.clear(1.4);
+        pump(&mut host, &mut core, &mut cx, 1.5);
+        assert_eq!(host.said[6..], [(43, ChatSaid::Stopped)], "New chat with no tool in flight stops the running tracked line");
+        assert_eq!(host.dock.active_tracked, None, "no tracked line runs after the clear");
+
+        let line = core.send_exact("draft over a swap");
+        host.dock.tracked.push(Tracked { line, receipt: 44, queued: false });
+        pump(&mut host, &mut core, &mut cx, 1.6);
+        core.set_model(Box::new(Scripted(out.clone())));
+        pump(&mut host, &mut core, &mut cx, 1.7);
+        assert_eq!(host.said[7..], [(44, ChatSaid::Started(6)), (44, ChatSaid::Stopped)], "swapping the model stops the running tracked line");
+
+        let line = core.send_exact("draft that fails");
+        host.dock.tracked.push(Tracked { line, receipt: 45, queued: false });
+        pump(&mut host, &mut core, &mut cx, 1.8);
+        let line = core.send_exact("draft behind the failure");
+        host.dock.tracked.push(Tracked { line, receipt: 46, queued: false });
+        pump(&mut host, &mut core, &mut cx, 1.9);
+        out.lock().unwrap().push(ModelEvent::Error("overflow".into()));
+        pump(&mut host, &mut core, &mut cx, 2.0);
+        assert_eq!(host.said[9..], [(45, ChatSaid::Started(7)), (46, ChatSaid::Queued), (45, ChatSaid::Failed), (46, ChatSaid::Started(8))],
+            "a failure ends the running tracked line, then the queued one starts");
+        assert_eq!(host.turns, [1, 2, 3, 4, 5, 6, 7, 8], "the next turn starts after the failure");
+        out.lock().unwrap().push(ModelEvent::TurnDone { tool_calls: 0 });
+        pump(&mut host, &mut core, &mut cx, 2.1);
+        let heard = host.said.len();
+        core.cancel(2.2);
+        pump(&mut host, &mut core, &mut cx, 2.3);
+        assert_eq!(host.said.len(), heard, "a stop while idle tells no receipt anything");
     }
 
     /// What a page asks goes to the dock in order, and the page's outbox is

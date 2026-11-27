@@ -21,6 +21,7 @@ pub struct Draft {
     model_secs: u64,
     calls: HashMap<u64, bool>, // outstanding call id -> elec.step.propose
     cancelled: bool,
+    failed: bool,
     refusal: Option<String>,
     matched: Option<ProposalId>,
     seen: Weak<Vec<Arc<ProposalView>>>,
@@ -31,7 +32,7 @@ impl Draft {
     pub fn new(receipt: u64) -> Self {
         Self {
             receipt, turn: None, ended: false, status: Status::Thinking, model_secs: 0,
-            calls: HashMap::new(), cancelled: false, refusal: None, matched: None, seen: Weak::new(),
+            calls: HashMap::new(), cancelled: false, failed: false, refusal: None, matched: None, seen: Weak::new(),
             view: Some(DraftView { text: "Sent to the AI".into(), review: None, done: false }),
         }
     }
@@ -44,21 +45,28 @@ impl Draft {
     }
 
     pub fn said(&mut self, said: ChatSaid) {
-        if self.turn.is_some() || self.ended { return }
+        if self.ended { return }
         match said {
-            ChatSaid::Queued => self.show("Waiting for the AI to finish the current request".into(), false),
-            ChatSaid::Started(turn) => {
+            ChatSaid::Queued if self.turn.is_none() => self.show("Waiting for the AI to finish the current request".into(), false),
+            ChatSaid::Started(turn) if self.turn.is_none() => {
                 self.turn = Some(turn);
                 self.show("Thinking".into(), false);
             }
-            ChatSaid::Refused(reason) => {
+            ChatSaid::Refused(reason) if self.turn.is_none() => {
                 self.ended = true;
                 self.show(format!("Not sent: {reason}"), true);
             }
-            ChatSaid::Cancelled => {
+            ChatSaid::Cancelled if self.turn.is_none() => {
                 self.ended = true;
                 self.show("Cancelled".into(), true);
             }
+            ChatSaid::Stopped if self.turn.is_some() => {
+                self.cancelled = true;
+                self.end();
+            }
+            // The status that follows carries the error text; `end` falls back to this flag.
+            ChatSaid::Failed if self.turn.is_some() => self.failed = true,
+            _ => {}
         }
     }
 
@@ -87,6 +95,7 @@ impl Draft {
         if self.matched.is_some() { return }
         let text = if self.cancelled { "Cancelled".into() }
             else if let Status::Error(e) = &self.status { format!("The AI stopped: {e}") }
+            else if self.failed { "The AI stopped with an error".into() }
             else if let Some(e) = &self.refusal { format!("Refused: {e}") }
             else { "Finished without a proposal".into() };
         self.show(text, true);
@@ -232,5 +241,27 @@ mod tests {
             draft.status(&if error { Status::Error("offline".into()) } else { Status::Idle }, 0);
             shows(&draft, text, None, true);
         }
+
+        let mut draft = started();
+        draft.said(ChatSaid::Stopped);
+        draft.status(&Status::Idle, 0);
+        shows(&draft, "Cancelled", None, true);
+
+        let mut draft = started();
+        draft.proposals(&[row(5, 3, ProposalState::Checking)]);
+        draft.said(ChatSaid::Stopped);
+        shows(&draft, "Checking the proposal", None, false);
+        draft.proposals(&[row(5, 3, ProposalState::Ready)]);
+        shows(&draft, "Ready: review it in the strip", Some(ProposalId(5)), true);
+
+        let mut draft = started();
+        draft.said(ChatSaid::Failed);
+        draft.status(&Status::Error("context full".into()), 0);
+        shows(&draft, "The AI stopped: context full", None, true);
+
+        let mut draft = started();
+        draft.said(ChatSaid::Failed);
+        draft.turn_started(4);
+        shows(&draft, "The AI stopped with an error", None, true);
     }
 }

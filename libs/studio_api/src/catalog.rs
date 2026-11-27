@@ -679,6 +679,37 @@ pub static TOOLS: &[ToolSpec] = &[
             "running":{"type":"boolean","description":"True while work remains queued or running in the batch."}
         },"required":["batch_id","cancelled","running"]}"#),
 
+    request("vj_show_start", Assets, false, false, "Stage VJ show", Layout {
+        title: "Start VJ Show", confirm: "Start Show", order: &[("theme", "Theme"), ("style", "Style"),
+            ("energy", "Energy"), ("duration", "Clip length (s)"), ("model", "Video model")], hide: &[],
+    }, "Start a continuous, beat-driven VJ show. Stage generates themed clips on the LAN video nodes and mixes them until stopped. Starting a show replaces the previous show.",
+        r#"{"type":"object","properties":{
+            "theme":{"type":"string","minLength":1,"description":"Subject of the show."},
+            "style":{"type":"string","description":"Visual style for generated clips."},
+            "energy":{"type":"string","enum":["auto","calm","groove","intense","wild"],"description":"Mixing energy. Auto follows the music."},
+            "cut_rate":{"type":"string","enum":["auto","slow","fast"],"description":"Cut cadence relative to the energy setting."},
+            "fx_intensity":{"type":"number","minimum":0,"maximum":1,"description":"Effect intensity (default 0.75)."},
+            "duration":{"type":"number","minimum":2,"maximum":10,"description":"Generated clip length in seconds (default 3)."},
+            "model":{"type":"string","description":"Video model. Empty or auto uses any installed video model."},
+            "include_existing":{"type":"boolean","description":"Use published library clips immediately during warmup."}
+        },"required":["theme"]}"#, open_out!()),
+    tool("vj_show_steer", Assets, false, false, "Stage VJ show",
+        "Change the running show's direction, pause or resume automation, or hand manual controls back to the show.",
+        r#"{"type":"object","properties":{
+            "theme":{"type":"string","minLength":1,"description":"New subject for future clips."},
+            "style":{"type":"string","description":"New visual style."},
+            "energy":{"type":"string","enum":["auto","calm","groove","intense","wild"],"description":"Mixing energy."},
+            "cut_rate":{"type":"string","enum":["auto","slow","fast"],"description":"Cut cadence."},
+            "fx_intensity":{"type":"number","minimum":0,"maximum":1,"description":"Effect intensity."},
+            "paused":{"type":"boolean","description":"Pause new generation and cuts, or resume them."},
+            "reclaim_manual":{"type":"boolean","description":"Return fader and deck ownership to the show."},
+            "hard_reset":{"type":"boolean","description":"On a theme or style change, cancel generation still running for the old theme."}
+        }}"#, open_out!()),
+    tool("vj_show_stop", Assets, false, false, "Stage VJ show",
+        "Stop the automated show and its unfinished jobs. Published clips stay in the library.", no_args!(), open_out!()),
+    tool("vj_show_status", Assets, false, false, "Stage VJ show",
+        "Read the show's clock, generation progress, manual holds and recent beat-aligned transitions.", no_args!(), open_out!()),
+
     // ------------------------------------------------------------- App runs
     tool("list_apps", AppRuns, false, false, "shared app registry (libs/app_registry)",
         "The menu-visible registry apps offered by DECK's Add app slide drop-down, in the same order: id, display label, package and whether it is built here. A live slide only needs the id: add_slide with kind app and app set to that id, or App{app: \"<id>\"} in source. Size defaults to 900 x 600 points, audio to false; args and env are optional. A missing binary builds through the shared registry launcher with progress on the slide and its previews, then launches automatically.",

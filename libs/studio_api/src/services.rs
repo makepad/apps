@@ -79,7 +79,7 @@ The storyboard is the plan the cut is made from. Before writing a Splash documen
         with: &[],
         with_prefix: &["cut_panel_"],
         without: DECK_TOOLS,
-        without_prefix: &["gen_", "lights_", "vj_video_"],
+        without_prefix: &["gen_", "lights_", "vj_video_", "vj_show_"],
     },
     Target {
         id: MOTION,
@@ -151,10 +151,11 @@ Reuse what the library already has (search_library) instead of generating it twi
         brief: "Stage's VJ page: the video decks and the effects that run on them, and the show palette, the four colours (ground, primary, secondary, tertiary) every show-following effect draws with. \
 vj_palette_set picks the palette and what it follows (the person gets a settings card first); vj_palette_animate sets the palette animator's loop of colour keyframes. \
 list_effects and read_effect show the effects and transitions that exist; write_effect authors one (read a similar one first, check it with effect_strip). Reuse library clips (search_library, import_media) instead of making them twice. \
+For a themed VJ show, call vj_show_start. Stage continuously generates clips and mixes them on the beat. Use vj_show_steer to change direction, vj_show_status for progress and vj_show_stop to end it. \
 To generate new video clips, call vj_video_generate: it opens one settings card for a single clip or a batch and publishes each finished clip straight into the VJ library. Call vj_video_status to inspect a batch or see which video models and hub nodes are ready, and vj_video_cancel to stop one clip or the whole batch.",
         families: &[Family::Effects, Family::Session],
         with: LIBRARY,
-        with_prefix: &["vj_video_"],
+        with_prefix: &["vj_video_", "vj_show_"],
         without: &[],
         without_prefix: &[],
     },
@@ -316,6 +317,10 @@ mod tests {
             ("vj_video_generate", Risk::Request, true),
             ("vj_video_status", Risk::Read, false),
             ("vj_video_cancel", Risk::Act, false),
+            ("vj_show_start", Risk::Request, true),
+            ("vj_show_steer", Risk::Read, false),
+            ("vj_show_stop", Risk::Read, false),
+            ("vj_show_status", Risk::Read, false),
         ] {
             let tool = manifest.tool(name).unwrap_or_else(|| panic!("VJ is missing {name}"));
             assert_eq!((tool.risk, tool.layout.is_some()), (risk, has_layout), "{name}");
@@ -324,6 +329,7 @@ mod tests {
         for other in TARGETS.iter().filter(|t| t.id != VJ) {
             let manifest = other.manifest(TOOLS).unwrap();
             assert!(manifest.tools.iter().all(|tool| !tool.name.starts_with("vj_video_")), "{} offers VJ video tools", other.id);
+            assert!(manifest.tools.iter().all(|tool| !tool.name.starts_with("vj_show_")), "{} offers VJ show tools", other.id);
         }
     }
 

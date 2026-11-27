@@ -79,7 +79,7 @@ The storyboard is the plan the cut is made from. Before writing a Splash documen
         with: &[],
         with_prefix: &["cut_panel_"],
         without: DECK_TOOLS,
-        without_prefix: &["gen_", "lights_"],
+        without_prefix: &["gen_", "lights_", "vj_video_"],
     },
     Target {
         id: MOTION,
@@ -154,7 +154,7 @@ list_effects and read_effect show the effects and transitions that exist; write_
 To make new clips: gen_presets lists what can be made; gen_run makes a clip (the video presets) and publishes it into the library; gen_job follows a run; import_media puts a clip on a deck.",
         families: &[Family::Effects, Family::Session],
         with: LIBRARY,
-        with_prefix: &["gen_"],
+        with_prefix: &["gen_", "vj_video_"],
         without: &[],
         without_prefix: &[],
     },
@@ -306,6 +306,24 @@ mod tests {
             let manifest = target.manifest(TOOLS.iter()).unwrap_or_else(|error| panic!("{}: {error}", target.id));
             assert!(!manifest.tools.is_empty(), "{}", target.id);
             assert!(manifest.tools.len() <= MAX_TOOLS && manifest.tools.len() < TOOLS.len() * 2 / 3, "{}: {} of {} tools", target.id, manifest.tools.len(), TOOLS.len());
+        }
+    }
+
+    #[test]
+    fn vj_service_manifest_exposes_vj_video_tools_and_flow_gen() {
+        let manifest = target(VJ).unwrap().manifest(TOOLS).unwrap();
+        for (name, risk, has_layout) in [
+            ("gen_run", Risk::Request, true),
+            ("vj_video_generate", Risk::Request, true),
+            ("vj_video_status", Risk::Read, false),
+            ("vj_video_cancel", Risk::Act, false),
+        ] {
+            let tool = manifest.tool(name).unwrap_or_else(|| panic!("VJ is missing {name}"));
+            assert_eq!((tool.risk, tool.layout.is_some()), (risk, has_layout), "{name}");
+        }
+        for other in TARGETS.iter().filter(|t| t.id != VJ) {
+            let manifest = other.manifest(TOOLS).unwrap();
+            assert!(manifest.tools.iter().all(|tool| !tool.name.starts_with("vj_video_")), "{} offers VJ video tools", other.id);
         }
     }
 

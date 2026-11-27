@@ -693,7 +693,7 @@ pub static TOOLS: &[ToolSpec] = &[
             "model":{"type":"string","description":"Video model. Empty or auto uses any installed video model."},
             "include_existing":{"type":"boolean","description":"Use published library clips immediately during warmup."}
         },"required":["theme"]}"#, open_out!()),
-    tool("vj_show_steer", Assets, false, false, "Stage VJ show",
+    tool("vj_show_steer", Assets, true, false, "Stage VJ show",
         "Change the running show's direction, pause or resume automation, or hand manual controls back to the show.",
         r#"{"type":"object","properties":{
             "theme":{"type":"string","minLength":1,"description":"New subject for future clips."},
@@ -705,10 +705,12 @@ pub static TOOLS: &[ToolSpec] = &[
             "reclaim_manual":{"type":"boolean","description":"Return fader and deck ownership to the show."},
             "hard_reset":{"type":"boolean","description":"On a theme or style change, cancel generation still running for the old theme."}
         }}"#, open_out!()),
-    tool("vj_show_stop", Assets, false, false, "Stage VJ show",
+    tool("vj_show_stop", Assets, true, false, "Stage VJ show",
         "Stop the automated show and its unfinished jobs. Published clips stay in the library.", no_args!(), open_out!()),
     tool("vj_show_status", Assets, false, false, "Stage VJ show",
-        "Read the show's clock, generation progress, manual holds and recent beat-aligned transitions.", no_args!(), open_out!()),
+        "Read the show's clock, generation progress, manual holds, newest event sequence (`last_event_seq`) and recent beat-aligned transitions. Omit `since_seq` for the latest 16 events; pass `last_event_seq` to poll only newer events, or `0` for all retained events.",
+        r#"{"type":"object","properties":{"since_seq":{"type":"integer","minimum":0,"description":"Return only events with seq > since_seq. Omit for the latest 16 events; pass 0 for all retained events."}}}"#,
+        open_out!()),
 
     // ------------------------------------------------------------- App runs
     tool("list_apps", AppRuns, false, false, "shared app registry (libs/app_registry)",

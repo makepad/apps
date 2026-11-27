@@ -318,8 +318,8 @@ mod tests {
             ("vj_video_status", Risk::Read, false),
             ("vj_video_cancel", Risk::Act, false),
             ("vj_show_start", Risk::Request, true),
-            ("vj_show_steer", Risk::Read, false),
-            ("vj_show_stop", Risk::Read, false),
+            ("vj_show_steer", Risk::Act, false),
+            ("vj_show_stop", Risk::Act, false),
             ("vj_show_status", Risk::Read, false),
         ] {
             let tool = manifest.tool(name).unwrap_or_else(|| panic!("VJ is missing {name}"));

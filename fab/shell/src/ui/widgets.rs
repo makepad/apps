@@ -1670,12 +1670,12 @@ pub(crate) fn section_reorder(cx: &mut Cx, event: &Event, key: LiveId, sections:
             let mut shown: Vec<(LiveId, Rect, Option<Area>)> = Vec::new();
             for (id, section, slot) in sections {
                 if !section.visible() { continue; }
-                let hdr = section.widget(cx, ids!(hdr)).area();
+                let hdr = section.as_prop_section().header().widget(cx, ids!(hdr)).area();
                 let rect = slot.area().rect(cx);
                 if !hdr.is_valid(cx) || rect.size.y <= 0.0 { continue; }
                 let h = hdr.rect(cx);
                 let zone = Rect { pos: dvec2(h.pos.x + h.size.x - GRIP_ZONE, h.pos.y), size: dvec2(GRIP_ZONE, h.size.y) };
-                let on = section.widget(cx, ids!(hdr.grip)).visible() && zone.contains(e.abs);
+                let on = section.as_prop_section().header().widget(cx, ids!(hdr.grip)).visible() && zone.contains(e.abs);
                 shown.push((*id, rect, on.then_some(hdr)));
             }
             shown.sort_by(|a, b| a.1.pos.y.total_cmp(&b.1.pos.y));
@@ -1814,7 +1814,7 @@ pub(crate) fn section_headers<'a>(cx: &mut Cx, event: &Event, sections: impl Int
     let mut heads: Vec<(WidgetRef, Rect)> = all
         .iter()
         .filter_map(|section| {
-            let area = section.widget(cx, ids!(hdr)).area();
+            let area = section.as_prop_section().header().widget(cx, ids!(hdr)).area();
             area.is_valid(cx).then(|| (section.clone(), area.rect(cx)))
         })
         .collect();
@@ -1855,7 +1855,7 @@ pub(crate) fn section_headers<'a>(cx: &mut Cx, event: &Event, sections: impl Int
     let hot = under.map(|h| heads[h].0.widget_uid());
     for section in &all {
         let want = hot == Some(section.widget_uid());
-        let mut title = section.widget(cx, ids!(hdr.title));
+        let mut title = section.as_prop_section().header().widget(cx, ids!(hdr.title));
         let uid = title.widget_uid();
         let lit = cx.global::<Headers>().lit.contains(&uid);
         if want == lit { continue; }
@@ -1936,7 +1936,7 @@ fn filter_tree(cx: &mut Cx, w: &WidgetRef, words: &[String], whole: bool, was: &
     w.children(&mut |id, c| children.push((id, c)));
     if w.borrow::<PropSection>().is_some() {
         if !shown(w) { return false; }
-        let title = w.widget(cx, ids!(hdr.title)).text();
+        let title = w.as_prop_section().header().widget(cx, ids!(hdr.title)).text();
         let whole = whole || holds(&title);
         let mut any = false;
         for (_, c) in &children {

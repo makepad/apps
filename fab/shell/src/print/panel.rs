@@ -1353,7 +1353,7 @@ impl FabPrinterPanel {
         self.edit_owner.capture(PrinterScope::Target, p);
         self.layout = links.layout;
         let label = if links.title.is_empty() { p.target_printer().map(|p| p.name.as_str()) } else { Some(links.title.as_str()) };
-        self.view.label(cx, ids!(body.active.hdr.title)).set_text(cx, label.unwrap_or(""));
+        self.view.prop_section(cx, ids!(body.active)).header().label(cx, ids!(hdr.title)).set_text(cx, label.unwrap_or(""));
         self.can_switch_mode = matches!(links.picked, PrinterChoice::Real(_)) && p.resin.is_none()
             && (p.target_printer().is_some() || links.disconnected);
         let modes = self.view.view(cx, ids!(body.active.modes));
@@ -1643,7 +1643,7 @@ impl FabPrinterPanel {
         active.set_visible(cx, in_use && self.active_shows(p));
         let Some(id) = p.links.picked.id() else { return };
         let title = p.links.choices.iter().find(|(c, _)| *c == p.links.picked).map(|(_, t)| t.clone()).unwrap_or_default();
-        active.label(cx, ids!(hdr.title)).set_text(cx, &title);
+        active.as_prop_section().header().label(cx, ids!(hdr.title)).set_text(cx, &title);
         let of = JobsOf::Printer(id);
         let (count, printing) = jobs_count(p, &of);
         let (dot, text) = match count {
@@ -1739,7 +1739,7 @@ impl FabPrinterPanel {
         };
         card.set_visible(cx, shown.is_some());
         active.set_visible(cx, true);
-        active.label(cx, ids!(hdr.title)).set_text(cx, shown.map_or("Resin printer", |name| job.map_or(name, |j| j.printer.as_str())));
+        active.as_prop_section().header().label(cx, ids!(hdr.title)).set_text(cx, shown.map_or("Resin printer", |name| job.map_or(name, |j| j.printer.as_str())));
         if shown.is_none() {
             self.set_pill(cx, 0.0, "Not linked");
         }

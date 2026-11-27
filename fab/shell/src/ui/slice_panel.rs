@@ -96,7 +96,7 @@ script_mod! {
                             visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 6 align: Align{y: 0.5}
                             compare_box := View{
                                 visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 6 align: Align{y: 0.5}
-                                compare := mod.widgets.FabButton{ text: "Compare with modes off" a11y: {label: "Compare with modes off"} }
+                                compare_modes := mod.widgets.FabButton{ text: "Compare with modes off" a11y: {label: "Compare with modes off"} }
                                 compare_label := mod.widgets.FabLabel{ text: "Modes on" }
                             }
                             compare_planar := mod.widgets.FabCheckBox{ visible: false text: "Planar ghost" a11y: {label: "Planar ghost"} }
@@ -220,7 +220,7 @@ impl Widget for FabSlicePanel {
         if b.radio_button(cx, ids!(shows.show_surface)).clicked(actions) {
             cx.action(PrintAction::PrintedSurface(true));
         }
-        if b.button(cx, ids!(compare_controls.compare_box.compare)).clicked(actions) {
+        if b.button(cx, ids!(compare_controls.compare_box.compare_modes)).clicked(actions) {
             cx.action(PrintAction::Compare(!state.print.showing_b));
         }
         if let Some(on) = b.check_box(cx, ids!(compare_controls.compare_planar)).changed(actions) {

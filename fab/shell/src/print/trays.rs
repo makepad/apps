@@ -303,7 +303,14 @@ impl Widget for FabTrayGrid {
                 let colour = tray.colour.map(|c| { let [r, g, b, _] = c.0; format!(" colour #{:02x}{:02x}{:02x}", (r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8) }).unwrap_or_default();
                 let left = tray.remain.filter(|r| *r >= 0.0 && !empty && !s.numbered_heads && !tray.id.is_some_and(|i| matches!(i.ams, 254 | 255))).map(|r| format!(", {r:.0}% left")).unwrap_or_default();
                 let printing = if printing { " feeding the nozzle that prints" } else { "" };
-                self.items.push((format!("{name} {label}{colour}{left}{printing}"), Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, CELL_H) }, tray.id));
+                // Spoken as drawn, group first: "Tool 1 PLA", or the unit's name then its tray (a single
+                // grid has no row name, so its cells carry their group).
+                let said = match &tag {
+                    Some(tag) => format!("{tag} {material}"),
+                    None if name.is_empty() => label.clone(),
+                    None => format!("{name} {label}"),
+                };
+                self.items.push((format!("{said}{colour}{left}{printing}"), Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, CELL_H) }, tray.id));
                 // An external spool has no tag to read what is left from (it reports 0).
                 let external = tray.id.is_some_and(|i| matches!(i.ams, 254 | 255));
                 if tag.is_some() {

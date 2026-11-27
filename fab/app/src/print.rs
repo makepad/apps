@@ -2005,14 +2005,14 @@ impl Printing {
     }
 
     fn control_entry(&self, dest: &ControlDestination) -> Option<&Linked> {
-        let ControlDestination::Filament { choice, virtual_printer, epoch } = dest else { return None };
+        let ControlDestination::Filament { choice, virtual_printer, epoch, .. } = dest else { return None };
         self.linked(choice).filter(|entry| entry.virtual_mode == *virtual_printer && entry.epoch == *epoch)
     }
 
     fn install(&mut self, state: &mut PrintState, id: &PrinterChoice, link: fab_printer_link::PrinterLink, virtual_mode: bool) {
         self.fleet.retain(|entry| &entry.id != id);
         self.installed_epoch += 1;
-        state.printers.install(id, self.installed_epoch);
+        state.printers.install(id, self.installed_epoch, virtual_mode);
         self.fleet.push(Linked { id: id.clone(), link, virtual_mode, epoch: self.installed_epoch, watched: None, background_profile: None });
     }
 
@@ -2125,8 +2125,10 @@ impl Printing {
         }) else { return };
         #[cfg(not(target_arch = "wasm32"))]
         if let (Some(link), Some(setup)) = (self.fleet.iter().find(|entry| &entry.id == choice).map(|entry| &entry.link), setup_of(&vp, self.catalog.as_deref())) { link.set_virtual(setup); }
-        state.links.layout = (vp.source == VirtualSource::Generated).then(|| virtual_controls(&vp));
-        state.links.note.clear();
+        if &state.links.picked == choice {
+            state.links.layout = (vp.source == VirtualSource::Generated).then(|| virtual_controls(&vp));
+            state.links.note.clear();
+        }
         *stored = vp;
         if rebuild {
             self.layout_revision += 1;
@@ -2270,22 +2272,28 @@ impl Printing {
                 }
                 return false;
             }
-            PrintAction::PrinterMode(config, disconnected) => match self.switch_mode(state, config, *disconnected) {
-                Ok(true) => {}
-                Ok(false) => return false,
-                Err(why) => { state.links.note = why.into(); state.bump(); return false; }
-            },
             PrintAction::EditTray(owner, ..) | PrintAction::VirtualLayout { owner, .. } |
-            PrintAction::ResetVirtual(owner, _) | PrintAction::MakeTwin(owner, _) if !owner.matches(state) => {
-                state.links.note = "The printer changed since this edit was opened. Nothing was changed.".into();
+            PrintAction::ResetVirtual(owner, _) | PrintAction::MakeTwin(owner, _) |
+            PrintAction::LinkPrinter(owner, _) | PrintAction::PrinterMode(owner, _) if !owner.matches(state) => {
+                let why = "The printer changed since this edit was opened. Nothing was changed.";
+                if owner.scope == PrinterScope::Target || owner.choice == state.links.picked { state.links.note = why.into(); }
+                else { log!("fab: {why}"); }
                 state.bump();
                 return false;
             }
+            PrintAction::PrinterMode(owner, disconnected) => {
+                let PrinterChoice::Real(config) = &owner.choice else { return false };
+                match self.switch_mode(state, config, *disconnected) {
+                    Ok(true) => {}
+                    Ok(false) => return false,
+                    Err(why) => { state.links.note = why.into(); state.bump(); return false; }
+                }
+            }
             PrintAction::MakeTwin(owner, preset) => {
                 let Some(pick) = self.make_twin(state, &owner.choice, preset) else { return false };
-                return self.action(state, &PrintAction::LinkPrinter(pick), plate);
+                return self.action(state, &PrintAction::LinkPrinter(owner.clone(), pick), plate);
             }
-            PrintAction::LinkPrinter(pick) => {
+            PrintAction::LinkPrinter(_, pick) => {
                 let wants_link = *pick != PrinterChoice::None;
                 let switching = state.links.picked != *pick;
                 let was_disconnected = state.links.disconnected;
@@ -2337,7 +2345,7 @@ impl Printing {
             }
             PrintAction::EditTray(owner, pos, edit) => {
                 // A reporting printer's trays are its reports.
-                if state.colors.layout.live {
+                if owner.scope != PrinterScope::Target || state.colors.layout.live {
                     return false;
                 }
                 let mut l = self.loadout.clone().unwrap_or_else(|| colours::layout(None, None, &self.offline(), &|_| None));
@@ -5875,7 +5883,7 @@ mod tests {
         printing.select_loadout(&state);
         let pos = printing.loadout.as_ref().unwrap().trays[0].pos;
         let edit = |owner, material: &str| PrintAction::EditTray(owner, pos, colours::TrayEdit::Material(material.into()));
-        let owner = EditOwner::shown(&state);
+        let owner = EditOwner::new(PrinterScope::Target, &state);
         printing.action(&mut state, &edit(owner.clone(), "PETG"), None);
         printing.action(&mut state, &edit(owner, "PLA"), None);
         let model = fab_model::FabModel::with_script("cube", "cube.cad.splash",
@@ -5934,7 +5942,7 @@ mod tests {
             }
         }
         printing.link_printer(&mut state, &PrinterChoice::None);
-        let owner = EditOwner::shown(&state);
+        let owner = EditOwner::new(PrinterScope::Target, &state);
         printing.action(&mut state, &edit(owner, "PETG"), None);
         drain();
         let saved = read_loadouts();
@@ -6080,7 +6088,8 @@ mod tests {
             let path = if catalogue { "catalogue removal" } else { "missing-preset pick" };
             let state = &mut app.state.print;
             if catalogue {
-                assert!(app.printing.action(state, &PrintAction::LinkPrinter(a.clone()), None), "A must be picked again before catalogue removal");
+                let pick_action = PrintAction::LinkPrinter(EditOwner::new(PrinterScope::Target, state), a.clone());
+                assert!(app.printing.action(state, &pick_action, None), "A must be picked again before catalogue removal");
             }
             app.printing.slice(state, app.plate.as_ref());
             let old = app.printing.slice_gen.expect("A's slice must be in flight");
@@ -6093,7 +6102,8 @@ mod tests {
                 assert_eq!(state.links.picked, PrinterChoice::None, "a vanished standalone twin must leave no printer picked");
                 assert_eq!(state.settings.machine, defaults_settings().machine, "losing A's preset must restore the default machine");
             } else {
-                assert!(app.printing.action(state, &PrintAction::LinkPrinter(b.clone()), None), "an applied missing-preset pick must request the picker refresh");
+                let pick_action = PrintAction::LinkPrinter(EditOwner::new(PrinterScope::Target, state), b.clone());
+                assert!(app.printing.action(state, &pick_action, None), "an applied missing-preset pick must request the picker refresh");
                 assert_eq!(state.links.picked, b, "the unavailable configured printer must stay picked");
             }
             assert_eq!(app.printing.event(state, &answer), PrintOutcome::Unchanged, "{path} must reject the old target's settled slice");
@@ -6143,6 +6153,75 @@ mod tests {
         let answer = fleet.next(|ev| matches!(ev, PrintEvent::JobPreview { id, .. } if *id == unloaded.id));
         assert_eq!(app.printing.event(&mut app.state.print, &answer), PrintOutcome::JobPreview, "the load's answer must reach its job");
         assert!(app.state.print.follow.job_of(&unloaded.id).is_some_and(|j| !j.loading && j.unreadable.is_some()), "a missing package must end the load as unreadable");
+    }
+
+    #[test]
+    fn split_printer_cards_and_tray_edits_reach_their_drawn_links() {
+        use fab::print::job_card::{confirm_speed, job_view};
+        use fab_printer_link::{Command, Speed};
+        const CHILD: &str = "FAB_TEST_SPLIT_PRINTER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("fab-split-controls-{}", std::process::id()));
+            std::fs::create_dir(&home).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "print::tests::split_printer_cards_and_tray_edits_reach_their_drawn_links", "--nocapture"])
+                .env(CHILD, "1").env("MAKEPAD_TEST_HOME", &home).env_remove("FAB_PRINTER_VIRTUAL").status().unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+            assert!(result.success(), "target and shown actions must reach their own virtual workers");
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("MAKEPAD_TEST_HOME").unwrap());
+        let presets = virtual_printer::presets();
+        let catalog = Arc::new(catalog_in(&[], &home, &presets).unwrap());
+        let target = presets.iter().find(|p| p.name == "two-materials").unwrap().clone();
+        let mut twin = catalog.twins[&target.machine_preset_name()].printer.clone();
+        twin.name = "watch".into();
+        let (a, b) = (PrinterChoice::Virtual(target.name.clone()), PrinterChoice::Virtual(twin.name.clone()));
+        let saved = Saved { printers: vec![target, twin], ..Default::default() };
+        let mut printing = Printing { virtuals: Some(Arc::new(saved)), catalog: Some(catalog), ..Default::default() };
+        let mut state = PrintState { settings: defaults_settings(), ..Default::default() };
+        assert!(printing.link_printer(&mut state, &a), "A is the plate target");
+        printing.ensure_link(&mut state, &b).unwrap();
+        let mut plate = fleet_plate(&printing);
+        wait_for("both virtual workers' tray reports", || {
+            poll_fleet(&mut printing, &mut state, &mut plate);
+            [&a, &b].iter().all(|id| state.printer_of(id).is_some_and(|r| r.state.trays().next().is_some()))
+        });
+        let _runtime = settle_fleet_plate(&mut printing, &mut state, &plate);
+        apply(&mut state, &PrintAction::AskPrint(true));
+        state.shown = Some(b.clone());
+        let slot = state.colors.layout.trays[0].pos;
+        let mut owner = EditOwner::default();
+        colour_map::capture_tray_owner(&mut owner, &state);
+        let b_stock = printing.virtual_for(&b).unwrap().slots.clone();
+        let (dest, _) = confirm_speed(&state).expect("A's open Print card offers speed while B is shown");
+        printing.action(&mut state, &PrintAction::SetVirtualSpeed(dest, Speed::Times(60.0)), None);
+        let id = "queued-b".to_string();
+        let meta = JobMeta { id: id.clone(), printer: b.id(), virtual_printer: true, ..Default::default() };
+        state.follow.jobs.insert_newest(CommittedJob { meta: Arc::new(meta), state: JobState::Queued, ..Default::default() });
+        state.follow.picked = Some(id);
+        let dest = job_view(&state, 0.0).unwrap().control_destination(&state).expect("B's job card offers speed");
+        printing.action(&mut state, &PrintAction::SetVirtualSpeed(dest, Speed::Times(10.0)), None);
+        printing.action(&mut state, &PrintAction::EditTray(owner, slot, colours::TrayEdit::Material("PETG".into())), None);
+        // Both storage replies fence the preceding speed and stock commands, including a misrouted one.
+        for id in [&a, &b] { printing.linked(id).unwrap().link.send(Command::CheckStorage); }
+        wait_for("both workers' storage replies after the presses", || {
+            printing.poll_printer(&mut state);
+            [&a, &b].iter().all(|id| state.printer_of(id).unwrap().storage_files.is_some())
+        });
+        assert_eq!(state.printer_of(&a).unwrap().virtual_speed, Speed::Times(60.0), "the Print-card speed reaches A");
+        assert_eq!(state.printer_of(&b).unwrap().virtual_speed, Speed::Times(10.0), "the job-card speed reaches B");
+        assert_eq!(printing.virtual_for(&a).unwrap().slots.iter().find(|s| s.head == slot.head && s.tray == slot.tray_text()).unwrap().material.as_deref(),
+            Some("PETG"), "the colour-map tray edit changes A's saved stock");
+        assert_eq!(state.printer_of(&a).unwrap().state.tray(slot.tray).unwrap().material.as_deref(), Some("PETG"), "A's worker reports the edited stock");
+        assert_eq!(printing.virtual_for(&b).unwrap().slots, b_stock, "the colour-map edit preserves B's stock");
+
+        let grid_owner = EditOwner::new(PrinterScope::Shown, &state);
+        state.links.note = "target link note".into();
+        printing.action(&mut state, &PrintAction::EditTray(grid_owner, slot, colours::TrayEdit::Empty), None);
+        assert!(printing.virtual_for(&b).unwrap().slots.iter().find(|s| s.head == slot.head && s.tray == slot.tray_text()).unwrap().material.is_none(),
+            "editing B's virtual grid changes B's saved stock");
+        assert!(state.links.layout.is_some() && state.links.note == "target link note", "B's stock edit preserves A's generated layout controls and link note");
     }
 
     #[test]
@@ -6270,7 +6349,7 @@ mod tests {
         apply(&mut state, &PrintAction::AskPrint(true));
         let (dest, _) = confirm_speed(&state).expect("A's Print card must offer speed");
         let print_speed = PrintAction::SetVirtualSpeed(dest, Speed::Times(60.0));
-        let owner = EditOwner::shown(&state);
+        let owner = EditOwner::new(PrinterScope::Target, &state);
         let stock = |p: &Printing, id: &PrinterChoice| p.virtual_for(id).unwrap().slots.clone();
         let printer = printing.virtual_for(&a).unwrap();
         let tray = &printer.slots[0];
@@ -6373,7 +6452,8 @@ mod tests {
             (id, PrintEvent::Packaged { id: attempt, result })
         };
         let retarget = |p: &mut Printing, s: &mut PrintState, plate: &mut Evaluated, id: &PrinterChoice| {
-            assert!(p.action(s, &PrintAction::LinkPrinter(id.clone()), None), "retargeting must select the other held link");
+            let pick_action = PrintAction::LinkPrinter(EditOwner::new(PrinterScope::Target, s), id.clone());
+            assert!(p.action(s, &pick_action, None), "retargeting must select the other held link");
             remap(p, s, plate);
             crate::live_slice::set_print_setup(p.check_setup(s));
         };
@@ -6788,11 +6868,12 @@ mod tests {
 
         state.print_options.plate_clear = true;
         state.confirm_print = Some(PrintConfirm::AwaitingReport(state.links.picked.clone()));
-        state.confirm_stop = ControlDestination::filament(&state);
+        state.confirm_stop = ControlDestination::filament(PrinterScope::Shown, &state);
         assert!(state.confirm_stop.is_some(), "A must have a stop confirmation before the retarget");
         state.follow.confirm_start = Some("a-job".into());
         let pick = |p: &mut Printing, s: &mut PrintState, id: &PrinterChoice| {
-            assert!(p.action(s, &PrintAction::LinkPrinter(id.clone()), None), "the requested retarget must take effect");
+            let pick_action = PrintAction::LinkPrinter(EditOwner::new(PrinterScope::Target, s), id.clone());
+            assert!(p.action(s, &pick_action, None), "the requested retarget must take effect");
         };
         pick(&mut printing, &mut state, &c);
         assert_eq!(epoch(&printing, &a), initial[0], "A stays in the fleet with its original epoch after picking C");
@@ -6944,7 +7025,8 @@ mod tests {
         assert_eq!(state.links.note, "Fab could not read its saved printer settings, so it kept them as virtual_printers.txt.unreadable.2 and started fresh. No printer is linked, and your printers start in Virtual mode until you switch them to Connected.",
             "the startup note identifies the actual backup by filename");
         let pick = PrinterChoice::Real(names[1].clone());
-        assert!(printing.action(&mut state, &PrintAction::LinkPrinter(pick.clone()), None), "accept an explicit configured pick");
+        let pick_action = PrintAction::LinkPrinter(EditOwner::new(PrinterScope::Target, &state), pick.clone());
+        assert!(printing.action(&mut state, &pick_action, None), "accept an explicit configured pick");
         assert_eq!(state.links.picked, pick, "link the chosen configuration");
         let snapshot = printing.fleet.iter_mut().find(|entry| entry.id == pick).and_then(|entry| entry.link.poll()).expect("the pick creates a printer link");
         assert!(snapshot.virtual_printer, "the chosen link reports a virtual printer");
@@ -6970,7 +7052,8 @@ mod tests {
         assert!(printing.fleet.is_empty(), "a failed set-aside must leave startup unlinked");
         assert_eq!(state.links.note, format!("Fab could not read the saved printer modes. No printer was linked. The file could not be kept aside ({kind})."),
             "explain the set-aside failure with only its I/O error kind");
-        assert!(!printing.action(&mut state, &PrintAction::LinkPrinter(PrinterChoice::Real(names[0].clone())), None),
+        let pick_action = PrintAction::LinkPrinter(EditOwner::new(PrinterScope::Target, &state), PrinterChoice::Real(names[0].clone()));
+        assert!(!printing.action(&mut state, &pick_action, None),
             "a manual pick is still blocked while the modes are unknown");
         assert_eq!(std::fs::read(original).unwrap(), b"untouched", "preserve the original contents");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "leave no backup or fresh settings beside the original");
@@ -7056,7 +7139,8 @@ mod tests {
         assert_eq!(choices(&state), [real, choice(&filament), choice(&printers[1]), PrinterChoice::None]);
         assert_eq!(printing.virtuals.as_ref().unwrap().printers[0], filament, "the returning profile keeps its edited stock");
         assert_eq!(state.links.picked, PrinterChoice::None, "the returning twin waits for an explicit pick");
-        printing.action(&mut state, &PrintAction::LinkPrinter(choice(&filament)), None);
+        let pick_action = PrintAction::LinkPrinter(EditOwner::new(PrinterScope::Target, &state), choice(&filament));
+        printing.action(&mut state, &pick_action, None);
         assert!(!printing.fleet.is_empty());
         assert_eq!(state.settings.machine, filament.machine_preset_name());
         printing.event(&mut state, &missing);
@@ -7145,7 +7229,7 @@ mod tests {
             p.follow.jobs.push(CommittedJob { meta: meta.clone(), ..Default::default() });
             p.sending.push(Sending { job: id.clone(), printer: choice.clone() });
             p.confirm_print = Some(PrintConfirm::Filament(p.ticket_for(&choice).unwrap()));
-            p.confirm_stop = ControlDestination::filament(&p);
+            p.confirm_stop = ControlDestination::filament(PrinterScope::Shown, &p);
             p.print_options.plate_clear = true;
             p.follow.confirm_start = Some(id.clone());
             let to = PackageFor::Printer(ToPrinter { ticket: ticket.clone(), options, meta: meta.clone(), scripts: Arc::default(), queue: false });

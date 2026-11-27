@@ -149,7 +149,7 @@ impl JobView {
     /// The owner of the live controls and speed row on this rendered job card.
     pub fn control_destination(&self, p: &PrintState) -> Option<ControlDestination> {
         if !self.cancel && !self.stop && self.pause.is_none() && self.virtual_speed.is_none() { return None; }
-        p.resin_job.as_ref().map(ControlDestination::resin).or_else(|| ControlDestination::filament(p))
+        p.resin_job.as_ref().map(ControlDestination::resin).or_else(|| ControlDestination::filament(PrinterScope::Shown, p))
     }
 }
 
@@ -236,7 +236,7 @@ pub fn job_view(p: &PrintState, now: f64) -> Option<JobView> {
     let s = &*printer.state;
     let tracked = printer.job.as_ref().filter(|_| shown.is_none_or(|j| printer.job_sends >= j.link_send));
     // The job this report is about: its own times, never another's.
-    let preparing = p.sending_for(&p.links.picked).and_then(|send| p.follow.job_of(&send.job));
+    let preparing = p.sending_for(p.shown_choice()).and_then(|send| p.follow.job_of(&send.job));
     let sent = preparing.or(shown);
     let mut v = JobView::default();
     let mut name = preparing.map(|job| job.meta.name.clone());
@@ -248,7 +248,7 @@ pub fn job_view(p: &PrintState, now: f64) -> Option<JobView> {
         v.phase = "Preparing the package for the printer".to_string();
         v.cancel = true;
         v.running = true;
-    } else if let Some(why) = p.print_blocked.get(&p.links.picked) {
+    } else if let Some(why) = p.print_blocked.get(p.shown_choice()) {
         v.phase = why.to_owned();
         v.attention = true;
         v.close = true;
@@ -302,7 +302,7 @@ pub fn job_view(p: &PrintState, now: f64) -> Option<JobView> {
     let name = name.or_else(|| sent.map(|j| j.meta.name.clone()));
 
     let planned = sent.map(|j| j.meta.planned);
-    let elapsed = sent.filter(|_| p.print_blocked.get(&p.links.picked).is_none()).map(|j| j.ended_at.unwrap_or(now) - j.sent_at);
+    let elapsed = sent.filter(|_| p.print_blocked.get(p.shown_choice()).is_none()).map(|j| j.ended_at.unwrap_or(now) - j.sent_at);
     let mut times = Vec::new();
     if let Some(e) = elapsed {
         times.push(format!("Elapsed {}", format_time(e)));

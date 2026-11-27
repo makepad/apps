@@ -42,7 +42,7 @@ use crate::xr_edit::{self, Affine, Command, EditOut, SliceAxis, XrEdit};
 use crate::xr_mech::{MechOut, SceneBodies, XrMech};
 use fab::api::{ArmAction, ForceAction, ForceField, MechAction, MechLight, MechScene, MechTool, Family, PlateMode, Workspace};
 use fab::model::ElementId;
-use fab::print::{ControlDestination, PrintAction, PrinterControl, PrintState};
+use fab::print::{ControlDestination, PrintAction, PrinterControl, PrinterScope, PrintState};
 use fab::viewport::print::{draw_overlay_placed, draw_print_placed, DrawFabFar, DrawFabHead, DrawFabPath, DrawFabStrip, FarTiers, PrintFrame, PrintPalette, PrintPlacement};
 use fab::fab_sdf_tiles::draw::TileLight;
 use fab_model::eval::Evaluated;
@@ -2637,7 +2637,7 @@ impl MonitorControls {
         let report = &p.shown_printer()?.state;
         let paused = report.gcode_state.as_deref() == Some("PAUSE");
         if !report.busy() { return None; }
-        Some(Self { destination: ControlDestination::filament(p)?, paused })
+        Some(Self { destination: ControlDestination::filament(PrinterScope::Shown, p)?, paused })
     }
 
     fn action(&self, id: u32) -> Option<PrintAction> {

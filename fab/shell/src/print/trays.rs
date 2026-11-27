@@ -149,6 +149,20 @@ pub struct FabTrayGrid {
     #[rust] owner: EditOwner,
 }
 
+/// The virtual report contains every head and its tray assignments from the link's own profile.
+pub(super) fn editable_layout(p: &PrintState) -> Option<colours::Layout> {
+    let report = p.shown_printer().filter(|r| r.virtual_printer)?;
+    let count = report.state.extruders.len();
+    let profile = colours::Offline {
+        heads: (0..count).map(|i| fab_plate::machine::nozzle_name(count, i)).collect(),
+        printer: report.name.clone(),
+        slots: Vec::new(),
+    };
+    let mut layout = colours::layout(Some((&report.name, &report.state)), None, &profile, &|_| None);
+    colours::drop_missing_heads(&mut layout);
+    Some(layout)
+}
+
 const SPOOL: f64 = 34.0;
 const CELL_W: f64 = 64.0;
 const CELL_H: f64 = 74.0;
@@ -182,9 +196,10 @@ impl Widget for FabTrayGrid {
         if let Hit::FingerUp(fe) = event.hits(cx, self.area) {
             if !fe.is_over || fe.cancelled { return; }
             let Some((_, rect, Some(id))) = self.items.iter().find(|(_, r, _)| r.contains(fe.abs)) else { return };
-            if let Some(tray) = p.colors.layout.trays.iter().find(|t| t.pos.tray == *id) {
+            let Some(layout) = editable_layout(p) else { return };
+            if let Some(tray) = layout.trays.iter().find(|t| t.pos.tray == *id) {
                 self.editing = Some((self.owner.clone(), tray.pos));
-                open_menu(cx, menu, colours::tray_edit_menu(tray, &p.colors.layout.heads), *rect, MenuPlace::Below);
+                open_menu(cx, menu, colours::tray_edit_menu(tray, &layout.heads), *rect, MenuPlace::Below);
             }
         }
     }
@@ -192,7 +207,7 @@ impl Widget for FabTrayGrid {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.items.clear();
         let Some(printer) = scope.data.get::<AppState>().and_then(|s| {
-            if !self.owner.matches(&s.print) { self.owner = EditOwner::shown(&s.print); }
+            self.owner.capture(PrinterScope::Shown, &s.print);
             s.print.shown_printer().cloned()
         }) else {
             cx.walk_turtle(Walk { height: Size::Fixed(0.0), ..walk });

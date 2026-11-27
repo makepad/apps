@@ -439,20 +439,26 @@ fn printer_note(printer: &fab_printer_link::Snapshot, supported: bool, job_shown
     out.join("\n")
 }
 
+fn confirm_report(p: &PrintState) -> Option<&fab_printer_link::Snapshot> {
+    p.confirm_print.as_ref()?;
+    p.target_printer().map(Arc::as_ref)
+}
+
 /// What the confirm card asks or says: the print's question once its slice is ready, how far the
 /// slice is before that (with its progress), and what to do when none is on its way. The card
 /// follows the slice, so the question comes the moment the slice does.
-fn confirm_question(p: &PrintState, printer: &str, empty_plate: bool) -> (String, Option<f32>) {
+fn confirm_question(p: &PrintState, printer: &fab_printer_link::Snapshot, empty_plate: bool) -> (String, Option<f32>) {
+    let name = &printer.name;
     if empty_plate {
         return ("The plate is empty: there is nothing to print yet.".into(), None);
     }
     match &p.status {
-        SliceStatus::Running { progress, stage } => (format!("Preparing the print for {printer}: {stage}…"), Some(*progress)),
+        SliceStatus::Running { progress, stage } => (format!("Preparing the print for {name}: {stage}…"), Some(*progress)),
         SliceStatus::Failed(e) => (format!("The slice failed, so there is nothing to print: {}. Print tries again.", e.lines().next().unwrap_or("internal slicer error")), None),
-        _ if p.can_send() && p.printer_busy() => (format!("{printer} is busy. Queue the sliced plate? It waits in Monitor and starts only when you press Start there."), None),
-        _ if p.can_send() && p.target_printer().is_some_and(|s| s.virtual_printer) => (format!("Start a Virtual print of the sliced plate on {printer}?"), None),
-        _ if p.can_send() => (format!("Print the sliced plate on {printer}? It uploads to the printer's USB drive and starts at once."), None),
-        _ => (format!("Preparing the print for {printer}: the slice is about to start…"), None),
+        _ if p.can_send() && p.printer_busy() => (format!("{name} is busy. Queue the sliced plate? It waits in Monitor and starts only when you press Start there."), None),
+        _ if p.can_send() && printer.virtual_printer => (format!("Start a Virtual print of the sliced plate on {name}?"), None),
+        _ if p.can_send() => (format!("Print the sliced plate on {name}? It uploads to the printer's USB drive and starts at once."), None),
+        _ => (format!("Preparing the print for {name}: the slice is about to start…"), None),
     }
 }
 
@@ -647,7 +653,7 @@ pub struct FabPrinterPanel {
     #[rust]
     control_destination: Option<ControlDestination>,
     #[rust]
-    mode_printer: Option<String>,
+    can_switch_mode: bool,
     #[rust]
     speed_destination: Option<ControlDestination>,
     #[rust]
@@ -682,24 +688,22 @@ impl FabPrinterPanel {
     /// Set the link label and layout controls from the last pick or layout edit.
     fn sync_links(&mut self, cx: &mut Cx, p: &PrintState) {
         let links = &p.links;
-        if !self.edit_owner.matches(p) { self.edit_owner = EditOwner::shown(p); }
+        self.edit_owner.capture(PrinterScope::Target, p);
         self.layout = links.layout;
         let label = if links.title.is_empty() { p.target_printer().map(|p| p.name.as_str()) } else { Some(links.title.as_str()) };
         self.view.label(cx, ids!(body.link.picker.label)).set_text(cx, label.unwrap_or("No printer"));
-        self.mode_printer = match &links.picked {
-            PrinterChoice::Real(config) if p.resin.is_none() && (p.target_printer().is_some() || links.disconnected) => Some(config.clone()),
-            _ => None,
-        };
+        self.can_switch_mode = matches!(links.picked, PrinterChoice::Real(_)) && p.resin.is_none()
+            && (p.target_printer().is_some() || links.disconnected);
         let modes = self.view.view(cx, ids!(body.link.modes));
-        modes.set_visible(cx, self.mode_printer.is_some());
+        modes.set_visible(cx, self.can_switch_mode);
         let disconnected = p.target_printer().map_or(links.disconnected, |s| s.virtual_printer);
         for (id, active) in [(ids!(connected), !disconnected), (ids!(disconnected), disconnected)] {
             let button = modes.radio_button(cx, id);
             if button.active(cx) != active { button.set_active(cx, active, Animate::No); }
         }
         let note = self.view.label(cx, ids!(body.link_note));
-        // With no filament report there is no job card to show the target's refusal.
-        let refusal = p.print_blocked.get(&links.picked).filter(|_| p.target_printer().is_none() && p.resin.is_none());
+        // The shown job card can carry the target refusal only while showing its report.
+        let refusal = p.print_blocked.get(&links.picked).filter(|_| (p.target_printer().is_none() || p.shown_choice() != &links.picked) && p.resin.is_none());
         let text = refusal.unwrap_or(&links.note);
         note.set_visible(cx, !text.is_empty());
         note.set_text(cx, text);
@@ -721,10 +725,10 @@ impl FabPrinterPanel {
     /// Open a picker or turn a control press into one complete layout change.
     fn link_actions(&mut self, cx: &mut Cx, actions: &Actions, p: &PrintState) {
         let links = &p.links;
-        if let Some(config) = &self.mode_printer {
+        if self.can_switch_mode {
             let modes = self.view.view(cx, ids!(body.link.modes));
             if let Some(i) = modes.radio_button_set(cx, ids_array!(connected, disconnected)).selected(cx, actions) {
-                cx.action(PrintAction::PrinterMode(config.clone(), i == 1));
+                cx.action(PrintAction::PrinterMode(self.edit_owner.clone(), i == 1));
             }
         }
         for action in ui_actions(actions) {
@@ -751,7 +755,7 @@ impl FabPrinterPanel {
         }
         if let Some(id) = menu_picked(actions, live_id!(printer_link)) {
             if let Some((choice, _)) = links.choices.iter().find(|(choice, _)| choice_id(choice) == id) {
-                cx.action(PrintAction::LinkPrinter(choice.clone()));
+                if let Some((owner, _)) = self.menu_edit.take() { cx.action(PrintAction::LinkPrinter(owner, choice.clone())); }
             } else if let Some(preset) = links.twin_presets.iter().find(|preset| twin_id(preset) == id) {
                 if let Some((owner, _)) = self.menu_edit.take() { cx.action(PrintAction::MakeTwin(owner, preset.clone())); }
             }
@@ -794,23 +798,25 @@ impl FabPrinterPanel {
             self.asked = p.confirm_asked;
             v.widget(cx, ids!(body)).set_scroll_pos(cx, dvec2(0.0, 0.0));
         }
-        self.control_destination = if p.resin.is_some() { None } else { ControlDestination::filament(p) };
+        self.control_destination = if p.resin.is_some() { None } else { ControlDestination::filament(PrinterScope::Shown, p) };
         if let Some(r) = &p.resin {
             self.sync_resin(cx, state, r);
             return;
         }
+        self.sync_confirm(cx, state);
+        let v = &self.view;
         v.view(cx, ids!(body.orient)).set_visible(cx, false);
         let none = v.view(cx, ids!(body.none));
-        none.set_visible(cx, p.shown_printer().is_none());
+        let shown = p.shown_printer();
+        none.set_visible(cx, shown.is_none());
         none.label(cx, ids!(title)).set_text(cx, NO_PRINTER.0);
         none.label(cx, ids!(text)).set_text(cx, NO_PRINTER.1);
         for path in [ids!(body.card), ids!(body.trays_card)] {
-            v.view(cx, path).set_visible(cx, p.shown_printer().is_some());
+            v.view(cx, path).set_visible(cx, shown.is_some());
         }
         v.view(cx, ids!(body.map_card)).set_visible(cx, true);
-        let Some(printer) = p.shown_printer() else {
+        let Some(printer) = shown else {
             v.view(cx, ids!(body.job)).set_visible(cx, false);
-            v.view(cx, ids!(body.confirm)).set_visible(cx, false);
             v.view(cx, ids!(body.stats_card)).set_visible(cx, false);
             return;
         };
@@ -859,23 +865,24 @@ impl FabPrinterPanel {
         // The job on its way or on the printer; Monitor shows it at the top of its view.
         let job_shown = job_card::job_view(p, Cx::time_now()).is_some();
         v.widget(cx, ids!(body.job)).set_visible(cx, job_shown && !state.ui.in_mode(crate::api::PlateMode::Monitor));
-        let gcode = s.gcode_state.as_deref().unwrap_or("");
+    }
 
-        // The confirm card: open from the press until Cancel or Start print, whatever the slice is
-        // doing; the app's checks decide what stands in the way.
-        let confirm = v.view(cx, ids!(body.confirm));
-        confirm.set_visible(cx, supported && p.confirm_print.is_some());
-        if supported && p.confirm_print.is_some() {
-            if let (Some(PrintConfirm::Filament(ticket)), Some(preview)) = (&p.confirm_print, &p.preview) {
-                self.start_press = Some(PrintAction::SendToPrinter { ticket: ticket.clone(), preview: preview.id });
-            }
-            let row = confirm.view(cx, ids!(speed_row));
-            let speed = job_card::confirm_speed(p);
-            job_card::sync_speed_row(cx, &row, speed.as_ref().map(|(_, speed)| *speed));
-            self.speed_destination = speed.map(|(dest, _)| dest);
+    fn sync_confirm(&mut self, cx: &mut Cx, state: &AppState) {
+        let p = &state.print;
+        let confirm = self.view.view(cx, ids!(body.confirm));
+        let printer = confirm_report(p).filter(|_| fab_printer_link::printing_supported());
+        confirm.set_visible(cx, printer.is_some());
+        let Some(printer) = printer else { return };
+        if let (Some(PrintConfirm::Filament(ticket)), Some(preview)) = (&p.confirm_print, &p.preview) {
+            self.start_press = Some(PrintAction::SendToPrinter { ticket: ticket.clone(), preview: preview.id });
         }
+        let row = confirm.view(cx, ids!(speed_row));
+        let speed = job_card::confirm_speed(p);
+        job_card::sync_speed_row(cx, &row, speed.as_ref().map(|(_, speed)| *speed));
+        self.speed_destination = speed.map(|(dest, _)| dest);
+        let gcode = printer.state.gcode_state.as_deref().unwrap_or("");
         confirm.view(cx, ids!(stick_row)).set_visible(cx, false);
-        let (question, progress) = confirm_question(p, &printer.name, state.plate.parts.is_empty());
+        let (question, progress) = confirm_question(p, printer, state.plate.parts.is_empty());
         confirm.label(cx, ids!(question)).set_text(cx, &question);
         let bar = confirm.view(cx, ids!(progress));
         bar.set_visible(cx, progress.is_some());
@@ -1133,6 +1140,69 @@ impl Widget for FabPrinterPanel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn split_printer_scopes_follow_the_surface_that_was_drawn() {
+        use fab_printer_link::{model::TrayId, Snapshot};
+        use jobs::{CommittedJob, JobMeta, JobState};
+        let [a, b] = ["A", "B"].map(|name| PrinterChoice::Real(name.into()));
+        let mut p = PrintState::default();
+        p.links.picked = a.clone();
+        p.printers.set(&a, 1, Arc::new(Snapshot { name: "A".into(), ..Default::default() }));
+        let report_b = Arc::new(Snapshot { name: "B".into(), virtual_printer: true, state: Arc::new(numbered_report()), ..Default::default() });
+        p.printers.set(&b, 2, report_b.clone());
+        let target = EditOwner::new(PrinterScope::Target, &p);
+        let target_control = ControlDestination::filament(PrinterScope::Target, &p).unwrap();
+        let shown_a = EditOwner::new(PrinterScope::Shown, &p);
+        let late_stop = ControlDestination::filament(PrinterScope::Shown, &p).unwrap();
+        p.shown = Some(b.clone());
+        assert!(!late_stop.matches(&p), "a late Monitor Stop for A must be refused while B is shown, even though A is the target");
+        assert!(!shown_a.matches(&p), "an edit drawn for shown A must be refused on B");
+        assert!(target.matches(&p) && target_control.matches(&p), "A's target edit and control survive showing B");
+        let shown_b = EditOwner::new(PrinterScope::Shown, &p);
+        let b_control = ControlDestination::filament(PrinterScope::Shown, &p).unwrap();
+        assert!(shown_b.matches(&p) && b_control.matches(&p), "B's shown edit and control match B");
+        let mut map_owner = EditOwner::default();
+        colour_map::capture_tray_owner(&mut map_owner, &p);
+        assert_eq!(map_owner, target, "the colour map must capture target A when B is shown");
+
+        let layout = trays::editable_layout(&p).expect("shown B offers a virtual tray menu");
+        let slot = TrayId { ams: 3, slot: 0 };
+        let tray = layout.trays.iter().find(|t| t.pos.tray == slot).expect("the telemetry menu must use B's fourth tool, absent on target A");
+        assert_eq!((tray.pos.head, layout.heads[tray.pos.head].as_str()), (3, "Tool 4"), "the editable position and menu label belong to B's profile");
+
+        apply(&mut p, &PrintAction::AskPrint(true));
+        p.preview = Some(follow::tests::preview_of(1));
+        p.settled = true;
+        let question = |p: &PrintState| {
+            let report = confirm_report(p).expect("A's confirmation must stay visible");
+            confirm_question(p, report, false).0
+        };
+        assert_eq!(question(&p), "Print the sliced plate on A? It uploads to the printer's USB drive and starts at once.",
+            "A's question uses its own name, connected mode and idle state while virtual B is busy");
+        p.print_blocked.set(&a, Some("A refused".into()));
+        p.print_blocked.set(&b, Some("B refused".into()));
+        assert_eq!(job_card::job_view(&p, 0.0).unwrap().phase, "B refused", "the shown job card names B's refusal");
+        apply(&mut p, &PrintAction::CloseJob);
+        assert!(p.print_blocked.get(&b).is_none() && p.print_blocked.get(&a) == Some("A refused"), "closing B's refusal preserves A's refusal");
+        for (id, printer) in [("a-job", &a), ("b-job", &b)] {
+            p.follow.jobs.push(CommittedJob { meta: Arc::new(JobMeta { id: id.into(), printer: printer.id(), ..Default::default() }), ..Default::default() });
+            p.sending.push(Sending { job: id.into(), printer: printer.clone() });
+        }
+        assert_eq!(job_card::job_view(&p, 0.0).unwrap().cancel_job.as_deref(), Some("b-job"), "the shown job card uses B's send");
+        let mut sent = p.follow.job_of("b-job").unwrap().clone();
+        sent.state = JobState::Sent;
+        p.shown = None;
+        assert!(p.unwatched_while_virtual(&sent), "B's real row sees B's held virtual link while A is both target and shown");
+        assert!(!shown_b.matches(&p) && !b_control.matches(&p), "B's shown actions expire when Monitor returns to A");
+        p.shown = Some(b.clone());
+        p.printers.set(&b, 2, Arc::new(Snapshot { virtual_printer: false, ..(*report_b).clone() }));
+        assert!(!shown_b.matches(&p) && !b_control.matches(&p), "a different reported mode refuses the old virtual edit and control");
+        p.printers.install(&b, 3, true);
+        assert!(p.shown_printer().is_none() && question(&p).contains("plate on A?"), "A's confirm survives B having no report");
+        p.printers.set(&b, 3, report_b);
+        assert!(!shown_b.matches(&p) && !b_control.matches(&p), "B's replacement refuses both old incarnations");
+    }
 
     #[test]
     fn failed_printer_status_distinguishes_a_stopped_job() {

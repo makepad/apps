@@ -28,7 +28,7 @@ use crate::api::*;
 use crate::api::PaneId;
 use crate::params::AreaKind;
 use crate::ui::keymap::{self, ShortcutId as Key};
-use crate::print::panel::slice_status;
+use crate::print::panel::{export_failure, slice_status, stage_failure};
 use crate::print::timeline::{layer_span, shown_top_layer};
 use crate::print::{format_time, PrintAction, SliceStatus};
 use crate::ui::parts::active_part;
@@ -564,15 +564,6 @@ script_mod! {
                 height: Fill
                 flow: Down
                 Filler{}
-                // Why the plate does not slice, in every workspace with the model.
-                slice_failed := Float{
-                    visible: false
-                    width: Fit
-                    height: Fit
-                    margin: Inset{left: 10 bottom: 6}
-                    padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
-                    slice_failed_text := mod.widgets.FabLabel{ text: "" a11y: {label: "Why the plate does not slice"} }
-                }
                 // The part shows as it was at a step of its build (the Steps editor's marker).
                 step_shown := Float{
                     visible: false
@@ -766,6 +757,17 @@ script_mod! {
             padding: Inset{left: 12 right: 112 top: 44}
             card := mod.widgets.FabJobCard{ width: 620 }
             jobs := mod.widgets.FabJobList{ width: 620 }
+        }
+
+        failure_layer := View{
+            visible: false width: Fill height: Fill flow: Down align: Align{y: 1.0}
+            slice_failed := Float{
+                width: Fit
+                height: Fit
+                margin: Inset{left: 10 bottom: 6}
+                padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+                slice_failed_text := mod.widgets.FabLabel{ text: "" }
+            }
         }
 
         // ---- always ----
@@ -2879,10 +2881,11 @@ impl Widget for FabStage {
             let print_key = (p.revision, state.plate.revision, plate_mode, slice, checking, lead);
             if self.print_revision != Some(print_key) {
                 self.print_revision = Some(print_key);
-                let failed = v.view(cx, ids!(model_ui.bottom.slice_failed));
-                failed.set_visible(cx, lead && matches!(p.status, SliceStatus::Failed(_)));
-                if matches!(p.status, SliceStatus::Failed(_)) {
-                    failed.label(cx, ids!(slice_failed_text)).set_text(cx, &slice_status(p).0);
+                let failed = v.view(cx, ids!(failure_layer));
+                let fail = (!slice && lead).then(|| stage_failure(p)).flatten();
+                failed.set_visible(cx, fail.is_some());
+                if let Some(text) = fail {
+                    failed.label(cx, ids!(slice_failed.slice_failed_text)).set_text(cx, &text);
                 }
 
                 let has_job_card = crate::print::job_card::job_view(p, Cx::time_now()).is_some();
@@ -2932,7 +2935,9 @@ impl Widget for FabStage {
                     let (status, progress) = slice_status(p);
                     let running = matches!(p.status, SliceStatus::Running { .. });
                     let mut checking: Option<f32> = None;
-                    let chip = if held {
+                    let chip = if let Some(err) = export_failure(p) {
+                        Some(err)
+                    } else if held {
                         // The plate's slice is not this view's business.
                         None
                     } else if let Some(r) = p.resin_shown() {

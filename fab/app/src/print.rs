@@ -90,7 +90,7 @@ impl std::fmt::Debug for Catalog {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrintOutcome { Unchanged, Target, JobRows }
+pub enum PrintOutcome { Unchanged, Target, RestoredTarget, JobRows, JobPreview }
 
 impl PrintOutcome {
     fn completion(state: &mut PrintState, printer: &PrinterChoice) -> Self {
@@ -1388,6 +1388,7 @@ impl Printing {
                     for id in configured { let _ = self.ensure_link(state, &id); }
                 }
                 // Installing a worker never selects it or applies its machine to the plate.
+                let mut target_changed = false;
                 if restore_pick {
                     let pick = if kept_as.is_some() {
                         PrinterChoice::None
@@ -1400,11 +1401,15 @@ impl Printing {
                     } else {
                         state.links.choices.iter().find(|(p, _)| matches!(p, PrinterChoice::Real(_))).map(|(p, _)| p.clone()).unwrap_or_default()
                     };
+                    let previous = (state.links.picked.clone(), state.links.disconnected);
                     self.link_printer(state, &pick);
+                    target_changed = previous.0 != state.links.picked || previous.1 != state.links.disconnected;
+                    if target_changed { self.invalidate(state); }
                 }
                 if let Some(name) = kept_as {
                     state.links.note = format!("Fab could not read its saved printer settings, so it kept them as {name} and started fresh. No printer is linked, and your printers start in Virtual mode until you switch them to Connected.");
                 }
+                if target_changed { return PrintOutcome::RestoredTarget; }
                 true
             }
             PrintEvent::Catalog(c) => {
@@ -1684,7 +1689,7 @@ impl Printing {
                     }
                 }
                 fab::print::follow::printer_changed(state, Cx::time_now());
-                true
+                return PrintOutcome::JobPreview;
             }
             PrintEvent::JobChecked { id, attempt, ticket, options, result } => {
                 let Some(at) = self.starting.iter().position(|(waiting, admitted)| waiting == id && admitted == attempt) else {
@@ -2277,8 +2282,17 @@ impl Printing {
             }
             PrintAction::LinkPrinter(pick) => {
                 let wants_link = *pick != PrinterChoice::None;
-                let changed = state.links.picked != *pick || self.linked(&state.links.picked).is_some_and(|entry| entry.virtual_mode) != self.virtual_mode(pick) || self.linked(&state.links.picked).is_some() != wants_link;
-                if changed && !self.link_printer(state, pick) { return false; }
+                let switching = state.links.picked != *pick;
+                let was_disconnected = state.links.disconnected;
+                let changed = switching || self.linked(&state.links.picked).is_some_and(|entry| entry.virtual_mode) != self.virtual_mode(pick) || self.linked(&state.links.picked).is_some() != wants_link;
+                if changed && !self.link_printer(state, pick) {
+                    // A configured Virtual printer stays picked even when its preset is missing.
+                    if state.links.picked == *pick && (switching || was_disconnected != state.links.disconnected) {
+                        self.invalidate(state);
+                        return true;
+                    }
+                    return false;
+                }
                 // A space is outside the real configuration filename alphabet.
                 let picked = pick.id().unwrap_or_else(|| "printer:No printer".into());
                 if let Some(saved) = self.virtuals.as_mut().filter(|s| s.picked.as_ref() != Some(&picked)) {
@@ -5992,6 +6006,118 @@ mod tests {
     }
 
     #[test]
+    fn preview_delivery_and_target_switches_protect_the_plate() {
+        const CHILD: &str = "FAB_TEST_PREVIEW_TARGET_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("fab-preview-target-{}", std::process::id()));
+            std::fs::create_dir(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "print::tests::preview_delivery_and_target_switches_protect_the_plate", "--nocapture"])
+                .env(CHILD, "1").env("MAKEPAD_TEST_HOME", &home).env_remove("FAB_PRINTER_VIRTUAL").status().unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+            assert!(status.success(), "the isolated preview and target switch cases must pass");
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("MAKEPAD_TEST_HOME").unwrap());
+        let presets = virtual_printer::presets();
+        let catalog = Arc::new(catalog_in(&[], &home, &presets).unwrap());
+        let mut twin = catalog.twins[&presets[0].machine_preset_name()].printer.clone();
+        twin.name = "watch".into();
+        let a = PrinterChoice::Virtual(twin.name.clone());
+        let b = PrinterChoice::Real("missing".into());
+        let mut missing = twin.clone();
+        missing.name = "offline".into();
+        missing.configured_for = Some("missing".into());
+        missing.source = VirtualSource::Twin { preset: "missing preset".into(), model: twin.model() };
+        let saved = Saved { printers: vec![twin, missing], picked: a.id(), disconnected: ["missing".into()].into() };
+        let mut printing = Printing { virtuals: Some(Arc::new(saved.clone())), catalog: Some(catalog.clone()), ..Default::default() };
+        let mut state = PrintState { settings: defaults_settings(), ..Default::default() };
+        assert!(printing.link_printer(&mut state, &a), "A must hold its standalone twin");
+        let mut plate = fleet_plate(&printing);
+        wait_for("A's virtual tray report", || poll_fleet(&mut printing, &mut state, &mut plate).target);
+        let mut fleet = settle_fleet_plate(&mut printing, &mut state, &plate);
+        let cx = &mut fleet.runtime.cx;
+        let mut app = cx.with_vm(crate::App::script_new);
+        app.printing = printing;
+        app.state.print = state;
+        app.plate = Some(Arc::new(plate));
+        app.state.apply_core(&fab::ShellAction::SetWorkspace(fab::api::Workspace::Monitor));
+        let preview = app.state.print.preview.clone().unwrap();
+        let meta = Arc::new(JobMeta { id: "saved-job".into(), printer: a.id(), virtual_printer: true, ..Default::default() });
+        app.state.print.follow.picked = Some(meta.id.clone());
+        app.state.print.follow.jobs.push(CommittedJob { meta: meta.clone(), loading: true, state: JobState::Finished, ..Default::default() });
+        assert!(!app.slice_wanted(), "waiting for a saved job preview must not ask for the plate's slice");
+        let state = &app.state.print;
+        let rows = state.colors.rows.clone();
+        let materials = state.settings.materials.clone();
+        let unprinted = state.unprinted.clone();
+        let status = state.status.clone();
+        let revisions = crate::live_slice::revisions();
+        let key = crate::live_slice::slice_key(app.plate.as_ref().unwrap());
+        let gen = app.printing.gen;
+        assert!(!rows.is_empty() && !materials.is_empty(), "the settled plate must have a colour mapping to protect");
+        // A remap would populate this even if it happened to choose exactly the same trays.
+        app.printing.reach = None;
+        app.handle_actions(cx, &[Box::new(PrintEvent::JobPreview { id: meta.id.clone(), result: Ok(preview.clone()) })]);
+        assert!(app.printing.reach.is_none(), "a saved job preview must never remap the target plate");
+        let state = &app.state.print;
+        assert!(state.monitor_preview().is_some_and(|p| Arc::ptr_eq(p, &preview)), "Monitor must display the delivered preview");
+        assert_eq!(state.colors.rows, rows, "preview delivery must preserve mapping rows and positions");
+        assert_eq!(state.settings.materials, materials, "preview delivery must preserve plate materials");
+        assert_eq!(state.unprinted, unprinted, "preview delivery must preserve unprinted colours");
+        assert_eq!(crate::live_slice::revisions(), revisions, "preview delivery must preserve both live revisions");
+        assert_eq!(crate::live_slice::slice_key(app.plate.as_ref().unwrap()), key, "preview delivery must preserve the plate and settings key");
+        assert_eq!(app.printing.gen, gen, "preview delivery must preserve the slice generation");
+        assert_eq!(state.status, status, "preview delivery must preserve the slice status");
+        assert!(state.settled && app.printing.slice_job.is_none() && app.printing.live_job.is_none(), "the plate must stay settled with no slice or live job");
+
+        for catalogue in [false, true] {
+            let path = if catalogue { "catalogue removal" } else { "missing-preset pick" };
+            let state = &mut app.state.print;
+            if catalogue {
+                assert!(app.printing.action(state, &PrintAction::LinkPrinter(a.clone()), None), "A must be picked again before catalogue removal");
+            }
+            app.printing.slice(state, app.plate.as_ref());
+            let old = app.printing.slice_gen.expect("A's slice must be in flight");
+            // Let the engine finish, keeping its result out of the editor until the switch.
+            let answer = fleet.next(|ev| matches!(ev, PrintEvent::Sliced { gen, .. } if *gen == old));
+            crate::live_slice::wait_idle();
+            let revision = crate::live_slice::revisions().unwrap().0;
+            if catalogue {
+                assert_eq!(app.printing.event(state, &PrintEvent::Catalog(None)), PrintOutcome::Target, "catalogue removal must refresh the setup");
+                assert_eq!(state.links.picked, PrinterChoice::None, "a vanished standalone twin must leave no printer picked");
+                assert_eq!(state.settings.machine, defaults_settings().machine, "losing A's preset must restore the default machine");
+            } else {
+                assert!(app.printing.action(state, &PrintAction::LinkPrinter(b.clone()), None), "an applied missing-preset pick must request the picker refresh");
+                assert_eq!(state.links.picked, b, "the unavailable configured printer must stay picked");
+            }
+            assert_eq!(app.printing.event(state, &answer), PrintOutcome::Unchanged, "{path} must reject the old target's settled slice");
+            assert!(!app.printing.live_toolpaths(state, revision), "{path} must reject the old target's live result");
+            assert!(!state.settled && app.printing.reask.is_some(), "{path} must leave the interrupted slice awaiting a fresh request");
+            app.request_reslice();
+            if catalogue {
+                // The model host would now deliver the rebuilt plate for the default bed.
+                let mut rebuilt = fleet_plate(&app.printing);
+                remap(&mut app.printing, &mut app.state.print, &mut rebuilt);
+                app.plate = Some(Arc::new(rebuilt));
+                app.request_reslice();
+            }
+            assert!(app.printing.slice_gen.is_some_and(|fresh| fresh > old), "{path} must start the requested slice with a fresh generation");
+            assert_eq!(app.printing.event(&mut app.state.print, &answer), PrintOutcome::Unchanged, "{path} must also reject A's answer after the fresh request");
+        }
+        let last = app.printing.slice_gen.unwrap();
+        let answer = fleet.next(|ev| matches!(ev, PrintEvent::Sliced { gen, .. } if *gen == last));
+        crate::live_slice::wait_idle();
+        // The profiles worker can finish restoring the saved target after a slice was requested.
+        let state = &mut app.state.print;
+        let restore = PrintEvent::VirtualPrinters { saved, catalog: Some(catalog), kept_as: None };
+        assert_eq!(app.printing.event(state, &restore), PrintOutcome::RestoredTarget, "a late restore of A must request its setup");
+        assert_eq!(state.links.picked, a, "the late startup restore must pick A");
+        assert_eq!(app.printing.event(state, &answer), PrintOutcome::Unchanged, "a late startup restore must discard the previous target's slice");
+        assert!(app.printing.reask.is_some(), "a late startup restore must keep the interrupted slice request");
+    }
+
+    #[test]
     fn rendered_controls_only_reach_their_own_link() {
         use fab::print::job_card::{confirm_speed, job_view};
         use fab_printer_link::{Command, CommandState, PrinterLink, Speed};
@@ -8465,7 +8591,7 @@ pub(crate) mod slice_bench {
     // The app's Cx on a native GPU session, pumped as the app pumps it: a slice's continuations
     // run from its events, so waiting for a worker event without pumping would never end.
     pub(crate) struct SliceRuntime {
-        cx: Cx,
+        pub(super) cx: Cx,
         session: u32,
         paint: bool,
         frame_events: std::rc::Rc<std::cell::Cell<usize>>,

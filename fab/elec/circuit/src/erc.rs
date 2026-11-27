@@ -152,7 +152,7 @@ mod tests {
             });
             let part = Arc::new(PartDef {
                 name: refdes.into(), kind, pins: pins.into(), symbol: Default::default(), footprint: None, body: None,
-                fields: Default::default(), emitter: None, gpio: None,
+                fields: Default::default(), emitter: None, gpio: None, lifecycle: None, approved: false,
             });
             circuit.comps.push(Component {
                 id: CompId(circuit.comps.len() as u32), path: refdes.into(), refdes: refdes.into(), ref_kind: Default::default(),

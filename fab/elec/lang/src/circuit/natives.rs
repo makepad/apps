@@ -16,7 +16,7 @@ use fab_elec_circuit::{
     value_unit, BlockDefId, BlockSheet, Edge, Flow, PortDef, PortKind, PortSide, QtyUnit, Quantity, ViaSize,
 };
 use fab_elec_core::{Angle, Contour, LayerSet, Nm, Path, PolySet, Shape, Side, Xform3, P};
-use fab_elec_parts::{Body3d, BodyColour, BodyPort, BodyPortKind, BodySource, BodySurface, Emitter, EmitterFace, FpMount, GpioCard, Light, Limits, PackageKind, PadKind, PadShape, PartKind, PinDef, Tol};
+use fab_elec_parts::{Body3d, BodyColour, BodyPort, BodyPortKind, BodySource, BodySurface, Emitter, EmitterFace, FpMount, GpioCard, Lifecycle, Light, Limits, PackageKind, PadKind, PadShape, PartKind, PinDef, Tol};
 use fab_materials::{Colour, FinishId, MaterialId, Surface};
 
 type Native = Box<dyn Fn(&mut ScriptVm, ScriptObject) -> ScriptValue>;
@@ -684,7 +684,7 @@ fn define_part(c: &mut Ctx, name: &str, spec: &V, h: &Here, at: &mut Here) -> Re
         return Err("a part with this name is defined already".into());
     }
     let Some(o) = spec.obj() else { return Err(format!("the definition must be an object, got {}", spec.describe())) };
-    check_opts_at(o, &["kind", "symbol", "footprint", "body", "emitter", "pads", "limits", "prefix", "fields", "gpio"], c, h, 1, &[], at)?;
+    check_opts_at(o, &["kind", "symbol", "footprint", "body", "emitter", "pads", "limits", "prefix", "fields", "gpio", "lifecycle", "approved"], c, h, 1, &[], at)?;
     let Some(Handle::Sym(s)) = o.get("symbol").and_then(V::handle) else {
         return Err("needs a symbol (symbol: f.ic_symbol(..) or f.two_terminal(..))".into());
     };
@@ -792,6 +792,26 @@ fn define_part(c: &mut Ctx, name: &str, spec: &V, h: &Here, at: &mut Here) -> Re
             Some(gpio_of(v, c, h, at)?)
         }
     };
+    let lifecycle = match o.get("lifecycle") {
+        None | Some(V::Nil) => None,
+        Some(v) => match v.text_or_id().and_then(Lifecycle::of_name) {
+            Some(lc) => Some(lc),
+            None => {
+                *at = option_here(c, h, 1, &["lifecycle"]);
+                return Err(format!("lifecycle: expected @active, @nrnd or @obsolete, got {}", v.describe()));
+            }
+        },
+    };
+    let approved = match o.get("approved") {
+        None | Some(V::Nil) => false,
+        Some(v) => match v.bool() {
+            Some(b) => b,
+            None => {
+                *at = option_here(c, h, 1, &["approved"]);
+                return Err(format!("approved: expected true or false, got {}", v.describe()));
+            }
+        },
+    };
     *at = h.clone();
     let body = match o.get("body") {
         None | Some(V::Nil) => None,
@@ -819,6 +839,8 @@ fn define_part(c: &mut Ctx, name: &str, spec: &V, h: &Here, at: &mut Here) -> Re
         fields,
         emitter,
         gpio: card,
+        lifecycle,
+        approved,
     };
     let def = apply_body_override(c, Arc::new(def));
     let ix = c.parts.len();

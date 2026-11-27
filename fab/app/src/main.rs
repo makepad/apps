@@ -1017,12 +1017,24 @@ impl App {
         changed
     }
 
-    fn check_elec_plate(docs: &fab_model::Docs, action: &str) -> Result<(), &'static str> {
-        if docs.is_empty() && !matches!(action, "elec.req.list" | "elec.req.add" | "elec.req.wish"
-            | "elec.step.list" | "elec.step.propose" | "elec.doc.list") {
+    fn check_elec_plate_action(has_docs: bool, action: &str) -> Result<(), &'static str> {
+        if !has_docs && !matches!(action, "elec.req.list" | "elec.req.add" | "elec.req.wish"
+            | "elec.step.list" | "elec.step.propose" | "elec.doc.list" | "elec.doc.read" | "elec.design.read") {
             return Err("This plate has no electronics: it has no electronics documents.");
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn check_elec_plate(docs: &fab_model::Docs, action: &str) -> Result<(), &'static str> {
+        Self::check_elec_plate_action(!elec_host::electronics(docs).is_empty(), action)
+    }
+
+    fn plate_has_elec(&self) -> bool {
+        if let Some(has) = self.elec.as_ref().filter(|e| e.bed() == self.status.switched).and_then(elec_host::ElecHost::has_docs) {
+            return has;
+        }
+        !elec_host::electronics(&self.status.docs).is_empty()
     }
 
     fn refuse_tool_call(&mut self, id: u64, error: &str) {
@@ -1072,7 +1084,7 @@ impl App {
                 None => format!("fab.{tool} has no action {action}; it has {}", names()),
             });
         }
-        if let Err(why) = Self::check_elec_plate(&self.status.docs, action) {
+        if let Err(why) = Self::check_elec_plate_action(self.plate_has_elec(), action) {
             return self.refuse_tool_call(id, why);
         }
         // What the person typed lands first, as before a bed switch.
@@ -1116,7 +1128,7 @@ impl App {
             (Some(_), None) => return self.refuse_tool_call(id, "edits: an array of {old new}"),
             (None, None) => return self.refuse_tool_call(id, "give edits: [{old new}], or the whole text"),
         };
-        if let Err(why) = Self::check_elec_plate(&self.status.docs, fab_ai::ELEC_TEXT_TOOL) {
+        if let Err(why) = Self::check_elec_plate_action(self.plate_has_elec(), fab_ai::ELEC_TEXT_TOOL) {
             return self.refuse_tool_call(id, why);
         }
         // What the person typed lands first: the call's revision is checked against it.
@@ -5965,7 +5977,10 @@ impl MatchEvent for App {
                             host.grown_settled(settled.clone());
                         }
                     }
-                    HostAction::DocsLanded { bed, docs } => {
+                    HostAction::DocsLanded { bed, docs, all } => {
+                        if *bed == self.status.switched {
+                            self.status.docs = all.clone();
+                        }
                         if let Some(elec) = self.elec.as_mut() {
                             elec.docs_landed(*bed, docs);
                         }

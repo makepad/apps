@@ -1956,6 +1956,11 @@ impl ElecHost {
         self.bed
     }
 
+    /// The live engine can see a document edit before the model worker acknowledges the write.
+    pub fn has_docs(&self) -> Option<bool> {
+        self.driver.snap().map(|snap| snap.docs.is_some())
+    }
+
     /// The bed's co-simulated chips' kept EEPROMs, as its status says them: taken once per bed
     /// (the runner's own writes come back in later statuses, and an older one must not undo a
     /// newer write).
@@ -5926,12 +5931,18 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         };
         assert!(unpublished(&fresh) && fresh.undo_step().is_none() && fresh.take_docs().is_none() && !plate.modified(),
             "opening the empty plate publishes no project documents or catalog and leaves it clean");
-        for name in ["elec.req.list", "elec.req.add", "elec.req.wish", "elec.step.list", "elec.step.propose", "elec.doc.list"] {
-            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name), Ok(()), "{name} can start on a plate without electronics");
-        }
-        for name in ["elec.check.list", fab_ai::ELEC_TEXT_TOOL] {
-            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name),
-                Err("This plate has no electronics: it has no electronics documents."), "{name} keeps the empty plate's refusal");
+        let allowed_empty = ["elec.req.list", "elec.req.add", "elec.req.wish", "elec.step.list", "elec.step.propose",
+            "elec.doc.list", "elec.doc.read", "elec.design.read"];
+        let needs_docs = ["elec.check.list", fab_ai::ELEC_TEXT_TOOL];
+        let notes = fab_model::Docs::from([("notes.txt".into(), "notes".into())]);
+        for docs in [plate.model.docs().as_ref(), &notes] {
+            for name in allowed_empty {
+                assert_eq!(crate::App::check_elec_plate(docs, name), Ok(()), "{name} can start on a plate without electronics");
+            }
+            for name in needs_docs {
+                assert_eq!(crate::App::check_elec_plate(docs, name),
+                    Err("This plate has no electronics: it has no electronics documents."), "{name} keeps the empty plate's refusal, including when there are unrelated files");
+            }
         }
         let call = |host: &mut ElecHost, cx: &mut Cx, name, args, id| {
             host.run_action(cx, name, args, By::Ai { turn: 1, call: id }, Some(id));
@@ -5941,6 +5952,11 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
             assert!(*answered == id && *ok, "{name} answers the caller successfully: {text}");
             makepad_script::syntax::parse_value(text).expect("the reply is a Splash object")
         };
+        let empty_design = |host: &mut ElecHost, cx: &mut Cx, id| {
+            let design = call(host, cx, "elec.design.read", vec![], id);
+            assert!(design.field("units").unwrap().value.items().unwrap().is_empty(), "a design without a circuit must list zero units");
+        };
+        empty_design(&mut fresh, &mut cx, 12);
         let requirements = call(&mut fresh, &mut cx, "elec.req.list", vec![], 1);
         assert_eq!(requirements.field("documents").unwrap().value.number(), Some(0.), "the empty plate lists zero requirements documents");
         for (name, field, id) in [("elec.step.list", "proposals", 2), ("elec.doc.list", "docs", 3)] {
@@ -5984,8 +6000,16 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
             host.run_action(cx, "elec.req.brief", vec![("words".into(), words.into())], By::Person, None);
             idle(host, cx, "the person's brief is saved");
         };
+        assert_eq!(fresh.has_docs(), Some(false), "the live snapshot must distinguish an empty plate from one still loading");
         save(&mut fresh, &mut cx, first);
+        assert_eq!(fresh.has_docs(), Some(true), "the live gate must see the first brief before the model worker lands its write");
+        let page = call(&mut fresh, &mut cx, "elec.doc.read", vec![("doc".into(), doc.into())], 13);
+        assert_eq!(page.field("text").unwrap().value.string(), Some(format!("1\tbrief(\"{first}\")\n").as_str()), "the document reader must return the saved brief before the write lands");
+        empty_design(&mut fresh, &mut cx, 14);
         land(&mut fresh, &mut plate);
+        for name in allowed_empty.into_iter().chain(needs_docs) {
+            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name), Ok(()), "the saved requirements document must open the electronics gate for {name}");
+        }
         let brief_step = fresh.undo_step().expect("creating the brief is an undo step");
         let first_file = plate.model.docs()[doc].clone();
         assert!(plate.model.docs().len() == 1 && first_file.as_ref() == format!("brief(\"{first}\")\n"),
@@ -6006,6 +6030,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         assert!(plate.model.docs()[doc] == first_file && fresh.undo_step() == Some(brief_step), "one Undo restores the first brief verbatim");
         fresh.undo(&mut cx);
         idle(&mut fresh, &mut cx, "undo the first Save brief");
+        assert_eq!(fresh.has_docs(), Some(false), "undoing the only electronics document must close the live gate immediately");
         land(&mut fresh, &mut plate);
         assert!(unpublished(&fresh) && !plate.modified() && fresh.undo_step().is_none(), "creating the first brief took exactly one undo step");
 

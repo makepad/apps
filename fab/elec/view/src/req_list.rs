@@ -45,7 +45,7 @@ script_mod! {
             Tip{text: "Write the brief Fab drafts requirements from" req_brief_open := Press{text: "Brief"}}
             Tip{text: "Add a requirement" open_add := Press{text: "Add" a11y_name: "Add a requirement"}}
         }
-        View{width: Fill height: Fit flow: Right align: Align{y: 0.5}
+        View{width: Fill height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
             req_brief_draft_state := Label{width: Fill height: Fit visible: false
                 a11y: {live: @Polite}}
             req_brief_draft_review := Press{text: "Review" visible: false}
@@ -234,14 +234,14 @@ impl Template {
 
     fn add(self, name: &str, unit: Option<&str>, family: Option<&str>, bench: &str, expect: &str, bound: &str) -> Result<ReqAction, String> {
         use makepad_widgets_core::makepad_script::syntax::write::quote;
-        let board = || unit.map(quote).ok_or("Choose a board unit for this measure.");
+        let scope = || unit.map_or_else(String::new, |u| format!("({})", quote(u)));
         let measure = match self {
             Self::Wish => {
                 if name.trim().is_empty() { return Err("Enter the wish in your words.".into()); }
                 return Ok(ReqAction::run("elec.req.wish", vec![("words".into(), name.trim().into())]));
             }
-            Self::Board(field) => format!("board({}).{field}", board()?),
-            Self::Case => format!("case({}).fits", board()?),
+            Self::Board(field) => format!("board{}.{field}", scope()),
+            Self::Case => format!("case{}.fits", scope()),
             Self::Checks(field) => {
                 let family = family.ok_or("Choose the family of checks to count.")?;
                 let scope = unit.map_or_else(String::new, |unit| format!(", {{unit: {}}}", quote(unit)));
@@ -711,7 +711,7 @@ impl ReqList {
         let only = self.view.label(cx, ids!(only_unit));
         only.set_visible(cx, board && self.units.len() <= 1);
         if board {
-            only.set_text(cx, self.units.first().map_or("This design has no board unit", String::as_str));
+            only.set_text(cx, self.units.first().map_or("Device's only board (when created)", String::as_str));
         }
         self.view.widget(cx, ids!(family)).set_visible(cx, checks);
         self.view.widget(cx, ids!(bench)).set_visible(cx, matches!(template, Some(Template::Bench | Template::Expect)));
@@ -752,6 +752,9 @@ impl ReqList {
         let unit = if board && self.units.len() == 1 { self.units.first() } else {
             self.view.drop_down(cx, ids!(unit)).selected_item().checked_sub(1).and_then(|at| self.units.get(at))
         };
+        if board && self.units.len() > 1 && unit.is_none() {
+            return self.set_refusal(cx, "Choose a board unit for this measure.");
+        }
         let family = self.view.drop_down(cx, ids!(family)).selected_item().checked_sub(1)
             .and_then(|at| fab_elec_req::Family::SPELLINGS.get(at)).map(|x| x.0);
         let bench = self.view.text_input(cx, ids!(bench)).text();
@@ -1165,6 +1168,33 @@ brief("Light the workbench")"#;
             assert!(node.name == name && editor.view.tip(&cx, ids!(req_submit_tip)).borrow().unwrap().text == name,
                 "the chosen template names the submit button and its tooltip {name}");
         }
+        // Add on a brief-only plate, before a board unit exists.
+        let only = editor.view.label(&cx, ids!(only_unit));
+        assert!(editor.units.is_empty(), "the brief alone must leave the unit picker empty");
+        for (template, measure) in [(Template::Board("size"), "board.size"), (Template::Case, "case.fits")] {
+            editor.set_form(&mut cx, true);
+            let at = TEMPLATES.iter().position(|&(_, t)| t == template).unwrap() + 1;
+            picker.set_selected_item(&mut cx, at);
+            editor.form_fields(&mut cx);
+            assert!(only.visible() && only.text() == "Device's only board (when created)", "the {measure} form must explain what a future board will bind to");
+            editor.view.text_input(&cx, ids!(req_name)).set_text(&mut cx, "target");
+            editor.view.text_input(&cx, ids!(bound)).set_text(&mut cx, "[60mm 40mm]");
+            let mut args = vec![("name", "target"), ("measure", measure)];
+            if template.has_bound() { args.push(("bound", "{max: [60mm 40mm]}")); }
+            let expected = catalog("elec.req.add", &args);
+            let actions = cx.capture_actions(|cx| editor.submit(cx));
+            assert!(actions.iter().any(|a| a.as_widget_action().and_then(|a| a.action.downcast_ref::<ReqAction>()) == Some(&expected)),
+                "the Add form must submit {measure} without making up a unit");
+        }
+        editor.set_form(&mut cx, true);
+        editor.units = vec!["power".into(), "ui".into()];
+        picker.set_selected_item(&mut cx, 1);
+        editor.form_fields(&mut cx);
+        editor.view.text_input(&cx, ids!(req_name)).set_text(&mut cx, "target");
+        let actions = cx.capture_actions(|cx| editor.submit(cx));
+        assert!(!actions.iter().any(|a| a.as_widget_action().is_some_and(|a| a.action.downcast_ref::<ReqAction>().is_some())),
+            "submitting without a choice on a multi-board plate must not send an edit");
+        assert_eq!(editor.view.label(&cx, ids!(refusal)).text(), "Choose a board unit for this measure.", "the form must ask which of the two boards to measure");
         let expressions = [
             r#"board("ledctl").size"#, r#"board("ledctl").layers"#, r#"board("ledctl").parts"#,
             r#"board("ledctl").unplaced"#, r#"board("ledctl").unrouted"#,

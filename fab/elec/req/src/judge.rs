@@ -363,8 +363,22 @@ fn unit<'f>(facts: &'f Facts, name: &str) -> Result<&'f UnitFacts, String> {
     })
 }
 
-fn board<'f>(facts: &'f Facts, name: &str) -> Result<&'f BoardMeasures, String> {
-    unit(facts, name)?.board.as_ref().ok_or_else(|| format!("{name} has no board"))
+fn resolve_board<'f>(facts: &'f Facts, name: Option<&str>, call: &str) -> Result<(&'f str, &'f BoardMeasures), String> {
+    if let Some(name) = name {
+        let unit = unit(facts, name)?;
+        let board = unit.board.as_ref().ok_or_else(|| format!("{name} has no board"))?;
+        return Ok((&unit.unit, board));
+    }
+    let boards: Vec<_> = facts.units.iter().filter_map(|u| Some((u.unit.as_str(), u.board.as_ref()?))).collect();
+    match boards.as_slice() {
+        [only] => Ok(*only),
+        [] if facts.units.len() == 1 => Err(format!("{} has no board", facts.units[0].unit)),
+        [] => Err("the design has no board yet".into()),
+        many => {
+            let names: Vec<_> = many.iter().map(|(unit, _)| *unit).collect();
+            Err(format!("the design has {} boards ({}): name one in {call}(\"unit\")", many.len(), names.join(", ")))
+        }
+    }
 }
 
 fn checks_stale(c: &CheckFacts) -> Option<String> {
@@ -374,30 +388,31 @@ fn checks_stale(c: &CheckFacts) -> Option<String> {
 fn measure(m: &Measure, facts: &Facts) -> Measured {
     let count = |n: u32| Got::Value(Value::Scalar(n as f64));
     match m {
-        Measure::BoardSize(u) => match board(facts, u) {
-            Ok(b) => match b.size {
-                Some(size) => Measured::new(Got::Value(Value::Size(size)), "board outline", Focus::Unit(u.clone())),
-                None => Measured::unknown(format!("{u}'s board has no outline yet"), "board outline", Focus::Unit(u.clone())),
+        Measure::BoardSize(u) => match resolve_board(facts, u.as_deref(), "board") {
+            Ok((u, b)) => match b.size {
+                Some(size) => Measured::new(Got::Value(Value::Size(size)), "board outline", Focus::Unit(u.into())),
+                None => Measured::unknown(format!("{u}'s board has no outline yet"), "board outline", Focus::Unit(u.into())),
             },
-            Err(why) => Measured::unknown(why, "board outline", Focus::Unit(u.clone())),
+            Err(why) => Measured::unknown(why, "board outline", u.clone().map_or(Focus::Findings, Focus::Unit)),
         },
-        Measure::BoardLayers(u) | Measure::BoardParts(u) | Measure::BoardUnplaced(u) => match board(facts, u) {
-            Ok(b) => {
+        Measure::BoardLayers(u) | Measure::BoardParts(u) | Measure::BoardUnplaced(u) => match resolve_board(facts, u.as_deref(), "board") {
+            Ok((u, b)) => {
                 let n = match m {
                     Measure::BoardLayers(_) => b.layers,
                     Measure::BoardParts(_) => b.parts,
                     _ => b.unplaced,
                 };
-                Measured::new(count(n), "board", Focus::Unit(u.clone()))
+                Measured::new(count(n), "board", Focus::Unit(u.into()))
             }
-            Err(why) => Measured::unknown(why, "board", Focus::Unit(u.clone())),
+            Err(why) => Measured::unknown(why, "board", u.clone().map_or(Focus::Findings, Focus::Unit)),
         },
         Measure::BoardUnrouted(u) => {
-            if let Err(why) = board(facts, u) {
-                return Measured::unknown(why, "checks", Focus::Unit(u.clone()));
-            }
+            let (u, _) = match resolve_board(facts, u.as_deref(), "board") {
+                Ok(board) => board,
+                Err(why) => return Measured::unknown(why, "checks", u.clone().map_or(Focus::Findings, Focus::Unit)),
+            };
             let Some(c) = &facts.checks else { return Measured::unknown("the checks have not run yet", "checks", Focus::Findings) };
-            let ids: Vec<u64> = c.findings.iter().filter(|f| f.unconnected && f.unit.as_deref() == Some(u.as_str())).map(|f| f.id).collect();
+            let ids: Vec<u64> = c.findings.iter().filter(|f| f.unconnected && f.unit.as_deref() == Some(u)).map(|f| f.id).collect();
             let mut out = Measured::new(count(ids.len() as u32), "checks", Focus::Findings);
             out.stale = checks_stale(c);
             out.findings = ids;
@@ -426,22 +441,23 @@ fn measure(m: &Measure, facts: &Facts) -> Measured {
             out
         }
         Measure::CaseFits(u) => {
-            if let Err(why) = board(facts, u) {
-                return Measured::unknown(why, "case checks", Focus::Case(u.clone()));
-            }
+            let (u, _) = match resolve_board(facts, u.as_deref(), "case") {
+                Ok(board) => board,
+                Err(why) => return Measured::unknown(why, "case checks", u.clone().map_or(Focus::Findings, Focus::Case)),
+            };
             if !facts.producers.cases {
-                return Measured::unknown("the case checks are not read here", "case checks", Focus::Case(u.clone()));
+                return Measured::unknown("the case checks are not read here", "case checks", Focus::Case(u.into()));
             }
-            match facts.cases.iter().find(|c| c.unit == *u) {
-                None => Measured::unknown(format!("the case checks have not run on {u} yet"), "case checks", Focus::Case(u.clone())),
-                Some(c) if !c.has_case => Measured::unknown(format!("{u} has no case on this plate"), "case checks", Focus::Case(u.clone())),
+            match facts.cases.iter().find(|c| c.unit == u) {
+                None => Measured::unknown(format!("the case checks have not run on {u} yet"), "case checks", Focus::Case(u.into())),
+                Some(c) if !c.has_case => Measured::unknown(format!("{u} has no case on this plate"), "case checks", Focus::Case(u.into())),
                 Some(c) => {
                     let shown = match c.errors.len() {
                         0 => "no case errors".to_owned(),
                         1 => "1 case error".to_owned(),
                         n => format!("{n} case errors"),
                     };
-                    let mut out = Measured::new(Got::Holds { ok: c.errors.is_empty(), shown }, "case checks", Focus::Case(u.clone()));
+                    let mut out = Measured::new(Got::Holds { ok: c.errors.is_empty(), shown }, "case checks", Focus::Case(u.into()));
                     out.stale = (!c.current).then(|| c.failed.as_ref().map_or_else(
                         || "the case checks have not run on the newest edit".to_owned(),
                         |why| format!("the case could not be rebuilt: {why}")));

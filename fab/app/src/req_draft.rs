@@ -7,7 +7,7 @@ use makepad_app_shell::chat::ChatSaid;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-pub const DRAFT_PROMPT: &str = r#"Draft requirements from my brief. Read it with elec.req.list, then propose the whole requirements document with elec.step.propose, slot "requirements", label "Requirements from the brief". Write a require(..) for each target the brief gives a number or a check for, using the brief's own numbers, and a wish(..) in my words for everything Fab cannot measure. Never invent a bound. Keep brief(..) exactly as it is."#;
+pub const DRAFT_PROMPT: &str = r#"Draft requirements from my brief. Read it with elec.req.list (and elec.doc.read on brief.doc so you keep brief(..) and any existing lines verbatim), then propose the whole requirements document with elec.step.propose (slot "requirements", label "Requirements from the brief", edits: [{doc, op: "replace", text}]). Write positional Splash statements only (no argument labels like measure: or max:), e.g. require("fits enclosure", board.size, {max: [80mm 50mm]}), require("ERC clean", checks(@erc).errors, {max: 0}), wish("compact and easy to assemble"). Measures: board.size|layers|parts|unplaced|unrouted, checks(@erc|@drc|@system|@route|@case|@custom|@all).errors|warnings, case.fits, bench("b"), bench("b").expect("e"), print.time, print.filament (use board("unit") only when there are multiple boards). Write a require(..) for each target the brief gives a number or a check for, using the brief's own numbers, and a wish(..) in my words for everything Fab cannot measure. Never invent a bound. Keep brief(..) exactly as it is."#;
 
 pub fn admit(state: Option<&EngineState>) -> Result<(), &'static str> {
     if state.is_some_and(EngineState::has_model) { Ok(()) } else { Err(NO_AI_MODEL) }
@@ -119,7 +119,7 @@ impl Draft {
     }
 
     pub fn snapshot(&mut self, rows: &Arc<Vec<Arc<ProposalView>>>) {
-        if self.turn.is_some() && self.seen.as_ptr() != Arc::as_ptr(rows) {
+        if self.turn.is_some() && (self.seen.strong_count() == 0 || self.seen.as_ptr() != Arc::as_ptr(rows)) {
             self.seen = Arc::downgrade(rows);
             self.proposals(rows);
         }
@@ -193,9 +193,15 @@ mod tests {
             shows(&draft, "Checking the proposal", None, false);
         }
         draft.turn_started(4);
-        draft.proposals(&[row(5, 3, ProposalState::Ready), old.clone()]);
+        let ready = Arc::new(vec![row(5, 3, ProposalState::Ready), old.clone()]);
+        draft.snapshot(&ready);
+        let shown = draft.view().unwrap().text.as_ptr();
+        draft.snapshot(&ready);
+        assert_eq!(draft.view().unwrap().text.as_ptr(), shown, "the same published snapshot must keep the cached view");
+        drop(ready);
+        assert_eq!(draft.seen.strong_count(), 0, "the draft must release the old snapshot");
         shows(&draft, "Ready: review it in the strip", Some(ProposalId(5)), true);
-        draft.proposals(&[row(5, 3, ProposalState::Stale("edited".into()))]);
+        draft.snapshot(&Arc::new(vec![row(5, 3, ProposalState::Stale("edited".into()))]));
         shows(&draft, "The proposal went out of date: edited", None, true);
         draft.proposals(&[row(5, 3, ProposalState::Refused("invalid".into()))]);
         shows(&draft, "Refused: invalid", None, true);

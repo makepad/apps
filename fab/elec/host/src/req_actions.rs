@@ -48,6 +48,7 @@ requirements: [{..}]  in document order
   was: choice pass|fail|unknown  a waived requirement's status without its waiver
   doc: text  its document
   line: int  where it is written
+units: [text]  circuit unit names, absent when none
 wishes: [{..}]  the person's wishes, listed and never judged; absent when none
   words: text
   doc: text
@@ -87,11 +88,11 @@ pub const REQ_ADD: ActionDef = ActionDef {
         NAME,
         FieldDef {
             name: "measure", kind: FieldKind::Text, required: true, default: "",
-            help: "What Fab measures, as Splash: board(\"u\").size | .layers | .parts | .unplaced | .unrouted; checks(@erc|@drc|@system|@route|@case|@custom|@all, {unit: \"u\"}).errors | .warnings (the unit optional); case(\"u\").fits; bench(\"b\"); bench(\"b\").expect(\"e\"); print.time; print.filament.",
+            help: "What Fab measures, as Splash: board.size | .layers | .parts | .unplaced | .unrouted (board(\"u\").* to name a board); checks(@erc|@drc|@system|@route|@case|@custom|@all, {unit: \"u\"}).errors | .warnings (the unit optional); case.fits (case(\"u\").fits to name a board); bench(\"b\"); bench(\"b\").expect(\"e\"); print.time; print.filament.",
         },
         FieldDef {
             name: "bound", kind: FieldKind::Text, required: false, default: "",
-            help: "The bound, as Splash: {max: 2}, {min: 3.0V}, {max: [60mm 40mm]}, {max: 3h}, {max: 40g}. None for case fits and benches, which hold or not.",
+            help: "The bound, as Splash: {max: 2}, {is: 2}, {max: [60mm 40mm]}, {max: 3h}, {max: 40g}. None for case fits and benches, which hold or not. Put electrical targets without a bench in wish(..), or use bench(\"b\").expect(\"e\") once the bench exists.",
         },
     ],
     inputs: &[], risk: Risk::Edit, keys: "",
@@ -438,7 +439,12 @@ pub fn req_list(docs: &DocsView, facts: &Facts, args: &[(String, String)]) -> Re
         let (doc, line) = located(docs, &[Sel::Source { doc: row.doc, start: row.span.start, end: row.span.end }]);
         write!(out, " doc: {} line: {line}}} ", quote(doc)).unwrap();
     }
-    out.push_str("]}");
+    out.push(']');
+    if !facts.units.is_empty() {
+        let names: Vec<_> = facts.units.iter().map(|u| quote(&u.unit)).collect();
+        write!(out, " units: [{}]", names.join(" ")).unwrap();
+    }
+    out.push('}');
     Ok(out)
 }
 
@@ -576,12 +582,13 @@ pub fn check_text(doc: DocId, name: &str, before: &str, after: &str, ai: bool) -
         }
     }
     let mut old: Vec<&str> = was.iter().map(|d| d.message.as_str()).collect();
-    let added: Vec<String> = now.iter().filter(|d| {
+    let added_diags: Vec<&Diag> = now.iter().filter(|d| {
         match old.iter().position(|m| *m == d.message) {
             Some(at) => { old.swap_remove(at); false }
             None => true,
         }
-    }).map(|d| {
+    }).collect();
+    let mut added: Vec<String> = added_diags.iter().map(|d| {
         let line = d.sel.iter().find_map(|sel| match sel {
             Sel::Source { start, .. } => Some(line_of(after, *start as usize)),
             _ => None,
@@ -591,6 +598,9 @@ pub fn check_text(doc: DocId, name: &str, before: &str, after: &str, ai: bool) -
             None => format!("{name}: {}", d.message),
         }
     }).collect();
+    if added_diags.iter().any(|d| fab_elec_req::is_unknown_measure(&d.message)) {
+        added.push(format!("measures: {}", fab_elec_req::MEASURES));
+    }
     if added.is_empty() { Ok(()) } else { Err(added.join("\n")) }
 }
 
@@ -629,6 +639,33 @@ mod tests {
 
     fn status<'a>(report: &'a Report, name: &str) -> &'a Status {
         &report.row(name).unwrap_or_else(|| panic!("{name} is listed")).status
+    }
+
+    #[test]
+    fn check_text_lists_measures_once_per_refusal_and_keeps_lines_located() {
+        use fab_elec_req::{MEASURES, REQUIRE_EXAMPLE};
+        let name = "device.req.splash";
+        let unknown = ["voltage", "current", "power"].map(|m| format!(r#"require("{m}", {m}, {{max: 1}})"#)).join("\n");
+        let refusal = check_text(DocId(9), name, "", &unknown, true).unwrap_err();
+        assert_eq!(refusal.matches(MEASURES).count(), 1, "unknown measures must share one catalog");
+        for (i, measure) in ["voltage", "current", "power"].iter().enumerate() {
+            assert_eq!(refusal.lines().nth(i), Some(format!(r#"{name}:{}: "{measure}": {measure} is not a measure"#, i + 1).as_str()), "unknown measure {measure} must retain its line");
+        }
+
+        let named = r#"require("Board at most 60 x 40 mm", measure: board("u").size, max: [60mm 40mm])
+require("2-layer board", measure: board("u").layers, max: 2)
+require("ERC clean", measure: checks(@erc).errors, max: 0)"#;
+        let refusal = check_text(DocId(9), name, "", named, true).unwrap_err();
+        assert_eq!(refusal.matches(MEASURES).count(), 0, "known measures with named arguments need no catalog");
+        let expected: Vec<_> = ["Board at most 60 x 40 mm", "2-layer board", "ERC clean"].iter().enumerate().map(|(i, title)|
+            format!(r#"{name}:{}: "{title}": require(..) takes positional arguments, not measure:, max:; drop the labels and put the bound in {{..}}, e.g. {REQUIRE_EXAMPLE}"#, i + 1)).collect();
+        assert_eq!(refusal, expected.join("\n"), "each bad line must say where and how to repair its positional syntax");
+
+        let mut facts = Facts::default();
+        let docs = docs("");
+        assert!(!req_list(&docs, &facts, &[]).unwrap().contains(" units:"), "a brief-only design must not advertise unit names");
+        facts.units.push(UnitFacts { unit: "ledctl".into(), board: None });
+        assert!(req_list(&docs, &facts, &[]).unwrap().ends_with(r#"requirements: [] units: ["ledctl"]}"#), "the requirements list must include circuit names after its rows");
     }
 
     /// Why: `elec.req.list` holds each requirement against what the design and its checks

@@ -184,7 +184,7 @@ fn sheetless_install_clears_fab_toned() {
     let blend = resolved_cache().blend(&[(BlendTheme::Sheet("macos-dark"), 50.0), (BlendTheme::Sheet("omarchy"), 50.0)]).unwrap();
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.with_vm(|vm| {
-        // Only this test calls wear_host_sheet, which keeps the process-wide WORN_BY_FAB.
+        // wear_host_sheet tracks its fallback sheet per heap (desktop_style), so this Cx is its own.
         let run_fab = |vm: &mut ScriptVm| {
             fab::theme::wear_host_sheet(vm);
             makepad_widgets_core::theme_mod(vm);

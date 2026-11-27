@@ -279,9 +279,9 @@ impl PrintState {
     }
 
     pub fn unwatched_while_virtual(&self, job: &CommittedJob) -> bool {
-        job.state == JobState::Sent && !job.meta.virtual_printer && job.meta.for_printer(&self.links.picked)
-            && (job.meta.printer.is_some() || self.follow.sole_real.as_ref() == Some(&self.links.picked))
-            && self.shown_printer().is_some_and(|s| s.virtual_printer)
+        job.state == JobState::Sent && !job.meta.virtual_printer && self.printers.0.iter().any(|entry|
+            entry.virtual_printer && job.meta.for_printer(&entry.id)
+                && (job.meta.printer.is_some() || self.follow.sole_real.as_ref() == Some(&entry.id)))
     }
 
     /// The current link for this saved row. Older rows require a single configured real printer.

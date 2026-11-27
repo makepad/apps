@@ -146,9 +146,9 @@ pub struct FabColorLink {
     /// The colour whose design colour the editor changes.
     #[rust]
     editing: Option<String>,
-    /// The colour whose tray menu is up.
+    /// The target and colour whose tray menu is up.
     #[rust]
-    menu_for: Option<String>,
+    menu_for: Option<(EditOwner, String)>,
     /// The tray whose contents menu is up (a right-click on the slot while the printer does
     /// not report).
     #[rust]
@@ -323,6 +323,11 @@ fn tip(state: &AppState, row: &Row, spot: Spot) -> String {
     }
 }
 
+/// Capture the plate destination when its colour map is drawn. Open tray menus retain a copy.
+pub fn capture_tray_owner(owner: &mut EditOwner, state: &PrintState) {
+    owner.capture(PrinterScope::Target, state);
+}
+
 impl FabColorLink {
     fn menu_id(&self) -> LiveId {
         LiveId::from_str(&format!("fab_color_tray:{:?}", self.uid))
@@ -361,7 +366,8 @@ impl FabColorLink {
                 cx.redraw_area(self.area);
             }
             Spot::Mapping | Spot::Tray | Spot::Differs | Spot::Warn => {
-                self.menu_for = Some(row.name.clone());
+                if !self.owner.matches(&state.print) { return; }
+                self.menu_for = Some((self.owner.clone(), row.name.clone()));
                 open_menu(cx, self.menu_id(), tray_menu(m, row.pos), rect, MenuPlace::Below);
             }
         }
@@ -468,7 +474,8 @@ impl Widget for FabColorLink {
             }
         }
         if let Some(pick) = menu_picked(actions, self.menu_id()) {
-            if let (Some(name), Some(pos)) = (self.menu_for.take(), tray_pick(&state.print.colors, pick)) {
+            let menu = self.menu_for.take().filter(|(owner, _)| owner.matches(&state.print));
+            if let (Some((_, name)), Some(pos)) = (menu, tray_pick(&state.print.colors, pick)) {
                 cx.action(match &self.part {
                     Some(part) => crate::ui::parts::assign_tray(state, part.objects.clone(), pos, part.paint.clone()),
                     None => PartAction::MapColor { color: name, printer: state.print.colors.layout.printer.clone(), at: Some((super::colours::head_word(&state.print.colors.layout.heads, pos.head), pos.tray_text())) },
@@ -498,7 +505,7 @@ impl Widget for FabColorLink {
         self.spots.clear();
         self.text.clear();
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
-        if !self.owner.matches(&state.print) { self.owner = EditOwner::shown(&state.print); }
+        capture_tray_owner(&mut self.owner, &state.print);
         let heads = &state.print.colors.layout.heads;
         let row = self.row.clone();
         if self.editing.as_ref().is_some_and(|n| row.as_ref().is_none_or(|r| r.name != *n)) {

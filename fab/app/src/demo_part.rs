@@ -460,7 +460,8 @@ pub(crate) mod tests {
         assert!(tools <= 9, "{key}: prints with {tools} filaments");
         let setup = crate::print::slice_bench::setup(&ev);
         let (engine, rx) = crate::live_slice::cpu_engine();
-        engine.set_input(crate::live_slice::input_for(crate::live_slice::plate_id(&ev), &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields)));
+        let input = crate::live_slice::input_for(crate::live_slice::plate_id(&ev), &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields));
+        engine.set_input(crate::live_slice::with_overlaps_of(input, &ev));
         let report = rx.iter().find_map(|e| match e {
             LiveEvent::Issues { report, done, total, .. } if done == total && total > 0 => Some(report),
             LiveEvent::Failed { error, .. } => panic!("{key}: does not slice: {error}"),
@@ -667,7 +668,8 @@ pub(crate) mod tests {
     fn settled_on(engine: &makepad_fab_slice::live::LiveEngine, rx: &std::sync::mpsc::Receiver<makepad_fab_slice::live::LiveEvent>, ev: &std::sync::Arc<fab_model::eval::Evaluated>) -> Result<(std::sync::Arc<makepad_fab_slice::live::Settled>, usize), String> {
         use makepad_fab_slice::live::LiveEvent;
         use std::sync::Arc;
-        engine.settle(1, crate::live_slice::input_for(crate::live_slice::plate_id(ev), &crate::print::slice_bench::setup(ev), Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields)));
+        let input = crate::live_slice::input_for(crate::live_slice::plate_id(ev), &crate::print::slice_bench::setup(ev), Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields));
+        engine.settle(1, crate::live_slice::with_overlaps_of(input, ev));
         let mut slices = 0;
         for e in rx.iter() {
             match e {

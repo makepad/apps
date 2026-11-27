@@ -187,7 +187,7 @@ script_mod! {
                         }
                         // its own list: the chat redraws itself as it changes
                         b: View{width: Fill height: Fill new_batch: true
-                            ai_chat := AiChatPanel{width: Fill height: Fill}
+                            ai_chat := AiChatPanel{width: Fill height: Fill web_research: true}
                         }
                     }
                     // Offscreen review passes for fab.render (1x1, invisible).
@@ -1531,7 +1531,6 @@ impl App {
         if !ke.is_repeat {
             let action = match ke.key_code {
                 KeyCode::F1 => Some(ShellAction::ShowKeymapHelp(!self.state.ui.keymap_help_open)),
-                KeyCode::F3 if m.shift => Some(ShellAction::TogglePerf),
                 KeyCode::F3 => Some(ShellAction::ToggleCommandPalette),
                 KeyCode::KeyS if m.is_primary() => {
                     self.model_command("save", &[], false);
@@ -1720,7 +1719,9 @@ impl App {
                 KeyCode::KeyH if m.alt && !m.shift => tools::isolate::unhide_all(cx),
                 KeyCode::KeyH if m.shift && !m.alt => tools::isolate::isolate_selected(cx),
                 KeyCode::KeyH if plain => tools::isolate::hide_selected(cx),
-                KeyCode::Slash if plain => {
+                // (and the numpad's `/`: where `/` is Shift+7, QWERTZ and the Nordic layouts, no
+                // bare key names `/`)
+                KeyCode::Slash | KeyCode::NumpadDivide if plain => {
                     let hint = tools::isolate::toggle_solo(cx, &self.state);
                     tools::session::with(|s| s.hint = hint.into());
                 }
@@ -1770,10 +1771,15 @@ impl App {
             }
             return true;
         }
+        // Q: the view pie around the pointer, in the Plate view under it
+        if ke.key_code == KeyCode::KeyQ && plain && !ke.is_repeat {
+            cx.action(fab::ui::stage::StageAction::ViewPie);
+            return true;
+        }
         let gizmo = match ke.key_code {
             KeyCode::KeyB if plain && model_keys => Some(GizmoMode::Paint),
             KeyCode::KeyK if plain && self.state.ui.in_mode(PlateMode::Design) => Some(GizmoMode::Sculpt),
-            KeyCode::KeyQ if plain && model_keys => Some(GizmoMode::Off),
+            KeyCode::KeyW if plain && model_keys => Some(GizmoMode::Off),
             KeyCode::KeyG if plain && model_keys => Some(GizmoMode::Move),
             KeyCode::KeyR if plain && model_keys => Some(GizmoMode::Rotate),
             KeyCode::KeyS if plain && model_keys => Some(GizmoMode::Scale),
@@ -2692,6 +2698,7 @@ impl App {
             tools::measure::install(&mut self.state, measurements);
             if program.is_some() {
                 self.program = program;
+                self.publish_trees();
             }
             // Values set and now built stop being pending; newer ones set meanwhile stay.
             self.state.params.pending.retain(|(key, value)| {
@@ -3250,7 +3257,7 @@ impl App {
     /// The code panel and the feature tree.
     fn source_action(&mut self, cx: &mut Cx, a: &fab::ui::code::SourceAction) {
         use fab::ui::code::SourceAction as S;
-        if matches!(a, S::Edited { .. } | S::Move { .. } | S::Reorder { .. } | S::Rename { .. } | S::Bypass { .. } | S::Remove(_)) {
+        if matches!(a, S::Edited { .. } | S::Move { .. } | S::Reorder { .. } | S::Rename { .. } | S::Bypass { .. } | S::SetRole { .. } | S::Remove(_)) {
             self.startup_monitor_done = true;
         }
         match a {
@@ -3313,6 +3320,7 @@ impl App {
                 });
                 self.param_action(cx, &fab::params::ParamAction::Hover(key));
             }
+            S::Focus(instance) => self.focus_instance(cx, instance),
             S::Fold(id) => {
                 if !self.state.source.collapsed.remove(id) {
                     self.state.source.collapsed.insert(id.clone());
@@ -3320,6 +3328,14 @@ impl App {
                 self.ui.redraw(cx);
             }
             S::Select { id, reveal } => {
+                // no id: the picked feature is let go (a part's row was picked)
+                if id.is_empty() {
+                    if self.state.source.selected.take().is_some() {
+                        self.drop_ghost();
+                        self.ui.redraw(cx);
+                    }
+                    return;
+                }
                 let Some(f) = self.state.source.feature(id).cloned() else { return };
                 let test_print = f.detail == fab::ui::code::TEST_PRINT;
                 if test_print {
@@ -3334,10 +3350,15 @@ impl App {
                     self.drop_ghost();
                 }
                 self.state.source.selected = Some(f.id.clone());
+                // its folds open to show it; a loop is left as it is (a copy picked in the view shows
+                // on the loop's row while it is folded, and a loop's id in `collapsed` means open)
                 let mut parent = f.parent.clone();
                 while let Some(id) = parent {
-                    self.state.source.collapsed.remove(&id);
-                    parent = self.state.source.feature(&id).and_then(|f| f.parent.clone());
+                    let up = self.state.source.feature(&id).map(|f| (f.parent.clone(), f.group && f.op != "call"));
+                    if !up.as_ref().is_some_and(|(_, is_loop)| *is_loop) {
+                        self.state.source.collapsed.remove(&id);
+                    }
+                    parent = up.and_then(|(p, _)| p);
                 }
                 // Its part picked with it, its handles shown, as a pick in the view does: the
                 // plate part of the row's object or of the nearest row above it that is one, else
@@ -3402,6 +3423,31 @@ impl App {
                 }).collect();
                 if let Some(host) = &mut self.host {
                     host.edit(edits);
+                }
+            }
+            S::SetRole { id, role } => {
+                let Some(inst) = self.program.as_ref().and_then(|(p, _)| p.instance(&self.state.source.instance)) else { return };
+                let edits = code_edit::role_changed(&self.state.source, inst, id, role).and_then(|edits| {
+                    // the rewrite must still parse and evaluate before it goes to the plate
+                    for c in &edits {
+                        if let fab_model::Change::Script { edit, .. } = c {
+                            makepad_model_script::lang::edit::apply(&inst.script.program, edit)?;
+                        }
+                    }
+                    Ok(edits)
+                });
+                match edits {
+                    Ok(edits) if edits.is_empty() => {}
+                    Ok(edits) => {
+                        if let Some(host) = &mut self.host {
+                            host.edit(edits);
+                            self.select_after = Some(id.clone());
+                        }
+                    }
+                    Err(message) => {
+                        self.state.ui.notices.say(NoticeView::Plate, message);
+                        self.ui.redraw(cx);
+                    }
                 }
             }
             S::Remove(id) => {
@@ -4898,6 +4944,10 @@ impl App {
     /// Only a changed viewport/list selection resets tab focus. The feature tree keeps
     /// following that selection even while the editor shows the plate or another file.
     fn follow_selection(&mut self, cx: &mut Cx) {
+        // trees missing with a program built (a restart that kept the program): made once
+        if self.state.source.trees.is_empty() && self.program.is_some() {
+            self.publish_trees();
+        }
         let selected = self.selected_objects();
         let changed = selected != self.source_selection;
         self.source_selection = selected;
@@ -5346,6 +5396,29 @@ impl App {
             self.test_place = self.state.ui.test_drag.clone().map(|d| (id, d));
         }
         cx.redraw_all();
+    }
+
+    /// Every placed instance's feature tree, for the Parts outliner: O(solids) per committed
+    /// program, never per frame.
+    fn publish_trees(&mut self) {
+        self.state.source.trees = self.program.as_ref().map_or_else(Default::default, |(p, _)| {
+            p.instances.iter().map(|i| (i.name.clone(), Arc::new(code_edit::rows(i)))).collect()
+        });
+    }
+
+    /// An outliner tree of another part pressed: a part of its instance is selected (unless one
+    /// is), so the tree and the code follow that script before the press's own edit applies.
+    fn focus_instance(&mut self, cx: &mut Cx, instance: &str) {
+        if self.state.source.instance == instance {
+            return;
+        }
+        let ours = |o: &str| fab_model::program::split_id(o).is_some_and(|(i, _)| i == instance);
+        // the tree follows the first selected object: it must be one of this instance
+        if !self.selected_objects().first().is_some_and(|o| ours(o)) {
+            let Some(e) = self.state.plate.parts.iter().find(|p| ours(&p.object)).and_then(|p| p.element) else { return };
+            self.dispatch(cx, &ShellAction::SelectOnly(e));
+        }
+        self.follow_selection(cx);
     }
 
     /// A marked area clicked in the Sliced view: a part of its script is selected (the tree
@@ -5996,24 +6069,26 @@ impl MatchEvent for App {
         }
         let caption = self.ui.widget(cx, ids!(caption_label.caption));
         fab::ui::topbar::handle_actions(cx, &caption, actions, &self.state);
-        // The Design workspace's Add menu (the feature tree's bar).
-        let add_menu = live_id!(fab_add_feature);
-        if let Some(anchor) = fab::ui::popover::dropdown_clicked(actions, add_menu) {
-            fab::ui::popover::open_menu(cx, add_menu, code_edit::add_menu(), anchor, fab::ui::popover::MenuPlace::Below);
+        // The plate's Add menu, then the selected part's Modify menu (the 3D view's bar).
+        fab::ui::parts::part_add_menu(cx, actions);
+        // Modify: a feature, a shape edit or a print settings box on the selected part.
+        let modify = live_id!(fab_modify);
+        if let Some(anchor) = fab::ui::popover::dropdown_clicked(actions, modify) {
+            let has_part = fab::ui::parts::active_part(&self.state).is_some();
+            fab::ui::popover::open_menu(cx, modify, code_edit::modify_menu(has_part), anchor, fab::ui::popover::MenuPlace::Below);
         }
-        if let Some(pick) = fab::ui::popover::menu_picked(actions, add_menu).and_then(code_edit::add_pick) {
-            self.add_feature(cx, pick);
-        }
-        let shape_menu = live_id!(fab_shape_edit);
-        if let Some(anchor) = fab::ui::popover::dropdown_clicked(actions, shape_menu) {
-            fab::ui::popover::open_menu(cx, shape_menu, code_edit::shape_menu(), anchor, fab::ui::popover::MenuPlace::Below);
-        }
-        if let Some(op) = fab::ui::popover::menu_picked(actions, shape_menu).and_then(code_edit::shape_pick) {
-            if let Some(object) = fab::ui::parts::active_part(&self.state).map(|i| self.state.plate.parts[i].object.clone()) {
-                self.part_action(cx, &PartAction::Shape { object, op });
-            } else {
-                self.state.ui.notices.say(NoticeView::Plate, "Select a part first".into());
-                self.ui.redraw(cx);
+        if let Some(pick) = fab::ui::popover::menu_picked(actions, modify) {
+            if let Some(feature) = code_edit::add_pick(pick) {
+                self.add_feature(cx, feature);
+            } else if let Some(op) = code_edit::shape_pick(pick) {
+                if let Some(object) = fab::ui::parts::active_part(&self.state).map(|i| self.state.plate.parts[i].object.clone()) {
+                    self.part_action(cx, &PartAction::Shape { object, op });
+                } else {
+                    self.state.ui.notices.say(NoticeView::Plate, "Select a part first".into());
+                    self.ui.redraw(cx);
+                }
+            } else if pick == LiveId::from_str("modify_settings_here") {
+                fab::ui::stage::settings_here(cx, &self.state, None);
             }
         }
         shell_chat::handle_actions(self, cx, actions);
@@ -6274,6 +6349,22 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        // A rebound shortcut (the Keymap reference): its press is handled as the action's own
+        // chord, and the chord it was moved off answers no more. Not while typing, nor while the
+        // reference listens for a new chord.
+        if let Event::KeyDown(ke) | Event::KeyUp(ke) = event {
+            if !cx.key_focus_takes_text() && !fab::ui::keymap::capturing() {
+                match fab::ui::keymap::remap(ke) {
+                    fab::ui::keymap::Remap::Pass => {}
+                    fab::ui::keymap::Remap::Swallow => return,
+                    fab::ui::keymap::Remap::As(as_pressed) => {
+                        let again = if matches!(event, Event::KeyDown(_)) { Event::KeyDown(as_pressed) } else { Event::KeyUp(as_pressed) };
+                        self.handle_event(cx, &again);
+                        return;
+                    }
+                }
+            }
+        }
         self.state.drain_released_panes();
         self.hand.event(event);
         // Stop before widget dispatch: typing may still be an uncommitted draft, and a
@@ -6419,6 +6510,12 @@ impl AppMain for App {
         if let Event::Startup | Event::WindowGotFocus(_) = event {
             fab::theme::follow_host_appearance(cx);
         }
+        // A mouse drag never scrolls a list or a panel (the wheel, the trackpad and the bar do):
+        // a drag in Fab moves a section, folds headers, drags a value or a part. A touch still
+        // scrolls.
+        if let Event::Startup = event {
+            cx.set_mouse_drag_scrolling(false);
+        }
         if !self.started {
             if let Event::Startup | Event::Draw(_) = event {
                 self.started = true;
@@ -6481,8 +6578,9 @@ impl AppMain for App {
             makepad_ai_services::engine::local_model::stop_hub_find();
             makepad_csg_math::shutdown();
         }
+        // (while the Keymap reference listens for a new chord, a press is that chord, not a shortcut)
         if let Event::KeyDown(ke) = event {
-            if self.global_key(cx, ke) {
+            if !fab::ui::keymap::capturing() && self.global_key(cx, ke) {
                 return;
             }
         }
@@ -7552,7 +7650,7 @@ impl ChatHost for App {
                 NoticeView::Plate => "Plate",
                 NoticeView::Board => "Board",
                 NoticeView::Circuit => "Schematic",
-                NoticeView::Device => "3D view",
+                NoticeView::Device => "Product",
                 NoticeView::Scope => "Scope",
             });
             target.context.push_str(": ");

@@ -90,8 +90,8 @@ script_mod! {
         }
     }
 
-    // A dock tab: the panel's name, dim at rest, bright with an accent
-    // underline when it is the shown one.
+    // A dock tab: the panel's name, half-way between the dim and the body ink at rest (a name to
+    // read, not a caption), bright with an accent underline when it is the shown one.
     mod.widgets.FabPanelTab = mod.widgets.TabFlat{
         closeable: false
         height: 28
@@ -99,7 +99,7 @@ script_mod! {
         margin: 0.
         draw_text +: {
             text_style: theme.font_regular{ font_size: fab.font_size_ui }
-            color: fab.color_text_dim
+            color: mix(fab.color_text_dim, fab.color_text, 0.5)
             color_hover: fab.color_text
             color_active: fab.color_text_active
         }
@@ -107,7 +107,7 @@ script_mod! {
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
-                sdf.fill(fab.color_header.mix(fab.color_editor, self.active))
+                sdf.fill(fab.color_header.mix(fab.color_toolbar, self.active))
                 let w = self.rect_size.x - 12.0
                 sdf.box(6.0, self.rect_size.y - 2.0, w, 2.0, 0.5)
                 sdf.fill(vec4(fab.color_accent.xyz, fab.color_accent.w * self.active))
@@ -116,18 +116,17 @@ script_mod! {
         }
     }
 
+    // The dock's tab bar: its ground, and a dark line along its foot, a whole point on device
+    // pixels (the shown tab, drawn over it, stays open to its panel).
     mod.widgets.FabPanelTabBar = mod.widgets.TabBarFlat{
         height: 28
         CloseableTab := mod.widgets.FabPanelTab{closeable: true}
         PermanentTab := mod.widgets.FabPanelTab{closeable: false}
         draw_bg +: {
             pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
-                sdf.fill(fab.color_header)
-                sdf.rect(0.0, self.rect_size.y - 1.0, self.rect_size.x, 1.0)
-                sdf.fill(fab.color_border)
-                return sdf.result
+                let y = self.pos.y * self.rect_size.y
+                let line = step(self.rect_size.y - 1.0, y)
+                return vec4(mix(fab.color_header.xyz, fab.color_header.xyz * 0.6, line), 1.0)
             }
         }
     }
@@ -141,12 +140,10 @@ script_mod! {
         draw_bg +: {
             color: fab.color_area
         }
-        draw_chip: mod.draw.DrawFabChip{ radius: 4.0 fill: fab.color_float ring: fab.color_float_border }
-        draw_chip_text: mod.draw.DrawText{
-            color: fab.color_text
-            text_style: theme.font_regular{ font_size: fab.font_size_ui }
-        }
-        color_chip_text: fab.color_text
+        // a drag's chip looks like the app's tooltips
+        draw_chip: mod.draw.FabTipChip{}
+        draw_chip_text: mod.draw.FabTipText{}
+        color_chip_text: #xdfe6ec
         color_chip_warn: fab.color_warning
         main := View{
             a11y: {role: "group" label: "Workspace"}
@@ -189,15 +186,16 @@ script_mod! {
                 width: Fill
                 height: Fill
                 padding: Inset{left: 0 top: 0 right: 0 bottom: 0}
-                // the bar leaves room at its left end for its area's nub (`FabAreaNotches`)
-                tab_bar: mod.widgets.FabPanelTabBar{ margin: Inset{left: 38} }
+                // the bar holds only the area's tabs: the area's nub is in its editor's toolbar
+                // (`FabEditorBar`) or corner (`FabAreaNotches`)
+                tab_bar: mod.widgets.FabPanelTabBar{}
                 round_corner +: { border_radius: 0. }
                 // one-editor areas show no tab bar and still take a drag's drop
                 drop_on_hidden_tab_bars: true
                 // Every pane edge is a sash: a hairline, lit after a short rest of the pointer.
                 splitter: mod.widgets.Sash{
                     size: fab.splitter_size
-                    // The left column is never narrower than its tabs (Plates, Parts, Features and
+                    // The left column is never narrower than its tabs (Plates, Parts and
                     // the Slice view's): the floor of a side-by-side split's first pane.
                     min_vertical: #(FIRST_PANE_WIDTH)
                     max_vertical: #(SECOND_PANE_FLOOR)
@@ -236,27 +234,18 @@ script_mod! {
                 Viewport := FabStage{}
                 Device := FabDevice3d{}
                 Plates := FabPlatesPanel{}
-                Journal := FabJournalPanel{}
                 Parts := FabPartsPanel{}
                 Part := FabPartPanel{}
                 Slicer := FabSlicerPanel{}
                 Overrides := FabOverridesPanel{}
-                TestPrints := FabTestPrintsPanel{}
                 Strength := FabStrengthPanel{}
-                Parameters := FabParametersPanel{}
                 Library := FabLibraryPanel{}
                 Checks := FabChecksPanel{}
                 Requirements := FabRequirementsPanel{}
                 Bom := FabBomPanel{}
                 BoardControls := FabBoardControlsPanel{}
-                Paint := FabPaintPanel{}
-                Jobs := FabJobsPanel{}
-                Performance := FabPerfPanel{}
                 ModelSources := FabModelSources{}
-                Settings := FabSettingsPanel{}
                 Printer := FabPrinterPanel{}
-                Calibrate := FabCalibratePanel{}
-                Camera := FabCameraPanel{}
                 Mechanics := FabMechanicsPanel{}
                 Features := FabFeaturesPanel{}
                 Steps := FabStepsPanel{}
@@ -662,6 +651,8 @@ script_mod! {
         // bar's left end (a layer of the shell, so the workspace's flow never moves it; it takes
         // presses before the dock).
         area_nubs := mod.widgets.FabAreaNotches{}
+        // the printer camera floating over the window (the Camera panel's Floating)
+        camera_float := mod.widgets.FabCameraFloat{}
         keymap_help := FabKeymapHelp{}
         about := FabAbout{}
         command_palette := FabCommandPalette{}
@@ -678,6 +669,8 @@ const RECORDER_H: f64 = 55.0;
 
 /// The owner id of an area's menu, and its rows past the editors.
 const AREA_MENU: LiveId = live_id!(area_menu);
+/// The owner id of a tab bar's new-tab menu (the editors, by group).
+const ADD_MENU: LiveId = live_id!(area_add_menu);
 const TOOLS: LiveId = live_id!(area_tools);
 const SPLIT_RIGHT: LiveId = live_id!(area_split_right);
 const SPLIT_DOWN: LiveId = live_id!(area_split_down);
@@ -828,9 +821,6 @@ pub struct FabShell {
     /// The Board pane and unit that opened the Arrange menu.
     #[rust]
     arrange_from: Option<(WidgetUid, fab_elec_core::BoardId)>,
-    /// Whether the shell has enabled the frame monitor for the Performance editor.
-    #[rust]
-    perf_shown: bool,
     /// The editor shown alone over the workspace ([`crate::api::UiState::page`]), as laid out.
     #[rust]
     page: Option<Editor>,
@@ -884,6 +874,9 @@ pub struct FabShell {
     /// The area whose menu is open.
     #[rust]
     area_menu: Option<AreaId>,
+    /// The area whose new-tab menu is open.
+    #[rust]
+    add_menu: Option<AreaId>,
     /// The dock's shown editors changed since the state last heard ([`Self::publish_screen`]).
     #[rust]
     screen_stale: bool,
@@ -1282,7 +1275,7 @@ impl FabShell {
     }
 
     /// The modes' editors as the stacks show them: Slice beside the parts while the slice is
-    /// on, Force beside the part while the forces show, each in front from when its mode came on
+    /// on, Force beside the slicer while the forces show, each in front from when its mode came on
     /// until another tab of its stack is pressed.
     fn mode_extras(&self) -> Vec<(Editor, Editor, bool)> {
         let mut out = Vec::new();
@@ -1290,7 +1283,7 @@ impl FabShell {
             out.push((Editor::Parts, Editor::Slice, self.extra_front == Some(Editor::Slice)));
         }
         if self.force_shown {
-            out.push((Editor::Part, Editor::Force, self.extra_front == Some(Editor::Force)));
+            out.push((Editor::Slicer, Editor::Force, self.extra_front == Some(Editor::Force)));
         }
         out
     }
@@ -1620,13 +1613,17 @@ impl FabShell {
         let dock = self.view.dock(cx, ids!(main.dock));
         // a page over the workspace has Back, not an area's nub
         let layout = if self.page.is_some() { &DockMap::new() } else { &self.layout };
+        // a tab may close where its area has another, or there is another area ("Close tab")
+        let area_count = layout.values().filter(|item| matches!(item, DockItem::Tabs { .. })).count();
         let mut areas: Vec<(LiveId, NotchedArea)> = layout.iter().filter_map(|(set, item)| match item {
             DockItem::Tabs { tabs, selected, hide_tab_bar, .. } => {
                 let tab = *tabs.get(*selected)?;
                 match layout.get(&tab) {
                     Some(DockItem::Tab { kind, .. }) if tab != GHOST_TAB => {
                         let strip = self.plate_strip && *kind == Editor::Viewport.kind();
-                        Some((*set, NotchedArea { tab, kind: *kind, bar: !hide_tab_bar, strip }))
+                        let closable = tabs.len() > 1 || area_count > 1;
+                        let last = tabs.last().copied().filter(|_| !hide_tab_bar);
+                        Some((*set, NotchedArea { tab, kind: *kind, bar: !hide_tab_bar, strip, closable, last }))
                     }
                     _ => None,
                 }
@@ -1694,6 +1691,28 @@ impl FabShell {
         footer.push(MenuItem::new(CLOSE_AREA, "Close area").enabled_if(areas > 1));
         self.area_menu = Some(area);
         crate::ui::popover::open_menu_columns(cx, AREA_MENU, columns, footer, anchor, MenuPlace::Below);
+    }
+
+    /// A tab bar's new-tab menu: every editor the area menu offers, by its groups; those the
+    /// area holds are marked (picking one brings it forward).
+    fn open_add_menu(&mut self, cx: &mut Cx, tab: LiveId, anchor: Rect) {
+        let Some(area) = self.area_of_shown_tab(tab) else { return };
+        let Some(tree) = &self.areas else { return };
+        let Some((tabs, _)) = tree.stack_of(area) else { return };
+        let (arm, scan) = self.experimental;
+        let offered = |e: &Editor| match e.family() {
+            Some(Family::Arm) => arm,
+            Some(Family::Scan) => scan,
+            _ => true,
+        };
+        let columns: Vec<(String, Vec<MenuItem>)> = MENU.iter().filter_map(|(heading, editors)| {
+            let rows: Vec<_> = editors.iter().filter(|e| offered(e))
+                .map(|e| MenuItem::new(e.tab(), e.title()).current(tabs.iter().any(|i| i.editor == *e)))
+                .collect();
+            (!rows.is_empty()).then(|| ((*heading).to_owned(), rows))
+        }).collect();
+        self.add_menu = Some(area);
+        crate::ui::popover::open_menu_columns(cx, ADD_MENU, columns, Vec::new(), anchor, MenuPlace::Below);
     }
 
     /// A row of an area menu picked.
@@ -1790,10 +1809,44 @@ impl FabShell {
         if let Some(id) = menu_picked(actions, AREA_MENU) {
             self.area_menu_picked(cx, id, workspaces);
         }
+        // a tab bar's new-tab menu: the editor picked opens as a new tab of that area
+        if let Some(id) = menu_picked(actions, ADD_MENU) {
+            if let (Some(area), Some(editor)) = (self.add_menu.take(), Editor::all().find(|e| e.tab() == id)) {
+                cx.action(ShellAction::EditAreas(WorkspaceOp::AddTab { area, editor }));
+            }
+        }
+        // a plate view's toolbar Tools toggle: its tool rails on or off, as its area menu's Tools
+        if let Some(ws) = workspaces {
+            let dock = self.view.dock(cx, ids!(main.dock));
+            let plates = self.areas.as_ref().map(|tree| tree.instances()).unwrap_or_default();
+            for plate in plates.into_iter().map(|(_, i)| i).filter(|i| i.editor == Editor::Viewport) {
+                let body = dock.item(plate.tab());
+                // (the plate's View options, or Mechanics' bar's toggle)
+                let asked = actions.iter().any(|a| a.downcast_ref::<crate::ui::stage::ToolRailsAsked>().is_some_and(|t| t.0 == plate));
+                if asked || body.radio_button(cx, ids!(mechanics_ui.mech_tools)).clicked(actions) {
+                    cx.action(ShellAction::EditWorkspaces(ListOp::Region {
+                        instance: plate, tools: Some(!ws.instance_state(plate).tools), left: None,
+                    }));
+                }
+            }
+        }
         let nubs = self.view.widget(cx, ids!(area_nubs));
         let pressed = nubs.borrow::<FabAreaNotches>().and_then(|n| n.pressed(cx, actions));
         if let Some((tab, chip)) = pressed {
             self.open_area_menu(cx, tab, chip, workspaces);
+        }
+        let added = nubs.borrow::<FabAreaNotches>().and_then(|n| n.add_pressed(cx, actions));
+        if let Some((tab, button)) = added {
+            self.open_add_menu(cx, tab, button);
+        }
+        // a toolbar's close button: its area's front tab closes, as the area menu's Close tab
+        let closed = nubs.borrow::<FabAreaNotches>().and_then(|n| n.closed(cx, actions));
+        if let Some(tab) = closed {
+            if let Some(area) = self.area_of_shown_tab(tab) {
+                if let Some(instance) = self.areas.as_ref().and_then(|tree| tree.instance(area)) {
+                    cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area, instance }));
+                }
+            }
         }
         let strip = self.view.dock(cx, ids!(main.dock)).item(Editor::Transport.tab()).child(id!(controls)).widget_uid();
         if let Some(ControlsStripAction::Pressed) = actions.find_widget_action(strip).map(|a| a.cast()) {
@@ -1831,6 +1884,10 @@ impl FabShell {
     fn drag_area(&mut self, cx: &mut Cx, tab: LiveId) {
         if self.compact {
             return;
+        }
+        // the chip's press opened the area's menu: a drag moves the area instead
+        if let Some(mut layer) = self.view.widget(cx, ids!(menu_layer)).borrow_mut::<crate::ui::menu::FabMenuLayer>() {
+            layer.close(cx);
         }
         let Some(area) = self.area_of_shown_tab(tab) else { return };
         let Some((mut tabs, selected)) = self.areas.as_ref().and_then(|tree| tree.stack_of(area)) else { return };
@@ -2113,15 +2170,6 @@ impl FabShell {
         cx.action(ShellAction::EditAreas(WorkspaceOp::Reveal { editor: panel, from }));
     }
 
-    /// Close the editor's tab when it is on screen or bring it forward. O(instances) per toggle.
-    fn toggle_editor(&mut self, cx: &mut Cx, state: &AppState, editor: Editor) {
-        let held = self.areas.as_ref().and_then(|tree| tree.instances().into_iter().find(|(_, i)| i.editor == editor));
-        match held {
-            Some((area, instance)) if state.ui.on_screen(editor) => cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area, instance })),
-            _ => self.show_panel(cx, editor),
-        }
-    }
-
     /// Keeps the area a press lands in (a tab's, or the body's under it), for a Reveal the press
     /// leads to. Per press: the dock's drop query, O(tab sets + splits), and O(nodes) mapping.
     fn note_press(&mut self, cx: &Cx, abs: DVec2) {
@@ -2353,11 +2401,6 @@ impl Widget for FabShell {
             if actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ShowPlates))) {
                 self.show_panel(cx, Editor::Plates);
             }
-            if actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::TogglePerf))) {
-                if let Some(state) = scope.data.get::<AppState>() {
-                    self.toggle_editor(cx, state, Editor::Performance);
-                }
-            }
             // An electronics view's focus, plain or from its widget: the board pane answers it.
             for a in actions.iter() {
                 let view_action = a.downcast_ref::<fab_elec_view::ViewAction>()
@@ -2430,11 +2473,6 @@ impl Widget for FabShell {
                 relay = true;
             }
             self.experimental = (state.ui.arm_shown, state.ui.scan_shown);
-            let perf = state.ui.on_screen(Editor::Performance);
-            if self.perf_shown != perf {
-                self.perf_shown = perf;
-                cx.perf_monitor.set_enabled(perf);
-            }
             // the temporary layout's strip comes, goes or changes its words: O(1) per draw
             let temp = state.ui.workspaces.temp.as_ref().filter(|t| t.def.id == state.ui.workspaces.current).map(|t| match t.by {
                 ShownBy::Ai => (format!("Shown by the AI: {}", t.def.name), true),
@@ -2580,6 +2618,17 @@ impl FabShell {
             }
         }
         if screen != state.ui.screen {
+            // A Product view the dock stops showing (its tab behind another) parks, as one a
+            // layout leaves off screen does: an unparked one would keep the shared layers (the
+            // traced field parts) on the device's poses, so a part dragged on the plate would show
+            // where it was until the drop.
+            let device = 1u64 << Editor::Device as u64;
+            if state.ui.screen & device != 0 && screen & device == 0 {
+                for &(panel, park) in ELECTRONICS_PARK {
+                    let body = dock.borrow_mut().and_then(|mut dock| dock.items().get(&panel.tab()).map(|(_, body)| body.clone()));
+                    if let Some(body) = body { park(&body, cx); }
+                }
+            }
             state.ui.screen = screen;
             dock.redraw(cx);
         }
@@ -3028,20 +3077,19 @@ mod tests {
         let circuit = sheet.showing(Editor::Circuit).expect("the sheet");
         assert!(sheet.parent_split(circuit).map(|(split, ..)| split) == sheet.showing(Editor::Checks).and_then(|a| sheet.parent_split(a)).map(|(split, ..)| split),
             "Checks opens beside the sheet");
-        // Design without its lower stack (an old file's): no area shows Parameters, so the Part
-        // panel offers it; its press (in the Part's area) brings Parameters into the Part's
-        // stack, in front
+        // Design without its lower stack (an old file's): no area shows Overrides; asked for from
+        // the Slicer's area, it comes into the Slicer's stack, in front
         show(&mut cx, &mut shell, &mut state, Origin::Design);
-        let below = tree(&shell).showing(Editor::Parameters).expect("Design shows Parameters");
+        let below = tree(&shell).showing(Editor::Overrides).expect("Design shows Overrides");
         run(&mut cx, &mut shell, &mut state, |cx, _, _| cx.action(ShellAction::EditAreas(WorkspaceOp::Close { area: below })));
         shell.publish_screen(&mut cx, &mut state);
-        assert!(!state.ui.on_screen(Editor::Parameters) && state.ui.on_screen(Editor::Part), "no area shows Parameters: the Part panel offers it");
-        let part = tree(&shell).showing(Editor::Part).expect("the Part's area");
+        assert!(!state.ui.on_screen(Editor::Overrides) && state.ui.on_screen(Editor::Slicer), "no area shows Overrides");
+        let part = tree(&shell).showing(Editor::Slicer).expect("the Slicer's area");
         shell.pressed_area = shell.shown.map(|(ws, _)| (ws, part));
-        act(&mut cx, &mut shell, &mut state, vec![Box::new(ShowPanel(Editor::Parameters)) as Box<dyn ActionTrait>]);
+        act(&mut cx, &mut shell, &mut state, vec![Box::new(ShowPanel(Editor::Overrides)) as Box<dyn ActionTrait>]);
         shell.publish_screen(&mut cx, &mut state);
-        assert!(tree(&shell).showing(Editor::Parameters) == Some(part) && front(&tree(&shell), Editor::Part) == Some(Editor::Parameters) && state.ui.on_screen(Editor::Parameters),
-            "the press brings Parameters into the Part's stack, in front");
+        assert!(tree(&shell).showing(Editor::Overrides) == Some(part) && front(&tree(&shell), Editor::Slicer) == Some(Editor::Overrides) && state.ui.on_screen(Editor::Overrides),
+            "the press brings Overrides into the Slicer's stack, in front");
 
         // a Plate the dock holds but does not show is published hidden and lets go of the scene
         // host, which the Plate on screen takes with the shared studio work; it stays unparked
@@ -3142,6 +3190,37 @@ mod tests {
 
     /// The area menu's edits: another Scope opens beside one, an editor on screen swaps places, a
     /// split shows the first editor not on screen, and the last area does not close.
+    #[test]
+    fn the_new_tab_button_adds_a_tab_brings_one_forward_or_moves_a_lone_editor() {
+        use crate::ui::areas::OpError;
+        let mut tree = layouts::defaults()[1].1.clone();
+        let area_of = |t: &AreaTree, e: Editor| t.showing(e).expect("the editor has an area");
+        let scope_area = area_of(&tree, Editor::Scope);
+        let stack = |t: &AreaTree, a| t.stack_of(a).map(|(tabs, k)| (tabs.to_vec(), k)).expect("the area's stack");
+        let (before, _) = stack(&tree, scope_area);
+        // a repeatable editor the area shows: another instance, as a new tab in front
+        tree.apply(WorkspaceOp::AddTab { area: scope_area, editor: Editor::Scope }).expect("a second Scope opens");
+        let (tabs, k) = stack(&tree, scope_area);
+        assert!(tabs.len() == before.len() + 1 && tabs[k].editor == Editor::Scope && tabs[k].tab() != Editor::Scope.tab(), "another Scope, in front: {tabs:?}");
+        let before = tabs;
+        // a lone editor another area holds moves here, as a new tab in front
+        let board_area = area_of(&tree, Editor::Board);
+        tree.apply(WorkspaceOp::AddTab { area: scope_area, editor: Editor::Board }).expect("the Board moves here");
+        let (tabs, k) = stack(&tree, scope_area);
+        assert!(tabs.len() == before.len() + 1 && tabs[k].editor == Editor::Board, "the Board is a new tab, in front: {tabs:?}");
+        assert!(tree.area_of_tab(Editor::Board.tab()) != Some(board_area), "it left the area it was in");
+        // one no area holds: a new tab of it, in front
+        tree.apply(WorkspaceOp::AddTab { area: scope_area, editor: Editor::Slice }).expect("Slice opens here");
+        let (tabs, k) = stack(&tree, scope_area);
+        assert_eq!(tabs[k].editor, Editor::Slice, "the new tab is in front");
+        assert_eq!(tabs.last().map(|i| i.editor), Some(Editor::Slice), "after the others");
+        // one the area holds, behind: it comes forward, no tab added
+        tree.apply(WorkspaceOp::AddTab { area: scope_area, editor: Editor::Board }).expect("the Board comes forward");
+        let (again, k) = stack(&tree, scope_area);
+        assert!(again.len() == tabs.len() && again[k].editor == Editor::Board, "brought forward, not added");
+        assert_eq!(tree.apply(WorkspaceOp::AddTab { area: scope_area, editor: Editor::Board }).err(), Some(OpError::Unchanged), "already in front");
+    }
+
     #[test]
     fn area_menu_edits_put_swap_split_and_close() {
         use crate::ui::areas::OpError;

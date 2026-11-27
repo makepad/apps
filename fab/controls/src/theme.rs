@@ -147,10 +147,6 @@ fn toned(mut sheet: StyleSheet) -> StyleSheet {
     sheet
 }
 
-/// The sheet Fab put on itself standalone, so an appearance change moves it
-/// and nothing else (a user's or the window system's sheet stands).
-static WORN_BY_FAB: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
-
 fn host_family(cx: &Cx) -> DesktopStyle {
     match cx.os_type() {
         OsType::Macos => DesktopStyle::Macos,
@@ -168,29 +164,46 @@ fn host_family(cx: &Cx) -> DesktopStyle {
 /// theme: a mid-grey ground and inks that are tints for layering. Call before
 /// the widgets register; later calls (theme reloads) leave what is worn.
 pub fn wear_host_sheet(vm: &mut ScriptVm) {
-    if vm.cx().in_host() || desktop_style::current_name(vm).is_some() {
+    if vm.cx().in_host() {
         return;
     }
     let dark = makepad_platform::host_dark().unwrap_or(true);
-    let entry = host_family(vm.cx()).sheet(dark);
-    desktop_style::install(vm, toned(StyleSheet::load(entry)));
-    *WORN_BY_FAB.lock().unwrap() = Some(entry.id);
+    let family = host_family(vm.cx());
+    wear_host_sheet_with(vm, family, dark);
+}
+
+fn wear_host_sheet_with(vm: &mut ScriptVm, family: DesktopStyle, dark: bool) {
+    desktop_style::install_default(vm, |_| toned(StyleSheet::load(family.sheet(dark))));
+}
+
+fn follow_host_appearance_dark(cx: &mut Cx, dark: bool) -> bool {
+    if !theme_edits(cx).is_empty() || theme_pins(cx).is_some() || theme_mix(cx).is_some() {
+        return false;
+    }
+    let changed = cx.with_vm(|vm| {
+        let Some(worn) = desktop_style::default_name(vm) else { return false };
+        let Some(entry) = desktop_style::find(&worn) else { return false };
+        let want = entry.with_appearance(dark);
+        if want.id == worn {
+            return false;
+        }
+        desktop_style::replace_default(vm, toned(StyleSheet::load(want)))
+    });
+    if changed {
+        cx.request_style_reload();
+    }
+    changed
 }
 
 /// Follow a change of the host's light or dark appearance (call on startup
 /// and when a window gets focus): only the sheet Fab put on itself moves.
 pub fn follow_host_appearance(cx: &mut Cx) {
-    let Some(worn) = *WORN_BY_FAB.lock().unwrap() else { return };
     let Some(dark) = makepad_platform::host_dark() else { return };
-    let Some(entry) = desktop_style::find(worn) else { return };
-    let want = entry.with_appearance(dark);
-    if want.id == worn || cx.with_vm(desktop_style::current_name).as_deref() != Some(worn) {
-        return;
-    }
-    cx.with_vm(|vm| desktop_style::install(vm, toned(StyleSheet::load(want))));
-    *WORN_BY_FAB.lock().unwrap() = Some(want.id);
-    cx.request_style_reload();
+    follow_host_appearance_dark(cx, dark);
 }
+
+#[cfg(test)]
+mod host_tests;
 
 pub fn script_mod(vm: &mut ScriptVm) {
     let inks = Inks::read(vm);

@@ -22,9 +22,10 @@
 //! Main-loop cost: a report rebuilds one small [`PrinterJob`] (no geometry); while following,
 //! each frame is one span lookup and a clamp, and frames stop while the nozzle waits.
 
-use super::jobs::{CommittedJob, JobState};
+use super::jobs::{CommittedJob, History, JobMut, JobState};
 use super::*;
 use fab_printer_link::JobStage;
+use std::cell::RefCell;
 
 /// The printer's job as Monitor shows it (rebuilt on every status report).
 #[derive(Clone, Debug, Default)]
@@ -117,7 +118,7 @@ pub struct Follow {
     /// The Monitor workspace shows.
     pub monitor: bool,
     /// What Print committed, newest first.
-    pub jobs: Vec<CommittedJob>,
+    pub jobs: History,
     /// The saved jobs are read: a job that isn't among them has no copy.
     pub jobs_read: bool,
     /// The job picked in Monitor's list (None: the printer's, or Fab's last).
@@ -137,6 +138,7 @@ pub struct Follow {
     sole_real: Option<PrinterChoice>,
     /// The saved job identified by the printer's terminal report.
     terminal_job: Option<String>,
+    fallback: RefCell<Option<ShownFallback>>,
     /// Where the head is by Fab's slice timing (preview seconds): what is later is still to print.
     pub live: f64,
     /// The playback that is not on screen: the other workspaces' while Monitor shows, Monitor's
@@ -148,9 +150,18 @@ pub struct Follow {
     pub stats: Option<(Arc<PrintPreview>, Arc<super::job_stats::JobStats>)>,
 }
 
+#[derive(Clone, Debug)]
+struct ShownFallback {
+    rev: u64,
+    printer: Option<PrinterChoice>,
+    virtual_printer: Option<bool>,
+    serial_suffix: Option<String>,
+    position: Option<usize>,
+}
+
 impl Default for Follow {
     fn default() -> Self {
-        Follow { on: true, head_moves: false, monitor: false, jobs: Vec::new(), jobs_read: false, picked: None, confirm_start: None, unsaved: Vec::new(), closed: false, job: None, reporting_printer: None, reporting_snapshot: None, sole_real: None, terminal_job: None, live: 0.0, hidden_play: Playback::default(), heard: None, stats: None }
+        Follow { on: true, head_moves: false, monitor: false, jobs: History::default(), jobs_read: false, picked: None, confirm_start: None, unsaved: Vec::new(), closed: false, job: None, reporting_printer: None, reporting_snapshot: None, sole_real: None, terminal_job: None, fallback: RefCell::default(), live: 0.0, hidden_play: Playback::default(), heard: None, stats: None }
     }
 }
 
@@ -207,11 +218,28 @@ impl Follow {
     }
 
     pub fn job_of(&self, id: &str) -> Option<&CommittedJob> {
-        self.jobs.iter().find(|j| j.meta.id == id)
+        self.jobs.get(id)
     }
 
-    pub fn job_of_mut(&mut self, id: &str) -> Option<&mut CommittedJob> {
-        self.jobs.iter_mut().find(|j| j.meta.id == id)
+    pub fn job_of_mut(&mut self, id: &str) -> Option<JobMut<'_>> {
+        self.jobs.get_mut(id)
+    }
+
+    fn shown_fallback(&self) -> Option<&CommittedJob> {
+        let report = self.reporting_snapshot.as_deref();
+        let virtual_printer = report.map(|p| p.virtual_printer);
+        let serial_suffix = report.and_then(|p| p.serial_suffix.as_deref());
+        let rev = self.jobs.rev();
+        let mut cache = self.fallback.borrow_mut();
+        if let Some(hit) = cache.as_ref().filter(|c| c.rev == rev && c.printer == self.reporting_printer
+            && c.virtual_printer == virtual_printer && c.serial_suffix.as_deref() == serial_suffix) {
+            return hit.position.map(|i| &self.jobs[i]);
+        }
+        let reporting = self.reporting_link();
+        let position = self.jobs.iter().position(|j| j.state != JobState::Queued
+            && reporting.is_none_or(|(printer, p)| j.meta.printer.is_some() && j.meta.for_report(printer, p)));
+        *cache = Some(ShownFallback { rev, printer: self.reporting_printer.clone(), virtual_printer, serial_suffix: serial_suffix.map(str::to_owned), position });
+        position.map(|i| &self.jobs[i])
     }
 
     /// The job Monitor shows: the one picked in its list, the printer's when it has a copy, or
@@ -223,8 +251,7 @@ impl Follow {
         match &self.job {
             Some(job) => job.id.as_deref().and_then(|id| self.job_of(id)),
             None if self.closed => None,
-            None => self.terminal_job.as_deref().and_then(|id| self.job_of(id)).or_else(|| self.jobs.iter().find(|j| j.state != JobState::Queued
-                && self.reporting_link().is_none_or(|(printer, p)| j.meta.printer.is_some() && j.meta.for_report(printer, p)))),
+            None => self.terminal_job.as_deref().and_then(|id| self.job_of(id)).or_else(|| self.shown_fallback()),
         }
     }
 
@@ -435,7 +462,7 @@ fn end_jobs(state: &mut PrintState, printer: &PrinterChoice, p: &fab_printer_lin
 }
 
 fn end_job(f: &mut Follow, i: usize, ended: JobState, now: f64) {
-    let job = &mut f.jobs[i];
+    let mut job = f.jobs.at_mut(i);
     log!("fab jobs: {} ended: {} after {:.0} s, planned {:.0} s, as the {} says", job.meta.id, ended.label(), now - job.sent_at, job.meta.planned, if job.restored { "printer's report" } else { "printer link" });
     job.ended_at = Some(now);
     if ended == JobState::Finished {
@@ -443,6 +470,7 @@ fn end_job(f: &mut Follow, i: usize, ended: JobState, now: f64) {
     }
     job.state = ended;
     let id = job.meta.id.clone();
+    drop(job);
     f.changed(&id);
 }
 
@@ -478,7 +506,7 @@ fn match_line(prev: Option<&PrinterJob>, f: &Follow) -> Option<String> {
 pub fn unlink_printer(state: &mut PrintState, printer: &PrinterChoice, stopped: Option<&str>, now: f64) {
     let previous = state.printers.remove(printer);
     for i in 0..state.follow.jobs.len() {
-        let job = &mut state.follow.jobs[i];
+        let mut job = state.follow.jobs.at_mut(i);
         let ours = match &previous {
             Some(report) => job.meta.for_report(printer, report),
             None => job.meta.for_printer(printer),
@@ -489,6 +517,7 @@ pub fn unlink_printer(state: &mut PrintState, printer: &PrinterChoice, stopped: 
             job.restored = true;
             if let Some(why) = stopped.filter(|_| job.meta.virtual_printer) {
                 job.stopped_reason = Some(why.into());
+                drop(job);
                 end_job(&mut state.follow, i, JobState::Stopped, now);
             }
         }
@@ -591,7 +620,7 @@ pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
         log!("fab printer: {line}");
     }
     if let Some((id, time)) = state.follow.job.as_ref().filter(|j| j.preview.is_some()).and_then(|j| Some((j.id.clone()?, j.time))) {
-        if let Some(copy) = state.follow.job_of_mut(&id).filter(|c| !c.state.ended()) {
+        if let Some(mut copy) = state.follow.job_of_mut(&id).filter(|c| !c.state.ended()) {
             copy.reached = time;
         }
     }
@@ -714,6 +743,96 @@ pub(crate) mod tests {
         state.links.picked = PrinterChoice::Real("Sim".into());
         state.printers.set(&state.links.picked, 1, Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(s), ..Default::default() }));
         printer_changed(state, now)
+    }
+
+    #[test]
+    fn history_changes_keep_lookups_order_previews_and_shown_current() {
+        let job = |n: usize, state, printer: &str| CommittedJob {
+            meta: Arc::new(jobs::JobMeta { id: n.to_string(), created: n as f64, printer: Some(format!("printer:{printer}")), serial_suffix: Some("0001".into()), ..Default::default() }),
+            state, loading: n % 127 == 0, ..Default::default()
+        };
+        let mut f = Follow::default();
+        f.jobs = (0..1000).rev().map(|n| {
+            let state = match n % 4 { 0 => JobState::Finished, 1 => JobState::Queued, 2 => JobState::Sent, _ => JobState::Preparing };
+            job(n, state, "A")
+        }).collect::<Vec<_>>().into();
+        f.reporting_printer = Some(PrinterChoice::Real("B".into()));
+        f.reporting_snapshot = Some(Arc::new(Snapshot::default()));
+
+        let mut order = job_list::JobOrder::default();
+        let mut check = |f: &Follow, change: &str| {
+            for (i, job) in f.jobs.iter().enumerate() {
+                assert_eq!(f.jobs.position(&job.meta.id), Some(i), "{change}: index of {}", job.meta.id);
+                assert!(f.job_of(&job.meta.id).is_some_and(|found| std::ptr::eq(found, job)), "{change}: lookup of {}", job.meta.id);
+            }
+            assert!(f.jobs.windows(2).all(|w| w[0].meta.created >= w[1].meta.created), "{change}: history is newest first");
+            let mut expected = Vec::new();
+            job_list::fill_order(f, &mut expected);
+            assert!(order.indices(f) == expected, "{change}: cached list order differs from a fresh fill_order");
+            let mut previews: Vec<_> = f.jobs.iter().filter(|j| j.preview.is_some() || j.loading).map(|j| &j.meta.id).collect();
+            let mut cached: Vec<_> = f.jobs.previewed().iter().collect();
+            previews.sort_unstable();
+            cached.sort_unstable();
+            assert_eq!(cached, previews, "{change}: previewed ids");
+            if f.job.is_none() {
+                let expected = f.jobs.iter().find(|j| j.state != JobState::Queued && f.reporting_link()
+                    .is_none_or(|(printer, report)| j.meta.printer.is_some() && j.meta.for_report(printer, report)));
+                assert_eq!(f.shown().map(|j| &j.meta.id), expected.map(|j| &j.meta.id), "{change}: shown fallback");
+            }
+        };
+        assert_eq!(f.jobs.len(), 1000, "from vector: all jobs retained");
+        check(&f, "from vector, reporting printer has no jobs");
+        let mut preparing = job(1000, JobState::Preparing, "B");
+        preparing.preview = Some(preview());
+        f.jobs.insert_newest(preparing);
+        check(&f, "insert_newest after cached miss");
+        let removed = f.jobs.remove("1000");
+        assert!(removed.is_some_and(|j| j.state == JobState::Preparing) && f.jobs.position("1000").is_none(), "remove Preparing: job and index entry removed");
+        check(&f, "remove Preparing after cached hit");
+        f.jobs.get_mut("998").unwrap().state = JobState::Finished;
+        check(&f, "Sent to Finished through get_mut");
+        let queued = f.jobs.position("997").unwrap();
+        f.jobs.at_mut(queued).state = JobState::Sent;
+        check(&f, "Queued to Sent through at_mut");
+        f.jobs.merge(vec![job(1001, JobState::Finished, "B"), job(1016, JobState::Queued, "B")]);
+        assert_eq!(f.jobs.len(), 1002, "startup merge keeps existing and restored jobs");
+        check(&f, "startup merge");
+        f.reporting_printer = Some(PrinterChoice::Real("A".into()));
+        check(&f, "change reporting printer");
+        Arc::make_mut(f.reporting_snapshot.as_mut().unwrap()).serial_suffix = Some("0002".into());
+        check(&f, "change report serial suffix");
+        Arc::make_mut(f.reporting_snapshot.as_mut().unwrap()).serial_suffix = None;
+        check(&f, "remove report serial suffix");
+        Arc::make_mut(f.reporting_snapshot.as_mut().unwrap()).virtual_printer = true;
+        check(&f, "change virtual report flag");
+        for id in ["1016", "1001"] {
+            f.job = Some(PrinterJob { id: Some(id.into()), ..Default::default() });
+            check(&f, "change printing job");
+        }
+        let rev = f.jobs.rev();
+        f.jobs.get_mut("997").unwrap().preview = Some(preview());
+        check(&f, "set preview");
+        f.jobs.get_mut("997").unwrap().preview = None;
+        check(&f, "drop preview");
+        f.jobs.get_mut("997").unwrap().loading = true;
+        check(&f, "start loading preview");
+        {
+            let mut loaded = f.jobs.get_mut("997").unwrap();
+            loaded.loading = false;
+            loaded.preview = Some(preview());
+        }
+        check(&f, "replace loading flag with preview");
+        assert_eq!(f.jobs.rev(), rev, "preview changes keep list revision");
+        {
+            let mut ended = f.jobs.get_mut("998").unwrap();
+            ended.reached = 7.0;
+            ended.ended_at = Some(12.0);
+        }
+        assert_eq!(f.jobs.rev(), rev, "progress-only update keeps revision");
+        check(&f, "progress-only update");
+        f.jobs.clear();
+        assert!(f.jobs.position("998").is_none(), "clear: old id removed");
+        check(&f, "clear");
     }
 
     #[test]

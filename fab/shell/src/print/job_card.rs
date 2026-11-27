@@ -624,7 +624,7 @@ mod tests {
         let printer = Arc::make_mut(p.target_printer_mut().unwrap());
         printer.virtual_printer = true;
         printer.virtual_speed = speed;
-        Arc::make_mut(&mut p.follow.jobs[0].meta).virtual_printer = true;
+        Arc::make_mut(&mut p.follow.jobs.at_mut(0).meta).virtual_printer = true;
         assert_eq!(speeds(&p), (Some(speed), Some(speed)), "both cards show the idle virtual link's speed");
         let other_report = p.target_printer().unwrap().clone();
         p.links.picked = PrinterChoice::Real("Other".into());
@@ -636,7 +636,7 @@ mod tests {
 
         Arc::make_mut(p.target_printer_mut().unwrap()).job = None;
         p.follow.picked = None;
-        p.follow.jobs[0].state = JobState::Preparing;
+        p.follow.jobs.at_mut(0).state = JobState::Preparing;
         p.sending.push(Sending { job: p.follow.jobs[0].meta.id.clone(), printer: p.links.picked.clone() });
         let card = |p: &PrintState| job_view(p, 0.0).unwrap();
         let saved_speed = |p: &PrintState| saved_view(&p.follow.jobs[0], p, 0.0).virtual_speed;
@@ -645,8 +645,8 @@ mod tests {
 
         // The send was queued on the link worker. The UI still has its previous idle report.
         p.sending.clear();
-        p.follow.jobs[0].state = JobState::Sent;
-        p.follow.jobs[0].link_send = 1;
+        p.follow.jobs.at_mut(0).state = JobState::Sent;
+        p.follow.jobs.at_mut(0).link_send = 1;
         let sent = card(&p);
         assert_eq!(sent.phase, "On its way to the printer");
         assert_eq!(sent.virtual_speed, Some(speed), "the sent virtual job keeps its speed before the first printer report");
@@ -672,7 +672,7 @@ mod tests {
         p.printers.set(&p.links.picked, 1, other_report);
         assert_eq!(saved_speed(&p), None, "a sent job for another destination cannot control this link");
         p.links.picked = PrinterChoice::Real("Sim".into());
-        p.follow.jobs[0].state = JobState::Finished;
+        p.follow.jobs.at_mut(0).state = JobState::Finished;
         assert_eq!(saved_speed(&p), None, "a finished job in the list cannot control this link");
     }
 

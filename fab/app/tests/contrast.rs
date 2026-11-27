@@ -101,6 +101,15 @@ fn check(frame: &Frame, dpi: f64, what: &str, node: &NodeMatch, left: Option<f64
     (ratio < need).then(|| format!("{what}: ink #{:06x} on #{:06x} {ratio:.2}:1 (need {need})", ink >> 8, ground >> 8))
 }
 
+fn check_inset(frame: &Frame, dpi: f64, what: &str, node: &NodeMatch, pad_l: f64, pad_r: f64, pad_v: f64, need: f64) -> Option<String> {
+    let d = |v: f64| (v * dpi).round().max(0.0) as usize;
+    let (x, y, w, h) = (node.x() as f64, node.y() as f64, node.width() as f64, node.height() as f64);
+    let (x0, y0) = (d(x + pad_l), d(y + pad_v));
+    let (x1, y1) = (d((x + w - pad_r).max(x + pad_l + 1.0)), d((y + h - pad_v).max(y + pad_v + 1.0)));
+    let (ground, ink, ratio) = frame.reading(x0, y0, x1, y1);
+    (ratio < need).then(|| format!("{what}: ink #{:06x} on #{:06x} {ratio:.2}:1 (need {need})", ink >> 8, ground >> 8))
+}
+
 const PART: &str = r##"use mod.model.*
 use mod.fab.*
 let m = mod.model
@@ -169,6 +178,30 @@ fn measure(app: TestApp, sheet: &str) {
     failed.extend(check(&frame, dpi, "feature count", &count, None, WORDS));
     failed.extend(check(&frame, dpi, "caption subtitle", &caption, None, WORDS));
     failed.extend(check(&frame, dpi, "Add chevron", &chevron, None, GRAPHIC));
+    // Open Parts' FabSearch: measure focused placeholder, then unfocused typed text and magnifier.
+    app.locator(Selector::role(Role::Button).name("Filter parts")).wait_visible().click();
+    let search_sel = Selector::role(Role::TextField).name("Filter parts");
+    let search_box = wait_poll(&app, || {
+        std::thread::sleep(Duration::from_millis(60));
+        let a = app.locator(search_sel.clone()).wait_visible().snapshot();
+        std::thread::sleep(Duration::from_millis(60));
+        let b = app.locator(search_sel.clone()).wait_visible().snapshot();
+        if a.bounds == b.bounds && b.width() >= 60 && b.height() > 0 { Ok(b) }
+        else { Err(format!("open search still animating: {:?}", b.bounds)) }
+    });
+    std::thread::sleep(Duration::from_millis(250)); // TextInputFlat empty:on is 0.2s
+    let shot_search_empty = app.screenshot();
+    let frame_search_empty = Frame::decode(&shot_search_empty);
+    failed.extend(check_inset(&frame_search_empty, dpi, "open search placeholder", &search_box, 30.0, 4.0, 4.0, WORDS));
+    app.locator(search_sel.clone()).fill("plate");
+    app.locator(Selector::role(Role::Tab).name("Parts")).click_at_center();
+    std::thread::sleep(Duration::from_millis(300)); // TextInputFlat focus:off is 0.25s
+    let search_typed = app.locator(search_sel).wait_visible().snapshot();
+    let search_glyph = app.locator(Selector::path("filter.row.glyph_slot.glyph")).wait_visible().snapshot();
+    let shot_search_typed = app.screenshot();
+    let frame_search_typed = Frame::decode(&shot_search_typed);
+    failed.extend(check_inset(&frame_search_typed, dpi, "open search text", &search_typed, 26.0, 4.0, 4.0, WORDS));
+    failed.extend(check(&frame_search_typed, dpi, "open search magnifier", &search_glyph, None, GRAPHIC));
     app.locator(Selector::role(Role::Tab).name("Plates")).wait_visible().click();
     wait_poll(&app, || {
         let t = app.locator(Selector::role(Role::Tab).name("Parts")).wait_visible().snapshot();
@@ -204,6 +237,8 @@ fn macos_light() { run("macos"); }
 fn macos_dark() { run("macos-dark"); }
 #[test]
 fn omarchy() { run("omarchy"); }
+#[test]
+fn safety_yellow() { run("safety-yellow"); }
 
 /// The app main thread's CPU budget per wait; the runtime also detects idle hangs.
 const HANG: Duration = Duration::from_secs(300);

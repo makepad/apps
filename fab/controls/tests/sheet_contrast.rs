@@ -1,15 +1,14 @@
 //! Computed contrast guard and census over every registered style sheet.
 //! No app launch, no GPU, no window; resolves all 51 catalogue sheets + 3 bases via
 //! `ThemeResolver` and all 5 host dark sheets via `toned()` in a headless `Cx`.
-//! The picked-sheet and blend censuses join this file with their fixes.
 
 use fab::theme::{toned, Palette, HOST_FAMILIES};
 use makepad_widgets_core::desktop_style::{self, StyleSheet};
 use makepad_widgets_core::theme_tokens::{
-    reads_on, sheet_base, Appearance, BlendCache, BlendTheme, ThemeResolver,
+    reads_on, random_weights, sheet_base, Appearance, BlendCache, BlendTheme, ThemeResolver,
     LEGIBLE, READABLE,
 };
-use makepad_widgets_core::{id, BaseTheme, Cx, LiveId, ScriptVm, ScriptVmCx};
+use makepad_widgets_core::{id, BaseTheme, Cx, CxOsApi, LiveId, ScriptVm, ScriptVmCx};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -57,7 +56,7 @@ fn check_palette(sheet_id: &str, appearance: Appearance, p: &Palette, out: &mut 
         Appearance::Dark => "dark",
         Appearance::Light => "light",
     };
-    let all = p.grounds.neutral_chrome();
+    let chrome = p.grounds.chrome_surfaces();
     let kind_grounds = [
         ("panel", p.grounds.panel),
         ("toolbar", p.grounds.toolbar),
@@ -67,18 +66,28 @@ fn check_palette(sheet_id: &str, appearance: Appearance, p: &Palette, out: &mut 
         ("prop_field(toolbar)", p.grounds.prop_field_toolbar),
     ];
     let tab_grounds = [("header", p.grounds.header), ("toolbar", p.grounds.toolbar)];
-    let chevron_grounds = [
-        ("toolbar", p.grounds.toolbar),
-        ("high", p.grounds.high),
-        ("prop_field(toolbar)", p.grounds.prop_field_toolbar),
+    let graphics = p.grounds.graphics_surfaces();
+    let well_all = [
         ("inset", p.grounds.inset),
+        ("prop_field(panel)", p.grounds.prop_field_panel),
+        ("prop_field(toolbar)", p.grounds.prop_field_toolbar),
+        ("prop_field_hover(panel)", p.grounds.prop_field_hover_panel),
+        ("prop_field_hover(toolbar)", p.grounds.prop_field_hover_toolbar),
     ];
-    let checks: [(&str, u32, &[(&str, u32)], f64); 5] = [
-        ("body", p.inks.text, &all, READABLE),
-        ("dim", p.inks.dim, &all, READABLE),
-        ("kind", p.inks.muted, &kind_grounds, READABLE),
+    let well: &[(&str, u32)] = if p.grounds.inset_matches_chrome() {
+        &well_all
+    } else {
+        &well_all[..1]
+    };
+    let checks: [(&str, u32, &[(&str, u32)], f64); 8] = [
+        ("body", p.inks.text, &chrome, READABLE),
+        ("dim", p.inks.dim, &chrome, READABLE),
+        ("kind", p.inks.dim, &kind_grounds, READABLE),
         ("inactive_tab", p.inactive_tab_ink(), &tab_grounds, READABLE),
-        ("add_chevron", p.inks.muted, &chevron_grounds, LEGIBLE),
+        ("add_chevron", p.inks.muted, &graphics, LEGIBLE),
+        ("well_body", p.inks.well_text, well, READABLE),
+        ("well_dim", p.inks.well_dim, well, READABLE),
+        ("well_graphic", p.inks.well_muted, well, LEGIBLE),
     ];
     for (element, ink, grounds, need) in checks {
         let mut bad: Vec<(&str, u32, f64)> = grounds
@@ -141,7 +150,7 @@ fn registry_and_resolver_parity() {
         assert!(cache.get(BlendTheme::Sheet(entry.id)).is_some(), "{} missing from ThemeResolver", entry.id);
     }
     // `ThemeResolver` matches live `theme_mod` + `apply_theme` + `Palette::read`.
-    for id in ["macos", "macos-dark", "omarchy"] {
+    for id in ["macos", "macos-dark", "omarchy", "kids-toy", "safety-yellow"] {
         let vm_pal = resolve_sheet_in_vm(StyleSheet::named(id).unwrap());
         let values = cache.get(BlendTheme::Sheet(id)).unwrap();
         let pure_pal = Palette::resolve(|k| values.color(k), false);
@@ -238,4 +247,125 @@ fn sheetless_install_clears_fab_toned() {
             assert!(sheet.is_none(), "{case}: host sheet was worn again: {sheet:?}");
         }
     });
+}
+
+#[test]
+fn picked_sheets_meet_contrast() {
+    let cache = resolved_cache();
+    let catalogue = desktop_style::catalogue();
+    let mut failures = Vec::new();
+    for entry in &catalogue {
+        let theme = BlendTheme::Sheet(entry.id);
+        let values = cache.get(theme).unwrap_or_else(|| panic!("missing {}", entry.id));
+        let pal = Palette::resolve(|k| values.color(k), false);
+        check_palette(entry.id, theme.appearance(), &pal, &mut failures);
+    }
+    assert_census("picked sheets (Inks::fit)", catalogue.len(), &failures);
+}
+
+#[test]
+fn blended_sheets_meet_contrast() {
+    let cache = resolved_cache();
+    let mut failures = Vec::new();
+    let mut checked = 0usize;
+    for appearance in Appearance::ALL {
+        let group = BlendTheme::group(appearance);
+        // Select <= 6 extremal vertices without an O(N^2) sweep:
+        // 2 worst-luminance neutral grounds + 3 channel extrema on `panel` + base theme.
+        let mut vertices: Vec<BlendTheme> = Vec::new();
+        let mut push_uniq = |t: BlendTheme| {
+            if !vertices.contains(&t) {
+                vertices.push(t);
+            }
+        };
+        let score_ground = |t: BlendTheme| -> f64 {
+            let v = cache.get(t).unwrap();
+            let g = Palette::resolve(|k| v.color(k), false).grounds;
+            let ref_ink = if appearance == Appearance::Dark { 0xffffffff } else { 0x000000ff };
+            g.neutral_chrome().into_iter().map(|(_, bg)| reads_on(bg, ref_ink)).fold(f64::MAX, f64::min)
+        };
+        let mut by_margin = group.clone();
+        by_margin.sort_by(|a, b| score_ground(*a).total_cmp(&score_ground(*b)));
+        for &t in by_margin.iter().take(2) {
+            push_uniq(t);
+        }
+        for shift in [24u32, 16, 8] {
+            let ext = group.iter().copied().min_by_key(|&t| {
+                let p = Palette::resolve(|k| cache.get(t).unwrap().color(k), false).grounds.panel;
+                let ch = (p >> shift) & 0xff;
+                if appearance == Appearance::Dark { 255 - ch } else { ch }
+            });
+            if let Some(t) = ext {
+                push_uniq(t);
+            }
+        }
+        // 1. Extremal-vertex 50/50 pairs (<= 10..15 pairs).
+        for (i, &a) in vertices.iter().enumerate() {
+            for &b in &vertices[i + 1..] {
+                let blend = cache.blend(&[(a, 50.0), (b, 50.0)]).unwrap();
+                let pal = Palette::resolve(|k| blend.color(k), false);
+                check_palette(&format!("mix:{}+{}", a.name(), b.name()), appearance, &pal, &mut failures);
+                checked += 1;
+            }
+        }
+        // 2. Group equal-weight centroid.
+        let centroid: Vec<(BlendTheme, f64)> = group.iter().copied().map(|t| (t, 1.0)).collect();
+        let blend = cache.blend(&centroid).unwrap();
+        let pal = Palette::resolve(|k| blend.color(k), false);
+        check_palette(&format!("mix:centroid-{}", appearance.label().to_lowercase()), appearance, &pal, &mut failures);
+        checked += 1;
+        // 3. 16 deterministic multi-theme mixes.
+        for seed in 0..16u64 {
+            let w = random_weights(seed, group.len());
+            let mix: Vec<(BlendTheme, f64)> = group.iter().copied().zip(w).collect();
+            let blend = cache.blend(&mix).unwrap();
+            let pal = Palette::resolve(|k| blend.color(k), false);
+            check_palette(&format!("mix:{}-seed{seed}", appearance.label().to_lowercase()), appearance, &pal, &mut failures);
+            checked += 1;
+        }
+    }
+    assert_census("blended sheets", checked, &failures);
+}
+
+#[test]
+fn input_tokens_follow_divergent_text_input_sheets() {
+    register_all_sheets();
+    // Representative painted `TextInputFlat` well ground per sheet (from each sheet's `widgets.splash`
+    // `*_field` / `*_well` shader, or `prop_field(toolbar)` for core `self.color` sheets).
+    let cases = [
+        ("safety-yellow", 0x272729ff_u32), // sy_field lower gradient
+        ("mecha-light",   0x2f3b4eff_u32), // mk_field lower gradient
+        ("knitted",       0xe3d7bdff_u32), // mk_field cream patch
+        ("concrete",      0x454442ff_u32), // cc_field charcoal pocket
+        ("handheld",      0x2f4836ff_u32), // pa_well dark LCD
+        ("pop-art",       0x0e1b2eff_u32), // pa_field pa_col(7.0) navy
+        ("macos",         0xc8c8c8ff_u32), // core TextInputFlat prop_field
+        ("macos-dark",    0x454547ff_u32), // core TextInputFlat prop_field
+    ];
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    cx.with_vm(|vm: &mut ScriptVm| {
+        makepad_widgets_core::script_mod(vm);
+        fab::theme::script_mod(vm);
+    });
+    for (id, painted_bg) in cases {
+        cx.with_vm(|vm: &mut ScriptVm| {
+            desktop_style::install(vm, StyleSheet::named(id).unwrap());
+            vm.capture_errors();
+            vm.with_reload(|vm| {
+                makepad_widgets_core::script_mod(vm);
+                fab::theme::script_mod(vm);
+            });
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{id}: script_mod errors: {errors:?}");
+            let fab = vm.module(id!(fab));
+            let text = vm.value(fab, id!(color_text_input)).as_color().expect("color_text_input");
+            let dim = vm.value(fab, id!(color_text_input_dim)).as_color().expect("color_text_input_dim");
+            let muted = vm.value(fab, id!(color_text_input_muted)).as_color().expect("color_text_input_muted");
+            assert!(reads_on(painted_bg, text) >= READABLE, "{id}: input text {} on {} = {:.2}:1", hex(text), hex(painted_bg), reads_on(painted_bg, text));
+            assert!(reads_on(painted_bg, dim) >= READABLE, "{id}: input dim {} on {} = {:.2}:1", hex(dim), hex(painted_bg), reads_on(painted_bg, dim));
+            assert!(reads_on(painted_bg, muted) >= LEGIBLE, "{id}: input muted {} on {} = {:.2}:1", hex(muted), hex(painted_bg), reads_on(painted_bg, muted));
+            desktop_style::uninstall(vm);
+        });
+    }
 }

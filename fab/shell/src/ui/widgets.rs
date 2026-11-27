@@ -46,7 +46,7 @@ script_mod! {
 
     mod.widgets.FabLabelMuted = mod.widgets.FabLabel{
         draw_text +: {
-            color: fab.color_text_muted
+            color: fab.color_text_dim
         }
     }
 
@@ -108,10 +108,10 @@ script_mod! {
         label_walk: Walk{ width: Fit height: Fit }
         // The property kit's field face: no frame at rest, only the keyboard focus ring.
         draw_bg +: {
-            color: theme.prop_field
+            color: fab.color_field
             color_hover: theme.prop_field_hover
             color_down: theme.prop_field_active
-            color_focus: theme.prop_field
+            color_focus: fab.color_field
             color_disabled: fab.color_editor_alt
             border_radius: fab.radius
             border_size: 1.0
@@ -446,11 +446,11 @@ script_mod! {
         // The property kit's choice look: field faces framed only by the keyboard focus ring, the
         // answer a lighter face in the full ink, the others in the quiet ink.
         draw_bg +: {
-            color: theme.prop_field
+            color: fab.color_field
             color_hover: theme.prop_field_hover
             color_down: theme.prop_field_active
             color_active: theme.prop_choice_on
-            color_focus: theme.prop_field
+            color_focus: fab.color_field
             color_disabled: fab.color_editor_alt
             border_radius: fab.radius
             border_size: 1.0
@@ -838,7 +838,7 @@ script_mod! {
             size: uniform(13.0)
             border_radius: uniform(1.5)
             mark_at_end: uniform(0.0)
-            color: uniform(theme.prop_field)
+            color: uniform(fab.color_field)
             border_color: uniform(#x00000000)
             border_color_hover: uniform(#xffffff20)
             border_color_focus: uniform(#xffffff20)
@@ -898,7 +898,7 @@ script_mod! {
             size: uniform(13.0)
             border_radius: uniform(1.5)
             mark_at_end: uniform(0.0)
-            color: uniform(theme.prop_field)
+            color: uniform(fab.color_field)
             border_color: uniform(#x00000000)
             border_color_hover: uniform(#xffffff20)
             border_color_focus: uniform(#xffffff20)
@@ -959,11 +959,11 @@ script_mod! {
         margin: Inset{top: 0 bottom: 0 left: 0 right: 0}
         empty_text: ""
         draw_bg +: {
-            color: theme.prop_field
-            color_hover: uniform(theme.prop_field_hover)
-            color_focus: uniform(theme.prop_field_hover)
-            color_down: uniform(theme.prop_field_hover)
-            color_empty: uniform(theme.prop_field)
+            color: fab.color_input_field
+            color_hover: uniform(fab.color_input_field_hover)
+            color_focus: uniform(fab.color_input_field_hover)
+            color_down: uniform(fab.color_input_field_hover)
+            color_empty: uniform(fab.color_input_field)
             color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
             border_radius: theme.prop_radius
             border_color: uniform(#x00000000)
@@ -974,10 +974,20 @@ script_mod! {
         }
         draw_text +: {
             ink_centered: true
-            color: fab.color_text
+            color: fab.color_text_input
+            color_hover: fab.color_text_input
+            color_focus: fab.color_text_input
+            color_down: fab.color_text_input
+            color_disabled: fab.color_text_input_muted
+            color_empty: fab.color_text_input_dim
+            color_empty_hover: fab.color_text_input_dim
+            color_empty_focus: fab.color_text_input_dim
             text_style: theme.font_regular{
                 font_size: fab.font_size_ui
             }
+        }
+        draw_cursor +: {
+            color: fab.color_text_input
         }
     }
 
@@ -1086,11 +1096,11 @@ script_mod! {
                 draw_bg +: {
                     border_radius: theme.prop_radius
                     border_size: 1.0
-                    color: theme.prop_field
-                    color_hover: uniform(theme.prop_field_hover)
-                    color_focus: uniform(theme.prop_field_hover)
-                    color_down: uniform(theme.prop_field_hover)
-                    color_empty: uniform(theme.prop_field)
+                    color: fab.color_input_field
+                    color_hover: uniform(fab.color_input_field_hover)
+                    color_focus: uniform(fab.color_input_field_hover)
+                    color_down: uniform(fab.color_input_field_hover)
+                    color_empty: uniform(fab.color_input_field)
                     color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
                     border_color: uniform(#x00000000)
                     border_color_hover: uniform(#xffffff20)
@@ -1101,13 +1111,20 @@ script_mod! {
                 }
                 draw_text +: {
                     ink_centered: true
-                    color: fab.color_text
-                    color_empty: fab.color_text_muted
-                    color_empty_hover: fab.color_text_dim
-                    color_empty_focus: fab.color_text_dim
+                    color: fab.color_text_input
+                    color_hover: fab.color_text_input
+                    color_focus: fab.color_text_input
+                    color_down: fab.color_text_input
+                    color_disabled: fab.color_text_input_muted
+                    color_empty: fab.color_text_input_dim
+                    color_empty_hover: fab.color_text_input_dim
+                    color_empty_focus: fab.color_text_input_dim
                     text_style: theme.font_regular{
                         font_size: fab.font_size_ui
                     }
+                }
+                draw_cursor +: {
+                    color: fab.color_text_input
                 }
             }
             // the magnifier, as big as the toolbars' icons, centred in the search at rest (28)
@@ -1246,8 +1263,34 @@ script_mod! {
     // shared sheet and before every panel, so all of the app's rows take it.
     mod.widgets.PropRow = mod.widgets.PropRow{ label +: { draw_text +: { color: fab.color_text } } }
     mod.widgets.PropNumberRow = mod.widgets.PropNumberRow{ label +: { draw_text +: { color: fab.color_text } } }
-    mod.widgets.PropDropDownRow = mod.widgets.PropDropDownRow{ label +: { draw_text +: { color: fab.color_text } } }
-    mod.widgets.PropSegmentedRow = mod.widgets.PropSegmentedRow{ label +: { draw_text +: { color: fab.color_text } } }
+    mod.widgets.PropDropDown = mod.widgets.PropDropDown{
+        draw_bg +: { color: uniform(fab.color_field) }
+        draw_text +: { color: fab.color_text color_dim: uniform(fab.color_text_dim) }
+    }
+    mod.widgets.PropSegmented = mod.widgets.PropSegmented{
+        draw_bg +: { color: fab.color_field }
+        draw_text +: { color: fab.color_text_dim }
+        draw_text_selected +: { color: fab.color_text }
+    }
+    mod.widgets.PropChoice = mod.widgets.PropChoice{
+        seg +: { draw_bg +: { color: fab.color_field } draw_text +: { color: fab.color_text_dim } draw_text_selected +: { color: fab.color_text } }
+        pick +: { draw_bg +: { color: uniform(fab.color_field) } draw_text +: { color: fab.color_text color_dim: uniform(fab.color_text_dim) } }
+    }
+    mod.widgets.PropDropDownRow = mod.widgets.PropDropDownRow{
+        label +: { draw_text +: { color: fab.color_text } }
+        value +: { pick +: { draw_bg +: { color: uniform(fab.color_field) } draw_text +: { color: fab.color_text color_dim: uniform(fab.color_text_dim) } } }
+    }
+    mod.widgets.PropSegmentedRow = mod.widgets.PropSegmentedRow{
+        label +: { draw_text +: { color: fab.color_text } }
+        value +: { choice +: {
+            seg +: { draw_bg +: { color: fab.color_field } draw_text +: { color: fab.color_text_dim } draw_text_selected +: { color: fab.color_text } }
+            pick +: { draw_bg +: { color: uniform(fab.color_field) } draw_text +: { color: fab.color_text color_dim: uniform(fab.color_text_dim) } }
+        } }
+    }
+    mod.widgets.PropCheckRow = mod.widgets.PropCheckRow{
+        label +: { draw_text +: { color: fab.color_text } }
+        value +: { check +: { draw_bg +: { color: uniform(fab.color_field) } } }
+    }
     // A section has no plate: its header alone carries a shade under the panel
     // (`fab.color_section`), square, no line, and answers the pointer with its title, not a lit
     // box (lit by `section_headers`). The bar is inset as the rows are (`prop_pad` each side), so
@@ -1267,8 +1310,9 @@ script_mod! {
         // inherited, read-only) quieter still
         draw_label +: {color: fab.color_text text_style: theme.font_regular{font_size: theme.prop_font_size line_spacing: 1.0}}
         labelled_value_color: fab.color_text_dim
-        muted_color: fab.color_text_muted
+        muted_color: fab.color_text_dim
         draw_bg +: {
+            color: uniform(fab.color_field)
             fill_color: uniform(#xffffff10)
             fill_color_hover: uniform(#xffffff28)
             fill_color_drag: uniform(#xffffff40)
@@ -1327,7 +1371,6 @@ script_mod! {
             grip +: {cursor: MouseCursor.Move}
         }}
     }
-    mod.widgets.PropCheckRow = mod.widgets.PropCheckRow{ label +: { draw_text +: { color: fab.color_text } } }
 
     // Fab's number rows: their fields carry units, so a field keeps room for `-360.0 mm`
     // between its arrow zones before its row puts it under the label.
@@ -2030,12 +2073,15 @@ pub struct FabSearch {
     label_text: String,
     #[rust]
     focus_on_draw: bool,
+    #[rust]
+    glyph_open: Option<bool>,
 }
 
 impl ScriptHook for FabSearch {
     fn on_before_apply(&mut self, _vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
         if apply.is_reload() {
             self.label_text.clear();
+            self.glyph_open = None;
         }
     }
 }
@@ -2170,8 +2216,16 @@ impl Widget for FabSearch {
         let rest = SEARCH_REST.min(full);
         let eased = 1.0 - (1.0 - self.open).powi(3);
         let width = rest + (full - rest) * eased;
-        if input.visible() != self.is_open() {
-            input.set_visible(cx, self.is_open());
+        let open = self.is_open();
+        if input.visible() != open {
+            input.set_visible(cx, open);
+        }
+        if self.glyph_open != Some(open) {
+            self.glyph_open = Some(open);
+            let mut glyph = self.view.widget(cx, ids!(row.glyph_slot.glyph));
+            script_apply_eval!(cx, glyph, {
+                draw_icon +: { color: if #(open) { mod.fab.color_text_input_dim } else { mod.fab.color_text_muted } }
+            });
         }
         let mut walk = walk;
         walk.margin.left += full - width;

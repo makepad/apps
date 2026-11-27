@@ -74,6 +74,43 @@ macro_rules! gen_job_out {
     };
 }
 
+/// The batch returned by both VJ video generation and status.
+const VJ_VIDEO_BATCH: &str = r#"{"type":"object","additionalProperties":true,"properties":{
+    "batch_id":{"type":"string","description":"Identifier of the video batch, such as vj-1."},
+    "running":{"type":"boolean","description":"True while any clip is queued, preparing or running."},
+    "total":{"type":"integer","description":"Number of clips requested in the batch."},
+    "done":{"type":"integer","description":"Number of clips published to the library."},
+    "failed":{"type":"integer","description":"Number of clips that failed."},
+    "cancelled":{"type":"integer","description":"Number of cancelled clips."},
+    "active_nodes":{"type":"array","items":{"type":"string"},"description":"Hub nodes currently working on this batch."},
+    "video_nodes":{"type":"integer","description":"Number of AI Hub nodes with a video model installed right now."},
+    "available_models":{"type":"array","description":"Installed video models on the AI Hub and the nodes offering each.","items":{
+        "type":"object","properties":{
+            "model":{"type":"string","description":"Video model identifier."},
+            "nodes":{"type":"array","items":{"type":"string"},"description":"Hub nodes that have this model installed."}
+        },"required":["model","nodes"]
+    }},
+    "clips":{"type":"array","description":"The clips in request order, with the latest reported state of each.","items":{
+        "type":"object","properties":{
+            "index":{"type":"integer","description":"One-based position in the batch."},
+            "job_id":{"type":"integer","description":"FlowStudio run id once dispatched."},
+            "prompt":{"type":"string","description":"Generation prompt for this clip."},
+            "title":{"type":"string","description":"Library title for this clip."},
+            "state":{"type":"string","enum":["queued","preparing","running","done","failed","cancelled"],"description":"Current generation state."},
+            "stage":{"type":"string","description":"Latest stage reported by the hub or flow engine."},
+            "progress":{"type":"number","minimum":0,"maximum":1,"description":"Fraction complete as reported by the hub. Omitted while unknown."},
+            "model":{"type":"string","description":"Video model generating this clip."},
+            "hub":{"type":"string","description":"Label of the hub node generating this clip."},
+            "asset":{"type":"string","description":"Exact library reference (asset_id@revision) once published."},
+            "seconds":{"type":"number","description":"Elapsed generation time in seconds."},
+            "width":{"type":"integer","description":"Clip width in pixels."},
+            "height":{"type":"integer","description":"Clip height in pixels."},
+            "frames":{"type":"integer","description":"Number of frames in the clip."},
+            "error":{"type":"string","description":"Reason the clip failed."}
+        },"required":["index","prompt","title","state"]
+    }}
+},"required":["batch_id","running","total","done","failed","cancelled","clips"]}"#;
+
 /// The result of every storyboard change.
 macro_rules! board_out {
     () => {
@@ -600,6 +637,47 @@ pub static TOOLS: &[ToolSpec] = &[
         r#"{"type": "object", "properties": {"preset": {"type": "string", "minLength": 1, "description": "the preset to start from, an id from gen_presets"}, "name": {"type": "string", "description": "the saved preset's name"}, "prompt": {"type": "string", "description": "the prompt it starts with"}, "params": {"type": "object", "additionalProperties": true, "properties": {}, "description": "parameters by name, as gen_run takes them, e.g. {\"seconds\": 8}"}, "seed": {"type": "integer", "minimum": 0, "description": "a fixed seed"}}, "required": ["preset"]}"#,
         r#"{"type": "object", "additionalProperties": true, "properties": {"saving": {"type": "string", "description": "the name it is saved under"}}, "required": ["saving"]}"#),
     tool(gen::ESTIMATE.api_name, Assets, false, false, "makepad-gen", gen::ESTIMATE.description, gen::ESTIMATE.input, open_out!()),
+
+    request("vj_video_generate", Assets, false, false, "Stage VJ video (vj_video.rs)", Layout {
+        title: "Generate video clips", confirm: "Generate",
+        order: &[("prompt", "Prompt"), ("count", "Clips"), ("duration", "Duration (s)"), ("resolution", "Resolution"), ("orientation", "Orientation"), ("model", "Model"), ("audio", "Audio")],
+        hide: &["seed", "wait"],
+    },
+        "Generate one clip or a batch on the AI Hub and add each finished clip to the VJ library. Confirm the batch on one settings card. Follow individual clips with vj_video_status.",
+        r#"{"type":"object","properties":{
+            "prompt":{"type":"string","description":"What happens in the clip. Give a non-empty prompt, or leave it empty when prompts is given. A repeated prompt gets distinct seeds."},
+            "prompts":{"type":"array","minItems":1,"description":"Distinct clips in request order. Each inherits the shared settings unless overridden.","items":{
+                "type":"object","properties":{
+                    "prompt":{"type":"string","minLength":1,"description":"What happens in this clip."},
+                    "title":{"type":"string","description":"Optional library title. Defaults to an excerpt of this prompt."},
+                    "seed":{"type":"integer","minimum":0,"description":"Optional deterministic seed for this clip."}
+                },"required":["prompt"]
+            }},
+            "count":{"type":"integer","minimum":1,"description":"How many clips to queue. Defaults to one for prompt, or the length of prompts. A smaller count takes the first entries and a larger count cycles through them."},
+            "duration":{"type":"number","minimum":0.5,"maximum":20,"description":"Target length in seconds at 24 fps (default 5), snapped to the model's frame grid (17n+5)."},
+            "resolution":{"type":"string","enum":["draft","standard","hd"],"description":"Sizes in landscape, portrait and square order. Draft is 640x352, 352x640 or 480x480. Standard (default) is 864x480, 480x864 or 640x640. HD is 1280x704, 704x1280 or 960x960 and needs a 32 GB or larger GPU."},
+            "orientation":{"type":"string","enum":["landscape","portrait","square"],"description":"Clip orientation. Defaults to landscape."},
+            "model":{"type":"string","enum":["auto","fasth3-4step","fasth3-4step-q4-24g","minimax-h3-nvfp4-32g","minimax-h3-q4-24g","minimax-h3-bf16-96g","minimax-h3"],"description":"Video model (default `auto`: fans out across all installed video GPUs by ETA)."},
+            "audio":{"type":"boolean","description":"Generate and mux an audio track. VJ clips are silent by default."},
+            "seed":{"type":"integer","minimum":0,"description":"Optional starting seed. Each clip adds its zero-based position unless it has its own seed. Omit to use fresh, distinct seeds."},
+            "wait":{"type":"boolean","description":"Wait with live progress for the batch (default true in chat). False returns its batch_id immediately."}
+        }}"#,
+        VJ_VIDEO_BATCH),
+    tool("vj_video_status", Assets, false, false, "Stage VJ video (vj_video.rs)",
+        "Show a VJ video batch with each clip's state, reported progress, hub node, library result or failure, and the video models and node count currently installed on the AI Hub.",
+        r#"{"type":"object","properties":{"batch_id":{"type":"string","description":"Batch id from vj_video_generate. Omit to inspect the newest batch or get a batch summary."}}}"#,
+        VJ_VIDEO_BATCH),
+    tool("vj_video_cancel", Assets, true, false, "Stage VJ video (vj_video.rs)",
+        "Cancel one clip or all queued and running clips in a VJ video batch.",
+        r#"{"type":"object","properties":{
+            "batch_id":{"type":"string","description":"Batch to cancel. Defaults to the active or newest batch."},
+            "clip":{"type":"integer","minimum":1,"description":"One-based clip index. Omit to cancel all unfinished clips in the batch."}
+        }}"#,
+        r#"{"type":"object","properties":{
+            "batch_id":{"type":"string","description":"Identifier of the affected batch."},
+            "cancelled":{"type":"integer","description":"Number of clips cancelled."},
+            "running":{"type":"boolean","description":"True while work remains queued or running in the batch."}
+        },"required":["batch_id","cancelled","running"]}"#),
 
     // ------------------------------------------------------------- App runs
     tool("list_apps", AppRuns, false, false, "shared app registry (libs/app_registry)",

@@ -75,7 +75,7 @@ script_mod! {
         draw_bg +: {
             border_size: 0.0
             border_radius: fab.radius
-            color: theme.prop_field
+            color: fab.color_field
             color_hover: theme.prop_field_hover
             color_focus: theme.prop_field_hover
             color_down: theme.prop_field_active
@@ -92,6 +92,8 @@ script_mod! {
             }
         }
     }
+
+    mod.widgets.BenchJackLoad = mod.widgets.BenchJackLoad{ draw_bg +: { color: fab.color_field color_focus: fab.color_field } }
 
     // A dock tab: the panel's name, half-way between the dim and the body ink at rest (a name to
     // read, not a caption), bright with an accent underline when it is the shown one.
@@ -603,6 +605,8 @@ script_mod! {
                 }
                 // Fab's corners, never the sheet's raw one (square on a square sheet)
                 Bench := BenchSetup{
+                    color_card: fab.color_field
+                    color_text: fab.color_text color_dim: fab.color_text_dim color_muted: fab.color_text_dim
                     radius: fab.radius radius_lg: fab.radius_lg
                     controls_panel +: {radius: fab.radius radius_lg: fab.radius_lg}
                 }
@@ -646,9 +650,9 @@ script_mod! {
                         padding: Inset{left: 46 right: 10 top: 6 bottom: 6}
                         // the steps' corners are the sheet's control radius
                         steps +: { words +: {
-                            statement +: { draw_bg +: { border_radius: fab.radius } }
-                            entry +: { draw_bg +: { border_radius: fab.radius } }
-                            out +: { draw_bg +: { border_radius: fab.radius } }
+                            statement +: { draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field } }
+                            entry +: { draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field } }
+                            out +: { draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field } }
                         } }
                         fold +: { draw_icon +: { svg: crate_resource("self://resources/icons/chevron_down.svg") } }
                         unfold +: { draw_icon +: { svg: crate_resource("self://resources/icons/chevron_up.svg") } }
@@ -739,12 +743,12 @@ struct PartPlacement {
 }
 
 fn part_placement(tree: &AreaTree, width: f64, narrow: bool, alone: Option<AreaId>,
-                  mode: Option<PlateMode>, test_mode: bool, page: Option<Editor>,
+                  mode: Option<PlateMode>, tests_take_side: bool, page: Option<Editor>,
                   was_offered: bool, was_side_shown: bool, was_part_front: bool) -> PartPlacement {
     let design = mode == Some(PlateMode::Design) && page.is_none()
         && !tree.any_instance(&|i| i.editor == Editor::Part);
     let threshold = if was_offered { PART_SIDE_MIN_VIEW - PART_SIDE_HYST } else { PART_SIDE_MIN_VIEW };
-    let offered = design && !test_mode && tree.lead_plate_area(alone).and_then(|area| {
+    let offered = design && !tests_take_side && tree.lead_plate_area(alone).and_then(|area| {
         tree.area_width(area, width, narrow, alone, DOCK_SPLITTER_W, (FIRST_PANE_WIDTH, SECOND_PANE_FLOOR))
     }).is_some_and(|w| w >= threshold);
     let want_tab = design && !offered;
@@ -1418,7 +1422,8 @@ impl FabShell {
             return false;
         };
         let was_front = self.part_host.is_some_and(|a| self.extra_front.contains(&(a, Editor::Part)));
-        let next = part_placement(tree, self.width, self.narrow, alone, state.ui.mode(), state.print.test_mode,
+        let tests_take_side = state.print.test_mode || (state.ui.tests_sidebar && !state.test_prints.is_empty());
+        let next = part_placement(tree, self.width, self.narrow, alone, state.ui.mode(), tests_take_side,
             self.page, !fresh && self.part_side_offered, !fresh && state.ui.part_side_shown, !fresh && was_front);
         self.part_side_offered = next.offered;
         state.ui.part_side_offered = next.offered;
@@ -3025,6 +3030,14 @@ mod tests {
             assert_eq!(state.ui.part_side_offered, !tests);
             assert_eq!(shell.layout.contains_key(&Editor::Part.tab()), tests);
             if tests { assert_eq!(shell.part_host, shell.area_of_shown_tab(Editor::Parts.tab())); }
+            check_dock(&mut cx, &shell);
+        }
+        state.test_prints.push(TestPrintView { name: "Test 1".into(), ..Default::default() });
+        for open in [true, false] {
+            state.ui.tests_sidebar = open;
+            shell.sync_part_placement(&mut cx, &mut state);
+            assert_eq!(state.ui.part_side_offered, !open);
+            assert_eq!(shell.layout.contains_key(&Editor::Part.tab()), open);
             check_dock(&mut cx, &shell);
         }
         shell.width = 560.0;

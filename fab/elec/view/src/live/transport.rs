@@ -44,7 +44,7 @@ script_mod! {
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.radius)
-                sdf.fill(theme.prop_field)
+                sdf.fill(fab.color_field)
                 return sdf.result
             }
         }
@@ -116,7 +116,7 @@ script_mod! {
                     input +: {draw_text +: {text_style: theme.font_code{font_size: fab.font_size_ui}}}
                     draw_bg +: {
                         border_size: 0.0 border_radius: fab.radius
-                        color: theme.prop_field color_hover: theme.prop_field color_focus: theme.prop_field
+                        color: fab.color_field color_hover: fab.color_field color_focus: fab.color_field
                     }
                 }
             }

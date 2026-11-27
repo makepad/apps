@@ -65,7 +65,7 @@ script_mod! {
                 let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos
                 let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
                 sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, fab.radius_lg)
-                sdf.fill(theme.prop_field)
+                sdf.fill(fab.color_field)
                 return sdf.result
             }
         }

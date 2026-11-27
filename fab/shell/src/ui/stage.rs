@@ -702,7 +702,7 @@ script_mod! {
                                 info := View{
                                     width: Fill height: Fit flow: Down spacing: 3
                                     layer_label := mod.widgets.FabLabel{ width: Fill text: "" }
-                                    now := mod.widgets.FabLabelSmall{ width: Fill text: "" draw_text +: { color: fab.color_text_muted } }
+                                    now := mod.widgets.FabLabelSmall{ width: Fill text: "" draw_text +: { color: fab.color_text_dim } }
                                 }
                             }
                         }

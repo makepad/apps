@@ -269,8 +269,8 @@ script_mod! {
             none := mod.widgets.FabCard{
                 visible: true
                 margin: Inset{bottom: 10}
-                title := mod.widgets.FabTitleLabel{ text: "" }
-                text := mod.widgets.FabLabelDim{ width: Fill text: "" }
+                title := mod.widgets.FabTitleLabel{ text: "" draw_text +: { color: fab.color_text_well } }
+                text := mod.widgets.FabLabelDim{ width: Fill text: "" draw_text +: { color: fab.color_text_well_dim } }
             }
             before := mod.widgets.FabPrinterSections{part: 0}
             // the printer in use: everything it reports, its trays, the print's question and its
@@ -471,8 +471,8 @@ script_mod! {
             jobs_none := mod.widgets.FabCard{
                 visible: false
                 margin: Inset{bottom: 10}
-                title := mod.widgets.FabTitleLabel{ text: "No printer in use." }
-                text := mod.widgets.FabLabelDim{ width: Fill text: "Use one of the printers below: its job, its profile, colours and slice, shows in its section." }
+                title := mod.widgets.FabTitleLabel{ text: "No printer in use." draw_text +: { color: fab.color_text_well } }
+                text := mod.widgets.FabLabelDim{ width: Fill text: "Use one of the printers below: its job, its profile, colours and slice, shows in its section." draw_text +: { color: fab.color_text_well_dim } }
             }
             jobs_before := mod.widgets.FabPrinterJobs{part: 0}
             // the printer in use: its job (profile, colours, slice), then the jobs sent to it

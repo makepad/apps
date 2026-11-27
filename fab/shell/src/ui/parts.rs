@@ -505,7 +505,7 @@ script_mod! {
                     }
                     // the dimensions, quieter than the name
                     size := mod.widgets.FabLabelSmall{ width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis
-                        draw_text +: { color: fab.color_text_muted row_alpha: instance(1.0) get_color: fn() { return vec4(self.color.rgb, self.color.a * self.row_alpha) } }
+                        draw_text +: { color: fab.color_text_dim row_alpha: instance(1.0) get_color: fn() { return vec4(self.color.rgb, self.color.a * self.row_alpha) } }
                     }
                 }
                 // The engine that builds the part (Exact, Field, Mesh) as a pill; its tip says what
@@ -525,11 +525,11 @@ script_mod! {
                                 let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos
                                 let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
                                 sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, fab.radius)
-                                sdf.fill(theme.prop_field)
+                                sdf.fill(fab.color_field)
                                 return sdf.result
                             }
                         }
-                        label := mod.widgets.FabLabelSmall{ text: "" draw_text +: { color: fab.color_text_muted } }
+                        label := mod.widgets.FabLabelSmall{ text: "" draw_text +: { color: fab.color_text_dim } }
                     }
                 }
                 // The part's colour, its edges on device pixels, with its nozzle's letter, left of the eye;
@@ -607,7 +607,7 @@ script_mod! {
         width: Fill height: 44
         draw_chip: mod.draw.DrawFabChip{}
         draw_text: mod.draw.DrawText{
-            color: fab.color_text_muted
+            color: fab.color_text_dim
             text_style: theme.font_regular{ font_size: fab.font_size_small - 1.0 }
         }
     }
@@ -617,7 +617,7 @@ script_mod! {
         width: Fill height: 44
         draw_chip: mod.draw.DrawFabChip{}
         draw_text: mod.draw.DrawText{
-            color: fab.color_text_muted
+            color: fab.color_text_dim
             text_style: theme.font_regular{ font_size: fab.font_size_small - 1.0 }
         }
     }

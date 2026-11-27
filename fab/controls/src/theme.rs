@@ -84,6 +84,13 @@ pub struct Grounds {
     pub prop_field_panel: u32,
     /// `field` over `toolbar` (`FabSearch`, toolbar `FabButton`).
     pub prop_field_toolbar: u32,
+    /// Hovered/focused property-field fill bound to `fab.color_input_field_hover`
+    /// (`theme.prop_field_hover`, contrast-bounded on `[panel, toolbar]` like `field`).
+    pub field_hover: u32,
+    /// `field_hover` over `panel`.
+    pub prop_field_hover_panel: u32,
+    /// `field_hover` over `toolbar`.
+    pub prop_field_hover_toolbar: u32,
     /// `theme.color_bg_highlight` over `container` (hover/open highlight).
     pub highlight: u32,
     /// Which lifts or field fills were pulled back by the contrast bound.
@@ -116,6 +123,16 @@ impl Grounds {
         };
         let prop_field_panel = over(panel, field);
         let prop_field_toolbar = over(toolbar, field);
+        let (field_hover, _) = match read_color("prop_field_hover") {
+            Some(raw) if (raw & 0xff) == 0xff => {
+                let (c, _, clamped) = bounded_mix(panel, raw, 1.0, end, READABLE);
+                (c, clamped)
+            }
+            Some(raw) => bounded_wash(&[panel, toolbar], raw, end, READABLE),
+            None => (field, false),
+        };
+        let prop_field_hover_panel = over(panel, field_hover);
+        let prop_field_hover_toolbar = over(toolbar, field_hover);
         let highlight = read_color("color_bg_highlight").map_or(container, |c| over(container, c));
         Self {
             container,
@@ -131,6 +148,9 @@ impl Grounds {
             field,
             prop_field_panel,
             prop_field_toolbar,
+            field_hover,
+            prop_field_hover_panel,
+            prop_field_hover_toolbar,
             highlight,
             lift_clamps: LiftClamps {
                 panel: panel_clamped,
@@ -191,6 +211,28 @@ impl Grounds {
             ("prop_field(panel)", self.prop_field_panel),
             ("prop_field(toolbar)", self.prop_field_toolbar),
         ]
+    }
+
+    /// True when `inset` shares polarity (white vs. black plain end) with `container`
+    /// (48 of 51 catalogue sheets, all 5 host dark sheets, all 3 base themes, and all
+    /// same-polarity blends). False on `safety-yellow`, `mecha-light`, `knitted`, and
+    /// mixed-polarity blends whose averaged `inset` crosses the midpoint.
+    pub fn inset_matches_chrome(&self) -> bool {
+        plain_end(self.inset) == plain_end(self.container)
+    }
+
+    /// Fill bound to `fab.color_input_field` for `FabInput` and `FabSearch.row.input`:
+    /// `field` (`prop_field`) when its polarity agrees with `inset`, else `inset` so
+    /// inverted-inset blends (which run core `TextInputFlat` on `self.color`) stay matched
+    /// to `well_*` inks.
+    pub fn input_fill(&self) -> u32 {
+        if self.inset_matches_chrome() { self.field } else { self.inset }
+    }
+
+    /// Hover/focus fill bound to `fab.color_input_field_hover` (`field_hover` on
+    /// same-polarity sheets, `inset` on inverted-inset sheets/blends).
+    pub fn input_fill_hover(&self) -> u32 {
+        if self.inset_matches_chrome() { self.field_hover } else { self.inset }
     }
 }
 
@@ -263,14 +305,27 @@ impl Inks {
     pub fn fit(grounds: &Grounds, text: u32, dim: u32, muted: u32) -> Self {
         let chrome: [u32; 10] = grounds.chrome_surfaces().map(|(_, bg)| bg);
         let graphics: [u32; 6] = grounds.graphics_surfaces().map(|(_, bg)| bg);
-        let well = [grounds.inset];
+        let same_pol = grounds.inset_matches_chrome();
+        let well_all = [
+            grounds.inset,
+            grounds.prop_field_panel,
+            grounds.prop_field_toolbar,
+            grounds.prop_field_hover_panel,
+            grounds.prop_field_hover_toolbar,
+        ];
+        let well: &[u32] = if same_pol { &well_all } else { &well_all[..1] };
+        let (need_text, need_dim, need_muted) = if same_pol {
+            (READABLE, READABLE, QUIET)
+        } else {
+            (WELL_BODY_INVERTED, WELL_DIM_INVERTED, WELL_MUTED_INVERTED)
+        };
         Self {
             text: ink_reading(&chrome, text, READABLE),
             dim: ink_reading(&chrome, dim, READABLE),
             muted: ink_reading(&graphics, muted, QUIET),
-            well_text: ink_reading(&well, text, READABLE),
-            well_dim: ink_reading(&well, dim, READABLE),
-            well_muted: ink_reading(&well, muted, QUIET),
+            well_text: ink_reading(well, text, need_text),
+            well_dim: ink_reading(well, dim, need_dim),
+            well_muted: ink_reading(well, muted, need_muted),
         }
     }
 }
@@ -278,6 +333,14 @@ impl Inks {
 /// The quietest graphic ink's floor: 3:1 (WCAG non-text UI components: chevrons, search
 /// magnifier, status dots, empty-well glyphs, disabled menu items). Words use `READABLE` (4.5:1).
 const QUIET: f64 = 3.0;
+
+/// Inverted-well targets (`safety-yellow`, `mecha-light`, `knitted`, inverted blends):
+/// `theme.color_text` has the wrong polarity, so bisecting to bare `4.5:1` collapses body and
+/// dim onto one mid-grey that dips under `4.5:1` on gradient sheet wells (`sy_field` `#272729`,
+/// `mk_field` `#2f3b4e`). `ink_reading` caps cleanly at `plain_end(inset)` on mid-grey blends.
+const WELL_BODY_INVERTED: f64 = 10.0;
+const WELL_DIM_INVERTED: f64 = 5.5;
+const WELL_MUTED_INVERTED: f64 = 3.5;
 
 /// Plain high-contrast endpoint (white or black) for an opaque ground.
 fn plain_end(ground: u32) -> u32 {
@@ -563,6 +626,28 @@ pub fn follow_host_appearance(cx: &mut Cx) {
 #[cfg(test)]
 mod host_tests;
 
+fn shader_color(vm: &ScriptVm, value: ScriptValue) -> Option<u32> {
+    if let Some(c) = value.as_color() {
+        return Some(c);
+    }
+    let obj = value.as_object()?;
+    vm.heap().as_shader_io(obj)?;
+    vm.heap().proto(obj).as_color()
+}
+
+/// When a style sheet is worn, read its `TextInputFlat.draw_text.{color, color_empty}` after
+/// `desktop_style::apply_widgets` so sheets whose `TextInputFlat.draw_bg.pixel` diverges in
+/// polarity from `theme.color_inset` (`concrete`, `handheld`, `pop-art`) keep their own well ink.
+fn text_input_sheet_inks(vm: &mut ScriptVm) -> Option<(u32, Option<u32>)> {
+    desktop_style::current_name(vm)?;
+    let widgets = vm.module(id!(widgets));
+    let ti = vm.value(widgets, id!(TextInputFlat)).as_object()?;
+    let dt = vm.value(ti, id!(draw_text)).as_object()?;
+    let text = shader_color(vm, vm.value(dt, id!(color)))?;
+    let empty = shader_color(vm, vm.value(dt, id!(color_empty)));
+    Some((text, empty))
+}
+
 pub fn script_mod(vm: &mut ScriptVm) {
     let palette = Palette::read(vm);
     if palette.grounds.lift_clamps.any() {
@@ -593,6 +678,21 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let well_muted = ScriptValue::from_color(palette.inks.well_muted);
     let section_wash = ScriptValue::from_color(palette.grounds.section_wash);
     let field = ScriptValue::from_color(palette.grounds.field);
+    let input_field = ScriptValue::from_color(palette.grounds.input_fill());
+    let input_field_hover = ScriptValue::from_color(palette.grounds.input_fill_hover());
+    let is_light = |c: u32| reads_on(0x000000ff, c) > reads_on(0xffffffff, c);
+    let (input_text_c, input_dim_c, input_muted_c) = match text_input_sheet_inks(vm) {
+        Some((ti_text, ti_empty)) if is_light(ti_text) != is_light(palette.inks.well_text) => {
+            // `concrete` (`#aeada7` = 4.32:1 on `#454442`) nudges 25% toward `ti_text` -> 5.02:1.
+            let dim = ti_empty.map(|e| mix_rgba(e, ti_text, 0.25)).unwrap_or(ti_text);
+            let muted = ti_empty.unwrap_or(ti_text);
+            (ti_text, dim, muted)
+        }
+        _ => (palette.inks.well_text, palette.inks.well_dim, palette.inks.well_muted),
+    };
+    let input_text = ScriptValue::from_color(input_text_c);
+    let input_dim = ScriptValue::from_color(input_dim_c);
+    let input_muted = ScriptValue::from_color(input_muted_c);
     script_eval!(vm, {
         use mod.prelude.widgets.*
 
@@ -625,6 +725,8 @@ pub fn script_mod(vm: &mut ScriptVm) {
             color_input_hover: theme.color_inset_hover
             color_input_active: theme.color_inset_active
             color_field: #(field)
+            color_input_field: #(input_field)
+            color_input_field_hover: #(input_field_hover)
             color_button: theme.color_outset
             color_button_hover: theme.color_outset_hover
             color_button_down: theme.color_outset_down
@@ -640,6 +742,9 @@ pub fn script_mod(vm: &mut ScriptVm) {
             color_text_well: #(well_text)
             color_text_well_dim: #(well_dim)
             color_text_well_muted: #(well_muted)
+            color_text_input: #(input_text)
+            color_text_input_dim: #(input_dim)
+            color_text_input_muted: #(input_muted)
             // a disabled button's text and icon: a dark wash over its ground, not a dimmed ink
             color_disabled_ink: #x00000066
             color_text_active: #(text)
@@ -792,6 +897,11 @@ mod tests {
         }, false);
         let yellow = palette(0xd4a234ff, 0x252527ff, 0x1c1a14ff, 0x2e2616ff, 0x7a6630ff);
         assert_eq!(yellow.inks.text, 0x1c1a14ff, "safety-yellow keeps its dark body text on yellow");
+        assert_ne!(yellow.inks.well_text, yellow.inks.well_dim, "safety-yellow's inverted well keeps body and dim apart");
+        assert!(reads_on(0x272729ff, yellow.inks.well_text) >= 9.0, "safety-yellow well body stays crisp on the sy_field gradient");
+        assert!(reads_on(0x272729ff, yellow.inks.well_dim) >= 5.0, "safety-yellow well dim keeps a margin over 4.5 on the sy_field gradient");
+        assert!(reads_on(0x272729ff, yellow.inks.well_muted) >= 3.0, "safety-yellow well graphics clear 3:1 on the sy_field gradient");
+        assert_eq!(yellow.grounds.input_fill(), yellow.grounds.inset, "an inverted well's input field paints the inset");
         for (ink, need) in [(yellow.inks.well_text, READABLE), (yellow.inks.well_dim, READABLE), (yellow.inks.well_muted, QUIET)] {
             assert!(reads_on(yellow.grounds.inset, ink) >= need, "safety-yellow's well ink #{:06x} must clear {need}", ink >> 8);
         }
@@ -803,6 +913,23 @@ mod tests {
         }
         let normal = palette(0x28282aff, 0x353537ff, 0xf2f2f4ff, 0x98989eff, 0x98989eff);
         assert_eq!(normal.inks.well_text, 0xf2f2f4ff, "a normal dark well keeps its readable body ink");
+
+        let macos = Palette::resolve(|key| match key {
+            "color_surface_container" => Some(0xecececff),
+            "color_surface_container_high" => Some(0xc9c9c9ff),
+            "color_inset" => Some(0xffffffff),
+            "prop_field" => Some(0xc8c8c8ff),
+            "color_text" => Some(0x242426ff),
+            "color_on_surface_variant" => Some(0x00000099),
+            "color_text_disabled" => Some(0x77777bff),
+            _ => None,
+        }, false);
+        assert_eq!(macos.grounds.input_fill(), macos.grounds.field, "a same-polarity sheet's input field paints the property field");
+        for bg in [macos.grounds.inset, macos.grounds.prop_field_panel] {
+            for (ink, need) in [(macos.inks.well_text, READABLE), (macos.inks.well_dim, READABLE), (macos.inks.well_muted, QUIET)] {
+                assert!(reads_on(bg, ink) >= need, "macos: well ink #{:06x} on #{:06x} must clear {need}", ink >> 8, bg >> 8);
+            }
+        }
     }
 
     #[test]

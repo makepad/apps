@@ -121,7 +121,7 @@ script_mod! {
         color_check: fab.color_warning
         color_readonly: fab.color_text_dim
         // the kind before a name ("cylinder"): quieter than the name and the row's icons
-        color_kind: fab.color_text_muted
+        color_kind: fab.color_text_dim
         // the dragged row's chip, as the app's tooltips look
         draw_tip: mod.draw.FabTipChip{}
         draw_tip_text: mod.draw.FabTipText{}

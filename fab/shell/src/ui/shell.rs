@@ -75,7 +75,7 @@ script_mod! {
         draw_bg +: {
             border_size: 0.0
             border_radius: fab.radius
-            color: theme.prop_field
+            color: fab.color_field
             color_hover: theme.prop_field_hover
             color_focus: theme.prop_field_hover
             color_down: theme.prop_field_active
@@ -92,6 +92,8 @@ script_mod! {
             }
         }
     }
+
+    mod.widgets.BenchJackLoad = mod.widgets.BenchJackLoad{ draw_bg +: { color: fab.color_field color_focus: fab.color_field } }
 
     // A dock tab: the panel's name, half-way between the dim and the body ink at rest (a name to
     // read, not a caption), bright with an accent underline when it is the shown one.
@@ -603,6 +605,8 @@ script_mod! {
                 }
                 // Fab's corners, never the sheet's raw one (square on a square sheet)
                 Bench := BenchSetup{
+                    color_card: fab.color_field
+                    color_text: fab.color_text color_dim: fab.color_text_dim color_muted: fab.color_text_dim
                     radius: fab.radius radius_lg: fab.radius_lg
                     controls_panel +: {radius: fab.radius radius_lg: fab.radius_lg}
                 }
@@ -646,9 +650,9 @@ script_mod! {
                         padding: Inset{left: 46 right: 10 top: 6 bottom: 6}
                         // the steps' corners are the sheet's control radius
                         steps +: { words +: {
-                            statement +: { draw_bg +: { border_radius: fab.radius } }
-                            entry +: { draw_bg +: { border_radius: fab.radius } }
-                            out +: { draw_bg +: { border_radius: fab.radius } }
+                            statement +: { draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field } }
+                            entry +: { draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field } }
+                            out +: { draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field } }
                         } }
                         fold +: { draw_icon +: { svg: crate_resource("self://resources/icons/chevron_down.svg") } }
                         unfold +: { draw_icon +: { svg: crate_resource("self://resources/icons/chevron_up.svg") } }

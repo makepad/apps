@@ -8,7 +8,7 @@ use makepad_widgets_core::theme_tokens::{
     reads_on, random_weights, sheet_base, Appearance, BlendCache, BlendTheme, ThemeResolver,
     LEGIBLE, READABLE,
 };
-use makepad_widgets_core::{id, BaseTheme, Cx, LiveId, ScriptVm, ScriptVmCx};
+use makepad_widgets_core::{id, BaseTheme, Cx, CxOsApi, LiveId, ScriptVm, ScriptVmCx};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -67,16 +67,27 @@ fn check_palette(sheet_id: &str, appearance: Appearance, p: &Palette, out: &mut 
     ];
     let tab_grounds = [("header", p.grounds.header), ("toolbar", p.grounds.toolbar)];
     let graphics = p.grounds.graphics_surfaces();
-    let well = [("inset", p.grounds.inset)];
+    let well_all = [
+        ("inset", p.grounds.inset),
+        ("prop_field(panel)", p.grounds.prop_field_panel),
+        ("prop_field(toolbar)", p.grounds.prop_field_toolbar),
+        ("prop_field_hover(panel)", p.grounds.prop_field_hover_panel),
+        ("prop_field_hover(toolbar)", p.grounds.prop_field_hover_toolbar),
+    ];
+    let well: &[(&str, u32)] = if p.grounds.inset_matches_chrome() {
+        &well_all
+    } else {
+        &well_all[..1]
+    };
     let checks: [(&str, u32, &[(&str, u32)], f64); 8] = [
         ("body", p.inks.text, &chrome, READABLE),
         ("dim", p.inks.dim, &chrome, READABLE),
         ("kind", p.inks.dim, &kind_grounds, READABLE),
         ("inactive_tab", p.inactive_tab_ink(), &tab_grounds, READABLE),
         ("add_chevron", p.inks.muted, &graphics, LEGIBLE),
-        ("well_body", p.inks.well_text, &well, READABLE),
-        ("well_dim", p.inks.well_dim, &well, READABLE),
-        ("well_graphic", p.inks.well_muted, &well, LEGIBLE),
+        ("well_body", p.inks.well_text, well, READABLE),
+        ("well_dim", p.inks.well_dim, well, READABLE),
+        ("well_graphic", p.inks.well_muted, well, LEGIBLE),
     ];
     for (element, ink, grounds, need) in checks {
         let mut bad: Vec<(&str, u32, f64)> = grounds
@@ -314,4 +325,47 @@ fn blended_sheets_meet_contrast() {
         }
     }
     assert_census("blended sheets", checked, &failures);
+}
+
+#[test]
+fn input_tokens_follow_divergent_text_input_sheets() {
+    register_all_sheets();
+    // Representative painted `TextInputFlat` well ground per sheet (from each sheet's `widgets.splash`
+    // `*_field` / `*_well` shader, or `prop_field(toolbar)` for core `self.color` sheets).
+    let cases = [
+        ("safety-yellow", 0x272729ff_u32), // sy_field lower gradient
+        ("mecha-light",   0x2f3b4eff_u32), // mk_field lower gradient
+        ("knitted",       0xe3d7bdff_u32), // mk_field cream patch
+        ("concrete",      0x454442ff_u32), // cc_field charcoal pocket
+        ("handheld",      0x2f4836ff_u32), // pa_well dark LCD
+        ("pop-art",       0x0e1b2eff_u32), // pa_field pa_col(7.0) navy
+        ("macos",         0xc8c8c8ff_u32), // core TextInputFlat prop_field
+        ("macos-dark",    0x454547ff_u32), // core TextInputFlat prop_field
+    ];
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    cx.with_vm(|vm: &mut ScriptVm| {
+        makepad_widgets_core::script_mod(vm);
+        fab::theme::script_mod(vm);
+    });
+    for (id, painted_bg) in cases {
+        cx.with_vm(|vm: &mut ScriptVm| {
+            desktop_style::install(vm, StyleSheet::named(id).unwrap());
+            vm.capture_errors();
+            vm.with_reload(|vm| {
+                makepad_widgets_core::script_mod(vm);
+                fab::theme::script_mod(vm);
+            });
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{id}: script_mod errors: {errors:?}");
+            let fab = vm.module(id!(fab));
+            let text = vm.value(fab, id!(color_text_input)).as_color().expect("color_text_input");
+            let dim = vm.value(fab, id!(color_text_input_dim)).as_color().expect("color_text_input_dim");
+            let muted = vm.value(fab, id!(color_text_input_muted)).as_color().expect("color_text_input_muted");
+            assert!(reads_on(painted_bg, text) >= READABLE, "{id}: input text {} on {} = {:.2}:1", hex(text), hex(painted_bg), reads_on(painted_bg, text));
+            assert!(reads_on(painted_bg, dim) >= READABLE, "{id}: input dim {} on {} = {:.2}:1", hex(dim), hex(painted_bg), reads_on(painted_bg, dim));
+            assert!(reads_on(painted_bg, muted) >= LEGIBLE, "{id}: input muted {} on {} = {:.2}:1", hex(muted), hex(painted_bg), reads_on(painted_bg, muted));
+            desktop_style::uninstall(vm);
+        });
+    }
 }

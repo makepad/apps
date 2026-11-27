@@ -247,6 +247,7 @@ fn a_derived_publish_records_its_generator_prompt_and_library_parent() {
                 model: "realesrgan".into(),
                 seed: Some(42),
                 params: vec![("factor".into(), Literal::Num(2.0))],
+                hub: String::new(),
             }],
             prompt: "a sunset".into(),
             sources: vec![source.digest],

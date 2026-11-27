@@ -102,7 +102,13 @@ impl Draft {
     }
 
     pub fn status(&mut self, status: &Status, model_secs: u64) {
-        if self.turn.is_none() || self.ended || (&self.status == status && self.model_secs == model_secs) { return }
+        if self.turn.is_none() || self.ended { return }
+        if self.failed {
+            self.status.clone_from(status);
+            self.end();
+            return;
+        }
+        if &self.status == status && self.model_secs == model_secs { return }
         self.status.clone_from(status);
         self.model_secs = model_secs;
         if !status.is_busy() { self.end(); return }
@@ -269,5 +275,15 @@ mod tests {
         draft.said(ChatSaid::Failed);
         draft.turn_started(4);
         shows(&draft, "The AI stopped with an error", None, true);
+
+        // A busy status after the failure (the next line started, or the model loading) must
+        // not leave the failed draft open.
+        for busy in [Status::Thinking, Status::Loading { phase: "prefill".into(), fraction: 0.2 }] {
+            let mut draft = started();
+            draft.status(&Status::Thinking, 0);
+            draft.said(ChatSaid::Failed);
+            draft.status(&busy, 0);
+            shows(&draft, "The AI stopped with an error", None, true);
+        }
     }
 }

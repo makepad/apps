@@ -17,6 +17,8 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
+#[path = "common/view_menu.rs"]
+mod view_menu;
 #[path = "common/render_mode.rs"]
 mod render_mode;
 #[path = "common/wait.rs"]
@@ -200,15 +202,15 @@ object(block)
     // Sliced brings the Slice panel forward beside the parts.
     app.locator(Selector::role(Role::Tab).name("Slice")).wait_visible();
     app.locator(Selector::widget_type("FabSlicePanel")).wait_visible();
-    // ---- the caption's Code toggle hides and shows the code split ----
+    // ---- View > Code hides and shows the code split ----
     // the code is an area of its own: alone in it, its nub and no tab
     let code_tab = |app: &TestApp| app.locator(Selector::id("code")).count() > 0;
     let shown = code_tab(&app);
-    app.locator(Selector::role(Role::ToggleButton).name("Code")).click();
+    view_menu::pick(&app, "Code");
     wait_poll(&app, || {
         if code_tab(&app) == shown { Err(format!("the Code toggle did not change the code split (shown: {shown})")) } else { Ok(()) }
     });
-    app.locator(Selector::role(Role::ToggleButton).name("Code")).click();
+    view_menu::pick(&app, "Code");
     wait_poll(&app, || {
         if code_tab(&app) != shown { Err("the Code toggle did not bring the code split back".to_string()) } else { Ok(()) }
     });

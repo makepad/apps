@@ -24,6 +24,8 @@
 //!
 //! Each step's picture is kept (`DEVHUB_KEEP`). HAL offscreen, native GPU, no window.
 
+#[path = "common/view_options.rs"]
+mod view_options;
 #[path = "common/render_mode.rs"]
 mod render_mode;
 use makepad_strict_json::Value;
@@ -399,15 +401,16 @@ fn an_orthographic_view_shows_and_slices_the_whole_part_close_in() {
             failed.push(format!("orthographic: from the top the sliced post's top is not its top surface (red {surface:.2} times green or blue)"));
         }
 
-        // The view bar's button: perspective and back, each kept.
+        // The view bar's View options tile: perspective and back, each kept.
+        view_options::toggle(&app);
         for (on, word) in [(false, "0"), (true, "1")] {
-            if app.locator(Selector::id("ortho")).try_wait_visible().is_err() {
-                failed.push("no projection button in the view bar".into());
+            if app.locator(view_options::tile("Orthographic")).try_wait_visible().is_err() {
+                failed.push("no Orthographic tile in the view bar's View options".into());
                 break;
             }
-            app.locator(Selector::id("ortho")).click();
+            app.locator(view_options::tile("Orthographic")).click();
             wait_until(&app, "the button's projection", || camera(&app).ortho == on);
-            app.locator(Selector::id("ortho")).wait_checked(on);
+            app.locator(view_options::tile("Orthographic")).wait_checked(on);
             if pref(&prefs, "ortho").as_deref() != Some(word) {
                 failed.push(format!("the button left the view prefs {:?}", std::fs::read_to_string(&prefs)));
             }

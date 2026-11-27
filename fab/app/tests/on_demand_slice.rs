@@ -14,6 +14,10 @@
 //!   slice's revision and plan as they were;
 //! - a build that fails while it slices stops the slice only until the build is over.
 
+#[path = "common/view_menu.rs"]
+mod view_menu;
+#[path = "common/export_print.rs"]
+mod export_print;
 #[path = "common/render_mode.rs"]
 mod render_mode;
 mod common;
@@ -215,10 +219,6 @@ fn capture(app: &TestApp) -> Pixels {
 /// With Code on, the Program panel is a real editor, not a gutter squeezed against the view.
 fn assert_code_panel(snapshot: &UiSnapshot, mode: &str, picture: &Path) {
     let nodes = snapshot.nodes();
-    let toggle = nodes.iter().find(|n| n.visible() && n.role == Role::ToggleButton && n.name == "Code").expect("Code toggle");
-    if toggle.checked() != Some(true) {
-        return;
-    }
     // Program's `code` widget is CodeView. Its semantic role is TextArea, not a code role.
     let editor = nodes.iter().find(|n| n.visible() && n.role == Role::TextArea && (n.class == "CodeView" || n.path.ends_with("code")))
         .unwrap_or_else(|| panic!("code panel in {mode}: Code is on: the Program panel must have a visible code editor"));
@@ -264,6 +264,10 @@ fn slicing_is_on_demand_and_the_camera_and_the_colours_stay(app: TestApp) {
     let height = || Selector::role(Role::SpinButton).name(control_name(fab_plate::print_setting("layer_height").unwrap()));
     let old_height = app.locator(height()).wait_visible().snapshot().range.expect("layer height range").now;
     let (first, second) = if (old_height - 0.3).abs() < 0.001 { ("0.25", "0.3") } else { ("0.3", "0.25") };
+    // Exercise the editor-width and gutter assertions in both render modes.
+    if app.locator(Selector::id("code")).count() == 0 {
+        view_menu::pick(&app, "Code");
+    }
     let fitted = settled_camera(&app);
     // A wheel zoom changes the fit distance, so an unwanted FrameBox cannot be invisible.
     let (x, y) = app.locator(Selector::id("viewport")).snapshot().bounds.center();
@@ -327,8 +331,10 @@ fn slicing_is_on_demand_and_the_camera_and_the_colours_stay(app: TestApp) {
     app.locator(height()).set_value(first);
     wait_until(&app, "the edit in Normal to read Off", || slice_state(&app, false) == "Off" && committed(&app, first));
     // Export at once: the edited plate evaluates under its slice, which goes on with the new plate
-    app.locator(Selector::role(Role::Tab).name("Job")).select();
-    app.locator(Selector::id("export")).wait_visible().click();
+    export_print::request(&app);
+    // In Normal the Slice editor can be opened from the area menu to read the result.
+    app.locator(Selector::role(Role::Button).name("Slicer: area menu")).wait_visible().click_at_center();
+    app.locator(Selector::role(Role::MenuItem).name("Slice")).wait_visible().press();
     wait_until(&app, "Export to slice the plate in Normal and write it", || {
         assert_camera(&app, &before, "Export in Normal");
         slice_state(&app, false) == "Sliced" && app.widget_snapshot().nodes().iter().any(|n| n.visible() && n.node.name.contains(" Wrote "))

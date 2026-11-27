@@ -599,9 +599,9 @@ impl ElecLive {
     /// no design sheet, so keep the previous unit when it still belongs to this design.
     pub(crate) fn sheet_unit(&self, previous: Option<(BoardId, &str)>) -> Option<usize> {
         let units = &self.snap.live().units;
-        self.run_bench().and_then(|bench| units.iter().position(|u| u.id == bench.out.scope_id() && !u.circuit.comps.is_empty()))
+        self.run_bench().and_then(|bench| units.iter().position(|u| u.id == bench.out.scope_id() && (!u.circuit.comps.is_empty() || u.circuit.tree.len() > 1)))
             .or_else(|| previous.and_then(|(id, name)| units.iter().position(|u| u.id == id && u.name == name)))
-            .or_else(|| units.iter().position(|u| !u.circuit.comps.is_empty()))
+            .or_else(|| units.iter().position(|u| !u.circuit.comps.is_empty() || u.circuit.tree.len() > 1))
     }
 
     /// The host's item-state texture for one owner. Cost: O(owners), a handful per design.

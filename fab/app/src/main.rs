@@ -6794,9 +6794,9 @@ impl AppMain for App {
             }
             self.release_held_layout(cx);
             if let Some(elec) = &mut self.elec {
-                if elec.take_draft_say() {
-                    let receipt = self.chat.outbox().say_tracked(req_draft::DRAFT_PROMPT.into());
-                    elec.draft = Some(req_draft::Draft::new(receipt));
+                if let Some(spec) = elec.take_draft_say() {
+                    let receipt = self.chat.outbox().say_tracked(spec.prompt.into());
+                    elec.start_draft(spec, receipt);
                 }
             }
             shell_chat::pump(self, cx);

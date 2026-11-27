@@ -153,12 +153,13 @@ pub struct DraftView {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReqDraft {
+    pub slot: Option<&'static str>,
     pub admit: Result<(), &'static str>,
     pub view: Option<DraftView>,
 }
 
 impl Default for ReqDraft {
-    fn default() -> Self { Self { admit: Err(NO_AI_MODEL), view: None } }
+    fn default() -> Self { Self { slot: None, admit: Err(NO_AI_MODEL), view: None } }
 }
 
 impl ReqAction {
@@ -190,6 +191,10 @@ struct SavingBrief {
 struct SavingBriefs(Vec<std::rc::Weak<SavingBrief>>);
 
 impl ReqDraft {
+    fn requirements(&self) -> Option<&DraftView> {
+        self.view.as_ref().filter(|_| self.slot == Some("requirements"))
+    }
+
     /// A report from the replacement electronics must never acknowledge an armed save.
     pub fn disarm_saves(cx: &Cx) {
         if let Some(saves) = cx.get_global_ref::<SavingBriefs>() {
@@ -553,7 +558,7 @@ impl ScriptHook for ReqList {
 impl ReqList {
     fn brief_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         if self.view.button(cx, ids!(req_brief_draft_review)).clicked(actions) {
-            if let Some(id) = self.draft.view.as_ref().and_then(|v| v.review) {
+            if let Some(id) = self.draft.requirements().and_then(|v| v.review) {
                 cx.widget_action(self.widget_uid(), ReqAction::Review(id));
             }
         }
@@ -621,7 +626,7 @@ impl ReqList {
     }
 
     fn draft_reason(&self, words: &str) -> Option<&'static str> {
-        if self.draft.view.as_ref().is_some_and(|v| !v.done) { Some("Drafting requirements from the brief") }
+        if self.draft.view.as_ref().is_some_and(|v| !v.done) { Some(if self.draft.slot == Some("requirements") { "Drafting requirements from the brief" } else { "Another stage is being drafted" }) }
         else if self.brief_pending.is_some() { Some("Saving the brief") }
         else { self.draft.admit.err().or_else(|| words.trim().is_empty().then_some("Write the brief first")) }
     }
@@ -795,9 +800,9 @@ impl ReqList {
             if *draft != self.draft || self.refresh_header {
                 self.draft.clone_from(draft);
                 let state = self.view.label(cx, ids!(req_brief_draft_state));
-                if let Some(v) = &self.draft.view { state.set_text(cx, &v.text); }
-                state.set_visible(cx, self.draft.view.is_some());
-                self.view.button(cx, ids!(req_brief_draft_review)).set_visible(cx, self.draft.view.as_ref().and_then(|v| v.review).is_some());
+                if let Some(v) = self.draft.requirements() { state.set_text(cx, &v.text); }
+                state.set_visible(cx, self.draft.requirements().is_some());
+                self.view.button(cx, ids!(req_brief_draft_review)).set_visible(cx, self.draft.requirements().and_then(|v| v.review).is_some());
                 self.draft_button(cx, &self.view.text_input(cx, ids!(req_brief_input)).text());
             }
         }
@@ -1118,10 +1123,15 @@ brief("Light the workbench")"#;
         cx.global::<ReqDraft>().admit = Err(NO_AI_MODEL);
         editor.sync(&mut cx);
         assert_eq!(draft_tip.borrow().unwrap().text, "Saving the brief", "the pending save takes priority over model availability");
+        cx.global::<ReqDraft>().slot = Some("requirements");
         cx.global::<ReqDraft>().view = Some(DraftView { text: "Writing".into(), review: None, done: false });
         editor.sync(&mut cx);
         assert_eq!(draft_tip.borrow().unwrap().text, "Drafting requirements from the brief", "an in-flight draft takes priority over its pending save");
         assert!(state.visible() && state.text() == "Writing" && !review.visible(), "working shows the engine state without a Review button");
+        cx.global::<ReqDraft>().slot = Some("architecture");
+        editor.sync(&mut cx);
+        assert!(!state.visible() && !review.visible() && editor.view.button(&cx, ids!(req_draft)).disabled(&cx),
+            "another stage hides the requirements state and Review while keeping Draft busy");
         AddRefused { form: ReqForm::Brief(changed.into()), why: "plate changed".into() }.post(&mut cx);
         assert!(!sent(&cx.capture_actions(|cx| editor.sync(cx))) && refusal.text() == "plate changed" && refusal.visible(),
             "a refused save disarms Draft and shows the refusal");
@@ -1130,7 +1140,7 @@ brief("Light the workbench")"#;
         };
         publish(&mut cx, changed);
         assert!(!sent(&cx.capture_actions(|cx| editor.sync(cx))), "later publication of refused words cannot start an abandoned draft");
-        *cx.global::<ReqDraft>() = ReqDraft { admit: Ok(()), view: None };
+        *cx.global::<ReqDraft>() = ReqDraft { slot: None, admit: Ok(()), view: None };
         publish(&mut cx, draft);
         editor.sync(&mut cx);
         assert_eq!(click(&mut editor, &mut cx, &draft_button), [save_first], "retrying Draft saves the same brief again");
@@ -1141,6 +1151,7 @@ brief("Light the workbench")"#;
         assert!(!sent(&cx.capture_actions(|cx| editor.sync(cx))), "a confirmed save sends Draft only once");
         editor.set_brief_open(&mut cx, false);
         let proposal = ProposalId(42);
+        cx.global::<ReqDraft>().slot = Some("requirements");
         cx.global::<ReqDraft>().view = Some(DraftView { text: "Ready: review it in the strip".into(), review: Some(proposal), done: true });
         editor.sync(&mut cx);
         assert!(state.visible() && state.text() == "Ready: review it in the strip" && review.visible(), "the settled proposal stays visible with the brief box closed");

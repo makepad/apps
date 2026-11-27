@@ -31,6 +31,9 @@ use crate::canvas::{
 };
 use crate::live::mini::MiniSubs;
 use crate::live::sim::SimAction;
+use crate::req_list::ReqDraft;
+use fab_elec_explore::SheetMode;
+use makepad_widgets_core::tip::TipWidgetRefExt;
 use crate::live::flags::ProbeFlags;
 use crate::live::probe::{host_bench, probe_label, probe_on_click, probe_target, ProbeGesture};
 use crate::canvas::tools::{draw_bar, draw_float, draw_strip, over_strip, Armed, ToolClicks};
@@ -618,6 +621,12 @@ pub struct ExplorerView {
     #[rust]
     strip_shown: Option<Armed<CircuitTool>>,
     #[rust]
+    sheet_mode: SheetMode,
+    #[rust]
+    laid_mode: SheetMode,
+    #[rust]
+    arch_draft: Option<ReqDraft>,
+    #[rust]
     sheet_probes: probe_flags::SheetProbes,
     /// A probe carried over the sheet: the flag its drop would make, drawn before the drop.
     #[rust]
@@ -1184,7 +1193,7 @@ impl ExplorerView {
     /// Layout options for the pane as last drawn.
     fn layout_opts(&self) -> Opts {
         let opts = Opts::default();
-        Opts { aspect: if self.pane_aspect > 0.0 { self.pane_aspect } else { opts.aspect }, ..opts }
+        Opts { mode: self.sheet_mode, aspect: if self.pane_aspect > 0.0 { self.pane_aspect } else { opts.aspect }, ..opts }
     }
 
     /// A sheet whose unconnected parts were packed for another pane shape is laid out again for
@@ -1201,6 +1210,10 @@ impl ExplorerView {
         {
             return;
         }
+        self.relayout_sheet(cx);
+    }
+
+    fn relayout_sheet(&mut self, cx: &mut Cx) {
         let Some(design) = self.design.clone() else { return };
         self.gen += 1;
         self.drag.design_updated(self.gen);
@@ -1210,6 +1223,27 @@ impl ExplorerView {
         let keep = Keep { shift: self.shift, block: None };
         let opts = self.layout_opts();
         self.layout_jobs.request(cx, design, self.unit, SheetHints::default(), None, None, keep, self.gen, opts);
+    }
+
+    fn toggle_blocks(&mut self, cx: &mut Cx) {
+        self.sheet_mode = if self.sheet_mode == SheetMode::Blocks { SheetMode::Schematic } else { SheetMode::Blocks };
+        self.tools.radio_button(cx, ids!(a_blocks)).set_active(cx, self.sheet_mode == SheetMode::Blocks, Animate::No);
+        if self.reveal.is_some() { self.leave_reveal(cx, false); }
+        self.relayout_sheet(cx);
+        self.draw_bg.redraw(cx);
+    }
+
+    fn sync_arch_button(&mut self, cx: &mut Cx) {
+        let new = cx.get_global_ref::<ReqDraft>();
+        if self.arch_draft.is_some() && self.arch_draft.as_ref() == new { return; }
+        let draft = new.cloned().unwrap_or_default();
+        if self.arch_draft.as_ref() == Some(&draft) { return; }
+        let working = draft.view.as_ref().is_some_and(|v| !v.done);
+        let note = if draft.slot == Some("architecture") { draft.view.as_ref().map(|v| v.text.as_str()) }
+            else if working { Some("Another stage is being drafted") } else { None };
+        self.tools.button(cx, ids!(a_arch)).set_enabled(cx, !working && draft.admit.is_ok());
+        self.tools.tip(cx, ids!(a_arch_tip)).set_text(note.or(draft.admit.err()).unwrap_or("Draft architecture"));
+        self.arch_draft = Some(draft);
     }
 
     fn layout_result(&mut self, cx: &mut Cx, result: LayoutResult) {
@@ -1236,7 +1270,8 @@ impl ExplorerView {
             self.pending_sheet = Some(laid);
             return;
         }
-        let Laid { gen, sheet, kept, trees, pieces, shift, ms, aspect } = laid;
+        let Laid { gen, sheet, kept, trees, pieces, shift, ms, aspect, mode } = laid;
+        self.laid_mode = mode;
         self.laid_aspect = aspect;
         let first = self.applied_gen < self.design_gen;
         self.applied_gen = gen;
@@ -2385,7 +2420,7 @@ impl ExplorerView {
                         StripAction::Rail(name) => self.rail(name),
                         StripAction::PowerFlag => power_flag_entry(cx)
                             .map(|entry| Carried::Part(Arc::new(template_of(entry)), "Power flag".into(), EntryKey { name: entry.name.clone(), lib: entry.lib.clone() })),
-                        StripAction::PowerMenu { .. } => None,
+                        StripAction::PowerMenu { .. } | StripAction::DraftArchitecture => None,
                     })
                 });
                 if let Some(carried) = carried {
@@ -3686,6 +3721,8 @@ impl Widget for ExplorerView {
         if self.value_combo_event(cx, event, scope) { return; }
         // The tool strip is over the sheet: its presses, hovers and scrolls are its own.
         let actions = cx.capture_actions(|cx| self.tools.handle_event(cx, event, scope));
+        if self.tools.radio_button(cx, ids!(a_blocks)).clicked(&actions) { self.toggle_blocks(cx); }
+        if self.tools.button(cx, ids!(a_arch)).clicked(&actions) { cx.action(StripAction::DraftArchitecture); }
         for tool in strip_presses(cx, &self.tools, &actions) {
             if self.name_edit.is_some() { self.close_value_edit(cx); }
             let double = self.tool_clicks.click(tool, cx.seconds_since_app_start());
@@ -4100,8 +4137,10 @@ impl Widget for ExplorerView {
             return DrawStep::done();
         }
         self.return_picture = None;
+        self.sync_arch_button(cx);
         if self.design.is_none() || self.applied_gen < self.design_gen {
             self.draw_bg.draw_grid(cx, rect, None, tokens);
+            self.strip_at = draw_strip(cx, scope, self.uid, &self.tools, rect);
             return DrawStep::done();
         }
         // The first camera fit must use the arriving sheet, not empty loading bounds.
@@ -4188,6 +4227,7 @@ impl Widget for ExplorerView {
                 let unit = self.sheet_design.as_ref().and_then(|design| design.units.get(self.unit));
                 let marks = unit.map_or_else(Vec::new, |unit|
                     super::erc_marks::erc_marks(&self.scene.hits.pins, self.scene.part_bodies(),
+                        self.sheet.frames.iter().enumerate().skip(1).filter(|(_, f)| f.placed).map(|(i,f)| (i as u32, f.rect.map(f64::from))),
                         self.scene.hits.wires.iter().map(|wire| (wire.net, wire.a, wire.b)), &violations.value, unit.id, tokens));
                 let mut rows = Vec::with_capacity(marks.len() * line.slots());
                 for mark in &marks { line.append(&mut rows, mark); }

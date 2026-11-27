@@ -68,6 +68,7 @@ enum Layout {
 }
 
 pub(super) struct Comparison {
+    mode: SheetMode,
     pub view: Arc<ProposalView>,
     source: Option<SheetSource>,
     layout: Layout,
@@ -145,7 +146,7 @@ impl ExplorerView {
     }
 
     pub(super) fn follow_comparison(&mut self, cx: &mut Cx, view: Arc<ProposalView>, source: Option<SheetSource>, assigned: bool) {
-        let same = self.review.as_ref().is_some_and(|r| match (&r.source, &source) {
+        let same = self.review.as_ref().is_some_and(|r| r.mode == self.sheet_mode && match (&r.source, &source) {
             (Some(a), Some(b)) => a.same_sheet(b),
             (None, None) => true,
             _ => false,
@@ -173,14 +174,14 @@ impl ExplorerView {
                 Some((picture, off)) => (Some(picture), off),
                 None => (None, CanvasLive::off(cx)),
             };
-            Comparison { view: view.clone(), source: None, layout: Layout::Missing, picture,
+            Comparison { mode: self.sheet_mode, view: view.clone(), source: None, layout: Layout::Missing, picture,
                 emphasis: None, off, caption: String::new(), removed: false, deferred }
         });
         review.removed = assigned && source.is_none();
         if !same {
             review.layout = match &source {
                 None => Layout::Missing,
-                Some(s) if self.applied_gen == self.gen && self.sheet_design.is_some() &&
+                Some(s) if self.laid_mode == self.sheet_mode && self.applied_gen == self.gen && self.sheet_design.is_some() &&
                     self.followed.as_ref().is_some_and(|f| f.matches(s)) => Layout::Shared,
                 Some(s) => {
                     super::super::font_metrics::measure_once(cx, &mut self.draw_text);
@@ -191,6 +192,7 @@ impl ExplorerView {
                 }
             };
         }
+        review.mode = self.sheet_mode;
         review.view = view;
         review.source = source;
         if !same || created_changed { review.set_emphasis(cx); }
@@ -230,6 +232,17 @@ impl ExplorerView {
         None
     }
 
+    fn toggle_comparison_blocks(&mut self, cx: &mut Cx, view: Arc<ProposalView>) {
+        self.toggle_blocks(cx);
+        // The same proposal Arc can now need a different layout.
+        if let Some(host) = cx.get_global_ref::<ElecLive>() {
+            let displayed = self.sheet_design.as_ref().and_then(|d| d.units.get(self.unit))
+                .map(|u| (u.id, u.name.as_str()));
+            let source = super::follow::source(host, Some(&view), displayed);
+            self.follow_comparison(cx, view, source, displayed.is_some());
+        }
+    }
+
     pub(super) fn comparison_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if self.frame.is_event(event).is_some() {
             self.frame = NextFrame::default();
@@ -247,6 +260,17 @@ impl ExplorerView {
             } else if let Some(result) = self.layout_jobs.poll(cx) {
                 self.layout_result(cx, result);
             }
+        }
+        if self.review.is_some() {
+            // Only the display mode is interactive on a proposal's read-only sheet.
+            let toggle = self.tools.widget(cx, ids!(a_blocks_tip));
+            let actions = cx.capture_actions(|cx| toggle.handle_event(cx, event, scope));
+            if self.tools.radio_button(cx, ids!(a_blocks)).clicked(&actions) {
+                if let Some(view) = chosen { self.toggle_comparison_blocks(cx, view); }
+                return;
+            }
+            cx.extend_actions(actions);
+            if over_strip(cx, &toggle, &[ids!(a_blocks)], event, false) { return; }
         }
         let shown = chosen.as_ref().zip(self.review.as_ref()).is_some_and(|(p,r)| p.id == r.view.id);
         let mut back = shown && review_chip::back(cx, event, scope, &self.review_chip);
@@ -332,7 +356,15 @@ impl ExplorerView {
                 labels(cx, &reveal.scene, 1., &mut self.up_lists[1]);
             }
         }
-        if self.review.is_some() { review_chip::draw(cx, scope, self.uid, &self.review_chip, rect); }
+        if self.review.is_some() {
+            review_chip::draw(cx, scope, self.uid, &self.review_chip, rect);
+            let below = self.review_chip.area().rect(cx).size.y + 4.0;
+            let toggle = self.tools.widget(cx, ids!(a_blocks_tip));
+            draw_strip(cx, scope, self.uid, &toggle, Rect {
+                pos: rect.pos + dvec2(0.0, below),
+                size: dvec2(rect.size.x, (rect.size.y - below).max(0.0)),
+            });
+        }
         self.pane.animate(cx);
     }
 }
@@ -411,6 +443,15 @@ mod tests {
         };
         ElecLive::select_preview(&mut cx, Some(view.id));
         pane.follow(&mut cx);
+        finish_candidate(&mut cx, &mut pane);
+        draw(&mut cx, &mut pane);
+        pane.toggle_comparison_blocks(&mut cx, view.clone());
+        finish_candidate(&mut cx, &mut pane);
+        draw(&mut cx, &mut pane);
+        let blocks = &pane.review.as_ref().unwrap().picture.as_ref().expect("the same proposal must redraw in Blocks mode").sheet;
+        assert!(blocks.parts.iter().all(|p| !p.placed) && blocks.frames.iter().skip(1).any(|f| f.placed),
+            "a mode change must collapse the held candidate without changing proposal identity");
+        pane.toggle_comparison_blocks(&mut cx, view.clone());
         finish_candidate(&mut cx, &mut pane);
         draw(&mut cx, &mut pane);
         let first_picture = pane.review.as_ref().unwrap().picture.as_ref().expect("a fresh preview draws the finished candidate").sheet.clone();

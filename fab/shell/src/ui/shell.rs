@@ -523,6 +523,12 @@ script_mod! {
                                 }
                             }
                             mod.widgets.FabToolSep{ width: Fill margin: Inset{top: 3 bottom: 3} }
+                            a_blocks_tip := FabTip{ place: TipPlace.Right text: "Blocks mode"
+                                a_blocks := mod.widgets.FabIconCheck{ a11y: {label: "Blocks mode"} width: 32 height: 32 padding: Inset{left: 8 right: 8 top: 8 bottom: 8} draw_icon +: {svg: crate_resource("self://resources/icons/area_schematic.svg")} }
+                            }
+                            a_arch_tip := FabTip{ place: TipPlace.Right text: "Draft architecture"
+                                a_arch := StripAct{ a11y: {label: "Draft architecture"} draw_icon +: {svg: crate_resource("self://resources/icons/spark.svg")} }
+                            }
                             FabTip{ place: TipPlace.Right text: "Place a part (A): opens the Library with the cursor in its search"
                                 a_place := StripAct{ a11y: {label: "Place part"} draw_icon +: { svg: crate_resource("self://resources/icons/add.svg") } }
                             }

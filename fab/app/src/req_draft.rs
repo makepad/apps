@@ -9,11 +9,23 @@ use std::sync::{Arc, Weak};
 
 pub const DRAFT_PROMPT: &str = r#"Draft requirements from my brief. Call elec.req.list first, then call elec.doc.read with the filename returned in brief.doc so you keep brief(..) and any existing lines verbatim. Then propose replacing that document with elec.step.propose (slot "requirements", label "Requirements from the brief"). Pass edits as a JSON array of {"doc", "op", "text"} objects (op "create", "replace", or "remove" without "text"), never as a quoted string. Write positional Splash statements only (no argument labels like measure: or max:), e.g. require("fits enclosure", board.size, {max: [80mm 50mm]}), require("4-layer board", board.layers, {is: 4}), require("ERC clean", checks(@erc).errors, {max: 0}), wish("battery powered"). Measures: board.size|layers|parts|unplaced|unrouted, checks(@erc|@drc|@system|@route|@case|@custom|@all).errors|warnings, case.fits, bench("b"), bench("b").expect("e"), print.time, print.filament (use board("unit") only when there are multiple boards). Account for every constraint and goal in the brief: write a require(..) for each one Fab can measure (such as size, layer count, checks, case fit, print time or filament) using {max: ..}, {min: ..}, or {is: ..} with the brief's own numbers, and a wish(..) in my words for every other goal Fab cannot measure (such as power source, features, interfaces, or appearance). Never invent a bound. Keep brief(..) exactly as it is."#;
 
+pub struct StageSpec {
+    pub slot: &'static str,
+    pub label: &'static str,
+    pub prompt: &'static str,
+}
+
+pub const ARCH_PROMPT: &str = r#"Draft the block architecture from my requirements and brief. Call elec.req.list and elec.doc.list first; only if elec.doc.list returns a circuit or blocks file, call elec.doc.read with the filename returned in its name field (or elec.design.read). Then propose <stem>.blocks.splash and <stem>.ckt.splash together with elec.step.propose (slot "architecture", label "Block architecture"), reusing an existing circuit stem or picking one short lowercase stem. Pass edits as a JSON array of {"doc", "op", "text"} objects (op "create", "replace", or "remove" without "text"), never as a quoted string. Use op "create" for files not in elec.doc.list and "replace" for files already listed. Write planned blocks only (planned: true, role, no build, no parts). In <stem>.blocks.splash start with `let e = mod.elec` and define top-level blocks, e.g. `let reg = e.block({name: "3.3V regulator" planned: true role: "3.3V LDO" ports: {vin: e.port(@power_in, {volts: [4.5V 5.5V] current: 120mA}) vout: e.port(@power_out, {volts: 3.3V current: 300mA}) gnd: e.port(@ground)}})` and `let sensor = e.block({name: "Temp sensor" planned: true role: "SPI sensor" ports: {vdd: e.port(@power_in, {volts: [2.7V 3.6V] current: 15mA}) gnd: e.port(@ground) spi: e.port(@bidi, {width: 4}) irq: e.port(@out)}})` (port kinds: @power_in, @power_out, @ground, @in, @out, @bidi, @passive, @pair; units V, mV, A, mA, uA). In <stem>.ckt.splash put one statement per line starting with `use mod.elec.*`, `use mod.project.*`, `let e = mod.elec`, declare rails, nets and buses (`let gnd = e.net({name: "GND" kind: @ground})`, `let v5 = e.net({name: "5V" kind: @power volts: 5V})`, `let v33 = e.net({name: "3V3" kind: @power volts: 3.3V})`, `let irq = e.net({name: "IRQ"})`, `let spi = e.bus("SPI", 4)`), and instantiate each block with `let` (`let ldo = reg({vin: v5 vout: v33 gnd: gnd})`, `let sens = sensor({vdd: v33 gnd: gnd spi: spi irq: irq})`). Drive every power rail from a @power_out port whose volts fit every @power_in and whose current covers the sum of @power_in loads, and connect every signal or bus between at least two blocks. If the proposal reply reports ERC errors in checks or requirements, fix them and re-propose in slot "architecture"."#;
+
+pub const REQ_STAGE: StageSpec = StageSpec { slot: "requirements", label: "Requirements", prompt: DRAFT_PROMPT };
+pub const ARCH_STAGE: StageSpec = StageSpec { slot: "architecture", label: "Architecture", prompt: ARCH_PROMPT };
+
 pub fn admit(state: Option<&EngineState>) -> Result<(), &'static str> {
     if state.is_some_and(EngineState::has_model) { Ok(()) } else { Err(NO_AI_MODEL) }
 }
 
 pub struct Draft {
+    spec: &'static StageSpec,
     receipt: u64,
     turn: Option<u64>,
     ended: bool,
@@ -29,14 +41,15 @@ pub struct Draft {
 }
 
 impl Draft {
-    pub fn new(receipt: u64) -> Self {
+    pub fn new(spec: &'static StageSpec, receipt: u64) -> Self {
         Self {
-            receipt, turn: None, ended: false, status: Status::Thinking, model_secs: 0,
+            spec, receipt, turn: None, ended: false, status: Status::Thinking, model_secs: 0,
             calls: HashMap::new(), cancelled: false, failed: false, refusal: None, matched: None, seen: Weak::new(),
             view: Some(DraftView { text: "Sent to the AI".into(), review: None, done: false }),
         }
     }
 
+    pub fn spec(&self) -> &'static StageSpec { self.spec }
     pub fn receipt(&self) -> u64 { self.receipt }
     pub fn view(&self) -> Option<&DraftView> { self.view.as_ref() }
 
@@ -135,6 +148,9 @@ impl Draft {
         let Some(own) = self.turn else { return };
         let newest = rows.iter()
             .filter(|p| matches!(p.by, ProposalAuthor::Local(By::Ai { turn, .. }) if turn == own))
+            // Requirements has always offered the newest row from its turn. Stages that
+            // automatically reveal a row must reveal only a proposal for their own slot.
+            .filter(|p| self.spec.slot == REQ_STAGE.slot || p.slot.as_ref() == self.spec.slot)
             .max_by_key(|p| p.id.0);
         // Removing a reviewed row must not take the person back to an older proposal.
         let Some(row) = newest.filter(|p| self.matched.is_none_or(|id| p.id.0 >= id.0)) else {
@@ -175,7 +191,7 @@ mod tests {
 
     #[test]
     fn follows_its_receipt_turn_and_review_row() {
-        let mut draft = Draft::new(7);
+        let mut draft = Draft::new(&REQ_STAGE, 7);
         shows(&draft, "Sent to the AI", None, false);
         draft.said(ChatSaid::Queued);
         draft.turn_started(2);
@@ -216,6 +232,16 @@ mod tests {
     }
 
     #[test]
+    fn architecture_reveals_only_its_own_stage() {
+        let mut draft = Draft::new(&ARCH_STAGE, 1);
+        draft.said(ChatSaid::Started(3));
+        let mut architecture = row(5, 3, ProposalState::Ready);
+        Arc::make_mut(&mut architecture).slot = "architecture".into();
+        draft.proposals(&[architecture, row(6, 3, ProposalState::Ready)]);
+        shows(&draft, "Ready: review it in the strip", Some(ProposalId(5)), true);
+    }
+
+    #[test]
     fn only_its_own_calls_and_status_explain_how_it_ended() {
         let mut engine = EngineState { provider_label: makepad_ai_services::state::NO_MODEL_LABEL.into(), ..Default::default() };
         assert_eq!(admit(None), Err(NO_AI_MODEL), "a missing chat must explain why Draft is disabled");
@@ -225,12 +251,12 @@ mod tests {
         assert_eq!(admit(Some(&engine)), Ok(()), "a busy connected model must accept a queued draft");
 
         for (said, text) in [(ChatSaid::Cancelled, "Cancelled"), (ChatSaid::Refused("offline"), "Not sent: offline")] {
-            let mut draft = Draft::new(1);
+            let mut draft = Draft::new(&REQ_STAGE, 1);
             draft.said(said);
             draft.status(&Status::Thinking, 20);
             shows(&draft, text, None, true);
         }
-        let started = || { let mut d = Draft::new(1); d.said(ChatSaid::Started(3)); d };
+        let started = || { let mut d = Draft::new(&REQ_STAGE, 1); d.said(ChatSaid::Started(3)); d };
         let mut draft = started();
         draft.call(1, 2, true);
         draft.cancelled(1);

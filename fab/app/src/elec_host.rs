@@ -55,7 +55,7 @@ use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, StitchPress};
 use fab_elec_view::req_list::{AddRefused, ReqAction, ReqDraft, ReqForm};
-use crate::req_draft::Draft;
+use crate::req_draft::{Draft, StageSpec, ARCH_STAGE, REQ_STAGE};
 use fab_elec_view::snapshot::ReqSummary;
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -757,7 +757,8 @@ fn price_date() -> String {
 
 pub struct ElecHost {
     pub(super) draft: Option<Draft>,
-    draft_say: bool,
+    draft_say: Option<&'static StageSpec>,
+    draft_revealed: bool,
     journal: Option<crate::journal::Electronics>,
     journal_calls: HashMap<u64, Arc<crate::journal::Binding>>,
     next_journal_call: u64,
@@ -1531,7 +1532,7 @@ impl ElecHost {
         if let Some(plate) = &journal { plate.attach(&cx.thread_spawner()); }
         cx.global::<Tidying>().boards.clear();
         let mut host = ElecHost {
-            draft: None, draft_say: false,
+            draft: None, draft_say: None, draft_revealed: false,
             journal: journal.map(crate::journal::Electronics::new), journal_calls: HashMap::new(), next_journal_call: 0,
             started: Cx::monotonic_now(),
             scene_timed: false,
@@ -1839,7 +1840,8 @@ impl ElecHost {
     /// O(units) releases and a copy of the ended proposal labels on the UI. The strand drops the old engine and inbox.
     fn restart(&mut self, cx: &mut Cx, docs: Arc<fab_model::Docs>, same_plate: bool) {
         self.draft = None;
-        self.draft_say = false;
+        self.draft_say = None;
+        self.draft_revealed = false;
         ReqDraft::disarm_saves(cx);
         let admit = cx.global::<ReqDraft>().admit;
         self.publish_draft(cx, admit);
@@ -1937,7 +1939,19 @@ impl ElecHost {
         self.load(cx, docs, assets, Some(old));
     }
 
-    pub fn take_draft_say(&mut self) -> bool { std::mem::take(&mut self.draft_say) }
+    pub fn take_draft_say(&mut self) -> Option<&'static StageSpec> { self.draft_say.take() }
+
+    pub fn start_draft(&mut self, spec: &'static StageSpec, receipt: u64) {
+        log!("fab.elec: {} draft sent to chat (receipt {receipt})", spec.label);
+        self.draft = Some(Draft::new(spec, receipt));
+        self.draft_revealed = false;
+    }
+
+    fn request_draft(&mut self, spec: &'static StageSpec) {
+        if self.draft_say.is_none() && self.draft.as_ref().and_then(Draft::view).is_none_or(|v| v.done) {
+            self.draft_say = Some(spec);
+        }
+    }
 
     pub fn sync_draft(&mut self, cx: &mut Cx, admit: Result<(), &'static str>, state: Option<(&makepad_ai_services::Status, u64)>) {
         if let (Some(draft), Some((status, seconds))) = (&mut self.draft, state) {
@@ -1946,11 +1960,18 @@ impl ElecHost {
         self.publish_draft(cx, admit);
     }
 
-    fn publish_draft(&self, cx: &mut Cx, admit: Result<(), &'static str>) {
+    fn publish_draft(&mut self, cx: &mut Cx, admit: Result<(), &'static str>) {
         let view = self.draft.as_ref().and_then(Draft::view);
+        let slot = self.draft.as_ref().map(|d| d.spec().slot);
+        if slot != Some(REQ_STAGE.slot) && !self.draft_revealed {
+            if let Some(id) = view.and_then(|v| v.review) {
+                self.draft_revealed = true;
+                cx.action(fab::ui::shell::RevealProposal(id));
+            }
+        }
         let published = cx.global::<ReqDraft>();
-        if published.admit != admit || published.view.as_ref() != view {
-            *published = ReqDraft { admit, view: view.cloned() };
+        if published.slot != slot || published.admit != admit || published.view.as_ref() != view {
+            *published = ReqDraft { admit, slot, view: view.cloned() };
             cx.redraw_all();
         }
     }
@@ -2298,12 +2319,14 @@ impl ElecHost {
                     _ => {}
                 }
             }
+            if actions.iter().any(|a| matches!(a.downcast_ref::<fab_elec_view::explorer::tools::StripAction>(),
+                Some(fab_elec_view::explorer::tools::StripAction::DraftArchitecture))) {
+                self.request_draft(&ARCH_STAGE);
+            }
             for action in actions.iter().filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ReqAction>()) {
                 match action {
                     ReqAction::Slicer => cx.action(fab::ui::shell::ShowPanel(fab::ui::editors::Editor::Slicer)),
-                    ReqAction::Draft => {
-                        if self.draft.as_ref().and_then(Draft::view).is_none_or(|v| v.done) { self.draft_say = true; }
-                    }
+                    ReqAction::Draft => self.request_draft(&REQ_STAGE),
                     ReqAction::Review(id) => cx.action(fab::ui::shell::RevealProposal(*id)),
                     ReqAction::Run { action, args, bench } => {
                         if let Some(name) = bench {

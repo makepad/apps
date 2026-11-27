@@ -352,6 +352,65 @@ fn held_proposal_declined_replaced_or_stale_applies_nothing() {
 }
 
 #[test]
+fn architecture_proposal_reports_block_checks_in_check_list_and_req_summary() {
+    use fab_elec_circuit::CheckKind::{OpenPort, RailBudget, VoltageDomain};
+    use fab_elec_core::Severity::{Error, Warning};
+    let mut sources = fab_elec_lang::Sources::new();
+    sources.add("device.req.splash", r#"require("ERC clean", checks(@erc).errors, {max: 0})"#).unwrap();
+    let (design, docs) = Docs::load(sources, fab_elec_lang::std_libs());
+    let mut engine = Engine::new_held(design, Arc::default(), Arc::default(), Arc::default(), "device".into()).with_docs(docs);
+    let mail = Mailbox::default();
+    let definitions = r#"let e = mod.elec
+let reg = e.block({name: "Source" planned: true ports: {out: e.port(@power_out, {volts: 5V current: 20mA})}})
+let load = e.block({name: "Load" planned: true role: "Controller" ports: {
+    v: e.port(@power_in, {volts: 3.3V current: 30mA}) io: e.port(@in)}})
+"#;
+    let circuit = r#"use mod.project.*
+let e = mod.elec
+let rail = e.net({name: "VDD" kind: @power})
+let src = reg({out: rail})
+let controller = load({v: rail})
+"#;
+    for fixed in [false, true] {
+        let defs = "device.blocks.splash";
+        let set = if fixed {
+            let view = engine.docs().unwrap().view();
+            let rev = view.texts.iter().find(|d| d.name == defs).expect("the accepted blocks file must be present").rev;
+            vec![DocSet::Replace { name: defs.into(), base_rev: rev, text: definitions.replace("3.3V", "5V").replace("30mA", "20mA").into() }]
+        } else {
+            vec![DocSet::Add { name: defs.into(), text: definitions.into() },
+                DocSet::Add { name: "device.ckt.splash".into(), text: circuit.into() }]
+        };
+        mail.push(Cmd::Propose { slot: "architecture".into(), label: "Block architecture".into(),
+            by: fab_elec_host::ProposalAuthor::Local(By::Ai { turn: 1, call: 1 }), set, ticket: Ticket(1) });
+        let sent = step(&mut engine, &mail);
+        let checked = run(&mut engine, &mail, sent);
+        let [(_, Outcome::Proposed { id, shown, checks: Some(c), requirements: Some(r) })] = checked.outcomes.as_slice()
+            else { panic!("verification must return both the block findings and the requirements verdict"); };
+        assert_eq!(c.counts.get(&(OpenPort, Warning)), Some(&1), "the unbound signal must remain a warning");
+        for kind in [RailBudget, VoltageDomain] {
+            assert_eq!(c.counts.get(&(kind.clone(), Error)).copied().unwrap_or(0), usize::from(!fixed),
+                "{kind:?} must follow the rail in the held candidate");
+        }
+        assert_eq!((r.fail,r.pass), (usize::from(!fixed),usize::from(fixed)), "ERC clean must follow the candidate's errors");
+        if !fixed {
+            mail.push(Cmd::Decide { id: *id, shown: *shown, accept: true, ticket: None });
+            let accepted = step(&mut engine, &mail);
+            assert!(accepted.rejected.is_empty(), "a person must be able to accept the reviewed design");
+            let text = fab_elec_host::edit_actions::check_list(&engine.snapshot(), &[("only".into(), "erc".into())]).unwrap();
+            for expected in ["VoltageDomain", "RailBudget", "OpenPort", "controller"] {
+                assert!(text.contains(expected), "the committed check list must name {expected}: {text}");
+            }
+            assert!(!text.contains("Block("), "the check list must use readable block paths: {text}");
+            let read = fab_elec_host::edit_actions::design_read(engine.design(), &[]).unwrap();
+            for expected in ["blocks: [", "planned: true", "Controller", "power_in", "VDD"] {
+                assert!(read.contains(expected), "design.read must expose {expected} for the accepted architecture");
+            }
+        }
+    }
+}
+
+#[test]
 fn held_board_proposal_judges_the_whole_brief_and_binds_its_verdict() {
     use fab_elec_host::req_actions::{design_facts, report};
     use fab_elec_req::Status;

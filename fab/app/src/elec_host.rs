@@ -1154,19 +1154,23 @@ struct ActionCall {
     text: Option<TextAsk>,
 }
 
-/// The action bridge separates array elements with whitespace. Read their Splash spans
-/// and decode each original JSON object so escapes and document bytes survive the bridge.
+const EDITS_SHAPE: &str = r#"edits must be a JSON array of {"doc", "op", "text"} objects (op "create", "replace", or "remove" without "text"), not a quoted string or Splash text"#;
+
+/// Decode `elec.step.propose`'s `edits` JSON array into document edits.
 fn step_set(args: &[(String, String)], docs: Option<&fab_elec_view::DocsView>) -> Result<(String, String, Vec<DocSet>), String> {
     use makepad_strict_json::Value;
     let arg = |name: &str| args.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim())
         .filter(|v| !v.is_empty()).ok_or_else(|| format!("{name} must not be empty"));
     let (slot, label, edits) = (arg("slot")?, arg("label")?, arg("edits")?);
-    let array = makepad_script::syntax::parse_value(edits).map_err(|e| format!("edits: {e}"))?;
-    let items = array.items().filter(|rows| !rows.is_empty()).ok_or("edits needs a nonempty array of document edits")?;
-    let mut set = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
-        let row = makepad_strict_json::parse(item.text(edits).as_bytes()).map_err(|e| format!("edit {}: expected a JSON object: {e}", i + 1))?;
-        let Value::Obj(fields) = &row else { return Err(format!("edit {} needs a document edit object", i + 1)) };
+    let rows = match makepad_strict_json::parse(edits.as_bytes()) {
+        Ok(Value::Arr(rows)) if !rows.is_empty() => rows,
+        Ok(Value::Arr(_)) => return Err(format!("{EDITS_SHAPE}: array is empty")),
+        Ok(_) => return Err(EDITS_SHAPE.into()),
+        Err(e) => return Err(format!("{EDITS_SHAPE} ({e})")),
+    };
+    let mut set = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let Value::Obj(fields) = row else { return Err(format!("edit {}: {EDITS_SHAPE}", i + 1)) };
         if let Some((key, _)) = fields.iter().find(|(k, _)| !matches!(k.as_str(), "doc" | "op" | "text")) {
             return Err(format!("edit {}: unknown field {key}", i + 1));
         }
@@ -7258,6 +7262,45 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
             "one AI cue over the edited line: {cues:?}");
         let (ok, answer, _) = ai_text(&mut host, &mut cx, "ledctl.pcb.splash", 0, replace(&[("a", "b")]), 57);
         assert!(!ok && answer.contains("board document"), "a board's text stays the actions': {answer}");
+    }
+
+    #[test]
+    fn step_set_accepts_json_array_and_refuses_bad_string_with_shape_guidance() {
+        use makepad_strict_json::{obj, s, Value};
+        let propose = |value: &Value| {
+            let args = [("slot".into(), "requirements".into()), ("label".into(), "Draft".into()),
+                ("edits".into(), crate::splash_arg(value))];
+            step_set(&args, None)
+        };
+        let docs = [("a.req.splash", "brief(\"a\")\n"), ("b.req.splash", "wish(\"b\")\n")];
+        let rows = docs.map(|(name, text)| obj(vec![("doc", s(name)), ("op", s("create")), ("text", s(text))]));
+        let two = Value::Arr(rows.to_vec());
+        for (value, expected) in [(Value::Arr(vec![rows[0].clone()]), &docs[..1]), (s(two.to_json()), &docs[..]), (two, &docs[..])] {
+            let (_, _, set) = propose(&value).expect("native arrays and strings containing a strict JSON array must be accepted");
+            assert_eq!(set.len(), expected.len(), "each supplied edit must produce one document change");
+            for (edit, &(doc, contents)) in set.iter().zip(expected) {
+                assert!(matches!(edit, DocSet::Add { name, text } if name == doc && text.as_ref() == contents),
+                    "the create for {doc} must preserve its operation, selection order and exact text");
+            }
+        }
+
+        let refusal = |text| propose(&s(text)).err().expect("invalid edits must be refused");
+        for text in [
+            r#"[{"doc":"a.req.splash","op":"create","text":""} {"doc":"b.req.splash","op":"create","text":""}]"#,
+            r#"[{"doc":"device.req.splash","op":"replace","text":"brief("x") {max: [60mm 40mm]}"}]"#,
+            r#"[(doc: "device.req.splash" op: "replace" text: "brief(\"x\") {max: [60mm 40mm]}"}]"#,
+            r#"[{doc: "device.req.splash" op: "create" text: "wish(\"x\")"}]"#,
+            "hello",
+        ] {
+            let err = refusal(text);
+            assert!(err.strip_prefix(&format!("{EDITS_SHAPE} (")).and_then(|s| s.strip_suffix(')')).is_some_and(|detail| !detail.is_empty()),
+                "invalid JSON must explain the expected shape and give a parser detail for {text}: {err}");
+        }
+        for text in [r#""hello""#, r#"{"doc":"a.req.splash","op":"create","text":""}"#] {
+            assert_eq!(refusal(text), EDITS_SHAPE, "valid JSON outside an array must get the shape guidance for {text}");
+        }
+        assert_eq!(refusal("[]"), format!("{EDITS_SHAPE}: array is empty"), "an empty edit list must explain that an edit is required");
+        assert_eq!(refusal("[1]"), format!("edit 1: {EDITS_SHAPE}"), "a non-object item must identify its edit number");
     }
 
     #[test]

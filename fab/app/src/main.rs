@@ -6271,14 +6271,32 @@ fn electronics_actor(caller: ChatCaller, call: u64) -> fab_elec_design::By {
     }
 }
 
-/// A tool argument as the Splash text an electronics action reads: a string as it is, a number
-/// or a flag as its text, a list as `[a b]` of its items.
+/// A tool argument as the text an electronics action reads: a string verbatim (Splash or
+/// plain text), any other JSON value (number, bool, null, array, object) as strict JSON.
 fn splash_arg(value: &Value) -> String {
     match value {
         Value::Str(text) => text.clone(),
-        Value::Arr(items) => format!("[{}]", items.iter().map(splash_arg).collect::<Vec<_>>().join(" ")),
         other => other.to_json(),
     }
+}
+
+#[test]
+fn splash_arg_preserves_strings_and_serializes_arrays_as_json() {
+    use makepad_strict_json::{obj, parse, s};
+    for text in ["[12mm 30mm]", r#"ledctl.mcu.dbg.pin("1")"#, "{v: 3.3V width: 1ms}"] {
+        assert_eq!(splash_arg(&s(text)), text, "top-level Splash source must pass through verbatim");
+    }
+    assert_eq!(splash_arg(&Value::Arr(vec![s("x y"), s("3V3")])), r#"["x y","3V3"]"#,
+        "net names must keep their quotes and item boundaries");
+    let numbers = |values: &[i64]| Value::Arr(values.iter().copied().map(Value::Int).collect());
+    assert_eq!(splash_arg(&numbers(&[10, 0, -8])), "[10,0,-8]", "a negative coordinate must remain a separate item");
+    assert_eq!(splash_arg(&Value::Arr(vec![numbers(&[10, 20]), numbers(&[30, 40])])), "[[10,20],[30,40]]",
+        "each waypoint must keep its coordinates and its position in the list");
+    let edits = Value::Arr(vec![
+        obj(vec![("doc", s("a.req.splash")), ("op", s("create")), ("text", s("brief(\"a\")\n"))]),
+        obj(vec![("doc", s("b.req.splash")), ("op", s("replace")), ("text", s("wish(\"b\")\n"))]),
+    ]);
+    assert_eq!(parse(splash_arg(&edits).as_bytes()), Ok(edits), "both edits must retain the exact document text, quotes and newlines");
 }
 
 /// An AI call that puts another document on the bed.

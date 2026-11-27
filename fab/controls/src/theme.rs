@@ -34,51 +34,88 @@ pub const HOST_FAMILIES: [DesktopStyle; 5] = [
     DesktopStyle::Omarchy,
 ];
 
+/// Which of Fab's lifted or derived chrome grounds were pulled back by the contrast bound
+/// on this theme. Pure metadata on [`Grounds`]; [`script_mod`] logs once per theme resolve
+/// when [`Self::any`] is true.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiftClamps {
+    pub panel: bool,
+    pub toolbar: bool,
+    pub header: bool,
+    pub selection: bool,
+    pub section: bool,
+    pub field: bool,
+}
+
+impl LiftClamps {
+    pub const fn any(&self) -> bool {
+        self.panel || self.toolbar || self.header || self.selection || self.section || self.field
+    }
+}
+
 /// Every opaque ground Fab lays chrome words or icons on, resolved from a theme.
 /// Computed once here and shared by [`script_mod`], [`toned`] and the contrast guards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grounds {
     /// `theme.color_surface_container` (opaque).
     pub container: u32,
-    /// `brighter(container, PANEL_LIFT)` (`color_area`, `color_editor`, `color_panel`).
+    /// `brighter(container, PANEL_LIFT)` bounded for `READABLE` (`color_area`, `color_editor`, `color_panel`).
     pub panel: u32,
-    /// `brighter(container, TOOLBAR_LIFT)` (`color_toolbar`).
+    /// `brighter(container, TOOLBAR_LIFT)` bounded for `READABLE` (`color_toolbar`).
     pub toolbar: u32,
     /// `theme.color_surface_container_high` over `container` (`color_topbar`, `color_statusbar`, `color_popover`, `color_float`).
     pub high: u32,
-    /// `brighter(high, TAB_LIFT)` (`color_header`).
+    /// `brighter(high, TAB_LIFT)` bounded for `READABLE` (`color_header`).
     pub header: u32,
     /// `mix_rgb(panel, high, 0.5)` (`color_editor_alt`).
     pub editor_alt: u32,
-    /// `mix_rgb(panel, 0xffffffff, 0.063)` (`color_selection_bg`).
+    /// `mix_rgb(panel, 0xffffffff, SELECTION_MIX)` bounded for `READABLE` (`color_selection_bg`).
     pub selection: u32,
-    /// `over(panel, 0xffffff10)` (`color_section` composited over `panel`).
+    /// Translucent section-header wash (`color_section`, nominal `#ffffff10`, alpha bounded for `READABLE`).
+    pub section_wash: u32,
+    /// `over(panel, section_wash)` (`color_section` composited over `panel`).
     pub section: u32,
     /// `theme.color_inset` over `panel` (`color_input`, `color_panel_sub`, `color_num`).
     pub inset: u32,
-    /// `theme.prop_field` over `panel` (`FabInput`, `ValueInput`, `FabButton`, engine pill).
+    /// Property-field fill bound to `fab.color_field` (`theme.prop_field`, pulled back toward
+    /// `panel` or lower alpha only if `over(panel|toolbar, prop_field)` falls under `READABLE`).
+    pub field: u32,
+    /// `field` over `panel` (`FabInput`, `ValueInput`, `FabButton`, engine pill).
     pub prop_field_panel: u32,
-    /// `theme.prop_field` over `toolbar` (`FabSearch`, toolbar `FabButton`).
+    /// `field` over `toolbar` (`FabSearch`, toolbar `FabButton`).
     pub prop_field_toolbar: u32,
-    /// `theme.color_bg_highlight` over `container` (hover/open highlight; in legacy `Inks::GROUNDS`).
+    /// `theme.color_bg_highlight` over `container` (hover/open highlight).
     pub highlight: u32,
+    /// Which lifts or field fills were pulled back by the contrast bound.
+    pub lift_clamps: LiftClamps,
 }
 
 impl Grounds {
     /// Resolve Fab's grounds from any theme token reader (VM, `ThemeValues`, `ThemeBlend`, or sheet).
     pub fn from_theme(read_color: impl Fn(&str) -> Option<u32>) -> Self {
         let container = read_color("color_surface_container").unwrap_or(0x28282aff) | 0xff;
-        let panel = brighter(container, PANEL_LIFT);
-        let toolbar = brighter(container, TOOLBAR_LIFT);
+        let end = plain_end(container);
+        let (panel, _, panel_clamped) = bounded_brighter(container, PANEL_LIFT, end, READABLE);
+        let (toolbar, _, toolbar_clamped) = bounded_brighter(container, TOOLBAR_LIFT, end, READABLE);
         let high = read_color("color_surface_container_high").map_or(container, |c| over(container, c));
-        let header = brighter(high, TAB_LIFT);
+        let (header, _, header_clamped) = bounded_brighter(high, TAB_LIFT, end, READABLE);
         let editor_alt = mix_rgb(panel, high, 0.5);
-        let selection = mix_rgb(panel, 0xffffffff, 0.063);
-        let section = over(panel, 0xffffff10);
+        let (selection, _, selection_clamped) =
+            bounded_mix(panel, 0xffffffff, SELECTION_MIX, end, READABLE);
+        let (section_wash, section_clamped) =
+            bounded_wash(&[panel], 0xffffff00 | SECTION_WASH_ALPHA as u32, end, READABLE);
+        let section = over(panel, section_wash);
         let inset = read_color("color_inset").map_or(panel, |c| over(panel, c));
-        let prop_field = read_color("prop_field");
-        let prop_field_panel = prop_field.map_or(panel, |c| over(panel, c));
-        let prop_field_toolbar = prop_field.map_or(toolbar, |c| over(toolbar, c));
+        let (field, field_clamped) = match read_color("prop_field") {
+            Some(raw) if (raw & 0xff) == 0xff => {
+                let (c, _, clamped) = bounded_mix(panel, raw, 1.0, end, READABLE);
+                (c, clamped)
+            }
+            Some(raw) => bounded_wash(&[panel, toolbar], raw, end, READABLE),
+            None => (panel, false),
+        };
+        let prop_field_panel = over(panel, field);
+        let prop_field_toolbar = over(toolbar, field);
         let highlight = read_color("color_bg_highlight").map_or(container, |c| over(container, c));
         Self {
             container,
@@ -88,16 +125,58 @@ impl Grounds {
             header,
             editor_alt,
             selection,
+            section_wash,
             section,
             inset,
+            field,
             prop_field_panel,
             prop_field_toolbar,
             highlight,
+            lift_clamps: LiftClamps {
+                panel: panel_clamped,
+                toolbar: toolbar_clamped,
+                header: header_clamped,
+                selection: selection_clamped,
+                section: section_clamped,
+                field: field_clamped,
+            },
         }
     }
 
-    /// Every neutral chrome ground Fab lays resting words on (excludes `highlight`, which is a
-    /// saturated hover/open tint rather than a resting surface).
+    /// Every neutral chrome ground outside the inset wells (`color_input` / `color_panel_sub`),
+    /// where Fab lays `color_text` and `color_text_dim`. Starts with `container` so
+    /// `plain_end(grounds[0])` matches the sheet's chrome polarity.
+    pub fn chrome_surfaces(&self) -> [(&'static str, u32); 10] {
+        [
+            ("container", self.container),
+            ("panel", self.panel),
+            ("toolbar", self.toolbar),
+            ("high", self.high),
+            ("header", self.header),
+            ("editor_alt", self.editor_alt),
+            ("selection", self.selection),
+            ("section", self.section),
+            ("prop_field(panel)", self.prop_field_panel),
+            ("prop_field(toolbar)", self.prop_field_toolbar),
+        ]
+    }
+
+    /// Every non-inset chrome ground where Fab draws muted (`3:1`) icons, chevrons, dots, or
+    /// disabled marks (`FabIconMuted`, `FabDropdownButton`, `FabSearch`, `FabStatusPill`,
+    /// `FabMenuLayer`, `TimeStrip`). Starts with `panel` for polarity.
+    pub fn graphics_surfaces(&self) -> [(&'static str, u32); 6] {
+        [
+            ("panel", self.panel),
+            ("toolbar", self.toolbar),
+            ("high", self.high),
+            ("section", self.section),
+            ("prop_field(panel)", self.prop_field_panel),
+            ("prop_field(toolbar)", self.prop_field_toolbar),
+        ]
+    }
+
+    /// Every neutral chrome ground Fab lays resting words on, including `inset` (used by
+    /// `toned_inks` on host dark sheets and extremal-vertex selection in `sheet_contrast`).
     pub fn neutral_chrome(&self) -> [(&'static str, u32); 11] {
         [
             ("container", self.container),
@@ -127,22 +206,22 @@ impl Palette {
     /// `toned` is true when [`toned`] wrote Fab's host-sheet ink overrides onto the theme.
     pub fn resolve(read_color: impl Fn(&str) -> Option<u32>, toned: bool) -> Self {
         let grounds = Grounds::from_theme(&read_color);
-        let container = grounds.container;
-        let fit_grounds = [
-            container,
-            grounds.high,
-            read_color("color_inset").map_or(container, |c| over(container, c)),
-            grounds.highlight,
-        ];
         let text = read_color("color_text").unwrap_or(0xffffffff);
         let dim = read_color("color_on_surface_variant").unwrap_or(text);
         let muted = read_color("color_text_disabled").unwrap_or(dim);
         let inks = if toned {
-            // `toned()` chose `(body, dim)` against every neutral chrome ground of this host
-            // dark sheet; share `dim` with `muted` so kinds reach 4.5:1 as well.
-            Inks { text, dim, muted: dim }
+            // `toned()` chose `(body, dim)` against all 11 neutral grounds (including `inset`)
+            // of this host dark sheet; share them with `muted` and the well inks unchanged.
+            Inks {
+                text,
+                dim,
+                muted: dim,
+                well_text: text,
+                well_dim: dim,
+                well_muted: dim,
+            }
         } else {
-            Inks::fit(&fit_grounds, text, dim, muted)
+            Inks::fit(&grounds, text, dim, muted)
         };
         Self { grounds, inks }
     }
@@ -161,60 +240,151 @@ impl Palette {
     }
 }
 
-/// Body text, the second voice (kinds, counts, captions, inactive tabs) and
-/// the quietest one (hints, shortcuts, chevrons, disabled controls), as
-/// `0xRRGGBBAA`: the theme's own inks where they already read, else moved
-/// toward white or black until they do. Body and second inks are held to
-/// `READABLE` (WCAG AA, 4.5:1) on each ground below, the quietest to `QUIET`
-/// (3:1), so it reads as a step back; they stay apart because each starts
-/// from its own theme ink.
+/// Body text, the second voice (labels, kinds, dimensions, placeholders, counts, captions,
+/// inactive tabs), muted graphics (`3:1`: chevrons, icons, dots, disabled rows), and the
+/// matching three inks fitted independently to the inset well (`color_input` / `color_panel_sub`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inks {
     pub text: u32,
     pub dim: u32,
     pub muted: u32,
+    pub well_text: u32,
+    pub well_dim: u32,
+    pub well_muted: u32,
 }
 
 impl Inks {
-    /// The grounds Fab draws words on: the panel and list, the tab bars and
-    /// caption, the input wells and the selected row.
-    pub const GROUNDS: [&'static str; 4] = [
-        "color_surface_container",
-        "color_surface_container_high",
-        "color_inset",
-        "color_bg_highlight",
-    ];
-
     /// Read off the theme as it stands now (after the sheet, if any, went on).
     pub fn read(vm: &mut ScriptVm) -> Self {
         Palette::read(vm).inks
     }
 
-    /// The inks for these (opaque) grounds.
-    pub fn fit(grounds: &[u32], text: u32, dim: u32, muted: u32) -> Self {
+    /// Fit Fab's chrome and inset-well inks against `grounds`.
+    pub fn fit(grounds: &Grounds, text: u32, dim: u32, muted: u32) -> Self {
+        let chrome: [u32; 10] = grounds.chrome_surfaces().map(|(_, bg)| bg);
+        let graphics: [u32; 6] = grounds.graphics_surfaces().map(|(_, bg)| bg);
+        let well = [grounds.inset];
         Self {
-            text: ink_reading(grounds, text, READABLE),
-            dim: ink_reading(grounds, dim, READABLE),
-            muted: ink_reading(grounds, muted, QUIET),
+            text: ink_reading(&chrome, text, READABLE),
+            dim: ink_reading(&chrome, dim, READABLE),
+            muted: ink_reading(&graphics, muted, QUIET),
+            well_text: ink_reading(&well, text, READABLE),
+            well_dim: ink_reading(&well, dim, READABLE),
+            well_muted: ink_reading(&well, muted, QUIET),
         }
     }
 }
 
-/// The quietest ink's floor: 3:1 (WCAG's for large text and for the parts of controls), under
-/// the body and second inks' 4.5:1, so the words that only qualify another (a feature's kind, a
-/// part's dimensions, a field's placeholder) stand a step back from the second voice instead of
-/// being lifted to it.
+/// The quietest graphic ink's floor: 3:1 (WCAG non-text UI components: chevrons, search
+/// magnifier, status dots, empty-well glyphs, disabled menu items). Words use `READABLE` (4.5:1).
 const QUIET: f64 = 3.0;
 
-/// `ink`, or the nearest step from it toward the plain end (white on a dark
-/// panel, black on a light one) that reads at `need` on every ground.
+/// Plain high-contrast endpoint (white or black) for an opaque ground.
+fn plain_end(ground: u32) -> u32 {
+    if reads_on(ground, 0xffffffff) >= reads_on(ground, 0x000000ff) {
+        0xffffffff
+    } else {
+        0x000000ff
+    }
+}
+
+/// `ink`, or the smallest mix from `ink` toward `plain_end(grounds[0])` that reaches `need`
+/// on every ground in `grounds`. Returns `ink` unchanged when it already reads everywhere,
+/// and falls back to `plain_end` if even the plain end cannot clear `need`.
 fn ink_reading(grounds: &[u32], ink: u32, need: f64) -> u32 {
-    let panel = grounds[0];
-    let end = if reads_on(panel, 0xffffffff) >= reads_on(panel, 0x000000ff) { 0xffffffff } else { 0x000000ff };
-    (0..=20)
-        .map(|step| mix_rgba(ink, end, step as f64 / 20.0))
-        .find(|c| grounds.iter().all(|g| reads_on(*g, *c) >= need))
-        .unwrap_or(end)
+    debug_assert!(!grounds.is_empty());
+    let ok = |c: u32| grounds.iter().all(|&g| reads_on(g, c) >= need);
+    if ok(ink) {
+        return ink;
+    }
+    let end = plain_end(grounds[0]);
+    if !ok(end) {
+        return end;
+    }
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    // 16 bisections (1/65536) resolve well past 8-bit channel rounding, matching `property_dim_ink`.
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if ok(mix_rgba(ink, end, mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    mix_rgba(ink, end, hi)
+}
+
+/// Nominal white-mix fraction for `color_selection_bg` over `panel`.
+const SELECTION_MIX: f64 = 0.063;
+/// Nominal alpha of the white section-header wash (`#ffffff10`).
+const SECTION_WASH_ALPHA: u8 = 0x10;
+
+/// Largest factor in `1.0..=want` where `brighter(base, factor)` still lets `end` read at `need`.
+/// Returns `(color, actual_factor, clamped)`.
+fn bounded_brighter(base: u32, want: f64, end: u32, need: f64) -> (u32, f64, bool) {
+    let full = brighter(base, want);
+    if reads_on(full, end) >= need {
+        return (full, want, false);
+    }
+    if reads_on(base, end) < need {
+        return (base, 1.0, true);
+    }
+    let (mut lo, mut hi) = (1.0_f64, want);
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if reads_on(brighter(base, mid), end) >= need {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (brighter(base, lo), lo, true)
+}
+
+/// Largest `t` in `0.0..=want` where `mix_rgb(base, target, t)` still lets `end` read at `need`.
+/// Returns `(color, actual_t, clamped)`.
+fn bounded_mix(base: u32, target: u32, want: f64, end: u32, need: f64) -> (u32, f64, bool) {
+    let full = mix_rgb(base, target, want);
+    if reads_on(full, end) >= need {
+        return (full, want, false);
+    }
+    if reads_on(base, end) < need {
+        return (base, 0.0, true);
+    }
+    let (mut lo, mut hi) = (0.0_f64, want);
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if reads_on(mix_rgb(base, target, mid), end) >= need {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (mix_rgb(base, target, lo), lo, true)
+}
+
+/// Largest alpha in `0..=want_alpha` where `over(base, rgb | alpha)` still lets `end` read
+/// at `need` on every base in `bases`. Returns `(wash_rgba, clamped)`.
+fn bounded_wash(bases: &[u32], wash_rgba: u32, end: u32, need: f64) -> (u32, bool) {
+    let ok = |rgba: u32| bases.iter().all(|&b| reads_on(over(b, rgba), end) >= need);
+    if ok(wash_rgba) {
+        return (wash_rgba, false);
+    }
+    let rgb = wash_rgba & 0xffff_ff00;
+    let want_a = (wash_rgba & 0xff) as u8;
+    if !ok(rgb) {
+        return (rgb, true);
+    }
+    let (mut lo, mut hi) = (0u8, want_a);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if ok(rgb | mid as u32) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    (rgb | lo as u32, true)
 }
 
 /// Darkest neutral grey for resting body text on a toned dark sheet (`#aaaaaa`, L* = 69.6);
@@ -395,6 +565,21 @@ mod host_tests;
 
 pub fn script_mod(vm: &mut ScriptVm) {
     let palette = Palette::read(vm);
+    if palette.grounds.lift_clamps.any() {
+        let sheet = desktop_style::current_name(vm).unwrap_or_else(|| "base".to_string());
+        let c = palette.grounds.lift_clamps;
+        let mut clamped = Vec::new();
+        if c.panel { clamped.push(format!("panel=#{:06x}", palette.grounds.panel >> 8)); }
+        if c.toolbar { clamped.push(format!("toolbar=#{:06x}", palette.grounds.toolbar >> 8)); }
+        if c.header { clamped.push(format!("header=#{:06x}", palette.grounds.header >> 8)); }
+        if c.selection { clamped.push(format!("selection=#{:06x}", palette.grounds.selection >> 8)); }
+        if c.section { clamped.push(format!("section=#{:08x}", palette.grounds.section_wash)); }
+        if c.field { clamped.push(format!("field=#{:08x}", palette.grounds.field)); }
+        log!(
+            "fab theme ({sheet}): contrast bound clamped surface lift(s) to keep 4.5:1 body text: {}",
+            clamped.join(", ")
+        );
+    }
     let text = ScriptValue::from_color(palette.inks.text);
     let dim = ScriptValue::from_color(palette.inks.dim);
     let muted = ScriptValue::from_color(palette.inks.muted);
@@ -403,6 +588,11 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let header = ScriptValue::from_color(palette.grounds.header);
     let editor_alt = ScriptValue::from_color(palette.grounds.editor_alt);
     let selection = ScriptValue::from_color(palette.grounds.selection);
+    let well_text = ScriptValue::from_color(palette.inks.well_text);
+    let well_dim = ScriptValue::from_color(palette.inks.well_dim);
+    let well_muted = ScriptValue::from_color(palette.inks.well_muted);
+    let section_wash = ScriptValue::from_color(palette.grounds.section_wash);
+    let field = ScriptValue::from_color(palette.grounds.field);
     script_eval!(vm, {
         use mod.prelude.widgets.*
 
@@ -430,24 +620,26 @@ pub fn script_mod(vm: &mut ScriptVm) {
             color_row_hover: theme.color_outset_hover
             // a foldable section's header: a faint white over the panel (#ffffff10, the fields'
             // were)
-            color_section: #xffffff10
+            color_section: #(section_wash)
             color_input: theme.color_inset
             color_input_hover: theme.color_inset_hover
             color_input_active: theme.color_inset_active
+            color_field: #(field)
             color_button: theme.color_outset
             color_button_hover: theme.color_outset_hover
             color_button_down: theme.color_outset_down
             color_button_active: theme.color_ctrl_selected
 
             // ---- text ----
-            // Measured against every ground they are drawn on (`Inks`): text
-            // and dim at 4.5:1, muted at 3:1. `dim` is the second voice
-            // (labels, counts, captions, inactive tabs); `muted` the quietest
-            // (feature kinds, dimensions, placeholders, hints, shortcuts,
-            // chevrons, disabled controls).
+            // Measured against every ground they are drawn on (`Inks`): text and dim at 4.5:1 on
+            // `chrome_surfaces()`, muted at 3:1 on `graphics_surfaces()` for icons/chevrons/disabled
+            // marks only, and the three `well_*` inks fitted independently to `inset`.
             color_text: #(text)
             color_text_dim: #(dim)
             color_text_muted: #(muted)
+            color_text_well: #(well_text)
+            color_text_well_dim: #(well_dim)
+            color_text_well_muted: #(well_muted)
             // a disabled button's text and icon: a dark wash over its ground, not a dimmed ink
             color_disabled_ink: #x00000066
             color_text_active: #(text)
@@ -501,7 +693,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
             color_num: theme.color_inset
             color_num_hover: theme.color_inset_hover
             color_num_fill: theme.color_bg_highlight
-            color_num_arrow: #(text)
+            color_num_arrow: #(well_text)
             // Menus.
             color_menu_row_hover: theme.color_bg_highlight
             color_menu_sep: theme.color_bevel_inset_2
@@ -550,6 +742,68 @@ pub fn script_mod(vm: &mut ScriptVm) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ink_reading_binary_search_is_minimal_and_exact() {
+        assert_eq!(ink_reading(&[0x202020ff], 0xaaaaaaff, READABLE), 0xaaaaaaff, "keep a readable ink");
+
+        let ground = 0x454547ff;
+        let first = (0..=u8::MAX).find(|&g| reads_on(ground, grey_rgba(g)) >= READABLE).unwrap();
+        let fitted = ink_reading(&[ground], 0x505050ff, READABLE);
+        assert!(reads_on(ground, fitted) >= READABLE, "the fitted ink must clear the threshold");
+        assert!(fitted == grey_rgba(first) || fitted == grey_rgba(first + 1),
+            "expected a grey within one level of {first}, got #{:06x}", fitted >> 8);
+
+        let incompatible = [0x000000ff, 0xffffffff];
+        assert_eq!(ink_reading(&incompatible, 0x333333ff, READABLE), plain_end(incompatible[0]),
+            "fall back to the first ground's endpoint when it cannot read on both");
+    }
+
+    #[test]
+    fn contrast_bound_clamps_kids_toy_and_spares_field_radio() {
+        let grounds = |container, high, field| Grounds::from_theme(|key| match key {
+            "color_surface_container" => Some(container),
+            "color_surface_container_high" => Some(high),
+            "prop_field" => Some(field),
+            _ => None,
+        });
+        let kids = grounds(0x0f7a78ff, 0x386fbfff, 0x3883a3ff);
+        assert_eq!(kids.lift_clamps, LiftClamps {
+            panel: false, toolbar: true, header: true, selection: true, section: true, field: true,
+        }, "only lifts that put white below the threshold should clamp");
+        for (name, bg) in kids.chrome_surfaces() {
+            assert!(reads_on(bg, 0xffffffff) >= READABLE, "kids-toy: white on {name} #{:06x}", bg >> 8);
+        }
+
+        let radio = grounds(0x454838ff, 0x494c3cff, 0x575947ff);
+        assert!(!radio.lift_clamps.any(), "field-radio has room for all its lifts");
+        assert_eq!(radio.toolbar, brighter(0x454838ff, TOOLBAR_LIFT), "keep field-radio's full toolbar lift");
+    }
+
+    #[test]
+    fn inverted_well_inks_flip_polarity_and_preserve_normal_sheets() {
+        let palette = |container, inset, text, dim, muted| Palette::resolve(|key| match key {
+            "color_surface_container" => Some(container),
+            "color_inset" => Some(inset),
+            "color_text" => Some(text),
+            "color_on_surface_variant" => Some(dim),
+            "color_text_disabled" => Some(muted),
+            _ => None,
+        }, false);
+        let yellow = palette(0xd4a234ff, 0x252527ff, 0x1c1a14ff, 0x2e2616ff, 0x7a6630ff);
+        assert_eq!(yellow.inks.text, 0x1c1a14ff, "safety-yellow keeps its dark body text on yellow");
+        for (ink, need) in [(yellow.inks.well_text, READABLE), (yellow.inks.well_dim, READABLE), (yellow.inks.well_muted, QUIET)] {
+            assert!(reads_on(yellow.grounds.inset, ink) >= need, "safety-yellow's well ink #{:06x} must clear {need}", ink >> 8);
+        }
+
+        for (name, inset) in [("knitted", 0xe3d7bdff), ("knitted+kids-toy", 0x7c879eff)] {
+            let p = palette(0x2f5c3eff, inset, 0xf1e9d6ff, 0xf1e9d6ff, 0xf1e9d6ff);
+            assert!(reads_on(inset, p.inks.well_text) >= READABLE, "{name}: the well text must read");
+            assert!(reads_on(0xffffffff, p.inks.well_text) > reads_on(0xffffffff, inset), "{name}: the well text must be darker than the well");
+        }
+        let normal = palette(0x28282aff, 0x353537ff, 0xf2f2f4ff, 0x98989eff, 0x98989eff);
+        assert_eq!(normal.inks.well_text, 0xf2f2f4ff, "a normal dark well keeps its readable body ink");
+    }
 
     #[test]
     fn toned_host_sheets_hit_minimal_dim_and_ten_lstar_body_step() {

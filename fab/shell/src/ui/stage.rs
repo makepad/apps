@@ -310,6 +310,7 @@ script_mod! {
                             // on the panels' ground, so its sections sit on their own colour
                             draw_bg +: { color: fab.color_editor }
                             part := mod.widgets.FabPartPanel{
+                                is_sidebar: true
                                 show_bg: false
                                 height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}
                                 editor_bar +: {

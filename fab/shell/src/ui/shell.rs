@@ -1438,21 +1438,24 @@ impl FabShell {
 
     /// Keep the existing tab bar and every sash alive, including the one under the pointer.
     fn sync_part_placement(&mut self, cx: &mut Cx, state: &mut AppState) {
+        let old_host = self.part_host;
         if !self.update_part_placement(state, None) { return; }
         let Some(tree) = &self.areas else { return };
         let dock = self.view.dock(cx, ids!(main.dock));
         let part = Editor::Part.tab();
         if let Some(set) = self.set_of_tab(part) {
-            let area = self.area_of_set(set);
+            let area = old_host.filter(|a| tree.stack_of(*a).is_some()).or_else(|| self.area_of_set(set));
             let underlying = area.and_then(|a| tree.instance(a));
             if let Some(DockItem::Tabs { tabs, selected, hide_tab_bar, .. }) = self.layout.get_mut(&set) {
-                let front = tabs[*selected];
+                let front = tabs.get(*selected).copied();
                 dock.close_tab_preserving_item(cx, part);
                 tabs.retain(|t| *t != part);
-                let restore = if front == part { underlying.map(Instance::tab) } else { Some(front) };
+                let restore = if front == Some(part) { underlying.map(Instance::tab) } else { front };
                 if let Some(k) = restore.and_then(|tab| tabs.iter().position(|t| *t == tab)) {
                     *selected = k;
-                    if front == part { dock.select_tab(cx, tabs[k]); }
+                    if front == Some(part) { dock.bring_tab_to_front(cx, tabs[k]); }
+                } else {
+                    *selected = (*selected).min(tabs.len().saturating_sub(1));
                 }
                 let hidden = tabs.len() == 1 && underlying.is_some_and(|i| i.editor.bare_alone());
                 if *hide_tab_bar != hidden {
@@ -1474,7 +1477,7 @@ impl FabShell {
                 tabs.insert(at, part);
                 if self.extra_front.contains(&(area, Editor::Part)) {
                     *selected = at;
-                    dock.select_tab(cx, part);
+                    dock.bring_tab_to_front(cx, part);
                 } else if at <= *selected {
                     *selected += 1;
                 }
@@ -2325,7 +2328,8 @@ impl FabShell {
     /// Bring a panel forward: its tab in front where the dock shows it, else the areas change
     /// to show it (a [`WorkspaceOp::Reveal`] through the state, as every area edit goes).
     /// At a phone's width the area holding it becomes the one in use, or, held by none, the area
-    /// its Reveal puts it in.
+    /// its Reveal puts it in. Part is the exception: only the placement sync puts it on screen
+    /// (its sidebar or its transient tab), so it is never revealed into the saved tree.
     pub fn show_panel(&mut self, cx: &mut Cx, panel: Editor) {
         if panel == Editor::Part && !self.part_tab_shown {
             if self.part_side_offered { cx.action(StageAction::PartSidebar(true)); }
@@ -2337,6 +2341,7 @@ impl FabShell {
             self.tab_pressed(cx, panel.tab());
             return;
         }
+        if panel == Editor::Part { return; }
         if self.compact {
             let held = self.areas.as_ref().and_then(|tree| tree.instances().into_iter().find(|(_, i)| i.editor == panel).map(|(area, i)| (area, i, tree.instance(area) == Some(i))));
             if let (Some((area, instance, front)), Some((ws, _))) = (held, self.shown) {
@@ -2355,17 +2360,21 @@ impl FabShell {
         cx.action(ShellAction::EditAreas(WorkspaceOp::Reveal { editor: panel, from }));
     }
 
+    fn press_area(&self, part: DropPart, id: LiveId) -> Option<AreaId> {
+        let tree = self.areas.as_ref()?;
+        match part {
+            DropPart::Tab => tree.area_of_tab(id).or_else(|| self.area_of_shown_tab(id)),
+            DropPart::Bar => None,
+            _ => self.area_of_set(id),
+        }
+    }
+
     /// Keeps the area a press lands in (a tab's, or the body's under it), for a Reveal the press
     /// leads to. Per press: the dock's drop query, O(tab sets + splits), and O(nodes) mapping.
     fn note_press(&mut self, cx: &Cx, abs: DVec2) {
-        let (Some((ws, _)), Some(tree)) = (self.shown, self.areas.as_ref()) else { return };
+        let (Some((ws, _)), Some(_)) = (self.shown, self.areas.as_ref()) else { return };
         let Some(pos) = self.view.dock(cx, ids!(main.dock)).drop_position(cx, abs) else { return };
-        let area = match pos.part() {
-            DropPart::Tab => tree.area_of_tab(pos.id()),
-            DropPart::Bar => None,
-            _ => self.area_of_set(pos.id()),
-        };
-        self.pressed_area = area.map(|area| (ws, area));
+        self.pressed_area = self.press_area(pos.part(), pos.id()).map(|area| (ws, area));
     }
 
     /// The dock's own actions: a tab's drag starts (the areas take its drop, `handle_event`), a
@@ -2981,6 +2990,7 @@ mod tests {
         let (mut cx, mut shell, mut state, _) = electronics_shell();
         show(&mut cx, &mut shell, &mut state, Origin::Design);
         let saved = state.ui.workspaces.to_ron();
+        assert!(!saved.split(|c: char| !c.is_alphanumeric()).any(|word| word == "Part"));
         for (width, offered, was_shown, front) in [
             (1594.0, false, false, Editor::Parts), (1654.0, true, false, Editor::Parts),
             (1644.0, true, false, Editor::Parts), (1634.0, false, false, Editor::Parts),
@@ -3000,7 +3010,6 @@ mod tests {
             }
             check_dock(&mut cx, &shell);
             assert_eq!(state.ui.workspaces.to_ron(), saved, "placement never edits the saved layout");
-            assert!(!saved.split(|c: char| !c.is_alphanumeric()).any(|word| word == "Part"));
             assert!(!state.ui.workspaces.unsaved);
         }
     }
@@ -3047,6 +3056,106 @@ mod tests {
             assert!(!state.ui.part_side_offered && !shell.layout.contains_key(&Editor::Part.tab()));
             check_dock(&mut cx, &shell);
         }
+    }
+
+    #[test]
+    fn part_tab_press_in_compact_keeps_its_area_and_selection() {
+        fn pick_here(cx: &mut Cx, shell: &mut FabShell, state: &AppState, from: LiveId, area: AreaId) {
+            shell.open_area_menu(cx, from, Rect::default(), Some(&state.ui.workspaces));
+            shell.area_menu_picked(cx, LiveId(area.0 as u64 ^ HERE_ROW), Some(&state.ui.workspaces));
+        }
+        fn select(cx: &mut Cx, shell: &mut FabShell, tab: LiveId) {
+            shell.view.dock(cx, ids!(main.dock)).select_tab(cx, tab);
+            shell.tab_pressed(cx, tab);
+        }
+        fn root_tabs(shell: &FabShell) -> (&[LiveId], usize) {
+            let DockItem::Tabs { tabs, selected, .. } = &shell.layout[&live_id!(root)] else {
+                panic!("compact root must hold a tab set");
+            };
+            (tabs, *selected)
+        }
+        fn check_selections(shell: &FabShell) {
+            for (set, item) in &shell.layout {
+                if let DockItem::Tabs { tabs, selected, .. } = item {
+                    assert!(*selected < tabs.len(), "tab set {set} must have a selection in range");
+                }
+            }
+        }
+
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        shell.compact = true;
+        shell.narrow = true;
+        shell.width = 480.0;
+        let def = state.ui.workspaces.current().clone();
+        let ws = def.id;
+        let plate = Editor::Viewport.tab();
+        let plates = Editor::Plates.tab();
+        let parts = Editor::Parts.tab();
+        let part = Editor::Part.tab();
+        let plate_area = def.tree.area_of_tab(plate).expect("Design has a Plate area");
+        let parts_area = def.tree.area_of_tab(parts).expect("Design has a Parts area");
+        shell.update_part_placement(&mut state, Some(&def));
+        shell.show_workspace(&mut cx, &def);
+
+        pick_here(&mut cx, &mut shell, &state, plate, parts_area);
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert_eq!(root_tabs(&shell).0, &[plates, parts, part], "Areas here shows the Parts stack with Part after Parts");
+        check_dock(&mut cx, &shell);
+
+        let pressed = shell.press_area(DropPart::Tab, part);
+        assert_eq!(pressed, Some(parts_area), "pressing the transient Part tab keeps its Parts area");
+        shell.pressed_area = pressed.map(|area| (ws, area));
+        select(&mut cx, &mut shell, part);
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert_eq!(front_of(&shell, Editor::Parts), part, "the pressed Part tab stays in front");
+        assert_eq!(shell.alone(shell.areas.as_ref().unwrap()), Some(parts_area), "the Parts area stays in use after the press");
+        check_dock(&mut cx, &shell);
+
+        assert!(state.apply_core(&ShellAction::SetPlateMode(PlateMode::Mechanics)), "Design switches to Mechanics");
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert!(!shell.layout.contains_key(&part), "Mechanics closes the transient Part tab");
+        check_selections(&shell);
+        check_dock(&mut cx, &shell);
+        assert!(state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design)), "Mechanics switches back to Design");
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert_eq!(root_tabs(&shell).0, &[plates, parts, part], "returning to Design puts Part after Parts");
+        assert_eq!(front_of(&shell, Editor::Parts), parts, "Parts stays in front of the returning Part tab");
+        check_dock(&mut cx, &shell);
+
+        select(&mut cx, &mut shell, part);
+        pick_here(&mut cx, &mut shell, &state, part, plate_area);
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert_eq!(shell.part_host, Some(plate_area), "Part follows Areas here to the Plate area");
+        assert_eq!(root_tabs(&shell).0, &[plate, part], "the Plate stack holds Plate and Part");
+        assert_eq!(front_of(&shell, Editor::Viewport), part, "Part stays in front on the Plate stack");
+        check_selections(&shell);
+        check_dock(&mut cx, &shell);
+        pick_here(&mut cx, &mut shell, &state, part, parts_area);
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert_eq!(root_tabs(&shell).0, &[plates, parts, part], "returning to the Parts area restores its stack");
+        check_dock(&mut cx, &shell);
+
+        select(&mut cx, &mut shell, plates);
+        select(&mut cx, &mut shell, part);
+        shell.pressed_area = None;
+        assert_eq!(shell.alone(shell.areas.as_ref().unwrap()), Some(plate_area), "clearing the press makes Plate the preferred compact area");
+        assert_eq!(shell.part_host, Some(parts_area), "before the sync Part still belongs to the Parts area");
+        assert!(state.apply_core(&ShellAction::SetPlateMode(PlateMode::Mechanics)), "Mechanics closes Part in the old host");
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert_eq!(root_tabs(&shell), (&[plates, parts][..], 0), "closing Part restores Plates from the old host");
+        check_dock(&mut cx, &shell);
+
+        shell.pressed_area = Some((ws, parts_area));
+        assert!(state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design)), "Design reopens Part in the Parts area");
+        shell.sync_part_placement(&mut cx, &mut state);
+        select(&mut cx, &mut shell, part);
+        shell.part_host = None;
+        shell.pressed_area = None;
+        assert!(state.apply_core(&ShellAction::SetPlateMode(PlateMode::Mechanics)), "Mechanics closes Part without a known host");
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert_eq!(root_tabs(&shell), (&[plates, parts][..], 1), "a missed restore clamps selection to Parts");
+        check_dock(&mut cx, &shell);
     }
 
     #[test]

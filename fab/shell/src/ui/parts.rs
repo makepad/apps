@@ -2132,6 +2132,8 @@ impl Widget for FabPatternDial {
 pub struct FabPartPanel {
     #[deref]
     view: View,
+    #[live]
+    is_sidebar: bool,
     #[rust]
     position_shown: Option<(usize, u64, PositionAnchor, Pose)>,
     #[rust]
@@ -2190,7 +2192,14 @@ impl Widget for FabPartPanel {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if !self.view.visible() { return; }
+        let active = scope.data.get::<AppState>().is_none_or(|state| {
+            if self.is_sidebar {
+                !held_events::in_hidden_subtree(cx) && state.ui.part_side_shown
+            } else {
+                state.ui.on_screen(crate::ui::editors::Editor::Part)
+            }
+        });
+        if !active { return; }
         if let Event::Actions(actions) = event {
             if self.view.text_input(cx, ids!(editor_bar.search.row.input)).changed(actions).is_some() {
                 self.view.redraw(cx);
@@ -2211,10 +2220,6 @@ impl Widget for FabPartPanel {
         self.view.handle_event(cx, event, scope);
         let Event::Actions(actions) = event else { return };
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
-        if !state.ui.on_screen(crate::ui::editors::Editor::Part) && !state.ui.part_side_shown {
-            // off screen: none of its controls can be pressed
-            return;
-        }
         let Some(index) = active_part(state) else { return };
         let p = &state.plate.parts[index];
         let object = &p.object;

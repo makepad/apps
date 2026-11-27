@@ -6650,7 +6650,16 @@ mod tests {
         assert_eq!(state.sending.len(), 2, "each printer must admit its own package");
         let a_before = state.printer_of(&a).unwrap().job_sends;
         let b_before = state.printer_of(&b).unwrap().job_sends;
+        // Target B completes while Monitor shows A, and B's stored report predates the hand-off.
+        printing.action(&mut state, &PrintAction::ShowPrinter(Some(a.clone())), None);
+        assert_eq!(state.follow.reporting_printer.as_ref(), Some(&a), "Monitor must show A before B's completion");
+        let (rows, revisions, key, gen) = (state.colors.rows.clone(), crate::live_slice::revisions(), crate::live_slice::slice_key(&plate), printing.gen);
         assert_eq!(printing.event(&mut state, &b_done), PrintOutcome::Target, "B's completion must reach its target");
+        assert_eq!(state.follow.reporting_printer.as_ref(), Some(&a), "B's completion must leave Monitor on A");
+        assert_eq!(state.follow.job_of(&b_job).map(|j| &j.state), Some(&JobState::Sent), "rechecking B's older stored report must not end the job just handed to B");
+        assert!(state.colors.rows == rows && crate::live_slice::revisions() == revisions && crate::live_slice::slice_key(&plate) == key && printing.gen == gen,
+            "B's completion while A is shown must leave the plate's mapping, live revisions, key and generation alone");
+        printing.action(&mut state, &PrintAction::ShowPrinter(None), None);
         let before_a = remember_plate(&printing, &state, &plate);
         assert_eq!(printing.event(&mut state, &a_done), PrintOutcome::JobRows, "A's background completion must redraw job rows only");
         before_a(&printing, &state, &plate);

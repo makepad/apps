@@ -215,7 +215,7 @@ fn a_filament_twin_sends_the_same_package_without_entering_a_real_link() {
             assert_eq!(after.get("start"), before.get("start"), "the twin entered PrinterLink::start");
             assert_eq!(after, before, "the twin entered a transport or credential boundary");
         };
-        let title = format!("{} (virtual)", simulated_profiles::MACHINE);
+        let title = format!("{} (virtual of Simulated printer)", simulated_profiles::MACHINE);
         app.wait_until(|| {
             quiet();
             (printer(&app).get("name").and_then(Value::as_str) != Some(title.as_str())).then(|| "waiting for the twin report".to_string())
@@ -268,7 +268,7 @@ fn configured_printer_starts_disconnected_and_only_connects_on_request() {
     let mut twin = saved.printers.iter().find(|p| p.name == "dual-nozzle").unwrap().clone();
     twin.name = "configured-twin".into();
     twin.title = format!("{} (virtual)", simulated_profiles::MACHINE);
-    twin.source = Source::Twin { preset: simulated_profiles::MACHINE.into(), model: model.clone() };
+    twin.source = Source::Twin { preset: simulated_profiles::MACHINE.into(), model: model.clone(), source: Some(format!("printer:{CONFIG}")) };
     twin.configured_for = Some(CONFIG.into());
     for slot in &mut twin.slots {
         slot.colour = match slot.tray.as_str() { "A1" => Some(0xF4F4F0), "B1" => Some(0x161616), _ => None };

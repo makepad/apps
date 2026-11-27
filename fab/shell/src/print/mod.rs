@@ -1736,7 +1736,7 @@ impl PrintState {
 }
 
 /// A link is independent of the machine profile used for slicing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PrinterChoice {
     #[default]
     None,
@@ -1778,6 +1778,32 @@ impl PrintRefusals {
     }
 }
 
+/// Immutable geometry and feed paths of one catalogue preset, prepared by the profiles worker.
+#[derive(Debug)]
+pub struct BoundMachine {
+    pub geometry: Arc<fab_plate::machine::Machine>,
+    pub model: String,
+    pub diameters: Vec<f64>,
+    pub layout: colours::Offline,
+    pub default_plate: String,
+}
+
+#[derive(Debug, Default)]
+pub enum MachineBinding {
+    Available { machine: Arc<BoundMachine>, automatic: Arc<BoundMachine>, choices: Arc<[String]>, explicit: Option<String> },
+    #[default]
+    UnknownModel,
+    NoCatalogue,
+    Resin,
+    MissingPreset(String),
+}
+
+impl MachineBinding {
+    pub fn machine(&self) -> Option<&Arc<BoundMachine>> {
+        match self { Self::Available { machine, .. } => Some(machine), _ => None }
+    }
+}
+
 #[derive(Default)]
 struct PrinterEntry {
     id: PrinterChoice,
@@ -1787,6 +1813,7 @@ struct PrinterEntry {
     heard: Option<(usize, f64)>,
     clock: Option<follow::JobClock>,
     terminal: Option<String>,
+    binding: Arc<MachineBinding>,
 }
 
 struct PrinterReport {
@@ -1821,6 +1848,14 @@ impl Printers {
 
     pub fn epoch_of(&self, choice: &PrinterChoice) -> Option<u64> {
         Some(self.installed(choice)?.epoch)
+    }
+
+    pub fn binding(&self, choice: &PrinterChoice) -> Option<&Arc<MachineBinding>> {
+        Some(&self.installed(choice)?.binding)
+    }
+
+    pub fn set_binding(&mut self, choice: &PrinterChoice, binding: Arc<MachineBinding>) {
+        if let Some(entry) = self.0.iter_mut().find(|e| &e.id == choice) { entry.binding = binding; }
     }
 
     pub fn handed(&self, choice: &PrinterChoice) -> Option<&(String, u64)> {
@@ -2016,7 +2051,7 @@ pub enum PrintAction {
     Slice,
     Export,
     UseInstalled(bool),
-    SetMachine(String),
+    SetMachine(EditOwner, Option<String>),
     SetPlate(String),
     SetProcess(String),
     // ---- playback ----

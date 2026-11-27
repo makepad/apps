@@ -525,12 +525,66 @@ pub fn slice_status(p: &PrintState) -> (String, Option<f32>) {
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabSettingsPanel {
+    #[rust]
+    machine_menu: Option<(EditOwner, Arc<[String]>)>,
     #[deref]
     view: View,
 }
 
+fn missing_machine(binding: &MachineBinding) -> Option<&str> {
+    match binding {
+        MachineBinding::Available { machine, explicit: Some(name), .. } if name != &machine.geometry.name => Some(name),
+        MachineBinding::MissingPreset(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// The target's machine menu and the preset names its picks will address.
+pub fn machine_menu(p: &PrintState) -> (Vec<MenuItem>, Arc<[String]>) {
+    let title = if p.links.title.is_empty() { "No printer" } else { &p.links.title };
+    let mut items = vec![MenuItem::heading(&format!("Machine for {title}"))];
+    if p.links.picked == PrinterChoice::None {
+        items.extend(names_menu(&p.profiles.machines, &p.settings.machine));
+        return (items, p.profiles.machines.clone().into());
+    }
+    let binding = p.printers.binding(&p.links.picked).map(Arc::as_ref);
+    let editable = matches!(p.links.picked, PrinterChoice::Real(_)) && !p.links.disconnected;
+    if let Some(MachineBinding::Available { machine, automatic, explicit, choices }) = binding {
+        let auto = MenuItem::new(live_id!(automatic_machine), &format!("Automatic ({})", automatic.geometry.name)).checked(explicit.is_none());
+        items.push(if editable { auto } else { auto.disabled() });
+        if editable {
+            if let Some(missing) = binding.and_then(missing_machine) {
+                items.push(MenuItem::new(LiveId(0), &format!("{missing} (missing)")).checked(true).disabled());
+            }
+            items.extend(names_menu(choices, explicit.as_deref().unwrap_or_default()));
+            return (items, choices.clone());
+        }
+        if p.links.layout.is_some() {
+            items.extend(names_menu(&p.profiles.machines, &p.settings.machine));
+            return (items, p.profiles.machines.clone().into());
+        }
+        items.push(MenuItem::new(LiveId(0), &machine.geometry.name).disabled());
+    } else {
+        let auto = MenuItem::new(live_id!(automatic_machine), "Automatic");
+        items.push(if editable { auto } else { auto.disabled() });
+        if let Some(missing) = binding.and_then(missing_machine) {
+            items.push(MenuItem::new(LiveId(0), &format!("{missing} (missing)")).checked(true).disabled());
+        }
+    }
+    (items, Arc::default())
+}
+
+fn machine_note(p: &PrintState) -> Option<String> {
+    let binding = p.printers.binding(&p.links.picked)?;
+    let missing = missing_machine(binding)?;
+    Some(match binding.machine() {
+        Some(machine) => format!("{missing} not found, using {}", machine.geometry.name),
+        None => format!("{missing} not found"),
+    })
+}
+
 impl FabSettingsPanel {
-    fn open(&self, cx: &mut Cx, tag: LiveId, anchor: Rect, state: &AppState) {
+    fn open(&mut self, cx: &mut Cx, tag: LiveId, anchor: Rect, state: &AppState) {
         let p = &state.print;
         let items = if tag == live_id!(print_source) {
             let mut v = vec![MenuItem::new(live_id!(installed), "Installed profiles").checked(p.settings.use_installed)];
@@ -540,7 +594,9 @@ impl FabSettingsPanel {
             v.push(MenuItem::new(live_id!(defaults), "Fab defaults").checked(!p.settings.use_installed));
             v
         } else if tag == live_id!(print_machine) {
-            names_menu(&p.profiles.machines, &p.settings.machine)
+            let (items, names) = machine_menu(p);
+            self.machine_menu = Some((EditOwner::new(PrinterScope::Target, p), names));
+            items
         } else if tag == live_id!(print_plate) {
             names_menu(&p.profiles.plates, &p.settings.plate)
         } else if tag == live_id!(print_process) {
@@ -553,13 +609,19 @@ impl FabSettingsPanel {
         }
     }
 
-    fn picks(&self, cx: &mut Cx, actions: &Actions, state: &AppState) {
+    fn picks(&mut self, cx: &mut Cx, actions: &Actions, state: &AppState) {
         let p = &state.print;
         if let Some(id) = menu_picked(actions, live_id!(print_source)) {
             cx.action(PrintAction::UseInstalled(id == live_id!(installed)));
         }
-        if let Some(n) = menu_picked(actions, live_id!(print_machine)).and_then(|id| picked_name(&p.profiles.machines, id)) {
-            cx.action(PrintAction::SetMachine(n));
+        if let Some(id) = menu_picked(actions, live_id!(print_machine)) {
+            if let Some((owner, names)) = self.machine_menu.take() {
+                if id == live_id!(automatic_machine) {
+                    cx.action(PrintAction::SetMachine(owner, None));
+                } else if let Some(name) = picked_name(&names, id) {
+                    cx.action(PrintAction::SetMachine(owner, Some(name)));
+                }
+            }
         }
         if let Some(n) = menu_picked(actions, live_id!(print_plate)).and_then(|id| picked_name(&p.profiles.plates, id)) {
             cx.action(PrintAction::SetPlate(n));
@@ -590,7 +652,7 @@ impl FabSettingsPanel {
             let at = p.colors.tools.iter().find(|pos| pos.head == m.nozzle && Some(pos.tray) == m.tray).map_or_else(|| p.colors.layout.heads.get(m.nozzle).cloned().unwrap_or_default(), |pos| pos.label(&p.colors.layout.heads));
             format!("{at}: {}", m.preset)
         }).collect();
-        let note = [materials.join("\n"), p.profiles.note.clone()].into_iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n");
+        let note = [materials.join("\n"), p.profiles.note.clone(), machine_note(p).unwrap_or_default()].into_iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n");
         v.label(cx, ids!(body.colours.note)).set_text(cx, note.trim());
 
         let (status, progress) = slice_status(p);

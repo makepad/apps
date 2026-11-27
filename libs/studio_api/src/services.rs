@@ -150,10 +150,11 @@ Reuse what the library already has (search_library) instead of generating it twi
         label: "VJ",
         brief: "Stage's VJ page: the video decks and the effects that run on them, and the show palette, the four colours (ground, primary, secondary, tertiary) every show-following effect draws with. \
 vj_palette_set picks the palette and what it follows (the person gets a settings card first); vj_palette_animate sets the palette animator's loop of colour keyframes. \
-list_effects and read_effect show the effects and transitions that exist; write_effect authors one (read a similar one first, check it with effect_strip). Reuse library clips (search_library, import_media) instead of making them twice.",
+list_effects and read_effect show the effects and transitions that exist; write_effect authors one (read a similar one first, check it with effect_strip). Reuse library clips (search_library, import_media) instead of making them twice. \
+To make new clips: gen_presets lists what can be made; gen_run makes a clip (the video presets) and publishes it into the library; gen_job follows a run; import_media puts a clip on a deck.",
         families: &[Family::Effects, Family::Session],
         with: LIBRARY,
-        with_prefix: &[],
+        with_prefix: &["gen_"],
         without: &[],
         without_prefix: &[],
     },

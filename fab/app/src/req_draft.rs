@@ -1,0 +1,236 @@
+//! A Requirements press follows its tracked chat line, then the proposal from that turn.
+use fab_elec_design::By;
+use fab_elec_view::req_list::{DraftView, NO_AI_MODEL};
+use fab_elec_view::snapshot::{ProposalAuthor, ProposalId, ProposalState, ProposalView};
+use makepad_ai_services::state::{EngineState, Status};
+use makepad_app_shell::chat::ChatSaid;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
+pub const DRAFT_PROMPT: &str = r#"Draft requirements from my brief. Read it with elec.req.list, then propose the whole requirements document with elec.step.propose, slot "requirements", label "Requirements from the brief". Write a require(..) for each target the brief gives a number or a check for, using the brief's own numbers, and a wish(..) in my words for everything Fab cannot measure. Never invent a bound. Keep brief(..) exactly as it is."#;
+
+pub fn admit(state: Option<&EngineState>) -> Result<(), &'static str> {
+    if state.is_some_and(EngineState::has_model) { Ok(()) } else { Err(NO_AI_MODEL) }
+}
+
+pub struct Draft {
+    receipt: u64,
+    turn: Option<u64>,
+    ended: bool,
+    status: Status,
+    model_secs: u64,
+    calls: HashMap<u64, bool>, // outstanding call id -> elec.step.propose
+    cancelled: bool,
+    refusal: Option<String>,
+    matched: Option<ProposalId>,
+    seen: Weak<Vec<Arc<ProposalView>>>,
+    view: Option<DraftView>,
+}
+
+impl Draft {
+    pub fn new(receipt: u64) -> Self {
+        Self {
+            receipt, turn: None, ended: false, status: Status::Thinking, model_secs: 0,
+            calls: HashMap::new(), cancelled: false, refusal: None, matched: None, seen: Weak::new(),
+            view: Some(DraftView { text: "Sent to the AI".into(), review: None, done: false }),
+        }
+    }
+
+    pub fn receipt(&self) -> u64 { self.receipt }
+    pub fn view(&self) -> Option<&DraftView> { self.view.as_ref() }
+
+    fn show(&mut self, text: String, done: bool) {
+        self.view = Some(DraftView { text, review: None, done });
+    }
+
+    pub fn said(&mut self, said: ChatSaid) {
+        if self.turn.is_some() || self.ended { return }
+        match said {
+            ChatSaid::Queued => self.show("Waiting for the AI to finish the current request".into(), false),
+            ChatSaid::Started(turn) => {
+                self.turn = Some(turn);
+                self.show("Thinking".into(), false);
+            }
+            ChatSaid::Refused(reason) => {
+                self.ended = true;
+                self.show(format!("Not sent: {reason}"), true);
+            }
+            ChatSaid::Cancelled => {
+                self.ended = true;
+                self.show("Cancelled".into(), true);
+            }
+        }
+    }
+
+    pub fn turn_started(&mut self, turn: u64) {
+        if self.turn.is_some_and(|own| turn > own) { self.end(); }
+    }
+
+    pub fn call(&mut self, id: u64, turn: u64, is_propose: bool) {
+        if self.turn == Some(turn) && !self.ended { self.calls.insert(id, is_propose); }
+    }
+
+    pub fn answered(&mut self, id: u64, ok: bool, error_text: &str) {
+        if self.calls.remove(&id) == Some(true) {
+            self.refusal = (!ok).then(|| error_text.to_owned());
+        }
+    }
+
+    pub fn cancelled(&mut self, id: u64) {
+        if self.calls.remove(&id).is_some() { self.cancelled = true; }
+    }
+
+    fn end(&mut self) {
+        if self.ended { return }
+        self.ended = true;
+        self.calls.clear();
+        if self.matched.is_some() { return }
+        let text = if self.cancelled { "Cancelled".into() }
+            else if let Status::Error(e) = &self.status { format!("The AI stopped: {e}") }
+            else if let Some(e) = &self.refusal { format!("Refused: {e}") }
+            else { "Finished without a proposal".into() };
+        self.show(text, true);
+    }
+
+    pub fn status(&mut self, status: &Status, model_secs: u64) {
+        if self.turn.is_none() || self.ended || (&self.status == status && self.model_secs == model_secs) { return }
+        self.status.clone_from(status);
+        self.model_secs = model_secs;
+        if !status.is_busy() { self.end(); return }
+        if self.matched.is_some() { return }
+        let text = match status {
+            Status::Loading { .. } => "Loading the model".into(),
+            Status::Thinking if model_secs > 0 => format!("Thinking · {model_secs} s"),
+            Status::Thinking => "Thinking".into(),
+            Status::Streaming => "Writing".into(),
+            Status::WaitingForTool => "Waiting for a tool".into(),
+            Status::Idle | Status::Error(_) => unreachable!("handled by end"),
+        };
+        self.show(text, false);
+    }
+
+    pub fn snapshot(&mut self, rows: &Arc<Vec<Arc<ProposalView>>>) {
+        if self.turn.is_some() && self.seen.as_ptr() != Arc::as_ptr(rows) {
+            self.seen = Arc::downgrade(rows);
+            self.proposals(rows);
+        }
+    }
+
+    fn proposals(&mut self, rows: &[Arc<ProposalView>]) {
+        let Some(own) = self.turn else { return };
+        let newest = rows.iter()
+            .filter(|p| matches!(p.by, ProposalAuthor::Local(By::Ai { turn, .. }) if turn == own))
+            .max_by_key(|p| p.id.0);
+        // Removing a reviewed row must not take the person back to an older proposal.
+        let Some(row) = newest.filter(|p| self.matched.is_none_or(|id| p.id.0 >= id.0)) else {
+            if self.matched.is_some() { self.view = None; }
+            return;
+        };
+        self.matched = Some(row.id);
+        self.view = Some(match &row.state {
+            ProposalState::Unchecked | ProposalState::Checking =>
+                DraftView { text: "Checking the proposal".into(), review: None, done: false },
+            ProposalState::Ready =>
+                DraftView { text: "Ready: review it in the strip".into(), review: Some(row.id), done: true },
+            ProposalState::Stale(r) =>
+                DraftView { text: format!("The proposal went out of date: {r}"), review: None, done: true },
+            ProposalState::Refused(r) =>
+                DraftView { text: format!("Refused: {r}"), review: None, done: true },
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shows(d: &Draft, text: &str, review: Option<ProposalId>, done: bool) {
+        assert_eq!(d.view().map(|v| (v.text.as_str(), v.review, v.done)), Some((text, review, done)),
+            "the draft should show {text:?} with its own review target and completion state");
+    }
+
+    fn row(id: u64, turn: u64, state: ProposalState) -> Arc<ProposalView> {
+        Arc::new(ProposalView {
+            id: ProposalId(id), by: ProposalAuthor::Local(By::Ai { turn, call: id }), state,
+            shown: 1, slot: format!("slot-{id}").into(), label: "Proposed".into(), run: Arc::default(),
+            docs: Arc::default(), design: None, boards: Arc::default(), sheets: Arc::default(),
+            created: Arc::default(), checks: None, requirements: None,
+        })
+    }
+
+    #[test]
+    fn follows_its_receipt_turn_and_review_row() {
+        let mut draft = Draft::new(7);
+        shows(&draft, "Sent to the AI", None, false);
+        draft.said(ChatSaid::Queued);
+        draft.turn_started(2);
+        draft.status(&Status::Idle, 0);
+        draft.turn_started(3);
+        shows(&draft, "Waiting for the AI to finish the current request", None, false);
+        draft.said(ChatSaid::Started(3));
+        shows(&draft, "Thinking", None, false);
+        draft.status(&Status::Loading { phase: "prefill".into(), fraction: 0.2 }, 0);
+        shows(&draft, "Loading the model", None, false);
+        draft.status(&Status::Thinking, 9);
+        shows(&draft, "Thinking · 9 s", None, false);
+        draft.status(&Status::Streaming, 0);
+        shows(&draft, "Writing", None, false);
+        draft.status(&Status::WaitingForTool, 0);
+        draft.proposals(&[row(9, 2, ProposalState::Ready)]);
+        shows(&draft, "Waiting for a tool", None, false);
+        let old = row(4, 3, ProposalState::Ready);
+        for state in [ProposalState::Unchecked, ProposalState::Checking] {
+            draft.proposals(&[row(5, 3, state), old.clone(), row(9, 2, ProposalState::Ready)]);
+            shows(&draft, "Checking the proposal", None, false);
+        }
+        draft.turn_started(4);
+        draft.proposals(&[row(5, 3, ProposalState::Ready), old.clone()]);
+        shows(&draft, "Ready: review it in the strip", Some(ProposalId(5)), true);
+        draft.proposals(&[row(5, 3, ProposalState::Stale("edited".into()))]);
+        shows(&draft, "The proposal went out of date: edited", None, true);
+        draft.proposals(&[row(5, 3, ProposalState::Refused("invalid".into()))]);
+        shows(&draft, "Refused: invalid", None, true);
+        draft.proposals(&[old]);
+        assert!(draft.view().is_none(), "removing the matched row hides the line even when an older row remains");
+    }
+
+    #[test]
+    fn only_its_own_calls_and_status_explain_how_it_ended() {
+        let mut engine = EngineState { provider_label: makepad_ai_services::state::NO_MODEL_LABEL.into(), ..Default::default() };
+        assert_eq!(admit(None), Err(NO_AI_MODEL), "a missing chat must explain why Draft is disabled");
+        assert_eq!(admit(Some(&engine)), Err(NO_AI_MODEL), "a disconnected chat must explain why Draft is disabled");
+        engine.provider_label = "Model".into();
+        engine.status = Status::Streaming;
+        assert_eq!(admit(Some(&engine)), Ok(()), "a busy connected model must accept a queued draft");
+
+        for (said, text) in [(ChatSaid::Cancelled, "Cancelled"), (ChatSaid::Refused("offline"), "Not sent: offline")] {
+            let mut draft = Draft::new(1);
+            draft.said(said);
+            draft.status(&Status::Thinking, 20);
+            shows(&draft, text, None, true);
+        }
+        let started = || { let mut d = Draft::new(1); d.said(ChatSaid::Started(3)); d };
+        let mut draft = started();
+        draft.call(1, 2, true);
+        draft.cancelled(1);
+        draft.call(2, 3, false);
+        draft.answered(2, false, "list failed");
+        draft.turn_started(4);
+        draft.status(&Status::Error("later turn".into()), 0);
+        shows(&draft, "Finished without a proposal", None, true);
+
+        for (cancel, error, retry_ok, text) in [
+            (true, true, false, "Cancelled"), (false, true, false, "The AI stopped: offline"),
+            (false, false, false, "Refused: invalid"), (false, false, true, "Finished without a proposal"),
+        ] {
+            let mut draft = started();
+            draft.call(1, 3, true);
+            draft.answered(1, false, "invalid");
+            draft.call(2, 3, true);
+            if cancel { draft.cancelled(2); }
+            if retry_ok { draft.answered(2, true, ""); }
+            draft.status(&if error { Status::Error("offline".into()) } else { Status::Idle }, 0);
+            shows(&draft, text, None, true);
+        }
+    }
+}

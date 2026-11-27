@@ -54,7 +54,8 @@ use fab_elec_view::{board_rows, board_texels, part_rows, sheet_rows, sheet_texel
 use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, StitchPress};
-use fab_elec_view::req_list::{AddRefused, ReqAction, ReqForm};
+use fab_elec_view::req_list::{AddRefused, ReqAction, ReqDraft, ReqForm};
+use crate::req_draft::Draft;
 use fab_elec_view::snapshot::ReqSummary;
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -755,6 +756,8 @@ fn price_date() -> String {
 }
 
 pub struct ElecHost {
+    pub(super) draft: Option<Draft>,
+    draft_say: bool,
     journal: Option<crate::journal::Electronics>,
     journal_calls: HashMap<u64, Arc<crate::journal::Binding>>,
     next_journal_call: u64,
@@ -1524,6 +1527,7 @@ impl ElecHost {
         if let Some(plate) = &journal { plate.attach(&cx.thread_spawner()); }
         cx.global::<Tidying>().boards.clear();
         let mut host = ElecHost {
+            draft: None, draft_say: false,
             journal: journal.map(crate::journal::Electronics::new), journal_calls: HashMap::new(), next_journal_call: 0,
             started: Cx::monotonic_now(),
             scene_timed: false,
@@ -1830,6 +1834,11 @@ impl ElecHost {
     /// and drawn boards, then load `docs`. Old results reach receivers that are gone. Cost:
     /// O(units) releases and a copy of the ended proposal labels on the UI. The strand drops the old engine and inbox.
     fn restart(&mut self, cx: &mut Cx, docs: Arc<fab_model::Docs>, same_plate: bool) {
+        self.draft = None;
+        self.draft_say = false;
+        ReqDraft::disarm_saves(cx);
+        let admit = cx.global::<ReqDraft>().admit;
+        self.publish_draft(cx, admit);
         // a bench call waiting on the old documents' run is answered once, as an engine call is
         let waits = std::mem::take(&mut self.status_waits).into_iter().map(|wait| wait.call)
             .chain(std::mem::take(&mut self.step_waits).into_iter().map(|wait| wait.call));
@@ -1922,6 +1931,24 @@ impl ElecHost {
         self.view_moved = true;
         let assets = self.assets.clone();
         self.load(cx, docs, assets, Some(old));
+    }
+
+    pub fn take_draft_say(&mut self) -> bool { std::mem::take(&mut self.draft_say) }
+
+    pub fn sync_draft(&mut self, cx: &mut Cx, admit: Result<(), &'static str>, state: Option<(&makepad_ai_services::Status, u64)>) {
+        if let (Some(draft), Some((status, seconds))) = (&mut self.draft, state) {
+            draft.status(status, seconds);
+        }
+        self.publish_draft(cx, admit);
+    }
+
+    fn publish_draft(&self, cx: &mut Cx, admit: Result<(), &'static str>) {
+        let view = self.draft.as_ref().and_then(Draft::view);
+        let published = cx.global::<ReqDraft>();
+        if published.admit != admit || published.view.as_ref() != view {
+            *published = ReqDraft { admit, view: view.cloned() };
+            cx.redraw_all();
+        }
     }
 
     /// The bed the engine's documents are of.
@@ -2265,6 +2292,10 @@ impl ElecHost {
             for action in actions.iter().filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ReqAction>()) {
                 match action {
                     ReqAction::Slicer => cx.action(fab::ui::shell::ShowPanel(fab::ui::editors::Editor::Slicer)),
+                    ReqAction::Draft => {
+                        if self.draft.as_ref().and_then(Draft::view).is_none_or(|v| v.done) { self.draft_say = true; }
+                    }
+                    ReqAction::Review(id) => cx.action(fab::ui::shell::RevealProposal(*id)),
                     ReqAction::Run { action, args, bench } => {
                         if let Some(name) = bench {
                             let Some(live) = cx.get_global_ref::<ElecLive>() else { continue };
@@ -2358,6 +2389,7 @@ impl ElecHost {
         let mut changed = self.driver.drain(cx, &mut |cx, tx, message| {
             match message {
                 Drained::Snapshot { snap, first } => {
+                    if let Some(draft) = &mut self.draft { draft.snapshot(&snap.proposals); }
                     if cx.has_global::<ElecLive>() && cx.get_global::<ElecLive>().end_invalid_preview(snap) {
                         BoardDraws::keep_preview(cx, None, snap);
                         cx.redraw_all();
@@ -2565,6 +2597,7 @@ impl ElecHost {
         changed |= self.driver.mark_backlog();
         if changed {
             if let Some(snap) = self.driver.show(cx) {
+                if let Some(draft) = &mut self.draft { draft.snapshot(&snap.proposals); }
                 cx.get_global::<ElecLive>().proposals_reloading = false;
                 self.publish_boards(cx, &snap);
                 self.judge_requirements(cx, &snap);
@@ -3306,6 +3339,9 @@ impl ElecHost {
 
     fn answer(&mut self, call: Delivery, result: Result<String, String>) {
         if let Some(dest) = call {
+            if let (Some(draft), Some(id)) = (&mut self.draft, dest.reply) {
+                draft.answered(id, result.is_ok(), result.as_ref().err().map_or("", String::as_str));
+            }
             match result {
                 Ok(text) => self.finish_answer(dest, "ok", text),
                 Err(error) => self.finish_answer(dest, "refused", format!("{{error: {}}}", fab_ai::out::quote(&error))),

@@ -54,7 +54,8 @@ use fab_elec_view::{board_rows, board_texels, part_rows, sheet_rows, sheet_texel
 use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, StitchPress};
-use fab_elec_view::req_list::{AddRefused, ReqAction, ReqForm};
+use fab_elec_view::req_list::{AddRefused, ReqAction, ReqDraft, ReqForm};
+use crate::req_draft::Draft;
 use fab_elec_view::snapshot::ReqSummary;
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -755,6 +756,8 @@ fn price_date() -> String {
 }
 
 pub struct ElecHost {
+    pub(super) draft: Option<Draft>,
+    draft_say: bool,
     journal: Option<crate::journal::Electronics>,
     journal_calls: HashMap<u64, Arc<crate::journal::Binding>>,
     next_journal_call: u64,
@@ -1151,19 +1154,23 @@ struct ActionCall {
     text: Option<TextAsk>,
 }
 
-/// The action bridge separates array elements with whitespace. Read their Splash spans
-/// and decode each original JSON object so escapes and document bytes survive the bridge.
+const EDITS_SHAPE: &str = r#"edits must be a JSON array of {"doc", "op", "text"} objects (op "create", "replace", or "remove" without "text"), not a quoted string or Splash text"#;
+
+/// Decode `elec.step.propose`'s `edits` JSON array into document edits.
 fn step_set(args: &[(String, String)], docs: Option<&fab_elec_view::DocsView>) -> Result<(String, String, Vec<DocSet>), String> {
     use makepad_strict_json::Value;
     let arg = |name: &str| args.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim())
         .filter(|v| !v.is_empty()).ok_or_else(|| format!("{name} must not be empty"));
     let (slot, label, edits) = (arg("slot")?, arg("label")?, arg("edits")?);
-    let array = makepad_script::syntax::parse_value(edits).map_err(|e| format!("edits: {e}"))?;
-    let items = array.items().filter(|rows| !rows.is_empty()).ok_or("edits needs a nonempty array of document edits")?;
-    let mut set = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
-        let row = makepad_strict_json::parse(item.text(edits).as_bytes()).map_err(|e| format!("edit {}: expected a JSON object: {e}", i + 1))?;
-        let Value::Obj(fields) = &row else { return Err(format!("edit {} needs a document edit object", i + 1)) };
+    let rows = match makepad_strict_json::parse(edits.as_bytes()) {
+        Ok(Value::Arr(rows)) if !rows.is_empty() => rows,
+        Ok(Value::Arr(_)) => return Err(format!("{EDITS_SHAPE}: array is empty")),
+        Ok(_) => return Err(EDITS_SHAPE.into()),
+        Err(e) => return Err(format!("{EDITS_SHAPE} ({e})")),
+    };
+    let mut set = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let Value::Obj(fields) = row else { return Err(format!("edit {}: {EDITS_SHAPE}", i + 1)) };
         if let Some((key, _)) = fields.iter().find(|(k, _)| !matches!(k.as_str(), "doc" | "op" | "text")) {
             return Err(format!("edit {}: unknown field {key}", i + 1));
         }
@@ -1524,6 +1531,7 @@ impl ElecHost {
         if let Some(plate) = &journal { plate.attach(&cx.thread_spawner()); }
         cx.global::<Tidying>().boards.clear();
         let mut host = ElecHost {
+            draft: None, draft_say: false,
             journal: journal.map(crate::journal::Electronics::new), journal_calls: HashMap::new(), next_journal_call: 0,
             started: Cx::monotonic_now(),
             scene_timed: false,
@@ -1830,6 +1838,11 @@ impl ElecHost {
     /// and drawn boards, then load `docs`. Old results reach receivers that are gone. Cost:
     /// O(units) releases and a copy of the ended proposal labels on the UI. The strand drops the old engine and inbox.
     fn restart(&mut self, cx: &mut Cx, docs: Arc<fab_model::Docs>, same_plate: bool) {
+        self.draft = None;
+        self.draft_say = false;
+        ReqDraft::disarm_saves(cx);
+        let admit = cx.global::<ReqDraft>().admit;
+        self.publish_draft(cx, admit);
         // a bench call waiting on the old documents' run is answered once, as an engine call is
         let waits = std::mem::take(&mut self.status_waits).into_iter().map(|wait| wait.call)
             .chain(std::mem::take(&mut self.step_waits).into_iter().map(|wait| wait.call));
@@ -1924,9 +1937,32 @@ impl ElecHost {
         self.load(cx, docs, assets, Some(old));
     }
 
+    pub fn take_draft_say(&mut self) -> bool { std::mem::take(&mut self.draft_say) }
+
+    pub fn sync_draft(&mut self, cx: &mut Cx, admit: Result<(), &'static str>, state: Option<(&makepad_ai_services::Status, u64)>) {
+        if let (Some(draft), Some((status, seconds))) = (&mut self.draft, state) {
+            draft.status(status, seconds);
+        }
+        self.publish_draft(cx, admit);
+    }
+
+    fn publish_draft(&self, cx: &mut Cx, admit: Result<(), &'static str>) {
+        let view = self.draft.as_ref().and_then(Draft::view);
+        let published = cx.global::<ReqDraft>();
+        if published.admit != admit || published.view.as_ref() != view {
+            *published = ReqDraft { admit, view: view.cloned() };
+            cx.redraw_all();
+        }
+    }
+
     /// The bed the engine's documents are of.
     pub fn bed(&self) -> u64 {
         self.bed
+    }
+
+    /// The live engine can see a document edit before the model worker acknowledges the write.
+    pub fn has_docs(&self) -> Option<bool> {
+        self.driver.snap().map(|snap| snap.docs.is_some())
     }
 
     /// The bed's co-simulated chips' kept EEPROMs, as its status says them: taken once per bed
@@ -2265,6 +2301,10 @@ impl ElecHost {
             for action in actions.iter().filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ReqAction>()) {
                 match action {
                     ReqAction::Slicer => cx.action(fab::ui::shell::ShowPanel(fab::ui::editors::Editor::Slicer)),
+                    ReqAction::Draft => {
+                        if self.draft.as_ref().and_then(Draft::view).is_none_or(|v| v.done) { self.draft_say = true; }
+                    }
+                    ReqAction::Review(id) => cx.action(fab::ui::shell::RevealProposal(*id)),
                     ReqAction::Run { action, args, bench } => {
                         if let Some(name) = bench {
                             let Some(live) = cx.get_global_ref::<ElecLive>() else { continue };
@@ -2358,6 +2398,7 @@ impl ElecHost {
         let mut changed = self.driver.drain(cx, &mut |cx, tx, message| {
             match message {
                 Drained::Snapshot { snap, first } => {
+                    if let Some(draft) = &mut self.draft { draft.snapshot(&snap.proposals); }
                     if cx.has_global::<ElecLive>() && cx.get_global::<ElecLive>().end_invalid_preview(snap) {
                         BoardDraws::keep_preview(cx, None, snap);
                         cx.redraw_all();
@@ -2565,6 +2606,7 @@ impl ElecHost {
         changed |= self.driver.mark_backlog();
         if changed {
             if let Some(snap) = self.driver.show(cx) {
+                if let Some(draft) = &mut self.draft { draft.snapshot(&snap.proposals); }
                 cx.get_global::<ElecLive>().proposals_reloading = false;
                 self.publish_boards(cx, &snap);
                 self.judge_requirements(cx, &snap);
@@ -3306,6 +3348,9 @@ impl ElecHost {
 
     fn answer(&mut self, call: Delivery, result: Result<String, String>) {
         if let Some(dest) = call {
+            if let (Some(draft), Some(id)) = (&mut self.draft, dest.reply) {
+                draft.answered(id, result.is_ok(), result.as_ref().err().map_or("", String::as_str));
+            }
             match result {
                 Ok(text) => self.finish_answer(dest, "ok", text),
                 Err(error) => self.finish_answer(dest, "refused", format!("{{error: {}}}", fab_ai::out::quote(&error))),
@@ -5890,12 +5935,18 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         };
         assert!(unpublished(&fresh) && fresh.undo_step().is_none() && fresh.take_docs().is_none() && !plate.modified(),
             "opening the empty plate publishes no project documents or catalog and leaves it clean");
-        for name in ["elec.req.list", "elec.req.add", "elec.req.wish", "elec.step.list", "elec.step.propose", "elec.doc.list"] {
-            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name), Ok(()), "{name} can start on a plate without electronics");
-        }
-        for name in ["elec.check.list", fab_ai::ELEC_TEXT_TOOL] {
-            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name),
-                Err("This plate has no electronics: it has no electronics documents."), "{name} keeps the empty plate's refusal");
+        let allowed_empty = ["elec.req.list", "elec.req.add", "elec.req.wish", "elec.step.list", "elec.step.propose",
+            "elec.doc.list", "elec.doc.read", "elec.design.read"];
+        let needs_docs = ["elec.check.list", fab_ai::ELEC_TEXT_TOOL];
+        let notes = fab_model::Docs::from([("notes.txt".into(), "notes".into())]);
+        for docs in [plate.model.docs().as_ref(), &notes] {
+            for name in allowed_empty {
+                assert_eq!(crate::App::check_elec_plate(docs, name), Ok(()), "{name} can start on a plate without electronics");
+            }
+            for name in needs_docs {
+                assert_eq!(crate::App::check_elec_plate(docs, name),
+                    Err("This plate has no electronics: it has no electronics documents."), "{name} keeps the empty plate's refusal, including when there are unrelated files");
+            }
         }
         let call = |host: &mut ElecHost, cx: &mut Cx, name, args, id| {
             host.run_action(cx, name, args, By::Ai { turn: 1, call: id }, Some(id));
@@ -5905,6 +5956,11 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
             assert!(*answered == id && *ok, "{name} answers the caller successfully: {text}");
             makepad_script::syntax::parse_value(text).expect("the reply is a Splash object")
         };
+        let empty_design = |host: &mut ElecHost, cx: &mut Cx, id| {
+            let design = call(host, cx, "elec.design.read", vec![], id);
+            assert!(design.field("units").unwrap().value.items().unwrap().is_empty(), "a design without a circuit must list zero units");
+        };
+        empty_design(&mut fresh, &mut cx, 12);
         let requirements = call(&mut fresh, &mut cx, "elec.req.list", vec![], 1);
         assert_eq!(requirements.field("documents").unwrap().value.number(), Some(0.), "the empty plate lists zero requirements documents");
         for (name, field, id) in [("elec.step.list", "proposals", 2), ("elec.doc.list", "docs", 3)] {
@@ -5948,8 +6004,16 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
             host.run_action(cx, "elec.req.brief", vec![("words".into(), words.into())], By::Person, None);
             idle(host, cx, "the person's brief is saved");
         };
+        assert_eq!(fresh.has_docs(), Some(false), "the live snapshot must distinguish an empty plate from one still loading");
         save(&mut fresh, &mut cx, first);
+        assert_eq!(fresh.has_docs(), Some(true), "the live gate must see the first brief before the model worker lands its write");
+        let page = call(&mut fresh, &mut cx, "elec.doc.read", vec![("doc".into(), doc.into())], 13);
+        assert_eq!(page.field("text").unwrap().value.string(), Some(format!("1\tbrief(\"{first}\")\n").as_str()), "the document reader must return the saved brief before the write lands");
+        empty_design(&mut fresh, &mut cx, 14);
         land(&mut fresh, &mut plate);
+        for name in allowed_empty.into_iter().chain(needs_docs) {
+            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name), Ok(()), "the saved requirements document must open the electronics gate for {name}");
+        }
         let brief_step = fresh.undo_step().expect("creating the brief is an undo step");
         let first_file = plate.model.docs()[doc].clone();
         assert!(plate.model.docs().len() == 1 && first_file.as_ref() == format!("brief(\"{first}\")\n"),
@@ -5970,6 +6034,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         assert!(plate.model.docs()[doc] == first_file && fresh.undo_step() == Some(brief_step), "one Undo restores the first brief verbatim");
         fresh.undo(&mut cx);
         idle(&mut fresh, &mut cx, "undo the first Save brief");
+        assert_eq!(fresh.has_docs(), Some(false), "undoing the only electronics document must close the live gate immediately");
         land(&mut fresh, &mut plate);
         assert!(unpublished(&fresh) && !plate.modified() && fresh.undo_step().is_none(), "creating the first brief took exactly one undo step");
 
@@ -7197,6 +7262,45 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
             "one AI cue over the edited line: {cues:?}");
         let (ok, answer, _) = ai_text(&mut host, &mut cx, "ledctl.pcb.splash", 0, replace(&[("a", "b")]), 57);
         assert!(!ok && answer.contains("board document"), "a board's text stays the actions': {answer}");
+    }
+
+    #[test]
+    fn step_set_accepts_json_array_and_refuses_bad_string_with_shape_guidance() {
+        use makepad_strict_json::{obj, s, Value};
+        let propose = |value: &Value| {
+            let args = [("slot".into(), "requirements".into()), ("label".into(), "Draft".into()),
+                ("edits".into(), crate::splash_arg(value))];
+            step_set(&args, None)
+        };
+        let docs = [("a.req.splash", "brief(\"a\")\n"), ("b.req.splash", "wish(\"b\")\n")];
+        let rows = docs.map(|(name, text)| obj(vec![("doc", s(name)), ("op", s("create")), ("text", s(text))]));
+        let two = Value::Arr(rows.to_vec());
+        for (value, expected) in [(Value::Arr(vec![rows[0].clone()]), &docs[..1]), (s(two.to_json()), &docs[..]), (two, &docs[..])] {
+            let (_, _, set) = propose(&value).expect("native arrays and strings containing a strict JSON array must be accepted");
+            assert_eq!(set.len(), expected.len(), "each supplied edit must produce one document change");
+            for (edit, &(doc, contents)) in set.iter().zip(expected) {
+                assert!(matches!(edit, DocSet::Add { name, text } if name == doc && text.as_ref() == contents),
+                    "the create for {doc} must preserve its operation, selection order and exact text");
+            }
+        }
+
+        let refusal = |text| propose(&s(text)).err().expect("invalid edits must be refused");
+        for text in [
+            r#"[{"doc":"a.req.splash","op":"create","text":""} {"doc":"b.req.splash","op":"create","text":""}]"#,
+            r#"[{"doc":"device.req.splash","op":"replace","text":"brief("x") {max: [60mm 40mm]}"}]"#,
+            r#"[(doc: "device.req.splash" op: "replace" text: "brief(\"x\") {max: [60mm 40mm]}"}]"#,
+            r#"[{doc: "device.req.splash" op: "create" text: "wish(\"x\")"}]"#,
+            "hello",
+        ] {
+            let err = refusal(text);
+            assert!(err.strip_prefix(&format!("{EDITS_SHAPE} (")).and_then(|s| s.strip_suffix(')')).is_some_and(|detail| !detail.is_empty()),
+                "invalid JSON must explain the expected shape and give a parser detail for {text}: {err}");
+        }
+        for text in [r#""hello""#, r#"{"doc":"a.req.splash","op":"create","text":""}"#] {
+            assert_eq!(refusal(text), EDITS_SHAPE, "valid JSON outside an array must get the shape guidance for {text}");
+        }
+        assert_eq!(refusal("[]"), format!("{EDITS_SHAPE}: array is empty"), "an empty edit list must explain that an edit is required");
+        assert_eq!(refusal("[1]"), format!("edit 1: {EDITS_SHAPE}"), "a non-object item must identify its edit number");
     }
 
     #[test]

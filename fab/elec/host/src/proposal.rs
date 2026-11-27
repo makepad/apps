@@ -37,10 +37,13 @@ impl Candidate {
         let facts = crate::req_actions::measured_facts(&self.design, findings, awaiting, Vec::new());
         let pending: HashSet<_> = self.results.boards.iter().filter(|b| b.pending.whole || !b.pending.zones.is_empty())
             .filter_map(|b| self.design.unit(b.unit).map(|u| u.name.as_str())).collect();
+        let mut boards = facts.units.iter().filter(|u| u.board.is_some());
+        let only_board_pending = matches!((boards.next(), boards.next()), (Some(u), None) if pending.contains(u.unit.as_str()));
         let report = fab_elec_req::judge_with_unavailable(&docs, &facts, |measure| match measure {
             Measure::CaseFits(_) | Measure::Bench(_) | Measure::BenchExpect { .. } | Measure::PrintTime | Measure::PrintFilament =>
                 Some("not judged for a proposal"),
-            Measure::BoardUnrouted(u) if pending.contains(u.as_str()) => Some("board checks are still pending"),
+            Measure::BoardUnrouted(None) if only_board_pending => Some("board checks are still pending"),
+            Measure::BoardUnrouted(Some(u)) if pending.contains(u.as_str()) => Some("board checks are still pending"),
             Measure::Checks { family, unit, .. } if family.counts(Family::Drc) &&
                 unit.as_ref().map_or(!pending.is_empty(), |u| pending.contains(u.as_str())) => Some("board checks are still pending"),
             _ => None,

@@ -15,7 +15,7 @@
 use crate::api::*;
 use crate::print::trays::DrawFabChip;
 use crate::ui::review_strip::ReviewStrip;
-use fab_elec_view::snapshot::{ElecLive, ProposalView};
+use fab_elec_view::snapshot::{ElecLive, ProposalId, ProposalView};
 use std::sync::{Arc, Weak};
 use crate::ui::device3d::FabDevice3d;
 use crate::ui::keymap::{self, ShortcutId as Key};
@@ -2481,6 +2481,9 @@ fn open_dropped_files(cx: &mut Cx, items: &[DragItem]) {
 #[derive(Clone, Copy, Debug)]
 pub struct ShowPanel(pub Editor);
 
+#[derive(Clone, Copy, Debug)]
+pub struct RevealProposal(pub ProposalId);
+
 /// Bring a panel of a workspace forward once that workspace's layout shows: at once when it shows
 /// now, else right after the switch (which loads its own layout first). The newest wins.
 #[derive(Clone, Copy, Debug)]
@@ -2530,6 +2533,12 @@ impl Widget for FabShell {
             self.outside_edits(cx, state, actions);
             for a in actions.iter().filter_map(|a| a.downcast_ref::<ShowPanel>()) {
                 self.show_panel(cx, a.0);
+            }
+            for reveal in actions.iter().filter_map(|a| a.downcast_ref::<RevealProposal>()) {
+                let area = self.view.view(cx, ids!(main.review_area));
+                let widget = area.widget(cx, ids!(review));
+                let y = widget.borrow_mut::<ReviewStrip>().and_then(|mut strip| strip.reveal(cx, reveal.0));
+                if let Some(y) = y { area.set_scroll_pos(cx, dvec2(0.0, y)); }
             }
             // an electronics view's ask for one of its editors
             for a in actions.iter().filter_map(|a| a.downcast_ref::<fab_elec_view::ElecPanel>()) {

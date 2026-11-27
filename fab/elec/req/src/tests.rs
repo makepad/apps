@@ -18,7 +18,7 @@ fn reads_every_statement_form_and_locates_each_mistake() {
     assert!(errors.is_empty(), "the fixture reads cleanly: {errors:?}");
     assert_eq!((doc.requirements.len(), doc.waivers.len()), (11, 1), "every require and waive statement");
     let r = |name: &str| doc.requirements.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("{name} read"));
-    assert_eq!(r("fits a 60 x 40 case").measure, Measure::BoardSize("ledctl".into()));
+    assert_eq!(r("fits a 60 x 40 case").measure, Measure::BoardSize(Some("ledctl".into())));
     assert_eq!(r("fits a 60 x 40 case").bound, Bound::Range { min: None, max: Some(Value::Size([0.06, 0.04])) }, "a size bound in metres");
     assert_eq!(r("DRC clean").measure, Measure::Checks { family: Family::Drc, unit: Some("ledctl".into()), count: CountOf::Errors });
     assert_eq!(r("sits in its case").bound, Bound::Holds, "a pass measure takes no bound");
@@ -71,6 +71,92 @@ fn reads_every_statement_form_and_locates_each_mistake() {
     assert_eq!(errors.len(), 1, "one syntax error: {errors:?}");
     assert!(errors[0].message.starts_with("syntax:"), "{errors:?}");
     assert_eq!(doc.requirements.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["a", "c"], "the other lines read");
+}
+
+#[test]
+fn named_arguments_are_located_and_show_positional_syntax() {
+    for (args, first, labels, fix) in [
+        (r#""a", measure: board.size, max: [60mm 40mm]"#, "measure: board.size", "measure:, max:", "drop the labels and put the bound in {..}"),
+        (r#""a", board.size, max: [60mm 40mm]"#, "max: [60mm 40mm]", "max:", "put the bound in {..}"),
+        (r#""a", board.size, bound: {max: [60mm 40mm]}"#, "bound: {max: [60mm 40mm]}", "bound:", "write require(name, measure, bound) without labels"),
+        (r#"name: "a", measure: board.size, max: [60mm 40mm]"#, r#"name: "a""#, "name:, measure:, max:", "drop the labels and put the bound in {..}"),
+        (r#""a", measure: board.size, min: [20mm 20mm], max: [60mm 40mm]"#, "measure: board.size", "measure:, min:, max:", "drop the labels and put the bound in {..}"),
+    ] {
+        let (msg, span) = first_error(&format!("require({args})"));
+        assert_eq!(span, first, "the first named argument must be located in {args}");
+        assert_eq!(msg, format!(r#""a": require(..) takes positional arguments, not {labels}; {fix}, e.g. {REQUIRE_EXAMPLE}"#), "the repair must name every label and show the positional form");
+    }
+    for (text, first, labels) in [
+        (r#"wish(words: "x")"#, r#"words: "x""#, "words:"),
+        (r#"brief(words: "x")"#, r#"words: "x""#, "words:"),
+        (r#"waive(name: "a", reason: "r")"#, r#"name: "a""#, "name:, reason:"),
+        (r#"require("a", board(unit: "u").size, {max: [60mm 40mm]})"#, r#"unit: "u""#, "unit:"),
+        (r#"require("a", checks(family: @erc).errors, {max: 0})"#, "family: @erc", "family:"),
+    ] {
+        let (msg, span) = first_error(text);
+        assert_eq!(span, first, "the offending argument must be located in {text}");
+        assert!(msg.contains("positional arguments") && msg.contains(labels) && !msg.contains("is not a measure"), "expected a positional repair in {text}: {msg}");
+    }
+}
+
+#[test]
+fn unitless_board_and_case_measures_bind_to_only_board() {
+    let text = r#"require("size", board.size, {max: [60mm 40mm]})
+require("layers", board.layers, {is: 2})
+require("parts", board.parts, {min: 30})
+require("unplaced", board.unplaced, {max: 0})
+require("unrouted", board.unrouted, {max: 0})
+require("case", case.fits)"#;
+    let (doc, errors) = read(DocId(1), text);
+    assert!(errors.is_empty(), "all six unitless measures must read: {errors:?}");
+    let docs = [doc];
+    let mut facts = facts();
+    facts.cases[0].current = true;
+    let explicit = text.replace("board.", r#"board("ledctl")."#).replace("case.fits", r#"case("ledctl").fits"#);
+    let named = judge(&[read(DocId(1), &explicit).0], &facts);
+    facts.units.push(UnitFacts { unit: "boardless".into(), board: None });
+    let implicit = judge(&docs, &facts);
+    assert_eq!(implicit.rows.len(), 6, "each measure must produce a verdict");
+    for (row, named) in implicit.rows.iter().zip(&named.rows) {
+        assert!(matches!(row.status, Status::Pass | Status::Fail), "{} must bind even alongside a boardless circuit", row.name);
+        assert_eq!((&row.status, &row.focus, &row.findings), (&named.status, &named.focus, &named.findings), "{} must give the named board's verdict and evidence", row.name);
+    }
+    assert_eq!(implicit.rows[0].focus, Focus::Unit("ledctl".into()), "board evidence must focus the resolved unit");
+    assert_eq!(implicit.rows[5].focus, Focus::Case("ledctl".into()), "case evidence must focus the resolved case");
+    facts.units[0].unit = "power".into();
+    facts.units[1] = UnitFacts { unit: "ui".into(), board: facts.units[0].board.clone() };
+    for row in judge(&docs, &facts).rows {
+        let call = if row.name == "case" { "case" } else { "board" };
+        assert_eq!(row.status, Status::Unknown(format!("the design has 2 boards (power, ui): name one in {call}(\"unit\")")), "ambiguous {} must identify the choices", row.name);
+    }
+    facts.units = vec![UnitFacts { unit: "ledctl".into(), board: None }];
+    for why in ["ledctl has no board", "the design has no board yet"] {
+        for row in judge(&docs, &facts).rows {
+            assert_eq!(row.status, Status::Unknown(why.into()), "{} must explain the absent board", row.name);
+        }
+        facts.units.clear();
+    }
+    for (call, field) in [("board", "size"), ("case", "fits")] {
+        let expr = format!("{call}().{field}");
+        let (msg, span) = first_error(&format!(r#"require("a", {expr})"#));
+        assert_eq!(span, expr, "an empty unit call must locate the whole measure");
+        assert!(msg.contains(&format!("write {call}.{field} for the device's only board, or {call}(\"unit\").{field} to name one")), "the empty unit call needs both valid spellings: {msg}");
+    }
+}
+
+#[test]
+fn unknown_measure_diag_omits_measures_list() {
+    let bad = ["voltage", "current", "power"];
+    let text = bad.map(|m| format!(r#"require("{m}", {m}, {{max: 1}})"#)).join("\n");
+    let (_, errors) = read(DocId(1), &text);
+    assert_eq!(errors.len(), 3, "all three unknown measures need diagnostics");
+    for (err, measure) in errors.iter().zip(bad) {
+        assert!(is_unknown_measure(&err.message) && !err.message.contains(MEASURES), "each diagnostic must identify the unknown measure without repeating the catalog");
+        assert!(matches!(err.sel.as_slice(), [Sel::Source { start, end, .. }] if &text[*start as usize..*end as usize] == measure), "each diagnostic must locate its measure");
+    }
+    let old = r#"require("old", old_measure, {max: 0})"#;
+    let refusal = write::add(old, &read(DocId(1), old).0, "new", "new_measure", None).unwrap_err();
+    assert!(refusal.ends_with(r#""new": new_measure is not a measure"#), "Add must report the new diagnostic even when earlier mistakes exist: {refusal}");
 }
 
 /// Facts in which the ledctl fixture's rows land in every status.

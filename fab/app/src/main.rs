@@ -23,6 +23,7 @@ mod elec_mic;
 mod elec_net;
 mod elec_screen;
 mod elec_host;
+mod req_draft;
 mod elec_export;
 mod live_slice;
 mod marks;
@@ -1016,12 +1017,31 @@ impl App {
         changed
     }
 
-    fn check_elec_plate(docs: &fab_model::Docs, action: &str) -> Result<(), &'static str> {
-        if docs.is_empty() && !matches!(action, "elec.req.list" | "elec.req.add" | "elec.req.wish"
-            | "elec.step.list" | "elec.step.propose" | "elec.doc.list") {
+    fn check_elec_plate_action(has_docs: bool, action: &str) -> Result<(), &'static str> {
+        if !has_docs && !matches!(action, "elec.req.list" | "elec.req.add" | "elec.req.wish"
+            | "elec.step.list" | "elec.step.propose" | "elec.doc.list" | "elec.doc.read" | "elec.design.read") {
             return Err("This plate has no electronics: it has no electronics documents.");
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn check_elec_plate(docs: &fab_model::Docs, action: &str) -> Result<(), &'static str> {
+        Self::check_elec_plate_action(!elec_host::electronics(docs).is_empty(), action)
+    }
+
+    fn plate_has_elec(&self) -> bool {
+        if let Some(has) = self.elec.as_ref().filter(|e| e.bed() == self.status.switched).and_then(elec_host::ElecHost::has_docs) {
+            return has;
+        }
+        !elec_host::electronics(&self.status.docs).is_empty()
+    }
+
+    fn refuse_tool_call(&mut self, id: u64, error: &str) {
+        if let Some(draft) = self.elec.as_mut().and_then(|e| e.draft.as_mut()) {
+            draft.answered(id, false, error);
+        }
+        self.calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(error)), images: Vec::new() });
     }
 
     /// `fab.elec_read` / `fab.elec_edit` call `id`: its `action` with its `args` run through
@@ -1034,21 +1054,18 @@ impl App {
         }
         let offered = fab_ai::elec_actions(tool);
         let names = || offered.iter().map(|def| def.name).collect::<Vec<_>>().join(", ");
-        let refuse = |calls: &mut chat::Calls, error: String| {
-            calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&error)), images: Vec::new() });
-        };
         let Some(action) = args.get("action").and_then(Value::as_str) else {
-            return refuse(&mut self.calls, format!("fab.{tool} takes action: one of {}, or help", names()));
+            return self.refuse_tool_call(id, &format!("fab.{tool} takes action: one of {}, or help", names()));
         };
         let fields: Vec<(String, String)> = match args.get("args") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Obj(fields)) => fields.iter().map(|(name, value)| (name.clone(), splash_arg(value))).collect(),
-            Some(_) => return refuse(&mut self.calls, "args is an object of the action's fields by name".into()),
+            Some(_) => return self.refuse_tool_call(id, "args is an object of the action's fields by name"),
         };
         if action == "help" {
             let of = fields.iter().find(|(name, _)| name == "of").map(|(_, value)| value.as_str());
             let Some(def) = of.and_then(fab_elec_design::action::find) else {
-                return refuse(&mut self.calls, format!("help takes of: an action's name; fab.{tool} has {}", names()));
+                return self.refuse_tool_call(id, &format!("help takes of: an action's name; fab.{tool} has {}", names()));
             };
             let help = fab_ai::elec_action_help(def);
             let text = if def.name == fab_elec_mech::read::ACTIONS[0].name {
@@ -1062,13 +1079,13 @@ impl App {
         }
         if !offered.iter().any(|def| def.name == action) {
             let elsewhere = fab_elec_design::action::find(action).and_then(|def| fab_ai::elec_tool_of(def.risk));
-            return refuse(&mut self.calls, match elsewhere {
+            return self.refuse_tool_call(id, &match elsewhere {
                 Some(other) => format!("{action} is offered by fab.{other}, not fab.{tool}"),
                 None => format!("fab.{tool} has no action {action}; it has {}", names()),
             });
         }
-        if let Err(why) = Self::check_elec_plate(&self.status.docs, action) {
-            return refuse(&mut self.calls, why.into());
+        if let Err(why) = Self::check_elec_plate_action(self.plate_has_elec(), action) {
+            return self.refuse_tool_call(id, why);
         }
         // What the person typed lands first, as before a bed switch.
         self.send_typing();
@@ -1085,37 +1102,34 @@ impl App {
     /// `{old new}` or the whole `text`.
     fn elec_text_call(&mut self, cx: &mut Cx, id: u64, args: &Value) {
         use fab_elec_host::doc_actions::TextChange;
-        let refuse = |calls: &mut chat::Calls, error: &str| {
-            calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(error)), images: Vec::new() });
-        };
         let Some(doc) = args.get("doc").and_then(Value::as_str) else {
-            return refuse(&mut self.calls, "doc: the document's name, as elec.doc.list gives it");
+            return self.refuse_tool_call(id, "doc: the document's name, as elec.doc.list gives it");
         };
         let rev = match args.get("rev") {
             Some(Value::Int(rev)) if *rev >= 0 => *rev as u64,
             Some(Value::F64(rev)) if *rev >= 0.0 && rev.fract() == 0.0 => *rev as u64,
             Some(Value::Str(rev)) if rev.trim().parse::<u64>().is_ok() => rev.trim().parse().unwrap_or_default(),
-            _ => return refuse(&mut self.calls, "rev: the revision elec.doc.read gave, a whole number"),
+            _ => return self.refuse_tool_call(id, "rev: the revision elec.doc.read gave, a whole number"),
         };
         let change = match (args.get("edits"), args.get("text")) {
-            (Some(_), Some(_)) => return refuse(&mut self.calls, "give edits or text, not both"),
+            (Some(_), Some(_)) => return self.refuse_tool_call(id, "give edits or text, not both"),
             (None, Some(Value::Str(text))) => TextChange::Whole(text.clone()),
-            (None, Some(_)) => return refuse(&mut self.calls, "text: the document's whole new text, a string"),
+            (None, Some(_)) => return self.refuse_tool_call(id, "text: the document's whole new text, a string"),
             (Some(Value::Arr(edits)), None) => {
                 let mut pairs = Vec::with_capacity(edits.len());
                 for (at, edit) in edits.iter().enumerate() {
                     let (Some(old), Some(new)) = (edit.get("old").and_then(Value::as_str), edit.get("new").and_then(Value::as_str)) else {
-                        return refuse(&mut self.calls, &format!("edit {}: an edit is {{old new}}, both strings", at + 1));
+                        return self.refuse_tool_call(id, &format!("edit {}: an edit is {{old new}}, both strings", at + 1));
                     };
                     pairs.push((old.to_string(), new.to_string()));
                 }
                 TextChange::Replace(pairs)
             }
-            (Some(_), None) => return refuse(&mut self.calls, "edits: an array of {old new}"),
-            (None, None) => return refuse(&mut self.calls, "give edits: [{old new}], or the whole text"),
+            (Some(_), None) => return self.refuse_tool_call(id, "edits: an array of {old new}"),
+            (None, None) => return self.refuse_tool_call(id, "give edits: [{old new}], or the whole text"),
         };
-        if let Err(why) = Self::check_elec_plate(&self.status.docs, fab_ai::ELEC_TEXT_TOOL) {
-            return refuse(&mut self.calls, why);
+        if let Err(why) = Self::check_elec_plate_action(self.plate_has_elec(), fab_ai::ELEC_TEXT_TOOL) {
+            return self.refuse_tool_call(id, why);
         }
         // What the person typed lands first: the call's revision is checked against it.
         self.send_typing();
@@ -5963,7 +5977,10 @@ impl MatchEvent for App {
                             host.grown_settled(settled.clone());
                         }
                     }
-                    HostAction::DocsLanded { bed, docs } => {
+                    HostAction::DocsLanded { bed, docs, all } => {
+                        if *bed == self.status.switched {
+                            self.status.docs = all.clone();
+                        }
                         if let Some(elec) = self.elec.as_mut() {
                             elec.docs_landed(*bed, docs);
                         }
@@ -6254,14 +6271,32 @@ fn electronics_actor(caller: ChatCaller, call: u64) -> fab_elec_design::By {
     }
 }
 
-/// A tool argument as the Splash text an electronics action reads: a string as it is, a number
-/// or a flag as its text, a list as `[a b]` of its items.
+/// A tool argument as the text an electronics action reads: a string verbatim (Splash or
+/// plain text), any other JSON value (number, bool, null, array, object) as strict JSON.
 fn splash_arg(value: &Value) -> String {
     match value {
         Value::Str(text) => text.clone(),
-        Value::Arr(items) => format!("[{}]", items.iter().map(splash_arg).collect::<Vec<_>>().join(" ")),
         other => other.to_json(),
     }
+}
+
+#[test]
+fn splash_arg_preserves_strings_and_serializes_arrays_as_json() {
+    use makepad_strict_json::{obj, parse, s};
+    for text in ["[12mm 30mm]", r#"ledctl.mcu.dbg.pin("1")"#, "{v: 3.3V width: 1ms}"] {
+        assert_eq!(splash_arg(&s(text)), text, "top-level Splash source must pass through verbatim");
+    }
+    assert_eq!(splash_arg(&Value::Arr(vec![s("x y"), s("3V3")])), r#"["x y","3V3"]"#,
+        "net names must keep their quotes and item boundaries");
+    let numbers = |values: &[i64]| Value::Arr(values.iter().copied().map(Value::Int).collect());
+    assert_eq!(splash_arg(&numbers(&[10, 0, -8])), "[10,0,-8]", "a negative coordinate must remain a separate item");
+    assert_eq!(splash_arg(&Value::Arr(vec![numbers(&[10, 20]), numbers(&[30, 40])])), "[[10,20],[30,40]]",
+        "each waypoint must keep its coordinates and its position in the list");
+    let edits = Value::Arr(vec![
+        obj(vec![("doc", s("a.req.splash")), ("op", s("create")), ("text", s("brief(\"a\")\n"))]),
+        obj(vec![("doc", s("b.req.splash")), ("op", s("replace")), ("text", s("wish(\"b\")\n"))]),
+    ]);
+    assert_eq!(parse(splash_arg(&edits).as_bytes()), Ok(edits), "both edits must retain the exact document text, quotes and newlines");
 }
 
 /// An AI call that puts another document on the bed.
@@ -6758,7 +6793,19 @@ impl AppMain for App {
                 xr.set_voice(row);
             }
             self.release_held_layout(cx);
+            if let Some(elec) = &mut self.elec {
+                if elec.take_draft_say() {
+                    let receipt = self.chat.outbox().say_tracked(req_draft::DRAFT_PROMPT.into());
+                    elec.draft = Some(req_draft::Draft::new(receipt));
+                }
+            }
             shell_chat::pump(self, cx);
+            if let Some(elec) = &mut self.elec {
+                let panel = self.chat.panel(cx, &self.ui);
+                let chat = panel.as_ref().and_then(|p| p.borrow::<makepad_app_aichat::AiChatPanel>());
+                let state = chat.as_ref().and_then(|c| c.state());
+                elec.sync_draft(cx, req_draft::admit(state), state.map(|s| (&s.status, s.model_secs)));
+            }
             self.pump_review(cx);
             self.pump_xr(cx);
         }
@@ -7252,7 +7299,7 @@ impl App {
         }
         if let Err(refused) = fab_ai::check_arguments(&tool, &args) {
             self.calls.pending.insert(id, tool);
-            self.calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&refused)), images: Vec::new() });
+            self.refuse_tool_call(id, &refused);
             return;
         }
         // Another document for the bed: what the person typed or is dragging lands on this one first.
@@ -7467,6 +7514,11 @@ impl ChatHost for App {
         let id = host.reserve_call_id();
         if let Some(plate) = &self.status.journal { plate.attach(&cx.thread_spawner()); }
         self.calls.begin(self.status.journal.as_ref(), electronics_actor(caller, id), id, tool, &args);
+        if let (ChatCaller::Turn(turn), Some(draft)) = (caller, self.elec.as_mut().and_then(|e| e.draft.as_mut())) {
+            let propose = chat::short_tool(tool) == "elec_edit"
+                && args.get("action").and_then(Value::as_str) == Some(fab_elec_host::step_actions::PROPOSE.name);
+            draft.call(id, turn, propose);
+        }
         self.dispatch_tool(cx, id, tool, args);
         self.chat_caller = previous;
         if weighs {
@@ -7479,7 +7531,14 @@ impl ChatHost for App {
         id
     }
 
-    fn chat_turn_started(&mut self, cx: &mut Cx, _turn: u64) {
+    fn chat_said(&mut self, _cx: &mut Cx, receipt: u64, said: shell_chat::ChatSaid) {
+        if let Some(draft) = self.elec.as_mut().and_then(|e| e.draft.as_mut()).filter(|d| d.receipt() == receipt) {
+            draft.said(said);
+        }
+    }
+
+    fn chat_turn_started(&mut self, cx: &mut Cx, turn: u64) {
+        if let Some(draft) = self.elec.as_mut().and_then(|e| e.draft.as_mut()) { draft.turn_started(turn); }
         self.mass_turn_started(cx);
         // the line took what the person changed: the next one tells what comes after
         self.since.mark(&self.status.steps, true);
@@ -7521,6 +7580,7 @@ impl ChatHost for App {
     fn chat_cancel(&mut self, _cx: &mut Cx, id: u64) {
         self.calls.cancel(id);
         if let Some(elec) = &mut self.elec {
+            if let Some(draft) = &mut elec.draft { draft.cancelled(id); }
             if elec.cancel_call(id) {
                 self.elec_answers();
             }

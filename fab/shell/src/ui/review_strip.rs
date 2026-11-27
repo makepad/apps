@@ -475,6 +475,18 @@ pub struct ReviewStrip {
 }
 
 impl ReviewStrip {
+    pub(super) fn reveal(&mut self, cx: &mut Cx, id: ProposalId) -> Option<f64> {
+        let row = self.rows.values_mut().find(|row| row.model.id == id)?;
+        if !row.expanded {
+            row.expanded = true;
+            row.documents(cx, &self.doc_template);
+            row.show_details(cx);
+            self.busy = true;
+            self.view.redraw(cx);
+        }
+        Some((row.widget.area().rect(cx).pos.y - self.view.area().rect(cx).pos.y).max(0.0))
+    }
+
     /// A pool start posts a signal. Waiting rows need no timer or frame to discover it.
     fn started(&mut self, cx: &mut Cx) {
         self.waiting.retain(|(slot, clock)| {
@@ -840,8 +852,14 @@ mod tests {
         assert!(!detail.visible(), "collapsing Review hides the full reason");
         Arc::make_mut(&mut proposal).state = ProposalState::Stale("the circuit changed".into());
         strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
-        let click = cx.capture_actions(|cx| cx.widget_action(review.widget_uid(), ButtonAction::Clicked(Default::default())));
-        strip.handle_event(&mut cx, &Event::Actions(click), &mut Scope::empty());
+        assert!(strip.reveal(&mut cx, ProposalId(proposal.id.0 + 1)).is_none() && !strip.rows[&slot].expanded,
+            "a missing proposal must not expand the row that occupies its slot");
+        let y = strip.reveal(&mut cx, proposal.id);
+        assert!(y.is_some_and(|y| y >= 0.0) && strip.rows[&slot].editors.len() == proposal.docs.len(),
+            "revealing a proposal returns its scroll offset and opens every document diff");
+        let editor = strip.rows[&slot].editors[&doc].widget.widget_uid();
+        assert!(strip.reveal(&mut cx, proposal.id) == y && strip.rows[&slot].editors[&doc].widget.widget_uid() == editor,
+            "revealing an expanded proposal keeps its open editor");
         let stale = strip.rows[&slot].widget.label(&cx, ids!(stale_detail));
         assert!(stale.visible() && stale.text() == "Out of date: the circuit changed" && !detail.visible(),
             "expanding stale work shows its complete reason in the dim label");

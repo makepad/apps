@@ -34,7 +34,7 @@ requirements: {..}  the person's requirements judged on the proposed design; abs
         FieldDef { name: "label", kind: FieldKind::Text, required: true, default: "",
             help: "What the person reads in the Review strip." },
         FieldDef { name: "edits", kind: FieldKind::Splash, required: true, default: "",
-            help: "An array of JSON objects with doc (project document name) and op (create, replace or remove). For create and replace include text, the whole new document. Omit text for remove." },
+            help: r#"Pass as a JSON array of {"doc", "op", "text"} objects, never as a quoted string or Splash text: doc is the project document name, op is "create", "replace" or "remove" (include text, the whole new document, for create and replace; omit text for remove). In .req.splash use positional require(name, measure, bound) and wish(words), with board.* or case.fits for the only board."# },
     ],
     inputs: &[], risk: Risk::Preview, keys: "",
 };

@@ -396,7 +396,7 @@ pub enum HostAction {
     Done(Box<Done>),
     /// An electronics write left the model worker (landed, or kept aside over an outside change),
     /// after every status of an earlier job: the writes before it can no longer be on the bed.
-    DocsLanded { bed: u64, docs: Arc<fab_model::Docs> },
+    DocsLanded { bed: u64, docs: Arc<fab_model::Docs>, all: Arc<fab_model::Docs> },
     /// The plate with its display meshes as the view shows them (exact parts' detail, the Mesh
     /// look), and its scene: what shows changes, nothing else.
     Shown(Box<(Arc<Evaluated>, Arc<Scene>)>),
@@ -2514,7 +2514,7 @@ impl HostState {
                             }
                         }
                     }
-                    Cx::post_action(HostAction::DocsLanded { bed, docs: landed });
+                    Cx::post_action(HostAction::DocsLanded { bed, docs: landed, all: session.model.docs().clone() });
                 } else {
                     let switched = session.switched;
                     let why = format!("electronics documents for another plate (bed {bed}, now {switched}) reached the model");

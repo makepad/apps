@@ -26,11 +26,22 @@ pub fn add(text: &str, doc: &ReqDoc, name: &str, measure: &str, bound: Option<&s
     let at = after_requirements(text, doc);
     let new = insert_line(text, at, &statement);
     let (after, mistakes) = read(doc.doc, &new);
+    let old_errors = read(doc.doc, text).1;
     let added = after.requirements.iter().find(|r| r.name == name);
     if added.is_none() || !statements(text, doc, None).eq(statements(&new, &after, added.map(|r| &r.span)))
-        || mistakes.len() > read(doc.doc, text).1.len()
+        || mistakes.len() > old_errors.len()
     {
-        return Err(format!("measure: {statement} does not read as one requirement named {name:?}: check the measure and bound"));
+        let mut previous: Vec<_> = old_errors.iter().map(|e| e.message.as_str()).collect();
+        let new_error = mistakes.iter().find(|e| {
+            if let Some(i) = previous.iter().position(|&msg| msg == e.message) {
+                previous.swap_remove(i);
+                false
+            } else {
+                true
+            }
+        });
+        let why = new_error.map_or("check the measure and bound", |e| e.message.as_str());
+        return Err(format!("measure: {statement} does not read as one requirement named {name:?}: {why}"));
     }
     Ok(new)
 }

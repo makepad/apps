@@ -365,7 +365,7 @@ struct SlowDone {
 }
 
 fn slow_dir(name: &str) -> std::path::PathBuf {
-    makepad_ai_hub::home::makepad_home().join("stage-product").join("studio-api").join(name)
+    makepad_widgets::makepad_platform::home::app_state_home().join("stage-product").join("studio-api").join(name)
 }
 
 fn run_slow(client: &mut Option<AssetClient>, (ticket, job): (u64, SlowJob)) -> SlowDone {

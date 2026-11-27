@@ -9,7 +9,7 @@ use makepad_widgets_core::theme_tokens::{
     reads_on, sheet_base, Appearance, BlendCache, BlendTheme, ThemeResolver,
     LEGIBLE, READABLE,
 };
-use makepad_widgets_core::{Cx, ScriptVm};
+use makepad_widgets_core::{id, BaseTheme, Cx, LiveId, ScriptVm, ScriptVmCx};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -171,4 +171,71 @@ fn host_sheets_meet_contrast() {
         }
     }
     assert_census("host sheets (toned)", checked, &failures);
+}
+
+#[test]
+fn sheetless_install_clears_fab_toned() {
+    fn read_vm_palette(vm: &mut ScriptVm, toned: bool) -> Palette {
+        let theme = vm.module(id!(theme));
+        Palette::resolve(|key| vm.value(theme, LiveId::from_str(key)).as_color(), toned)
+    }
+
+    register_all_sheets();
+    let blend = resolved_cache().blend(&[(BlendTheme::Sheet("macos-dark"), 50.0), (BlendTheme::Sheet("omarchy"), 50.0)]).unwrap();
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.with_vm(|vm| {
+        // Only this test calls wear_host_sheet, which keeps the process-wide WORN_BY_FAB.
+        let run_fab = |vm: &mut ScriptVm| {
+            fab::theme::wear_host_sheet(vm);
+            makepad_widgets_core::theme_mod(vm);
+            desktop_style::apply_theme(vm);
+        };
+        vm.capture_errors();
+        run_fab(vm);
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "host startup errors: {errors:?}");
+        let theme = vm.module(id!(theme));
+        assert!(vm.value(theme, id!(fab_toned)).as_number().is_some(), "host startup must set fab_toned");
+        assert_eq!(Palette::read(vm), read_vm_palette(vm, true), "host startup must read the toned palette");
+        let worn = desktop_style::current(vm).expect("host sheet worn");
+
+        for (case, preset) in [("mix", None), ("light preset", Some(BaseTheme::Light)), ("dark preset", Some(BaseTheme::Dark))] {
+            if let Some(base) = preset {
+                makepad_widgets_core::set_base_theme(vm.cx_mut(), BaseTheme::Dark);
+                desktop_style::install(vm, worn.clone());
+                vm.capture_errors();
+                vm.with_reload(|vm| {
+                    makepad_widgets_core::theme_mod(vm);
+                    desktop_style::apply_theme(vm);
+                });
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "{case}: host reset errors: {errors:?}");
+                let theme = vm.module(id!(theme));
+                assert!(vm.value(theme, id!(fab_toned)).as_number().is_some(), "{case}: host reset must set fab_toned");
+
+                makepad_widgets_core::set_base_theme(vm.cx_mut(), base);
+                desktop_style::uninstall(vm);
+            } else {
+                // The theme lab's mix and the theme builder both uninstall the sheet and set a mix.
+                desktop_style::uninstall(vm);
+                makepad_widgets_core::set_theme_mix(vm.cx_mut(), Some(blend.script("fab_census_mix")));
+            }
+            vm.capture_errors();
+            vm.with_reload(run_fab);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{case}: reload errors: {errors:?}");
+            let theme = vm.module(id!(theme));
+            let marker = vm.value(theme, id!(fab_toned));
+            let sheet = desktop_style::current_name(vm);
+            assert!(marker.is_nil() || marker.is_err(), "{case}: expected fab_toned to be absent after reload, got {marker:?} with sheet {sheet:?}");
+            let plain = read_vm_palette(vm, false);
+            assert_ne!(read_vm_palette(vm, true), plain, "{case}: a leaked marker must change the palette");
+            let palette = Palette::read(vm);
+            assert_eq!(palette, plain, "{case}: expected the untoned palette");
+            if preset.is_none() {
+                assert_eq!(palette, Palette::resolve(|key| blend.color(key), false), "{case}: expected the installed mix");
+            }
+            assert!(sheet.is_none(), "{case}: host sheet was worn again: {sheet:?}");
+        }
+    });
 }

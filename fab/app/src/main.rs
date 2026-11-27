@@ -187,7 +187,7 @@ script_mod! {
                         }
                         // its own list: the chat redraws itself as it changes
                         b: View{width: Fill height: Fill new_batch: true
-                            ai_chat := AiChatPanel{width: Fill height: Fill web_research: true}
+                            ai_chat := AiChatPanel{width: Fill height: Fill}
                         }
                     }
                     // Offscreen review passes for fab.render (1x1, invisible).

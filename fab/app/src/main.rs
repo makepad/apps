@@ -3966,14 +3966,14 @@ impl App {
         self.plate.as_ref().is_some_and(|ev| ev.machine.resin_screen().is_some())
     }
 
-    /// Something shows slices: the Slice render mode, or Monitor without a slice of its job (a
-    /// job the printer runs is matched to Fab's slice).
+    /// Monitor uses the plate's live slice only when it has no saved job to show. Reading that
+    /// job's preview from disk does not change demand for the plate's slicer.
     fn slice_shown(&self) -> bool {
         if self.resin_printer() {
             return false;
         }
         if self.state.ui.in_mode(PlateMode::Monitor) {
-            return self.state.print.monitor_preview().is_none();
+            return self.state.print.follow.shown().is_none();
         }
         self.state.print.play.active
     }
@@ -5669,11 +5669,11 @@ impl MatchEvent for App {
                 }
                 let outcome = self.printing.event(&mut self.state.print, ev);
                 follow |= outcome == print::PrintOutcome::Target || !matches!(ev, print::PrintEvent::Packaged { .. } | print::PrintEvent::JobChecked { .. });
-                if outcome == print::PrintOutcome::JobRows {
+                if matches!(outcome, print::PrintOutcome::JobRows | print::PrintOutcome::JobPreview) {
                     cx.redraw_all();
-                } else if outcome == print::PrintOutcome::Target {
+                } else if matches!(outcome, print::PrintOutcome::Target | print::PrintOutcome::RestoredTarget) {
                     self.state.print.bump();
-                    if matches!(ev, print::PrintEvent::Catalog(_) | print::PrintEvent::ProfilesImported { .. }) {
+                    if outcome == print::PrintOutcome::RestoredTarget || matches!(ev, print::PrintEvent::Catalog(_) | print::PrintEvent::ProfilesImported { .. }) {
                         if let Some(host) = &mut self.host { host.print_setup(self.printing.check_setup(&self.state.print)); }
                         live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
                         self.request_reslice();

@@ -1042,7 +1042,7 @@ struct StageDrawKeys {
     /// The three slice tips and toggles and this pane's orthographic toggle.
     /// The plate's mode label, Test prints' toolbar group and its sidebar (the mode, the
     /// sidebar open in the lead pane, a part picked, the print's revision for the totals).
-    tests: Option<(Option<PlateMode>, bool, bool, bool, u64)>,
+    tests: Option<(Option<PlateMode>, bool, bool, bool, bool, u64)>,
     /// Design's Part sidebar: offered in this view, a part picked, opened, over a slice.
     part_side: Option<(bool, bool, bool, bool)>,
     /// The colours' warning mark beside View options (why they differ from the print's).
@@ -1738,7 +1738,8 @@ impl FabStage {
         // a volume over the part under the click (or picked; none, it is off); from a slice
         // another workspace shows, it goes back to Design's to make it
         let settings = MenuItem::new(live_id!(ctx_settings_here), crate::ui::code::SETTINGS_HERE).enabled_if(over_part || has);
-        let test_cube = MenuItem::new(live_id!(ctx_test_cube), "Test cube").enabled_if(over_part || has);
+        let test_cube = MenuItem::new(live_id!(ctx_test_cube), "Test cube").enabled_if(
+            state.steps.shown.is_none() && (over_part || crate::ui::test_prints::target_part(state, None).is_some()));
         // the feature under the click: a volume that follows it
         let override_feature = feature.map(|f| MenuItem::new(live_id!(ctx_override_feature), &format!("Override settings: {}", f.split_once('/').map_or(f, |(_, n)| n))));
         if state.slice_blocks_edits() {
@@ -1939,7 +1940,10 @@ pub fn apply(state: &mut AppState, action: &StageAction) {
             state.ui.invert_wheel = *on;
             crate::view_prefs::save_invert_wheel(*on);
         }
-        StageAction::PartSidebar(on) => state.ui.part_sidebar = *on,
+        StageAction::PartSidebar(on) => {
+            state.ui.part_sidebar = *on;
+            if *on { state.ui.tests_sidebar = false; }
+        }
         // (the Plate view under the pointer opens its pie: `FabStage::pie_event`)
         StageAction::ViewPie => {}
         StageAction::PaintRadius(r) => state.ui.paint_radius = r.clamp(crate::tools::paint::MIN_RADIUS, crate::tools::paint::MAX_RADIUS),
@@ -2066,13 +2070,6 @@ impl Widget for FabStage {
                 }
                 _ => {}
             }
-        }
-        // the tests sidebar's sections: their hover, and a swipe across them folding them all
-        if matches!(event, Event::MouseMove(_) | Event::MouseDown(_) | Event::MouseUp(_) | Event::MouseLeave(_) | Event::ClearHover)
-            && self.view.view(cx, ids!(model_ui.tests_side)).visible()
-        {
-            let heads = self.view.widget(cx, ids!(tests_side.tests)).borrow::<crate::ui::test_prints::FabTestSections>().map(|t| t.headers()).unwrap_or_default();
-            crate::ui::widgets::section_headers(cx, event, &heads);
         }
         if let Some(state) = scope.data.get_mut::<AppState>() {
             match event {
@@ -2393,11 +2390,17 @@ impl Widget for FabStage {
                 if !state.print.test_mode {
                     cx.action(PrintAction::TestMode(true));
                 }
+                if state.test_prints.is_empty() && !state.ui.tests_sidebar {
+                    cx.action(StageAction::TestsSidebar(true));
+                }
             } else if let Some(mode) = [PlateMode::Design, PlateMode::Mechanics, PlateMode::Monitor].into_iter().find(|m| pick.0 == live_id!(fab_plate_mode).0 ^ (*m as u64 + 1)) {
                 cx.action(ShellAction::SetPlateMode(mode));
                 // every other mode prints the whole plate
                 if state.print.test_mode {
                     cx.action(PrintAction::TestMode(false));
+                    if state.test_prints.is_empty() && state.ui.tests_sidebar {
+                        cx.action(StageAction::TestsSidebar(false));
+                    }
                 }
             }
         }
@@ -2625,7 +2628,10 @@ impl Widget for FabStage {
             // The plate's mode in its flyout (Test prints: Design with the ticked tests alone), and
             // Test prints' toolbar group and sidebar of tests
             let tests_mode = design && p.test_mode;
-            let tests_key = (plate_mode, tests_mode, state.ui.tests_sidebar && lead, active_part(state).is_some(), p.revision);
+            let show_tests_ui = design && (p.test_mode || !state.test_prints.is_empty());
+            let tests_shown = show_tests_ui && state.ui.tests_sidebar && lead;
+            let has_part = show_tests_ui && state.steps.shown.is_none() && crate::ui::test_prints::target_part(state, None).is_some();
+            let tests_key = (plate_mode, tests_mode, show_tests_ui, tests_shown, has_part, p.revision);
             if self.draw_keys.tests != Some(tests_key) {
                 self.draw_keys.tests = Some(tests_key);
                 let name = match plate_mode {
@@ -2635,10 +2641,9 @@ impl Widget for FabStage {
                     _ => "Design",
                 };
                 v.widget(cx, ids!(render_row.plate_mode.label)).set_text(cx, name);
-                v.widget(cx, ids!(render_row.tests_rule)).set_visible(cx, tests_mode);
-                v.widget(cx, ids!(render_row.tests_group)).set_visible(cx, tests_mode);
-                v.radio_button(cx, ids!(render_row.tests_toggle)).set_active(cx, tests_key.2, Animate::No);
-                let has_part = tests_key.3;
+                v.widget(cx, ids!(render_row.tests_rule)).set_visible(cx, show_tests_ui);
+                v.widget(cx, ids!(render_row.tests_group)).set_visible(cx, show_tests_ui);
+                v.radio_button(cx, ids!(render_row.tests_toggle)).set_active(cx, tests_shown, Animate::No);
                 v.widget(cx, ids!(render_row.add_test)).set_disabled(cx, !has_part);
                 v.widget(cx, ids!(tests_side.side_add)).set_disabled(cx, !has_part);
                 for tip in [ids!(render_row.add_test_tip), ids!(tests_side.side_add_tip)] {
@@ -2646,7 +2651,15 @@ impl Widget for FabStage {
                         tip.text = if has_part { crate::ui::test_prints::ADD_TIP } else { SELECT_A_PART }.to_string();
                     }
                 }
-                v.view(cx, ids!(model_ui.tests_side)).set_visible(cx, tests_mode && tests_key.2);
+                let sidebar = v.view(cx, ids!(model_ui.tests_side));
+                if sidebar.visible() && !tests_shown {
+                    // The overlay is leaving the plate. Its pending or visible tip goes with it.
+                    cx.clear_all_hovers();
+                }
+                sidebar.set_visible(cx, tests_shown);
+                let totals = crate::ui::test_prints::totals(state);
+                v.label(cx, ids!(tests_side.tests_totals)).set_visible(cx, totals.is_some());
+                v.label(cx, ids!(tests_side.tests_totals)).set_text(cx, totals.as_deref().unwrap_or(""));
             }
             // Design's Part sidebar: in the lead view of Design (not its test prints, whose tests
             // take that side) while a part is picked and the view is wide enough, left of a
@@ -2689,9 +2702,6 @@ impl Widget for FabStage {
             }
             if open {
                 Self::sync_options(cx, &self.view, self.pane, state);
-                let totals = crate::ui::test_prints::totals(state);
-                v.label(cx, ids!(tests_side.tests_totals)).set_visible(cx, totals.is_some());
-                v.label(cx, ids!(tests_side.tests_totals)).set_text(cx, totals.as_deref().unwrap_or(""));
             }
             // Filament colours' toggle and the notice beside it.
             let colours = state.view.colours;

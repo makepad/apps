@@ -2214,6 +2214,8 @@ pub struct PlateInfo {
     /// The Test prints view shows: `parts` are the ticked pieces, where they print, and these are
     /// the plate's own parts, what its lists and overrides read. Nothing under it edits.
     pub whole: Option<Arc<Vec<PlatePart>>>,
+    /// The active whole-plate object before the test pieces replaced the plate.
+    pub whole_active: Option<String>,
 }
 
 /// Plate-to-scene links used by glass classification. Rebuilt with `sync_plate_elements`,

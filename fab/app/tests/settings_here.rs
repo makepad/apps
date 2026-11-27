@@ -16,6 +16,8 @@
 //! right-click menu and the Parts tab's Add menu each put one volume over the whole block, one
 //! undo step.
 
+#[path = "common/render_mode.rs"]
+mod render_mode;
 mod common;
 
 use makepad_script::syntax::{self, Kind, Node};
@@ -332,8 +334,7 @@ fn the_overrides_rows_name_each_override_and_a_drawn_volume_edits_and_deletes_on
     frame(&app);
 
     let from = seq(&app);
-    app.locator(Selector::id("rm_slice")).wait_visible().click();
-    app.locator(Selector::id("rm_slice")).wait_checked(true);
+    render_mode::pick(&app, "Sliced");
     let first = planned(&app, from, "the first plan");
     wait(&app, "the slice's layers", || (common::slice_state(&app) == "Sliced").then_some(()));
     let plain = source(&app);
@@ -649,7 +650,7 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     app.locator(Selector::role(Role::Tab).name("Overrides")).click();
     wait(&app, "Add box on with the part picked", || add().enabled().then_some(()));
     frame(&app);
-    app.locator(Selector::id("rm_normal")).wait_visible().wait_checked(true);
+    render_mode::wait_shown(&app, "Normal");
     assert!(drawn_box(&app).is_none(), "a box is drawn with none on the plate");
 
     // In Normal, the rail's tool across the block: the view stays Normal, the box is picked
@@ -659,8 +660,8 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     app.locator(Selector::id("viewport")).wait_visible().drag_by_and_hold(160.0, 120.0);
     let drawn = wait(&app, "the drawn box in the script", || Some(source(&app)).filter(|s| s.contains("m.settings(settings1, {sparse_infill_density: \"100%\"})")));
     assert!(drawn.starts_with(&plain), "the box goes after the block's own lines:\n{drawn}");
-    assert_eq!(app.locator(Selector::id("rm_normal")).snapshot().checked(), Some(true), "the box's tool left the Normal view");
-    assert_eq!(app.locator(Selector::id("rm_slice")).snapshot().checked(), Some(false), "the box's tool went to the Sliced view");
+    assert!(render_mode::shown(&app, "Normal"), "the box's tool left the Normal view");
+    assert!(!render_mode::shown(&app, "Sliced"), "the box's tool went to the Sliced view");
     wait(&app, "the box's row, picked", || Some(override_row(&app, "Print settings box 1: Density 100 %")).filter(|r| r.2));
     wait(&app, "the picked box drawn", || drawn_box(&app));
     assert_eq!(app.locator(Selector::id("t_select")).snapshot().checked(), Some(true), "the box drawn, the tool is the Select one");

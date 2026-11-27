@@ -5,6 +5,8 @@
 //! shows before the plate the last run left on the bed is built, and a plate opened from it
 //! meanwhile goes on the bed in its place.
 
+#[path = "common/render_mode.rs"]
+mod render_mode;
 #[path = "common/wait.rs"]
 mod idle_wait;
 use idle_wait::wait_poll;
@@ -251,8 +253,7 @@ fn a_plate_switched_back_to_in_the_slice_view_is_not_sliced_again() {
         app.locator(Selector::role(Role::Window)).wait_visible();
         let from = log_mark(&app);
         open(&app, "alpha");
-        app.locator(Selector::id("rm_slice")).click();
-        app.locator(Selector::id("rm_slice")).wait_checked(true);
+        render_mode::pick(&app, "Sliced");
         let first = slice_cost_after(&app, from, 2);
         assert!(first.iter().all(|l| !l.contains("traced 0 ")), "alpha is sliced in the Slice view: {first:?}");
 

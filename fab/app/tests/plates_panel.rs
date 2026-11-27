@@ -5,6 +5,8 @@
 //! row, moves its files to the Trash. The home is seeded the way an earlier version left it (a
 //! recent list, an image-to-mesh result) with plain box-script plates, one with a picture.
 
+#[path = "common/render_mode.rs"]
+mod render_mode;
 #[path = "common/wait.rs"]
 mod idle_wait;
 use idle_wait::wait_poll;
@@ -324,8 +326,7 @@ fn the_plates_panel_lists_opens_makes_finds_renames_removes_and_trashes_plates()
 
         // The left tabs, the Slice view's among them, show whole at the column's width and with
         // the column dragged as narrow as it goes.
-        app.locator(Selector::id("rm_slice")).click();
-        app.locator(Selector::id("rm_slice")).wait_checked(true);
+        render_mode::pick(&app, "Sliced");
         app.locator(Selector::role(Role::Tab).name("Slice")).wait_visible();
         left_tabs_whole(&app, "at the column's width");
         let bar = left_bar(&app);

@@ -17,6 +17,8 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
+#[path = "common/render_mode.rs"]
+mod render_mode;
 #[path = "common/wait.rs"]
 mod idle_wait;
 #[path = "common/workspace_row.rs"]
@@ -191,11 +193,10 @@ object(block)
     // switch, has no Plate mode control of its own beside it (it once doubled the tabs).
     for ws in ["Monitor", "3D modeling"] {
         workspace_row::press(&app, ws);
-        app.locator(Selector::id("rm_slice")).wait_visible();
+        app.locator(render_mode::control()).wait_visible();
         assert_eq!(app.locator(Selector::all().name("Plate mode")).count(), 0, "the plate view's header in {ws} has no Plate mode control");
     }
-    app.locator(Selector::id("rm_slice")).click();
-    app.locator(Selector::id("rm_slice")).wait_checked(true);
+    render_mode::pick(&app, "Sliced");
     // Sliced brings the Slice panel forward beside the parts.
     app.locator(Selector::role(Role::Tab).name("Slice")).wait_visible();
     app.locator(Selector::widget_type("FabSlicePanel")).wait_visible();

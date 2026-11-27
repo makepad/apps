@@ -24,6 +24,8 @@
 //!
 //! Each step's picture is kept (`DEVHUB_KEEP`). HAL offscreen, native GPU, no window.
 
+#[path = "common/render_mode.rs"]
+mod render_mode;
 use makepad_strict_json::Value;
 use makepad_test::{run_with_config, KeyCode, Selector, TestApp, TestConfig};
 use makepad_widgets::{vec3, vec4, Vec3f};
@@ -360,8 +362,7 @@ fn an_orthographic_view_shows_and_slices_the_whole_part_close_in() {
         let sky = |g: &Grab| -> Vec<[u8; 3]> { (0..by1 + 1).map(|row| g.at(bx0.saturating_sub(8), row)).collect() };
         let normal_sky = sky(&normal);
         let outline_normal = normal.unlike(bx0, by0, bx1, by1, |row| normal_sky[row]);
-        app.locator(Selector::id("rm_slice")).wait_visible().click();
-        app.locator(Selector::id("rm_slice")).wait_checked(true);
+        render_mode::pick(&app, "Sliced");
         wait_until(&app, "the slice", || call(&app, "slice", "{}").is_ok_and(|t| whole_slice(&t)));
         let sliced = finished_grab(&app, "5-sliced-orthographic");
         let sliced_sky = sky(&sliced);

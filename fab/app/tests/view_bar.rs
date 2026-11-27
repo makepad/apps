@@ -12,6 +12,8 @@
 //! under it, framed from the front in the Feature colours (the supports green, the part's outer
 //! walls orange). Each step's picture is kept (`DEVHUB_KEEP`). HAL offscreen, native GPU.
 
+#[path = "common/render_mode.rs"]
+mod render_mode;
 use makepad_strict_json::Value;
 use makepad_test::{run_with_config, KeyCode, Role, Selector, TestApp, TestConfig};
 use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
@@ -249,7 +251,7 @@ fn the_view_bar_holds_each_modes_toggles_and_hides_the_supports_without_a_new_sl
         });
 
         // Normal: the projection alone.
-        app.locator(Selector::id("rm_normal")).wait_visible().wait_checked(true);
+        render_mode::wait_shown(&app, "Normal");
         bar_holds(&app, "Normal", false, &mut failed);
         finished_grab(&app, "1-normal", 0);
 
@@ -258,8 +260,7 @@ fn the_view_bar_holds_each_modes_toggles_and_hides_the_supports_without_a_new_sl
         app.locator(Selector::role(Role::Tab).name("Parts")).click();
         app.locator(Selector::role(Role::TreeItem).name("Mushroom")).wait_visible().click();
         view_menu(&app, "Frame Selected");
-        app.locator(Selector::id("rm_slice")).wait_visible().click();
-        app.locator(Selector::id("rm_slice")).wait_checked(true);
+        render_mode::pick(&app, "Sliced");
         app.wait_until_within(HANG, || {
             if call(&app, "slice", "{}").is_ok_and(|t| whole_slice(&t)) { None } else { Some("the slice".into()) }
         });
@@ -341,9 +342,8 @@ fn the_view_bar_holds_each_modes_toggles_and_hides_the_supports_without_a_new_sl
         }
 
         // Force, then Normal again: the projection alone.
-        for (mode, segment) in [("Force", "rm_force"), ("Normal", "rm_normal")] {
-            app.locator(Selector::id(segment)).wait_visible().click();
-            app.locator(Selector::id(segment)).wait_checked(true);
+        for mode in ["Force", "Normal"] {
+            render_mode::pick(&app, mode);
             bar_holds(&app, mode, false, &mut failed);
         }
         finished_grab(&app, "5-normal-again", 0);

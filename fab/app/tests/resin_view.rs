@@ -11,6 +11,8 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
+#[path = "common/render_mode.rs"]
+mod render_mode;
 mod common;
 #[path = "common/wait.rs"]
 mod idle_wait;
@@ -174,8 +176,7 @@ fn a_resin_printers_slice_is_layer_images_the_slider_walks() {
         let batch = format!(r#"{{"request_id":"resin-place","expected":{head:?},"edits":"place(\"block\", name: \"Block\")"}}"#);
         let head = head_of("place", &text(&call(&app, "place", &batch).expect("place")));
 
-        app.locator(Selector::id("rm_slice")).select();
-        app.locator(Selector::id("rm_slice")).wait_checked(true);
+        render_mode::pick(&app, "Sliced");
         let full = 200 * 200;
         // the top layer at first, the block whole under it: the block stands on its supports,
         // 6 mm up (5 mm over a 1 mm pad), so its 5 mm are layers 121 to 220

@@ -15,6 +15,8 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
+#[path = "common/render_mode.rs"]
+mod render_mode;
 mod common;
 #[path = "common/drawn_runs.rs"]
 mod drawn_runs;
@@ -143,8 +145,7 @@ fn follows_drags(app: TestApp, drags: &[(&str, &str, f64)]) {
         app.press_key_with_modifiers(KeyCode::KeyO, primary);
     }
     app.locator(Selector::role(Role::TreeItem).name(drags[0].0)).wait_visible();
-    app.locator(Selector::id("rm_slice")).select();
-    app.locator(Selector::id("rm_slice")).wait_checked(true);
+    render_mode::pick(&app, "Sliced");
     wait_until(&app, "the demo plate to be Sliced", || {
         collect_logs(&app, &mut startup_cursor, &mut startup);
         seen_slice(&app) == "Sliced"

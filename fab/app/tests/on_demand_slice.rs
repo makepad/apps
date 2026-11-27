@@ -14,6 +14,8 @@
 //!   slice's revision and plan as they were;
 //! - a build that fails while it slices stops the slice only until the build is over.
 
+#[path = "common/render_mode.rs"]
+mod render_mode;
 mod common;
 #[path = "common/picture.rs"]
 mod picture;
@@ -136,10 +138,8 @@ fn assert_camera(app: &TestApp, before: &Camera, step: &str) {
 
 /// The slice's state (`fab.slice`); the render mode must stay as selected (`sliced`).
 fn slice_state(app: &TestApp, sliced: bool) -> String {
-    let nodes = app.widget_snapshot().nodes();
-    for (id, selected) in [("rm_normal", !sliced), ("rm_slice", sliced)] {
-        let mode = nodes.iter().find(|n| n.visible() && n.path.ends_with(id)).expect("render mode radio");
-        assert_eq!(mode.checked(), Some(selected), "render mode: {id} must stay as selected");
+    for (mode, selected) in [("Normal", !sliced), ("Sliced", sliced)] {
+        assert_eq!(render_mode::shown(app, mode), selected, "render mode: {mode} must stay as selected");
     }
     let state = common::slice_state(app);
     assert_ne!(state, "Failed", "the slice failed");
@@ -257,7 +257,7 @@ fn slicing_is_on_demand_and_the_camera_and_the_colours_stay(app: TestApp) {
     let edits = "color(\"Orange\", rgb: #xe2672b)\nplace(\"block\", at: [175mm 160mm], color: \"Orange\")";
     let batch = format!(r#"{{"request_id":"place","expected":{head:?},"edits":{}}}"#, Value::Str(edits.to_string()).to_json());
     call(&app, "place", &batch).expect("place");
-    app.locator(Selector::id("rm_normal")).wait_checked(true);
+    render_mode::wait_shown(&app, "Normal");
     wait_until(&app, "the plate reads Off in Normal", || slice_state(&app, false) == "Off");
 
     app.locator(Selector::role(Role::Tab).name("Slicer")).select();
@@ -289,8 +289,7 @@ fn slicing_is_on_demand_and_the_camera_and_the_colours_stay(app: TestApp) {
     let normal_widgets = app.widget_snapshot();
 
     // Opening Sliced slices right away.
-    app.locator(Selector::id("rm_slice")).select();
-    app.locator(Selector::id("rm_slice")).wait_checked(true);
+    render_mode::pick(&app, "Sliced");
     assert_stays(&app, &before, "the switch to Sliced slices", true, None);
     let sliced = capture(&app);
     let sliced_widgets = app.widget_snapshot();
@@ -321,8 +320,7 @@ fn slicing_is_on_demand_and_the_camera_and_the_colours_stay(app: TestApp) {
     wait_until(&app, "the layer-height edit in Sliced to commit", || committed(&app, second));
     assert_stays(&app, &before, "a layer-height edit reslices in Sliced", true, Some(from));
 
-    app.locator(Selector::id("rm_normal")).select();
-    app.locator(Selector::id("rm_normal")).wait_checked(true);
+    render_mode::pick(&app, "Normal");
     assert_stays(&app, &before, "the switch back to Normal", false, None);
 
     // In Normal again: an edit reads Off, and Export asks for its own slice and writes it.
@@ -392,14 +390,13 @@ fn while_it_slices(app: &TestApp, what: &str, mut set_up: impl FnMut(), mut duri
     app.locator(height()).wait_visible();
     let mut landed = false;
     for (round, layer) in ["0.08", "0.1", "0.08", "0.1"].into_iter().enumerate() {
-        app.locator(Selector::id("rm_normal")).wait_checked(true);
+        render_mode::wait_shown(app, "Normal");
         app.locator(height()).set_value(layer);
         wait_until(app, "the layer height to commit", || committed(app, layer));
         // Its answer comes after the work the commit queued (the print setup's rebuild).
         call(app, "inspect", "{}").expect("inspect");
         set_up();
-        app.locator(Selector::id("rm_slice")).select();
-        app.locator(Selector::id("rm_slice")).wait_checked(true);
+        render_mode::pick(app, "Sliced");
         let mut state = String::new();
         wait_until(app, "Sliced to slice", || {
             state = slice_state(app, true);
@@ -420,7 +417,7 @@ fn while_it_slices(app: &TestApp, what: &str, mut set_up: impl FnMut(), mut duri
         if landed {
             break;
         }
-        app.locator(Selector::id("rm_normal")).select();
+        render_mode::pick(app, "Normal");
     }
     assert!(landed, "every {what} came after its slice was done: the tower's slice must be longer");
 }
@@ -495,8 +492,7 @@ fn a_zoom_never_rebuilds_or_reslices_an_exact_part(app: TestApp) {
     call(&app, "place", &batch).expect("place");
     let edges = call(&app, "edges", r#"{"object":"drum/drum"}"#).expect("edges");
     assert_eq!(edges.field("exact").and_then(|f| f.value.ident()), Some("true"), "the drum is an exact body: {edges:?}");
-    app.locator(Selector::id("rm_slice")).select();
-    app.locator(Selector::id("rm_slice")).wait_checked(true);
+    render_mode::pick(&app, "Sliced");
     wait_until(&app, "the drum to be Sliced", || slice_state(&app, true) == "Sliced");
     // Sliced shows with the toolpaths; the slice's checks go on after them, and only their end
     // serves the revision. What the zoom must leave is the slice served whole.

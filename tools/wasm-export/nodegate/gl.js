@@ -112,7 +112,7 @@ class Gl {
           host.first_draw_this_frame=true;this.waiting.delete(m.shader_id);done(1,1);
         }
         this.frame.draw_calls++;u(15,'kind');
-        fields(m,'vao_id shader_id index_width depth_write alpha_blend blend_max backface_culling');
+        fields(m,'vao_id shader_id index_width depth_write alpha_blend blend_max cull_mode');
         // each block's bytes in the repaint's uniform stream
         for(const key of ['pass_uniforms','draw_list_uniforms','draw_call_uniforms','user_uniforms','live_uniforms']) {
           const s=this.uniform_stream||Buffer.alloc(0),r=m[key];

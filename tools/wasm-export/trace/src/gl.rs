@@ -367,7 +367,7 @@ impl Gl {
         }
         self.frame.draw_calls += 1;
         self.hash.u64(15);
-        for v in [m.vao_id, m.shader_id, m.index_width as usize, m.depth_write as usize, m.alpha_blend as usize, m.blend_max as usize, m.backface_culling as usize] {
+        for v in [m.vao_id, m.shader_id, m.index_width as usize, m.depth_write as usize, m.alpha_blend as usize, m.blend_max as usize, m.cull_mode as usize] {
             self.hash.u64(v as u64);
         }
         // each block's bytes in the stream (clamped to it, as nodegate's subarray is)

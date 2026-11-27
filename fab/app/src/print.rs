@@ -387,6 +387,8 @@ pub struct Printing {
     last: Option<Arc<Sliced>>,
     /// Export the requested slice when it arrives.
     export_waits: bool,
+    /// The active file packaging attempt whose result still applies to the plate.
+    export_attempt: Option<u64>,
     /// A slice that Slice, Export or Print was waiting for went with its plate or settings (and
     /// whether an Export waited on it): [`Self::resume_asked`] asks for it again on what stands now.
     reask: Option<bool>,
@@ -496,6 +498,7 @@ impl Default for Printing {
             figures_of: None,
             last: None,
             export_waits: false,
+            export_attempt: None,
             reask: None,
             started: None,
             project_settings: Vec::new(),
@@ -1562,13 +1565,13 @@ impl Printing {
                 log!("fab slice: gen {gen} answered ({})", if result.is_ok() { "sliced" } else { "failed" });
                 self.started = None;
                 let job = self.slice_job.take();
+                self.clear_export(state);
                 match result {
                     Ok(s) => {
                         if let Some(job) = job {
                             job.done();
                         }
                         state.status = SliceStatus::Done { seconds: *seconds };
-                        state.exported = None;
                         // The colours on job tools the slice prints nothing in (paint covers them all).
                         let printed = |name: &str| state.colors.tool_of(name).is_none_or(|(t, _)| s.settled.tools.contains(&(t as usize - 1)));
                         state.unprinted = state.colors.rows.iter().filter(|r| r.used && !printed(&r.name)).map(|r| r.name.clone()).collect();
@@ -1661,6 +1664,10 @@ impl Printing {
                     return PrintOutcome::Unchanged;
                 }
                 let p = self.packaging.remove(at);
+                if matches!(p.to, PackageFor::File(_)) {
+                    if self.export_attempt != Some(*id) { return PrintOutcome::Unchanged; }
+                    self.export_attempt = None;
+                }
                 // Cancelled by the person: said when it was pressed.
                 if let PackageFor::Printer(send) = &p.to {
                     if p.stop.load(Ordering::Relaxed) || state.take_sending(&send.meta.id).is_none() {
@@ -1681,7 +1688,9 @@ impl Printing {
                     }
                 }
                 match (result, &p.to) {
-                    (Packaged::Written(path), _) => state.exported = Some(path.clone()),
+                    (Packaged::Written(path), PackageFor::File(_)) => state.export = ExportStatus::Written(path.clone()),
+                    (Packaged::Failed(why), PackageFor::File(_)) => state.export = ExportStatus::Failed(why.clone()),
+                    (Packaged::Stopped, PackageFor::File(_)) => state.export = ExportStatus::Idle,
                     (Packaged::Checked(_), PackageFor::Printer(send)) if send.queue => {
                         log!("fab print: {} queued", p.sliced.name);
                         if let Some(mut queued) = state.follow.job_of_mut(&send.meta.id) { queued.state = JobState::Queued; }
@@ -1709,7 +1718,6 @@ impl Printing {
                         state.print_blocked.set(&send.ticket.printer, Some("Stopped while it was being prepared: nothing went to the printer.".into()));
                         state.follow.jobs.remove(&send.meta.id);
                     }
-                    (Packaged::Failed(why), PackageFor::File(_)) => state.status = SliceStatus::Failed(why.clone()),
                     _ => {}
                 }
                 if let PackageFor::Printer(send) = &p.to {
@@ -2510,6 +2518,8 @@ impl Printing {
         if self.slice_gen.is_some() && self.started.is_some() {
             self.reask = Some(self.export_waits);
         }
+        self.clear_export(state);
+        if self.reask == Some(true) { state.export = ExportStatus::Exporting; }
         self.slice_gen = None;
         self.export_waits = false;
         self.live = None;
@@ -2651,9 +2661,10 @@ impl Printing {
     /// `to`: checked for the printer (then sent, [`PrintEvent::Packaged`]) or written to a file.
     /// One at a time per destination and slice. For the printer it first waits for the bends of
     /// the plate's flexing pieces (`bends`) and refuses one that can't be measured.
-    fn package(&mut self, sliced: Arc<Sliced>, to: PackageFor, bends: Vec<Arc<fab_model::mech::Mech>>) {
-        if self.packaging.iter().any(|p| p.to == to && Arc::ptr_eq(&p.sliced, &sliced)) {
-            return;
+    fn package(&mut self, sliced: Arc<Sliced>, to: PackageFor, bends: Vec<Arc<fab_model::mech::Mech>>) -> u64 {
+        if let Some(p) = self.packaging.iter().find(|p| p.to == to && Arc::ptr_eq(&p.sliced, &sliced)
+            && !(matches!(to, PackageFor::File(_)) && p.stop.load(Ordering::Relaxed))) {
+            return p.id;
         }
         let id = self.next_attempt();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2696,6 +2707,7 @@ impl Printing {
                             Err(e) => Packaged::Failed(e.clone()),
                         }
                     }
+                    PackageFor::File(_) if stopped() => Packaged::Stopped,
                     PackageFor::File(path) => match std::fs::write(&path, &package) {
                         Ok(()) => Packaged::Written(path),
                         Err(e) => Packaged::Failed(format!("{}: {e}", path.display())),
@@ -2709,6 +2721,7 @@ impl Printing {
             }
             Cx::post_action(PrintEvent::Packaged { id, result });
         });
+        id
     }
 
     /// On a quiet event only the global publication counter is read. A new entry also has an unread slot.
@@ -3299,8 +3312,7 @@ impl Printing {
             return false;
         }
         let changed = self.slice(state, plate);
-        self.export_waits = export && self.slice_gen.is_some();
-        if let Some(waiting) = &mut self.reask { *waiting |= export; }
+        if export { self.await_export(state); }
         changed
     }
 
@@ -3349,7 +3361,7 @@ impl Printing {
         // Only this editor's own slice stops: a headset's live slice (or nothing) runs on.
         let own = self.slice_gen.is_some() || self.live.is_some();
         self.invalidate(state);
-        self.reask = None;
+        if self.reask.take() == Some(true) { state.export = ExportStatus::Idle; }
         state.streamed = None;
         if own {
             crate::live_slice::cancel();
@@ -3381,24 +3393,46 @@ impl Printing {
         true
     }
 
+    fn clear_export(&mut self, state: &mut PrintState) {
+        for p in &self.packaging {
+            if matches!(p.to, PackageFor::File(_)) { p.stop.store(true, Ordering::Relaxed); }
+        }
+        self.export_attempt = None;
+        state.export = ExportStatus::Idle;
+    }
+
+    fn await_export(&mut self, state: &mut PrintState) {
+        self.export_waits = self.slice_gen.is_some();
+        if let Some(waiting) = &mut self.reask { *waiting = true; }
+        state.export = if self.export_waits || self.reask.is_some() {
+            ExportStatus::Exporting
+        } else if matches!(state.status, SliceStatus::Failed(_)) {
+            ExportStatus::Idle
+        } else {
+            ExportStatus::Failed("no printable parts on the plate".into())
+        };
+    }
+
     fn export(&mut self, state: &mut PrintState, plate: Option<&Arc<Evaluated>>) -> bool {
         if !state.can_send() {
+            self.clear_export(state);
             let changed = self.slice(state, plate);
-            self.export_waits = self.slice_gen.is_some();
-            // An export waiting for the plate writes the file once its slice is in.
-            if self.reask.is_some() {
-                self.reask = Some(true);
-            }
+            self.await_export(state);
             return changed;
         }
         let Some(last) = self.last.clone() else {
-            state.status = SliceStatus::Failed("slice the plate first: Export writes the sliced plate".into());
+            self.clear_export(state);
+            state.export = ExportStatus::Failed("slice the plate first: Export writes the sliced plate".into());
             return true;
         };
-        let path = export_path(&last.name, "gcode.3mf");
-        // Written when its package is made ([`PrintEvent::Packaged`]).
-        state.exported = None;
-        self.package(last, PackageFor::File(path), Vec::new());
+        let to = PackageFor::File(export_path(&last.name, "gcode.3mf"));
+        for p in &self.packaging {
+            if matches!(p.to, PackageFor::File(_)) && (p.to != to || !Arc::ptr_eq(&p.sliced, &last)) {
+                p.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        self.export_attempt = Some(self.package(last, to, Vec::new()));
+        state.export = ExportStatus::Exporting;
         true
     }
 }
@@ -5721,6 +5755,79 @@ mod second_family_profiles;
 mod tests {
     use super::*;
     use fab_plate::{Part, PartMesh};
+
+    #[test]
+    fn export_attempts_preserve_the_settled_slice_and_ignore_stale_completions() {
+        let mut printing = Printing::default();
+        let plate = fleet_plate(&printing);
+        let sliced = Arc::new(run_slice(1, &defaults_settings(), None, &plate.plate, &plate.machine, "cube").unwrap());
+        let mut state = PrintState::default();
+        let done = SliceStatus::Done { seconds: 0.1 };
+        state.set_preview(sliced.preview.clone());
+        state.status = done.clone();
+        assert_eq!(state.export, ExportStatus::Idle);
+        assert!(printing.export(&mut state, None));
+        assert!(matches!(state.export, ExportStatus::Failed(_)), "missing package source is an export failure");
+        assert_eq!(state.status, done);
+
+        // The matching file job is already in flight. Export adopts its id on a repeated press.
+        let path = crate::model_host::documents_dir().join("cube.gcode.3mf");
+        printing.last = Some(sliced.clone());
+        let pending = |id| Packaging { id, sliced: sliced.clone(), to: PackageFor::File(path.clone()), stop: Arc::default() };
+        for (id, result, expected) in [
+            (1, Packaged::Written(path.clone()), ExportStatus::Written(path.clone())),
+            (2, Packaged::Failed("write refused".into()), ExportStatus::Failed("write refused".into())),
+            (3, Packaged::Stopped, ExportStatus::Idle),
+        ] {
+            printing.packaging.push(pending(id));
+            assert!(printing.export(&mut state, None));
+            assert_eq!(state.export, ExportStatus::Exporting);
+            assert_eq!(printing.export_attempt, Some(id), "the same slice and path share an attempt");
+            assert_eq!(printing.event(&mut state, &PrintEvent::Packaged { id, result }), PrintOutcome::Target);
+            assert_eq!(state.export, expected);
+            assert_eq!(state.status, done);
+            assert_eq!(state.slice_state(), ("Sliced", 1.0));
+            assert!(state.can_send(), "the settled plate can be exported again");
+        }
+        for previous in [ExportStatus::Written(path.clone()), ExportStatus::Failed("write refused".into())] {
+            state.export = previous;
+            printing.invalidate(&mut state);
+            assert_eq!(state.export, ExportStatus::Idle, "edits clear the previous outcome");
+        }
+        let old = pending(4);
+        let stop = old.stop.clone();
+        printing.packaging.push(old);
+        printing.export_attempt = Some(4);
+        printing.reask = Some(true);
+        printing.invalidate(&mut state);
+        assert!(stop.load(Ordering::Relaxed), "a replaced file job gets a stop request");
+        assert_eq!(printing.export_attempt, None);
+        assert_eq!(state.export, ExportStatus::Exporting, "an export waiting for the rebuilt plate stays in progress");
+        let late = PrintEvent::Packaged { id: 4, result: Packaged::Written(path) };
+        assert_eq!(printing.event(&mut state, &late), PrintOutcome::Unchanged);
+        assert_eq!(state.export, ExportStatus::Exporting, "the superseded write cannot change the waiting export");
+    }
+
+    #[test]
+    fn export_of_an_all_excluded_plate_reports_the_refusal() {
+        let mut printing = Printing::default();
+        let mut state = PrintState::default();
+        let mut model = fab_model::FabModel::with_script("cube", "cube.cad.splash",
+            "use mod.fab.*\nobject(mod.model.box({size: [1mm 1mm 1mm]}))");
+        let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone());
+        let (compiled, plate) = model.evaluate(&mut evaluator, None).unwrap();
+        let action = fab::api::PartAction::SetPrint { objects: vec![plate.plate.parts[0].object.clone()], print: false };
+        let edits = crate::plate_edit::edits(&compiled, &plate, &action).unwrap();
+        let (_, update) = model.apply(&mut evaluator, "exclude", model.head(), &edits, None).unwrap();
+        let plate = Arc::new(update.unwrap().1);
+        assert!(plate.plate.parts.is_empty() && !plate.plate.excluded.is_empty());
+        assert!(printing.export(&mut state, Some(&plate)));
+        assert_eq!(state.export, ExportStatus::Failed("no printable parts on the plate".into()));
+        assert_eq!(state.status, SliceStatus::Idle);
+        printing.reask = Some(true);
+        assert!(printing.resume_asked(&mut state, Some(&plate)));
+        assert_eq!(state.export, ExportStatus::Failed("no printable parts on the plate".into()));
+    }
 
     /// A live slice's supports are a stage of its one bar: no job of their own on the board. The
     /// status follows the engine's progress of the live revision by the whole percent, and says

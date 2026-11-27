@@ -1081,6 +1081,38 @@ fn picked_name(names: &[String], id: LiveId) -> Option<String> {
     names.iter().find(|n| LiveId::from_str(n) == id).cloned()
 }
 
+fn first_line<'a>(s: &'a str, fallback: &'a str) -> &'a str {
+    s.lines().next().filter(|line| !line.trim().is_empty()).unwrap_or(fallback)
+}
+
+fn file_failure(why: &str) -> String {
+    format!("Export failed: {}", first_line(why, "could not write the file"))
+}
+
+/// The filament export's own status line, and whether it is a failure.
+pub fn export_line(p: &PrintState) -> Option<(String, bool)> {
+    match &p.export {
+        ExportStatus::Idle => None,
+        ExportStatus::Exporting => Some(("Exporting…".into(), false)),
+        ExportStatus::Written(path) => Some((format!("Wrote {}", path.display()), false)),
+        ExportStatus::Failed(why) => Some((file_failure(why), true)),
+    }
+}
+
+/// An active filament or resin export failure.
+pub fn export_failure(p: &PrintState) -> Option<String> {
+    if let ExportStatus::Failed(why) = &p.export {
+        return Some(file_failure(why));
+    }
+    p.resin.as_ref().filter(|r| r.export.starts_with("Export failed:"))
+        .map(|r| first_line(&r.export, "Export failed").to_owned())
+}
+
+/// The failure to show over a plate outside the Sliced view.
+pub fn stage_failure(p: &PrintState) -> Option<String> {
+    export_failure(p).or_else(|| matches!(p.status, SliceStatus::Failed(_)).then(|| slice_status(p).0))
+}
+
 /// The slice's status line and progress.
 pub fn slice_status(p: &PrintState) -> (String, Option<f32>) {
     // a resin printer's slice is its layer stack
@@ -1088,16 +1120,22 @@ pub fn slice_status(p: &PrintState) -> (String, Option<f32>) {
         return (r.status(), None);
     }
     match &p.status {
-        SliceStatus::Idle if p.preview.is_none() => ("Not sliced yet.".to_string(), None),
-        SliceStatus::Idle => (String::new(), None),
-        SliceStatus::Running { progress, stage } => (format!("{stage}…"), Some(*progress)),
+        SliceStatus::Idle => {
+            let line = export_line(p).map_or_else(|| if p.preview.is_none() { "Not sliced yet.".into() } else { String::new() }, |(t, _)| t);
+            (line, None)
+        }
+        SliceStatus::Running { progress, stage } => {
+            let prefix = if matches!(p.export, ExportStatus::Exporting) { "Exporting · " } else { "" };
+            (format!("{prefix}{stage}…"), Some(*progress))
+        }
         SliceStatus::Done { seconds } => {
             let mut t = format!("Sliced in {seconds:.1} s.");
             if p.stale {
                 t.push_str(" The plate changed since: slice again.");
             }
-            if let Some(e) = &p.exported {
-                t.push_str(&format!(" Wrote {}", e.display()));
+            if let Some((line, _)) = export_line(p) {
+                t.push(' ');
+                t.push_str(&line);
             }
             if let Some(w) = &p.fit_warning {
                 t.push_str(&format!(" {w}."));
@@ -1957,6 +1995,33 @@ impl Widget for FabPrinterPanel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn export_wording_keeps_success_quiet_and_failure_actionable() {
+        let mut p = PrintState::default();
+        assert_eq!(export_line(&p), None);
+        assert_eq!(slice_status(&p).0, "Not sliced yet.");
+        p.export = ExportStatus::Exporting;
+        assert_eq!(slice_status(&p).0, "Exporting…");
+        p.status = SliceStatus::Running { progress: 0.5, stage: "Planning".into() };
+        assert_eq!(slice_status(&p), ("Exporting · Planning…".into(), Some(0.5)));
+        p.status = SliceStatus::Done { seconds: 1.25 };
+        p.export = ExportStatus::Written("plate.gcode.3mf".into());
+        assert_eq!(export_line(&p), Some(("Wrote plate.gcode.3mf".into(), false)));
+        assert_eq!(slice_status(&p).0, "Sliced in 1.2 s. Wrote plate.gcode.3mf");
+        assert_eq!(stage_failure(&p), None);
+        p.export = ExportStatus::Failed("write refused\nmore detail".into());
+        assert_eq!(slice_status(&p).0, "Sliced in 1.2 s. Export failed: write refused");
+        assert_eq!(export_line(&p), Some(("Export failed: write refused".into(), true)));
+        assert_eq!(stage_failure(&p).as_deref(), Some("Export failed: write refused"));
+        p.export = ExportStatus::Failed(String::new());
+        assert_eq!(export_failure(&p).as_deref(), Some("Export failed: could not write the file"));
+        p.export = ExportStatus::Idle;
+        p.status = SliceStatus::Failed("bad slice".into());
+        assert_eq!(stage_failure(&p).as_deref(), Some("Slice failed: bad slice"));
+        p.resin = Some(resin::ResinShow { export: "Export failed: layer write refused\nmore detail".into(), ..Default::default() });
+        assert_eq!(stage_failure(&p).as_deref(), Some("Export failed: layer write refused"));
+    }
 
     #[test]
     fn split_printer_scopes_follow_the_surface_that_was_drawn() {

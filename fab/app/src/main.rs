@@ -6326,6 +6326,7 @@ fn exact_detail_of(c: &fab::api::Camera) -> f64 {
 
 impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
+        makepad_widgets_sheets::register();
         #[cfg(feature = "tweaker")]
         makepad_widgets_tweaker::link(vm);
         // Standalone (no window manager handing its sheet down) Fab wears its

@@ -465,7 +465,7 @@ pub fn module_graph(tree: &Tree, krate: &str, decls: &[ModDecl], keep: &[String]
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::rules::{prepare, run_rules};
+    use crate::rules::{parse_skips, prepare};
     use crate::table::Table;
 
     #[test]
@@ -491,7 +491,9 @@ pub(crate) mod tests {
             ("src/orphan.txt", "hold"), ("src/generated.rs", ""),
         ] { tree.insert(path(name), text.as_bytes().to_vec()); }
         let rules = sample_rules();
-        let mut prepared = prepare(&tree, &rules, &[]).unwrap();
+        let old = "sample old module const S includes shared.txt at line 1";
+        let skips = parse_skips(old).unwrap();
+        let mut prepared = prepare(&tree, &rules, &skips).unwrap();
         let g = &prepared.graphs[krate];
         assert_eq!(g.deleted, ["src/native.rs", "src/native/binary.rs", "src/old.rs",
             "src/old/child.rs", "src/old/fixture.bin"].map(path).into(), "only removed subtrees");
@@ -506,7 +508,8 @@ pub(crate) mod tests {
         let mut shared = tree.clone();
         shared.insert(path("src/orphan.rs"), b"#[path = \"native/binary.rs\"] mod shared; #[cfg(test)] mod child;".to_vec());
         shared.insert(path("src/orphan/child.rs"), b"fn uses_it() { fs::read(\"x\"); }".to_vec());
-        run_rules(&mut shared, &rules).unwrap();
+        let with_child = parse_skips(&format!("{old}\nsample <sample/src/orphan.rs>::child module uses_it reads a file at line 1")).unwrap();
+        prepare(&shared, &rules, &with_child).unwrap().apply_to(&mut shared, &BTreeSet::new()).unwrap();
         assert!(shared.contains_key(&path("src/native/binary.rs")), "reference in a kept orphan protects its target");
         assert!(!shared.contains_key(&path("src/orphan/child.rs")), "removed declaration in a kept orphan");
         for (file, contents, expected) in [
@@ -521,7 +524,8 @@ pub(crate) mod tests {
             let mut bad = tree.clone();
             bad.insert(path(file), contents.as_bytes().to_vec());
             let before = bad.clone();
-            let err = run_rules(&mut bad, &rules).err().expect("must refuse");
+            let err = prepare(&bad, &rules, &skips)
+                .and_then(|mut change| change.apply_to(&mut bad, &BTreeSet::new())).err().expect("must refuse");
             assert!(err.contains(expected), "{err}");
             assert_eq!(bad, before, "failed rule partially changed the tree");
         }

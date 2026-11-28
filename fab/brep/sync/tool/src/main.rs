@@ -67,17 +67,21 @@ fn sync() -> Result<(), SyncError> {
     }
     for (krate, summary) in &prepared.summaries {
         println!("S1 {krate}: {} test fns kept, {} removed", summary.kept_tests, summary.removed_tests);
-        for (kind, count) in &summary.kinds { println!("  {kind}: {count} outermost items"); }
-        let mut cost: Vec<_> = summary.collateral.iter().collect();
+        println!("{} modules removed whole", summary.whole_modules.len());
+        for (module, reason) in &summary.whole_modules { println!("  {module}: {reason}"); }
+        println!("{} test fns removed individually by denied-token kind (a fn can use several):", summary.denied_tests);
+        for (kind, count) in &summary.kinds { println!("  {kind}: {count}"); }
+        println!("{} named removals", summary.named_removals.len());
+        for site in &summary.named_removals { println!("  {site}"); }
+        let mut cost: Vec<_> = summary.losses.iter().collect();
         cost.sort_by_key(|(module, count)| (std::cmp::Reverse(**count), *module));
-        println!("{} test fns without their own denied token removed by outermost items (top 20 modules):",
-            summary.collateral.values().sum::<usize>());
-        for (module, count) in cost.into_iter().take(20) { println!("  {count} {module}"); }
+        println!("Largest losses by module (top 10):");
+        for (module, count) in cost.into_iter().take(10) { println!("  {count} {module}"); }
         println!("{} ignored tests removed", summary.ignored.len());
         for site in &summary.ignored { println!("  {site}"); }
         for site in &summary.skips { println!("  {site}"); }
         println!("{} statement-level test cfgs left verbatim", summary.statements);
-        println!("0 cross-module helper candidates; 0 denied tokens in kept test code");
+        println!("0 helper candidates; 0 stale entries; 0 denied tokens in kept src/");
         println!("{} non-test denied-token sites", summary.production_denied.len());
         for site in summary.production_denied.iter().chain(&summary.sites) { println!("  {site}"); }
     }

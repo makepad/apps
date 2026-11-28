@@ -381,6 +381,11 @@ impl<'a> Source<'a> {
         }
     }
 
+    fn module_scope(&self, i: usize) -> bool {
+        let p = self.parent[i];
+        p == ROOT || p >= 2 && self.kind(p) == T::OpenBrace && self.kind(p - 2) == T::KwMod
+    }
+
     fn semi(&self, mut i: usize, end: usize) -> Proof<usize> {
         while i < end {
             if self.kind(i) == T::Semi { return Ok(i + 1); }
@@ -389,7 +394,7 @@ impl<'a> Source<'a> {
         Err("cannot prove the terminating semicolon")
     }
 
-    fn item(&self, i: usize, limit: usize) -> Proof<Option<usize>> {
+    fn item_head(&self, i: usize) -> usize {
         let mut head = self.visibility(i);
         while matches!(self.kind(head), T::KwUnsafe | T::KwAsync) { head += 1; }
         if self.kind(head) == T::KwConst && matches!(self.kind(head + 1), T::KwFn | T::KwUnsafe) {
@@ -397,15 +402,20 @@ impl<'a> Source<'a> {
             if self.kind(head) == T::KwUnsafe { head += 1; }
         }
         if self.kind(head) == T::KwExtern {
-            head += 1;
-            if self.kind(head) == T::Str { head += 1; }
-            if self.kind(head) == T::OpenBrace { return Ok(Some(self.after(head))); }
-            if self.kind(head) == T::KwCrate { return self.semi(head, limit).map(Some); }
+            let next = head + 1 + usize::from(self.kind(head + 1) == T::Str);
+            if self.kind(next) == T::KwFn { return next; }
         }
+        head
+    }
+
+    fn item(&self, i: usize, limit: usize) -> Proof<Option<usize>> {
+        let head = self.item_head(i);
         match self.kind(head) {
+            T::KwExtern if self.kind(head + 1) == T::KwCrate => self.semi(head, limit).map(Some),
             T::KwConst if !name(self.kind(head + 1)) => Err("unrecognised const statement"),
             T::KwUse | T::KwStatic | T::KwConst | T::KwType => self.semi(head, limit).map(Some),
-            T::KwFn | T::KwMod | T::KwImpl | T::KwEnum | T::KwStruct | T::KwTrait => {
+            k if matches!(k, T::KwFn | T::KwMod | T::KwImpl | T::KwEnum | T::KwStruct | T::KwTrait | T::KwExtern)
+                || self.word(head) == "union" && name(self.kind(head + 1)) => {
                 let mut depth = 0i32;
                 let mut j = head + 1;
                 while j < limit {
@@ -430,7 +440,7 @@ impl<'a> Source<'a> {
                 if !opens(self.kind(group)) { return Err("expected a macro token tree"); }
                 let end = self.after(group);
                 if self.kind(end) == T::Semi { Ok(Some(end + 1)) }
-                else if self.kind(group) == T::OpenBrace && self.after_block(end, limit) { Ok(Some(end)) }
+                else if self.kind(group) == T::OpenBrace && (self.module_scope(i) || self.after_block(end, limit)) { Ok(Some(end)) }
                 else { Ok(None) }
             }
         }
@@ -674,13 +684,9 @@ impl<'a> Source<'a> {
                 test |= self.word(a + 1) == "test" && self.mate[a] == a + 2;
                 ignored |= self.word(a + 1) == "ignore";
             }
-            let mut keyword = self.visibility(head);
-            while matches!(self.kind(keyword), T::KwAsync | T::KwUnsafe | T::KwConst) { keyword += 1; }
+            let keyword = self.item_head(head);
             let parent = self.parent[start];
-            let module_scope = parent == ROOT || parent >= 2 && self.kind(parent) == T::OpenBrace
-                && self.kind(parent - 2) == T::KwMod;
-            let is_item = matches!(self.kind(keyword), T::KwMod | T::KwFn | T::KwUse | T::KwImpl)
-                && module_scope && self.item_boundary(start);
+            let is_item = self.module_scope(start) && self.item_boundary(start);
             let extent = if self.in_macro(i) {
                 if !cfg { continue; }
                 // A macro's grammar is opaque. Use a syntactic item if it has a
@@ -702,13 +708,7 @@ impl<'a> Source<'a> {
             if (test || ignored) && (self.kind(keyword) != T::KwFn || !test) {
                 return Err(self.error(i, "ignore/test requires a #[test] function"));
             }
-            let scope = self.scope(keyword);
-            let local = if self.kind(keyword) == T::KwUse {
-                let mut j = keyword + 1;
-                while self.kind(j + 1) == T::PathSep && self.path_name(j + 2) { j += 2; }
-                self.word(j)
-            } else { self.word(keyword + 1) };
-            scan.items.push(Item { span, path: qualify(&scope, local), cfg, test, ignored,
+            scan.items.push(Item { span, hits: 0..0, keyword, path: self.item_path(keyword), cfg, test, ignored,
                 module: self.kind(keyword) == T::KwMod, line: self.line(i) });
         }
         for (range, i, _) in &scan.contexts {
@@ -724,38 +724,93 @@ impl<'a> Source<'a> {
     }
 
 
-    // Plain free functions in a test-only module can also be named by a
-    // helper-removal rule. Retain their exact span, including visibility.
-    pub(crate) fn test_helpers(&self, scan: &mut Scan, whole_file: bool) -> Result<(), String> {
-        let mut helpers = Vec::new();
-        let starts: HashSet<_> = scan.items.iter().map(|item| item.span.start).collect();
-        let mut modules = Vec::<Range<usize>>::new();
-        for item in scan.items.iter().filter(|i| i.cfg && i.module) {
-            if modules.last().is_none_or(|r| r.end <= item.span.start) { modules.push(item.span.clone()); }
+    fn item_path(&self, keyword: usize) -> String {
+        let mut local = keyword + 1;
+        if self.kind(keyword) == T::KwUse {
+            while self.kind(local + 1) == T::PathSep && self.path_name(local + 2) { local += 2; }
+        } else if self.word(keyword) == "macro_rules" {
+            local += 1;
+        } else if let Some(end) = self.path_end(keyword).filter(|&end| self.kind(end) == T::Not) {
+            local = end - 1;
         }
-        let mut next = 0;
-        for i in 0..self.toks.len() {
-            if self.kind(i) != T::KwFn || !name(self.kind(i + 1)) || self.in_macro(i) { continue; }
-            let parent = self.parent[i];
-            if parent != ROOT && !(parent >= 2 && self.kind(parent - 2) == T::KwMod && self.kind(parent) == T::OpenBrace) { continue; }
-            let pos = self.toks[i].lo as usize;
-            while next < modules.len() && modules[next].end <= pos { next += 1; }
-            if !whole_file && !modules.get(next).is_some_and(|r| r.contains(&pos)) { continue; }
-            let mut start = i;
-            while start > 0 && matches!(self.kind(start - 1), T::KwAsync | T::KwUnsafe | T::KwConst) { start -= 1; }
-            let prev = self.before(start);
-            if prev != ROOT && prev > 0 && self.kind(prev) == T::OpenParen && self.kind(prev - 1) == T::KwPub { start = prev - 1; }
-            else if start > 0 && self.kind(start - 1) == T::KwPub { start -= 1; }
-            start = self.attr_start(start);
-            if starts.contains(&(self.toks[start].lo as usize)) { continue; }
-            let Some(end) = self.item(i, self.limit(i)).map_err(|e| self.error(i, e))? else { continue; };
-            helpers.push(Item { span: self.toks[start].lo as usize..self.end(end),
-                path: qualify(&self.scope(i), self.word(i + 1)), cfg: false, test: false, ignored: false,
-                module: false, line: self.line(i) });
+        qualify(&self.scope(keyword), self.word(local))
+    }
+
+    // Walk just the direct items in each test region. Delimiter links skip
+    // non-module bodies in one step. Inline child modules continue the same
+    // walk, and the module graph supplies roots for out-of-line children.
+    pub(crate) fn index_test_items(&self, scan: &mut Scan, test_file: bool) -> Result<(), String> {
+        let mut regions = Vec::new();
+        if test_file {
+            regions.push(0..self.toks.len() - 1);
+        } else {
+            for item in scan.items.iter().filter(|item| item.cfg && item.module) {
+                let body = item.keyword + 2;
+                if self.kind(body) == T::OpenBrace && regions.last().is_none_or(|r| r.end < body) {
+                    regions.push(body + 1..self.mate[body]);
+                }
+            }
         }
-        scan.items.extend(helpers);
-        scan.items.sort_by_key(|item| item.span.start);
+        let mut annotated = std::mem::take(&mut scan.items).into_iter().peekable();
+        for region in regions {
+            let mut i = region.start;
+            while i < region.end {
+                if matches!(self.kind(i), T::CloseBrace | T::Semi)
+                    || self.kind(i) == T::DocComment && !self.outer_doc(i) {
+                    i += 1;
+                    continue;
+                }
+                if self.kind(i) == T::Pound && self.kind(i + 1) == T::Not {
+                    i = self.after(i + 2);
+                    continue;
+                }
+                let head = self.after_attrs(i);
+                let keyword = self.item_head(head);
+                let end = self.item(head, self.limit(i)).map_err(|e| self.error(i, e))?
+                    .ok_or_else(|| self.error(i, "unrecognised direct item in a test module"))?;
+                let module = self.kind(keyword) == T::KwMod;
+                while annotated.peek().is_some_and(|a| a.keyword < keyword) {
+                    scan.items.push(annotated.next().unwrap());
+                }
+                if annotated.peek().is_some_and(|a| a.keyword == keyword) {
+                    scan.items.push(annotated.next().unwrap());
+                } else {
+                    scan.items.push(Item { span: self.toks[i].lo as usize..self.end(end), hits: 0..0,
+                        keyword, path: self.item_path(keyword), cfg: false, test: false,
+                        ignored: false, module, line: self.line(keyword) });
+                }
+                i = if module && self.kind(keyword + 2) == T::OpenBrace { keyword + 3 } else { end };
+            }
+        }
+        scan.items.extend(annotated);
+        // Both streams are in source order. A module delegates its body
+        // to its own items, so a hit is never charged up a module chain.
+        let mut first = 0;
+        for item in scan.items.iter_mut().filter(|item| !item.module) {
+            while scan.denied.get(first).is_some_and(|(p, _)| *p < item.span.start) { first += 1; }
+            let mut end = first;
+            while scan.denied.get(end).is_some_and(|(p, _)| *p < item.span.end) { end += 1; }
+            item.hits = first..end;
+        }
         Ok(())
+    }
+
+    pub(crate) fn helper_reason(&self, item: &Item, hits: &[(usize, &'static str)]) -> String {
+        let head = item.keyword;
+        let label = if self.kind(head) == T::KwUse {
+            self.src[self.toks[head].lo as usize..item.span.end].trim_end_matches(';')
+                .split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            let name = item.path.rsplit("::").next().unwrap();
+            format!("{} {name}", self.word(head))
+        };
+        let mut sites = Vec::new();
+        for &(pos, kind) in hits {
+            let line = self.lines().partition_point(|&start| start as usize <= pos);
+            let site = format!("{kind} at line {line}");
+            if sites.last() != Some(&site) { sites.push(site); }
+        }
+        format!("{label} (line {}): {}", self.line(head), sites.join(", "))
     }
 
     pub(crate) fn reference(&self, i: usize, file_module: &str) -> Vec<String> {
@@ -791,6 +846,33 @@ impl<'a> Source<'a> {
         if !anchored && parts.len() > 1 { paths.push(parts.join("::")); }
         paths
     }
+
+    // A removed use item can bind several names. Record its local names
+    // (including renames and grouped self), and the source of a glob so
+    // that a kept glob can pass a removed name on to its own callers.
+    pub(crate) fn use_names(&self, item: &Item, module: &str) -> (Vec<String>, Vec<String>) {
+        let mut names = Vec::new();
+        let mut globs = Vec::new();
+        let mut i = item.keyword + 1;
+        while self.kind(i) != T::Semi {
+            if self.kind(i) == T::Star {
+                for path in self.reference(i, module) {
+                    globs.push(path.strip_suffix("::*").unwrap_or("").to_owned());
+                }
+            } else if self.path_name(i) && self.kind(i + 1) != T::PathSep {
+                if self.kind(i + 1) == T::KwAs { i += 2; }
+                if self.kind(i) == T::KwSelfValue {
+                    if let Some(path) = self.reference(i, module).first() {
+                        if let Some(name) = path.rsplit("::").next() { names.push(name.to_owned()); }
+                    }
+                } else if self.word(i) != "_" {
+                    names.push(self.word(i).to_owned());
+                }
+            }
+            i += 1;
+        }
+        (names, globs)
+    }
 }
 
 pub(crate) fn qualify(prefix: &str, suffix: &str) -> String {
@@ -799,6 +881,8 @@ pub(crate) fn qualify(prefix: &str, suffix: &str) -> String {
 
 pub(crate) struct Item {
     pub span: Range<usize>,
+    pub hits: Range<usize>,
+    pub keyword: usize,
     pub path: String,
     pub cfg: bool,
     pub test: bool,
@@ -848,24 +932,100 @@ pub(crate) fn apply(src: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn strip_removes_outermost_test_items_that_hold_denied_tokens() {
-        let text = r###"#[cfg(test)] mod clean { use serde::{Serialize, Deserialize}; }
-#[cfg(test)] fn helper() {}
-#[cfg(test)] mod gone { mod nested { fn f() { include_str!("a"); } } }
-#[cfg(test)] fn needs_file() { fs::read_to_string("x"); }
-#[cfg(test)] use serde_json::Value;
-fn f() { #[cfg(test)] return; }
-const TEXT: &str = r#"#[cfg(test)] mod fake { serde_json }"#;"###;
-        let s = Source::parse("test.rs", text.as_bytes(), 2021).unwrap();
-        let scan = s.scan().unwrap();
-        let cuts: Vec<_> = scan.items.iter().filter(|i| !scan.hits(&i.span).is_empty()).map(|i| i.span.clone()).collect();
-        let kept = String::from_utf8(apply(text.as_bytes(), &cuts)).unwrap();
-        assert_eq!(cuts.len(), 3);
-        assert!(kept.contains("mod clean") && kept.contains("fn helper") && kept.contains("#[cfg(test)] return;"));
-        assert!(!kept.contains("mod gone") && !kept.contains("fn needs_file") && !kept.contains("use serde_json"));
+    use crate::modules::tests::sample_rules;
+    use crate::rules::{parse_skips, prepare};
+    use crate::table::{NamedRemoval, Table, Tree};
+
+    fn sample(lib: &str) -> (Table, Tree) {
+        let mut table = sample_rules();
+        table.drops.clear();
+        table.crates[0].keep.clear();
+        let tree = Tree::from([
+            ("sample/Cargo.toml".into(), b"[package]\nedition = \"2021\"".to_vec()),
+            ("sample/src/lib.rs".into(), lib.as_bytes().to_vec()),
+        ]);
+        (table, tree)
     }
 
+    #[test]
+    fn strip_removes_the_innermost_test_item_that_holds_a_denied_token() {
+        let body = r#"mod clean { use serde::{Serialize, Deserialize}; pub fn helper() {} }
+    #[test] fn first() { clean::helper(); }
+    /// Attached to the fixture test.
+    #[test] fn fixture() { include_str!("data"); }
+    #[test] fn last() { #[cfg(test)] return; }
+    mod nested { #[test] fn keep() {} #[test] fn drop_me() { serde_json::Value; } }"#;
+        let lib = format!("#[cfg(test)] mod inline {{ {body} }}\n#[cfg(test)] mod outlined;\n");
+        let free = "#[cfg(test)] fn needs_file() { fs::read_to_string(\"x\"); }\n#[cfg(test)] use serde_json::Value;";
+        let (table, mut tree) = sample(&(lib.clone() + free));
+        tree.insert("sample/src/outlined.rs".into(), body.as_bytes().to_vec());
+        tree.insert("sample/src/data".into(), b"fixture".to_vec());
+        let mut changes = prepare(&tree, &table, &[]).unwrap();
+        let summary = &changes.summaries["sample"];
+        assert_eq!((summary.kept_tests, summary.removed_tests), (6, 4));
+        assert_eq!(summary.kinds["include_str!"], 2);
+        assert_eq!(summary.kinds["serde_json"], 2);
+        let expected = body.replace("/// Attached to the fixture test.\n    #[test] fn fixture() { include_str!(\"data\"); }", "")
+            .replace("#[test] fn drop_me() { serde_json::Value; }", "");
+        changes.apply_to(&mut tree, &Default::default()).unwrap();
+        assert_eq!(tree["sample/src/outlined.rs"], expected.as_bytes());
+        assert_eq!(tree["sample/src/lib.rs"], (lib.replace(body, &expected) + "\n").as_bytes());
+    }
+
+    #[test]
+    fn strip_removes_a_module_whole_only_with_its_skip_entry() {
+        let (mut table, mut tree) = sample("#[cfg(test)] mod outer { mod imports {\nuse serde_json::Value;\n#[test] fn ok() {} } mod helpers; }");
+        tree.insert("sample/src/outer/helpers.rs".into(),
+            b"fn load() { fs::read_to_string(\"x\"); }\nmod nested { const X: bool = serde_json::FLAG; }
+macro_rules! value { () => { serde_json::Value } }\nmake_table!(flate2::Read);".to_vec());
+        let error = prepare(&tree, &table, &[]).err().unwrap();
+        assert!(error.contains("sample outer::imports module use serde_json::Value (line 2): serde_json"), "{error}");
+        assert!(error.contains("sample outer::helpers module fn load (line 1): std::fs"), "{error}");
+        assert!(error.contains("macro_rules value (line 3): serde_json") && error.contains("flate2 at line 4"), "{error}");
+        assert!(!error.contains("outer::helpers::nested module"));
+        let skips = parse_skips("sample outer::imports module use Value at line 2\nsample outer::helpers module load at line 1\nsample outer::imports::ok slow time 3 s").unwrap();
+        let mut result = prepare(&tree, &table, &skips).unwrap();
+        assert_eq!(result.summaries["sample"].whole_modules.len(), 2);
+        table.removals.push(NamedRemoval { item: "outer".into(), uses: "outer::imports".into(),
+            reason: "imports".into(), upstream: "sample".into(), expected: 1 });
+        let error = prepare(&tree, &table, &skips).err().unwrap();
+        assert!(error.contains("whole modules require a matching module entry"), "{error}");
+        table.removals.clear();
+        tree.insert("sample/src/outer/helpers.rs".into(), b"fn load() {}".to_vec());
+        let error = prepare(&tree, &table, &skips).err().unwrap();
+        assert!(error.contains("stale module outer::helpers"), "{error}");
+        result.apply_to(&mut tree, &Default::default()).unwrap();
+        assert_eq!(tree["sample/src/lib.rs"], b"#[cfg(test)] mod outer {   }");
+        assert!(!tree.contains_key("sample/src/outer/helpers.rs"));
+    }
+
+    #[test]
+    fn named_removals_fail_when_stale() {
+        let (mut table, tree) = sample("#[cfg(test)] mod m { #[test] fn denied() { flate2::read(); }
+            #[test] fn local() { denied(); } pub fn kept() {} }
+            #[cfg(test)] fn remote() { crate::m::denied(); }");
+        let error = prepare(&tree, &table, &[]).err().unwrap();
+        assert!(error.contains("m::local -> m::denied") && error.contains("remote -> m::denied"), "{error}");
+        for item in ["m::local", "remote"] {
+            table.removals.push(NamedRemoval { item: item.into(), uses: "m::denied".into(),
+                reason: "calls denied".into(), upstream: "sample".into(), expected: 1 });
+        }
+        let result = prepare(&tree, &table, &[]).unwrap();
+        assert_eq!(result.summaries["sample"].named_removals.len(), 2);
+        table.removals[0].uses = "m::kept".into();
+        let error = prepare(&tree, &table, &[]).err().unwrap();
+        assert!(error.contains("stale named removal m::local: uses m::kept"), "{error}");
+
+        let (mut table, tree) = sample("#[cfg(test)] mod m { #[test] fn denied() { flate2::read(); } }
+            #[cfg(test)] mod callers { use super::m::{denied as imported};
+                mod nested { use super::*; #[test] fn from_glob() { imported(); } } }");
+        let error = prepare(&tree, &table, &[]).err().unwrap();
+        assert!(error.contains("callers::m -> m::denied"), "{error}");
+        table.removals.push(NamedRemoval { item: "callers::m".into(), uses: "m::denied".into(),
+            reason: "imports denied".into(), upstream: "sample".into(), expected: 1 });
+        let error = prepare(&tree, &table, &[]).err().unwrap();
+        assert!(error.contains("callers::nested::from_glob -> callers::m"), "{error}");
+    }
     #[test]
     fn strip_refuses_a_denied_token_outside_an_item() {
         for (input, line) in [

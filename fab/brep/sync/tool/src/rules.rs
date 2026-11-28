@@ -12,6 +12,7 @@ pub struct Skip {
     pub krate: String,
     pub item: String,
     pub kind: String,
+    pub reason: String,
     pub line: usize,
 }
 
@@ -22,13 +23,14 @@ pub fn parse_skips(input: &str) -> Result<Vec<Skip>, String> {
         let text = text.trim();
         if text.is_empty() || text.starts_with('#') { continue; }
         let mut words = text.split_whitespace();
-        let (Some(krate), Some(item), Some(kind), Some(_reason)) =
+        let (Some(krate), Some(item), Some(kind), Some(first)) =
             (words.next(), words.next(), words.next(), words.next()) else {
             return Err(format!("skip.txt:{}: expected crate, item, kind and reason", i + 1));
         };
-        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug")
+        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module")
             || !seen.insert((krate, item)) { return Err(format!("skip.txt:{}: unknown kind or duplicate item", i + 1)); }
-        skips.push(Skip { krate: krate.into(), item: item.into(), kind: kind.into(), line: i + 1 });
+        let reason = std::iter::once(first).chain(words).collect::<Vec<_>>().join(" ");
+        skips.push(Skip { krate: krate.into(), item: item.into(), kind: kind.into(), reason, line: i + 1 });
     }
     Ok(skips)
 }
@@ -36,9 +38,12 @@ pub fn parse_skips(input: &str) -> Result<Vec<Skip>, String> {
 #[derive(Default)]
 pub struct Summary {
     pub kinds: BTreeMap<String, usize>,
+    pub denied_tests: usize,
     pub kept_tests: usize,
     pub removed_tests: usize,
-    pub collateral: BTreeMap<String, usize>,
+    pub losses: BTreeMap<String, usize>,
+    pub whole_modules: BTreeMap<String, String>,
+    pub named_removals: Vec<String>,
     pub ignored: Vec<String>,
     pub skips: Vec<String>,
     pub statements: usize,
@@ -78,6 +83,50 @@ fn contains(cuts: &[Range<usize>], pos: usize) -> bool {
 
 fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(path), |s| s.rsplit_once("::").map(|(parent, _)| parent))
+}
+
+fn parent_path(path: &str) -> &str {
+    path.rsplit_once("::").map_or("", |(p, _)| p)
+}
+
+// Keep the qualified removal that justifies each missing local name. A
+// grouped use can bind several names and nested test modules often import
+// their parent's bindings with "use super::*".
+fn removed_bindings(files: &BTreeMap<&str, File<'_>>, removed: &BTreeSet<String>,
+    graph: &Graph) -> BTreeMap<String, BTreeSet<String>>
+{
+    let mut pending: Vec<_> = removed.iter().map(|r| (r.clone(), r.clone())).collect();
+    let mut globs = BTreeMap::<String, BTreeSet<String>>::new();
+    for (&path, file) in files {
+        for item in &file.scan.items {
+            for m in &file.modules {
+                let key = qualify(m, &item.path);
+                let whole = ancestors(&key).skip(1).find(|p| removed.contains(*p));
+                if let Some(parent) = whole {
+                    pending.push((key.clone(), parent.to_owned()));
+                }
+                if file.source.kind(item.keyword) != relax_lex::lexer::T::KwUse { continue; }
+                let (names, sources) = file.source.use_names(item, m);
+                let scope = parent_path(&key);
+                let cause = whole.or_else(|| removed.contains(&key).then_some(key.as_str()));
+                if let Some(cause) = cause {
+                    for name in names { pending.push((qualify(scope, &name), cause.to_owned())); }
+                }
+                if !graph.deleted.contains(path) {
+                    for source in sources { globs.entry(source).or_default().insert(scope.to_owned()); }
+                }
+            }
+        }
+    }
+    let mut missing = BTreeMap::<String, BTreeSet<String>>::new();
+    while let Some((path, cause)) = pending.pop() {
+        if !missing.entry(path.clone()).or_default().insert(cause.clone()) { continue; }
+        if let Some(users) = globs.get(parent_path(&path)) {
+            let name = path.rsplit("::").next().unwrap();
+            for scope in users { pending.push((qualify(scope, name), cause.clone())); }
+        }
+    }
+    missing
 }
 
 fn outer_ranges(cuts: &mut Vec<Range<usize>>) -> Result<(), String> {
@@ -129,16 +178,8 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     }
     if !errors.is_empty() { return Err(format!("{} S1 refusals\n{}", errors.len(), errors.join("\n"))); }
     let mut paths = module_paths(tree, krate, &decls)?;
-    let mut subtree = BTreeMap::<String, BTreeSet<&str>>::new();
     for (&path, file) in &mut files {
         file.modules = paths.remove(path).unwrap_or_else(|| vec![format!("<{path}>")]);
-        if !file.scan.denied.is_empty() {
-            for module in &file.modules {
-                for ancestor in ancestors(module) {
-                    subtree.entry(ancestor.into()).or_default().extend(file.scan.denied.iter().map(|(_, k)| *k));
-                }
-            }
-        }
     }
     let outcome = |rule| Outcome { rule, crate_: krate.clone(), count: 0, files: Vec::new() };
     for drop in table.drops.iter().filter(|d| d.upstream == *krate) {
@@ -150,54 +191,118 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         file.cuts.extend(ranges);
         result.outcomes.push(Outcome { count, files: vec![path], ..outcome("D1") });
     }
-    let mut named = BTreeMap::new();
-    for skip in skips.iter().filter(|s| krate.rsplit('/').next() == Some(&s.krate)) {
-        named.insert(&skip.item, (format!("skip.txt:{} ({})", skip.line, skip.kind), true, 0));
-    }
-    for rule in table.removals.iter().filter(|r| r.upstream == *krate) {
-        if named.insert(&rule.item, (format!("named removal ({})", rule.reason), false, 0)).is_some() {
-            return Err(format!("duplicate named removal {}", rule.item));
-        }
-    }
-
     let mut summary = Summary::default();
-    let mut removed = BTreeSet::new();
     let cfg_modules: BTreeSet<String> = files.values().flat_map(|file| {
         file.modules.iter().flat_map(|m| file.scan.items.iter().filter(|i| i.cfg && i.module)
             .map(move |i| qualify(m, &i.path)))
     }).collect();
-    let mut reasons = BTreeMap::new();
-    let mut denied_modules = BTreeSet::new();
-    for (&path, file) in &mut files {
-        let test_file = file.modules.iter().all(|m| ancestors(m).any(|a| cfg_modules.contains(a)));
-        file.source.test_helpers(&mut file.scan, test_file)?;
-        for item in &file.scan.items {
-            let mut kinds = BTreeSet::new();
-            if item.cfg { kinds.extend(file.scan.hits(&item.span).iter().map(|(_, k)| *k)); }
-            let mut explicit = false;
-            for module in &file.modules {
-                let key = qualify(module, &item.path);
-                if item.cfg && item.module {
-                    if let Some(hits) = subtree.get(&key) { kinds.extend(hits); }
+    let in_test_module = |path: &str| ancestors(path).any(|a| cfg_modules.contains(a));
+    let crate_name = krate.rsplit('/').next().unwrap();
+    let mut whole_hits = BTreeMap::<String, Vec<String>>::new();
+    for file in files.values_mut() {
+        file.source.index_test_items(&mut file.scan, file.modules.iter().any(|m| in_test_module(m)))?;
+        for item in file.scan.items.iter().filter(|i| !i.test && !i.module) {
+            let hits = &file.scan.denied[item.hits.clone()];
+            if hits.is_empty() { continue; }
+            for m in &file.modules {
+                let parent = qualify(m, parent_path(&item.path));
+                if in_test_module(&parent) {
+                    whole_hits.entry(parent).or_default().push(file.source.helper_reason(item, hits));
                 }
-                if let Some((label, skip, count)) = named.get_mut(&key) {
-                    if !*skip || item.test {
+            }
+        }
+    }
+    // A whole parent takes its descendants with it. Their declarations
+    // are never visited by the recursive rule and need no skip entries.
+    let whole: BTreeSet<_> = whole_hits.keys().filter(|m|
+        !ancestors(m).skip(1).any(|p| whole_hits.contains_key(p))).cloned().collect();
+    let mut named = BTreeMap::new();
+    for skip in skips.iter().filter(|s| s.krate == crate_name) {
+        if skip.kind == "module" {
+            if whole.contains(&skip.item) {
+                summary.whole_modules.insert(skip.item.clone(), skip.reason.clone());
+            } else {
+                errors.push(format!("skip.txt:{}: stale module {}: expected exactly 1, found 0", skip.line, skip.item));
+            }
+        }
+        named.insert(skip.item.as_str(), (format!("skip.txt:{} ({})", skip.line, skip.kind), skip.kind.as_str(), 0));
+    }
+    for key in &whole {
+        if !summary.whole_modules.contains_key(key) {
+            errors.push(format!("S1 {key} needs whole removal; proposed skip.txt entry:\n{crate_name} {key} module {}",
+                whole_hits[key].join("; ")));
+        }
+    }
+    if !errors.is_empty() { return Err(errors.join("\n")); }
+    let rules: Vec<_> = table.removals.iter().filter(|r| r.upstream == *krate).collect();
+    for rule in &rules {
+        if named.insert(&rule.item, (rule.reason.clone(), "remove", 0)).is_some() {
+            return Err(format!("duplicate named removal {}", rule.item));
+        }
+    }
+
+    let mut removed = BTreeSet::new();
+    let mut individual = BTreeMap::new();
+    for (&path, file) in &mut files {
+        for item in &file.scan.items {
+            let hits = &file.scan.denied[item.hits.clone()];
+            let mut routes = 0;
+            let mut live_routes = 0;
+            for m in &file.modules {
+                let key = qualify(m, &item.path);
+                if item.ignored { summary.ignored.push(format!("{path}:{} {key}", item.line)); }
+                if ancestors(&key).skip(1).any(|a| whole.contains(a)) {
+                    // Per-function skip entries count their upstream match
+                    // even when the enclosing module already supplies the cut.
+                    if let Some((label, kind, count)) = named.get_mut(key.as_str()) {
+                        if item.test && !matches!(*kind, "module" | "remove") {
+                            *count += 1;
+                            summary.skips.push(format!("{label} {key}"));
+                        }
+                    }
+                    continue;
+                }
+                live_routes += 1;
+                let whole_module = item.module && whole.contains(&key);
+                let by_token = !hits.is_empty() && (item.cfg || item.test && in_test_module(&key));
+                let automatic = whole_module || by_token || item.ignored;
+                let mut cut = automatic;
+                let mut named_caller = false;
+                if let Some((label, kind, count)) = named.get_mut(key.as_str()) {
+                    let matches = match *kind {
+                        "module" => whole_module,
+                        "remove" if item.module => {
+                            return Err(format!("named removal {key}: whole modules require a matching module entry in skip.txt"));
+                        }
+                        "remove" => !automatic,
+                        _ => item.test,
+                    };
+                    if matches {
                         if file.modules.len() != 1 {
                             return Err(format!("{label}: cannot remove {key} independently in shared file {path} ({:?})", file.modules));
                         }
                         *count += 1;
-                        explicit = true;
-                        summary.skips.push(format!("{label} {key}"));
+                        cut = true;
+                        if *kind == "remove" {
+                            named_caller = true;
+                            summary.named_removals.push(format!("{key}: {label}"));
+                        } else if *kind != "module" {
+                            summary.skips.push(format!("{label} {key}"));
+                        }
                     }
                 }
-                if item.ignored { summary.ignored.push(format!("{path}:{} {key}", item.line)); }
+                if cut {
+                    routes += 1;
+                    if !named_caller { removed.insert(key); }
+                }
+                if by_token && item.test {
+                    let kinds = hits.iter().map(|(_, k)| *k).collect::<BTreeSet<_>>();
+                    individual.insert((path, item.span.start), kinds);
+                }
             }
-            if kinds.is_empty() && !explicit && !item.ignored { continue; }
-            file.cuts.push(item.span.clone());
-            for module in &file.modules { removed.insert(qualify(module, &item.path)); }
-            if !kinds.is_empty() {
-                if item.module { denied_modules.extend(file.modules.iter().map(|m| qualify(m, &item.path))); }
-                reasons.insert((path, item.span.start), kinds);
+            if routes != 0 {
+                if routes != live_routes { return Err(format!("S1 ambiguous test removal in shared file {path}: {}", item.path)); }
+                file.cuts.push(item.span.clone());
             }
         }
         outer_ranges(&mut file.cuts)?;
@@ -205,35 +310,47 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     for (item, (label, _, n)) in named {
         if n != 1 { return Err(format!("{label}: {item}: expected exactly 1, found {n}")); }
     }
+    // A named chain must end at a real removal. Two stale entries cannot
+    // justify each other, regardless of their order in the table.
+    let mut callers = BTreeMap::<&str, Vec<&str>>::new();
+    for r in &rules { callers.entry(&r.uses).or_default().push(&r.item); }
+    let mut pending: Vec<_> = removed.iter().cloned().collect();
+    while let Some(target) = pending.pop() {
+        if let Some(items) = callers.remove(target.as_str()) {
+            for item in items {
+                if removed.insert(item.to_owned()) { pending.push(item.to_owned()); }
+            }
+        }
+    }
+    for rule in rules {
+        if !removed.contains(&rule.uses) {
+            return Err(format!("stale named removal {}: uses {} which is not removed", rule.item, rule.uses));
+        }
+    }
     for d in &mut decls { d.mark(&files[d.from.as_str()].cuts); }
     let graph = inspect_graph(tree, krate, &decls, &spec.keep, table.expect.s3_each_pattern_min)?;
-    let removed_names: HashSet<_> = removed.iter().map(|s| s.rsplit("::").next().unwrap()).collect();
+    let bindings = removed_bindings(&files, &removed, &graph);
+    let removed_names: HashSet<_> = bindings.keys().map(|s| s.rsplit("::").next().unwrap()).collect();
     let mut candidates = BTreeSet::new();
     let mut strip = outcome("S1");
     for (&path, file) in &files {
         let deleted = graph.deleted.contains(path);
         let module = &file.modules[0];
-        let in_removed_file = deleted && file.modules.iter().any(|m| ancestors(m).any(|a| denied_modules.contains(a)));
-        let mut denied_spans = file.scan.items.iter().filter(|i| i.module && reasons.contains_key(&(path, i.span.start)))
-            .map(|i| i.span.clone()).collect();
-        outer_ranges(&mut denied_spans)?;
         let s = &file.source;
-        for item in &file.scan.items {
-            if !item.test { continue; }
+        for item in file.scan.items.iter().filter(|i| i.test) {
             if deleted || contains(&file.cuts, item.span.start) {
                 summary.removed_tests += 1;
-                if (in_removed_file || contains(&denied_spans, item.span.start)) && file.scan.hits(&item.span).is_empty() && !item.ignored {
-                    let group = qualify(module, item.path.rsplit_once("::").map_or("", |(p, _)| p));
-                    *summary.collateral.entry(group).or_default() += 1;
+                let group = qualify(module, parent_path(&item.path));
+                *summary.losses.entry(group).or_default() += 1;
+                if !deleted {
+                    if let Some(kinds) = individual.get(&(path, item.span.start)) {
+                        summary.denied_tests += 1;
+                        for kind in kinds { *summary.kinds.entry(kind.to_string()).or_default() += 1; }
+                    }
                 }
             } else { summary.kept_tests += 1; }
         }
         if deleted { continue; }
-        for cut in &file.cuts {
-            if let Some(kinds) = reasons.get(&(path, cut.start)) {
-                for kind in kinds { *summary.kinds.entry(kind.to_string()).or_default() += 1; }
-            }
-        }
         summary.statements += file.scan.contexts.iter().filter(|(r, _, statement)| *statement && !contains(&file.cuts, r.start)).count();
         let test_file = file.modules.iter().all(|m| ancestors(m).any(|a| cfg_modules.contains(a)));
         let mut test_ranges: Vec<_> = file.scan.items.iter().filter(|i| i.test || i.cfg).map(|i| i.span.clone())
@@ -246,7 +363,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
             let line = s.lines().partition_point(|&n| n as usize <= pos);
             let site = format!("{kind} {path}:{line}");
             if !test { summary.production_denied.push(site.clone()); }
-            if test || kind != "std::fs" { errors.push(site); }
+            errors.push(site);
         }
         for i in 0..s.toks.len() {
             if !s.kind(i).is_ident_like() || !removed_names.contains(s.text(i).trim_start_matches("r#")) { continue; }
@@ -254,12 +371,14 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
             if contains(&file.cuts, pos) { continue; }
             for m in &file.modules {
                 for target in s.reference(i, m) {
-                    if !removed.contains(&target) { continue; }
+                    let Some(causes) = bindings.get(&target) else { continue; };
                     let owner = file.scan.items.iter().rev().find(|item| item.span.contains(&pos))
                         .map(|item| qualify(m, &item.path))
                         .or_else(|| ancestors(m).find(|a| cfg_modules.contains(*a)).map(String::from))
                         .unwrap_or_else(|| format!("unclassified in {m}"));
-                    candidates.insert(format!("{path}:{} {owner} -> {target}", s.line(i)));
+                    for cause in causes {
+                        candidates.insert(format!("{path}:{} {owner} -> {cause}", s.line(i)));
+                    }
                 }
             }
         }

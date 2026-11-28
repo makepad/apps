@@ -87,282 +87,294 @@ expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
-item = "error::replaced_upstream_samples::the_generic_phrase_cause_sites_only_shrink"
+item = "error::blend::tests::the_phrase_scan_lists_exactly_the_phrase_variants"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::boolean::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::boolean::tests::the_boolean_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::curve::tests::a_stage_failure_is_a_defect_and_a_typed_cause_keeps_its_status"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::curve::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::curve::tests::the_curve_routines_build_no_bare_statuses"
-reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::curve::tests::the_curve_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
-item = "error::geom::tests::a_stage_failure_is_a_defect_and_a_typed_cause_keeps_its_status"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::geom::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
+item = "error::curve::tests::the_curve_routines_build_no_bare_statuses"
+uses = "error::bare_scan"
+reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::geom::tests::the_geom_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
+reason = "Uses removed error::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::heal::tests::the_heal_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::heal::tests::the_heal_routines_build_no_bare_statuses"
-reason = "Uses removed error::bare_scan"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::heal::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::heal::tests::the_heal_phrase_cause_sites_only_shrink"
-reason = "Uses removed error::site_scan"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::intersect::tests::a_stage_failure_is_a_defect_and_a_typed_cause_keeps_its_status"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::intersect::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::intersect::tests::the_intersect_routines_build_no_bare_statuses"
+uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::intersect::tests::the_intersect_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
+reason = "Uses removed error::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::intersect::tests::the_intersect_routines_build_no_bare_statuses"
+uses = "error::bare_scan"
+reason = "Uses removed error::bare_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::mass::tests::the_mass_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::mass::tests::the_mass_routines_build_no_bare_statuses"
+uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::mass::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::mass::tests::the_mass_phrase_cause_sites_only_shrink"
-reason = "Uses removed error::site_scan"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::nurbs::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::nurbs::tests::the_bspline_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::nurbs::tests::a_stage_failure_is_a_defect_and_a_typed_cause_keeps_its_status"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::offset::tests::a_stage_failure_is_a_defect_with_its_sites_status"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::offset::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::offset::tests::the_offset_routines_build_no_bare_statuses"
-reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::offset::tests::the_offset_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
-item = "error::phrase_sites"
-reason = "Uses removed error::bare_scan and error::site_scan"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::primitive::tests::the_primitive_phrase_cause_sites_only_shrink"
-reason = "Uses removed error::site_scan"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::primitive::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::query::tests::bare_statuses_in"
+item = "error::offset::tests::the_offset_routines_build_no_bare_statuses"
+uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
-item = "error::query::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
+item = "error::phrase_sites::library_code"
+uses = "error::bare_scan"
+reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
-item = "error::query::tests::the_query_phrase_cause_sites_only_shrink"
+item = "error::phrase_sites::site_scan"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
-item = "error::stage_sites"
+item = "error::primitive::tests::the_primitive_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
+reason = "Uses removed error::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::query::tests::bare_statuses_in"
+uses = "error::bare_scan"
+reason = "Uses removed error::bare_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::query::tests::the_query_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
+reason = "Uses removed error::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::replaced_upstream_samples::the_generic_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
+reason = "Uses removed error::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::stage_sites::site_scan"
+uses = "error::site_scan"
+reason = "Uses removed error::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::stage_sites::tests::crate_sites"
+uses = "error::site_scan"
+reason = "Uses removed error::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::stage_sites::tests::the_unreviewed_stage_failure_sites_only_shrink"
+uses = "error::site_scan"
+reason = "Uses removed error::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::surface::tests::the_surface_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::surface::tests::the_surface_routines_build_no_bare_statuses"
+uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
-item = "error::surface::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::surface::tests::the_surface_phrase_cause_sites_only_shrink"
+item = "error::sweep::tests::the_sweep_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::sweep::tests::the_sweep_routines_build_no_bare_statuses"
+uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
-item = "error::sweep::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::sweep::tests::the_sweep_phrase_cause_sites_only_shrink"
+item = "error::topology::tests::the_topology_phrase_cause_sites_only_shrink"
+uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::topology::tests::the_topology_routines_build_no_bare_statuses"
+uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
-item = "error::topology::tests::a_reviewed_defect_is_class_127_with_its_reason"
-reason = "Uses removed error::tests"
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore"
-item = "error::topology::tests::the_topology_phrase_cause_sites_only_shrink"
-reason = "Uses removed error::site_scan"
+item = "error::blend::tests::the_blend_routines_build_no_bare_statuses"
+uses = "error::query::tests::bare_statuses_in"
+reason = "Uses removed error::query::tests::bare_statuses_in"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::geom::tests::the_geom_routines_build_no_bare_statuses"
+uses = "error::query::tests::bare_statuses_in"
 reason = "Uses removed error::query::tests::bare_statuses_in"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::nurbs::tests::the_nurbs_routines_build_no_bare_statuses"
+uses = "error::query::tests::bare_statuses_in"
 reason = "Uses removed error::query::tests::bare_statuses_in"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
+item = "error::phrase_sites::BLEND"
+uses = "error::phrase_sites::site_scan"
+reason = "Uses removed error::phrase_sites::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::phrase_sites::phrase_sites"
+uses = "error::phrase_sites::site_scan"
+reason = "Uses removed error::phrase_sites::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::phrase_sites::sites_in"
+uses = "error::phrase_sites::site_scan"
+reason = "Uses removed error::phrase_sites::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::phrase_sites::tests::lines"
+uses = "error::phrase_sites::library_code"
+reason = "Uses removed error::phrase_sites::library_code"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::phrase_sites::tests::the_phrase_cause_sites_only_shrink"
+uses = "error::phrase_sites::site_scan"
+reason = "Uses removed error::phrase_sites::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
 item = "error::primitive::tests::the_primitive_routines_build_no_bare_statuses"
+uses = "error::query::tests::bare_statuses_in"
 reason = "Uses removed error::query::tests::bare_statuses_in"
 expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore"
 item = "error::query::tests::the_query_routines_build_no_bare_statuses"
+uses = "error::query::tests::bare_statuses_in"
 reason = "Uses removed error::query::tests::bare_statuses_in"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::stage_sites::STAGE"
+uses = "error::stage_sites::site_scan"
+reason = "Uses removed error::stage_sites::site_scan"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::phrase_sites::tests::a_public_wrapper_fails_the_scan"
+uses = "error::phrase_sites::tests::lines"
+reason = "Uses removed error::phrase_sites::tests::lines"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore"
+item = "error::phrase_sites::tests::the_scan_counts_sites_not_patterns_or_wrappers"
+uses = "error::phrase_sites::tests::lines"
+reason = "Uses removed error::phrase_sites::tests::lines"
 expected = 1

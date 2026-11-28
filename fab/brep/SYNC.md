@@ -18,11 +18,13 @@ denied-token check cover every Rust file under `src/`. I2 inventories the produc
 code in those same files. The build script belongs to B1. Its content hash guards
 every line, and the dry run lists its capability sites for review.
 
-S1 removes the outermost test-gated item that uses an excluded dependency, fixture,
-filesystem read or serde API. A test module includes its out-of-line descendants.
-Self-contained test modules stay. A denied token in a test-gated statement or macro
-argument stops the sync with the original location. Ignored tests and reviewed entries
-in `sync/skip.txt` leave individually. Each named removal must match exactly once.
+S1 removes a test function that uses an excluded dependency, fixture, filesystem
+read or serde API. It checks each child module the same way, including modules in
+separate files. Siblings keep their original source. If a module's own import or
+shared helper needs an excluded capability, the whole module needs an entry in
+`sync/skip.txt`. Other test-gated items with denied tokens leave individually.
+A denied token in a test-gated statement or macro argument stops the sync at the
+original location. The run also stops if a denied token survives under `src/`.
 
 S2 follows module declarations, including literal `#[path]` and inline module directories.
 A file loses its place in the tree when every route to it goes through a removed declaration.
@@ -42,11 +44,14 @@ Filesystem access also appears in I2. Any other production occurrence stops the 
 When a kept item names a removed test helper, record that caller in a `[[remove]]` entry with
 its qualified name, reason and expected count of one. Run again to find any further callers.
 
-Each line of `sync/skip.txt` names the upstream crate, qualified test function, kind and reason.
+Each line of `sync/skip.txt` names the upstream crate, qualified item, kind and reason.
+Use `module` for a whole test module and name its import or helper, source line and denied token.
 Use `slow` with the measured time and profile, `rustc` with the implicated shim or patch,
 `platform` with the affected OS or architecture, or `relax-bug` with the pin for a JIT-only
-failure. All four remove one test from the generated source. An upstream rustc failure on the
-unpatched source calls for another pin.
+failure. These four kinds and `#[ignore]` each remove one test. Every skip entry must match
+once. Each named caller removal in `rules.toml` must also give the removed test or helper
+path in `uses`. A stale entry stops the sync. An upstream rustc failure on the unpatched
+source calls for another pin.
 
 D1 drops the declared native module when the record crate is enabled. S3 keeps the build
 script's Markdown inputs. B1 checks those inputs, the script's SHA-256, the output basename

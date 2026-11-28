@@ -448,24 +448,51 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
     handle.join().unwrap().unwrap();
 }
 
-/// A shell relates the offsets round a vertex where the part is smooth all round (a rounded
-/// extrusion's corner meeting a straight top round) instead of intersecting them to find the one
-/// point they share (`offset_smooth_vertex_neighbours_related`), and builds the same body as
-/// without it: the same faces (kind, area, where), edges and vertices, and the same volume, at an
-/// ordinary wall and at one just under the top round (the deep inset, where the offsets come
-/// nearest to crossing away from that point). Its rounded corners' inner walls are exact
-/// extrusions of the offset arcs (`extrusion_offset_offsets_generator`) where they were numeric
-/// offsets, and the body is the same as with numeric ones: the same edges, vertices and face
-/// areas, the same volume to 1e-7. At the ordinary wall, keeping the Boolean's face
-/// caches also preserves the body's face names and its exact topology tolerances.
+/// Shelling a rounded extrusion open at the bottom preserves its analytic corner walls, even
+/// just below the top fillet's radius. Fresh kernels agree on the geometry, tolerances and names.
 #[test]
-fn a_shell_of_smooth_corners_builds_the_same_body_without_intersecting_them() {
+fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
             use makepad_csg_brep::kernel::Kernel;
             use makepad_csg_brep::topology::{brep::p1 as bp1, edge, face, vertex};
             use makepad_csg_brep_model::names;
             use makepad_csg_graph::{BrepOp, Plane};
+            use std::f64::consts::PI;
+
+            // Each skin has three eight-piece rings (rim, shoulder, roof), with four straight
+            // runs and four quarter arcs each. Eight seams join each consecutive pair of rings.
+            const VERTICES: usize = 2 * 3 * 8;
+            const EDGES: usize = 2 * (3 + 2) * 8;
+            const FACES: usize = 2 * (8 + 8 + 1) + 1; // walls, fillets and roof per skin, plus the rim
+            const FACE_KINDS: [(&str, usize); 4] = [
+                ("plane", 2 * (4 + 1) + 1), // four flat walls and a roof per skin, plus the annular rim
+                ("extrusion", 2 * 4),       // the four quarter-arc walls on each skin
+                ("cone", 2 * 4),            // cylindrical fillets along the four straight top edges
+                ("revolution", 2 * 4),      // a circular fillet revolved around each corner
+            ];
+
+            // For either skin the corner centres form a square of side L = 20 - 2*4. Growing
+            // that square by radius x gives area A(x) = L² + 4Lx + πx². The bottom prism is
+            // 10 - 2 = 8 high on both skins, with corner radius R = 4 outside or 4 - w inside.
+            // Each inner corner wall therefore has area (π/2)(4 - w)*8.
+            //
+            // Above the shoulder the top fillet has radius t = 2 or 2 - w. The roof has
+            // corner radius q = R - t = 2. Its footprint contributes t*A(q). Around it the
+            // four straight runs sweep a quarter disk of area D = πt²/4 over length 4L.
+            // Around the four corners that disk's centroid (4t/(3π) out from the roof edge)
+            // makes one full turn. Pappus gives 2π(q + 4t/(3π))*D for their volume.
+            // Subtract the inner solid from the outer, both measured up from the open bottom.
+            const RUN: f64 = 20.0 - 2.0 * 4.0;
+            const STRAIGHT_HEIGHT: f64 = 10.0 - 2.0;
+            fn solid_volume(inset: f64) -> f64 {
+                let (r, t) = (4.0 - inset, 2.0 - inset);
+                let q = r - t;
+                let footprint = |x: f64| RUN * RUN + 4.0 * RUN * x + PI * x * x;
+                let disk = PI * t * t / 4.0;
+                STRAIGHT_HEIGHT * footprint(r) + t * footprint(q)
+                    + disk * (4.0 * RUN + 2.0 * PI * (q + 4.0 * t / (3.0 * PI)))
+            }
 
             fn sorted_tolerances<I>(
                 b: &Body, ids: Vec<I>, tolerance: fn(&Body, I) -> makepad_csg_brep::Result<f64>,
@@ -475,18 +502,7 @@ fn a_shell_of_smooth_corners_builds_the_same_body_without_intersecting_them() {
                 bits.sort_unstable();
                 Ok(bits)
             }
-            let tolerances = |b: &Body| -> makepad_csg_brep::Result<_> {
-                Ok((
-                    sorted_tolerances(b, bp1::vertices(b, None)?, vertex::tolerance)?,
-                    sorted_tolerances(b, bp1::edges(b, None)?, edge::tolerance)?,
-                    sorted_tolerances(b, bp1::faces(b, None)?, face::p2::tolerance)?,
-                ))
-            };
             let mut setup = new_kernel();
-            let mut off = new_kernel();
-            off.fixes.offset_smooth_vertex_neighbours_related = false;
-            let mut numeric = new_kernel();
-            numeric.fixes.extrusion_offset_offsets_generator = false;
             // 20 x 20, corners r 4, 10 tall (+Y), its top edges rounded r 2
             let sketch = Sketch::new(vec![Shape::Rect { center: [0.0, 0.0], size: [20.0, 20.0], corner: 4.0, chamfer: 0.0 }]);
             let frame = makepad_csg_brep_model::profile::Frame { origin: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
@@ -513,55 +529,89 @@ fn a_shell_of_smooth_corners_builds_the_same_body_without_intersecting_them() {
                 let step = names::Step { key: [3; 32], offset: 0.0, shell: wall, blend: None };
                 names::carry(&k, shell, &mut inputs, &rounded_names, &step)
             };
-            let properties = |k: &Kernel, s: &mut Body| -> Result<(Vec<String>, usize, usize, f64), BrepError> {
-                let mut faces: Vec<String> = query::faces(k, s)?.iter().map(|f| format!("{} {:.6} [{:.6} {:.6} {:.6}]", f.kind, f.area, f.centroid[0], f.centroid[1], f.centroid[2])).collect();
-                faces.sort();
-                Ok((faces, bp1::edges(s, None)?.len(), bp1::vertices(s, None)?.len(), query::measure(k, s)?.volume))
+            struct Snapshot {
+                vertex_tol: Vec<u64>,
+                edge_tol: Vec<u64>,
+                face_tol: Vec<u64>,
+                faces: Vec<String>,
+                names: Vec<names::Names>,
+                volume: f64,
+            }
+
+            let build = |wall: f64| -> Result<Snapshot, BrepError> {
+                let mut k = new_kernel();
+                let mut shell = ops::shell(&mut k, &b, wall, &open)?;
+                let vertex_tol = sorted_tolerances(&shell, bp1::vertices(&shell, None)?, vertex::tolerance)?;
+                let edge_tol = sorted_tolerances(&shell, bp1::edges(&shell, None)?, edge::tolerance)?;
+                let face_tol = sorted_tolerances(&shell, bp1::faces(&shell, None)?, face::p2::tolerance)?;
+                assert_eq!(vertex_tol.len(), VERTICES, "{wall} mm wall vertex count");
+                assert_eq!(edge_tol.len(), EDGES, "{wall} mm wall edge count");
+
+                let faces = query::faces(&k, &mut shell)?;
+                assert_eq!(faces.len(), FACES, "{wall} mm wall face count");
+                let mut kinds = std::collections::BTreeMap::new();
+                for f in &faces {
+                    *kinds.entry(f.kind).or_insert(0) += 1;
+                }
+                assert_eq!(kinds, FACE_KINDS.into_iter().collect(), "{wall} mm wall face kinds");
+
+                let inner_radius = 4.0 - wall;
+                let corner_area = (PI / 2.0) * inner_radius * STRAIGHT_HEIGHT;
+                for sx in [-1.0, 1.0] {
+                    for sz in [-1.0, 1.0] {
+                        // The two arc centroids lie on this corner's bisector. The smaller
+                        // radius puts the inner centroid closer to the square of corner centres.
+                        let mut arcs: Vec<_> = faces.iter().filter(|f| f.kind == "extrusion"
+                            && sx * f.centroid[0] > RUN / 2.0 && sz * f.centroid[2] > RUN / 2.0).collect();
+                        arcs.sort_by(|a, b| a.centroid[0].abs().total_cmp(&b.centroid[0].abs()));
+                        let [inner, outer] = arcs.as_slice() else {
+                            panic!("{wall} mm wall, corner ({sx}, {sz}) needs two extrusions, found {}", arcs.len());
+                        };
+                        assert!((inner.area - corner_area).abs() <= 1e-6 * corner_area,
+                            "{wall} mm wall, inner corner ({sx}, {sz}) area {} mm², expected {corner_area}", inner.area);
+
+                        // At the same UV the inward offset scales the radial vector about the
+                        // corner axis by (4 - wall)/4 and preserves height. Off-centre samples
+                        // distinguish a changed arc parameterization from the right shape.
+                        let outer = shell.face(outer.id)?;
+                        let outer_surface = outer.surface.as_ref().expect("outer corner has a surface");
+                        let inner_surface = face::p2::surface(&shell, inner.id)?.expect("inner corner has a surface");
+                        let (cx, cz) = (sx * RUN / 2.0, sz * RUN / 2.0);
+                        for (u, v) in [(0.25, 0.75), (0.75, 0.25)] {
+                            let uv = outer.uv_domain.evaluate(u, v);
+                            let p = outer_surface.evaluate_point(&k, uv)?;
+                            let expected = makepad_csg_brep::math::Point3::new(
+                                cx + (p.x - cx) * inner_radius / 4.0, p.y,
+                                cz + (p.z - cz) * inner_radius / 4.0);
+                            let actual = inner_surface.evaluate_point(&k, uv)?;
+                            assert!(actual.distance(expected) <= k.tolerances.zone_tol_3d,
+                                "{wall} mm wall, corner ({sx}, {sz}) at UV {uv:?} gave {actual:?}, expected {expected:?}");
+                        }
+                    }
+                }
+
+                // Request finer quadrature than the 1e-7 relative volume assertion.
+                let (volume, _) = query::volume_area(&k, &mut shell, 1e-9)?;
+                let expected = solid_volume(0.0) - solid_volume(wall);
+                assert!((volume - expected).abs() <= 1e-7 * expected,
+                    "{wall} mm wall volume {volume} mm³, expected {expected}");
+                let mut face_strings: Vec<_> = faces.iter().map(|f| format!("{} {:.6} [{:.6} {:.6} {:.6}]",
+                    f.kind, f.area, f.centroid[0], f.centroid[1], f.centroid[2])).collect();
+                face_strings.sort();
+                let names = shell_names(&mut shell, wall)?;
+                assert!(names.iter().any(|n| !n.is_empty()), "{wall} mm wall has no named faces");
+                Ok(Snapshot { vertex_tol, edge_tol, face_tol, faces: face_strings, names, volume })
             };
-            let built = |k: &mut Kernel, wall| {
-                let mut shell = ops::shell(k, &b, wall, &open)?;
-                properties(k, &mut shell)
-            };
-            let mut on = new_kernel();
-            on.fixes.face_caches_kept_per_boolean = false;
             for wall in [1.0, 1.9] {
-                let a = built(&mut off, wall)?;
-                let mut shell = ops::shell(&mut on, &b, wall, &open)?;
-                let baseline = (wall == 1.0).then(|| tolerances(&shell)).transpose()?;
-                let c = properties(&on, &mut shell)?;
-                if let Some((vertices, edges, faces)) = baseline {
-                    let mut kept = new_kernel();
-                    kept.fixes.face_caches_kept_per_boolean = true;
-                    let mut other = ops::shell(&mut kept, &b, wall, &open)?;
-                    let (kept_vertices, kept_edges, kept_faces) = tolerances(&other)?;
-                    assert_eq!(faces.len(), kept_faces.len(), "kept face caches changed the face count");
-                    assert_eq!(edges.len(), kept_edges.len(), "kept face caches changed the edge count");
-                    assert_eq!(vertices.len(), kept_vertices.len(), "kept face caches changed the vertex count");
-                    assert_eq!(vertices, kept_vertices, "kept face caches changed vertex tolerances");
-                    assert_eq!(edges, kept_edges, "kept face caches changed edge tolerances");
-                    assert_eq!(faces, kept_faces, "kept face caches changed face tolerances");
-                    let (_, _, _, volume) = properties(&kept, &mut other)?;
-                    assert!((c.3 - volume).abs() <= 1e-9 * c.3.abs(), "kept face caches changed volume from {} to {volume}", c.3);
-                    let expected_names = shell_names(&mut shell, wall)?;
-                    assert!(expected_names.iter().any(|names| !names.is_empty()), "the baseline shell has no named faces");
-                    assert_eq!(expected_names, shell_names(&mut other, wall)?, "kept face caches changed face names");
-                }
-                assert_eq!(a.0, c.0, "a {wall} mm wall: the same faces either way");
-                assert_eq!((a.1, a.2), (c.1, c.2), "a {wall} mm wall: the same edges and vertices either way");
-                assert!(((a.3 - c.3) / a.3).abs() < 1e-9, "a {wall} mm wall: the same volume either way, {} and {}", a.3, c.3);
-                let n = built(&mut numeric, wall)?;
-                let extrusions = |faces: &[String]| faces.iter().filter(|f| f.starts_with("extrusion ")).count();
-                assert!(extrusions(&c.0) > extrusions(&n.0), "a {wall} mm wall: its inner corners exact extrusions, {} against {} numeric", extrusions(&c.0), extrusions(&n.0));
-                assert_eq!((c.0.len(), c.1, c.2), (n.0.len(), n.1, n.2), "a {wall} mm wall: the same faces, edges and vertices as with numeric corners");
-                let areas = |faces: &[String]| -> Vec<f64> {
-                    let mut a: Vec<f64> = faces.iter().map(|f| f.split(' ').nth(1).unwrap().parse().unwrap()).collect();
-                    a.sort_by(f64::total_cmp);
-                    a
-                };
-                for (x, y) in areas(&c.0).iter().zip(areas(&n.0)) {
-                    assert!((x - y).abs() <= 1e-6 * y.max(1.0), "a {wall} mm wall: the same face areas as with numeric corners, {x} and {y}");
-                }
-                assert!(((c.3 - n.3) / n.3).abs() < 1e-7, "a {wall} mm wall: the same volume as with numeric corners, {} and {}", c.3, n.3);
+                let a = build(wall)?;
+                let again = build(wall)?;
+                assert_eq!(a.vertex_tol, again.vertex_tol, "{wall} mm wall vertex tolerances differ between builds");
+                assert_eq!(a.edge_tol, again.edge_tol, "{wall} mm wall edge tolerances differ between builds");
+                assert_eq!(a.face_tol, again.face_tol, "{wall} mm wall face tolerances differ between builds");
+                assert_eq!(a.faces, again.faces, "{wall} mm wall face kinds, areas or centroids differ between builds");
+                assert_eq!(a.names, again.names, "{wall} mm wall face names differ between builds");
+                assert!((a.volume - again.volume).abs() < 1e-9 * a.volume,
+                    "{wall} mm wall volumes differ between builds, {} and {}", a.volume, again.volume);
             }
             Ok::<(), BrepError>(())
         })

@@ -54,6 +54,7 @@ pub fn new_kernel() -> Kernel {
     k.fixes.fillet_trace_reaches_rails = true;
     k.fixes.keep_exact_pcurves = true;
     k.fixes.linear_sweep_arc_is_cylinder = true;
+    k.fixes.shell_tangent_open_face_bridge = true;
     k
 }
 

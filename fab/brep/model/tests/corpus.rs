@@ -314,6 +314,7 @@ fn give_way_then_real_cancel() {
 #[test]
 fn upstream_fixes_at_the_pin() {
     use makepad_csg_brep::kernel::UpstreamFixes;
+    // The pin's nine flags plus Fab's tangent open-face bridge from patch 0003.
     assert_eq!(UpstreamFixes::NAMES, [
         "closed_smooth_pole_tangent_limit",
         "edgeuse_convexity_propagates_step_off_failure",
@@ -324,6 +325,7 @@ fn upstream_fixes_at_the_pin() {
         "fillet_trace_reaches_rails",
         "keep_exact_pcurves",
         "linear_sweep_arc_is_cylinder",
+        "shell_tangent_open_face_bridge",
     ]);
     assert!(new_kernel().fixes.flags().all(|(_, enabled)| enabled));
 }

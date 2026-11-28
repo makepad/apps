@@ -1535,6 +1535,12 @@ impl OffsetExecutive {
         offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
         offset_curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
     ) -> Result<()> {
+        let other = if kernel.fixes.shell_tangent_open_face_bridge {
+            self.shell_tangent_partner(kernel, original, edgeuse, other)?
+                .unwrap_or(other)
+        } else {
+            other
+        };
         let Some((edge, synchronized)) = self.prepare_offset_edgeuses(
             kernel,
             original,
@@ -1683,6 +1689,39 @@ impl OffsetExecutive {
     fn geometry_creator(&self) -> OffsetGeometryCreation {
         OffsetGeometryCreation::new(self.offset_distance, self.approximation_tol_3d)
             .with_tangency_tol_radians(self.tangency_tol_radians)
+    }
+
+    /// An open face maps from the opposite face use to its inset neighbour. Across
+    /// their tangent edge, pair the mapped offset with the copy on the radial mate.
+    fn shell_tangent_partner(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        edgeuse: EdgeuseId,
+        other: EdgeuseId,
+    ) -> Result<Option<EdgeuseId>> {
+        if self.extend_convex_edges || !self.inset || self.shell_faces.is_empty() {
+            return Ok(None);
+        }
+        let copied = |f: Option<FaceId>| f.is_some_and(|id| self.shell_faces.contains(&id));
+        if copied(eu::face(original, edgeuse)?) == copied(eu::face(original, other)?) {
+            return Ok(None);
+        }
+        if self.edgeuse_to_edgeuses.seconds(edgeuse).is_empty()
+            || !self.edgeuse_to_edgeuses.seconds(other).is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(mate) = eu::mate(original, other)? else {
+            return Ok(None);
+        };
+        if self.edgeuse_to_edgeuses.seconds(mate).is_empty() {
+            return Ok(None);
+        }
+        if !eu2::is_tangent_sector(kernel, original, edgeuse, self.tangency_tol_degrees(), false, true)? {
+            return Ok(None);
+        }
+        Ok(Some(mate))
     }
 
     /// Shared prefix; synchronization mutates/notifies the result exactly once.
@@ -7095,4 +7134,4 @@ mod tests {
         );
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, patch 0003.

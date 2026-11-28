@@ -158,6 +158,31 @@ bases and results against the headers, then merges the old change into the new s
 A clean refresh is staged with the install. Read each refreshed diff and run its guard test.
 Conflicting files are left under `target/solidsync/<pin>/conflicts/` for review.
 
+## Our changes since 1.0.1
+
+Before the sync, Fab kept a hand-maintained copy of solidcore 1.0.1 in the makepad repository
+(`libs/csg/csg_brep`, from 787e2c4939, which also replaced thiserror with hand-written `Error`
+impls). Sixteen commits of ours changed it after that. Their fates at pin `88c4e8eb9e`:
+
+| Commit | What it did | Fate at the pin |
+|---|---|---|
+| 7a44af894e | the first kernel hooks for the model layer (`limits.rs`, `kernel.rs`) | replaced: see 8fa39f5e1f |
+| 8fa39f5e1f | stack and cancel probes that unwind, `Kernel::renewed`, `Context::continue_marks`, `UpstreamFixes::all()` | patch 0001 is a poll observer on `CancelToken`. The stack floor lives in `fab/brep/model`. Cancellation is upstream's `CancelToken`. `ops::renewed` lives in the model. Mark continuation is retired, because a body carries no marks at the pin. Fab names its fix flags |
+| 4c353c46e8 | the geometry key counter as a compare-exchange loop | retired: upstream keeps `fetch_update` with its own reasoned `allow(deprecated)` |
+| c04b13e331 | a test audit that dropped 79 tests | retired: the sync keeps upstream's self-contained tests, cut only by the rules and `sync/skip.txt` |
+| 43153e9dfb | an ignored round-collapse test and its fixture deleted | retired, as for c04b13e331 |
+| 50f176e3c2, 94d85e211b, af5bdaa8cc | CI proof units in `ci.toml` | kept: `ci.toml` is Fab's file, outside the synced set |
+| 43f4edb181 | dead code the JIT check flagged | retired: the installed kernel checks with zero warnings, and O1 removes what the strips orphan |
+| 856bc7edd0 | a lent notify context given back on unwind | retired: cancellation no longer unwinds, and upstream restores leases on drop |
+| ae13e630f2 | one worker builds each body once, under the CPU budget | moved to `fab/brep/model`: the budget's tick runs from patch 0001's poll observer |
+| 907890bab8 | neutral examples for machine numbers in comments, and ATTRIBUTION's "References in comments" | kept: A1 appends `sync/attribution.md`, and the private scan runs on every sync |
+| 471b4360e2 | a shell closes where a round runs tangent onto its open face | patch 0003 `shell-tangent-open-face-bridge`: its guard fails without it |
+| eb4b44171a | offsets round a smooth vertex related, not intersected (WR-572) | retired: no Fab guard fails without it |
+| aec0583963 | an exact offset of a right extrusion's line or arc generator (WR-573) | retired: with `linear_sweep_arc_is_cylinder`, an extruded arc is an exact cylinder whose offset is exact |
+| 527d5981ad | a boolean's face surface caches kept across its solves (WR-574, performance) | not carried: it waits for a same-box A/B that shows a win |
+
+db12878e8b then moved the copy into this repository, beside Fab, and the sync replaced it.
+
 ## Rule table
 
 Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules.

@@ -1723,22 +1723,28 @@ struct ListReads {
     reasons: HashMap<PathBuf, (std::time::SystemTime, String)>,
 }
 
+fn read_picture(
+    pictures: &mut HashMap<PathBuf, (std::time::SystemTime, Arc<[u8]>)>,
+    path: PathBuf,
+) -> Option<Arc<[u8]>> {
+    let Ok(at) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+        pictures.remove(&path);
+        return None;
+    };
+    if let Some((_, png)) = pictures.get(&path).filter(|(seen, _)| *seen == at) {
+        return Some(png.clone());
+    }
+    let Some(png) = std::fs::read(&path).ok().filter(|png| !png.is_empty()).map(Arc::<[u8]>::from) else {
+        pictures.remove(&path);
+        return None;
+    };
+    pictures.insert(path, (at, png.clone()));
+    Some(png)
+}
+
 fn plate_list(session: &Session, reads: &mut ListReads, painting: &std::collections::HashSet<String>) -> fab::api::PlateList {
     let ListReads { pictures, reasons } = reads;
     let store = session.store.as_ref();
-    let mut picture = |path: Option<PathBuf>, in_flight: bool| -> Option<Arc<[u8]>> {
-        let path = path?;
-        if in_flight {
-            return pictures.get(&path).map(|(_, png)| png.clone());
-        }
-        let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-        if let Some((_, png)) = pictures.get(&path).filter(|(seen, _)| *seen == at) {
-            return Some(png.clone());
-        }
-        let png: Arc<[u8]> = Arc::from(std::fs::read(&path).ok().filter(|png| !png.is_empty())?);
-        pictures.insert(path, (at, png.clone()));
-        Some(png)
-    };
     let today = makepad_civil_time::local_or_utc(makepad_civil_time::now_secs()).day_number();
     let title = |key: &str| crate::demo_part::demo(key).map_or_else(|| key.to_string(), |d| d.title.to_string());
     let plates = session.plates().into_iter().map(|p| {
@@ -1752,7 +1758,24 @@ fn plate_list(session: &Session, reads: &mut ListReads, painting: &std::collecti
             .chain(unread.map(|file| unread_reason(file, reasons, session.model.env())))
             .collect();
         fab::api::PlateCard {
-        picture: picture(store.and_then(|s| s.picture_of(&p)), painting.contains(&p.id)),
+        picture: store.and_then(|s| {
+            let working = s.picture(&p.id);
+            if painting.contains(&p.id) {
+                return pictures.get(&working)
+                    .or_else(|| p.file.as_ref().and_then(|f| pictures.get(&fab_model::project::thumbnail_path(f))))
+                    .map(|(_, png)| png.clone());
+            }
+            let chosen = s.picture_of(&p);
+            if chosen.as_ref() != Some(&working) {
+                pictures.remove(&working);
+            }
+            if chosen.is_none() {
+                if let Some(file) = &p.file {
+                    pictures.remove(&fab_model::project::thumbnail_path(file));
+                }
+            }
+            chosen.and_then(|path| read_picture(pictures, path))
+        }),
         group: String::new(),
         note: match &p.origin {
             _ if !kept.is_empty() => "files kept aside".to_string(),
@@ -1783,7 +1806,14 @@ fn plate_list(session: &Session, reads: &mut ListReads, painting: &std::collecti
         file: None,
         note: String::new(),
         why: String::new(),
-        picture: picture(store.map(|s| s.demo_picture(d.key)), painting.contains(&format!("demo:{}", d.key))),
+        picture: store.and_then(|s| {
+            let path = s.demo_picture(d.key);
+            if painting.contains(&format!("demo:{}", d.key)) {
+                pictures.get(&path).map(|(_, png)| png.clone())
+            } else {
+                read_picture(pictures, path)
+            }
+        }),
     }).collect();
     let (on_bed, on_demo) = match (&session.plate, session.demo_key()) {
         (Some(id), _) => (Some(id.clone()), false),
@@ -2115,9 +2145,19 @@ impl HostState {
         if self.persist && std::time::Instant::now() >= self.retry_after {
             self.words.lock().unwrap().set(Some("the plate's working copy".to_string()), None);
             if let Some(session) = self.session.as_mut().filter(|s| s.needs_autosave()) {
-                if let Err(e) = session.autosave() {
-                    log!("fab: autosave failed: {e}");
-                    self.retry_after = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let rev_before = session.plates_rev;
+                match session.autosave() {
+                    Ok(()) => {
+                        if session.plates_rev != rev_before {
+                            if let Some(id) = session.plate.as_ref().filter(|id| self.painting.contains(*id)) {
+                                self.paint_dirty.insert(id.clone());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log!("fab: autosave failed: {e}");
+                        self.retry_after = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    }
                 }
             }
         }
@@ -3071,6 +3111,9 @@ impl HostState {
                                 }
                                 Err(e) => log!("fab: the demo's picture could not be saved: {e}"),
                             }
+                        }
+                        if let Some(id) = session.plate.as_ref().filter(|id| painting.contains(*id)) {
+                            paint_dirty.insert(id.clone());
                         }
                         session.set_thumbnail(Arc::from(png));
                     }
@@ -4583,6 +4626,43 @@ mod plate_list_tests {
         assert_eq!(kept.note, "files kept aside");
         assert!(kept.why.contains("did not read back") && kept.why.contains(&format!("kept in {}", store.dir(&b).join("kept-aside").display())), "{}", kept.why);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn in_flight_plate_keeps_cached_file_picture_when_working_picture_appears() {
+        const A: &[u8] = b"A";
+        const B: &[u8] = b"B";
+        let root = std::env::temp_dir().join(format!("fab-in-flight-picture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (fab, home) = (root.join("fab"), root.join("Documents").join("Fab"));
+        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone());
+        s.store = Some(fab_ai::plates::PlateStore::under(&fab, &home));
+        let source = format!("{}let block = m.box({{size: [10mm 10mm 10mm]}})\nobject(block)\n", fab_model::program::EMPTY);
+        s.replace_model(fab_model::FabModel::with_script("block", "block.cad.splash", &source), None).unwrap();
+        let file = s.save(None).unwrap();
+        let id = s.plate.clone().unwrap();
+        let working = s.store.as_ref().unwrap().picture(&id);
+        assert!(!working.exists(), "the saved plate starts without a working picture");
+        std::fs::write(fab_model::project::thumbnail_path(&file), A).unwrap();
+
+        let mut painting = std::collections::HashSet::new();
+        let mut reads = ListReads::default();
+        let mut picture = |painting: &std::collections::HashSet<String>| {
+            plate_list(&s, &mut reads, painting).plates.into_iter()
+                .find(|card| card.id == id).expect("the saved plate is listed").picture
+        };
+        assert_eq!(picture(&painting).as_deref(), Some(A), "the first list reads the file picture");
+        painting.insert(id.clone());
+        std::fs::write(&working, B).unwrap();
+        assert_eq!(picture(&painting).as_deref(), Some(A), "the file picture stays visible during painting");
+        painting.remove(&id);
+        assert_eq!(picture(&painting).as_deref(), Some(B), "the finished paint publishes the working picture");
+
+        std::fs::remove_file(&working).unwrap();
+        assert_eq!(picture(&painting).as_deref(), Some(A), "the file picture returns after the working picture is deleted");
+        painting.insert(id.clone());
+        assert_eq!(picture(&painting).as_deref(), Some(A), "the next paint keeps the file picture");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The plate a fresh Fab builds when nothing was on the bed (the empty model) files no script

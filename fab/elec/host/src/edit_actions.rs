@@ -544,7 +544,7 @@ pub(crate) fn check_family(kind: &CheckKind) -> &'static str {
 }
 
 /// The check's own name (`Clearance`), or a custom check's rule name.
-fn check_name(kind: &CheckKind) -> String {
+pub(crate) fn check_name(kind: &CheckKind) -> String {
     match kind {
         CheckKind::Custom(name) => name.clone(),
         kind => format!("{kind:?}"),
@@ -590,7 +590,7 @@ fn measure_text(measure: Measure) -> String {
 
 /// A finding's item in the words the edit actions take: a part by reference, a pin as R1.2, a
 /// net by name, board copper by kind and net. O(parts) for a placed part's lookup.
-fn sel_text(design: &Design, sel: &Sel) -> String {
+pub(crate) fn sel_text(design: &Design, sel: &Sel) -> String {
     let comp = |c: &CompRef| design.unit(c.board).and_then(|unit| unit.circuit.comps.get(c.comp.ix()));
     match sel {
         Sel::Block(unit, id) => design.unit(*unit).and_then(|u| u.circuit.tree.get(id.ix()))

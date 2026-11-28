@@ -296,6 +296,9 @@ fn held_proposal_declined_replaced_or_stale_applies_nothing() {
     let probe = design.unit_by_name("probe").unwrap();
     let shared = fill.task.unit;
     assert_eq!(view.boards.len(), 2, "both candidate boards publish fills");
+    let pending = &view.checks.as_ref().unwrap().pending_labels;
+    assert!(pending.iter().any(|s| s == "DRC (probe)") && pending.iter().any(|s| s == "DRC (shared)"),
+        "both units awaiting whole-board checks must be named in Review");
     for unit in &design.units {
         let zone = unit.board.as_ref().unwrap().zones[0].id;
         let board = view.boards.iter().find(|b| b.unit == unit.id).unwrap();
@@ -349,6 +352,111 @@ fn held_proposal_declined_replaced_or_stale_applies_nothing() {
     assert_eq!(docs.text(circuit.doc).unwrap().as_ref(), other, "stale accept keeps the person's circuit");
     assert!(docs.sources().find("brief.req.splash").is_none(), "stale accept does not create the other document");
     assert_eq!(engine.log().entries.len(), 1, "only the person's edit entered history");
+}
+
+#[test]
+fn draft_schematic_rejects_a_part_only_in_the_import_library() {
+    let (mut engine, mail) = proposal_fixture();
+    let doc = engine.docs().unwrap().view().texts.iter().find(|d| d.name == "load.blocks.splash").unwrap();
+    let text = doc.text.replace(r#"e.r(o.r, p.top, p.gnd, {package: "0402"})"#, r#"e.part("cached_regulator", {pins: {VIN: p.top GND: p.gnd}})"#);
+    mail.push(Cmd::Propose { slot: "schematic".into(), label: "Schematic".into(),
+        set: vec![DocSet::Replace { name: doc.name.clone(), base_rev: doc.rev, text: text.into() }],
+        by: fab_elec_host::ProposalAuthor::Local(By::Ai { turn: 1, call: 1 }), ticket: Ticket(1) });
+    let sent = step(&mut engine, &mail);
+    let [job] = sent.evals.as_slice() else { panic!("the proposed build must reach verification") };
+    mail.result(job.run());
+    let result = step(&mut engine, &mail);
+    let [(_, Outcome::Refused(r))] = result.outcomes.as_slice() else { panic!("a build using an undefined part must be refused") };
+    assert!(r.text.contains("no part named cached_regulator is defined in this project")
+        && r.text.contains("only in the local import library is not in this project yet"),
+        "the schematic refusal must identify the part and explain its availability: {}", r.text);
+}
+
+#[test]
+fn schematic_proposal_exposes_erc_findings_and_allows_accept_with_findings() {
+    use fab_elec_circuit::CheckKind::{PowerNotDriven, SinglePinNet};
+    let (mut engine, mail) = planned_regulator();
+    let before = texts(&engine);
+    let row = propose_regulator(&mut engine, &mail, false);
+    let checks = row.checks.as_ref().unwrap();
+    for kind in [PowerNotDriven, SinglePinNet] {
+        assert!(checks.findings.iter().any(|f| f.kind == kind && f.family == "erc" && f.unit == "device"
+            && f.items == "GND" && f.message.contains("GND") && f.fix.is_some()),
+            "{kind:?} must name the candidate rail and carry its explanation and fix");
+    }
+    assert!(checks.findings.windows(2).all(|pair| pair[0].severity >= pair[1].severity), "the most severe findings must come first");
+    assert!(checks.pending_labels.is_empty(), "a mirrored board with settled checks must not report outstanding DRC");
+    assert!(row.requirements.as_ref().unwrap().failures.iter().any(|(n, _)| n == "ERC clean"), "the undriven regulator must fail ERC clean");
+    mail.push(decision(row.id, row.shown, true));
+    let accepted = step(&mut engine, &mail);
+    assert!(accepted.rejected.is_empty() && engine.log().entries.len() == 1 && Arc::ptr_eq(engine.design(), row.design.as_ref().unwrap()),
+        "Accept with findings must install exactly the shown candidate as one undo step");
+    mail.push(Cmd::Undo);
+    let undo = step(&mut engine, &mail);
+    run(&mut engine, &mail, undo);
+    assert_eq!(texts(&engine), before, "one undo must restore the planned architecture");
+}
+
+fn planned_regulator() -> (Engine, Mailbox) {
+    let mut src = fab_elec_lang::Sources::new();
+    src.add("device.req.splash", r#"require("ERC clean", checks(@erc).errors, {max: 0})"#).unwrap();
+    src.add("device.blocks.splash", r#"let e = mod.elec
+let supply = e.block({name: "Supply" planned: true ports: {vin: e.port(@power_in) gnd: e.port(@ground)}})"#).unwrap();
+    src.add("device.ckt.splash", r#"use mod.project.*
+let e = mod.elec
+let va = e.net({name: "VA" kind: @power})
+let gnd = e.net({name: "GND" kind: @ground})
+let reg = supply({vin: va gnd: gnd})"#).unwrap();
+    let (design, docs) = Docs::load(src, fab_elec_lang::std_libs());
+    (Engine::new_held(design, Arc::default(), Arc::default(), Arc::default(), "device".into()).with_docs(docs), Mailbox::default())
+}
+
+fn propose_regulator(engine: &mut Engine, mail: &Mailbox, supplied: bool) -> Arc<fab_elec_host::ProposalView> {
+    let doc = engine.docs().unwrap().view().texts.iter().find(|d| d.name == "device.blocks.splash").unwrap();
+    let flags = if supplied { "let vin = e.part(mod.std.power_flag(), {pins: [p.vin]}); let g = e.part(mod.std.power_flag(), {pins: [p.gnd]});" } else { "" };
+    let text = format!(r#"let e = mod.elec
+let supply = e.block({{name: "Supply" ports: {{vin: e.port(@power_in) gnd: e.port(@ground)}} build: fn(p, o) {{
+    {flags}
+    let u = e.part(mod.std.ldo_3v3(), {{pins: {{VIN: p.vin EN: p.vin GND: p.gnd}} nc: [@VOUT @NC]}})
+}}}})"#);
+    mail.push(Cmd::Propose { slot: "schematic".into(), label: "Schematic".into(),
+        set: vec![DocSet::Replace { name: doc.name.clone(), base_rev: doc.rev, text: text.into() }],
+        by: fab_elec_host::ProposalAuthor::Local(By::Ai { turn: 1, call: 1 }), ticket: Ticket(1) });
+    let sent = step(engine, mail);
+    let verified = run(engine, mail, sent);
+    let row = engine.snapshot().proposals[0].clone();
+    assert!(matches!(&verified.outcomes[..], [(_, Outcome::Proposed { id, .. })] if *id == row.id)
+        && row.state == fab_elec_host::ProposalState::Ready, "the filled block must be Ready for the person's decision");
+    row
+}
+
+#[test]
+fn schematic_proposal_repropose_in_same_slot_clears_erc_and_passes_req() {
+    let (mut engine, mail) = planned_regulator();
+    let first = propose_regulator(&mut engine, &mail, false);
+    let circuit = engine.docs().unwrap().view().texts.iter().find(|d| d.name == "device.ckt.splash").unwrap();
+    mail.push(change_doc(&engine, &circuit.name, circuit.text.replace("\"VA\"", "\"VBAT\"")));
+    let rename = step(&mut engine, &mail);
+    run(&mut engine, &mail, rename);
+    let rechecked = engine.snapshot().proposals[0].clone();
+    let checks = rechecked.checks.as_ref().unwrap();
+    assert!(rechecked.id == first.id && checks.counts == first.checks.as_ref().unwrap().counts && rechecked.requirements == first.requirements,
+        "renaming only the undriven rail must preserve identity, counts and requirement verdicts");
+    assert!(checks.findings.iter().any(|f| f.items == "VBAT") && rechecked.shown == first.shown + 1,
+        "changed finding details alone must advance the shown revision");
+    let before = texts(&engine);
+    let history = engine.log().entries.len();
+    let fixed = propose_regulator(&mut engine, &mail, true);
+    assert_ne!(fixed.id, first.id, "replacing the schematic slot must give it a fresh proposal identity");
+    assert!(!fixed.checks.as_ref().unwrap().findings.iter().any(|f| f.family == "erc" && f.severity == fab_elec_core::Severity::Error),
+        "both flagged supplies must clear the candidate's ERC errors");
+    assert_eq!(fixed.requirements.as_ref().unwrap().pass, 1, "the repaired schematic must pass ERC clean");
+    mail.push(decision(rechecked.id, rechecked.shown, true));
+    let stale = step(&mut engine, &mail);
+    assert!(matches!(&stale.outcomes[..], [(_, Outcome::Refused(r))] if r.text.contains("ended")),
+        "Accept bound to the earlier proposal identity and revision must be refused as ended");
+    assert!(engine.log().entries.len() == history && texts(&engine) == before && engine.snapshot().proposals[0].id == fixed.id,
+        "the stale press must leave the documents, history and replacement untouched");
 }
 
 #[test]

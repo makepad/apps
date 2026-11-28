@@ -55,7 +55,7 @@ use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, StitchPress};
 use fab_elec_view::req_list::{AddRefused, ReqAction, ReqDraft, ReqForm};
-use crate::req_draft::{Draft, StageSpec, ARCH_STAGE, PARTS_STAGE, REQ_STAGE};
+use crate::req_draft::{Draft, StageSpec, ARCH_STAGE, PARTS_STAGE, REQ_STAGE, SCHEMATIC_STAGE};
 use fab_elec_view::snapshot::ReqSummary;
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -1203,7 +1203,7 @@ fn step_set(args: &[(String, String)], docs: Option<&fab_elec_view::DocsView>) -
 }
 
 /// The Review strip's bounded line diff, counted per document on the read pool.
-fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], checks: Option<&ProposalChecks>, requirements: Option<&ReqSummary>)
+fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], checks: Option<&ProposalChecks>, requirements: Option<&ReqSummary>, findings_from: usize)
     -> Vec<(&'static str, fab_ai::out::S)> {
     use fab_ai::out;
     use makepad_git::diff::{diff_lines_bounded, DiffOp};
@@ -1226,16 +1226,30 @@ fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], check
         out::obj(vec![("doc", out::s(&doc.name)), ("added", out::int(added)), ("removed", out::int(removed))])
     }));
     let checks = out::opt(checks.map(|checks| {
-        let counts = out::arr(checks.counts.iter().map(|((kind, severity), count)| {
-            let kind = match kind { fab_elec_circuit::CheckKind::Custom(name) => name.clone(), k => format!("{k:?}") };
-            let severity = match severity {
-                fab_elec_core::Severity::Error => "error",
-                fab_elec_core::Severity::Warning => "warning",
-                fab_elec_core::Severity::Info => "info",
-            };
-            out::obj(vec![("kind", out::s(kind)), ("severity", out::s(severity)), ("count", out::int(*count))])
+        let severity = |level| match level {
+            fab_elec_core::Severity::Error => "error",
+            fab_elec_core::Severity::Warning => "warning",
+            fab_elec_core::Severity::Info => "info",
+        };
+        let kind_name = |kind: &fab_elec_circuit::CheckKind| match kind {
+            fab_elec_circuit::CheckKind::Custom(name) => name.clone(), k => format!("{k:?}"),
+        };
+        let counts = out::arr(checks.counts.iter().map(|((kind, level), count)| {
+            out::obj(vec![("kind", out::s(kind_name(kind))), ("severity", out::s(severity(*level))), ("count", out::int(*count))])
         }));
-        out::obj(vec![("counts", counts), ("pending", out::flag(checks.pending))])
+        let total = checks.findings.len();
+        let start = findings_from.min(total);
+        let end = start.saturating_add(EDIT_FINDINGS).min(total);
+        let findings = out::arr(checks.findings[start..end].iter().map(|f| {
+            let mut fields = vec![("unit", out::s(&f.unit)), ("family", out::s(f.family)), ("severity", out::s(severity(f.severity))),
+                ("kind", out::s(kind_name(&f.kind))), ("message", out::s(&f.message)), ("items", out::s(&f.items))];
+            if let Some(fix) = &f.fix { fields.push(("fix", out::s(fix))); }
+            out::line(out::obj(fields))
+        }));
+        let mut fields = vec![("counts", counts), ("pending", out::flag(checks.pending)), ("findings", findings), ("total", out::int(total))];
+        if end < total { fields.push(("next", out::int(end))); }
+        if !checks.pending_labels.is_empty() { fields.push(("pending_labels", out::arr(checks.pending_labels.iter().map(out::s)))); }
+        out::obj(fields)
     }));
     let mut fields = vec![("id", out::int(id)), ("shown", out::int(shown)), ("state", out::s(state)), ("docs", docs), ("checks", checks)];
     if let Some(req) = requirements {
@@ -1249,7 +1263,7 @@ fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], check
     fields
 }
 
-fn listed_proposal(p: &ProposalView) -> fab_ai::out::S {
+fn listed_proposal(p: &ProposalView, findings_from: usize) -> fab_ai::out::S {
     use fab_ai::out;
     let state = match &p.state {
         ProposalState::Unchecked => "unchecked".into(),
@@ -1266,7 +1280,7 @@ fn listed_proposal(p: &ProposalView) -> fab_ai::out::S {
         ProposalAuthor::Local(By::Disk) => out::obj(vec![("kind", out::s("disk"))]),
         ProposalAuthor::Peer { label } => out::obj(vec![("kind", out::s("peer")), ("label", out::s(label.as_ref()))]),
     };
-    let mut fields = proposal_fields(p.id.0, p.shown, &state, &p.docs, p.checks.as_deref(), p.requirements.as_deref());
+    let mut fields = proposal_fields(p.id.0, p.shown, &state, &p.docs, p.checks.as_deref(), p.requirements.as_deref(), findings_from);
     fields.extend([("slot", out::s(p.slot.as_ref())), ("label", out::s(p.label.as_ref())), ("author", author)]);
     out::obj(fields)
 }
@@ -2327,9 +2341,13 @@ impl ElecHost {
                     _ => {}
                 }
             }
-            if actions.iter().any(|a| matches!(a.downcast_ref::<fab_elec_view::explorer::tools::StripAction>(),
-                Some(fab_elec_view::explorer::tools::StripAction::DraftArchitecture))) {
-                self.request_draft(&ARCH_STAGE);
+            use fab_elec_view::explorer::tools::StripAction;
+            for action in actions.iter().filter_map(|a| a.downcast_ref::<StripAction>()) {
+                match action {
+                    StripAction::DraftArchitecture => self.request_draft(&ARCH_STAGE),
+                    StripAction::DraftSchematic => self.request_draft(&SCHEMATIC_STAGE),
+                    _ => {}
+                }
             }
             use fab_elec_view::library::LibraryAction;
             for action in actions.iter().filter_map(|a| a.downcast_ref::<LibraryAction>()) {
@@ -3637,7 +3655,9 @@ impl ElecHost {
                 let proposals = snap.proposals.clone();
                 self.pool_read(cx, held.call, move || {
                     use fab_ai::out;
-                    Ok(out::text(&out::obj(vec![("proposals", out::arr(proposals.iter().map(|p| listed_proposal(p))))])))
+                    let from = held.args.iter().find(|(k, _)| k == "findings_from").map_or(0, |(_, v)|
+                        v.trim().replace('_', "").parse::<usize>().unwrap_or(usize::MAX));
+                    Ok(out::text(&out::obj(vec![("proposals", out::arr(proposals.iter().map(|p| listed_proposal(p, from))))])))
                 });
                 continue;
             }
@@ -4149,7 +4169,7 @@ impl ElecHost {
                 Ok(Outcome::Proposed { id, shown, checks, requirements }) => {
                     self.pool_read(cx, call, move || {
                         let docs = proposed_docs.ok_or("the proposal's documents were not published")?;
-                        Ok(fab_ai::out::text(&fab_ai::out::obj(proposal_fields(id.0, shown, "ready", &docs, checks.as_deref(), requirements.as_deref()))))
+                        Ok(fab_ai::out::text(&fab_ai::out::obj(proposal_fields(id.0, shown, "ready", &docs, checks.as_deref(), requirements.as_deref(), 0))))
                     });
                 }
                 Ok(Outcome::Declined { id }) => self.answer(call, Ok(format!("{{state: @declined id: {}}}", id.0))),
@@ -7442,8 +7462,10 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         let root = journal::test_dir();
         let dir = root.join("journal");
         let circuit = "probe.ckt.splash";
-        let before = "use mod.elec.*\nlet e = mod.elec\nlet gnd = e.net({name: \"GND\" kind: @ground})\n";
-        let docs = Arc::new([(circuit.into(), Arc::from(before))].into_iter().collect());
+        let ports = (0..=EDIT_FINDINGS).map(|i| format!("io{i}: e.port(@in)")).collect::<Vec<_>>().join(" ");
+        let before = format!("use mod.elec.*\nlet e = mod.elec\nlet gnd = e.net({{name: \"GND\" kind: @ground}})\n\
+            let header = e.block({{name: \"Header\" planned: true ports: {{{ports}}}}})\nlet connector = header({{}})\n");
+        let docs = Arc::new([(circuit.into(), Arc::from(before.as_str()))].into_iter().collect());
         let plate = Plate::testing(&dir, "probe.fab.splash", &docs);
         let mut host = ElecHost::open(&mut cx, Some(plate.clone()), 1, None, docs, Arc::default(), Arc::default(), Arc::default());
         idle(&mut host, &mut cx, "load the circuit");
@@ -7495,9 +7517,19 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
             "the two-layer board meets the layer limit while print time remains unjudged");
         assert_verdict(&ready, &verdict);
 
-        host.run_action(&mut cx, step_actions::LIST.name, vec![], ai(2), Some(2));
+        let first_page = field(reported, "findings").items().unwrap();
+        let next = field(reported, "next").number().unwrap() as usize;
+        let expected_messages: Vec<_> = checks.findings.iter().map(|f| f.message.clone()).collect();
+        assert_eq!((first_page.len(), next, field(reported, "total").number()), (EDIT_FINDINGS, EDIT_FINDINGS, Some((EDIT_FINDINGS + 1) as f64)),
+            "propose must return the first 40 findings, the true total and the next offset");
+        host.run_action(&mut cx, step_actions::LIST.name, vec![("findings_from".into(), next.to_string())], ai(2), Some(2));
         let list = answer(&mut host, &mut cx, 2, true);
         let [row] = field(&list, "proposals").items().unwrap() else { panic!("the list has the one pending proposal") };
+        let last = field(row, "checks");
+        let tail = field(last, "findings").items().unwrap();
+        assert!(last.field("next").is_none() && field(last, "total").number() == field(reported, "total").number()
+            && first_page.iter().chain(tail).map(|f| field(f, "message").string().unwrap()).eq(expected_messages.iter().map(String::as_str)),
+            "following next must deliver every strip finding exactly once and end pagination");
         assert!(field(row, "id").number() == Some(id.0 as f64) && field(row, "state").string() == Some("ready")
             && field(row, "slot").string() == Some("schematic") && field(row, "label").string() == Some("Probe stage")
             && field(field(row, "author"), "kind").string() == Some("ai")

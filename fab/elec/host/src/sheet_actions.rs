@@ -93,6 +93,7 @@ targets: [{..}]  one per planned block in path order without block, role or find
   entries: [{..}]  up to five per block by default, or eight for a single target
     name: text
     lib: text
+    in_project: bool  whether the part can be placed in this project
     kind: text
     tier: choice project|pinned|used|imported|std|library
     approved: bool
@@ -413,9 +414,9 @@ pub fn library_list(catalog: Option<&Catalog>, args: &Args) -> Result<String, Di
     Ok(out)
 }
 
-fn shortlist_row(out: &mut String, row: ShortlistEntry, entry: &CatalogEntry) {
+fn shortlist_row(out: &mut String, row: ShortlistEntry, entry: &CatalogEntry, in_project: bool) {
     let pins = entry.pins.iter().map(|p| quote(&format!("{}:{}", p.name, pin_kind(p.kind)))).collect::<Vec<_>>();
-    write!(out, "{{name: {} lib: {} kind: {} tier: {} approved: {} footprint: {} pins: [{}]",
+    write!(out, "{{name: {} lib: {} in_project: {in_project} kind: {} tier: {} approved: {} footprint: {} pins: [{}]",
         quote(&row.name), quote(&row.lib), quote(entry.part.as_ref().unwrap().kind.name()), quote(row.tier.name()),
         row.approved, quote(row.footprint.as_deref().unwrap_or("")), pins.join(" ")).unwrap();
     if let Some(lc) = row.lifecycle { write!(out, " lifecycle: {}", quote(lc.name())).unwrap(); }
@@ -475,9 +476,11 @@ pub fn parts_shortlist(design: &Design, catalog: &Catalog, imported: &[CatalogEn
     }
     let limit = arg(args, "limit").map(|s| s.trim().replace('_', "").parse::<usize>().expect("checked integer"))
         .unwrap_or(if grouped { 5 } else { 8 });
-    let project: BTreeSet<_> = catalog.entries.iter().filter(|e| e.lib.is_empty()).map(|e| e.name.as_str()).collect();
-    let entries: Vec<_> = catalog.entries.iter().chain(imported.iter().filter(|e| !project.contains(e.name.as_str())))
-        .filter(|e| e.part.is_some()).collect();
+    // Until imported definitions can join a project, only its evaluated catalog is placeable.
+    let project: BTreeSet<_> = catalog.entries.iter().filter(|e| e.lib.is_empty() || e.lib == "imported").map(|e| e.name.as_str()).collect();
+    let mut entries: Vec<_> = catalog.entries.iter().filter(|e| e.part.is_some()).collect();
+    let in_project = entries.len();
+    entries.extend(imported.iter().filter(|e| e.part.is_some() && !project.contains(e.name.as_str())));
     let extras: Vec<Vec<String>> = entries.iter().map(|e| e.pins.iter().map(|p| p.name.clone())
         .chain(e.defaults.iter().map(|(_, value)| value.clone())).collect()).collect();
     let candidates: Vec<_> = entries.iter().zip(&extras).map(|(e, tokens)| Candidate {
@@ -499,7 +502,8 @@ pub fn parts_shortlist(design: &Design, catalog: &Catalog, imported: &[CatalogEn
         out.push_str("entries: [");
         for row in rank_candidates(&candidates, ctx, prices, &query) {
             let entry = entries[row.index];
-            shortlist_row(&mut out, row, entry);
+            let placeable = row.index < in_project;
+            shortlist_row(&mut out, row, entry, placeable);
         }
         out.push_str("]} ");
     };
@@ -791,6 +795,17 @@ let regulator = e.block({name: "Supply" role: "3.3V LDO" planned: true ports: {o
             && g.matches(r#"kind: "regulator""#).count() == 5), "kind alone must filter every entry of both groups: {filtered}");
         assert_eq!(read(&[("limit", "1")]).matches("{name: ").count(), 2, "an explicit limit applies per block");
         assert_eq!(read(&[("block", "supply")]).matches("{name: ").count(), 8, "an explicit block gets one list with the single-target default");
+        let mut cached = catalog.entries[0].clone();
+        cached.lib = "imported".into();
+        cached.name = "cached".into();
+        let mut evaluated = cached.clone();
+        evaluated.name = "evaluated".into();
+        catalog.entries.push(evaluated.clone());
+        let reply = parts_shortlist(&design, &catalog, &[cached, evaluated], &ctx, &Prices::default(), &args(&[("block", "supply")])).unwrap();
+        assert!(reply.contains(r#"name: "candidate0" lib: "" in_project: true"#)
+            && reply.contains(r#"name: "cached" lib: "imported" in_project: false"#)
+            && reply.contains(r#"name: "evaluated" lib: "imported" in_project: true"#) && reply.matches(r#"name: "evaluated""#).count() == 1,
+            "only cache-only parts should be unplaceable and an evaluated import must appear once: {reply}");
     }
 
     #[test]

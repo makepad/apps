@@ -540,6 +540,9 @@ script_mod! {
                             a_arch_tip := FabTip{ place: TipPlace.Right text: "Draft architecture"
                                 a_arch := StripAct{ a11y: {label: "Draft architecture"} draw_icon +: {svg: crate_resource("self://resources/icons/spark.svg")} }
                             }
+                            a_schematic_tip := FabTip{ place: TipPlace.Right text: "Draft schematic"
+                                a_schematic := StripAct{ a11y: {label: "Draft schematic"} draw_icon +: {svg: crate_resource("self://resources/icons/split_pins.svg")} }
+                            }
                             FabTip{ place: TipPlace.Right text: "Place a part (A): opens the Library with the cursor in its search"
                                 a_place := StripAct{ a11y: {label: "Place part"} draw_icon +: { svg: crate_resource("self://resources/icons/add.svg") } }
                             }

@@ -74,6 +74,34 @@ macro_rules! gen_job_out {
     };
 }
 
+/// Accepted transport state of one or both VJ video decks (`vj_deck_transport`, `vj_deck_status`).
+const VJ_DECK_TRANSPORT_OUT: &str = r#"{"type":"object","additionalProperties":true,"properties":{
+    "note":{"type":"string","description":"Short summary of the decks' accepted transport state."},
+    "decks":{"type":"array","description":"Accepted transport state of each targeted deck, in A then B order.","items":{
+        "type":"object","additionalProperties":true,"properties":{
+            "deck":{"type":"string","enum":["a","b"],"description":"Deck identifier."},
+            "loaded":{"type":"boolean","description":"True while an active clip or recording is adopted on this deck."},
+            "clip":{"type":["string","null"],"description":"Title of the active clip, or null when empty."},
+            "linked_dj":{"type":["string","null"],"description":"DJ deck letter (a or b) when a linked recording follows a DJ deck, else null."},
+            "play":{"type":"boolean","description":"Accepted play toggle (true playing, false paused)."},
+            "mode":{"type":"string","enum":["forward","reverse","bounce","single"],"description":"Accepted playback loop mode."},
+            "loop_enabled":{"type":"boolean","description":"Accepted loop enable flag."},
+            "reverse":{"type":"boolean","description":"Accepted reverse travel flag."},
+            "bounce":{"type":"boolean","description":"Accepted bounce reflection flag."},
+            "speed":{"type":"number","description":"Accepted free-running playback speed (0.25 to 4)."},
+            "beats":{"type":"number","description":"Accepted beats per loop sweep (0 means Free/speed)."},
+            "loop_in":{"type":"number","description":"Accepted loop IN point in seconds."},
+            "loop_out":{"type":"number","description":"Accepted loop OUT point in seconds (0 means clip end)."},
+            "position":{"type":["number","null"],"description":"Last published playhead position in seconds, or null when unavailable."},
+            "duration":{"type":["number","null"],"description":"Clip length in seconds, or null when unknown."},
+            "pending":{"type":"array","items":{"type":"string","enum":["mode","range","seek","beats","play","speed"]},"description":"Transport intent kinds still queued for owner admission."},
+            "applied":{"type":"boolean","description":"On vj_deck_transport: true if commands were submitted to this deck, false if skipped."},
+            "skipped_reason":{"type":"string","description":"When applied is false, why this deck was skipped."},
+            "preference":{"type":"object","additionalProperties":true,"description":"Per-deck transport preferences held in memory for future show clips (mode, reverse, beats, speed)."}
+        },"required":["deck","loaded","play","mode","loop_enabled","reverse","bounce","speed","beats","loop_in","loop_out","pending"]
+    }}
+},"required":["decks","note"]}"#;
+
 /// The batch returned by both VJ video generation and status.
 const VJ_VIDEO_BATCH: &str = r#"{"type":"object","additionalProperties":true,"properties":{
     "batch_id":{"type":"string","description":"Identifier of the video batch, such as vj-1."},
@@ -712,6 +740,28 @@ pub static TOOLS: &[ToolSpec] = &[
         r#"{"type":"object","properties":{"since_seq":{"type":"integer","minimum":0,"description":"Return only events with seq > since_seq. Omit for the latest 16 events; pass 0 for all retained events."}}}"#,
         open_out!()),
 
+    tool("vj_deck_transport", Assets, true, false, "Stage VJ deck transport (video_transport.rs)",
+        "Control playback transport on VJ deck A, deck B, or both (default both): loop mode (forward, reverse, bounce, single), reverse direction, play/pause, speed (0.25..4), beat-locked loop length (beats 0..64, 0 = Free), IN/OUT loop range in seconds (loop_out 0 = clip end), restart from IN, or seek. Only supplied fields change. Returns each deck's currently accepted state and any intent kinds still pending owner admission (check settled state with vj_deck_status).",
+        r#"{"type":"object","properties":{
+            "deck":{"type":"string","enum":["a","b","both"],"description":"Which VJ deck to control: a, b, or both (default both)."},
+            "mode":{"type":"string","enum":["forward","reverse","bounce","single"],"description":"Loop mode: forward (loop forward), reverse (loop backward), bounce (reflect at IN and OUT), single (play IN to OUT once). Bounce and single keep the current travel direction unless reverse is also given."},
+            "reverse":{"type":"boolean","description":"Set reverse travel direction without moving the playhead (keeps loop shape). Cannot contradict mode."},
+            "play":{"type":"boolean","description":"Play (true) or pause (false) the deck."},
+            "speed":{"type":"number","minimum":0.25,"maximum":4,"description":"Free-running playback speed multiplier from 0.25 to 4 (used when beats is 0)."},
+            "beats":{"type":"number","minimum":0,"maximum":64,"description":"Beats per loop sweep locked to the audio clock (0 for Free/speed; presets are 1, 2, 4, 8, 16; up to 64)."},
+            "loop_in":{"type":"number","minimum":0,"maximum":36000,"description":"Loop IN point in seconds (0 to 36000; must stay before loop_out unless loop_out is 0)."},
+            "loop_out":{"type":"number","minimum":0,"maximum":36000,"description":"Loop OUT point in seconds (0 to 36000; 0 means the clip's end; otherwise must be after loop_in)."},
+            "restart":{"type":"boolean","description":"When true, restart the clip from its loop IN point. Cannot be combined with seek."},
+            "seek":{"type":"number","minimum":0,"maximum":36000,"description":"Jump the playhead to this position in seconds (0 to 36000). Cannot be combined with restart: true."}
+        }}"#,
+        VJ_DECK_TRANSPORT_OUT),
+    tool("vj_deck_status", Assets, false, false, "Stage VJ deck transport (video_transport.rs)",
+        "Read the accepted transport state of VJ deck A, deck B, or both (default both): loaded clip, play/pause, loop mode, reverse, bounce, speed, beat-lock beats, loop IN/OUT, last published playhead position, duration, any transport intents still pending admission, and active show preferences.",
+        r#"{"type":"object","properties":{
+            "deck":{"type":"string","enum":["a","b","both"],"description":"Which VJ deck to inspect: a, b, or both (default both)."}
+        }}"#,
+        VJ_DECK_TRANSPORT_OUT),
+
     // ------------------------------------------------------------- App runs
     tool("list_apps", AppRuns, false, false, "shared app registry (libs/app_registry)",
         "The menu-visible registry apps offered by DECK's Add app slide drop-down, in the same order: id, display label, package and whether it is built here. A live slide only needs the id: add_slide with kind app and app set to that id, or App{app: \"<id>\"} in source. Size defaults to 900 x 600 points, audio to false; args and env are optional. A missing binary builds through the shared registry launcher with progress on the slide and its previews, then launches automatically.",
@@ -1106,6 +1156,25 @@ mod tests {
             assert_eq!(input.get("type").and_then(|value| value.as_str()), Some("object"), "{}", tool.name);
             check_schema(&tool.output_schema()).unwrap_or_else(|error| panic!("{} output: {error}", tool.name));
             assert!(tool.description.len() > 20, "{}", tool.name);
+        }
+    }
+
+    #[test]
+    fn vj_deck_transport_schema_rejects_bad_mode_speed_and_range() {
+        let schema = find("vj_deck_transport").unwrap().input_schema();
+        let validate = |text: &str| crate::schema::validate(&schema, &makepad_strict_json::parse(text.as_bytes()).unwrap());
+        for args in [
+            r#"{"mode":"bounce"}"#,
+            r#"{"deck":"both","mode":"single","reverse":true,"play":false,"speed":4,"beats":64,"loop_in":1,"loop_out":5,"restart":true}"#,
+            r#"{"deck":"b","seek":2.5}"#,
+        ] {
+            assert_eq!(validate(args), Ok(()), "{args}");
+        }
+        for args in [
+            r#"{"mode":"pingpong"}"#, r#"{"speed":0.1}"#, r#"{"speed":5}"#, r#"{"loop_in":-1}"#,
+            r#"{"loop_out":40000}"#, r#"{"beats":65}"#, r#"{"deck":"c","mode":"bounce"}"#, r#"{"play":"true"}"#,
+        ] {
+            assert!(validate(args).is_err(), "{args}");
         }
     }
 

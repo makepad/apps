@@ -1,6 +1,6 @@
 # Staging the solidcore kernel for Fab
 
-From the lane worktree root, run the tool against a local SolidCraft clone.
+From the repository root, run the tool against a local clone of the upstream solidcore repository.
 The first kernel pin is `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
 
 ```sh
@@ -12,45 +12,60 @@ All objects must already be present in the clone. The raw stage lives in
 `target/solidsync/<full-commit>/raw/` and uses the upstream directory names.
 A repeat run checks the files there against a fresh archive of the same pin.
 
-| Rule | Operation | Expected result |
-| --- | --- | --- |
-| C1 | The kernel's `src/`, `Cargo.toml` and `build.rs`, plus `Cargo.toml`, `LICENSE`, `NOTICE` and `ATTRIBUTION.md` from the `solidcore/` workspace root. The crate-local licence files are symlinks. | Each selected path exists. Every selected Git file appears in the archive exactly once. A symlink or unexpected entry type stops staging. |
-| C2 | Check each path for `assets/` (including `assets/branding` and `assets/icons/app`), `crates/look/`, `LICENSE-BRAND` and files ending in `.svg`, `.png`, `.ico`, `.icns`, `.ttf` or `.otf`. | Zero matches. An error identifies the rule and path. |
-| D1 | When the record crate is enabled, drop the top-level line `pub mod native;` in its `src/lib.rs`. Pass that declaration to S2 as a removed edge. | Exactly one declaration. |
-| S1 | Strip the construct attached to an outer `#[cfg(test)]` or `#[cfg(all(test, …))]`. | At least one removal per crate and zero surviving positive test-cfg tokens. |
-| S2 | Trace module declarations from `src/lib.rs`, following both the kept and removed declarations. Check the targets of `include_str!` and `include_bytes!`. | Print the deleted files, files kept for review, and the disposition of include targets. A missing include fails the run. |
-| S3 | Keep the kernel build script's inputs matching `src/kernel/fixes/*.md`. | At least one match. |
+Pin-specific paths, expectations and shim mappings live in `sync/rules.toml`. Each crate's
+`rust_roots` lists its copied Rust source directories. For the kernel, S1 and its
+denied-token check cover every Rust file under `src/`. I2 inventories the production
+code in those same files. The build script belongs to B1. Its content hash guards
+every line, and the dry run lists its capability sites for review.
 
-## Stripping test code
+S1 removes the outermost test-gated item that uses an excluded dependency, fixture,
+filesystem read or serde API. A test module includes its out-of-line descendants.
+Self-contained test modules stay. A denied token in a test-gated statement or macro
+argument stops the sync with the original location. Ignored tests and reviewed entries
+in `sync/skip.txt` leave individually. Each named removal must match exactly once.
 
-The tool reads each crate's edition from its manifest, resolving workspace
-inheritance against the staged workspace manifest. It lexes each Rust file
-once. S1 uses the tokens and their delimiters to identify items, associated
-items, statements, fields, enum variants, match arms and parameters. A
-removed element takes its outer attributes, outer doc comments, and any
-terminating comma or semicolon that belongs to it. A block-bodied match arm
-can end at its closing brace. The count is the number of separate spans
-removed. Removing an entire test module counts once.
+S2 follows module declarations, including literal `#[path]` and inline module directories.
+A file loses its place in the tree when every route to it goes through a removed declaration.
+Unresolved macro-generated modules stay on the review list. A surviving include or an
+explicit keep pattern protects a data file. Fixtures outside the copy set that were used
+only by removed code are checked against the pinned Git tree.
 
-S1 copies the bytes between those spans verbatim, including whitespace,
-comments, literals, and code guarded by `cfg(not(test))` or
-`cfg_attr(not(test), …)`. An unsupported test predicate, a test attribute in
-a macro token tree or an unclassified attachment stops the run. Diagnostics
-give the source location and surrounding lines for each refusal.
+C1 stages the selected crate sources and manifests, any declared build script and the workspace
+files named in the rules. It checks the archive against the pinned Git tree and rejects symlinks.
+C2 rejects brand paths and media before they enter the stage. C3 checks each resolved crate
+licence and the staged workspace LICENSE and NOTICE.
 
-## Finding test-only files
+The denied tokens for S1 are `serde_json`, `flate2`, `include_str!`, `include_bytes!`,
+`CARGO_MANIFEST_DIR`, `std::fs`, `fs::read*` and `serde::` paths other than imports or derives of
+`Serialize` and `Deserialize`. The dry run names every surviving production occurrence.
+Filesystem access also appears in I2. Any other production occurrence stops the run.
+When a kept item names a removed test helper, record that caller in a `[[remove]]` entry with
+its qualified name, reason and expected count of one. Run again to find any further callers.
 
-S2 uses the original declarations and S1's byte ranges. Ordinary children
-of `x.rs` live below `x/`. Children of `mod.rs` live beside it. A literal
-`#[path]` uses the declaring file's directory, or the directory of its
-enclosing inline module. Paths must stay inside the crate's `src/`.
-When a removed declaration was the only way into a module, its descendants
-are test-only too. Any kept declaration protects the file. A Rust file with
-no known route from the crate root stays in the review list.
+Each line of `sync/skip.txt` names the upstream crate, qualified test function, kind and reason.
+Use `slow` with the measured time and profile, `rustc` with the implicated shim or patch,
+`platform` with the affected OS or architecture, or `relax-bug` with the pin for a JIT-only
+failure. All four remove one test from the generated source. An upstream rustc failure on the
+unpatched source calls for another pin.
 
-For data files, a kept include or an explicit keep pattern protects the
-target. A file referenced only by removed code can be deleted. Other data
-files stay for review. The kernel's tests also use `concat!` with
-`env!("CARGO_MANIFEST_DIR")` to name fixtures outside the stage. S2 checks
-those exact paths in the pinned Git tree and reports them separately.
-All source changes and deletions in the dry run take place in memory.
+D1 drops the declared native module when the record crate is enabled. S3 keeps the build
+script's Markdown inputs. B1 checks those inputs, the script's SHA-256, the output basename
+and the generated include in the consumer. For a changed script, read the diff against the
+installed script, or inspect the entire pinned script on a first sync. Review any additional
+`include!` or `env!("OUT_DIR")` sites. To accept a reviewed change for this dry run, pass
+`--accept-build-rs <full SHA-256>`. The tool prints the accepted hash. Changing the tracked
+hash in `sync/rules.toml` is a separate review decision.
+
+M1 prints the generated Cargo manifest. It resolves inherited workspace settings and checks each
+dependency's version, path, features and default-feature setting. Local dependency keys retain
+their upstream names so feature forwarding continues to work. The kernel's dependency on the
+spade shim leads to `makepad-csg-boolean`, which is independent of the kernel. The serde shim
+provides the derives for the in-memory types. The generated library enables its unit tests and
+disables doctests. Both production and test configurations must build warning-free when the
+kernel is installed.
+
+F1 requires exactly one crate-level `#![forbid(unsafe_code)]`. I1 counts the serde helpers and
+thiserror forms in all kept library code, including the tests. I2 counts capability sites in
+production library code. The summary shows up to ten original source locations per kind and
+writes every site to `target/solidsync/<full-commit>/i2.txt`. A newly observed kind stops the
+run for review. The dry run builds the transformed source and manifest in memory.

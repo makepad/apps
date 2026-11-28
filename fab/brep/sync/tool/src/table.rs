@@ -39,6 +39,7 @@ pub struct DepMap {
 pub struct NamedRemoval {
     pub upstream: String,
     pub item: String,
+    pub uses: String,
     pub reason: String,
     pub expected: usize,
 }
@@ -219,9 +220,9 @@ impl Table {
                 }
                 ("remove", true) => {
                     let rule = NamedRemoval { upstream: row.string("upstream")?, item: row.string("item")?,
-                        reason: row.string("reason")?, expected: row.count("expected")? };
-                    if rule.expected != 1 || rule.reason.trim().is_empty() {
-                        return Err(format!("{at}: named removal requires a reason and expected = 1"));
+                        uses: row.string("uses")?, reason: row.string("reason")?, expected: row.count("expected")? };
+                    if rule.expected != 1 || rule.reason.trim().is_empty() || rule.uses.trim().is_empty() {
+                        return Err(format!("{at}: named removal requires uses, a reason and expected = 1"));
                     }
                     removals.push(rule);
                 }

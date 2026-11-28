@@ -75,25 +75,34 @@ script_mod! {
         draw_bg +: {
             border_size: 0.0
             border_radius: fab.radius
-            color: fab.color_field
-            color_hover: theme.prop_field_hover
-            color_focus: theme.prop_field_hover
+            color: fab.color_input_field
+            color_hover: fab.color_input_field_hover
+            color_focus: fab.color_input_field_hover
             color_down: theme.prop_field_active
-            arrow_color: fab.color_text_dim
-            arrow_color_hover: fab.color_text_dim
+            arrow_color: fab.color_text_input_dim
+            arrow_color_hover: fab.color_text_input_dim
         }
         input +: {
             draw_text +: {
-                color: fab.color_text
-                color_hover: fab.color_text
-                color_focus: fab.color_text
-                color_down: fab.color_text
+                color: fab.color_text_input
+                color_hover: fab.color_text_input
+                color_focus: fab.color_text_input
+                color_down: fab.color_text_input
                 text_style: theme.font_code{font_size: fab.font_size_ui}
             }
         }
     }
 
-    mod.widgets.BenchJackLoad = mod.widgets.BenchJackLoad{ draw_bg +: { color: fab.color_field color_focus: fab.color_field } }
+    mod.widgets.BenchJackLoad = mod.widgets.BenchJackLoad{
+        draw_bg +: {
+            color: fab.color_input_field color_hover: fab.color_input_field_hover color_focus: fab.color_input_field
+            arrow_color: fab.color_text_input arrow_color_hover: fab.color_text_input_hover
+        }
+        input +: {draw_text +: {
+            color: fab.color_text_input color_hover: fab.color_text_input_hover
+            color_focus: fab.color_text_input color_down: fab.color_text_input_down
+        }}
+    }
 
     // A dock tab: the panel's name, half-way between the dim and the body ink at rest (a name to
     // read, not a caption), bright with an accent underline when it is the shown one.
@@ -649,13 +658,38 @@ script_mod! {
                         // the steps start past the area's notch (38 wide) and its fillet (8)
                         padding: Inset{left: 46 right: 10 top: 6 bottom: 6}
                         // the steps' corners are the sheet's control radius
-                        steps +: { words +: {
-                            statement +: { draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field } }
-                            entry +: { draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field } }
-                            out +: { draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field } }
-                        } }
-                        fold +: { draw_icon +: { svg: crate_resource("self://resources/icons/chevron_down.svg") } }
-                        unfold +: { draw_icon +: { svg: crate_resource("self://resources/icons/chevron_up.svg") } }
+                        steps +: {
+                            words +: {
+                                statement +: {
+                                    draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field color_hover: fab.color_field_hover }
+                                    draw_text +: {
+                                        color: fab.color_flat_ink color_hover: fab.color_flat_ink_hover
+                                        color_down: fab.color_flat_ink_down color_focus: fab.color_flat_ink_focus
+                                    }
+                                }
+                                entry +: {
+                                    draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field color_hover: fab.color_field_hover }
+                                    draw_text +: {
+                                        color: fab.color_flat_ink color_hover: fab.color_flat_ink_hover
+                                        color_down: fab.color_flat_ink_down color_focus: fab.color_flat_ink_focus
+                                    }
+                                }
+                                out +: {
+                                    draw_bg +: { border_radius: fab.radius color: fab.color_field color_focus: fab.color_field color_hover: fab.color_field_hover }
+                                    draw_text +: {
+                                        color: fab.color_flat_ink color_hover: fab.color_flat_ink_hover
+                                        color_down: fab.color_flat_ink_down color_focus: fab.color_flat_ink_focus
+                                    }
+                                }
+                            }
+                            icons +: {
+                                statement_tip +: { statement_icon +: { draw_icon +: {color: fab.color_flat_icon_or_raw} } }
+                                entry_tip +: { entry_icon +: { draw_icon +: {color: fab.color_flat_icon_or_raw} } }
+                                out_tip +: { out_icon +: { draw_icon +: {color: fab.color_flat_icon_or_raw} } }
+                            }
+                        }
+                        fold +: { draw_icon +: { color: fab.color_flat_icon_or_raw svg: crate_resource("self://resources/icons/chevron_down.svg") } }
+                        unfold +: { draw_icon +: { color: fab.color_flat_icon_or_raw svg: crate_resource("self://resources/icons/chevron_up.svg") } }
                     }
                 }
             }
@@ -2913,25 +2947,29 @@ mod tests {
     use super::*;
     use crate::workspaces::{ListOp, Origin, ShownBy, Workspaces};
 
+    fn register_families(vm: &mut ScriptVm) {
+        // The families the app registers (the umbrella's order, fab first): the shell's
+        // widgets build on the fab family's controls (FabLabel, FabColorWheel).
+        makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+            makepad_widgets_fab::fab_mod,
+            makepad_widgets_pickers::pickers_mod,
+            makepad_widgets_data::dock_mod,
+            makepad_widgets_data::data_mod,
+            makepad_widgets_extras::glass_mod,
+            makepad_widgets_extras::color_mod,
+            makepad_widgets_extras::charts_mod,
+            // The Firmware pane's Monitor lines are a LogList.
+            makepad_widgets_rich_text::rich_text_mod,
+        ]);
+    }
+
     /// A shell on the first electronics workspace (Schematic), with its families and panels
     /// registered as the app does, the state it shows, and the script errors that registration and
     /// the workspace raised.
     fn electronics_shell() -> (Cx, FabShell, AppState, Vec<String>) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut shell = cx.with_vm(|vm| {
-            // The families the app registers (the umbrella's order, fab first): the shell's
-            // widgets build on the fab family's controls (FabLabel, FabColorWheel).
-            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
-                makepad_widgets_fab::fab_mod,
-                makepad_widgets_pickers::pickers_mod,
-                makepad_widgets_data::dock_mod,
-                makepad_widgets_data::data_mod,
-                makepad_widgets_extras::glass_mod,
-                makepad_widgets_extras::color_mod,
-                makepad_widgets_extras::charts_mod,
-                // The Firmware pane's Monitor lines are a LogList.
-                makepad_widgets_rich_text::rich_text_mod,
-            ]);
+            register_families(vm);
             // What the shell's own registration and its panels raise from here on (a draw shader
             // that fails to compile is noted apart from the script errors).
             let _ = vm.take_errors();
@@ -2946,6 +2984,162 @@ mod tests {
         let mut errors = cx.with_vm(|vm| vm.take_errors());
         errors.extend(makepad_widgets_core::makepad_platform::shader_error::take());
         (cx, shell, state, errors)
+    }
+
+    #[test]
+    fn host_dark_widget_bindings_match_slice_3() {
+        use fab_controls::theme::{toned, Palette, HOST_FAMILIES};
+        use makepad_widgets_core::desktop_style::{self, StyleSheet};
+
+        fn child(vm: &mut ScriptVm, root: ScriptObject, key: LiveId) -> Option<ScriptObject> {
+            if let Some(obj) = vm.value(root, key).as_object() { return Some(obj); }
+            vm.vec_with(root, |vm, children| {
+                if let Some(kv) = children.iter().find(|kv| kv.key.as_id() == Some(key)) {
+                    return kv.value.as_object();
+                }
+                children.iter().filter(|kv| kv.key.is_nil()).find_map(|kv| {
+                    child(vm, kv.value.as_object()?, key)
+                })
+            })
+        }
+
+        fn walk(vm: &mut ScriptVm, root: ScriptObject, host: &str, path: &str) -> ScriptObject {
+            path.split('.').fold(root, |obj, key| child(vm, obj, LiveId::from_str(key))
+                .unwrap_or_else(|| panic!("{host}: missing {key} in {path}")))
+        }
+
+        fn unwrapped(vm: &ScriptVm, value: ScriptValue) -> ScriptValue {
+            value.as_object().filter(|&o| vm.heap().as_shader_io(o).is_some())
+                .map(|o| vm.heap().proto(o)).unwrap_or(value)
+        }
+
+        fn shader_vec4(vm: &mut ScriptVm, value: ScriptValue) -> Vec4f {
+            Vec4f::script_from_value(vm, unwrapped(vm, value))
+        }
+
+        for family in HOST_FAMILIES {
+            let entry = family.sheet(true);
+            let host = entry.id;
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.init_cx_os();
+            cx.with_vm(|vm| {
+                desktop_style::install(vm, toned(StyleSheet::load(entry)));
+                register_families(vm);
+                vm.capture_errors();
+                crate::script_mod(vm);
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "{host} shell registration: {errors:?}");
+
+                let theme = vm.module(id!(theme));
+                let palette = Palette::resolve(|key| vm.value(theme, LiveId::from_str(key)).as_color(), true);
+                let color = |vm: &mut ScriptVm, key| {
+                    let value = vm.value(theme, key);
+                    assert!(value.as_color().is_some(), "{host}: missing theme.{key}");
+                    Vec4f::script_from_value(vm, value)
+                };
+                let body = color(vm, id!(color_text));
+                let dim = color(vm, id!(color_on_surface_variant));
+                let on_accent = color(vm, id!(color_text_on_accent));
+                let inner_hover = color(vm, id!(color_label_inner_hover));
+                let inner_down = color(vm, id!(color_label_inner_down));
+                let outer_hover = color(vm, id!(color_label_outer_hover));
+                let outer_down = color(vm, id!(color_label_outer_down));
+                let action_ink = color(vm, id!(prop_ink_dim));
+                let field = color(vm, id!(prop_field));
+                let field_hover = color(vm, id!(prop_field_hover));
+                let field_active = color(vm, id!(prop_field_active));
+                let choice = color(vm, id!(prop_choice_on));
+                let hover = color(vm, id!(color_outset_hover));
+                let down = color(vm, id!(color_outset_down));
+                let accent = color(vm, id!(color_focus));
+                let selected = color(vm, id!(color_ctrl_selected));
+                let highlight = color(vm, id!(color_bg_highlight));
+                assert_eq!(body, Vec4f::from_u32(palette.inks.text), "{host}: palette body");
+                assert_eq!(dim, Vec4f::from_u32(palette.inks.dim), "{host}: palette dim");
+                let clear = Vec4f::all(0.0);
+                let raw = Vec4f::all(-1.0);
+                let white = Vec4f::from_u32(0xffffffff);
+                let cam_bg = Vec4f::from_u32(0x000000a0);
+                let cam_ink = Vec4f::from_u32(0xffffffd0);
+                let fab = vm.module(id!(fab));
+                let widgets = vm.module(id!(widgets));
+                assert_eq!(vm.value(fab, id!(flat_focus_tint)).as_f64(), Some(0.0), "{host}: fab.flat_focus_tint");
+                let icon = walk(vm, widgets, host, "FabIconButton.draw_icon");
+                let focus = vm.value(icon, id!(focus_tint));
+                assert_eq!(unwrapped(vm, focus).as_f64(), Some(0.0), "{host}: FabIconButton.draw_icon.focus_tint");
+                for wid in [id!(ButtonFlat), id!(ButtonFlatter), id!(RadioButtonTabFlat)] {
+                    let stock = desktop_style::widget_pixel_key(vm, id!(stock_widgets), wid)
+                        .unwrap_or_else(|| panic!("{host}: missing stock {wid}.draw_bg.pixel"));
+                    assert_eq!(desktop_style::widget_pixel_key(vm, id!(widgets), wid), Some(stock), "{host}: {wid}.draw_bg.pixel");
+                }
+                let mut check = |path: &str, fields: &[(&str, Vec4f)]| {
+                    let obj = walk(vm, widgets, host, path);
+                    for &(field, expected) in fields {
+                        let value = vm.value(obj, LiveId::from_str(field));
+                        assert!(!value.is_err() && !value.is_nil(), "{host}: missing {path}.{field}");
+                        assert_eq!(shader_vec4(vm, value), expected, "{host}: {path}.{field}");
+                    }
+                };
+                let body_ink = [("color", body), ("color_hover", body), ("color_down", body), ("color_focus", body)];
+                let accent_ink = [("color", on_accent), ("color_hover", on_accent), ("color_down", on_accent), ("color_focus", on_accent)];
+                let field_face = [("color", field), ("color_hover", field_hover), ("color_down", field_active), ("color_focus", field)];
+                let flat_face = [("color", clear), ("color_hover", hover), ("color_down", down), ("color_focus", clear)];
+                let toggle_icon = [("color", body), ("color_hover", body), ("color_down", body), ("color_active", on_accent)];
+                let toggle_label = [("color", body), ("color_hover", outer_hover), ("color_down", outer_down), ("color_focus", body), ("color_active", on_accent)];
+                let combo_text = [("color", body), ("color_hover", inner_hover), ("color_down", inner_down), ("color_focus", body)];
+                check("FabButton.draw_bg", &field_face);
+                check("FabButton.draw_text", &body_ink);
+                check("FabButtonAccent.draw_bg", &[("color", accent), ("color_hover", accent), ("color_down", highlight), ("color_focus", accent)]);
+                check("FabButtonAccent.draw_text", &accent_ink);
+                check("FabFlatButton.draw_bg", &flat_face);
+                check("FabFlatButton.draw_text", &body_ink);
+                check("FabIconButton.draw_bg", &flat_face);
+                check("FabIconButton.draw_icon", &body_ink);
+                check("FabActionButton.draw_bg", &[("color", clear), ("color_hover", field_hover), ("color_down", field_active), ("color_focus", clear)]);
+                check("FabActionButton.draw_icon", &[("color", action_ink), ("color_hover", body), ("color_down", body)]);
+                check("FabSegmentTab.draw_bg", &[("color", field), ("color_hover", field_hover), ("color_down", field_active), ("color_focus", field), ("color_active", choice)]);
+                check("FabSegmentTab.draw_text", &[("color", dim), ("color_hover", body), ("color_down", body), ("color_focus", dim), ("color_active", body)]);
+                check("FabSegmentTab.draw_icon", &[("color", dim), ("color_hover", body), ("color_down", body), ("color_active", body)]);
+                check("FabUnderlineTab.draw_text", &[("color_hover", body), ("color_down", body), ("color_focus", body), ("color_active", body)]);
+                check("FabIconToggle.draw_bg", &[("color", clear), ("color_hover", hover), ("color_down", down), ("color_focus", clear), ("color_active", selected)]);
+                check("FabIconToggle.draw_text", &[("color", body), ("color_hover", outer_hover), ("color_down", outer_down), ("color_focus", body), ("color_active", body)]);
+                check("FabIconToggle.draw_icon", &toggle_icon);
+                for path in ["FabStage.primary.view_flyout.options_card.grid.o_rails",
+                             "FabStage.primary.render_row.modes_row.tests_group.tests_toggle"] {
+                    check(&format!("{path}.draw_icon"), &toggle_icon);
+                    check(&format!("{path}.draw_text"), &toggle_label);
+                }
+                check("FabShell.main.dock.Board.status.bar.s_layer.draw_bg", &[("color", field), ("color_hover", field_hover), ("color_down", field_active), ("color_focus", field_hover), ("arrow_color", dim), ("arrow_color_hover", dim)]);
+                check("FabShell.main.dock.Board.status.bar.s_layer.input.draw_text", &body_ink);
+                check("BenchJackLoad.draw_bg", &[("color", field), ("color_hover", field_hover), ("color_focus", field), ("arrow_color", body), ("arrow_color_hover", inner_hover)]);
+                check("BenchJackLoad.input.draw_text", &combo_text);
+                check("ElecTransport.controls.length_well.length.draw_bg", &[("color", field), ("color_hover", field), ("color_focus", field), ("arrow_color", body), ("arrow_color_hover", inner_hover)]);
+                check("ElecTransport.controls.length_well.length.input.draw_text", &combo_text);
+                let head = "FabShell.main.dock.Firmware.head";
+                for key in ["statement", "entry", "out"] {
+                    check(&format!("{head}.steps.words.{key}.draw_bg"), &field_face);
+                    check(&format!("{head}.steps.words.{key}.draw_text"), &body_ink);
+                    check(&format!("{head}.steps.icons.{key}_tip.{key}_icon.draw_icon"), &[("color", raw)]);
+                }
+                for key in ["fold", "unfold"] {
+                    check(&format!("{head}.{key}.draw_icon"), &[("color", raw)]);
+                }
+                check("FabCameraFloat.card.head.close.draw_bg", &[("color", cam_bg), ("color_hover", hover), ("color_down", down), ("color_focus", clear)]);
+                check("FabCameraFloat.card.head.close.draw_icon", &[("color", cam_ink), ("color_hover", body), ("color_down", body), ("color_focus", cam_ink)]);
+                check("ElecTransport.controls.well.strip", &[("face_selected", choice), ("face_hover", hover)]);
+                check("ElecTransport.controls.mute.draw_bg", &[("color", clear), ("color_hover", hover), ("color_active", selected)]);
+                check("ElecTransport.controls.mute.draw_text", &[("color", dim), ("color_hover", body), ("color_down", body), ("color_focus", dim), ("color_active", white)]);
+                check("FabTopBar.ends.right.settings.draw_icon", &[("color", body), ("color_hover", body), ("color_down", body)]);
+                check("FabPartsPanel.list.Row.eye.draw_icon", &[("color", dim)]);
+                let dt = walk(vm, widgets, host, "FabUnderlineTab.draw_text");
+                let value = vm.value(dt, id!(color));
+                let ink = shader_vec4(vm, value);
+                let mid = (dim + body) * 0.5;
+                for (a, b) in [(ink.x, mid.x), (ink.y, mid.y), (ink.z, mid.z), (ink.w, mid.w)] {
+                    assert!((a - b).abs() <= 1.0 / 255.0, "{host}: FabUnderlineTab.draw_text.color {ink:?} vs {mid:?}");
+                }
+            });
+        }
     }
 
     /// What `f` asks for applied to the state as the app applies it, and the shell laid out again

@@ -5,7 +5,7 @@
 use fab::theme::{toned, Palette, HOST_FAMILIES};
 use makepad_widgets_core::desktop_style::{self, StyleSheet};
 use makepad_widgets_core::theme_tokens::{
-    reads_on, random_weights, sheet_base, Appearance, BlendCache, BlendTheme, ThemeResolver,
+    over, reads_on, random_weights, sheet_base, Appearance, BlendCache, BlendTheme, ThemeResolver,
     LEGIBLE, READABLE,
 };
 use makepad_widgets_core::{id, BaseTheme, Cx, CxOsApi, LiveId, ScriptVm, ScriptVmCx};
@@ -79,7 +79,17 @@ fn check_palette(sheet_id: &str, appearance: Appearance, p: &Palette, out: &mut 
     } else {
         &well_all[..1]
     };
-    let checks: [(&str, u32, &[(&str, u32)], f64); 8] = [
+    let accent = [("accent", p.grounds.accent)];
+    let selected = [("ctrl_selected", p.grounds.ctrl_selected)];
+    let choice = [("choice_on", p.choice_on)];
+    let accent_down = [("accent_down", p.accent_down)];
+    let bases = [("panel", p.grounds.panel), ("toolbar", p.grounds.toolbar), ("high", p.grounds.high)];
+    let wash85 = (p.button_hover & 0xffff_ff00) | (((p.button_hover & 255) as f64 * 0.85).round() as u32);
+    let mut hover = bases.map(|(name, bg)| (name, over(bg, p.button_hover))).to_vec();
+    hover.extend([("panel@85%", p.grounds.panel), ("toolbar@85%", p.grounds.toolbar), ("high@85%", p.grounds.high)]
+        .map(|(name, bg)| (name, over(bg, wash85))));
+    let down = bases.map(|(name, bg)| (name, over(bg, p.button_down)));
+    let mut checks: Vec<(&str, u32, &[(&str, u32)], f64)> = vec![
         ("body", p.inks.text, &chrome, READABLE),
         ("dim", p.inks.dim, &chrome, READABLE),
         ("kind", p.inks.dim, &kind_grounds, READABLE),
@@ -88,7 +98,19 @@ fn check_palette(sheet_id: &str, appearance: Appearance, p: &Palette, out: &mut 
         ("well_body", p.inks.well_text, well, READABLE),
         ("well_dim", p.inks.well_dim, well, READABLE),
         ("well_graphic", p.inks.well_muted, well, LEGIBLE),
+        ("on_accent", p.inks.on_accent, &accent, READABLE),
+        ("on_ctrl_sel", p.inks.on_ctrl_selected, &selected, READABLE),
+        ("seg_active", p.inks.segment_active, &choice, if p.toned { LEGIBLE } else { READABLE }),
+        ("btn_hover", p.inks.text, &hover, READABLE),
+        ("btn_hover_muted", p.inks.muted, &hover, LEGIBLE),
+        ("btn_down", p.inks.text, &down, if p.toned { LEGIBLE } else { READABLE }),
+        ("btn_down_muted", p.inks.muted, &down, LEGIBLE),
     ];
+    if !p.toned {
+        checks.push(("accent_down", p.inks.on_accent, &accent_down, READABLE));
+        checks.push(("btn_hover_dim", p.inks.dim, &hover, READABLE));
+        checks.push(("btn_down_dim", p.inks.dim, &down, READABLE));
+    }
     for (element, ink, grounds, need) in checks {
         let mut bad: Vec<(&str, u32, f64)> = grounds
             .iter()
@@ -366,6 +388,188 @@ fn input_tokens_follow_divergent_text_input_sheets() {
             assert!(reads_on(painted_bg, dim) >= READABLE, "{id}: input dim {} on {} = {:.2}:1", hex(dim), hex(painted_bg), reads_on(painted_bg, dim));
             assert!(reads_on(painted_bg, muted) >= LEGIBLE, "{id}: input muted {} on {} = {:.2}:1", hex(muted), hex(painted_bg), reads_on(painted_bg, muted));
             desktop_style::uninstall(vm);
+        });
+    }
+}
+
+/// For an opaque sheet face, ButtonFlat.host_over shifts each RGB channel by
+/// the difference between the app's requested colour and the sheet's default.
+fn host_over_opaque(face: u32, host: u32, default: u32) -> u32 {
+    let channel = |c: u32, shift: u32| ((c >> shift) & 255) as i32;
+    [24, 16, 8].into_iter().fold(255, |out, shift| {
+        let value = channel(face, shift) + channel(host, shift) - channel(default, shift);
+        out | ((value.clamp(0, 255) as u32) << shift)
+    })
+}
+
+fn register_fab_theme(vm: &mut ScriptVm) {
+    makepad_widgets_core::script_mod(vm);
+    fab::theme::script_mod(vm);
+}
+
+#[test]
+fn fab_button_and_toggle_tokens_clear_sheet_faces() {
+    use desktop_style::{widget_face, FaceMode};
+
+    register_all_sheets();
+    let sheets = desktop_style::catalogue();
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    cx.with_vm(register_fab_theme);
+    let mut failures = Vec::new();
+    let mut focus_tinted = 0usize;
+    for entry in &sheets {
+        cx.with_vm(|vm| {
+            desktop_style::install(vm, StyleSheet::load(entry));
+            vm.capture_errors();
+            vm.with_reload(register_fab_theme);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{}: {errors:?}", entry.id);
+            let p = Palette::read(vm);
+            let fab = vm.module(id!(fab));
+            let tab = widget_face(vm, id!(RadioButtonTabFlat));
+            let button = widget_face(vm, id!(ButtonFlat));
+            let flat = widget_face(vm, id!(ButtonFlatter));
+            let widgets = vm.module(id!(widgets));
+            let bf = vm.value(widgets, id!(ButtonFlat)).as_object().unwrap();
+            let bg = vm.value(bf, id!(draw_bg)).as_object().unwrap();
+            let val = vm.value(bg, id!(color_default));
+            let default = val.as_color().or_else(|| val.as_object().and_then(|o| vm.heap().proto(o).as_color()));
+            let token = |key: &str| vm.value(fab, LiveId::from_str(key)).as_color()
+                .unwrap_or_else(|| panic!("{}: missing fab.{key}", entry.id));
+            let btn_bg = token("color_btn_bg");
+            let accent = token("color_accent");
+            let own_button = button.filter(|f| f.mode == FaceMode::HostOver);
+            let own_flat = flat.filter(|f| f.mode == FaceMode::HostOver);
+            let own_tab = tab.filter(|f| f.mode == FaceMode::OwnFace);
+            let press_selects = tab.is_some_and(|f| f.mode == FaceMode::SelfColor && f.down.is_some());
+            let mut check = |key: &str, surface: &str, ground: u32, need: f64| {
+                let ink = token(key);
+                let ratio = reads_on(ground, ink);
+                if ratio < need {
+                    failures.push(format!("{} {key} {} on {surface}={} = {ratio:.2}:1 (need {need:.1})",
+                        entry.id, hex(ink), hex(ground)));
+                }
+            };
+            check("color_text_on_accent", "accent", p.grounds.accent, READABLE);
+            if let Some(face) = own_button {
+                let default = default.expect("ButtonFlat.draw_bg.color_default");
+                assert_eq!(btn_bg, default, "{}: FabButton must preserve the sheet's host_over baseline", entry.id);
+                let rest = face.rest.expect("ButtonFlat face.rest");
+                if rest & 255 == 255 {
+                    check("color_text_on_accent", "accent on ButtonFlat", host_over_opaque(rest, accent, default), READABLE);
+                }
+            }
+            let mut needs_focus_tint = false;
+            for (ground, base) in [("panel", p.grounds.panel), ("toolbar", p.grounds.toolbar), ("high", p.grounds.high)] {
+                let tab_rest = own_tab.map_or(0, |f| f.rest.unwrap());
+                let tab_hover = own_tab.map_or(0, |f| f.hover.unwrap());
+                let tab_down = own_tab.map_or(if press_selects { p.grounds.ctrl_selected } else { 0 }, |f| f.down.unwrap());
+                let tab_active = own_tab.map_or(p.grounds.ctrl_selected, |f| f.active.unwrap());
+                for (key, face) in [("color_toggle_ink", tab_rest), ("color_toggle_ink_hover", tab_hover),
+                                    ("color_toggle_ink_down", tab_down), ("color_toggle_ink_active", tab_active)] {
+                    check(key, ground, over(base, face), LEGIBLE);
+                }
+                if own_tab.is_some() || ground != "high" {
+                    let seg_rest = own_tab.map_or(p.grounds.field, |f| f.rest.unwrap());
+                    let seg_hover = own_tab.map_or(p.grounds.field, |f| f.hover.unwrap());
+                    let seg_down = own_tab.map_or(if press_selects { p.choice_on } else { p.grounds.field }, |f| f.down.unwrap());
+                    let seg_active = own_tab.map_or(p.choice_on, |f| f.active.unwrap());
+                    for (key, face) in [("color_segment_ink", seg_rest), ("color_segment_ink_hover", seg_hover),
+                                        ("color_segment_ink_down", seg_down), ("color_segment_ink_active", seg_active)] {
+                        check(key, ground, over(base, face), READABLE);
+                    }
+                }
+                let rest = own_button.map_or(btn_bg, |f| f.rest.unwrap());
+                let hover = own_button.map_or(p.grounds.field_hover, |f| f.hover.unwrap());
+                let down = own_button.map_or(p.grounds.field_active_raw, |f| f.down.unwrap());
+                let focus = own_button.and_then(|f| f.focus).unwrap_or(rest);
+                for (key, face) in [("color_btn_ink", rest), ("color_btn_ink_hover", hover),
+                                    ("color_btn_ink_down", down), ("color_btn_ink_focus", focus)] {
+                    check(key, ground, over(base, face), READABLE);
+                }
+                let rest = own_flat.map_or(0, |f| f.rest.unwrap());
+                let hover = own_flat.map_or(p.button_hover, |f| f.hover.unwrap());
+                let down = own_flat.map_or(p.button_down, |f| f.down.unwrap());
+                let focus = own_flat.and_then(|f| f.focus).unwrap_or(rest);
+                for (key, face) in [("color_flat_ink", rest), ("color_flat_ink_dim", rest),
+                                    ("color_action_ink", rest), ("color_flat_ink_hover", hover),
+                                    ("color_flat_ink_down", down), ("color_flat_ink_focus", focus)] {
+                    check(key, ground, over(base, face), READABLE);
+                }
+                let focus_bg = over(base, focus);
+                if ["color_flat_ink", "color_flat_ink_dim", "color_action_ink"]
+                    .into_iter()
+                    .any(|key| reads_on(focus_bg, token(key)) < READABLE)
+                {
+                    needs_focus_tint = true;
+                }
+            }
+            let focus_tint = vm.value(fab, id!(flat_focus_tint)).as_f64()
+                .unwrap_or_else(|| panic!("{}: missing fab.flat_focus_tint", entry.id));
+            let expected_tint = if needs_focus_tint { 1.0 } else { 0.0 };
+            if focus_tint != expected_tint {
+                failures.push(format!("{} flat_focus_tint={focus_tint} (expected {expected_tint})", entry.id));
+            }
+            if focus_tint == 1.0 {
+                focus_tinted += 1;
+            }
+        });
+    }
+    assert_census("Fab button and toggle tokens", sheets.len(), &failures);
+    assert!(focus_tinted > 0, "expected at least one sheet to exercise flat_focus_tint == 1.0");
+}
+
+#[test]
+fn host_dark_button_and_toggle_tokens_match_slice_3() {
+    use makepad_widgets_core::{ScriptNew, Vec4f};
+
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    cx.with_vm(register_fab_theme);
+    for family in HOST_FAMILIES {
+        cx.with_vm(|vm| {
+            let entry = family.sheet(true);
+            desktop_style::install(vm, toned(StyleSheet::load(entry)));
+            vm.capture_errors();
+            vm.with_reload(register_fab_theme);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{}: {errors:?}", entry.id);
+            let theme = vm.module(id!(theme));
+            let fab = vm.module(id!(fab));
+            let theme_color = |key| vm.value(theme, key).as_color().expect("theme colour");
+            let body = theme_color(id!(color_text));
+            let dim = theme_color(id!(color_on_surface_variant));
+            for (expected, keys) in [
+                (body, &["color_toggle_ink", "color_toggle_ink_hover", "color_toggle_ink_down",
+                         "color_segment_ink_hover", "color_segment_ink_down", "color_segment_ink_active",
+                         "color_btn_ink", "color_btn_ink_hover", "color_btn_ink_down", "color_btn_ink_focus",
+                         "color_flat_ink", "color_flat_ink_hover", "color_flat_ink_down", "color_flat_ink_focus",
+                         "color_mute_ink_down", "color_cam_close_ink_hot"][..]),
+                (dim, &["color_segment_ink", "color_flat_ink_dim"]),
+                (theme_color(id!(color_text_on_accent)), &["color_toggle_ink_active", "color_text_on_accent"]),
+                (theme_color(id!(prop_field)), &["color_btn_bg"]),
+                (theme_color(id!(prop_field_hover)), &["color_field_hover"]),
+                (theme_color(id!(prop_field_active)), &["color_action_down"]),
+                (theme_color(id!(prop_ink_dim)), &["color_action_ink"]),
+                (theme_color(id!(prop_choice_on)), &["color_choice_on"]),
+                (theme_color(id!(color_outset_hover)), &["color_button_hover", "color_cam_close_hover"]),
+                (theme_color(id!(color_outset_down)), &["color_button_down", "color_cam_close_down"]),
+                (theme_color(id!(color_bg_highlight)), &["color_accent_down"]),
+                (theme_color(id!(color_label_inner_hover)), &["color_text_input_hover"]),
+                (theme_color(id!(color_label_inner_down)), &["color_text_input_down"]),
+                (theme_color(id!(color_label_outer_hover)), &["color_toggle_label_hover"]),
+                (theme_color(id!(color_label_outer_down)), &["color_toggle_label_down"]),
+                (0xffffffff, &["color_mute_ink_active"]),
+                (0x00000000, &["color_cam_close_focus"]),
+            ] {
+                for key in keys {
+                    assert_eq!(vm.value(fab, LiveId::from_str(key)).as_color(), Some(expected), "{}: fab.{key}", entry.id);
+                }
+            }
+            assert_eq!(vm.value(fab, id!(flat_focus_tint)).as_f64(), Some(0.0), "{}: flat_focus_tint", entry.id);
+            let svg = vm.value(fab, id!(color_flat_icon_or_raw));
+            assert_eq!(Vec4f::script_from_value(vm, svg), Vec4f::all(-1.0), "{}: color_flat_icon_or_raw", entry.id);
         });
     }
 }

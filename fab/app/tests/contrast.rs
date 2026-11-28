@@ -26,7 +26,7 @@ use makepad_test::{run_with_config, NodeMatch, Role, Selector, TestApp, TestConf
 use makepad_widgets::theme_tokens::contrast;
 use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
 use makepad_zune_png::PngDecoder;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 const WORDS: f64 = 4.5;
@@ -58,6 +58,23 @@ fn head_of(reply: &str) -> String {
     reply.field("head").and_then(|f| f.value.string()).expect("reply has a head").to_string()
 }
 
+fn rgb_to_rgba(c: [u8; 3]) -> u32 {
+    ((c[0] as u32) << 24) | ((c[1] as u32) << 16) | ((c[2] as u32) << 8) | 0xff
+}
+
+fn rgb_dist_sq(a: [u8; 3], b: [u8; 3]) -> u32 {
+    let d = |i: usize| a[i] as i32 - b[i] as i32;
+    (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)) as u32
+}
+
+fn luminance(c: [u8; 3]) -> f64 {
+    let ch = |v: u8| {
+        let v = v as f64 / 255.0;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
+}
+
 struct Frame {
     width: usize,
     height: usize,
@@ -75,20 +92,146 @@ impl Frame {
         Frame { width, height, rgb }
     }
 
-    /// The ground (the commonest colour) and the ink (the pixel furthest from
-    /// it) inside a box in device pixels, and their contrast.
+    /// The worst-case non-glyph ground (modal colour and the 5th/95th
+    /// luminance percentiles outside a 2-device-pixel glyph halo) and the ink
+    /// (the pixel furthest from modal ground) inside a box in device pixels,
+    /// and their minimum WCAG contrast.
     fn reading(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> (u32, u32, f64) {
         let (x1, y1) = (x1.min(self.width), y1.min(self.height));
-        let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+        assert!(x0 < x1 && y0 < y1, "an empty box");
+        let mut counts: BTreeMap<[u8; 3], usize> = BTreeMap::new();
         for y in y0..y1 {
+            let row = y * self.width;
             for x in x0..x1 {
-                *counts.entry(self.rgb[y * self.width + x]).or_default() += 1;
+                *counts.entry(self.rgb[row + x]).or_default() += 1;
             }
         }
-        let rgba = |c: [u8; 3]| ((c[0] as u32) << 24) | ((c[1] as u32) << 16) | ((c[2] as u32) << 8) | 0xff;
-        let ground = counts.iter().max_by_key(|(_, n)| **n).map(|(c, _)| rgba(*c)).expect("an empty box");
-        let (ink, ratio) = counts.keys().map(|c| (rgba(*c), contrast(ground, rgba(*c)))).fold((ground, 1.0), |best, c| if c.1 > best.1 { c } else { best });
-        (ground, ink, ratio)
+        // Deterministic ground mode via 4-bit (16-level) coarse RGB bins so a
+        // shaded or noisy background cannot shatter across hundreds of exact
+        // triplets and lose the mode to a flat solid-colour glyph. Within the
+        // winning coarse bin, take the exact mode (ties toward lowest RGB),
+        // which matches raw mode on flat grounds.
+        let mut coarse: BTreeMap<[u8; 3], usize> = BTreeMap::new();
+        for (&c, &n) in &counts {
+            *coarse.entry([c[0] >> 4, c[1] >> 4, c[2] >> 4]).or_default() += n;
+        }
+        let best_bin = coarse
+            .iter()
+            .max_by(|(ba, na), (bb, nb)| na.cmp(nb).then_with(|| bb.cmp(ba)))
+            .map(|(&b, _)| b)
+            .expect("an empty box");
+        let mut modal_rgb = counts
+            .iter()
+            .filter(|(&c, _)| [c[0] >> 4, c[1] >> 4, c[2] >> 4] == best_bin)
+            .max_by(|(ca, na), (cb, nb)| na.cmp(nb).then_with(|| cb.cmp(ca)))
+            .map(|(&c, _)| c)
+            .expect("winning coarse bin is non-empty");
+        let mut modal = rgb_to_rgba(modal_rgb);
+        // Deterministic ink: furthest WCAG contrast from modal ground, breaking
+        // ties toward lowest RGB (BTreeMap ascending key order).
+        let furthest_from = |base: u32, base_rgb: [u8; 3]| {
+            counts
+                .keys()
+                .map(|&c| {
+                    let rgba = rgb_to_rgba(c);
+                    (c, rgba, contrast(base, rgba))
+                })
+                .fold((base_rgb, base, 1.0_f64), |best, cand| {
+                    if cand.2 > best.2 { cand } else { best }
+                })
+        };
+        let (mut ink_rgb, mut ink, mut modal_ratio) = furthest_from(modal, modal_rgb);
+        if modal_rgb == ink_rgb {
+            return (modal, ink, modal_ratio);
+        }
+
+        // Mark core glyph pixels (at least as close to ink as to modal ground),
+        // then exclude a 2-device-pixel halo so anti-aliased glyph fringes
+        // cannot land in the 5th/95th-percentile background extremes.
+        let bw = x1 - x0;
+        let bh = y1 - y0;
+        let mut core_glyph = vec![false; bw * bh];
+        let mut core_count = 0usize;
+        for dy in 0..bh {
+            let row = (y0 + dy) * self.width;
+            for dx in 0..bw {
+                let c = self.rgb[row + x0 + dx];
+                if rgb_dist_sq(c, ink_rgb) <= rgb_dist_sq(c, modal_rgb) {
+                    core_glyph[dy * bw + dx] = true;
+                    core_count += 1;
+                }
+            }
+        }
+        // Polarity guard: in every text/icon box the background is the majority
+        // of pixels. If even the coarse-bin mode landed on a flat glyph over a
+        // wide multi-bin gradient, invert back to the majority side.
+        if core_count * 2 > bw * bh {
+            modal_rgb = ink_rgb;
+            modal = ink;
+            (ink_rgb, ink, modal_ratio) = furthest_from(modal, modal_rgb);
+            for dy in 0..bh {
+                let row = (y0 + dy) * self.width;
+                for dx in 0..bw {
+                    let c = self.rgb[row + x0 + dx];
+                    core_glyph[dy * bw + dx] = rgb_dist_sq(c, ink_rgb) <= rgb_dist_sq(c, modal_rgb);
+                }
+            }
+        }
+        let collect_bg = |pad: usize| -> Vec<[u8; 3]> {
+            let mut out = Vec::with_capacity(bw * bh);
+            for dy in 0..bh {
+                let ny0 = dy.saturating_sub(pad);
+                let ny1 = (dy + pad + 1).min(bh);
+                let row = (y0 + dy) * self.width;
+                for dx in 0..bw {
+                    let nx0 = dx.saturating_sub(pad);
+                    let nx1 = (dx + pad + 1).min(bw);
+                    let mut near_glyph = false;
+                    'halo: for ny in ny0..ny1 {
+                        let base = ny * bw;
+                        for nx in nx0..nx1 {
+                            if core_glyph[base + nx] {
+                                near_glyph = true;
+                                break 'halo;
+                            }
+                        }
+                    }
+                    if !near_glyph {
+                        out.push(self.rgb[row + x0 + dx]);
+                    }
+                }
+            }
+            out
+        };
+        let mut bg = collect_bg(2);
+        if bg.is_empty() {
+            bg = collect_bg(1);
+        }
+        if bg.is_empty() {
+            bg = collect_bg(0);
+        }
+        if bg.is_empty() {
+            return (modal, ink, modal_ratio);
+        }
+
+        bg.sort_unstable_by(|a, b| {
+            luminance(*a)
+                .total_cmp(&luminance(*b))
+                .then_with(|| a.cmp(b))
+        });
+        let lo = rgb_to_rgba(bg[(bg.len() - 1) * 5 / 100]);
+        let hi = rgb_to_rgba(bg[(bg.len() - 1) * 95 / 100]);
+
+        let mut worst_ground = modal;
+        let mut worst_ratio = modal_ratio;
+        for cand in [lo, hi] {
+            let r = contrast(cand, ink);
+            if r < worst_ratio {
+                worst_ground = cand;
+                worst_ratio = r;
+            }
+        }
+        (worst_ground, ink, worst_ratio)
     }
 }
 
@@ -161,6 +304,10 @@ fn measure(app: TestApp, sheet: &str) {
     let children = feature_children(&nodes).expect("the visible Features tree");
     let rows: Vec<_> = nodes.iter().filter(|n| visible_row(n) && children.contains(&n.id)).collect();
     let window = app.locator(Selector::role(Role::Window)).wait_visible().snapshot();
+    let rail_select = app.locator(Selector::role(Role::Radio).name("Select")).wait_visible().snapshot();
+    let rail_move = app.locator(Selector::role(Role::Radio).name("Move")).wait_visible().snapshot();
+    let settings_btn = app.locator(Selector::role(Role::Button).name("Settings")).wait_visible().snapshot();
+    let print_btn = app.locator(Selector::role(Role::Button).name("Print")).wait_visible().snapshot();
     let shot = app.screenshot();
     let frame = Frame::decode(&shot);
     let dpi = (frame.width as f64 / window.width() as f64).round().max(1.0);
@@ -178,6 +325,10 @@ fn measure(app: TestApp, sheet: &str) {
     failed.extend(check(&frame, dpi, "feature count", &count, None, WORDS));
     failed.extend(check(&frame, dpi, "caption subtitle", &caption, None, WORDS));
     failed.extend(check(&frame, dpi, "Add chevron", &chevron, None, GRAPHIC));
+    failed.extend(check_inset(&frame, dpi, "3D rail Select (active)", &rail_select, 5.0, 5.0, 5.0, GRAPHIC));
+    failed.extend(check_inset(&frame, dpi, "3D rail Move (inactive)", &rail_move, 5.0, 5.0, 5.0, GRAPHIC));
+    failed.extend(check_inset(&frame, dpi, "Topbar Settings icon button", &settings_btn, 5.0, 5.0, 4.0, GRAPHIC));
+    failed.extend(check_inset(&frame, dpi, "Topbar Print button", &print_btn, 5.0, 5.0, 4.0, WORDS));
     // Open Parts' FabSearch: measure focused placeholder, then unfocused typed text and magnifier.
     app.locator(Selector::role(Role::Button).name("Filter parts")).wait_visible().click();
     let search_sel = Selector::role(Role::TextField).name("Filter parts");
@@ -239,6 +390,10 @@ fn macos_dark() { run("macos-dark"); }
 fn omarchy() { run("omarchy"); }
 #[test]
 fn safety_yellow() { run("safety-yellow"); }
+#[test]
+fn futuristic_plastic() { run("futuristic-plastic"); }
+#[test]
+fn kids_toy() { run("kids-toy"); }
 
 /// The app main thread's CPU budget per wait; the runtime also detects idle hangs.
 const HANG: Duration = Duration::from_secs(300);

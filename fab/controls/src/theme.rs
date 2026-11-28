@@ -21,7 +21,7 @@
 //! layering, which is what turned the feature kinds, counts and inactive tabs
 //! into grey on grey.
 
-use makepad_widgets_core::desktop_style::{self, DesktopStyle, StyleSheet};
+use makepad_widgets_core::desktop_style::{self, DesktopStyle, FaceMode, StyleSheet};
 use makepad_widgets_core::theme_tokens::{mix_rgb, mix_rgba, over, reads_on, READABLE};
 use makepad_widgets_core::*;
 
@@ -93,6 +93,18 @@ pub struct Grounds {
     pub prop_field_hover_toolbar: u32,
     /// `theme.color_bg_highlight` over `container` (hover/open highlight).
     pub highlight: u32,
+    /// `theme.color_ctrl_selected` over `container` (active core `FabIconToggle`).
+    pub ctrl_selected: u32,
+    /// `theme.color_focus` over `container` (`FabButtonAccent`).
+    pub accent: u32,
+    /// `theme.prop_choice_on` over `panel` (active core `FabSegmentTab`, `TimeStrip`).
+    pub choice_on_raw: u32,
+    /// Raw `theme.color_outset_hover` (uncomposited, preserves alpha).
+    pub button_hover_raw: u32,
+    /// Raw `theme.color_outset_down` (uncomposited, preserves alpha).
+    pub button_down_raw: u32,
+    /// Pressed property-field face on a toned host.
+    pub field_active_raw: u32,
     /// Which lifts or field fills were pulled back by the contrast bound.
     pub lift_clamps: LiftClamps,
 }
@@ -134,6 +146,12 @@ impl Grounds {
         let prop_field_hover_panel = over(panel, field_hover);
         let prop_field_hover_toolbar = over(toolbar, field_hover);
         let highlight = read_color("color_bg_highlight").map_or(container, |c| over(container, c));
+        let ctrl_selected = read_color("color_ctrl_selected").map_or(container, |c| over(container, c));
+        let accent = read_color("color_focus").map_or(ctrl_selected, |c| over(container, c));
+        let choice_on_raw = read_color("prop_choice_on").map_or(panel, |c| over(panel, c));
+        let button_hover_raw = read_color("color_outset_hover").unwrap_or(field_hover);
+        let button_down_raw = read_color("color_outset_down").unwrap_or(field);
+        let field_active_raw = read_color("prop_field_active").unwrap_or(field);
         Self {
             container,
             panel,
@@ -151,6 +169,12 @@ impl Grounds {
             field_hover,
             prop_field_hover_panel,
             prop_field_hover_toolbar,
+            ctrl_selected,
+            accent,
+            choice_on_raw,
+            button_hover_raw,
+            button_down_raw,
+            field_active_raw,
             highlight,
             lift_clamps: LiftClamps {
                 panel: panel_clamped,
@@ -241,6 +265,18 @@ impl Grounds {
 pub struct Palette {
     pub grounds: Grounds,
     pub inks: Inks,
+    /// True when `theme.fab_toned` was present (`toned()` host dark sheet).
+    pub toned: bool,
+    /// Active segment pill face (`theme.prop_choice_on` on `toned`, contrast-bounded on `!toned`).
+    pub choice_on: u32,
+    /// Hover face for `FabDropdownButton`, `ElecControlsStrip`, `TimeStrip`, core flat buttons.
+    pub button_hover: u32,
+    /// Pressed face for core flat buttons (`FabFlatButton`, `FabIconButton`).
+    pub button_down: u32,
+    /// Pressed face for `FabActionButton` (`theme.prop_field_active` on `toned`, `button_down` on `!toned`).
+    pub action_down: u32,
+    /// Pressed face for core `FabButtonAccent` (`theme.color_bg_highlight` on `toned`, fitted on `!toned`).
+    pub accent_down: u32,
 }
 
 impl Palette {
@@ -251,9 +287,15 @@ impl Palette {
         let text = read_color("color_text").unwrap_or(0xffffffff);
         let dim = read_color("color_on_surface_variant").unwrap_or(text);
         let muted = read_color("color_text_disabled").unwrap_or(dim);
+        let raw_on_accent = read_color("color_text_on_accent").unwrap_or(0xffffffff);
+        let choice_on = if toned {
+            grounds.choice_on_raw
+        } else if plain_end(grounds.choice_on_raw) == plain_end(grounds.panel) {
+            bounded_mix(grounds.panel, grounds.choice_on_raw, 1.0, plain_end(grounds.panel), READABLE).0
+        } else {
+            grounds.choice_on_raw
+        };
         let inks = if toned {
-            // `toned()` chose `(body, dim)` against all 11 neutral grounds (including `inset`)
-            // of this host dark sheet; share them with `muted` and the well inks unchanged.
             Inks {
                 text,
                 dim,
@@ -261,11 +303,29 @@ impl Palette {
                 well_text: text,
                 well_dim: dim,
                 well_muted: dim,
+                on_accent: raw_on_accent,
+                on_ctrl_selected: raw_on_accent,
+                segment_active: text,
+                action_dim: read_color("prop_ink_dim").unwrap_or(dim),
+                input_hot_hover: read_color("color_label_inner_hover").unwrap_or(text),
+                input_hot_down: read_color("color_label_inner_down").unwrap_or(text),
+                toggle_label_hover: read_color("color_label_outer_hover").unwrap_or(text),
+                toggle_label_down: read_color("color_label_outer_down").unwrap_or(text),
             }
         } else {
-            Inks::fit(&grounds, text, dim, muted)
+            Inks::fit(&grounds, choice_on, text, dim, muted, raw_on_accent)
         };
-        Self { grounds, inks }
+        let (button_hover, button_down, accent_down) = if toned {
+            (grounds.button_hover_raw, grounds.button_down_raw, grounds.highlight)
+        } else {
+            let hover = safe_button_face(grounds.button_hover_raw, &grounds, &inks);
+            let down = safe_button_face(grounds.button_down_raw, &grounds, &inks);
+            let opp = if plain_end(grounds.accent) == 0xffffffff { 0x000000ff } else { 0xffffffff };
+            let acc_down = bounded_mix(grounds.accent, opp, 0.14, inks.on_accent, READABLE).0;
+            (hover, down, acc_down)
+        };
+        let action_down = if toned { grounds.field_active_raw } else { button_down };
+        Self { grounds, inks, toned, choice_on, button_hover, button_down, action_down, accent_down }
     }
 
     /// Read Fab's grounds and inks off `mod.theme` in `vm`.
@@ -293,6 +353,20 @@ pub struct Inks {
     pub well_text: u32,
     pub well_dim: u32,
     pub well_muted: u32,
+    /// Words/icons on `grounds.accent` (`FabButtonAccent`).
+    pub on_accent: u32,
+    /// Icons/words on `grounds.ctrl_selected` (core `FabIconToggle` active).
+    pub on_ctrl_selected: u32,
+    /// Words/icons on `Palette::choice_on` (core `FabSegmentTab` active).
+    pub segment_active: u32,
+    /// `theme.prop_ink_dim` on `toned`, `dim` on `!toned` (`FabActionButton` resting icon).
+    pub action_dim: u32,
+    /// `theme.color_label_inner_{hover,down}` on `toned`, `well_text` on `!toned` (`ComboBox` hover/down text).
+    pub input_hot_hover: u32,
+    pub input_hot_down: u32,
+    /// `theme.color_label_outer_{hover,down}` on `toned`, `text` on `!toned` (labeled toggle hover/down text).
+    pub toggle_label_hover: u32,
+    pub toggle_label_down: u32,
 }
 
 impl Inks {
@@ -302,7 +376,7 @@ impl Inks {
     }
 
     /// Fit Fab's chrome and inset-well inks against `grounds`.
-    pub fn fit(grounds: &Grounds, text: u32, dim: u32, muted: u32) -> Self {
+    pub fn fit(grounds: &Grounds, choice_on: u32, text: u32, dim: u32, muted: u32, raw_on_accent: u32) -> Self {
         let chrome: [u32; 10] = grounds.chrome_surfaces().map(|(_, bg)| bg);
         let graphics: [u32; 6] = grounds.graphics_surfaces().map(|(_, bg)| bg);
         let same_pol = grounds.inset_matches_chrome();
@@ -319,15 +393,47 @@ impl Inks {
         } else {
             (WELL_BODY_INVERTED, WELL_DIM_INVERTED, WELL_MUTED_INVERTED)
         };
+        let body = ink_reading(&chrome, text, READABLE);
+        let quiet = ink_reading(&chrome, dim, READABLE);
+        let well_text = ink_reading(well, text, need_text);
         Self {
-            text: ink_reading(&chrome, text, READABLE),
-            dim: ink_reading(&chrome, dim, READABLE),
+            text: body,
+            dim: quiet,
             muted: ink_reading(&graphics, muted, QUIET),
-            well_text: ink_reading(well, text, need_text),
+            well_text,
+            on_accent: ink_reading(&[grounds.accent], raw_on_accent, READABLE),
+            on_ctrl_selected: ink_reading(&[grounds.ctrl_selected], raw_on_accent, READABLE),
+            segment_active: ink_reading(&[choice_on], text, READABLE),
+            action_dim: quiet,
+            input_hot_hover: well_text,
+            input_hot_down: well_text,
+            toggle_label_hover: body,
+            toggle_label_down: body,
             well_dim: ink_reading(well, dim, need_dim),
             well_muted: ink_reading(well, muted, need_muted),
         }
     }
+}
+
+fn button_face_ok(raw: u32, grounds: &Grounds, inks: &Inks) -> bool {
+    let a = (raw & 0xff) as f64;
+    let wash85 = (raw & 0xffff_ff00) | ((a * 0.85).round() as u32);
+    [grounds.panel, grounds.toolbar, grounds.high].into_iter().all(|base| {
+        [over(base, raw), over(base, wash85)].into_iter().all(|bg| {
+            reads_on(bg, inks.text) >= READABLE
+                && reads_on(bg, inks.dim) >= READABLE
+                && reads_on(bg, inks.muted) >= QUIET
+        })
+    })
+}
+
+fn safe_button_face(raw: u32, grounds: &Grounds, inks: &Inks) -> u32 {
+    for cand in [raw, grounds.field_hover, grounds.field, grounds.panel] {
+        if button_face_ok(cand, grounds, inks) {
+            return cand;
+        }
+    }
+    grounds.panel
 }
 
 /// The quietest graphic ink's floor: 3:1 (WCAG non-text UI components: chevrons, search
@@ -626,6 +732,36 @@ pub fn follow_host_appearance(cx: &mut Cx) {
 #[cfg(test)]
 mod host_tests;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WidgetInks {
+    rest: u32,
+    hover: u32,
+    down: u32,
+    focus: u32,
+    active: u32,
+}
+
+fn widget_sheet_inks(vm: &mut ScriptVm, widget: LiveId) -> Option<WidgetInks> {
+    desktop_style::current_name(vm)?;
+    let widgets = vm.module(id!(widgets));
+    let w = vm.value(widgets, widget).as_object()?;
+    let dt = vm.value(w, id!(draw_text)).as_object()?;
+    let rest = shader_color(vm, vm.value(dt, id!(color)))?;
+    let hover = shader_color(vm, vm.value(dt, id!(color_hover))).unwrap_or(rest);
+    let down = shader_color(vm, vm.value(dt, id!(color_down))).unwrap_or(rest);
+    let focus = shader_color(vm, vm.value(dt, id!(color_focus))).unwrap_or(rest);
+    let active = shader_color(vm, vm.value(dt, id!(color_active))).unwrap_or(rest);
+    Some(WidgetInks { rest, hover, down, focus, active })
+}
+
+fn widget_color_default(vm: &mut ScriptVm, widget: LiveId) -> Option<u32> {
+    desktop_style::current_name(vm)?;
+    let widgets = vm.module(id!(widgets));
+    let w = vm.value(widgets, widget).as_object()?;
+    let bg = vm.value(w, id!(draw_bg)).as_object()?;
+    shader_color(vm, vm.value(bg, id!(color_default)))
+}
+
 fn shader_color(vm: &ScriptVm, value: ScriptValue) -> Option<u32> {
     if let Some(c) = value.as_color() {
         return Some(c);
@@ -646,6 +782,31 @@ fn text_input_sheet_inks(vm: &mut ScriptVm) -> Option<(u32, Option<u32>)> {
     let text = shader_color(vm, vm.value(dt, id!(color)))?;
     let empty = shader_color(vm, vm.value(dt, id!(color_empty)));
     Some((text, empty))
+}
+
+/// Choose one `ButtonFlatter` ink on a `@host_over` sheet by measured contrast (`>= READABLE`)
+/// over `[panel, toolbar, high]` composited under `face`: prefer Fab's `fab_ink`, then the
+/// sheet's `ButtonFlatter` ink, then Fab's `body_ink` (when `fab_ink != body_ink`), else fit
+/// with `ink_reading`.
+fn pick_flat_ink(
+    bases: [u32; 3],
+    face: u32,
+    sheet_ink: Option<u32>,
+    fab_ink: u32,
+    body_ink: u32,
+) -> u32 {
+    let grounds = bases.map(|base| over(base, face));
+    let ok = |ink: u32| grounds.iter().all(|&bg| reads_on(bg, ink) >= READABLE);
+    if ok(fab_ink) {
+        return fab_ink;
+    }
+    if let Some(c) = sheet_ink.filter(|&c| ok(c)) {
+        return c;
+    }
+    if fab_ink != body_ink && ok(body_ink) {
+        return body_ink;
+    }
+    ink_reading(&grounds, sheet_ink.unwrap_or(fab_ink), READABLE)
 }
 
 pub fn script_mod(vm: &mut ScriptVm) {
@@ -690,6 +851,89 @@ pub fn script_mod(vm: &mut ScriptVm) {
         }
         _ => (palette.inks.well_text, palette.inks.well_dim, palette.inks.well_muted),
     };
+    let rbt_face = desktop_style::widget_face(vm, id!(RadioButtonTabFlat));
+    let bf_face = desktop_style::widget_face(vm, id!(ButtonFlat));
+    let bfr_face = desktop_style::widget_face(vm, id!(ButtonFlatter));
+    let rbt_own = rbt_face.is_some_and(|f| f.mode == FaceMode::OwnFace);
+    let bf_own = bf_face.is_some_and(|f| f.mode == FaceMode::HostOver);
+    let bfr_own = bfr_face.is_some_and(|f| f.mode == FaceMode::HostOver);
+    let rbt_inks = widget_sheet_inks(vm, id!(RadioButtonTabFlat));
+    let bf_inks = widget_sheet_inks(vm, id!(ButtonFlat));
+    let bfr_inks = widget_sheet_inks(vm, id!(ButtonFlatter));
+    let text_is_light = is_light(palette.inks.text);
+    let rbt_down_flips = rbt_inks.is_some_and(|i| is_light(i.down) != text_is_light);
+
+    let (toggle_ink, toggle_hover, toggle_down, toggle_active) = match (rbt_own, rbt_inks) {
+        (true, Some(i)) => (i.rest, i.hover, i.down, i.active),
+        _ => (
+            palette.inks.text,
+            palette.inks.text,
+            if rbt_down_flips { palette.inks.on_ctrl_selected } else { palette.inks.text },
+            palette.inks.on_ctrl_selected,
+        ),
+    };
+    let (seg_ink, seg_hover, seg_down, seg_active) = match (rbt_own, rbt_inks) {
+        (true, Some(i)) => (i.rest, i.hover, i.down, i.active),
+        _ => (
+            palette.inks.dim,
+            palette.inks.text,
+            if rbt_down_flips { palette.inks.segment_active } else { palette.inks.text },
+            palette.inks.segment_active,
+        ),
+    };
+    let (btn_bg, btn_ink, btn_hover, btn_down, btn_focus) = match (bf_own, widget_color_default(vm, id!(ButtonFlat)), bf_inks) {
+        (true, Some(bg), Some(i)) => (bg, i.rest, i.hover, i.down, i.focus),
+        _ => (palette.grounds.field, palette.inks.text, palette.inks.text, palette.inks.text, palette.inks.text),
+    };
+    let flat_bases = [palette.grounds.panel, palette.grounds.toolbar, palette.grounds.high];
+    let pick_flat = |face: Option<u32>, sheet_c: Option<u32>, fab_c: u32| match face {
+        Some(f) if bfr_own => pick_flat_ink(flat_bases, f, sheet_c, fab_c, palette.inks.text),
+        _ => fab_c,
+    };
+    let bfr_rest = bfr_face.and_then(|f| f.rest);
+    let bfr_hover = bfr_face.and_then(|f| f.hover);
+    let bfr_down = bfr_face.and_then(|f| f.down);
+    let bfr_focus = bfr_face.and_then(|f| f.focus.or(f.rest));
+    let flat_ink = pick_flat(bfr_rest, bfr_inks.map(|i| i.rest), palette.inks.text);
+    let flat_ink_dim = pick_flat(bfr_rest, bfr_inks.map(|i| i.rest), palette.inks.dim);
+    let flat_ink_hover = pick_flat(bfr_hover, bfr_inks.map(|i| i.hover), palette.inks.text);
+    let flat_ink_down = pick_flat(bfr_down, bfr_inks.map(|i| i.down), palette.inks.text);
+    let flat_ink_focus = pick_flat(bfr_focus, bfr_inks.map(|i| i.focus), palette.inks.text);
+    let toned = palette.toned;
+    let action_ink = if toned { palette.inks.action_dim } else { flat_ink_dim };
+    let action_down = palette.action_down;
+    // Only tint `FabIconButton.draw_icon` on focus when `ButtonFlatter`'s focus face pushes
+    // the resting ink below `READABLE` (in the 51-sheet catalogue, `kids-toy` only).
+    // `0.0` on all 5 toned hosts and on every sheet whose resting ink holds on focus, so
+    // subclasses (`FabActionButton`, `ToolIcon`, `FoldIcon`, `close`) never shift on focus.
+    let flat_focus_tint: f64 = if !toned
+        && bfr_own
+        && bfr_focus.is_some_and(|face| {
+            flat_bases.iter().any(|&base| {
+                let bg = over(base, face);
+                reads_on(bg, flat_ink) < READABLE || reads_on(bg, flat_ink_dim) < READABLE
+            })
+        })
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let input_text_hover = if toned { palette.inks.input_hot_hover } else { input_text_c };
+    let input_text_down = if toned { palette.inks.input_hot_down } else { input_text_c };
+    let toggle_label_hover = if toned { palette.inks.toggle_label_hover } else { toggle_hover };
+    let toggle_label_down = if toned { palette.inks.toggle_label_down } else { toggle_down };
+    let mute_ink_down = if toned { palette.inks.text } else { toggle_down };
+    let mute_ink_active = if toned { 0xffffffff } else { toggle_active };
+    let cam_close_hover = if toned { palette.button_hover } else { 0x000000c0 };
+    let cam_close_down = if toned { palette.button_down } else { 0x000000d8 };
+    let cam_close_focus = if toned { 0x00000000 } else { 0x000000a0 };
+    let cam_close_ink_hot = if toned { palette.inks.text } else { 0xffffffff };
+    let flat_icon_or_raw = if toned {
+        script_eval!(vm, { use mod.pod.*; vec4(-1.0, -1.0, -1.0, -1.0) })
+    } else {
+        ScriptValue::from_color(flat_ink)
+    };
     let input_text = ScriptValue::from_color(input_text_c);
     let input_dim = ScriptValue::from_color(input_dim_c);
     let input_muted = ScriptValue::from_color(input_muted_c);
@@ -728,9 +972,45 @@ pub fn script_mod(vm: &mut ScriptVm) {
             color_input_field: #(input_field)
             color_input_field_hover: #(input_field_hover)
             color_button: theme.color_outset
-            color_button_hover: theme.color_outset_hover
-            color_button_down: theme.color_outset_down
+            color_button_hover: #(ScriptValue::from_color(palette.button_hover))
+            color_button_down: #(ScriptValue::from_color(palette.button_down))
             color_button_active: theme.color_ctrl_selected
+
+            color_field_hover: #(ScriptValue::from_color(palette.grounds.field_hover))
+            color_choice_on: #(ScriptValue::from_color(palette.choice_on))
+            color_accent_down: #(ScriptValue::from_color(palette.accent_down))
+            color_btn_bg: #(ScriptValue::from_color(btn_bg))
+            color_toggle_ink: #(ScriptValue::from_color(toggle_ink))
+            color_toggle_ink_hover: #(ScriptValue::from_color(toggle_hover))
+            color_toggle_ink_down: #(ScriptValue::from_color(toggle_down))
+            color_toggle_ink_active: #(ScriptValue::from_color(toggle_active))
+            color_segment_ink: #(ScriptValue::from_color(seg_ink))
+            color_segment_ink_hover: #(ScriptValue::from_color(seg_hover))
+            color_segment_ink_down: #(ScriptValue::from_color(seg_down))
+            color_segment_ink_active: #(ScriptValue::from_color(seg_active))
+            color_btn_ink: #(ScriptValue::from_color(btn_ink))
+            color_btn_ink_hover: #(ScriptValue::from_color(btn_hover))
+            color_btn_ink_down: #(ScriptValue::from_color(btn_down))
+            color_btn_ink_focus: #(ScriptValue::from_color(btn_focus))
+            color_flat_ink: #(ScriptValue::from_color(flat_ink))
+            color_flat_ink_dim: #(ScriptValue::from_color(flat_ink_dim))
+            color_flat_ink_hover: #(ScriptValue::from_color(flat_ink_hover))
+            color_flat_ink_down: #(ScriptValue::from_color(flat_ink_down))
+            color_flat_ink_focus: #(ScriptValue::from_color(flat_ink_focus))
+            color_action_ink: #(ScriptValue::from_color(action_ink))
+            color_action_down: #(ScriptValue::from_color(action_down))
+            flat_focus_tint: #(flat_focus_tint)
+            color_text_input_hover: #(ScriptValue::from_color(input_text_hover))
+            color_text_input_down: #(ScriptValue::from_color(input_text_down))
+            color_toggle_label_hover: #(ScriptValue::from_color(toggle_label_hover))
+            color_toggle_label_down: #(ScriptValue::from_color(toggle_label_down))
+            color_mute_ink_down: #(ScriptValue::from_color(mute_ink_down))
+            color_mute_ink_active: #(ScriptValue::from_color(mute_ink_active))
+            color_flat_icon_or_raw: #(flat_icon_or_raw)
+            color_cam_close_hover: #(ScriptValue::from_color(cam_close_hover))
+            color_cam_close_down: #(ScriptValue::from_color(cam_close_down))
+            color_cam_close_focus: #(ScriptValue::from_color(cam_close_focus))
+            color_cam_close_ink_hot: #(ScriptValue::from_color(cam_close_ink_hot))
 
             // ---- text ----
             // Measured against every ground they are drawn on (`Inks`): text and dim at 4.5:1 on
@@ -751,7 +1031,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
             // what the pointer is on lights to the sheet's hover ink (white over Fab's resting ink)
             color_text_hover: theme.color_text_hover
             color_text_header: #(text)
-            color_text_on_accent: theme.color_text_on_accent
+            color_text_on_accent: #(ScriptValue::from_color(palette.inks.on_accent))
 
             // ---- accents ----
             color_accent: theme.color_focus
@@ -933,6 +1213,55 @@ mod tests {
     }
 
     #[test]
+    fn accent_and_button_hover_fit_on_omarchy_and_safety_yellow() {
+        makepad_widgets_sheets::register();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod(vm);
+            for name in ["omarchy", "safety-yellow"] {
+                desktop_style::install(vm, StyleSheet::named(name).unwrap());
+                vm.with_reload(makepad_widgets_core::script_mod);
+                let p = Palette::read(vm);
+                if name == "omarchy" {
+                    assert!(reads_on(p.grounds.accent, p.inks.on_accent) >= READABLE, "Omarchy accent");
+                    assert!(reads_on(p.grounds.ctrl_selected, p.inks.on_ctrl_selected) >= READABLE, "Omarchy selected control");
+                    assert!(reads_on(p.accent_down, p.inks.on_accent) >= READABLE, "Omarchy pressed accent");
+                } else {
+                    assert_ne!(p.button_hover, p.grounds.button_hover_raw, "safety-yellow needs a lighter hover");
+                    assert!(button_face_ok(p.button_hover, &p.grounds, &p.inks), "safety-yellow hover carries chrome words and icons");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn widget_face_classifies_custom_terminal_and_desktop() {
+        makepad_widgets_sheets::register();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod(vm);
+            for name in ["safety-yellow", "futuristic-plastic", "kids-toy", "lacquer-red", "terminal", "macos", "macos-dark", "omarchy"] {
+                desktop_style::install(vm, StyleSheet::named(name).unwrap());
+                vm.capture_errors();
+                vm.with_reload(makepad_widgets_core::script_mod);
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "{name}: {errors:?}");
+                for widget in [id!(RadioButtonTabFlat), id!(ButtonFlat), id!(ButtonFlatter)] {
+                    let expected = match name {
+                        "terminal" => Some(FaceMode::SelfColor),
+                        "macos" | "macos-dark" | "omarchy" => None,
+                        _ if widget == id!(RadioButtonTabFlat) => Some(FaceMode::OwnFace),
+                        _ => Some(FaceMode::HostOver),
+                    };
+                    assert_eq!(desktop_style::widget_face(vm, widget).map(|f| f.mode), expected, "{name}: {widget}");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn toned_host_sheets_hit_minimal_dim_and_ten_lstar_body_step() {
         let expected = [
             ("omarchy",      0xaaaaaaff_u32, 0x909090ff_u32, 0x9d9d9dff_u32),
@@ -979,5 +1308,31 @@ mod tests {
             let before = base.theme.clone();
             assert_eq!(toned(base).theme, before, "{id}: light sheet must stay untoned");
         }
+    }
+
+    #[test]
+    fn pick_flat_ink_measures_contrast_on_painted_faces() {
+        // Concrete resting pocket (#898884): body (#161615 = 5.11:1) stays; dim (#2a2927 = 4.10:1)
+        // falls back to the sheet's stamped ink (#161615).
+        let concrete_bases = [0xc7c6c1ff, 0xf6f5efff, 0xd1d0cbff];
+        assert_eq!(pick_flat_ink(concrete_bases, 0x898884ff, Some(0x161615ff), 0x161615ff, 0x161615ff), 0x161615ff);
+        assert_eq!(pick_flat_ink(concrete_bases, 0x898884ff, Some(0x161615ff), 0x2a2927ff, 0x161615ff), 0x161615ff);
+
+        // Knitted pressed yarn (#6f727b): Fab cream (#f3ecdd = 4.09:1) is same polarity as white
+        // yet under 4.5:1, so the sheet's white (#ffffff = 4.81:1) wins.
+        let knitted_bases = [0x305f40ff, 0x3b744eff, 0x336544ff];
+        assert_eq!(pick_flat_ink(knitted_bases, 0x6f727bff, Some(0xffffffff), 0xf3ecddff, 0xf3ecddff), 0xffffffff);
+
+        // Kids-toy hover/focus (#e0dfd9): light body fails -> sheet dark ink (#1c2438) wins.
+        let kids_bases = [0x0f7d7bff, 0x108482ff, 0x386fbfff];
+        assert_eq!(pick_flat_ink(kids_bases, 0xe0dfd9ff, Some(0x1c2438ff), 0xf6f8ffff, 0xf6f8ffff), 0x1c2438ff);
+
+        // When both dim and sheet_ink fall short on a ground, body_ink is chosen before fitting.
+        assert_eq!(pick_flat_ink(concrete_bases, 0x898884ff, Some(0x2a2927ff), 0x2a2927ff, 0x161615ff), 0x161615ff);
+
+        // When Fab ink, sheet ink and body ink all fall short, ink_reading fits past 4.5:1.
+        let mid = [0x767676ff, 0x767676ff, 0x767676ff];
+        let fitted = pick_flat_ink(mid, 0x767676ff, Some(0xddddddff), 0xddddddff, 0xddddddff);
+        assert!(reads_on(0x767676ff, fitted) >= READABLE, "fitted #{:06x} must clear 4.5:1", fitted >> 8);
     }
 }

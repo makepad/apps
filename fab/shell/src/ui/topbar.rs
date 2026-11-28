@@ -50,7 +50,6 @@ script_mod! {
         width: 28
         height: 26
         padding: Inset{left: 6 right: 6 top: 5 bottom: 5}
-        draw_icon +: {color: fab.color_text}
     }
     // Between the caption's groups (history, the workspaces, the tools, Print).
     let CapRule = mod.widgets.FabVRule{height: 16 margin: Inset{left: 6 right: 6}}

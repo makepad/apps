@@ -53,6 +53,7 @@ mod review;
 mod scan;
 mod shape_edit;
 mod sla;
+mod snapshot_service;
 mod study_edit;
 mod undo_order;
 mod turn_undo;
@@ -516,6 +517,8 @@ pub struct App {
     /// under way: its edit lands on its own plate first.
     #[rust]
     held_switches: Vec<(u64, String, Value)>,
+    #[rust]
+    held_snapshots: VecDeque<snapshot_service::Request>,
     /// `fab.picture` and `fab.colour_read` calls that take a picture the person sent in the chat,
     /// held until its file is written (on the task pool: [`makepad_app_aichat::PictureKept`]
     /// wakes the app then).
@@ -6799,6 +6802,7 @@ impl AppMain for App {
                 let mut host = ModelHost::start_in(cx, (!driven && !test_lane) || own_plates, &self.dirs);
                 host.colour_mode(self.state.view.colours, self.state.print.target_printer().is_some());
                 self.host = Some(host);
+                snapshot_service::register(cx);
                 // a plate still building keeps the remote's `settled` false
                 cx.register_async_load_probe("build", model_host::builds_in_flight);
                 self.state.units = fab::model::Units { source_to_meters: 1.0, precision: 1, ..fab::model::Units::millimeters() };
@@ -6860,6 +6864,20 @@ impl AppMain for App {
                 for (id, tool, args) in std::mem::take(&mut self.held_switches) {
                     if let Some(work) = self.calls.work_for(id, &tool) { host.chat_call_as(id, &tool, args, work.clone()); }
                 }
+            }
+        }
+        if let Event::Signal = event {
+            self.held_snapshots.append(&mut snapshot_service::take_requests());
+        }
+        if !self.held_snapshots.is_empty() && !self.gesture_live() {
+            self.send_typing();
+            self.elec_sync();
+            if self.held_snapshots.iter().any(|r| matches!(r, snapshot_service::Request::Open(..))) {
+                self.bed_asked();
+                self.demo_card = None;
+            }
+            if let Some(host) = &mut self.host {
+                for request in self.held_snapshots.drain(..) { host.snapshot_request(request); }
             }
         }
         if self.estimate_timer.is_event(event).is_some() && self.printing.live_whole() {

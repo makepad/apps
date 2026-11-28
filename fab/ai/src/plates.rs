@@ -299,25 +299,30 @@ impl PlateStore {
         self.all().into_iter().find(|p| p.file.as_ref().is_some_and(|f| f.canonicalize().unwrap_or_else(|_| f.clone()) == want))
     }
 
-    fn fresh_id(&self) -> String {
+    fn create_dir(&self) -> Result<String, String> {
+        std::fs::create_dir_all(&self.root).map_err(|e| format!("{}: {e}", self.root.display()))?;
         let secs = makepad_civil_time::now_secs();
         let mut n = 0;
         loop {
             let id = if n == 0 { format!("{secs}") } else { format!("{secs}-{n}") };
-            if !self.dir(&id).exists() {
-                return id;
+            let dir = self.dir(&id);
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(id),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
             }
-            n += 1;
         }
     }
 
     /// A new plate's record, on the list now.
     pub fn create(&self, name: &str, file: Option<PathBuf>, saved: String, origin: Origin) -> Result<Plate, String> {
-        let id = self.fresh_id();
-        std::fs::create_dir_all(self.dir(&id)).map_err(|e| format!("{}: {e}", self.dir(&id).display()))?;
+        let id = self.create_dir()?;
         let modified = file.is_none() && !saved.is_empty();
         let plate = Plate { id, name: name.to_string(), file, edited: makepad_civil_time::now_secs(), printer: String::new(), modified, saved, origin, removed: false };
-        self.write(&plate)?;
+        if let Err(reason) = self.write(&plate) {
+            std::fs::remove_dir_all(self.dir(&plate.id)).map_err(|e| format!("{reason}; could not remove the new plate: {e}"))?;
+            return Err(reason);
+        }
         Ok(plate)
     }
 

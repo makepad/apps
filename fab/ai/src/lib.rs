@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod annotate;
 mod autosave;
+pub use autosave::{entries, pack, unpack, PlateEntries};
 pub mod camera;
 pub mod checks;
 pub mod compare;
@@ -3231,6 +3232,43 @@ impl Session {
     /// The plates on the list, the most recently edited first.
     pub fn plates(&self) -> Vec<plates::Plate> {
         self.store.as_ref().map(|s| s.list()).unwrap_or_default()
+    }
+
+    /// Capture the bed in strand order. Encoding its contents can then run independently.
+    pub fn snapshot(&self) -> Result<PlateEntries, String> {
+        if self.plate.is_none() && self.demo.is_none() && self.path.is_none() && self.model.is_empty() {
+            return Err("Fab has no plate open".into());
+        }
+        Self::check_snapshot_name(&self.model.name)?;
+        entries(&self.model)
+    }
+
+    // snapshot/1 checks both the name in a get record and the name in an opened reply.
+    fn check_snapshot_name(name: &str) -> Result<(), String> {
+        if name.len() > 256 || name.chars().any(char::is_control) {
+            return Err("invalid snapshot document name".into());
+        }
+        Ok(())
+    }
+
+    /// Open a shot as a fresh, unsaved plate. A failed recovery or build leaves the old bed in place.
+    pub fn open_snapshot(&mut self, bytes: &[u8]) -> Result<plates::Plate, String> {
+        let store = self.store.clone().ok_or("this session keeps no plates")?;
+        self.autosave()?;
+        let archive = autosave::PlateArchive::read(bytes)?;
+        let name = self.fresh_name(&archive.name()?);
+        Self::check_snapshot_name(&name)?;
+        let mut plate = store.create(&name, None, String::new(), plates::Origin::Plate)?;
+        let dir = store.dir(&plate.id);
+        plate.modified = true;
+        let opened = archive.write(&dir)
+            .and_then(|()| store.write(&plate))
+            .and_then(|()| self.switch(&plate.id));
+        if let Err(reason) = opened {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("{reason}; could not remove the new plate: {e}"))?;
+            return Err(reason);
+        }
+        Ok(plate)
     }
 
     /// Copy plate `id` as a new plate on the list, with no file until it is saved: its working

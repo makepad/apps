@@ -58,6 +58,8 @@ pub enum Job {
     Call { id: u64, tool: String, args: Value },
     /// Open a project (`.fab.splash`), or an object script (`.cad.splash`) as a new project.
     Open { id: u64, path: PathBuf, name: Option<String> },
+    SnapshotGet(crate::snapshot_service::Reply),
+    SnapshotOpen { id: u64, reply: crate::snapshot_service::Reply, bytes: Arc<[u8]> },
     ImportFile { id: u64, path: PathBuf, new_plate: bool },
     MakeCalibration { step: fab_calibrate::Step, setup: crate::print::CheckSetup, colour: [f32; 4] },
     Calibration { id: u64, coupon: Arc<fab_calibrate::Coupon>, colour: [f32; 4] },
@@ -1054,6 +1056,8 @@ fn job_title(job: &Job) -> Option<String> {
         Job::ImportFile { path, .. } => format!("Importing {}", file(path)),
         Job::Calibration { coupon, .. } => format!("Placing {}", coupon.name),
         Job::Open { path, .. } => format!("Opening {}", file(path)),
+        Job::SnapshotOpen { .. } => "Opening a plate snapshot".to_string(),
+        Job::SnapshotGet(_) => return None,
         Job::Demo { demo, .. } => format!("Opening {}", demo.title),
         Job::Reload { .. } => "Reading the plate's file".to_string(),
         Job::DeletePlate { .. } => "Moving the plate to the trash".to_string(),
@@ -1128,7 +1132,7 @@ fn loads(job: &Job) -> Option<LoadOf> {
 /// Whether a job can put another document on the bed, or finish saving it at quit.
 fn replaces_document(job: &Job) -> bool {
     match job {
-        Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. }
+        Job::SnapshotOpen { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. }
         | Job::Calibration { .. } | Job::Quit { .. } | Job::ImportFile { new_plate: true, .. } => true,
         Job::Call { tool, args, .. } => crate::switches_bed(tool, args),
         _ => false,
@@ -1266,7 +1270,7 @@ mod load_hold {
 /// Whether a job builds (or rebuilds) the model on the plate, for the viewport's progress.
 fn builds_model(job: &Job) -> bool {
     match job {
-        Job::SetEnv { .. } => true,
+        Job::SetEnv { .. } | Job::SnapshotOpen { .. } => true,
         Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
         Job::Call { tool, .. } => matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new" | "plates"),
         _ => false,
@@ -1535,6 +1539,7 @@ pub fn tool_title(tool: &str) -> String {
 /// The call id a job answers, when it answers one.
 fn job_call_id(job: &Job) -> Option<u64> {
     match job {
+        Job::SnapshotOpen { id, .. } => Some(*id),
         Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
         _ => None,
     }
@@ -2067,6 +2072,10 @@ impl HostState {
     }
 
     fn run(&mut self, queued: Queued, ticket: Ticket) {
+        if let Job::SnapshotGet(reply) = queued.0 {
+            reply.get(self.session.as_ref(), &self.pool);
+            return;
+        }
         if let Job::ColourMode(mode, linked) = queued.0 {
             let Some(session) = &mut self.session else { return };
             let started = std::time::Instant::now();
@@ -2446,6 +2455,7 @@ impl HostState {
         let mut capped: Option<(PValue, String)> = None;
         let previous_name = session.model.name.clone();
         let previous_switch = session.switched;
+        let mut snapshot_answer = None;
         let (id, reply) = match job {
             Job::PrintSetup { seq, setup } => {
                 // the printer's mechanisms profile (calibrated fits) sizes joints and links
@@ -3104,7 +3114,7 @@ impl HostState {
                 return;
             }
             // taken by `run`
-            Job::ColourMode(..) | Job::Painted(_) | Job::SaveView { .. } | Job::Quit { .. } | Job::Fit { .. } => return,
+            Job::ColourMode(..) | Job::Painted(_) | Job::SaveView { .. } | Job::Quit { .. } | Job::Fit { .. } | Job::SnapshotGet(_) => return,
             Job::Thumbnail(slot) => {
                 let Some(ThumbnailFrame { width, height, rgba, demo }) = slot.lock().unwrap().take() else { return };
                 match fab_ai::plates::thumbnail_png(width, height, &rgba) {
@@ -3171,6 +3181,20 @@ impl HostState {
                 return;
             }
             Job::Calibration { id, coupon, colour } => (id, session.calibration(&coupon, colour)),
+            Job::SnapshotOpen { id, reply, bytes } => {
+                let started = std::time::Instant::now();
+                let opened = if reply.pending() { session.open_snapshot(&bytes) } else { Err("snapshot request closed".into()) };
+                let result = match &opened {
+                    Ok(plate) => {
+                        log!("fab: open_snapshot on the model strand took {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+                        let ev = session.last.clone().expect("switch built the new plate");
+                        on_bed(&mut session, &plate.name, Ok(ev))
+                    }
+                    Err(e) => failed(e.clone()),
+                };
+                snapshot_answer = Some((reply, opened.map(|p| p.name)));
+                (id, result)
+            }
             Job::Open { id, path, name } => {
                 let put = session.open(&path);
                 if let (Ok(_), Some(name)) = (&put, name) {
@@ -3270,6 +3294,9 @@ impl HostState {
         // the list still naming it on the bed, and was dropped as a click on that plate.
         send_plates(session, plates_seen, list_reads, painting);
         Cx::post_action(HostAction::Done(Box::new(done)));
+        if let Some((reply, opened)) = snapshot_answer {
+            reply.opened(opened.as_deref().map_err(String::as_str));
+        }
     }
 }
 
@@ -3587,6 +3614,11 @@ impl ModelHost {
     }
 
     fn queue_inner(&mut self, job: Job, title: Option<String>, author: Author, counted: bool, work: Option<crate::journal::Work>) {
+        // Capture after the electronics host's pending writes and any plate switch they hold.
+        if self.barrier && matches!(job, Job::SnapshotGet(_)) {
+            self.held.push((job, title, author, work));
+            return;
+        }
         if replaces_document(&job) {
             if !counted {
                 self.replacing.fetch_add(1, Ordering::AcqRel);
@@ -3920,6 +3952,17 @@ impl ModelHost {
     /// Put plate `id` on the bed as it was left (the plate on the bed keeps its edits).
     pub fn open_plate(&mut self, id: String) -> u64 {
         self.plate_call("open", &id, None)
+    }
+
+    pub(super) fn snapshot_request(&mut self, request: crate::snapshot_service::Request) {
+        use crate::snapshot_service::Request;
+        match request {
+            Request::Get(reply) => self.queue(Job::SnapshotGet(reply)),
+            Request::Open(reply, bytes) => {
+                let id = self.reserve_call_id();
+                self.queue(Job::SnapshotOpen { id, reply, bytes });
+            }
+        }
     }
 
     /// `fab.plates` `action` on plate `id` (`name`: rename's new name).
@@ -4869,6 +4912,94 @@ mod person_first {
         let (done, ran) = std::sync::mpsc::channel();
         host.strand.submit(Class::Interactive, Ticket::none(), move |state| done.send(f(state)).unwrap()).detach();
         ran.recv().unwrap()
+    }
+
+    #[test]
+    fn the_snapshot_service_answers_caps_get_and_refuses_peer_opens() {
+        use crate::snapshot_service::{take_requests, CALLBACKS};
+        use std::{ffi::c_void, sync::mpsc};
+        type EventSink = mpsc::Sender<(u32, Vec<u8>)>;
+        extern "C" fn record(ctx: *mut c_void, kind: u32, ptr: *const u8, len: usize) -> bool {
+            let tx = unsafe { &*(ctx as *const EventSink) };
+            let bytes = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
+            let sent = tx.send((kind, bytes)).is_ok();
+            if kind != 0 { drop(unsafe { Arc::from_raw(ctx as *const EventSink) }); }
+            sent
+        }
+        fn request(host: &mut ModelHost, args: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, String> {
+            let (open, close, data) = CALLBACKS;
+            let (tx, rx) = mpsc::channel::<(u32, Vec<u8>)>();
+            let ctx = Arc::into_raw(Arc::new(tx)) as *mut c_void;
+            let id = open(args.as_ptr(), args.len(), record, ctx);
+            if let Some(bytes) = bytes.filter(|_| id != 0) { assert!(data(id, bytes.as_ptr(), bytes.len())); }
+            for request in take_requests() { host.snapshot_request(request); }
+            let (kind, bytes) = rx.recv().unwrap();
+            if kind == 2 {
+                close(id);
+                return Err(String::from_utf8(bytes).unwrap());
+            }
+            assert_ne!(id, 0);
+            assert_eq!(kind, 0, "one DATA record");
+            assert_eq!(rx.recv().unwrap(), (1, vec![]), "then a normal end");
+            close(id);
+            assert!(rx.try_recv().is_err(), "close sent no further reply");
+            Ok(bytes)
+        }
+        let _owner = crate::cx_owned();
+        let (tx, updates) = mpsc::channel();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions {
+                    if let Some(HostAction::Done(done)) = action.downcast_ref::<HostAction>() {
+                        if done.update.is_some() { tx.send(done.status.name.clone()).unwrap(); }
+                    }
+                }
+            }
+        }));
+        let root = std::env::temp_dir().join(format!("fab-shot-service-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = crate::dirs::FabDirs::under(&root);
+        let mut host = ModelHost::start_in(&cx, false, &dirs);
+        let caps = request(&mut host, "op=caps", None).unwrap();
+        assert_eq!(makepad_strict_json::parse(&caps).unwrap(),
+            makepad_strict_json::parse(br#"{"opens":[{"media":"application/x-makepad-plate","peer":false}]}"#).unwrap());
+        assert_eq!(request(&mut host, "op=get", None).unwrap_err(), "Fab has no plate open");
+        let store = fab_ai::plates::PlateStore::under(&dirs.app_data, &dirs.documents);
+        let for_worker = store.clone();
+        let file = "fold.cad.splash";
+        let source = format!("{}let fold = m.box({{size: [2mm 2mm 1mm]}})\nobject(fold)\n", fab_model::program::EMPTY);
+        let edit = source.replace("1mm", "3mm");
+        let expected = fab_model::FabModel::with_script("fold", file, &edit).content();
+        let original = on_worker(&host, move |state| {
+            // Keep this test focused on the model and its replies; thumbnail rendering is independent.
+            state.paint_seen.extend(crate::demo_part::DEMOS.iter().map(|d| format!("demo:{}", d.key)));
+            let s = state.session.as_mut().unwrap();
+            s.store = Some(for_worker);
+            s.replace_model(fab_model::FabModel::with_script("fold", file, &source), None).unwrap();
+            let id = s.plate.clone().unwrap();
+            state.paint_seen.insert(id.clone());
+            id
+        });
+        host.set_source(file.into(), edit);
+        let shot = makepad_remote::snapshot::decode(&request(&mut host, "op=get", None).unwrap()).unwrap();
+        assert_eq!((&*shot.media, &*shot.name, shot.git), ("application/x-makepad-plate", "fold", None));
+        let open = "op=open media=application/x-makepad-plate";
+        assert_eq!(request(&mut host, &format!("{open} origin=peer"), Some(&shot.bytes)).unwrap_err(),
+            "This Fab doesn't open plates from other people yet.");
+        assert!(request(&mut host, "op=open media=text/plain origin=mine", None).is_err());
+        assert!(request(&mut host, "op=open media=application/x-makepad-plate", None).is_err());
+        assert!(request(&mut host, "op=other", None).is_err());
+        assert_eq!(store.list().len(), 1, "refusals did not open a plate");
+        let opened = request(&mut host, &format!("{open} origin=mine"), Some(&shot.bytes)).unwrap();
+        let opened = makepad_strict_json::parse(&opened).unwrap();
+        assert_eq!(opened.get("opened").and_then(Value::as_str), Some("fold 2"));
+        let bed = on_worker(&host, |state| state.session.as_ref().unwrap().plate.clone().unwrap());
+        assert_ne!(bed, original);
+        assert!(store.read(&original).is_some());
+        assert_eq!(store.working_model(&bed).unwrap().content(), expected, "get captured the queued edit");
+        cx.handle_action_receiver();
+        assert!(updates.try_iter().any(|name| name == "fold 2"), "the viewport received the new plate");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Why: a job that panicked on the model worker left whoever waited on it waiting for good

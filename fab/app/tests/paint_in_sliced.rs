@@ -294,7 +294,7 @@ fn palette_export_failure_shows_in_normal_without_slice_editor() {
         render_mode::pick(&app, "Normal");
         app.locator(Selector::role(Role::Tab).name("Slice")).wait_hidden();
         export_print::request(&app);
-        let failure = app.locator(Selector::raw("path=slice_failed_text name~=\"Export failed:\"")).wait_visible().snapshot();
+        let failure = app.locator(Selector::raw("path=slice_text name~=\"Export failed:\"")).wait_visible().snapshot();
         let path = blocked.join("vase.gcode.3mf");
         let why = std::fs::metadata(&path).unwrap_err();
         assert_eq!(failure.name, format!("Export failed: {}: {why}", path.display()), "the strip gives only the local file and write error");

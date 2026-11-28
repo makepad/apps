@@ -13,6 +13,8 @@ mod part_editor;
 mod idle_wait;
 #[path = "common/workspace_row.rs"]
 mod workspace_row;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 use makepad_script::syntax::{self, Kind};
 use makepad_strict_json::Value;
@@ -116,7 +118,7 @@ fn tree(app: &TestApp) -> Vec<String> {
     // The tree is the Design workspace's.
     if !show_tab(app, "Parts") {
         workspace_row::press(app, "3D modeling");
-        show_tab(app, "Parts");
+        parts_tab::open(app);
     }
     app.widget_snapshot()
         .nodes()
@@ -206,7 +208,7 @@ fn round_trip(app: &TestApp, name: &str, edit: impl FnOnce(), changed: impl Fn(&
 }
 
 fn pick_part(app: &TestApp, name: &str) {
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name(name)).wait_visible().click();
     // The tools start at Select: the move gizmo is Move's.
     app.locator(Selector::id("t_move")).wait_visible().click();

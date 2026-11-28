@@ -21,6 +21,8 @@ mod part_editor;
 mod picture;
 #[path = "common/workspace_row.rs"]
 mod workspace_row;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use makepad_script::syntax::{self, Node};
 use makepad_strict_json::Value;
 use makepad_test::{makepad_test, Role, Selector, TestApp};
@@ -260,9 +262,7 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
     app.locator(Selector::id("t_rotate")).wait_checked(true);
 
     // Pick the vase in the parts list (a narrow window stacks it behind its tab).
-    if app.widget_snapshot().nodes().into_iter().any(|w| w.visible() && w.node.role == Role::Tab && w.node.name == "Parts") {
-        app.locator(Selector::role(Role::Tab).name("Parts")).click();
-    }
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Bud vase")).wait_visible().click();
     part_editor::open(&app);
     app.locator(Selector::id("t_move")).wait_visible().click();
@@ -412,7 +412,7 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
     app.locator(Selector::id("t_move")).click();
     let g3 = steady_gizmo(&app);
     let (_, v3) = grab(&picture::finished_screenshot(&app)).vase(g3, 120.0, g3);
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Shelf bracket")).wait_visible().click();
     wait_within(&app, "the gizmo on the other part", Duration::from_secs(20), || gizmo(&app).is_some_and(|g| dist(g, g3) > 20.0));
     mouse(&app, "down", v3.0, v3.1);

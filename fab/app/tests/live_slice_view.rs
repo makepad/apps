@@ -32,6 +32,8 @@ mod common;
 mod drawn_runs;
 #[path = "common/wait.rs"]
 mod idle_wait;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 
 use makepad_strict_json::Value;
@@ -302,7 +304,7 @@ fn the_print_plays_and_edits_under_the_slider_draw_top_down_keeping_the_plate_wh
     app.locator(slider.clone()).set_value("0.5");
     wait_until(&app, "the slider halfway", || readout(&app).layer.is_some_and(|(n, _)| n < whole));
 
-    app.locator(Selector::role(Role::Tab).name("Parts")).press();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("wavy")).wait_visible();
     app.locator(Selector::role(Role::TreeItem).name("wavy")).press();
     app.locator(Selector::id("t_shape")).wait_visible();

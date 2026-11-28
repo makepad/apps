@@ -11,6 +11,8 @@
 mod idle_wait;
 #[path = "common/part_editor.rs"]
 mod part_editor;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 use makepad_script::syntax::{self, Node};
 use makepad_strict_json::Value;
@@ -88,6 +90,9 @@ fn retype(app: &TestApp, code: &str) {
 
 /// Bring a dock panel forward: a tab of its area's stack (Features shares one with Plates and Parts).
 fn show_tab(app: &TestApp, name: &str) {
+    if name == "Parts" {
+        parts_tab::reveal(app);
+    }
     app.locator(Selector::role(Role::Tab).name(name)).wait_visible().click();
 }
 
@@ -345,7 +350,7 @@ fn round_at_a_marked_step_and_undo(app: TestApp) {
     wait_name(&app, "Showing step 1 of 2");
     let pick = text(&call(&app, "select", r#"{"set":{"solid":"block/bracket","on":"leg1","select":"m.edge(leg1.front, leg1.top)"}}"#).expect("select on leg1"));
     assert!(pick.contains("block/leg1"), "the edge is on the marked leg: {pick}");
-    app.press_key(KeyCode::F3);
+    app.press_key_with_modifiers(KeyCode::KeyP, if cfg!(target_os = "macos") { KeyModifiers { shift: true, logo: true, ..Default::default() } } else { KeyModifiers { shift: true, control: true, ..Default::default() } });
     app.type_text("Round the Picked Edges");
     app.press_key(KeyCode::ReturnKey);
     wait_name(&app, "Round handle value");

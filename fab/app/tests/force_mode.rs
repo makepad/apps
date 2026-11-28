@@ -25,7 +25,7 @@ mod idle_wait;
 use idle_wait::wait_poll;
 
 use makepad_strict_json::Value;
-use makepad_test::{makepad_test, run_with_config, KeyCode, Locator, Role, Selector, TestApp, TestConfig};
+use makepad_test::{makepad_test, run_with_config, KeyCode, KeyModifiers, Locator, Role, Selector, TestApp, TestConfig};
 use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
 use makepad_zune_png::PngDecoder;
 use std::time::{Duration, Instant};
@@ -175,7 +175,7 @@ fn shares(app: &TestApp, right: &str) -> (f64, f64, std::path::PathBuf) {
     let (w, h) = dec.dimensions().expect("dims");
     let n = dec.colorspace().expect("colorspace").num_components();
     let window = app.locator(Selector::role(Role::Window)).snapshot();
-    let left = shown(app, Selector::role(Role::TabPanel).name("Parts")).snapshot();
+    let left = shown(app, Selector::role(Role::TabPanel).name("Plates")).snapshot();
     let panel = shown(app, Selector::role(Role::TabPanel).name(right)).snapshot();
     let (sx, sy) = (w as f64 / window.width() as f64, h as f64 / window.height() as f64);
     let x0 = ((((left.x() + left.width() - window.x()) as f64) * sx) as usize).min(w);
@@ -225,7 +225,7 @@ fn force_while_the_slicer_runs(app: TestApp) {
     call(&app, "place", &batch).expect("place");
     // Force itself slices nothing: Export, from the command palette, asks for the slice that runs
     app.press_key(KeyCode::Escape);
-    app.press_key(KeyCode::F3);
+    app.press_key_with_modifiers(KeyCode::KeyP, if cfg!(target_os = "macos") { KeyModifiers { shift: true, logo: true, ..Default::default() } } else { KeyModifiers { shift: true, control: true, ..Default::default() } });
     app.type_text("Export the Print");
     app.press_key(KeyCode::ReturnKey);
     wait_until(&app, "the slice to start", || slice_state(&app).ends_with('%'));

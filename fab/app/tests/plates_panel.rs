@@ -9,6 +9,8 @@
 mod render_mode;
 #[path = "common/wait.rs"]
 mod idle_wait;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 use fab_model::project::{self, Placement, Project, ScriptRef, Unit};
 use makepad_test::{run_with_config, Role, Selector, States, TestApp, TestConfig};
@@ -88,7 +90,8 @@ fn left_tabs_whole(app: &TestApp, when: &str) {
     let owner = left_bar(&nodes);
     let bar = owner.bounds;
     let tabs: Vec<_> = nodes.iter().filter(|w| w.visible() && w.role == Role::Tab && owner.children.contains(&w.id)).collect();
-    for name in ["Plates", "Parts", "Slice"] {
+    // (no Parts: a new plate resets the workspace, whose default holds no Parts list)
+    for name in ["Plates", "Slice"] {
         assert!(tabs.iter().any(|w| w.name == name), "no {name} tab in the left bar {when}");
     }
     for w in tabs {
@@ -289,7 +292,7 @@ fn the_plates_panel_lists_opens_makes_finds_renames_removes_and_trashes_plates()
 
         // A click puts lattice on the bed.
         app.locator(plate("lattice")).click();
-        app.locator(Selector::role(Role::Tab).name("Parts")).click();
+        parts_tab::open(&app);
         app.locator(Selector::role(Role::TreeItem).name("lattice part")).wait_visible();
         app.locator(Selector::role(Role::Tab).name("Plates")).click();
 
@@ -323,7 +326,7 @@ fn the_plates_panel_lists_opens_makes_finds_renames_removes_and_trashes_plates()
         wait_for(&app, "saved is off the list", || !listed(&app, "saved"));
         assert!(saved.is_file(), "a plate taken off the list keeps its file");
 
-        // Move figure to the Trash, after the confirm in its row.
+        // Move figure to the Trash, after the confirm in the Trash dialog.
         app.locator(plate("figure")).show_menu();
         app.locator(Selector::role(Role::MenuItem).name("Move to Trash…")).wait_visible().click();
         assert!(figure.is_file(), "nothing moves before the confirm");

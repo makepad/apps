@@ -11,6 +11,8 @@ mod part_editor;
 mod render_mode;
 #[path = "common/wait.rs"]
 mod idle_wait;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 use fab::api::{Camera, PlateView};
 use fab_model::program::{part_id, ScriptEnv};
@@ -116,6 +118,9 @@ fn settled_camera(app: &TestApp) -> String {
 }
 
 fn tab(app: &TestApp, name: &str) {
+    if name == "Parts" {
+        parts_tab::reveal(app);
+    }
     app.locator(Selector::role(Role::Tab).name(name)).wait_visible().click();
 }
 

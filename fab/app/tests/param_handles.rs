@@ -22,6 +22,8 @@
 mod idle_wait;
 #[path = "common/part_editor.rs"]
 mod part_editor;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 use makepad_script::syntax::{self, Node};
 use makepad_strict_json::Value;
@@ -129,7 +131,7 @@ fn wait_node(app: &TestApp, role: Role, name: &str) {
 
 /// Pick a part in the parts list, then shape it (its handles).
 fn pick_part(app: &TestApp, name: &str) {
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name(name)).wait_visible().click();
     app.locator(Selector::id("t_shape")).wait_visible().click();
     part_editor::open(app);

@@ -157,11 +157,30 @@ impl Origin {
     }
 }
 
+/// Design with the parts stacked over the plates on the left, as it was laid out until the parts
+/// list became a person's to add (2026-11-27), the Program beside the plate when `code` says so.
+/// No default shows it; a reveal of an editor no default holds (Parts) joins its neighbours here.
+pub(crate) fn design_with_parts(code: (bool, Option<f64>)) -> AreaTree {
+    use AreaTree as T;
+    use SplitterAlign::{FromA, FromB, Weighted};
+    use SplitterAxis::{Horizontal, Vertical};
+    let plate = T::split(Vertical, FromB(STEPS_H), T::area(Editor::Viewport), T::area(Editor::Steps));
+    let (code, width) = code;
+    let plate = if code { T::split(Horizontal, FromB(width.unwrap_or(CODE_START_W)), plate, T::area(Editor::Code)) } else { plate };
+    let left = T::stack(&[Editor::Plates, Editor::Parts], 1);
+    let top = T::stack(&[Editor::Slicer, Editor::Printer], 0);
+    let below = T::stack(&[Editor::Overrides, Editor::Strength], 0);
+    let right = T::split(Vertical, Weighted(0.5), top, below);
+    T::split(Horizontal, FromA(250.0), left, T::split(Horizontal, FromB(320.0), plate, right)).numbered()
+}
+
 /// The editors near `editor` in the first default that holds it, nearest first
-/// ([`AreaTree::nearby`]); none when no default does. A Reveal of an editor no area holds puts it
+/// ([`AreaTree::nearby`]), else in [`design_with_parts`]; none when neither does. A Reveal of an editor no area holds puts it
 /// with the nearest of them on screen. O(defaults x tabs), on a reveal; no file read.
 pub fn neighbours(editor: Editor) -> Vec<Editor> {
-    Origin::ALL.iter().find_map(|o| o.arrangement((false, None)).nearby(editor)).unwrap_or_default()
+    Origin::ALL.iter().find_map(|o| o.arrangement((false, None)).nearby(editor))
+        .or_else(|| design_with_parts((false, None)).nearby(editor))
+        .unwrap_or_default()
 }
 
 /// One workspace of the caption's row.

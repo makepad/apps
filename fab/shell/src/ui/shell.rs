@@ -772,6 +772,12 @@ fn part_host_area(tree: &AreaTree, alone: Option<AreaId>) -> Option<AreaId> {
     }).map(|(_, id)| id)
 }
 
+/// The list the Slice editor joins while the slice is on: the parts where an area shows them,
+/// else the plates (Design's default holds no Parts list).
+fn slice_beside(tree: &AreaTree) -> Editor {
+    if tree.showing(Editor::Parts).is_some() { Editor::Parts } else { Editor::Plates }
+}
+
 struct PartPlacement {
     offered: bool,
     want_tab: bool,
@@ -1387,12 +1393,12 @@ impl FabShell {
         }
     }
 
-    /// The modes' editors as the stacks show them: Slice beside the parts while the slice is
-    /// on, Force beside the slicer while the forces show, each in front from when its mode came on
-    /// until another tab of its stack is pressed.
+    /// The modes' editors as the stacks show them: Slice beside the parts (else the plates,
+    /// `slice_beside`) while the slice is on, Force beside the slicer while the forces show, each
+    /// in front from when its mode came on until another tab of its stack is pressed.
     fn mode_extras(&self, tree: &AreaTree) -> Vec<(Editor, Editor, bool)> {
         let mut out = Vec::new();
-        for (shown, beside, editor) in [(self.slice_shown, Editor::Parts, Editor::Slice),
+        for (shown, beside, editor) in [(self.slice_shown, slice_beside(tree), Editor::Slice),
                                         (self.force_shown, Editor::Slicer, Editor::Force)] {
             if shown {
                 let forward = tree.showing(beside).is_some_and(|area| self.extra_front.contains(&(area, editor)));
@@ -2713,11 +2719,11 @@ impl Widget for FabShell {
             }
             let current = state.ui.workspaces.current();
             if self.shown.is_none_or(|(id, _)| id != current.id) { self.extra_front.clear(); }
-            // the modes' editors come and go beside Parts and Slicer
+            // the modes' editors come and go beside the lists (`slice_beside`) and Slicer
             let slice = state.print.play.active;
             if self.slice_shown != slice {
                 self.slice_shown = slice;
-                self.mode_changed(&current.tree, Editor::Parts, Editor::Slice, slice);
+                self.mode_changed(&current.tree, slice_beside(&current.tree), Editor::Slice, slice);
                 relay = true;
             }
             let force = state.force_shown();
@@ -3179,6 +3185,18 @@ mod tests {
         shell.sync_with(cx, state);
     }
 
+    /// Design, with the parts stacked over the plates (`workspaces::design_with_parts`), as a
+    /// person may lay it out.
+    fn show_design_with_parts(cx: &mut Cx, shell: &mut FabShell, state: &mut AppState) {
+        show(cx, shell, state, Origin::Design);
+        let id = state.ui.workspaces.current;
+        let def = state.ui.workspaces.list.iter_mut().find(|d| d.id == id).expect("Design is shown");
+        def.tree = crate::workspaces::design_with_parts(crate::view_prefs::load_code());
+        let def = def.clone();
+        shell.update_part_placement(state, Some(&def));
+        shell.show_workspace(cx, &def);
+    }
+
     /// The dock and the shell must agree even on tab order, selection and hidden bars.
     fn check_dock(cx: &mut Cx, shell: &FabShell) {
         use makepad_widgets_core::makepad_micro_serde::SerRon;
@@ -3198,7 +3216,7 @@ mod tests {
     #[test]
     fn part_editor_switches_between_sidebar_and_tab_with_hysteresis_and_exclusion() {
         let (mut cx, mut shell, mut state, _) = electronics_shell();
-        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        show_design_with_parts(&mut cx, &mut shell, &mut state);
         let saved = state.ui.workspaces.to_ron();
         assert!(!saved.split(|c: char| !c.is_alphanumeric()).any(|word| word == "Part"));
         for (width, offered, was_shown, front) in [
@@ -3227,7 +3245,7 @@ mod tests {
     #[test]
     fn part_tab_fallback_covers_test_prints_compact_and_custom_layout_without_parts() {
         let (mut cx, mut shell, mut state, _) = electronics_shell();
-        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        show_design_with_parts(&mut cx, &mut shell, &mut state);
         shell.width = 1920.0;
         for tests in [false, true, false] {
             state.print.test_mode = tests;
@@ -3301,7 +3319,7 @@ mod tests {
         }
 
         let (mut cx, mut shell, mut state, _) = electronics_shell();
-        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        show_design_with_parts(&mut cx, &mut shell, &mut state);
         shell.compact = true;
         shell.narrow = true;
         shell.width = 480.0;
@@ -3380,7 +3398,7 @@ mod tests {
     fn part_tab_and_force_extra_front_are_independent_and_transient() {
         use crate::ui::popover::{ui_actions, FabUiAction};
         let (mut cx, mut shell, mut state, _) = electronics_shell();
-        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        show_design_with_parts(&mut cx, &mut shell, &mut state);
         shell.width = 1594.0;
         shell.force_shown = true;
         shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Slicer, Editor::Force, true);
@@ -3419,6 +3437,20 @@ mod tests {
         shell.relayout(&mut cx);
         assert!(!shell.layout.contains_key(&Editor::Slice.tab()));
         assert_eq!(front_of(&shell, Editor::Slicer), Editor::Force.tab());
+        check_dock(&mut cx, &shell);
+    }
+
+    #[test]
+    fn the_slice_editor_joins_the_plates_where_no_area_shows_the_parts() {
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        assert!(state.ui.workspaces.current().tree.showing(Editor::Parts).is_none(), "Design's default holds no Parts");
+        shell.slice_shown = true;
+        shell.mode_changed(&state.ui.workspaces.current().tree, slice_beside(&state.ui.workspaces.current().tree), Editor::Slice, true);
+        shell.relayout(&mut cx);
+        let set = shell.set_of_tab(Editor::Slice.tab()).expect("the Slice editor shows");
+        assert_eq!(shell.set_of_tab(Editor::Plates.tab()), Some(set), "Slice is in the Plates stack");
+        assert_eq!(front_of(&shell, Editor::Plates), Editor::Slice.tab(), "in front, from when the slice came on");
         check_dock(&mut cx, &shell);
     }
 
@@ -3720,6 +3752,12 @@ mod tests {
         design.apply(WorkspaceOp::Reveal { editor: Editor::Overrides, from: None }).expect("Overrides shows");
         assert!(design.showing(Editor::Overrides) == design.showing(Editor::Slicer) && front(&design, Editor::Slicer) == Some(Editor::Overrides),
             "Overrides joins its nearest neighbour's stack, in front");
+        // Parts, in no default: it joins the plates, as it stood before the default left it out
+        let mut design = Origin::Design.tree().0;
+        assert!(design.showing(Editor::Parts).is_none(), "Design's default holds no Parts");
+        design.apply(WorkspaceOp::Reveal { editor: Editor::Parts, from: None }).expect("Parts shows");
+        assert!(design.showing(Editor::Parts) == design.showing(Editor::Plates) && front(&design, Editor::Plates) == Some(Editor::Parts),
+            "Parts joins the Plates stack, in front");
         let reveal_board = |tree: &mut AreaTree, above| {
             tree.apply(WorkspaceOp::Reveal { editor: Editor::Board, from: None }).expect("Board opens");
             let board = tree.showing(Editor::Board).expect("Board has its own area");

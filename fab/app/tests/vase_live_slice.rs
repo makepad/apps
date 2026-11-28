@@ -24,6 +24,8 @@ mod common;
 mod drawn_runs;
 #[path = "common/wait.rs"]
 mod idle_wait;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 
 use common::slice_state;
@@ -146,6 +148,7 @@ fn follows_drags(app: TestApp, drags: &[(&str, &str, f64)]) {
         let primary = if cfg!(target_os = "macos") { KeyModifiers { shift: true, logo: true, ..Default::default() } } else { KeyModifiers { shift: true, control: true, ..Default::default() } };
         app.press_key_with_modifiers(KeyCode::KeyO, primary);
     }
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name(drags[0].0)).wait_visible();
     render_mode::pick(&app, "Sliced");
     wait_until(&app, "the demo plate to be Sliced", || {
@@ -158,7 +161,7 @@ fn follows_drags(app: TestApp, drags: &[(&str, &str, f64)]) {
         println!("[fab-vase-live] startup: {}", line.split(" - ").last().unwrap_or(line));
     }
     for &(object, parameter, step_px) in drags {
-        app.locator(Selector::role(Role::Tab).name("Parts")).click();
+        parts_tab::open(&app);
         app.locator(Selector::role(Role::TreeItem).name(object)).wait_visible().click();
         app.locator(Selector::id("t_shape")).wait_visible().click();
         part_editor::open(&app);

@@ -1,6 +1,7 @@
 //! The picked part stays editable as the plate trades room with Code, with one editor at a time.
 //! At the default window Code leaves the plate 581 points, too narrow for the Part sidebar, so
-//! the editor is a Part tab beside Parts. With Code closed it is the plate's sidebar, and its X
+//! the editor is a Part tab beside Parts (shown first: Design's default holds no Parts list).
+//! With Code closed it is the plate's sidebar, and its X
 //! moves the part. In Sliced the sidebar clears the slice pad. One held sash drag crosses 640
 //! (to the sidebar) and 624 (back to the tab), and the band between keeps the editor where it
 //! is. The saved layout never holds the transient Part tab. In Test prints the tests take the
@@ -9,6 +10,8 @@
 
 #[path = "common/render_mode.rs"]
 mod render_mode;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 
 use makepad_strict_json::Value;
 use makepad_test::{run_with_config, KeyCode, Rect, Role, Selector, TestApp, TestConfig};
@@ -72,6 +75,7 @@ fn the_picked_parts_editor_follows_the_plate_width() {
     run_with_config(config, |app| {
         app.locator(Selector::role(Role::Button).name("Add")).wait_visible().press();
         app.locator(Selector::role(Role::MenuItem).name("Box")).wait_visible().press();
+        parts_tab::open(&app);
         app.locator(Selector::role(Role::TreeItem).name("box1")).wait_visible().press();
         viewport(&app, 581.0);
         app.locator(tab("Parts").state("selected")).wait_visible();

@@ -21,6 +21,8 @@ mod render_mode;
 #[path = "common/toolbar_search.rs"]
 mod toolbar_search;
 mod common;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 
 use makepad_script::syntax::{self, Kind, Node};
 use makepad_strict_json::Value;
@@ -246,7 +248,7 @@ fn pick_row(app: &TestApp, what: &str) -> (Vec<String>, Vec<String>) {
     let (row, _, _) = override_row(app, what);
     app.locator(Selector::role(Role::ListItem).name(row.as_str())).press();
     wait(app, &format!("the row {what:?} alone to be lit"), || Some(lit(app).0).filter(|l| *l == [row.clone()]));
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     let both = lit(app);
     app.locator(Selector::role(Role::Tab).name("Slicer")).click();
     both
@@ -342,7 +344,7 @@ fn the_overrides_rows_name_each_override_and_a_drawn_volume_edits_and_deletes_on
     let h = head_of(&call(&app, "script", &batch).expect("script"));
     let edits = Value::Str(PLACE.to_string()).to_json();
     call(&app, "place", &format!(r#"{{"request_id":"place","expected":"{h}","edits":{edits}}}"#)).expect("place");
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible().click();
     frame(&app);
 
@@ -366,7 +368,7 @@ fn the_overrides_rows_name_each_override_and_a_drawn_volume_edits_and_deletes_on
     assert_eq!(whose, "All objects", "the plate's supports setting is every object's");
     let rows = override_rows(&app);
     assert_eq!(rows.len(), 3, "the Overrides rows: {rows:?}");
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     let tree = parts_rows(&app);
     println!("[settings-here] Overrides: {rows:?}; Parts: {tree:?}");
 
@@ -468,7 +470,7 @@ fn the_overrides_rows_name_each_override_and_a_drawn_volume_edits_and_deletes_on
     wait(&app, "undo to put them back", || (source(&app) == walled).then_some(()));
     undo(&app);
     wait(&app, "undo to take them out", || (source(&app) == half).then_some(()));
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     parts_rows(&app);
 
     // The box is the block's print settings feature in the Features tree, picked there as in
@@ -533,7 +535,7 @@ fn the_overrides_rows_name_each_override_and_a_drawn_volume_edits_and_deletes_on
     wait(&app, "one undo to take the right-click menu's volume back", || (source(&app) == plain).then_some(()));
 
     // The plate view's Modify menu with the block picked: the same, one step.
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible().click();
     edits_and_plans_again(&app, "the Modify menu's volume", r, || {
         app.locator(Selector::role(Role::Button).name("Modify")).wait_visible().press();
@@ -647,7 +649,7 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     let h = head_of(&call(&app, "script", &batch).expect("script"));
     let edits = Value::Str("place(\"block\", at: [175mm 160mm], name: \"Block\")".to_string()).to_json();
     call(&app, "place", &format!(r#"{{"request_id":"place","expected":"{h}","edits":{edits}}}"#)).expect("place");
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible();
     wait(&app, "nothing picked", || selected_tree_rows(&app).is_empty().then_some(()));
     // A box goes on the picked part: with none, the tool and Add box wait for one.
@@ -656,7 +658,7 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     app.locator(Selector::role(Role::Tab).name("Overrides")).click();
     let add = || app.locator(Selector::role(Role::Button).name("Add print settings volume")).wait_visible().snapshot();
     wait(&app, "Add box off with no part picked", || (!add().enabled()).then_some(()));
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible().click();
     wait(&app, "the box tool on with the part picked", || tool().enabled().then_some(()));
     app.locator(Selector::role(Role::Tab).name("Overrides")).click();
@@ -735,7 +737,7 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     mouse(&app, "down", cx, cy, 0);
     mouse(&app, "up", cx, cy, 0);
     wait(&app, "the box to go from the view", || drawn_box(&app).is_none().then_some(()));
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     let rows = wait(&app, "the block picked in the Parts list", || Some(selected_tree_rows(&app)).filter(|r| r.iter().any(|n| n == "Block")));
     assert_eq!(rows, ["Block"], "a click on the model picks the part alone");
     app.locator(Selector::role(Role::Tab).name("Overrides")).click();
@@ -766,7 +768,7 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     mouse(&app, "down", cx, cy, 0);
     mouse(&app, "up", cx, cy, 0);
     app.press_key(KeyCode::Escape);
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     wait(&app, "Esc to pick nothing", || selected_tree_rows(&app).is_empty().then_some(()));
     assert!(drawn_box(&app).is_none(), "nothing picked, a box is drawn");
 }
@@ -809,7 +811,7 @@ fn a_box_picked_in_either_list_is_drawn_and_follows_its_parts_move_and_scale(app
     let batch = format!(r#"{{"request_id":"block-box","expected":"{}","script":"block.cad.splash","source":{}}}"#, head(&app), Value::Str(script).to_json());
     call(&app, "script", &batch).expect("script");
     place_edit(&app, "block-box-place", "place(\"block\", at: [175mm 160mm], name: \"Block\")");
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     parts_rows(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible().click();
     frame(&app);
@@ -831,7 +833,7 @@ fn a_box_picked_in_either_list_is_drawn_and_follows_its_parts_move_and_scale(app
     let (row, _, _) = override_row(&app, "Print settings box 1");
     app.locator(Selector::role(Role::ListItem).name(row.as_str())).press();
     wait(&app, "the box picked in the Overrides list, drawn", || drawn_box(&app));
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     // (the tree's rows, each named with its level)
     let picked = wait(&app, "its Features row, picked", || Some(shown(&app, Role::ListItem).into_iter().filter(|w| w.node.name.contains(" level ") && w.node.states.contains(States::SELECTED)).map(|w| w.node.name.to_string()).collect::<Vec<_>>()).filter(|p| !p.is_empty()));
     assert_eq!(picked, [BOX_FEATURE], "one pick, the box's");

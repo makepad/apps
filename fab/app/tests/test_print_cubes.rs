@@ -10,6 +10,8 @@
 mod render_mode;
 #[path = "common/picture.rs"]
 mod picture;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use fab::ui::print_settings::control_name;
 use makepad_script::syntax;
 use makepad_strict_json::Value;
@@ -172,7 +174,7 @@ fn a_test_cube_is_added_edited_and_picked_like_a_settings_box_one_undo_step_each
     call(&app, "script", &batch).expect("script");
     let edits = Value::Str(PLACE.to_string()).to_json();
     call(&app, "place", &format!(r#"{{"request_id":"place","expected":"{}","edits":{edits}}}"#, head(&app))).expect("place");
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible().click();
     app.locator(Selector::role(Role::Button).name("View")).wait_visible().press();
     app.locator(Selector::role(Role::MenuItem).name("Frame Selected")).wait_visible().press();
@@ -189,7 +191,7 @@ fn a_test_cube_is_added_edited_and_picked_like_a_settings_box_one_undo_step_each
     assert!(tree.contains("test print") && tree.contains("Test 1"), "{tree}");
     let row = app.locator(Selector::role(Role::ListItem).name("base test print Test 1 level 1")).wait_visible().snapshot();
     assert!(row.node.states.contains(States::SELECTED), "its row in the tree is picked");
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     let parts = wait(&app, "the Parts list", || Some(shown(&app, Role::TreeItem).into_iter().map(|w| w.node.name.to_string()).collect::<Vec<_>>()).filter(|p| !p.is_empty()));
     assert_eq!(parts, ["Block"], "the Parts list lists the block alone");
 
@@ -314,7 +316,7 @@ fn part_with_a_cube(app: &TestApp, source: &str) {
     call(app, "script", &batch).expect("script");
     let edits = Value::Str(PLACE.to_string()).to_json();
     call(app, "place", &format!(r#"{{"request_id":"place","expected":"{}","edits":{edits}}}"#, head(app))).expect("place");
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible().click();
     add_cube_in_test_prints(app);
     render_mode::pick(app, "Sliced");
@@ -526,7 +528,7 @@ fn click_at(app: &TestApp, x: f64, y: f64) {
 #[makepad_test]
 fn a_test_prints_piece_lays_flat_by_tool_and_by_hand_and_undo_gives_its_gcode_back(app: TestApp) {
     block_with_a_cube(&app);
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible().click();
     app.locator(Selector::role(Role::Button).name("View")).wait_visible().press();
     app.locator(Selector::role(Role::MenuItem).name("Frame Selected")).wait_visible().press();
@@ -653,7 +655,7 @@ fn a_picked_test_cube_cuts_the_view_to_its_piece_and_leaves_the_bed_whole(app: T
     call(&app, "script", &batch).expect("script");
     let edits = Value::Str(PLACE.to_string()).to_json();
     call(&app, "place", &format!(r#"{{"request_id":"place","expected":"{}","edits":{edits}}}"#, head(&app))).expect("place");
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible().click();
     // Seen from the top, framed: the view's middle is the block's top face, the face the key
     // lights. A side face in the key's shade reads the same grey as its ghost over the bed does at
@@ -728,7 +730,7 @@ fn test_prints_show_on_the_bed_in_normal_and_whole_plate_brings_the_plate_back(a
     cube_side(&app, 8.0);
     render_mode::pick(&app, "Normal");
     // The block picked, framed: the plate shows whole, nothing cut.
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Block")).wait_visible().click();
     app.locator(Selector::role(Role::Button).name("View")).wait_visible().press();
     app.locator(Selector::role(Role::MenuItem).name("Frame Selected")).wait_visible().press();

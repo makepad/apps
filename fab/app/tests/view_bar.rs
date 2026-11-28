@@ -18,8 +18,10 @@ mod view_options;
 mod view_menu;
 #[path = "common/render_mode.rs"]
 mod render_mode;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use makepad_strict_json::Value;
-use makepad_test::{run_with_config, KeyCode, Role, Selector, TestApp, TestConfig};
+use makepad_test::{run_with_config, KeyCode, KeyModifiers, Role, Selector, TestApp, TestConfig};
 use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
 use makepad_zune_png::PngDecoder;
 use std::time::Duration;
@@ -141,10 +143,10 @@ fn revisions(app: &TestApp) -> (String, String) {
     (value("revision"), value("served"))
 }
 
-/// A command of the palette (F3), as the person runs it.
+/// A command of the palette (Cmd/Ctrl+Shift+P), as the person runs it.
 fn command(app: &TestApp, name: &str) {
     app.press_key(KeyCode::Escape);
-    app.press_key(KeyCode::F3);
+    app.press_key_with_modifiers(KeyCode::KeyP, if cfg!(target_os = "macos") { KeyModifiers { shift: true, logo: true, ..Default::default() } } else { KeyModifiers { shift: true, control: true, ..Default::default() } });
     app.type_text(name);
     app.press_key(KeyCode::ReturnKey);
 }
@@ -257,7 +259,7 @@ fn the_view_bar_holds_each_modes_toggles_and_hides_the_supports_without_a_new_sl
 
         // Framed from the front, the part selected; then Sliced, its trees planned: all four.
         command(&app, "View: Front");
-        app.locator(Selector::role(Role::Tab).name("Parts")).click();
+        parts_tab::open(&app);
         app.locator(Selector::role(Role::TreeItem).name("Mushroom")).wait_visible().click();
         view_menu::pick(&app, "Frame Selected");
         render_mode::pick(&app, "Sliced");

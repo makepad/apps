@@ -4,6 +4,8 @@
 #[path = "common/render_mode.rs"]
 mod render_mode;
 mod common;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 #[path = "common/export_print.rs"]
 mod export_print;
 #[path = "common/simulated_profiles.rs"]
@@ -173,7 +175,7 @@ fn sliced_vase(app: &TestApp, x: u32, y: u32) {
     call(app, "place", &format!(r#"{{"request_id":"place","expected":"{h}","edits":{edits}}}"#)).expect("place");
     wait(app, "the part", || (common::slice_state(app) == "Off").then_some(()));
     wait(app, "the field part drawn", || app.log_since(0).map(|t| t.lines).unwrap_or_default().iter().any(|l| l.contains("drawn by the engine")).then_some(()));
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(app);
     app.locator(Selector::role(Role::TreeItem).name("Vase")).wait_visible().click();
     app.locator(Selector::role(Role::Button).name("View")).wait_visible().press();
     app.locator(Selector::role(Role::MenuItem).name("Frame Selected")).wait_visible().press();
@@ -294,10 +296,10 @@ fn palette_export_failure_shows_in_normal_without_slice_editor() {
         render_mode::pick(&app, "Normal");
         app.locator(Selector::role(Role::Tab).name("Slice")).wait_hidden();
         export_print::request(&app);
-        let failure = app.locator(Selector::raw("path=slice_text name~=\"Export failed:\"")).wait_visible().snapshot();
+        let failure = app.locator(Selector::raw("path=status_bar.slice.slice_text name~=\"Export failed:\"")).wait_visible().snapshot();
         let path = blocked.join("vase.gcode.3mf");
         let why = std::fs::metadata(&path).unwrap_err();
-        assert_eq!(failure.name, format!("Export failed: {}: {why}", path.display()), "the strip gives only the local file and write error");
+        assert_eq!(failure.name, format!("Export failed: {}: {why}", path.display()), "the status bar gives only the local file and write error");
         assert_eq!(common::slice_state(&app), "Sliced", "a failed export preserves the slice");
     });
     std::fs::remove_dir_all(dir).unwrap();

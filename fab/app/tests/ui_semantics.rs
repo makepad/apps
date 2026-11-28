@@ -27,6 +27,8 @@ mod render_mode;
 mod idle_wait;
 #[path = "common/workspace_row.rs"]
 mod workspace_row;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 use makepad_strict_json::Value;
 use makepad_test::{makepad_test, KeyCode, KeyModifiers, NodeId, Role, Selector, States, TestApp};
@@ -128,7 +130,7 @@ object(block)
     assert!(reply.contains("solid: \"block/block\""), "{reply}");
     // The part is a named row of the parts list.
     // The parts list is a tab beside the program's solids.
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     let block = Selector::role(Role::TreeItem).name("Block");
     let base_id = app.locator(block.clone()).wait_visible().snapshot().node.id;
     assert_eq!(app.locator(block.clone()).snapshot().node.level, 1, "one instance is flat");

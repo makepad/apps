@@ -4,6 +4,8 @@
 
 #[path = "common/wait.rs"]
 mod idle_wait;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 use fab::ui::print_settings::control_name;
 use fab_plate::{print_setting, PrintSetting, SettingKind, PRINT_SETTINGS};
@@ -146,8 +148,7 @@ fn see(app: &TestApp, selector: Selector, what: &str) {
 
 /// The Parts list showing the part, then the Slicer panel.
 fn show_slicer(app: &TestApp, name: &str) {
-    see(app, Selector::role(Role::Tab).name("Parts"), "the Parts tab");
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(app);
     see(app, Selector::role(Role::TreeItem).name(name), &format!("the part {name}"));
     see(app, Selector::role(Role::Tab).name("Slicer"), "the Slicer tab");
     app.locator(Selector::role(Role::Tab).name("Slicer")).click();

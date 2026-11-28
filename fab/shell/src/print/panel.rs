@@ -1376,6 +1376,10 @@ pub struct FabPrinterPanel {
     /// The press of Print last brought into view.
     #[rust]
     asked: u64,
+    /// A press of Print whose question is to be scrolled into view once it is drawn: the draws
+    /// left to try (the panel may be laid out anew on the press, its stack shown or resized).
+    #[rust]
+    reveal_confirm: u8,
     /// Which of the printability errors "Show layer" goes to next.
     #[rust]
     next_issue: usize,
@@ -1511,10 +1515,13 @@ impl FabPrinterPanel {
         self.speed_destination = None;
         self.sync_links(cx, p);
         let v = &self.view;
-        // Every press of Print shows the top of the panel: the confirm card, or "No printer linked".
+        // Every press of Print shows the top of the panel (the confirm card, or "No printer
+        // linked"), then, once drawn, the print's question, its buttons on screen however short
+        // the panel is (`draw_walk`).
         if self.asked != p.confirm_asked {
             self.asked = p.confirm_asked;
             v.widget(cx, ids!(body)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+            self.reveal_confirm = 30;
         }
         self.control_destination = if p.resin.is_some() { None } else { ControlDestination::filament(PrinterScope::Shown, p) };
         if let Some(r) = &p.resin {
@@ -2003,7 +2010,23 @@ impl Widget for FabPrinterPanel {
         if let Some(state) = scope.data.get::<AppState>() {
             self.sync(cx, state);
         }
-        self.view.draw_walk(cx, scope, walk)
+        let step = self.view.draw_walk(cx, scope, walk);
+        if step.is_done() && self.reveal_confirm > 0 {
+            self.reveal_confirm -= 1;
+            let confirm = self.view.widget(cx, ids!(body.confirm));
+            let rect = confirm.area().rect(cx);
+            // on screen: within the panel's own rect (the body's is what it scrolls, not what shows)
+            let panel = self.view.area().rect(cx);
+            let inside = rect.pos.y >= panel.pos.y - 0.5 && rect.pos.y + rect.size.y <= panel.pos.y + panel.size.y + 0.5;
+            // (kept up for its draws: the press may lay the panel out anew a frame or two on)
+            if confirm.visible() && rect.size.y > 0.0 && !inside {
+                if let Some(mut body) = self.view.widget(cx, ids!(body)).borrow_mut::<ScrollShadowView>() {
+                    body.scroll_into_view_abs(cx, rect);
+                }
+                self.view.redraw(cx);
+            }
+        }
+        step
     }
 }
 

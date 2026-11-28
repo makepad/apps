@@ -5,7 +5,7 @@
 //! grey with no contrast." Standalone on a Mac no sheet was worn, so Fab ran
 //! under the library's plain base theme: a mid-grey ground, and second and
 //! disabled inks that are white at a few percent. The feature kinds, the
-//! feature count, the caption's "3 parts · 21 solids", the inactive "Parts"
+//! feature count, the status bar's "3 parts · 21 solids", the inactive "Parts"
 //! tab and the Add chevron were grey on grey.
 //!
 //! Each element is found by its accessibility node; inside its box the
@@ -20,6 +20,8 @@
 
 #[path = "common/wait.rs"]
 mod idle_wait;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 use makepad_strict_json::Value;
 use makepad_test::{run_with_config, NodeMatch, Role, Selector, TestApp, TestConfig};
@@ -270,7 +272,7 @@ fn measure(app: TestApp, sheet: &str) {
     let head = head_of(&text(&call(&app, "script", &batch).expect("script")));
     let batch = format!(r#"{{"request_id":"place","expected":{head:?},"edits":{}}}"#, Value::Str(r#"place("plate", at: [150mm 165mm])"#.to_string()).to_json());
     call(&app, "place", &batch).expect("place");
-    app.locator(Selector::role(Role::Tab).name("Parts")).wait_visible().click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::Tab).name("plate")).wait_visible().click();
     // The feature rows, once two looks in a row agree on them (the layout has settled).
     let feature_children = |nodes: &[NodeMatch]| {
@@ -295,8 +297,8 @@ fn measure(app: TestApp, sheet: &str) {
     });
     let count = app.locator(Selector::path("editor_bar.state").name("3 features")).wait_visible().snapshot();
     let caption = wait_poll(&app, || {
-        let n = app.locator(Selector::id("doc_state")).wait_visible().snapshot();
-        if !n.node.name.is_empty() && n.width() > 0 && n.height() > 0 { Ok(n) } else { Err("doc_state is empty".to_string()) }
+        let n = app.locator(Selector::path("status_bar.info")).wait_visible().snapshot();
+        if !n.node.name.is_empty() && n.width() > 0 && n.height() > 0 { Ok(n) } else { Err("the status bar's counts are empty".to_string()) }
     });
     let chevron = app.locator(Selector::path("add.chevron_slot.chevron")).wait_visible().snapshot();
     assert!(chevron.width() > 0 && chevron.height() > 0, "the Add chevron has no box");
@@ -323,7 +325,7 @@ fn measure(app: TestApp, sheet: &str) {
     }
     assert!(checked_kinds >= 3, "expected at least 3 unselected feature kinds, checked {checked_kinds}");
     failed.extend(check(&frame, dpi, "feature count", &count, None, WORDS));
-    failed.extend(check(&frame, dpi, "caption subtitle", &caption, None, WORDS));
+    failed.extend(check(&frame, dpi, "status bar counts", &caption, None, WORDS));
     failed.extend(check(&frame, dpi, "Add chevron", &chevron, None, GRAPHIC));
     failed.extend(check_inset(&frame, dpi, "3D rail Select (active)", &rail_select, 5.0, 5.0, 5.0, GRAPHIC));
     failed.extend(check_inset(&frame, dpi, "3D rail Move (inactive)", &rail_move, 5.0, 5.0, 5.0, GRAPHIC));

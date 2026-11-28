@@ -15,6 +15,8 @@
 mod render_mode;
 #[path = "common/wait.rs"]
 mod idle_wait;
+#[path = "common/parts_tab.rs"]
+mod parts_tab;
 use idle_wait::wait_poll;
 use makepad_script::syntax;
 use makepad_strict_json::Value;
@@ -162,7 +164,7 @@ fn a_kernel_part_levels_its_detail_and_its_handle_drags_it_live(app: TestApp) {
     assert!(far > 0 && far * 4 <= back, "level of detail: far out the part must take at most a quarter of the tiles it takes framed: far {far}, framed {back}");
 
     // The default Select tool shows the selected part's handle: no Edit shape, tool switch or hover.
-    app.locator(Selector::role(Role::Tab).name("Parts")).click();
+    parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("lattice")).wait_visible().click();
     app.locator(Selector::id("t_select")).wait_checked(true);
     wait_until(&app, "handles in Select: a visible Size handle without hovering", || handles(&app).iter().any(|(name, _)| name == "Size handle"));

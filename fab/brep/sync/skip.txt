@@ -16,3 +16,7 @@ solidcore topology::vertexuse::tests module uv_point_bodies embeds a B-rep fixtu
 solidcore profile::enabled::tests::scopes_aggregate_by_path_and_close_on_early_returns feature profile: off in our builds
 solidcore profile::enabled::tests::self_time_excludes_children_and_recursion_counts_once feature profile: off in our builds
 solidcore nurbs::b_spline_curve::p3::tests::the_memo_off_switch_runs_every_search feature profile: off in our builds
+solidcore-record profile::line_family::tests module use serde_json::json (line 3) imports the JSON runtime.
+solidcore-ops test_corpus module entry reads the upstream kernel_cases corpus with std::fs and serde_json (lines 27–34), and operand reads its compressed records with flate2 (lines 39–49).
+solidcore-ops blend::overflow_contract_tests module entry decodes the upstream fillet fixture with serde_json and std::fs::read_to_string (lines 31–34).
+solidcore-ops split::tests module corpus_tool and its coordinate readers take serde_json::Value from the upstream rig (lines 73–75).

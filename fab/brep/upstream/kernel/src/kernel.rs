@@ -145,6 +145,13 @@ pub struct Caches {
     /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) trim_move_bounds: RefCell<crate::query::curve_surface_gap::TrimBoundMemo>,
+    /// Not upstream: exact-input memo of face-copy trim deviation bounds
+    /// (`query::curve_surface_gap::copy_trim_gap_bound`), keyed bit for bit by the edge curve,
+    /// trim, surface, bound parameters and their entry evaluation flags, so successive Booleans
+    /// on this kernel reuse them. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
+    /// changes no result, only speed.
+    pub(crate) trim_copy_bounds:
+        RefCell<crate::query::curve_surface_gap::TrimBoundMemo<Option<f64>>>,
     /// Not upstream (#20158): content-keyed memo of [`crate::topology::edgeuse::p3::fit_tolerance`]'s
     /// uncached edge/face gap measurements (`topology::edgeuse::p3::FitGapMemo`). Shared through
     /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
@@ -179,6 +186,7 @@ impl Default for Caches {
         Self {
             curve_analysis: RefCell::default(),
             trim_move_bounds: RefCell::default(),
+            trim_copy_bounds: RefCell::default(),
             fit_gap_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: false,
@@ -2053,4 +2061,4 @@ mod tests {
         assert_ne!(Kernel::default().seeded_rng().next_u64(), drawn[0]);
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0001.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0001, patch 0006.

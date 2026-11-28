@@ -1770,8 +1770,7 @@ impl Surface {
         s.base_with_nurb(k)
     }
 
-    /// Whether a made kind is kept ([`MadeKindSlot`]; for tests).
-    #[cfg(test)]
+    /// Whether a made kind is kept ([`MadeKindSlot`]).
     pub(crate) fn has_made_nurb(&self) -> bool {
         self.made_kind.get().is_some()
     }
@@ -9978,3 +9977,4 @@ mod swap_definition_tests {
         }
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006.

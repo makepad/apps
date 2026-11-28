@@ -120,6 +120,15 @@ pub(crate) struct TrimBoundKey {
 }
 
 impl TrimBoundKey {
+    fn from_words(bits: Vec<u64>) -> Self {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &word in &bits {
+            hash ^= word;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self { hash, bits }
+    }
+
     /// Approximate heap and inline bytes retained by this key.
     fn retained_bytes(&self) -> usize {
         size_of::<Self>().saturating_add(self.bits.capacity().saturating_mul(size_of::<u64>()))
@@ -130,16 +139,22 @@ impl TrimBoundKey {
 /// content of the pair's data and bound parameters ([`TrimBoundKey`]). Each key is stored once
 /// behind an [`Arc`] and retained memory is bounded by both [`TRIM_MEMO_CAPACITY`] and
 /// [`TRIM_MEMO_MAX_BYTES`]. Clearing it changes no result, only speed.
-#[derive(Debug, Default)]
-pub(crate) struct TrimBoundMemo {
-    bounds: BTreeMap<Arc<TrimBoundKey>, TrimBoundOutcome>,
+#[derive(Debug)]
+pub(crate) struct TrimBoundMemo<T = TrimBoundOutcome> {
+    bounds: BTreeMap<Arc<TrimBoundKey>, T>,
     order: VecDeque<Arc<TrimBoundKey>>,
     retained_bytes: usize,
 }
 
-impl TrimBoundMemo {
+impl<T> Default for TrimBoundMemo<T> {
+    fn default() -> Self {
+        Self { bounds: BTreeMap::new(), order: VecDeque::new(), retained_bytes: 0 }
+    }
+}
+
+impl<T: Copy> TrimBoundMemo<T> {
     /// The exact outcome previously computed for `key`, if any.
-    pub(crate) fn get(&self, key: &TrimBoundKey) -> Option<TrimBoundOutcome> {
+    pub(crate) fn get(&self, key: &TrimBoundKey) -> Option<T> {
         self.bounds.get(key).copied()
     }
 
@@ -157,7 +172,7 @@ impl TrimBoundMemo {
 
     /// Records `outcome` for `key`, storing the key once and evicting the oldest entries past
     /// [`TRIM_MEMO_CAPACITY`] or [`TRIM_MEMO_MAX_BYTES`].
-    pub(crate) fn insert(&mut self, key: TrimBoundKey, outcome: TrimBoundOutcome) {
+    pub(crate) fn insert(&mut self, key: TrimBoundKey, outcome: T) {
         if let Some(existing) = self.bounds.get_mut(&key) {
             *existing = outcome;
             return;
@@ -220,6 +235,212 @@ fn pure_nurbs_flags(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<u64>
             | (u64::from(w_oob) << 2)
             | (u64::from(s_poly) << 3),
     )
+}
+
+/// Not upstream: the entry state used by the face-copy trim evaluator. Only key surfaces
+/// with a built net, so a hit never skips an observable lazy fill. Its point probes use
+/// ordinary evaluation; the mass integrator's simple-first-derivative mode is not read.
+fn copy_trim_flags<'a>(
+    surface: &'a Surface,
+    curve: &BSplineCurve,
+    uv: &BSplineCurve,
+) -> Option<(&'a crate::nurbs::b_spline_surface::BSplineSurface, u64)> {
+    use crate::surface::surface::SurfaceKind;
+    let base = match surface.kind() {
+        SurfaceKind::BSpline(s) => s,
+        SurfaceKind::BallPatch(s) => s.net(),
+        SurfaceKind::Plane(s) => s.base(),
+        SurfaceKind::Cone(s) => s.rev().base(),
+        SurfaceKind::Sphere(s) => s.base().base(),
+        SurfaceKind::Torus(s) => s.base().base(),
+        SurfaceKind::SurfOfRevolution(s) => s.base(),
+        SurfaceKind::SurfOfExtrusion(s) => s.base(),
+        _ => return None,
+    };
+    let flags = u64::from(base.is_out_of_bounds_enabled())
+        | (u64::from(curve.is_out_of_bounds_enabled()) << 1)
+        | (u64::from(uv.is_out_of_bounds_enabled()) << 2)
+        | (u64::from(surface.has_made_nurb()) << 3);
+    Some((base, flags))
+}
+
+/// The complete words consumed by a face-copy bound. Analytic lines, planes and cones
+/// also evaluate from their formulas. A cone's polar converter evaluates its own ellipse.
+fn copy_trim_key(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv: &Curve,
+    range: [f64; 2],
+    fit: f64,
+    floor: f64,
+    gates: [f64; 2],
+    budget: Option<usize>,
+) -> Option<TrimBoundKey> {
+    use crate::curve::curve::CurveKind;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::geom::extent2d::Extent2d;
+    use crate::nurbs::math::CPoint;
+    use crate::surface::surface::SurfaceKind;
+
+    fn points(bits: &mut Vec<u64>, pts: &[CPoint]) {
+        for p in pts {
+            bits.extend([p.x, p.y, p.z, p.w].map(f64::to_bits));
+        }
+    }
+    fn reserve(bits: &mut Vec<u64>, words: usize) -> Option<()> {
+        if bits.len().checked_add(words)? > TRIM_MEMO_MAX_FLOATS {
+            return None;
+        }
+        bits.try_reserve(words).ok()
+    }
+    fn spline(bits: &mut Vec<u64>, b: &BSplineCurve) -> Option<()> {
+        let c = b.gw_nurb()?;
+        reserve(
+            bits,
+            c.cpts()
+                .len()
+                .checked_mul(4)?
+                .checked_add(c.knots().len())?,
+        )?;
+        bits.extend([
+            b.dim(),
+            b.form() as u64,
+            b.knot_type() as u64,
+            c.degree() as u64,
+            c.knots().len() as u64,
+            c.cpts().len() as u64,
+        ]);
+        bits.extend(c.knots().iter().map(|v| v.to_bits()));
+        points(bits, c.cpts());
+        Some(())
+    }
+    fn frame(bits: &mut Vec<u64>, p: &Axis2Placement) {
+        for v in [p.origin(), p.x_axis(), p.y_axis()] {
+            bits.extend([v.x, v.y, v.z].map(f64::to_bits));
+        }
+    }
+    fn domain(bits: &mut Vec<u64>, d: Extent2d) {
+        bits.extend([d.min().x, d.min().y, d.max().x, d.max().y].map(f64::to_bits));
+    }
+
+    let c = curve.b_spline_base()?;
+    let w = uv.b_spline_base()?;
+    let (base, flags) = copy_trim_flags(surface, c, w)?;
+    let net = base.gw_nurb()?;
+    let mut bits = vec![
+        surface.type_code() as u64,
+        flags,
+        u64::from(surface.net_is_fitted()),
+        fit.to_bits(),
+        floor.to_bits(),
+        range[0].to_bits(),
+        range[1].to_bits(),
+        gates[0].to_bits(),
+        gates[1].to_bits(),
+        u64::from(budget.is_some()),
+        budget.unwrap_or_default() as u64,
+        k.tolerances.zone_tol_3d.to_bits(),
+    ];
+    for (curve, b) in [(curve, c), (uv, w)] {
+        bits.push(curve.type_code() as u64);
+        if let CurveKind::Line(l) = curve.kind() {
+            for v in [l.line_point(), l.line_vector()] {
+                bits.extend([v.x, v.y, v.z].map(f64::to_bits));
+            }
+            bits.extend(
+                [
+                    l.line_scale(),
+                    l.step_interval().min(),
+                    l.step_interval().max(),
+                ]
+                .map(f64::to_bits),
+            );
+            bits.push(u64::from(l.inside_out()));
+            // A line can construct its degree-one net from these analytic data and its dimension.
+            bits.extend([
+                b.dim(),
+                b.form() as u64,
+                b.knot_type() as u64,
+                u64::from(b.gw_nurb().is_some()),
+            ]);
+            if b.gw_nurb().is_none() {
+                continue;
+            }
+        }
+        spline(&mut bits, b)?;
+    }
+    let (p, q) = net.degrees();
+    let (n, m, _, _) = net.array_sizes();
+    let floats = (n + 1)
+        .checked_mul(m + 1)?
+        .checked_mul(4)?
+        .checked_add(net.u_knots().len())?
+        .checked_add(net.v_knots().len())?;
+    reserve(&mut bits, floats)?;
+    bits.extend([
+        p as u64,
+        q as u64,
+        n as u64,
+        m as u64,
+        base.form() as u64,
+        base.knot_type() as u64,
+        net.u_knots().len() as u64,
+        net.v_knots().len() as u64,
+    ]);
+    bits.extend(
+        net.u_knots()
+            .iter()
+            .chain(net.v_knots())
+            .map(|v| v.to_bits()),
+    );
+    for row in net.rows() {
+        points(&mut bits, row);
+    }
+    match surface.kind() {
+        SurfaceKind::Plane(s) => {
+            frame(&mut bits, s.position());
+            domain(&mut bits, s.step_uv_domain());
+            bits.extend([s.uv_scale().x, s.uv_scale().y].map(f64::to_bits));
+        }
+        SurfaceKind::Cone(s) => {
+            let r = s.rev();
+            frame(&mut bits, &r.position);
+            domain(&mut bits, r.anal_uv_domain);
+            bits.extend([
+                s.base_radius.to_bits(),
+                s.semi_angle_deg.to_bits(),
+                u64::from(s.inside_out),
+                u64::from(r.swap_uv),
+                u64::from(r.is_bounded().ok()?),
+                u64::from(r.polar.has_curve),
+            ]);
+            let circle = r.polar_curve()?;
+            frame(&mut bits, &circle.position);
+            bits.extend(
+                [
+                    circle.anal_domain.min(),
+                    circle.anal_domain.max(),
+                    circle.radius_x,
+                    circle.radius_y,
+                ]
+                .map(f64::to_bits),
+            );
+            bits.extend([
+                u64::from(circle.inside_out),
+                u64::from(circle.base.is_out_of_bounds_enabled()),
+            ]);
+            spline(&mut bits, &circle.base)?;
+            for data in [&r.polar.natural_knots, &r.polar.angles] {
+                reserve(&mut bits, data.len())?;
+                bits.push(data.len() as u64);
+                bits.extend(data.iter().map(|v| v.to_bits()));
+            }
+        }
+        SurfaceKind::SurfOfExtrusion(s) => bits.push(u64::from(s.swap_uv())),
+        _ => {}
+    }
+    Some(TrimBoundKey::from_words(bits))
 }
 
 /// Exact content key of a [`bound_trim_pair`] call over `range` with net-to-surface residual
@@ -303,12 +524,7 @@ fn trim_bound_key(
     bits.extend(net.u.iter().copied().map(f64::to_bits));
     bits.extend(net.v.iter().copied().map(f64::to_bits));
     bits.extend(net.pw.iter().copied().map(f64::to_bits));
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &word in &bits {
-        hash ^= word;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Some(TrimBoundKey { hash, bits })
+    Some(TrimBoundKey::from_words(bits))
 }
 
 /// The identity reparametrisation `ψ(s) = s` over `[r0, r1]` (degree 1, two control points,
@@ -5902,6 +6118,41 @@ pub fn trim_same_parameter_gap_bound_within(
     )
 }
 
+/// Not upstream: [`trim_same_parameter_gap_bound_within`] for the face-copy trim gate, on an
+/// owner-free evaluation copy, memoized in `Caches::trim_copy_bounds` by its exact inputs and
+/// entry evaluation flags ([`copy_trim_key`]). The primary kernel carries completed bounds
+/// across its Booleans. A hit polls cancellation once; only `Ok` outcomes are kept. Off when
+/// [`Kernel::memoize_curve_caches`] is false; clearing the memo changes no result, only speed.
+pub(crate) fn copy_trim_gap_bound(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv: &Curve,
+    range: [f64; 2],
+    fit: f64,
+    floor: f64,
+    gates: [f64; 2],
+    budget: Option<usize>,
+) -> Result<Option<f64>> {
+    let key = if k.memoize_curve_caches {
+        copy_trim_key(k, surface, curve, uv, range, fit, floor, gates, budget)
+    } else {
+        None
+    };
+    if let Some(key) = key.as_ref() {
+        if let Some(bound) = k.caches.trim_copy_bounds.borrow().get(key) {
+            k.check_cancelled(OP)?;
+            return Ok(bound);
+        }
+    }
+    let bound =
+        trim_same_parameter_gap_bound_within(k, surface, curve, uv, range, floor, gates, budget)?;
+    if let Some(key) = key {
+        k.caches.trim_copy_bounds.borrow_mut().insert(key, bound);
+    }
+    Ok(bound)
+}
+
 /// How [`trim_gap_bound_with`] pairs the curve's parameter with the trim's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Correspondence {
@@ -10719,6 +10970,57 @@ mod tests {
         assert!(about <= h * h, "{about:e} at h {h:e}");
     }
 
+    #[test]
+    fn face_copy_bound_reuses_only_identical_inputs() {
+        use crate::kernel::CancelToken;
+        let (mut k, surface, net, row) = side_row();
+        let edge = Curve::from(row);
+        let end = |i: usize| Point3::new(net.u[i], net.v[net.nv], 0.0);
+        let trim = Curve::from(BSplineCurve::create_line_segment(2, end(0), end(net.nu)).unwrap());
+        let token = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(token.clone());
+        let fit = 1e-5;
+        let ask = |over: f64| {
+            copy_trim_gap_bound(
+                &k,
+                &surface,
+                &edge,
+                &trim,
+                [0.0, 1.0],
+                fit,
+                1e-3 * fit,
+                [fit, over],
+                Some(MAX_PIECES),
+            )
+        };
+        let first = ask(fit).unwrap().expect("the row has an exact trim bound");
+        assert!(first.is_finite());
+        let before = token.polls().unwrap();
+        assert_eq!(ask(fit).unwrap().map(f64::to_bits), Some(first.to_bits()));
+        assert_eq!(
+            token.polls(),
+            Some(before + 1),
+            "an identical bound hits and polls once"
+        );
+        assert_eq!(k.caches.trim_copy_bounds.borrow().len(), 1);
+        token.cancel();
+        let next = f64::from_bits(fit.to_bits() + 1);
+        assert!(
+            ask(fit).is_err_and(|e| e.is_cancelled()),
+            "hits honor cancellation"
+        );
+        assert!(ask(next).is_err_and(|e| e.is_cancelled()));
+        assert_eq!(
+            k.caches.trim_copy_bounds.borrow().len(),
+            1,
+            "an error was stored"
+        );
+        token.reset();
+        assert!(ask(next).unwrap().is_some());
+        assert!(token.polls().unwrap() > 1, "one changed bit must miss");
+        assert_eq!(k.caches.trim_copy_bounds.borrow().len(), 2);
+    }
+
     /// #22467: `TrimBoundMemo` stores each key once behind an `Arc`, evicts oldest entries
     /// once the retained byte budget (`TRIM_MEMO_MAX_BYTES`) is reached, and updates existing
     /// keys in place without growing entry count or retained bytes.
@@ -10833,3 +11135,4 @@ mod tests {
         assert!(pure_nurbs_flags(&surface, &curve, &uv).is_some());
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006.

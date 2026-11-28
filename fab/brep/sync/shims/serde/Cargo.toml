@@ -3,7 +3,7 @@ name = "makepad-solidsync-serde"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Serialize/Deserialize derives that expand to nothing, for the synced solidcore crates (fab/brep/SYNC.md)"
+description = "Derive-only serde attribute and helper checks for the synced solidcore crates (fab/brep/SYNC.md)"
 publish = false
 
 [lib]

@@ -95,7 +95,17 @@ pub(super) fn arguments(input: TokenStream, bindings: &[Ident]) -> Result<TokenS
                 } else if operand {
                     let name = match tokens.next() {
                         Some(TokenTree::Ident(id)) => id.to_string(),
-                        Some(TokenTree::Literal(index)) => format!("_{index}"),
+                        Some(TokenTree::Literal(index)) => {
+                            // Rust tokenizes .0.1 as a dot followed by one float literal.
+                            let spelling = index.to_string();
+                            if !spelling.bytes().all(|b| b.is_ascii_digit()) {
+                                return Err(error_span(
+                                    &format!("unsupported error shorthand `.{spelling}`: expected a single integer tuple index"),
+                                    index.span(),
+                                ));
+                            }
+                            format!("_{spelling}")
+                        }
                         _ => return Err(error_span("expected .field or .index in error argument", p.span())),
                     };
                     let field = bindings.iter().find(|id| id.to_string() == name)

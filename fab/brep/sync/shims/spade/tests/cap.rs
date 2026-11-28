@@ -149,9 +149,8 @@ fn spade_cap_is_correct_or_refuses() {
 
     let cancelled = CancelToken::new();
     cancelled.cancel();
-    let failure = std::panic::catch_unwind(|| with_cancel(&cancelled, || fill(&square, &outer)))
-        .expect_err("cancelled CDT returned a fill");
-    let message = failure.downcast_ref::<&str>().copied()
-        .or_else(|| failure.downcast_ref::<String>().map(String::as_str));
-    assert_eq!(message, Some("cap CDT invariant: cancelled during triangulation"));
+    with_cancel(&cancelled, || {
+        assert!(makepad_csg_math::thread_pool::cancelled());
+        assert_eq!(check_fill(&square, &outer, 64.), baseline, "pool cancellation changed the cap");
+    });
 }

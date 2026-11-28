@@ -1,6 +1,5 @@
 use super::{side, turn, Point2};
 use makepad_csg_boolean::cdt::{Point2 as CdtPoint, CDT};
-use makepad_csg_math::thread_pool;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) struct Edge {
@@ -27,13 +26,12 @@ impl Mesh {
             max.x = max.x.max(p.x);
             max.y = max.y.max(p.y);
         }
-        let mut cdt = CDT::new(min, max);
+        let mut cdt = CDT::new_without_pool_cancellation(min, max);
         let ids: Vec<_> = points.iter().map(|p| cdt.insert_point(p.x, p.y)).collect();
         for &[a, b] in constraints {
             cdt.add_constraint(ids[a], ids[b]);
         }
         cdt.finalize();
-        assert!(!thread_pool::cancelled(), "cap CDT invariant: cancelled during triangulation");
         // Both CDT extractors already subtract the supertriangle offset. Each unique point
         // was inserted once, in fixed-handle order, so their indices are our handles.
         let enforced: HashSet<_> = cdt.constrained_edges().into_iter()

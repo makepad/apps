@@ -1226,7 +1226,13 @@ impl ExplorerView {
     }
 
     fn toggle_blocks(&mut self, cx: &mut Cx) {
-        self.sheet_mode = if self.sheet_mode == SheetMode::Blocks { SheetMode::Schematic } else { SheetMode::Blocks };
+        self.set_blocks_mode(cx, self.sheet_mode != SheetMode::Blocks);
+    }
+
+    pub fn set_blocks_mode(&mut self, cx: &mut Cx, on: bool) {
+        let mode = if on { SheetMode::Blocks } else { SheetMode::Schematic };
+        if self.sheet_mode == mode { return; }
+        self.sheet_mode = mode;
         self.tools.radio_button(cx, ids!(a_blocks)).set_active(cx, self.sheet_mode == SheetMode::Blocks, Animate::No);
         if self.reveal.is_some() { self.leave_reveal(cx, false); }
         self.relayout_sheet(cx);

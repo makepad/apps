@@ -14,7 +14,7 @@
 
 use crate::api::*;
 use crate::print::trays::DrawFabChip;
-use crate::ui::review_strip::ReviewStrip;
+use crate::ui::review_strip::{ReviewNext, ReviewStrip};
 use fab_elec_view::snapshot::{ElecLive, ProposalId, ProposalView};
 use std::sync::{Arc, Weak};
 use crate::ui::device3d::FabDevice3d;
@@ -999,6 +999,8 @@ pub struct FabShell {
     review_proposals: Option<Weak<Vec<Arc<ProposalView>>>>,
     #[rust]
     review_notice: Option<Arc<str>>,
+    #[rust]
+    review_next: Option<Arc<(String, fab_elec_view::flow::NextStep)>>,
     /// At a phone's width, an editor asked for that no area held yet: the area its Reveal puts
     /// it in becomes the one in use.
     #[rust]
@@ -1541,7 +1543,10 @@ impl FabShell {
         let live = cx.get_global_ref::<ElecLive>().filter(|_| self.review_elec);
         let proposals = live.filter(|l| !l.proposals_reloading && !l.snap.proposals.is_empty()).map(|l| &l.snap.proposals);
         let notice = live.and_then(|l| l.ended_proposals.as_ref());
-        if proposals.map(Arc::as_ptr) == self.review_proposals.as_ref().map(Weak::as_ptr)
+        let next = live.filter(|l| !l.proposals_reloading && l.snap.proposals.is_empty())
+            .and_then(|_| cx.get_global_ref::<ReviewNext>()).and_then(|n| n.0.as_ref());
+        if next.map(Arc::as_ptr) == self.review_next.as_ref().map(Arc::as_ptr)
+            && proposals.map(Arc::as_ptr) == self.review_proposals.as_ref().map(Weak::as_ptr)
             && notice.map(Arc::as_ptr) == self.review_notice.as_ref().map(Arc::as_ptr) {
             return;
         }
@@ -1549,18 +1554,20 @@ impl FabShell {
             self.view.area().redraw(cx);
             return;
         }
-        let was_visible = self.review_proposals.is_some() || self.review_notice.is_some();
+        let was_visible = self.review_proposals.is_some() || self.review_notice.is_some() || self.review_next.is_some();
+        self.review_next = next.cloned();
         let proposals = proposals.cloned();
         self.review_proposals = proposals.as_ref().map(Arc::downgrade);
         self.review_notice = notice.cloned();
         let area = self.view.view(cx, ids!(main.review_area));
-        let visible = proposals.is_some() || self.review_notice.is_some();
+        let visible = proposals.is_some() || self.review_notice.is_some() || self.review_next.is_some();
         if visible != was_visible {
             area.set_visible(cx, visible);
             self.view.area().redraw(cx);
         }
         let widget = area.widget(cx, ids!(review));
         if let Some(mut strip) = widget.borrow_mut::<ReviewStrip>() {
+            strip.sync_next(cx, self.review_next.as_deref());
             strip.sync(cx, proposals.as_ref().map_or(&[], |p| p.as_slice()), self.review_notice.clone());
         };
     }

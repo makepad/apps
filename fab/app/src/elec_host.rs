@@ -57,6 +57,8 @@ use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, 
 use fab_elec_view::req_list::{AddRefused, ReqAction, ReqDraft, ReqForm};
 use crate::req_draft::{Draft, StageSpec, ARCH_STAGE, PARTS_STAGE, REQ_STAGE, SCHEMATIC_STAGE};
 use fab_elec_view::snapshot::ReqSummary;
+use fab_elec_view::flow::{initial_outline_mm, next_step, FlowStage, NextStep};
+use fab::ui::review_strip::{ReviewAction, ReviewNext};
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
 use makepad_widgets::makepad_platform::thread::{to_ui_oneshot, Class, Strand, Ticket as TaskTicket, TaskHandle, ToUIOneshotReceiver, ToUIReceiver};
@@ -407,9 +409,44 @@ enum FromEngine {
     Loaded { boards: Vec<Arc<Board>>, doc_load_rev: u64 },
     Case(CaseUpdate),
     FillWait(FillWaitNotice),
+    Accepted(String, String),
     /// The plate scene of the live design asked for as `seq` (the loaded design's is 0).
     /// `committed`: built from a design with no preview in it.
     Scene { seq: u64, scene: Arc<ElecScene>, committed: bool },
+}
+
+/// The engine calls decision only for an accepted candidate. Forward the ordinary journal
+/// unchanged and publish the stage only when the very same ticket commits.
+struct StageJournal {
+    journal: Option<crate::journal::Electronics>,
+    tx: fab_elec_host::HostTx<FromEngine>,
+}
+
+type DecisionReply = Box<dyn FnOnce(Result<u64, String>) + Send + Sync>;
+
+impl fab_elec_host::JournalSink for StageJournal {
+    fn receive(&self, event: fab_elec_host::JournalEvent<'_>) {
+        if let Some(journal) = &self.journal { journal.receive(event); }
+    }
+
+    fn gesture(&self, ticket: fab_elec_host::Ticket, name: &str, args: &[(String, String)]) -> Option<DecisionReply> {
+        self.journal.as_ref()?.gesture(ticket, name, args)
+    }
+
+    fn decision(&self, ticket: fab_elec_host::Ticket, name: &str, args: &[(String, String)]) -> Option<DecisionReply> {
+        let journal = self.journal.as_ref().and_then(|j| j.decision(ticket, name, args));
+        if name != "elec.step.accept" { return journal; }
+        let value = |key| args.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let (Some(slot), Some(label)) = (value("slot"), value("label")) else { return journal };
+        if !matches!(slot.as_str(), "requirements" | "architecture" | "parts" | "schematic") && !slot.starts_with("schematic:") {
+            return journal;
+        }
+        let tx = self.tx.clone();
+        Some(Box::new(move |result| {
+            if result.is_ok() { tx.send(FromEngine::Accepted(slot, label)); }
+            if let Some(reply) = journal { reply(result); }
+        }))
+    }
 }
 
 /// Per board unit of `design`: whether the board has case parts in `ev` (the requirements'
@@ -759,6 +796,13 @@ pub struct ElecHost {
     pub(super) draft: Option<Draft>,
     draft_say: Option<&'static StageSpec>,
     draft_revealed: bool,
+    next: Option<NextStep>,
+    flow_design: Weak<Design>,
+    flow_snapshot: Weak<DesignSnapshot>,
+    placed_step: Option<u64>,
+    place_offer: bool,
+    outline_for_place: Option<(BoardId, std::sync::mpsc::Receiver<Outcome>)>,
+    place_after: Option<(BoardId, u64)>,
     journal: Option<crate::journal::Electronics>,
     journal_calls: HashMap<u64, Arc<crate::journal::Binding>>,
     next_journal_call: u64,
@@ -1367,6 +1411,7 @@ struct CheckWait {
 /// it judged, and what it found (None: the project has no requirements).
 #[derive(Clone)]
 struct ReqJudged {
+    snapshot: Weak<DesignSnapshot>,
     seq: u64,
     checks: bool,
     shown: Option<Arc<fab_elec_view::ReqShown>>,
@@ -1506,15 +1551,6 @@ fn line_col(text: &str, at: usize) -> (usize, usize) {
 const EXPORT: &str = "elec.export";
 const EXPORT_VALIDATE: &str = "elec.export.validate";
 
-/// The reads `run_action` answers from the committed design, by action name.
-fn read_of(name: &str) -> Option<fn(&Design, &[(String, String)]) -> Result<String, fab_elec_core::Diag>> {
-    match name {
-        "elec.bom.read" => Some(fab_elec_host::bom_actions::bom_read),
-        "elec.design.read" => Some(fab_elec_host::edit_actions::design_read),
-        _ => None,
-    }
-}
-
 /// The editors that show `sites`, each once, in the order the sites name them.
 fn site_editors(sites: &[Sel]) -> Vec<ElecEditor> {
     let mut editors = Vec::new();
@@ -1551,6 +1587,7 @@ impl ElecHost {
         cx.global::<Tidying>().boards.clear();
         let mut host = ElecHost {
             draft: None, draft_say: None, draft_revealed: false,
+            next: None, flow_design: Weak::new(), flow_snapshot: Weak::new(), placed_step: None, place_offer: false, outline_for_place: None, place_after: None,
             journal: journal.map(crate::journal::Electronics::new), journal_calls: HashMap::new(), next_journal_call: 0,
             started: Cx::monotonic_now(),
             scene_timed: false,
@@ -1680,7 +1717,7 @@ impl ElecHost {
                 .with_mesh_keys(keys)
                 .with_library_keys(library)
                 .with_docs(docs);
-            engine.with_journal(journal.map(|journal| Arc::new(journal) as Arc<dyn fab_elec_host::JournalSink>))
+            engine.with_journal(Some(Arc::new(StageJournal { journal, tx: tx.clone() })))
         });
     }
 
@@ -1700,7 +1737,7 @@ impl ElecHost {
             if let Some(journal) = &journal { journal.attach(&cx.thread_spawner()); }
             self.journal = journal.map(crate::journal::Electronics::new);
             if bed == self.bed {
-                if let Some(journal) = &self.journal { self.driver.attach_journal(Arc::new(journal.clone())); }
+                if self.journal.is_some() { self.driver.attach_journal(Arc::new(StageJournal { journal: self.journal.clone(), tx: self.driver.sender() })); }
             }
         }
         self.reload(cx, bed, plate, docs, assets);
@@ -1861,6 +1898,14 @@ impl ElecHost {
     /// and drawn boards, then load `docs`. Old results reach receivers that are gone. Cost:
     /// O(units) releases and a copy of the ended proposal labels on the UI. The strand drops the old engine and inbox.
     fn restart(&mut self, cx: &mut Cx, docs: Arc<fab_model::Docs>, same_plate: bool) {
+        self.next = None;
+        self.flow_design = Weak::new();
+        self.flow_snapshot = Weak::new();
+        self.placed_step = None;
+        self.place_offer = false;
+        self.outline_for_place = None;
+        self.place_after = None;
+        cx.global::<ReviewNext>().0 = None;
         self.draft = None;
         self.draft_say = None;
         self.draft_revealed = false;
@@ -2269,8 +2314,21 @@ impl ElecHost {
         }
     }
 
-    /// Once per event, before widgets. True when the shown snapshot or item states changed.
+    #[cfg(test)]
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        self.event_with_flow(cx, event, &mut None)
+    }
+
+    /// Once per event, before widgets. True when the shown snapshot or item states changed.
+    pub fn event_with_flow(&mut self, cx: &mut Cx, event: &Event, accepted: &mut Option<(String, String)>) -> bool {
+        let mut flow_changed = false;
+        if let Event::Actions(actions) = event {
+            if actions.iter().any(|a| a.downcast_ref::<ReviewAction>() == Some(&ReviewAction::DismissNext)) {
+                *accepted = None;
+                self.place_offer = false;
+                flow_changed = true;
+            }
+        }
         if let Some(journal) = &self.journal { journal.plate().retry_worker(); }
         self.firmware.flash_event(cx, event);
         self.firmware.radio_event(cx, event);
@@ -2531,6 +2589,11 @@ impl ElecHost {
                     });
                 }
                 Drained::Host { msg, shown } => match msg {
+                    FromEngine::Accepted(slot, label) => {
+                        self.place_offer = false;
+                        *accepted = Some((slot, label));
+                        flow_changed = true;
+                    }
                     FromEngine::FillWait(wait) => cx.action(wait),
                     FromEngine::Loaded { boards, doc_load_rev } => {
                         self.doc_load_rev = doc_load_rev;
@@ -2674,6 +2737,21 @@ impl ElecHost {
                 self.check_row_owners(cx);
             }
         }
+        if changed || judged || flow_changed {
+            if let Some(snap) = self.driver.snap() {
+                if let (Some(job), Some(commit)) = (&snap.job, &snap.last_commit) {
+                    if job.end == Some(fab_elec_view::snapshot::JobEnd::Finished)
+                        && commit.tag == Some(job.status.job.tag()) && self.placed_step != Some(commit.seq)
+                        && self.driver.job_metrics().is_some_and(|m| m.place.is_some()) {
+                        self.placed_step = Some(commit.seq);
+                        self.place_offer = true;
+                    }
+                }
+            }
+            self.sync_flow(cx, accepted.as_ref(), judged || flow_changed);
+            if !self.held_calls.is_empty() { self.release_calls(cx); }
+        }
+        self.finish_outline(cx);
         if cx.has_global::<ElecLive>() {
             let live = cx.get_global::<ElecLive>();
             let book = self.price_book.as_ref().and_then(|result| result.as_ref().ok());
@@ -3100,7 +3178,7 @@ impl ElecHost {
                 cx.get_global::<ElecLive>().requirements = None;
                 makepad_widgets::SignalToUI::set_ui_signal();
             }
-            self.req_judged = Some(ReqJudged { seq, checks, shown: None });
+            self.req_judged = Some(ReqJudged { snapshot: Arc::downgrade(snap), seq, checks, shown: None });
             self.finish_reqs();
             return;
         }
@@ -3116,7 +3194,7 @@ impl ElecHost {
                 judged.get_or_insert_with(Default::default).mistakes.extend(profile_mistakes(&snap));
             }
             if makepad_widgets::makepad_platform::thread::checkpoint().is_ok() {
-                let _ = tx.send(ReqJudged { seq, checks, shown: judged.map(Arc::new) });
+                let _ = tx.send(ReqJudged { snapshot: Arc::downgrade(&snap), seq, checks, shown: judged.map(Arc::new) });
             }
         }) {
             Ok(task) => {
@@ -3276,6 +3354,115 @@ impl ElecHost {
         }
         // Hover stays in pane uniforms; the time cursor reaches the bench through `event`
         // (SimHost::handle_actions), which sees every action.
+    }
+
+    fn sync_flow(&mut self, cx: &mut Cx, accepted: Option<&(String, String)>, refreshed: bool) {
+        let Some(snap) = self.driver.snap() else { return };
+        if snap.preview.is_none() && (refreshed || self.flow_snapshot.as_ptr() != Arc::as_ptr(snap)) {
+            let judged = self.req_judged.as_ref().filter(|j| j.snapshot.as_ptr() == Arc::as_ptr(snap));
+            self.flow_snapshot = if judged.is_some() { Arc::downgrade(snap) } else { Weak::new() };
+            self.flow_design = Arc::downgrade(&snap.design);
+            self.next = judged
+                .and_then(|j| next_step(snap, j.shown.as_ref().map(|r| &r.report), accepted.map(|a| a.0.as_str())));
+        } else if self.flow_design.as_ptr() != Arc::as_ptr(&snap.design) {
+            self.next = None;
+        }
+        let bar = cx.global::<ReviewNext>();
+        let next = self.next.as_ref().filter(|_| self.place_offer || accepted.is_some());
+        let label = accepted.map_or("", |(_, label)| label.as_str());
+        if let (Some((caption, shown)), Some(step)) = (bar.0.as_deref(), next) {
+            let same_label = if self.place_offer { caption == "Placement completed" } else { caption.strip_prefix("Accepted: ") == Some(label) };
+            if same_label && shown == step { return; }
+        } else if next.is_none() && bar.0.is_none() { return; }
+        bar.0 = next.map(|step| {
+            let caption = if self.place_offer { "Placement completed".into() } else { format!("Accepted: {label}") };
+            Arc::new((caption, step.clone()))
+        });
+        cx.redraw_all();
+    }
+
+    pub fn awaiting_flow(&self) -> bool {
+        self.driver.snap().is_some_and(|snap| snap.preview.is_none() && self.flow_snapshot.as_ptr() != Arc::as_ptr(snap))
+    }
+
+    pub fn offered(&self, stage: FlowStage) -> bool {
+        self.settled && self.outside.is_none() && self.next.as_ref().is_some_and(|s| s.stage == stage)
+            && self.driver.snap().is_some_and(|s| s.proposals.is_empty() && s.preview.is_none()
+                && self.flow_design.as_ptr() == Arc::as_ptr(&s.design))
+    }
+
+    pub fn start_next(&mut self, cx: &mut Cx, stage: FlowStage) {
+        if !self.offered(stage) { return; }
+        let draft = match stage {
+            FlowStage::Requirements => &REQ_STAGE,
+            FlowStage::Architecture => &ARCH_STAGE,
+            FlowStage::Parts => &PARTS_STAGE,
+            FlowStage::Schematic | FlowStage::FixErc => &SCHEMATIC_STAGE,
+            FlowStage::Place => return self.place_from_brief(cx),
+            FlowStage::Route | FlowStage::Done => return,
+        };
+        if cx.global::<ReqDraft>().admit.is_ok() { self.request_draft(draft); }
+    }
+
+    pub fn flow_unit(&self) -> Option<BoardId> {
+        let name = self.next.as_ref()?.unit.as_deref()?;
+        self.design()?.units.iter().find(|u| u.name == name).map(|u| u.id)
+    }
+
+    fn place_from_brief(&mut self, cx: &mut Cx) {
+        if self.outline_for_place.is_some() || self.place_after.is_some() { return; }
+        let Some(id) = self.flow_unit() else { return };
+        let snap = self.driver.snap().unwrap();
+        let unit = snap.design.unit(id).unwrap();
+        let (Some(board), Some(docs)) = (&unit.board, &snap.docs) else { return };
+        let name = format!("{}.pcb.splash", unit.name);
+        let has_board_doc = docs.texts.iter().any(|d| d.name == name);
+        if has_board_doc && !board.outline.is_empty() { return self.place_all(cx, id); }
+
+        let requirements = docs.texts.iter().filter(|d| fab_elec_lang::DocKind::of_name(&d.name) == Some(fab_elec_lang::DocKind::Requirements))
+            .map(|d| fab_elec_req::read(d.doc, &d.text).0).collect::<Vec<_>>();
+        let single = snap.design.units.iter().filter(|u| u.board.is_some()).count() == 1;
+        let (w, h) = initial_outline_mm(unit, &requirements, single);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if has_board_doc {
+            self.driver.invoke("elec.board.outline".into(), vec![("unit".into(), unit.name.clone()), ("rect".into(), format!("0 0 {w} {h}"))], false, By::Person, tx);
+        } else {
+            let outline = fab_elec_core::Contour::rect(P::ZERO, P::mm(w, h), 0);
+            let mut layout = unit.clone();
+            if let Err(error) = Arc::make_mut(layout.board.as_mut().unwrap()).apply(&BoardOp::SetOutline(vec![outline])) {
+                self.notices.push((NoticeView::Board, Some(format!("Could not set the initial outline: {error:?}"))));
+                return;
+            }
+            let text = fab_elec_lang::board_doc::write_unit(&layout).into();
+            self.driver.docs(vec![DocSet::Add { name: name.clone(), text }], format!("Add {name}"), By::Person, tx);
+        }
+        self.outline_for_place = Some((id, rx));
+    }
+
+    fn finish_outline(&mut self, cx: &mut Cx) {
+        if let Some((id, rx)) = &self.outline_for_place {
+            match rx.try_recv() {
+                Ok(Outcome::Done { seq, .. }) => self.place_after = Some((*id, seq)),
+                Ok(Outcome::Refused(r)) => self.notices.push((NoticeView::Board, Some(r.text.clone()))),
+                Err(TryRecvError::Empty) => return,
+                _ => self.notices.push((NoticeView::Board, Some("The board closed before its outline was committed".into()))),
+            }
+            self.outline_for_place = None;
+        }
+        let Some((id, seq)) = self.place_after else { return };
+        let Some(snap) = self.driver.snap() else { return };
+        if commit_seq(snap) < seq || snap.stale.has(fab_elec_view::StageFlags::EVAL) { return; }
+        if snap.design.unit(id).and_then(|u| u.board.as_ref()).is_some_and(|board| !board.outline.is_empty()) {
+            self.place_after = None;
+            if self.settled && self.outside.is_none() { self.place_all(cx, id); }
+        } else if self.driver.idle() {
+            self.place_after = None;
+            self.notices.push((NoticeView::Board, Some("The committed board has no outline for placement".into())));
+        }
+    }
+
+    fn place_all(&mut self, cx: &mut Cx, unit: BoardId) {
+        self.act(cx, ViewAction::Place { unit, parts: Vec::new(), all: false, free_panel: false });
     }
 
     fn queue_board_job(&mut self, cx: &mut Cx, job: Option<(&str, Vec<(String, String)>)>) {
@@ -3545,10 +3732,18 @@ impl ElecHost {
                 self.answer(held.call, answer.map_err(|diag| diag.message));
                 continue;
             }
-            if let Some(read) = read_of(next.name) {
+            if next.name == "elec.design.read" {
+                if self.awaiting_flow() { return; }
+                let held = self.held_calls.pop_front().unwrap();
+                let design = snap.design.clone();
+                let stage = self.next.as_ref().filter(|_| self.flow_design.as_ptr() == Arc::as_ptr(&design)).map(|s| s.stage);
+                self.pool_read(cx, held.call, move || fab_elec_host::edit_actions::design_read_with_stage(&design, &held.args, stage).map_err(|diag| diag.message));
+                continue;
+            }
+            if next.name == "elec.bom.read" {
                 let held = self.held_calls.pop_front().expect("a front call");
                 let design = snap.design.clone();
-                self.pool_read(cx, held.call, move || read(&design, &held.args).map_err(|diag| diag.message));
+                self.pool_read(cx, held.call, move || fab_elec_host::bom_actions::bom_read(&design, &held.args).map_err(|diag| diag.message));
                 continue;
             }
             // The board's files, from the committed board once its fills are exact; and their check.
@@ -4286,7 +4481,7 @@ impl ElecHost {
     /// (`req_actions::req_delta`). O(requirements) per answer; nothing while none is ready.
     fn finish_reqs(&mut self) {
         use fab_ai::out;
-        let Some(ReqJudged { seq, checks, shown }) = self.req_judged.clone() else { return };
+        let Some(ReqJudged { seq, checks, shown, .. }) = self.req_judged.clone() else { return };
         let ready = |wait: &CheckWait| wait.before.is_none() && wait.reqs.is_some() && wait.seq <= seq && (checks || !wait.checks);
         if !self.check_waits.iter().any(ready) {
             return;
@@ -6084,6 +6279,8 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         let empty_design = |host: &mut ElecHost, cx: &mut Cx, id| {
             let design = call(host, cx, "elec.design.read", vec![], id);
             assert!(design.field("units").unwrap().value.items().unwrap().is_empty(), "a design without a circuit must list zero units");
+            assert_eq!(design.field("stage").and_then(|f| f.value.ident()), Some("requirements"),
+                "an empty or brief-only plate must offer requirements to the AI as well as the strip");
         };
         empty_design(&mut fresh, &mut cx, 12);
         let requirements = call(&mut fresh, &mut cx, "elec.req.list", vec![], 1);
@@ -6176,8 +6373,21 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
                 "the first document verifies, with ERC unknown until there is a circuit");
             assert!(unpublished(&fresh) && fresh.take_docs().is_none(), "a held first document sends no files to the plate");
             fresh.act(&mut cx, ViewAction::ProposalDecision { id: proposal.id, shown: proposal.shown, accept });
-            idle(&mut fresh, &mut cx, "decide the requirements proposal");
-            if !accept {
+            let mut accepted = None;
+            idle_with_flow(&mut fresh, &mut cx, "decide the requirements proposal", &mut accepted);
+            if accept {
+                fresh.run_action(&mut cx, "elec.design.read", vec![], By::Person, Some(19));
+                idle_with_flow(&mut fresh, &mut cx, "read the accepted stage", &mut accepted);
+                let bar = cx.get_global_ref::<ReviewNext>().and_then(|b| b.0.as_deref()).expect("accept must offer a next stage");
+                assert!(bar.0 == "Accepted: First requirement" && bar.1.stage == FlowStage::Architecture,
+                    "only the accepted row supplies the label and the next step");
+                assert!(fresh.take_answers().iter().any(|(id, ok, answer)| *id == 19 && *ok && answer.contains("stage: architecture")),
+                    "the committed design read must agree with the banner");
+                let dismiss = cx.capture_actions(|cx| cx.action(ReviewAction::DismissNext));
+                fresh.event_with_flow(&mut cx, &Event::Actions(dismiss), &mut accepted);
+                assert!(accepted.is_none() && cx.get_global::<ReviewNext>().0.is_none(), "Dismiss must clear the offer for this plate");
+            } else {
+                assert!(accepted.is_none() && cx.global::<ReviewNext>().0.is_none(), "declining must never offer the next stage");
                 assert!(fresh.driver.snap().unwrap().proposals.is_empty() && fresh.undo_step().is_none() && fresh.take_docs().is_none() && !plate.modified(),
                     "declining the proposal leaves the empty plate clean");
             }
@@ -6378,9 +6588,13 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
     }
 
     fn idle(host: &mut ElecHost, cx: &mut Cx, what: &str) {
+        idle_with_flow(host, cx, what, &mut None);
+    }
+
+    fn idle_with_flow(host: &mut ElecHost, cx: &mut Cx, what: &str, accepted: &mut Option<(String, String)>) {
         let deadline = Instant::now() + HANG_GUARD;
         loop {
-            host.event(cx, &Event::Signal);
+            host.event_with_flow(cx, &Event::Signal, accepted);
             if !host.busy() && host.driver.snap().is_some() && host.engine_calls.is_empty() && host.read_calls.is_empty() && host.held_calls.is_empty()
                 && host.export_calls.is_empty() && host.check_waits.is_empty() && host.text_check.is_none() {
                 return;

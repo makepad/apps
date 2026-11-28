@@ -79,7 +79,8 @@ const DESIGN_READ: ActionDef = ActionDef {
     label: "Read design",
     group: "Schematic",
     help: "Read the design's units with their parts and nets before an edit. The edit actions name parts by reference or path.",
-    returns: "units: [{..}]  a prefix includes each unit with matching parts
+    returns: "stage: text  next committed electronics stage when known; omitted while the primary board checks routing
+units: [{..}]  a prefix includes each unit with matching parts
   unit: text
   board: bool  whether it has a board
   parts: [{..}]
@@ -427,6 +428,10 @@ pub fn part_place(design: &Design, _docs: Option<&Docs>, tool: &str, args: &[(St
 /// Read in circuit order. Each included unit indexes its placements and pins once. Part and prefix
 /// reads collect the selected parts' nets in one pass. A miss sorts the available references.
 pub fn design_read(design: &Design, args: &[(String, String)]) -> Result<String, Diag> {
+    design_read_with_stage(design, args, None)
+}
+
+pub fn design_read_with_stage(design: &Design, args: &[(String, String)], stage: Option<fab_elec_view::flow::FlowStage>) -> Result<String, Diag> {
     use fab_elec_core::{refdes_prefix, refdes_ranges, CompId, NetId};
 
     enum Filter<'a> { All, Part(CompId), Net(NetId), Prefix(&'a str) }
@@ -523,25 +528,16 @@ pub fn design_read(design: &Design, args: &[(String, String)]) -> Result<String,
             return Err(error("only", format_args!("no part, prefix or net {}; parts: {refs} (elec.design.read without only lists the nets)", text.escape_debug())));
         }
     }
-    out.push_str("]}");
+    out.push(']');
+    if let Some(stage) = stage { write!(out, " stage: {}", stage.name()).unwrap(); }
+    out.push('}');
     Ok(out)
 }
 
 /// Findings listed per page of `elec.check.list`: a page stays well inside a tool reply.
 const CHECK_PAGE: usize = 40;
 
-/// The family a check belongs to, as `elec.check.list` names it.
-pub(crate) fn check_family(kind: &CheckKind) -> &'static str {
-    use CheckKind::*;
-    match kind {
-        PinConflict | UndrivenInput | PowerNotDriven | UnconnectedPin | SinglePinNet | DuplicateRefdes
-        | MissingFootprint | VoltageDomain | RailBudget | OpenPort => "erc",
-        Mech | LinkPinMap | LinkMismatch | SystemVolts | SystemSource => "system",
-        SharpCorner => "route",
-        Custom(_) => "custom",
-        _ => "drc",
-    }
-}
+pub(crate) use fab_elec_view::flow::check_family;
 
 /// The check's own name (`Clearance`), or a custom check's rule name.
 pub(crate) fn check_name(kind: &CheckKind) -> String {

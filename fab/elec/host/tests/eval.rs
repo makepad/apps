@@ -3218,3 +3218,141 @@ fn body_set_switches_a_parts_body_as_its_card_does_in_one_undo_step() {
     }
     assert_eq!((models_text(&engine), boot(&engine)), (None, original), "two undos take the document and the overrides back");
 }
+
+#[test]
+fn brief_ledctl_flows_through_proposals_place_and_route_to_met_requirements() {
+    use fab_elec_bom::shortlist::{sourcing_of_part, ShortlistContext};
+    use fab_elec_core::{Contour, Severity};
+    use fab_elec_fixtures::brief_ledctl as fixture;
+    use fab_elec_host::{edit_actions, req_actions, sheet_actions, ProposalAuthor, ProposalState};
+    use fab_elec_route::{route_channel, RouteEvent, RouteRequest, RouteWorker, Spawn};
+    use fab_elec_view::flow::{initial_outline_mm, next_step, FlowStage};
+
+    // One router for both commands, with its pool jobs run synchronously. Only final offers
+    // advance the engine, as on the Board tab; partials and wall-clock cadence are immaterial.
+    struct Inline;
+    impl Spawn for Inline {
+        fn spawn(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+    }
+    let began = std::time::Instant::now();
+    let mut sources = fab_elec_lang::Sources::new();
+    let req_name = fixture::REQUIREMENTS[0].0;
+    let req_id = sources.add(req_name, fixture::BRIEF).unwrap();
+    let (design, docs) = Docs::load(sources, fab_elec_lang::std_libs());
+    edit_actions::register_actions();
+    let mut engine = Engine::new(design, Arc::default(), Arc::default(), Arc::default(), "brief".into())
+        .with_docs(docs).with_app_tools();
+    let mail = Mailbox::default();
+    let book = fab_elec_bom::prices::Library::from_text(fixture::PRICES).expect("the offline fixture price book must read");
+    for (slot, files) in [("requirements", fixture::REQUIREMENTS), ("architecture", fixture::ARCHITECTURE),
+        ("parts", fixture::PARTS), ("schematic", fixture::SCHEMATIC)] {
+        let snap = engine.snapshot();
+        if slot == "parts" {
+            let ctx = ShortlistContext { pinned: &[], used_parts: &Default::default(), imported_ids: &Default::default() };
+            let lists = sheet_actions::parts_shortlist(&snap.design, snap.catalog.as_ref().unwrap(), &[], &ctx, &book.prices, &[]).unwrap();
+            for block in ["usb", "reg", "control", "indicators", "mode"] {
+                assert!(lists.contains(&format!("block: \"{block}\"")), "the offline shortlist must cover planned block {block}");
+            }
+        }
+        let set = files.iter().map(|&(name, text)| {
+            match snap.docs.as_ref().unwrap().texts.iter().find(|d| d.name == name) {
+                Some(d) => DocSet::Replace { name: name.into(), base_rev: d.rev, text: text.into() },
+                None => DocSet::Add { name: name.into(), text: text.into() },
+            }
+        }).collect();
+        let by = if slot == "parts" { By::Person } else { By::Ai { turn: 1, call: 1 } };
+        let history = engine.log().entries.len();
+        mail.push(Cmd::Propose { slot: slot.into(), label: slot.into(), set, by: ProposalAuthor::Local(by), ticket: Ticket(1) });
+        let start = step(&mut engine, &mail);
+        run(&mut engine, &mail, start);
+        let view = engine.snapshot().proposals[0].clone();
+        assert_eq!(view.state, ProposalState::Ready, "{slot} proposal must be ready");
+        assert_eq!(engine.log().entries.len(), history, "{slot} must wait for a person's decision");
+        if slot == "architecture" || slot == "schematic" {
+            let erc: Vec<_> = view.checks.as_ref().unwrap().findings.iter().filter(|f| f.family == "erc").collect();
+            assert!(erc.iter().all(|v| v.severity != Severity::Error) && (slot != "architecture" || erc.is_empty()),
+                "{slot} candidate ERC: {erc:#?}");
+        }
+        mail.push(decision(view.id, view.shown, true));
+        let accepted = step(&mut engine, &mail);
+        assert!(accepted.rejected.is_empty() && engine.log().entries.len() == history + 1, "accepting {slot} must make one undo step: {:?}", accepted.rejected);
+    }
+
+    let snap = engine.snapshot();
+    let docs = snap.docs.as_ref().unwrap();
+    let unit = &snap.design.units[0];
+    let (report, _) = req_actions::report(docs, &req_actions::design_facts(&snap));
+    assert_eq!(report.row("ERC clean").unwrap().status, fab_elec_req::Status::Pass, "the filled schematic must meet ERC clean");
+    assert_eq!(next_step(&snap, Some(&report), Some("schematic")).unwrap().stage, FlowStage::Place, "accepting the filled schematic must offer placement");
+    for comp in &unit.circuit.comps {
+        let (primary, alternates) = sourcing_of_part(&comp.part);
+        assert!(comp.part.approved && comp.part.lifecycle == Some(fab_elec_parts::Lifecycle::Active) && comp.part.footprint.is_some()
+            && book.prices.resolve(&primary).is_some() && !alternates.is_empty(), "{} needs a priced approved active pick with an alternate and a footprint", comp.path);
+    }
+    let pcb = format!("{}.pcb.splash", unit.name);
+    assert!(!docs.texts.iter().any(|d| d.name == pcb), "the schematic must reach Place without a layout document");
+    let (req, diags) = fab_elec_req::read(req_id, fixture::REQUIREMENTS[0].1);
+    assert!(diags.is_empty(), "the accepted targets must read: {diags:?}");
+    let (w,h) = initial_outline_mm(unit, &[req], true);
+    assert_eq!((w,h), (50.0,30.0), "the brief's size bound must determine the initial outline");
+    let mut layout = unit.clone();
+    Arc::make_mut(layout.board.as_mut().unwrap()).apply(&BoardOp::SetOutline(vec![Contour::rect(P::ZERO, P::mm(w,h), 0)])).unwrap();
+    let history = engine.log().entries.len();
+    mail.push(Cmd::Docs { set: vec![DocSet::Add { name: pcb.clone(), text: board_doc::write_unit(&layout).into() }],
+        label: format!("Add {pcb}"), by: By::Person, ticket: Some(Ticket(2)) });
+    let sent = step(&mut engine, &mail);
+    assert!(matches!(&sent.outcomes[..], [(_, Outcome::Done { by: By::Person, .. })]) && engine.log().entries.len() == history + 1,
+        "creating the outlined board must be one person's commit: {:?}", sent.rejected);
+    run(&mut engine, &mail, sent);
+
+    std::thread::scope(|scope| {
+        let (wake, wakes) = mpsc::channel();
+        let (handle, inbox) = route_channel(move || { let _ = wake.send(()); });
+        scope.spawn(move || RouteWorker::new(inbox, Arc::new(Inline)).run());
+        for (seq, tool) in [(1, "elec.place"), (2, "elec.route")] {
+            let args = if tool == "elec.place" { tool_args([("mode", "place")]) } else { vec![] };
+            mail.push(Cmd::Invoke { tool: tool.into(), args, by: By::Person, preview: false, ticket: Ticket(3) });
+            let sent = step(&mut engine, &mail);
+            let [start] = sent.routes.as_slice() else { panic!("{tool} must start on the current board: {:?}", sent.rejected) };
+            handle.request(RouteRequest::Base(start.base.clone())).unwrap();
+            handle.request(start.job.request()).unwrap();
+            let answer = 'offers: loop {
+                wakes.recv().expect("the router must publish its completion");
+                while let Some(event) = handle.try_recv() {
+                    match event {
+                        RouteEvent::Proposal(p) if p.last => break 'offers p,
+                        RouteEvent::Refused(r) => panic!("{tool} refused: {r:?}"),
+                        _ => {}
+                    }
+                }
+            };
+            let unit = &engine.design().units[0];
+            if let Some(place) = &answer.metrics.place {
+                let outside: Vec<_> = place.no_room.iter().map(|id| &unit.circuit.comps[id.ix()].path).collect();
+                assert!(outside.is_empty(), "Place left parts outside the board: {outside:?}");
+            }
+            let sample = fab_elec_host::job_sample(Arc::new(answer), By::Person, seq).unwrap();
+            let tag = sample.tag;
+            mail.preview(sample);
+            mail.push(Cmd::CommitPreview { seq, tag });
+            let done = step(&mut engine, &mail);
+            assert!(done.rejected.is_empty(), "{tool} must commit its final offer: {:?}", done.rejected);
+        }
+    });
+
+    let snap = engine.snapshot();
+    let unit = &snap.design.units[0];
+    let board = unit.board.as_ref().unwrap();
+    let facts = req_actions::design_facts(&snap);
+    let (report, _) = req_actions::report(snap.docs.as_ref().unwrap(), &facts);
+    let measured = facts.units[0].board.as_ref().unwrap();
+    let open: Vec<_> = snap.of(&snap.conn, unit.id).unwrap().value.unrouted.iter().map(|net| &board.nets[net.ix()].name).collect();
+    let errors: Vec<_> = snap.violations.value.iter().filter(|v| v.severity == Severity::Error).collect();
+    eprintln!("brief_ledctl: {w} x {h} mm, {} placed components, {} nets, {} unplaced, {} unrouted, {} errors, {:?}",
+        board.placed.len(), board.nets.len(), measured.unplaced, open.len(), errors.len(), began.elapsed());
+    assert_eq!(report.row("fully routed").unwrap().value.as_deref(), Some(open.len().to_string().as_str()), "the Board pane and board.unrouted must agree");
+    assert!(open.is_empty() && errors.is_empty(), "unrouted nets: {open:?}; board and circuit findings: {errors:#?}");
+    let outline = board.outline_bbox();
+    assert_eq!((measured.unplaced, outline.width(), outline.height(), measured.layers), (0, i64::from(mm(50.0)), i64::from(mm(30.0)), 2), "all components must fit the derived two-layer board");
+    assert!(report.met(), "every measured target must pass: {:?}", report.rows);
+}

@@ -87,6 +87,8 @@ use fab::{
 use fab::ui::stage::StageAction;
 use fab::ui::topbar::Caption;
 use fab::workspaces::{ListOp, WorkspaceId, Workspaces};
+use fab_elec_view::flow::FlowStage;
+use fab::ui::review_strip::{ReviewAction, ReviewNext};
 use makepad_ai_services::wire::{ServiceManifest, TaskAction, TaskCard, ToolResult};
 use makepad_app_shell::chat::{self as shell_chat, ChatCaller, ChatDock, ChatHost};
 use makepad_model::json::{self, Value};
@@ -355,6 +357,10 @@ pub struct App {
     /// The electronics engine strand, started when its workspace is first opened.
     #[rust]
     elec: Option<elec_host::ElecHost>,
+    #[rust]
+    last_accepted_slot: Option<(String, String)>,
+    #[rust]
+    next_editor: Option<FlowStage>,
     /// The serial queue for models named by the open electronics design.
     #[rust]
     part_models: Option<part_models::PartModels>,
@@ -2462,6 +2468,9 @@ impl App {
         self.follow_turn();
         // another document: its history is new; else the person's steps since the AI's last turn
         if switched {
+            self.last_accepted_slot = None;
+            self.next_editor = None;
+            cx.global::<ReviewNext>().0 = None;
             self.since.mark(&self.status.steps, false);
             self.chat.refresh();
         } else if self.since.follow(&self.status.steps, &|seq| self.turn_undo.made(seq)) {
@@ -4951,6 +4960,59 @@ impl App {
         }
     }
 
+    fn next_editor_for(stage: FlowStage) -> fab::ui::editors::Editor {
+        use fab::ui::editors::Editor;
+        match stage {
+            FlowStage::Requirements => Editor::Requirements,
+            FlowStage::Architecture | FlowStage::Schematic | FlowStage::FixErc => Editor::Circuit,
+            FlowStage::Parts => Editor::Library,
+            FlowStage::Place | FlowStage::Route | FlowStage::Done => Editor::Board,
+        }
+    }
+
+    fn next_stage_event(&mut self, cx: &mut Cx, event: &Event) {
+        if let Event::Actions(actions) = event {
+            for action in actions.iter().filter_map(|a| a.downcast_ref::<ReviewAction>()) {
+                match *action {
+                    ReviewAction::DismissNext => self.next_editor = None,
+                    ReviewAction::NextStage(stage) if cx.get_global_ref::<ReviewNext>().is_some_and(|b| b.0.as_ref().is_some_and(|n| n.1.stage == stage))
+                        && self.elec.as_ref().is_some_and(|e| e.offered(stage)) => {
+                        self.next_editor = Some(stage);
+                        cx.action(ShellAction::SetWorkspace(Workspace::Electronics));
+                        cx.action(fab::ui::shell::ShowPanelIn(Workspace::Electronics, Self::next_editor_for(stage)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A reveal can create the tab in a subsequent layout. Run its action once its
+        // actual body is in front, with the mode and routing method that pane owns.
+        let Some(stage) = self.next_editor else { return };
+        let Some(elec) = self.elec.as_mut() else { return };
+        if self.state.ui.kind() != Workspace::Electronics || elec.awaiting_flow() { return; }
+        let tab = Self::next_editor_for(stage).tab();
+        let dock = self.ui.dock(cx, ids!(dock));
+        let body = dock.borrow_mut().and_then(|mut d| d.visible_items().find(|(id, _)| *id == tab).map(|(_, body)| body));
+        let Some(body) = body else { return };
+        self.next_editor = None;
+        if !elec.offered(stage) { return; }
+        match stage {
+            FlowStage::Architecture | FlowStage::Schematic | FlowStage::FixErc => {
+                if let Some(mut sheet) = body.borrow_mut::<fab_elec_view::explorer::view::ExplorerView>() {
+                    sheet.set_blocks_mode(cx, stage == FlowStage::Architecture);
+                }
+            }
+            FlowStage::Route => {
+                if let (Some(id), Some(mut board)) = (elec.flow_unit(), body.borrow_mut::<fab_elec_view::board::view::BoardPane>()) {
+                    board.set_unit(cx, Some(id));
+                    board.route_all(cx);
+                }
+            }
+            _ => {}
+        }
+        elec.start_next(cx, stage);
+    }
+
     /// A demo with electronics documents opens in an electronics workspace, with its Scope in
     /// front when it has a bench (the wave view of the bench it plays as soon as it evaluates;
     /// user, 11-18: the Scope first), else its firmware.
@@ -6528,12 +6590,13 @@ impl AppMain for App {
             fab_elec_view::live::listen::audio_devices(cx, devices);
         }
         if let Some(elec) = &mut self.elec {
-            if elec.event(cx, event) && self.state.ui.shows(Family::Electronics) {
+            if elec.event_with_flow(cx, event, &mut self.last_accepted_slot) && self.state.ui.shows(Family::Electronics) {
                 fab::ui::redraw_now(cx, &self.ui, &[ids!(viewport)]);
             }
             // The slice figures the requirements read (`print.time`, `print.filament`).
             elec.set_print(cx, self.state.print.whole_figures);
         }
+        self.next_stage_event(cx, event);
         let file = self.status.path.as_deref().filter(|_| !self.status.bed.as_ref().is_some_and(|(_, demo)| *demo));
         self.mic.handle_event(cx, event, self.elec.as_mut().and_then(elec_host::ElecHost::sim_mut), self.status.switched, file);
         if let Some(elec) = &mut self.elec {

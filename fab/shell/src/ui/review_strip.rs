@@ -15,6 +15,15 @@ use makepad_git::diff::{diff_lines_bounded, DiffOp};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reason { Refused, Stale }
 
+use fab_elec_view::flow::{FlowStage, NextStep};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewAction { NextStage(FlowStage), DismissNext }
+
+/// Published by the app from a committed snapshot and the person's last accepted stage.
+#[derive(Default)]
+pub struct ReviewNext(pub Option<Arc<(String, NextStep)>>);
+
 const FIRST_FINDINGS: usize = 25;
 
 struct Row {
@@ -249,6 +258,12 @@ script_mod! {
         notice := Band{
             visible: false
             note := FabLabel{width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}}
+            dismiss := FabButton{text: "Dismiss"}
+        }
+        next_banner := Band{
+            visible: false
+            summary := FabLabel{width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}}
+            next_tip := FabTip{next := FabButton{}}
             dismiss := FabButton{text: "Dismiss"}
         }
         list := View{width: Fill height: Fit flow: Down
@@ -538,6 +553,8 @@ pub struct ReviewStrip {
     #[rust] running: Vec<(Arc<str>, Arc<RunClock>)>,
     #[rust] frame: NextFrame,
     #[rust] notice: Option<Arc<str>>,
+    #[rust] next_stage: Option<FlowStage>,
+    #[rust] next_reason: Option<&'static str>,
     #[rust] busy: bool,
     #[rust] compact: bool,
     #[rust] previewing: Option<ProposalId>,
@@ -546,6 +563,33 @@ pub struct ReviewStrip {
 }
 
 impl ReviewStrip {
+    pub(super) fn sync_next(&mut self, cx: &mut Cx, next: Option<&(String, NextStep)>) {
+        let bar = self.view.view(cx, ids!(next_banner));
+        bar.set_visible(cx, next.is_some());
+        self.next_stage = next.map(|(_, step)| step.stage);
+        if let Some((label, step)) = next {
+            let summary = bar.label(cx, ids!(summary));
+            if step.stage == FlowStage::Done { summary.set_text(cx, &step.summary); }
+            else { summary.set_text(cx, &format!("{label} · Next: {}", step.summary)); }
+            bar.button(cx, ids!(next_tip.next)).set_text(cx, step.button);
+        }
+    }
+
+    fn next_admission(&mut self, cx: &mut Cx) {
+        let Some(stage) = self.next_stage else { return };
+        let reason = if matches!(stage, FlowStage::Requirements | FlowStage::Architecture | FlowStage::Parts | FlowStage::Schematic | FlowStage::FixErc) {
+            cx.get_global_ref::<fab_elec_view::req_list::ReqDraft>().and_then(|draft| {
+                if draft.view.as_ref().is_some_and(|v| !v.done) { Some("A stage is being drafted") } else { draft.admit.err() }
+            })
+        } else { None };
+        if self.next_reason != reason {
+            self.next_reason = reason;
+            let bar = self.view.view(cx, ids!(next_banner));
+            bar.button(cx, ids!(next_tip.next)).set_enabled(cx, reason.is_none());
+            bar.tip(cx, ids!(next_tip)).set_text(reason.unwrap_or(""));
+        }
+    }
+
     pub(super) fn reveal(&mut self, cx: &mut Cx, id: ProposalId) -> Option<f64> {
         let row = self.rows.values_mut().find(|row| row.model.id == id)?;
         if !row.expanded {
@@ -632,6 +676,7 @@ impl Widget for ReviewStrip {
             ElecLive::select_preview(cx, None);
             return;
         }
+        self.next_admission(cx);
         self.view.handle_event(cx, event, scope);
         if !self.waiting.is_empty() && matches!(event, Event::Signal) {
             self.started(cx);
@@ -650,6 +695,11 @@ impl Widget for ReviewStrip {
             for row in self.rows.values_mut() { self.busy |= row.poll(cx); }
         }
         let Event::Actions(actions) = event else { return };
+        if let Some(stage) = self.next_stage {
+            let bar = self.view.view(cx, ids!(next_banner));
+            if bar.button(cx, ids!(next_tip.next)).clicked(actions) { cx.action(ReviewAction::NextStage(stage)); }
+            if bar.button(cx, ids!(dismiss)).clicked(actions) { cx.action(ReviewAction::DismissNext); }
+        }
         if self.view.button(cx, ids!(notice.dismiss)).clicked(actions) {
             if let Some(live) = cx.get_global_ref::<ElecLive>() {
                 if same_arc(self.notice.as_ref(), live.ended_proposals.as_ref()) {
@@ -834,6 +884,22 @@ mod tests {
             super::script_mod(vm);
             ReviewStrip::script_new_with_default(vm)
         });
+        let offer = ("Placement completed".into(), NextStep { stage: FlowStage::Route, button: "Route board",
+            summary: "2 unrouted nets".into(), unit: Some("controller".into()) });
+        strip.sync_next(&mut cx, Some(&offer));
+        let banner = strip.view.view(&cx, ids!(next_banner));
+        assert!(banner.visible() && banner.label(&cx, ids!(summary)).text() == "Placement completed · Next: 2 unrouted nets",
+            "the bar must identify the finished work and the committed board's next step");
+        for (path, expected) in [(ids!(next_tip.next).as_slice(), ReviewAction::NextStage(FlowStage::Route)),
+            (ids!(dismiss), ReviewAction::DismissNext)] {
+            let uid = banner.button(&cx, path).widget_uid();
+            let click = cx.capture_actions(|cx| cx.widget_action(uid, ButtonAction::Clicked(Default::default())));
+            let emitted = cx.capture_actions(|cx| strip.handle_event(cx, &Event::Actions(click), &mut Scope::empty()));
+            assert!(emitted.iter().filter_map(|a| a.downcast_ref::<ReviewAction>()).eq([&expected]),
+                "only the pressed offer action may be emitted");
+        }
+        strip.sync_next(&mut cx, None);
+        assert!(!banner.visible(), "an absent offer removes the whole bar");
         strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
         let slot = proposal.slot.clone();
         let band = strip.rows[&slot].widget.view(&cx, ids!(band));

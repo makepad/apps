@@ -1729,7 +1729,7 @@ mod unix {
     #[cfg(target_os = "macos")]
     const O_NONBLOCK: i32 = 0x0004;
     #[cfg(target_os = "macos")]
-    const O_DIRECTORY: i32 = 0x0010_0000;
+    pub(super) const O_DIRECTORY: i32 = 0x0010_0000;
     #[cfg(target_os = "macos")]
     const O_CLOEXEC: i32 = 0x0100_0000;
     #[cfg(target_os = "macos")]
@@ -1762,11 +1762,32 @@ mod unix {
     #[cfg(target_os = "linux")]
     const O_NONBLOCK: i32 = 0x0800;
     #[cfg(target_os = "linux")]
-    const O_DIRECTORY: i32 = 0x10000;
-    #[cfg(target_os = "linux")]
     const O_CLOEXEC: i32 = 0x80000;
-    #[cfg(target_os = "linux")]
-    pub(super) const O_NOFOLLOW: i32 = 0x20000;
+    // Linux's O_NOFOLLOW and O_DIRECTORY differ by architecture: arm, aarch64,
+    // powerpc and powerpc64 use 0o100000 and 0o40000 (where the generic values
+    // mean O_LARGEFILE / O_DIRECT on arm/aarch64 and O_DIRECT / O_LARGEFILE on
+    // powerpc); x86, x86_64, riscv and loongarch use the generic 0o400000 and
+    // 0o200000.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
+    ))]
+    pub(super) const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64"))
+    ))]
+    pub(super) const O_NOFOLLOW: i32 = 0o400000;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
+    ))]
+    pub(super) const O_DIRECTORY: i32 = 0o40000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64"))
+    ))]
+    pub(super) const O_DIRECTORY: i32 = 0o200000;
     #[cfg(target_os = "linux")]
     const O_CREAT: i32 = 0x40;
     #[cfg(target_os = "linux")]
@@ -7491,6 +7512,46 @@ mod tests {
         fs::write(pack.join("x.jpg"), b"\xff\xd8junk").unwrap();
         let err = compile_pack(&pack, &out, licensed_spec(), None, false).unwrap_err();
         assert_eq!(err.kind, PackImportErrorKind::Malformed);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unix_nofollow_and_directory_flags_enforce_kernel_semantics() {
+        use std::os::unix::fs::symlink;
+
+        let dir = test_root("unix_flags");
+        let file = dir.join("file");
+        let sub = dir.join("sub");
+        let file_link = dir.join("file_link");
+        let dir_link = dir.join("dir_link");
+        let bytes = b"pack";
+        fs::write(&file, bytes).unwrap();
+        fs::create_dir(&sub).unwrap();
+        symlink("file", &file_link).unwrap();
+        symlink("sub", &dir_link).unwrap();
+
+        let mut nofollow = OpenOptions::new();
+        nofollow.read(true).custom_flags(unix::O_NOFOLLOW);
+        let err = nofollow.open(&file_link).unwrap_err();
+        #[cfg(target_os = "linux")]
+        assert_eq!(err.raw_os_error(), Some(40), "expected ELOOP");
+        #[cfg(target_os = "macos")]
+        assert_eq!(err.raw_os_error(), Some(62), "expected ELOOP");
+        let mut contents = Vec::new();
+        nofollow.open(&file).unwrap().read_to_end(&mut contents).unwrap();
+        assert_eq!(contents.as_slice(), bytes);
+
+        let mut directory = OpenOptions::new();
+        directory.read(true).custom_flags(unix::O_DIRECTORY);
+        let err = directory.open(&file).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(20), "expected ENOTDIR");
+        directory.open(&sub).unwrap();
+
+        unix::open_dir_path(&sub).unwrap();
+        assert_eq!(unix::open_dir_path(&dir_link).unwrap_err().kind, PackImportErrorKind::Io);
+        assert_eq!(unix::open_dir_path(&file).unwrap_err().kind, PackImportErrorKind::Io);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

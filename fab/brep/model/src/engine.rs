@@ -25,6 +25,7 @@ use crate::names::{self, Names};
 use crate::ops::{self, Body};
 use crate::profile::Frame;
 use crate::query::{self, EdgeInfo, EdgeShape};
+use crate::step::{import_step, StepImport, StepMesh};
 use crate::tess::{tessellate, TessOptions};
 use makepad_csg_brep::kernel::Kernel;
 use makepad_csg_brep::math::{Point3, Vec3, EFF_ZERO};
@@ -70,15 +71,21 @@ enum Want {
 }
 
 enum Answer {
+    StepBodies(Result<StepImport, BrepError>),
+    StepMesh(StepMesh),
     Mesh(Arc<TriMesh>),
     Measure(BrepMeasure),
     Entities(Vec<BrepEntity>, Vec<BrepEntity>),
     At(BrepAt),
 }
 
+enum Request {
+    Recipe(Vec<BrepStep>, Want),
+    Step { text: Arc<str>, tessellate: bool },
+}
+
 struct Job {
-    steps: Vec<BrepStep>,
-    want: Want,
+    request: Request,
     cancel: CancelToken,
     /// The job the caller works for: the steps report on it.
     job: Option<makepad_jobs::JobReporter>,
@@ -89,8 +96,36 @@ struct Job {
 
 /// The process's one engine. The thread starts here, at the first body.
 pub fn engine() -> Arc<dyn BrepEngine> {
+    shared_engine().clone()
+}
+
+fn shared_engine() -> &'static Arc<Engine> {
     static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
-    ENGINE.get_or_init(|| Arc::new(Engine::default())).clone()
+    ENGINE.get_or_init(|| Arc::new(Engine::default()))
+}
+
+pub(crate) fn on_worker() -> bool {
+    PERMIT.with(|permit| permit.get().is_some())
+}
+
+pub(crate) fn step_bodies(text: &str, cancel: &CancelToken) -> Result<StepImport, BrepError> {
+    let request = Request::Step { text: Arc::from(text), tessellate: false };
+    let result = shared_engine().request(request, cancel.clone(), None);
+    cancel.check()?;
+    match result {
+        Ok(Answer::StepBodies(import)) => import,
+        Err(failure) => Err(BrepError::Internal(failure.message)),
+        _ => Err(BrepError::Internal("unexpected STEP body reply".into())),
+    }
+}
+
+/// Called from the resolver's pool job. Import and tessellation run on the exact-model worker.
+pub fn step_mesh(text: Arc<str>, cancelled: &dyn Fn() -> bool) -> Result<StepMesh, BrepFailure> {
+    let request = Request::Step { text, tessellate: true };
+    match shared_engine().request(request, CancelToken::new(), Some(cancelled))? {
+        Answer::StepMesh(mesh) => Ok(mesh),
+        _ => Err(gone()),
+    }
 }
 
 /// See [`engine`]. Its worker ends with it.
@@ -169,10 +204,14 @@ impl Engine {
     }
 
     fn ask(&self, steps: Vec<BrepStep>, want: Want, cancelled: Option<&dyn Fn() -> bool>) -> Result<Answer, BrepFailure> {
+        self.request(Request::Recipe(steps, want), CancelToken::new(), cancelled)
+    }
+
+    fn request(&self, request: Request, cancel: CancelToken, cancelled: Option<&dyn Fn() -> bool>) -> Result<Answer, BrepFailure> {
         let (reply, answer) = channel();
-        let cancel = CancelToken::new();
+        if cancelled.is_some_and(|c| c()) { return Err(self::cancelled(None)); }
         let class = makepad_cpu_budget::thread_class().unwrap_or(makepad_cpu_budget::VISIBLE);
-        self.send(Job { steps, want, cancel: cancel.clone(), job: makepad_jobs::current(), class, reply }).map_err(|message| BrepFailure { step: None, lost: None, message })?;
+        self.send(Job { request, cancel: cancel.clone(), job: makepad_jobs::current(), class, reply }).map_err(|message| BrepFailure { step: None, lost: None, message })?;
         // Waiting is no work: the caller's token is the budget's until the answer is in.
         let _lent = Lent::new();
         loop {
@@ -480,7 +519,15 @@ impl Worker {
         let _permit = Permit::admit(job.class, &self.shared, &attempt);
         // A call that failed or unwound leaves no half-made body: a step's body is kept once
         // it is whole, and the next step or read renews the kernel it left.
-        let answer = makepad_jobs::with_current(job.job.clone(), || guarded(stack_size(), &cancel, Some(checkpoint), || self.run(&job.steps, &job.want, &cancel)));
+        let answer = makepad_jobs::with_current(job.job.clone(), || guarded(stack_size(), &cancel, Some(checkpoint), || {
+            match &job.request {
+                Request::Recipe(steps, want) => self.run(steps, want, &cancel),
+                Request::Step { text, tessellate } => {
+                    let import = import_step(text, &cancel);
+                    if *tessellate { import?.mesh(&cancel).map(Answer::StepMesh) } else { Ok(Answer::StepBodies(import)) }
+                }
+            }
+        }));
         self.kernel.cancel = None;
         if job.cancel.is_cancelled() {
             return Served::Answer(Err(cancelled(self.failing)));

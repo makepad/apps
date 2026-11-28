@@ -1,0 +1,96 @@
+Solidsync-Patch: 0007 step-read-polls-cancel
+Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Why: A cancelled STEP import must release the model worker while decoding a large solid.
+Guard: step_read_stops_when_cancelled
+Upstreamable: yes: callers can interrupt STEP topology at item and face boundaries using the kernel cancellation token.
+Files: src/read.rs base=dff085e37b49bfb8afc1d4a1a9af73c356d2de374c2440e57fcf5e002204d3ab result=18f8cc2175623d5b7fcee8e901b43c45b5dd6e976e08e6aa266eeff388a0165b
+Files: src/topology.rs base=cd9c7dd4b48f308bd53a945ad823f27481032de4f0bd5a6c251fc3494a60f7fd result=7df0e76ba5d0a3ba8ba230edcdef8a3ab458d6c3aa74985408d352df9bf25a04
+---
+diff --git a/src/read.rs b/src/read.rs
+index 5f54f5c..77b7e27 100644
+--- a/src/read.rs
++++ b/src/read.rs
+@@ -51,6 +51,7 @@ enum ParamKind {
+ 
+ /// Reads geometry from one exchange structure, in one context's units.
+ pub struct Reader<'a> {
++    pub(crate) cancel: Option<solidcore::kernel::CancelToken>,
+     ex: &'a Exchange,
+     units: Units,
+     curves: HashMap<u64, Arc<Curve>>,
+@@ -270,7 +271,7 @@ fn bspline_params(e: &Entity, base: &str, with_knots: &str) -> R<(Vec<Param>, Op
+ 
+ impl<'a> Reader<'a> {
+     pub fn new(ex: &'a Exchange, units: Units) -> Self {
+-        Reader { ex, units, curves: HashMap::new(), curves_2d: HashMap::new(), surfaces: HashMap::new() }
++        Reader { ex, units, cancel: None, curves: HashMap::new(), curves_2d: HashMap::new(), surfaces: HashMap::new() }
+     }
+ 
+     pub fn units(&self) -> Units {
+diff --git a/src/topology.rs b/src/topology.rs
+index 66fb6a3..ec171af 100644
+--- a/src/topology.rs
++++ b/src/topology.rs
+@@ -49,6 +49,7 @@ use crate::assembly::{
+     spline_surface, transposed, unsupported, v3,
+ };
+ use crate::kernel::{CurveEval, SurfaceEval};
++use solidcore::kernel::CancelToken;
+ use solidcore_ops::pcurve::Trims;
+ use solidcore_record::Vec3;
+ use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
+@@ -253,15 +254,20 @@ impl Index {
+ /// [`Solids::failures`] with its reason; the others are still read. A face's use with no
+ /// closed-form pcurve refuses its solid: [`read_solids_with`] has a kernel make those.
+ pub fn read_solids(ex: &Exchange) -> Solids {
+-    read_solids_in(ex, None)
++    read_solids_in(ex, None, None)
+ }
+ 
+ /// [`read_solids`], with `trims` making the pcurves of uses that have no closed form.
+ pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
+-    read_solids_in(ex, Some(trims))
++    read_solids_in(ex, Some(trims), None)
+ }
+ 
+-fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
++/// Read solids until cancelled, polling before each item and each shell face.
++pub fn read_solids_until(ex: &Exchange, trims: Option<&dyn Trims>, cancel: &CancelToken) -> Solids {
++    read_solids_in(ex, trims, Some(cancel))
++}
++
++fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, cancel: Option<&CancelToken>) -> Solids {
+     let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
+     solids.sort_unstable();
+     let mut index = Index::new(ex);
+@@ -284,6 +290,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+     let mut budget = MAX_FILE_FACES;
+     let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
+     for (n, item) in items.into_iter().enumerate() {
++        if cancel.is_some_and(CancelToken::is_cancelled) {
++            break;
++        }
+         if n >= MAX_SOLIDS {
+             out.failures.push(Failure { item, message: format!("more than {MAX_SOLIDS} solids in one file") });
+             continue;
+@@ -292,7 +301,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+         let key = ctx.unwrap_or(0);
+         let (reader, context) = readers.entry(key).or_insert_with(|| {
+             let c = ctx.map(|c| units::context(ex, c)).unwrap_or_default();
+-            (Reader::new(ex, c.units), c)
++            let mut reader = Reader::new(ex, c.units);
++            reader.cancel = cancel.cloned();
++            (reader, c)
+         });
+         let context = *context;
+         match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false) {
+@@ -1203,6 +1214,9 @@ impl<'b, 'a> Builder<'b, 'a> {
+         let mut out = Vec::with_capacity(faces.len());
+         let mut skipped = false;
+         for f in faces {
++            if let Some(cancel) = &self.reader.cancel {
++                cancel.check("STEP shell face").map_err(|e| e.to_string())?;
++            }
+             if !left_out.is_empty() && (left_out.contains(&f) || left_out.contains(&self.face_entity(f, 0)?)) {
+                 skipped = true;
+                 continue;

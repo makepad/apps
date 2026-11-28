@@ -1,8 +1,167 @@
 //! Exact-kernel parts through the tessellator: watertight meshes, guarded errors, edge convexity.
 use makepad_csg_brep_model::ops::{self, Body};
 use makepad_csg_brep_model::query;
+use makepad_csg_brep_model::step::import_step;
 use makepad_csg_brep_model::{guard, new_kernel, stack_size, tessellate, BrepError, CancelToken, TessOptions};
 use makepad_csg_cad::{Shape, Sketch};
+
+/// A 2 × 3 × 4 mm AP214 solid. Each planar face shares its four points with its neighbours.
+fn step_box() -> String {
+    use std::fmt::Write;
+    let mut text = String::from("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('box'),'2;1');\n\
+        FILE_NAME('box','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n");
+    for (i, [x, y, z]) in [[0, 0, 0], [2, 0, 0], [2, 3, 0], [0, 3, 0],
+                            [0, 0, 4], [2, 0, 4], [2, 3, 4], [0, 3, 4]].iter().enumerate() {
+        writeln!(text, "#{}=CARTESIAN_POINT('',({x}.,{y}.,{z}.));", i + 1).unwrap();
+    }
+    for (i, [x, y, z]) in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0],
+                            [0, 0, 1], [0, 0, -1]].iter().enumerate() {
+        writeln!(text, "#{}=DIRECTION('',({x}.,{y}.,{z}.));", i + 11).unwrap();
+    }
+    for (i, ([a, b, c, d], normal, axis)) in [
+        ([1, 4, 3, 2], 16, 11), ([5, 6, 7, 8], 15, 11),
+        ([1, 2, 6, 5], 14, 11), ([4, 8, 7, 3], 13, 11),
+        ([1, 5, 8, 4], 12, 13), ([2, 3, 7, 6], 11, 13),
+    ].into_iter().enumerate() {
+        let n = 20 + i * 5;
+        writeln!(text, "#{n}=POLY_LOOP('',(#{a},#{b},#{c},#{d}));").unwrap();
+        writeln!(text, "#{}=FACE_OUTER_BOUND('',#{n},.T.);", n + 1).unwrap();
+        writeln!(text, "#{}=AXIS2_PLACEMENT_3D('',#{a},#{normal},#{axis});", n + 2).unwrap();
+        writeln!(text, "#{}=PLANE('',#{});", n + 3, n + 2).unwrap();
+        writeln!(text, "#{}=FACE_SURFACE('',(#{}),#{},.T.);", n + 4, n + 1, n + 3).unwrap();
+    }
+    text.push_str("#50=CLOSED_SHELL('',(#24,#29,#34,#39,#44,#49));\n#51=FACETED_BREP('box',#50);\n\
+        #52=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+        #53=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#52)) REPRESENTATION_CONTEXT('',''));\n\
+        #54=FACETED_BREP_SHAPE_REPRESENTATION('',(#51),#53);\nENDSEC;\nEND-ISO-10303-21;\n");
+    text
+}
+
+#[test]
+fn step_box_imports_as_one_solid() {
+    let mut imported = import_step(&step_box(), &CancelToken::new()).expect("import the millimetre box");
+    assert!(imported.failures.is_empty(), "box failures: {:?}", imported.failures);
+    assert_eq!(imported.bodies.len(), 1, "one box in the file");
+    let (body, placement) = &mut imported.bodies[0];
+    let m = query::measure(&new_kernel(), body).expect("measure the box");
+    assert!(m.solid && m.faces == 6, "one closed solid with six faces: {m:?}");
+    assert!((m.volume - 24.0).abs() < 1e-9, "2 × 3 × 4 mm box volume: {}", m.volume);
+    assert_eq!(placement.transform, makepad_csg_brep::geom::step_matrix::IDENTITY, "standalone box placement");
+}
+
+#[test]
+fn step_units_and_placement_are_honoured() {
+    // The two mapped items place the same inch box at +1 inch along X and +2 inches along Y.
+    let assembly = "#60=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#52);
+#61=(CONVERSION_BASED_UNIT('inch',#60) LENGTH_UNIT() NAMED_UNIT(#62));
+#62=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);
+#63=AXIS2_PLACEMENT_3D('',#1,#15,#11);
+#64=REPRESENTATION_MAP(#63,#54);
+#65=CARTESIAN_POINT('',(1.,0.,0.));
+#66=CARTESIAN_POINT('',(0.,2.,0.));
+#67=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,#65,1.,$);
+#68=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,#66,1.,$);
+#69=MAPPED_ITEM('first',#64,#67);
+#70=MAPPED_ITEM('second',#64,#68);
+#71=SHAPE_REPRESENTATION('',(#69,#70),#53);
+#72=APPLICATION_CONTEXT('design');
+#73=PRODUCT_DEFINITION_CONTEXT('',#72,'design');
+#74=PRODUCT('board','board','',());
+#75=PRODUCT_DEFINITION_FORMATION('','',#74);
+#76=PRODUCT_DEFINITION('design','',#75,#73);
+#77=PRODUCT_DEFINITION_SHAPE('','',#76);
+#78=SHAPE_DEFINITION_REPRESENTATION(#77,#71);";
+    let text = step_box().replace("((#52))", "((#61))").replace("ENDSEC;\nEND-ISO", &format!("{assembly}\nENDSEC;\nEND-ISO"));
+    let mut import = import_step(&text, &CancelToken::new()).expect("import the inch assembly");
+    assert!(import.failures.is_empty(), "assembly failures: {:?}", import.failures);
+    assert_eq!(import.bodies.len(), 2, "both occurrences must be present");
+    let kernel = new_kernel();
+    let expected = [[25.4, 0.0, 0.0, 1.0], [0.0, 50.8, 0.0, 1.0]];
+    for ((body, placement), at) in import.bodies.iter_mut().zip(expected) {
+        let m = query::measure(&kernel, body).expect("measure an inch box");
+        assert!((m.volume - 24.0 * 25.4_f64.powi(3)).abs() < 1e-8, "inch volume in mm³: {}", m.volume);
+        assert_eq!(placement.transform[3], at, "occurrence translation in millimetres");
+    }
+    let placed = makepad_csg_brep_model::engine::step_mesh(text.into(), &|| false).expect("tessellate the assembly");
+    assert!(placed.failures.is_empty(), "assembly mesh failures: {:?}", placed.failures);
+    for [x, y, z, _] in expected {
+        assert!(placed.mesh.vertices.iter().any(|p| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9 && (p.z - z).abs() < 1e-9),
+            "the combined mesh must contain the placed box origin at ({x}, {y}, {z}) mm");
+    }
+}
+
+#[test]
+fn step_cylinder_keeps_its_exact_surface() {
+    // Radius 2, height 3. Cap and wall uses share two circles and the wall uses the seam twice.
+    let text = "ISO-10303-21; HEADER; FILE_SCHEMA(('AUTOMOTIVE_DESIGN')); ENDSEC; DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.)); #2=CARTESIAN_POINT('',(0.,0.,3.));
+#3=CARTESIAN_POINT('',(2.,0.,0.)); #4=CARTESIAN_POINT('',(2.,0.,3.));
+#5=DIRECTION('',(0.,0.,1.)); #6=DIRECTION('',(1.,0.,0.)); #7=DIRECTION('',(0.,0.,-1.));
+#8=AXIS2_PLACEMENT_3D('',#1,#5,#6); #9=AXIS2_PLACEMENT_3D('',#2,#5,#6);
+#10=AXIS2_PLACEMENT_3D('',#1,#7,#6);
+#11=CIRCLE('',#8,2.); #12=CIRCLE('',#9,2.);
+#13=VECTOR('',#5,1.); #14=LINE('',#3,#13);
+#15=VERTEX_POINT('',#3); #16=VERTEX_POINT('',#4);
+#17=EDGE_CURVE('',#15,#15,#11,.T.); #18=EDGE_CURVE('',#16,#16,#12,.T.);
+#19=EDGE_CURVE('',#15,#16,#14,.T.);
+#20=ORIENTED_EDGE('',*,*,#17,.T.); #21=ORIENTED_EDGE('',*,*,#19,.T.);
+#22=ORIENTED_EDGE('',*,*,#18,.F.); #23=ORIENTED_EDGE('',*,*,#19,.F.);
+#24=ORIENTED_EDGE('',*,*,#17,.F.); #25=ORIENTED_EDGE('',*,*,#18,.T.);
+#26=EDGE_LOOP('',(#20,#21,#22,#23)); #27=EDGE_LOOP('',(#24)); #28=EDGE_LOOP('',(#25));
+#29=FACE_OUTER_BOUND('',#26,.T.); #30=FACE_OUTER_BOUND('',#27,.T.); #31=FACE_OUTER_BOUND('',#28,.T.);
+#32=CYLINDRICAL_SURFACE('',#8,2.); #33=PLANE('',#10); #34=PLANE('',#9);
+#35=ADVANCED_FACE('',(#29),#32,.T.); #36=ADVANCED_FACE('',(#30),#33,.T.); #37=ADVANCED_FACE('',(#31),#34,.T.);
+#38=CLOSED_SHELL('',(#35,#36,#37)); #39=MANIFOLD_SOLID_BREP('cylinder',#38);
+ENDSEC; END-ISO-10303-21;";
+    let import = import_step(text, &CancelToken::new()).expect("import the cylinder");
+    assert_eq!(import.bodies.len(), 1, "one exact cylinder: {:?}", import.failures);
+    let body = &import.bodies[0].0;
+    let faces = makepad_csg_brep::topology::brep::p1::faces(body, None).expect("list the imported faces");
+    let radii: Vec<_> = faces.iter().filter_map(|&id| {
+        use makepad_csg_brep::surface::surface::SurfaceKind;
+        match body.face(id).unwrap().surface.as_ref().unwrap().kind() {
+            SurfaceKind::Cone(side) if side.is_cylinder_class() => Some(side.base_radius()),
+            _ => None,
+        }
+    }).collect();
+    assert_eq!(radii, [2.0], "the imported body must have one analytic cylinder of radius 2 mm");
+}
+
+#[test]
+fn step_partial_import_reports_failures() {
+    let text = step_box().replace("#50=CLOSED_SHELL", "#200=MANIFOLD_SOLID_BREP('broken',#999);\n#50=CLOSED_SHELL");
+    let import = import_step(&text, &CancelToken::new()).expect("import the good solid beside the broken one");
+    assert_eq!(import.bodies.len(), 1, "the good box survives");
+    assert_eq!(import.failures.len(), 1, "one refused item: {:?}", import.failures);
+    assert_eq!(import.failures[0].item, 200, "the refusal names the broken solid");
+    assert!(!import.failures[0].message.is_empty(), "the refusal carries its reason");
+}
+
+#[test]
+fn step_garbage_is_an_error_not_a_panic() {
+    assert!(matches!(import_step("This is not a STEP exchange", &CancelToken::new()), Err(BrepError::Input(_))),
+        "the worker must return the parser's input error for malformed STEP");
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert!(matches!(import_step(&step_box(), &cancel), Err(BrepError::Cancelled)), "an obsolete import must report cancellation");
+}
+
+#[test]
+fn step_read_stops_when_cancelled() {
+    use makepad_csg_brep::kernel::CancelToken;
+    use makepad_csg_brep_step::{p21, topology::read_solids_until};
+
+    let exchange = p21::parse_with(&step_box(), None).expect("the millimetre box must parse");
+    let token = CancelToken::new();
+    let complete = read_solids_until(&exchange, None, &token);
+    assert_eq!(complete.solids.len(), 1, "a fresh token should decode the box: {:?}", complete.failures);
+    token.cancel();
+    let stopped = read_solids_until(&exchange, None, &token);
+    assert!(stopped.solids.is_empty(), "a pre-cancelled token must decode no solids");
+    assert!(stopped.failures.is_empty(), "a pre-cancelled token must report no item failures");
+    let during = read_solids_until(&exchange, None, &CancelToken::after_polls(3));
+    assert!(during.solids.is_empty(), "a cancellation during the first shell must stop that solid");
+}
 
 #[test]
 fn ops_box_round_trips_through_the_record() {

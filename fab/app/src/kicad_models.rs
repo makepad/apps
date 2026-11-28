@@ -13,6 +13,7 @@
 use crate::part_models::source_on;
 use fab::model_sources::ModelSource;
 use fab_elec_import::cache::MeshCache;
+use fab_elec_import::{Affine, Issue, Material, MeshBuilder, Normals};
 use fab_elec_import::kicad3d::{self, find_local, install_candidates, roots, Cache, DownloadError, Got, LibModel, Local, Origin, Root};
 use fab_elec_parts::model_board::{self, Choice, Family, ModelNote};
 use makepad_network::blocking_http::{request_no_redirect, CancelToken, Limits, Request};
@@ -61,6 +62,7 @@ pub struct Model {
     /// The converted mesh in the part library: the key the design resolves the path to.
     pub key: String,
     pub origin: Origin,
+    warnings: Vec<String>,
 }
 
 /// How a run ended.
@@ -118,15 +120,14 @@ pub fn system_roots(setting: Option<PathBuf>) -> Roots {
     })
 }
 
-/// Why the local libraries give no model, or None when one does (then its root and file).
-fn local_file(want: &Want, found: &[Root]) -> Result<(Root, PathBuf), String> {
+/// Resolve the preferred local source and convert it on a cache miss.
+fn local_model(cache: &Cache, want: &Want, found: &[Root], cancel: &CancelToken) -> Result<kicad3d::Ready, String> {
     let shown = format!("{}/{}", want.model.lib, want.model.name);
     match find_local(&want.model, found) {
-        Local::Found { root, file } => Ok((root, file)),
-        Local::StepOnly { file } => Err(format!(
-            "{shown}: no mesh: STEP only ({} has only {}, and Fab reads KiCad's .wrl models)",
-            file.parent().map_or(String::new(), |d| d.display().to_string()),
-            file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
+        Local::Found { root, file } => cache.local(&want.path, &want.model, want.scale, &root, &file)
+            .map_err(|issue| format!("{shown}: {issue}")),
+        Local::StepOnly { root, file } => cache.local_step(&want.path, &want.model, want.scale, &root, &file,
+            |bytes, scale| convert_step(bytes, scale, cancel)).map_err(|issue| format!("{shown}: {issue}")),
         Local::Missing { looked } if looked.is_empty() => Err(format!("{shown}: Fab found no KiCad 3D library on this computer")),
         Local::Missing { looked } => Err(format!("{shown}: not in the KiCad 3D {} on this computer ({})",
             if looked.len() == 1 { "library" } else { "libraries" },
@@ -134,19 +135,42 @@ fn local_file(want: &Want, found: &[Root]) -> Result<(Root, PathBuf), String> {
     }
 }
 
+fn convert_step(bytes: &[u8], scale: [f64; 3], cancel: &CancelToken) -> Result<(Vec<u8>, Vec<Issue>), Issue> {
+    let issue = |message: String| Issue::new(0, "STEP", message);
+    let text = std::str::from_utf8(bytes).map_err(|e| issue(e.to_string()))?;
+    let imported = makepad_csg_brep_model::engine::step_mesh(Arc::from(text), &|| cancel.is_cancelled())
+        .map_err(|e| issue(e.message))?;
+    let failures: Vec<_> = imported.failures.into_iter().map(|f| issue(format!("item #{}: {}", f.item, f.message))).collect();
+    let mesh = imported.mesh;
+    if mesh.triangles.is_empty() {
+        let reasons = failures.iter().map(|f| f.message.as_str()).collect::<Vec<_>>().join("; ");
+        return Err(issue(if reasons.is_empty() { "no solid faces in the file".into() } else { reasons }));
+    }
+    let mut builder = MeshBuilder::new();
+    let material = builder.add_material(Material::named("STEP"));
+    for (tri, normals) in mesh.triangles.iter().zip(mesh.corner_normals.chunks_exact(3)) {
+        if cancel.is_cancelled() { return Err(issue("cancelled".into())); }
+        let corners = tri.map(|i| { let p = mesh.vertices[i as usize]; [p.x as f32, p.y as f32, p.z as f32] });
+        let shading: [_; 3] = std::array::from_fn(|i| [normals[i].x as f32, normals[i].y as f32, normals[i].z as f32]);
+        builder.polygon(material, &corners, Normals::Given(&shading));
+    }
+    let mut mesh = builder.finish();
+    if mesh.is_empty() { return Err(issue("no drawable triangles".into())); }
+    // STEP geometry and translations already use mm in KiCad's model axes.
+    mesh.transform(&Affine::scale(scale));
+    Ok((fab_elec_import::glb::write_glb(&mesh), failures))
+}
+
 /// What becomes of one model: the local library's file converted when that source is on and has
 /// it, else its download when that source is on, else why there is none.
-fn resolve(cache: &Cache, found: &[Root], want: &Want, get: &mut dyn FnMut(&str) -> Result<Got, String>) -> Outcome {
+fn resolve(cache: &Cache, found: &[Root], want: &Want, get: &mut dyn FnMut(&str) -> Result<Got, String>, cancel: &CancelToken) -> Outcome {
     let shown = format!("{}/{}", want.model.lib, want.model.name);
     let choice = model_board::choice(&want.path);
     let (local_on, download_on) = (source_on(ModelSource::KicadLocal), source_on(ModelSource::KicadDownload));
     let (local, download) = (local_on && choice != Choice::Download, download_on && choice != Choice::Local);
     let local_why = if local {
-        match local_file(want, found) {
-            Ok((root, file)) => match cache.local(&want.path, &want.model, want.scale, &root, &file) {
-                Ok(ready) => return finish(&shown, ready),
-                Err(issue) => format!("{shown}: {issue}"),
-            },
+        match local_model(cache, want, found, cancel) {
+            Ok(ready) => return finish(&shown, ready),
             Err(why) => why,
         }
     } else if local_on {
@@ -154,6 +178,7 @@ fn resolve(cache: &Cache, found: &[Root], want: &Want, get: &mut dyn FnMut(&str)
     } else {
         format!("{shown}: KiCad's library on this computer is off in 3D Model Sources")
     };
+    if cancel.is_cancelled() { return Outcome::Failed(local_why); }
     if !download {
         let hint = if download_on {
             "; the part keeps its plain body (the part's card gets this model from this computer only)"
@@ -187,12 +212,12 @@ fn finish(shown: &str, ready: kicad3d::Ready) -> Outcome {
     if let Err(issue) = MeshCache::shared().get(Path::new(&key)) {
         return Outcome::Failed(format!("{shown}: the converted model could not be loaded ({issue})"));
     }
-    Outcome::Ready(Model { path: ready.path, key, origin: ready.origin })
+    Outcome::Ready(Model { path: ready.path, key, origin: ready.origin, warnings: ready.warnings })
 }
 
 /// Where a model came from, for its part's card and `elec.part.model`.
 fn ready_note(model: &Model) -> ModelNote {
-    let (line, detail) = match &model.origin {
+    let (line, mut detail) = match &model.origin {
         Origin::Local { root, major: Some(major), .. } => (format!("KiCad {major} library on this computer"), root.display().to_string()),
         Origin::Local { root, major: None, .. } => ("KiCad library on this computer".to_string(), root.display().to_string()),
         // short enough for the part card's one line; the licences page and the record keep the URL
@@ -201,6 +226,10 @@ fn ready_note(model: &Model) -> ModelNote {
             (format!("KiCad library {tag}"), format!("from {site} on {date}"))
         }
     };
+    for warning in &model.warnings {
+        detail.push('\n');
+        detail.push_str(warning);
+    }
     ModelNote { path: model.path.clone(), family: Family::Kicad, line, detail, here: true }
 }
 
@@ -219,7 +248,9 @@ fn resolve_all(cache: &Cache, roots: &Roots, mut get: Get, batch: &[Want], cance
         }
         let download = source_on(ModelSource::KicadDownload);
         let _ = tx.send(Update::Starting { index, name: want.model.name.clone(), download });
-        match resolve(cache, &found, want, &mut get) {
+        let outcome = resolve(cache, &found, want, &mut get, cancel);
+        if cancel.is_cancelled() { return Update::End { cancelled: true, next: index, pause: None }; }
+        match outcome {
             Outcome::Ready(model) => {
                 model_board::note(ready_note(&model), Some(&model.key));
                 let _ = tx.send(Update::Model(Ok(model)));
@@ -462,6 +493,29 @@ Shape { geometry IndexedFaceSet {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
 
+    /// A 4 × 2 × 1 mm tetrahedron in a translated KiCad model frame.
+    const STEP_PART: &str = "ISO-10303-21;
+HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+#1=CARTESIAN_POINT('',(7.,-4.,3.)); #2=CARTESIAN_POINT('',(11.,-4.,3.));
+#3=CARTESIAN_POINT('',(7.,-2.,3.)); #4=CARTESIAN_POINT('',(7.,-4.,4.));
+#5=DIRECTION('',(0.,0.,-1.)); #6=DIRECTION('',(0.,-1.,0.)); #7=DIRECTION('',(-1.,0.,0.));
+#8=DIRECTION('',(1.,2.,4.)); #9=DIRECTION('',(1.,0.,0.)); #10=DIRECTION('',(0.,1.,0.));
+#11=DIRECTION('',(2.,-1.,0.));
+#12=AXIS2_PLACEMENT_3D('',#1,#5,#9); #13=AXIS2_PLACEMENT_3D('',#1,#6,#9);
+#14=AXIS2_PLACEMENT_3D('',#1,#7,#10); #15=AXIS2_PLACEMENT_3D('',#2,#8,#11);
+#16=PLANE('',#12); #17=PLANE('',#13); #18=PLANE('',#14); #19=PLANE('',#15);
+#20=POLY_LOOP('',(#1,#3,#2)); #21=POLY_LOOP('',(#1,#2,#4));
+#22=POLY_LOOP('',(#1,#4,#3)); #23=POLY_LOOP('',(#2,#3,#4));
+#24=FACE_OUTER_BOUND('',#20,.T.); #25=FACE_OUTER_BOUND('',#21,.T.);
+#26=FACE_OUTER_BOUND('',#22,.T.); #27=FACE_OUTER_BOUND('',#23,.T.);
+#28=FACE_SURFACE('',(#24),#16,.T.); #29=FACE_SURFACE('',(#25),#17,.T.);
+#30=FACE_SURFACE('',(#26),#18,.T.); #31=FACE_SURFACE('',(#27),#19,.T.);
+#32=CLOSED_SHELL('',(#28,#29,#30,#31)); #33=FACETED_BREP('part',#32);
+#34=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#35=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#34)) REPRESENTATION_CONTEXT('',''));
+#36=FACETED_BREP_SHAPE_REPRESENTATION('',(#33),#35);
+ENDSEC;END-ISO-10303-21;";
+
     fn done(models: &mut KicadModels, pool: &TaskPool) -> Finished {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -475,7 +529,7 @@ Shape { geometry IndexedFaceSet {
     }
 
     /// A fixture laid out like KiCad's `3dmodels` folder: the design's missing KiCad models are
-    /// converted from it into the cache, a STEP-only model says so, models of other sources are
+    /// converted from it into the cache, including a placed STEP part. Models of other sources are
     /// left alone, and a repeat asks for nothing.
     #[test]
     fn the_design_gets_its_kicad_models_from_a_local_library() {
@@ -484,7 +538,8 @@ Shape { geometry IndexedFaceSet {
         let lib = scratch.0.join("3dmodels").join("Package_SO.3dshapes");
         std::fs::create_dir_all(&lib).expect("a fixture library");
         std::fs::write(lib.join("SOIC-8.wrl"), BOX).expect("a model");
-        std::fs::write(lib.join("STEP_ONLY.step"), "ISO-10303-21;").expect("a STEP-only model");
+        let partial = STEP_PART.replace("#32=CLOSED_SHELL", "#99=MANIFOLD_SOLID_BREP('broken',#999);\n#32=CLOSED_SHELL");
+        std::fs::write(lib.join("STEP_ONLY.stp"), partial).expect("a STEP-only model");
         let dir = scratch.0.join("3dmodels");
         let roots: Roots = Arc::new(move || vec![Root { dir: dir.clone(), major: Some(9), from: RootFrom::Install }]);
         let _cx = crate::cx_shared();
@@ -512,7 +567,7 @@ Shape { geometry IndexedFaceSet {
         let missing = [
             "parts/kicad/3d/9/Package_SO.3dshapes/SOIC-8.glb",
             "parts/kicad/3d/9/Package_SO.3dshapes/SOIC-8.scale-2_1_1.glb",
-            "parts/kicad/3d/9/Package_SO.3dshapes/STEP_ONLY.glb",
+            "parts/kicad/3d/9/Package_SO.3dshapes/STEP_ONLY.scale-2_1_1.glb",
             "parts/kicad/3d/9/Package_SO.3dshapes/NONE.glb",
             "parts/kicad/3d/9/Package_SO.3dshapes/DOWNLOADED.glb",
             "parts/lcsc/C1.glb",
@@ -520,21 +575,21 @@ Shape { geometry IndexedFaceSet {
         models.want(&pool, &missing);
         let result = done(&mut models, &pool);
         assert!(!result.cancelled);
-        assert_eq!(result.models.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), [&missing[0], &missing[1], &missing[4]],
-            "both scales of the installed model, and the downloaded one");
+        assert_eq!(result.models.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), [&missing[0], &missing[1], &missing[2], &missing[4]],
+            "both WRL scales, the STEP-only part and the downloaded WRL: {:?}", result.failed);
         for model in &result.models {
             let mesh = MeshCache::shared().get(Path::new(&model.key)).expect("the key is a parsed mesh");
             assert!(mesh.sha256.len() == 64 && model.key.starts_with(scratch.0.join("cache").to_str().unwrap()), "kept in the cache: {}", model.key);
         }
-        assert!(result.models[..2].iter().all(|m| matches!(&m.origin, Origin::Local { major: Some(9), .. })), "local first");
-        assert!(matches!(&result.models[2].origin, Origin::Download { tag, host, .. } if tag == "9.0.0" && host == "gitlab.com"),
-            "else downloaded at the board's tag: {:?}", result.models[2].origin);
-        assert_eq!(result.failed.len(), 2, "{:?}", result.failed);
-        assert!(result.failed[0].contains("STEP_ONLY") && result.failed[0].contains("no mesh: STEP only")
-            && result.failed[0].contains("download: not in KiCad's library 9.0.0"), "{}", result.failed[0]);
-        assert!(result.failed[1].contains("NONE") && result.failed[1].contains("not in the KiCad 3D library"), "{}", result.failed[1]);
-        assert_eq!(asked.lock().unwrap().len(), 2 + 2 + 1, "the local models ask nothing; each missing one asks the canonical host, then the other");
-        assert!(origins_line(&result.models).is_some_and(|l| l.starts_with("KiCad 3D models: 3 from this computer's KiCad library")
+        assert!(result.models[..3].iter().all(|m| matches!(&m.origin, Origin::Local { major: Some(9), .. })), "local first");
+        let step = MeshCache::shared().get(Path::new(&result.models[2].key)).unwrap();
+        assert_eq!(step.mesh.bounds(), Some(([14., -4., 3.], [22., -2., 4.])), "STEP position, mm axes and footprint X scale");
+        assert!(matches!(&result.models[3].origin, Origin::Download { tag, host, .. } if tag == "9.0.0" && host == "gitlab.com"),
+            "else downloaded at the board's tag: {:?}", result.models[3].origin);
+        assert_eq!(result.failed.len(), 1, "{:?}", result.failed);
+        assert!(result.failed[0].contains("NONE") && result.failed[0].contains("not in the KiCad 3D library"), "{}", result.failed[0]);
+        assert_eq!(asked.lock().unwrap().len(), 2 + 1, "only the missing and downloaded WRLs contact a host");
+        assert!(origins_line(&result.models).is_some_and(|l| l.starts_with("KiCad 3D models: 4 from this computer's KiCad library")
             && l.contains("KiCad's library 9.0.0 from gitlab.com")), "{:?}", origins_line(&result.models));
         models.want(&pool, &missing);
         assert!(!models.running(), "each path is asked for once");
@@ -544,7 +599,7 @@ Shape { geometry IndexedFaceSet {
         assert!(note(&missing[0]).line == "KiCad 9 library on this computer" && note(&result.models[0].key).path == missing[0]);
         assert!(note(&missing[4]).line == "KiCad library 9.0.0" && note(&missing[4]).detail.starts_with("from GitLab on 20"),
             "{:?}", note(&missing[4]));
-        assert!(!note(&missing[2]).here && note(&missing[2]).detail.starts_with("no mesh: STEP only"), "{:?}", note(&missing[2]));
+        assert!(note(&missing[2]).here && note(&missing[2]).detail.contains("item #99"), "the card shows the refusal beside the mesh: {:?}", note(&missing[2]));
         // This computer's choice: SOIC-8 by download only, which lacks it: asked again, then dropped.
         model_board::choose(&missing[0], Choice::Download).expect("downloads are on");
         models.again(&pool, &missing[0]);

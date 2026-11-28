@@ -67,6 +67,25 @@ sections = ["package", "test", "dependencies", "features", "dev-dependencies", "
 dev_dependencies = ["flate2", "serde_json"]
 dependencies = ["solidcore", "solidcore-record", "solidcore-convert", "serde"]
 
+[[crate]]
+upstream = "solidcore/crates/solidcore-step"
+dest = "upstream/step"
+package = "makepad-csg-brep-step"
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "dependencies", "lints.rust", "lints.clippy"]
+has_rust_version = false
+local_lints = [
+    "rust.unsafe_code=forbid", "clippy.unwrap_used=deny", "clippy.expect_used=deny",
+    "clippy.panic=deny", "clippy.indexing_slicing=deny", "clippy.todo=deny",
+    "clippy.unimplemented=deny", "clippy.dbg_macro=deny", "clippy.too_many_arguments=allow",
+    "clippy.type_complexity=allow", "clippy.neg_cmp_op_on_partial_ord=allow",
+]
+dev_dependencies = []
+dependencies = ["solidcore", "solidcore-record", "solidcore-convert", "solidcore-ops"]
+
 [build]
 producer = "solidcore/crates/solidcore/build.rs"
 consumer = "solidcore/crates/solidcore/src/kernel.rs"
@@ -123,6 +142,14 @@ name = "solidcore-convert"
 version = ""
 path = "../solidcore-convert"
 sibling = "solidcore/crates/solidcore-convert"
+default_features = true
+features = []
+
+[[dependency]]
+name = "solidcore-ops"
+version = ""
+path = "../solidcore-ops"
+sibling = "solidcore/crates/solidcore-ops"
 default_features = true
 features = []
 
@@ -988,4 +1015,17 @@ expected = 1
 upstream = "solidcore/crates/solidcore-ops"
 item = "untrim::tests::HOLED"
 reason = "Used only by the removed untrim tests and helpers for the upstream sheet, block and cylinder corpus records."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-step"
+item = "topology::tests::RefusedTrims"
+trait_impl = "Trims"
+reason = "Only constructed by the removed rounded-cube and refitted patch-boundary tests, both of which include external fixture files."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-step"
+item = "topology::tests::cone_frames_turned"
+reason = "Used only by the removed whole_turn_cone_faces_close_on_their_seam_beside_a_quarter_line test for an external STEP fixture."
 expected = 1

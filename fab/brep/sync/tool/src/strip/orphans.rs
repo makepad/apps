@@ -161,6 +161,26 @@ pub(crate) fn remove<'a>(rules: &[&'a Orphan], files: &mut BTreeMap<&'a str, Fil
     for ((path, keyword), entries) in items {
         let file = files.get_mut(path).unwrap();
         let first = &targets[entries[0]];
+        if let Some(trait_name) = &first.rule.trait_impl {
+            let s = &file.source;
+            if first.rule.production || s.kind(keyword) != T::KwStruct {
+                return Err(format!("{}: trait_impl requires a test struct", first.rule.label()));
+            }
+            let type_name = s.word(keyword + 1);
+            let mut implementations = Vec::new();
+            for start in 0..s.toks.len() {
+                if s.parent[start] != s.parent[keyword] || !s.item_boundary(start) || s.in_macro(start) { continue; }
+                let head = s.after_attrs(start);
+                if s.kind(head) != T::KwImpl || s.word(head + 1) != trait_name || s.kind(head + 2) != T::KwFor
+                    || s.word(head + 3) != type_name || s.kind(head + 4) != T::OpenBrace
+                    || contains(&file.cuts, s.toks[head].lo as usize) { continue; }
+                implementations.push(s.toks[start].lo as usize..s.end(s.mate[head + 4] + 1));
+            }
+            if implementations.len() != 1 {
+                return Err(format!("{}: expected one impl {trait_name} for {type_name}, found {}", first.rule.label(), implementations.len()));
+            }
+            file.cuts.extend(implementations);
+        }
         let mut whole = true;
         if file.source.kind(keyword) == T::KwUse {
             let mut names = BTreeMap::new();

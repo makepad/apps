@@ -19,6 +19,8 @@ pub struct CrateSpec {
     pub copy: Vec<String>,
     pub keep: Vec<String>,
     pub sections: Vec<String>,
+    pub has_rust_version: bool,
+    pub local_lints: Vec<String>,
     pub dev_dependencies: Vec<String>,
     pub dependencies: Vec<String>,
 }
@@ -51,6 +53,7 @@ pub struct Orphan {
     pub name: Option<String>,
     pub production: bool,
     pub shadowed: Option<usize>,
+    pub trait_impl: Option<String>,
 }
 
 pub struct DropModule {
@@ -210,6 +213,8 @@ impl Table {
                         upstream: row.string("upstream")?, dest: row.string("dest")?, package: row.string("package")?,
                         s1_min: if row.fields.contains_key("s1_min") { Some(row.count("s1_min")?) } else { None },
                         sections: row.strings("sections")?, dev_dependencies: row.strings("dev_dependencies")?,
+                        has_rust_version: !row.fields.contains_key("has_rust_version") || row.boolean("has_rust_version")?,
+                        local_lints: if row.fields.contains_key("local_lints") { row.strings("local_lints")? } else { Vec::new() },
                         report_sites: row.strings("report_sites")?,
                         rust_roots: row.strings("rust_roots")?,
                         copy: row.strings("copy")?, keep: row.strings("keep")?, dependencies: row.strings("dependencies")?,
@@ -267,7 +272,8 @@ impl Table {
                         return Err(format!("{at}: O1 {item}: expected = 1 and a reason required"));
                     }
                     let shadowed = row.fields.contains_key("shadowed").then(|| row.count("shadowed")).transpose()?;
-                    orphans.push(Orphan { upstream, item, name, production, shadowed });
+                    let trait_impl = if row.fields.contains_key("trait_impl") { Some(row.string("trait_impl")?) } else { None };
+                    orphans.push(Orphan { upstream, item, name, production, shadowed, trait_impl });
                 }
                 ("literal", true) => {
                     let rule = Literal { id: row.string("id")?, upstream: row.string("upstream")?, file: row.string("file")?,

@@ -183,6 +183,12 @@ impls). Sixteen commits of ours changed it after that. Their fates at pin `88c4e
 
 db12878e8b then moved the copy into this repository, beside Fab, and the sync replaced it.
 
+### Patches added at the pin
+
+| Patch | What it does | Why | Upstreamable |
+|---|---|---|---|
+| 0006 `face-copy-trim-bound-memo` | memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches` | performance: a shelled rounded box repeats 56 of its 172 face-copy bounds on identical inputs across its Booleans. The native A/B on one bench box: the shell 1,230 to 976 ms (-21%), the motor mount 1,686 to 1,673 ms, the housing build 241 to 238 ms, and a boolean with no repeats 241 to 244 ms (its keys' cost). Bodies, trims and meshes are unchanged bit for bit: the guard compares their digests with the memos off and on | yes: a sibling of `TrimBoundMemo` for a bound upstream already has |
+
 ## Rule table
 
 Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules.

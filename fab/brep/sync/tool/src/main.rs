@@ -1,6 +1,6 @@
 use std::fmt::Write;
 use makepad_solidsync::{install, notices, patch, summary::{self, Counts, Pin, Report}};
-use makepad_solidsync::{build_script, manifest, rules::{parse_skips, prepare}, stage, table::{dest_root, Table, Tree}, SyncError};
+use makepad_solidsync::{build_script, manifest, rules::{parse_skips, prepare_with_manifests}, stage, table::{dest_root, Table, Tree}, SyncError};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
@@ -123,14 +123,19 @@ fn derive(clone: &Path, pin: &str, dest: &Path, table: &Table, accepted: Option<
     println!("C1 staged {} files, {bytes} bytes in target/solidsync/{pin}/raw/", tree.len());
     println!("C2 denied paths: 0");
     let skips = std::fs::read_to_string(dest_root().join("sync/skip.txt")).map_err(|e| format!("skip.txt: {e}"))?;
-    let mut prepared = prepare(&tree, &table, &parse_skips(&skips)?)?;
+    let mut manifests = Tree::new();
+    for spec in &table.crates {
+        let generated = manifest::generate(&tree, spec, table, pin)?;
+        manifests.insert(format!("{}/Cargo.toml", spec.upstream), generated.into_bytes());
+    }
+    let mut prepared = prepare_with_manifests(&tree, table, &parse_skips(&skips)?, manifests)?;
     let fixtures = prepared.graphs.values().flat_map(|g| g.external.keys().cloned()).collect::<Vec<_>>();
     let blobs = stage::fixture_blobs(clone, &pin, &fixtures)?;
     prepared.apply_to(&mut tree, &blobs)?;
     for outcome in &prepared.outcomes {
-        *counts.entry(outcome.rule.into()).or_default() += outcome.count;
-        if matches!(outcome.rule, "S2" | "O1") { continue; }
-        println!("{} {}: {} removals in {} files, 0 refusals", outcome.rule, outcome.crate_, outcome.count, outcome.files.len());
+        *counts.entry(outcome.rule.clone()).or_default() += outcome.count;
+        if matches!(outcome.rule.as_str(), "S2" | "O1") { continue; }
+        println!("{} {}: {} matches in {} files, 0 refusals", outcome.rule, outcome.crate_, outcome.count, outcome.files.len());
     }
     println!("O1: {} orphans removed", counts["O1"]);
     for (krate, graph) in prepared.graphs {
@@ -171,11 +176,9 @@ fn derive(clone: &Path, pin: &str, dest: &Path, table: &Table, accepted: Option<
     let mut full_sites = String::new();
     let mut issues = Vec::new();
     for spec in &table.crates {
-        let generated = manifest::generate(&tree, spec, &table, &pin)?;
         *counts.entry("C3".into()).or_default() += 1;
         *counts.entry("M1".into()).or_default() += 1;
         println!("C3 {}: license and staged notices verified", spec.upstream);
-        tree.insert(format!("{}/Cargo.toml", spec.upstream), generated.into_bytes());
         let prefix = format!("{}/", spec.upstream);
         let (mut files, mut lines, mut bytes) = (0usize, 0usize, 0usize);
         for (_, data) in tree.range(prefix.clone()..).take_while(|(p, _)| p.starts_with(&prefix)) {

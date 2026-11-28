@@ -39,6 +39,7 @@ fn locate<'a>(rule: &'a Orphan, files: &BTreeMap<&'a str, File<'_>>, graph: &Gra
         let s = &file.source;
         for start in 0..s.toks.len() {
             if !s.module_scope(start) || !s.item_boundary(start) || s.in_macro(start) { continue; }
+            if s.attr(start) == Some(start + 2) { continue; } // Inner attributes belong to the module.
             let head = s.after_attrs(start);
             let keyword = s.item_head(head);
             let kind = s.kind(keyword);
@@ -132,6 +133,20 @@ fn can_name_module_item(s: &Source<'_>, i: usize, module_names: &BTreeSet<String
     }
 }
 
+// Find the innermost item containing the token. A nested item cannot capture a local,
+// and an item header (including the name it declares) is outside its function body.
+fn owning_fn(s: &Source<'_>, i: usize) -> Option<usize> {
+    if s.in_macro(i) || s.in_attribute(i) { return None; }
+    for start in (0..=i).rev().filter(|&j| s.item_boundary(j) && s.limit(j) > i) {
+        let head = s.item_head(s.after_attrs(start));
+        let Some(end) = s.item(head, s.limit(start)).ok()? else { continue; };
+        if end <= i { continue; }
+        return (s.kind(head) == T::KwFn && super::name(s.kind(head + 1))
+            && s.kind(end - 1) == T::CloseBrace && s.mate[end - 1] < i).then_some(head);
+    }
+    None
+}
+
 pub(crate) fn remove<'a>(rules: &[&'a Orphan], files: &mut BTreeMap<&'a str, File<'_>>,
     graph: &Graph, cfg_modules: &BTreeSet<String>, module_names: &BTreeSet<String>) -> Result<Vec<String>, String>
 {
@@ -171,31 +186,56 @@ pub(crate) fn remove<'a>(rules: &[&'a Orphan], files: &mut BTreeMap<&'a str, Fil
         let rule = target.rule;
         let name = rule.name.as_deref().unwrap_or_else(|| rule.item.rsplit("::").next().unwrap());
         if name == "*" {
+            if rule.shadowed.unwrap_or(0) > 0 { return Err(format!("{}: a glob has zero shadowing bindings", rule.label())); }
             let file = &files[target.file];
             let s = &file.source;
             let open = s.parent[target.keyword];
-            let body = if open == ROOT { 0..s.src.len() } else { s.end(open + 1)..s.toks[s.mate[open]].lo as usize };
-            let mut pos = body.start;
-            for cut in file.cuts.iter().filter(|r| body.contains(&r.start)) {
-                if !s.src[pos..cut.start].trim().is_empty() { break; }
-                pos = cut.end;
-            }
-            if !s.src[pos..body.end].trim().is_empty() {
-                return Err(format!("{}: stale glob, kept content in {}:{}", rule.label(), target.file, s.line(target.keyword)));
+            let mut i = if open == ROOT { 0 } else { open + 1 };
+            while i < s.limit(target.keyword) {
+                if contains(&file.cuts, s.toks[i].lo as usize) || s.kind(i) == T::DocComment && !s.outer_doc(i) {
+                    i = s.after(i);
+                } else if s.attr(i) == Some(i + 2) && s.word(i + 3) == "allow" &&
+                    (i + 4..s.mate[i + 2]).all(|t| matches!(s.kind(t), T::Ident | T::PathSep | T::Comma | T::OpenParen | T::CloseParen)) {
+                    i = s.after(i + 2);
+                } else {
+                    return Err(format!("{}: stale glob, kept content in {}:{}", rule.label(), target.file, s.line(target.keyword)));
+                }
             }
             continue;
         }
+        let mut count = 0;
+        // A bare name matching a declared constant or constructor can be a pattern instead of a binding.
+        let value_name = matches!(files[target.file].source.kind(target.keyword), T::KwFn | T::KwUse);
         for (&path, file) in files.iter() {
             if graph.deleted.contains(path) || !file.modules.iter().any(|m| within(m, &target.scope) || within(&target.scope, m)) { continue; }
             let s = &file.source;
+            let mut bindings = Vec::new();
             for (i, tok) in s.toks.iter().enumerate() {
                 if tok.kind.is_ident_like() && s.word(i) == name && !contains(&file.cuts, tok.lo as usize)
                     && can_name_module_item(s, i, module_names)
                     && file.modules.iter().any(|m| within(&qualify(m, &s.scope(i)), &target.scope))
                 {
+                    if rule.shadowed.is_some() && value_name && i > 0 {
+                        if let Some(owner) = owning_fn(s, i) {
+                            let prev = s.kind(i - 1);
+                            if prev == T::KwLet && s.item_boundary(i - 1) && s.context(s.parent[i]) == super::Context::Block
+                                && matches!(s.kind(i + 1), T::Eq | T::Colon | T::Semi) {
+                                if let Ok(end) = s.semi(i, s.limit(i)) {
+                                    bindings.push((owner, end..s.limit(i)));
+                                    count += 1;
+                                    continue;
+                                }
+                            } else if !matches!(prev, T::PathSep | T::Dot | T::KwLet | T::KwMut | T::KwRef)
+                                && !matches!(s.kind(i + 1), T::PathSep | T::Not)
+                                && bindings.iter().any(|(f, scope)| *f == owner && scope.contains(&i)) { continue; }
+                        }
+                    }
                     return Err(format!("{}: stale, kept identifier {name} at {path}:{}", rule.label(), s.line(i)));
                 }
             }
+        }
+        if let Some(n) = rule.shadowed {
+            if count != n { return Err(format!("{}: expected {n} shadowing let bindings, found {count}", rule.label())); }
         }
     }
     Ok(changed.into_iter().collect())

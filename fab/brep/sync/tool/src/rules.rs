@@ -142,7 +142,11 @@ pub(crate) fn outer_ranges(cuts: &mut Vec<Range<usize>>) -> Result<(), String> {
 }
 
 pub fn prepare(tree: &Tree, table: &Table, skips: &[Skip]) -> Result<Prepared, SyncError> {
-    let mut result = Prepared { outcomes: Vec::new(), graphs: BTreeMap::new(), replacements: Tree::new(), summaries: BTreeMap::new() };
+    prepare_with_manifests(tree, table, skips, Tree::new())
+}
+
+pub fn prepare_with_manifests(tree: &Tree, table: &Table, skips: &[Skip], manifests: Tree) -> Result<Prepared, SyncError> {
+    let mut result = Prepared { outcomes: Vec::new(), graphs: BTreeMap::new(), replacements: manifests, summaries: BTreeMap::new() };
     for skip in skips {
         if !table.crates.iter().any(|c| c.upstream.rsplit('/').next() == Some(&skip.krate)) {
             return Err(format!("skip.txt:{}: unknown crate {}", skip.line, skip.krate));
@@ -153,6 +157,17 @@ pub fn prepare(tree: &Tree, table: &Table, skips: &[Skip]) -> Result<Prepared, S
     }
     for spec in &table.crates {
         prepare_crate(tree, table, spec, skips, &mut result)?;
+    }
+    for rule in &table.literals {
+        let path = format!("{}/{}", rule.upstream, rule.file);
+        let graph = result.graphs.get(&rule.upstream).ok_or_else(|| format!("{}: unknown crate {}", rule.id, rule.upstream))?;
+        let bytes = result.replacements.get(&path).or_else(|| tree.get(&path)).filter(|_| !graph.deleted.contains(&path))
+            .ok_or_else(|| format!("{}: missing kept file {path}", rule.id))?;
+        let source = std::str::from_utf8(bytes).map_err(|e| format!("{} {path}: {e}", rule.id))?;
+        let count = source.matches(&rule.find).count();
+        if count != rule.expected { return Err(format!("{} {path}: expected exactly {}, found {count}", rule.id, rule.expected)); }
+        result.replacements.insert(path.clone(), source.replace(&rule.find, &rule.replace).into_bytes());
+        result.outcomes.push(Outcome { rule: rule.id.clone(), crate_: rule.upstream.clone(), count, files: vec![path] });
     }
     Ok(result)
 }
@@ -178,11 +193,13 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         }
     }
     if !errors.is_empty() { return Err(format!("{} S1 refusals\n{}", errors.len(), errors.join("\n"))); }
-    let mut paths = module_paths(tree, krate, &decls)?;
+    let crate_name = krate.rsplit('/').next().unwrap();
+    let skipped = skips.iter().filter(|s| s.krate == crate_name && s.kind == "module").map(|s| s.item.as_str()).collect();
+    let mut paths = module_paths(tree, krate, &mut decls, &skipped)?;
     for (&path, file) in &mut files {
         file.modules = paths.remove(path).unwrap_or_else(|| vec![format!("<{path}>")]);
     }
-    let outcome = |rule| Outcome { rule, crate_: krate.clone(), count: 0, files: Vec::new() };
+    let outcome = |rule: &str| Outcome { rule: rule.into(), crate_: krate.clone(), count: 0, files: Vec::new() };
     for drop in table.drops.iter().filter(|d| d.upstream == *krate) {
         let path = format!("{prefix}{}", drop.file);
         let file = files.get_mut(path.as_str()).ok_or_else(|| format!("D1 missing {path}"))?;
@@ -198,7 +215,6 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
             .map(move |i| qualify(m, &i.path)))
     }).collect();
     let in_test_module = |path: &str| ancestors(path).any(|a| cfg_modules.contains(a));
-    let crate_name = krate.rsplit('/').next().unwrap();
     let mut whole_hits = BTreeMap::<String, Vec<String>>::new();
     for file in files.values_mut() {
         file.source.index_test_items(&mut file.scan, file.modules.iter().any(|m| in_test_module(m)))?;
@@ -453,7 +469,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         let removed = graph.deleted.contains(&path) || contains(&file.cuts, offset);
         summary.sites.push(format!("{probe} {}", if removed { "removed" } else { "kept" }));
     }
-    at_least("S1", table.expect.s1_min, strip.count)?;
+    at_least(&format!("S1 {krate}"), spec.s1_min.unwrap_or(table.expect.s1_min), strip.count)?;
     at_least("S2", table.expect.s2_min, graph.deleted.len())?;
     result.outcomes.push(strip);
     result.outcomes.push(skips_applied);

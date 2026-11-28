@@ -37,7 +37,7 @@ pub fn rule_changes(table: &Table, outcomes: &[Outcome]) -> Changes {
         for outcome in outcomes.iter().filter(|o| o.crate_ == spec.upstream) {
             for path in &outcome.files {
                 if let Some(rel) = path.strip_prefix(&prefix) {
-                    record(&mut changes, &format!("{}/{rel}", spec.dest), outcome.rule);
+                    record(&mut changes, &format!("{}/{rel}", spec.dest), &outcome.rule);
                 }
             }
         }

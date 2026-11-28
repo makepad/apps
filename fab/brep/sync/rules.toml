@@ -29,6 +29,44 @@ sections = ["package", "test", "features", "dependencies", "dev-dependencies", "
 dev_dependencies = ["serde_json"]
 dependencies = ["thiserror", "serde", "spade"]
 
+[[crate]]
+upstream = "solidcore/crates/solidcore-record"
+dest = "upstream/record"
+package = "makepad-csg-brep-record"
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "dependencies", "dev-dependencies", "lints"]
+dev_dependencies = ["flate2"]
+dependencies = ["serde", "serde_json", "thiserror"]
+
+[[crate]]
+upstream = "solidcore/crates/solidcore-convert"
+dest = "upstream/convert"
+package = "makepad-csg-brep-convert"
+# Its two source tests need no strip at this pin.
+s1_min = 0
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "dependencies", "dev-dependencies", "lints"]
+dev_dependencies = ["flate2", "serde_json"]
+dependencies = ["solidcore", "solidcore-record"]
+
+[[crate]]
+upstream = "solidcore/crates/solidcore-ops"
+dest = "upstream/ops"
+package = "makepad-csg-brep-ops"
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "test", "dependencies", "features", "dev-dependencies", "lints"]
+dev_dependencies = ["flate2", "serde_json"]
+dependencies = ["solidcore", "solidcore-record", "solidcore-convert", "serde"]
+
 [build]
 producer = "solidcore/crates/solidcore/build.rs"
 consumer = "solidcore/crates/solidcore/src/kernel.rs"
@@ -41,12 +79,14 @@ licenses = ["Apache-2.0", "MIT OR Apache-2.0"]
 license_files = ["solidcore/LICENSE", "solidcore/NOTICE"]
 serde_shim = ["rename_all", "default", "deny_unknown_fields", "tag", "content", "skip_serializing_if", "rename", "from", "into"]
 i1 = [
-    "serde.default", "serde.rename_all", "serde.skip_serializing_if", "serde.tag",
+    "serde.content", "serde.default", "serde.deny_unknown_fields", "serde.from", "serde.into",
+    "serde.rename", "serde.rename_all", "serde.skip_serializing_if", "serde.tag",
     "thiserror.debug", "thiserror.derive", "thiserror.error", "thiserror.extra arguments",
     "thiserror.field shorthand", "thiserror.implicit", "thiserror.inline", "thiserror.plain",
     "thiserror.positional", "thiserror.transparent",
 ]
-i2 = ["Instant", "std::io", "thread_local!"]
+# At this pin the solidcore-ops session.rs thread scope is a temporary allowance until slice 4's patch routes its workers through the shared task pool or runs them serially.
+i2 = ["Instant", "std::io", "std::thread", "thread_local!"]
 
 [[dependency]]
 name = "serde_json"
@@ -55,6 +95,36 @@ default_features = true
 features = ["float_roundtrip"]
 drop = true
 
+[[dependency]]
+name = "flate2"
+version = "1.1"
+default_features = true
+features = []
+drop = true
+
+[[dependency]]
+name = "solidcore"
+version = ""
+path = "../solidcore"
+sibling = "solidcore/crates/solidcore"
+default_features = true
+features = []
+
+[[dependency]]
+name = "solidcore-record"
+version = ""
+path = "../solidcore-record"
+sibling = "solidcore/crates/solidcore-record"
+default_features = true
+features = []
+
+[[dependency]]
+name = "solidcore-convert"
+version = ""
+path = "../solidcore-convert"
+sibling = "solidcore/crates/solidcore-convert"
+default_features = true
+features = []
 
 [[dependency]]
 name = "thiserror"
@@ -80,11 +150,19 @@ version = "2.15"
 default_features = false
 features = ["std"]
 
-# D1 applies when the record crate enters the copy set.
+# D1 drops the native body file format, which requires the JSON runtime.
 [[drop_module]]
 upstream = "solidcore/crates/solidcore-record"
 file = "src/lib.rs"
 line = "pub mod native;"
+expected = 1
+
+[[literal]]
+id = "D3"
+upstream = "solidcore/crates/solidcore-record"
+file = "src/lib.rs"
+find = "([`native`])"
+replace = "(`native`)"
 expected = 1
 
 [[remove]]
@@ -453,4 +531,461 @@ expected = 1
 upstream = "solidcore/crates/solidcore"
 item = "offset::offset_executive::p2::tests::block_with_vertical_rounds"
 reason = "Only called by the removed test offset::offset_executive::p2::tests::issue_397_inset_rounds_thinner_than_wall_collapse (ignored)."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "extend::tests::the_corpus_quarter_cylinder_continues_as_the_rig_measured"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "measure::tests::face_loops_are_the_outer_loop_then_the_holes"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::fixes"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::a_half_torus_keeps_a_periodic_seam_when_its_offsets_still_meet"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::a_half_torus_with_a_blind_hole_shells_open_at_its_bottom"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::a_lens_whose_offset_is_empty_leaves_the_shell"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::a_post_in_a_conical_recess_shells_open_at_its_bottom"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::an_inset_by_the_rounds_radius_mates_across_rounds_that_meet_at_a_corner"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::test_corpus"
+uses = "test_corpus"
+reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::a_round_on_a_boss_tilted_off_the_class_keeps_its_definition"
+uses = "noisy_round_tests::fixes"
+reason = "Uses noisy_round_tests::fixes for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::block"
+uses = "untrim::tests::test_corpus"
+reason = "Uses untrim::tests::test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::corpus_case"
+uses = "untrim::tests::test_corpus"
+reason = "Uses untrim::tests::test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::corpus_untrim_cylinder_sheet_hole_in_place"
+uses = "untrim::tests::test_corpus"
+reason = "Uses untrim::tests::test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::one_face"
+uses = "untrim::tests::test_corpus"
+reason = "Uses untrim::tests::test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::sheet"
+uses = "untrim::tests::test_corpus"
+reason = "Uses untrim::tests::test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::a_hole_of_a_solid_stays_in_place"
+uses = "untrim::tests::block"
+reason = "Uses untrim::tests::block for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::a_sheets_holes_go_in_place"
+uses = "untrim::tests::one_face"
+reason = "Uses untrim::tests::one_face, untrim::tests::sheet for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::a_sheets_outer_boundary_goes_back"
+uses = "untrim::tests::one_face"
+reason = "Uses untrim::tests::one_face, untrim::tests::sheet for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::a_solids_face_comes_out"
+uses = "untrim::tests::block"
+reason = "Uses untrim::tests::block, untrim::tests::one_face for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::bad_asks_are_refused"
+uses = "untrim::tests::sheet"
+reason = "Uses untrim::tests::sheet for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::corpus_untrim_sheet_hole_in_place"
+uses = "untrim::tests::corpus_case"
+reason = "Uses untrim::tests::corpus_case for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::corpus_untrim_solid_top_face_copied_out"
+uses = "untrim::tests::corpus_case"
+reason = "Uses untrim::tests::corpus_case for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::lists_out_of_id_order_untrim_the_face_asked"
+uses = "untrim::tests::block"
+reason = "Uses untrim::tests::block, untrim::tests::one_face for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::the_body_stays_as_it_was"
+uses = "untrim::tests::block"
+reason = "Uses untrim::tests::block for the upstream kernel_cases corpus or its test support, which is outside the copy set."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "accuracy::tests::CurveAccuracy"
+name = "CurveAccuracy"
+reason = "Only used by the excluded JSON test the_serde_form_is_tagged_by_kind."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "brep::curve2::tests::super"
+name = "*"
+reason = "Only used by the excluded JSON test pcurves_validate_and_round_trip."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "curve_query::tests::super"
+name = "*"
+reason = "Only used by the excluded JSON test curve_query_data_keeps_its_serde_names."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "frame::tests::super"
+name = "*"
+reason = "Only used by the excluded JSON test frame_data_keeps_its_serde_names."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "hole_stacks::tests::super"
+name = "*"
+reason = "Only used by the excluded JSON test hole_stacks_data_round_trips_through_serde."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "projection::tests::super"
+name = "*"
+reason = "Only used by the excluded JSON test projection_data_keeps_its_serde_names."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "brep::tests::a_blend"
+reason = "Only used by the orphan blend_label and the excluded JSON test a_chamfer_of_setbacks_is_its_kind_and_the_edge."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "brep::tests::blend_label"
+reason = "Only used by the excluded JSON tests a_blend_face_is_its_definition_on_its_net and an_older_reader_refuses_a_blend_face_by_name."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "brep::tests::a_sweep"
+reason = "Only used by the excluded JSON tests a_sweep_face_is_its_definition_on_its_net and an_older_reader_refuses_a_sweep_face_by_name."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "brep::tests::TAU"
+name = "TAU"
+reason = "Only used by the excluded JSON test analytic_records_are_unbounded_with_independent_frames and the orphan a_sweep."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "boolean::tests::moved"
+reason = "Only used by solids_apart_united_side_by_side_are_what_a_boolean_gives, which loads the excluded hoop fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "boolean::tests::sorted_vertices"
+reason = "Only used by solids_apart_united_side_by_side_are_what_a_boolean_gives, which loads the excluded hoop fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::drilled_half_torus"
+reason = "Only used by the removed half-torus shell tests that call the upstream rig_fixes helper."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::disc_segment"
+reason = "The removed rig_fixes shell tests and their integration helpers use these closed forms."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::integral"
+reason = "Only the excluded corpus tests used this function. The kept basin test binds its own integral closure."
+expected = 1
+shadowed = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::rectangle_in_disc"
+reason = "The removed rig_fixes shell tests and their integration helpers use these closed forms."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::discs_overlap"
+reason = "Only used by the removed a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::slotted_frustum"
+reason = "Only used by the removed a_lens_whose_offset_is_empty_leaves_the_shell."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::block_with_a_post_in_a_conical_recess"
+reason = "Only used by the removed a_post_in_a_conical_recess_shells_open_at_its_bottom."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::definitions"
+reason = "Only needed by the two removed noisy-round tests or their helpers. The tests use the upstream fix preset and the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::edge_through"
+reason = "Only needed by the two removed noisy-round tests or their helpers. The tests use the upstream fix preset and the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::exact_wedge_rounds"
+reason = "Only needed by the two removed noisy-round tests or their helpers. The tests use the upstream fix preset and the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::PI"
+name = "PI"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::Brep"
+name = "Record"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::boolean"
+name = "boolean"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::SurfaceKind"
+name = "SurfaceKind"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::p2"
+name = "face"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::blend"
+name = "blend"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::blend"
+name = "Blend"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::blend"
+name = "Corners"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::crate"
+name = "make_box"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::crate"
+name = "make_cylinder"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::crate"
+name = "session"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::crate"
+name = "Body"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::crate"
+name = "BooleanOp"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::crate"
+name = "CheckLevel"
+reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::super"
+name = "*"
+reason = "Used only by the removed untrim tests and helpers for the upstream sheet, block and cylinder corpus records."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::PI"
+name = "PI"
+reason = "Used only by the removed untrim tests and helpers for the upstream sheet, block and cylinder corpus records."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::SHEET"
+reason = "Used only by the removed untrim tests and helpers for the upstream sheet, block and cylinder corpus records."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::BLOCK"
+reason = "Used only by the removed untrim tests and helpers for the upstream sheet, block and cylinder corpus records."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::QUARTER"
+reason = "Used only by the removed untrim tests and helpers for the upstream sheet, block and cylinder corpus records."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::SQUARE"
+reason = "Used only by the removed untrim tests and helpers for the upstream sheet, block and cylinder corpus records."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "untrim::tests::HOLED"
+reason = "Used only by the removed untrim tests and helpers for the upstream sheet, block and cylinder corpus records."
 expected = 1

@@ -1723,15 +1723,17 @@ struct ListReads {
     reasons: HashMap<PathBuf, (std::time::SystemTime, String)>,
 }
 
-fn plate_list(session: &Session, reads: &mut ListReads) -> fab::api::PlateList {
+fn plate_list(session: &Session, reads: &mut ListReads, painting: &std::collections::HashSet<String>) -> fab::api::PlateList {
     let ListReads { pictures, reasons } = reads;
     let store = session.store.as_ref();
-    let mut picture = |path: Option<PathBuf>| -> Option<Arc<[u8]>> {
+    let mut picture = |path: Option<PathBuf>, in_flight: bool| -> Option<Arc<[u8]>> {
         let path = path?;
+        if in_flight {
+            return pictures.get(&path).map(|(_, png)| png.clone());
+        }
         let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-        if let Some((seen, png)) = pictures.get(&path).filter(|(seen, _)| *seen == at).map(|(s, p)| (*s, p.clone())) {
-            let _ = seen;
-            return Some(png);
+        if let Some((_, png)) = pictures.get(&path).filter(|(seen, _)| *seen == at) {
+            return Some(png.clone());
         }
         let png: Arc<[u8]> = Arc::from(std::fs::read(&path).ok().filter(|png| !png.is_empty())?);
         pictures.insert(path, (at, png.clone()));
@@ -1750,7 +1752,7 @@ fn plate_list(session: &Session, reads: &mut ListReads) -> fab::api::PlateList {
             .chain(unread.map(|file| unread_reason(file, reasons, session.model.env())))
             .collect();
         fab::api::PlateCard {
-        picture: picture(store.and_then(|s| s.picture_of(&p))),
+        picture: picture(store.and_then(|s| s.picture_of(&p)), painting.contains(&p.id)),
         group: String::new(),
         note: match &p.origin {
             _ if !kept.is_empty() => "files kept aside".to_string(),
@@ -1781,7 +1783,7 @@ fn plate_list(session: &Session, reads: &mut ListReads) -> fab::api::PlateList {
         file: None,
         note: String::new(),
         why: String::new(),
-        picture: picture(store.map(|s| s.demo_picture(d.key))),
+        picture: picture(store.map(|s| s.demo_picture(d.key)), painting.contains(&format!("demo:{}", d.key))),
     }).collect();
     let (on_bed, on_demo) = match (&session.plate, session.demo_key()) {
         (Some(id), _) => (Some(id.clone()), false),
@@ -1811,7 +1813,9 @@ struct HostState {
     list_reads: ListReads,
     /// The pictures being painted ([`crate::plate_paint`]), of a run of them; the plates and demos
     /// looked at for one this session (a plate's id, a demo's key after `demo:`).
-    painting: usize,
+    painting: std::collections::HashSet<String>,
+    /// Seen keys whose picture changed on disk (e.g. viewport thumbnail) while a painter was in flight.
+    paint_dirty: std::collections::HashSet<String>,
     painting_run: Option<crate::live_slice::Painting>,
     paint_seen: std::collections::HashSet<String>,
     /// Pictures whose build stopped at the memory budget beside others: each is painted again
@@ -1875,7 +1879,7 @@ impl HostState {
         // that plate's build can take long (a big field), and the list shows meanwhile; a plate
         // opened from it stops the build ([`ModelHost::recovery`]) and goes on the bed next.
         let (left, unflushed) = if persist { session.left_on_bed() } else { (None, None) };
-        Cx::post_action(HostAction::Plates(Mutex::new(Some(plate_list(&session, &mut self.list_reads)))));
+        Cx::post_action(HostAction::Plates(Mutex::new(Some(plate_list(&session, &mut self.list_reads, &self.painting)))));
         // What a first start's fold of earlier versions' plates wrote reads back from the disk's
         // cache; its flush to the disk runs off this worker, so neither the list nor the plate
         // opened from it waits on a slow disk.
@@ -1910,7 +1914,7 @@ impl HostState {
         // The plate list again before the first plate, the one on the bed marked: the app knows
         // whether anything came back.
         self.plates_seen = Some(session.plates_rev);
-        Cx::post_action(HostAction::Plates(Mutex::new(Some(plate_list(&session, &mut self.list_reads)))));
+        Cx::post_action(HostAction::Plates(Mutex::new(Some(plate_list(&session, &mut self.list_reads, &self.painting)))));
         // The empty model: the bed alone, so the view has something from the start.
         if let Ok(ev) = recovered {
             let scene = self.scenes.of(&session, &ev, self.overhangs);
@@ -1925,7 +1929,7 @@ impl HostState {
     /// Send the app the plate list when it changed.
     fn post_plates(&mut self) {
         let Some(session) = self.session.as_ref() else { return };
-        send_plates(session, &mut self.plates_seen, &mut self.list_reads);
+        send_plates(session, &mut self.plates_seen, &mut self.list_reads, &self.painting);
     }
 
     /// Paint the next pictures the list lacks, several at once: the plates first, then the
@@ -1943,10 +1947,10 @@ impl HostState {
         // The run goes on while any is painted: its end, here when none is, is a heavy job's.
         let run = self.painting_run.take();
         let at_once = (self.pool.worker_count() / 2).max(1);
-        while !self.painting_alone && self.painting < at_once {
+        while !self.painting_alone && self.painting.len() < at_once {
             // one that stopped at the memory budget beside others goes alone, once they ended
             let again = match self.paint_again.front() {
-                Some(_) if self.painting > 0 => break,
+                Some(_) if !self.painting.is_empty() => break,
                 Some(_) => self.paint_again.pop_front(),
                 None => None,
             };
@@ -1959,14 +1963,15 @@ impl HostState {
                 }
                 break;
             };
+            let seen = order.seen();
             order.alone = again.is_some();
             if !crate::plate_paint::start(&self.pool, order) {
                 break;
             }
-            self.painting += 1;
+            self.painting.insert(seen);
             self.painting_alone = again.is_some();
         }
-        if self.painting > 0 {
+        if !self.painting.is_empty() {
             self.painting_run = Some(run.unwrap_or_else(crate::live_slice::Painting::begin));
         }
     }
@@ -2069,18 +2074,29 @@ impl HostState {
             return;
         }
         if let Job::Painted(painted) = queued.0 {
-            self.painting = self.painting.saturating_sub(1);
-            if self.painting == 0 {
+            let seen = match &painted {
+                crate::plate_paint::Painted::Done { seen, .. } | crate::plate_paint::Painted::Again(seen) => seen.clone(),
+            };
+            self.painting.remove(&seen);
+            if self.painting.is_empty() {
                 self.painting_alone = false;
             }
+            let dirty = self.paint_dirty.remove(&seen);
             match painted {
-                crate::plate_paint::Painted::Done(true) => {
+                crate::plate_paint::Painted::Done { written, .. } if written || dirty => {
                     if let Some(session) = self.session.as_mut() {
                         session.plates_rev += 1;
                     }
                 }
-                crate::plate_paint::Painted::Done(false) => {}
-                crate::plate_paint::Painted::Again(key) => self.paint_again.push_back(key),
+                crate::plate_paint::Painted::Done { .. } => {}
+                crate::plate_paint::Painted::Again(key) => {
+                    if dirty {
+                        if let Some(session) = self.session.as_mut() {
+                            session.plates_rev += 1;
+                        }
+                    }
+                    self.paint_again.push_back(key);
+                }
             }
             self.post_plates();
             self.paint_next();
@@ -2341,7 +2357,7 @@ impl HostState {
     }
 
     fn process(&mut self, (job, mut running, author): Queued, ticket: Ticket) {
-        let Self { session, xr, overhangs, scenes, grows, pool, plates_seen, list_reads, docs_newest, .. } = self;
+        let Self { session, xr, overhangs, scenes, grows, pool, plates_seen, list_reads, painting, paint_dirty, docs_newest, .. } = self;
         let mut authored = session.as_mut().expect("model initialized before jobs").as_author(author);
         let mut session = &mut *authored;
         Cx::post_action(HostAction::Ready);
@@ -3046,7 +3062,13 @@ impl HostState {
                             let _ = std::fs::remove_file(fab_ai::plates::painted_content(&picture));
                             // a cache: never waits on the disk ([`fab_ai::plates::has_picture`])
                             match fab_model::project::write_unflushed(&picture, &png) {
-                                Ok(()) => session.plates_rev += 1,
+                                Ok(()) => {
+                                    let seen = format!("demo:{key}");
+                                    if painting.contains(&seen) {
+                                        paint_dirty.insert(seen);
+                                    }
+                                    session.plates_rev += 1;
+                                }
                                 Err(e) => log!("fab: the demo's picture could not be saved: {e}"),
                             }
                         }
@@ -3189,18 +3211,18 @@ impl HostState {
         // The list before the answer: what is on the bed now (a switch's plate) is the app's
         // before whoever asked acts on the answer. A click on the plate the switch left found
         // the list still naming it on the bed, and was dropped as a click on that plate.
-        send_plates(session, plates_seen, list_reads);
+        send_plates(session, plates_seen, list_reads, painting);
         Cx::post_action(HostAction::Done(Box::new(done)));
     }
 }
 
 /// Sends the app the plate list if it changed since the one sent last.
-fn send_plates(session: &Session, plates_seen: &mut Option<u64>, list_reads: &mut ListReads) {
+fn send_plates(session: &Session, plates_seen: &mut Option<u64>, list_reads: &mut ListReads, painting: &std::collections::HashSet<String>) {
     if *plates_seen == Some(session.plates_rev) {
         return;
     }
     *plates_seen = Some(session.plates_rev);
-    Cx::post_action(HostAction::Plates(Mutex::new(Some(plate_list(session, list_reads)))));
+    Cx::post_action(HostAction::Plates(Mutex::new(Some(plate_list(session, list_reads, painting)))));
 }
 
 /// The plate builds every host has queued, running or not yet taken ([`ModelHost::building`]),
@@ -3240,7 +3262,7 @@ impl ModelHost {
         let replacing = Arc::new(AtomicUsize::new(0));
         let switched_now = Arc::new(AtomicU64::new(0));
         let state = HostState { journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overhangs: false, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
-            painting: 0, painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
+            painting: Default::default(), paint_dirty: Default::default(), painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
             pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), recovery };
         let strand = Strand::with_state(&cx.task_pool(), "fab model", state);
         strand.submit(Class::Visible, Ticket::none(), |state| {
@@ -4495,7 +4517,7 @@ mod plate_list_tests {
         assert!(s.recover().is_none(), "nothing was on the bed");
         let mut reads = ListReads::default();
         let card = |list: &fab::api::PlateList| list.plates.iter().find(|c| c.name == "vase").cloned().expect("the old plate is listed");
-        let first = card(&plate_list(&s, &mut reads));
+        let first = card(&plate_list(&s, &mut reads, &std::collections::HashSet::new()));
         assert_eq!(first.note, "this Fab cannot read its file");
         assert!(first.why.contains("unknown named arg nozzle"), "{}", first.why);
         assert_eq!(met(), 0, "the fold-in's and the list's reads file no script error: the row says why");
@@ -4506,7 +4528,7 @@ mod plate_list_tests {
         std::fs::write(&file, old.replace("\n\nplace", "\n\n\nplace")).unwrap();
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
         for _ in 0..5 {
-            assert_eq!(card(&plate_list(&s, &mut reads)).why, first.why);
+            assert_eq!(card(&plate_list(&s, &mut reads, &std::collections::HashSet::new())).why, first.why);
         }
         assert_eq!(met(), 0, "the list's reads file nothing");
         // The file in this Fab's format, a new version of it: read again, it reads now.
@@ -4515,7 +4537,7 @@ mod plate_list_tests {
         std::fs::write(&file, "use mod.fab.*\n\nscript(\"vase.cad.splash\")\n\nplace(\"vase\")\n").unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
-        let again = card(&plate_list(&s, &mut reads));
+        let again = card(&plate_list(&s, &mut reads, &std::collections::HashSet::new()));
         assert!(again.why.contains("reads now"), "{}", again.why);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4553,7 +4575,7 @@ mod plate_list_tests {
         let mut s = session();
         s.switch(&a).unwrap();
         s.switch(&b).unwrap();
-        let list = plate_list(&s, &mut ListReads::default());
+        let list = plate_list(&s, &mut ListReads::default(), &std::collections::HashSet::new());
         let card = |id: &str| list.plates.iter().find(|c| c.id == id).cloned().expect("listed");
         let (changed, kept) = (card(&a), card(&b));
         assert_eq!(changed.note, "changed outside Fab");

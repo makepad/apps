@@ -21,11 +21,13 @@ fn rule_table(t: &Table) -> String {
         .map(|d| format!("{} × `{}` when `{}` is copied", d.expected, d.line, d.upstream)).collect::<Vec<_>>().join(", "));
     row("S1", "Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references.",
         format!("At least {} cut(s) per crate, {} configured caller(s) each matched once, zero surviving denied tokens", t.expect.s1_min, t.removals.len()));
+    row("O1", "Remove reviewed items and import names left unused by earlier removals.",
+        format!("{} configured orphan(s), each matched once with zero surviving uses in scope", t.orphans.len()));
     row("S2", "Remove files whose module or include edges were all removed.",
         format!("At least {} deleted files per crate", t.expect.s2_min));
     row("S3", "Preserve files matching the explicit keep patterns.",
         format!("At least {} file per pattern", t.expect.s3_each_pattern_min));
-    row("S4", "Remove tests named in the skip list for a reviewed runtime, platform or test failure.", "Each entry matches once".into());
+    row("S4", "Remove tests named in the skip list for a reviewed runtime, platform, test failure or default-off feature.", "Each entry matches once".into());
     row("M1", "Generate the local manifest from the crate and workspace manifests. Check sections and dependency mappings.",
         format!("One manifest per crate, {} dependency mappings", t.dependencies.len()));
     row("F1", "Check the crate-level prohibition on unsafe code.", "Exactly one per library".into());

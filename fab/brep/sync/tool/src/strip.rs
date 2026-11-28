@@ -4,6 +4,8 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+pub(crate) mod orphans;
+
 const ROOT: usize = usize::MAX;
 type Proof<T> = Result<T, &'static str>;
 
@@ -180,6 +182,54 @@ impl<'a> Source<'a> {
         s.strip_prefix("r#").unwrap_or(s)
     }
 
+    // Only a positive predicate, or a conjunct of all(...), is required
+    // on every build of the item. any/not/cfg_attr cannot prove a gate.
+    fn requires_cfg(&self, start: usize, end: usize, feature: Option<&str>) -> bool {
+        if self.word(start) == "all" && self.kind(start + 1) == T::OpenParen && self.after(start + 1) == end {
+            let mut child = start + 2;
+            while child < end - 1 {
+                let mut next = child;
+                while next < end - 1 && self.kind(next) != T::Comma { next = self.after(next); }
+                if self.requires_cfg(child, next, feature) { return true; }
+                child = next + 1;
+            }
+            return false;
+        }
+        match feature {
+            None => start + 1 == end && self.word(start) == "test",
+            Some(name) => start + 3 == end && self.word(start) == "feature" && self.kind(start + 1) == T::Eq
+                && crate::modules::literal(self.text(start + 2)).ok() == Some(name),
+        }
+    }
+
+    fn feature_cfg(&self, open: usize, feature: &str) -> bool {
+        let paren = open + 2;
+        self.word(open + 1) == "cfg" && self.kind(paren) == T::OpenParen && self.after(paren) == self.mate[open]
+            && self.requires_cfg(paren + 1, self.mate[paren], Some(feature))
+    }
+
+    pub(crate) fn feature_modules(&self, feature: &str) -> Vec<String> {
+        let mut modules = Vec::new();
+        for i in 0..self.toks.len() {
+            if self.kind(i) != T::Pound || self.kind(i + 1) != T::OpenBracket || !self.module_scope(i)
+                || self.in_macro(i) || !self.feature_cfg(i + 1, feature) { continue; }
+            let keyword = self.item_head(self.after_attrs(i));
+            if self.kind(keyword) == T::KwMod { modules.push(self.item_path(keyword)); }
+        }
+        modules
+    }
+
+    pub(crate) fn item_requires_feature(&self, item: &Item, feature: &str) -> bool {
+        let mut i = self.toks.partition_point(|t| (t.lo as usize) < item.span.start);
+        while i < item.keyword {
+            if self.outer_doc(i) { i += 1; continue; }
+            let Some(open) = self.attr(i) else { break; };
+            if self.feature_cfg(open, feature) { return true; }
+            i = self.after(open);
+        }
+        false
+    }
+
     // Only inspect complete attribute token trees. A nested cfg introduced
     // by cfg_attr can depend on test even if its first predicate does not.
     fn test_cfg(&self, open: usize) -> Proof<bool> {
@@ -193,13 +243,7 @@ impl<'a> Source<'a> {
             return Err("unrecognised test cfg attribute");
         }
         let close = self.mate[paren];
-        if cfg == "cfg" && self.word(first) == "test" && first + 1 == close {
-            return Ok(true);
-        }
-        if cfg == "cfg" && self.word(first) == "all" && self.kind(first + 1) == T::OpenParen
-            && self.after(first + 1) == close && self.word(first + 2) == "test"
-            && matches!(self.kind(first + 3), T::Comma | T::CloseParen)
-        {
+        if cfg == "cfg" && self.requires_cfg(first, close, None) {
             return Ok(true);
         }
         if self.word(first) == "not" && self.kind(first + 1) == T::OpenParen
@@ -728,7 +772,7 @@ impl<'a> Source<'a> {
         let mut local = keyword + 1;
         if self.kind(keyword) == T::KwUse {
             while self.kind(local + 1) == T::PathSep && self.path_name(local + 2) { local += 2; }
-        } else if self.word(keyword) == "macro_rules" {
+        } else if self.word(keyword) == "macro_rules" || self.kind(keyword) == T::KwStatic && self.kind(local) == T::KwMut {
             local += 1;
         } else if let Some(end) = self.path_end(keyword).filter(|&end| self.kind(end) == T::Not) {
             local = end - 1;
@@ -997,6 +1041,72 @@ macro_rules! value { () => { serde_json::Value } }\nmake_table!(flate2::Read);".
         result.apply_to(&mut tree, &Default::default()).unwrap();
         assert_eq!(tree["sample/src/lib.rs"], b"#[cfg(test)] mod outer {   }");
         assert!(!tree.contains_key("sample/src/outer/helpers.rs"));
+    }
+
+    #[test]
+    fn orphans_go_only_when_unused_test_code() {
+        use crate::table::Orphan;
+        // The macro defines the variant in m while keeping its declaration token
+        // outside m. The kept path is the only reference under test.
+        let lib = r#"macro_rules! define_kind { () => { enum Kind { helper } }; }
+#[cfg(test)]
+mod m {
+    define_kind!();
+    /// Docs travel with the helper.
+    fn helper() {}
+    const C: bool = true;
+    use a::{b, c};
+    mod empty { use super::*; }
+    mod child;
+    #[test] fn gone() { serde_json::read(); helper(); }
+    fn keep() { c(); let _ = Kind::helper; log!("helper C b"); }
+}
+mod sibling { fn helper() {} }
+#[cfg(test)]
+use x::Y;
+const PRIVATE: usize = 0;
+"#;
+        let (mut table, mut tree) = sample(lib);
+        tree.insert("sample/src/m/child.rs".into(), b"// helper".to_vec());
+        let entry = |item: &str, name: Option<&str>, production| Orphan {
+            upstream: "sample".into(), item: item.into(), name: name.map(String::from), production,
+        };
+        table.orphans = vec![entry("m::helper", None, false), entry("m::C", None, false),
+            entry("m::a", Some("b"), false), entry("m::empty::super", Some("*"), false),
+            entry("Y", Some("Y"), false), entry("PRIVATE", None, true)];
+        let mut prepared = prepare(&tree, &table, &[]).unwrap();
+        let mut kept = tree.clone();
+        prepared.apply_to(&mut kept, &Default::default()).unwrap();
+        let expected = lib.replace("/// Docs travel with the helper.\n    fn helper() {}", "")
+            .replace("const C: bool = true;", "").replace("use a::{b, c};", "use a::{c};")
+            .replace("use super::*;", "").replace("#[cfg(test)]\nuse x::Y;", "")
+            .replace("const PRIVATE: usize = 0;", "")
+            .replace("#[test] fn gone() { serde_json::read(); helper(); }", "");
+        assert_eq!(std::str::from_utf8(&kept["sample/src/lib.rs"]).unwrap(), expected);
+        let o1 = prepared.outcomes.iter().find(|o| o.rule == "O1").unwrap();
+        assert_eq!(o1.count, 6);
+        assert_eq!(o1.files, ["sample/src/lib.rs"]);
+        for (from, to, item, why) in [
+            ("c();", "helper();", "m::helper", "stale"),
+            ("c();", "self::helper();", "m::helper", "stale"),
+            ("c();", "crate::m::helper();", "m::helper", "stale"),
+            ("c();", "child::helper();", "m::helper", "stale"),
+            ("mod sibling {", "mod sibling { mod Kind {}", "m::helper", "stale"),
+            ("mod child;", "mod child { fn f() { log!(helper); } }", "m::helper", "stale"),
+            ("use super::*;", "use super::*; fn kept() {}", "m::empty::super", "stale"),
+            ("#[cfg(test)]\nuse x", "use x", "Y", "production"),
+            ("const PRIVATE", "pub(crate) const PRIVATE", "PRIVATE", "private"),
+            ("const PRIVATE", "const OTHER", "PRIVATE", "found 0"),
+            ("b, c", "b, b, c", "m::a", "found 2"),
+        ] {
+            tree.insert("sample/src/lib.rs".into(), lib.replace(from, to).into_bytes());
+            let error = prepare(&tree, &table, &[]).err().unwrap();
+            assert!(error.contains(item) && error.contains(why), "{error}");
+        }
+        tree.insert("sample/src/lib.rs".into(), lib.as_bytes().to_vec());
+        tree.insert("sample/src/m/child.rs".into(), b"fn f() { super::helper(); }".to_vec());
+        let error = prepare(&tree, &table, &[]).err().unwrap();
+        assert!(error.contains("m::helper") && error.contains("stale") && error.contains("child.rs:1"), "{error}");
     }
 
     #[test]

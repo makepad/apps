@@ -44,6 +44,13 @@ pub struct NamedRemoval {
     pub expected: usize,
 }
 
+pub struct Orphan {
+    pub upstream: String,
+    pub item: String,
+    pub name: Option<String>,
+    pub production: bool,
+}
+
 pub struct DropModule {
     pub upstream: String,
     pub file: String,
@@ -108,6 +115,7 @@ pub struct Table {
     pub crates: Vec<CrateSpec>,
     pub dependencies: BTreeMap<String, DepMap>,
     pub removals: Vec<NamedRemoval>,
+    pub orphans: Vec<Orphan>,
     pub drops: Vec<DropModule>,
     pub deny: Deny,
     pub expect: Expected,
@@ -136,6 +144,7 @@ impl Table {
         let mut crates = Vec::new();
         let mut dependencies = BTreeMap::new();
         let mut removals = Vec::new();
+        let mut orphans = Vec::new();
         let mut drops = Vec::new();
         let mut upstreams = BTreeSet::new();
         let mut destinations = BTreeSet::new();
@@ -232,6 +241,19 @@ impl Table {
                     }
                     removals.push(rule);
                 }
+                ("orphan", true) => {
+                    let upstream = row.string("upstream")?;
+                    let item = row.string("item")?;
+                    let name = if row.fields.contains_key("name") { Some(row.string("name")?) } else { None };
+                    let production = row.fields.contains_key("scope");
+                    if production && row.string("scope")? != "production" {
+                        return Err(format!("{at}: O1 {item}: unknown scope"));
+                    }
+                    if row.count("expected")? != 1 || row.string("reason")?.trim().is_empty() {
+                        return Err(format!("{at}: O1 {item}: expected = 1 and a reason required"));
+                    }
+                    orphans.push(Orphan { upstream, item, name, production });
+                }
                 ("drop_module", true) => drops.push(DropModule {
                     upstream: row.string("upstream")?, file: row.string("file")?,
                     line: row.string("line")?, expected: row.count("expected")?,
@@ -248,7 +270,10 @@ impl Table {
                 if !dependencies.contains_key(name) { return Err(format!("{path}:1: {}: no dependency map for {name}", spec.upstream)); }
             }
         }
-        Ok(Self { attribution_section, inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, removals,
+        for rule in &orphans {
+            if !upstreams.contains(&rule.upstream) { return Err(format!("{path}: O1 {}: unknown crate {}", rule.item, rule.upstream)); }
+        }
+        Ok(Self { attribution_section, inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, removals, orphans,
             expect: expect.ok_or_else(|| missing("expect"))?, deny: deny.ok_or_else(|| missing("deny"))?,
             build: build.ok_or_else(|| missing("build"))? })
     }

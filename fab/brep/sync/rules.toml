@@ -380,3 +380,77 @@ item = "error::phrase_sites::tests::the_scan_counts_sites_not_patterns_or_wrappe
 uses = "error::phrase_sites::tests::lines"
 reason = "Uses removed error::phrase_sites::tests::lines"
 expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "error::phrase_sites::tests::super"
+name = "*"
+reason = "Only used by the removed phrase_sites::tests scan helpers and tests, including the_phrase_cause_sites_only_shrink."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "error::stage_sites::tests::super"
+name = "*"
+reason = "Only used by the removed test error::stage_sites::tests::the_unreviewed_stage_failure_sites_only_shrink."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "topology::vertexuse::ObjectKey"
+name = "ObjectKey"
+reason = "Only used by notify_clears_gaps in the skipped topology::vertexuse::tests module."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "topology::vertexuse::Topology"
+name = "Topology"
+reason = "Only used by notify_clears_gaps in the skipped topology::vertexuse::tests module."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "offset::draft::tests::convert"
+name = "draft_rebuild"
+reason = "Only used by the removed test offset::draft::tests::a_draft_goes_through_its_record_and_certifies_again (serde_json)."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "error::phrase_sites::PINS"
+scope = "production"
+reason = "Only read by the removed test error::phrase_sites::tests::the_phrase_cause_sites_only_shrink."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "error::stage_sites::PINS"
+scope = "production"
+reason = "Only read by the removed test error::stage_sites::tests::the_unreviewed_stage_failure_sites_only_shrink."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "blend::fillet_exact::rational::tests::quadric_support"
+reason = "Only called by the removed test blend::fillet_exact::rational::tests::nodal_sphere_and_cone_rounds_keep_zero_bound_definitions (serde_json)."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "blend::fillet_exact::rational::tests::Sphere"
+name = "Sphere"
+reason = "Only used by the orphan blend::fillet_exact::rational::tests::quadric_support."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "nurbs::crv_offset::tests::wavy"
+reason = "Only called by the removed test nurbs::crv_offset::tests::many_segments_at_a_tight_tolerance_are_offset (ignored)."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "offset::offset_executive::p2::tests::block_with_vertical_rounds"
+reason = "Only called by the removed test offset::offset_executive::p2::tests::issue_397_inset_rounds_thinner_than_wall_collapse (ignored)."
+expected = 1

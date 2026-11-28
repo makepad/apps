@@ -44,11 +44,26 @@ Filesystem access also appears in I2. Any other production occurrence stops the 
 When a kept item names a removed test helper, record that caller in a `[[remove]]` entry with
 its qualified name, reason and expected count of one. Run again to find any further callers.
 
+When a removal leaves a helper or import unused, record it in an `[[orphan]]` entry, and
+name the removed caller in its reason. A `use` item is named by its path up to its leaf or
+its group, plus the imported `name`. For example, `tests::convert` with `name =
+"draft_rebuild"` stands for `use a::convert::{draft_rebuild, ..}`, and `tests::super` with
+`name = "*"` stands for `use super::*`. O1 then looks for a surviving identifier of that
+name wherever a reference could still resolve:
+- for a private item or a plain `use`, its module and the modules under it;
+- for a `pub(super)` item, its parent module and the modules under it;
+- for any other `pub` form, the whole crate.
+
+A glob needs its module to be empty after the cuts. A private item outside test code needs
+`scope = "production"`; a public one is never an orphan.
+
 Each line of `sync/skip.txt` names the upstream crate, qualified item, kind and reason.
 Use `module` for a whole test module and name its import or helper, source line and denied token.
 Use `slow` with the measured time and profile, `rustc` with the implicated shim or patch,
 `platform` with the affected OS or architecture, or `relax-bug` with the pin for a JIT-only
-failure. These four kinds and `#[ignore]` each remove one test. Every skip entry must match
+failure. For `feature`, start the reason with the Cargo feature name. The test or an
+enclosing module must require it through `cfg`, and the generated manifest must leave
+it off by default. These test skips and `#[ignore]` each remove one test. Every skip entry must match
 once. Each named caller removal in `rules.toml` must also give the removed test or helper
 path in `uses`. A stale entry stops the sync. An upstream rustc failure on the unpatched
 source calls for another pin.
@@ -157,9 +172,10 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 | B1 | Check the build script, its inputs and its generated include. | One consumer of `upstream_fixes.rs` and the reviewed script hash `03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949` |
 | D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied |
 | S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | At least 1 cut(s) per crate, 42 configured caller(s) each matched once, zero surviving denied tokens |
+| O1 | Remove reviewed items and import names left unused by earlier removals. | 11 configured orphan(s), each matched once with zero surviving uses in scope |
 | S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
 | S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
-| S4 | Remove tests named in the skip list for a reviewed runtime, platform or test failure. | Each entry matches once |
+| S4 | Remove tests named in the skip list for a reviewed runtime, platform, test failure or default-off feature. | Each entry matches once |
 | M1 | Generate the local manifest from the crate and workspace manifests. Check sections and dependency mappings. | One manifest per crate, 4 dependency mappings |
 | F1 | Check the crate-level prohibition on unsafe code. | Exactly one per library |
 | I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 14 reviewed kinds |

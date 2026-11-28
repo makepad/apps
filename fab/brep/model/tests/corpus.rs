@@ -523,10 +523,11 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
             const VERTICES: usize = 2 * 3 * 8;
             const EDGES: usize = 2 * (3 + 2) * 8;
             const FACES: usize = 2 * (8 + 8 + 1) + 1; // walls, fillets and roof per skin, plus the rim
-            const FACE_KINDS: [(&str, usize); 4] = [
+            // A cylinder is a cone of the kernel's: the quarter-arc walls are exact cylinders,
+            // and so is their inward offset.
+            const FACE_KINDS: [(&str, usize); 3] = [
                 ("plane", 2 * (4 + 1) + 1), // four flat walls and a roof per skin, plus the annular rim
-                ("extrusion", 2 * 4),       // the four quarter-arc walls on each skin
-                ("cone", 2 * 4),            // cylindrical fillets along the four straight top edges
+                ("cone", 2 * (4 + 4)),      // per skin: the four quarter-arc walls, and the fillets along the four straight top edges
                 ("revolution", 2 * 4),      // a circular fillet revolved around each corner
             ];
 
@@ -617,13 +618,14 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 let corner_area = (PI / 2.0) * inner_radius * STRAIGHT_HEIGHT;
                 for sx in [-1.0, 1.0] {
                     for sz in [-1.0, 1.0] {
-                        // The two arc centroids lie on this corner's bisector. The smaller
-                        // radius puts the inner centroid closer to the square of corner centres.
-                        let mut arcs: Vec<_> = faces.iter().filter(|f| f.kind == "extrusion"
+                        // The two arc walls' centroids lie on this corner's bisector, past the
+                        // square of corner centres on both axes (a straight top fillet's is
+                        // inside it on one). The smaller radius puts the inner centroid closer.
+                        let mut arcs: Vec<_> = faces.iter().filter(|f| f.kind == "cone"
                             && sx * f.centroid[0] > RUN / 2.0 && sz * f.centroid[2] > RUN / 2.0).collect();
                         arcs.sort_by(|a, b| a.centroid[0].abs().total_cmp(&b.centroid[0].abs()));
                         let [inner, outer] = arcs.as_slice() else {
-                            panic!("{wall} mm wall, corner ({sx}, {sz}) needs two extrusions, found {}", arcs.len());
+                            panic!("{wall} mm wall, corner ({sx}, {sz}) needs two arc walls, found {}", arcs.len());
                         };
                         assert!((inner.area - corner_area).abs() <= 1e-6 * corner_area,
                             "{wall} mm wall, inner corner ({sx}, {sz}) area {} mm², expected {corner_area}", inner.area);

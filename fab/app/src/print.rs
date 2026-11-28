@@ -112,7 +112,7 @@ impl PrintOutcome {
 #[derive(Debug)]
 pub enum PrintEvent {
     CalibrationResolved { seq: u64, effective: Arc<EffectiveCalibration> },
-    CalibrationWritten { write_id: u64, outcome: CalWriteOutcome },
+    CalibrationWritten { outcome: CalWriteOutcome },
     Checked { id: u64, report: Arc<fab_printability::Report>, error: Option<String> },
     /// Configurations and original layouts for the printer and reset menus.
     PrinterConfigs { names: Vec<String>, presets: Vec<VirtualPrinter>, loadouts: LoadoutFiles },
@@ -421,7 +421,6 @@ pub struct Printing {
     calibration_slots: Vec<String>,
     calibration_seq: u64,
     calibration_resolved: u64,
-    calibration_write_seq: u64,
     calibration: Arc<EffectiveCalibration>,
     machine: Result<Arc<Machine>, MachineError>,
     /// The colour mapping used to resolve the Print editor's current materials.
@@ -549,7 +548,6 @@ impl Default for Printing {
             calibration_slots: Vec::new(),
             calibration_seq: 0,
             calibration_resolved: 0,
-            calibration_write_seq: 0,
             calibration: Arc::default(),
             machine: CheckSetup::fab_defaults().machine_typed().map(Arc::new),
             mapping: None,
@@ -657,7 +655,6 @@ struct CalResolveRequest {
 #[derive(Clone, Debug)]
 pub enum CalWrite {
     Save {
-        write_id: u64,
         owner: Option<CalibrationOwner>,
         preset: String,
         filament: String,
@@ -666,7 +663,6 @@ pub enum CalWrite {
         today: String,
     },
     Clear {
-        write_id: u64,
         owner: Option<CalibrationOwner>,
         preset: String,
         filament: String,
@@ -687,7 +683,6 @@ pub enum CalWriteOutcome {
     Cleared {
         owner: Option<CalibrationOwner>,
         preset: String,
-        filament: String,
         step: fab_calibrate::Step,
         has_preset_fallback: bool,
     },
@@ -698,7 +693,7 @@ pub enum CalWriteOutcome {
 fn run_calibration_work(dir: &Path, writes: Vec<CalWrite>, resolve: Option<CalResolveRequest>, mut post: impl FnMut(PrintEvent)) {
     use fab_calibrate::Results;
     for write in writes {
-        let (write_id, owner, preset, filament) = write.destination();
+        let (owner, preset, filament) = write.destination();
         let mut r = match owner {
             Some(owner) => Results::load_owner_in(dir, &owner.id, filament),
             None => Results::load_in(dir, preset, filament),
@@ -716,11 +711,11 @@ fn run_calibration_work(dir: &Path, writes: Vec<CalWrite>, resolve: Option<CalRe
                         let fallback = Results::load_in(dir, preset, filament);
                         fab_calibrate::results::step_names(*step).iter().any(|name| fallback.get(name).is_some())
                     };
-                    CalWriteOutcome::Cleared { owner: owner.clone(), preset: preset.into(), filament: filament.into(), step: *step, has_preset_fallback }
+                    CalWriteOutcome::Cleared { owner: owner.clone(), preset: preset.into(), step: *step, has_preset_fallback }
                 })
             }
         };
-        post(PrintEvent::CalibrationWritten { write_id, outcome: result.unwrap_or_else(CalWriteOutcome::Failed) });
+        post(PrintEvent::CalibrationWritten { outcome: result.unwrap_or_else(CalWriteOutcome::Failed) });
     }
     if let Some(request) = resolve {
         let effective = Arc::new(EffectiveCalibration::resolve_in(dir, &request.key));
@@ -729,15 +724,15 @@ fn run_calibration_work(dir: &Path, writes: Vec<CalWrite>, resolve: Option<CalRe
 }
 
 impl CalWrite {
-    fn destination(&self) -> (u64, &Option<CalibrationOwner>, &str, &str) {
+    fn destination(&self) -> (&Option<CalibrationOwner>, &str, &str) {
         match self {
-            Self::Save { write_id, owner, preset, filament, .. } | Self::Clear { write_id, owner, preset, filament, .. } => (*write_id, owner, preset, filament),
+            Self::Save { owner, preset, filament, .. } | Self::Clear { owner, preset, filament, .. } => (owner, preset, filament),
         }
     }
 }
 
 fn write_affects_key(write: &CalWrite, key: &CalibrationKey) -> bool {
-    let (_, owner, preset, filament) = write.destination();
+    let (owner, preset, filament) = write.destination();
     key.filaments.iter().any(|f| f == filament) && match owner {
         Some(owner) => key.owner.as_ref() == Some(owner),
         None => key.preset == preset,
@@ -1629,10 +1624,6 @@ impl CheckSetup {
         self.calibration.mech_measured(&self.settings)
     }
 
-    pub fn calibration(&self) -> &Arc<EffectiveCalibration> {
-        &self.calibration
-    }
-
     pub fn calibration_owner(&self) -> Option<&CalibrationOwner> {
         self.calibration.owner.as_ref()
     }
@@ -2097,8 +2088,7 @@ impl Printing {
         true
     }
 
-    fn queue_calibration_write(&mut self, state: &mut PrintState, write: CalWrite) -> u64 {
-        let id = write.destination().0;
+    fn queue_calibration_write(&mut self, state: &mut PrintState, write: CalWrite) {
         let affects = write_affects_key(&write, &self.calibration_key);
         if let Some(worker) = &self.profiles_worker {
             if affects { self.calibration_seq += 1; }
@@ -2110,21 +2100,18 @@ impl Printing {
             });
             self.sync_calibration_pending(state);
         }
-        id
     }
 
     pub fn save_calibration(&mut self, state: &mut PrintState, owner: Option<CalibrationOwner>, preset: String, filament: String,
-        coupon: Arc<fab_calibrate::Coupon>, answer: fab_calibrate::Answer, today: String) -> u64 {
+        coupon: Arc<fab_calibrate::Coupon>, answer: fab_calibrate::Answer, today: String) {
         self.sync_calibration(state);
-        self.calibration_write_seq += 1;
-        self.queue_calibration_write(state, CalWrite::Save { write_id: self.calibration_write_seq, owner, preset, filament, coupon, answer, today })
+        self.queue_calibration_write(state, CalWrite::Save { owner, preset, filament, coupon, answer, today })
     }
 
-    pub fn clear_calibration(&mut self, state: &mut PrintState, step: fab_calibrate::Step) -> u64 {
+    pub fn clear_calibration(&mut self, state: &mut PrintState, step: fab_calibrate::Step) {
         self.sync_calibration(state);
-        self.calibration_write_seq += 1;
         let (preset, filament) = self.check_setup(state).calibration_names();
-        self.queue_calibration_write(state, CalWrite::Clear { write_id: self.calibration_write_seq, owner: self.calibration_key.owner.clone(), preset, filament, step })
+        self.queue_calibration_write(state, CalWrite::Clear { owner: self.calibration_key.owner.clone(), preset, filament, step })
     }
 
     pub fn check_setup(&self, state: &PrintState) -> CheckSetup {
@@ -7366,18 +7353,19 @@ mod tests {
         let mut state = PrintState { settings: test_calibration_setup().settings, ..Default::default() };
         state.links.picked = PrinterChoice::Real("P".into());
         let preset = state.settings.machine.clone();
-        let mut ids = Vec::new();
+        let mut steps = Vec::new();
         for (step, n) in [(Step::Clearance, 5), (Step::Flow, 1)] {
             let cs = CouponSetup { flow_ratio: 0.91 / 0.90, ..Default::default() };
             let coupon = Arc::new(fab_calibrate::make(step, &cs).unwrap());
-            ids.push(printing.save_calibration(&mut state, Some(owner("P")), preset.clone(), "PLA".into(), coupon, Answer::Number(n), "2026-01-01".into()));
+            printing.save_calibration(&mut state, Some(owner("P")), preset.clone(), "PLA".into(), coupon, Answer::Number(n), "2026-01-01".into());
+            steps.push(step);
         }
         assert!(wakes.try_recv().is_ok(), "batched writes wake the worker");
         let events = drain_cal(&printing, &dir);
         let saved: Vec<_> = events.iter().filter_map(|e| match e {
-            PrintEvent::CalibrationWritten { write_id, outcome: CalWriteOutcome::Saved { .. } } => Some(*write_id), _ => None
+            PrintEvent::CalibrationWritten { outcome: CalWriteOutcome::Saved { step, .. } } => Some(*step), _ => None
         }).collect();
-        assert_eq!(saved, ids, "every write is acknowledged in FIFO order");
+        assert_eq!(saved, steps, "every write is acknowledged once, in FIFO order");
         let stale = events.last().unwrap();
         printing.event(&mut state, stale);
         let r = printing.effective_calibration().for_filament("PLA").unwrap();
@@ -7445,7 +7433,7 @@ mod tests {
         assert!(!Results::owner_path_in(&dir, "printer:Q", &filament).exists(), "the active printer gets no write");
         assert!(!Results::path_in(&dir, &preset, &filament).exists(), "a captured printer's result leaves the preset alone");
         assert_eq!((after.id(), printing.calibration_seq), (before.id(), seq), "Q keeps its settled key and resolution");
-        assert!(state.can_send() && Arc::ptr_eq(before.calibration(), after.calibration()), "Q stays ready on the same calibration");
+        assert!(state.can_send() && Arc::ptr_eq(&before.calibration, &after.calibration), "Q stays ready on the same calibration");
         assert!(state.calibrate.status.contains("Saved to P"), "the completion identifies the saved coupon's printer: {}", state.calibrate.status);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -7789,8 +7777,8 @@ object(pa, name: "Probe")
                         CalWriteOutcome::Saved { owner, preset, filament, step, values } => {
                             assert!(!preset.is_empty() && !filament.is_empty() && !values.is_empty(), "saved {} under {:?} / {preset} / {filament}", step.title(), owner);
                         }
-                        CalWriteOutcome::Cleared { owner, preset, filament, step, has_preset_fallback } => {
-                            assert!(!preset.is_empty() && !filament.is_empty() && (owner.is_some() || !has_preset_fallback), "cleared {} from the captured target", step.title());
+                        CalWriteOutcome::Cleared { owner, preset, step, has_preset_fallback } => {
+                            assert!(!preset.is_empty() && (owner.is_some() || !has_preset_fallback), "cleared {} from the captured target", step.title());
                         }
                         CalWriteOutcome::Failed(error) => panic!("calibration write failed: {error}"),
                     }
@@ -8149,7 +8137,7 @@ object(pa, name: "Probe")
             assert_eq!(current.calibration_owner(), Some(&owner("P")), "Phase 4: the target owns the calibration");
             assert_eq!(app.state.print.calibrate.owner_id.as_deref(), Some("printer:P"), "Phase 4: the calibration panel stays on the target");
             assert_eq!(current.id(), original.id(), "Phase 4: showing another printer preserves the settled setup");
-            assert!(Arc::ptr_eq(current.calibration(), original.calibration()), "Phase 4: the immutable snapshot is retained");
+            assert!(Arc::ptr_eq(&current.calibration, &original.calibration), "Phase 4: the immutable snapshot is retained");
         }
         let start = f.card();
         let id = f.app.printing.check_setup(&f.app.state.print).id();

@@ -211,7 +211,7 @@ impl Calibrate {
                 let values = values.iter().map(|(k, v)| format!("{k} {v:.3}")).collect::<Vec<_>>().join(", ");
                 saved_status(step.feeds(), &values, different.then_some((label, filament)))
             }
-            CalWriteOutcome::Cleared { owner, preset, step, has_preset_fallback, .. } =>
+            CalWriteOutcome::Cleared { owner, preset, step, has_preset_fallback } =>
                 cleared_status(owner.as_ref().map(|o| o.title.as_str()), preset, step.title(), *has_preset_fallback),
             CalWriteOutcome::Failed(error) => format!("Could not save: {error}"),
         };
@@ -259,7 +259,7 @@ mod tests {
             assert!(!flow.can_clear, "a cleared owner measurement cannot be cleared again");
             assert_eq!(flow.summary, if fallback { "flow 0.980 (from Sim 0.4)" } else { "" }, "clearing reveals the fallback or the default");
             panel.written(&mut state, &CalWriteOutcome::Cleared {
-                owner: Some(p.clone()), preset: preset.into(), filament: filament.into(), step: Step::Flow, has_preset_fallback: fallback,
+                owner: Some(p.clone()), preset: preset.into(), step: Step::Flow, has_preset_fallback: fallback,
             }, Some(&p), preset, filament);
             assert_eq!(state.status, status);
         }

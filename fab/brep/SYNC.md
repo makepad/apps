@@ -179,7 +179,7 @@ impls). Sixteen commits of ours changed it after that. Their fates at pin `88c4e
 | 471b4360e2 | a shell closes where a round runs tangent onto its open face | patch 0003 `shell-tangent-open-face-bridge`: its guard fails without it |
 | eb4b44171a | offsets round a smooth vertex related, not intersected (WR-572) | retired: no Fab guard fails without it |
 | aec0583963 | an exact offset of a right extrusion's line or arc generator (WR-573) | retired: with `linear_sweep_arc_is_cylinder`, an extruded arc is an exact cylinder whose offset is exact |
-| 527d5981ad | a boolean's face surface caches kept across its solves (WR-574, performance) | not carried: it waits for a same-box A/B that shows a win |
+| 527d5981ad | a boolean's face surface caches kept across its solves (WR-574, performance) | retired: at the pin, face cache builds take 6.9% of a shelled rounded box's Boolean time (native, one bench box), and the builds that repeat take 3.5%, which is 1.9% of the part's evaluation. That is under the 10% the patch must win to be carried. Keeping caches safely would also mean auditing at every sync what the cache builders read: since 1.0.1 that grew by the blend net tolerance and three trim-raise modes, and a tree build can now make a UV trim on the B-rep |
 
 db12878e8b then moved the copy into this repository, beside Fab, and the sync replaced it.
 

@@ -3,7 +3,7 @@ use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
 
 pub const PROPOSE: ActionDef = ActionDef {
     name: "elec.step.propose", label: "Propose a step", group: "Steps",
-    help: "Propose a stage's documents together. It appears in the person's Review strip and is checked on the pool. The reply comes when the check finishes. A refusal gives its reason. Only the person can accept it.",
+    help: "Propose a stage's documents together. It appears in the person's Review strip and is checked on the pool. The reply comes when the check finishes. A refusal gives its reason. Only the person can accept it. Each \"replace\" edit takes the whole file text.",
     returns: "id: int
 shown: int  the verified revision shown for review
 state: text  ready

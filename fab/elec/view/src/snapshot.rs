@@ -530,6 +530,8 @@ pub struct ElecLive {
     /// requirements document. The same Arc until a judged input changes.
     pub requirements: Option<Arc<ReqShown>>,
     pub bom: Option<Arc<crate::bom::Shown>>,
+    pub imported_catalog: Arc<Vec<fab_elec_lang::CatalogEntry>>,
+    pub price_book: Option<Arc<fab_elec_bom::prices::Library>>,
 }
 
 /// The project's requirements as the Requirements editor and the bar's chip show them
@@ -557,7 +559,7 @@ pub enum ElecPanel {
 
 impl ElecLive {
     pub fn new(snap: Arc<DesignSnapshot>) -> ElecLive {
-        ElecLive { snap, ended_proposals: None, proposals_reloading: false, previewing: None, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None, bom: None }
+        ElecLive { snap, ended_proposals: None, proposals_reloading: false, previewing: None, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None, bom: None, imported_catalog: Arc::default(), price_book: None }
     }
 
     fn preview_in<'a>(&self, snap: &'a DesignSnapshot, chosen: Option<ProposalId>) -> Option<&'a Arc<ProposalView>> {

@@ -55,7 +55,7 @@ use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, StitchPress};
 use fab_elec_view::req_list::{AddRefused, ReqAction, ReqDraft, ReqForm};
-use crate::req_draft::{Draft, StageSpec, ARCH_STAGE, REQ_STAGE};
+use crate::req_draft::{Draft, StageSpec, ARCH_STAGE, PARTS_STAGE, REQ_STAGE};
 use fab_elec_view::snapshot::ReqSummary;
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -803,6 +803,10 @@ pub struct ElecHost {
     bom_group: bool,
     bom_quantity: i64,
     price_book: Option<Result<Arc<PriceBook>, String>>,
+    library_pinned: Vec<(String, String)>,
+    imported_catalog: Arc<Vec<fab_elec_lang::CatalogEntry>>,
+    import_scan: Option<TaskHandle<Arc<Vec<fab_elec_lang::CatalogEntry>>>>,
+    imports_dirty: bool,
     price_jobs: VecDeque<(Delivery, LibraryJob)>,
     price_running: Option<(Delivery, TaskHandle<()>)>,
     price_rx: ToUIReceiver<Result<LibraryOutput, String>>,
@@ -1556,6 +1560,8 @@ impl ElecHost {
             case_seen: 0,
             case_task: None,
             bom_task: None, bom_rx: Default::default(), bom_design: None, bom_group: true, bom_quantity: 10,
+            library_pinned: fab::view_prefs::load_library().0,
+            imported_catalog: Arc::default(), import_scan: None, imports_dirty: true,
             price_book: None, price_jobs: [(None, LibraryJob::Load)].into(), price_running: None,
             price_rx: Default::default(), price_proposals: Default::default(), price_review_changed: false,
             rates: None, rates_task: None, rates_rx: Default::default(),
@@ -1621,6 +1627,8 @@ impl ElecHost {
     /// and preview, and `old` (the commands the old engine did not take and the snapshots retired
     /// for it) are dropped there, off the UI thread.
     fn load(&mut self, cx: &mut Cx, docs: Arc<fab_model::Docs>, assets: Arc<fab_model::ElecAssets>, old: Option<Inbox>) {
+        self.imports_dirty = true;
+        self.pump_imports(cx);
         self.versions = VecDeque::from([Version { docs: Arc::new(electronics(&docs)), assets: assets.keys().cloned().collect() }]);
         self.written_away.clear();
         self.outside = None;
@@ -2323,6 +2331,16 @@ impl ElecHost {
                 Some(fab_elec_view::explorer::tools::StripAction::DraftArchitecture))) {
                 self.request_draft(&ARCH_STAGE);
             }
+            use fab_elec_view::library::LibraryAction;
+            for action in actions.iter().filter_map(|a| a.downcast_ref::<LibraryAction>()) {
+                match action {
+                    LibraryAction::ChooseParts => self.request_draft(&PARTS_STAGE),
+                    LibraryAction::Remember { pinned, .. } => {
+                        self.library_pinned = pinned.iter().map(|key| (key.lib.clone(), key.name.clone())).collect();
+                    }
+                    LibraryAction::Arm(_) | LibraryAction::Place { .. } => {}
+                }
+            }
             for action in actions.iter().filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ReqAction>()) {
                 match action {
                     ReqAction::Slicer => cx.action(fab::ui::shell::ShowPanel(fab::ui::editors::Editor::Slicer)),
@@ -2409,6 +2427,7 @@ impl ElecHost {
                 self.firmware.radio_cancel();
             }
         }
+        self.pump_imports(cx);
         if !self.typing.is_empty() && self.settled && self.outside.is_none() {
             for text in std::mem::take(&mut self.typing) {
                 let _ = self.driver.act(text);
@@ -2635,6 +2654,17 @@ impl ElecHost {
                 self.judge_requirements(cx, &snap);
                 #[cfg(debug_assertions)]
                 self.check_row_owners(cx);
+            }
+        }
+        if cx.has_global::<ElecLive>() {
+            let live = cx.get_global::<ElecLive>();
+            let book = self.price_book.as_ref().and_then(|result| result.as_ref().ok());
+            if !Arc::ptr_eq(&live.imported_catalog, &self.imported_catalog)
+                || live.price_book.as_ref().map(Arc::as_ptr) != book.map(Arc::as_ptr)
+            {
+                live.imported_catalog = self.imported_catalog.clone();
+                live.price_book = book.cloned();
+                cx.redraw_all();
             }
         }
         // The committed design, as elec.bom.read reads: a drag's previews would rebuild the sheet
@@ -3563,6 +3593,26 @@ impl ElecHost {
                     use fab_elec_host::req_actions::{app_facts, req_list};
                     let docs = snap.docs.clone().unwrap_or_default();
                     req_list(&docs, &app_facts(&snap, &app), &held.args).map_err(|diag| diag.message)
+                });
+                continue;
+            }
+            if next.name == fab_elec_host::sheet_actions::PARTS_SHORTLIST.name {
+                if self.imports_dirty || self.import_scan.is_some() || self.price_book.is_none() { return; }
+                let held = self.held_calls.pop_front().expect("a front call");
+                let design = snap.design.clone();
+                let catalog = snap.catalog.clone();
+                let imported = self.imported_catalog.clone();
+                let pinned = self.library_pinned.clone();
+                let book = self.price_book.as_ref().and_then(|result| result.as_ref().ok()).cloned();
+                self.pool_read(cx, held.call, move || {
+                    let used_parts = design.units.iter().flat_map(|u| &u.circuit.comps).map(|c| c.part.name.clone()).collect();
+                    let imported_ids = imported.iter().map(|entry| entry.name.clone()).collect();
+                    let ctx = fab_elec_bom::shortlist::ShortlistContext { pinned: &pinned, used_parts: &used_parts, imported_ids: &imported_ids };
+                    let empty_prices = Default::default();
+                    let prices = book.as_ref().map_or(&empty_prices, |book| &book.prices);
+                    let empty_catalog = fab_elec_lang::Catalog { entries: Vec::new() };
+                    fab_elec_host::sheet_actions::parts_shortlist(&design, catalog.as_deref().unwrap_or(&empty_catalog),
+                        &imported, &ctx, prices, &held.args).map_err(|diag| diag.message)
                 });
                 continue;
             }
@@ -4829,8 +4879,40 @@ impl ElecHost {
         self.sim.as_mut().filter(|_| self.resume_after_failure.is_none())
     }
 
+    /// Keep one scan in flight. An import that lands during the scan requests another pass.
+    fn pump_imports(&mut self, cx: &mut Cx) {
+        if let Some(result) = self.import_scan.as_mut().and_then(TaskHandle::try_take) {
+            self.import_scan = None;
+            match result {
+                Ok(entries) => self.imported_catalog = entries,
+                Err(e) => log!("electronics: could not scan the local parts library: {e:?}"),
+            }
+        }
+        if !self.imports_dirty || self.import_scan.is_some() { return; }
+        self.imports_dirty = false;
+        let Some(root) = crate::part_models::library() else { return };
+        match cx.task_pool().submit_named(Class::Background, "local parts catalog", move || {
+            let paths = fab_elec_import::library::Library::new(root).parts(&fab_elec_import::easyeda::Lcsc);
+            let mut docs = Vec::with_capacity(paths.len());
+            for (number, path) in paths {
+                match std::fs::read_to_string(path) {
+                    Ok(text) => docs.push((format!("{number}.part.splash"), Arc::from(text))),
+                    Err(e) => log!("electronics: could not read cached part {number}: {e}"),
+                }
+            }
+            Arc::new(fab_elec_lang::from_part_docs("imported", &docs))
+        }) {
+            Ok(task) => self.import_scan = Some(task),
+            Err(e) => {
+                self.imports_dirty = true;
+                log!("electronics: could not start local parts scan: {e}");
+            }
+        }
+    }
+
     /// Make newly available library models visible to the open design.
     pub fn library_models(&mut self, models: Vec<(String, String)>) {
+        self.imports_dirty = true;
         if !models.is_empty() {
             self.driver.push(Cmd::LibraryModels(models));
             self.driver.kick();

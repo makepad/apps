@@ -1134,7 +1134,7 @@ impl FabShell {
                 LibraryAction::Place { left, folded } => cx.action(ShellAction::EditWorkspaces(ListOp::Region {
                     instance: Instance::first(Editor::Circuit), tools: Some(!*folded), left: Some(*left),
                 })),
-                LibraryAction::Arm(_) => {}
+                LibraryAction::Arm(_) | LibraryAction::ChooseParts => {}
             }
         }
     }

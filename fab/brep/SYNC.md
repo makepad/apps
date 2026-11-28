@@ -57,7 +57,7 @@ D1 drops the declared native module when the record crate is enabled. S3 keeps t
 script's Markdown inputs. B1 checks those inputs, the script's SHA-256, the output basename
 and the generated include in the consumer. For a changed script, read the diff against the
 installed script, or inspect the entire pinned script on a first sync. Review any additional
-`include!` or `env!("OUT_DIR")` sites. To accept a reviewed change for this dry run, pass
+`include!` or `env!("OUT_DIR")` sites. To accept a reviewed change for this sync, pass
 `--accept-build-rs <full SHA-256>`. The tool prints the accepted hash. Changing the tracked
 hash in `sync/rules.toml` is a separate review decision.
 
@@ -74,3 +74,97 @@ thiserror forms in all kept library code, including the tests. I2 counts capabil
 production library code. The summary shows up to ten original source locations per kind and
 writes every site to `target/solidsync/<full-commit>/i2.txt`. A newly observed kind stops the
 run for review. The dry run builds the transformed source and manifest in memory.
+
+## Install and verify
+
+Run the dry run first and read its counts, inventory changes and private-scan result.
+Remove `--dry-run` to install that result. The clone must contain the requested commit and
+its local `origin/main`. Run these commands from the root of a real checkout, not one served through a virtual
+filesystem, so the tool and the git processes it starts see the same stage.
+
+```sh
+makepad run --unattended makepad-solidsync -- sync --no-fetch --pin <sha> --clone <dir>
+makepad run --unattended makepad-solidsync -- verify
+```
+
+For a trial install, add `--dest target/solidsync/dest-test` to both commands.
+An empty trial destination takes its initial patch queue from `sync/patches/`.
+Subsequent trial runs use that destination's own queue.
+The tool copies each crate's `src/`, declared `build.rs`, generated `Cargo.toml` and the
+workspace's root `LICENSE`, `NOTICE` and `ATTRIBUTION.md`. Other crate files, including
+`ci.toml`, belong to Fab. A1 appends the section from `sync/attribution.md` once per crate.
+If upstream already has its heading, review the attribution before continuing.
+
+After applying the patches, N1 compares each surviving file with its raw-stage bytes.
+Every changed Rust, TOML or Markdown file ends in a single comment naming its rules and
+patch numbers. A Rust line uses `//`, TOML uses `#` and Markdown uses an HTML comment.
+The notice goes below the existing content to preserve source line numbers. LICENSE
+and NOTICE keep their upstream bytes.
+
+The tool private-scans the diff with paths relative to the apps repository. A hit stops
+installation. After a clean scan it records the destination, staged replacements and file
+hashes in `target/solidsync/<pin>/install.journal`. If interrupted, repeat the install
+command. The tool resumes the journal for that destination, checks the result, writes
+`summary.txt` beside the stage and removes the journal.
+
+`sync/manifest.txt` records the SHA-256, byte count and destination-relative path of each
+owned crate file and patch, sorted by path. Run `verify` to find changed, missing or extra
+files. `sync/pin.toml` records the commit, committer date, subject, tool version and inventory
+counts. The summary compares inventories, fix flags, manifest settings and file and line counts.
+
+Land a tool or rule change with a re-sync at the installed pin. A same-pin sync installs the
+current rules and restores owned source files to the derived bytes. A pin move first derives
+the old pin with the current rules and patches, compares it with the installed manifest and
+checks the installed files. Resolve any difference at the installed pin before advancing it.
+
+## Behaviour patches
+
+Keep one behaviour fix or hook per `sync/patches/NNNN-name.patch`. The queue runs in filename
+order after A1 and before N1. Each header gives its reason, guard test, upstreamability and last
+applied pin. Each file entry names a crate-relative path and its before and after hashes. A
+dash denotes an absent file. The tool checks applicability, applies the diff and checks both
+the changed files and their result hashes.
+
+To prepare a patch, dry-run the pin first. The first save prepares an editable tree under
+`target/solidsync/<pin>/work/` with the preceding patches applied. Edit the crate files there
+and repeat the save with the review information. Supply `--pin <full-sha>` before the first
+install. Later saves default to the installed pin. Move a previous patch's work directory aside
+before starting a different patch.
+
+```sh
+makepad run --unattended makepad-solidsync -- patch save <NNNN> <name> --pin <full-sha>
+makepad run --unattended makepad-solidsync -- patch save <NNNN> <name> --pin <full-sha> \
+  --why "<reason>" --guard "<test>" --upstreamable "yes: <note>"
+```
+
+When upstream changes a patch's base, the tool takes the installed files from the lane's HEAD,
+removes their notices and reverses the installed patches newest first. It checks the recovered
+bases and results against the headers, then merges the old change into the new staged files.
+A clean refresh is staged with the install. Read each refreshed diff and run its guard test.
+Conflicting files are left under `target/solidsync/<pin>/conflicts/` for review.
+
+## Rule table
+
+Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules.
+
+<!-- solidsync doc: begin -->
+
+| Rule | Operation | Expectation |
+|---|---|---|
+| C1 | Archive the configured root files and crate copy sets. Reject symlinks and compare archive paths to the pinned tree. | At least 1 file per copy path across 1 configured crate(s) |
+| C2 | Reject the configured directory names, paths and media extensions. | 0 denied paths |
+| C3 | Resolve the crate license and require the legal files in the stage. | Apache-2.0 or MIT OR Apache-2.0 |
+| B1 | Check the build script, its inputs and its generated include. | One consumer of `upstream_fixes.rs` and the reviewed script hash `03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949` |
+| D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied |
+| S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | At least 1 cut(s) per crate, 42 configured caller(s) each matched once, zero surviving denied tokens |
+| S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
+| S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
+| S4 | Remove tests named in the skip list for a reviewed runtime, platform or test failure. | Each entry matches once |
+| M1 | Generate the local manifest from the crate and workspace manifests. Check sections and dependency mappings. | One manifest per crate, 4 dependency mappings |
+| F1 | Check the crate-level prohibition on unsafe code. | Exactly one per library |
+| I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 14 reviewed kinds |
+| I2 | Count production capability sites and record their upstream locations. | Only the 3 reviewed kinds |
+| A1 | Append the attribution section. Refuse a heading already present upstream. | 1 section per crate from `sync/attribution.md` |
+| N1 | Append a language-appropriate last-line notice naming the rules and patches that changed the bytes. | One per changed, surviving file |
+
+<!-- solidsync doc: end -->

@@ -243,6 +243,8 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
 
     let mut removed = BTreeSet::new();
     let mut individual = BTreeMap::new();
+    let mut s1_files = BTreeSet::new();
+    let mut skips_applied = outcome("S4");
     for (&path, file) in &mut files {
         for item in &file.scan.items {
             let hits = &file.scan.denied[item.hits.clone()];
@@ -294,6 +296,14 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 if cut {
                     routes += 1;
                     if !named_caller { removed.insert(key); }
+                    if automatic || named_caller {
+                        s1_files.insert(path);
+                    } else {
+                        skips_applied.count += 1;
+                        if skips_applied.files.last().map(String::as_str) != Some(path) {
+                            skips_applied.files.push(path.into());
+                        }
+                    }
                 }
                 if by_token && item.test {
                     let kinds = hits.iter().map(|(_, k)| *k).collect::<BTreeSet<_>>();
@@ -385,7 +395,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         if !file.cuts.is_empty() {
             result.replacements.insert(path.into(), apply(s.src.as_bytes(), &file.cuts));
             strip.count += file.cuts.len();
-            strip.files.push(path.into());
+            if s1_files.contains(path) { strip.files.push(path.into()); }
         }
     }
     if !errors.is_empty() {
@@ -406,6 +416,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     at_least("S1", table.expect.s1_min, strip.count)?;
     at_least("S2", table.expect.s2_min, graph.deleted.len())?;
     result.outcomes.push(strip);
+    result.outcomes.push(skips_applied);
     result.outcomes.push(Outcome { count: graph.deleted.len(), files: graph.deleted.iter().cloned().collect(), ..outcome("S2") });
     result.graphs.insert(krate.clone(), graph);
     result.summaries.insert(krate.clone(), summary);

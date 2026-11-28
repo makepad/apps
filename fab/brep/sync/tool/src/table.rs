@@ -59,6 +59,7 @@ pub struct Outcome {
 }
 
 pub struct Expected {
+    pub a1_per_crate: usize,
     pub c1_each_path_min: usize,
     pub c2_denied: usize,
     pub s1_min: usize,
@@ -99,6 +100,7 @@ pub struct InventorySpec {
 }
 
 pub struct Table {
+    pub attribution_section: String,
     pub inventory: InventorySpec,
     pub workspace_manifest: String,
     pub root_files: Vec<String>,
@@ -145,10 +147,12 @@ impl Table {
                     let manifest = row.string("manifest")?;
                     let root_files = row.strings("root_files")?;
                     let shim_root = row.string("shim_root")?;
+                    let attribution = row.string("attribution_section")?;
+                    relative(&attribution, &at)?;
                     relative(&shim_root, &at)?;
                     for file in &root_files { relative(file, &at)?; }
                     if !root_files.contains(&manifest) { return Err(format!("{at}: root_files must include {manifest}")); }
-                    workspace = Some((manifest, root_files, shim_root));
+                    workspace = Some((manifest, root_files, shim_root, attribution));
                 }
                 ("deny", false) => deny = Some(Deny {
                     names: row.strings("names")?, directories: row.strings("directories")?,
@@ -156,10 +160,12 @@ impl Table {
                 }),
                 ("expect", false) => {
                     let counts = Expected {
+                        a1_per_crate: row.count("a1_per_crate")?,
                         c1_each_path_min: row.count("c1_each_path_min")?, c2_denied: row.count("c2_denied")?,
                         s1_min: row.count("s1_min")?, s2_min: row.count("s2_min")?,
                         s3_each_pattern_min: row.count("s3_each_pattern_min")?,
                     };
+                    if counts.a1_per_crate != 1 { return Err(format!("{at}: A1 requires exactly one section per crate")); }
                     if counts.c1_each_path_min == 0 || counts.c2_denied != 0 || counts.s3_each_pattern_min == 0 {
                         return Err(format!("{at}: C1/S3 require a match, C2 requires zero denied paths"));
                     }
@@ -235,14 +241,14 @@ impl Table {
             row.finish()?;
         }
         let missing = |key: &str| format!("{path}:1: missing [{key}]");
-        let (workspace_manifest, root_files, shim_root) = workspace.ok_or_else(|| missing("workspace"))?;
+        let (workspace_manifest, root_files, shim_root, attribution_section) = workspace.ok_or_else(|| missing("workspace"))?;
         if crates.is_empty() { return Err(missing("[crate]")); }
         for spec in &crates {
             for name in spec.dependencies.iter().chain(&spec.dev_dependencies) {
                 if !dependencies.contains_key(name) { return Err(format!("{path}:1: {}: no dependency map for {name}", spec.upstream)); }
             }
         }
-        Ok(Self { inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, removals,
+        Ok(Self { attribution_section, inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, removals,
             expect: expect.ok_or_else(|| missing("expect"))?, deny: deny.ok_or_else(|| missing("deny"))?,
             build: build.ok_or_else(|| missing("build"))? })
     }

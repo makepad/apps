@@ -248,7 +248,7 @@ fn write_raw(pin: &str, tree: &Tree) -> Result<(), SyncError> {
     result
 }
 
-pub fn stage(clone: &Path, pin: &str, table: &Table) -> Result<(String, Tree), SyncError> {
+pub fn resolve(clone: &Path, pin: &str) -> Result<String, SyncError> {
     if !(4..=40).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected a hexadecimal commit id for --pin".into());
     }
@@ -262,13 +262,24 @@ pub fn stage(clone: &Path, pin: &str, table: &Table) -> Result<(String, Tree), S
     if !git(clone, &["log", "-1", "--format=%H", resolved, "--not", "refs/remotes/origin/main", "--"], &[])?.is_empty() {
         return Err(format!("pin {resolved} is outside origin/main"));
     }
+    Ok(resolved.into())
+}
+
+pub fn metadata(clone: &Path, resolved: &str) -> Result<(String, String), SyncError> {
+    let out = git(clone, &["log", "-1", "--first-parent", "--format=%cI%x00%s", resolved, "--"], &[])?;
+    let text = str::from_utf8(&out).map_err(|e| e.to_string())?.strip_suffix('\n').ok_or("invalid git log output")?;
+    let (date, subject) = text.split_once('\0').ok_or("missing commit metadata")?;
+    Ok((date.into(), subject.into()))
+}
+
+pub fn stage_at(clone: &Path, resolved: &str, table: &Table, persist: bool) -> Result<Tree, SyncError> {
     let copy = table.copy_set();
     let listing = git(clone, &["ls-tree", "-rz", resolved, "--"], &copy)?;
     let expected = inventory(&listing, &copy, &table.deny, table.expect.c1_each_path_min)?;
     let archive = git(clone, &["archive", "--format=tar", resolved, "--"], &copy)?;
     let tree = unpack(&archive, resolved, &copy, &table.deny, expected)?;
-    write_raw(resolved, &tree)?;
-    Ok((resolved.to_owned(), tree))
+    if persist { write_raw(resolved, &tree)?; }
+    Ok(tree)
 }
 
 #[cfg(test)]

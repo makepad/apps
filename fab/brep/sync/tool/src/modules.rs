@@ -537,6 +537,7 @@ pub(crate) mod tests {
 manifest = "Cargo.toml"
 root_files = ["Cargo.toml"]
 shim_root = "shims"
+attribution_section = "section.md"
 [deny]
 names = []
 directories = []
@@ -547,6 +548,7 @@ c2_denied = 0
 s1_min = 1
 s2_min = 0
 s3_each_pattern_min = 1
+a1_per_crate = 1
 [[crate]]
 upstream = "sample"
 dest = "dest"

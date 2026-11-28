@@ -13,6 +13,7 @@ pub mod ops;
 pub mod profile;
 pub mod query;
 mod stack;
+pub mod step;
 pub mod tess;
 
 pub use engine::engine;

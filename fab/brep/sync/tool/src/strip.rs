@@ -1069,6 +1069,8 @@ mod m {
     fn integral(x: i32) -> i32 { x }
     fn basin() { { let integral = |x| x; let grown = || { integral(1) }; } }
     const C: () = ();
+    struct Helper;
+    impl Trait for Helper {}
     use a::{b, c};
     mod empty { //! Module docs survive the import.
         #![allow(clippy::unwrap_used)] use super::*; }
@@ -1084,12 +1086,13 @@ const PRIVATE: usize = 0;
         let (mut table, mut tree) = sample(lib);
         tree.insert("sample/src/m/child.rs".into(), b"// helper".to_vec());
         let entry = |item: &str, name: Option<&str>, production| Orphan {
-            upstream: "sample".into(), item: item.into(), name: name.map(String::from), production, shadowed: None,
+            upstream: "sample".into(), item: item.into(), name: name.map(String::from), production, shadowed: None, trait_impl: None,
         };
         table.orphans = vec![entry("m::helper", None, false), Orphan { shadowed: Some(0), ..entry("m::C", None, false) },
             entry("m::a", Some("b"), false), entry("m::empty::super", Some("*"), false),
             entry("Y", Some("Y"), false), entry("PRIVATE", None, true)];
         table.orphans.push(Orphan { shadowed: Some(1), ..entry("m::integral", None, false) });
+        table.orphans.push(Orphan { trait_impl: Some("Trait".into()), ..entry("m::Helper", None, false) });
         let mut prepared = prepare(&tree, &table, &[]).unwrap();
         let mut kept = tree.clone();
         prepared.apply_to(&mut kept, &Default::default()).unwrap();
@@ -1098,12 +1101,15 @@ const PRIVATE: usize = 0;
             .replace("const C: () = ();", "").replace("use a::{b, c};", "use a::{c};")
             .replace("use super::*;", "").replace("#[cfg(test)]\nuse x::Y;", "")
             .replace("const PRIVATE: usize = 0;", "")
+            .replace("struct Helper;", "").replace("impl Trait for Helper {}", "")
             .replace("#[test] fn gone() { serde_json::read(); helper(); }", "");
         assert_eq!(std::str::from_utf8(&kept["sample/src/lib.rs"]).unwrap(), expected);
         let o1 = prepared.outcomes.iter().find(|o| o.rule == "O1").unwrap();
-        assert_eq!(o1.count, 7);
+        assert_eq!(o1.count, 8);
         assert_eq!(o1.files, ["sample/src/lib.rs"]);
         for (from, to, item, why) in [
+            ("impl Trait for Helper {}", "", "m::Helper", "found 0"),
+            ("c();", "let _ = Helper;", "m::Helper", "stale"),
             ("let integral", "integral(0); let integral", "m::integral", "stale"),
             ("}; } }", "}; } integral(0); }", "m::integral", "stale"),
             ("|x| x;", "|x| integral(x);", "m::integral", "stale"),

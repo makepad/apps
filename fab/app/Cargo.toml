@@ -30,6 +30,7 @@ fab = { package = "fab-shell", path = "../shell", version = "0.1.0" }
 makepad-fab-loader-gltf = { package = "fab-loader-gltf", path = "../loaders/gltf", version = "0.1.0" }
 makepad-zune-png = { path = "../../../../libs/zune/zune-png", version = "0.5.2" }
 fab-model = { path = "../model" }
+makepad-csg-brep-model = { path = "../brep/model" }
 fab-materials = { path = "../materials" }
 # The electronics host (ARCHITECTURE 2.2).
 fab-elec-host = { path = "../elec/host" }

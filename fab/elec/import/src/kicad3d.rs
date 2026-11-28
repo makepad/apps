@@ -384,8 +384,8 @@ pub fn roots(setting: Option<&Path>, env: &dyn Fn(&str) -> Option<String>, insta
 pub enum Local {
     /// Its `.wrl`, in this root.
     Found { root: Root, file: PathBuf },
-    /// Only its STEP: Fab has no STEP reader.
-    StepOnly { file: PathBuf },
+    /// Its preferred STEP file when no root has its WRL.
+    StepOnly { root: Root, file: PathBuf },
     /// No root holds it (the roots looked in, by folder).
     Missing { looked: Vec<PathBuf> },
 }
@@ -407,11 +407,12 @@ pub fn find_local(model: &LibModel, roots: &[Root]) -> Local {
             return Local::Found { root: (*root).clone(), file: wrl };
         }
         if step.is_none() {
-            step = ["step", "stp"].iter().map(|ext| root.dir.join(&model.lib).join(format!("{}.{ext}", model.name))).find(|f| f.is_file());
+            step = ["step", "stp"].iter().map(|ext| root.dir.join(&model.lib).join(format!("{}.{ext}", model.name)))
+                .find(|f| f.is_file()).map(|file| ((*root).clone(), file));
         }
     }
     match step {
-        Some(file) => Local::StepOnly { file },
+        Some((root, file)) => Local::StepOnly { root, file },
         None => Local::Missing { looked: order.iter().map(|r| r.dir.clone()).collect() },
     }
 }
@@ -453,23 +454,38 @@ pub struct LocalRecord {
     pub mtime: u64,
     pub sha256: String,
     pub converter: u32,
+    pub kind: Kind,
+    pub warnings: Vec<String>,
 }
 
 impl LocalRecord {
     fn text(&self) -> String {
-        format!("source {}\nmajor {}\nsize {}\nmtime {}\nsha256 {}\nconverter {}\n", self.source.display(),
-            self.major.map_or("unknown".into(), |m| m.to_string()), self.size, self.mtime, self.sha256, self.converter)
+        let kind = match self.kind { Kind::Wrl => "wrl", Kind::Step => "step" };
+        let mut text = format!("source {}\nmajor {}\nsize {}\nmtime {}\nsha256 {}\nconverter {kind}/{}\n", self.source.display(),
+            self.major.map_or("unknown".into(), |m| m.to_string()), self.size, self.mtime, self.sha256, self.converter);
+        for warning in &self.warnings {
+            text.push_str(&format!("warning {}\n", warning.replace(['\r', '\n'], " ")));
+        }
+        text
     }
 
     fn parse(text: &str) -> Option<LocalRecord> {
         let field = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' '));
+        let converter = field("converter")?;
+        // A record without its converter's kind does not parse: its model is converted again.
+        let (kind, version) = match converter.split_once('/') {
+            Some(("step", v)) => (Kind::Step, v),
+            Some(("wrl", v)) => (Kind::Wrl, v),
+            _ => return None,
+        };
         Some(LocalRecord {
             source: PathBuf::from(field("source")?),
             major: field("major").and_then(|m| m.parse().ok()),
             size: field("size")?.parse().ok()?,
             mtime: field("mtime")?.parse().ok()?,
             sha256: field("sha256")?.to_string(),
-            converter: field("converter")?.parse().ok()?,
+            converter: version.parse().ok()?, kind,
+            warnings: text.lines().filter_map(|line| line.strip_prefix("warning ").map(str::to_owned)).collect(),
         })
     }
 }
@@ -522,28 +538,39 @@ impl Cache {
     /// when its source is unchanged, else converted again and kept. Cost: a `stat` on a hit; a read,
     /// a hash and a conversion otherwise.
     pub fn local(&self, path: &str, model: &LibModel, scale: [f64; 3], root: &Root, file: &Path) -> Result<Ready, Issue> {
+        self.local_with(path, model, scale, root, file, Kind::Wrl, convert_wrl)
+    }
+
+    /// The caller supplies the STEP reader. Both local converters share the cache record and scale key.
+    pub fn local_step(&self, path: &str, model: &LibModel, scale: [f64; 3], root: &Root, file: &Path,
+        convert: impl FnOnce(&[u8], [f64; 3]) -> Result<(Vec<u8>, Vec<Issue>), Issue>) -> Result<Ready, Issue> {
+        self.local_with(path, model, scale, root, file, Kind::Step, convert)
+    }
+
+    fn local_with(&self, path: &str, model: &LibModel, scale: [f64; 3], root: &Root, file: &Path, kind: Kind,
+        convert: impl FnOnce(&[u8], [f64; 3]) -> Result<(Vec<u8>, Vec<Issue>), Issue>) -> Result<Ready, Issue> {
         let glb = self.local_glb(root, model, scale);
         let record_path = glb.with_extension("source");
         let origin = Origin::Local { root: root.dir.clone(), major: root.major, source: file.to_path_buf() };
         let (size, mtime) = stat(file).ok_or_else(|| Issue::new(0, "model", format!("{} could not be read", file.display())))?;
         let old = std::fs::read_to_string(&record_path).ok().and_then(|t| LocalRecord::parse(&t));
         if let Some(old) = &old {
-            if old.source == file && old.size == size && old.mtime == mtime && old.converter == CONVERTER && glb.is_file() {
-                return Ok(Ready { path: path.to_string(), glb, origin, warnings: Vec::new() });
+            if old.source == file && old.size == size && old.mtime == mtime && old.kind == kind && old.converter == CONVERTER && glb.is_file() {
+                return Ok(Ready { path: path.to_string(), glb, origin, warnings: old.warnings.clone() });
             }
         }
         let bytes = std::fs::read(file).map_err(|e| Issue::new(0, "model", format!("{}: {e}", file.display())))?;
         let sha256 = makepad_core_util::sha256::sha256_hex(&bytes);
-        let record = LocalRecord { source: file.to_path_buf(), major: root.major, size, mtime, sha256, converter: CONVERTER };
-        let same = old.as_ref().is_some_and(|o| o.sha256 == record.sha256 && o.converter == CONVERTER) && glb.is_file();
-        let mut warnings = Vec::new();
-        if !same {
-            let (data, issues) = convert_wrl(&bytes, scale).map_err(|i| Issue::new(i.line, i.field, format!("{}: {}", file.display(), i.message)))?;
+        let warnings = if let Some(cached) = old.filter(|o| o.sha256 == sha256 && o.kind == kind && o.converter == CONVERTER && glb.is_file()) {
+            cached.warnings
+        } else {
+            let (data, issues) = convert(&bytes, scale).map_err(|i| Issue::new(i.line, i.field, format!("{}: {}", file.display(), i.message)))?;
             put(&glb, &data)?;
-            warnings = issues.iter().map(|i| i.to_string()).collect();
-        }
+            issues.iter().map(|i| i.to_string()).collect()
+        };
+        let record = LocalRecord { source: file.to_path_buf(), major: root.major, size, mtime, sha256, converter: CONVERTER, kind, warnings };
         put(&record_path, record.text().as_bytes())?;
-        Ok(Ready { path: path.to_string(), glb, origin, warnings })
+        Ok(Ready { path: path.to_string(), glb, origin, warnings: record.warnings })
     }
 
     fn download_wrl(&self, tag: &str, model: &LibModel) -> PathBuf {
@@ -659,7 +686,7 @@ impl Cache {
 
     /// Every converted local model whose source is unchanged, by project path: what a design reads
     /// without converting. The first root (by `roots` order of rank for each model) wins. Cost: one
-    /// directory walk of the local cache and one `stat` of each source.
+    /// directory walk of the local cache, one stat of each source, and a WRL lookup for STEP records.
     pub fn local_meshes(&self, roots: &[Root]) -> Vec<(String, PathBuf)> {
         let mut out: Vec<(String, PathBuf)> = Vec::new();
         for root in roots {
@@ -680,6 +707,10 @@ impl Cache {
                         None => (stem, Some([1.0; 3])),
                     };
                     let Some(scale) = scale else { continue };
+                    if record.kind == Kind::Step {
+                        let wrl = Path::new(&lib_name).join(format!("{name}.wrl"));
+                        if roots.iter().any(|r| r.dir.join(&wrl).is_file()) { continue; }
+                    }
                     // Listed under every major: a design names the major of its own library, and
                     // a local model stands in for any (local first).
                     for major in TAGS.iter().map(|(m, _)| *m) {
@@ -828,7 +859,7 @@ Shape {
         assert_eq!((root.major, file.clone()), (Some(9), lib("install9").join("BOX.wrl")), "a model of KiCad 9's library comes from KiCad 9's root first");
         let Local::Found { root: other, .. } = find_local(&model(7, "BOX"), &found) else { panic!("any local root stands in") };
         assert_eq!(other.major, Some(8), "a model of a library no root belongs to takes the first root that has it");
-        assert_eq!(find_local(&model(9, "ONLY_STEP"), &found), Local::StepOnly { file: lib("install9").join("ONLY_STEP.step") }, "STEP only is said");
+        assert_eq!(find_local(&model(9, "ONLY_STEP"), &found), Local::StepOnly { root: root.clone(), file: lib("install9").join("ONLY_STEP.step") }, "STEP fallback keeps its library root");
         assert!(matches!(find_local(&model(9, "NONE"), &found), Local::Missing { looked } if looked.len() == 3), "missing names the roots looked in");
 
         let (glb, warnings) = convert_wrl(BOX_WRL.as_bytes(), [1.0; 3]).expect("the box converts");
@@ -859,6 +890,24 @@ Shape {
         assert!(!cache.local_meshes(&found).iter().any(|(p, _)| *p == path), "a changed source is not listed until converted again");
         let changed = cache.local(&path, &model(9, "BOX"), [1.0; 3], &root, &file).expect("converted again");
         assert!((bounds(&std::fs::read(&changed.glb).expect("the new file")).1[2] - 1.905).abs() < 1e-4, "the new model is the changed one");
+
+        let part = model(9, "ONLY_STEP");
+        let path = part.project_path([1.; 3]);
+        let step = lib("install9").join("ONLY_STEP.step");
+        // Identical source bytes deliberately exercise converter identity independently of the hash.
+        std::fs::write(&step, BOX_WRL).unwrap();
+        let converted = cache.local_step(&path, &part, [1.; 3], &root, &step, |_, _| {
+            Ok((glb, vec![Issue::new(0, "STEP", "item #42")]))
+        }).unwrap();
+        assert!(cache.local_meshes(&found).contains(&(path.clone(), converted.glb.clone())), "a current STEP conversion is listed");
+        let hit = cache.local_step(&path, &part, [1.; 3], &root, &step, |_, _| panic!("a STEP hit reconverted")).unwrap();
+        assert_eq!(hit.warnings, converted.warnings, "a cache hit retains per-item diagnostics");
+        let wrl = step.with_extension("wrl");
+        std::fs::write(&wrl, BOX_WRL).unwrap();
+        assert!(!cache.local_meshes(&found).iter().any(|(p, _)| p == &path), "a newly available WRL supersedes the cached STEP");
+        let replacement = cache.local(&path, &part, [1.; 3], &root, &wrl).unwrap();
+        assert!(replacement.warnings.is_empty(), "a WRL conversion replaces the STEP diagnostics");
+        assert!((bounds(&std::fs::read(replacement.glb).unwrap()).1[0] - 1.27).abs() < 1e-4, "the mesh came from the WRL converter");
     }
 
     #[test]

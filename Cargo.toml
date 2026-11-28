@@ -98,6 +98,7 @@ makepad-csg-brep      = { path = "fab/brep/upstream/kernel" }
 makepad-csg-brep-record = { path = "fab/brep/upstream/record" }
 makepad-csg-brep-convert = { path = "fab/brep/upstream/convert" }
 makepad-csg-brep-ops  = { path = "fab/brep/upstream/ops" }
+makepad-csg-brep-step = { path = "fab/brep/upstream/step" }
 makepad-csg-brep-model = { path = "fab/brep/model" }
 makepad-uv-unwrap-corpus = { path = "fab/tools/uv_unwrap_corpus" }
 # Stand-ins for thiserror, serde and spade, under those names, so the synced kernel compiles unchanged.

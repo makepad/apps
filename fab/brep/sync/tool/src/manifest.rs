@@ -136,6 +136,7 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
     let mut deps = String::new();
     let mut features = String::new();
     let mut seen = BTreeSet::new();
+    let mut local_lints = Vec::new();
     for mut row in rows(tree, &source)? {
         seen.insert(row.name.clone());
         match (row.name.as_str(), row.array) {
@@ -170,6 +171,13 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
                 if !row.boolean("workspace")? { return Err(format!("{}: expected workspace lints", row.location)); }
                 row.finish()?;
             }
+            ("lints.rust" | "lints.clippy", false) => {
+                let tool = row.name.trim_start_matches("lints.");
+                for (name, (at, value)) in row.fields {
+                    let Value::Text(level) = value else { return Err(format!("{at}: expected a lint level")); };
+                    local_lints.push(format!("{tool}.{name}={level}"));
+                }
+            }
             ("test", true) => { row.string("name")?; row.string("path")?; row.finish()?; }
             _ => return Err(format!("M1 {}: unknown section {}", row.location, row.name)),
         }
@@ -177,7 +185,16 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
     if seen != spec.sections.iter().cloned().collect() {
         return Err(format!("M1 {source}: expected sections {:?}, found {seen:?}", spec.sections));
     }
-    for key in ["name", "edition", "version", "rust-version", "license"] {
+    local_lints.sort();
+    let mut expected_lints = spec.local_lints.clone();
+    expected_lints.sort();
+    if local_lints != expected_lints {
+        return Err(format!("M1 {source}: expected local lints {expected_lints:?}, found {local_lints:?}"));
+    }
+    if package.contains_key("rust-version") != spec.has_rust_version {
+        return Err(format!("M1 {source}: expected package.rust-version presence = {}", spec.has_rust_version));
+    }
+    for key in ["name", "edition", "version", "license"] {
         if !package.contains_key(key) { return Err(format!("M1 {source}: missing package.{key}")); }
     }
     if Path::new(&spec.upstream).file_name().and_then(|v| v.to_str()) != Some(&package["name"]) {
@@ -235,5 +252,18 @@ mod tests {
             tree.insert("sample/Cargo.toml".into(), manifest.replace(a, b).into_bytes());
             assert!(generate(&tree, &rules.crates[0], &rules, "pin").is_err(), "accepted {b}");
         }
+        let local = manifest.replace("rust-version.workspace = true\n", "");
+        tree.insert("sample/Cargo.toml".into(), local.as_bytes().to_vec());
+        assert!(generate(&tree, &rules.crates[0], &rules, "pin").is_err(), "lost required rust-version");
+        rules.crates[0].has_rust_version = false;
+        rules.crates[0].sections.extend(["lints.rust".into(), "lints.clippy".into()]);
+        rules.crates[0].local_lints = vec!["rust.unsafe_code=forbid".into(), "clippy.panic=deny".into()];
+        let local = format!("{local}\n[lints.rust]\nunsafe_code = \"forbid\"\n[lints.clippy]\npanic = \"deny\"");
+        tree.insert("sample/Cargo.toml".into(), local.as_bytes().to_vec());
+        let result = generate(&tree, &rules.crates[0], &rules, "pin").unwrap();
+        assert!(!result.contains("rust-version"), "inserted an undeclared rust-version");
+        assert!(!result.contains("[lints"), "copied the upstream lint tables");
+        tree.insert("sample/Cargo.toml".into(), local.replace("deny", "allow").into_bytes());
+        assert!(generate(&tree, &rules.crates[0], &rules, "pin").is_err(), "accepted a changed local lint");
     }
 }

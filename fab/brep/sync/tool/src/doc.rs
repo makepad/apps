@@ -22,7 +22,7 @@ fn rule_table(t: &Table) -> String {
     row("S1", "Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references.",
         format!("Default minimum of {} cut(s) per crate, overridable with `[[crate]].s1_min`. {} configured caller(s) each matched once, zero surviving denied tokens", t.expect.s1_min, t.removals.len()));
     row("O1", "Remove reviewed items and import names left unused by earlier removals.",
-        format!("{} configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly.", t.orphans.len()));
+        format!("{} configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct.", t.orphans.len()));
     row("S2", "Remove files whose module or include edges were all removed.",
         format!("At least {} deleted files per crate", t.expect.s2_min));
     row("S3", "Preserve files matching the explicit keep patterns.",
@@ -31,7 +31,7 @@ fn rule_table(t: &Table) -> String {
     for r in &t.literals {
         row(&r.id, &format!("Replace literal text in `{}/{}` after the source cuts.", r.upstream, r.file), format!("Exactly {} match(es) of ``{}`` → ``{}``", r.expected, r.find, r.replace));
     }
-    row("M1", "Generate the local manifest from the crate and workspace manifests. Check sections and dependency mappings.",
+    row("M1", "Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings.",
         format!("One manifest per crate, {} dependency mappings", t.dependencies.len()));
     row("F1", "Check the crate-level prohibition on unsafe code.", "Exactly one per library".into());
     row("I1", "Count serde helpers and thiserror forms across kept production and test code.",

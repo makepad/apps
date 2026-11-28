@@ -108,10 +108,10 @@ script_mod! {
         label_walk: Walk{ width: Fit height: Fit }
         // The property kit's field face: no frame at rest, only the keyboard focus ring.
         draw_bg +: {
-            color: fab.color_field
-            color_hover: theme.prop_field_hover
+            color: fab.color_btn_bg
+            color_hover: fab.color_field_hover
             color_down: theme.prop_field_active
-            color_focus: fab.color_field
+            color_focus: fab.color_btn_bg
             color_disabled: fab.color_editor_alt
             border_radius: fab.radius
             border_size: 1.0
@@ -124,10 +124,10 @@ script_mod! {
         }
         draw_text +: {
             ink_centered: true
-            color: fab.color_text
-            color_hover: fab.color_text_active
-            color_down: fab.color_text_active
-            color_focus: fab.color_text
+            color: fab.color_btn_ink
+            color_hover: fab.color_btn_ink_hover
+            color_down: fab.color_btn_ink_down
+            color_focus: fab.color_btn_ink_focus
             color_disabled: fab.color_disabled_ink
             text_style: theme.font_regular{
                 font_size: fab.font_size_ui
@@ -199,7 +199,7 @@ script_mod! {
         draw_bg +: {
             color: fab.color_accent
             color_hover: fab.color_accent_hover
-            color_down: fab.color_accent_dim
+            color_down: fab.color_accent_down
             color_focus: fab.color_accent
         }
         // its words on the accent's bright face: black, under the pointer and pressed too
@@ -231,10 +231,10 @@ script_mod! {
         }
         draw_text +: {
             ink_centered: true
-            color: fab.color_text
-            color_hover: fab.color_text_active
-            color_down: fab.color_text_active
-            color_focus: fab.color_text
+            color: fab.color_flat_ink
+            color_hover: fab.color_flat_ink_hover
+            color_down: fab.color_flat_ink_down
+            color_focus: fab.color_flat_ink_focus
             color_disabled: fab.color_disabled_ink
             text_style: theme.font_regular{
                 font_size: fab.font_size_ui
@@ -325,15 +325,19 @@ script_mod! {
             border_size: 0.0
         }
         draw_icon +: {
+            focus: instance(0.0)
+            focus_tint: uniform(fab.flat_focus_tint)
             hover: instance(0.0)
             down: instance(0.0)
             disabled: instance(0.0)
-            color: fab.color_text
-            color_hover: fab.color_text_active
-            color_down: fab.color_text_active
+            color: fab.color_flat_ink
+            color_focus: fab.color_flat_ink_focus
+            color_hover: fab.color_flat_ink_hover
+            color_down: fab.color_flat_ink_down
             color_disabled: fab.color_disabled_ink
             get_color: fn() {
                 return self.color
+                    .mix(self.color_focus, self.focus * self.focus_tint)
                     .mix(self.color_hover, self.hover)
                     .mix(self.color_down, self.down)
                     .mix(self.color_disabled, self.disabled)
@@ -395,6 +399,7 @@ script_mod! {
                     apply: {
                         draw_bg: {focus: 0.0}
                         draw_text: {focus: 0.0}
+                        draw_icon: {focus: 0.0}
                     }
                 }
                 on: AnimatorState{
@@ -402,6 +407,7 @@ script_mod! {
                     apply: {
                         draw_bg: {focus: 1.0}
                         draw_text: {focus: 1.0}
+                        draw_icon: {focus: 1.0}
                     }
                 }
             }
@@ -416,14 +422,14 @@ script_mod! {
         height: 22
         icon_walk: Walk{ width: fab.icon_size height: fab.icon_size }
         draw_bg +: {
-            color_hover: theme.prop_field_hover
-            color_down: theme.prop_field_active
+            color_hover: fab.color_field_hover
+            color_down: fab.color_action_down
             border_radius: theme.prop_radius
         }
         draw_icon +: {
-            color: theme.prop_ink_dim
-            color_hover: theme.color_text
-            color_down: theme.color_text
+            color: fab.color_action_ink
+            color_hover: fab.color_flat_ink_hover
+            color_down: fab.color_flat_ink_down
         }
     }
 
@@ -447,9 +453,9 @@ script_mod! {
         // answer a lighter face in the full ink, the others in the quiet ink.
         draw_bg +: {
             color: fab.color_field
-            color_hover: theme.prop_field_hover
+            color_hover: fab.color_field_hover
             color_down: theme.prop_field_active
-            color_active: theme.prop_choice_on
+            color_active: fab.color_choice_on
             color_focus: fab.color_field
             color_disabled: fab.color_editor_alt
             border_radius: fab.radius
@@ -464,11 +470,11 @@ script_mod! {
         }
         draw_text +: {
             ink_centered: true
-            color: fab.color_text_dim
-            color_hover: fab.color_text_active
-            color_down: fab.color_text_active
-            color_active: fab.color_text
-            color_focus: fab.color_text_dim
+            color: fab.color_segment_ink
+            color_hover: fab.color_segment_ink_hover
+            color_down: fab.color_segment_ink_down
+            color_active: fab.color_segment_ink_active
+            color_focus: fab.color_segment_ink
             color_disabled: fab.color_disabled_ink
             text_style: theme.font_regular{
                 font_size: fab.font_size_ui
@@ -480,16 +486,18 @@ script_mod! {
             down: instance(0.0)
             active: instance(0.0)
             disabled: instance(0.0)
-            color: fab.color_text_dim
-            color_hover: fab.color_text_active
-            color_active: fab.color_text
+            color: fab.color_segment_ink
+            color_hover: fab.color_segment_ink_hover
+            color_down: fab.color_segment_ink_down
+            color_active: fab.color_segment_ink_active
             color_disabled: fab.color_disabled_ink
             // premultiplied with the glyph's coverage, as DrawSvg's own colour is (the inks carry
             // alpha)
             get_color: fn() {
                 let base = self.eval_gradient()
                 let ink = self.color
-                    .mix(self.color_hover, self.hover)
+                    .mix(self.color_hover, self.hover * (1.0 - self.active))
+                    .mix(self.color_down, self.down * (1.0 - self.active))
                     .mix(self.color_active, self.active)
                     .mix(self.color_disabled, self.disabled)
                 return vec4(ink.rgb * ink.a * base.a, ink.a * base.a) * self.opacity
@@ -590,6 +598,7 @@ script_mod! {
         height: 24
         padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
         draw_bg +: {
+            vertex: fn() { self.vertex_pos = self.clip_and_transform_vertex(self.rect_pos, self.rect_size) }
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 sdf.box(6.0, self.rect_size.y - 2.0, self.rect_size.x - 12.0, 2.0, 0.5)
@@ -598,6 +607,7 @@ script_mod! {
             }
         }
         draw_text +: {
+            pixel: fn() { return self.sample_text_pixel() }
             color: mix(fab.color_text_dim, fab.color_text, 0.5)
             color_hover: fab.color_text
             color_down: fab.color_text
@@ -637,16 +647,17 @@ script_mod! {
             down: instance(0.0)
             active: instance(0.0)
             disabled: instance(0.0)
-            color: fab.color_text
-            color_hover: fab.color_text_active
-            color_down: fab.color_text_active
+            color: fab.color_toggle_ink
+            color_hover: fab.color_toggle_ink_hover
+            color_down: fab.color_toggle_ink_down
             // on the accent's bright face, while on: black (the sheet's ink on the accent)
-            color_active: fab.color_text_on_accent
+            color_active: fab.color_toggle_ink_active
             color_disabled: fab.color_disabled_ink
             get_color: fn() {
                 return self.color
-                    .mix(self.color_active, self.active)
                     .mix(self.color_hover, self.hover * (1.0 - self.active))
+                    .mix(self.color_down, self.down * (1.0 - self.active))
+                    .mix(self.color_active, self.active)
                     .mix(self.color_disabled, self.disabled)
             }
         }

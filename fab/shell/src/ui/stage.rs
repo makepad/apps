@@ -127,8 +127,11 @@ script_mod! {
         icon_walk: Walk{width: 18 height: 18}
         label_walk: Walk{width: Fit height: Fit margin: Inset{top: 6}}
         draw_text +: {
-            color: fab.color_text
-            color_active: fab.color_text_on_accent
+            color: fab.color_toggle_ink
+            color_hover: fab.color_toggle_label_hover
+            color_down: fab.color_toggle_label_down
+            color_focus: fab.color_toggle_ink
+            color_active: fab.color_toggle_ink_active
             text_style: theme.font_regular{font_size: fab.font_size_small}
         }
     }
@@ -824,8 +827,11 @@ script_mod! {
                             a11y: {label: "Tests"}
                             draw_icon +: { svg: crate_resource("self://resources/icons/cut_box.svg") }
                             draw_text +: {
-                                color: fab.color_text
-                                color_active: fab.color_text_on_accent
+                                color: fab.color_toggle_ink
+                                color_hover: fab.color_toggle_label_hover
+                                color_down: fab.color_toggle_label_down
+                                color_focus: fab.color_toggle_ink
+                                color_active: fab.color_toggle_ink_active
                                 text_style: theme.font_regular{font_size: fab.font_size_ui}
                             }
                         }

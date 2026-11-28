@@ -101,6 +101,7 @@ makepad-uv-unwrap-corpus = { path = "fab/tools/uv_unwrap_corpus" }
 makepad-solidsync-thiserror = { path = "fab/brep/sync/shims/thiserror" }
 makepad-solidsync-serde = { path = "fab/brep/sync/shims/serde" }
 makepad-solidsync-spade = { path = "fab/brep/sync/shims/spade" }
+makepad-solidsync = { path = "fab/brep/sync/tool" }
 fab-optimise          = { path = "fab/optimise" }
 makepad-fab-package   = { path = "fab/package" }
 fab-paint-field       = { path = "fab/paint_field" }

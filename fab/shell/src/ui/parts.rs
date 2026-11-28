@@ -380,7 +380,7 @@ script_mod! {
     let ToolIcon = mod.widgets.FabIconButton{
         width: 24
         height: 22
-        draw_icon +: {color: fab.color_text_dim}
+        draw_icon +: {color: fab.color_flat_ink_dim}
     }
 
     let EyeIcon = ToolIcon{}

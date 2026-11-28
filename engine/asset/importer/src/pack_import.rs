@@ -1565,7 +1565,7 @@ struct DirSnapshot {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-    names: Vec<String>,
+    entries: Vec<(String, u8)>,
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1625,7 +1625,7 @@ fn walk_dir(
         ));
     }
     unix::bind_resolved(dir, &root.path, rel)?;
-    let names = unix::list_dir_bounded(dir, rel, entries)?;
+    let dir_entries = unix::list_dir_bounded(dir, rel, entries)?;
     let meta = dir.metadata().map_err(|e| {
         PackImportError::new(PackImportErrorKind::Io, format!("fstat dir {}: {e}", dir_label(rel)))
     })?;
@@ -1635,9 +1635,9 @@ fn walk_dir(
         dev: meta.dev(),
         #[cfg(unix)]
         ino: meta.ino(),
-        names: names.clone(),
+        entries: dir_entries.clone(),
     });
-    for name in names {
+    for (name, d_type) in dir_entries {
         if name == "." || name == ".." {
             return Err(PackImportError::new(
                 PackImportErrorKind::Traversal,
@@ -1649,7 +1649,50 @@ fn walk_dir(
         } else {
             format!("{rel}/{name}")
         };
-        match unix::openat_entry_nofollow(dir, &name, &child_rel)? {
+        match d_type {
+            unix::DT_DIR => {
+                if name.starts_with('.') {
+                    continue;
+                }
+            }
+            unix::DT_REG => {
+                if skip_entry(&name) {
+                    continue;
+                }
+                if name.starts_with('.') {
+                    return Err(PackImportError::new(
+                        PackImportErrorKind::Unsupported,
+                        format!("hidden file {child_rel}"),
+                    ));
+                }
+            }
+            unix::DT_LNK => {
+                return Err(PackImportError::new(
+                    PackImportErrorKind::Special,
+                    format!("refusing symlink {child_rel}"),
+                ));
+            }
+            unix::DT_UNKNOWN => {}
+            _ => {
+                return Err(PackImportError::new(
+                    PackImportErrorKind::Special,
+                    format!("refusing special file {child_rel}"),
+                ));
+            }
+        }
+        let opened = match unix::openat_entry_nofollow(dir, &name, &child_rel) {
+            Ok(entry) => entry,
+            Err(err)
+                if d_type == unix::DT_UNKNOWN
+                    && err.kind == PackImportErrorKind::Io
+                    && (name.starts_with('.') || skip_entry(&name)) =>
+            {
+                eprintln!("[asset-worker] import-pack: skipping unreadable {child_rel}: {err}");
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        match opened {
             unix::AtEntry::Directory(child) => {
                 if name.starts_with('.') {
                     continue;
@@ -1704,6 +1747,10 @@ mod unix {
 
     const EEXIST: c_int = 17;
     const ENOTDIR: c_int = 20;
+    pub(super) const DT_UNKNOWN: u8 = 0;
+    pub(super) const DT_DIR: u8 = 4;
+    pub(super) const DT_REG: u8 = 8;
+    pub(super) const DT_LNK: u8 = 10;
 
     #[cfg(target_os = "macos")]
     type ModeT = u16;
@@ -1958,7 +2005,7 @@ mod unix {
     pub fn open_dir_path(path: &Path) -> Result<File, PackImportError> {
         OpenOptions::new()
             .read(true)
-            .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY)
             .open(path)
             .map_err(|e| {
                 PackImportError::new(
@@ -2159,7 +2206,7 @@ mod unix {
         dir: &File,
         rel: &str,
         entries: &mut usize,
-    ) -> Result<Vec<String>, PackImportError> {
+    ) -> Result<Vec<(String, u8)>, PackImportError> {
         let before = dir.metadata().map_err(|e| {
             PackImportError::new(PackImportErrorKind::Io, format!("fstat dir {}: {e}", dir_label(rel)))
         })?;
@@ -2190,7 +2237,7 @@ mod unix {
         dir: &File,
         rel: &str,
         entries: Option<&mut usize>,
-    ) -> Result<Vec<String>, PackImportError> {
+    ) -> Result<Vec<(String, u8)>, PackImportError> {
         struct DirGuard(*mut c_void);
         impl Drop for DirGuard {
             fn drop(&mut self) {
@@ -2235,7 +2282,7 @@ mod unix {
         dp: *mut c_void,
         rel: &str,
         mut entries: Option<&mut usize>,
-    ) -> Result<Vec<String>, PackImportError> {
+    ) -> Result<Vec<(String, u8)>, PackImportError> {
         let mut names = Vec::new();
         loop {
             set_errno(0);
@@ -2250,6 +2297,7 @@ mod unix {
                 }
                 break;
             }
+            let d_type = unsafe { core::ptr::addr_of!((*ent).d_type).read() };
             let name = unsafe { CStr::from_ptr(core::ptr::addr_of!((*ent).d_name).cast::<c_char>()) };
             let name = name.to_str().map_err(|_| {
                 PackImportError::new(
@@ -2278,7 +2326,7 @@ mod unix {
                     ),
                 ));
             }
-            names.push(name.to_string());
+            names.push((name.to_string(), d_type));
         }
         names.sort();
         Ok(names)
@@ -3400,14 +3448,14 @@ fn reverify_tree(root: &PackRoot, snaps: &[DirSnapshot]) -> Result<(), PackImpor
                 root.open_relative_dir(&snap.rel, &snap.rel)?
             };
             unix::bind_resolved(&dir, &root.path, &snap.rel)?;
-            let names = unix::list_dir_bounded(&dir, &snap.rel, &mut entries)?;
+            let dir_entries = unix::list_dir_bounded(&dir, &snap.rel, &mut entries)?;
             let meta = dir.metadata().map_err(|e| {
                 PackImportError::new(
                     PackImportErrorKind::Io,
                     format!("fstat dir {}: {e}", snap.rel),
                 )
             })?;
-            if meta.dev() != snap.dev || meta.ino() != snap.ino || names != snap.names {
+            if meta.dev() != snap.dev || meta.ino() != snap.ino || dir_entries != snap.entries {
                 return Err(PackImportError::new(
                     PackImportErrorKind::Changed,
                     format!(
@@ -7482,6 +7530,11 @@ mod tests {
             PackImportErrorKind::Io,
             "missing",
         );
+        assert_error(
+            unix::open_dir_path(&dir.join("pipe.fifo")),
+            PackImportErrorKind::Io,
+            "pipe.fifo",
+        );
 
         unix::mkdirat_or_open_dir(&d, "created").unwrap();
         assert!(dir.join("created").is_dir());
@@ -7510,6 +7563,57 @@ mod tests {
         drop(socket);
         let _ = fs::remove_dir_all(&pack);
         let _ = fs::remove_dir_all(out.parent().unwrap());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn skipped_unreadable_entries_pass_and_special_dot_entries_refuse() {
+        use std::os::unix::{
+            fs::{symlink, PermissionsExt},
+            net::UnixListener,
+        };
+
+        let pack = test_root("skip");
+        fs::write(pack.join("ok.png"), valid_png(32, 32)).unwrap();
+
+        let readme = pack.join("README.md");
+        fs::write(&readme, b"docs").unwrap();
+        fs::set_permissions(&readme, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let ds_store = pack.join(".DS_Store");
+        fs::write(&ds_store, b"finder").unwrap();
+        fs::set_permissions(&ds_store, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let dot_git = pack.join(".git");
+        fs::create_dir(&dot_git).unwrap();
+        fs::write(dot_git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::set_permissions(&dot_git, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let out_ok = test_bundle("skip_unreadable_ok");
+        let report = compile_pack(&pack, &out_ok, licensed_spec(), None, false)
+            .expect("unreadable README.md, .DS_Store, and .git/ must be skipped before open");
+        assert_eq!(report.assets, 1);
+
+        fs::set_permissions(&ds_store, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&ds_store).unwrap();
+        symlink("ok.png", &ds_store).unwrap();
+        let out_lnk = test_bundle("skip_unreadable_lnk");
+        let err = compile_pack(&pack, &out_lnk, licensed_spec(), None, false).unwrap_err();
+        assert_eq!(err.kind, PackImportErrorKind::Special, "{err}");
+
+        fs::remove_file(&ds_store).unwrap();
+        let socket = UnixListener::bind(&ds_store).unwrap();
+        let out_sock = test_bundle("skip_unreadable_sock");
+        let err = compile_pack(&pack, &out_sock, licensed_spec(), None, false).unwrap_err();
+        assert_eq!(err.kind, PackImportErrorKind::Special, "{err}");
+
+        drop(socket);
+        let _ = fs::set_permissions(&readme, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&dot_git, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&pack);
+        for out in [&out_ok, &out_lnk, &out_sock] {
+            let _ = fs::remove_dir_all(out.parent().unwrap());
+        }
     }
 
     #[test]

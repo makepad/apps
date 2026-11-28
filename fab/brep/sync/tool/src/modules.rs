@@ -23,6 +23,7 @@ pub struct ModDecl {
     pos: usize,
     line: usize,
     removed: bool,
+    skipped_path: bool,
     target: Target,
 }
 
@@ -177,7 +178,7 @@ pub(crate) fn collect(s: &Source<'_>, krate: &str, cuts: &[Range<usize>], module
                 if s.kind(i + 2) != T::OpenBrace {
                     let name = ordinary.then(|| s.text(i + 1).trim_start_matches("r#").to_owned());
                     if let Some(name) = &name { module_names.insert(name.clone()); }
-                    decls.push(ModDecl { from: s.path.into(), pos, line, removed, target: Target::OpaqueModule(name) });
+                    decls.push(ModDecl { from: s.path.into(), pos, line, removed, skipped_path: false, target: Target::OpaqueModule(name) });
                 }
                 continue;
             }
@@ -215,7 +216,7 @@ pub(crate) fn collect(s: &Source<'_>, krate: &str, cuts: &[Range<usize>], module
             }
             Target::Include(include(s, i + 2, krate).map_err(at)?)
         };
-        decls.push(ModDecl { from: s.path.to_owned(), line, pos, removed, target });
+        decls.push(ModDecl { from: s.path.to_owned(), line, pos, removed, skipped_path: false, target });
     }
     Ok(decls)
 }
@@ -261,16 +262,18 @@ fn resolve(tree: &Tree, root: &str, file: &str, owns_dir: bool, inline: &[Module
 }
 
 
-pub(crate) fn module_paths(tree: &Tree, krate: &str, decls: &[ModDecl]) -> Result<BTreeMap<String, Vec<String>>, String> {
+pub(crate) fn module_paths(tree: &Tree, krate: &str, decls: &mut [ModDecl], skipped: &BTreeSet<&str>) -> Result<BTreeMap<String, Vec<String>>, String> {
     let root = format!("{krate}/src");
     let mut edges = BTreeMap::<&str, Vec<&ModDecl>>::new();
-    for d in decls {
+    for d in decls.iter() {
         if matches!(d.target, Target::Module { .. }) { edges.entry(&d.from).or_default().push(d); }
     }
     let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut queue = VecDeque::from([(format!("{root}/lib.rs"), true, String::new(), Vec::<String>::new())]);
+    visit_modules(tree, &root, &edges, skipped, &mut paths, &mut queue)?;
     let mut possible = BTreeSet::new();
     for (file, refs) in &edges {
+        if paths.contains_key(*file) { continue; }
         for d in refs {
             let Target::Module { inline, child } = &d.target else { continue; };
             for mode in [true, false] {
@@ -279,9 +282,19 @@ pub(crate) fn module_paths(tree: &Tree, krate: &str, decls: &[ModDecl]) -> Resul
         }
     }
     for file in tree.keys().filter(|f| f.starts_with(&format!("{root}/")) && f.ends_with(".rs")
-        && !f.ends_with("/lib.rs") && !possible.contains(*f)) {
+        && !paths.contains_key(*f) && !possible.contains(*f)) {
         queue.push_back((file.clone(), file.ends_with("/mod.rs"), format!("<{file}>"), Vec::new()));
     }
+    visit_modules(tree, &root, &edges, skipped, &mut paths, &mut queue)?;
+    for d in decls {
+        d.skipped_path = paths.get(&d.from).is_some_and(|routes| routes.iter().all(|r| d.path_inside_skip(r, skipped)));
+    }
+    Ok(paths)
+}
+
+// Walk known modules first. Only disconnected sources need the speculative directory lookup.
+fn visit_modules(tree: &Tree, root: &str, edges: &BTreeMap<&str, Vec<&ModDecl>>, skipped: &BTreeSet<&str>,
+    paths: &mut BTreeMap<String, Vec<String>>, queue: &mut VecDeque<(String, bool, String, Vec<String>)>) -> Result<(), String> {
     while let Some((file, owned, path, mut parents)) = queue.pop_front() {
         if parents.contains(&file) { return Err(format!("S2: cyclic module through {file}")); }
         let routes = paths.entry(file.clone()).or_default();
@@ -290,9 +303,10 @@ pub(crate) fn module_paths(tree: &Tree, krate: &str, decls: &[ModDecl]) -> Resul
         parents.push(file.clone());
         for d in edges.get(file.as_str()).into_iter().flatten() {
             let Target::Module { inline, child } = &d.target else { continue; };
-            let target = resolve(tree, &root, &file, owned, inline, child)?;
+            if d.path_inside_skip(&path, skipped) { continue; }
+            let target = resolve(tree, root, &file, owned, inline, child)?;
             let target = if target.is_none() && path.starts_with('<') {
-                resolve(tree, &root, &file, !owned, inline, child)?
+                resolve(tree, root, &file, !owned, inline, child)?
             } else { target };
             let Some((target, owned)) = target else {
                 return Err(format!("S2 {}:{}: missing module {}", file, d.line, child.name));
@@ -304,10 +318,23 @@ pub(crate) fn module_paths(tree: &Tree, krate: &str, decls: &[ModDecl]) -> Resul
             queue.push_back((target, owned, next, parents.clone()));
         }
     }
-    Ok(paths)
+    Ok(())
 }
 
 impl ModDecl {
+    // The path on a skipped module's own declaration still identifies
+    // the source in which S1 must verify the reason for the skip.
+    fn path_inside_skip(&self, route: &str, skipped: &BTreeSet<&str>) -> bool {
+        let parent = match &self.target {
+            Target::Module { inline, child } if child.path.is_some() || inline.iter().any(|m| m.path.is_some()) => inline.as_slice(),
+            Target::InlineDirectory(inline) => &inline[..inline.len() - 1],
+            _ => return false,
+        };
+        let owner = parent.iter().fold(route.to_owned(), |path, m| crate::strip::qualify(&path, &m.name));
+        let inside = crate::rules::ancestors(&owner).any(|p| skipped.contains(p));
+        inside
+    }
+
     pub(crate) fn mark(&mut self, cuts: &[Range<usize>]) {
         let i = cuts.partition_point(|c| c.end <= self.pos);
         self.removed = cuts.get(i).is_some_and(|c| c.contains(&self.pos));
@@ -376,6 +403,7 @@ pub(crate) fn inspect_graph(tree: &Tree, krate: &str, decls: &[ModDecl], keep: &
             let Some(refs) = edges.get(file.as_str()) else { continue; };
             for decl in refs {
                 let kept = live && !decl.removed;
+                if !kept && decl.skipped_path { continue; }
                 let at = || format!("S2 {}:{}", file, decl.line);
                 let modes: &[bool] = match owns_dir {
                     Some(true) => &[true], Some(false) => &[false], None => &[false, true],
@@ -488,16 +516,20 @@ pub(crate) mod tests {
             ("src/sibling.rs", ""),
             ("src/c/mod.rs", "mod d;"),
             ("src/c/d.rs", ""), ("src/c/shared.txt", "keep"),
-            ("src/old.rs", "mod child; const S: &str = include_str!(\"c/shared.txt\");"),
+            ("src/old.rs", "mod child; const S: &str = include_str!(\"c/shared.txt\"); #[path = \"../outside.rs\"] mod external;"),
             ("src/old/child.rs", "const D: &[u8] = include_bytes!(\"fixture.bin\");"),
             ("src/old/fixture.bin", "gone"),
             ("src/native.rs", "mod binary;"), ("src/native/binary.rs", ""),
             ("src/orphan.rs", "const TEXT: &str = \"pub mod native;\";"),
             ("src/orphan.txt", "hold"), ("src/generated.rs", ""),
         ] { tree.insert(path(name), text.as_bytes().to_vec()); }
-        let rules = sample_rules();
+        let mut rules = sample_rules();
+        rules.literals.push(crate::table::Literal { id: "L".into(), upstream: krate.into(),
+            file: "src/orphan.txt".into(), find: "hold".into(), replace: "held".into(), expected: 1 });
         let old = "sample old module const S includes shared.txt at line 1";
         let skips = parse_skips(old).unwrap();
+        let err = prepare(&tree, &rules, &[]).err().unwrap();
+        assert!(err.contains("../outside.rs") && err.contains("leaves"), "{err}");
         let mut prepared = prepare(&tree, &rules, &skips).unwrap();
         let g = &prepared.graphs[krate];
         assert_eq!(g.deleted, ["src/native.rs", "src/native/binary.rs", "src/old.rs",
@@ -507,6 +539,7 @@ pub(crate) mod tests {
         assert_eq!(g.includes_deleted, [path("src/old/fixture.bin")].into());
         let mut done = tree.clone();
         prepared.apply_to(&mut done, &BTreeSet::new()).unwrap();
+        assert_eq!(&done[&path("src/orphan.txt")], b"held", "one literal match is replaced");
         assert_eq!(&done[&path("src/lib.rs")], b"mod a; mod c; opaque!(mod generated;); \n");
         assert!(!done.contains_key(&path("src/native/binary.rs")));
         assert!(done.contains_key(&path("src/x_impl.rs")) && done.contains_key(&path("src/sibling.rs")));
@@ -518,6 +551,8 @@ pub(crate) mod tests {
         assert!(shared.contains_key(&path("src/native/binary.rs")), "reference in a kept orphan protects its target");
         assert!(!shared.contains_key(&path("src/orphan/child.rs")), "removed declaration in a kept orphan");
         for (file, contents, expected) in [
+            ("src/orphan.txt", "", "L sample/src/orphan.txt: expected exactly 1, found 0"),
+            ("src/orphan.txt", "hold hold", "L sample/src/orphan.txt: expected exactly 1, found 2"),
             ("src/a.rs", "#[path = \"../escape.rs\"] mod x;", "leaves"),
             ("src/a.rs", "#[path = \"../escape\"] mod x {}", "leaves"),
             ("src/a.rs", "mod missing;", "missing module"),
@@ -534,10 +569,17 @@ pub(crate) mod tests {
             assert!(err.contains(expected), "{err}");
             assert_eq!(bad, before, "failed rule partially changed the tree");
         }
+        rules.literals[0].file = "Cargo.toml".into();
+        let manifests = [(path("Cargo.toml"), b"description = \"hold\"".to_vec())].into();
+        crate::rules::prepare_with_manifests(&tree, &rules, &skips, manifests).unwrap().apply_to(&mut tree, &BTreeSet::new()).unwrap();
+        assert_eq!(&tree[&path("Cargo.toml")], b"description = \"held\"", "literal sees M1's generated manifest");
     }
 
     pub(crate) fn sample_rules() -> Table {
-        Table::parse("rules.toml", r#"
+        Table::parse("rules.toml", SAMPLE_RULES).unwrap()
+    }
+
+    const SAMPLE_RULES: &str = r#"
 [workspace]
 manifest = "Cargo.toml"
 root_files = ["Cargo.toml"]
@@ -582,8 +624,7 @@ upstream = "sample"
 file = "src/lib.rs"
 line = "pub mod native;"
 expected = 1
-"#).unwrap()
-    }
+"#;
 
     #[test]
     fn strip_removes_ignored_tests_and_skip_entries() {
@@ -606,6 +647,11 @@ expected = 1
         result.apply_to(&mut tree, &BTreeSet::new()).unwrap();
         let kept = std::str::from_utf8(&tree["sample/src/lib.rs"]).unwrap();
         assert!(kept.contains("fn d()") && !kept.contains("ignore") && !kept.contains("fn c()"));
+        assert_eq!(prepare(&tree, &table, &[]).err().as_deref(), Some("S1 sample: expected at least 1, found 0"));
+        let mut overridden = Table::parse("rules.toml", &SAMPLE_RULES.replace("[[crate]]", "[[crate]]\ns1_min = 0")).unwrap();
+        overridden.drops.clear();
+        overridden.crates[0].keep.clear();
+        assert_eq!(prepare(&tree, &overridden, &[]).unwrap().summaries["sample"].kept_tests, 1, "zero cuts keep the remaining test");
         for (count, text) in [(0, source.replace("fn c()", "fn x()")), (2, source.replace("fn d()", "fn c()"))] {
             tree.insert("sample/src/lib.rs".into(), text.into_bytes());
             let error = prepare(&tree, &table, &skips).err().unwrap();

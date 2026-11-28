@@ -13,6 +13,7 @@ pub struct CrateSpec {
     pub upstream: String,
     pub dest: String,
     pub package: String,
+    pub s1_min: Option<usize>,
     pub report_sites: Vec<String>,
     pub rust_roots: Vec<String>,
     pub copy: Vec<String>,
@@ -49,6 +50,7 @@ pub struct Orphan {
     pub item: String,
     pub name: Option<String>,
     pub production: bool,
+    pub shadowed: Option<usize>,
 }
 
 pub struct DropModule {
@@ -59,10 +61,19 @@ pub struct DropModule {
 }
 
 pub struct Outcome {
-    pub rule: &'static str,
+    pub rule: String,
     pub crate_: String,
     pub count: usize,
     pub files: Vec<String>,
+}
+
+pub struct Literal {
+    pub id: String,
+    pub upstream: String,
+    pub file: String,
+    pub find: String,
+    pub replace: String,
+    pub expected: usize,
 }
 
 pub struct Expected {
@@ -117,6 +128,7 @@ pub struct Table {
     pub removals: Vec<NamedRemoval>,
     pub orphans: Vec<Orphan>,
     pub drops: Vec<DropModule>,
+    pub literals: Vec<Literal>,
     pub deny: Deny,
     pub expect: Expected,
     pub build: Generated,
@@ -146,6 +158,7 @@ impl Table {
         let mut removals = Vec::new();
         let mut orphans = Vec::new();
         let mut drops = Vec::new();
+        let mut literals = Vec::new();
         let mut upstreams = BTreeSet::new();
         let mut destinations = BTreeSet::new();
         let mut packages = BTreeSet::new();
@@ -195,6 +208,7 @@ impl Table {
                 ("crate", true) => {
                     let spec = CrateSpec {
                         upstream: row.string("upstream")?, dest: row.string("dest")?, package: row.string("package")?,
+                        s1_min: if row.fields.contains_key("s1_min") { Some(row.count("s1_min")?) } else { None },
                         sections: row.strings("sections")?, dev_dependencies: row.strings("dev_dependencies")?,
                         report_sites: row.strings("report_sites")?,
                         rust_roots: row.strings("rust_roots")?,
@@ -252,7 +266,15 @@ impl Table {
                     if row.count("expected")? != 1 || row.string("reason")?.trim().is_empty() {
                         return Err(format!("{at}: O1 {item}: expected = 1 and a reason required"));
                     }
-                    orphans.push(Orphan { upstream, item, name, production });
+                    let shadowed = row.fields.contains_key("shadowed").then(|| row.count("shadowed")).transpose()?;
+                    orphans.push(Orphan { upstream, item, name, production, shadowed });
+                }
+                ("literal", true) => {
+                    let rule = Literal { id: row.string("id")?, upstream: row.string("upstream")?, file: row.string("file")?,
+                        find: row.string("find")?, replace: row.string("replace")?, expected: row.count("expected")? };
+                    relative(&rule.file, &at)?;
+                    if rule.id.is_empty() || rule.find.is_empty() { return Err(format!("{at}: empty literal rule id or search text")); }
+                    literals.push(rule);
                 }
                 ("drop_module", true) => drops.push(DropModule {
                     upstream: row.string("upstream")?, file: row.string("file")?,
@@ -273,7 +295,7 @@ impl Table {
         for rule in &orphans {
             if !upstreams.contains(&rule.upstream) { return Err(format!("{path}: O1 {}: unknown crate {}", rule.item, rule.upstream)); }
         }
-        Ok(Self { attribution_section, inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, removals, orphans,
+        Ok(Self { attribution_section, inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, literals, removals, orphans,
             expect: expect.ok_or_else(|| missing("expect"))?, deny: deny.ok_or_else(|| missing("deny"))?,
             build: build.ok_or_else(|| missing("build"))? })
     }

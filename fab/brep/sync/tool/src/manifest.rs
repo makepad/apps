@@ -145,7 +145,7 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
                         ("name" | "description" | "edition" | "license" | "version" | "rust-version", Value::Text(value)) =>
                             { package.insert(key, value); }
                         ("repository" | "readme", Value::Text(_)) | ("keywords" | "categories", Value::Strings(_))
-                            | ("autotests", Value::Bool(_)) => {}
+                            | ("autotests" | "publish", Value::Bool(_)) => {}
                         _ => return Err(format!("M1 {}: unknown package key or value: {key}", row.location)),
                     }
                 }
@@ -219,17 +219,19 @@ mod tests {
         });
         let workspace = "[workspace.package]\nedition = \"2021\"\nlicense = \"Apache-2.0\"\nrust-version = \"1.85\"\n";
         let manifest = "[package]\nname = \"sample\"\nversion = \"1.0.1\"\nedition = \"2024\"\nlicense.workspace = true\n\
-            rust-version.workspace = true\n[features]\np = [\"dep/p\"]\n[dependencies]\ndep = { version = \"1\", features = [\"a\"], default-features = false }";
+            rust-version.workspace = true\npublish = false\n[features]\np = [\"dep/p\"]\n[dependencies]\ndep = { version = \"1\", features = [\"a\"], default-features = false }";
         let mut tree = Tree::from([("Cargo.toml".into(), workspace.as_bytes().to_vec()),
             ("LICENSE".into(), Vec::new()), ("NOTICE".into(), Vec::new())]);
         for (a, b, expected) in [("edition = \"2024\"", "edition.workspace = true", "edition = \"2021\""),
             ("", "", "edition = \"2024\"")] {
             tree.insert("sample/Cargo.toml".into(), manifest.replace(a, b).into_bytes());
             let result = generate(&tree, &rules.crates[0], &rules, "pin").unwrap();
+            assert_eq!(result.matches("publish = false").count(), 1, "generate one workspace publication setting");
             assert!(result.contains(expected) && result.contains("rust-version = \"1.85\"") && result.contains("../../shims/dep"));
         }
         for (a, b) in [("version = \"1\",", "version = \"2\","), ("[\"a\"]", "[\"b\"]"),
-            ("dep = {", "dep = { path = \"x\","), ("name = \"sample\"", "extra = true\nname = \"sample\"")] {
+            ("dep = {", "dep = { path = \"x\","), ("publish = false", "publish = \"false\""),
+            ("name = \"sample\"", "extra = true\nname = \"sample\"")] {
             tree.insert("sample/Cargo.toml".into(), manifest.replace(a, b).into_bytes());
             assert!(generate(&tree, &rules.crates[0], &rules, "pin").is_err(), "accepted {b}");
         }

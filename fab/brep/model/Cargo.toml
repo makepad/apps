@@ -16,3 +16,8 @@ makepad-csg-mesh = { path = "../../../../../libs/csg/csg_mesh" }
 makepad-cpu-budget = { path = "../../../../../libs/cpu_budget" }
 # Steps report on the caller's job (the status bar's "fillets 3/7").
 makepad-jobs = { path = "../../../../../libs/jobs" }
+
+[dev-dependencies]
+makepad-csg-brep-record = { path = "../upstream/record" }
+makepad-csg-brep-convert = { path = "../upstream/convert" }
+makepad-csg-brep-ops = { path = "../upstream/ops" }

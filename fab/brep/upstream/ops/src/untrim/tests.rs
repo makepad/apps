@@ -1,0 +1,50 @@
+//! Untrim against closed forms (moved from SolidCraft's untrim tests), on the corpus's bodies:
+//! a 20 x 20 sheet with a round hole r 4 (`cov-untrim-sheet-hole-in-place`), the block
+//! 20 x 20 x 10 with that hole through it (`cov-untrim-solid-top-face-copied-out`, its record face
+//! 0 the top z = 10) and a quarter cylinder r 10, 20 high, with a window
+//! (`cov-untrim-cylinder-sheet-hole-in-place`). In each record, face 0's outer loop has edges
+//! 0-3 and its hole edge 4 (4-7 on the cylinder). The corpus's own cases are checked against the
+//! rig's area and counts.
+// The closed forms use pi; the tests compute them, not ops.
+#![allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::panic)]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1.

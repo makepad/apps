@@ -4,6 +4,32 @@ use makepad_csg_brep_model::query;
 use makepad_csg_brep_model::{guard, new_kernel, stack_size, tessellate, BrepError, CancelToken, TessOptions};
 use makepad_csg_cad::{Shape, Sketch};
 
+#[test]
+fn ops_box_round_trips_through_the_record() {
+    use makepad_csg_brep_convert::brep::{to_kernel_body, to_record};
+    use makepad_csg_brep_ops::{boolean::boolean, body::make_box, Body, BooleanOp};
+    use makepad_csg_brep_record::brep::Brep;
+
+    let size = [2.0, 3.0, 4.0];
+    let original = make_box([0.0; 3], size).expect("make the box to round-trip");
+    let faces = original.counts().expect("count the original box faces")[0];
+    let volume = original.volume(1e-8).expect("measure the original box");
+    let mut kernel = new_kernel();
+    let (record, _): (Brep, _) = to_record(&mut kernel, &mut original.kernel()).expect("record the box");
+    let restored = Body::from_kernel(to_kernel_body(&mut kernel, &record, true).expect("rebuild the recorded box"));
+    assert_eq!(restored.counts().expect("count the rebuilt box faces")[0], faces, "round-trip face count");
+    let rebuilt_volume = restored.volume(1e-8).expect("measure the rebuilt box");
+    assert!((rebuilt_volume - volume).abs() < 1e-8, "round-trip volume: expected {volume}, got {rebuilt_volume}");
+
+    let offset = [1.0; 3];
+    let other = make_box(offset, size).expect("make the overlapping box");
+    let intersection = boolean(restored, other, BooleanOp::Intersect)
+        .expect("intersect the two boxes").expect("overlapping boxes have a common solid");
+    let measured = intersection.volume(1e-8).expect("measure the intersection");
+    let expected = (size[0] - offset[0]) * (size[1] - offset[1]) * (size[2] - offset[2]);
+    assert!((measured - expected).abs() < 1e-8, "intersection volume: expected {expected}, got {measured}");
+}
+
 /// Exact geometry in the body's traversal order. For a kind without a public content
 /// ID, use its native binary geometry record, including its type and curve dimension.
 fn body_digest(b: &Body) -> makepad_csg_brep::Result<u64> {

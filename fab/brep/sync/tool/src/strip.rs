@@ -363,6 +363,7 @@ impl<'a> Source<'a> {
         let enclosing = self.parent[open];
         let first = if enclosing == ROOT { 0 } else { enclosing + 1 };
         let mut i = open;
+        let mut past_comma = false;
         while i > first {
             if self.kind(i - 1) == T::CloseBrace { break; }
             if matches!(self.kind(i - 1), T::Gt | T::Shr) {
@@ -370,13 +371,17 @@ impl<'a> Source<'a> {
             }
             i = self.before(i);
             match self.kind(i) {
+                // Commas in a where clause separate bounds in the same item header.
+                T::Comma => past_comma = true,
+                T::KwWhere => past_comma = false,
+                T::Eq | T::Semi | T::FatArrow | T::KwLet => break,
+                _ if past_comma => {}
                 T::OpenParen if self.parameter_owner(i) == T::KwFn => return Context::Block,
                 T::KwFn | T::KwIf | T::KwElse | T::KwWhile | T::KwLoop | T::KwFor => return Context::Block,
                 T::KwMod | T::KwImpl | T::KwTrait | T::KwExtern => return Context::Items,
                 T::KwStruct => return Context::Fields,
                 T::KwEnum => return Context::Variants,
                 T::KwMatch => return Context::Arms,
-                T::Eq | T::Semi | T::FatArrow | T::Comma | T::KwLet => break,
                 _ => {}
             }
         }
@@ -386,7 +391,7 @@ impl<'a> Source<'a> {
             if start > first && self.kind(start - 1) == T::PathSep { start -= 1; } else { break; }
         }
         if start < open && self.expression_position(start) { return Context::Literal; }
-        if start == open && self.expression_position(open) { return Context::Block; }
+        if start == open && self.expression_position(self.attr_start(open)) { return Context::Block; }
         Context::Other
     }
 
@@ -553,6 +558,13 @@ impl<'a> Source<'a> {
                 loop {
                     if self.kind(head) == T::KwIf {
                         head += 1;
+                        if self.kind(head) == T::KwLet {
+                            head += 1;
+                            while head < limit && !matches!(self.kind(head), T::Eq | T::Semi) { head = self.after(head); }
+                            if self.kind(head) != T::Eq { return Err("missing if let initializer"); }
+                            head += 1;
+                            if self.kind(head) == T::OpenBrace { return Err("ambiguous if let initializer"); }
+                        }
                         while head < limit && self.kind(head) != T::OpenBrace {
                             if matches!(self.kind(head), T::KwLet | T::Semi | T::Or | T::KwMatch | T::KwIf) {
                                 return Err("ambiguous if condition");
@@ -1054,9 +1066,12 @@ mod m {
     define_kind!();
     /// Docs travel with the helper.
     fn helper() {}
-    const C: bool = true;
+    fn integral(x: i32) -> i32 { x }
+    fn basin() { { let integral = |x| x; let grown = || { integral(1) }; } }
+    const C: () = ();
     use a::{b, c};
-    mod empty { use super::*; }
+    mod empty { //! Module docs survive the import.
+        #![allow(clippy::unwrap_used)] use super::*; }
     mod child;
     #[test] fn gone() { serde_json::read(); helper(); }
     fn keep() { c(); let _ = Kind::helper; log!("helper C b"); }
@@ -1069,24 +1084,36 @@ const PRIVATE: usize = 0;
         let (mut table, mut tree) = sample(lib);
         tree.insert("sample/src/m/child.rs".into(), b"// helper".to_vec());
         let entry = |item: &str, name: Option<&str>, production| Orphan {
-            upstream: "sample".into(), item: item.into(), name: name.map(String::from), production,
+            upstream: "sample".into(), item: item.into(), name: name.map(String::from), production, shadowed: None,
         };
-        table.orphans = vec![entry("m::helper", None, false), entry("m::C", None, false),
+        table.orphans = vec![entry("m::helper", None, false), Orphan { shadowed: Some(0), ..entry("m::C", None, false) },
             entry("m::a", Some("b"), false), entry("m::empty::super", Some("*"), false),
             entry("Y", Some("Y"), false), entry("PRIVATE", None, true)];
+        table.orphans.push(Orphan { shadowed: Some(1), ..entry("m::integral", None, false) });
         let mut prepared = prepare(&tree, &table, &[]).unwrap();
         let mut kept = tree.clone();
         prepared.apply_to(&mut kept, &Default::default()).unwrap();
         let expected = lib.replace("/// Docs travel with the helper.\n    fn helper() {}", "")
-            .replace("const C: bool = true;", "").replace("use a::{b, c};", "use a::{c};")
+            .replace("fn integral(x: i32) -> i32 { x }", "")
+            .replace("const C: () = ();", "").replace("use a::{b, c};", "use a::{c};")
             .replace("use super::*;", "").replace("#[cfg(test)]\nuse x::Y;", "")
             .replace("const PRIVATE: usize = 0;", "")
             .replace("#[test] fn gone() { serde_json::read(); helper(); }", "");
         assert_eq!(std::str::from_utf8(&kept["sample/src/lib.rs"]).unwrap(), expected);
         let o1 = prepared.outcomes.iter().find(|o| o.rule == "O1").unwrap();
-        assert_eq!(o1.count, 6);
+        assert_eq!(o1.count, 7);
         assert_eq!(o1.files, ["sample/src/lib.rs"]);
         for (from, to, item, why) in [
+            ("let integral", "integral(0); let integral", "m::integral", "stale"),
+            ("}; } }", "}; } integral(0); }", "m::integral", "stale"),
+            ("|x| x;", "|x| integral(x);", "m::integral", "stale"),
+            ("let grown", "fn other() { integral(0); } let grown", "m::integral", "stale"),
+            ("let grown", "fn integral() {} let grown", "m::integral", "stale"),
+            ("let grown", "const X: fn(i32) -> i32 = integral; let grown", "m::integral", "stale"),
+            ("let grown", "self::integral(0); let grown", "m::integral", "stale"),
+            ("let integral = |x| x; let grown = || { integral(1) };", "", "m::integral", "expected 1 shadowing let bindings, found 0"),
+            ("let grown", "let integral = |x| x; let grown", "m::integral", "expected 1 shadowing let bindings, found 2"),
+            ("c();", "let C = ();", "m::C", "stale"),
             ("c();", "helper();", "m::helper", "stale"),
             ("c();", "self::helper();", "m::helper", "stale"),
             ("c();", "crate::m::helper();", "m::helper", "stale"),
@@ -1138,6 +1165,17 @@ const PRIVATE: usize = 0;
     }
     #[test]
     fn strip_refuses_a_denied_token_outside_an_item() {
+        let src = br#"fn f<T>() where T: Send, {
+            #[cfg(target_arch = "wasm32")] {}
+            #[cfg(not(target_arch = "wasm32"))] {
+                #[cfg(test)] let counter = 1;
+                #[cfg(test)] if let (Some(n), _) = (a, b()) { observe(n); } keep();
+            }
+        }"#;
+        let s = Source::parse("test.rs", src, 2021).unwrap();
+        let scan = s.scan().unwrap();
+        let spans: Vec<_> = scan.contexts.iter().map(|(r, _, stmt)| (&s.src[r.clone()], *stmt)).collect();
+        assert_eq!(spans, [("#[cfg(test)] let counter = 1;", true), ("#[cfg(test)] if let (Some(n), _) = (a, b()) { observe(n); }", true)]);
         for (input, line) in [
             ("fn f(n: N) { match n {\n#[cfg(test)] N::A => fs::read(\"x\"), _ => todo!() } }", 2),
             ("m!(\n#[cfg(test)] fn f() { serde_json::Value; });", 2),

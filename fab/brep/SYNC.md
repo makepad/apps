@@ -2,6 +2,8 @@
 
 From the repository root, run the tool against a local clone of the upstream solidcore repository.
 The first kernel pin is `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
+The same pin supplies `upstream/kernel` (solidcore), `upstream/record` (solidcore-record),
+`upstream/convert` (solidcore-convert) and `upstream/ops` (solidcore-ops).
 
 ```sh
 makepad run --unattended makepad-solidsync -- sync --dry-run --no-fetch --pin <sha> --clone <dir>
@@ -197,20 +199,21 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 
 | Rule | Operation | Expectation |
 |---|---|---|
-| C1 | Archive the configured root files and crate copy sets. Reject symlinks and compare archive paths to the pinned tree. | At least 1 file per copy path across 1 configured crate(s) |
+| C1 | Archive the configured root files and crate copy sets. Reject symlinks and compare archive paths to the pinned tree. | At least 1 file per copy path across 4 configured crate(s) |
 | C2 | Reject the configured directory names, paths and media extensions. | 0 denied paths |
 | C3 | Resolve the crate license and require the legal files in the stage. | Apache-2.0 or MIT OR Apache-2.0 |
 | B1 | Check the build script, its inputs and its generated include. | One consumer of `upstream_fixes.rs` and the reviewed script hash `03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949` |
 | D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied |
-| S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | At least 1 cut(s) per crate, 42 configured caller(s) each matched once, zero surviving denied tokens |
-| O1 | Remove reviewed items and import names left unused by earlier removals. | 11 configured orphan(s), each matched once with zero surviving uses in scope |
+| S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 67 configured caller(s) each matched once, zero surviving denied tokens |
+| O1 | Remove reviewed items and import names left unused by earlier removals. | 54 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. |
 | S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
 | S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
 | S4 | Remove tests named in the skip list for a reviewed runtime, platform, test failure or default-off feature. | Each entry matches once |
-| M1 | Generate the local manifest from the crate and workspace manifests. Check sections and dependency mappings. | One manifest per crate, 4 dependency mappings |
+| D3 | Replace literal text in `solidcore/crates/solidcore-record/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``([`native`])`` → ``(`native`)`` |
+| M1 | Generate the local manifest from the crate and workspace manifests. Check sections and dependency mappings. | One manifest per crate, 8 dependency mappings |
 | F1 | Check the crate-level prohibition on unsafe code. | Exactly one per library |
-| I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 14 reviewed kinds |
-| I2 | Count production capability sites and record their upstream locations. | Only the 3 reviewed kinds |
+| I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 19 reviewed kinds |
+| I2 | Count production capability sites and record their upstream locations. | Only the 4 reviewed kinds |
 | A1 | Append the attribution section. Refuse a heading already present upstream. | 1 section per crate from `sync/attribution.md` |
 | N1 | Append a language-appropriate last-line notice naming the rules and patches that changed the bytes. | One per changed, surviving file |
 

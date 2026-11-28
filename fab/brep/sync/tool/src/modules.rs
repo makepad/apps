@@ -63,7 +63,7 @@ fn join(base: &str, path: &str, floor: &str) -> Result<String, SyncError> {
     Ok(result)
 }
 
-fn literal(s: &str) -> Result<&str, SyncError> {
+pub(crate) fn literal(s: &str) -> Result<&str, SyncError> {
     if let Some(raw) = s.strip_prefix('r') {
         if let Some((hashes, body)) = raw.split_once('"') {
             if hashes.bytes().all(|b| b == b'#') {
@@ -152,7 +152,9 @@ pub(crate) fn drop_module(s: &Source<'_>, line: &str) -> Result<Vec<Range<usize>
     Ok(ranges)
 }
 
-pub(crate) fn collect(s: &Source<'_>, krate: &str, cuts: &[Range<usize>]) -> Result<Vec<ModDecl>, SyncError> {
+pub(crate) fn collect(s: &Source<'_>, krate: &str, cuts: &[Range<usize>], module_names: &mut BTreeSet<String>)
+    -> Result<Vec<ModDecl>, SyncError>
+{
     let mut decls = Vec::new();
     let mut inline: Vec<(usize, Module)> = Vec::new();
     let mut cuts = cuts.iter().peekable();
@@ -174,6 +176,7 @@ pub(crate) fn collect(s: &Source<'_>, krate: &str, cuts: &[Range<usize>]) -> Res
                     && s.attr_start(i) == i;
                 if s.kind(i + 2) != T::OpenBrace {
                     let name = ordinary.then(|| s.text(i + 1).trim_start_matches("r#").to_owned());
+                    if let Some(name) = &name { module_names.insert(name.clone()); }
                     decls.push(ModDecl { from: s.path.into(), pos, line, removed, target: Target::OpaqueModule(name) });
                 }
                 continue;
@@ -188,6 +191,8 @@ pub(crate) fn collect(s: &Source<'_>, krate: &str, cuts: &[Range<usize>]) -> Res
                 name: s.text(i + 1).trim_start_matches("r#").to_owned(),
                 path: path_attribute(s, i).map_err(at)?,
             };
+            // Even inline modules with no file edges can qualify a kept reference in O1.
+            module_names.insert(child.name.clone());
             if s.kind(i + 2) == T::OpenBrace {
                 let has_path = child.path.is_some();
                 inline.push((s.after(i + 2), child));
@@ -537,6 +542,7 @@ pub(crate) mod tests {
 manifest = "Cargo.toml"
 root_files = ["Cargo.toml"]
 shim_root = "shims"
+attribution_section = "section.md"
 [deny]
 names = []
 directories = []
@@ -547,6 +553,7 @@ c2_denied = 0
 s1_min = 1
 s2_min = 0
 s3_each_pattern_min = 1
+a1_per_crate = 1
 [[crate]]
 upstream = "sample"
 dest = "dest"
@@ -603,6 +610,37 @@ expected = 1
             tree.insert("sample/src/lib.rs".into(), text.into_bytes());
             let error = prepare(&tree, &table, &skips).err().unwrap();
             assert!(error.contains("skip.txt:1") && error.contains(&format!("expected exactly 1, found {count}")), "{error}");
+        }
+
+        let manifest = "[package]\nname = \"sample\"\nversion = \"1\"\nedition = \"2021\"\n\
+            rust-version = \"1.85\"\nlicense = \"Apache-2.0\"\n[features]\nprofile = []\nvia = [\"profile\"]\n";
+        table.crates[0].sections.push("features".into());
+        table.expect.s1_min = 0;
+        tree.insert("Cargo.toml".into(), Vec::new());
+        tree.insert("LICENSE".into(), Vec::new());
+        tree.insert("NOTICE".into(), Vec::new());
+        tree.insert("sample/Cargo.toml".into(), manifest.as_bytes().to_vec());
+        tree.insert("sample/src/lib.rs".into(), br#"#[cfg(all(unix, feature = "profile"))] mod gated;
+            #[cfg(test)] mod tests { #[cfg(feature = "profile")] #[test] fn own() {} #[test] fn keep() {} }"#.to_vec());
+        tree.insert("sample/src/gated.rs".into(), b"#[cfg(test)] mod tests { #[test] fn inherited() {} }".to_vec());
+        let skips = parse_skips("sample gated::tests::inherited feature profile: off\nsample tests::own feature profile: off").unwrap();
+        let mut prepared = prepare(&tree, &table, &skips).unwrap();
+        let stats = &prepared.summaries["sample"];
+        assert_eq!((stats.skips.len(), stats.kept_tests, stats.removed_tests), (2, 1, 2));
+        let mut kept = tree.clone();
+        prepared.apply_to(&mut kept, &BTreeSet::new()).unwrap();
+        assert!(!std::str::from_utf8(&kept["sample/src/gated.rs"]).unwrap().contains("fn inherited"));
+        let kept_lib = std::str::from_utf8(&kept["sample/src/lib.rs"]).unwrap();
+        assert!(kept_lib.contains("fn keep") && !kept_lib.contains("fn own"));
+        tree.insert("sample/Cargo.toml".into(), format!("{manifest}default = [\"via\"]").into_bytes());
+        let err = prepare(&tree, &table, &skips).err().unwrap();
+        assert!(err.contains("stale feature skip") && err.contains("enabled by default"), "{err}");
+        tree.insert("sample/Cargo.toml".into(), manifest.as_bytes().to_vec());
+        for cfg in ["", r#"#[cfg(feature = "other")]"#, r#"#[cfg(any(feature = "profile", unix))]"#] {
+            let source = format!("{} mod gated; #[cfg(test)] mod tests {{ #[test] fn own() {{}} }}", cfg);
+            tree.insert("sample/src/lib.rs".into(), source.into_bytes());
+            let err = prepare(&tree, &table, &skips[..1]).err().unwrap();
+            assert!(err.contains("stale feature skip gated::tests::inherited") && err.contains("profile"), "{err}");
         }
     }
 }

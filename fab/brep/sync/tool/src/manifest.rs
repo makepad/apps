@@ -9,6 +9,21 @@ fn rows(tree: &Tree, path: &str) -> Result<Vec<Row>, String> {
     document(path, std::str::from_utf8(data).map_err(|e| format!("{path}: {e}"))?, true)
 }
 
+// Follow local feature aliases in the manifest M1 actually emits. A
+// dependency's forwarded feature (dep/feature) is not a local alias.
+pub(crate) fn default_features(tree: &Tree, spec: &CrateSpec, table: &Table) -> Result<BTreeSet<String>, String> {
+    let manifest = generate(tree, spec, table, "")?;
+    let mut enabled = BTreeSet::new();
+    if let Some(features) = document("generated Cargo.toml", &manifest, true)?.into_iter().find(|r| r.name == "features") {
+        let mut pending = vec!["default"];
+        while let Some(name) = pending.pop() {
+            let Some((_, Value::Strings(children))) = features.fields.get(name) else { continue; };
+            if enabled.insert(name.to_owned()) { pending.extend(children.iter().map(String::as_str)); }
+        }
+    }
+    Ok(enabled)
+}
+
 
 pub(crate) fn edition(tree: &Tree, krate: &str, workspace: &str) -> Result<u16, String> {
     let path = format!("{krate}/Cargo.toml");
@@ -182,7 +197,6 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
     if seen.contains("dependencies") { write!(out, "\n[dependencies]\n{deps}").unwrap(); }
     if seen.contains("features") { write!(out, "\n[features]\n{features}").unwrap(); }
     writeln!(out, "\n[package.metadata.source]\npin = {pin:?}\npath = {:?}", spec.upstream).unwrap();
-    out.push_str("# Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.\n");
     Ok(out)
 }
 

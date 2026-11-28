@@ -75,6 +75,125 @@ fn files_under(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
     }
 }
 
+#[test]
+fn a_plate_snapshot_round_trips_into_a_new_plate() {
+    use std::sync::Arc;
+    use makepad_csg_sdf::mesh_field::{MeshData, MeshField};
+
+    let root = root("snapshot-round-trip");
+    let mut strokes = fab_paint_field::Strokes::new();
+    strokes.push(fab_paint_field::StrokeOp::Raise, 1.0, 1.0, &[[0.0; 3]]);
+    let source = block("fold");
+    let mut model = FabModel::with_script_files("fold", "fold.cad.splash",
+        &source.state().scripts["fold.cad.splash"], BTreeMap::new(),
+        BTreeMap::from([("fold.strokes".into(), Arc::new(strokes))]));
+    let mesh = MeshField::new(MeshData {
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], triangles: vec![[0, 1, 2]],
+    });
+    Arc::make_mut(&mut model.assets).insert("triangle".into(), Arc::new(mesh));
+    model.set_docs(Arc::new(BTreeMap::from([("fold.ckt.splash".into(), Arc::from("circuit\n"))])));
+    let original = root.join("original");
+    autosave::Snapshot::default().save(&original, &model, Some(&root.join("private.fab.splash"))).unwrap();
+    let bytes = autosave::pack(&model).unwrap();
+    let dir = root.join("copy");
+    autosave::unpack(&bytes, &dir).unwrap();
+    let copy = autosave::Snapshot::recover(&dir).unwrap().unwrap();
+    let map = |dir: &Path| std::fs::read_to_string(dir.join("scripts/map")).unwrap()
+        .lines().filter(|line| !line.ends_with("\tmeta")).map(str::to_owned).collect::<BTreeSet<_>>();
+    assert_eq!(map(&dir), map(&original), "each non-meta entry has its autosave name and digest");
+    assert_eq!(copy.path, None, "a shot carries no plate file path");
+    assert_eq!(copy.model.name, "fold");
+    assert_eq!(copy.model.content(), model.content());
+    assert_eq!(copy.model.state().strokes["fold.strokes"].to_bytes(), model.state().strokes["fold.strokes"].to_bytes());
+    assert_eq!(copy.model.assets["triangle"].data.triangles, model.assets["triangle"].data.triangles);
+    assert_eq!(copy.model.docs(), model.docs());
+    let mut s = session(&root);
+    s.new_plate("fold").unwrap();
+    let plate = s.open_snapshot(&bytes).unwrap();
+    assert_eq!(plate.name, "fold 2");
+    assert_eq!(s.model.name, plate.name);
+    assert_eq!(s.model.content(), model.content());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn open_snapshot_never_replaces_the_open_plate() {
+    fn assert_send<T: Send>() {}
+    assert_send::<crate::PlateEntries>();
+    let root = root("snapshot-switch");
+    let mut s = session(&root);
+    let st = store(&root);
+    let file = root.join("part.fab.splash");
+    project::save(&block("part"), &file).unwrap();
+    s.open(&file).unwrap();
+    let id = s.plate.clone().unwrap();
+    let old = s.model.state().scripts["part.cad.splash"].clone();
+    let captured = s.snapshot().unwrap();
+    let edit = old.replace("10mm", "12mm");
+    assert!(s.set_source("part.cad.splash", &edit).0.ok);
+    s.autosave().unwrap();
+    assert!(st.read(&id).unwrap().modified);
+    let mut before = BTreeMap::new();
+    files_under(&st.dir(&id), &mut before);
+    let bytes = captured.pack().unwrap();
+    let new = s.open_snapshot(&bytes).unwrap();
+    assert_ne!(new.id, id);
+    assert!(new.modified && new.file.is_none());
+    assert_eq!(s.plate.as_deref(), Some(new.id.as_str()));
+    assert_eq!(s.model.state().scripts["part.cad.splash"], old, "capture precedes the edit");
+    let mut after = BTreeMap::new();
+    files_under(&st.dir(&id), &mut after);
+    assert_eq!(before, after, "the old record and working copy stay byte-identical");
+    let mut bad = makepad_zip_file::ZipWriter::new();
+    bad.add("meta", b"name\tbroken\npath\t\n", makepad_zip_file::ZipMethod::Store).unwrap();
+    let list = || std::fs::read_dir(&st.root).unwrap().map(|e| e.unwrap().file_name()).collect::<BTreeSet<_>>();
+    let before = list();
+    assert!(s.open_snapshot(&bad.finish().unwrap()).unwrap_err().contains("no project"));
+    assert_eq!(before, list(), "failed recovery leaves no new directory");
+    assert_eq!(s.plate.as_deref(), Some(new.id.as_str()));
+    s.switch(&id).unwrap();
+    assert_eq!(s.model.state().scripts["part.cad.splash"], edit);
+    assert!(s.undo_redo(fab_model::HistoryAction::Undo).ok);
+    assert_eq!(s.model.state().scripts["part.cad.splash"], old, "the old plate kept its undo");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unpack_refuses_names_outside_the_working_copy() {
+    use makepad_zip_file::{ZipMethod, ZipWriter};
+    let root = root("snapshot-refusals");
+    let dir = root.join("copy");
+    // Otherwise recoverable, so silently dropping an offending entry would pass recovery.
+    for bad in ["../x", "/x", "scripts/../../x", r"a\b", "else/x", "meta"] {
+        let mut writer = ZipWriter::new();
+        let meta = b"name\tfold\npath\t\n";
+        writer.add("meta", meta, ZipMethod::Store).unwrap();
+        writer.add(crate::AUTOSAVE_FILE, FabModel::new("fold").project_text().as_bytes(), ZipMethod::Store).unwrap();
+        // The writer accepts only safe, unique names. Replace the placeholder in both headers.
+        let placeholder = "Z".repeat(bad.len());
+        writer.add(&placeholder, meta, ZipMethod::Store).unwrap();
+        let mut bytes = writer.finish().unwrap();
+        let offsets: Vec<_> = bytes.windows(bad.len()).enumerate()
+            .filter_map(|(i, b)| (b == placeholder.as_bytes()).then_some(i)).collect();
+        assert_eq!(offsets.len(), 2);
+        for i in offsets { bytes[i..i + bad.len()].copy_from_slice(bad.as_bytes()); }
+        assert!(autosave::unpack(&bytes, &dir).is_err(), "accepted {bad:?}");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "left files for {bad:?}");
+    }
+    assert!(autosave::unpack(b"not a zip", &dir).is_err());
+    assert!(!dir.exists());
+    let mut writer = ZipWriter::new();
+    writer.add("meta", b"name\tfold\npath\t\n", ZipMethod::Store).unwrap();
+    let missing_project = writer.finish().unwrap();
+    assert!(autosave::unpack(&missing_project, &dir).unwrap_err().contains("no project"));
+    assert!(!dir.exists(), "a working copy that failed recovery was removed");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("keep"), b"original").unwrap();
+    assert!(autosave::unpack(&missing_project, &dir).is_err());
+    assert_eq!(std::fs::read(dir.join("keep")).unwrap(), b"original");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Edit A, switch to B, edit B, back to A: both edits are there, the one made just before a
 /// switch too (the switch autosaves first). A crash in the middle of an autosave (a half-written
 /// map, content file and record) brings back the plate on the bed as last committed, and the

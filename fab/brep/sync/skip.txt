@@ -1,0 +1,2 @@
+# <upstream crate name> <module path>::<test fn> <slow|rustc|platform|relax-bug> <reason>
+# Give the time and profile for slow, the failing shim/patch for rustc, the platform for platform, and the pin for relax-bug.

@@ -44,13 +44,6 @@ pub(crate) struct Source<'a> {
     lines: OnceCell<Vec<u32>>,
 }
 
-pub(crate) struct Edits {
-    pub ranges: Vec<Range<usize>>,
-    pub count: usize,
-    pub errors: Vec<String>,
-    pub remaining: usize,
-}
-
 impl<'a> Source<'a> {
     pub fn parse(path: &'a str, src: &'a [u8], edition: u16) -> Result<Self, SyncError> {
         let src = std::str::from_utf8(src).map_err(|e| format!("{path}: invalid Rust source: {e}"))?;
@@ -222,7 +215,7 @@ impl<'a> Source<'a> {
         Err("unsupported cfg or cfg_attr involving test")
     }
 
-    fn visibility(&self, i: usize) -> usize {
+    pub(crate) fn visibility(&self, i: usize) -> usize {
         if self.kind(i) != T::KwPub { return i; }
         if self.kind(i + 1) == T::OpenParen { self.after(i + 1) } else { i + 1 }
     }
@@ -568,57 +561,262 @@ impl<'a> Source<'a> {
         }
     }
 
-    pub fn edits(&self) -> Edits {
-        let mut edits = Edits { ranges: Vec::new(), count: 0, errors: Vec::new(), remaining: 0 };
-        let mut generics = None;
+
+    pub(crate) fn enclosure(&self, i: usize) -> Range<usize> {
+        if self.parent[i] == ROOT { 0..self.toks.len() } else { self.parent[i]..self.limit(i) }
+    }
+
+    pub(crate) fn std_member(&self, i: usize) -> bool {
+        if i >= 2 && self.kind(i - 1) == T::PathSep && self.word(i - 2) == "std" { return true; }
+        let p = self.parent[i];
+        p != ROOT && p >= 2 && self.kind(p) == T::OpenBrace && self.kind(p - 1) == T::PathSep && self.word(p - 2) == "std"
+    }
+
+    pub(crate) fn thread_import(&self, i: usize) -> bool {
+        let p = self.parent[i];
+        p != ROOT && p >= 2 && self.kind(p) == T::OpenBrace && self.kind(p - 1) == T::PathSep && self.word(p - 2) == "thread"
+    }
+
+    pub(crate) fn scope(&self, i: usize) -> String {
+        let mut names = Vec::new();
+        let mut parent = self.parent[i];
+        while parent != ROOT {
+            if self.kind(parent) == T::OpenBrace && parent >= 2 && self.kind(parent - 2) == T::KwMod {
+                names.push(self.word(parent - 1));
+            }
+            parent = self.parent[parent];
+        }
+        names.reverse();
+        names.join("::")
+    }
+
+    fn derive_import(&self, i: usize) -> bool {
+        let valid_name = |j| matches!(self.word(j), "Serialize" | "Deserialize")
+            && self.kind(j + 1) != T::PathSep;
+        let mut j = i;
+        let is_use = loop {
+            if j == 0 { break false; }
+            if self.kind(j - 1) == T::KwUse { break true; }
+            if self.kind(j - 1) == T::PathSep {
+                j -= 1;
+                if j > 0 && self.path_name(j - 1) { j -= 1; }
+                continue;
+            }
+            let group = self.parent[j];
+            if group == ROOT || self.kind(group) != T::OpenBrace { break false; }
+            // The prefix of a braced use belongs to its parent group.
+            if group == 0 || !matches!(self.kind(group - 1), T::KwUse | T::PathSep | T::Comma | T::OpenBrace) { break false; }
+            j = group;
+        };
+        if is_use {
+            let next = i + 2;
+            if valid_name(next) { return true; }
+            if self.kind(next) != T::OpenBrace { return false; }
+            let mut j = next + 1;
+            while j < self.mate[next] {
+                if !valid_name(j) { return false; }
+                j += 1;
+                if self.kind(j) == T::KwAs && name(self.kind(j + 1)) { j += 2; }
+                if self.kind(j) == T::Comma { j += 1; }
+                else if j != self.mate[next] { return false; }
+            }
+            return true;
+        }
+        let p = self.parent[i];
+        p != ROOT && p > 0 && self.kind(p) == T::OpenParen && self.word(p - 1) == "derive"
+            && self.in_attribute(i) && valid_name(i + 2)
+    }
+
+    fn denied(&self, i: usize) -> Option<&'static str> {
+        match self.kind(i) {
+            T::Str | T::RawStr if self.text(i).trim_start_matches('r').trim_matches('#') == "\"CARGO_MANIFEST_DIR\"" => Some("CARGO_MANIFEST_DIR"),
+            T::Ident | T::RawIdent => match self.word(i) {
+                "serde_json" => Some("serde_json"),
+                "flate2" => Some("flate2"),
+                "CARGO_MANIFEST_DIR" => Some("CARGO_MANIFEST_DIR"),
+                "include_str" if self.kind(i + 1) == T::Not => Some("include_str!"),
+                "include_bytes" if self.kind(i + 1) == T::Not => Some("include_bytes!"),
+                "fs" if self.std_member(i) && !(i >= 2 && self.word(i - 2) == "std" && self.kind(i - 1) == T::PathSep) => Some("std::fs"),
+                "std" if self.kind(i + 1) == T::PathSep && self.word(i + 2) == "fs" => Some("std::fs"),
+                "fs" if self.kind(i + 1) == T::PathSep && self.word(i + 2).starts_with("read")
+                    && !(i >= 2 && self.word(i - 2) == "std" && self.kind(i - 1) == T::PathSep) => Some("std::fs"),
+                "serde" if self.kind(i + 1) == T::PathSep && !self.derive_import(i) => Some("serde::"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn scan(&self) -> Result<Scan, String> {
+        let mut scan = Scan::default();
         let mut lists = HashMap::new();
-        let mut previous = None;
+        let mut generics = None;
+        let mut visited = None;
         for i in 0..self.toks.len() {
+            if let Some(kind) = self.denied(i) {
+                scan.denied.push((self.toks[i].lo as usize, kind));
+            }
             let Some(open) = self.attr(i) else { continue; };
-            let result = self.test_cfg(open).and_then(|test| {
-                if !test { return Ok(None); }
-                if self.opaque[i] { return Err("test cfg inside a macro token tree"); }
-                if open != i + 1 { return Err("test cfg in an inner attribute"); }
-                let start = self.attr_start(i);
-                if previous == Some(start) { return Ok(None); }
-                previous = Some(start);
-                let end = self.extent(start, self.after_attrs(start),
-                    generics.get_or_insert_with(|| self.generic_starts()), &mut lists)?;
-                Ok(Some(self.toks[start].lo as usize..end))
-            });
-            match result {
-                Ok(Some(range)) => {
-                    if edits.ranges.last().is_some_and(|outer| outer.end > range.start) {
-                        if range.end > edits.ranges.last().unwrap().end {
-                            edits.errors.push(self.error(i, "overlapping cfg removals"));
-                        }
-                    } else {
-                        edits.ranges.push(range);
-                        edits.count += 1;
-                    }
-                }
-                Err(why) => edits.errors.push(self.error(i, why)),
-                Ok(None) => {}
+            let attr = self.word(open + 1);
+            let cfg = self.test_cfg(open).map_err(|e| self.error(i, e))?;
+            if !cfg && !matches!(attr, "ignore" | "test") { continue; }
+            if open != i + 1 { return Err(self.error(i, "inner test attribute")); }
+            let start = self.attr_start(i);
+            if visited == Some(start) { continue; }
+            visited = Some(start);
+            let head = self.after_attrs(start);
+            let mut cfg = false;
+            let mut test = false;
+            let mut ignored = false;
+            for at in start..head {
+                let Some(a) = self.attr(at) else { continue; };
+                cfg |= self.test_cfg(a).map_err(|e| self.error(at, e))?;
+                test |= self.word(a + 1) == "test" && self.mate[a] == a + 2;
+                ignored |= self.word(a + 1) == "ignore";
+            }
+            let mut keyword = self.visibility(head);
+            while matches!(self.kind(keyword), T::KwAsync | T::KwUnsafe | T::KwConst) { keyword += 1; }
+            let parent = self.parent[start];
+            let module_scope = parent == ROOT || parent >= 2 && self.kind(parent) == T::OpenBrace
+                && self.kind(parent - 2) == T::KwMod;
+            let is_item = matches!(self.kind(keyword), T::KwMod | T::KwFn | T::KwUse | T::KwImpl)
+                && module_scope && self.item_boundary(start);
+            let extent = if self.in_macro(i) {
+                if !cfg { continue; }
+                // A macro's grammar is opaque. Use a syntactic item if it has a
+                // provable end; otherwise keep the containing argument group as evidence.
+                let end = self.item(head, self.limit(i)).ok().flatten()
+                    .map_or(self.limit(i), |end| end);
+                self.end(end.max(head))
+            } else {
+                self.extent(start, head, generics.get_or_insert_with(|| self.generic_starts()), &mut lists)
+                    .map_err(|e| self.error(i, e))?
+            };
+            let span = self.toks[start].lo as usize..extent;
+            if self.in_macro(i) || !is_item {
+                if ignored || test { return Err(self.error(i, "test/ignore outside a proven function item")); }
+                let statement_level = !self.in_macro(i) && self.context(parent) != Context::Items;
+                scan.contexts.push((span, i, statement_level));
+                continue;
+            }
+            if (test || ignored) && (self.kind(keyword) != T::KwFn || !test) {
+                return Err(self.error(i, "ignore/test requires a #[test] function"));
+            }
+            let scope = self.scope(keyword);
+            let local = if self.kind(keyword) == T::KwUse {
+                let mut j = keyword + 1;
+                while self.kind(j + 1) == T::PathSep && self.path_name(j + 2) { j += 2; }
+                self.word(j)
+            } else { self.word(keyword + 1) };
+            scan.items.push(Item { span, path: qualify(&scope, local), cfg, test, ignored,
+                module: self.kind(keyword) == T::KwMod, line: self.line(i) });
+        }
+        for (range, i, _) in &scan.contexts {
+            if let Some((_, kind)) = scan.hits(range).first() {
+                return Err(self.error(*i, &format!("denied {kind} in a non-item test context")));
             }
         }
-        // Check the surviving tokens, including cfg predicates written in an
-        // unexpected context. Literals and comments are indivisible tokens.
-        let mut ranges = edits.ranges.iter().peekable();
+        Ok(scan)
+    }
+
+    pub(crate) fn line(&self, i: usize) -> usize {
+        self.lines().partition_point(|&start| start <= self.toks[i].lo)
+    }
+
+
+    // Plain free functions in a test-only module can also be named by a
+    // helper-removal rule. Retain their exact span, including visibility.
+    pub(crate) fn test_helpers(&self, scan: &mut Scan, whole_file: bool) -> Result<(), String> {
+        let mut helpers = Vec::new();
+        let starts: HashSet<_> = scan.items.iter().map(|item| item.span.start).collect();
+        let mut modules = Vec::<Range<usize>>::new();
+        for item in scan.items.iter().filter(|i| i.cfg && i.module) {
+            if modules.last().is_none_or(|r| r.end <= item.span.start) { modules.push(item.span.clone()); }
+        }
+        let mut next = 0;
         for i in 0..self.toks.len() {
+            if self.kind(i) != T::KwFn || !name(self.kind(i + 1)) || self.in_macro(i) { continue; }
+            let parent = self.parent[i];
+            if parent != ROOT && !(parent >= 2 && self.kind(parent - 2) == T::KwMod && self.kind(parent) == T::OpenBrace) { continue; }
             let pos = self.toks[i].lo as usize;
-            while ranges.peek().is_some_and(|range| range.end <= pos) { ranges.next(); }
-            if ranges.peek().is_some_and(|range| range.start <= pos) { continue; }
-            if self.word(i) == "cfg" && self.kind(i + 1) == T::OpenParen &&
-                (self.word(i + 2) == "test" || self.word(i + 2) == "all" &&
-                self.kind(i + 3) == T::OpenParen && self.word(i + 4) == "test")
-            {
-                edits.remaining += 1;
-                if !(i >= 2 && self.attr(i - 2) == Some(i - 1) && !edits.errors.is_empty()) {
-                    edits.errors.push(self.error(i, "test cfg tokens survive outside a recognised attribute"));
-                }
+            while next < modules.len() && modules[next].end <= pos { next += 1; }
+            if !whole_file && !modules.get(next).is_some_and(|r| r.contains(&pos)) { continue; }
+            let mut start = i;
+            while start > 0 && matches!(self.kind(start - 1), T::KwAsync | T::KwUnsafe | T::KwConst) { start -= 1; }
+            let prev = self.before(start);
+            if prev != ROOT && prev > 0 && self.kind(prev) == T::OpenParen && self.kind(prev - 1) == T::KwPub { start = prev - 1; }
+            else if start > 0 && self.kind(start - 1) == T::KwPub { start -= 1; }
+            start = self.attr_start(start);
+            if starts.contains(&(self.toks[start].lo as usize)) { continue; }
+            let Some(end) = self.item(i, self.limit(i)).map_err(|e| self.error(i, e))? else { continue; };
+            helpers.push(Item { span: self.toks[start].lo as usize..self.end(end),
+                path: qualify(&self.scope(i), self.word(i + 1)), cfg: false, test: false, ignored: false,
+                module: false, line: self.line(i) });
+        }
+        scan.items.extend(helpers);
+        scan.items.sort_by_key(|item| item.span.start);
+        Ok(())
+    }
+
+    pub(crate) fn reference(&self, i: usize, file_module: &str) -> Vec<String> {
+        // Collect the path prefix, including prefixes outside braced use groups.
+        let mut parts = vec![self.word(i)];
+        let mut j = i;
+        loop {
+            if j >= 2 && self.kind(j - 1) == T::PathSep && self.path_name(j - 2) {
+                j -= 2;
+                parts.push(self.word(j));
+            } else {
+                let group = self.parent[j];
+                if group == ROOT || group < 2 || self.kind(group) != T::OpenBrace ||
+                    self.kind(group - 1) != T::PathSep || !self.path_name(group - 2) { break; }
+                j = group - 2;
+                parts.push(self.word(j));
             }
         }
-        edits
+        if j > 0 && matches!(self.kind(j - 1), T::KwMod | T::KwFn | T::Dot) { return Vec::new(); }
+        parts.reverse();
+        let scope = qualify(file_module, &self.scope(i));
+        let mut resolved: Vec<_> = scope.split("::").filter(|p| !p.is_empty()).collect();
+        let anchored = matches!(parts[0], "crate" | "self" | "super");
+        for part in &parts {
+            match *part {
+                "crate" => resolved.clear(),
+                "self" => {}
+                "super" => { resolved.pop(); }
+                word => resolved.push(word),
+            }
+        }
+        let mut paths = vec![resolved.join("::")];
+        if !anchored && parts.len() > 1 { paths.push(parts.join("::")); }
+        paths
+    }
+}
+
+pub(crate) fn qualify(prefix: &str, suffix: &str) -> String {
+    if prefix.is_empty() { suffix.into() } else if suffix.is_empty() { prefix.into() } else { format!("{prefix}::{suffix}") }
+}
+
+pub(crate) struct Item {
+    pub span: Range<usize>,
+    pub path: String,
+    pub cfg: bool,
+    pub test: bool,
+    pub ignored: bool,
+    pub module: bool,
+    pub line: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Scan {
+    pub items: Vec<Item>,
+    pub contexts: Vec<(Range<usize>, usize, bool)>,
+    pub denied: Vec<(usize, &'static str)>,
+}
+
+impl Scan {
+    pub fn hits(&self, span: &Range<usize>) -> &[(usize, &'static str)] {
+        &self.denied[self.denied.partition_point(|&(p, _)| p < span.start)..self.denied.partition_point(|&(p, _)| p < span.end)]
     }
 }
 
@@ -646,102 +844,39 @@ pub(crate) fn apply(src: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
     out
 }
 
-pub fn strip_cfg_test(path: &str, src: &[u8], edition: u16) -> Result<(Vec<u8>, usize), SyncError> {
-    let source = Source::parse(path, src, edition)?;
-    let edits = source.edits();
-    if !edits.errors.is_empty() { return Err(edits.errors.join("\n")); }
-    Ok((apply(src, &edits.ranges), edits.count))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn strip_removes_every_recognised_cfg_test_context() {
-        // The markers specify the exact bytes each rule owns, including
-        // commas, attached docs, and whitespace between stacked attributes.
-        let marked = r#"//! Inner doc remains.
-«/// Attached doc.
-#[allow(dead_code)] /* between */ #[cfg(test)] mod x;»
-«#[cfg(all(test, feature = "x"))] mod nested { fn x() {} }»
-«#[cfg(test)] fn f() -> i32 { 1 }» «#[cfg(test)] use a::{b, c};»
-«#[cfg(test)] impl X { fn f() {} }»
-impl X { «#[cfg(test)] pub(crate) fn f() {}» fn kept() {} }
-impl<A, B> Pair<A, B> { «#[cfg(test)] fn paired() {}» }
-trait Y { «#[cfg(test)] fn f();» fn kept(); }
-struct X { «#[cfg(test)] removed: Map<A, B>,» value: usize }
-enum E { A, «#[cfg(test)] B(i32),» C }
-struct Pair(«#[cfg(test)] pub Map<A, B>,» usize);
-fn run<«#[cfg(test)] U: Trait<A, B>,» T>(«#[cfg(test)] x: (U, T),» y: T) {
-    let _ = X { «#[cfg(test)] value: make::<A, B>(),» kept: 0 };
-    «#[cfg(test)] let x = match y { _ => { y } };» use_it();
-    «#[cfg(test)] return 42;» «#[cfg(test)] observe(y);»
-    consume(|a, b| { «#[cfg(test)] let c = a;» use_it(b) });
-    «#[cfg(test)] { use_it(); }» #[cfg(not(test))] { keep(); }
-    match y {
-        «#[cfg(test)] A(v) if v > 1 => make(v),»
-        «#[cfg(test)] B => { x() },»
-        «#[cfg(test)] C => { y() }» D => { keep() }
-        «#[cfg(test)] E => tail()»
-    }
-}
-#[cfg(not(test))] fn keep() {}
-#[cfg_attr(not(test), allow(unused))] fn keep_too() {}
-"#;
-        let mut input = String::new();
-        let mut expected = String::new();
-        let mut pieces = marked.split('«');
-        let prefix = pieces.next().unwrap();
-        input.push_str(prefix);
-        expected.push_str(prefix);
-        let mut count = 0;
-        for piece in pieces {
-            let (removed, kept) = piece.split_once('»').unwrap();
-            input.push_str(removed);
-            input.push_str(kept);
-            expected.push_str(kept);
-            count += 1;
-        }
-        let (out, found) = strip_cfg_test("sample.rs", input.as_bytes(), 2021).unwrap();
-        assert_eq!(found, count, "number of removed constructs");
-        assert_eq!(std::str::from_utf8(&out).unwrap(), expected, "bytes outside the marked spans");
-        let (again, remaining) = strip_cfg_test("sample.rs", &out, 2021).unwrap();
-        assert_eq!(remaining, 0, "surviving test cfg tokens");
-        assert_eq!(again, out, "second strip changed the file");
+    fn strip_removes_outermost_test_items_that_hold_denied_tokens() {
+        let text = r###"#[cfg(test)] mod clean { use serde::{Serialize, Deserialize}; }
+#[cfg(test)] fn helper() {}
+#[cfg(test)] mod gone { mod nested { fn f() { include_str!("a"); } } }
+#[cfg(test)] fn needs_file() { fs::read_to_string("x"); }
+#[cfg(test)] use serde_json::Value;
+fn f() { #[cfg(test)] return; }
+const TEXT: &str = r#"#[cfg(test)] mod fake { serde_json }"#;"###;
+        let s = Source::parse("test.rs", text.as_bytes(), 2021).unwrap();
+        let scan = s.scan().unwrap();
+        let cuts: Vec<_> = scan.items.iter().filter(|i| !scan.hits(&i.span).is_empty()).map(|i| i.span.clone()).collect();
+        let kept = String::from_utf8(apply(text.as_bytes(), &cuts)).unwrap();
+        assert_eq!(cuts.len(), 3);
+        assert!(kept.contains("mod clean") && kept.contains("fn helper") && kept.contains("#[cfg(test)] return;"));
+        assert!(!kept.contains("mod gone") && !kept.contains("fn needs_file") && !kept.contains("use serde_json"));
     }
 
     #[test]
-    fn strip_refuses_what_it_cannot_prove() {
-        for (prefix, target, suffix) in [
-            ("macro_rules! a { () => {", "#[cfg(test)] fn f() {}", "} }"),
-            ("fn f() { a!(nested![", "#[cfg(test)] token", "]); }"),
-            ("#[cfg(test)] mod t { m!(", "#[cfg(test)] item", "); }"),
-            ("", "#[cfg(any(test, unix))] fn f() {}", ""),
-            ("", "#[cfg_attr(test, inline)] fn f() {}", ""),
-            ("", "#[cfg_attr(unix, cfg(test))] fn f() {}", ""),
-            ("", "#![cfg(test)]", "fn f() {}"),
-            ("fn f() { let _ = [", "#[cfg(test)] 1", "]; }"),
-            ("fn f() { let X {", "#[cfg(test)] x,", "y } = value; }"),
-            ("fn f() { call(", "#[cfg(test)] value,", "other); }"),
-            ("fn f(x: Map<A,", "#[cfg(test)] B,", "C>) {}"),
-            ("fn f() { let _ = V { cb: |x,", "#[cfg(test)] y,", "z| x }; }"),
+    fn strip_refuses_a_denied_token_outside_an_item() {
+        for (input, line) in [
+            ("fn f(n: N) { match n {\n#[cfg(test)] N::A => fs::read(\"x\"), _ => todo!() } }", 2),
+            ("m!(\n#[cfg(test)] fn f() { serde_json::Value; });", 2),
         ] {
-            let src = format!("{prefix}\n{target}\n{suffix}");
-            let e = strip_cfg_test("refuse.rs", src.as_bytes(), 2024).unwrap_err();
-            assert!(e.contains("refuse.rs:2:") && e.contains(target), "{e}");
+            let s = Source::parse("test.rs", input.as_bytes(), 2021).unwrap();
+            let e = s.scan().err().unwrap();
+            assert!(e.contains(&format!("test.rs:{line}: denied")), "{e}");
         }
-    }
-
-    #[test]
-    fn strip_ignores_test_code_inside_literals() {
-        let src = br##"const TEXT: &str = r#"
-#[cfg(test)] mod fake { "{" }
-#[cfg(any(test, unix))] fn also_fake() {}
-"#; // #[cfg(test)] not an attribute
-const BYTE: u8 = b'}';"##;
-        let (out, count) = strip_cfg_test("literal.rs", src, 2021).unwrap();
-        assert_eq!(count, 0);
-        assert_eq!(out, src);
+        let s = Source::parse("test.rs", b"m!(#[cfg(test)] thing);", 2021).unwrap();
+        assert_eq!(s.scan().unwrap().contexts.len(), 1);
     }
 }

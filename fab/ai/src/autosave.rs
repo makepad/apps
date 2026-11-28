@@ -10,13 +10,15 @@ use fab_model::picture::{Picture, Pictures, PICTURE_EXTENSION};
 use fab_model::{project, Docs, ElecAssets, ElecMemory, FabModel, Head};
 use makepad_csg_sdf::mesh_field::MeshField;
 use fab_paint_field::{Facets, Strokes};
+use makepad_zip_file::{zip_read_central_directory, LocalFileHeader, ZipMethod, ZipWriter, COMPRESS_METHOD_UNCOMPRESSED};
 use std::borrow::Cow;
+use std::io::Cursor;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 enum Content {
-    Text(String),
+    Text(Arc<str>),
     Strokes(Arc<Strokes>),
     Mesh(Arc<MeshField>),
     Facets(Arc<Facets>),
@@ -42,7 +44,7 @@ const MEMORY_EXTENSION: &str = "elec.mem";
 impl Content {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Text(a), Self::Text(b)) => Arc::ptr_eq(a, b) || a == b,
             (Self::Strokes(a), Self::Strokes(b)) => Arc::ptr_eq(a, b),
             (Self::Mesh(a), Self::Mesh(b)) => Arc::ptr_eq(a, b),
             (Self::Facets(a), Self::Facets(b)) => Arc::ptr_eq(a, b),
@@ -120,7 +122,12 @@ fn content_path(dir: &Path, name: &str, hash: &str) -> Option<PathBuf> {
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
-    let (folder, ext) = if name == AUTOSAVE_FILE {
+    let (folder, ext) = content_location(dir, name)?;
+    Some(folder.join(format!("{hash}.{ext}")))
+}
+
+fn content_location(dir: &Path, name: &str) -> Option<(PathBuf, &'static str)> {
+    Some(if name == AUTOSAVE_FILE {
         (dir.join("scripts"), project::EXTENSION)
     } else if name == "meta" {
         (dir.join("scripts"), "meta")
@@ -148,8 +155,7 @@ fn content_path(dir: &Path, name: &str, hash: &str) -> Option<PathBuf> {
             PICTURE_EXTENSION
         } else { return None };
         (project::meshes_dir(&dir.join(AUTOSAVE_FILE)), ext)
-    } else { return None };
-    Some(folder.join(format!("{hash}.{ext}")))
+    } else { return None })
 }
 
 /// Where a plate's folder keeps what no autosave may prune or write over.
@@ -336,14 +342,6 @@ impl Snapshot {
         Ok(())
     }
 
-    fn store_text(&self, dir: &Path, next: &mut BTreeMap<String, SavedFile>, name: String, text: &str) -> Result<(), String> {
-        if let Some(saved) = self.files.get(&name).filter(|saved| matches!(saved.content.as_ref(), Content::Text(old) if old == text)) {
-            next.insert(name, saved.clone());
-            return Ok(());
-        }
-        self.store(dir, next, name, Content::Text(text.to_string()))
-    }
-
     /// Only exact content-file paths outside the committed set are removed, including orphans,
     /// and only Fab's own: what holds the bytes its name hashes. One changed outside Fab stays.
     fn prune(dir: &Path, files: &BTreeMap<String, SavedFile>) -> Result<(), String> {
@@ -353,6 +351,47 @@ impl Snapshot {
                 remove_file(&path)?;
             }
         }
+        Ok(())
+    }
+
+    /// Visit every logical file of the working copy. An unchanged script can reuse its saved text.
+    fn visit_files(&self, model: &FabModel, path: Option<&Path>,
+        mut visit: impl FnMut(String, Content) -> Result<(), String>) -> Result<(), String> {
+        for (name, text) in &model.state().scripts {
+            let key = format!("scripts/{name}");
+            let text = match self.files.get(&key).map(|saved| saved.content.as_ref()) {
+                Some(Content::Text(old)) if old.as_ref() == text => old.clone(),
+                _ => Arc::from(text.as_str()),
+            };
+            visit(key, Content::Text(text))?;
+        }
+        for (name, log) in model.state().strokes.iter() {
+            visit(format!("scripts/{name}"), Content::Strokes(log.clone()))?;
+        }
+        for (name, mesh) in model.assets.iter() {
+            visit(format!("current.meshes/{name}.{}", project::MESH_EXTENSION), Content::Mesh(mesh.clone()))?;
+        }
+        for (name, facets) in model.facets.iter() {
+            visit(format!("current.meshes/{name}.{}", project::FACETS_EXTENSION), Content::Facets(facets.clone()))?;
+        }
+        for (name, picture) in model.pictures.iter() {
+            visit(format!("current.meshes/{name}.{PICTURE_EXTENSION}"), Content::Picture(picture.clone()))?;
+        }
+        for (file, text) in model.docs().iter() {
+            project::doc_file_name(file)?;
+            visit(format!("elec/{file}"), Content::Doc(text.clone()))?;
+        }
+        for (file, bytes) in model.elec_assets().iter() {
+            project::elec_asset_file_name(file)?;
+            visit(format!("elec/{file}"), Content::Asset(bytes.clone()))?;
+        }
+        for (file, bytes) in model.elec_memory().iter() {
+            project::memory_file_name(file)?;
+            visit(format!("elec/{file}"), Content::Memory(bytes.clone()))?;
+        }
+        visit(AUTOSAVE_FILE.into(), Content::Text(model.project_text().into()))?;
+        let meta = format!("name\t{}\npath\t{}\n", encode(&model.name), encode(&path.map(|p| p.display().to_string()).unwrap_or_default()));
+        visit("meta".into(), Content::Text(meta.into()))?;
         Ok(())
     }
 
@@ -371,36 +410,7 @@ impl Snapshot {
             return Ok(());
         }
         let mut next = BTreeMap::new();
-        for (name, text) in &model.state().scripts {
-            self.store_text(dir, &mut next, format!("scripts/{name}"), text)?;
-        }
-        for (name, log) in model.state().strokes.iter() {
-            self.store(dir, &mut next, format!("scripts/{name}"), Content::Strokes(log.clone()))?;
-        }
-        for (name, mesh) in model.assets.iter() {
-            self.store(dir, &mut next, format!("current.meshes/{name}.{}", project::MESH_EXTENSION), Content::Mesh(mesh.clone()))?;
-        }
-        for (name, facets) in model.facets.iter() {
-            self.store(dir, &mut next, format!("current.meshes/{name}.{}", project::FACETS_EXTENSION), Content::Facets(facets.clone()))?;
-        }
-        for (name, picture) in model.pictures.iter() {
-            self.store(dir, &mut next, format!("current.meshes/{name}.{PICTURE_EXTENSION}"), Content::Picture(picture.clone()))?;
-        }
-        for (file, text) in model.docs().iter() {
-            project::doc_file_name(file)?;
-            self.store(dir, &mut next, format!("elec/{file}"), Content::Doc(text.clone()))?;
-        }
-        for (file, bytes) in model.elec_assets().iter() {
-            project::elec_asset_file_name(file)?;
-            self.store(dir, &mut next, format!("elec/{file}"), Content::Asset(bytes.clone()))?;
-        }
-        for (file, bytes) in model.elec_memory().iter() {
-            project::memory_file_name(file)?;
-            self.store(dir, &mut next, format!("elec/{file}"), Content::Memory(bytes.clone()))?;
-        }
-        self.store(dir, &mut next, AUTOSAVE_FILE.into(), Content::Text(model.project_text()))?;
-        let meta = format!("name\t{}\npath\t{}\n", encode(&model.name), encode(&path.map(|p| p.display().to_string()).unwrap_or_default()));
-        self.store(dir, &mut next, "meta".into(), Content::Text(meta))?;
+        self.visit_files(model, path, |name, content| self.store(dir, &mut next, name, content))?;
         sync_dir(&dir.join("scripts"))?;
         sync_dir(&project::meshes_dir(&dir.join(AUTOSAVE_FILE)))?;
         let map: String = next.iter().map(|(name, file)| format!("{}\t{}\n", file.hash, encode(name))).collect();
@@ -462,13 +472,7 @@ impl Snapshot {
         }
         let body = read.project.ok_or("scripts/map names no project")?;
         let meta = read.meta.ok_or("scripts/map names no meta")?;
-        let not_meta = || format!("meta: {meta:?} is not a name and a path");
-        let mut lines = meta.lines();
-        let name = lines.next().and_then(|l| decode(l.strip_prefix("name\t")?)).ok_or_else(not_meta)?;
-        let path = lines.next().and_then(|l| decode(l.strip_prefix("path\t")?)).ok_or_else(not_meta)?;
-        if lines.next().is_some() {
-            return Err(not_meta());
-        }
+        let (name, path) = parse_meta(&meta)?;
         // A working copy names every placement's object (the writer keeps them), so its load
         // compiles no script; the session gives the model its env when it comes on the bed.
         let mut model = FabModel::load_with_assets(if name.is_empty() { "Untitled" } else { &name }, &body, read.scripts, read.strokes, Arc::new(read.assets), Arc::new(read.facets), Arc::new(read.pictures), Default::default())
@@ -500,6 +504,135 @@ impl Snapshot {
         model.opened_files = Some(fab_model::LoadedProject { manifest: manifest.into(), files });
         Ok(Some(Recovered { model, path: (!path.is_empty()).then(|| PathBuf::from(path)), snapshot: saved, changed }))
     }
+}
+
+fn parse_meta(meta: &str) -> Result<(String, String), String> {
+    let not_meta = || format!("meta: {meta:?} is not a name and a path");
+    let mut lines = meta.lines();
+    let name = lines.next().and_then(|l| decode(l.strip_prefix("name\t")?)).ok_or_else(not_meta)?;
+    let path = lines.next().and_then(|l| decode(l.strip_prefix("path\t")?)).ok_or_else(not_meta)?;
+    if lines.next().is_some() {
+        return Err(not_meta());
+    }
+    Ok((name, path))
+}
+
+/// Immutable inputs to a worker's pack. Binary content is shared with the model.
+pub struct PlateEntries(Vec<(String, Content)>);
+
+pub fn entries(model: &FabModel) -> Result<PlateEntries, String> {
+    let mut files = Vec::new();
+    Snapshot::default().visit_files(model, None, |name, content| {
+        check_entry_name(&name)?;
+        files.push((name, content));
+        Ok(())
+    })?;
+    Ok(PlateEntries(files))
+}
+
+impl PlateEntries {
+    /// Store entries verbatim so the service message bounds the amount of data restored.
+    pub fn pack(self) -> Result<Vec<u8>, String> {
+        let mut zip = ZipWriter::new();
+        for (name, content) in self.0 {
+            zip.add(&name, &content.bytes(), ZipMethod::Store).map_err(|e| e.to_string())?;
+        }
+        zip.finish().map_err(|e| e.to_string())
+    }
+}
+
+pub fn pack(model: &FabModel) -> Result<Vec<u8>, String> {
+    entries(model)?.pack()
+}
+
+fn check_entry_name(name: &str) -> Result<(), String> {
+    if name.contains('\\') || name.split('/').any(|part| matches!(part, "" | "." | ".."))
+        || content_location(Path::new(""), name).is_none() {
+        return Err(format!("invalid plate entry {name:?}"));
+    }
+    Ok(())
+}
+
+pub(super) struct PlateArchive<'a> {
+    files: BTreeMap<String, &'a [u8]>,
+}
+
+impl<'a> PlateArchive<'a> {
+    pub(super) fn read(bytes: &'a [u8]) -> Result<Self, String> {
+        let zip_error = |e| format!("plate zip: {e:?}");
+        let mut cursor = Cursor::new(bytes);
+        let central = zip_read_central_directory(&mut cursor).map_err(zip_error)?;
+        let mut files = BTreeMap::new();
+        // Validate the stored members in physical order. Each must fit before the directory,
+        // and no byte range may be reused to expand a small shot into a large working copy.
+        let mut headers = central.file_headers;
+        headers.sort_unstable_by_key(|h| h.relative_offset_of_local_header);
+        let mut previous_end = 0;
+        for header in headers {
+            let name = header.file_name;
+            check_entry_name(&name)?;
+            let offset = u64::from(header.relative_offset_of_local_header);
+            if offset < previous_end { return Err("overlapping plate entries".into()); }
+            cursor.set_position(offset);
+            let local = LocalFileHeader::from_stream(&mut cursor).map_err(zip_error)?;
+            if local.file_name != name || local.compression_method != COMPRESS_METHOD_UNCOMPRESSED
+                || header.compression_method != local.compression_method
+                || local.general_purpose_bit_flag & !0x800 != 0
+                || header.general_purpose_bit_flag != local.general_purpose_bit_flag
+                || local.compressed_size != header.compressed_size || local.uncompressed_size != header.uncompressed_size
+                || header.compressed_size != header.uncompressed_size || local.crc32 != header.crc32 {
+                return Err(format!("invalid stored plate entry {name:?}"));
+            }
+            let start = cursor.position();
+            let end = start + u64::from(header.compressed_size);
+            if end > u64::from(central.eocd.central_directory_offset) { return Err("truncated plate entry".into()); }
+            let data = bytes.get(start as usize..end as usize).ok_or("truncated plate entry")?;
+            if files.insert(name.clone(), data).is_some() { return Err(format!("duplicate plate entry {name:?}")); }
+            previous_end = end;
+        }
+        let archive = Self { files };
+        archive.name()?;
+        Ok(archive)
+    }
+
+    pub(super) fn name(&self) -> Result<String, String> {
+        let bytes = self.files.get("meta").ok_or("plate snapshot has no meta")?;
+        let (name, path) = parse_meta(std::str::from_utf8(bytes).map_err(|_| "plate meta is not text")?)?;
+        if !path.is_empty() { return Err("plate snapshot meta carries a file path".into()); }
+        Ok(if name.is_empty() { "Untitled".into() } else { name })
+    }
+
+    /// The caller owns this new directory. Files from the archive are never used as disk paths.
+    pub(super) fn write(&self, dir: &Path) -> Result<(), String> {
+        let mut map = String::new();
+        for (name, bytes) in &self.files {
+            let digest = hash(bytes);
+            let path = content_path(dir, name, &digest).ok_or_else(|| format!("invalid plate entry {name:?}"))?;
+            if path.try_exists().map_err(|e| e.to_string())? {
+                if std::fs::read(&path).map_err(|e| e.to_string())? != *bytes {
+                    return Err(format!("working-copy hash collision for {name:?}"));
+                }
+            } else {
+                project::write_atomic(&path, bytes)?;
+            }
+            map.push_str(&format!("{digest}\t{}\n", encode(name)));
+        }
+        project::write_atomic(&dir.join("scripts/map"), map.as_bytes())?;
+        Snapshot::recover(dir)?.ok_or("plate snapshot has no working copy")?;
+        Ok(())
+    }
+}
+
+/// Recover a shot in a new directory. Exclusive creation makes cleanup safe even when
+/// another plate already occupies the requested destination.
+pub fn unpack(bytes: &[u8], dir: &Path) -> Result<(), String> {
+    let archive = PlateArchive::read(bytes)?;
+    std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Err(reason) = archive.write(dir) {
+        std::fs::remove_dir_all(dir).map_err(|e| format!("{reason}; could not remove the new plate: {e}"))?;
+        return Err(reason);
+    }
+    Ok(())
 }
 
 /// A working copy read back ([`Snapshot::recover`]).
@@ -535,7 +668,7 @@ impl Read {
         if name == AUTOSAVE_FILE || name == "meta" {
             let text = text(bytes)?;
             *(if name == "meta" { &mut self.meta } else { &mut self.project }) = Some(text.clone());
-            return Ok(Content::Text(text));
+            return Ok(Content::Text(text.into()));
         }
         if let Some(file) = name.strip_prefix("scripts/") {
             if fab_model::program::is_strokes_file(file) {
@@ -545,7 +678,7 @@ impl Read {
             }
             let text = text(bytes)?;
             self.scripts.insert(file.to_string(), text.clone());
-            return Ok(Content::Text(text));
+            return Ok(Content::Text(text.into()));
         }
         if let Some(file) = name.strip_prefix("elec/") {
             if file.ends_with(".splash") {

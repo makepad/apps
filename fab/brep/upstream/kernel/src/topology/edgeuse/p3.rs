@@ -3442,12 +3442,13 @@ pub(crate) fn trim_same_parameter_deviation_bound(
     let ivl = edge_rec.interval;
     let floor = TRIM_BOUND_FLOOR * fit;
     k.work_counters.add_trim_deviation_bound();
-    crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within(
+    crate::query::curve_surface_gap::copy_trim_gap_bound(
         k,
         &surface,
         curve,
         trim,
         [ivl.min(), ivl.max()],
+        fit,
         floor,
         [enough, over],
         budget,
@@ -5976,3 +5977,4 @@ mod tests {
         assert_eq!(fit_child.to_bits(), fit_exact.to_bits());
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006.

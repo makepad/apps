@@ -4,6 +4,91 @@ use makepad_csg_brep_model::query;
 use makepad_csg_brep_model::{guard, new_kernel, stack_size, tessellate, BrepError, CancelToken, TessOptions};
 use makepad_csg_cad::{Shape, Sketch};
 
+/// Exact geometry in the body's traversal order. For a kind without a public content
+/// ID, use its native binary geometry record, including its type and curve dimension.
+fn body_digest(b: &Body) -> makepad_csg_brep::Result<u64> {
+    use makepad_csg_brep::curve::curve::Curve;
+    use makepad_csg_brep::topology::{
+        brep::{p1, p2}, brep_data_write::DATABASE_VERSION,
+        database_io::{DatabaseWriter, FileType}, edgeuse, geometry_write,
+    };
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    fn curve(d: &mut DefaultHasher, c: Option<&Curve>) -> makepad_csg_brep::Result<()> {
+        c.is_some().hash(d);
+        if let Some(c) = c {
+            c.type_code().hash(d);
+            c.dim().hash(d);
+            if let Some(id) = c.content_id() {
+                id.hash(d);
+            } else {
+                let mut db = DatabaseWriter::open_for_write(FileType::Binary);
+                geometry_write::write_curve(c, &mut db, DATABASE_VERSION)?;
+                db.bytes().hash(d);
+            }
+        }
+        Ok(())
+    }
+
+    let mut d = DefaultHasher::new();
+    b.tolerance().to_bits().hash(&mut d);
+    let faces = p1::faces(b, None)?;
+    faces.len().hash(&mut d);
+    for id in faces {
+        let face = b.face(id)?;
+        face.tolerance.to_bits().hash(&mut d);
+        [face.uv_domain.min().x, face.uv_domain.min().y, face.uv_domain.max().x,
+            face.uv_domain.max().y].map(f64::to_bits).hash(&mut d);
+        let surface = face.surface.as_ref().expect("a shell face has a surface");
+        surface.type_code().hash(&mut d);
+        if let Some(id) = surface.content_id() {
+            id.hash(&mut d);
+        } else {
+            let mut db = DatabaseWriter::open_for_write(FileType::Binary);
+            geometry_write::write_surface(surface, &mut db, DATABASE_VERSION)?;
+            db.bytes().hash(&mut d);
+        }
+    }
+    let edges = p1::edges(b, None)?;
+    edges.len().hash(&mut d);
+    for id in edges {
+        let edge = b.edge(id)?;
+        edge.vertices.hash(&mut d);
+        edge.edgeuses.hash(&mut d);
+        edge.tolerance.to_bits().hash(&mut d);
+        [edge.interval.min(), edge.interval.max()].map(f64::to_bits).hash(&mut d);
+        curve(&mut d, edge.curve.as_ref())?;
+    }
+    let uses = p2::edgeuses(b, None)?;
+    uses.len().hash(&mut d);
+    for eu in uses {
+        let u = b.edgeuse(eu)?;
+        u.orientation.hash(&mut d);
+        u.cw.hash(&mut d);
+        u.ccw.hash(&mut d);
+        edgeuse::p1::tolerance(b, eu)?.to_bits().hash(&mut d);
+        curve(&mut d, u.uv_trim_curve.as_ref())?;
+    }
+    let vertices = p1::vertices(b, None)?;
+    vertices.len().hash(&mut d);
+    for id in vertices {
+        let v = b.vertex(id)?;
+        [v.point.x, v.point.y, v.point.z, v.tolerance].map(f64::to_bits).hash(&mut d);
+    }
+    Ok(d.finish())
+}
+
+/// Mesh positions and connectivity in tessellation order.
+fn mesh_digest(mesh: &makepad_csg_mesh::mesh::TriMesh) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut d = DefaultHasher::new();
+    mesh.vertices.len().hash(&mut d);
+    for p in &mesh.vertices {
+        [p.x, p.y, p.z].map(f64::to_bits).hash(&mut d);
+    }
+    mesh.triangles.hash(&mut d);
+    d.finish()
+}
+
 /// Signed volume and open-edge count of a mesh.
 fn mesh_check(m: &makepad_csg_mesh::mesh::TriMesh) -> (f64, usize) {
     let mut vol = 0.0;
@@ -469,8 +554,20 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
                 let top = query::faces(k, &mut b)?.iter().filter(|f| f.normal.is_some_and(|n| n[1] > 0.9)).map(|f| f.id).collect();
                 Ok((b, top))
             };
+            let fine = TessOptions { chord: 0.01, ..TessOptions::default() };
+            let (off_body, off_mesh) = {
+                let mut off = new_kernel();
+                off.memoize_curve_caches = false;
+                let (b, open) = rounded(&mut off, false)?;
+                let mut shell = ops::shell(&mut off, &b, 2.0, &open)?;
+                let digest = body_digest(&shell)?;
+                query::measure(&off, &mut shell)?;
+                (digest, mesh_digest(&tessellate(&off, &mut shell, &fine)?.mesh))
+            };
+            k.memoize_curve_caches = true;
             let (mut b, top) = rounded(&mut k, false)?;
             let mut s = ops::shell(&mut k, &b, 2.0, &top)?;
+            assert_eq!(off_body, body_digest(&s)?, "curve memos changed the rounded shell body or trims");
             // a box of core a x b x c grown by a ball of r; the inside is the core grown by r - t,
             // up to the rim over the core's top (a x c, t tall)
             let pi = std::f64::consts::PI;
@@ -481,8 +578,8 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             assert!((volume - want).abs() < 0.05, "a 2 mm wall leaves {want:.3} mm³ of the rounded box, built {volume:.3}");
             // the wall at a round: on a vertical edge's round, halfway round, the inside is 2 mm in
             let q = [17.0 + 0.5f64.sqrt(), 0.0, 7.0 + 0.5f64.sqrt()];
-            let fine = TessOptions { chord: 0.01, ..TessOptions::default() };
             let (inside, outside) = (tessellate(&k, &mut s, &fine)?, tessellate(&k, &mut b, &fine)?);
+            assert_eq!(off_mesh, mesh_digest(&inside.mesh), "curve memos changed the rounded shell mesh");
             let on_shell = query::nearest_face(&inside.mesh, &inside.tri_face, q).map_or(f64::INFINITY, |(_, d)| d);
             let wall = query::nearest_face(&outside.mesh, &outside.tri_face, q).map_or(0.0, |(_, d)| d);
             assert!(on_shell < 0.02 && (wall - 2.0).abs() < 0.02, "the inside of the round is the shell's surface ({on_shell:.3} off it), 2 mm from the outside ({wall:.3})");

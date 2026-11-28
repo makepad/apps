@@ -16,6 +16,7 @@ mod img2mesh;
 pub mod journal;
 mod code_edit;
 mod demo_part;
+mod dirs;
 mod elec_flash;
 mod elec_radio;
 mod elec_fw;
@@ -329,6 +330,8 @@ pub struct App {
     scan: scan::ScanLab,
     #[rust]
     state: AppState,
+    #[rust]
+    dirs: Arc<dirs::FabDirs>,
     #[rust]
     loader: LoadCoordinator,
     #[rust]
@@ -800,6 +803,11 @@ fn shows_workspace(action: &ShellAction) -> bool {
 }
 
 impl App {
+    fn apply_startup_prefs(&mut self, prefs: fab::api::StartupPrefs) {
+        self.state.apply_startup_prefs(prefs, !self.keep_view);
+        part_models::set_sources(self.state.model_sources.bits());
+    }
+
     /// The plate mode `action` puts in force when it shows a workspace by kind or by id.
     fn mode_after(&self, action: &ShellAction) -> Option<PlateMode> {
         let ui = &self.state.ui;
@@ -2362,6 +2370,26 @@ impl App {
     }
 
     fn host_done(&mut self, cx: &mut Cx, done: &model_host::Done) {
+        let sending_before = self.state.print.sending.len();
+        let mut handled_print_setup_fail = false;
+        if let Some(seq) = done.print_setup_seq {
+            if seq < self.printing.print_setup_seq() {
+                handled_print_setup_fail = !done.ok && done.update.is_none();
+            } else if let Some(failure) = &done.print_setup_failure {
+                match failure {
+                    model_host::PrintSetupFailure::Machine(error) => {
+                        self.printing.machine_preset_failed(&mut self.state.print, error);
+                        handled_print_setup_fail = true;
+                    }
+                    model_host::PrintSetupFailure::Eval(error) if !self.printing.calibration_pending()
+                        && self.plate.as_ref().is_some_and(|ev| self.printing.plate_profile_mismatch(&self.state.print, ev)) => {
+                        self.printing.profile_rebuild_failed(&mut self.state.print, self.plate.as_deref(), self.program.as_ref().map(|(c, _)| c.as_ref()), error);
+                        handled_print_setup_fail = true;
+                    }
+                    model_host::PrintSetupFailure::Eval(_) => {}
+                }
+            }
+        }
         if let Some(plate) = &done.status.journal { plate.attach(&cx.thread_spawner()); }
         if let Some(host) = &mut self.host { host.receive_done(done); }
         self.round_done(cx, done);
@@ -2804,6 +2832,7 @@ impl App {
                 let previous = self.state.print.settings.clone();
                 let (was_stale, prior) = (self.state.print.stale, self.state.print.stale_parts.take());
                 self.printing.plate_changed(&mut self.state.print, &ev);
+                self.printing.sync_calibration_plate(&mut self.state.print, Some(&ev), self.host.is_some());
                 // Only the parts this edit changed are out of date in the shown slice (with those
                 // of earlier edits since it); any other change dates all of it.
                 let p = &mut self.state.print;
@@ -2819,12 +2848,13 @@ impl App {
                 };
                 if previous != self.state.print.settings {
                     self.mech.supports_stale(&mut self.state);
-                    if let Some(host) = &mut self.host { host.print_setup(self.printing.check_setup(&self.state.print)); }
-                    live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
+                    self.printing.sync_calibration(&mut self.state.print);
+                    self.push_print_setup();
                 }
                 self.remap();
                 self.request_reslice();
             } else {
+                self.printing.sync_calibration_plate(&mut self.state.print, Some(&ev), self.host.is_some());
                 self.state.print.printability = ev.printability.clone();
             }
             switch_watch::mark("print state");
@@ -2910,7 +2940,7 @@ impl App {
             if let Some(message) = cap_line.take() {
                 self.state.ui.notices.say(NoticeView::Plate, message);
             }
-        } else if !done.ok && !self.calls.pending.contains_key(&done.id) && !self.host.as_ref().and_then(|h| h.call_job(done.id)).and_then(|j| makepad_widgets::jobs::board().get(j)).is_some_and(|j| j.shown_elsewhere) {
+        } else if !handled_print_setup_fail && !done.ok && !self.calls.pending.contains_key(&done.id) && !self.host.as_ref().and_then(|h| h.call_job(done.id)).and_then(|j| makepad_widgets::jobs::board().get(j)).is_some_and(|j| j.shown_elsewhere) {
             // A command of Fab's own failed: say why (a job shown in a place of its own, a load
             // on the view's progress card, says it there, and a cancelled load leaves the bed's
             // line as it was).
@@ -2934,6 +2964,7 @@ impl App {
             self.committed_notice.clear();
         }
         self.request_reslice();
+        if self.state.print.sending.len() > sending_before { cx.action(ShellAction::SetWorkspace(Workspace::Monitor)); }
         if self.calibration_job == Some(done.id) {
             self.calibration_job = None;
             if done.ok {
@@ -3735,9 +3766,9 @@ impl App {
         self.state.view.missing_spool_colours = self.state.print.colors.rows.iter()
             .filter(|r| r.used && r.tray.as_ref().and_then(|t| t.colour).is_none()).count();
         let changed = before != self.state.print.settings.materials;
+        self.printing.sync_calibration(&mut self.state.print);
         if changed || before_mapping != self.printing.mapping {
-            if let Some(host) = &mut self.host { host.print_setup(self.printing.check_setup(&self.state.print)); }
-            live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
+            self.push_print_setup();
         }
         if let (Some(mapped), Some(host)) = (mapped, &mut self.host) {
             host.mapped(mapped);
@@ -4169,7 +4200,7 @@ impl App {
             return Some("there is nothing on the plate to slice".into());
         }
         match &self.state.print.status {
-            fab::print::SliceStatus::Failed(why) => Some(why.clone()),
+            fab::print::SliceStatus::Failed(_) => self.printing.external_slice_error(&self.state.print),
             _ => None,
         }
     }
@@ -4215,7 +4246,7 @@ impl App {
                 self.state.print.bump();
             }
             // A refusal said why it would not slice; now nothing is trying to.
-            if self.printing.machine().is_ok() && matches!(self.state.print.status, fab::print::SliceStatus::Failed(_)) {
+            if self.state.print.calibration_error.is_none() && self.printing.machine().is_ok() && matches!(self.state.print.status, fab::print::SliceStatus::Failed(_)) {
                 self.state.print.status = fab::print::SliceStatus::Idle;
                 self.state.print.bump();
             }
@@ -4744,8 +4775,8 @@ impl App {
         if changed && !printer_only && !matches!(a, A::Slice | A::Export) {
             self.state.print.stale = self.state.print.preview.is_some();
             self.state.print.stale_parts = None;
-            if let Some(host) = &mut self.host { host.print_setup(self.printing.check_setup(&self.state.print)); }
-            live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
+            self.printing.sync_calibration(&mut self.state.print);
+            self.push_print_setup();
             self.request_reslice();
         }
         if changed { self.remap(); }
@@ -5004,7 +5035,34 @@ impl App {
     }
 
     /// The edited plate goes to whatever wants a slice now. Print, Export or Slice asks for the settle.
+    fn push_print_setup(&mut self) {
+        let Some(seq) = self.printing.next_print_setup() else { return };
+        let setup = self.printing.check_setup(&self.state.print);
+        if let Some(host) = &mut self.host { host.print_setup(seq, setup.clone()); }
+        live_slice::set_print_setup(setup);
+    }
+
+    fn sync_calibrate_panel(&mut self) -> bool {
+        let p = &mut self.state.print;
+        let filament = p.settings.materials.first().map_or("", |m| m.preset.as_str());
+        self.calibrate.sync(&mut p.calibrate, self.printing.effective_calibration(), self.printing.requested_calibration_owner(), &p.settings.machine, filament)
+    }
+
+    fn sync_confirm_card(&mut self) -> bool {
+        if self.state.print.confirm_print.is_none() || self.state.print.resin.is_some() { return false; }
+        self.state.print.bind_print_ticket();
+        let mut changed = self.printing.confirm_slice(&mut self.state.print, self.plate.as_ref());
+        if changed { self.state.print.bump(); }
+        let blocked = self.printing.send_blocked(&self.state.print);
+        if blocked != self.state.print.send_blocked {
+            self.state.print.send_blocked = blocked;
+            changed = true;
+        }
+        changed
+    }
+
     fn request_reslice(&mut self) {
+        if self.printing.calibration_waiting(&self.state.print) || self.state.print.calibration_error.is_some() || self.printing.machine_error().is_some() { return; }
         if self.plate.as_ref().is_some_and(|ev| self.printing.plate_waits(&self.state.print, ev).is_some()) {
             print::Printing::mark_shown_slice_stale(&mut self.state.print);
             return;
@@ -5748,19 +5806,10 @@ impl MatchEvent for App {
                     }
                 }
             }
-            // The Calibrate panel follows the job's printer and first filament.
-            {
-                let st = &self.state.print;
-                let filament = st.settings.materials.first().map(|f| f.preset.as_str()).unwrap_or("");
-                if st.calibrate.steps.is_empty() || st.calibrate.printer != st.settings.machine || st.calibrate.filament != filament {
-                    let (printer, filament) = (st.settings.machine.clone(), filament.to_string());
-                    self.calibrate.refresh(&mut self.state.print.calibrate, &printer, &filament);
-                }
-            }
+            self.sync_calibrate_panel();
             if let Some(a) = action.downcast_ref::<fab::print::calibrate::CalibrateAction>() {
                 let colour = self.state.print.settings.materials.first().map(|f| f.color).unwrap_or([0.8, 0.8, 0.8, 1.0]);
-                let setup = self.printing.check_setup(&self.state.print);
-                if self.calibrate.action(&mut self.state.print.calibrate, a, setup, colour, self.host.as_mut()) {
+                if self.calibrate.action(&mut self.state.print, a, &mut self.printing, colour, self.host.as_mut()) {
                     cx.redraw_all();
                 }
             }
@@ -5772,7 +5821,7 @@ impl MatchEvent for App {
                 }
                 if let (Ok((coupon, colour)), Some(host)) = (made, &mut self.host) {
                     self.demo_card = None;
-                    self.calibration_job = Some(host.calibration(coupon.clone(), *colour));
+                    self.calibration_job = Some(host.calibration(coupon.coupon.clone(), *colour));
                 }
                 cx.redraw_all();
             }
@@ -5790,14 +5839,45 @@ impl MatchEvent for App {
                     self.calls.finish(*id, chat::Answer { ok: error.is_none(), text: fab_ai::out::text(&value), images: Vec::new() });
                 }
                 let outcome = self.printing.event(&mut self.state.print, ev);
-                follow |= outcome == print::PrintOutcome::Target || !matches!(ev, print::PrintEvent::Packaged { .. } | print::PrintEvent::JobChecked { .. });
+                follow |= outcome == print::PrintOutcome::Target || !matches!(ev, print::PrintEvent::Packaged { .. } | print::PrintEvent::JobChecked { .. } | print::PrintEvent::CalibrationResolved { .. } | print::PrintEvent::CalibrationWritten { .. });
+                if let print::PrintEvent::CalibrationWritten { outcome, .. } = ev {
+                    let p = &mut self.state.print;
+                    let filament = p.settings.materials.first().map_or("", |m| m.preset.as_str());
+                    self.calibrate.written(&mut p.calibrate, outcome, self.printing.requested_calibration_owner(), &p.settings.machine, filament);
+                    cx.redraw_all();
+                }
+                if let print::PrintOutcome::Calibration { setup_changed, slice_changed } = outcome {
+                    self.sync_calibrate_panel();
+                    if setup_changed || self.printing.setup_deferred() {
+                        self.state.print.bump();
+                        self.push_print_setup();
+                    }
+                    if !self.printing.calibration_pending() {
+                        if let Some((step, colour)) = self.calibrate.take_pending_make() {
+                            if let Some(host) = &mut self.host {
+                                host.make_calibration(step, self.printing.check_setup(&self.state.print), colour);
+                            } else {
+                                self.calibrate.made(&mut self.state.print.calibrate, &Err("The model worker is not ready yet.".into()));
+                            }
+                        }
+                    }
+                    self.printing.sync_calibration_plate(&mut self.state.print, self.plate.as_deref(), self.host.is_some());
+                    let before = self.state.print.sending.len();
+                    if slice_changed || !self.state.print.can_send() {
+                        self.request_reslice();
+                    } else if self.printing.resume_asked(&mut self.state.print, self.plate.as_ref()) {
+                        self.state.print.bump();
+                    }
+                    if self.state.print.sending.len() > before { cx.action(ShellAction::SetWorkspace(Workspace::Monitor)); }
+                    cx.redraw_all();
+                }
                 if matches!(outcome, print::PrintOutcome::JobRows | print::PrintOutcome::JobPreview) {
                     cx.redraw_all();
                 } else if matches!(outcome, print::PrintOutcome::Target | print::PrintOutcome::RestoredTarget) {
                     self.state.print.bump();
+                    self.printing.sync_calibration(&mut self.state.print);
                     if outcome == print::PrintOutcome::RestoredTarget || matches!(ev, print::PrintEvent::Catalog(_) | print::PrintEvent::ProfilesImported { .. }) {
-                        if let Some(host) = &mut self.host { host.print_setup(self.printing.check_setup(&self.state.print)); }
-                        live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
+                        self.push_print_setup();
                         self.request_reslice();
                     }
                     self.remap();
@@ -6585,27 +6665,27 @@ impl AppMain for App {
                 self.register_loaders();
                 let driven = std::env::args().any(|a| a == "--remote");
                 // a driven run (tests) starts from no preference unless one is named
-                if !driven || std::env::var_os("FAB_VIEW_PREFS").is_some() {
-                    self.state.apply_view_prefs();
-                }
-                part_models::set_sources(self.state.model_sources.bits());
+                let load_view = !driven || std::env::var_os("FAB_VIEW_PREFS").is_some();
+                self.apply_startup_prefs(fab::api::StartupPrefs::load(load_view));
                 self.model_choices = (fab_elec_parts::model_board::choices_changed(), kicad_models::load_choices());
                 // A lane's test instance is not the person: it neither brings back nor changes the
                 // machine's plates, unless it asks for a plate store of its own (`FAB_PLATES=1`,
                 // under a home of its own).
                 let test_lane = std::env::var_os("MAKEPAD_TEST_LANE").is_some();
                 let own_plates = std::env::var_os("FAB_PLATES").is_some_and(|v| v == "1");
-                let mut host = ModelHost::start(cx, (!driven && !test_lane) || own_plates);
+                let mut host = ModelHost::start_in(cx, (!driven && !test_lane) || own_plates, &self.dirs);
                 host.colour_mode(self.state.view.colours, self.state.print.target_printer().is_some());
                 self.host = Some(host);
                 // a plate still building keeps the remote's `settled` false
                 cx.register_async_load_probe("build", model_host::builds_in_flight);
                 self.state.units = fab::model::Units { source_to_meters: 1.0, precision: 1, ..fab::model::Units::millimeters() };
                 live_slice::init(cx);
-                live_slice::open_slice_cache(&makepad_fab_settings::home::user_home().join(".makepad").join("fab").join("cache").join("slices"));
+                live_slice::open_slice_cache(&self.dirs.app_data.join("cache").join("slices"));
                 self.live = Some(sdf_live::LiveWorker::start(cx));
                 self.patterns = Some(pattern_live::PatternLive::start());
+                self.printing.dirs = self.dirs.clone();
                 self.printing.start(&mut self.state.print);
+                self.printing.sync_calibration(&mut self.state.print);
                 self.ghosts = Some(ghost::GhostWorker::start(cx, self.printing.machine().expect("Fab defaults have a valid machine").clone()));
                 live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
                 // The AI column starts folded: the header's spark button opens it.
@@ -6781,18 +6861,7 @@ impl AppMain for App {
         self.frame_shown_job(cx);
         // The confirm card says what stops Start print as it is now, before this event's draw (a
         // resin printer's card asks its own).
-        if self.state.print.confirm_print.is_some() && self.state.print.resin.is_none() {
-            self.state.print.bind_print_ticket();
-            if self.printing.confirm_slice(&mut self.state.print, self.plate.as_ref()) {
-                self.state.print.bump();
-                cx.redraw_all();
-            }
-            let blocked = self.printing.send_blocked(&self.state.print);
-            if blocked != self.state.print.send_blocked {
-                self.state.print.send_blocked = blocked;
-                cx.redraw_all();
-            }
-        }
+        if self.sync_confirm_card() { cx.redraw_all(); }
         if matches!(event, Event::LiveEdit | Event::ScriptReapply) { self.caption = None; }
         switch_watch::mark("before the widgets");
         self.ui
@@ -6969,8 +7038,8 @@ impl App {
         if let (fab::print::SliceStatus::Done { seconds }, Some(_)) = (&p.status, sliced) {
             fields.push(("slice_seconds", out::n(*seconds)));
         }
-        if let fab::print::SliceStatus::Failed(error) = &p.status {
-            fields.push(("error", out::s(error.lines().next().unwrap_or("internal slicer error"))));
+        if let fab::print::SliceStatus::Failed(_) = &p.status {
+            if let Some(error) = self.printing.external_slice_error(p) { fields.push(("error", out::s(error))); }
         }
         chat::Answer { ok: true, text: out::text(&out::obj(fields)), images: Vec::new() }
     }
@@ -7443,7 +7512,7 @@ impl App {
             }
             match &p.status {
                 fab::print::SliceStatus::Running { stage, .. } => fields.push(("stage", out::s(stage.clone()))),
-                fab::print::SliceStatus::Failed(error) => fields.push(("error", out::s(error.lines().next().unwrap_or("internal slicer error")))),
+                fab::print::SliceStatus::Failed(_) => { if let Some(error) = self.printing.external_slice_error(p) { fields.push(("error", out::s(error))); } }
                 _ => {}
             }
             if args.get("drawn").and_then(Value::as_bool) == Some(true) {
@@ -7803,6 +7872,92 @@ impl ChatHost for App {
     fn chat_marks_sent(&mut self, cx: &mut Cx, line: usize) {
         self.marks_sent(cx, line);
     }
+}
+
+#[test]
+fn app_construction_skips_shell_prefs_and_startup_prefs_apply_before_first_draw() {
+    use fab::{
+        fab_sdf_tiles::trace::DragDetail,
+        firmware_net::{FirmwareNet, TokenEntry},
+        model_sources::{ModelSource, ModelSources},
+        ui::stage::PART_SIDE_W,
+        view_prefs::ViewPrefs,
+    };
+
+    struct RestoreSources(u8);
+    impl Drop for RestoreSources {
+        fn drop(&mut self) {
+            part_models::set_sources(self.0);
+        }
+    }
+
+    let _cx = crate::cx_owned();
+    let _sources = RestoreSources(ModelSource::ALL.iter().fold(0, |bits, &source| {
+        if part_models::source_on(source) { bits | source.bit() } else { bits }
+    }));
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut app = cx.with_vm(App::script_new);
+    let details = |s: &AppState| (s.view.drag_detail, s.view.sliced_detail, s.view.traced_detail, s.view.soldered);
+    let navigation = |s: &AppState| (s.ui.nav, s.ui.invert_wheel, s.ui.part_side_w);
+    for state in [&AppState::default(), &app.state] {
+        assert_eq!(state.model_sources, ModelSources::default());
+        assert_eq!(state.firmware_net, FirmwareNet::default());
+        assert_eq!(state.firmware_tokens, Ok(Vec::new()));
+        assert_eq!(state.view.look, fab::view_prefs::default_look());
+        assert_eq!(details(state), (DragDetail::Realtime, SlicedDetail::Fast, TracedDetail::Fast, true));
+        assert_eq!(navigation(state), (NavScheme::Fab, false, PART_SIDE_W));
+        assert!(state.ui.code_shown());
+        assert!(!state.view.camera(state.view.lead_plate()).ortho);
+    }
+
+    let mut firmware_net = FirmwareNet::default();
+    firmware_net.turn_on("project", &["api.example.org".into()], 1);
+    let prefs = StartupPrefs {
+        view: Some(ViewPrefs::from_text(
+            "look=Mesh\ndrag_detail=full\nsliced_detail=exact\ntraced_detail=exact\nsoldered=off\nnav=blender\ninvert_wheel=1\npart_side_w=420\northo=1",
+            Workspaces::default(),
+        )),
+        model_sources: ModelSources { kicad_download: false, ..Default::default() },
+        firmware_net,
+        firmware_tokens: Ok(vec![TokenEntry { name: "api".into(), host: "api.example.org".into() }]),
+    };
+    let pane = app.state.view.lead_plate();
+    app.apply_startup_prefs(prefs.clone());
+    assert_eq!(app.state.view.look, PartLook::Mesh);
+    assert_eq!(details(&app.state), (DragDetail::Full, SlicedDetail::Exact, TracedDetail::Exact, false));
+    assert_eq!(navigation(&app.state), (NavScheme::Blender, true, 420.0));
+    assert!(app.state.view.camera(pane).ortho);
+    assert_eq!(app.state.ui.workspaces.rev, 1);
+    assert_eq!(app.state.ui.workspaces.instance_rev, 1);
+    assert!(app.state.ui.workspaces.list.iter().all(|def| def.shape == 1));
+    assert_eq!(app.state.model_sources, prefs.model_sources);
+    assert!(!part_models::source_on(ModelSource::KicadDownload));
+    assert_eq!(app.state.firmware_net, prefs.firmware_net);
+    assert_eq!(app.state.firmware_tokens, prefs.firmware_tokens);
+
+    app.keep_view = true;
+    fab::nav::orbit::set_ortho(app.state.view.camera_mut(pane), false);
+    app.apply_startup_prefs(prefs);
+    assert!(!app.state.view.camera(pane).ortho, "a restored camera survives startup preferences");
+
+    let workspaces = app.state.ui.workspaces.clone();
+    app.apply_startup_prefs(StartupPrefs {
+        view: None,
+        model_sources: ModelSources::default(),
+        firmware_net: FirmwareNet::default(),
+        firmware_tokens: Ok(Vec::new()),
+    });
+    assert_eq!(app.state.view.look, PartLook::Mesh);
+    assert_eq!(details(&app.state), (DragDetail::Full, SlicedDetail::Exact, TracedDetail::Exact, false));
+    assert_eq!(navigation(&app.state), (NavScheme::Blender, true, 420.0));
+    assert!(!app.state.view.camera(pane).ortho);
+    assert_eq!(app.state.ui.workspaces.rev, workspaces.rev);
+    assert_eq!(app.state.ui.workspaces.instance_rev, workspaces.instance_rev);
+    assert_eq!(app.state.ui.workspaces.list, workspaces.list);
+    assert_eq!(app.state.model_sources, ModelSources::default());
+    assert!(part_models::source_on(ModelSource::KicadDownload));
+    assert_eq!(app.state.firmware_net, FirmwareNet::default());
+    assert_eq!(app.state.firmware_tokens, Ok(Vec::new()));
 }
 
 #[cfg(test)]

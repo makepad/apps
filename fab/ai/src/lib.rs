@@ -2691,7 +2691,12 @@ impl Session {
     }
 
     pub fn rebuild(&mut self) -> Result<Arc<Evaluated>, String> {
-        let (c, ev) = self.model.evaluate(&mut self.eval, None).map_err(|f| f.to_string())?;
+        self.rebuild_eval().map_err(|f| f.to_string())
+    }
+
+    /// Rebuild under the current print profile, keeping the evaluator's diagnostic.
+    pub fn rebuild_eval(&mut self) -> Result<Arc<Evaluated>, fab_model::eval::Failure> {
+        let (c, ev) = self.model.evaluate(&mut self.eval, None)?;
         Ok(self.keep(c, ev).1)
     }
 
@@ -2839,11 +2844,13 @@ impl Session {
         };
         let env_moved = !doc.model.env().same(&env);
         doc.model.set_env(env);
+        doc.model.set_context(fab_model::program::CompileContext::from_profile(&self.eval.profile));
         doc.model.set_steps(self.model.steps().clone(), self.model.logged().clone());
         let reuse = doc.built.filter(|b| b.2 == stamp && !env_moved);
         // the document's own build goes aside with it
         let built = match (&self.compiled, &self.last) {
-            (Some(c), Some(ev)) if self.built_head == Some(self.model.head().content) => Some((c.clone(), ev.clone(), stamp)),
+            (Some(c), Some(ev)) if self.built_head == Some(self.model.head().content)
+                && ev.profile == self.eval.profile && ev.machine.same_volume(&self.eval.machine) => Some((c.clone(), ev.clone(), stamp)),
             _ => None,
         };
         // the bed's build as it is, for a switch that does not happen
@@ -2923,7 +2930,8 @@ impl Session {
             Err(e) => {
                 // the document's build, when it was made, goes back aside with it
                 let built = match (&self.compiled, &self.last) {
-                    (Some(c), Some(ev)) if self.built_head == Some(self.model.head().content) => Some((c.clone(), ev.clone(), stamp)),
+                    (Some(c), Some(ev)) if self.built_head == Some(self.model.head().content)
+                        && ev.profile == self.eval.profile && ev.machine.same_volume(&self.eval.machine) => Some((c.clone(), ev.clone(), stamp)),
                     _ => None,
                 };
                 let doc = Doc {
@@ -4555,6 +4563,41 @@ mod annotate_tests;
 mod supports_tests;
 #[cfg(test)]
 mod plates_tests;
+
+#[test]
+fn session_take_refuses_stale_profile_build_on_switch_back() {
+    let root = std::env::temp_dir().join(format!("fab-profile-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut session = Session::new(Machine::dual_nozzle_350(), root.join("documents"));
+    session.store = Some(plates::PlateStore::under(&root.join("plates"), &root.join("documents")));
+    let save = |name: &str, body: &str| {
+        let file = root.join(format!("{name}.fab.splash"));
+        let script = format!("{name}.cad.splash");
+        let model = FabModel::with_script(name, &script, &format!("{}{body}", fab_model::program::EMPTY));
+        project::save(&model, &file).unwrap();
+        file
+    };
+    let hinge = save("thin_hinge", r#"let a = m.box({size: [6mm 2.6mm 6mm] at: [0 1.3mm 0]})
+let b = m.box({size: [6mm 2.6mm 6mm] at: [10mm 1.3mm 0]})
+let pa = m.union(a, m.cylinder({radius: 3.4mm height: 2.6mm at: [5mm 1.3mm 0]}))
+let pb = m.union(b, m.cylinder({radius: 3.4mm height: 2.6mm at: [5mm 1.3mm 0]}))
+let h = m.hinge(pa, pb, {at: [5mm 0 0] plate: 0.4mm})
+object(pa, name: "Probe")
+"#);
+    let beta = save("beta", "object(m.box({size: [2mm 2mm 2mm]}))");
+    let original = session.open(&hinge).expect("the default clearance fits the thin hinge");
+    let hinge_id = session.plate.clone().expect("hinge has a plate record");
+    let mut profile = original.profile.clone();
+    profile.measured.c_z_layers = Some(4);
+    assert!(session.set_profile(profile), "four layers change the active profile");
+    let failure = session.rebuild_eval().err().expect("four gap layers leave too little hinge eye");
+    assert!(failure.message.contains("eye of 0.20 mm"), "thin hinge under the new profile: {failure}");
+    session.open(&beta).expect("the box builds with four gap layers");
+    assert!(session.switch(&hinge_id).is_err(), "switch-back must refuse a hinge built for the old clearance");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(test)]
 mod tests;
 

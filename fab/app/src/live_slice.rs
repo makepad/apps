@@ -89,6 +89,7 @@ impl std::fmt::Debug for LiveResult {
 
 /// What a settle for the Print editor needs to turn the slice into its result.
 pub struct PrintJob {
+    pub head_envelope: std::path::PathBuf,
     pub gen: u64,
     pub settings: fab::print::PrintSettings,
     /// Print-side spool colours, independent of the viewport.
@@ -1677,7 +1678,7 @@ pub fn input_for(plate_id: u64, setup: &CheckSetup, plate: Arc<Plate>, machine: 
     });
     // Non-planar tops plan with the installed head, else the placeholder: they slice and
     // preview either way, and the print check refuses them until a measured head is installed.
-    let np_head = Some(Arc::new(crate::head::boxes(&crate::head::for_slicing())));
+    let np_head = Some(Arc::new(crate::head::boxes(&crate::head::for_slicing_from(setup.head_envelope()))));
     LiveInput { plate_id, settings_id: setup.id_for(&plate), setup: Arc::new(move |kept| resolve.job_setup_of(&p, &m, kept)), plate, overlaps: None, paint: Arc::new(Vec::new()), frames, machine, np_head, pieces: None }
 }
 
@@ -1813,6 +1814,7 @@ pub fn settle(job: PrintJob, input: SliceInput) {
     let key = if job.check.is_some() { tag | 1 << 63 } else { tag };
     let print = job.check.is_none();
     if print {
+        drop(SLICED.take());
         h.owner.post(Msg::PrintJob { gen: job.gen, machine: job.machine.clone(), colours: job.palettes() });
     }
     let new = h.jobs.lock().insert(key, job).is_none();
@@ -3960,7 +3962,7 @@ mod tests {
         let machine = fab_plate::machine::Machine::dual_nozzle_350();
         let job_of = {
             let machine = machine.clone();
-            move |gen: u64| PrintJob { gen, settings: fab::print::PrintSettings::default(), colours: vec![[0.8; 4]], model_colours: vec![[0.8; 4]], shared_tools: Vec::new(), machine: machine.clone(), name: "block".into(), objects: Arc::from(["block".to_string()]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() }
+            move |gen: u64| PrintJob { gen, head_envelope: crate::dirs::FabDirs::system().head_envelope, settings: fab::print::PrintSettings::default(), colours: vec![[0.8; 4]], model_colours: vec![[0.8; 4]], shared_tools: Vec::new(), machine: machine.clone(), name: "block".into(), objects: Arc::from(["block".to_string()]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() }
         };
         let job = Arc::new(job_of(0));
         // The edit's plate (an empty one), and the Print editor's (another).
@@ -4166,7 +4168,7 @@ mod tests {
                 })
             };
             let input = SliceInput { plate_id: plate_id(&ev), settings_id: setup.id_for(&ev.plate), parts: ev.plate.parts.len(), make };
-            let job = PrintJob { gen: 0, settings: fab::print::PrintSettings::default(), colours: vec![[0.8; 4]], model_colours: vec![[0.8; 4]], shared_tools: Vec::new(), machine: ev.machine.clone(), name: "lost".into(), objects: Arc::from(["block".to_string()]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };
+            let job = PrintJob { gen: 0, head_envelope: crate::dirs::FabDirs::system().head_envelope, settings: fab::print::PrintSettings::default(), colours: vec![[0.8; 4]], model_colours: vec![[0.8; 4]], shared_tools: Vec::new(), machine: ev.machine.clone(), name: "lost".into(), objects: Arc::from(["block".to_string()]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };
             (input, job)
         };
         let (input, job) = block(2);

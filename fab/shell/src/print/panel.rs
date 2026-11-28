@@ -1040,10 +1040,16 @@ fn confirm_report(p: &PrintState) -> Option<&fab_printer_link::Snapshot> {
 /// What the confirm card asks or says: the print's question once its slice is ready, how far the
 /// slice is before that (with its progress), and what to do when none is on its way. The card
 /// follows the slice, so the question comes the moment the slice does.
-fn confirm_question(p: &PrintState, printer: &fab_printer_link::Snapshot, empty_plate: bool) -> (String, Option<f32>) {
+pub fn confirm_question(p: &PrintState, printer: &fab_printer_link::Snapshot, empty_plate: bool) -> (String, Option<f32>) {
     let name = &printer.name;
     if empty_plate {
         return ("The plate is empty: there is nothing to print yet.".into(), None);
+    }
+    if let Some(stage) = p.calibration_wait() {
+        return (format!("Preparing the print for {name}: {stage}…"), None);
+    }
+    if p.calibration_error.is_some() {
+        return (format!("Cannot print on {name}: the plate failed to rebuild for this calibration."), None);
     }
     match &p.status {
         SliceStatus::Running { progress, stage } => (format!("Preparing the print for {name}: {stage}…"), Some(*progress)),
@@ -1093,7 +1099,7 @@ fn file_failure(why: &str) -> String {
 pub fn export_line(p: &PrintState) -> Option<(String, bool)> {
     match &p.export {
         ExportStatus::Idle => None,
-        ExportStatus::Exporting => Some(("Exporting…".into(), false)),
+        ExportStatus::Exporting => Some((p.calibration_wait().map_or_else(|| "Exporting…".into(), |stage| format!("Exporting · {stage}…")), false)),
         ExportStatus::Written(path) => Some((format!("Wrote {}", path.display()), false)),
         ExportStatus::Failed(why) => Some((file_failure(why), true)),
     }
@@ -1110,7 +1116,7 @@ pub fn export_failure(p: &PrintState) -> Option<String> {
 
 /// The failure to show over a plate outside the Sliced view.
 pub fn stage_failure(p: &PrintState) -> Option<String> {
-    export_failure(p).or_else(|| matches!(p.status, SliceStatus::Failed(_)).then(|| slice_status(p).0))
+    export_failure(p).or_else(|| (p.calibration_error.is_some() || matches!(p.status, SliceStatus::Failed(_))).then(|| slice_status(p).0))
 }
 
 /// The slice's status line and progress.
@@ -1118,6 +1124,15 @@ pub fn slice_status(p: &PrintState) -> (String, Option<f32>) {
     // a resin printer's slice is its layer stack
     if let Some(r) = &p.resin {
         return (r.status(), None);
+    }
+    if let Some(stage) = p.calibration_wait() {
+        let export = if matches!(p.export, ExportStatus::Exporting) { "Exporting · " } else { "" };
+        let status = if let SliceStatus::Done { seconds } = p.status { format!("Sliced in {seconds:.1} s. ") } else { String::new() };
+        return (format!("{status}{export}{stage}…"), None);
+    }
+    if let Some(err) = &p.calibration_error {
+        let prefix = if matches!(p.export, ExportStatus::Failed(_)) { "Export failed — calibration rebuild failed" } else { "Calibration rebuild failed" };
+        return (format!("{prefix}: {}", first_line(err, "the plate could not rebuild for this calibration")), None);
     }
     match &p.status {
         SliceStatus::Idle => {
@@ -1512,11 +1527,7 @@ impl FabPrinterPanel {
         // calibration: for the printer and filament the job uses
         let cal = &p.calibrate;
         v.widget(cx, ids!(body.calibrate_part)).set_visible(cx, true);
-        v.label(cx, ids!(body.calibrate_part.cal_context)).set_text(cx, &if cal.printer.is_empty() || cal.filament.is_empty() {
-            "Choose a printer and filament in the Job editor".to_string()
-        } else {
-            format!("For {} · {}", cal.printer, cal.filament)
-        });
+        v.label(cx, ids!(body.calibrate_part.cal_context)).set_text(cx, &cal.context_text());
         v.label(cx, ids!(body.calibrate_part.cal_status)).set_visible(cx, !cal.status.is_empty());
         v.label(cx, ids!(body.calibrate_part.cal_status)).set_text(cx, &cal.status);
         // the camera: in Status, or floating over the window (then a line and the way back)
@@ -1611,7 +1622,7 @@ impl FabPrinterPanel {
         confirm.label(cx, ids!(check)).set_text(cx, &check);
         let blocker = p.send_blocked.as_deref();
         // Accepted printability errors stay named, above whatever else stops Start print.
-        let accepted = p.errors_accepted().then(|| p.errors_text()).flatten();
+        let accepted = (p.calibration_wait().is_none() && p.calibration_error.is_none() && p.errors_accepted()).then(|| p.errors_text()).flatten();
         let said: Vec<&str> = accepted.as_deref().into_iter().chain(blocker).collect();
         confirm.label(cx, ids!(blocker)).set_text(cx, &said.join("\n"));
         confirm.label(cx, ids!(blocker)).set_visible(cx, !said.is_empty());
@@ -1723,8 +1734,12 @@ impl FabPrinterPanel {
 
     /// Where the printability errors are, one press each: the confirm card's button. The errors.
     fn show_issue(&self, cx: &mut Cx, confirm: &WidgetRef, p: &PrintState) -> Vec<usize> {
-        let errors = p.print_errors();
         let show = confirm.button(cx, ids!(show_issue));
+        if p.calibration_error.is_some() || p.calibration_wait().is_some() {
+            show.set_visible(cx, false);
+            return Vec::new();
+        }
+        let errors = p.print_errors();
         show.set_visible(cx, !errors.is_empty());
         if !errors.is_empty() {
             let next = self.next_issue % errors.len();

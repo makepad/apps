@@ -53,7 +53,23 @@ fn calibration_item_toward(app: &TestApp, selector: Selector, down: bool) -> mak
     });
     // The other steps have the same buttons in their folded bodies. Act on the exact
     // control we found on screen in the open step.
-    app.locator(Selector::path(item.snapshot().node.path))
+    let found = app.locator(Selector::path(item.snapshot().node.path));
+    // A control at the panel's edge is found while the scroll view still cuts it, and its
+    // bounds are then only the part on screen. Bring it to the middle of the panel, so what
+    // the test reads and presses is the whole control wherever the steps above happened to
+    // leave the scroll. A scroll that moves it no more is at an end of the content, where
+    // the control is whole. (A wheel input waits for the frame it brings.)
+    let middle = f64::from(panel.y + panel.h * 0.5);
+    let mut last = None;
+    app.wait_until(|| {
+        let bounds = found.snapshot().node.bounds;
+        let off = f64::from(bounds.y + bounds.h * 0.5) - middle;
+        if off.abs() <= f64::from(panel.h) * 0.25 || last == Some(bounds) { return None; }
+        last = Some(bounds);
+        app.scroll_at(f64::from(panel.x + panel.w * 0.5), middle, 0.0, off, None);
+        Some(format!("bringing {query} to the middle of the printer's Settings"))
+    });
+    found
 }
 
 fn open_clearance(app: &TestApp) {

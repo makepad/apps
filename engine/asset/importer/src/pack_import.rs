@@ -1601,6 +1601,68 @@ fn scan_pack(root: &PackRoot) -> Result<(Vec<DiscoveredFile>, Vec<DirSnapshot>),
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug)]
+enum EntryOpen<T> {
+    Skip,
+    SkipUnreadable(PackImportError),
+    Opened(T),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_walk_entry<T, F>(
+    name: &str,
+    child_rel: &str,
+    d_type: u8,
+    open: F,
+) -> Result<EntryOpen<T>, PackImportError>
+where
+    F: FnOnce() -> Result<T, PackImportError>,
+{
+    match d_type {
+        unix::DT_DIR => {
+            if name.starts_with('.') {
+                return Ok(EntryOpen::Skip);
+            }
+        }
+        unix::DT_REG => {
+            if skip_entry(name) {
+                return Ok(EntryOpen::Skip);
+            }
+            if name.starts_with('.') {
+                return Err(PackImportError::new(
+                    PackImportErrorKind::Unsupported,
+                    format!("hidden file {child_rel}"),
+                ));
+            }
+        }
+        unix::DT_LNK => {
+            return Err(PackImportError::new(
+                PackImportErrorKind::Special,
+                format!("refusing symlink {child_rel}"),
+            ));
+        }
+        unix::DT_UNKNOWN => {}
+        _ => {
+            return Err(PackImportError::new(
+                PackImportErrorKind::Special,
+                format!("refusing special file {child_rel}"),
+            ));
+        }
+    }
+    match open() {
+        Ok(entry) => Ok(EntryOpen::Opened(entry)),
+        Err(err)
+            if d_type == unix::DT_UNKNOWN
+                && err.kind == PackImportErrorKind::Io
+                && (name.starts_with('.') || skip_entry(name)) =>
+        {
+            Ok(EntryOpen::SkipUnreadable(err))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn walk_dir(
     dir: &File,
     rel: &str,
@@ -1649,48 +1711,15 @@ fn walk_dir(
         } else {
             format!("{rel}/{name}")
         };
-        match d_type {
-            unix::DT_DIR => {
-                if name.starts_with('.') {
-                    continue;
-                }
-            }
-            unix::DT_REG => {
-                if skip_entry(&name) {
-                    continue;
-                }
-                if name.starts_with('.') {
-                    return Err(PackImportError::new(
-                        PackImportErrorKind::Unsupported,
-                        format!("hidden file {child_rel}"),
-                    ));
-                }
-            }
-            unix::DT_LNK => {
-                return Err(PackImportError::new(
-                    PackImportErrorKind::Special,
-                    format!("refusing symlink {child_rel}"),
-                ));
-            }
-            unix::DT_UNKNOWN => {}
-            _ => {
-                return Err(PackImportError::new(
-                    PackImportErrorKind::Special,
-                    format!("refusing special file {child_rel}"),
-                ));
-            }
-        }
-        let opened = match unix::openat_entry_nofollow(dir, &name, &child_rel) {
-            Ok(entry) => entry,
-            Err(err)
-                if d_type == unix::DT_UNKNOWN
-                    && err.kind == PackImportErrorKind::Io
-                    && (name.starts_with('.') || skip_entry(&name)) =>
-            {
+        let opened = match open_walk_entry(&name, &child_rel, d_type, || {
+            unix::openat_entry_nofollow(dir, &name, &child_rel)
+        })? {
+            EntryOpen::Skip => continue,
+            EntryOpen::SkipUnreadable(err) => {
                 eprintln!("[asset-worker] import-pack: skipping unreadable {child_rel}: {err}");
                 continue;
             }
-            Err(err) => return Err(err),
+            EntryOpen::Opened(entry) => entry,
         };
         match opened {
             unix::AtEntry::Directory(child) => {
@@ -7614,6 +7643,99 @@ mod tests {
         for out in [&out_ok, &out_lnk, &out_sock] {
             let _ = fs::remove_dir_all(out.parent().unwrap());
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn walk_entry_dt_unknown_and_preopen_decisions() {
+        fn must_not_open() -> Result<(), PackImportError> {
+            panic!("open must not be called")
+        }
+        fn io_err() -> Result<(), PackImportError> {
+            Err(PackImportError::new(PackImportErrorKind::Io, "eacces"))
+        }
+        fn special_err() -> Result<(), PackImportError> {
+            Err(PackImportError::new(PackImportErrorKind::Special, "special"))
+        }
+        fn ok_open() -> Result<&'static str, PackImportError> {
+            Ok("opened")
+        }
+
+        // DT_UNKNOWN + Io on dot or skip_entry names -> SkipUnreadable (logged & skipped).
+        for (name, rel) in [
+            ("README.md", "README.md"),
+            (".DS_Store", ".DS_Store"),
+            (".git", ".git"),
+            (".env", "sub/.env"),
+        ] {
+            match open_walk_entry(name, rel, unix::DT_UNKNOWN, io_err).unwrap() {
+                EntryOpen::SkipUnreadable(err) => assert_eq!(err.kind, PackImportErrorKind::Io, "{rel}: {err}"),
+                other => panic!("{rel}: expected SkipUnreadable(Io), got {other:?}"),
+            }
+        }
+
+        // DT_UNKNOWN + Io on a real asset -> Err(Io).
+        let err = open_walk_entry("ok.png", "ok.png", unix::DT_UNKNOWN, io_err).unwrap_err();
+        assert_eq!(err.kind, PackImportErrorKind::Io, "{err}");
+
+        // DT_UNKNOWN + Special on ignored/dot names -> Err(Special), never skipped.
+        for name in [".DS_Store", "README.md", ".git"] {
+            let err = open_walk_entry(name, name, unix::DT_UNKNOWN, special_err).unwrap_err();
+            assert_eq!(err.kind, PackImportErrorKind::Special, "{name}: {err}");
+        }
+
+        // Non-DT_UNKNOWN (DT_DIR) + Io on a non-dot skip_entry-named directory -> Err(Io).
+        let err = open_walk_entry("license", "license", unix::DT_DIR, io_err).unwrap_err();
+        assert_eq!(err.kind, PackImportErrorKind::Io, "{err}");
+
+        // DT_UNKNOWN + Ok -> Opened (delegated to post-open classification).
+        for name in ["ok.png", "README.md", ".git"] {
+            match open_walk_entry(name, name, unix::DT_UNKNOWN, ok_open).unwrap() {
+                EntryOpen::Opened(v) => assert_eq!(v, "opened"),
+                other => panic!("{name}: expected Opened, got {other:?}"),
+            }
+        }
+
+        // Pre-open skips never call open (even under root CAP_DAC_OVERRIDE).
+        for (name, d_type) in [
+            (".git", unix::DT_DIR),
+            ("README.md", unix::DT_REG),
+            (".DS_Store", unix::DT_REG),
+        ] {
+            match open_walk_entry(name, name, d_type, must_not_open).unwrap() {
+                EntryOpen::Skip => {}
+                other => panic!("{name}: expected Skip, got {other:?}"),
+            }
+        }
+
+        // Pre-open refusals never call open.
+        let err = open_walk_entry(".env", ".env", unix::DT_REG, must_not_open).unwrap_err();
+        assert_eq!(err.kind, PackImportErrorKind::Unsupported, "{err}");
+        for (name, d_type) in [
+            (".DS_Store", unix::DT_LNK),
+            ("README.md", unix::DT_LNK),
+            (".DS_Store", 1u8),  // DT_FIFO
+            (".DS_Store", 12u8), // DT_SOCK
+        ] {
+            let err = open_walk_entry(name, name, d_type, must_not_open).unwrap_err();
+            assert_eq!(err.kind, PackImportErrorKind::Special, "{name}/{d_type}: {err}");
+        }
+
+        // Admitted d_type entries invoke open and propagate Ok / Err.
+        for (name, d_type) in [("sub", unix::DT_DIR), ("ok.png", unix::DT_REG)] {
+            match open_walk_entry(name, name, d_type, ok_open).unwrap() {
+                EntryOpen::Opened(v) => assert_eq!(v, "opened"),
+                other => panic!("{name}: expected Opened, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            open_walk_entry("ok.png", "ok.png", unix::DT_REG, io_err).unwrap_err().kind,
+            PackImportErrorKind::Io
+        );
+        assert_eq!(
+            open_walk_entry("ok.png", "ok.png", unix::DT_REG, special_err).unwrap_err().kind,
+            PackImportErrorKind::Special
+        );
     }
 
     #[test]

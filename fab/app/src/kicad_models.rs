@@ -19,7 +19,7 @@ use fab_elec_parts::model_board::{self, Choice, Family, ModelNote};
 use makepad_network::blocking_http::{request_no_redirect, CancelToken, Limits, Request};
 use makepad_widgets::jobs::{JobHandle, JobSpec};
 use makepad_widgets::log;
-use makepad_widgets::makepad_platform::thread::{Class, TaskPool, ToUIReceiver, ToUISender};
+use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, TaskPool, ToUIReceiver, ToUISender};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,6 +91,8 @@ enum Update {
 struct Run {
     cancel: CancelToken,
     job: JobHandle,
+    /// The worker's task: one that finished without sending its end stopped unanswered.
+    task: TaskHandle<()>,
     batch: Arc<Vec<Want>>,
     models: Vec<Model>,
     failed: Vec<String>,
@@ -343,8 +345,7 @@ impl KicadModels {
             let _ = tx.send(end);
         }) {
             Ok(task) => {
-                task.detach();
-                self.run = Some(Run { cancel, job, batch, models: Vec::new(), failed: Vec::new(), drop: Vec::new() });
+                self.run = Some(Run { cancel, job, task, batch, models: Vec::new(), failed: Vec::new(), drop: Vec::new() });
             }
             Err(error) => {
                 for want in batch.iter() {
@@ -357,8 +358,11 @@ impl KicadModels {
         }
     }
 
-    /// Drain progress and results without waiting; a run's end is returned once.
+    /// Drain progress and results without waiting; a run's end is returned once, also when its
+    /// worker stopped without sending it.
     pub fn poll(&mut self, pool: &TaskPool) -> Option<Finished> {
+        // Read before the drain: a task finished by then has sent all it ever will.
+        let stopped = self.run.as_ref().is_some_and(|run| run.task.is_finished());
         while let Ok(update) = self.rx.try_recv() {
             let run = self.run.as_mut()?;
             match update {
@@ -404,7 +408,38 @@ impl KicadModels {
                 }
             }
         }
-        None
+        if stopped { self.stopped(pool) } else { None }
+    }
+
+    /// The run's worker finished without its end (it panicked, or never ran): each model it did
+    /// not answer fails, asked for once like any failure, and the queue goes on.
+    fn stopped(&mut self, pool: &TaskPool) -> Option<Finished> {
+        let mut run = self.run.take()?;
+        let reason = match run.task.try_take() {
+            Some(Err(error)) => error.to_string(),
+            Some(Ok(())) => "it ended without its answer".to_string(),
+            // Its result is not published yet: the next poll takes it.
+            None => {
+                self.run = Some(run);
+                return None;
+            }
+        };
+        // The worker answers its models in batch order, one each.
+        let batch = run.batch.clone();
+        for want in batch.get(run.models.len() + run.failed.len()..).unwrap_or_default() {
+            let why = format!("{}/{}: the KiCad model worker stopped ({reason}); the part keeps its plain body",
+                want.model.lib, want.model.name);
+            model_board::note(failed_note(want, &why), None);
+            if self.rechosen.remove(&want.path) {
+                run.drop.push(want.path.clone());
+            }
+            run.failed.push(why);
+        }
+        let message = format!("KiCad 3D models stopped: {reason}");
+        log!("part models: {message}");
+        run.job.fail(message, false);
+        self.resume(pool);
+        Some(Finished { models: run.models, failed: run.failed, drop: run.drop, cancelled: false })
     }
 
     pub fn cancel(&mut self) {
@@ -478,7 +513,7 @@ mod tests {
     use super::*;
     use fab_elec_import::kicad3d::RootFrom;
     use makepad_widgets::Cx;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// A box in KiCad's style, in tenths of an inch.
     const BOX: &str = "#VRML V2.0 utf8
@@ -516,14 +551,15 @@ HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
 #36=FACETED_BREP_SHAPE_REPRESENTATION('',(#33),#35);
 ENDSEC;END-ISO-10303-21;";
 
+    /// The run's end, as the UI gets it: its answer, or its models failed when its worker stopped
+    /// without one. It waits as long as the work takes; a hang is devhub's idle rule's to catch.
     fn done(models: &mut KicadModels, pool: &TaskPool) -> Finished {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        assert!(models.running(), "a run to wait for");
         loop {
             if let Some(result) = models.poll(pool) {
                 assert!(!models.running(), "a returned run is over");
                 return result;
             }
-            assert!(Instant::now() < deadline, "the KiCad model worker did not finish");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -552,6 +588,7 @@ ENDSEC;END-ISO-10303-21;";
             let log = log.clone();
             Box::new(move |url: &str| {
                 assert!(kicad3d::allowed(url), "only allowed URLs are asked for: {url}");
+                assert!(!url.contains("/FAULT.wrl"), "a fake host fault");
                 log.lock().unwrap().push(url.to_string());
                 let (status, body, retry_after) = if url.contains("/BUSY.wrl") {
                     (503, "", Some(3600))
@@ -611,6 +648,15 @@ ENDSEC;END-ISO-10303-21;";
         model_board::choose(&missing[0], Choice::Auto).expect("back to either source");
         assert_eq!(parse_choices("parts/kicad/3d/9/A.3dshapes/B.glb\tlocal\nparts/lcsc/C1.glb\tlocal\nbad\n"),
             [("parts/kicad/3d/9/A.3dshapes/B.glb".to_string(), Choice::Local)], "the choices file keeps KiCad models' choices only");
+
+        // A worker that stops without its end (a fault panics it) fails the models it did not
+        // answer, and the queue goes on.
+        let fault = "parts/kicad/3d/9/Package_SO.3dshapes/FAULT.glb".to_string();
+        models.want(&pool, std::slice::from_ref(&fault));
+        let stopped = done(&mut models, &pool);
+        assert!(stopped.models.is_empty() && !stopped.cancelled && stopped.failed.len() == 1
+            && stopped.failed[0].contains("worker stopped (task panicked: a fake host fault)"), "{stopped:?}");
+        assert!(!note(&fault).here, "the card says it is not here");
 
         // A host that asks to wait pauses the queue: the paused model and the rest wait, in order.
         let busy = ["parts/kicad/3d/9/Package_SO.3dshapes/BUSY.glb", "parts/kicad/3d/9/Package_SO.3dshapes/LATER.glb"].map(str::to_string);

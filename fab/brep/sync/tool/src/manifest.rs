@@ -182,7 +182,6 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
     if seen.contains("dependencies") { write!(out, "\n[dependencies]\n{deps}").unwrap(); }
     if seen.contains("features") { write!(out, "\n[features]\n{features}").unwrap(); }
     writeln!(out, "\n[package.metadata.source]\npin = {pin:?}\npath = {:?}", spec.upstream).unwrap();
-    out.push_str("# Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.\n");
     Ok(out)
 }
 

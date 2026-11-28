@@ -121,6 +121,9 @@ impl Reader<'_> {
                 '"' => return Ok(result),
                 '\\' if self.eat("\"") => result.push('"'),
                 '\\' if self.eat("\\") => result.push('\\'),
+                '\\' if self.eat("t") => result.push('\t'),
+                '\\' if self.eat("r") => result.push('\r'),
+                '\\' if self.eat("n") => result.push('\n'),
                 '\\' => return Err(self.error("unsupported string escape")),
                 c if c.is_control() => return Err(self.error("control character in string")),
                 _ => result.push(c),
@@ -195,7 +198,7 @@ pub(crate) fn document(path: &str, source: &str, cargo: bool) -> Result<Vec<Row>
             rows.push(Row { name, array, location, fields: BTreeMap::new() });
         } else {
             let row = rows.last_mut().ok_or_else(|| reader.error("expected a table before its keys"))?;
-            let key = reader.dotted_key()?;
+            let key = if reader.rest.starts_with('"') { reader.string()? } else { reader.dotted_key()? };
             reader.spaces();
             if !reader.eat("=") { return Err(reader.error("expected = after key")); }
             reader.spaces();

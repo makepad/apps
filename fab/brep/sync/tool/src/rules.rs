@@ -27,7 +27,7 @@ pub fn parse_skips(input: &str) -> Result<Vec<Skip>, String> {
             (words.next(), words.next(), words.next(), words.next()) else {
             return Err(format!("skip.txt:{}: expected crate, item, kind and reason", i + 1));
         };
-        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module")
+        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module" | "feature")
             || !seen.insert((krate, item)) { return Err(format!("skip.txt:{}: unknown kind or duplicate item", i + 1)); }
         let reason = std::iter::once(first).chain(words).collect::<Vec<_>>().join(" ");
         skips.push(Skip { krate: krate.into(), item: item.into(), kind: kind.into(), reason, line: i + 1 });
@@ -77,15 +77,15 @@ pub(crate) struct File<'a> {
     pub cuts: Vec<Range<usize>>,
 }
 
-fn contains(cuts: &[Range<usize>], pos: usize) -> bool {
+pub(crate) fn contains(cuts: &[Range<usize>], pos: usize) -> bool {
     cuts.get(cuts.partition_point(|r| r.end <= pos)).is_some_and(|r| r.contains(&pos))
 }
 
-fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(path), |s| s.rsplit_once("::").map(|(parent, _)| parent))
 }
 
-fn parent_path(path: &str) -> &str {
+pub(crate) fn parent_path(path: &str) -> &str {
     path.rsplit_once("::").map_or("", |(p, _)| p)
 }
 
@@ -129,7 +129,7 @@ fn removed_bindings(files: &BTreeMap<&str, File<'_>>, removed: &BTreeSet<String>
     missing
 }
 
-fn outer_ranges(cuts: &mut Vec<Range<usize>>) -> Result<(), String> {
+pub(crate) fn outer_ranges(cuts: &mut Vec<Range<usize>>) -> Result<(), String> {
     cuts.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
     let mut end = 0;
     let mut overlap = false;
@@ -163,6 +163,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     let prefix = format!("{krate}/");
     let mut files = BTreeMap::new();
     let mut decls = Vec::new();
+    let mut module_names = BTreeSet::new();
     let mut errors = Vec::new();
     for (path, bytes) in tree {
         let Some(rel) = path.strip_prefix(&prefix) else { continue; };
@@ -170,7 +171,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         let source = Source::parse(path, bytes, edition)?;
         match source.scan() {
             Ok(scan) => {
-                decls.extend(collect(&source, krate, &[])?);
+                decls.extend(collect(&source, krate, &[], &mut module_names)?);
                 files.insert(path.as_str(), File { source, scan, modules: Vec::new(), cuts: Vec::new() });
             }
             Err(error) => errors.push(error),
@@ -217,7 +218,22 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     let whole: BTreeSet<_> = whole_hits.keys().filter(|m|
         !ancestors(m).skip(1).any(|p| whole_hits.contains_key(p))).cloned().collect();
     let mut named = BTreeMap::new();
+    let mut features = BTreeMap::new();
+    let mut gated_modules = BTreeMap::new();
     for skip in skips.iter().filter(|s| s.krate == crate_name) {
+        if skip.kind == "feature" {
+            let feature = skip.reason.split_whitespace().next().unwrap_or("").trim_end_matches(':');
+            features.insert(skip.item.as_str(), feature);
+            gated_modules.entry(feature).or_insert_with(|| {
+                let mut modules = BTreeSet::new();
+                for file in files.values() {
+                    for local in file.source.feature_modules(feature) {
+                        for m in &file.modules { modules.insert(qualify(m, &local)); }
+                    }
+                }
+                modules
+            });
+        }
         if skip.kind == "module" {
             if whole.contains(&skip.item) {
                 summary.whole_modules.insert(skip.item.clone(), skip.reason.clone());
@@ -242,6 +258,9 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     }
 
     let mut removed = BTreeSet::new();
+    let defaults = if features.is_empty() { BTreeSet::new() } else {
+        crate::manifest::default_features(tree, spec, table)?
+    };
     let mut individual = BTreeMap::new();
     let mut s1_files = BTreeSet::new();
     let mut skips_applied = outcome("S4");
@@ -252,6 +271,15 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
             let mut live_routes = 0;
             for m in &file.modules {
                 let key = qualify(m, &item.path);
+                if let Some(&feature) = features.get(key.as_str()) {
+                    if defaults.contains(feature) {
+                        return Err(format!("stale feature skip {key}: {feature} is enabled by default"));
+                    }
+                    if !file.source.item_requires_feature(item, feature) &&
+                        !ancestors(parent_path(&key)).any(|p| gated_modules[feature].contains(p)) {
+                        return Err(format!("stale feature skip {key}: missing required cfg(feature = {feature:?})"));
+                    }
+                }
                 if item.ignored { summary.ignored.push(format!("{path}:{} {key}", item.line)); }
                 if ancestors(&key).skip(1).any(|a| whole.contains(a)) {
                     // Per-function skip entries count their upstream match
@@ -339,10 +367,24 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     }
     for d in &mut decls { d.mark(&files[d.from.as_str()].cuts); }
     let graph = inspect_graph(tree, krate, &decls, &spec.keep, table.expect.s3_each_pattern_min)?;
+    let mut strip = outcome("S1");
+    for (&path, file) in &files {
+        if !graph.deleted.contains(path) {
+            strip.count += file.cuts.len();
+            if s1_files.contains(path) { strip.files.push(path.into()); }
+        }
+    }
+    let orphan_rules: Vec<_> = table.orphans.iter().filter(|r| r.upstream == *krate).collect();
+    let mut orphans = outcome("O1");
+    let graph = if orphan_rules.is_empty() { graph } else {
+        orphans.files = crate::strip::orphans::remove(&orphan_rules, &mut files, &graph, &cfg_modules, &module_names)?;
+        orphans.count = orphan_rules.len();
+        for d in &mut decls { d.mark(&files[d.from.as_str()].cuts); }
+        inspect_graph(tree, krate, &decls, &spec.keep, table.expect.s3_each_pattern_min)?
+    };
     let bindings = removed_bindings(&files, &removed, &graph);
     let removed_names: HashSet<_> = bindings.keys().map(|s| s.rsplit("::").next().unwrap()).collect();
     let mut candidates = BTreeSet::new();
-    let mut strip = outcome("S1");
     for (&path, file) in &files {
         let deleted = graph.deleted.contains(path);
         let module = &file.modules[0];
@@ -394,8 +436,6 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         }
         if !file.cuts.is_empty() {
             result.replacements.insert(path.into(), apply(s.src.as_bytes(), &file.cuts));
-            strip.count += file.cuts.len();
-            if s1_files.contains(path) { strip.files.push(path.into()); }
         }
     }
     if !errors.is_empty() {
@@ -417,6 +457,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     at_least("S2", table.expect.s2_min, graph.deleted.len())?;
     result.outcomes.push(strip);
     result.outcomes.push(skips_applied);
+    result.outcomes.push(orphans);
     result.outcomes.push(Outcome { count: graph.deleted.len(), files: graph.deleted.iter().cloned().collect(), ..outcome("S2") });
     result.graphs.insert(krate.clone(), graph);
     result.summaries.insert(krate.clone(), summary);

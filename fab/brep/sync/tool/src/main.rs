@@ -129,9 +129,10 @@ fn derive(clone: &Path, pin: &str, dest: &Path, table: &Table, accepted: Option<
     prepared.apply_to(&mut tree, &blobs)?;
     for outcome in &prepared.outcomes {
         *counts.entry(outcome.rule.into()).or_default() += outcome.count;
-        if outcome.rule == "S2" { continue; }
+        if matches!(outcome.rule, "S2" | "O1") { continue; }
         println!("{} {}: {} removals in {} files, 0 refusals", outcome.rule, outcome.crate_, outcome.count, outcome.files.len());
     }
+    println!("O1: {} orphans removed", counts["O1"]);
     for (krate, graph) in prepared.graphs {
         *counts.entry("S3".into()).or_default() += graph.kept_by_pattern.len();
         println!("S2 {krate}");

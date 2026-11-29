@@ -144,14 +144,16 @@ fn capture_changes(dest: &Path, crates: &[CrateSpec], out: &Path, round: &mut Ro
     write_changes(out, &before, &install::snapshot_units(dest, &owned)?)
 }
 
-fn box_round(root: &Path, dest: &Path, crates: &[CrateSpec], pack: &Path, carry: Option<&Path>,
-    round: &mut Round, sync: impl FnOnce(&Path, &Upstream, &mut Round) -> Result<(), Failure>) -> Result<(), Failure> {
+fn box_round(root: &Path, dest: &Path, crates: &[CrateSpec], pack: &Path, out: &Path, carry: Option<&Path>,
+    round: &mut Round, sync: impl FnOnce(&Path, &Upstream, &mut Round) -> Result<(), Failure>) -> Result<(), String> {
     let stages = root.join("target/solidsync");
     let upstream = stage::open_pack(pack, &stages)?;
     round.pin = upstream.new.clone();
+    stage::write_upstream_diffs(&upstream, crates, out)?;
     let dir = stages.join(&round.pin);
     round.date = stage::metadata(&upstream, &round.pin)?.0;
-    run_staged(&dir, dest, crates, carry, round, crate::doc::write, |r| sync(root, &upstream, r))
+    capture_changes(dest, crates, out, round, |r|
+        run_staged(&dir, dest, crates, carry, r, crate::doc::write, |r| sync(root, &upstream, r)))
 }
 
 fn run_staged(dir: &Path, dest: &Path, crates: &[CrateSpec], carry: Option<&Path>, round: &mut Round,
@@ -259,7 +261,7 @@ fn finish(out: &Path, round: &mut Round, carry: Option<&Path>) -> Result<(), Str
     files::write(out, "status", if ok { b"ok\n" } else { b"stop\n" })
 }
 
-const OUTPUTS: [&str; 8] = ["status", "stops.txt", "report.md", "tree", "deleted.txt", "guards.txt", "commit.txt", "carry"];
+const OUTPUTS: [&str; 9] = ["status", "stops.txt", "report.md", "tree", "deleted.txt", "guards.txt", "commit.txt", "carry", "upstream-diff"];
 
 fn check_output(out: &Path) -> Result<(), String> {
     match fs::symlink_metadata(out) {
@@ -273,7 +275,9 @@ fn check_output(out: &Path) -> Result<(), String> {
         if !OUTPUTS.contains(&name.to_str().unwrap_or("")) { return Err("output directory contains unrelated files".into()); }
         count += 1;
     }
-    if count != 0 && count != OUTPUTS.len() { return Err("output directory contains an incomplete outbox".into()); }
+    if count != 0 && count != OUTPUTS.len() {
+        return Err("output directory contains an incomplete outbox".into());
+    }
     Ok(())
 }
 
@@ -285,6 +289,7 @@ pub fn run(pack: &Path, out: &Path, carry: Option<&Path>,
     let tmp = Scratch::new(out.parent().ok_or("outbox needs a parent directory")?, "outbox")?;
     let fresh = tmp.0.join("outbox");
     files::directory(&fresh.join("tree"))?;
+    files::directory(&fresh.join("upstream-diff"))?;
     files::directory(&fresh.join("carry/work"))?;
     files::write(&fresh, "deleted.txt", b"")?;
     let mut round = Round::default();
@@ -292,8 +297,7 @@ pub fn run(pack: &Path, out: &Path, carry: Option<&Path>,
         let (_, root) = checkout.as_ref().map_err(String::clone)?;
         let dest = install::destination(root, None)?;
         let table = Table::load()?;
-        capture_changes(&dest, &table.crates, &fresh, &mut round, |r|
-            box_round(root, &dest, &table.crates, pack, carry, r, sync))
+        box_round(root, &dest, &table.crates, pack, &fresh, carry, &mut round, sync)
     };
     if let Err(e) = run() { round.stops.push(e.into()); }
     finish(&fresh, &mut round, carry)?;
@@ -307,6 +311,44 @@ mod tests {
     use crate::modules::tests::sample_rules;
     use crate::{fix, patch, rules, table::Rules};
     use crate::stops::Who;
+
+    #[test]
+    fn the_outbox_carries_the_upstream_diff_per_crate() {
+        let tmp = Scratch::new(&std::env::temp_dir(), "solidsync-diffs").unwrap();
+        let pack = tmp.0.join("pack");
+        let crates = [
+            sample_rules().crates.remove(0),
+            CrateSpec { upstream: "other".into(), dest: "nested/other".into(), ..sample_rules().crates.remove(0) },
+        ];
+        let source = format!("{}/src/fixture.rs", crates[0].upstream);
+        files::directory(pack.join(&source).parent().unwrap()).unwrap();
+        let (_, new, _) = stage::tests::pack_with_file(&pack, &source, ["parent\n", "old\n", "new\n"]);
+        let dest = tmp.0.join("fab/brep");
+        for same_pin in [false, true] {
+            let out = tmp.0.join(if same_pin { "same" } else { "move" });
+            if same_pin {
+                let bundle = patch::git(&pack, &["bundle", "create", "pins.bundle", &format!("refs/pins/{new}")]).unwrap();
+                assert!(bundle.status.success(), "{}", String::from_utf8_lossy(&bundle.stderr));
+                let manifest = fs::read_to_string(pack.join("pack.txt")).unwrap();
+                let pin_tree = manifest.lines().nth(1).unwrap().strip_prefix("new ").unwrap();
+                fs::write(pack.join("pack.txt"), format!("old {pin_tree}\nnew {pin_tree}\n")).unwrap();
+            }
+            let mut round = Round::default();
+            box_round(&tmp.0, &dest, &crates, &pack, &out, None, &mut round, |_, _, _| Err("fixture stop".into())).unwrap();
+            finish(&out, &mut round, None).unwrap();
+            assert_eq!(fs::read(out.join("status")).unwrap(), b"stop\n");
+            assert_eq!(round.stops[0].message, "fixture stop");
+            for (i, spec) in crates.iter().enumerate() {
+                let diff = fs::read_to_string(out.join(format!("upstream-diff/{}.diff", spec.dest))).unwrap();
+                if i == 0 && !same_pin {
+                    assert!(diff.contains(&format!("diff --git a/{source} b/{source}\n")));
+                    assert!(diff.contains("-old\n+new\n"));
+                } else {
+                    assert!(diff.is_empty(), "unexpected diff for {}", spec.dest);
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_outbox_lists_changed_and_deleted_owned_files() {

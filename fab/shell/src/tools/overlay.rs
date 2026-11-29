@@ -210,9 +210,16 @@ const TICK_PX: f64 = 22.0;
 /// The ring as drawn, retained for semantic queries between frames.
 struct DrawnMenu {
     opening: Option<u64>,
+    repeat_key: Option<u64>,
     bounds: Rect,
     layout: Arc<picks::MenuLayout>,
     items: Vec<picks::MenuItem>,
+}
+
+impl DrawnMenu {
+    fn part_key(&self, slot: u8) -> Option<u64> {
+        if slot == 0 { self.repeat_key } else { Some(4 + u64::from(slot)) }
+    }
 }
 
 #[derive(Script, ScriptHook, WidgetRef, WidgetRegister)]
@@ -450,9 +457,10 @@ impl FabToolOverlay {
         if self.menu_shown.as_ref().is_none_or(|shown| shown.opening.is_none() || !Arc::ptr_eq(&shown.layout, &menu.layout)) {
             let hub = Rect { pos: menu.at, size: DVec2::default() }.add_margin(DVec2::all(picks::HUB_RADIUS));
             let bounds = menu.layout.pills.iter().fold(hub, |bounds, (_, rect, _)| bounds.hull(*rect));
-            let opening = self.shape_handles(cx).borrow::<super::handles::FabShapeHandles>()
-                .filter(|handles| handles.pane == self.pane).and_then(|handles| handles.opening());
-            self.menu_shown = Some(DrawnMenu { opening, bounds, layout: menu.layout.clone(), items: menu.items.clone() });
+            let (opening, repeat_key) = self.shape_handles(cx).borrow::<super::handles::FabShapeHandles>()
+                .filter(|handles| handles.pane == self.pane)
+                .map_or((None, None), |handles| (handles.opening(), handles.repeat_part_key()));
+            self.menu_shown = Some(DrawnMenu { opening, repeat_key, bounds, layout: menu.layout.clone(), items: menu.items.clone() });
         }
     }
 
@@ -1131,6 +1139,7 @@ impl Widget for FabToolOverlay {
             out.push((MENU, None, node));
             for (i, (slot, rect, _)) in menu.layout.pills.iter().enumerate() {
                 let Some(item) = menu.items.iter().find(|item| item.slot == *slot) else { continue };
+                let Some(key) = menu.part_key(*slot) else { continue };
                 let mut node = a11y_tree::Node {
                     role: a11y_tree::Role::MenuItem, bounds: makepad_platform::a11y::semantic_rect(*rect),
                     pos_in_set: i as u32 + 1, ..Default::default()
@@ -1139,7 +1148,7 @@ impl Widget for FabToolOverlay {
                 if !item.disabled { node.actions = a11y_tree::Actions::PRESS; }
                 makepad_platform::a11y::set_string(&mut node.name, &item.label);
                 makepad_platform::a11y::set_string(&mut node.description, &item.words);
-                out.push((MENU + 1 + *slot as u64, Some(MENU), node));
+                out.push((key, Some(MENU), node));
             }
         }
     }
@@ -1152,12 +1161,14 @@ impl Widget for FabToolOverlay {
         if request.action != Actions::PRESS { return ActionResult::Unsupported; }
         let key = cx.a11y.action_part_key(request.node);
         if matches!(key, Some(1..=3)) { return ActionResult::Unsupported; }
-        let slot = key.and_then(|k| u8::try_from(k.checked_sub(4)?).ok());
-        if let (Some(slot), Some(shown), Some(state)) = (slot, &self.menu_shown, scope.data.get_mut::<AppState>()) {
-            let drawn = shown.items.iter().find(|item| item.slot == slot);
+        if let (Some(key), Some(shown), Some(state)) = (key, &self.menu_shown, scope.data.get_mut::<AppState>()) {
+            let Some(drawn) = shown.items.iter().find(|item| shown.part_key(item.slot) == Some(key)) else {
+                return ActionResult::Unsupported;
+            };
+            let slot = drawn.slot;
             let current = state.picks.menu.as_ref().filter(|m| m.pane == self.pane && picks::active(state))
                 .and_then(|m| m.items.iter().find(|item| item.slot == slot));
-            if let Some((drawn, current)) = drawn.zip(current).filter(|(a, b)| a.command == b.command && a.label == b.label) {
+            if let Some(current) = current.filter(|item| item.command == drawn.command && item.label == drawn.label) {
                 let sibling = self.shape_handles(cx);
                 if let Some(mut handles) = sibling.borrow_mut::<super::handles::FabShapeHandles>() {
                     if handles.pane == self.pane && shown.opening.is_some() && shown.opening == handles.opening() {
@@ -1460,10 +1471,24 @@ mod tests {
         open(&mut test);
         assert_eq!(test.act(round, A::PRESS).0, ActionResult::Unsupported, "a replacement ring cannot receive PRESS before its first draw");
         test.draw();
-        assert_eq!(test.named("Repeat Round 2 mm").id, repeat, "the fixed north slot preserves its key on reopen");
+        assert_eq!(test.named("Repeat Round 2 mm").id, repeat, "reopening with the same Repeat binding preserves its id");
         test.state.borrow_mut().picks.repeat.as_mut().unwrap().value = 2.0001;
         let (result, actions) = test.act(repeat, A::PRESS);
         assert!(result == ActionResult::Unsupported && actions.is_empty() && test.state.borrow().picks.menu.is_some(),
             "a changed exact Repeat value with the same words leaves the ring open and emits no command");
+        assert_eq!(test.act(round, A::PRESS).0, ActionResult::Handled, "the fixed Round slot still closes the ring");
+        open(&mut test);
+        test.draw();
+        let new_repeat = test.named("Repeat Round 2 mm").id;
+        assert_ne!(new_repeat, repeat, "a different exact Repeat value gets a new id even with identical words");
+        let (result, actions) = test.act(repeat, A::PRESS);
+        assert_eq!(result, ActionResult::NoSuchNode, "the reopened ring has retired the old Repeat node");
+        assert!(actions.is_empty() && test.state.borrow().picks.menu.is_some(), "pressing the old Repeat id runs nothing and leaves the ring open");
+        let (result, actions) = test.act(new_repeat, A::PRESS);
+        assert_eq!(result, ActionResult::Handled, "the new Repeat id activates the reopened binding");
+        let commands: Vec<_> = actions.iter().filter_map(|action| match action.downcast_ref() {
+            Some(ShellAction::Command(cmd)) => Some(cmd.as_str()), _ => None,
+        }).collect();
+        assert_eq!(commands, ["repeat last"], "the new Repeat pill runs its command exactly once");
     }
 }

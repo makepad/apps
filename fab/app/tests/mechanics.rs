@@ -43,6 +43,12 @@ fn centre(app: &TestApp, role: Role, name: &str) -> Option<(f64, f64)> {
     app.widget_snapshot().nodes().into_iter().find(|w| w.visible() && w.node.role == role && w.node.name == name).map(|w| ((w.node.bounds.x + w.node.bounds.w * 0.5) as f64, (w.node.bounds.y + w.node.bounds.h * 0.5) as f64))
 }
 
+/// A body's grab target: the mechanics view names it after the active tool, and this test keeps
+/// the default one.
+fn grab(body: &str) -> String {
+    format!("{:?} {body}", fab::MechTool::default())
+}
+
 /// The test's own clock, for the log: when each wait ended (where the time between them goes).
 fn since_start() -> f64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -223,10 +229,10 @@ fn drop_and_hang(app: &TestApp, tip: &str) {
     app.locator(Selector::role(Role::Button).name(tip)).click_at_center();
     // The actions apply to the selection (to every part when there is none): wait for it to be taken.
     shown(app, Selector::role(Role::Button).name(tip).state("selected"));
-    let rests = settled_all(app, &["Grab other", tip]);
+    let rests = settled_all(app, &[&grab("other"), tip]);
     let (other_rest, rest) = (rests[0], rests[1]);
     let other_stays = || {
-        let p = centre(app, Role::Button, "Grab other").expect("unselected box stays visible");
+        let p = centre(app, Role::Button, &grab("other")).expect("unselected box stays visible");
         if distance(p, other_rest) > 3.0 {
             if let Ok(log) = app.log_since(0) {
                 log.lines.iter().filter(|l| l.contains("fab mech:")).for_each(|l| say(format_args!("[app] {l}")));
@@ -275,7 +281,7 @@ fn lift(app: &TestApp, tip: &str, what: &str, dy: f64, by: f64) -> ((f64, f64), 
 fn chain(app: &TestApp) {
     let reply = load(app, CHAIN, "mech-chain");
     assert!(reply.contains("links[5]"), "{reply}");
-    let tip = "Grab links[0] links[5]";
+    let tip: &str = &grab("links[0] links[5]");
     // A piece on a pin shows from its first frame in Mechanics where the sim hangs it (turned on its pin,
     // not where it printed), its targets with it, and it hangs there at rest: a second of the sim leaves
     // the tip's target where it first showed.
@@ -332,7 +338,7 @@ fn chain(app: &TestApp) {
 /// Each opening builds a new sim, whose first news comes whenever its thread gets there, and only that
 /// news may wake the view: a view that waits for a frame it never asked for shows the sim paused.
 fn reopen(app: &TestApp) {
-    let tip = "Grab links[0] links[5]";
+    let tip: &str = &grab("links[0] links[5]");
     for _ in 0..4 {
         workspace_row::press(app, "3D modeling");
         workspace_row::wait_shown(app, "3D modeling");
@@ -345,7 +351,7 @@ fn reopen(app: &TestApp) {
 fn cube(app: &TestApp) {
     let reply = load(app, &format!("{BOX}{OTHER}"), "mech-cube");
     assert!(reply.contains("block") && reply.contains("other"), "{reply}");
-    let tip = "Grab block";
+    let tip: &str = &grab("block");
     enter(app, tip);
     // Throw is the default tool. The tiny drop to the floor settles; the original free body's
     // position is the reset target.
@@ -372,7 +378,7 @@ fn cube(app: &TestApp) {
 fn strings(app: &TestApp) {
     let reply = load(app, STRUNG, "mech-strings");
     assert!(reply.contains("bar") && reply.contains("block"), "{reply}");
-    let (bar, block) = ("Grab bar", "Grab block");
+    let (bar, block): (&str, &str) = (&grab("bar"), &grab("block"));
     enter(app, bar);
     let rests = settled_all(app, &[block, bar]);
     let (block_rest, bar_rest) = (rests[0], rests[1]);
@@ -451,7 +457,7 @@ fn motor_set(app: &TestApp, row: &str) -> Option<f64> {
 fn motors(app: &TestApp) {
     let reply = load(app, SERVO, "mech-servo");
     assert!(reply.contains("arm"), "{reply}");
-    let tip = "Grab base arm";
+    let tip: &str = &grab("base arm");
     let (servo, row) = ("shoulder", "shoulder motor");
     enter(app, tip);
     let track = Selector::role(Role::Slider).name(row);
@@ -481,7 +487,7 @@ fn motors(app: &TestApp) {
 fn vase(app: &TestApp) {
     let reply = load(app, include_str!("../resources/vase.cad.splash"), "mech-vase");
     assert!(reply.contains("vase"), "{reply}");
-    let tip = "Grab vase";
+    let tip: &str = &grab("vase");
     enter(app, tip);
     // The vase is its field, with no mesh standing in: a press finds nothing until the engine
     // draws it, and on a cold or loaded box the sim runs well before that.
@@ -504,7 +510,9 @@ fn vase(app: &TestApp) {
 fn chainmail(app: &TestApp) {
     let reply = load(app, &format!("{MAIL}{OTHER}"), "mech-mail");
     assert!(reply.contains("mail") && reply.contains("other"), "{reply}");
-    enter(app, "Grab mail");
+    // The chainmail is a plate target with no scene element of its own: its name is its label
+    // alone, with no tool in it.
+    enter(app, "mail");
     let named = |what: &str| app.widget_snapshot().nodes().into_iter().find(|w| w.visible() && w.node.name.contains(what)).map(|w| w.node.name);
     let verdict = wait_for(app, "the links' verdict", || named("interlocks"));
     assert!(verdict.contains("1 piece"), "{verdict}");
@@ -521,11 +529,11 @@ fn chainmail(app: &TestApp) {
     hang_and_drop(false);
 
     // The box beside the chainmail can be picked up and, held still, comes to hang still.
-    let (_, hold) = lift(app, "Grab other", "the box beside the chainmail to lift", -120.0, 50.0);
-    settled(app, "Grab other");
+    let (_, hold) = lift(app, &grab("other"), "the box beside the chainmail to lift", -120.0, 50.0);
+    settled(app, &grab("other"));
     hold.release();
 
-    app.locator(Selector::role(Role::Button).name("Grab mail")).click_at_center();
+    app.locator(Selector::role(Role::Button).name("mail")).click_at_center();
     hang_and_drop(true);
 }
 
@@ -552,7 +560,7 @@ fn supports(app: &TestApp) {
     let head = head_of(&text(&call(app, "inspect", "{}").expect("inspect")));
     let edits = Value::Str(r#"settings({enable_support: "1" support_threshold_angle: "45"})"#.to_string()).to_json();
     call(app, "place", &format!(r#"{{"request_id":"mech-shelf-settings","expected":{head:?},"edits":{edits}}}"#)).expect("settings");
-    let tip = "Grab shelf";
+    let tip: &str = &grab("shelf");
     enter(app, tip);
     let toggle = |id: &str| Selector::id(id).name(if id == "shake" { "Shake" } else { "Supports" });
     let low = settled(app, tip);
@@ -564,7 +572,7 @@ fn supports(app: &TestApp) {
     let (piece, words) = row.trim().split_once(": ").expect("a row");
     assert_eq!(words, "comes out whole", "{row}");
     sliced_once(app, mark, "on opening");
-    let target = format!("Grab {piece}");
+    let target = grab(&piece);
     let stands = wait_for(app, "the piece's grab target", || centre(app, Role::Button, &target));
     let raised = within_sim(app, "the shelf to rise off the plate", 5.0, || centre(app, Role::Button, tip).filter(|p| p.1 < low.1 - 10.0));
     let rests = settled_all(app, &[tip, &target]);

@@ -747,7 +747,17 @@ fn crossing(k: &mut Kernel, b: &Body, open: &[FaceId], out: &mut Body, t: f64) -
     let mut rims: Vec<([f64; 3], [f64; 3], [f64; 3])> = Vec::new();
     if !open.is_empty() {
         let mut copy = b.clone_standing_for_self()?;
-        let flat: Vec<(u32, [f64; 3])> = crate::query::faces(k, &mut copy)?.into_iter().filter_map(|f| Some((f.id.index() as u32, f.normal?))).filter(|(f, _)| open.contains(f)).collect();
+        let mut flat = Vec::new();
+        // The first matching face supplies an edge's normal, so keep body face order.
+        for id in p1::faces(&copy, None)? {
+            let index = id.index() as u32;
+            if !open.contains(&index) {
+                continue;
+            }
+            if let (_, Some(normal)) = crate::tess::face_kind(k, &mut copy, id)? {
+                flat.push((index, normal));
+            }
+        }
         for e in p1::edges(b, None)? {
             let faces: Vec<u32> = crate::names::edge_faces(b, e)?.into_iter().map(|f| f.index() as u32).collect();
             let Some(&(_, n)) = flat.iter().find(|(f, _)| faces.contains(f)) else { continue };

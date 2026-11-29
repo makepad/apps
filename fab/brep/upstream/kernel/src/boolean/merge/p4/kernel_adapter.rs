@@ -63,6 +63,7 @@ fn cache_kernel(k: &Kernel, context: &Context) -> Kernel {
         seed: k.seed,
         caches: crate::kernel::Caches {
             fit_gap_memo: std::sync::Arc::clone(&k.caches.fit_gap_memo),
+            fast: k.caches.fast.clone(),
             prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
             ..crate::kernel::Caches::default()
         },
@@ -2551,3 +2552,4 @@ mod tests {
         }
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0008.

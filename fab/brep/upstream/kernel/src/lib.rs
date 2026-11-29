@@ -42,6 +42,7 @@
 pub mod error;
 pub mod kernel;
 pub mod limits;
+pub mod makepad_fast;
 pub mod makepad_hooks;
 pub mod math;
 pub mod mesh_reconstruction;
@@ -96,4 +97,4 @@ pub use topology::FaceId;
 pub use topology::LoopId;
 pub use topology::ShellId;
 pub use topology::VertexId;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0001.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0001, patch 0008.

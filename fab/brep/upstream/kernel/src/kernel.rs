@@ -140,6 +140,7 @@ pub struct Caches {
     /// is not solved again. A [`RefCell`] so the check can fill it through the `&Kernel`
     /// it takes (the kernel stays `Send`; it is not shared between threads).
     pub(crate) curve_analysis: RefCell<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>,
+    pub(crate) fast: crate::makepad_fast::State,
     /// Not upstream (#22467): exact-input memo of trim-image gap outcomes
     /// (`query::curve_surface_gap::TrimBoundMemo`), keyed by the pair's data and bound
     /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
@@ -185,6 +186,7 @@ impl Default for Caches {
     fn default() -> Self {
         Self {
             curve_analysis: RefCell::default(),
+            fast: crate::makepad_fast::State::default(),
             trim_move_bounds: RefCell::default(),
             trim_copy_bounds: RefCell::default(),
             fit_gap_memo: Arc::default(),
@@ -203,6 +205,7 @@ impl Caches {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
             hold_trim_raise: self.hold_trim_raise,
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
+            fast: self.fast.clone(),
             ..Self::default()
         };
     }
@@ -2061,4 +2064,4 @@ mod tests {
         assert_ne!(Kernel::default().seeded_rng().next_u64(), drawn[0]);
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0001, patch 0006.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0001, patch 0006, patch 0008.

@@ -29,7 +29,7 @@ use crate::canvas::{
     draw::{
         ArcTemplate, BoxTemplate, CanvasLayer, CanvasLive, CanvasUniforms, DrawCanvasArc, DrawCanvasBox, DrawCanvasLine, LineTemplate,
     },
-    pane::BOARD_MAX_PPU, Camera2d, CanvasInput, CanvasItems, CanvasNode, CanvasPane, Look, Tokens,
+    pane::{CanvasLookupItems, BOARD_MAX_PPU}, Camera2d, CanvasInput, CanvasItems, CanvasNode, CanvasPane, Look, Tokens,
 };
 use fab_elec_core::{LayerId, PolySet};
 use makepad_widgets_core::makepad_platform::a11y_tree;
@@ -111,47 +111,46 @@ impl CanvasItems for Pick<'_> {
     }
 
     fn nodes(&self, cam: &Camera2d) -> Vec<CanvasNode<u32>> {
+        let ids = self.scene.drills.iter().map(|h| h.id)
+            .chain(self.scene.dots.iter().map(|d| d.id))
+            .chain(self.scene.markers.iter().map(|m| m.id))
+            .chain(self.scene.layers.iter().enumerate()
+                .filter(|(i, _)| self.visible.get(*i).copied().unwrap_or(true))
+                .flat_map(|(_, layer)| layer.items.iter().map(|item| item.id)));
+        ids.filter_map(|id| self.node(cam, &id)).collect()
+    }
+}
+
+impl CanvasLookupItems for Pick<'_> {
+    fn node(&self, cam: &Camera2d, &id: &u32) -> Option<CanvasNode<u32>> {
+        let around = |[x, y]: [f32; 2], radius: f64| {
+            let (x, y) = (f64::from(x), f64::from(y));
+            cam.rect_to_screen([x - radius, y - radius, x + radius, y + radius])
+        };
         let v = cam.visible();
-        let on = |l: usize| self.visible.get(l).copied().unwrap_or(true);
-        let mut out = Vec::new();
-        for h in &self.scene.drills {
-            if inside(v, h.at) {
-                let r = cam.rect_to_screen([h.at[0] as f64 - 0.3, h.at[1] as f64 - 0.3, h.at[0] as f64 + 0.3, h.at[1] as f64 + 0.3]);
-                out.push(CanvasNode { sel: h.id, rect: r, role: "drill", name: format!("{:.2} mm hole", h.dia), value: None });
-            }
-        }
-        for d in &self.scene.dots {
-            if inside(v, d.at) {
-                let r = cam.rect_to_screen([d.at[0] as f64 - 0.4, d.at[1] as f64 - 0.4, d.at[0] as f64 + 0.4, d.at[1] as f64 + 0.4]);
-                out.push(CanvasNode { sel: d.id, rect: r, role: "part", name: d.refdes.clone(), value: None });
-            }
-        }
-        for m in &self.scene.markers {
-            let r = cam.rect_to_screen([m.at[0] as f64 - 0.8, m.at[1] as f64 - 0.8, m.at[0] as f64 + 0.8, m.at[1] as f64 + 0.8]);
-            out.push(CanvasNode { sel: m.id, rect: r, role: "check", name: m.cause.clone(), value: None });
-        }
-        // pads and tracks that carry a pin or a net: one node per named object, visible layers only
-        for (li, l) in self.scene.layers.iter().enumerate().filter(|(i, _)| on(*i)) {
-            for it in &l.items {
-                let Some(a) = it.attrs.map(|i| &l.attrs[i as usize]) else { continue };
-                let name = match (&a.pin, &a.net) {
-                    (Some((r, p)), _) => format!("{r}.{p}"),
-                    (None, Some(n)) => n.clone(),
-                    _ => continue,
-                };
-                let b = it.prim.bbox();
-                if !inside(v, [fab_elec_core::to_mm(b.center().x) as f32, fab_elec_core::to_mm(b.center().y) as f32]) {
-                    continue;
+        let (rect, role, name, value) = match self.scene.thing(id)? {
+            Thing::Drill(h) if inside(v, h.at) => (around(h.at, 0.3), "drill", format!("{:.2} mm hole", h.dia), None),
+            Thing::Dot(d) if inside(v, d.at) => (around(d.at, 0.4), "part", d.refdes.clone(), None),
+            Thing::Marker(m) => (around(m.at, 0.8), "check", m.cause.clone(), None),
+            Thing::Item { layer, item, attrs: Some(attrs), .. } if self.visible.get(layer).copied().unwrap_or(true) => {
+                let b = item.prim.bbox();
+                let center = b.center();
+                if !inside(v, [fab_elec_core::to_mm(center.x) as f32, fab_elec_core::to_mm(center.y) as f32]) {
+                    return None;
                 }
-                let r = cam.rect_to_screen([
+                let (role, name) = match (&attrs.pin, &attrs.net) {
+                    (Some((r, p)), _) => ("pad", format!("{r}.{p}")),
+                    (None, Some(n)) => ("track", n.clone()),
+                    _ => return None,
+                };
+                let rect = cam.rect_to_screen([
                     fab_elec_core::to_mm(b.min.x), fab_elec_core::to_mm(b.min.y), fab_elec_core::to_mm(b.max.x), fab_elec_core::to_mm(b.max.y),
                 ]);
-                let role = if a.pin.is_some() { "pad" } else { "track" };
-                out.push(CanvasNode { sel: it.id, rect: r, role, name, value: Some(l.label.clone()) });
-                let _ = li;
+                (rect, role, name, Some(self.scene.layers[layer].label.clone()))
             }
-        }
-        out
+            _ => return None,
+        };
+        Some(CanvasNode { sel: id, rect, role, name, value })
     }
 }
 
@@ -227,6 +226,9 @@ pub struct ProofPane {
 
 impl ProofPane {
     pub fn set_scene(&mut self, cx: &mut Cx, scene: Arc<ProofScene>) {
+        if !Arc::ptr_eq(&self.scene, &scene) {
+            self.pane.retire_lookup(cx, self.uid);
+        }
         self.visible.resize(scene.layers.len(), true);
         self.scene = scene;
         self.focus = None;
@@ -465,12 +467,20 @@ impl Widget for ProofPane {
         }
     }
 
-    fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        self.pane.semantics_parts(out);
+    fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
+        node.role = a11y_tree::Role::Group;
+        makepad_platform::a11y::set_string(&mut node.name, "Fabrication proof");
+    }
+
+    fn semantics_lookup(&self, cx: &Cx, lookup: &SemanticLookup, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        // The model ghost is a visual overlay. Only the read-back participates in picking.
+        let pick = Pick { scene: &self.scene, visible: &self.visible };
+        self.pane.lookup(cx, &pick, self.uid, lookup, out);
     }
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
-        if let Some(input) = self.pane.a11y_press(cx, request) {
+        let pick = Pick { scene: &self.scene, visible: &self.visible };
+        if let Some(input) = self.pane.a11y_press(cx, &pick, request) {
             cx.set_key_focus(self.draw_bg.area());
             let now = cx.seconds_since_app_start();
             self.input(cx, input, now);
@@ -597,9 +607,94 @@ impl Widget for ProofPane {
             let c = self.pane.cam;
             self.pane.cam = Camera2d::fit(view, c.dpi, b, 28.0);
         }
-        let pick = Pick { scene: &self.scene, visible: &self.visible };
-        self.pane.gather_nodes(&pick);
         self.pane.animate(cx);
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a11y_tree::{mirror::Tree, query::Query, ActionArg, ActionRequest, ActionResult, Actions, Node, NodeId};
+    use fab_elec_cam::{profile::GerberVariant, Export, FileKind, GItem, GerberImage, ObjAttrs, ReadBack};
+    use fab_elec_core::{mm, Shape, P};
+    use makepad_platform::a11y::LookupSource;
+
+    #[test]
+    fn proof_pane_items_are_found_by_lookup_not_published() {
+        let pad = GItem::dark(Shape::Circle { c: P::mm(0., 0.), r: mm(0.5) })
+            .with_attrs(ObjAttrs { pin: Some(("U1".into(), "2".into())), ..Default::default() });
+        let track = GItem::dark(Shape::Segment { a: P::mm(1., 0.), b: P::mm(2., 0.), w: mm(0.2) })
+            .with_attrs(ObjAttrs { net: Some("CLK".into()), ..Default::default() });
+        let scene = |items| Arc::new(ProofScene::build(&Export {
+            read_back: vec![("front.gbr".into(), FileKind::Gerber { layer: LayerId::F_CU, variant: GerberVariant::X2 },
+                ReadBack::Gerber(GerberImage { items, ..Default::default() }))],
+            files: vec![], model: Arc::default(), zip: None, validation: Default::default(),
+        }));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let root = cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod(vm);
+            crate::live::script_mod(vm);
+            crate::canvas::draw::script_mod(vm);
+            crate::board::draw::script_mod(vm);
+            super::script_mod(vm);
+            let value = vm.eval(script! { use mod.widgets.* ProofPane{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let original = scene(vec![pad, track.clone()]);
+        let pointer_hit = original.pick([0., 0.], 0., &|_| true).first().copied();
+        assert!(pointer_hit.is_some(), "the reference pointer click must hit the pad");
+        root.borrow_mut::<ProofPane>().unwrap().set_scene(&mut cx, original);
+        let owner = NodeId::widget(root.widget_uid().0);
+        let window_uid = WidgetUid::new();
+        let window = WindowHandle::new(&mut cx);
+        let mut target = ui_checks::UiCheckTarget::new(&mut cx);
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut draw = |cx: &mut Cx, tree: &mut Tree| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window.window_id());
+            target.draw(cx, &root, dvec2(480., 240.));
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: a11y_tree::Role::Window, ..Default::default() }, Area::Empty);
+            cx.a11y.finish_frame(Area::Empty, |_| None, |_| None, |_| None,
+                |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+        };
+        draw(&mut cx, &mut tree);
+        assert!(tree.node(owner).expect("the proof pane must publish its own node").children.is_empty(),
+            "an ordinary draw must publish no per-item children");
+
+        for q in ["name=U1.2", "name=CLK"] {
+            assert!(cx.a11y.request_lookup(LookupSource::Host(1), q), "the agent name query {q} must request a lookup");
+        }
+        draw(&mut cx, &mut tree);
+        let pad = tree.children(owner).find(|n| n.name == "U1.2").expect("a lookup by ref.pin must find the pad");
+        let track_node = tree.children(owner).find(|n| n.name == "CLK").expect("a lookup by net name must find the track");
+        assert_eq!((pad.role_description.as_str(), track_node.role_description.as_str()), ("pad", "track"),
+            "each lookup answer must retain its item role");
+        assert!(pad.actions.contains(Actions::PRESS) && !pad.bounds.is_empty(), "the found pad must have a press target");
+
+        let mut pane = root.borrow_mut::<ProofPane>().unwrap();
+        for (name, matches) in [("U1.2", true), ("CLK", false)] {
+            let q = Query::parse(&format!("id={} name={name}", pad.id.short())).unwrap();
+            let mut answers = Vec::new();
+            pane.semantics_lookup(&cx, &SemanticLookup::Terms(&q), &mut answers);
+            assert_eq!(answers.len(), usize::from(matches), "the id must select only its pad and respect the name term");
+        }
+        let press = ActionRequest { req: 1, node: pad.id, action: Actions::PRESS, arg: ActionArg::None };
+        pane.set_layer_visible(&mut cx, 0, false);
+        assert_eq!(pane.handle_action(&mut cx, &press, &mut Scope::empty()), ActionResult::Unhandled,
+            "a layer hidden since the lookup must stop answering presses before redraw");
+        pane.set_layer_visible(&mut cx, 0, true);
+        assert_eq!(pane.handle_action(&mut cx, &press, &mut Scope::empty()), ActionResult::Handled,
+            "a press on the visible lookup answer must be handled");
+        assert_eq!(pane.focused(), pointer_hit, "a semantic press must focus the same item as a pointer click");
+        // Rebuilding with only the track reassigns the old pad's scene-local id to it.
+        pane.set_scene(&mut cx, scene(vec![track]));
+        assert_eq!(pane.handle_action(&mut cx, &press, &mut Scope::empty()), ActionResult::Unhandled,
+            "a removed pad's wire id must be stale immediately on scene replacement");
+        assert_eq!(pane.focused(), None, "a stale press must not click the track that reused the pad's id");
     }
 }

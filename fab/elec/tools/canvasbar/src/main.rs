@@ -22,6 +22,7 @@ use fab_elec_view::canvas::{
         PinInst, PinTemplate,
     },
     looks::{ease_out, MOVE_SECONDS, REVEAL_SECONDS},
+    pane::CanvasLookupItems,
     Camera2d, CanvasInput, CanvasItems, CanvasNode, CanvasPane, Ladder, Look, Rung, Tokens,
 };
 use fab_elec_view::live::{pin_row, LiveRows, PinLiveMode, PIN_OFF};
@@ -259,6 +260,18 @@ impl Item {
         self.shape.bounds(self.shown)
     }
 
+    fn node(&self, cam: &Camera2d) -> Option<CanvasNode<u32>> {
+        let bounds = self.bounds();
+        if !intersects(bounds, cam.visible()) { return None; }
+        let mut rect = cam.rect_to_screen(bounds);
+        // A horizontal segment still has a nonempty accessibility rectangle.
+        if rect.size.y < 1.0 {
+            rect.pos.y -= (1.0 - rect.size.y) * 0.5;
+            rect.size.y = 1.0;
+        }
+        Some(CanvasNode { sel: self.id, rect, role: "item", name: self.name.clone(), value: None })
+    }
+
     fn common(&self, at: [f64; 2], look: Look, motion: Option<Motion>, tokens: &Tokens) -> Common {
         let mut c = Common::at(self.shape.pose(at), self.shape.ink(tokens));
         c.item = self.id as f32;
@@ -490,7 +503,9 @@ fn intersects(a: [f64; 4], b: [f64; 4]) -> bool {
 
 impl Scene {
     fn item(&self, id: u32) -> Option<&Item> {
-        self.0.iter().find(|item| item.id == id)
+        // The scene is built in id order. Animation and drag update positions in place.
+        let index = self.0.binary_search_by_key(&id, |item| item.id).ok()?;
+        self.0.get(index)
     }
 
     fn item_mut(&mut self, id: u32) -> Option<&mut Item> {
@@ -532,16 +547,13 @@ impl CanvasItems for Scene {
     }
 
     fn nodes(&self, cam: &Camera2d) -> Vec<CanvasNode<u32>> {
-        let view = cam.visible();
-        self.0.iter().filter(|item| intersects(item.bounds(), view)).map(|item| {
-            let mut rect = cam.rect_to_screen(item.bounds());
-            // A horizontal segment still has a nonempty accessibility rectangle.
-            if rect.size.y < 1.0 {
-                rect.pos.y -= (1.0 - rect.size.y) * 0.5;
-                rect.size.y = 1.0;
-            }
-            CanvasNode { sel: item.id, rect, role: "item", name: item.name.clone(), value: None }
-        }).collect()
+        self.0.iter().filter_map(|item| item.node(cam)).collect()
+    }
+}
+
+impl CanvasLookupItems for Scene {
+    fn node(&self, cam: &Camera2d, &id: &u32) -> Option<CanvasNode<u32>> {
+        self.item(id)?.node(cam)
     }
 }
 
@@ -986,12 +998,17 @@ impl Widget for CanvasBar {
         }
     }
 
-    fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        self.pane.semantics_parts(out);
+    fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
+        node.role = a11y_tree::Role::Group;
+        makepad_platform::a11y::set_string(&mut node.name, "Canvas bar");
+    }
+
+    fn semantics_lookup(&self, cx: &Cx, lookup: &SemanticLookup, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        self.pane.lookup(cx, &self.scene, self.uid, lookup, out);
     }
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
-        if let Some(input) = self.pane.a11y_press(cx, request) {
+        if let Some(input) = self.pane.a11y_press(cx, &self.scene, request) {
             cx.set_key_focus(self.draw_bg.area());
             let now = cx.seconds_since_app_start();
             self.input(cx, input, now);
@@ -1077,7 +1094,6 @@ impl Widget for CanvasBar {
             self.arcs.draw(cx, &mut self.draw_arc.draw_vars, u, &live);
         });
         self.labels(cx, tokens, fine);
-        self.pane.gather_nodes(&self.scene);
         self.pane.animate(cx);
         let ghost_animated_visible = self.drag.is_some_and(|drag| {
             self.scene.item(drag.id).is_some_and(|item| {

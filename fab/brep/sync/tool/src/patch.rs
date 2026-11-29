@@ -217,12 +217,12 @@ fn replace(tree: &mut Tree, spec: &CrateSpec, p: &Patch, after: &Tree) {
 
 struct Base { krate: usize, before: Tree, after: Tree }
 
-fn reconstruct(dir: &Path, crates: &[CrateSpec], queue: &[Patch],
-    installed: &mut impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<Vec<Base>, String> {
+fn reconstruct(dir: &Path, crates: &[CrateSpec], head: &BTreeMap<String, (&[u8], Patch)>,
+    installed: &mut impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<BTreeMap<String, Base>, String> {
     let mut old = Tree::new();
     let mut loaded = BTreeSet::new();
-    let mut bases = Vec::new();
-    for p in queue.iter().rev() {
+    let mut bases = BTreeMap::new();
+    for (number, (_, p)) in head.iter().rev() {
         let mut candidates = Vec::new();
         for (i, spec) in crates.iter().enumerate() {
             let mut after = Tree::new();
@@ -248,9 +248,8 @@ fn reconstruct(dir: &Path, crates: &[CrateSpec], queue: &[Patch],
         let (krate, after) = candidates.pop().unwrap();
         let before = apply(dir, p, &after, true)?;
         replace(&mut old, &crates[krate], p, &before);
-        bases.push(Base { krate, before, after });
+        bases.insert(number.clone(), Base { krate, before, after });
     }
-    bases.reverse();
     Ok(bases)
 }
 
@@ -305,33 +304,46 @@ pub struct Applied {
 }
 
 // Queue filenames are relative to sync/patches, source paths to dest_root.
-pub fn run(dir: &Path, pin: &str, crates: &[CrateSpec], files: &mut Tree, patches: &Tree, changes: &mut Changes,
-    mut installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<Applied, String> {
-    let mut queue = Vec::new();
-    let mut numbers = BTreeSet::new();
+pub struct Queue<'a> {
+    pub working: &'a Tree,
+    pub head: &'a Tree,
+}
+
+fn parse_queue(patches: &Tree) -> Result<BTreeMap<String, (&[u8], Patch)>, String> {
+    let mut queue = BTreeMap::new();
     for (name, data) in patches {
         let p = Patch::parse(name, data)?;
-        if !numbers.insert(p.number.clone()) { return Err(format!("duplicate patch {}", p.number)); }
-        queue.push(p);
+        if let Some((_, previous)) = queue.insert(p.number.clone(), (data.as_slice(), p)) {
+            return Err(format!("duplicate patch {}", previous.number));
+        }
     }
+    Ok(queue)
+}
+
+pub fn run(dir: &Path, pin: &str, crates: &[CrateSpec], files: &mut Tree, queue: Queue<'_>, changes: &mut Changes,
+    mut installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<Applied, String> {
+    let working = parse_queue(queue.working)?;
+    let head = parse_queue(queue.head)?;
     let mut result = Applied { patches: Tree::new(), applied: Vec::new(), refreshed: Vec::new() };
     let mut bases = None;
-    for (i, original) in queue.iter().enumerate() {
-        let mut p = original.clone();
+    for (number, (bytes, mut p)) in working {
         let candidates: Vec<_> = crates.iter().enumerate().filter(|(_, c)| p.files.keys().all(|n| owned(c, n))
             && matches(&selection(files, c, &p), &p, false)).map(|(i, _)| i).collect();
         let (spec, after) = if let [idx] = candidates.as_slice() {
             let spec = &crates[*idx];
             (spec, apply(dir, &p, &selection(files, spec, &p), false)?)
-        } else {
-            if p.pin == pin || !candidates.is_empty() { return Err(format!("patch {}: base hash mismatch or ambiguous crate for {}", p.number, p.filename())); }
-            if bases.is_none() { bases = Some(reconstruct(dir, crates, &queue, &mut installed)?); }
-            let base = &bases.as_ref().unwrap()[i];
+        } else if head.get(&number).is_some_and(|(committed, _)| *committed == bytes) {
+            if bases.is_none() { bases = Some(reconstruct(dir, crates, &head, &mut installed)?); }
+            let base = &bases.as_ref().unwrap()[&number];
             let spec = &crates[base.krate];
             let current = selection(files, spec, &p);
             let after = refresh(dir, &mut p, &current, base, pin)?;
             result.refreshed.push(p.filename());
             (spec, after)
+        } else if p.pin == pin {
+            return Err(format!("patch {number}: stale at this pin (base hashes must match exactly one crate)"));
+        } else {
+            return Err(format!("patch {number}: edited at an old pin, or new and not applicable"));
         };
         replace(files, spec, &p, &after);
         for path in p.files.keys() { notices::record(changes, &format!("{}/{path}", spec.dest), &format!("patch {}", p.number)); }
@@ -394,7 +406,7 @@ pub fn save(dir: &Path, dest: &Path, pin: &str, crates: &[CrateSpec], info: Save
         if p.number == info.number { return Err(format!("patch {} already named {name}", info.number)); }
         if p.number.as_str() < info.number { previous.insert(name, data); }
     }
-    run(dir, pin, crates, &mut tree, &previous, &mut Changes::new(), installed)?;
+    run(dir, pin, crates, &mut tree, Queue { working: &previous, head: &previous }, &mut Changes::new(), installed)?;
     let mut identity = format!("{pin} {filename}\n");
     for (path, bytes) in &tree { identity.push_str(&format!("{} {path}\n", sha256_hex(bytes))); }
     let identity = sha256_hex(identity.as_bytes());
@@ -404,7 +416,8 @@ pub fn save(dir: &Path, dest: &Path, pin: &str, crates: &[CrateSpec], info: Save
         let mut edited = tree;
         if let Some(p) = &old {
             let queue = Tree::from([(p.filename(), p.encode())]);
-            run(dir, pin, crates, &mut edited, &queue, &mut Changes::new(), |_| Err("existing patch needs a sync first".into()))?;
+            run(dir, pin, crates, &mut edited, Queue { working: &queue, head: &queue }, &mut Changes::new(),
+                |_| Err("existing patch needs a sync first".into()))?;
         }
         for (path, data) in &edited { files::write(&fresh.0, path, data)?; }
         files::write(&fresh.0, ".solidsync-base", identity.as_bytes())?;
@@ -482,7 +495,8 @@ mod tests {
         let second = patch(&dir.0, "0002", "b\n", "c\n");
         let run_queue = |patches| {
             let mut files = installed("a\n");
-            run(&dir.0, OLD, &table.crates, &mut files, &patches, &mut Changes::new(), |_| panic!("unexpected refresh"))?;
+            run(&dir.0, OLD, &table.crates, &mut files, Queue { working: &patches, head: &Tree::new() },
+                &mut Changes::new(), |_| panic!("unexpected refresh"))?;
             Ok::<_, String>(files)
         };
         assert_eq!(run_queue(Tree::from([(second.filename(), second.encode()), (first.filename(), first.encode())])).unwrap(), installed("c\n"));
@@ -492,7 +506,7 @@ mod tests {
         };
         let mut bad = first.clone();
         bad.files.get_mut("src/lib.rs").unwrap().0 = "0".repeat(64);
-        check(bad, "base hash");
+        check(bad, "patch 0001: stale at this pin (base hashes must match exactly one crate)");
         let mut bad = first.clone();
         bad.files.get_mut("src/lib.rs").unwrap().1 = "0".repeat(64);
         check(bad, "result hash");
@@ -527,15 +541,46 @@ mod tests {
         let mut changes = Changes::new();
         notices::record(&mut changes, "dest/src/lib.rs", "patch 0001");
         notices::apply(&before, &mut old, &changes).unwrap();
-        let mut files = installed(&base.replacen("a\n", "new upstream\n", 1));
-        let mut apply_queue = |files: &mut Tree| run(&dir.0, NEW, &table.crates, files, &queue, &mut changes, |path| Ok(old.get(path).cloned()));
-        let result = apply_queue(&mut files).unwrap();
+        let upstream = base.replacen("a\n", "new upstream\n", 1);
+        let mut files = installed(&upstream);
+        let mut apply_queue = |files: &mut Tree, working: &Tree| run(&dir.0, NEW, &table.crates, files,
+            Queue { working, head: &queue }, &mut changes, |path| Ok(old.get(path).cloned()));
+        let result = apply_queue(&mut files, &queue).unwrap();
         assert_eq!(result.refreshed, [patch.filename()]);
         assert_eq!(files, installed(&changed.replacen("a\n", "new upstream\n", 1)));
         assert_ne!(result.patches, queue);
-        let err = apply_queue(&mut installed(&base.replace("old", "different"))).err().unwrap();
+        let err = apply_queue(&mut installed(&base.replace("old", "different")), &queue).err().unwrap();
         assert!(err.contains("patch 0001 conflicts in src/lib.rs"), "{err}");
         assert!(fs::read_to_string(dir.0.join("conflicts/src/lib.rs")).unwrap().contains("<<<<<<<"));
+
+        // This edit parses to the same header but changes the working patch's bytes.
+        let edited = String::from_utf8(patch.encode()).unwrap().replace("Why: fixture\n", "Why: fixture\r\n");
+        let working = Tree::from([(patch.filename(), edited.into_bytes())]);
+        let err = apply_queue(&mut installed(&upstream), &working).err().unwrap();
+        assert_eq!(err, "patch 0001: edited at an old pin, or new and not applicable");
+    }
+
+    #[test]
+    fn a_reported_patch_does_not_block_later_refreshes() {
+        let dir = scratch();
+        let table = crate::modules::tests::sample_rules();
+        let base = "a\nb\nc\nd\ne\nf\ng\n";
+        let first = patch(&dir.0, "0001", base, "A\nb\nc\nd\ne\nf\ng\n");
+        let old_result = "A\nb\nc\nd\ne\nf\nG\n";
+        let second = patch(&dir.0, "0002", "A\nb\nc\nd\ne\nf\ng\n", old_result);
+        let head = Tree::from([(first.filename(), first.encode()), (second.filename(), second.encode())]);
+        let old = installed(old_result);
+
+        let upstream = "a\nb\nc\nD\ne\nf\ng\n";
+        let mut reported = patch(&dir.0, "0001", upstream, "A\nb\nc\nD\ne\nf\ng\n");
+        reported.pin = NEW.into();
+        let working = Tree::from([(reported.filename(), reported.encode()), (second.filename(), second.encode())]);
+        let mut files = installed(upstream);
+        let result = run(&dir.0, NEW, &table.crates, &mut files, Queue { working: &working, head: &head },
+            &mut Changes::new(), |path| Ok(old.get(path).cloned())).unwrap();
+        assert_eq!(result.applied, [reported.filename(), second.filename()]);
+        assert_eq!(result.refreshed, [second.filename()]);
+        assert_eq!(files, installed("A\nb\nc\nD\ne\nf\nG\n"));
     }
 }
 

@@ -80,20 +80,23 @@ fn sync() -> Result<(), SyncError> {
     let patches = if alternate.is_some() && previous.is_none() && !dest.join("sync/patches").try_exists().map_err(|e| e.to_string())? {
         patch::load(&dest_root())?
     } else { patch::load(&dest)? };
+    let committed_patches;
+    let head = if alternate.is_some() { &patches } else {
+        committed_patches = patch::committed_patches(&dest)?;
+        &committed_patches
+    };
     if let Some(old) = &previous {
         let expected = before.get(install::MANIFEST).ok_or("missing installed manifest.txt")?;
         if pin != old.commit {
-            let (committed_rules, committed_patches);
-            let (old_rules, old_patches) = if alternate.is_some() {
-                (&rules, &patches)
-            } else {
+            let committed_rules;
+            let old_rules = if alternate.is_some() { &rules } else {
                 committed_rules = Rules::committed(&dest)?;
-                committed_patches = patch::committed_patches(&dest)?;
-                (&committed_rules, &committed_patches)
+                &committed_rules
             };
             install::rederive(&old.commit, &pin, expected, |old_pin| {
                 let resolved = stage::resolve(clone, old_pin)?;
-                let (tree, report) = derive(clone, &resolved, &dest, old_rules, None, old_patches, alternate.is_some(), false)?;
+                let (tree, report) = derive(clone, &resolved, &dest, old_rules, None,
+                    patch::Queue { working: head, head }, alternate.is_some(), false)?;
                 if !report.refreshed.is_empty() {
                     let source = if alternate.is_some() { "the working" } else { "HEAD's" };
                     return Err(format!("{source} queue is not the installed pin's: refreshed {:?}", report.refreshed));
@@ -107,7 +110,8 @@ fn sync() -> Result<(), SyncError> {
         if before.contains_key(install::MANIFEST) { return Err("manifest.txt exists without pin.toml".into()); }
         println!("first sync: nothing to re-derive");
     }
-    let (mut after, report) = derive(clone, &pin, &dest, &rules, accepted.as_deref(), &patches, alternate.is_some(), true)?;
+    let (mut after, report) = derive(clone, &pin, &dest, &rules, accepted.as_deref(),
+        patch::Queue { working: &patches, head }, alternate.is_some(), true)?;
     let (date, subject) = stage::metadata(clone, &pin)?;
     let metadata = Pin { commit: pin, date, subject, tool: env!("CARGO_PKG_VERSION").into(), inventory: report.inventory.clone() };
     after.insert(install::MANIFEST.into(), install::manifest(&after).into_bytes());
@@ -123,7 +127,7 @@ fn sync() -> Result<(), SyncError> {
     Ok(())
 }
 
-fn derive(clone: &Path, pin: &str, dest: &Path, rules: &Rules, accepted: Option<&str>, patches: &Tree,
+fn derive(clone: &Path, pin: &str, dest: &Path, rules: &Rules, accepted: Option<&str>, patches: patch::Queue<'_>,
     alternate: bool, persist: bool) -> Result<(Tree, Report), String> {
     let table = &rules.table;
     let mut tree = stage::stage_at(clone, pin, table, persist)?;
@@ -240,7 +244,7 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &Rules, accepted: Option<
     let a1 = notices::attribution(&mut files, table, &rules.attribution, &mut changes)?;
     println!("A1: {a1} attribution sections appended");
     if persist { patch::stage_ruled(&dir, &files)?; }
-    let applied = patch::run(&dir, &pin, &table.crates, &mut files, &patches, &mut changes,
+    let applied = patch::run(&dir, &pin, &table.crates, &mut files, patches, &mut changes,
         |path| patch::installed_file(dest, alternate, path))?;
     println!("patches applied: {:?}; refreshed: {:?}", applied.applied, applied.refreshed);
     let n1 = notices::apply(&raw, &mut files, &changes)?;

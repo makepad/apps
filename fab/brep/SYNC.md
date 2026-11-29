@@ -1,7 +1,8 @@
 # Staging the solidcore kernel for Fab
 
 From the repository root, run the tool against a local clone of the upstream solidcore repository.
-The first kernel pin is `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
+The kernel pin is `faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8` (2026-11-29). The first was
+`88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
 The same pin supplies `upstream/kernel` (solidcore), `upstream/record` (solidcore-record),
 `upstream/convert` (solidcore-convert), `upstream/ops` (solidcore-ops) and
 `upstream/step` (solidcore-step).
@@ -143,6 +144,18 @@ install makes the next run's re-derive fail, by design. Resolve any difference a
 installed pin before advancing it. A `--dest` trial has no HEAD of its own, so both of its
 derivations use the working inputs.
 
+The sync runs on a devhub box, not on a developer's computer. A box holds no upstream clone,
+so the pin travels as a git bundle. In the local clone, which may be a `blob:none` partial
+clone whose history cannot be bundled offline, fetch the pin at depth 1 into a fresh bare
+repository with `GIT_NO_LAZY_FETCH=1`, then `git bundle create <pin>.bundle
+refs/remotes/origin/main` there, and pack the bundle in a tar for `devhub run --input`. On
+the box, `git init --bare` a temporary repository, write the pin into its `shallow` file (the
+bundle's commit has parents it does not carry), fetch
+`refs/remotes/origin/main:refs/remotes/origin/main` from the bundle, and check
+`<pin>^{tree}` against the local clone's before running the tool with `--clone` set to it.
+Run it with `--tree`, so the tool sees the real checkout. The run returns the files it
+changed for the lane worktree.
+
 ## Behaviour patches
 
 Keep one behaviour fix or hook per `sync/patches/NNNN-name.patch`. The queue runs in filename
@@ -196,9 +209,10 @@ db12878e8b then moved the copy into this repository, beside Fab, and the sync re
 
 ### Ported into Fab's own code
 
-When updating solidcore from `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`, compare
+When updating solidcore from `faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8`, compare
 `model/src/tess.rs` with `crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and
-`crates/solidcore-tess/src/mesher/edges.rs::split_segments`. Fab splits parameters only,
+`crates/solidcore-tess/src/mesher/edges.rs::split_segments`. From `88c4e8eb9e` to `faa0d7aaf1`
+`split_segments` is unchanged and `split_thin_loops` changed only in formatting. Fab splits parameters only,
 omits the node cap, and fails tessellation with the face ID if its loop still cannot enclose area.
 
 ### Patches added at the pin
@@ -207,11 +221,11 @@ omits the node cap, and fails tessellation with the face ID if its loop still ca
 |---|---|---|---|
 | 0006 `face-copy-trim-bound-memo` | memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches` | performance: a shelled rounded box repeats 56 of its 172 face-copy bounds on identical inputs across its Booleans. The native A/B on one bench box: the shell 1,230 to 976 ms (-21%), the motor mount 1,686 to 1,673 ms, the housing build 241 to 238 ms, and a boolean with no repeats 241 to 244 ms (its keys' cost). Bodies, trims and meshes are unchanged bit for bit: the guard compares their digests with the memos off and on | yes: a sibling of `TrimBoundMemo` for a bound upstream already has |
 | 0007 `step-read-polls-cancel` | Adds `read_solids_until`, which polls the kernel cancellation token before each item and each shell face. | An import can release the worker while decoding a large solid. The guard is `step_read_stops_when_cancelled`. | yes, the existing readers keep their signatures and callers can opt into cancellation |
-| 0008 `fast-shortcuts` | Adds per-kernel Fast flags, four shared gate counters and a trim floor of 10,000 zone tolerances. New kernels use Exact. | Cache clears preserve the mode and boolean cache kernels count hits for the same operation. | no, this opt-in mode trades proofs for speed |
+| 0008 `fast-shortcuts` | Adds per-kernel Fast flags, four shared gate counters and a trim floor of 10,000 zone tolerances. New kernels use Exact. The boolean's `cache_kernel` copies the flags onto upstream's `metadata_view`; the assignment stays there, so optional proof views (`optional_proof_view`) start in Exact. | Cache clears preserve the mode and boolean cache kernels count hits for the same operation. | no, this opt-in mode trades proofs for speed |
 | 0009 `fast-line-solve-keeps-guesses` | S1 lets the line solver keep its guesses when Fast skips certification. | Line certification used 11.92% of Exact time on the motor mount. The leave-one-out saving is pending the F3 benchmark. | no, this opt-in mode trades proofs for speed |
 | 0010 `fast-trim-carry-unproved` | S2 lets the merge carry the trim when Fast skips the same-parameter deviation bound. | The bound used 31.89% of Exact time when thickening the whole closed loft. The leave-one-out saving is pending F3. | no, this opt-in mode trades proofs for speed |
 | 0011 `fast-seam-reach-unbounded` | S3 returns an unproved intersection reach. Callers use their unbounded reach and the summed tolerance band. | The reach calculation used 21.63% of Exact time on the boolean difference. The leave-one-out saving is pending F3. | no, this opt-in mode trades proofs for speed |
-| 0012 `fast-trim-image-unbounded` | S5 skips the fitted trim-image gap bound in Fast only when the 3D edge spans the trim floor. An edited trim keeps its tolerance, a raised trim adds no bound to the maximum, and the curve-class calculation makes no tube. | F0 measured 17.3% of Exact time across the closed-loft thickens and 29.9% on the cut loft. The bound used under 5% on all kernel-direct workloads and up to 6.1% on individual ops shells. The leave-one-out saving is pending F3. | no, this opt-in mode trades proofs for speed |
+| 0012 `fast-trim-image-unbounded` | S5 skips the fitted trim-image gap bound in Fast only when the 3D edge spans the trim floor, at both entries of the bound: `trim_image_gap_bound_within` and, since `faa0d7aaf1`, `trim_image_gap_bound_within_any`, which the trim-deviation callers now use. An edited trim keeps its tolerance, a raised trim adds no bound to the maximum, and the curve-class calculation makes no tube. | F0 measured 17.3% of Exact time across the closed-loft thickens and 29.9% on the cut loft. The bound used under 5% on all kernel-direct workloads and up to 6.1% on individual ops shells. The leave-one-out saving is pending F3. | no, this opt-in mode trades proofs for speed |
 | 0014 `line-solve-seam-memo` | `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs. | Rounded-box corner patches repeatedly test the same points. The rounded-shell guard compares body, trim and mesh digests with memos off and on. After a refresh of 0014, run the rounded shell once with `set_verify(true)` and compare all three digests with the guard before landing. | yes, a per-solve memo of a pure predicate, disabled when `memoize_curve_caches` is off |
 | 0015 `read-only-face-point-class` | The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim. | WR-647 reaches this path while shelling a box cut by a three-circle loft. The guard is `a_box_less_a_three_circle_loft_shells_open_at_its_floor`. | yes, the read-only twin uses upstream’s prepared classification, and the diff through `ac5d71cb` leaves these lines untouched |
 
@@ -221,6 +235,11 @@ after a sync, the test is not edited to pass: either a part that reaches the sit
 fixture, or upstream filled the gap and the patch retires.
 
 The guard for 0008–0012 is `fast_gates_fire_and_exact_never_does`. It covers S1, S2, S3 and S5.
+
+At `faa0d7aaf1` upstream added observation-only cancel tokens for optional proof work. Patch 0001
+calls Fab's poll observer once per public poll on them too (`is_cancelled` and `check`); its
+unit test `poll_observer_runs_once_per_public_poll` counts the calls on ordinary, joined and
+observed tokens.
 
 ### Known upstream failures at the pin
 
@@ -233,6 +252,7 @@ Each one comes back with the sync that un-ignores its upstream test.
   - **Open at the floor.** The seam edge misses the vertex on the inner side wall by -1.07e-8 of a turn, which is 7.32e-7 mm. Its trim ends at V = 0.999999989250789. Upstream's comment does not name this case.
   - **Upstream.** Upstream ignores `a_box_with_a_lofted_tunnel_shelled_passes_the_full_check` (`solidcore-ops/src/offset/tests.rs`) "until #17608 is fixed", so the sync drops it. The active tests on the same fixture check counts, one manifold shell, Level 0 validity and outward volume, and they pass.
   - **Before the sync**, the kernel refused both shells.
+  - **At `faa0d7aaf1`** upstream's full-check test is still ignored for #17608.
 
 ### For upstream: restarts in `with_face_caches` (measured, not sent)
 
@@ -297,7 +317,7 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 | B1 | Check the build script, its inputs and its generated include. | One consumer of `upstream_fixes.rs` and the reviewed script hash `03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949` |
 | D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied |
 | S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 67 configured caller(s) each matched once, zero surviving denied tokens |
-| O1 | Remove reviewed items and import names left unused by earlier removals. | 56 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
+| O1 | Remove reviewed items and import names left unused by earlier removals. | 54 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
 | S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
 | S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
 | S4 | Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform. | Each entry matches once |

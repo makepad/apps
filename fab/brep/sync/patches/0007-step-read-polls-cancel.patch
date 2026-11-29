@@ -1,10 +1,10 @@
 Solidsync-Patch: 0007 step-read-polls-cancel
-Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: A cancelled STEP import must release the model worker while decoding a large solid.
 Guard: step_read_stops_when_cancelled
 Upstreamable: yes: callers can interrupt STEP topology at item and face boundaries using the kernel cancellation token.
 Files: src/read.rs base=dff085e37b49bfb8afc1d4a1a9af73c356d2de374c2440e57fcf5e002204d3ab result=18f8cc2175623d5b7fcee8e901b43c45b5dd6e976e08e6aa266eeff388a0165b
-Files: src/topology.rs base=cd9c7dd4b48f308bd53a945ad823f27481032de4f0bd5a6c251fc3494a60f7fd result=7df0e76ba5d0a3ba8ba230edcdef8a3ab458d6c3aa74985408d352df9bf25a04
+Files: src/topology.rs base=54e61bfa0b861b2702181d0166d5ded605969091595ce11ad5c5dd75cdea65f0 result=a44e123c7483601bc939f100741c2154bd2065a949fd6d8547cc307fa9db2bf8
 ---
 diff --git a/src/read.rs b/src/read.rs
 index 5f54f5c..77b7e27 100644
@@ -28,7 +28,7 @@ index 5f54f5c..77b7e27 100644
  
      pub fn units(&self) -> Units {
 diff --git a/src/topology.rs b/src/topology.rs
-index 66fb6a3..ec171af 100644
+index 5964d76..a10fc6c 100644
 --- a/src/topology.rs
 +++ b/src/topology.rs
 @@ -49,6 +49,7 @@ use crate::assembly::{
@@ -39,7 +39,7 @@ index 66fb6a3..ec171af 100644
  use solidcore_ops::pcurve::Trims;
  use solidcore_record::Vec3;
  use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
-@@ -253,15 +254,20 @@ impl Index {
+@@ -254,15 +255,20 @@ impl Index {
  /// [`Solids::failures`] with its reason; the others are still read. A face's use with no
  /// closed-form pcurve refuses its solid: [`read_solids_with`] has a kernel make those.
  pub fn read_solids(ex: &Exchange) -> Solids {
@@ -63,7 +63,7 @@ index 66fb6a3..ec171af 100644
      let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
      solids.sort_unstable();
      let mut index = Index::new(ex);
-@@ -284,6 +290,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+@@ -285,6 +291,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
      let mut budget = MAX_FILE_FACES;
      let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
      for (n, item) in items.into_iter().enumerate() {
@@ -73,7 +73,7 @@ index 66fb6a3..ec171af 100644
          if n >= MAX_SOLIDS {
              out.failures.push(Failure { item, message: format!("more than {MAX_SOLIDS} solids in one file") });
              continue;
-@@ -292,7 +301,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+@@ -293,7 +302,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
          let key = ctx.unwrap_or(0);
          let (reader, context) = readers.entry(key).or_insert_with(|| {
              let c = ctx.map(|c| units::context(ex, c)).unwrap_or_default();
@@ -84,7 +84,7 @@ index 66fb6a3..ec171af 100644
          });
          let context = *context;
          match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false) {
-@@ -1203,6 +1214,9 @@ impl<'b, 'a> Builder<'b, 'a> {
+@@ -1210,6 +1221,9 @@ impl<'b, 'a> Builder<'b, 'a> {
          let mut out = Vec::with_capacity(faces.len());
          let mut skipped = false;
          for f in faces {

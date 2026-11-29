@@ -1,15 +1,15 @@
 Solidsync-Patch: 0011 fast-seam-reach-unbounded
-Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: When Fast skips the normal-cone reach enclosure, callers use their existing unbounded reach.
 Guard: fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
-Files: src/surface/normal_cone.rs base=b6a9da0f8261825e87187f9bab18fa7b7a353e2ed2a273c38fc9d60933006489 result=9c2607958244c287c39577fe89fa9644590d5a1f5fa6b2ee2db56ee48ee53f6c
+Files: src/surface/normal_cone.rs base=f3c50a748c9d0c023f2d2572491e8ac158bf7cc05f0cd2cb41284fbe92ac1d40 result=1cb39c9e2ee5782af20229696edb93b1e1243610367e6073fc3f47223eb9633b
 ---
 diff --git a/src/surface/normal_cone.rs b/src/surface/normal_cone.rs
-index 941152b..a984931 100644
+index 044d519..f874d30 100644
 --- a/src/surface/normal_cone.rs
 +++ b/src/surface/normal_cone.rs
-@@ -326,6 +326,10 @@ pub(crate) fn intersection_reach(
+@@ -379,6 +379,10 @@ pub(crate) fn intersection_reach(
      s2: &Surface,
      tolerance: f64,
  ) -> Result<Option<f64>> {

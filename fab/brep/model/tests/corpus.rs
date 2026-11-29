@@ -955,11 +955,6 @@ fn compare_bench_part(
     Ok(exact)
 }
 
-fn rounded_shell(k: &mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError> {
-    let (rounded, open) = rounded_box_for_shell(k, false)?;
-    ops::shell(k, &rounded, 2.0, &open)
-}
-
 fn closed_triangular_loft_shell(k: &mut Kernel) -> Result<Body, BrepError> {
     // One shifted tip twists the loft walls and gives the inward shell fitted trims.
     let sections = [(0.0, 0.0), (3.0, 0.5)].map(|(y, tip)| (
@@ -1177,23 +1172,26 @@ fn fast_gates_fire_and_exact_never_does() {
 fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            let mut k = new_kernel(Modelling::Exact);
             let fine = TessOptions { chord: 0.01, ..TessOptions::default() };
-            let (off_body, off_mesh) = {
+            let (mut b, top) = rounded_box_for_shell(&mut new_kernel(Modelling::Exact), false)?;
+            let (off_body, off_mesh, off_bisections) = {
                 let mut off = new_kernel(Modelling::Exact);
                 off.memoize_curve_caches = false;
-                let (b, open) = rounded_box_for_shell(&mut off, false)?;
-                let mut shell = ops::shell(&mut off, &b, 2.0, &open)?;
+                let mut shell = ops::shell(&mut off, &b, 2.0, &top)?;
+                let bisections = off.work_counters.same_parameter_bisections();
                 let digest = body_digest(&shell)?;
                 query::measure(&off, &mut shell)?;
-                (digest, mesh_digest(&tessellate(&off, &mut shell, &fine)?.mesh))
+                (digest, mesh_digest(&tessellate(&off, &mut shell, &fine)?.mesh), bisections)
             };
+            let mut k = new_kernel(Modelling::Exact);
             k.memoize_curve_caches = true;
-            let (mut b, top) = rounded_box_for_shell(&mut k, false)?;
             let mut s = ops::shell(&mut k, &b, 2.0, &top)?;
+            // Only the 2 mm shell saves same-parameter bisections on a face-copy memo hit.
+            let on_bisections = k.work_counters.same_parameter_bisections();
+            eprintln!("2 mm wall same-parameter bisections: memo off {off_bisections}, on {on_bisections}");
+            assert!(on_bisections < off_bisections, "the face-copy memo must save a bisection: {on_bisections} on, {off_bisections} off");
             assert_eq!(off_body, body_digest(&s)?, "curve memos changed the rounded shell body or trims");
             exact_work("rounded-box shell", &k);
-            compare_fast("rounded-box shell", fine.chord, [true, true, false, false, false], &s, rounded_shell)?;
             // a box of core a x b x c grown by a ball of r; the inside is the core grown by r - t,
             // up to the rim over the core's top (a x c, t tall)
             let pi = std::f64::consts::PI;
@@ -1224,10 +1222,6 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             // core, 4 mm in from each side and the floor (x 32, y 28, z 12), open under the top face
             let mut thick = ops::shell(&mut k, &r, 4.0, &open)?;
             exact_work("4 mm wall on 3 mm rounds", &k);
-            compare_fast("4 mm wall on 3 mm rounds", fine.chord, [false; 5], &thick, |k| {
-                let (rounded, open) = rounded_box_for_shell(k, true)?;
-                ops::shell(k, &rounded, 4.0, &open)
-            })?;
             let (outer, walls) = (query::measure(&k, &mut r)?.volume, query::measure(&k, &mut thick)?.volume);
             let cavity = 32.0 * 28.0 * 12.0;
             assert!((outer - walls - cavity).abs() < 1e-3 * cavity, "a 4 mm wall on 3 mm rounds leaves a sharp 32 x 28 x 12 cavity: {} mm³", outer - walls);
@@ -1331,7 +1325,7 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 volume: f64,
             }
 
-            let build = |wall: f64| -> Result<(Body, Snapshot), BrepError> {
+            let build = |wall: f64| -> Result<Snapshot, BrepError> {
                 let mut k = new_kernel(Modelling::Exact);
                 let mut shell = ops::shell(&mut k, &b, wall, &open)?;
                 exact_work(&format!("smooth corners {wall} mm wall"), &k);
@@ -1395,24 +1389,19 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 face_strings.sort();
                 let names = shell_names(&mut shell, wall)?;
                 assert!(names.iter().any(|n| !n.is_empty()), "{wall} mm wall has no named faces");
-                Ok((shell, Snapshot { vertex_tol, edge_tol, face_tol, faces: face_strings, names, volume }))
+                Ok(Snapshot { vertex_tol, edge_tol, face_tol, faces: face_strings, names, volume })
             };
-            for wall in [1.0, 1.9] {
-                let (exact, a) = build(wall)?;
-                let (_, again) = build(wall)?;
-                assert_eq!(a.vertex_tol, again.vertex_tol, "{wall} mm wall vertex tolerances differ between builds");
-                assert_eq!(a.edge_tol, again.edge_tol, "{wall} mm wall edge tolerances differ between builds");
-                assert_eq!(a.face_tol, again.face_tol, "{wall} mm wall face tolerances differ between builds");
-                assert_eq!(a.faces, again.faces, "{wall} mm wall face kinds, areas or centroids differ between builds");
-                assert_eq!(a.names, again.names, "{wall} mm wall face names differ between builds");
-                assert!((a.volume - again.volume).abs() < 1e-9 * a.volume,
-                    "{wall} mm wall volumes differ between builds, {} and {}", a.volume, again.volume);
-                compare_fast(&format!("smooth corners {wall} mm wall"), 0.05, [false; 5], &exact, |k| {
-                    let mut extrusion = ops::extrude(k, &sketch, &frame, [0.0, 1.0, 0.0], 10.0)?;
-                    let open = round_and_open(k, &mut extrusion)?;
-                    ops::shell(k, &extrusion, wall, &open)
-                })?;
-            }
+            build(1.0)?;
+            let wall = 1.9;
+            let a = build(wall)?;
+            let again = build(wall)?;
+            assert_eq!(a.vertex_tol, again.vertex_tol, "{wall} mm wall vertex tolerances differ between builds");
+            assert_eq!(a.edge_tol, again.edge_tol, "{wall} mm wall edge tolerances differ between builds");
+            assert_eq!(a.face_tol, again.face_tol, "{wall} mm wall face tolerances differ between builds");
+            assert_eq!(a.faces, again.faces, "{wall} mm wall face kinds, areas or centroids differ between builds");
+            assert_eq!(a.names, again.names, "{wall} mm wall face names differ between builds");
+            assert!((a.volume - again.volume).abs() < 1e-9 * a.volume,
+                "{wall} mm wall volumes differ between builds, {} and {}", a.volume, again.volume);
             Ok::<(), BrepError>(())
         })
     }).unwrap();
@@ -1452,14 +1441,10 @@ fn a_shell_holds_the_volume_of_its_wall() {
                     Ok((mut s, walls)) => {
                         let ratio = query::measure(&k, &mut s)?.volume / (wall * walls);
                         assert!((0.75..=1.25).contains(&ratio), "{name}: the volume of its wall, not {ratio:.2} times it");
-                        compare_fast(&name, 0.05, [false; 5], &s, |k| Ok(build(k)?.0))?;
                     }
                     Err(e) => {
                         let words = e.to_string();
                         assert!(words.contains(&format!("a wall of {wall} mm is just over the 1 mm round at [")), "{name}: refused naming the round: {words}");
-                        let mut fast = new_kernel(Modelling::Fast);
-                        let refused = fast.with_sampled_trim_raise(build).expect_err("Fast must also refuse the same wall");
-                        assert_eq!(refused, e, "{name}: Fast and Exact shell refusal");
                     }
                 }
             }

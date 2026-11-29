@@ -410,6 +410,8 @@ pub enum HostAction {
     Painted(crate::plate_paint::Painted),
     /// The bends of the plate (by content) are measured ([`crate::mech_flex::measure_bends`]).
     BendsMeasured([u8; 32]),
+    /// The exact measure of this object is ready. The panel reads its current build.
+    ExactMeasured(usize),
     Done(Box<Done>),
     /// An electronics write left the model worker (landed, or kept aside over an outside change),
     /// after every status of an earlier job: the writes before it can no longer be on the bed.
@@ -1882,8 +1884,9 @@ struct HostState {
     /// Where graded parts' stress is solved, the build it last looked at and what it asked.
     pool: TaskPool,
     stress_seen: usize,
-    /// The build whose field volumes were last asked for.
+    /// The build whose field volumes and exact measures were last asked for.
     volumes_seen: std::sync::Weak<Evaluated>,
+    volume_version: Version,
     /// The build the veined parts last looked at, and what each part's tubes were last asked for
     /// (a raise asked for something else stops).
     veins_seen: usize,
@@ -1972,6 +1975,7 @@ impl HostState {
             Cx::post_action(HostAction::Done(Box::new(done)));
         }
         self.session = Some(session);
+        self.ask_volumes();
         // The list's missing pictures from the start, the demos' too.
         self.paint_next();
     }
@@ -2199,31 +2203,51 @@ impl HostState {
         self.saved.store(self.session.as_ref().is_none_or(|s| !s.needs_autosave()), Ordering::Release);
     }
 
-    /// The field parts' volumes of the latest build, read off this strand on the pool's background
-    /// class ([`fab_model::eval::FieldVolume`]): no build and no answer waits for them, and what
-    /// shows them says pending until they are in. A build no longer held when its turn comes is
-    /// not read.
+    /// Read the latest build's pending properties on the pool's background class. History and
+    /// the UI can both hold an old build alive, so its ticket decides whether to keep reading.
     fn ask_volumes(&mut self) {
-        let Self { session, pool, volumes_seen, .. } = self;
-        let Some(ev) = session.as_ref().and_then(|s| s.last.clone()) else { return };
+        let Self { session, pool, volumes_seen, volume_version, .. } = self;
+        let Some(ev) = session.as_ref().and_then(|s| s.last.as_ref()) else {
+            volume_version.bump();
+            *volumes_seen = Default::default();
+            return;
+        };
         // held weakly, so no later build takes its address
-        if std::ptr::eq(volumes_seen.as_ptr(), Arc::as_ptr(&ev)) {
+        if std::ptr::eq(volumes_seen.as_ptr(), Arc::as_ptr(ev)) {
             return;
         }
-        *volumes_seen = Arc::downgrade(&ev);
-        if !ev.fields.iter().flatten().any(|f| f.volume.as_ref().is_some_and(|v| v.known().is_none())) {
+        *volumes_seen = Arc::downgrade(ev);
+        let ticket = volume_version.next();
+        let exact: Vec<_> = ev.objects.iter().enumerate().filter_map(|(i, object)| {
+            let m = object.exact.as_ref().filter(|m| m.known().is_none())?;
+            Some((i, object.name.clone(), m.clone()))
+        }).collect();
+        let fields: Vec<_> = ev.fields.iter().flatten().filter_map(|f| f.volume.as_ref())
+            .filter(|v| v.known().is_none()).cloned().collect();
+        if exact.is_empty() && fields.is_empty() {
             return;
         }
-        let ev = Arc::downgrade(&ev);
+        let ev = volumes_seen.clone();
+        let work = ticket.clone();
         let read = move || {
-            if let Some(ev) = ev.upgrade() {
-                for v in ev.fields.iter().flatten().filter_map(|f| f.volume.as_ref()) {
-                    v.read();
+            let stale = || work.is_stale() || ev.strong_count() == 0;
+            for (i, name, measure) in exact {
+                if stale() { return }
+                if let Err(why) = measure.read() {
+                    log!("fab: {name}: no exact measure: {why}");
                 }
+                // A replacement may share this read (a different display chord, or undo).
+                // Send only a wakeup. The UI takes any value from its own current body.
+                Cx::post_action(HostAction::ExactMeasured(i));
+            }
+            for v in fields {
+                if stale() { return }
+                v.read();
             }
         };
-        if let Err(e) = pool.submit_named(Class::Background, "fab field volumes", read).map(|task| task.detach()) {
-            log!("fab: the field volumes could not start: {e}");
+        if let Err(e) = pool.submit_at(Class::Background, "fab part measures", ticket, read).map(|task| task.detach()) {
+            *volumes_seen = Default::default();
+            log!("fab: the background measures could not start: {e}");
         }
     }
 
@@ -3380,7 +3404,7 @@ impl ModelHost {
         let state = HostState { app_data: dirs.app_data.clone(), documents: dirs.documents.clone(),
             setup_failed: false, journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overhangs: false, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
             painting: Default::default(), paint_dirty: Default::default(), painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
-            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), recovery };
+            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), recovery };
         let strand = Strand::with_state(&cx.task_pool(), "fab model", state);
         strand.submit(Class::Visible, Ticket::none(), |state| {
             state.init();

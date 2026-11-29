@@ -2780,7 +2780,7 @@ impl App {
                 self.slice_live_fields(cx);
             }
         }
-        if let Some((ev, scene, markers, params, program, measurements, _)) = done.update.clone() {
+        if let Some((ev, scene, markers, mut params, program, measurements, _)) = done.update.clone() {
             if self.state.tool == Tool::MeasureFit && (switched || self.plate.as_ref().is_none_or(|plate| plate.content != ev.content)) {
                 tools::session::with(|s| s.fit.clear());
             }
@@ -2819,6 +2819,10 @@ impl App {
             self.step_view.command_draft = false;
             if let Some(drag) = &mut self.file_drag {
                 drag.gen = None;
+            }
+            // A shared measure can finish between preparing these views and installing them.
+            for info in &ev.objects {
+                param_view::refresh_measure(info, &ev, &mut params, &mut []);
             }
             self.committed_params = params.clone();
             self.state.params.parts = params;
@@ -6115,6 +6119,13 @@ impl MatchEvent for App {
                             host.bends_measured(*content);
                         }
                         cx.redraw_all();
+                    }
+                    HostAction::ExactMeasured(i) => {
+                        if let Some(ev) = &self.plate {
+                            if ev.objects.get(*i).is_some_and(|info| param_view::refresh_measure(info, ev, &mut self.committed_params, &mut self.state.params.parts)) {
+                                self.ui.redraw(cx);
+                            }
+                        }
                     }
                     HostAction::Plates(list) => {
                         if let Some(list) = list.lock().ok().and_then(|mut l| l.take()) {

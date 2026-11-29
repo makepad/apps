@@ -1,6 +1,7 @@
 use super::*;
 use eval::Evaluator;
 use fab_plate::machine::Machine;
+use makepad_csg_graph::{BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepStep, BrepTaken, Key, P3, StepNote, TriMesh};
 
 /// The test document's one script and its instance.
 const F: &str = "t.cad.splash";
@@ -3221,34 +3222,68 @@ object(row)
     }
 }
 
+struct NotedBox {
+    key: Key,
+    measures: std::sync::atomic::AtomicUsize,
+}
+
+impl NotedBox {
+    const MEASURE: BrepMeasure = BrepMeasure { volume: 1.0, area: 6.0, centroid: [0.0; 3], min: [-0.5; 3], max: [0.5; 3], faces: 6, edges: 12 };
+}
+
+impl BrepEngine for NotedBox {
+    fn mesh(&self, steps: Vec<BrepStep>, _: f64, _: Option<&dyn Fn() -> bool>) -> Result<Arc<TriMesh>, BrepFailure> {
+        assert_eq!(steps.last().unwrap().key, self.key, "the note belongs to the displayed body");
+        Ok(Arc::new(makepad_csg_mesh::make_unit_cube()))
+    }
+    fn bounds(&self, _: Vec<BrepStep>) -> Result<(P3, P3), BrepFailure> { Ok(([-0.5; 3], [0.5; 3])) }
+    fn measure(&self, steps: Vec<BrepStep>) -> Result<BrepMeasure, BrepFailure> {
+        assert_eq!(steps.last().unwrap().key, self.key);
+        self.measures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Self::MEASURE)
+    }
+    fn measured(&self, key: Key) -> Option<BrepMeasure> {
+        (key == self.key && self.measures.load(std::sync::atomic::Ordering::SeqCst) > 0).then_some(Self::MEASURE)
+    }
+    fn entities(&self, _: Vec<BrepStep>) -> Result<(Vec<BrepEntity>, Vec<BrepEntity>), BrepFailure> { unreachable!() }
+    fn at(&self, _: Vec<BrepStep>, _: P3, _: f64) -> Result<BrepAt, BrepFailure> { unreachable!() }
+    fn built(&self, _: &[Key]) -> bool { true }
+    fn taken(&self, _: Key) -> Option<Vec<BrepTaken>> { None }
+    fn note(&self, key: Key) -> Option<StepNote> { (key == self.key).then_some(StepNote::FailsFullCheck) }
+}
+
+#[test]
+fn an_exact_part_is_published_before_it_is_measured() {
+    use std::sync::atomic::Ordering;
+    let model = mode_test_box();
+    let compiled = model.compile().unwrap();
+    let p = &compiled.instances[0].script.program;
+    let key = p.graph.node(p.solid("block").unwrap().node).key;
+    let engine = Arc::new(NotedBox { key, measures: Default::default() });
+    let mut eval = Evaluator::with_brep(Machine::dual_nozzle_350(), Modelling::Fast, engine.clone());
+    let part = |ev: &eval::Evaluated| ev.objects.iter().find_map(|o| o.exact.clone()).expect("the placed box has an exact measure");
+    let first = eval.evaluate(&compiled, None).unwrap();
+    assert!(!first.plate.parts[0].mesh.triangles.is_empty(), "the part is ready for the bed");
+    let pending = part(&first);
+    assert_eq!(pending.known(), None);
+    assert_eq!(engine.measures.load(Ordering::SeqCst), 0, "publishing and inspecting the part never measure");
+    assert_eq!(pending.read(), Ok(NotedBox::MEASURE));
+    assert_eq!(part(&first).known(), Some(Ok(NotedBox::MEASURE)), "copies share the answer");
+    assert_eq!(engine.measures.load(Ordering::SeqCst), 1);
+    let again = eval.evaluate(&compiled, None).unwrap();
+    assert_eq!(part(&again).known(), Some(Ok(NotedBox::MEASURE)), "an unchanged part is known at publication");
+    assert_eq!(engine.measures.load(Ordering::SeqCst), 1, "the repeat did no integral");
+}
+
 #[test]
 fn a_flawed_exact_shape_warns_at_its_line() {
-    use makepad_csg_graph::{BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepStep, BrepTaken, Key, P3, StepNote, TriMesh};
-
-    struct NotedBox(Key);
-    impl BrepEngine for NotedBox {
-        fn mesh(&self, steps: Vec<BrepStep>, _: f64, _: Option<&dyn Fn() -> bool>) -> Result<Arc<TriMesh>, BrepFailure> {
-            assert_eq!(steps.last().unwrap().key, self.0, "the note belongs to the displayed body");
-            Ok(Arc::new(makepad_csg_mesh::make_unit_cube()))
-        }
-        fn bounds(&self, _: Vec<BrepStep>) -> Result<(P3, P3), BrepFailure> { Ok(([-0.5; 3], [0.5; 3])) }
-        fn measure(&self, _: Vec<BrepStep>) -> Result<BrepMeasure, BrepFailure> {
-            Ok(BrepMeasure { volume: 1.0, area: 6.0, centroid: [0.0; 3], min: [-0.5; 3], max: [0.5; 3], faces: 6, edges: 12 })
-        }
-        fn entities(&self, _: Vec<BrepStep>) -> Result<(Vec<BrepEntity>, Vec<BrepEntity>), BrepFailure> { unreachable!() }
-        fn at(&self, _: Vec<BrepStep>, _: P3, _: f64) -> Result<BrepAt, BrepFailure> { unreachable!() }
-        fn built(&self, _: &[Key]) -> bool { true }
-        fn taken(&self, _: Key) -> Option<Vec<BrepTaken>> { None }
-        fn note(&self, key: Key) -> Option<StepNote> { (key == self.0).then_some(StepNote::FailsFullCheck) }
-    }
-
     let model = FabModel::with_script("test", F, &src("let part = m.brep.box({size: [1mm 1mm 1mm]})\nobject(part)"));
     let compiled = model.compile().unwrap();
     let program = &compiled.instances[0].script.program;
     let part = program.solid("part").unwrap();
     let (line, col) = part.loc.unwrap();
     assert_eq!(line, 5);
-    let engine = NotedBox(program.graph.node(part.node).key);
+    let engine = NotedBox { key: program.graph.node(part.node).key, measures: Default::default() };
     let mut eval = Evaluator::with_brep(Machine::dual_nozzle_350(), Modelling::Fast, Arc::new(engine));
     let ev = eval.evaluate(&compiled, None).expect("the part with a note builds");
     assert_eq!(ev.warnings, [format!("{F}:5:{col}: this shape builds and can be printed, but the modelling kernel's full check reports a small flaw in it, in Fast and in Exact alike. Another CAD tool may reject an export of it.")]);
@@ -3278,12 +3313,12 @@ fn brep_parts_build_on_the_plate() {
     // over, and the face on the cut is named on each (the lid's edge along it is rounded).
     let whole = {
         let m = FabModel::with_script("t", "t.cad.splash", source);
-        m.evaluate(&mut e, None).unwrap().1.objects.iter().find(|o| o.name == "t/part").and_then(|o| o.exact).expect("the whole part is measured").volume
+        m.evaluate(&mut e, None).unwrap().1.objects.iter().find(|o| o.name == "t/part").and_then(|o| o.exact.as_ref()).expect("the whole part is exact").read().expect("the whole part measures").volume
     };
     let split = source.replace("object(part)\n", "let halves = m.split(part, {center: [0, h / 2, 0] normal: [0.2 1 0]})\nlet lid = m.brep.fillet(halves[1], 1mm, {edges: m.edge(halves[1].cut, body.front)})\nobject(halves[0], name: \"base\")\nobject(lid, name: \"lid\")\n");
     let m = FabModel::with_script("t", "t.cad.splash", &split);
     let (_, ev) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
-    let exact = |n: &str| ev.objects.iter().find(|o| o.name == format!("t/{n}")).and_then(|o| o.exact).unwrap_or_else(|| panic!("{n} is an exact half"));
+    let exact = |n: &str| ev.objects.iter().find(|o| o.name == format!("t/{n}")).and_then(|o| o.exact.as_ref()).unwrap_or_else(|| panic!("{n} is an exact half")).read().expect("the half measures");
     let (base, lid) = (exact("halves[0]"), exact("lid"));
     // the pegs the base gains are a little thinner than the holes the lid loses
     assert!(base.volume > lid.volume && lid.volume > 0.3 * whole, "{base:?} {lid:?} of {whole}");
@@ -3305,7 +3340,7 @@ fn motor_mount_builds() {
     let mut e = crate::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let (_, ev) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
     assert_eq!(ev.plate.parts.len(), 1);
-    let exact = ev.objects.iter().find_map(|o| o.exact).expect("the printed body is measured");
+    let exact = ev.objects.iter().find_map(|o| o.exact.as_ref()).expect("the printed body is exact").read().expect("the printed body measures");
     assert!(exact.volume > 10_000.0 && exact.faces > 10, "{exact:?}");
     // A drag's rebuild: coarse, the steps before the change kept, off the UI thread in the app.
     e.draft = Some(("motor_mount".to_string(), 4.0));

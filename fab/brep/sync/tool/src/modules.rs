@@ -634,24 +634,54 @@ expected = 1
         let source = "#[cfg(test)] mod tests {
             #[test] #[ignore] fn a() {}
             #[ignore = \"measured\"] #[test] fn b() {}
-            #[test] fn c() {} #[test] fn d() {}
+            #[test] fn c() {}
+            /// Keep the wedge values.
+            #[inline]
+            #[test]
+            fn d() { assert_eq!(2 + 2, 4); }
+            #[test] fn sibling() {}
         }";
         let mut tree = Tree::from([
             ("sample/Cargo.toml".into(), b"[package]\nedition = \"2021\"".to_vec()),
             ("sample/src/lib.rs".into(), source.as_bytes().to_vec()),
         ]);
-        let skips = crate::rules::parse_skips("sample tests::c slow measured 3 s under JIT").unwrap();
+        let mut overridden = Table::parse("rules.toml", &SAMPLE_RULES.replace("[[crate]]", "[[crate]]\ns1_min = 0")).unwrap();
+        overridden.drops.clear();
+        overridden.crates[0].keep.clear();
+        for (target, predicate) in [
+            ("windows x64", r#"all(target_os = "windows", target_arch = "x86_64")"#),
+            ("macos", r#"target_os = "macos""#),
+            ("linux arm64", r#"all(target_os = "linux", target_arch = "aarch64")"#),
+        ] {
+            let entries = format!("sample tests::d platform {target}: r\nsample tests::c slow measured 3 s under JIT");
+            let skips = parse_skips(&entries).unwrap();
+            for count in 1..=2 {
+                let mut result = prepare(&tree, &table, &skips[..count]).unwrap();
+                assert_eq!(result.outcomes.iter().find(|o| o.rule == "S4").unwrap().count, count);
+                let stats = &result.summaries["sample"];
+                assert_eq!((stats.skips.len(), stats.kept_tests), (count, 4 - count));
+                let mut output = tree.clone();
+                result.apply_to(&mut output, &BTreeSet::new()).unwrap();
+                let kept = std::str::from_utf8(&output["sample/src/lib.rs"]).unwrap();
+                let expected = format!("            /// Keep the wedge values.\n            #[inline]\n            #[cfg(not({predicate}))]\n            #[test]\n            fn d() {{ assert_eq!(2 + 2, 4); }}\n            #[test] fn sibling() {{}}");
+                assert!(kept.contains(&expected), "{kept}");
+                assert_eq!(kept.contains("fn c()"), count == 1);
+                assert_eq!(prepare(&output, &overridden, &[]).unwrap().summaries["sample"].kept_tests, 4 - count);
+            }
+        }
+        for invalid in ["platform plan9: r", "platform: r", "platform windows sparc: r", "platform linux x64 extra: r", "platform macos r"] {
+            let error = parse_skips(&format!("# comment\nsample tests::d {invalid}")).unwrap_err();
+            assert!(error.contains("skip.txt:2:"), "{error}");
+        }
+        let skips = parse_skips("sample tests::c slow measured 3 s under JIT").unwrap();
         let mut result = prepare(&tree, &table, &skips).unwrap();
         let stats = &result.summaries["sample"];
-        assert_eq!((stats.ignored.len(), stats.skips.len(), stats.kept_tests, stats.removed_tests), (2, 1, 1, 3));
+        assert_eq!((stats.ignored.len(), stats.skips.len(), stats.kept_tests, stats.removed_tests), (2, 1, 2, 3));
         result.apply_to(&mut tree, &BTreeSet::new()).unwrap();
         let kept = std::str::from_utf8(&tree["sample/src/lib.rs"]).unwrap();
         assert!(kept.contains("fn d()") && !kept.contains("ignore") && !kept.contains("fn c()"));
         assert_eq!(prepare(&tree, &table, &[]).err().as_deref(), Some("S1 sample: expected at least 1, found 0"));
-        let mut overridden = Table::parse("rules.toml", &SAMPLE_RULES.replace("[[crate]]", "[[crate]]\ns1_min = 0")).unwrap();
-        overridden.drops.clear();
-        overridden.crates[0].keep.clear();
-        assert_eq!(prepare(&tree, &overridden, &[]).unwrap().summaries["sample"].kept_tests, 1, "zero cuts keep the remaining test");
+        assert_eq!(prepare(&tree, &overridden, &[]).unwrap().summaries["sample"].kept_tests, 2, "zero cuts keep the remaining tests");
         for (count, text) in [(0, source.replace("fn c()", "fn x()")), (2, source.replace("fn d()", "fn c()"))] {
             tree.insert("sample/src/lib.rs".into(), text.into_bytes());
             let error = prepare(&tree, &table, &skips).err().unwrap();

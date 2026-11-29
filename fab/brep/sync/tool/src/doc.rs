@@ -27,7 +27,7 @@ fn rule_table(t: &Table) -> String {
         format!("At least {} deleted files per crate", t.expect.s2_min));
     row("S3", "Preserve files matching the explicit keep patterns.",
         format!("At least {} file per pattern", t.expect.s3_each_pattern_min));
-    row("S4", "Remove tests named in the skip list for a reviewed runtime, platform, test failure or default-off feature.", "Each entry matches once".into());
+    row("S4", "Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform.", "Each entry matches once".into());
     for r in &t.literals {
         row(&r.id, &format!("Replace literal text in `{}/{}` after the source cuts.", r.upstream, r.file), format!("Exactly {} match(es) of ``{}`` → ``{}``", r.expected, r.find, r.replace));
     }

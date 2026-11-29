@@ -973,14 +973,22 @@ fn diagnostic(path: &str, src: &str, lines: &[u32], pos: usize, message: &str) -
     out
 }
 
-pub(crate) fn apply(src: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len() - ranges.iter().map(Range::len).sum::<usize>());
+// Both lists use upstream byte offsets in source order. Each insert is in kept source.
+pub(crate) fn apply(src: &[u8], ranges: &[Range<usize>], inserts: &[(usize, String)]) -> Vec<u8> {
+    let kept = src.len() - ranges.iter().map(Range::len).sum::<usize>();
+    let mut out = Vec::with_capacity(kept + inserts.iter().map(|(_, text)| text.len()).sum::<usize>());
+    let mut inserts = inserts.iter().peekable();
     let mut pos = 0;
-    for range in ranges {
+    let eof = src.len()..src.len();
+    for range in ranges.iter().chain(std::iter::once(&eof)) {
+        while let Some((at, text)) = inserts.next_if(|(at, _)| *at <= range.start) {
+            out.extend_from_slice(&src[pos..*at]);
+            out.extend_from_slice(text.as_bytes());
+            pos = *at;
+        }
         out.extend_from_slice(&src[pos..range.start]);
         pos = range.end;
     }
-    out.extend_from_slice(&src[pos..]);
     out
 }
 

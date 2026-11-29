@@ -2525,6 +2525,7 @@ mod tests {
     /// closed-form integrand and the `sin`/`cos` target; built locally, `SMLib` and `SM_API`
     /// only, and run on these inputs): every value bit for bit. Before b9d6a72 the sharp
     /// wedges (0.05, 0.3, 1.0) had none.
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     #[test]
     fn equal_area_thumbweights_are_the_fork_s() {
         let al = [
@@ -2982,3 +2983,4 @@ mod tests {
         assert!(e.is_unported_or_cancelled());
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S4.

@@ -4,7 +4,7 @@
 //! caller never does kernel work and can cancel. The worker keeps bodies by step key and modelling mode.
 //! An identity placement shares its input's body and keeps its own face names.
 //! A drag's preview, its commit and a slice at print detail build a body once and each cut
-//! their own mesh at the requested chord. Each key caches its bounds, exact measure and entities.
+//! their own mesh at the requested chord. Each key caches its bounds, exact measure, centroid and entities.
 //! An edit rebuilds only the steps it changed.
 //!
 //! A body depends on its step and its inputs alone, never on what the worker did before:
@@ -36,7 +36,7 @@ use makepad_csg_brep::topology::{brep, FaceId};
 use makepad_csg_cad::split;
 use makepad_csg_graph::edges::{EdgeFilter, EdgeKind, EdgeSel, Face, FaceName, Role};
 use makepad_csg_graph::eval::plane_frame;
-use makepad_csg_graph::{BoolMode, BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepOp, BrepStep, BrepTaken, HoleKind, Key, MirrorPlane, Open, SplitPiece, SplitPins, StepNote, TriMesh};
+use makepad_csg_graph::{BoolMode, BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepOp, BrepStep, BrepTaken, HoleKind, Key, MirrorPlane, Open, P3, SplitPiece, SplitPins, StepNote, TriMesh};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -69,6 +69,7 @@ enum Want {
     Mesh(f64),
     Bounds,
     Measure,
+    Centroid,
     Entities,
     At([f64; 3], f64),
 }
@@ -90,6 +91,7 @@ enum Answer {
     Mesh(Arc<TriMesh>),
     Bounds([f64; 3], [f64; 3]),
     Measure(BrepMeasure),
+    Centroid(P3),
     Entities(Vec<BrepEntity>, Vec<BrepEntity>),
     At(BrepAt),
 }
@@ -346,6 +348,12 @@ impl BrepEngine for Moded {
     fn measured(&self, key: Key) -> Option<BrepMeasure> {
         Shared::recent(&self.engine.shared.measures, (key, self.mode), None)
     }
+    fn centroid(&self, steps: Vec<BrepStep>) -> Result<P3, BrepFailure> {
+        match self.ask(steps, Want::Centroid, None)? {
+            Answer::Centroid(p) => Ok(p),
+            _ => Err(gone()),
+        }
+    }
     fn entities(&self, steps: Vec<BrepStep>) -> Result<(Vec<BrepEntity>, Vec<BrepEntity>), BrepFailure> {
         match self.ask(steps, Want::Entities, None)? {
             Answer::Entities(e, f) => Ok((e, f)),
@@ -508,6 +516,7 @@ struct Kept {
     used: u64,
     bounds: Option<([f64; 3], [f64; 3])>,
     measure: Option<BrepMeasure>,
+    centroid: Option<P3>,
     entities: Option<(Vec<BrepEntity>, Vec<BrepEntity>)>,
     /// Its faces' names in the body's face order, once something asked ([`Worker::names_of`]).
     names: Option<Arc<Vec<Names>>>,
@@ -786,7 +795,7 @@ impl Worker {
                 if mode == Modelling::Fast {
                     self.shared.forget_measure((step.key, mode));
                 }
-                self.bodies.insert((step.key, mode), Kept { body, trust, verdict, used: self.clock, bounds: None, measure: None, entities: None, names: None });
+                self.bodies.insert((step.key, mode), Kept { body, trust, verdict, used: self.clock, bounds: None, measure: None, centroid: None, entities: None, names: None });
                 self.body_count += usize::from(distinct);
                 #[cfg(test)]
                 { self.steps_built += 1; }
@@ -884,6 +893,11 @@ impl Worker {
                     return Ok(Answer::Measure(m));
                 }
             }
+            Want::Centroid => {
+                if let Some(p) = kept.centroid {
+                    return Ok(Answer::Centroid(p));
+                }
+            }
             Want::Entities => {
                 if let Some((e, f)) = &kept.entities {
                     return Ok(Answer::Entities(e.clone(), f.clone()));
@@ -934,11 +948,20 @@ impl Worker {
                     job.stage("measuring", None, None);
                 }
                 let m = query::measure(k, copy)?;
-                let m = BrepMeasure { volume: m.volume, area: m.area, centroid: m.centroid, min: m.min, max: m.max, faces: m.faces, edges: m.edges };
+                let m = BrepMeasure { volume: m.volume, area: m.area, min: m.min, max: m.max, faces: m.faces, edges: m.edges };
                 cancel.check()?;
                 kept.measure = Some(m);
                 Shared::recent(&self.shared.measures, last_key, Some(m));
                 Answer::Measure(m)
+            }
+            Want::Centroid => {
+                if let Some(job) = &job {
+                    job.stage("measuring", None, None);
+                }
+                let p = query::centroid(k, copy)?;
+                cancel.check()?;
+                kept.centroid = Some(p);
+                Answer::Centroid(p)
             }
             Want::Entities => {
                 let (edges, faces) = entities_of(k, copy, &kept.body, entity_names.as_deref())?;
@@ -1054,7 +1077,7 @@ impl Worker {
             }
             let verdict = proved.verdict;
             let alias = Kept { body: Rc::clone(&proved.body), trust: Trust::Exact, verdict, used: proved.used,
-                names: proved.names.clone(), bounds: None, measure: None, entities: None };
+                names: proved.names.clone(), bounds: None, measure: None, centroid: None, entities: None };
             self.shared.forget_measure(fast);
             if let Some(old) = self.bodies.insert(fast, alias) {
                 self.body_count -= usize::from(Rc::strong_count(&old.body) == 1);
@@ -2225,9 +2248,18 @@ mod tests {
             let engine = Arc::new(Engine::default());
             let exact = engine.for_mode(Modelling::Exact);
             let key = [17; 32];
-            let steps = [BrepStep { key, op: BrepOp::Box { size: [2.0, 3.0, 4.0] }, inputs: vec![] }];
+            let centre = [7.0, -5.0, 11.0];
+            let steps = [
+                BrepStep { key: [16; 32], op: BrepOp::Box { size: [2.0, 3.0, 4.0] }, inputs: vec![] },
+                BrepStep { key, op: BrepOp::Place { at: centre, rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![[16; 32]] },
+            ];
             let mut worker = Worker::new(engine.shared.clone());
             let Answer::Measure(value) = worker.run(&steps, &Want::Measure, &CancelToken::new(), Modelling::Exact)? else { unreachable!() };
+            assert!((value.volume - 24.0).abs() < 1e-6, "placed box volume: {}", value.volume);
+            assert!((value.area - 52.0).abs() < 1e-6, "placed box area: {}", value.area);
+            assert_eq!(worker.bodies[&(key, Modelling::Exact)].centroid, None, "the measure leaves the centroid pending");
+            let Answer::Centroid(p) = worker.run(&steps, &Want::Centroid, &CancelToken::new(), Modelling::Exact)? else { unreachable!() };
+            assert!(p.iter().zip(centre).all(|(got, want)| (got - want).abs() < 1e-6), "placed box centroid: {p:?}");
             drop(worker);
             assert_eq!(exact.measured(key), Some(value));
             assert_eq!(exact.measured([18; 32]), None, "the unbuilt key has no measure");

@@ -628,7 +628,7 @@ pub fn exact_edges(b: &fab_model::eval::ExactBody) -> S {
 /// An exact body in a tool's answer: exact volume, area and centroid, then its edges and faces,
 /// to pick m.brep.fillet / chamfer / shell selectors from: a face's names as the script writes
 /// them, an edge's selector by its two faces.
-pub fn exact_value(name_of: &str, b: &fab_model::eval::ExactBody) -> S {
+pub fn exact_value(name_of: &str, b: &fab_model::eval::ExactBody, centroid: [f64; 3]) -> S {
     let at = |p: [f64; 3]| v3(dvec3(p[0], p[1], p[2]));
     let faces = b.faces.iter().take(64).map(|e| {
         let mut f = vec![("id", int(e.id)), ("kind", name(e.kind)), ("at", at(e.at)), ("area_mm2", n(e.size))];
@@ -652,7 +652,7 @@ pub fn exact_value(name_of: &str, b: &fab_model::eval::ExactBody) -> S {
         ("solid", s(name_of)),
         ("volume_mm3", n(b.measure.volume)),
         ("area_mm2", n(b.measure.area)),
-        ("centroid", at(b.measure.centroid)),
+        ("centroid", at(centroid)),
         ("min", at(b.measure.min)),
         ("max", at(b.measure.max)),
         ("edges", exact_edges(b)),

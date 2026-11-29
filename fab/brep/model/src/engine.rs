@@ -28,7 +28,7 @@ use crate::query::{self, EdgeInfo, EdgeShape};
 use crate::step::{import_step, StepImport, StepMesh};
 use crate::tess::{tessellate, TessOptions};
 use makepad_csg_brep::kernel::Kernel;
-use makepad_csg_brep::makepad_fast::{hits, set_shortcuts, shortcuts, Shortcuts};
+use makepad_csg_brep::makepad_fast::{hits, set_shortcuts, Shortcuts};
 use makepad_csg_brep::math::{Point3, Vec3, EFF_ZERO};
 use makepad_csg_brep::query::api_queries::face_internal_point;
 use makepad_csg_brep::topology::{brep, FaceId};
@@ -479,7 +479,7 @@ enum StepBuild {
     /// An identity, an Exact step, or a single-step retry already has its trust.
     Body(Rc<Body>, Trust, Option<Verdict>),
     /// A Fast step's trust depends on these hits and its inputs.
-    Fast(Rc<Body>, [u64; 5]),
+    Fast(Rc<Body>, [u64; 4]),
     /// The Exact prefix retry has already kept this step.
     Rebuilt,
 }
@@ -502,7 +502,7 @@ struct Worker {
     shared: Arc<Shared>,
     fast: Shortcuts,
     #[cfg(test)]
-    last_fast_hits: [u64; 5],
+    last_fast_hits: [u64; 4],
     #[cfg(test)]
     hand_out_checks: usize,
     #[cfg(test)]
@@ -621,7 +621,7 @@ impl Worker {
             shared,
             fast: Shortcuts::FAST,
             #[cfg(test)]
-            last_fast_hits: [0; 5],
+            last_fast_hits: [0; 4],
             #[cfg(test)]
             hand_out_checks: 0,
             #[cfg(test)]
@@ -702,7 +702,7 @@ impl Worker {
                 StepBuild::Fast(body, counts) => {
                     #[cfg(test)]
                     { self.last_fast_hits = counts; }
-                    let exact = counts == [0; 5] && step.inputs.iter()
+                    let exact = counts == [0; 4] && step.inputs.iter()
                         .all(|key| self.bodies.get(&(*key, mode)).is_some_and(|b| b.trust == Trust::Exact));
                     (body, if exact { Trust::Exact } else { Trust::Unchecked }, None)
                 }
@@ -1118,12 +1118,7 @@ impl Worker {
                 if w.fast != Shortcuts::FAST {
                     set_shortcuts(&mut k, w.fast);
                 }
-                // Only an import enters the sampled seam with trim_raise off.
-                let body = if shortcuts(&k).trim_raise {
-                    k.with_sampled_trim_raise(|k| w.build(k, step, mode))?
-                } else {
-                    w.build(&mut k, step, mode)?
-                };
+                let body = w.build(&mut k, step, mode)?;
                 Ok(StepBuild::Fast(Rc::new(body), hits(&k)))
             }, |w| {
                 if chain {
@@ -1146,7 +1141,7 @@ impl Worker {
     }
 
     /// Catch a Fast panic or kernel failure and count one retry. The failed attempt's local
-    /// kernel and private inputs unwind before the retry, which starts outside the sampled seam.
+    /// kernel and private inputs unwind before the retry.
     /// Exact panics unwind to the request guard.
     fn fast_or_exact<T>(
         &mut self,
@@ -1662,20 +1657,6 @@ mod tests {
     }
 
     #[test]
-    fn trim_raise_off_keeps_the_proved_raise() {
-        on_kernel_stack(|| {
-            let mut w = Worker::new(Arc::default());
-            w.fast = Shortcuts { trim_raise: false, trim_image: false, trim_floor: 0, ..Shortcuts::FAST };
-            let steps = micro_torus_steps();
-            let Answer::Body(body) = w.run(&steps, &Want::Body, &CancelToken::new(), Modelling::Fast)? else { unreachable!() };
-            ops::check_valid(&mut ops::new_kernel(Modelling::Exact), &body, "proved raise")?;
-            assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 0, "the proved raise succeeds on the first Fast build");
-            assert_eq!(w.last_fast_hits[4], 0, "the disabled trim raise counts no skips");
-            Ok(())
-        });
-    }
-
-    #[test]
     fn fast_or_exact_retries_exact_once() {
         on_kernel_stack(|| {
             let mut w = Worker::new(Arc::default());
@@ -1899,7 +1880,7 @@ mod tests {
             let next = [150; 32];
             steps.push(BrepStep { key: next, op: translation, inputs: vec![placed] });
             w.build_steps(&steps, &Want::Body, &cancel, Fast)?;
-            assert!(w.last_fast_hits == [0; 5] && w.bodies[&(next, Fast)].trust == Trust::Unchecked,
+            assert!(w.last_fast_hits == [0; 4] && w.bodies[&(next, Fast)].trust == Trust::Unchecked,
                 "a zero-hit move of a checked Fast input requires a new check");
             w.build_steps(&boxes, &Want::Body, &cancel, Fast)?;
             assert!(boxes.iter().all(|s| w.bodies[&(s.key, Fast)].trust == Trust::Exact), "zero-hit primitives have Exact ancestry");
@@ -1911,10 +1892,10 @@ mod tests {
     fn small_tangent_cut_keeps_its_trim_proofs() {
         on_kernel_stack(|| {
             let mut k = ops::new_kernel(Modelling::Fast);
-            let body = k.with_sampled_trim_raise(micro_torus_cut)?;
+            let body = micro_torus_cut(&mut k)?;
             let counts = hits(&k);
             eprintln!("micro torus default floor Fast: {counts:?}");
-            assert_eq!([counts[3], counts[4]], [0; 2], "the small trims retain both proofs");
+            assert_eq!(counts[3], 0, "S5 must retain the trim-image proof on small trims");
             ops::check_valid(&mut ops::new_kernel(Modelling::Exact), &body, "direct tangent cut")
         });
 

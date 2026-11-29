@@ -315,6 +315,9 @@ pub struct FabShapeHandles {
     nodes: Vec<HandleNode>,
     #[rust]
     drawn_object: String,
+    /// The shown profiles' object, parameter and point count, independent of parameter order.
+    #[rust]
+    profile_topology: u64,
     /// The print settings box drawn (it is drawn while picked): its name, its size and middle on
     /// the plate as drawn, its screen rect; for its semantic node.
     #[rust]
@@ -1345,6 +1348,7 @@ impl Widget for FabShapeHandles {
         let view = Self::view_dir(state, self.pane);
         let active = active_part(state);
         let wanted = Self::wanted(state).or_else(|| self.drag.as_ref().map(|d| d.part));
+        let mut profile_topology = 0u64;
         // Feature boxes are only a hint: never over a value being edited (the model and the
         // ghost show the change), nor on what the hovered parameter's ghost already shows.
         let hover = state.params.hover.clone();
@@ -1385,6 +1389,13 @@ impl Widget for FabShapeHandles {
                     let first = self.shapes.len();
                     let shown = state.params.shown_value(p);
                     self.draw_param(cx, &proj, view, p, &shown, lit);
+                    let parameter = LiveId::from_str(&pp.object).str_append(&p.key);
+                    let profile = if let Some(ParamHandle::Profile { points, .. }) = &p.handle {
+                        // at_value uses the shown points when a drag or typed value supplies them.
+                        let n = if let ParamValue::Profile(pts) = &shown { pts.len() } else { points.len() };
+                        profile_topology = profile_topology.wrapping_add(LiveId::from_num(parameter.0, n as u64).0);
+                        true
+                    } else { false };
                     let axis = box_axis(state, p);
                     let label = axis.as_ref().map_or_else(|| p.label.clone(), |a| a.label.clone());
                     let value = match (&shown, axis.as_ref().map(|a| a.sign)) {
@@ -1400,7 +1411,12 @@ impl Widget for FabShapeHandles {
                         let (key, count) = match &s.target {
                             Target::Count { key, delta } if matches!(p.value, ParamValue::Num(_)) =>
                                 (count_key(&pp.object, key, *delta), Some((key.clone(), *delta))),
-                            _ => (self.nodes.len() as u64 + 1, None),
+                            // LiveId hashes occupy 46 bits. The low tags distinguish ordinary grips,
+                            // indexed vertices and the two directions of a descriptive Count.
+                            Target::HandleGrip { grip, .. } if profile =>
+                                ((LiveId::from_num(parameter.0, grip.point as u64).0 << 2) | 1, None),
+                            Target::HandleGrip { .. } => (parameter.0 << 2, None),
+                            Target::Count { delta, .. } => ((parameter.0 << 2) | 2 | u64::from(*delta > 0.0), None),
                         };
                         let rect = Rect { pos: s.at - dvec2(GRAB, GRAB), size: dvec2(GRAB * 2.0, GRAB * 2.0) };
                         self.nodes.push(HandleNode { name, value: value.clone(), rect, key, count });
@@ -1433,6 +1449,10 @@ impl Widget for FabShapeHandles {
                     }
                 }
             }
+        }
+        if self.profile_topology != profile_topology {
+            cx.a11y.retire_parts(self.uid.0);
+            self.profile_topology = profile_topology;
         }
         // a command at a pick (Round): what its value does, under its handle; its box opens once
         if let Some(c) = &state.params.command {
@@ -1472,16 +1492,20 @@ mod tests {
         let count = ParamView { key: "copies".into(), label: "Copies".into(), kind: ParamKind::Count,
             value: ParamValue::Num(2.0), min: 1., max: 3., declared: true,
             handle: Some(ParamHandle::Count { at: [0.; 3], axis: [1., 0., 0.] }), ..Default::default() };
-        let grip = ParamView { key: "profile".into(), label: "Profile".into(), kind: ParamKind::Profile,
-            value: ParamValue::Profile(vec![[0., 0.]]), declared: true,
-            handle: Some(ParamHandle::Profile { origin: [0.; 3], u: [1., 0., 0.], v: [0., 1., 0.], points: vec![[0., 0.]] }), ..Default::default() };
+        let points = vec![[0., 0.], [20., 0.]];
+        let profile = ParamView { key: "profile".into(), label: "Profile".into(), kind: ParamKind::Profile,
+            value: ParamValue::Profile(points.clone()), declared: true,
+            handle: Some(ParamHandle::Profile { origin: [0.; 3], u: [1., 0., 0.], v: [0., 1., 0.], points }), ..Default::default() };
+        let grip = ParamView { key: "position".into(), label: "Position".into(), kind: ParamKind::Point,
+            value: ParamValue::Point(vec![0.]), declared: true,
+            handle: Some(ParamHandle::Point { at: [0.; 3], axes: vec![[1., 0., 0.]] }), ..Default::default() };
         {
             let mut state = test.state.borrow_mut();
             state.ui.enter(Workspace::Design);
             state.ui.gizmo = GizmoMode::Shape;
             for (i, object) in ["first", "second"].into_iter().enumerate() {
                 state.plate.parts.push(PlatePart { element: Some(ElementId(i as u32)), object: object.into(), ..Default::default() });
-                state.params.parts.push(Arc::new(PartParamsView { object: object.into(), params: vec![count.clone(), grip.clone()], ..Default::default() }));
+                state.params.parts.push(Arc::new(PartParamsView { object: object.into(), params: vec![count.clone(), profile.clone(), grip.clone()], ..Default::default() }));
             }
             state.scene_state.select_only(ElementId(0));
             state.source.selected = Some("box".into());
@@ -1492,6 +1516,11 @@ mod tests {
         test.draw();
         let more = test.named("Copies more").id;
         let fewer = test.named("Copies fewer").id;
+        let position = test.named("Position handle").id;
+        let first = test.named("Profile point 1").clone();
+        let second = test.named("Profile point 2").clone();
+        assert_ne!(first.id, second.id, "each profile point has its own wire ID");
+        assert_ne!(first.bounds, second.bounds, "the points describe distinct projected bounds");
         let owner = a11y_tree::NodeId::widget(test.root.widget_uid().0);
         for node in test.tree.children(owner) {
             let expected = if [more, fewer].contains(&node.id) { A::PRESS } else { A::empty() };
@@ -1521,11 +1550,41 @@ mod tests {
             }
         }
         test.root.borrow_mut::<FabShapeHandles>().unwrap().editing = None;
+        Arc::make_mut(&mut test.state.borrow_mut().params.parts[0]).params.reverse();
+        test.draw();
+        assert_eq!(test.named("Position handle").id, position, "the ordinary grip follows its parameter through reorder");
+        for point in [&first, &second] {
+            let current = test.named(&point.name);
+            assert_eq!((current.id, current.bounds), (point.id, point.bounds), "each vertex keeps its ID and bounds through reorder");
+        }
+        Arc::make_mut(&mut test.state.borrow_mut().params.parts[0]).params.remove(0);
+        test.draw();
+        assert_eq!(test.named("Profile point 1").id, first.id, "removing a neighbour preserves the profile");
+        test.assert_refused(position, A::PRESS, ActionResult::NoSuchNode, "the removed ordinary grip cannot activate");
         test.state.borrow_mut().scene_state.select_only(ElementId(1));
         let (result, actions) = test.act(fewer, A::PRESS);
         assert!(result == ActionResult::Unsupported && actions.is_empty(), "a reused parameter name cannot edit the newly selected object");
         test.draw();
         assert_ne!(test.named("Copies fewer").id, fewer, "the second object's Count owns a distinct identity");
+        for node in [first.id, second.id, more, fewer] {
+            test.assert_refused(node, A::PRESS, ActionResult::NoSuchNode, "switching profile objects retires the old parts");
+        }
+        let vertex = test.named("Profile point 1").clone();
+        let set_points = |test: &mut PartTest, points| {
+            Arc::make_mut(&mut test.state.borrow_mut().params.parts[1]).params[1].value = ParamValue::Profile(points);
+        };
+        set_points(&mut test, vec![[10., 0.], [20., 0.]]);
+        test.draw();
+        assert_eq!(test.named("Profile point 1").id, vertex.id, "moving a vertex keeps its ID");
+        assert_ne!(test.named("Profile point 1").bounds, vertex.bounds, "the ID follows the moved vertex");
+        for points in [vec![[20., 0.]], vec![[5., 0.], [20., 0.]]] {
+            let old: Vec<_> = test.tree.children(owner).map(|n| n.id).collect();
+            set_points(&mut test, points);
+            test.draw();
+            for id in old {
+                test.assert_refused(id, A::PRESS, ActionResult::NoSuchNode, "a profile point count change retires every old part");
+            }
+        }
     }
 
     /// A shape handle's drag is continuous, a tenth of the speed with Shift, and snaps with

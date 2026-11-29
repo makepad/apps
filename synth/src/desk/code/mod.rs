@@ -52,6 +52,7 @@ use makepad_code_values::CodeValues;
 use makepad_edit_values::{apply_splices, Edit};
 use makepad_score_live::source;
 use makepad_score_player::Meters;
+use makepad_widgets::makepad_platform::a11y_tree;
 use makepad_widgets::*;
 use makepad_synth_panel::browser::Browser;
 use popups::Completing;
@@ -963,8 +964,21 @@ impl ScoreEditor {
 
 impl Widget for ScoreEditor {
     /// The anchored instrument browser's library card and buttons.
-    fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, makepad_widgets::makepad_platform::a11y_tree::Node)>) {
+    fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         self.browser.semantics_parts(out);
+    }
+
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions, NodeId};
+        if request.node == NodeId::widget(self.widget_uid().0)
+            || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE)
+        {
+            return ActionResult::Unhandled;
+        }
+        self.browser.a11y_action(cx, request).unwrap_or_else(|| {
+            log!("ScoreEditor: no browser part for {:?}", request.node);
+            ActionResult::Unsupported
+        })
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -1370,6 +1384,59 @@ mod tests {
             }
             root.handle_event(cx, &Event::KeyUp(key), &mut Scope::empty());
         }
+    }
+
+    #[test]
+    fn score_editor_delegates_library_press() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions, Node, NodeId, Role};
+        use makepad_synth_panel::host;
+        use makepad_widgets::makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(register);
+        let root = cx.with_vm(|vm| {
+            let value = vm.eval(script! { use mod.widgets.* ScoreEditor{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let window = WindowHandle::new(&mut cx);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, SIZE);
+        let mut list = DrawList2d::new(&mut cx);
+        root.widget(&cx, ids!(code)).set_text(&mut cx, SCORE);
+        makepad_score_live::browse::index_or_build();
+        host::set_installs_libraries(true);
+        host::set_library_status("Tandem", Some(Default::default()));
+        root.borrow_mut::<ScoreEditor>().unwrap().open_browser(&mut cx, "lead");
+
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        cx.a11y.begin_frame();
+        let token = cx.a11y.begin_node(WidgetUid::new().0, None);
+        cx.a11y.begin_window(window.window_id());
+        draw(&mut cx, &pass, &mut list, &root);
+        cx.a11y.end_window();
+        cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+        let mut tree = Tree::new();
+        let mut a11y = std::mem::take(&mut cx.a11y);
+        a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, &cx).map(semantic_rect),
+            |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+        cx.a11y = a11y;
+        let owner = NodeId::widget(root.widget_uid().0);
+        let download = tree.nodes.values().find(|n| n.name == "Download" && cx.a11y.action_owner(n.id) == owner)
+            .expect("the editor publishes the library button");
+        let request = ActionRequest { req: 1, node: download.id, action: Actions::PRESS, arg: ActionArg::None };
+        let press = |cx: &mut Cx| root.borrow_mut::<ScoreEditor>().unwrap().handle_action(cx, &request, &mut Scope::empty());
+        assert_eq!(press(&mut cx), ActionResult::Handled, "the editor delegates Download to its open browser");
+        draw(&mut cx, &pass, &mut list, &root);
+        let mut editor = root.borrow_mut::<ScoreEditor>().unwrap();
+        let mut parts = Vec::new();
+        editor.semantics_parts(&cx, &mut parts);
+        assert!(parts.iter().any(|(_, _, n)| n.name == "Cancel"), "Download opens the editor's licence prompt");
+        editor.browser.close();
+        drop(editor);
+        assert_eq!(press(&mut cx), ActionResult::Unsupported, "the editor refuses the published button after closing");
+        host::set_library_status("Tandem", None);
+        host::set_installs_libraries(false);
     }
 
     /// A value clicked on a card takes what is typed: the box holds the

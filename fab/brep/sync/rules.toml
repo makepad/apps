@@ -822,27 +822,8 @@ expected = 1
 
 [[orphan]]
 upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::disc_segment"
-reason = "The removed rig_fixes shell tests and their integration helpers use these closed forms."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::integral"
-reason = "Only the excluded corpus tests used this function. The kept basin test binds its own integral closure."
-expected = 1
-shadowed = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
 item = "offset::tests::rectangle_in_disc"
 reason = "The removed rig_fixes shell tests and their integration helpers use these closed forms."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::discs_overlap"
-reason = "Only used by the removed a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form."
 expected = 1
 
 [[orphan]]
@@ -915,6 +896,13 @@ upstream = "solidcore/crates/solidcore-ops"
 item = "noisy_round_tests::blend"
 name = "blend"
 reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "noisy_round_tests::det"
+name = "det"
+reason = "Used only by the removed noisy-round tests a_round_on_a_boss_tilted_off_the_class_keeps_its_definition and exact_wedge_rounds (det::cos, det::tan), for the upstream fix preset or the raked-wedge JSON fixture."
 expected = 1
 
 [[orphan]]

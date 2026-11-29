@@ -1,15 +1,27 @@
 Solidsync-Patch: 0012 fast-trim-image-unbounded
-Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: Fast may skip the fitted trim-image gap bound on a trim spanning the modelling floor. Smaller trims retain the fit proof.
 Guard: fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
-Files: src/query/curve_surface_gap.rs base=afe443789ea976f1540fd033a4044d8c0b90aa97b42acb4f243c46c135c56b64 result=5177175b18a07f548eee1263380beceb8e892ef328271ca19ce2dacdfa7d2edb
+Files: src/query/curve_surface_gap.rs base=bfac41ee0361ca85d7d2ba243619195a6260a0f8509fe97135c228dd0f6a4a0b result=f6b49811aa715c85ab7f7636b2320222a8ddc141a3c7e2179ce6e146d9cf9be3
 ---
 diff --git a/src/query/curve_surface_gap.rs b/src/query/curve_surface_gap.rs
-index 77b0ba0..f57d47c 100644
+index b37f9d3..ebd5162 100644
 --- a/src/query/curve_surface_gap.rs
 +++ b/src/query/curve_surface_gap.rs
-@@ -6056,6 +6056,11 @@ pub fn trim_image_gap_bound_within(
+@@ -6288,6 +6288,11 @@ pub fn trim_image_gap_bound_within(
+     [enough, over]: [f64; 2],
+     budget: Option<usize>,
+ ) -> Result<Option<f64>> {
++    // (makepad patch 0012) Keep the fitted trim-image proof on small trims.
++    use crate::makepad_fast::{shortcuts, skips, trim_spans_floor, Gate};
++    if shortcuts(k).trim_image && trim_spans_floor(k, curve, range) && skips(k, Gate::TrimImage) {
++        return Ok(None);
++    }
+     trim_gap_bound_with(
+         k,
+         surface,
+@@ -6319,6 +6324,11 @@ pub(crate) fn trim_image_gap_bound_within_any(
      [enough, over]: [f64; 2],
      budget: Option<usize>,
  ) -> Result<Option<f64>> {

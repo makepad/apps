@@ -33,4 +33,25 @@ pub(crate) fn observe_poll() {
         f();
     }
 }
+
+#[cfg(test)]
+#[test]
+fn poll_observer_runs_once_per_public_poll() {
+    use crate::{geom::context::ProofWork, kernel::CancelToken};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let ordinary = CancelToken::new();
+    let joined = ordinary.either(&CancelToken::new());
+    let observed = joined.observation_only(&ProofWork::new(4096)).unwrap();
+    let _observer = set_poll_observer(|| {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+    });
+    for (kind, token) in [("ordinary", ordinary), ("joined", joined), ("observed", observed)] {
+        assert!(!token.is_cancelled());
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1, "{kind} is_cancelled");
+        token.check("observer test").unwrap();
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1, "{kind} check");
+    }
+}
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0001.

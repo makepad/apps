@@ -102,6 +102,21 @@ local_lints = [
 dev_dependencies = []
 dependencies = ["solidcore", "solidcore-record", "solidcore-convert", "solidcore-ops"]
 
+[[crate]]
+upstream = "crates/kernel"
+dest = "upstream/import"
+package = "makepad-csg-brep-import"
+local = "sync/local/import"
+legal = ["LICENSE-MIT", "LICENSE-APACHE", "NOTICE"]
+copy = ["src/iges_in.rs", "src/iges_in/", "src/watch.rs"]
+rust_roots = ["src/"]
+s1_min = 0
+dependencies = ["solidcraft-profile"]
+dev_dependencies = []
+keep = []
+sections = []
+report_sites = []
+
 [build]
 producer = "solidcore/crates/solidcore/build.rs"
 consumer = "solidcore/crates/solidcore/src/kernel.rs"
@@ -192,6 +207,15 @@ shim = "spade"
 version = "2.15"
 default_features = false
 features = ["std"]
+
+[[dependency]]
+name = "solidcraft-profile"
+shim = "solidcraft-profile"
+package = "makepad-solidcraft-profile-shim"
+version = ""
+path = "crates/profile"
+features = []
+default_features = true
 
 # D1 drops the native body file format, which requires the JSON runtime.
 [[drop_module]]
@@ -500,6 +524,14 @@ upstream = "solidcore/crates/solidcore"
 item = "error::phrase_sites::tests::the_scan_counts_sites_not_patterns_or_wrappers"
 uses = "error::phrase_sites::tests::lines"
 reason = "Uses removed error::phrase_sites::tests::lines"
+expected = 1
+
+[[orphan]]
+upstream = "crates/kernel"
+item = "iges_in::iges_import"
+scope = "production"
+public = true
+reason = "Fab's model joins iges_to_step to its own STEP import; SolidCraft's step_import wrapper is not carried."
 expected = 1
 
 [[orphan]]

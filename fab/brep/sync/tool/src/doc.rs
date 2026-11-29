@@ -41,6 +41,22 @@ fn rule_table(t: &Table) -> String {
         format!("{} section per crate from `{}`", t.expect.a1_per_crate, t.attribution_section));
     row("N1", "Append a language-appropriate last-line notice naming the rules and patches that changed the bytes.",
         "One per changed, surviving file".into());
+    for spec in &t.crates {
+        if let Some(local) = &spec.local {
+            row("C1/M1/N1", "Stage the local manifest and library root. Validate the package and mapped path dependencies and keep both files byte-identical.",
+                format!("{} from `{local}`", spec.package));
+            row("S1/S2", "A subset skip removes the declared test module and its unreachable files.",
+                format!("Each subset skip in `{}` matches one cfg(test) module", spec.package));
+        }
+        if !spec.legal.is_empty() {
+            row("C3/A1", "Copy the listed upstream root legal files. Create the attribution file when absent.",
+                format!("{}: {}", spec.package, spec.legal.join(", ")));
+        }
+    }
+    for orphan in t.orphans.iter().filter(|row| row.public) {
+        row("O1", "Remove the public item of a private module after checking for uses throughout the crate.",
+            format!("`{}::{}` has zero surviving uses", orphan.upstream, orphan.item));
+    }
     out
 }
 

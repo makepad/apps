@@ -1111,7 +1111,7 @@ const PRIVATE: usize = 0;
         let (mut table, mut tree) = sample(lib);
         tree.insert("sample/src/m/child.rs".into(), b"// helper".to_vec());
         let entry = |item: &str, name: Option<&str>, production| Orphan {
-            upstream: "sample".into(), item: item.into(), name: name.map(String::from), production, shadowed: None, trait_impl: None,
+            upstream: "sample".into(), item: item.into(), name: name.map(String::from), production, public: false, shadowed: None, trait_impl: None,
         };
         table.orphans = vec![entry("m::helper", None, false), Orphan { shadowed: Some(0), ..entry("m::C", None, false) },
             entry("m::a", Some("b"), false), entry("m::empty::super", Some("*"), false),

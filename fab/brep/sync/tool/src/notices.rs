@@ -13,15 +13,14 @@ pub fn record(changes: &mut Changes, path: &str, id: &str) {
 // are real archived blobs, unlike the upstream crate-local symlinks.
 pub fn project(tree: &Tree, table: &Table) -> Result<Tree, String> {
     let mut files = Tree::new();
-    let root = Path::new(&table.workspace_manifest).parent().unwrap();
     for spec in &table.crates {
         let prefix = format!("{}/", spec.upstream);
         for (path, bytes) in tree.range(prefix.clone()..).take_while(|(p, _)| p.starts_with(&prefix)) {
             files.insert(format!("{}/{}", spec.dest, &path[prefix.len()..]), bytes.clone());
         }
-        for name in ["LICENSE", "NOTICE", "ATTRIBUTION.md"] {
-            let path = root.join(name);
-            let bytes = tree.get(path.to_str().unwrap()).ok_or_else(|| format!("missing staged {}", path.display()))?;
+        for name in spec.legal_names() {
+            let path = spec.legal_path(&table.workspace_manifest, name);
+            let bytes = tree.get(&path).ok_or_else(|| format!("C3: missing staged {path}"))?;
             if files.insert(format!("{}/{name}", spec.dest), bytes.clone()).is_some() {
                 return Err(format!("{}: duplicate staged {name}", spec.dest));
             }
@@ -41,7 +40,7 @@ pub fn rule_changes(table: &Table, outcomes: &[Outcome]) -> Changes {
                 }
             }
         }
-        record(&mut changes, &format!("{}/Cargo.toml", spec.dest), "M1");
+        if spec.local.is_none() { record(&mut changes, &format!("{}/Cargo.toml", spec.dest), "M1"); }
     }
     changes
 }
@@ -63,7 +62,12 @@ pub fn attribution(files: &mut Tree, table: &Table, section: &str, changes: &mut
     let mut count = 0;
     for spec in &table.crates {
         let path = format!("{}/ATTRIBUTION.md", spec.dest);
-        let bytes = files.get_mut(&path).ok_or_else(|| format!("A1 {path}: expected one file, found zero"))?;
+        let bytes = if spec.legal_names().any(|name| name == "ATTRIBUTION.md") {
+            files.get_mut(&path).ok_or_else(|| format!("A1 {path}: expected one file, found zero"))?
+        } else {
+            if files.contains_key(&path) { return Err(format!("A1 {path}: unexpected staged attribution")); }
+            files.entry(path.clone()).or_default()
+        };
         append_section(bytes, section).map_err(|e| format!("{path}: {e}"))?;
         record(changes, &path, "A1");
         count += 1;
@@ -73,10 +77,22 @@ pub fn attribution(files: &mut Tree, table: &Table, section: &str, changes: &mut
 
 const NOTICE: &str = "Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): ";
 
+pub fn check_local(raw: &Tree, files: &Tree, table: &Table) -> Result<(), String> {
+    for spec in table.crates.iter().filter(|s| s.local.is_some()) {
+        for name in crate::table::LOCAL_FILES {
+            let path = format!("{}/{name}", spec.dest);
+            if raw.get(&path) != files.get(&path) { return Err(format!("N1: local file changed: {path}")); }
+        }
+    }
+    Ok(())
+}
+
 pub fn apply(raw: &Tree, files: &mut Tree, changes: &Changes) -> Result<usize, String> {
     let mut count = 0;
     for (path, bytes) in files {
         if raw.get(path) == Some(bytes) { continue; }
+        if !raw.contains_key(path) && path.ends_with("/ATTRIBUTION.md")
+            && changes.get(path).is_some_and(|ids| ids == &["A1"]) { continue; }
         let (prefix, suffix) = match Path::new(path).extension().and_then(|e| e.to_str()) {
             Some("rs") => ("// ", "."),
             Some("toml") => ("# ", "."),

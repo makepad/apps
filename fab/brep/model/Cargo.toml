@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Builder operations over the exact B-rep kernel: bodies from sketches, booleans, fillets, shells, exact queries, adaptive tessellation, a guarded worker"
 
 [dependencies]
+makepad-csg-brep-import = { path = "../upstream/import" }
 makepad-csg-brep = { path = "../upstream/kernel" }
 makepad-csg-brep-step = { path = "../upstream/step" }
 makepad-csg-boolean = { path = "../../../../../libs/csg/csg_boolean" }

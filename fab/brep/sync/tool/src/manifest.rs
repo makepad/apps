@@ -114,22 +114,81 @@ fn dep_lines(row: &Row, workspace: Option<&Row>, spec: &CrateSpec, table: &Table
                 default-features {defaults:?}, features {features:?}, extra keys {:?}", attrs.keys()));
         }
         if dev { continue; }
-        let (package, dest) = match &map.target {
-            DepTarget::Shim { package, shim } => (package, format!("{}/{shim}", table.shim_root)),
-            DepTarget::Sibling(up) => {
-                let sibling = table.crates.iter().find(|s| s.upstream == *up)
-                    .ok_or_else(|| format!("M1 {name}: missing sibling {up}"))?;
-                (&sibling.package, sibling.dest.clone())
-            }
-            DepTarget::Drop => continue,
-        };
+        let Some((package, dest)) = dependency_target(table, &name)? else { continue; };
         writeln!(lines, "{name} = {{ package = {package:?}, path = {:?} }}", relative(&spec.dest, &dest)).unwrap();
     }
     Ok(lines)
 }
 
+fn dependency_target<'a>(table: &'a Table, name: &str) -> Result<Option<(&'a str, String)>, String> {
+    Ok(match &table.dependencies[name].target {
+        DepTarget::Shim { package, shim } => Some((package, format!("{}/{shim}", table.shim_root))),
+        DepTarget::Sibling(up) => {
+            let sibling = table.crates.iter().find(|s| s.upstream == *up)
+                .ok_or_else(|| format!("M1 {name}: missing sibling {up}"))?;
+            Some((&sibling.package, sibling.dest.clone()))
+        }
+        DepTarget::Drop => None,
+    })
+}
+
+fn check_legal(tree: &Tree, spec: &CrateSpec, table: &Table, license: &str) -> Result<(), String> {
+    if !table.inventory.licenses.iter().any(|l| l == license) {
+        return Err(format!("C3 {}: unexpected license {license}", spec.upstream));
+    }
+    let paths = if spec.legal.is_empty() { &table.inventory.license_files } else { &spec.legal };
+    for path in paths {
+        if !tree.contains_key(path) { return Err(format!("C3: missing {path}")); }
+    }
+    Ok(())
+}
+
+fn local_manifest(tree: &Tree, source: &str, spec: &CrateSpec, table: &Table) -> Result<String, String> {
+    let mut package_seen = false;
+    for mut row in rows(tree, source)? {
+        match (row.name.as_str(), row.array) {
+            ("package", false) => {
+                package_seen = true;
+                if row.string("name")? != spec.package { return Err(format!("M1 {source}: expected package {}", spec.package)); }
+                if row.fields.contains_key("build") && row.boolean("build")? {
+                    return Err(format!("M1 {source}: a local crate cannot have a build script"));
+                }
+                check_legal(tree, spec, table, &row.string("license")?)?;
+            }
+            ("dependencies", false) => {
+                for (name, (at, value)) in row.fields {
+                    if !spec.dependencies.contains(&name) {
+                        return Err(format!("M1 {at}: undeclared local dependency {name}"));
+                    }
+                    let (package, dest) = dependency_target(table, &name)?
+                        .ok_or_else(|| format!("M1 {at}: local dependency {name} needs a shim or sibling"))?;
+                    let Value::Inline(mut attrs) = value else { return Err(format!("M1 {at}: expected a path dependency")); };
+                    if attrs.remove("path") != Some(Value::Text(relative(&spec.dest, &dest)))
+                        || attrs.remove("package").unwrap_or_else(|| Value::Text(name.clone())) != Value::Text(package.into())
+                        || !attrs.keys().all(|k| matches!(k.as_str(), "features" | "default-features" | "optional")) {
+                        return Err(format!("M1 {at}: local dependency {name} must map to {package} at {dest}"));
+                    }
+                }
+            }
+            ("lib", false) => {
+                if row.fields.contains_key("path") && row.string("path")? != "src/lib.rs" {
+                    return Err(format!("M1 {source}: local library must use src/lib.rs"));
+                }
+            }
+            ("features" | "lints.rust" | "lints.clippy", false) => {}
+            _ => return Err(format!("M1 {source}: unsupported local manifest section {}", row.name)),
+        }
+    }
+    if !package_seen { return Err(format!("M1 {source}: missing [package]")); }
+    if tree.contains_key(&format!("{}/build.rs", spec.upstream)) {
+        return Err(format!("M1 {source}: a local crate cannot have a build script"));
+    }
+    String::from_utf8(tree[source].clone()).map_err(|e| format!("M1 {source}: {e}"))
+}
+
 pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Result<String, String> {
     let source = format!("{}/Cargo.toml", spec.upstream);
+    if spec.local.is_some() { return local_manifest(tree, &source, spec, table); }
     let workspace = rows(tree, &table.workspace_manifest)?;
     let section = |name| workspace.iter().find(|r| r.name == name && !r.array);
     let mut package = BTreeMap::new();
@@ -200,12 +259,7 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
     if Path::new(&spec.upstream).file_name().and_then(|v| v.to_str()) != Some(&package["name"]) {
         return Err(format!("M1 {source}: unexpected package name {}", package["name"]));
     }
-    if !table.inventory.licenses.contains(&package["license"]) {
-        return Err(format!("C3 {source}: unexpected license {}", package["license"]));
-    }
-    for path in &table.inventory.license_files {
-        if !tree.contains_key(path) { return Err(format!("C3: missing {path}")); }
-    }
+    check_legal(tree, spec, table, &package["license"])?;
     let mut out = format!("# Generated by makepad-solidsync; do not edit.\n[package]\nname = {:?}\n", spec.package);
     for key in ["version", "edition", "rust-version", "license", "description"] {
         if let Some(value) = package.get(key) { writeln!(out, "{key} = {value:?}").unwrap(); }
@@ -222,6 +276,53 @@ mod tests {
     use super::*;
     use crate::modules::tests::sample_rules;
     use crate::table::DepMap;
+
+    #[test]
+    fn a_subset_crate_takes_its_root_from_local_files() {
+        use crate::{files, install, notices, rules};
+        let source = crate::modules::tests::SAMPLE_RULES.replace("copy = [\"src/\"]",
+            "local = \"sync/local/sample\"\nlegal = [\"LICENSE-MIT\", \"NOTICE\"]\ncopy = [\"src/reader.rs\"]");
+        let mut table = Table::parse("rules", &source).unwrap();
+        assert!(Table::parse("rules", &source.replace("src/reader.rs", "src/lib.rs")).err().unwrap().contains("overlaps"));
+        assert!(Table::parse("rules", &source.replace("src/reader.rs", "src/")).is_err());
+        table.crates[0].keep.clear();
+        table.drops.clear();
+        table.expect.s1_min = 0;
+        let spec = &table.crates[0];
+        let root = files::Scratch::new(&std::env::temp_dir(), "subset").unwrap();
+        let manifest = b"[package]\nname = \"example\"\nedition = \"2021\"\nlicense = \"Apache-2.0\"\n";
+        let lib = b"#![forbid(unsafe_code)]\nmod reader;\n";
+        files::write(&root.0, "sync/local/sample/Cargo.toml", manifest).unwrap();
+        files::write(&root.0, "sync/local/sample/src/lib.rs", lib).unwrap();
+        let reader = b"pub fn read() {}\n";
+        let mut tree = Tree::from([
+            ("sample/src/reader.rs".into(), reader.to_vec()),
+            ("LICENSE-MIT".into(), b"license".to_vec()), ("NOTICE".into(), b"notice".to_vec()),
+        ]);
+        assert!(tree.keys().all(|path| table.copy_set().contains(path)));
+        table.stage_local(&mut tree, |path| install::read_local(&root.0, path)).unwrap();
+        let raw = notices::project(&tree, &table).unwrap();
+        let validated = generate(&tree, spec, &table, "pin").unwrap();
+        let manifests = Tree::from([("sample/Cargo.toml".into(), validated.into_bytes())]);
+        let mut prepared = rules::prepare_with_manifests(&tree, &table, &[], manifests).unwrap();
+        assert_eq!(prepared.summaries["sample"].inventory.forbid, 1);
+        prepared.apply_to(&mut tree, &BTreeSet::new()).unwrap();
+        let mut files = notices::project(&tree, &table).unwrap();
+        let mut changes = notices::rule_changes(&table, &prepared.outcomes);
+        let section = "## References\n\nImported geometry.\n";
+        notices::attribution(&mut files, &table, section, &mut changes).unwrap();
+        notices::check_local(&raw, &files, &table).unwrap();
+        assert_eq!(notices::apply(&raw, &mut files, &changes).unwrap(), 0);
+        assert_eq!(files, Tree::from([
+            ("dest/Cargo.toml".into(), manifest.to_vec()), ("dest/src/lib.rs".into(), lib.to_vec()),
+            ("dest/src/reader.rs".into(), reader.to_vec()), ("dest/LICENSE-MIT".into(), b"license".to_vec()),
+            ("dest/NOTICE".into(), b"notice".to_vec()), ("dest/ATTRIBUTION.md".into(), section.as_bytes().to_vec()),
+        ]));
+        for extra in ["build = \"custom.rs\"", "[dependencies]\nforeign = \"1\""] {
+            tree.insert("sample/Cargo.toml".into(), [manifest.as_slice(), extra.as_bytes()].concat());
+            assert!(generate(&tree, spec, &table, "pin").is_err(), "accepted {extra}");
+        }
+    }
 
     #[test]
     fn manifest_resolves_workspace_keys_and_refuses_unknown_ones() {

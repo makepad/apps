@@ -22,3 +22,4 @@ solidcore-ops test_corpus module entry reads the upstream kernel_cases corpus wi
 solidcore-ops blend::overflow_contract_tests module entry decodes the upstream fillet fixture with serde_json and std::fs::read_to_string (lines 31–34).
 solidcore-ops split::tests module corpus_tool and its coordinate readers take serde_json::Value from the upstream rig (lines 73–75).
 solidcore blend::fillet_section::section::tests::equal_area_thumbweights_are_the_fork_s platform windows x64: at n 2, alpha pi/2 it gives -0.5252124045875599 where the fork's bits are -0.52521240458755813 (16 ulps), the same under the JIT and natively; the test pins float bits from one machine's sin and cos (SYNC.md, Platforms); Windows loses its refusals and values, which `equal_area_thumbweights_hold_on_every_platform` asserts.
+kernel iges_in::tests subset its tests build bodies through crate::revolve and solidcraft_geom, outside the subset

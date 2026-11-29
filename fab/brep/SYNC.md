@@ -361,22 +361,26 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 
 | Rule | Operation | Expectation |
 |---|---|---|
-| C1 | Archive the configured root files and crate copy sets. Reject symlinks and compare archive paths to the pinned tree. | At least 1 file per copy path across 5 configured crate(s) |
+| C1 | Archive the configured root files and crate copy sets. Reject symlinks and compare archive paths to the pinned tree. | At least 1 file per copy path across 6 configured crate(s) |
 | C2 | Reject the configured directory names, paths and media extensions. | 0 denied paths |
 | C3 | Resolve the crate license and require the legal files in the stage. | Apache-2.0 or MIT OR Apache-2.0 |
 | B1 | Check the build script, its inputs and its generated include. | One consumer of `upstream_fixes.rs` and the reviewed script hash `03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949` |
 | D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied |
 | S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 67 configured caller(s) each matched once, zero surviving denied tokens |
-| O1 | Remove reviewed items and import names left unused by earlier removals. | 57 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
+| O1 | Remove reviewed items and import names left unused by earlier removals. | 58 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
 | S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
 | S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
 | S4 | Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform. | Each entry matches once |
 | D3 | Replace literal text in `solidcore/crates/solidcore-record/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``([`native`])`` → ``(`native`)`` |
-| M1 | Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings. | One manifest per crate, 9 dependency mappings |
+| M1 | Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings. | One manifest per crate, 10 dependency mappings |
 | F1 | Check the crate-level prohibition on unsafe code. | Exactly one per library |
 | I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 19 reviewed kinds |
 | I2 | Count production capability sites before and after the queue. Check the patches' increase against the installed pin. | Only the 4 reviewed kinds |
 | A1 | Append the attribution section. Refuse a heading already present upstream. | 1 section per crate from `sync/attribution.md` |
 | N1 | Append a language-appropriate last-line notice naming the rules and patches that changed the bytes. | One per changed, surviving file |
+| C1/M1/N1 | Stage the local manifest and library root. Validate the package and mapped path dependencies and keep both files byte-identical. | makepad-csg-brep-import from `sync/local/import` |
+| S1/S2 | A subset skip removes the declared test module and its unreachable files. | Each subset skip in `makepad-csg-brep-import` matches one cfg(test) module |
+| C3/A1 | Copy the listed upstream root legal files. Create the attribution file when absent. | makepad-csg-brep-import: LICENSE-MIT, LICENSE-APACHE, NOTICE |
+| O1 | Remove the public item of a private module after checking for uses throughout the crate. | `crates/kernel::iges_in::iges_import` has zero surviving uses |
 
 <!-- solidsync doc: end -->

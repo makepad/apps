@@ -76,7 +76,7 @@ fn apply_rows(rules: &mut Rules, fixes: &[Fix], pin: &str) -> Result<(), String>
                 if let Some(text) = reason(fix, pin) {
                     if index.is_some() { return Err(format!("duplicate orphan {item}")); }
                     table.orphans.push(Orphan { upstream: upstream.clone(), item: item.clone(), name: name.clone(),
-                        production: false, trait_impl: None, shadowed: None });
+                        production: false, public: false, trait_impl: None, shadowed: None });
                     table.orphan_reasons.insert(key, text);
                 } else {
                     table.orphans.remove(index.ok_or_else(|| format!("missing orphan {item}"))?);

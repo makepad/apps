@@ -17,6 +17,7 @@ gates = [
     "makepad-csg-brep-convert --lib",
     "makepad-csg-brep-ops --lib",
     "makepad-csg-brep-step --lib",
+    "makepad-csg-brep-import --lib",
     "makepad-csg-brep-model --lib",
     "makepad-csg-brep-model --test corpus",
     "fab-model --lib",

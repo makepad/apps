@@ -101,6 +101,7 @@ enum Answer {
 enum Request {
     Recipe(Vec<BrepStep>, Want),
     Step { text: Arc<str>, tessellate: bool },
+    Iges(Arc<str>),
 }
 
 struct Job {
@@ -158,13 +159,20 @@ pub(crate) fn on_worker() -> bool {
 }
 
 pub(crate) fn step_bodies(text: &str, cancel: &CancelToken) -> Result<StepImport, BrepError> {
-    let request = Request::Step { text: Arc::from(text), tessellate: false };
+    exchange_bodies(Request::Step { text: Arc::from(text), tessellate: false }, cancel)
+}
+
+pub(crate) fn iges_bodies(text: &str, cancel: &CancelToken) -> Result<StepImport, BrepError> {
+    exchange_bodies(Request::Iges(Arc::from(text)), cancel)
+}
+
+fn exchange_bodies(request: Request, cancel: &CancelToken) -> Result<StepImport, BrepError> {
     let result = shared_engine().request(Modelling::Exact, request, cancel.clone(), None);
     cancel.check()?;
     match result {
         Ok(Answer::StepBodies(import)) => import,
         Err(failure) => Err(BrepError::Internal(failure.message)),
-        _ => Err(BrepError::Internal("unexpected STEP body reply".into())),
+        _ => Err(BrepError::Internal("unexpected exchange body reply".into())),
     }
 }
 
@@ -710,6 +718,7 @@ impl Worker {
         let answer = makepad_jobs::with_current(job.job.clone(), || guarded(stack_size(), &cancel, Some(checkpoint), || {
             match &job.request {
                 Request::Recipe(steps, want) => self.run(steps, want, &cancel, job.mode),
+                Request::Iges(text) => Ok(Answer::StepBodies(crate::iges::import_iges(text, &cancel))),
                 Request::Step { text, tessellate } => {
                     let import = import_step(text, &cancel);
                     if *tessellate { import?.mesh(&cancel).map(Answer::StepMesh) } else { Ok(Answer::StepBodies(import)) }

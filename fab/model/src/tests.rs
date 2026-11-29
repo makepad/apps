@@ -77,6 +77,25 @@ fn a_mode_change_builds_in_the_new_mode() {
 }
 
 #[test]
+fn inner_solids_take_their_bounds_from_the_body() {
+    let source = src("let block = m.brep.box({size: [20mm 8mm 16mm]})\nlet bore = m.brep.cylinder({radius: 3mm height: 12mm})\nlet part = m.brep.subtract(block, bore)\nobject(part)");
+    let model = FabModel::with_script("test", F, &source);
+    for mode in [Modelling::Fast, Modelling::Exact] {
+        let mut eval = Evaluator::new(Machine::dual_nozzle_350(), mode);
+        let (_, ev) = model.evaluate(&mut eval, None).expect("the drilled part builds");
+        let bounds = |name| ev.objects.iter().find(|o| o.name == name).and_then(|o| o.bounds);
+        let (block, bore) = (bounds("t/block"), bounds("t/bore"));
+        assert_eq!(ev.built, 1, "{mode:?}: only the placed object is meshed, inner bounds: block {block:?}, bore {bore:?}");
+        assert!(block.is_some(), "{mode:?}: the inner box has bounds");
+        let (min, max) = bore.expect("the inner cylinder has bounds");
+        for (axis, half_extent) in [3.0, 6.0, 3.0].into_iter().enumerate() {
+            assert!((min[axis] + half_extent).abs() <= 1e-6 && (max[axis] - half_extent).abs() <= 1e-6,
+                "{mode:?}: cylinder axis {axis} should span ±{half_extent} mm, got {} to {}", min[axis], max[axis]);
+        }
+    }
+}
+
+#[test]
 fn set_modelling_with_the_same_mode_keeps_the_caches() {
     let mut model = mode_test_box();
     model.set_modelling(Modelling::Fast);

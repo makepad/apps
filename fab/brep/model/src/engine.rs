@@ -4,7 +4,7 @@
 //! caller never does kernel work and can cancel. The worker keeps bodies by step key and modelling mode.
 //! An identity placement shares its input's body and keeps its own face names.
 //! A drag's preview, its commit and a slice at print detail build a body once and each cut
-//! their own mesh at the requested chord. Each key caches its exact measure and entities.
+//! their own mesh at the requested chord. Each key caches its bounds, exact measure and entities.
 //! An edit rebuilds only the steps it changed.
 //!
 //! A body depends on its step and its inputs alone, never on what the worker did before:
@@ -67,12 +67,17 @@ const SPLIT_CHORD: f64 = 0.1;
 enum Want {
     Body,
     Mesh(f64),
+    Bounds,
     Measure,
     Entities,
     At([f64; 3], f64),
 }
 
 impl Want {
+    fn hands_out(&self) -> bool {
+        !matches!(self, Want::Bounds)
+    }
+
     fn job(&self) -> Option<makepad_jobs::JobReporter> {
         if matches!(self, Want::Mesh(chord) if *chord < PRINT_DETAIL) { None } else { makepad_jobs::current() }
     }
@@ -83,6 +88,7 @@ enum Answer {
     StepBodies(Result<StepImport, BrepError>),
     StepMesh(StepMesh),
     Mesh(Arc<TriMesh>),
+    Bounds([f64; 3], [f64; 3]),
     Measure(BrepMeasure),
     Entities(Vec<BrepEntity>, Vec<BrepEntity>),
     At(BrepAt),
@@ -307,6 +313,12 @@ impl BrepEngine for Moded {
             _ => Err(gone()),
         }
     }
+    fn bounds(&self, steps: Vec<BrepStep>) -> Result<([f64; 3], [f64; 3]), BrepFailure> {
+        match self.ask(steps, Want::Bounds, None)? {
+            Answer::Bounds(min, max) => Ok((min, max)),
+            _ => Err(gone()),
+        }
+    }
     fn measure(&self, steps: Vec<BrepStep>) -> Result<BrepMeasure, BrepFailure> {
         match self.ask(steps, Want::Measure, None)? {
             Answer::Measure(m) => Ok(m),
@@ -464,6 +476,7 @@ struct Kept {
     body: Rc<Body>,
     trust: Trust,
     used: u64,
+    bounds: Option<([f64; 3], [f64; 3])>,
     measure: Option<BrepMeasure>,
     entities: Option<(Vec<BrepEntity>, Vec<BrepEntity>)>,
     /// Its faces' names in the body's face order, once something asked ([`Worker::names_of`]).
@@ -677,7 +690,7 @@ impl Worker {
             };
             let distinct = Rc::strong_count(&body) == 1;
             cancel.check()?;
-            self.bodies.insert((step.key, mode), Kept { body, trust, used: self.clock, measure: None, entities: None, names: None });
+            self.bodies.insert((step.key, mode), Kept { body, trust, used: self.clock, bounds: None, measure: None, entities: None, names: None });
             self.body_count += usize::from(distinct);
             if let Some(note) = self.note.take() {
                 self.shared.note((step.key, mode), Some(note));
@@ -688,12 +701,12 @@ impl Worker {
         Ok(())
     }
 
-    /// Build the recipe and validate its Fast output before eviction or any cached or fresh reply.
+    /// Build the recipe and validate Fast geometry before handing it out, including cached replies.
     fn run(&mut self, steps: &[BrepStep], want: &Want, cancel: &CancelToken, mode: Modelling) -> Result<Answer, BrepError> {
         let Some(last) = steps.last() else { return Err(BrepError::Input("an empty recipe".into())) };
         let last_key = (last.key, mode);
         self.build_steps(steps, want, cancel, mode)?;
-        if mode == Modelling::Fast {
+        if mode == Modelling::Fast && want.hands_out() {
             self.hand_out(steps, last, cancel)?;
         }
         let job = want.job();
@@ -746,6 +759,11 @@ impl Worker {
                     return Ok(Answer::Mesh(m.0.clone()));
                 }
             }
+            Want::Bounds => {
+                if let Some((min, max)) = kept.bounds {
+                    return Ok(Answer::Bounds(min, max));
+                }
+            }
             Want::Measure => {
                 if let Some(m) = kept.measure {
                     return Ok(Answer::Measure(m));
@@ -789,6 +807,12 @@ impl Worker {
                 let out = mesh.0.clone();
                 keep(meshes, *chord, mesh)?;
                 Answer::Mesh(out)
+            }
+            Want::Bounds => {
+                let (min, max) = query::bounds(k, copy)?;
+                cancel.check()?;
+                kept.bounds = Some((min, max));
+                Answer::Bounds(min, max)
             }
             Want::Measure => {
                 if let Some(job) = &job {
@@ -857,7 +881,7 @@ impl Worker {
             let exact = (step.key, Modelling::Exact);
             let proved = &self.bodies[&exact];
             let alias = Kept { body: Rc::clone(&proved.body), trust: Trust::Exact, used: proved.used,
-                names: proved.names.clone(), measure: None, entities: None };
+                names: proved.names.clone(), bounds: None, measure: None, entities: None };
             if let Some(old) = self.bodies.insert(fast, alias) {
                 self.body_count -= usize::from(Rc::strong_count(&old.body) == 1);
             }
@@ -1623,6 +1647,42 @@ mod tests {
             let box_step = BrepStep { key: [1; 32], op: BrepOp::Box { size: [1.0; 3] }, inputs: vec![] };
             w.run(&[box_step], &Want::Body, &CancelToken::new(), Modelling::Fast)?;
             assert_eq!(counters(), (4, 2), "the same worker builds the next box on its first attempt");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn bounds_read_an_unchecked_body_without_checking_it() {
+        on_kernel_stack(|| {
+            use Modelling::{Exact, Fast};
+            let mut w = Worker::new(Arc::default());
+            let cancel = CancelToken::new();
+            let (block, round) = ([1; 32], [2; 32]);
+            let top = EdgeSel { any: vec![EdgeFilter { top: true, ..EdgeFilter::default() }], ..EdgeSel::default() };
+            let steps = [
+                BrepStep { key: block, op: BrepOp::Box { size: [40.0, 20.0, 30.0] }, inputs: vec![] },
+                BrepStep { key: round, op: BrepOp::Fillet { radius: 2.0, edges: top }, inputs: vec![block] },
+            ];
+            let checks = w.hand_out_checks;
+            let Answer::Bounds(min, max) = w.run(&steps, &Want::Bounds, &cancel, Fast)? else { unreachable!() };
+            assert_eq!(w.hand_out_checks, checks, "reading the filleted box's bounds must leave hand_out_checks unchanged");
+            assert!(w.bodies[&(round, Fast)].trust == Trust::Unchecked, "the fillet stays unchecked after the bounds read");
+            let Answer::Measure(reference) = w.run(&steps, &Want::Measure, &cancel, Exact)? else { unreachable!() };
+            for axis in 0..3 {
+                assert!((min[axis] - reference.min[axis]).abs() <= 1e-6, "axis {axis}: Fast min {min:?}, Exact {:?}", reference.min);
+                assert!((max[axis] - reference.max[axis]).abs() <= 1e-6, "axis {axis}: Fast max {max:?}, Exact {:?}", reference.max);
+            }
+            w.run(&steps, &Want::Mesh(0.05), &cancel, Fast)?;
+            assert_eq!(w.hand_out_checks, checks + 1, "displaying the fillet checks it once");
+            assert!(w.bodies[&(round, Fast)].trust == Trust::Checked, "the fillet passed its display check");
+
+            w.fast.trim_floor = 0;
+            let cut = micro_torus_steps();
+            let fallbacks = w.shared.fallbacks.load(Ordering::Relaxed);
+            w.run(&cut, &Want::Bounds, &cancel, Fast)?;
+            assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), fallbacks, "the invalid cut can be boxed without a rebuild");
+            w.run(&cut, &Want::Mesh(0.05), &cancel, Fast)?;
+            assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), fallbacks + 1, "displaying the invalid cut rebuilds it in Exact");
             Ok(())
         });
     }

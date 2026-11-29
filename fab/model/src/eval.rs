@@ -2274,6 +2274,12 @@ impl Evaluator {
         }
     }
 
+    /// Centre of mass (mm) of the named exact body (`instance/solid`).
+    pub fn object_exact_centroid(&self, name: &str) -> Result<Option<[f64; 3]>, String> {
+        let (last, g, node) = self.solid_node(name)?;
+        self.graph.brep_centroid(&last[g].graph, node).transpose().map_err(|f| f.message)
+    }
+
     /// An exact body's properties, edges and faces (`instance/solid`). `Ok(None)`: the solid is
     /// not an exact body, or a mesh operation made it one no longer.
     pub fn object_exact(&self, name: &str) -> Result<Option<ExactBody>, String> {

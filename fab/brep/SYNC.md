@@ -231,6 +231,35 @@ The port's `with_face_caches` restarts a boolean's solve on each face-cache prep
 
 The saving is upstream's to make. The measurements are in the lane's local notes.
 
+## Platforms
+
+A built body or mesh is never an identity across machines. What identifies a part is its
+source: the script, the kernel pin and the settings. A machine that needs another machine's
+exact body or mesh receives it as data; it does not rebuild it and expect the same bits.
+
+Bodies and meshes are bit for bit stable within one run, and from run to run on one box. They
+are not stable across operating systems, CPU architectures, or a native build against the JIT:
+the host's math library decides the last bits, and a split test at its threshold can then add
+or drop strips on a large curved face.
+- A test may compare bits, digests and counts only between results built in the same run.
+- A test may assert against a written number only where the number is exact by construction:
+  the faces, edges and vertices of a body, the two triangles of a planar quad, a count the test
+  derives.
+- A measured quantity (volume, area, a distance) is asserted with a tolerance that says what it
+  is a tolerance of.
+- A test never pins a triangle count, a vertex count of a mesh, a mesh or body digest, or float
+  bits taken from one machine.
+- A series that compares against an earlier run names its box (`--node`) or its platform.
+
+Before a sync lands, its suites run once per platform under the JIT (`devhub test` without
+`--live`), each run stating its platform: Linux, macOS and Windows (`--needs os=...`). The
+batch is the five upstream suites (`makepad-csg-brep`, `makepad-csg-brep-record`,
+`makepad-csg-brep-convert`, `makepad-csg-brep-ops`, `makepad-csg-brep-step`),
+`makepad-csg-brep-model` (lib and corpus) and `fab-model`. A red test is rerun with
+`--native "platform spread baseline"` only to tell a JIT miss from a platform difference. A
+test red on one platform only goes on `sync/skip.txt` as `platform` with the platform if it is
+an upstream test; if it is ours, it is rewritten to the rule above.
+
 ## Rule table
 
 Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules.

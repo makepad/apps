@@ -29,6 +29,7 @@
 use crate::ui::popover::{display_rgb, FabUiAction, MenuIcon, MenuItem, MenuPlace, MenuRegion, MenuSwatch, OpenPopup, PopupChange};
 use makepad_widgets_core::*;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
 /// Row metrics. The layer sizes itself from the strings — text is not measured
@@ -297,6 +298,51 @@ enum Placement {
     Flyout { parent: usize, row: usize },
 }
 
+fn menu_hash(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+// The low two bits keep the four kinds of published parts disjoint.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PartClass { Menu, Heading, Row, Back }
+
+struct MenuKeys {
+    path: u64,
+    container: u64,
+    rows: Vec<Option<u64>>,
+}
+
+impl MenuKeys {
+    fn new(path: u64, items: &[MenuItem]) -> Self {
+        let mut occurrences = HashMap::new();
+        let mut warned = false;
+        let rows = items.iter().map(|item| {
+            if item.separator { return None; }
+            let class = if item.heading { PartClass::Heading } else if item.id == back_id() { PartClass::Back } else { PartClass::Row };
+            let label = (item.id == LiveId(0) && (item.heading || !item.enabled)).then_some(item.label.as_str());
+            let identity = (class, item.id, label);
+            let (occurrence, seen_selectable) = occurrences.entry(identity).or_insert((0u64, false));
+            if item.enabled && !item.heading {
+                if *seen_selectable && !warned {
+                    log!("FabMenuLayer: selectable siblings share menu id {:?}", item.id);
+                    warned = true;
+                }
+                *seen_selectable = true;
+            }
+            let key = (menu_hash((path, identity, *occurrence)) << 2) | class as u64;
+            *occurrence += 1;
+            Some(key)
+        }).collect();
+        Self { path, container: (path << 2) | PartClass::Menu as u64, rows }
+    }
+
+    fn child_path(&self, row: usize) -> u64 {
+        menu_hash((self.path, self.rows[row].expect("a submenu opener has a row key")))
+    }
+}
+
 /// Consecutive rows that share label insets and a measured tag column.
 struct RegionRows {
     region: MenuRegion,
@@ -319,6 +365,7 @@ pub fn measure(items: &[MenuItem]) -> Vec2d {
 struct Level {
     owner: LiveId,
     items: Vec<MenuItem>,
+    keys: MenuKeys,
     rect: Rect,
     placement: Placement,
     regions: Vec<RegionRows>,
@@ -334,9 +381,8 @@ struct Level {
     press: Option<usize>,
     /// Drawn as tiles (`is_grid`).
     grid: bool,
-    /// The tiles a grid menu came from, newest last, each with the tile picked there: a group
-    /// opens in place of them (`FabMenuLayer::drill`).
-    trail: Vec<(Vec<MenuItem>, usize)>,
+    /// Previous grid tiles, the opening row and their semantic path, newest last.
+    trail: Vec<(Vec<MenuItem>, usize, u64)>,
     /// The slide from the previous tiles to these, while it runs.
     morph: Option<Morph>,
 }
@@ -362,12 +408,12 @@ impl Morph {
 impl Level {
     /// Estimate the unwrapped menu once, for callers without a window.
     fn new(owner: LiveId, items: Vec<MenuItem>, placement: Placement) -> Self {
-        Self::new_in(owner, items, placement, f64::INFINITY)
+        Self::new_in(owner, menu_hash(owner), items, placement, f64::INFINITY)
     }
 
     /// Group and size the rows once per open. Column menus arrive in reading order through
     /// `open_menu_columns`. A caller that interleaves regions needs a stable sort first.
-    fn new_in(owner: LiveId, mut items: Vec<MenuItem>, placement: Placement, room_w: f64) -> Self {
+    fn new_in(owner: LiveId, path: u64, mut items: Vec<MenuItem>, placement: Placement, room_w: f64) -> Self {
         let order = |it: &MenuItem| match it.region {
             MenuRegion::Column(c) => u16::from(c),
             MenuRegion::Main => u16::MAX,
@@ -383,6 +429,7 @@ impl Level {
         }).collect();
         let grid = is_grid(&items);
         let mut level = Self {
+            keys: MenuKeys::new(path, &items),
             grid, trail: Vec::new(), morph: None,
             row_boxes: vec![Rect::default(); items.len()],
             label_offsets: Vec::with_capacity(items.len()),
@@ -1043,6 +1090,7 @@ impl FabMenuLayer {
         if !self.swallow_up {
             self.unlock_input(cx);
         }
+        cx.a11y.retire_parts(self.widget_uid().0);
         self.redraw_menus(cx);
         self.set_open(cx, None);
         Some(owner)
@@ -1125,10 +1173,11 @@ impl FabMenuLayer {
         self.menu_bar = menu_bar;
         self.levels.clear();
         let room_w = self.window.size.x - WINDOW_MARGIN * 2.0;
-        self.levels.push(Level::new_in(owner, items, Placement::Root { anchor, place }, room_w));
+        self.levels.push(Level::new_in(owner, menu_hash(owner), items, Placement::Root { anchor, place }, room_w));
         self.position_level(0);
         self.last_pointer = None;
         self.lock_input(cx);
+        cx.a11y.retire_parts(self.widget_uid().0);
         self.redraw_menus(cx);
         self.set_open(cx, Some(owner));
     }
@@ -1144,7 +1193,7 @@ impl FabMenuLayer {
             return;
         }
         let room_w = self.window.size.x - WINDOW_MARGIN * 2.0;
-        let flyout = Level::new_in(parent.owner, item.submenu.clone(), Placement::Flyout { parent: level, row }, room_w);
+        let flyout = Level::new_in(parent.owner, parent.keys.child_path(row), item.submenu.clone(), Placement::Flyout { parent: level, row }, room_w);
         if let Some(tracking) = &mut self.press_open {
             if tracking.hovered.is_some_and(|(li, _)| li > level) {
                 tracking.hovered = None;
@@ -1288,19 +1337,22 @@ impl FabMenuLayer {
         let item = self.levels[level].items[row].clone();
         let mut items = vec![MenuItem::new(back_id(), &item.label)];
         items.extend(item.submenu);
-        let from = self.morph_to(cx, level, items, 1.0);
-        self.levels[level].trail.push((from, row));
+        let keys = &self.levels[level].keys;
+        let from_path = keys.path;
+        let path = keys.child_path(row);
+        let from = self.morph_to(cx, level, path, items, 1.0);
+        self.levels[level].trail.push((from, row, from_path));
     }
 
     /// Slide back to the tiles the shown group was picked from, that tile highlighted.
     fn back(&mut self, cx: &mut Cx, level: usize) {
-        let Some((items, row)) = self.levels[level].trail.pop() else { return };
-        self.morph_to(cx, level, items, -1.0);
+        let Some((items, row, path)) = self.levels[level].trail.pop() else { return };
+        self.morph_to(cx, level, path, items, -1.0);
         self.levels[level].hi = Some(row);
     }
 
     /// Show `items` in `level` in place of its tiles, sliding `dir`; returns the tiles it had.
-    fn morph_to(&mut self, cx: &mut Cx, level: usize, items: Vec<MenuItem>, dir: f64) -> Vec<MenuItem> {
+    fn morph_to(&mut self, cx: &mut Cx, level: usize, path: u64, items: Vec<MenuItem>, dir: f64) -> Vec<MenuItem> {
         self.cancel_pending();
         self.levels.truncate(level + 1);
         let room_w = self.window.size.x - WINDOW_MARGIN * 2.0;
@@ -1308,6 +1360,7 @@ impl FabMenuLayer {
         let from_size = lv.rect.size;
         let boxes = std::mem::take(&mut lv.row_boxes);
         let old = std::mem::replace(&mut lv.items, items);
+        lv.keys = MenuKeys::new(path, &lv.items);
         let n = lv.items.len();
         lv.regions = vec![RegionRows { region: MenuRegion::Main, rows: 0..n, tag_w: 0.0 }];
         lv.row_boxes = vec![Rect::default(); n];
@@ -1414,8 +1467,8 @@ impl FabMenuLayer {
 impl Widget for FabMenuLayer {
     /// Publish one node per title or menu item in each open level. O(rows and text).
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (li, level) in self.levels.iter().enumerate() {
-            let menu_key = ((li as u64) << 32) | 0xffff_ffff;
+        for level in &self.levels {
+            let menu_key = level.keys.container;
             out.push((menu_key, None, a11y_tree::Node {
                 role: a11y_tree::Role::Menu,
                 bounds: makepad_platform::a11y::semantic_rect(level.rect),
@@ -1424,9 +1477,7 @@ impl Widget for FabMenuLayer {
             }));
             let mut pos = 0;
             for (ri, item) in level.items.iter().enumerate() {
-                if item.separator {
-                    continue;
-                }
+                let Some(key) = level.keys.rows[ri] else { continue };
                 if item.heading {
                     let mut node = a11y_tree::Node {
                         role: a11y_tree::Role::Heading,
@@ -1434,7 +1485,7 @@ impl Widget for FabMenuLayer {
                         ..Default::default()
                     };
                     makepad_platform::a11y::set_string(&mut node.name, &item.label);
-                    out.push((((li as u64) << 32) | (ri as u64 + 1), Some(menu_key), node));
+                    out.push((key, Some(menu_key), node));
                     continue;
                 }
                 pos += 1;
@@ -1453,18 +1504,19 @@ impl Widget for FabMenuLayer {
                 node.states.set(a11y_tree::States::HAS_POPUP, !item.submenu.is_empty());
                 node.states.set(a11y_tree::States::SELECTED, level.hi == Some(ri));
                 node.states.set(a11y_tree::States::ACTIVE, item.current);
-                out.push((((li as u64) << 32) | (ri as u64 + 1), Some(menu_key), node));
+                out.push((key, Some(menu_key), node));
             }
         }
     }
 
-    /// Look up an accessible row in O(1), then reveal or activate it.
+    /// Look up an accessible row in O(open rows), then reveal or activate it.
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
         let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        let level = (key >> 32) as usize;
-        let Some(row) = (key as u32).checked_sub(1).map(|r| r as usize) else { return ActionResult::Unsupported };
-        let Some(item) = self.levels.get(level).and_then(|l| l.items.get(row)) else { return ActionResult::Unsupported };
+        let Some((level, row)) = self.levels.iter().enumerate().find_map(|(i, level)| {
+            level.keys.rows.iter().position(|&k| k == Some(key)).map(|row| (i, row))
+        }) else { return ActionResult::Unsupported };
+        let item = &self.levels[level].items[row];
         if !item.enabled || item.heading {
             return ActionResult::Disabled;
         }

@@ -2428,7 +2428,10 @@ impl ExplorerView {
                     .filter_map(|action| match action { LibraryAction::Arm(key) => Some(key.clone()), _ => None }).last();
                 let carried = armed.and_then(|key| library_template(cx, &key)).or_else(|| {
                     actions.iter().rev().find_map(|action| match action.downcast_ref::<StripAction>()? {
-                        StripAction::Rail(name) => self.rail(name),
+                        StripAction::Rail(name) => self.rail(name).or_else(|| {
+                            log!("Power rail: '{name}' is no longer a power or ground net of this sheet, nothing to place");
+                            None
+                        }),
                         StripAction::PowerFlag => power_flag_entry(cx)
                             .map(|entry| Carried::Part(Arc::new(template_of(entry)), "Power flag".into(), EntryKey { name: entry.name.clone(), lib: entry.lib.clone() })),
                         StripAction::PowerMenu { .. } | StripAction::DraftArchitecture | StripAction::DraftSchematic => None,

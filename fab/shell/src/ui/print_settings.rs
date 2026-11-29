@@ -10,7 +10,7 @@ use crate::api::{AppState, PartAction, PlatePart};
 use crate::params::{ParamAction, ParamValue, ParamView};
 use crate::print::PrintState;
 use crate::ui::parts::{active_part, selected_parts};
-use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, MenuItem, MenuPlace};
+use crate::ui::popover::{dropdown_clicked, menu_picked, open_after, open_menu, ui_actions, MenuItem, MenuPlace};
 use fab_plate::{checked_value, print_setting, setting_number, setting_on, PrintSetting, SettingGroup, SettingKind, SettingScope, PRINT_SETTINGS};
 use makepad_widgets_core::widget_tree::CxWidgetExt;
 use makepad_widgets_core::*;
@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const COPY_MENU: LiveId = live_id!(fab_slicer_copy);
+const COPY_TO_OTHERS: LiveId = LiveId(u64::MAX);
 
 /// Choices up to this many sit as tabs in the row; more open a menu.
 const TAB_CHOICES: usize = 4;
@@ -219,6 +220,78 @@ enum Editing {
     Box { object: String, part: usize },
 }
 
+/// A Copy settings row indexes the objects offered by this open of the menu.
+struct CopySettingsMenu {
+    plate: Option<String>,
+    demo: bool,
+    from: String,
+    targets: Vec<String>,
+}
+
+impl CopySettingsMenu {
+    fn build(state: &AppState, source: &PlatePart) -> (Self, Vec<MenuItem>) {
+        let mut items = vec![MenuItem::new(COPY_TO_OTHERS, "Every other object"), MenuItem::sep()];
+        let mut targets = Vec::new();
+        for part in state.plate.parts.iter().filter(|p| p.object != source.object) {
+            items.push(MenuItem::new(LiveId(targets.len() as u64), &part.name));
+            targets.push(part.object.clone());
+        }
+        (Self {
+            plate: state.plates.on_bed.clone(),
+            demo: state.plates.on_demo,
+            from: source.object.clone(),
+            targets,
+        }, items)
+    }
+
+    fn pick(&self, state: &AppState, source: Option<&PlatePart>, row: LiveId) -> Result<PartAction, String> {
+        if self.plate != state.plates.on_bed || self.demo != state.plates.on_demo
+            || source.map(|p| &p.object) != Some(&self.from)
+        {
+            return Err(format!("source '{}' is no longer selected on the original plate", self.from));
+        }
+        let to = if row == COPY_TO_OTHERS {
+            let others: Vec<_> = state.plate.parts.iter().filter(|p| p.object != self.from).map(|p| p.object.clone()).collect();
+            if others.is_empty() { return Err(format!("no other objects remain beside '{}'", self.from)); }
+            others
+        } else {
+            let target = usize::try_from(row.0).ok().and_then(|i| self.targets.get(i))
+                .ok_or_else(|| format!("unknown destination row {}", row.0))?;
+            if !state.plate.parts.iter().any(|p| &p.object == target) {
+                return Err(format!("destination '{target}' is no longer on the plate"));
+            }
+            vec![target.clone()]
+        };
+        Ok(PartAction::CopyPrintSettings { from: self.from.clone(), to })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_settings_pick_names_the_object() {
+        let part = |key: &str| PlatePart { object: key.into(), name: format!("Part {key}"), ..Default::default() };
+        let mut state = AppState::default();
+        state.plate.parts = ["A", "B", "C"].map(part).into();
+        let (menu, rows) = CopySettingsMenu::build(&state, &state.plate.parts[0]);
+        let row = |label| rows.iter().find(|row| row.label == label).expect("named destination was offered").id;
+        let expected = |to: &[&str]| PartAction::CopyPrintSettings { from: "A".into(), to: to.iter().map(|key| key.to_string()).collect() };
+
+        state.plate.parts.remove(1);
+        state.plate.parts.push(part("D"));
+        let source = state.plate.parts.first();
+        assert_eq!(menu.pick(&state, source, row("Part C")), Ok(expected(&["C"])), "C's row follows C to its new position");
+        assert!(menu.pick(&state, source, row("Part B")).is_err_and(|why| why.contains("'B'")), "the refusal sent to the log names the removed B");
+        assert_eq!(menu.pick(&state, source, row("Every other object")), Ok(expected(&["C", "D"])), "all others includes newly added D and excludes A");
+        assert!(menu.pick(&state, state.plate.parts.get(1), row("Part C")).is_err(), "changing the selected source refuses the copy");
+        assert!(menu.pick(&state, None, row("Every other object")).is_err(), "losing the source selection refuses even a bulk copy");
+        state.plates.on_bed = Some("another plate".into());
+        assert!(menu.pick(&state, state.plate.parts.first(), row("Part C")).is_err(), "matching object names on another plate cannot receive the copy");
+    }
+}
+
 /// Whether a print settings box's row is written in its statement (else it shows its part's).
 fn written(p: &ParamView) -> bool {
     p.site.as_ref().is_some_and(|s| !s.is_empty())
@@ -343,6 +416,8 @@ pub struct FabSlicerPanel {
     /// The selection the Global tab was chosen under: a new selection goes back to its object.
     #[rust]
     selection_seen: Vec<usize>,
+    #[rust]
+    copy_menu: Option<CopySettingsMenu>,
     /// A setting's field to scroll into view once it is drawn (an override's row picked).
     #[rust]
     reveal: Option<String>,
@@ -472,20 +547,24 @@ impl Widget for FabSlicerPanel {
                 Editing::Box { .. } => {}
             }
         }
-        if let Editing::Parts(parts) = &edit {
-            if let (Some(anchor), [one]) = (dropdown_clicked(actions, COPY_MENU), parts.as_slice()) {
-                let mut items = vec![MenuItem::new(LiveId(u64::MAX), "Every other object"), MenuItem::sep()];
-                items.extend(state.plate.parts.iter().enumerate().filter(|(i, _)| i != one).map(|(i, p)| MenuItem::new(LiveId(i as u64 + 1), &p.name)));
-                open_menu(cx, COPY_MENU, items, anchor, MenuPlace::Below);
+        let source = match &edit {
+            Editing::Parts(parts) if parts.len() == 1 => state.plate.parts.get(parts[0]),
+            _ => None,
+        };
+        if let Some(row) = menu_picked(actions, COPY_MENU) {
+            let pick = self.copy_menu.take().ok_or_else(|| format!("no open menu for destination row {}", row.0))
+                .and_then(|menu| menu.pick(state, source, row));
+            match pick {
+                Ok(action) => cx.action(action),
+                Err(reason) => { log!("Copy settings: {reason}"); }
             }
-            if let (Some(pick), [one]) = (menu_picked(actions, COPY_MENU), parts.as_slice()) {
-                let to: Vec<String> = state.plate.parts.iter().enumerate()
-                    .filter(|(i, _)| i != one && (pick == LiveId(u64::MAX) || pick == LiveId(*i as u64 + 1)))
-                    .map(|(_, p)| p.object.clone()).collect();
-                if let (Some(from), false) = (state.plate.parts.get(*one), to.is_empty()) {
-                    cx.action(PartAction::CopyPrintSettings { from: from.object.clone(), to });
-                }
-            }
+        } else if self.copy_menu.is_some() && open_after(ui_actions(actions), COPY_MENU) == Some(false) {
+            self.copy_menu = None;
+        }
+        if let (Some(anchor), Some(source)) = (dropdown_clicked(actions, COPY_MENU), source) {
+            let (menu, items) = CopySettingsMenu::build(state, source);
+            self.copy_menu = Some(menu);
+            open_menu(cx, COPY_MENU, items, anchor, MenuPlace::Below);
         }
     }
 

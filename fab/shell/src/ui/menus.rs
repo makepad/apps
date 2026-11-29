@@ -13,22 +13,13 @@ use crate::ui::popover::MenuItem;
 use crate::workspaces::{ListOp, PlatePair};
 use makepad_widgets_core::*;
 
-/// Recent-file rows carry their index in the id.
-const RECENT_BASE: u64 = 0x6269_6d78_0003_0000;
-fn recent_id(i: usize) -> LiveId {
-    LiveId(RECENT_BASE | i as u64)
-}
-fn recent_index(id: LiveId) -> Option<usize> {
-    (id.0 >= RECENT_BASE && id.0 < RECENT_BASE + 64).then(|| (id.0 - RECENT_BASE) as usize)
-}
+/// The high bits identify the flyout even after its card disappears.
+const CARD_MENU_MASK: u64 = 0xffff_0000_0000_0000;
+const RECENT_BASE: u64 = 0x7263_0000_0000_0000;
+const DEMO_BASE: u64 = 0x646d_0000_0000_0000;
 
-/// File > Examples rows carry their demo's index in the id.
-const DEMO_BASE: u64 = 0x6269_6d78_0005_0000;
-fn demo_id(i: usize) -> LiveId {
-    LiveId(DEMO_BASE | i as u64)
-}
-fn demo_index(id: LiveId) -> Option<usize> {
-    (id.0 >= DEMO_BASE && id.0 < DEMO_BASE + 0x1_0000).then(|| (id.0 - DEMO_BASE) as usize)
+fn card_id(menu: u64, key: &str) -> LiveId {
+    LiveId(menu | (LiveId::from_str(key).0 & !CARD_MENU_MASK))
 }
 
 
@@ -43,8 +34,8 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::new(live_id!(file_import), "Import…").key(&keymap::shortcut(Key::Import)),
     ];
     // The plates edited last; the plate list has them all with their pictures.
-    let rows: Vec<MenuItem> = state.plates.plates.iter().enumerate().take(10)
-        .map(|(i, p)| MenuItem::new(recent_id(i), &p.title()).note(&p.when))
+    let rows: Vec<MenuItem> = state.plates.plates.iter().take(10)
+        .map(|p| MenuItem::new(card_id(RECENT_BASE, &p.id), &p.title()).note(&p.when))
         .collect();
     items.push(MenuItem::new(live_id!(file_recent), "Open Recent").flyout(rows).enabled_if(!state.plates.plates.is_empty()));
     items.extend([
@@ -58,8 +49,8 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::new(live_id!(file_reslice), "Slice again from scratch").key(&keymap::shortcut(Key::Slice)),
         MenuItem::sep(),
         MenuItem::new(live_id!(file_examples), "Examples").flyout(
-            state.plates.demos.iter().enumerate().map(|(i, d)| {
-                let row = MenuItem::new(demo_id(i), &d.name);
+            state.plates.demos.iter().map(|d| {
+                let row = MenuItem::new(card_id(DEMO_BASE, &d.id), &d.name);
                 if d.id == "demo" { row.key(&keymap::shortcut(Key::Demo)) } else { row }
             }).collect(),
         ),
@@ -283,6 +274,38 @@ pub(crate) fn help_menu() -> Vec<MenuItem> {
     ]
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_and_example_picks_name_the_plate() {
+        let card = |id: &str, name: &str, demo| PlateCard {
+            id: id.into(), name: name.into(), demo, group: String::new(), modified: false,
+            printer: String::new(), when: String::new(), file: None, note: String::new(),
+            why: String::new(), picture: None,
+        };
+        let mut state = AppState::default();
+        state.plates.plates = vec![card("a", "Bracket", false), card("b", "Cover", false), card("c", "Clip", false)];
+        state.plates.demos = vec![card("a", "Hinge", true), card("b", "Motor", true), card("c", "Vase", true)];
+        let menu = file_menu(&state);
+        let row = |flyout, label| menu.iter().find(|item| item.id == flyout).expect("file flyout exists")
+            .submenu.iter().find(|row| row.label == label).expect("named card was offered").id;
+        let recent = |name| row(live_id!(file_recent), name);
+        let example = |name| row(live_id!(file_examples), name);
+
+        for cards in [&mut state.plates.plates, &mut state.plates.demos] {
+            cards.remove(1);
+            cards.reverse();
+        }
+        assert!(matches!(action_for(&state, recent("Bracket")), Some(ShellAction::OpenPlate(id)) if id == "a"), "Bracket's row follows the plate after a reorder");
+        assert!(matches!(action_for(&state, recent("Clip")), Some(ShellAction::OpenPlate(id)) if id == "c"), "Clip can still open from its former last row");
+        assert!(matches!(action_for(&state, recent("Cover")), Some(ShellAction::Notice { view: NoticeView::Plate, text }) if text.contains("Open Recent")), "a removed recent plate produces the Open Recent notice");
+        assert!(matches!(action_for(&state, example("Hinge")), Some(ShellAction::OpenDemo(id)) if id == "a"), "an example sharing a plate ID opens the named demo after a reorder");
+        assert!(matches!(action_for(&state, example("Motor")), Some(ShellAction::Notice { view: NoticeView::Plate, text }) if text.contains("Examples")), "a removed example produces the Examples notice");
+    }
+}
+
 fn current_path(state: &AppState) -> Option<std::path::PathBuf> {
     match &state.load {
         LoadStatus::Loaded { path: Some(p) } => Some(p.clone()),
@@ -296,11 +319,16 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
     if let Some((_, tool)) = measurement_tools().into_iter().find(|(key, _)| *key == id) {
         return Some(ShellAction::SetTool(tool));
     }
-    if let Some(i) = recent_index(id) {
-        return state.plates.plates.get(i).map(|p| ShellAction::OpenPlate(p.id.clone()));
-    }
-    if let Some(i) = demo_index(id) {
-        return state.plates.demos.get(i).map(|d| ShellAction::OpenDemo(d.id.clone()));
+    let menu = id.0 & CARD_MENU_MASK;
+    if menu == RECENT_BASE || menu == DEMO_BASE {
+        let (cards, name) = if menu == RECENT_BASE { (&state.plates.plates, "Open Recent") } else { (&state.plates.demos, "Examples") };
+        let mut matches = cards.iter().filter(|card| card_id(menu, &card.id) == id);
+        return Some(match (matches.next(), matches.next()) {
+            (Some(card), None) if menu == RECENT_BASE => ShellAction::OpenPlate(card.id.clone()),
+            (Some(card), None) => ShellAction::OpenDemo(card.id.clone()),
+            (None, _) => ShellAction::Notice { view: NoticeView::Plate, text: format!("{name}: that plate is no longer listed.") },
+            _ => ShellAction::Notice { view: NoticeView::Plate, text: format!("{name}: more than one plate matches that row.") },
+        });
     }
     if let Some(ws) = workspace_of(id) {
         return Some(ShellAction::SwitchWorkspace(ws));

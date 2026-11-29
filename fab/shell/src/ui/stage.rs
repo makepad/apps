@@ -1584,8 +1584,9 @@ pub const SETTINGS_HERE_TIP: &str = "Print settings here: drag across the picked
 /// the menu's words.
 const VOLUME_SHAPES: [(&str, &str); 4] = [("box", "Box"), ("sphere", "Sphere"), ("cylinder", "Cylinder"), ("capsule", "Capsule")];
 
-/// The menu's id of following the picked feature; the shapes' are their place in [`VOLUME_SHAPES`].
-const VOLUME_FOLLOWS: LiveId = LiveId(u64::MAX);
+// Low bits select a shape or Follows. The other bits identify the target named at open.
+const VOLUME_FOLLOWS: usize = VOLUME_SHAPES.len();
+const VOLUME_ROW_MASK: u64 = ((VOLUME_FOLLOWS + 1).next_power_of_two() - 1) as u64;
 
 /// The feature a new print settings volume goes on: the Features tree's row, or the view's second
 /// click on the model (`instance/solid`). A marked area is none, nor is the part's own body.
@@ -1596,30 +1597,69 @@ pub fn picked_feature(state: &AppState) -> Option<String> {
     })
 }
 
+struct VolumeMenuTarget {
+    object: Option<String>,
+    feature: Option<String>,
+    base: u64,
+}
+
+impl VolumeMenuTarget {
+    fn current(state: &AppState) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let object = active_part(state).map(|i| state.plate.parts[i].object.clone());
+        let feature = picked_feature(state);
+        let mut hash = DefaultHasher::new();
+        (&state.plates.on_bed, state.plates.on_demo, &object, &feature).hash(&mut hash);
+        Self { object, feature, base: hash.finish() & !VOLUME_ROW_MASK }
+    }
+
+    fn row(&self, shape: usize) -> LiveId {
+        LiveId(self.base | shape as u64)
+    }
+}
+
 /// "+ Settings volume": following the picked feature first, or shapes round it; with no feature, a
 /// box first over the picked part, as it always was.
 pub fn volume_menu(state: &AppState) -> Vec<MenuItem> {
     let shapes = VOLUME_SHAPES.iter().enumerate();
-    match picked_feature(state) {
+    let target = VolumeMenuTarget::current(state);
+    match &target.feature {
         Some(feature) => {
             let name = feature.split_once('/').map_or(feature.as_str(), |(_, n)| n);
-            let mut items = vec![MenuItem::new(VOLUME_FOLLOWS, &format!("Follows {name}")), MenuItem::sep()];
-            items.extend(shapes.map(|(i, (_, label))| MenuItem::new(LiveId(i as u64), &format!("{label} round {name}"))));
+            let mut items = vec![MenuItem::new(target.row(VOLUME_FOLLOWS), &format!("Follows {name}")), MenuItem::sep()];
+            items.extend(shapes.map(|(i, (_, label))| MenuItem::new(target.row(i), &format!("{label} round {name}"))));
             items
         }
-        None => shapes.map(|(i, (_, label))| MenuItem::new(LiveId(i as u64), label)).collect(),
+        None => shapes.map(|(i, (_, label))| MenuItem::new(target.row(i), label)).collect(),
     }
+}
+
+fn resolve_volume_pick(state: &AppState, pick: LiveId) -> Option<(VolumeMenuTarget, &'static str)> {
+    let target = VolumeMenuTarget::current(state);
+    if pick.0 & !VOLUME_ROW_MASK != target.base || (target.object.is_none() && target.feature.is_none()) {
+        return None;
+    }
+    if let Some(feature) = &target.feature {
+        // The selected name can outlast the tree row or the viewport feature box that supplied it.
+        let exists = match &state.source.selected {
+            Some(id) => state.source.feature(id).is_some(),
+            None => state.params.parts.iter().any(|part| part.object_box(feature).is_some()),
+        };
+        if !exists { return None; }
+    }
+    let shape = match (pick.0 & VOLUME_ROW_MASK) as usize {
+        VOLUME_FOLLOWS if target.feature.is_some() => "follows",
+        i => VOLUME_SHAPES.get(i)?.0,
+    };
+    Some((target, shape))
 }
 
 /// A shape picked from [`volume_menu`]: the volume, its panel to the front.
 pub fn volume_picked(cx: &mut Cx, state: &AppState, pick: LiveId) {
-    let feature = picked_feature(state);
-    let shape = if pick == VOLUME_FOLLOWS { "follows" } else { VOLUME_SHAPES.get(pick.0 as usize).map_or("box", |(name, _)| *name) };
-    let object = active_part(state).map(|i| state.plate.parts[i].object.clone());
-    if object.is_none() && feature.is_none() {
+    let Some((target, shape)) = resolve_volume_pick(state, pick) else {
         return cx.action(ShellAction::Notice { view: NoticeView::Plate, text: format!("Print settings: {SELECT_A_PART}, the volume goes on it") });
-    }
-    add_volume(cx, state, object, feature, shape);
+    };
+    add_volume(cx, state, target.object, target.feature, shape);
 }
 
 fn add_volume(cx: &mut Cx, state: &AppState, object: Option<String>, feature: Option<String>, shape: &'static str) {
@@ -2809,6 +2849,41 @@ impl Widget for FabStage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_pick_names_the_feature_and_part() {
+        use crate::ui::code::FeatureRow;
+        let mut state = AppState::default();
+        state.plate.parts = ["part/body", "other/body"].iter().enumerate().map(|(i, object)| PlatePart {
+            object: object.to_string(), element: Some(ElementId(i as u32)), ..Default::default()
+        }).collect();
+        state.scene_state.selection.active = Some(ElementId(0));
+        state.source.instance = "part".into();
+        state.source.features = ["Hole", "Slot"].map(|id| FeatureRow { id: id.into(), ..Default::default() }).into();
+        state.source.selected = Some("Hole".into());
+        let menu = volume_menu(&state);
+        let row = |label| menu.iter().find(|row| row.label == label).expect("named volume shape was offered").id;
+        let sphere = row("Sphere round Hole");
+        let follows = row("Follows Hole");
+        let (target, shape) = resolve_volume_pick(&state, sphere).expect("the original target still exists");
+        assert_eq!((target.object.as_deref(), target.feature.as_deref(), shape), (Some("part/body"), Some("part/Hole"), "sphere"), "the shape acts on its named feature and active part");
+        assert!(matches!(resolve_volume_pick(&state, follows), Some((_, "follows"))), "Follows remains distinct from the fixed shapes");
+
+        state.source.selected = Some("Slot".into());
+        assert!(resolve_volume_pick(&state, sphere).is_none(), "a stale shape cannot move to the newly selected feature");
+        state.source.selected = Some("Hole".into());
+        state.scene_state.selection.active = Some(ElementId(1));
+        assert!(resolve_volume_pick(&state, follows).is_none(), "keeping the same feature cannot move the volume to a different part");
+        state.scene_state.selection.active = Some(ElementId(0));
+        state.source.features.remove(0);
+        assert!(resolve_volume_pick(&state, sphere).is_none(), "a deleted feature refuses the pick even when its name is still selected");
+
+        state.source.selected = None;
+        let plain = volume_menu(&state).into_iter().find(|row| row.label == "Box").expect("the whole part offers a box").id;
+        assert!(matches!(resolve_volume_pick(&state, plain), Some((target, "box")) if target.feature.is_none() && target.object.as_deref() == Some("part/body")), "a plain shape acts on the part selected at open");
+        state.scene_state.selection.active = Some(ElementId(1));
+        assert!(resolve_volume_pick(&state, plain).is_none(), "a plain shape also refuses a changed part");
+    }
 
     #[test]
     fn part_sidebar_width_clamps_to_clear_slice_pad() {

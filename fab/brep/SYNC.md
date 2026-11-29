@@ -200,8 +200,8 @@ db12878e8b then moved the copy into this repository, beside Fab, and the sync re
 | 0013 `fast-trim-raise-counted-and-floored` | S4 counts each sampled modelling raise and each moved trimmed edge whose cover it skips. Small trims retain their proofs. Imports keep their upstream sampled tolerances. | Both trim shortcuts can kink fitted trims on a tangent torus with a tube radius of 49 zone tolerances. The per-step validity floor checks the result when any of the five gates fired. | no, this opt-in mode trades proofs for speed |
 
 The guard for 0008–0013 is `fast_gates_fire_and_exact_never_does`. S4 depends on upstream's
-`Kernel::with_sampled_trim_raise`. When upstream removes that method, retire 0013 and the
-model's call in the same sync.
+`Kernel::with_sampled_trim_raise`. Only an import enters this seam with `trim_raise` off.
+When upstream removes that method, retire 0013 and the model's call in the same sync.
 
 ## Rule table
 

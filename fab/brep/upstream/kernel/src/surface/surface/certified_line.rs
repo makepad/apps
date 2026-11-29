@@ -610,6 +610,10 @@ impl LineNet {
     ///
     /// Those of making a missing NURB.
     pub(crate) fn of(k: &Kernel, surface: &Surface) -> Result<Option<Self>> {
+        // (not upstream, makepad patch 0009) Fast modelling: nothing is proved here
+        if crate::makepad_fast::skips(k, crate::makepad_fast::Gate::LineCertification) {
+            return Ok(None);
+        }
         if surface.net_is_fitted() {
             return Ok(None);
         }
@@ -10697,3 +10701,4 @@ mod tests {
         assert!(held < MAX_KEPT_BYTES / 1024, "{held}");
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0009.

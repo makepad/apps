@@ -720,6 +720,69 @@ fn a_shell_never_builds_a_wall_the_part_has_no_room_for() {
     handle.join().unwrap().unwrap();
 }
 
+/// A 40 × 32 × 20 box with a 3 mm round, and the top faces to open.
+fn rounded_box_for_shell(
+    k: &mut makepad_csg_brep::kernel::Kernel,
+    top_only: bool,
+) -> Result<(Body, Vec<makepad_csg_brep::topology::FaceId>), BrepError> {
+    let mut b = ops::make_box(k, [40.0, 32.0, 20.0])?;
+    let edges = query::edges(k, &mut b)?.into_iter()
+        .filter(|e| !top_only || ((e.start[1] - e.end[1]).abs() < 1.0 && e.start[1] > 5.0))
+        .map(|e| e.id).collect::<Vec<_>>();
+    ops::fillet(k, &mut b, &edges, 3.0)?;
+    let top = query::faces(k, &mut b)?.into_iter()
+        .filter(|f| f.normal.is_some_and(|n| n[1] > 0.9)).map(|f| f.id).collect();
+    Ok((b, top))
+}
+
+#[test]
+fn fast_gates_fire_and_exact_never_does() {
+    use makepad_csg_brep::kernel::Kernel;
+    use makepad_csg_brep::makepad_fast::{hits, set_shortcuts, shortcuts, Shortcuts};
+
+    fn check_gates(k: &Kernel, mode: Shortcuts, part: &str, reached: [bool; 3]) {
+        let counts = hits(k);
+        let finished = k.work_counters.line_leaves_finished();
+        eprintln!("{part} {mode:?}: gate hits {counts:?}, line_leaves_finished {finished}");
+        let gates = ["S1 line certification", "S2 trim carry", "S3 seam reach"];
+        for ((gate, count), expected) in gates.into_iter().zip(counts).zip(reached) {
+            if mode == Shortcuts::EXACT {
+                assert_eq!(count, 0, "{part}: Exact must never skip {gate}");
+            } else if expected {
+                assert!(count > 0, "{part}: Fast must reach {gate}, line_leaves_finished {finished}");
+            }
+        }
+        if mode == Shortcuts::FAST {
+            assert_eq!(finished, 0, "{part}: S1 must leave no finished certified line leaves in Fast");
+        }
+    }
+
+    let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
+        guard::guarded(stack_size(), &CancelToken::new(), None, || {
+            for mode in [Shortcuts::FAST, Shortcuts::EXACT] {
+                let mut k = new_kernel();
+                assert_eq!(shortcuts(&k), Shortcuts::EXACT, "a new kernel must default to Exact");
+                set_shortcuts(&mut k, mode);
+                let (rounded, open) = rounded_box_for_shell(&mut k, false)?;
+                // Exact's shell matched the pre-patch digest once (the F1 report); a pinned digest
+                // would break with any upstream change to the shell, and zero hits prove Exact.
+                let _shell = ops::shell(&mut k, &rounded, 2.0, &open)?;
+                check_gates(&k, mode, "rounded-box shell", [true, true, false]);
+
+                let mut k = new_kernel();
+                set_shortcuts(&mut k, mode);
+                // The through-hole crosses the cylinder seam at both planar faces of the block.
+                let block = ops::make_box(&mut k, [4.0, 2.0, 4.0])?;
+                let cutter = ops::make_cylinder(&mut k, 1.0, 4.0)?;
+                ops::boolean(&mut k, ops::BoolMode::Difference, block, cutter)?;
+                check_gates(&k, mode, "cylinder seam cut", [true, true, true]);
+            }
+            Ok::<(), BrepError>(())
+        })
+    }).unwrap();
+    handle.join().unwrap().unwrap();
+}
+
 /// The most common enclosure: a box rounded on every edge, shelled open at the top. Where a round
 /// runs tangent onto the open face its inside ends short of the rim, and the shell closes it with a
 /// strip up to the rim (the kernel paired the two sides of that edge apart: status 1001). Its walls
@@ -731,26 +794,18 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
             let mut k = new_kernel();
-            // 40 x 32 x 20, +Y up: rounded r 3 on every edge, or on its four top edges only
-            let rounded = |k: &mut makepad_csg_brep::kernel::Kernel, top_only: bool| -> Result<(Body, Vec<makepad_csg_brep::topology::FaceId>), BrepError> {
-                let mut b = ops::make_box(k, [40.0, 32.0, 20.0])?;
-                let edges: Vec<_> = query::edges(k, &mut b)?.into_iter().filter(|e| !top_only || ((e.start[1] - e.end[1]).abs() < 1.0 && e.start[1] > 5.0)).map(|e| e.id).collect();
-                ops::fillet(k, &mut b, &edges, 3.0)?;
-                let top = query::faces(k, &mut b)?.iter().filter(|f| f.normal.is_some_and(|n| n[1] > 0.9)).map(|f| f.id).collect();
-                Ok((b, top))
-            };
             let fine = TessOptions { chord: 0.01, ..TessOptions::default() };
             let (off_body, off_mesh) = {
                 let mut off = new_kernel();
                 off.memoize_curve_caches = false;
-                let (b, open) = rounded(&mut off, false)?;
+                let (b, open) = rounded_box_for_shell(&mut off, false)?;
                 let mut shell = ops::shell(&mut off, &b, 2.0, &open)?;
                 let digest = body_digest(&shell)?;
                 query::measure(&off, &mut shell)?;
                 (digest, mesh_digest(&tessellate(&off, &mut shell, &fine)?.mesh))
             };
             k.memoize_curve_caches = true;
-            let (mut b, top) = rounded(&mut k, false)?;
+            let (mut b, top) = rounded_box_for_shell(&mut k, false)?;
             let mut s = ops::shell(&mut k, &b, 2.0, &top)?;
             assert_eq!(off_body, body_digest(&s)?, "curve memos changed the rounded shell body or trims");
             // a box of core a x b x c grown by a ball of r; the inside is the core grown by r - t,
@@ -770,7 +825,7 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             assert!(on_shell < 0.02 && (wall - 2.0).abs() < 0.02, "the inside of the round is the shell's surface ({on_shell:.3} off it), 2 mm from the outside ({wall:.3})");
             // the rim's taper passes, and only it: straight under the rim of a top round (1 mm under
             // it, a 2 mm wall) is the shape's own; beside the rim, about as near, is a crossing
-            let (r, open) = rounded(&mut k, true)?;
+            let (r, open) = rounded_box_for_shell(&mut k, true)?;
             let probe = |k: &mut makepad_csg_brep::kernel::Kernel, at: [f64; 3]| -> Result<Option<[f64; 3]>, BrepError> {
                 let mut dot = ops::make_box(k, [0.02; 3])?;
                 ops::place(k, &mut dot, at, [0.0; 3])?;

@@ -326,6 +326,10 @@ pub(crate) fn intersection_reach(
     s2: &Surface,
     tolerance: f64,
 ) -> Result<Option<f64>> {
+    // (not upstream, makepad patch 0011) Fast modelling: nothing is proved here
+    if crate::makepad_fast::skips(k, crate::makepad_fast::Gate::SeamReach) {
+        return Ok(None);
+    }
     let (a, b) = (interval.min(), interval.max());
     if !(tolerance > 0.0 && tolerance.is_finite() && a.is_finite() && b.is_finite() && a < b) {
         return Ok(None);
@@ -504,3 +508,4 @@ mod tests {
             .is_none());
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0011.

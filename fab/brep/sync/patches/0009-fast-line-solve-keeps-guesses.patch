@@ -1,0 +1,22 @@
+Solidsync-Patch: 0009 fast-line-solve-keeps-guesses
+Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Why: When Fast skips the line certificate, the existing line solver keeps its leaf guesses.
+Guard: fast_gates_fire_and_exact_never_does
+Upstreamable: no: this opt-in modelling mode trades proofs for speed.
+Files: src/surface/surface/certified_line.rs base=80982abd7283be7398f8223fd50136518b60bdec2a3ab7241c7f507336f4f1f1 result=7e7ad390d4a514729b3fe272cafc99075786b3abeabf6ac9a7188694e7736e92
+---
+diff --git a/src/surface/surface/certified_line.rs b/src/surface/surface/certified_line.rs
+index 11ae4ad..ca5531f 100644
+--- a/src/surface/surface/certified_line.rs
++++ b/src/surface/surface/certified_line.rs
+@@ -610,6 +610,10 @@ impl LineNet {
+     ///
+     /// Those of making a missing NURB.
+     pub(crate) fn of(k: &Kernel, surface: &Surface) -> Result<Option<Self>> {
++        // (not upstream, makepad patch 0009) Fast modelling: nothing is proved here
++        if crate::makepad_fast::skips(k, crate::makepad_fast::Gate::LineCertification) {
++            return Ok(None);
++        }
+         if surface.net_is_fitted() {
+             return Ok(None);
+         }

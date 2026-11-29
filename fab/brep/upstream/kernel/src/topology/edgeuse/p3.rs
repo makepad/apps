@@ -3432,6 +3432,10 @@ pub(crate) fn trim_same_parameter_deviation_bound(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
+    // (not upstream, makepad patch 0010) Fast modelling: nothing is proved here
+    if crate::makepad_fast::skips(k, crate::makepad_fast::Gate::TrimCarry) {
+        return Ok(None);
+    }
     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
         return Ok(None);
     };
@@ -5977,4 +5981,4 @@ mod tests {
         assert_eq!(fit_child.to_bits(), fit_exact.to_bits());
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006, patch 0010.

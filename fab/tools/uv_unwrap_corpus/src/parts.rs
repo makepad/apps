@@ -82,7 +82,7 @@ fn csg_parts(segments: u32, name: &str) -> Vec<Mesh> {
 }
 
 fn brep_part(chord: f64, name: &str) -> Option<Mesh> {
-    let mut kernel = ops::new_kernel();
+    let mut kernel = ops::new_kernel(ops::Modelling::Exact);
     let k = &mut kernel;
     let plate = ops::make_box(k, [40.0, 10.0, 24.0]).ok()?;
     let bore = ops::make_cylinder(k, 7.0, 30.0).ok()?;

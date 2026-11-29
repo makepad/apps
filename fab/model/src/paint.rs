@@ -785,7 +785,7 @@ pub(crate) fn sdf_of(g: &Graph, id: NodeId, form: Form) -> Result<SdfNode, Strin
         other if form == Form::Exact => return Err(format!("it is made by {}, which has no distance of its own", other.name())),
         other => {
             // the solid the op produces, as the part's own build makes it
-            let mut e = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine());
+            let mut e = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact));
             let mesh = e.mesh(g, id, None).map_err(|f| format!("its {} does not build: {}", other.name(), f.message))?;
             if mesh.triangles.is_empty() {
                 return Err(format!("its {} builds no solid", other.name()));

@@ -1,7 +1,7 @@
 //! Exact bodies for the solid graph, on a thread of their own.
 //!
 //! The kernel recurses deeply, so one long-lived worker with a big stack runs every job: the
-//! caller never does kernel work and can cancel. The worker keeps bodies by step key.
+//! caller never does kernel work and can cancel. The worker keeps bodies by step key and modelling mode.
 //! An identity placement shares its input's body and keeps its own face names.
 //! A drag's preview, its commit and a slice at print detail build a body once and each cut
 //! their own mesh at the requested chord. Each key caches its exact measure and entities.
@@ -22,7 +22,7 @@
 
 use crate::guard::{caught, guarded, stack_size, BrepError, CancelToken};
 use crate::names::{self, Names};
-use crate::ops::{self, Body};
+use crate::ops::{self, Body, Modelling};
 use crate::profile::Frame;
 use crate::query::{self, EdgeInfo, EdgeShape};
 use crate::step::{import_step, StepImport, StepMesh};
@@ -39,7 +39,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -64,6 +64,7 @@ const AT_CHORD: f64 = 0.05;
 const SPLIT_CHORD: f64 = 0.1;
 
 enum Want {
+    Body,
     Mesh(f64),
     Measure,
     Entities,
@@ -71,6 +72,7 @@ enum Want {
 }
 
 enum Answer {
+    Body(Box<Body>),
     StepBodies(Result<StepImport, BrepError>),
     StepMesh(StepMesh),
     Mesh(Arc<TriMesh>),
@@ -85,6 +87,7 @@ enum Request {
 }
 
 struct Job {
+    mode: Modelling,
     request: Request,
     cancel: CancelToken,
     /// The job the caller works for: the steps report on it.
@@ -94,9 +97,28 @@ struct Job {
     reply: Sender<Result<Answer, BrepFailure>>,
 }
 
-/// The process's one engine. The thread starts here, at the first body.
-pub fn engine() -> Arc<dyn BrepEngine> {
-    shared_engine().clone()
+/// A mode-bound handle to the process's one worker. Its thread starts at the first request.
+pub fn engine_for(mode: Modelling) -> Arc<dyn BrepEngine> {
+    shared_engine().for_mode(mode)
+}
+
+struct Moded {
+    engine: Arc<Engine>,
+    mode: Modelling,
+}
+
+/// Number of Fast steps the process's worker has retried with proofs on.
+pub fn fallbacks() -> u64 {
+    shared_engine().shared.fallbacks.load(Ordering::Relaxed)
+}
+
+/// An independent copy of the model worker's body for native B-rep queries.
+pub fn recipe_body(steps: Vec<BrepStep>, mode: Modelling) -> Result<Body, BrepFailure> {
+    let request = Request::Recipe(steps, Want::Body);
+    match shared_engine().request(mode, request, CancelToken::new(), None)? {
+        Answer::Body(body) => Ok(*body),
+        _ => Err(gone()),
+    }
 }
 
 fn shared_engine() -> &'static Arc<Engine> {
@@ -110,7 +132,7 @@ pub(crate) fn on_worker() -> bool {
 
 pub(crate) fn step_bodies(text: &str, cancel: &CancelToken) -> Result<StepImport, BrepError> {
     let request = Request::Step { text: Arc::from(text), tessellate: false };
-    let result = shared_engine().request(request, cancel.clone(), None);
+    let result = shared_engine().request(Modelling::Exact, request, cancel.clone(), None);
     cancel.check()?;
     match result {
         Ok(Answer::StepBodies(import)) => import,
@@ -122,17 +144,25 @@ pub(crate) fn step_bodies(text: &str, cancel: &CancelToken) -> Result<StepImport
 /// Called from the resolver's pool job. Import and tessellation run on the exact-model worker.
 pub fn step_mesh(text: Arc<str>, cancelled: &dyn Fn() -> bool) -> Result<StepMesh, BrepFailure> {
     let request = Request::Step { text, tessellate: true };
-    match shared_engine().request(request, CancelToken::new(), Some(cancelled))? {
+    match shared_engine().request(Modelling::Exact, request, CancelToken::new(), Some(cancelled))? {
         Answer::StepMesh(mesh) => Ok(mesh),
         _ => Err(gone()),
     }
 }
 
-/// See [`engine`]. Its worker ends with it.
+/// See [`engine_for`]. Its worker ends with it.
 #[derive(Default)]
 pub struct Engine {
     jobs: OnceLock<Mutex<Sender<Job>>>,
     shared: Arc<Shared>,
+}
+
+type BodyKey = (Key, Modelling);
+
+#[derive(Default)]
+struct Committed {
+    mode: Option<Modelling>,
+    keys: HashSet<BodyKey>,
 }
 
 /// What the worker and its callers both read.
@@ -140,31 +170,32 @@ pub struct Engine {
 struct Shared {
     /// The step keys of the bodies the worker keeps, with what each step's written selections
     /// took ([`BrepEngine::taken`]).
-    held: Mutex<HashMap<Key, Vec<BrepTaken>>>,
+    held: Mutex<HashMap<BodyKey, Vec<BrepTaken>>>,
     /// The bed's committed step keys. The worker takes a snapshot when it needs to evict.
-    committed: Mutex<Arc<HashSet<Key>>>,
+    committed: Mutex<Arc<Committed>>,
     /// What steps noted when built ([`BrepEngine::note`]), with when each was last built or asked
     /// for, and the clock of those: kept past the step's body, since a mesh made from it may
     /// still show.
-    notes: Mutex<(HashMap<Key, (StepNote, u64)>, u64)>,
+    notes: Mutex<(HashMap<BodyKey, (StepNote, u64)>, u64)>,
     /// Jobs of a class above Background sent and not started: a Background job running gives way
     /// while there are any. Counted once sent, so a job counted is in the channel or waiting; the
     /// worker may start one before it is counted (below zero meanwhile).
     ahead: AtomicIsize,
+    fallbacks: AtomicU64,
 }
 
 impl Shared {
-    fn committed(&self) -> MutexGuard<'_, Arc<HashSet<Key>>> {
+    fn committed(&self) -> MutexGuard<'_, Arc<Committed>> {
         self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The held keys: an insert or a removal leaves the set whole, whatever unwound meanwhile.
-    fn held(&self) -> MutexGuard<'_, HashMap<Key, Vec<BrepTaken>>> {
+    fn held(&self) -> MutexGuard<'_, HashMap<BodyKey, Vec<BrepTaken>>> {
         self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Step `key`'s note, as used now. O(1); O(KEEP_NOTES) when one goes out.
-    fn note(&self, key: Key, note: Option<StepNote>) -> Option<StepNote> {
+    fn note(&self, key: BodyKey, note: Option<StepNote>) -> Option<StepNote> {
         let mut guard = self.notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (notes, clock) = &mut *guard;
         *clock += 1;
@@ -185,11 +216,16 @@ impl Shared {
 }
 
 impl Engine {
+    /// Both modes of this engine use its worker and share the body budget.
+    pub fn for_mode(self: &Arc<Self>, mode: Modelling) -> Arc<dyn BrepEngine> {
+        Arc::new(Moded { engine: self.clone(), mode })
+    }
+
     fn send(&self, job: Job) -> Result<(), String> {
         let jobs = self.jobs.get_or_init(|| {
             let (tx, rx) = channel::<Job>();
             let shared = self.shared.clone();
-            let spawned = std::thread::Builder::new().name("brep".into()).stack_size(stack_size()).spawn(move || serve(rx, shared));
+            let spawned = std::thread::Builder::new().name("brep".into()).stack_size(stack_size()).spawn(move || serve(rx, &mut Worker::new(shared)));
             if let Err(e) = spawned {
                 eprintln!("[brep] the worker thread did not start: {e}");
             }
@@ -203,15 +239,11 @@ impl Engine {
         Ok(())
     }
 
-    fn ask(&self, steps: Vec<BrepStep>, want: Want, cancelled: Option<&dyn Fn() -> bool>) -> Result<Answer, BrepFailure> {
-        self.request(Request::Recipe(steps, want), CancelToken::new(), cancelled)
-    }
-
-    fn request(&self, request: Request, cancel: CancelToken, cancelled: Option<&dyn Fn() -> bool>) -> Result<Answer, BrepFailure> {
+    fn request(&self, mode: Modelling, request: Request, cancel: CancelToken, cancelled: Option<&dyn Fn() -> bool>) -> Result<Answer, BrepFailure> {
         let (reply, answer) = channel();
         if cancelled.is_some_and(|c| c()) { return Err(self::cancelled(None)); }
         let class = makepad_cpu_budget::thread_class().unwrap_or(makepad_cpu_budget::VISIBLE);
-        self.send(Job { request, cancel: cancel.clone(), job: makepad_jobs::current(), class, reply }).map_err(|message| BrepFailure { step: None, lost: None, message })?;
+        self.send(Job { mode, request, cancel: cancel.clone(), job: makepad_jobs::current(), class, reply }).map_err(|message| BrepFailure { step: None, lost: None, message })?;
         // Waiting is no work: the caller's token is the budget's until the answer is in.
         let _lent = Lent::new();
         loop {
@@ -249,7 +281,13 @@ impl Drop for Lent {
     }
 }
 
-impl BrepEngine for Engine {
+impl Moded {
+    fn ask(&self, steps: Vec<BrepStep>, want: Want, cancelled: Option<&dyn Fn() -> bool>) -> Result<Answer, BrepFailure> {
+        self.engine.request(self.mode, Request::Recipe(steps, want), CancelToken::new(), cancelled)
+    }
+}
+
+impl BrepEngine for Moded {
     fn mesh(&self, steps: Vec<BrepStep>, chord: f64, cancelled: Option<&dyn Fn() -> bool>) -> Result<Arc<TriMesh>, BrepFailure> {
         match self.ask(steps, Want::Mesh(chord), cancelled)? {
             Answer::Mesh(m) => Ok(m),
@@ -275,25 +313,25 @@ impl BrepEngine for Engine {
         }
     }
     fn built(&self, keys: &[Key]) -> bool {
-        let held = self.shared.held();
-        keys.iter().all(|k| held.contains_key(k))
+        let held = self.engine.shared.held();
+        keys.iter().all(|k| held.contains_key(&(*k, self.mode)))
     }
     fn keep(&self, keys: Vec<Key>) {
-        let mut next = Arc::new(keys.into_iter().collect());
-        std::mem::swap(&mut *self.shared.committed(), &mut next);
+        let keys = keys.into_iter().map(|key| (key, self.mode)).collect();
+        let mut next = Arc::new(Committed { mode: Some(self.mode), keys });
+        std::mem::swap(&mut *self.engine.shared.committed(), &mut next);
     }
     fn taken(&self, key: Key) -> Option<Vec<BrepTaken>> {
-        self.shared.held().get(&key).cloned()
+        self.engine.shared.held().get(&(key, self.mode)).cloned()
     }
     fn note(&self, key: Key) -> Option<StepNote> {
-        self.shared.note(key, None)
+        self.engine.shared.note((key, self.mode), None)
     }
 }
 
 /// The worker's loop: of the jobs waiting, the one of the highest class first (the budget's
 /// classes count down), the oldest of it.
-fn serve(jobs: Receiver<Job>, shared: Arc<Shared>) {
-    let mut w = Worker::new(shared.clone());
+fn serve(jobs: Receiver<Job>, w: &mut Worker) {
     let mut waiting: Vec<Job> = Vec::new();
     loop {
         if waiting.is_empty() {
@@ -306,7 +344,7 @@ fn serve(jobs: Receiver<Job>, shared: Arc<Shared>) {
         let Some(next) = (0..waiting.len()).min_by_key(|&i| waiting[i].class) else { continue };
         let job = waiting.remove(next);
         if job.class < makepad_cpu_budget::BACKGROUND {
-            shared.ahead.fetch_sub(1, Ordering::AcqRel);
+            w.shared.ahead.fetch_sub(1, Ordering::AcqRel);
         }
         match w.serve(&job) {
             Served::Answer(answer) => {
@@ -385,7 +423,7 @@ fn checkpoint() {
 
 /// The meshes the worker keeps, by body and chord: each with the face (as the body lists its
 /// faces) of every triangle, and when it was last used.
-type Meshes = HashMap<(Key, u64), (Arc<TriMesh>, Arc<Vec<u32>>, u64)>;
+type Meshes = HashMap<(BodyKey, u64), (Arc<TriMesh>, Arc<Vec<u32>>, u64)>;
 
 /// A step the worker keeps.
 struct Kept {
@@ -406,7 +444,7 @@ struct Worker {
     kernel: Kernel,
     /// Copies of inputs the step being built took: each its own key domain.
     serial: u64,
-    bodies: HashMap<Key, Kept>,
+    bodies: HashMap<BodyKey, Kept>,
     /// Distinct allocations in `bodies`. Only kept keys own references between steps.
     body_count: usize,
     meshes: Meshes,
@@ -484,7 +522,7 @@ fn entities_of(k: &Kernel, copy: &mut Body, body: &Body, names: Option<&Vec<Name
 /// What of body `key` is at `p`: the face of the nearest triangle of its meshes, and the sharp
 /// edge within `reach` nearest it (`edges`: its entities) with its tangent chain. A smooth edge
 /// shows no line, so the face is what is there.
-fn at(meshes: &Meshes, key: &Key, edges: &[BrepEntity], p: [f64; 3], reach: f64) -> BrepAt {
+fn at(meshes: &Meshes, key: &BodyKey, edges: &[BrepEntity], p: [f64; 3], reach: f64) -> BrepAt {
     let found = meshes.iter().filter(|((k, _), _)| k == key).filter_map(|(_, (mesh, faces, _))| query::nearest_face(mesh, faces, p)).filter(|(f, _)| *f != u32::MAX).min_by(|a, b| a.1.total_cmp(&b.1));
     let edge = edges.iter().filter(|e| !e.smooth).map(|e| (e.id, names::polyline_distance(&e.points, p))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(id, _)| id);
     let chain = match edge {
@@ -506,7 +544,7 @@ fn seed(key: &Key) -> u64 {
 
 impl Worker {
     fn new(shared: Arc<Shared>) -> Worker {
-        Worker { shared, failing: None, kernel: ops::new_kernel(), serial: 0, bodies: HashMap::new(), body_count: 0, meshes: HashMap::new(), clock: 0, input_names: None, taken: Vec::new(), note: None }
+        Worker { shared, failing: None, kernel: ops::new_kernel(Modelling::Exact), serial: 0, bodies: HashMap::new(), body_count: 0, meshes: HashMap::new(), clock: 0, input_names: None, taken: Vec::new(), note: None }
     }
 
     fn serve(&mut self, job: &Job) -> Served {
@@ -521,7 +559,7 @@ impl Worker {
         // it is whole, and the next step or read renews the kernel it left.
         let answer = makepad_jobs::with_current(job.job.clone(), || guarded(stack_size(), &cancel, Some(checkpoint), || {
             match &job.request {
-                Request::Recipe(steps, want) => self.run(steps, want, &cancel),
+                Request::Recipe(steps, want) => self.run(steps, want, &cancel, job.mode),
                 Request::Step { text, tessellate } => {
                     let import = import_step(text, &cancel);
                     if *tessellate { import?.mesh(&cancel).map(Answer::StepMesh) } else { Ok(Answer::StepBodies(import)) }
@@ -538,13 +576,14 @@ impl Worker {
         Served::Answer(answer.map_err(|e| BrepFailure { step: self.failing, lost: match &e { BrepError::Lost { index, .. } => Some(*index), _ => None }, message: e.to_string() }))
     }
 
-    fn run(&mut self, steps: &[BrepStep], want: &Want, cancel: &CancelToken) -> Result<Answer, BrepError> {
+    fn run(&mut self, steps: &[BrepStep], want: &Want, cancel: &CancelToken, mode: Modelling) -> Result<Answer, BrepError> {
         let Some(last) = steps.last() else { return Err(BrepError::Input("an empty recipe".into())) };
+        let last_key = (last.key, mode);
         // What is left to build, by kind: the job says "fillets 3/7".
         let job = if matches!(want, Want::Mesh(chord) if *chord < PRINT_DETAIL) { None } else { makepad_jobs::current() };
         let mut total = 0usize;
         let mut kinds: HashMap<&'static str, (u32, u32)> = HashMap::new();
-        for s in steps.iter().filter(|s| !self.bodies.contains_key(&s.key)) {
+        for s in steps.iter().filter(|s| !self.bodies.contains_key(&(s.key, mode))) {
             if let Some(kind) = op_kind(&s.op) {
                 kinds.entry(kind).or_default().1 += 1;
                 total += 1;
@@ -554,7 +593,7 @@ impl Worker {
         for step in steps {
             cancel.check()?;
             self.clock += 1;
-            if let Some(b) = self.bodies.get_mut(&step.key) {
+            if let Some(b) = self.bodies.get_mut(&(step.key, mode)) {
                 b.used = self.clock;
                 continue;
             }
@@ -568,28 +607,28 @@ impl Worker {
             self.failing = Some(step.key);
             // A selection that names faces reads its input's names, built first on their own kernel.
             self.input_names = match (names_by(&step.op), step.inputs.first()) {
-                (true, Some(input)) => Some(self.names_of(steps, input, cancel)?),
+                (true, Some(input)) => Some(self.names_of(steps, input, cancel, mode)?),
                 _ => None,
             };
             self.taken.clear();
             self.note = None;
-            let body = self.step(step)?;
+            let body = self.step_with_floor(step, mode)?;
             let distinct = Rc::strong_count(&body) == 1;
             self.input_names = None;
             cancel.check()?;
-            self.bodies.insert(step.key, Kept { body, used: self.clock, measure: None, entities: None, names: None });
+            self.bodies.insert((step.key, mode), Kept { body, used: self.clock, measure: None, entities: None, names: None });
             self.body_count += usize::from(distinct);
             if let Some(note) = self.note.take() {
-                self.shared.note(step.key, Some(note));
+                self.shared.note((step.key, mode), Some(note));
             }
-            self.shared.held().insert(step.key, std::mem::take(&mut self.taken));
+            self.shared.held().insert((step.key, mode), std::mem::take(&mut self.taken));
             self.failing = None;
         }
         // A tool reading the entities reads the faces' names too: built while every step's body
         // of the recipe is still kept. Names that cannot be worked out leave the listing without
         // them, not failed.
         let entity_names = match want {
-            Want::Entities | Want::At(..) if self.bodies.get(&last.key).is_some_and(|k| k.entities.is_none()) => match caught(|| self.names_of(steps, &last.key, cancel)) {
+            Want::Entities | Want::At(..) if self.bodies.get(&last_key).is_some_and(|k| k.entities.is_none()) => match caught(|| self.names_of(steps, &last.key, cancel, mode)) {
                 Ok(names) => Some(names),
                 Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
                 Err(e) => {
@@ -604,10 +643,10 @@ impl Worker {
             let mut warned = false;
             while self.body_count > KEEP_BODIES {
                 let oldest = self.bodies.iter()
-                    .filter(|(key, _)| *key != &last.key)
-                    .min_by_key(|(key, kept)| (committed.contains(*key), kept.used));
+                    .filter(|(key, _)| *key != &last_key)
+                    .min_by_key(|(key, kept)| (committed.keys.contains(*key), Some(key.1) == committed.mode, kept.used));
                 let Some((&key, kept)) = oldest else { break };
-                if !warned && committed.contains(&key) {
+                if !warned && committed.keys.contains(&key) {
                     eprintln!("[brep] the committed build and current answer exceed the {KEEP_BODIES}-body budget; evicting committed steps");
                     warned = true;
                 }
@@ -619,11 +658,12 @@ impl Worker {
             }
         }
         let Worker { kernel, bodies, meshes, clock, .. } = self;
-        let kept = bodies.get_mut(&last.key).ok_or_else(|| BrepError::Input("a recipe's body is gone".into()))?;
-        let meshed = |meshes: &Meshes| meshes.keys().any(|(k, _)| *k == last.key);
+        let kept = bodies.get_mut(&last_key).ok_or_else(|| BrepError::Input("a recipe's body is gone".into()))?;
+        let meshed = |meshes: &Meshes| meshes.keys().any(|(k, _)| *k == last_key);
         match want {
+            Want::Body => {}
             Want::Mesh(chord) => {
-                if let Some(m) = meshes.get_mut(&(last.key, chord.to_bits())) {
+                if let Some(m) = meshes.get_mut(&(last_key, chord.to_bits())) {
                     m.2 = *clock;
                     return Ok(Answer::Mesh(m.0.clone()));
                 }
@@ -640,18 +680,19 @@ impl Worker {
             }
             Want::At(p, reach) => {
                 if let (Some((edges, _)), true) = (&kept.entities, meshed(meshes)) {
-                    return Ok(Answer::At(at(meshes, &last.key, edges, *p, *reach)));
+                    return Ok(Answer::At(at(meshes, &last_key, edges, *p, *reach)));
                 }
             }
         }
         cancel.check()?;
         // A read of its own, like a step: what it works out reaches no other.
-        *kernel = ops::renewed(kernel, seed(&last.key));
-        let copy = &mut ops::copy_body(kernel, &kept.body, 1)?;
+        *kernel = ops::renewed(kernel, seed(&last.key), mode);
+        let mut owned = ops::copy_body(kernel, &kept.body, 1)?;
+        let copy = &mut owned;
         let k = &*kernel;
         let keep = |meshes: &mut Meshes, chord: f64, mesh: (Arc<TriMesh>, Arc<Vec<u32>>)| {
             cancel.check()?;
-            meshes.insert((last.key, chord.to_bits()), (mesh.0, mesh.1, *clock));
+            meshes.insert((last_key, chord.to_bits()), (mesh.0, mesh.1, *clock));
             while meshes.len() > KEEP_MESHES {
                 let oldest = meshes.iter().min_by_key(|(_, (_, _, used))| *used).map(|(k, _)| *k);
                 if let Some(k) = oldest {
@@ -661,6 +702,7 @@ impl Worker {
             Ok::<(), BrepError>(())
         };
         let answer = match want {
+            Want::Body => Answer::Body(Box::new(owned)),
             Want::Mesh(chord) => {
                 if let Some(job) = &job {
                     job.stage("meshing", None, None);
@@ -698,7 +740,7 @@ impl Worker {
                     keep(meshes, AT_CHORD, mesh)?;
                 }
                 let edges = kept.entities.as_ref().map(|e| &e.0[..]).unwrap_or_default();
-                Answer::At(at(meshes, &last.key, edges, *p, *reach))
+                Answer::At(at(meshes, &last_key, edges, *p, *reach))
             }
         };
         Ok(answer)
@@ -708,19 +750,19 @@ impl Worker {
     /// Built once and kept with the body, on a kernel of their own: never the one a step is
     /// being built in, whose input copies live there. Every body of the recipe is kept while it
     /// runs.
-    fn names_of(&mut self, steps: &[BrepStep], key: &Key, cancel: &CancelToken) -> Result<Arc<Vec<Names>>, BrepError> {
+    fn names_of(&mut self, steps: &[BrepStep], key: &Key, cancel: &CancelToken, mode: Modelling) -> Result<Arc<Vec<Names>>, BrepError> {
         cancel.check()?;
-        if let Some(n) = self.bodies.get(key).and_then(|k| k.names.clone()) {
+        if let Some(n) = self.bodies.get(&(*key, mode)).and_then(|k| k.names.clone()) {
             return Ok(n);
         }
         let step = steps.iter().find(|s| s.key == *key).ok_or_else(|| BrepError::Input("names: a step outside its recipe".into()))?;
-        let in_names: Vec<Arc<Vec<Names>>> = step.inputs.iter().map(|i| self.names_of(steps, i, cancel)).collect::<Result<_, _>>()?;
+        let in_names: Vec<Arc<Vec<Names>>> = step.inputs.iter().map(|i| self.names_of(steps, i, cancel, mode)).collect::<Result<_, _>>()?;
         cancel.check()?;
-        fn body<'a>(w: &'a Worker, key: &Key) -> Result<&'a Body, BrepError> {
-            w.bodies.get(key).map(|k| k.body.as_ref()).ok_or_else(|| BrepError::Input("names: a step's body is gone".into()))
-        }
-        let mut k = ops::renewed(&self.kernel, seed(key));
-        let mut out = ops::copy_body(&mut k, body(self, key)?, 1)?;
+        let body = |key: &Key| {
+            self.bodies.get(&(*key, mode)).map(|k| k.body.as_ref()).ok_or_else(|| BrepError::Input("names: a step's body is gone".into()))
+        };
+        let mut k = ops::renewed(&self.kernel, seed(key), mode);
+        let mut out = ops::copy_body(&mut k, body(key)?, 1)?;
         let names = match &step.op {
             BrepOp::Box { .. } | BrepOp::Sphere { .. } | BrepOp::Cylinder { .. } | BrepOp::Torus { .. } | BrepOp::Extrude { .. } | BrepOp::Revolve { .. } | BrepOp::Sweep { .. } | BrepOp::Loft { .. } => {
                 names::classify(&k, &mut out, *key, &step.op)?
@@ -746,7 +788,7 @@ impl Worker {
                 let mut inputs = Vec::new();
                 let mut lists: Vec<Vec<Names>> = Vec::new();
                 for (n, i) in step.inputs.iter().enumerate() {
-                    inputs.push(ops::copy_body(&mut k, body(self, i)?, 2 + n as u64)?);
+                    inputs.push(ops::copy_body(&mut k, body(i)?, 2 + n as u64)?);
                     lists.push((*in_names[n]).clone());
                 }
                 let picked: Vec<names::Picked>;
@@ -754,7 +796,7 @@ impl Worker {
                 match op {
                     // The image keeps the original's names: both sides answer them.
                     BrepOp::Mirror { plane, center, .. } => {
-                        let mut image = ops::copy_body(&mut k, body(self, &step.inputs[0])?, 2 + step.inputs.len() as u64)?;
+                        let mut image = ops::copy_body(&mut k, body(&step.inputs[0])?, 2 + step.inputs.len() as u64)?;
                         ops::mirrored(&mut k, &mut image, *center, mirror_normal(*plane))?;
                         inputs.push(image);
                         lists.push((*in_names[0]).clone());
@@ -791,7 +833,7 @@ impl Worker {
                     // The cut's faces lie on the slab's face on the plane: the slab's names, `cut`.
                     // A pin's faces, and a hole's, are the split's own and go unnamed.
                     BrepOp::Split { center, normal, pins, .. } => {
-                        let plan = split_plan(&mut k, body(self, &step.inputs[0])?, 2 + step.inputs.len() as u64, *center, *normal, pins)?;
+                        let plan = split_plan(&mut k, body(&step.inputs[0])?, 2 + step.inputs.len() as u64, *center, *normal, pins)?;
                         let slab = split_slab(&mut k, &plan)?;
                         let cut = Names::from([FaceName { origin: *key, role: Role::Named(Face::Cut) }]);
                         lists.push(vec![cut; names::faces_of(&slab)?.len()]);
@@ -804,34 +846,52 @@ impl Worker {
         };
         let names = Arc::new(names);
         cancel.check()?;
-        if let Some(kept) = self.bodies.get_mut(key) {
+        if let Some(kept) = self.bodies.get_mut(&(*key, mode)) {
             kept.names = Some(names.clone());
         }
         Ok(names)
     }
 
     /// A private copy of an input, in a key domain of its own within the step.
-    fn input(&mut self, key: &Key) -> Result<Body, BrepError> {
+    fn input(&mut self, k: &mut Kernel, key: &Key, mode: Modelling) -> Result<Body, BrepError> {
         self.serial += 1;
-        let kept = self.bodies.get(key).ok_or_else(|| BrepError::Input("a step's input is missing".into()))?;
-        ops::copy_body(&mut self.kernel, &kept.body, self.serial)
+        let kept = self.bodies.get(&(*key, mode)).ok_or_else(|| BrepError::Input("a step's input is missing".into()))?;
+        ops::copy_body(k, &kept.body, self.serial)
     }
 
-    fn step(&mut self, step: &BrepStep) -> Result<Rc<Body>, BrepError> {
+    /// Fast never refuses a step that proofs-on builds from the same inputs, and never returns a
+    /// body that fails the validity check: such a body is built again with proofs on.
+    fn step_with_floor(&mut self, step: &BrepStep, mode: Modelling) -> Result<Rc<Body>, BrepError> {
+        let name = op_name(&step.op);
         let body = if identity_place(&step.op) {
             match step.inputs.first() {
-                Some(key) => self.bodies.get(key)
+                Some(key) => self.bodies.get(&(*key, mode))
                     .map(|kept| Rc::clone(&kept.body))
                     .ok_or_else(|| BrepError::Input("a step's input is missing".into())),
                 None => Err(BrepError::Input("needs a body".into())),
             }
         } else {
             // A kernel of its own: what the step builds depends on its inputs alone.
-            self.kernel = ops::renewed(&self.kernel, seed(&step.key));
+            let seed = seed(&step.key);
             self.serial = 0;
-            self.build(step).map(Rc::new)
+            self.fast_or_exact(mode, name, |w| {
+                let mut k = ops::renewed(&w.kernel, seed, mode);
+                match mode {
+                    Modelling::Fast => {
+                        // S4 applies to the build. Check the result on its own proofs-on kernel.
+                        let body = k.with_sampled_trim_raise(|k| w.build(k, step, mode))?;
+                        let mut proof = ops::renewed(&w.kernel, seed, Modelling::Exact);
+                        ops::check_valid(&mut proof, &body, name)?;
+                        Ok(body)
+                    }
+                    Modelling::Exact => w.build(&mut k, step, mode),
+                }
+            }, |w| {
+                let mut k = ops::renewed(&w.kernel, seed, Modelling::Exact);
+                // The proof policy changes. Input bodies and names still belong to Fast.
+                w.build(&mut k, step, mode)
+            }).map(Rc::new)
         };
-        let name = op_name(&step.op);
         body.map_err(|e| match e {
             BrepError::Kernel(m) => BrepError::Kernel(format!("{name}: {m}")),
             BrepError::Input(m) => BrepError::Input(format!("{name}: {m}")),
@@ -840,32 +900,58 @@ impl Worker {
         })
     }
 
-    fn build(&mut self, step: &BrepStep) -> Result<Body, BrepError> {
-        let first = |w: &mut Worker| -> Result<Body, BrepError> {
+    fn fast_or_exact<T>(
+        &mut self,
+        mode: Modelling,
+        op: &str,
+        first: impl FnOnce(&mut Self) -> Result<T, BrepError>,
+        proofs: impl FnOnce(&mut Self) -> Result<T, BrepError>,
+    ) -> Result<T, BrepError> {
+        let why = match first(self) {
+            Err(BrepError::Kernel(why)) if mode == Modelling::Fast => why,
+            other => return other,
+        };
+        if let Some(token) = crate::guard::current_token() {
+            token.check("build")?;
+        }
+        self.serial = 0;
+        self.taken.clear();
+        self.note = None;
+        self.shared.fallbacks.fetch_add(1, Ordering::Relaxed);
+        let result = proofs(self);
+        match &result {
+            Ok(_) => eprintln!("[brep] {op}: Fast gave {why}; built with proofs on"),
+            Err(_) => eprintln!("[brep] {op}: failed in Fast and with proofs on"),
+        }
+        result
+    }
+
+    fn build(&mut self, k: &mut Kernel, step: &BrepStep, mode: Modelling) -> Result<Body, BrepError> {
+        let first = |w: &mut Worker, k: &mut Kernel| -> Result<Body, BrepError> {
             let key = step.inputs.first().ok_or_else(|| BrepError::Input("needs a body".into()))?;
-            w.input(key)
+            w.input(k, key, mode)
         };
         match &step.op {
-            BrepOp::Box { size } => ops::make_box(&mut self.kernel, *size),
-            BrepOp::Sphere { radius } => ops::make_sphere(&mut self.kernel, *radius),
-            BrepOp::Cylinder { radius, top_radius, height } if radius == top_radius => ops::make_cylinder(&mut self.kernel, *radius, *height),
-            BrepOp::Cylinder { radius, top_radius, height } => ops::make_cone(&mut self.kernel, *radius, *top_radius, *height),
-            BrepOp::Torus { radius, tube } => ops::make_torus(&mut self.kernel, *radius, *tube),
+            BrepOp::Box { size } => ops::make_box(k, *size),
+            BrepOp::Sphere { radius } => ops::make_sphere(k, *radius),
+            BrepOp::Cylinder { radius, top_radius, height } if radius == top_radius => ops::make_cylinder(k, *radius, *height),
+            BrepOp::Cylinder { radius, top_radius, height } => ops::make_cone(k, *radius, *top_radius, *height),
+            BrepOp::Torus { radius, tube } => ops::make_torus(k, *radius, *tube),
             BrepOp::Extrude { sketch, plane, height, both } => {
                 let (u, v, w) = plane_frame(*plane);
                 let start = if *both { -height * 0.5 } else { 0.0 };
                 let frame = Frame { origin: [w.x * start, w.y * start, w.z * start], u: [u.x, u.y, u.z], v: [v.x, v.y, v.z] };
-                let b = ops::extrude(&mut self.kernel, sketch, &frame, [w.x, w.y, w.z], *height)?;
+                let b = ops::extrude(k, sketch, &frame, [w.x, w.y, w.z], *height)?;
                 ops::check_solid(&b, "extrude")?;
                 Ok(b)
             }
             BrepOp::Revolve { sketch, angle } => {
-                let b = ops::revolve(&mut self.kernel, sketch, *angle)?;
+                let b = ops::revolve(k, sketch, *angle)?;
                 ops::check_solid(&b, "revolve")?;
                 Ok(b)
             }
             BrepOp::Sweep { sketch, path, scale } => {
-                let b = ops::sweep(&mut self.kernel, sketch, path, scale)?;
+                let b = ops::sweep(k, sketch, path, scale)?;
                 ops::check_solid(&b, "sweep")?;
                 Ok(b)
             }
@@ -875,101 +961,101 @@ impl Worker {
                     .iter()
                     .map(|s| (s.sketch.clone(), Frame { origin: [w.x * s.at, w.y * s.at, w.z * s.at], u: [u.x, u.y, u.z], v: [v.x, v.y, v.z] }))
                     .collect();
-                let b = ops::loft(&mut self.kernel, &list, 3.min(list.len() - 1).max(1))?;
+                let b = ops::loft(k, &list, 3.min(list.len() - 1).max(1))?;
                 ops::check_solid(&b, "loft")?;
                 Ok(b)
             }
-            BrepOp::Boolean { mode } => {
-                let mode = match mode {
+            BrepOp::Boolean { mode: boolean } => {
+                let boolean = match boolean {
                     BoolMode::Union => ops::BoolMode::Union,
                     BoolMode::Difference => ops::BoolMode::Difference,
                     BoolMode::Intersection => ops::BoolMode::Intersection,
                 };
-                let mut out = first(self)?;
+                let mut out = first(self, k)?;
                 for key in &step.inputs[1..] {
-                    let b = self.input(key)?;
-                    out = ops::boolean(&mut self.kernel, mode, out, b)?;
+                    let b = self.input(k, key, mode)?;
+                    out = ops::boolean(k, boolean, out, b)?;
                 }
                 Ok(out)
             }
             BrepOp::Fillet { radius, edges } => {
-                let mut b = first(self)?;
-                let picked = select_edges(&self.kernel, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), &mut self.taken)?;
-                ops::fillet(&mut self.kernel, &mut b, &picked, *radius)?;
+                let mut b = first(self, k)?;
+                let picked = select_edges(k, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), &mut self.taken)?;
+                ops::fillet(k, &mut b, &picked, *radius)?;
                 Ok(b)
             }
             BrepOp::Chamfer { size, edges } => {
-                let mut b = first(self)?;
-                let picked = select_edges(&self.kernel, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), &mut self.taken)?;
-                ops::chamfer(&mut self.kernel, &mut b, &picked, *size)?;
+                let mut b = first(self, k)?;
+                let picked = select_edges(k, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), &mut self.taken)?;
+                ops::chamfer(k, &mut b, &picked, *size)?;
                 Ok(b)
             }
             BrepOp::Shell { thickness, open } => {
-                let mut b = first(self)?;
-                let faces = open_faces(&self.kernel, &mut b, open, self.input_names.as_deref().map(|n| &n[..]), &mut self.taken)?;
-                ops::shell(&mut self.kernel, &b, *thickness, &faces)
+                let mut b = first(self, k)?;
+                let faces = open_faces(k, &mut b, open, self.input_names.as_deref().map(|n| &n[..]), &mut self.taken)?;
+                ops::shell(k, &b, *thickness, &faces)
             }
             BrepOp::Offset { distance } => {
-                let mut b = first(self)?;
-                ops::offset(&mut self.kernel, &mut b, *distance)
+                let mut b = first(self, k)?;
+                ops::offset(k, &mut b, *distance)
             }
             BrepOp::Pull { face, by } => {
-                let mut b = first(self)?;
-                let faces = select_faces(&self.kernel, &mut b, self.input_names.as_deref().map(Vec::as_slice), face, "pull", Some(&mut self.taken))?;
-                ops::pull(&mut self.kernel, b, &faces, *by)
+                let mut b = first(self, k)?;
+                let faces = select_faces(k, &mut b, self.input_names.as_deref().map(Vec::as_slice), face, "pull", Some(&mut self.taken))?;
+                ops::pull(k, b, &faces, *by)
             }
             BrepOp::Hole { kind, diameter, depth, at, dir, on } => {
-                let mut b = first(self)?;
-                let (points, dir) = hole_starts(&self.kernel, &mut b, self.input_names.as_deref().map(Vec::as_slice), on.as_ref(), at, *dir, Some(&mut self.taken))?;
-                ops::hole(&mut self.kernel, b, *kind, *diameter, *depth, &points, dir)
+                let mut b = first(self, k)?;
+                let (points, dir) = hole_starts(k, &mut b, self.input_names.as_deref().map(Vec::as_slice), on.as_ref(), at, *dir, Some(&mut self.taken))?;
+                ops::hole(k, b, *kind, *diameter, *depth, &points, dir)
             }
             BrepOp::Place { at, rotate, scale } => {
-                let mut b = first(self)?;
+                let mut b = first(self, k)?;
                 if *scale != [1.0; 3] {
-                    ops::scale(&mut self.kernel, &mut b, *scale)?;
+                    ops::scale(k, &mut b, *scale)?;
                 }
-                ops::place(&mut self.kernel, &mut b, *at, *rotate)?;
+                ops::place(k, &mut b, *at, *rotate)?;
                 Ok(b)
             }
             BrepOp::Mirror { plane, center, keep } => {
-                let mut image = first(self)?;
-                ops::mirrored(&mut self.kernel, &mut image, *center, mirror_normal(*plane))?;
+                let mut image = first(self, k)?;
+                ops::mirrored(k, &mut image, *center, mirror_normal(*plane))?;
                 if !*keep {
                     return Ok(image);
                 }
-                let original = first(self)?;
-                ops::boolean(&mut self.kernel, ops::BoolMode::Union, original, image)
+                let original = first(self, k)?;
+                ops::boolean(k, ops::BoolMode::Union, original, image)
             }
             BrepOp::Split { center, normal, piece, pins } => {
                 let key = step.inputs.first().ok_or_else(|| BrepError::Input("needs a body".into()))?;
                 self.serial += 1;
-                let input = &self.bodies.get(key).ok_or_else(|| BrepError::Input("a step's input is missing".into()))?.body;
-                let plan = split_plan(&mut self.kernel, input, self.serial, *center, *normal, pins)?;
+                let input = &self.bodies.get(&(*key, mode)).ok_or_else(|| BrepError::Input("a step's input is missing".into()))?.body;
+                let plan = split_plan(k, input, self.serial, *center, *normal, pins)?;
                 if *piece == SplitPiece::Pins && plan.spots.is_empty() {
                     return Err(BrepError::Input("no place on the cut has room for a pin: a smaller 'pin' radius fits a thinner cut".into()));
                 }
                 self.note = plan.no_room.map(StepNote::SplitWithoutPins);
                 let mut out = match piece {
                     SplitPiece::Below | SplitPiece::Above => {
-                        let b = first(self)?;
-                        let slab = split_slab(&mut self.kernel, &plan)?;
+                        let b = first(self, k)?;
+                        let slab = split_slab(k, &plan)?;
                         let mode = if *piece == SplitPiece::Below { ops::BoolMode::Difference } else { ops::BoolMode::Intersection };
-                        Some(ops::boolean(&mut self.kernel, mode, b, slab)?)
+                        Some(ops::boolean(k, mode, b, slab)?)
                     }
                     SplitPiece::Pins => None,
                 };
                 let (gain, lose) = plan.rods(*piece);
                 for rod in &gain {
-                    let r = split_rod(&mut self.kernel, rod)?;
+                    let r = split_rod(k, rod)?;
                     out = Some(match out {
-                        Some(o) => ops::boolean(&mut self.kernel, ops::BoolMode::Union, o, r)?,
+                        Some(o) => ops::boolean(k, ops::BoolMode::Union, o, r)?,
                         None => r,
                     });
                 }
                 let mut out = out.ok_or_else(|| BrepError::Input("a split's pins piece needs pins".into()))?;
                 for rod in &lose {
-                    let r = split_rod(&mut self.kernel, rod)?;
-                    out = ops::boolean(&mut self.kernel, ops::BoolMode::Difference, out, r)?;
+                    let r = split_rod(k, rod)?;
+                    out = ops::boolean(k, ops::BoolMode::Difference, out, r)?;
                 }
                 Ok(out)
             }
@@ -1275,4 +1361,91 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
         return Err(BrepError::Input(format!("no edge matches this selection ({} sharp edges on the body)", edges.len())));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_or_exact_retries_exact_once() {
+        let mut w = Worker::new(Arc::default());
+        let builds = Cell::new(0);
+        let first = |_: &mut Worker, error| {
+            builds.set(builds.get() + 1);
+            Err::<(), _>(error)
+        };
+        let kernel = || BrepError::Kernel("fast".into());
+        let input = BrepError::Input("bad dimension".into());
+        let ok = w.fast_or_exact(Modelling::Fast, "test", |w| first(w, kernel()), |_| {
+            builds.set(builds.get() + 1);
+            Ok(())
+        });
+        assert_eq!((ok, builds.replace(0)), (Ok(()), 2), "one retry succeeds");
+        let refused = w.fast_or_exact(Modelling::Fast, "test", |w| first(w, input.clone()), |_| panic!("retried Input"));
+        assert_eq!((refused, builds.replace(0)), (Err(input), 1), "input errors take one build");
+        let second = BrepError::Kernel("proofs".into());
+        let failed = w.fast_or_exact(Modelling::Fast, "test", |w| first(w, kernel()), |w| first(w, second.clone()));
+        assert_eq!((failed, builds.get()), (Err(second), 2), "two failures return the proofs-on error");
+        assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 2, "count both attempted retries");
+
+        // The real worker's fourth case: at 49 zone tolerances the sampled tangent cut kinks
+        // two fitted trims. Rebuilding that same cut with proofs on yields a valid body.
+        let s = 1.0 / 2048.0;
+        let (torus, tool, placed, cut) = ([141; 32], [142; 32], [143; 32], [144; 32]);
+        let steps = vec![
+            BrepStep { key: torus, op: BrepOp::Torus { radius: 3.0 * s, tube: s }, inputs: vec![] },
+            BrepStep { key: tool, op: BrepOp::Box { size: [2.0 * s, s, 4.0 * s] }, inputs: vec![] },
+            BrepStep { key: placed, op: BrepOp::Place { at: [2.0 * s, 0.5 * s, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![tool] },
+            BrepStep { key: cut, op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![torus, placed] },
+        ];
+        let before = fallbacks();
+        engine_for(Modelling::Fast).measure(steps.clone()).expect("worker measures the tangent cut");
+        let body = recipe_body(steps, Modelling::Fast).expect("read the rebuilt tangent cut");
+        assert_eq!(fallbacks() - before, 1, "the kinked cut takes exactly one retry");
+        ops::check_valid(&mut ops::new_kernel(Modelling::Exact), &body, "tangent cut")
+            .expect("the returned proofs-on cut has valid trims");
+    }
+
+    #[test]
+    fn engine_keeps_fast_and_exact_apart() {
+        use makepad_csg_brep::geom::attribute::ObjectKey;
+        use makepad_csg_brep::topology::brep_data_write::{write_brep_to_file, FromBrepEnv};
+        use makepad_csg_brep::topology::{database_io::FileType, loopuse::notify_ref};
+
+        let key = [11; 32];
+        let size = [3.0, 4.0, 5.0];
+        let steps = vec![BrepStep { key, op: BrepOp::Box { size }, inputs: vec![] }];
+        let engine = Arc::new(Engine::default());
+        let (tx, rx) = channel();
+        assert!(engine.jobs.set(Mutex::new(tx)).is_ok());
+        let shared = engine.shared.clone();
+        let worker = std::thread::Builder::new().stack_size(stack_size()).spawn(move || {
+            let mut w = Worker::new(shared);
+            serve(rx, &mut w);
+            assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 0, "mode-isolation builds needed no fallback");
+            let exact = &w.bodies[&(key, Modelling::Exact)].body;
+            assert!(!Rc::ptr_eq(exact, &w.bodies[&(key, Modelling::Fast)].body), "distinct builds of the same step");
+            let mut k = ops::renewed(&w.kernel, seed(&key), Modelling::Exact);
+            let fresh = ops::make_box(&mut k, size).unwrap();
+            let bytes = |b: &Body| {
+                let env = FromBrepEnv {
+                    attributes: b.attribute_store(), key_of: &notify_ref, records: &Default::default(),
+                    curve_key: &|_| ObjectKey(0), uv_curve_key: &|_| ObjectKey(0), surface_key: &|_| ObjectKey(0),
+                };
+                write_brep_to_file(&k, b, &env, FileType::Binary).unwrap()
+            };
+            assert!(bytes(exact) == bytes(&fresh), "Exact body has the same binary geometry and topology as a fresh Exact build");
+        }).unwrap();
+        let fast = engine.for_mode(Modelling::Fast);
+        let exact = engine.for_mode(Modelling::Exact);
+        let f = fast.mesh(steps.clone(), 0.05, None).unwrap();
+        assert!(fast.built(&[key]) && !exact.built(&[key]), "only Fast holds the step");
+        assert!(fast.taken(key).is_some() && exact.taken(key).is_none(), "selection reads are per mode");
+        let e = exact.mesh(steps, 0.05, None).unwrap();
+        assert!(exact.built(&[key]), "Exact built its own step");
+        assert!(!Arc::ptr_eq(&e, &f), "the meshes at the same chord belong to different builds");
+        drop((fast, exact, engine));
+        worker.join().unwrap();
+    }
 }

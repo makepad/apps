@@ -2073,14 +2073,14 @@ pub fn keep_exact_bodies(compiled: Option<&Compiled>) {
             }
         }
     }
-    makepad_csg_brep_model::engine().keep(keys.into_iter().collect());
+    makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact).keep(keys.into_iter().collect());
 }
 
 /// An exact part's slicer mesh at `chord` (mm), cut from the engine's body of the part when a
 /// slice asks.
 fn print_mesh(steps: Vec<makepad_csg_graph::BrepStep>, m: [[f64; 4]; 3], chord: f64) -> fab_plate::PrintMesh {
     fab_plate::PrintMesh(Arc::new(move || {
-        let tri = makepad_csg_brep_model::engine().mesh(steps.clone(), chord, None).map_err(|f| f.message)?;
+        let tri = makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact).mesh(steps.clone(), chord, None).map_err(|f| f.message)?;
         let at = |v: &makepad_csg_math::Vec3d, r: &[f64; 4]| r[0] * v.x + r[1] * v.y + r[2] * v.z + r[3];
         Ok(PartMesh {
             positions: tri.vertices.iter().map(|v| [at(v, &m[0]), at(v, &m[1]), at(v, &m[2])]).collect(),
@@ -2093,7 +2093,7 @@ const IDENTITY3: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0
 
 impl Evaluator {
     pub fn new(machine: Machine) -> Evaluator {
-        let graph = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine());
+        let graph = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact));
         Evaluator { memory_guard: None, machine, profile: Default::default(), materials: Default::default(), mapped: Default::default(), colour_mode: Default::default(), printer_linked: true, calibrated: Default::default(), draft: None, mesh_fields: false, picture: false, patterns_wait: true, evaluations: 0, gate: None, print_chord: default_print_chord(), rim: Rim::default(), view: View { chord: graph.brep_chord, meshes: false }, graph, last: None, last_parts: Vec::new(), generated: Default::default(), complete: false, evaluated: None }
     }
 

@@ -3002,7 +3002,7 @@ object(legs)
         let (_, edited) = m.edited(&[sc(Edit::Program { source: src(&resized) })]).expect("resizing leg1 compiles");
         let edited_right = box_keys(&edited, "leg2");
         assert_eq!(edited_right, right_keys, "resizing leg1 must preserve leg2's generator and placement keys");
-        assert!(makepad_csg_brep_model::engine().built(&edited_right), "leg2's generator and placement must already be built after the edit");
+        assert!(makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact).built(&edited_right), "leg2's generator and placement must already be built after the edit");
 
         let rounded = script.replace("object(legs)", "let round = m.brep.fillet(legs, 1mm, {edges: m.edge(leg2.top, leg2.front)})\nobject(round)");
         program(&mut m, &mut e, &format!("{case} fillet"), &rounded);

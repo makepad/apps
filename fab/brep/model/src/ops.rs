@@ -14,6 +14,7 @@ use makepad_csg_brep::geom::attribute::ObjectKey;
 use makepad_csg_brep::geom::axis2_placement::Axis2Placement;
 use makepad_csg_brep::geom::object::ObjectRef;
 use makepad_csg_brep::kernel::{Kernel, KernelOptions};
+use makepad_csg_brep::makepad_fast::{set_shortcuts, Shortcuts};
 use makepad_csg_brep::math::{Point3, Vec3};
 use makepad_csg_brep::nurbs::b_spline_curve::BSplineCurve;
 use makepad_csg_brep::nurbs::crv_fit::p1::ParamMethod;
@@ -40,10 +41,27 @@ pub enum BoolMode {
     Intersection,
 }
 
+/// The proof policy for a modelling step and its reads.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Modelling {
+    Fast,
+    Exact,
+}
+
+impl Modelling {
+    fn shortcuts(self) -> Shortcuts {
+        match self {
+            Self::Fast => Shortcuts::FAST,
+            Self::Exact => Shortcuts::EXACT,
+        }
+    }
+}
+
 /// A kernel configured with the fixes Fab uses at its pinned revision.
-pub fn new_kernel() -> Kernel {
+pub fn new_kernel(m: Modelling) -> Kernel {
     crate::stack::probe();
     let mut k = Kernel::new(&KernelOptions::default());
+    set_shortcuts(&mut k, m.shortcuts());
     k.cancel = crate::guard::current_token();
     k.fixes.closed_smooth_pole_tangent_limit = true;
     k.fixes.edgeuse_convexity_propagates_step_off_failure = true;
@@ -61,9 +79,10 @@ pub fn new_kernel() -> Kernel {
 /// Starts a private kernel for a step or a read: the same tolerances, memo setting and fixes,
 /// the current guarded call's token, its draws from `seed`. A body carries no marks, so the
 /// fresh context's mark counters need not go on from `previous`'s.
-pub(crate) fn renewed(previous: &Kernel, seed: u64) -> Kernel {
+pub(crate) fn renewed(previous: &Kernel, seed: u64, m: Modelling) -> Kernel {
     crate::stack::probe();
     let mut k = Kernel::new(&KernelOptions { tolerances: previous.tolerances, seed });
+    set_shortcuts(&mut k, m.shortcuts());
     k.cancel = crate::guard::current_token();
     k.memoize_curve_caches = previous.memoize_curve_caches;
     k.fixes = previous.fixes;
@@ -445,6 +464,18 @@ pub fn check_solid(b: &Body, op: &str) -> Result<(), BrepError> {
     }
     if !brep_is_manifold_solid(b)? {
         return Err(BrepError::Kernel(format!("{op}: the result is not a closed solid")));
+    }
+    Ok(())
+}
+
+/// Run the kernel's full validity check on a native copy, preserving the modelled body.
+pub fn check_valid(k: &mut Kernel, body: &Body, op: &'static str) -> Result<(), BrepError> {
+    use makepad_csg_brep::topology::brep::validation::{check_brep, CheckLevel};
+    crate::guard::check_entry(k, op)?;
+    let mut copy = p3::brep_copy(k, body)?;
+    let failures = check_brep(k, &mut copy, CheckLevel::Level2)?.lines();
+    if let Some(first) = failures.first() {
+        return Err(BrepError::Kernel(format!("Fast built an invalid body: {first} ({} failures)", failures.len())));
     }
     Ok(())
 }

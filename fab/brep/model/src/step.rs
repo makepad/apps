@@ -1,5 +1,5 @@
 //! Exact STEP geometry in file axes, with lengths and occurrence translations in millimetres.
-use crate::{guard, new_kernel, tessellate, Body, BrepError, CancelToken, TessOptions};
+use crate::{guard, new_kernel, tessellate, Body, BrepError, CancelToken, Modelling, TessOptions};
 use makepad_csg_brep::geom::step_matrix::IDENTITY;
 use makepad_csg_brep_convert::brep::to_kernel_body;
 use makepad_csg_brep_ops::step_assembly::placed_bodies;
@@ -46,7 +46,7 @@ pub fn import_step(text: &str, cancel: &CancelToken) -> Result<StepImport, BrepE
             placements.entry(entity).or_default().push(Placement { entity, ..occurrence });
         }
     }
-    let mut kernel = new_kernel();
+    let mut kernel = new_kernel(Modelling::Exact);
     let mut out = StepImport { bodies: Vec::new(), failures: decoded.failures };
     for solid in decoded.solids {
         cancel.check()?;
@@ -75,7 +75,7 @@ pub fn import_step(text: &str, cancel: &CancelToken) -> Result<StepImport, BrepE
 impl StepImport {
     pub(crate) fn mesh(mut self, cancel: &CancelToken) -> Result<StepMesh, BrepError> {
         let options = TessOptions { chord: PRINT_CHORD, ..TessOptions::default() };
-        let kernel = new_kernel();
+        let kernel = new_kernel(Modelling::Exact);
         let mut mesh = TriMesh::new();
         // import_step groups the occurrences of one entity. Cut its triangles only once.
         for group in self.bodies.chunk_by_mut(|a, b| a.1.entity == b.1.entity) {

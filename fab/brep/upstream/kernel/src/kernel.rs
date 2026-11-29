@@ -267,6 +267,7 @@ pub struct WorkCounters {
     contact_stretch_certifications: Cell<u64>,
     uv_trim_builds: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
+    read_only_face_point_classes: Cell<u64>,
     split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
@@ -650,6 +651,12 @@ impl WorkCounters {
         self.trim_deviation_bounds.get()
     }
 
+    /// Face point classifications the read-only adapter passes to the prepared B-rep.
+    #[must_use]
+    pub fn read_only_face_point_classes(&self) -> u64 {
+        self.read_only_face_point_classes.get()
+    }
+
     /// Points a boolean's imprint classifies on the two faces a face was just split into,
     /// to tell which of them a definition still to be imprinted lies on
     /// (`ProtoTopologyManager::update_faces`): one for each classification past the faces'
@@ -810,6 +817,7 @@ impl WorkCounters {
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
         self.trim_deviation_bounds.set(0);
+        self.read_only_face_point_classes.set(0);
         self.split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
@@ -887,6 +895,12 @@ impl WorkCounters {
     pub(crate) fn add_trim_deviation_bound(&self) {
         self.trim_deviation_bounds
             .set(self.trim_deviation_bounds.get().saturating_add(1));
+    }
+
+    /// Counts one call to the prepared face point classification from the read-only adapter.
+    pub(crate) fn add_read_only_face_point_class(&self) {
+        self.read_only_face_point_classes
+            .set(self.read_only_face_point_classes.get().saturating_add(1));
     }
 
     /// Counts one point classified on the two faces a face was split into.
@@ -1987,9 +2001,10 @@ mod tests {
                 w.merge_record_visits(),
                 w.infinite_region_searches(),
                 w.curved_edge_runs(),
+                w.read_only_face_point_classes(),
             )
         };
-        assert_eq!(counts(w), (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        assert_eq!(counts(w), (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
         w.add_face_pair();
         w.add_face_pair();
         w.add_loop_classified();
@@ -2005,11 +2020,13 @@ mod tests {
         w.add_infinite_region_search();
         w.add_infinite_region_search();
         w.add_curved_edge_run();
-        assert_eq!(counts(w), (2, 1, 1, 1, 3, 1, 1, 1, 3, 2, 1));
+        w.add_read_only_face_point_class();
+        w.add_read_only_face_point_class();
+        assert_eq!(counts(w), (2, 1, 1, 1, 3, 1, 1, 1, 3, 2, 1, 2));
         // each kernel counts its own work
         assert_eq!(Kernel::default().work_counters.face_pairs(), 0);
         w.reset();
-        assert_eq!(counts(w), (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        assert_eq!(counts(w), (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
     }
 
     #[test]
@@ -2064,4 +2081,4 @@ mod tests {
         assert_ne!(Kernel::default().seeded_rng().next_u64(), drawn[0]);
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0001, patch 0006, patch 0008.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0001, patch 0006, patch 0008, patch 0015.

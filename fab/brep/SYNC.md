@@ -207,6 +207,11 @@ omits the node cap, and fails tessellation with the face ID if its loop still ca
 | 0014 `line-solve-seam-memo` | `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs. | Rounded-box corner patches repeatedly test the same points. The rounded-shell guard compares body, trim and mesh digests with memos off and on. After a refresh of 0014, run the rounded shell once with `set_verify(true)` and compare all three digests with the guard before landing. | yes, a per-solve memo of a pure predicate, disabled when `memoize_curve_caches` is off |
 | 0015 `read-only-face-point-class` | The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim. | WR-647 reaches this path while shelling a box cut by a three-circle loft. The guard is `a_box_less_a_three_circle_loft_shells_open_at_its_floor`. | yes, the read-only twin uses upstream’s prepared classification, and the diff through `ac5d71cb` leaves these lines untouched |
 
+A patch's guard proves the patched code runs. Where a passing build does not prove that, the
+patch carries a work counter and the guard asserts it is above zero. When that assert fails
+after a sync, the test is not edited to pass: either a part that reaches the site replaces the
+fixture, or upstream filled the gap and the patch retires.
+
 The guard for 0008–0012 is `fast_gates_fire_and_exact_never_does`. It covers S1, S2, S3 and S5.
 
 ### Known upstream failures at the pin

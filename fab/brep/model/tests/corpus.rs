@@ -1547,13 +1547,14 @@ fn a_shell_holds_the_volume_of_its_wall() {
 /// The full part's three-circle loft at 1/16 scale, with the box widened for a 1 mm wall.
 /// This reproduces the full part's trace in both modes: four calls at `point_lies_on`
 /// on face 6 of operand 0, with its trim cache Stored (Edge, Vertex, Edge, Vertex).
+/// The guard asserts that Exact reaches patch 0015's read-only face point classification.
 #[test]
 fn a_box_less_a_three_circle_loft_shells_open_at_its_floor() {
     use makepad_csg_brep_model::profile::Frame;
 
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            let build = |mode| -> Result<Body, BrepError> {
+            let build = |mode| -> Result<(Body, u64), BrepError> {
                 let mut k = new_kernel(mode);
                 let mut block = ops::make_box(&mut k, [9.40625, 3.125, 7.0])?;
                 ops::place(&mut k, &mut block, [1.484375, 1.5625, 0.28125], [0.0; 3])?;
@@ -1566,10 +1567,12 @@ fn a_box_less_a_three_circle_loft_shells_open_at_its_floor() {
                 let floor: Vec<_> = query::faces(&k, &mut cut)?.into_iter()
                     .filter(|f| f.normal.is_some_and(|n| n[1] < -0.99)).map(|f| f.id).collect();
                 assert_eq!(floor.len(), 1, "{mode:?}: one bottom face to open");
-                ops::shell(&mut k, &cut, 1.0, &floor)
+                let body = ops::shell(&mut k, &cut, 1.0, &floor)?;
+                Ok((body, k.work_counters.read_only_face_point_classes()))
             };
-            let exact = build(Modelling::Exact)?;
-            let fast = build(Modelling::Fast)?;
+            let (exact, exact_hits) = build(Modelling::Exact)?;
+            assert!(exact_hits > 0, "the Exact build no longer reaches the read-only face point classification, so patch 0015 has no guard: find a part that reaches it, or retire the patch if upstream filled the gap (SYNC.md)");
+            let (fast, fast_hits) = build(Modelling::Fast)?;
             ops::check_solid(&exact, "Exact tunnel shell")?;
             if let Err(failure) = ops::check_valid(&mut new_kernel(Modelling::Exact), &exact, "Exact tunnel shell") {
                 let fast_check = ops::check_valid(&mut new_kernel(Modelling::Exact), &fast, "Fast tunnel shell");
@@ -1578,7 +1581,7 @@ fn a_box_less_a_three_circle_loft_shells_open_at_its_floor() {
             let shells: usize = exact.regions().iter().filter(|(_, r)| r.is_void() == 0).map(|(_, r)| r.shells.len()).sum();
             assert_eq!(shells, 1, "one closed shell bounds the material");
             assert_eq!([exact.face_list().len(), exact.edge_list().len(), exact.vertex_list().len()], [13, 33, 22],
-                "faces, edges and vertices of the open-floor tunnel shell");
+                "faces, edges and vertices of the open-floor tunnel shell (read-only face point classifications: Exact {exact_hits}, Fast {fast_hits})");
             // The comparison checks Fast at Level 2 and measures the Exact reference volume.
             let reference = fast_matches_exact("three-circle tunnel shell", &exact, &fast, 0.05)?;
             let volume = 146.9903;

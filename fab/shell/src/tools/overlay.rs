@@ -209,6 +209,7 @@ const TICK_PX: f64 = 22.0;
 
 /// The ring as drawn, retained for semantic queries between frames.
 struct DrawnMenu {
+    opening: Option<u64>,
     bounds: Rect,
     layout: Arc<picks::MenuLayout>,
     items: Vec<picks::MenuItem>,
@@ -417,6 +418,11 @@ impl FabToolOverlay {
         }
     }
 
+    fn shape_handles(&self, cx: &Cx) -> WidgetRef {
+        let tree = cx.widget_tree();
+        tree.parent_of(self.uid).map(|parent| tree.find_within(parent, ids!(shape_handles))).unwrap_or_default()
+    }
+
     fn draw_menu(&mut self, cx: &mut Cx2d, menu: &picks::MarkingMenu, view: Rect, halo: Vec4f) {
         let dark = vec4(0.06, 0.06, 0.07, 0.95);
         let white = vec4(1.0, 1.0, 1.0, 1.0);
@@ -441,10 +447,12 @@ impl FabToolOverlay {
             }
         }
         self.draw_panel.color = previous_panel;
-        if self.menu_shown.as_ref().is_none_or(|shown| !Arc::ptr_eq(&shown.layout, &menu.layout)) {
+        if self.menu_shown.as_ref().is_none_or(|shown| shown.opening.is_none() || !Arc::ptr_eq(&shown.layout, &menu.layout)) {
             let hub = Rect { pos: menu.at, size: DVec2::default() }.add_margin(DVec2::all(picks::HUB_RADIUS));
             let bounds = menu.layout.pills.iter().fold(hub, |bounds, (_, rect, _)| bounds.hull(*rect));
-            self.menu_shown = Some(DrawnMenu { bounds, layout: menu.layout.clone(), items: menu.items.clone() });
+            let opening = self.shape_handles(cx).borrow::<super::handles::FabShapeHandles>()
+                .filter(|handles| handles.pane == self.pane).and_then(|handles| handles.opening());
+            self.menu_shown = Some(DrawnMenu { opening, bounds, layout: menu.layout.clone(), items: menu.items.clone() });
         }
     }
 
@@ -1128,11 +1136,45 @@ impl Widget for FabToolOverlay {
                     pos_in_set: i as u32 + 1, ..Default::default()
                 };
                 node.states.set(a11y_tree::States::DISABLED, item.disabled);
+                if !item.disabled { node.actions = a11y_tree::Actions::PRESS; }
                 makepad_platform::a11y::set_string(&mut node.name, &item.label);
                 makepad_platform::a11y::set_string(&mut node.description, &item.words);
                 out.push((MENU + 1 + *slot as u64, Some(MENU), node));
             }
         }
+    }
+
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions};
+        if request.node == a11y_tree::NodeId::widget(self.uid.0) || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE) {
+            return ActionResult::Unhandled;
+        }
+        if request.action != Actions::PRESS { return ActionResult::Unsupported; }
+        let key = cx.a11y.action_part_key(request.node);
+        if matches!(key, Some(1..=3)) { return ActionResult::Unsupported; }
+        let slot = key.and_then(|k| u8::try_from(k.checked_sub(4)?).ok());
+        if let (Some(slot), Some(shown), Some(state)) = (slot, &self.menu_shown, scope.data.get_mut::<AppState>()) {
+            let drawn = shown.items.iter().find(|item| item.slot == slot);
+            let current = state.picks.menu.as_ref().filter(|m| m.pane == self.pane && picks::active(state))
+                .and_then(|m| m.items.iter().find(|item| item.slot == slot));
+            if let Some((drawn, current)) = drawn.zip(current).filter(|(a, b)| a.command == b.command && a.label == b.label) {
+                let sibling = self.shape_handles(cx);
+                if let Some(mut handles) = sibling.borrow_mut::<super::handles::FabShapeHandles>() {
+                    if handles.pane == self.pane && shown.opening.is_some() && shown.opening == handles.opening() {
+                        if drawn.disabled || current.disabled { return ActionResult::Disabled; }
+                        // The pill's label is the opening's snapshot: a press keyed to it never runs a
+                        // Repeat binding that changed since (the pointer release keeps its live lookup).
+                        if slot == 0 && !handles.repeat_unchanged(state) {
+                            log!("FabToolOverlay: the marking menu's Repeat binding changed since it was drawn");
+                            return ActionResult::Unsupported;
+                        }
+                        return handles.activate_menu_slot(cx, state, slot);
+                    }
+                };
+            }
+        }
+        log!("FabToolOverlay: no current marking menu slot for {:?}", request.node);
+        ActionResult::Unsupported
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -1340,5 +1382,88 @@ fn force_key_ends(field: ForceField, top: f64, peak: f64) -> (String, String) {
         ForceField::Safety => ("safety factor 4+".to_string(), "1 (fails)".to_string()),
         ForceField::Principal => (format!("-{top:.3}{} {unit}", if past { "+" } else { "" }), right),
         ForceField::VonMises | ForceField::Displacement => (format!("0.000 {unit}"), right),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::handles::FabShapeHandles;
+    use crate::ui::shell::tests::PartTest;
+    use a11y_tree::{ActionArg, ActionRequest, ActionResult, Actions as A};
+
+    #[test]
+    fn marking_menu_press_runs_only_the_drawn_slot() {
+        let mut test = PartTest::new(|vm| {
+            crate::tools::handles::script_mod(vm);
+            super::script_mod(vm);
+            let value = vm.eval(script! { use mod.prelude.fab.* use mod.widgets.* View{ flow: Overlay
+                tool_overlay := FabToolOverlay{} shape_handles := FabShapeHandles{}
+            } });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut state = test.state.borrow_mut();
+            state.ui.enter(Workspace::Design);
+            state.ui.gizmo = GizmoMode::Shape;
+            state.plate.preview = true;
+            state.picks.list = Arc::new(vec![picks::PickView { id: "edge".into(), kind: "edge".into(), label: "Edge".into(),
+                object: "body".into(), at: None, bounds: None, outline: Arc::default(), tint: Vec::new() }]);
+            state.picks.repeat = Some(picks::Repeat { command: "round".into(), value: 2., words: "Round 2 mm".into() });
+        }
+        test.draw();
+        let overlay = test.root.widget(&test.cx, ids!(tool_overlay));
+        let handles = test.root.widget(&test.cx, ids!(shape_handles));
+        let open = |t: &mut PartTest| {
+            let view = overlay.area().rect(&t.cx);
+            let mut state = t.state.borrow_mut();
+            handles.borrow_mut::<FabShapeHandles>().unwrap().open_menu_at(&mut t.cx, &mut state, overlay.area(), view.center(), view.center());
+            let ring = state.picks.menu.as_mut().expect("one edge opens its ring");
+            ring.items.iter_mut().find(|it| it.command == "chamfer").unwrap().disabled = true;
+            ring.hot = Some(4);
+        };
+        open(&mut test);
+        test.draw();
+        let opening = handles.borrow::<FabShapeHandles>().unwrap().opening().expect("the drawn ring holds the viewport lock");
+        assert_eq!(overlay.borrow::<FabToolOverlay>().unwrap().menu_shown.as_ref().and_then(|menu| menu.opening), Some(opening),
+            "the overlay records the same-pane opening that owns its lock");
+        let menu = test.named("Marking menu").id;
+        let round = test.named("Round").id;
+        let repeat = test.named("Repeat Round 2 mm").id;
+        let disabled = test.named("Chamfer").id;
+        for n in test.tree.children(menu) {
+            assert_eq!(n.actions, if n.id == disabled { A::empty() } else { A::PRESS }, "only enabled pills offer PRESS: {}", n.name);
+        }
+        for node in [menu, test.named("Plate preview").id] {
+            assert!(test.tree.node(node).unwrap().actions.is_empty(), "descriptive overlay parts advertise no actions");
+            for verb in [A::PRESS, A::SELECT, A::TOGGLE] {
+                assert_eq!(test.act(node, verb).0, ActionResult::Unsupported, "the overlay refuses {verb:?} on descriptive parts");
+            }
+        }
+        let req = ActionRequest { req: 1, node: disabled, action: A::PRESS, arg: ActionArg::None };
+        let disabled_result = overlay.borrow_mut::<FabToolOverlay>().unwrap().handle_action(&mut test.cx, &req,
+            &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        assert_eq!(disabled_result, ActionResult::Disabled, "the owner itself refuses a disabled pill");
+        assert!(test.state.borrow().picks.menu.is_some(), "disabled PRESS leaves the ring open");
+        for verb in [A::SELECT, A::TOGGLE] {
+            let (result, actions) = test.act(round, verb);
+            assert!(result == ActionResult::Unsupported && actions.is_empty(), "the menu item refuses {verb:?} without activation");
+        }
+        let (result, actions) = test.act(round, A::PRESS);
+        assert_eq!(result, ActionResult::Handled, "the requested enabled slot handles PRESS");
+        let commands: Vec<_> = actions.iter().filter_map(|action| match action.downcast_ref() {
+            Some(ShellAction::Command(cmd)) => Some(cmd.as_str()), _ => None,
+        }).collect();
+        assert_eq!(commands, ["round"], "the requested slot runs exactly once even with Insert Selector hot");
+        assert!(test.state.borrow().picks.menu.is_none() && test.cx.sweep_lock_area().is_none(), "activation closes the ring and releases the lock");
+        assert_eq!(test.act(round, A::PRESS).0, ActionResult::Unsupported, "a closed ring refuses the old slot");
+        open(&mut test);
+        assert_eq!(test.act(round, A::PRESS).0, ActionResult::Unsupported, "a replacement ring cannot receive PRESS before its first draw");
+        test.draw();
+        assert_eq!(test.named("Repeat Round 2 mm").id, repeat, "the fixed north slot preserves its key on reopen");
+        test.state.borrow_mut().picks.repeat.as_mut().unwrap().value = 2.0001;
+        let (result, actions) = test.act(repeat, A::PRESS);
+        assert!(result == ActionResult::Unsupported && actions.is_empty() && test.state.borrow().picks.menu.is_some(),
+            "a changed exact Repeat value with the same words leaves the ring open and emits no command");
     }
 }

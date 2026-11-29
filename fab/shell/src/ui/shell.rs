@@ -2960,7 +2960,7 @@ impl FabShell {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::workspaces::{ListOp, Origin, ShownBy, Workspaces};
 
@@ -2978,6 +2978,89 @@ mod tests {
             // The Firmware pane's Monitor lines are a LogList.
             makepad_widgets_rich_text::rich_text_mod,
         ]);
+    }
+
+    /// A scoped Fab widget in a real semantic frame, with the same action delivery as the app.
+    pub(crate) struct PartTest {
+        pub cx: Cx,
+        pub root: WidgetRef,
+        pub state: std::rc::Rc<std::cell::RefCell<AppState>>,
+        pub tree: a11y_tree::mirror::Tree,
+        window: WindowHandle,
+        uid: WidgetUid,
+        pass: DrawPass,
+        list: DrawList2d,
+    }
+
+    impl PartTest {
+        pub fn new(create: impl FnOnce(&mut ScriptVm) -> WidgetRef) -> Self {
+            let state = std::rc::Rc::new(std::cell::RefCell::new(AppState::default()));
+            let events = state.clone();
+            let mut cx = Cx::new(Box::new(move |cx, event| {
+                if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                    let actions = cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::with_data(&mut *events.borrow_mut())));
+                    cx.global::<ActionsBuf>().extend(actions);
+                }
+            }));
+            cx.init_cx_os();
+            let root = cx.with_vm(|vm| {
+                makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[makepad_widgets_fab::fab_mod]);
+                crate::theme::script_mod(vm);
+                create(vm)
+            });
+            cx.set_global(root.clone());
+            makepad_widgets_core::widget_tree::set_ui_root(&mut cx, &root);
+            cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+            let window = WindowHandle::new(&mut cx);
+            let pass = DrawPass::new(&mut cx);
+            let list = DrawList2d::new(&mut cx);
+            Self { cx, root, state, tree: Default::default(), window, uid: WidgetUid::new(), pass, list }
+        }
+
+        pub fn draw(&mut self) {
+            use makepad_draw::cx_draw::CxDraw;
+            use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+            let cx = &mut self.cx;
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(self.uid.0, None);
+            cx.a11y.begin_window(self.window.window_id());
+            let size = dvec2(640.0, 480.0);
+            self.pass.set_size(cx, size);
+            cx.redraw_all();
+            let event = std::mem::take(&mut cx.new_draw_event);
+            {
+                let mut draw = CxDraw::new(cx, &event);
+                let mut frame = Cx2d::new(&mut draw);
+                frame.begin_pass(&self.pass, Some(1.0));
+                self.list.begin_always(&mut frame);
+                frame.begin_root_turtle(size, makepad_widgets_core::Layout::flow_down());
+                self.root.draw_all(&mut frame, &mut Scope::with_data(&mut *self.state.borrow_mut()));
+                frame.end_pass_sized_turtle();
+                self.list.end(&mut frame);
+                frame.end_pass(&self.pass);
+            }
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, a11y_tree::Node { role: a11y_tree::Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect), |_| None,
+                |_, bytes| { self.tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+        }
+
+        pub fn named(&self, name: &str) -> &a11y_tree::Node {
+            self.tree.nodes.values().find(|node| node.name == name).unwrap_or_else(|| panic!("missing published part {name}"))
+        }
+
+        pub fn act(&mut self, node: a11y_tree::NodeId, action: a11y_tree::Actions) -> (a11y_tree::ActionResult, ActionsBuf) {
+            use a11y_tree::{ActionArg, ActionRequest, ActionResult};
+            self.cx.global::<ActionsBuf>().clear();
+            self.cx.dispatch_a11y_action(self.window.window_id(), ActionRequest { req: 1, node, action, arg: ActionArg::None });
+            let result = self.cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("semantic request completed");
+            (result, std::mem::take(self.cx.global::<ActionsBuf>()))
+        }
     }
 
     /// A shell on the first electronics workspace (Schematic), with its families and panels

@@ -15,7 +15,7 @@
 //!
 //! `cargo bench -p makepad-fab-slice --bench plate` (timed work: on a quiet machine).
 use fab_model::eval::Evaluated;
-use fab_model::FabModel;
+use fab_model::{FabModel, Modelling};
 use fab_plate::machine::Machine;
 use makepad_fab_settings::profiles::{JobSetup, Preset};
 use makepad_fab_slice::bench_report;
@@ -24,6 +24,8 @@ use makepad_fab_toolpath::{par, prof};
 use std::collections::BTreeMap;
 use std::sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc, Mutex};
 use std::time::Instant;
+
+const MODELLING: Modelling = Modelling::Fast;
 
 fn setup() -> JobSetup {
     let mut process = Preset::default();
@@ -45,7 +47,7 @@ fn scripts() -> std::collections::BTreeMap<String, String> {
 
 pub fn evaluate(project: &str) -> Evaluated {
     let m = FabModel::load("bench", project, scripts()).expect("the project loads");
-    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
+    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), MODELLING);
     m.evaluate(&mut e, None).expect("the plate builds").1
 }
 
@@ -224,7 +226,7 @@ pub fn timed(what: &str, threads: usize, names: &[String], host: &mut dyn Host, 
     let spans = par::take_spans();
     par::record_spans(false);
     prof::enable(false);
-    println!("BENCH {what} threads={threads} toolpaths_s={:.3} settled_s={wall:.3} issues_done_s={:.3} cpu_s={cpu:.2} cores={:.2} layers={} gcode={:016x} gcode_mb={:.1}", r.toolpaths, r.issues_done, cpu / r.issues_done.max(1e-9), r.layers, r.gcode, r.bytes as f64 / 1e6);
+    println!("BENCH {what} threads={threads} modelling={MODELLING:?} toolpaths_s={:.3} settled_s={wall:.3} issues_done_s={:.3} cpu_s={cpu:.2} cores={:.2} layers={} gcode={:016x} gcode_mb={:.1}", r.toolpaths, r.issues_done, cpu / r.issues_done.max(1e-9), r.layers, r.gcode, r.bytes as f64 / 1e6);
     let phases: Vec<String> = r.marks.windows(2).map(|w| format!("{}={:.3}", w[0].1, w[1].0 - w[0].0)).collect();
     println!("BENCH   phases {what} threads={threads} {}", phases.join(" | "));
     let table: Vec<String> = stage_table(&spans, &stages).into_iter().map(|(n, v)| format!("{n}={v:.3}")).collect();

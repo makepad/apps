@@ -8,11 +8,13 @@
 //!
 //! `cargo bench -p makepad-fab-slice --bench material` (timed work: on a quiet machine).
 use fab_model::eval::{Evaluated, Evaluator};
-use fab_model::FabModel;
+use fab_model::{FabModel, Modelling};
 use fab_plate::machine::Machine;
 use makepad_fab_settings::profiles::{JobSetup, Preset};
 use makepad_fab_slice::live::{slice_frames, Frame, PartField};
 use std::time::Instant;
+
+const MODELLING: Modelling = Modelling::Fast;
 
 const VASE: &str = include_str!("../../app/resources/vase.cad.splash");
 const LATTICE: &str = include_str!("../../app/resources/lattice_cube.cad.splash");
@@ -31,7 +33,7 @@ fn setup(exact: bool) -> JobSetup {
 /// The script built, its first colour on tool 1 and the second on tool 2.
 fn build(source: &str, second: &str) -> Evaluated {
     let m = FabModel::with_script("bench", "bench.cad.splash", source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), MODELLING);
     let mut ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
     let colors = ev.part_colors.clone();
     ev.plate.map_colors(&colors, &|name| Some(if name == second { (2, 1) } else { (1, 0) }));
@@ -74,6 +76,7 @@ fn main() {
         ("gradient vase", format!("{VASE}\n{GRADIENT_PAINT}"), VASE.to_string(), "Yellow"),
         ("marble block", MARBLE.to_string(), MARBLE.lines().filter(|l| !l.starts_with("m.fill(")).collect::<Vec<_>>().join("\n"), "White"),
     ];
+    println!("modelling: {MODELLING:?}");
     println!("part | kind | slice s (best of {runs}) | print s | swaps a layer (mean, most) | pieces a layer (skin)");
     for (name, painted, plain, second) in &parts {
         for (kind, source, exact) in [("painted", painted, false), ("painted, exact inside", painted, true), ("one colour", plain, false)] {

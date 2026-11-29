@@ -73,6 +73,40 @@ fn wait_layer(app: &TestApp) -> String {
     })
 }
 
+/// The layer readout of the slice the newest live input since the log's `cursor` made, once the
+/// planner's whole preview of it is on screen; a read before then finds the slice from before that
+/// input. The input names its revision in its log line, and its print time is estimated after it
+/// (that estimate brings the whole preview). Then `fab.slice` tells that the engine served that
+/// revision and that the frame on screen shows a whole slice, no live tiles.
+fn wait_fresh_layer(app: &TestApp, cursor: u64) -> String {
+    let (mut seq, mut log) = (cursor, Vec::<String>::new());
+    wait_poll(app, || {
+        let tail = app.log_since(seq).map_err(|e| format!("the app's log: {e:?}"))?;
+        seq = tail.last_seq;
+        log.extend(tail.lines);
+        let input = log.iter().rposition(|l| l.contains("fab live input:")).ok_or("no live input since the edit")?;
+        let revision = number_after(&log[input], "revision=").ok_or("the live input names no revision")?;
+        if !log[input..].iter().any(|l| l.contains("fab live estimate:") && l.contains(" print time in ")) {
+            return Err(format!("revision {revision}: its print time is not estimated yet"));
+        }
+        let text = text(&call(app, "slice", "{}")?);
+        let reply = makepad_script::syntax::parse_value(&text).map_err(|e| format!("fab.slice: {e:?}"))?;
+        let value = |name: &str| reply.field(name).map(|f| f.value.text(&text).to_string()).unwrap_or_default();
+        let shown = reply.field("state").and_then(|f| f.value.string()) == Some("Sliced") && value("whole") == "true" && value("on_screen") == "true";
+        if value("revision") != revision.to_string() || value("served") != revision.to_string() || !shown {
+            return Err(format!("revision {revision}: not shown whole yet ({text})"));
+        }
+        Ok(())
+    });
+    wait_layer(app)
+}
+
+/// The number after `key` in a log line ("revision=3").
+fn number_after(line: &str, key: &str) -> Option<u64> {
+    let rest = &line[line.find(key)? + key.len()..];
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
 /// "Layer 12 / 40 · …" -> (12, 40)
 fn layer_of(label: &str) -> (u32, u32) {
     let rest = label.trim_start_matches("Layer ");
@@ -264,11 +298,12 @@ object(block)
     app.locator(supports.clone()).wait_visible();
     app.locator(supports.clone()).check(true);
     app.locator(supports.clone()).wait_checked(true);
+    let cursor = app.log_since(0).map(|t| t.last_seq).unwrap_or(0);
     app.locator(supports.clone()).check(false);
     app.locator(supports).wait_checked(false);
 
     // ---- slice, then the layer slider ----
-    let first = wait_layer(&app);
+    let first = wait_fresh_layer(&app, cursor);
     let (top, count) = layer_of(&first);
     assert_eq!(top, count, "a fresh slice shows the whole print: {first}");
     assert!(count > 4, "a 12 mm block has more than four layers: {first}");

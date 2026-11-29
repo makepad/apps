@@ -6056,6 +6056,10 @@ pub fn trim_image_gap_bound_within(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
+    // (not upstream, makepad patch 0012) Fast modelling: nothing is proved here
+    if crate::makepad_fast::skips(k, crate::makepad_fast::Gate::TrimImage) {
+        return Ok(None);
+    }
     trim_gap_bound_with(
         k,
         surface,
@@ -11135,4 +11139,4 @@ mod tests {
         assert!(pure_nurbs_flags(&surface, &curve, &uv).is_some());
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006, patch 0012.

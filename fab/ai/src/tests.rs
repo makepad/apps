@@ -2004,6 +2004,10 @@ fn a_filleted_bracket_through_the_tools() {
     // Exact questions: one concave edge, the true volume of the L.
     let exact = tool_ok(&mut s, "exact", &[("object", "bracket/body")]);
     assert!(exact.text.contains("volume_mm3") && exact.text.contains("convex: false"), "{}", exact.text);
+    let answer = makepad_script::syntax::parse_value(&exact.text).unwrap();
+    let centroid = answer.field("centroid").expect("exact must report the body's centroid");
+    // The centred extrusion's two equal-area arms have (y, z) centres (3, 0) and (26, -17).
+    assert_eq!(centroid.value.text(&exact.text), out::text(&out::mm3([0.0, 14.5, -8.5])), "the bracket's centre of mass");
     // Each face's names as the script writes them, each edge's selector by its two faces.
     assert!(exact.text.contains("body.side(2)") && exact.text.contains("m.edge(body.side(2), body.side(3))"), "{}", exact.text);
     let edges = tool_ok(&mut s, "edges", &[("object", "bracket/body")]);

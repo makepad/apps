@@ -16,7 +16,6 @@ const ACCURACY: f64 = 1e-6;
 pub struct Measure {
     pub volume: f64,
     pub area: f64,
-    pub centroid: [f64; 3],
     pub min: [f64; 3],
     pub max: [f64; 3],
     pub faces: usize,
@@ -32,18 +31,14 @@ pub fn bounds(k: &Kernel, b: &mut Body) -> Result<([f64; 3], [f64; 3]), BrepErro
     Ok(([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]))
 }
 
-/// Exact volume, area, centroid and bounds (mm³, mm², mm).
+/// Exact volume, area and bounds (mm³, mm², mm).
 pub fn measure(k: &Kernel, b: &mut Body) -> Result<Measure, BrepError> {
     crate::guard::check_entry(k, "measure")?;
-    let store = AttributeStore::default();
-    let attrs = PropertyAttributes { store: &store, key_of: &|_| ObjectKey(0) };
     let (volume, area) = volume_area(k, b, ACCURACY)?;
-    let mass = brep_mass_properties(k, b, ACCURACY, 1.0, Point3::ZERO, &attrs)?;
     let (min, max) = bounds(k, b)?;
     Ok(Measure {
         volume,
         area,
-        centroid: [mass.centroid.x, mass.centroid.y, mass.centroid.z],
         min,
         max,
         faces: makepad_csg_brep::topology::brep::p1::faces(b, None)?.len(),
@@ -52,8 +47,16 @@ pub fn measure(k: &Kernel, b: &mut Body) -> Result<Measure, BrepError> {
     })
 }
 
-/// Volume and area alone (mm³, mm²), integrated to `accuracy` ([`measure`]'s are to 1e-6),
-/// without [`measure`]'s mass properties, bounds and counts.
+/// Centre of mass (mm) at uniform density.
+pub fn centroid(k: &Kernel, b: &mut Body) -> Result<[f64; 3], BrepError> {
+    crate::guard::check_entry(k, "centroid")?;
+    let store = AttributeStore::default();
+    let attrs = PropertyAttributes { store: &store, key_of: &|_| ObjectKey(0) };
+    let mass = brep_mass_properties(k, b, ACCURACY, 1.0, Point3::ZERO, &attrs)?;
+    Ok(arr(mass.centroid))
+}
+
+/// Volume and area alone (mm³, mm²), integrated to `accuracy` ([`measure`]'s are to 1e-6).
 pub fn volume_area(k: &Kernel, b: &mut Body, accuracy: f64) -> Result<(f64, f64), BrepError> {
     crate::guard::check_entry(k, "volume_area")?;
     let store = AttributeStore::default();

@@ -4136,9 +4136,15 @@ impl Session {
             },
             "exact" => {
                 let Some(object) = str_arg(args, "object") else { return Reply::err("missing 'object'") };
-                match self.eval.object_exact(object) {
-                    Ok(Some(b)) => Reply::ok(inspect::exact_value(object, &b)),
-                    Ok(None) => Reply::err(format!("'{object}' is not an exact body: only m.brep parts have exact answers; fab.measure measures its mesh")),
+                let not_exact = || Reply::err(format!("'{object}' is not an exact body: only m.brep parts have exact answers; fab.measure measures its mesh"));
+                let body = match self.eval.object_exact(object) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => return not_exact(),
+                    Err(e) => return Reply::err(e),
+                };
+                match self.eval.object_exact_centroid(object) {
+                    Ok(Some(centroid)) => Reply::ok(inspect::exact_value(object, &body, centroid)),
+                    Ok(None) => not_exact(),
                     Err(e) => Reply::err(e),
                 }
             }

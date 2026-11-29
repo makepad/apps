@@ -3225,10 +3225,11 @@ object(row)
 struct NotedBox {
     key: Key,
     measures: std::sync::atomic::AtomicUsize,
+    centroids: std::sync::atomic::AtomicUsize,
 }
 
 impl NotedBox {
-    const MEASURE: BrepMeasure = BrepMeasure { volume: 1.0, area: 6.0, centroid: [0.0; 3], min: [-0.5; 3], max: [0.5; 3], faces: 6, edges: 12 };
+    const MEASURE: BrepMeasure = BrepMeasure { volume: 1.0, area: 6.0, min: [-0.5; 3], max: [0.5; 3], faces: 6, edges: 12 };
 }
 
 impl BrepEngine for NotedBox {
@@ -3245,6 +3246,11 @@ impl BrepEngine for NotedBox {
     fn measured(&self, key: Key) -> Option<BrepMeasure> {
         (key == self.key && self.measures.load(std::sync::atomic::Ordering::SeqCst) > 0).then_some(Self::MEASURE)
     }
+    fn centroid(&self, steps: Vec<BrepStep>) -> Result<P3, BrepFailure> {
+        assert_eq!(steps.last().unwrap().key, self.key);
+        self.centroids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok([0.0; 3])
+    }
     fn entities(&self, _: Vec<BrepStep>) -> Result<(Vec<BrepEntity>, Vec<BrepEntity>), BrepFailure> { unreachable!() }
     fn at(&self, _: Vec<BrepStep>, _: P3, _: f64) -> Result<BrepAt, BrepFailure> { unreachable!() }
     fn built(&self, _: &[Key]) -> bool { true }
@@ -3259,7 +3265,7 @@ fn an_exact_part_is_published_before_it_is_measured() {
     let compiled = model.compile().unwrap();
     let p = &compiled.instances[0].script.program;
     let key = p.graph.node(p.solid("block").unwrap().node).key;
-    let engine = Arc::new(NotedBox { key, measures: Default::default() });
+    let engine = Arc::new(NotedBox { key, measures: Default::default(), centroids: Default::default() });
     let mut eval = Evaluator::with_brep(Machine::dual_nozzle_350(), Modelling::Fast, engine.clone());
     let part = |ev: &eval::Evaluated| ev.objects.iter().find_map(|o| o.exact.clone()).expect("the placed box has an exact measure");
     let first = eval.evaluate(&compiled, None).unwrap();
@@ -3267,7 +3273,9 @@ fn an_exact_part_is_published_before_it_is_measured() {
     let pending = part(&first);
     assert_eq!(pending.known(), None);
     assert_eq!(engine.measures.load(Ordering::SeqCst), 0, "publishing and inspecting the part never measure");
+    assert_eq!(engine.centroids.load(Ordering::SeqCst), 0, "publishing the part never asks for its centroid");
     assert_eq!(pending.read(), Ok(NotedBox::MEASURE));
+    assert_eq!(engine.centroids.load(Ordering::SeqCst), 0, "reading the measure never asks for the centroid");
     assert_eq!(part(&first).known(), Some(Ok(NotedBox::MEASURE)), "copies share the answer");
     assert_eq!(engine.measures.load(Ordering::SeqCst), 1);
     let again = eval.evaluate(&compiled, None).unwrap();
@@ -3283,7 +3291,7 @@ fn a_flawed_exact_shape_warns_at_its_line() {
     let part = program.solid("part").unwrap();
     let (line, col) = part.loc.unwrap();
     assert_eq!(line, 5);
-    let engine = NotedBox { key: program.graph.node(part.node).key, measures: Default::default() };
+    let engine = NotedBox { key: program.graph.node(part.node).key, measures: Default::default(), centroids: Default::default() };
     let mut eval = Evaluator::with_brep(Machine::dual_nozzle_350(), Modelling::Fast, Arc::new(engine));
     let ev = eval.evaluate(&compiled, None).expect("the part with a note builds");
     assert_eq!(ev.warnings, [format!("{F}:5:{col}: this shape builds and can be printed, but the modelling kernel's full check reports a small flaw in it, in Fast and in Exact alike. Another CAD tool may reject an export of it.")]);

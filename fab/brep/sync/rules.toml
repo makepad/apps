@@ -560,6 +560,25 @@ item = "offset::offset_executive::p2::tests::block_with_vertical_rounds"
 reason = "Only called by the removed test offset::offset_executive::p2::tests::issue_397_inset_rounds_thinner_than_wall_collapse (ignored)."
 expected = 1
 
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "profile::enabled::tests::outer"
+reason = "Unused after the removal of profile::enabled::tests::jsonl_lines_are_json_objects, profile::enabled::tests::scopes_aggregate_by_path_and_close_on_early_returns. (auto, faa0d7aaf1c8)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "profile::enabled::tests::inner"
+reason = "Unused after the removal of profile::enabled::tests::outer, profile::enabled::tests::scopes_aggregate_by_path_and_close_on_early_returns. (auto, faa0d7aaf1c8)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore"
+item = "profile::enabled::tests::Kernel"
+name = "Kernel"
+reason = "Unused after the removal of profile::enabled::tests::inner, profile::enabled::tests::jsonl_lines_are_json_objects, profile::enabled::tests::outer and 2 more. (auto, faa0d7aaf1c8)"
+expected = 1
+
 [[remove]]
 upstream = "solidcore/crates/solidcore-ops"
 item = "extend::tests::the_corpus_quarter_cylinder_continues_as_the_rig_measured"

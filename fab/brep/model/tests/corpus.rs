@@ -2,8 +2,10 @@
 use makepad_csg_brep_model::ops::{self, Body};
 use makepad_csg_brep_model::query;
 use makepad_csg_brep_model::step::import_step;
-use makepad_csg_brep_model::{guard, new_kernel, stack_size, tessellate, BrepError, CancelToken, TessOptions};
+use makepad_csg_brep_model::{guard, new_kernel, stack_size, tessellate, BrepError, CancelToken, Modelling, TessOptions};
 use makepad_csg_cad::{Shape, Sketch};
+use makepad_csg_brep::kernel::Kernel;
+use makepad_csg_brep::topology::FaceId;
 
 /// A 2 × 3 × 4 mm AP214 solid. Each planar face shares its four points with its neighbours.
 fn step_box() -> String {
@@ -43,7 +45,7 @@ fn step_box_imports_as_one_solid() {
     assert!(imported.failures.is_empty(), "box failures: {:?}", imported.failures);
     assert_eq!(imported.bodies.len(), 1, "one box in the file");
     let (body, placement) = &mut imported.bodies[0];
-    let m = query::measure(&new_kernel(), body).expect("measure the box");
+    let m = query::measure(&new_kernel(Modelling::Exact), body).expect("measure the box");
     assert!(m.solid && m.faces == 6, "one closed solid with six faces: {m:?}");
     assert!((m.volume - 24.0).abs() < 1e-9, "2 × 3 × 4 mm box volume: {}", m.volume);
     assert_eq!(placement.transform, makepad_csg_brep::geom::step_matrix::IDENTITY, "standalone box placement");
@@ -75,7 +77,7 @@ fn step_units_and_placement_are_honoured() {
     let mut import = import_step(&text, &CancelToken::new()).expect("import the inch assembly");
     assert!(import.failures.is_empty(), "assembly failures: {:?}", import.failures);
     assert_eq!(import.bodies.len(), 2, "both occurrences must be present");
-    let kernel = new_kernel();
+    let kernel = new_kernel(Modelling::Exact);
     let expected = [[25.4, 0.0, 0.0, 1.0], [0.0, 50.8, 0.0, 1.0]];
     for ((body, placement), at) in import.bodies.iter_mut().zip(expected) {
         let m = query::measure(&kernel, body).expect("measure an inch box");
@@ -173,7 +175,7 @@ fn ops_box_round_trips_through_the_record() {
     let original = make_box([0.0; 3], size).expect("make the box to round-trip");
     let faces = original.counts().expect("count the original box faces")[0];
     let volume = original.volume(1e-8).expect("measure the original box");
-    let mut kernel = new_kernel();
+    let mut kernel = new_kernel(Modelling::Exact);
     let (record, _): (Brep, _) = to_record(&mut kernel, &mut original.kernel()).expect("record the box");
     let restored = Body::from_kernel(to_kernel_body(&mut kernel, &record, true).expect("rebuild the recorded box"));
     assert_eq!(restored.counts().expect("count the rebuilt box faces")[0], faces, "round-trip face count");
@@ -298,7 +300,7 @@ const STACK_MARGIN_FOR_TEST: usize = 1 << 20;
 fn primitives_are_watertight() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            let mut k = new_kernel();
+            let mut k = new_kernel(Modelling::Exact);
             let parts: Vec<(&str, Body)> = vec![
                 ("box", ops::make_box(&mut k, [10.0, 20.0, 30.0])?),
                 ("cylinder", ops::make_cylinder(&mut k, 5.0, 20.0)?),
@@ -329,14 +331,14 @@ fn primitives_are_watertight() {
 fn stack_limit_and_cancel_are_errors() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         // A budget the very first probe is past: as if the kernel had recursed that deep.
-        let deep = guard::guarded(STACK_MARGIN_FOR_TEST, &CancelToken::new(), None, || ops::make_box(&mut new_kernel(), [10.0, 10.0, 10.0]).map(|_| ()));
+        let deep = guard::guarded(STACK_MARGIN_FOR_TEST, &CancelToken::new(), None, || ops::make_box(&mut new_kernel(Modelling::Exact), [10.0, 10.0, 10.0]).map(|_| ()));
         assert!(matches!(deep, Err(BrepError::Internal(_))), "{deep:?}");
         let cancel = CancelToken::new();
         cancel.cancel();
-        let cancelled = guard::guarded(stack_size(), &cancel, None, || ops::make_box(&mut new_kernel(), [10.0, 10.0, 10.0]).map(|_| ()));
+        let cancelled = guard::guarded(stack_size(), &cancel, None, || ops::make_box(&mut new_kernel(Modelling::Exact), [10.0, 10.0, 10.0]).map(|_| ()));
         assert_eq!(cancelled, Err(BrepError::Cancelled));
         // The thread goes on working.
-        let again = guard::guarded(stack_size(), &CancelToken::new(), None, || ops::make_box(&mut new_kernel(), [10.0, 10.0, 10.0]).map(|_| ()));
+        let again = guard::guarded(stack_size(), &CancelToken::new(), None, || ops::make_box(&mut new_kernel(Modelling::Exact), [10.0, 10.0, 10.0]).map(|_| ()));
         assert_eq!(again, Ok(()));
     }).unwrap();
     handle.join().unwrap();
@@ -349,7 +351,7 @@ fn edges_know_concave_from_convex() {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
             let s = Sketch::new(vec![Shape::Polygon { points: vec![[-20.0, 0.0], [20.0, 0.0], [20.0, 6.0], [-14.0, 6.0], [-14.0, 46.0], [-20.0, 46.0]], fillet: 0.0 }]);
             let frame = makepad_csg_brep_model::profile::Frame { origin: [-30.0, 0.0, 0.0], u: [0.0, 0.0, 1.0], v: [0.0, 1.0, 0.0] };
-            let mut k = new_kernel();
+            let mut k = new_kernel(Modelling::Exact);
             let mut body = ops::extrude(&mut k, &s, &frame, [1.0, 0.0, 0.0], 60.0)?;
             let edges = query::edges(&k, &mut body)?;
             let concave: Vec<_> = edges.iter().filter(|e| !e.convex).collect();
@@ -372,7 +374,7 @@ fn edges_know_concave_from_convex() {
 fn a_body_is_the_same_whatever_was_built_before() {
     use makepad_csg_brep_model::engine::Engine;
     use makepad_csg_graph::edges::{EdgeFilter, EdgeSel};
-    use makepad_csg_graph::{BoolMode, BrepEngine, BrepOp, BrepStep};
+    use makepad_csg_graph::{BoolMode, BrepOp, BrepStep};
     use makepad_csg_mesh::mesh::TriMesh;
     fn key(name: &str) -> [u8; 32] {
         let mut k = [0; 32];
@@ -395,11 +397,11 @@ fn a_body_is_the_same_whatever_was_built_before() {
         (words(&m.vertices), m.triangles.clone(), words(&m.corner_normals))
     };
     let part_40 = part(40.0);
-    let print = Engine::default().mesh(part_40.clone(), 0.0125, None).expect("the part builds");
-    let fresh = Engine::default();
+    let print = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact).mesh(part_40.clone(), 0.0125, None).expect("the part builds");
+    let fresh = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact);
     let display = fresh.mesh(part_40.clone(), 0.05, None).expect("the part builds");
     let measure = fresh.measure(part_40.clone()).expect("the part measures");
-    let busy = Engine::default();
+    let busy = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact);
     let part_56 = part(56.0);
     for n in 1..=part_56.len() {
         busy.mesh(part_56[..n].to_vec(), 0.05, None).expect("the other part builds");
@@ -420,9 +422,9 @@ fn a_body_is_the_same_whatever_was_built_before() {
 fn identity_placements_share_the_body_budget() {
     use makepad_csg_brep_model::engine::Engine;
     use makepad_csg_graph::edges::{EdgeName, EdgeSel, Face, FaceName, Role};
-    use makepad_csg_graph::{BrepEngine, BrepOp, BrepStep};
+    use makepad_csg_graph::{BrepOp, BrepStep};
 
-    let engine = Engine::default();
+    let engine = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact);
     let (block, placed, round) = ([0; 32], [1; 32], [2; 32]);
     let identity = BrepOp::Place { at: [0.0; 3], rotate: [0.0; 3], scale: [1.0; 3] };
     let face = |f| FaceName { origin: placed, role: Role::Named(f) };
@@ -453,12 +455,12 @@ fn identity_placements_share_the_body_budget() {
 #[test]
 fn committed_bodies_survive_drafts() {
     use makepad_csg_brep_model::engine::Engine;
-    use makepad_csg_graph::{BrepEngine, BrepOp, BrepStep};
+    use makepad_csg_graph::{BrepOp, BrepStep};
 
     let boxes = |range: std::ops::Range<u8>| -> Vec<BrepStep> {
         range.map(|n| BrepStep { key: [n; 32], op: BrepOp::Box { size: [1.0 + f64::from(n), 1.0, 1.0] }, inputs: vec![] }).collect()
     };
-    let engine = Engine::default();
+    let engine = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact);
     let recipe = boxes(0..30);
     let committed: Vec<_> = recipe.iter().map(|s| s.key).collect();
     engine.measure(recipe).expect("the committed boxes build");
@@ -489,9 +491,8 @@ fn committed_bodies_survive_drafts() {
 fn a_background_build_gives_way_to_a_preview() {
     use makepad_csg_brep_model::engine::Engine;
     use makepad_csg_graph::edges::{EdgeFilter, EdgeSel};
-    use makepad_csg_graph::{BrepEngine, BrepOp, BrepStep, Open};
+    use makepad_csg_graph::{BrepOp, BrepStep, Open};
     use std::sync::mpsc::channel;
-    use std::sync::Arc;
     fn key(name: &str) -> [u8; 32] {
         let mut k = [0; 32];
         k[..name.len()].copy_from_slice(name.as_bytes());
@@ -506,8 +507,8 @@ fn a_background_build_gives_way_to_a_preview() {
     ];
     let preview = vec![BrepStep { key: key("preview block"), op: BrepOp::Box { size: [20.0, 20.0, 20.0] }, inputs: Vec::new() }];
     let bits = |m: &makepad_csg_mesh::mesh::TriMesh| (m.vertices.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect::<Vec<u64>>(), m.triangles.clone());
-    let alone = bits(&Engine::default().mesh(demo.clone(), 0.05, None).expect("the demo builds"));
-    let engine = Arc::new(Engine::default());
+    let alone = bits(&std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact).mesh(demo.clone(), 0.05, None).expect("the demo builds"));
+    let engine = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact);
     assert!(!engine.built(&[block]), "an engine that built nothing holds no body");
     let (done, answers) = channel();
     let background = {
@@ -543,11 +544,11 @@ fn a_background_build_gives_way_to_a_preview() {
 #[test]
 fn give_way_then_real_cancel() {
     use makepad_csg_brep_model::engine::Engine;
-    use makepad_csg_graph::{BrepEngine, BrepOp, BrepStep};
+    use makepad_csg_graph::{BrepOp, BrepStep};
     use std::cell::Cell;
     use std::sync::mpsc::channel;
 
-    let engine = Engine::default();
+    let engine = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact);
     let (background_key, preview_key, next_key) = ([1; 32], [2; 32], [3; 32]);
     let sphere = |key, radius| vec![BrepStep { key, op: BrepOp::Sphere { radius }, inputs: vec![] }];
     std::thread::scope(|scope| {
@@ -597,7 +598,7 @@ fn upstream_fixes_at_the_pin() {
         "linear_sweep_arc_is_cylinder",
         "shell_tangent_open_face_bridge",
     ]);
-    assert!(new_kernel().fixes.flags().all(|(_, enabled)| enabled));
+    assert!(new_kernel(Modelling::Exact).fixes.flags().all(|(_, enabled)| enabled));
 }
 
 /// How far a point is from a mesh's surface.
@@ -634,10 +635,10 @@ fn a_sweep_runs_through_its_points_at_their_sizes() {
                 ("two points", vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]], Vec::new()),
             ];
             for (name, path, scale) in paths {
-                let mut k = new_kernel();
-                let mut b = ops::sweep(&mut k, &round, &path, &scale)?;
-                let measured = query::measure(&k, &mut b)?;
                 let chord = 0.01;
+                let mut b = compare_builds(name, chord, [false; 4], |k| ops::sweep(k, &round, &path, &scale))?;
+                let k = new_kernel(Modelling::Exact);
+                let measured = query::measure(&k, &mut b)?;
                 let t = tessellate(&k, &mut b, &TessOptions { chord, ..TessOptions::default() })?;
                 let (vol, open) = mesh_check(&t.mesh);
                 assert_eq!(open, 0, "{name}: open edges");
@@ -650,8 +651,10 @@ fn a_sweep_runs_through_its_points_at_their_sizes() {
                     assert!((near - want).abs() < 0.02 * r, "{name}: point {i} is {near} from the surface, its radius {want}");
                 }
             }
-            let mut k = new_kernel();
-            let mut cone = ops::sweep(&mut k, &round, &[[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]], &[1.0, 0.5])?;
+            let mut k = new_kernel(Modelling::Exact);
+            let mut cone = compare_builds("two-point taper", 0.01, [false; 4], |k| {
+                ops::sweep(k, &round, &[[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]], &[1.0, 0.5])
+            })?;
             let frustum = std::f64::consts::PI * 20.0 / 3.0 * (r * r + r * r * 0.5 + r * r * 0.25);
             let volume = query::measure(&k, &mut cone)?.volume;
             assert!((volume - frustum).abs() < 1e-3 * frustum, "the taper holds {volume}, a frustum {frustum}");
@@ -677,7 +680,7 @@ fn a_sweep_runs_through_its_points_at_their_sizes() {
 fn a_shell_never_builds_a_wall_the_part_has_no_room_for() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            let mut k = new_kernel();
+            let mut k = new_kernel(Modelling::Exact);
             let ell = Sketch::new(vec![Shape::Polygon { points: vec![[0.0, 0.0], [40.0, 0.0], [40.0, 6.0], [6.0, 6.0], [6.0, 40.0], [0.0, 40.0]], fillet: 0.0 }]);
             let frame = makepad_csg_brep_model::profile::Frame { origin: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
             let pi = std::f64::consts::PI;
@@ -721,13 +724,10 @@ fn a_shell_never_builds_a_wall_the_part_has_no_room_for() {
 }
 
 /// A 40 × 32 × 20 box with a 3 mm round, and the top faces to open.
-fn rounded_box_for_shell(
-    k: &mut makepad_csg_brep::kernel::Kernel,
-    top_only: bool,
-) -> Result<(Body, Vec<makepad_csg_brep::topology::FaceId>), BrepError> {
+fn rounded_box_for_shell(k: &mut Kernel, top_only: bool) -> Result<(Body, Vec<FaceId>), BrepError> {
     let mut b = ops::make_box(k, [40.0, 32.0, 20.0])?;
     let edges = query::edges(k, &mut b)?.into_iter()
-        .filter(|e| !top_only || ((e.start[1] - e.end[1]).abs() < 1.0 && e.start[1] > 5.0))
+        .filter(|e| !top_only || (e.start[1] > 0.0 && e.end[1] > 0.0))
         .map(|e| e.id).collect::<Vec<_>>();
     ops::fillet(k, &mut b, &edges, 3.0)?;
     let top = query::faces(k, &mut b)?.into_iter()
@@ -735,64 +735,421 @@ fn rounded_box_for_shell(
     Ok((b, top))
 }
 
+fn bound(part: &str, property: &str, delta: f64, limit: f64) {
+    assert!(delta.is_finite() && limit.is_finite() && delta <= limit, "{part} {property}: deviation {delta:e}, bound {limit:e}");
+}
+
+struct ReferenceMeasure {
+    volume: f64,
+    area: f64,
+    volume_bound: f64,
+    area_bound: f64,
+}
+
+impl ReferenceMeasure {
+    fn check(&self, part: &str, (volume, area): (f64, f64)) {
+        let volume = (self.volume - volume).abs();
+        let area = (self.area - area).abs();
+        eprintln!("{part} measure: volume {volume:e}/{:e}, area {area:e}/{:e}", self.volume_bound, self.area_bound);
+        bound(part, "volume", volume, self.volume_bound);
+        bound(part, "area", area, self.area_bound);
+    }
+}
+
+/// Independent proofs-on reads against the Exact reference.
+fn fast_matches_exact(part: &str, exact: &Body, fast: &Body, chord: f64) -> Result<ReferenceMeasure, BrepError> {
+    use makepad_csg_brep::kernel::Kernel;
+    use makepad_csg_brep::mass::integrator::properties::{edge_length, face_area};
+    use makepad_csg_brep::query::api_queries::{brep_bounding_box, brep_closest_point};
+    use makepad_csg_brep::query::brep::{BrepQuery, LiveBrepObjects};
+    use makepad_csg_brep::topology::{
+        brep::{p1, p3::brep_copy}, brep_cache::CacheObject, edgeuse, face,
+    };
+    use std::collections::{BTreeMap, HashMap};
+
+    fn topology(k: &Kernel, body: &mut Body) -> Result<([usize; 3], BTreeMap<i64, usize>, BTreeMap<(&'static str, bool, bool), usize>), BrepError> {
+        let faces = p1::faces(body, None)?;
+        let counts = [faces.len(), p1::edges(body, None)?.len(), p1::vertices(body, None)?.len()];
+        let mut surfaces = BTreeMap::new();
+        for f in faces {
+            let surface = body.face(f)?.surface.as_ref().expect("topology: face must have a surface");
+            *surfaces.entry(surface.type_code()).or_default() += 1;
+        }
+        let mut edges = BTreeMap::new();
+        for e in query::edges(k, body)? {
+            let shape = match e.shape {
+                query::EdgeShape::Line => "line", query::EdgeShape::Circle => "circle", query::EdgeShape::Curve => "curve",
+            };
+            *edges.entry((shape, e.convex, e.smooth)).or_default() += 1;
+        }
+        Ok((counts, surfaces, edges))
+    }
+
+    fn dimensions(k: &Kernel, body: &mut Body) -> Result<(Vec<(f64, f64)>, Vec<f64>), BrepError> {
+        let mut lengths = HashMap::new();
+        for e in p1::edges(body, None)? {
+            lengths.insert(e, edge_length(k, body, e, 1e-9)?);
+        }
+        let mut faces = Vec::new();
+        for f in p1::faces(body, None)? {
+            let mut perimeter = 0.0;
+            for eu in face::p4::upward_edgeuses(body, f, false, None)? {
+                let e = edgeuse::p1::edge(body, eu)?.expect("face perimeter: an edge use must have an edge");
+                perimeter += lengths[&e];
+            }
+            faces.push((face_area(k, body, f, 1e-9)?, perimeter));
+        }
+        faces.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut lengths: Vec<_> = lengths.into_values().collect();
+        lengths.sort_by(f64::total_cmp);
+        Ok((faces, lengths))
+    }
+
+    fn distance(k: &Kernel, from: &mut Body, to: &mut Body, chord: f64) -> Result<f64, BrepError> {
+        let mesh = tessellate(k, from, &TessOptions { chord, ..TessOptions::default() })?.mesh;
+        let n = mesh.vertices.len();
+        assert!(n > 0, "shape: a solid must mesh to vertices");
+        let count = n.min(256);
+        let query = BrepQuery::of_brep(to);
+        let id = query.effective_identity();
+        let cache = query.cache(k, to)?;
+        let objects = LiveBrepObjects::new(to, &id, Some(cache))?;
+        let mut worst = 0.0_f64;
+        for i in 0..count {
+            let v = mesh.vertices[i * (n - 1) / (count - 1).max(1)];
+            let p = makepad_csg_brep::math::Point3::new(v.x, v.y, v.z);
+            let near = brep_closest_point(k, &objects, CacheObject::Brep, p)?;
+            let gap = near.point.distance(p);
+            assert!(gap.is_finite(), "shape: non-finite closest-point distance at {p:?}");
+            worst = worst.max(gap);
+        }
+        Ok(worst)
+    }
+
+    let mut k = new_kernel(Modelling::Exact);
+    ops::check_solid(fast, part)?;
+    if let Err(failure) = ops::check_valid(&mut k, fast, "corpus validity") {
+        let reference = ops::check_valid(&mut k, exact, "reference validity");
+        panic!("{part} validity: {failure}; Exact reference {reference:?}");
+    }
+    let mut f = brep_copy(&mut k, fast)?;
+    let mut e = brep_copy(&mut k, exact)?;
+    let (ec, es, ee) = topology(&k, &mut e)?;
+    let (fc, fs, fe) = topology(&k, &mut f)?;
+    assert_eq!(fc, ec, "{part} topology: face, edge and vertex counts");
+    assert_eq!(fs, es, "{part} topology: face counts by surface type");
+    assert_eq!(fe, ee, "{part} topology: edge counts by selector shape and convexity");
+
+    let linear = 10.0 * k.tolerances.zone_tol_3d;
+    let (efaces, elengths) = dimensions(&k, &mut e)?;
+    let perimeter: f64 = efaces.iter().map(|(_, p)| p).sum();
+    let (volume, area) = query::volume_area(&k, &mut e, 1e-9)?;
+    let reference = ReferenceMeasure { volume, area, volume_bound: area * linear, area_bound: area * 1e-6 + linear * perimeter };
+    reference.check(part, query::volume_area(&k, &mut f, 1e-9)?);
+    let extent = |b: &mut Body| -> Result<_, BrepError> {
+        let bb = brep_bounding_box(&k, b, true)?;
+        let (a, z) = (bb.min(), bb.max());
+        Ok([a.x, a.y, a.z, z.x, z.y, z.z])
+    };
+    let mut bounds = 0.0_f64;
+    for (ev, fv) in extent(&mut e)?.into_iter().zip(extent(&mut f)?) {
+        let delta = (ev - fv).abs();
+        bound(part, "extent", delta, linear);
+        bounds = bounds.max(delta);
+    }
+    eprintln!("{part} extent: {bounds:e}/{linear:e}");
+    let ef = distance(&k, &mut e, &mut f, chord)?;
+    let fe = distance(&k, &mut f, &mut e, chord)?;
+    eprintln!("{part} shape: [{ef:e}, {fe:e}]/{:e}", chord + linear);
+    bound(part, "Exact mesh to Fast surface", ef, chord + linear);
+    bound(part, "Fast mesh to Exact surface", fe, chord + linear);
+
+    let (ffaces, flengths) = dimensions(&k, &mut f)?;
+    let mut edge_gap = 0.0_f64;
+    for (ev, fv) in elengths.into_iter().zip(flengths) {
+        let delta = (ev - fv).abs();
+        bound(part, "sorted edge lengths", delta, linear);
+        edge_gap = edge_gap.max(delta);
+    }
+    // Report the face nearest its own bound, including the bound for that face.
+    let mut face_margin: Option<(f64, f64)> = None;
+    for ((ea, perimeter), (fa, _)) in efaces.into_iter().zip(ffaces) {
+        let (delta, limit) = ((ea - fa).abs(), linear * perimeter);
+        bound(part, "sorted face areas", delta, limit);
+        if face_margin.is_none_or(|(d, l)| limit - delta < l - d) { face_margin = Some((delta, limit)); }
+    }
+    eprintln!("{part} parts: edge {edge_gap:e}/{linear:e}, face {face_margin:?}");
+    Ok(reference)
+}
+
+fn exact_work(name: &str, k: &Kernel) {
+    let counts = makepad_csg_brep::makepad_fast::hits(k);
+    let trims = k.work_counters.trim_deviation_bounds();
+    eprintln!("{name} Exact: {counts:?}, trim bounds {trims}");
+    assert_eq!(counts, [0; 4], "{name} engaged: Exact skipped a proof");
+    assert!(trims > 0, "{name} engaged: Exact must run the trim bound");
+}
+
+fn built_direct(
+    name: &str, mode: Modelling,
+    build: &impl Fn(&mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError>,
+) -> Result<(Body, [u64; 4]), BrepError> {
+    use makepad_csg_brep::makepad_fast::hits;
+    let start = std::time::Instant::now();
+    let mut k = new_kernel(mode);
+    let body = match mode {
+        Modelling::Fast => k.with_sampled_trim_raise(build),
+        Modelling::Exact => build(&mut k),
+    }.map_err(|e| BrepError::Kernel(format!("{name} {mode:?} direct build: {e}")))?;
+    let counts = hits(&k);
+    let leaves = k.work_counters.line_leaves_finished();
+    let trims = k.work_counters.trim_deviation_bounds();
+    eprintln!("{name} {mode:?}: {counts:?}, finished leaves {leaves}, trim bounds {trims}, build {:.3}s", start.elapsed().as_secs_f64());
+    if mode == Modelling::Fast {
+        assert_eq!(leaves, 0, "{name} engaged: S1 left finished certified leaves");
+        assert!(trims <= counts[3], "{name} engaged: Fast proves no trim deviation bound ({trims} calls, {} S5 hits)", counts[3]);
+    } else {
+        exact_work(name, &k);
+    }
+    Ok((body, counts))
+}
+
+fn compare_builds(
+    name: &str, chord: f64, gates: [bool; 4],
+    build: impl Fn(&mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError>,
+) -> Result<Body, BrepError> {
+    let start = std::time::Instant::now();
+    let (exact, _) = built_direct(name, Modelling::Exact, &build)?;
+    compare_fast(name, chord, gates, &exact, build)?;
+    eprintln!("{name} all checks {:.3}s", start.elapsed().as_secs_f64());
+    Ok(exact)
+}
+
+fn compare_fast(
+    name: &str, chord: f64, gates: [bool; 4], exact: &Body,
+    build: impl Fn(&mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError>,
+) -> Result<(), BrepError> {
+    let fast = fast_with_gates(name, gates, &build)?;
+    let (again, _) = built_direct(name, Modelling::Fast, &build)?;
+    assert_eq!(body_digest(&fast)?, body_digest(&again)?, "{name} stability: fresh Fast body digests");
+    fast_matches_exact(name, exact, &fast, chord)?;
+    Ok(())
+}
+
+fn fast_with_gates(
+    name: &str, gates: [bool; 4], build: &impl Fn(&mut Kernel) -> Result<Body, BrepError>,
+) -> Result<Body, BrepError> {
+    let (fast, counts) = built_direct(name, Modelling::Fast, build)?;
+    for ((gate, count), expected) in ["S1", "S2", "S3", "S5"].into_iter().zip(counts).zip(gates) {
+        if expected { assert!(count > 0, "{name} engaged: {gate} must fire"); }
+    }
+    Ok(fast)
+}
+
+fn compare_bench_part(
+    name: &str, gates: [bool; 4], build: impl Fn(&mut Kernel) -> Result<Body, BrepError>,
+) -> Result<Body, BrepError> {
+    let start = std::time::Instant::now();
+    let (exact, _) = built_direct(name, Modelling::Exact, &build)?;
+    let fast = fast_with_gates(name, gates, &build)?;
+    fast_matches_exact(name, &exact, &fast, 0.05)?;
+    eprintln!("{name} all checks {:.3}s", start.elapsed().as_secs_f64());
+    Ok(exact)
+}
+
+fn rounded_shell(k: &mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError> {
+    let (rounded, open) = rounded_box_for_shell(k, false)?;
+    ops::shell(k, &rounded, 2.0, &open)
+}
+
+fn closed_triangular_loft_shell(k: &mut Kernel) -> Result<Body, BrepError> {
+    // One shifted tip twists the loft walls and gives the inward shell fitted trims.
+    let sections = [(0.0, 0.0), (3.0, 0.5)].map(|(y, tip)| (
+        Sketch::new(vec![Shape::Polygon {
+            points: vec![[-2.0, -1.0], [2.0, -1.0], [tip, 2.0]], fillet: 0.0,
+        }]),
+        makepad_csg_brep_model::profile::Frame {
+            origin: [0.0, y, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0],
+        },
+    ));
+    let loft = ops::loft(k, &sections, 1)?;
+    ops::shell(k, &loft, 0.2, &[])
+}
+
+// The perf corpus's block and four central through-bores at quarter scale, with 2.75 mm pitch.
+fn perforated_block_inputs(k: &mut Kernel) -> Result<(Body, Body), BrepError> {
+    let block = ops::make_box(k, [24.0, 7.5, 24.0])?;
+    let mut cutters = Vec::new();
+    for z in [-1.375, 1.375] {
+        for x in [-1.375, 1.375] {
+            let mut cutter = ops::make_cylinder(k, 0.75, 10.0)?;
+            ops::place(k, &mut cutter, [x, 0.0, z], [0.0; 3])?;
+            cutters.push(cutter);
+        }
+    }
+    while cutters.len() > 1 {
+        let mut pairs = cutters.into_iter();
+        cutters = Vec::new();
+        while let Some(left) = pairs.next() {
+            let right = pairs.next().expect("power-of-two grid of cutters");
+            cutters.push(ops::boolean(k, ops::BoolMode::Union, left, right)?);
+        }
+    }
+    Ok((block, cutters.pop().unwrap()))
+}
+
+fn cut_block(k: &mut Kernel, (block, cutter): (Body, Body)) -> Result<Body, BrepError> {
+    ops::boolean(k, ops::BoolMode::Difference, block, cutter)
+}
+
+fn housing_edges() -> makepad_csg_graph::edges::EdgeSel {
+    use makepad_csg_graph::edges::{EdgeFilter, EdgeSel};
+    EdgeSel { any: vec![EdgeFilter { top: true, ..Default::default() }], ..Default::default() }
+}
+
+const HOUSING_SIZE: [f64; 3] = [24.0, 8.0, 24.0];
+const HOUSING_ROUND: f64 = 1.0;
+const HOUSING_WALL: f64 = 0.6;
+
+fn housing_inputs(k: &mut Kernel) -> Result<(Body, Vec<FaceId>), BrepError> {
+    let mut b = ops::make_box(k, HOUSING_SIZE)?;
+    let top = makepad_csg_brep_model::engine::select_edges(k, &mut b, &housing_edges(), None, &mut Vec::new())?;
+    ops::fillet(k, &mut b, &top, HOUSING_ROUND)?;
+    let bottom: Vec<_> = query::faces(k, &mut b)?.into_iter()
+        .filter(|f| f.normal.is_some_and(|n| n[1] < -0.999)).map(|f| f.id).collect();
+    assert_eq!(bottom.len(), 1, "housing has one flat bottom to leave open");
+    Ok((b, bottom))
+}
+
+fn housing_via_worker(direct_exact: &Body) -> Result<(), BrepError> {
+    use makepad_csg_graph::{BrepOp, BrepStep, Open, edges::{Face, FaceName, Role}};
+    use makepad_csg_brep_model::{engine_for, engine::{fallbacks, recipe_body}};
+    let start = std::time::Instant::now();
+    let (block, round, hollow) = ([131; 32], [132; 32], [133; 32]);
+    // Name the housing's bottom so the selection comparison observes an actual face.
+    let open = Open::Faces(vec![FaceName { origin: block, role: Role::Named(Face::Bottom) }]);
+    let steps = vec![
+        BrepStep { key: block, op: BrepOp::Box { size: HOUSING_SIZE }, inputs: vec![] },
+        BrepStep { key: round, op: BrepOp::Fillet { radius: HOUSING_ROUND, edges: housing_edges() }, inputs: vec![block] },
+        BrepStep { key: hollow, op: BrepOp::Shell { thickness: HOUSING_WALL, open }, inputs: vec![round] },
+    ];
+    let read = |mode| {
+        let engine = engine_for(mode);
+        let before = fallbacks();
+        let mesh = engine.mesh(steps.clone(), 0.05, None).expect("worker housing meshes");
+        let taken: Vec<_> = steps.iter().map(|s| engine.taken(s.key).expect("worker kept the step's selections")).collect();
+        assert_eq!(taken[2].len(), 1, "worker housing recorded its named opening");
+        let body = recipe_body(steps.clone(), mode).expect("read the worker housing");
+        let retries = fallbacks() - before;
+        eprintln!("worker housing {mode:?} fallbacks {retries}");
+        assert_eq!(retries, 0, "worker housing {mode:?} required a fallback");
+        (body, taken, mesh)
+    };
+    let (mut exact, exact_taken, exact_mesh) = read(Modelling::Exact);
+    let (fast, fast_taken, fast_mesh) = read(Modelling::Fast);
+    assert!(!std::sync::Arc::ptr_eq(&exact_mesh, &fast_mesh), "worker housing keeps a mesh per mode");
+    assert_eq!(fast_taken, exact_taken, "housing topology: selections taken at every step");
+    let reference = fast_matches_exact("worker housing Fast", direct_exact, &fast, 0.05)?;
+    reference.check("worker housing Exact", query::volume_area(&new_kernel(Modelling::Exact), &mut exact, 1e-9)?);
+    eprintln!("worker housing all checks {:.3}s", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Fast inputs feed a final step with proofs on. Compare it to the same all-Exact body
+/// used for the full Fast build, outside the Fast sampled-trim seam.
+fn compare_final_step<I>(
+    name: &str, gates: [bool; 4],
+    inputs: impl Fn(&mut Kernel) -> Result<I, BrepError>,
+    last: impl Fn(&mut Kernel, I) -> Result<Body, BrepError>,
+) -> Result<Body, BrepError> {
+    let exact = compare_bench_part(name, gates, |k| {
+        let bodies = inputs(k)?;
+        last(k, bodies)
+    })?;
+    let start = std::time::Instant::now();
+    let mixed = format!("mixed {name} (a_fast_body_feeds_a_step_with_proofs_on)");
+    let mut fast = new_kernel(Modelling::Fast);
+    let bodies = fast.with_sampled_trim_raise(inputs)?;
+    let input_hits = makepad_csg_brep::makepad_fast::hits(&fast);
+    let mut proof = new_kernel(Modelling::Exact);
+    let body = last(&mut proof, bodies)?;
+    let proof_hits = makepad_csg_brep::makepad_fast::hits(&proof);
+    eprintln!("{mixed} Fast inputs {input_hits:?}, proofs-on last {proof_hits:?}");
+    assert_eq!(proof_hits, [0; 4], "{mixed}: the final step ran with proofs on");
+    fast_matches_exact(&mixed, &exact, &body, 0.05)?;
+    eprintln!("{mixed} all checks {:.3}s", start.elapsed().as_secs_f64());
+    Ok(exact)
+}
+
+#[test]
+fn fast_bench_parts_match_exact() {
+    let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
+        guard::guarded(stack_size(), &CancelToken::new(), None, || {
+            compare_final_step("four-bore boolean", [false, false, true, false],
+                perforated_block_inputs, cut_block)?;
+            let exact = compare_final_step("housing", [true, true, false, false],
+                housing_inputs, |k, (b, open)| ops::shell(k, &b, HOUSING_WALL, &open))?;
+            housing_via_worker(&exact)
+        })
+    }).unwrap();
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn fast_matches_exact_on_seams_poles_and_trims() {
+    use ops::BoolMode::{Difference, Union};
+    let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
+        guard::guarded(stack_size(), &CancelToken::new(), None, || {
+            compare_bench_part("crossed cylinders", [false, false, true, false], |k| {
+                let base = ops::make_cylinder(k, 2.0, 6.0)?;
+                let mut tool = ops::make_cylinder(k, 1.5, 6.0)?;
+                ops::place(k, &mut tool, [0.0; 3], [0.0, 0.0, 90.0])?;
+                ops::boolean(k, Difference, base, tool)
+            })?;
+            compare_bench_part("sphere pole cut", [false, false, true, false], |k| {
+                let sphere = ops::make_sphere(k, 2.0)?;
+                let mut tool = ops::make_box(k, [2.0, 2.0, 3.0])?;
+                ops::place(k, &mut tool, [1.0, 0.0, 2.0], [0.0; 3])?;
+                ops::boolean(k, Difference, sphere, tool)
+            })?;
+            compare_bench_part("tangent torus cut", [true, false, true, false], |k| {
+                let torus = ops::make_torus(k, 3.0, 1.0)?;
+                let mut tool = ops::make_box(k, [2.0, 1.0, 4.0])?;
+                // The edge along Z touches the top of the tube.
+                ops::place(k, &mut tool, [2.0, 0.5, 0.0], [0.0; 3])?;
+                ops::boolean(k, Difference, torus, tool)
+            })?;
+            compare_bench_part("carried fillet trim", [false, false, false, true], |k| {
+                let mut rounded = ops::make_box(k, [4.0; 3])?;
+                let edges = query::edges(k, &mut rounded)?.into_iter().map(|e| e.id).collect::<Vec<_>>();
+                ops::fillet(k, &mut rounded, &edges, 0.5)?;
+                let mut overlap = ops::make_box(k, [1.5; 3])?;
+                ops::place(k, &mut overlap, [1.75, 1.25, 1.75], [0.0; 3])?;
+                let joined = ops::boolean(k, Union, rounded, overlap)?;
+                let mut cut = ops::make_box(k, [1.0, 4.5, 1.0])?;
+                ops::place(k, &mut cut, [1.75, 0.0, 1.25], [0.0; 3])?;
+                ops::boolean(k, Difference, joined, cut)
+            })?;
+            Ok::<(), BrepError>(())
+        })
+    }).unwrap();
+    handle.join().unwrap().unwrap();
+}
+
 #[test]
 fn fast_gates_fire_and_exact_never_does() {
     use makepad_csg_brep::kernel::Kernel;
-    use makepad_csg_brep::makepad_fast::{hits, set_shortcuts, shortcuts, Shortcuts};
-
-    fn check_gates(k: &Kernel, mode: Shortcuts, part: &str, reached: [bool; 4]) {
-        let counts = hits(k);
-        let finished = k.work_counters.line_leaves_finished();
-        eprintln!("{part} {mode:?}: gate hits {counts:?}, line_leaves_finished {finished}");
-        let gates = ["S1 line certification", "S2 trim carry", "S3 seam reach", "S5 trim image"];
-        for ((gate, count), expected) in gates.into_iter().zip(counts).zip(reached) {
-            if mode == Shortcuts::EXACT {
-                assert_eq!(count, 0, "{part}: Exact must never skip {gate}");
-            } else if expected {
-                assert!(count > 0, "{part}: Fast must reach {gate}, line_leaves_finished {finished}");
-            }
-        }
-        if mode == Shortcuts::FAST {
-            assert_eq!(finished, 0, "{part}: S1 must leave no finished certified line leaves in Fast");
-        }
-    }
+    use makepad_csg_brep::makepad_fast::{shortcuts, Shortcuts};
 
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            for mode in [Shortcuts::FAST, Shortcuts::EXACT] {
-                let mut k = new_kernel();
-                assert_eq!(shortcuts(&k), Shortcuts::EXACT, "a new kernel must default to Exact");
-                set_shortcuts(&mut k, mode);
-                let (rounded, open) = rounded_box_for_shell(&mut k, false)?;
-                // Exact's shell matched the pre-patch digest once (the F1 report); a pinned digest
-                // would break with any upstream change to the shell, and zero hits prove Exact.
-                let _shell = ops::shell(&mut k, &rounded, 2.0, &open)?;
-                check_gates(&k, mode, "rounded-box shell", [true, true, false, false]);
-
-                let mut k = new_kernel();
-                set_shortcuts(&mut k, mode);
-                // The through-hole crosses the cylinder seam at both planar faces of the block.
-                let block = ops::make_box(&mut k, [4.0, 2.0, 4.0])?;
-                let cutter = ops::make_cylinder(&mut k, 1.0, 4.0)?;
-                ops::boolean(&mut k, ops::BoolMode::Difference, block, cutter)?;
-                check_gates(&k, mode, "cylinder seam cut", [true, true, true, false]);
-
-                // Shell the whole closed loft inward to build the plan's thickened loft on the model path.
-                // Shifting one triangle tip gives the loft twisted walls whose trims reach S5.
-                let mut k = new_kernel();
-                set_shortcuts(&mut k, mode);
-                let sections = [(0.0, 0.0), (3.0, 0.5)].map(|(y, tip)| (
-                    Sketch::new(vec![Shape::Polygon {
-                        points: vec![[-2.0, -1.0], [2.0, -1.0], [tip, 2.0]], fillet: 0.0,
-                    }]),
-                    makepad_csg_brep_model::profile::Frame {
-                        origin: [0.0, y, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0],
-                    },
-                ));
-                let loft = ops::loft(&mut k, &sections, 1)?;
-                ops::shell(&mut k, &loft, 0.2, &[])?;
-                check_gates(&k, mode, "closed triangular loft shell", [true, true, false, true]);
-            }
+            assert_eq!(shortcuts(&Kernel::default()), Shortcuts::EXACT, "a new kernel must default to Exact");
+            compare_builds("cylinder seam cut", 0.05, [true, true, true, false], |k| {
+                let block = ops::make_box(k, [4.0, 2.0, 4.0])?;
+                let cutter = ops::make_cylinder(k, 1.0, 4.0)?;
+                ops::boolean(k, ops::BoolMode::Difference, block, cutter)
+            })?;
+            compare_builds("closed triangular loft shell", 0.05, [true, true, false, true], closed_triangular_loft_shell)?;
             Ok::<(), BrepError>(())
         })
     }).unwrap();
@@ -809,10 +1166,10 @@ fn fast_gates_fire_and_exact_never_does() {
 fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            let mut k = new_kernel();
+            let mut k = new_kernel(Modelling::Exact);
             let fine = TessOptions { chord: 0.01, ..TessOptions::default() };
             let (off_body, off_mesh) = {
-                let mut off = new_kernel();
+                let mut off = new_kernel(Modelling::Exact);
                 off.memoize_curve_caches = false;
                 let (b, open) = rounded_box_for_shell(&mut off, false)?;
                 let mut shell = ops::shell(&mut off, &b, 2.0, &open)?;
@@ -824,6 +1181,8 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             let (mut b, top) = rounded_box_for_shell(&mut k, false)?;
             let mut s = ops::shell(&mut k, &b, 2.0, &top)?;
             assert_eq!(off_body, body_digest(&s)?, "curve memos changed the rounded shell body or trims");
+            exact_work("rounded-box shell", &k);
+            compare_fast("rounded-box shell", fine.chord, [true, true, false, false], &s, rounded_shell)?;
             // a box of core a x b x c grown by a ball of r; the inside is the core grown by r - t,
             // up to the rim over the core's top (a x c, t tall)
             let pi = std::f64::consts::PI;
@@ -853,6 +1212,11 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             // a wall thicker than the rounds: their inside goes sharp, so the cavity is the box's
             // core, 4 mm in from each side and the floor (x 32, y 28, z 12), open under the top face
             let mut thick = ops::shell(&mut k, &r, 4.0, &open)?;
+            exact_work("4 mm wall on 3 mm rounds", &k);
+            compare_fast("4 mm wall on 3 mm rounds", fine.chord, [false; 4], &thick, |k| {
+                let (rounded, open) = rounded_box_for_shell(k, true)?;
+                ops::shell(k, &rounded, 4.0, &open)
+            })?;
             let (outer, walls) = (query::measure(&k, &mut r)?.volume, query::measure(&k, &mut thick)?.volume);
             let cavity = 32.0 * 28.0 * 12.0;
             assert!((outer - walls - cavity).abs() < 1e-3 * cavity, "a 4 mm wall on 3 mm rounds leaves a sharp 32 x 28 x 12 cavity: {} mm³", outer - walls);
@@ -917,7 +1281,7 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 bits.sort_unstable();
                 Ok(bits)
             }
-            let mut setup = new_kernel();
+            let mut setup = new_kernel(Modelling::Exact);
             // 20 x 20, corners r 4, 10 tall (+Y), its top edges rounded r 2
             let sketch = Sketch::new(vec![Shape::Rect { center: [0.0, 0.0], size: [20.0, 20.0], corner: 4.0, chamfer: 0.0 }]);
             let frame = makepad_csg_brep_model::profile::Frame { origin: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
@@ -926,20 +1290,23 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 Ok(query::edges(k, body)?.into_iter().filter(|e| [e.start[1], e.end[1], e.mid[1]].iter().all(|y| (y - 10.0).abs() < 1e-6)).map(|e| e.id).collect())
             };
             // Name the generator and the picked edges on a copy, as the model worker does.
-            let mut naming = new_kernel();
+            let mut naming = new_kernel(Modelling::Exact);
             let mut extrusion = [ops::copy_body(&mut naming, &b, 2)?];
-            let op = BrepOp::Extrude { sketch, plane: Plane::Xz, height: 10.0, both: false };
+            let op = BrepOp::Extrude { sketch: sketch.clone(), plane: Plane::Xz, height: 10.0, both: false };
             let source_names = [names::classify(&naming, &mut extrusion[0], [1; 32], &op)?];
             let selected = top_edges(&naming, &mut extrusion[0])?;
             let picked = names::picked(&naming, &mut extrusion[0], &source_names[0], &selected)?;
-            let top = top_edges(&setup, &mut b)?;
-            ops::fillet(&mut setup, &mut b, &top, 2.0)?;
-            let open: Vec<_> = query::faces(&setup, &mut b)?.iter().filter(|f| f.normal.is_some_and(|n| n[1] < -0.9)).map(|f| f.id).collect();
+            let round_and_open = |k: &mut Kernel, b: &mut Body| -> Result<Vec<_>, BrepError> {
+                let top = top_edges(k, b)?;
+                ops::fillet(k, b, &top, 2.0)?;
+                Ok(query::faces(k, b)?.iter().filter(|f| f.normal.is_some_and(|n| n[1] < -0.9)).map(|f| f.id).collect())
+            };
+            let open = round_and_open(&mut setup, &mut b)?;
             let blend = names::Step { key: [2; 32], offset: 0.0, shell: 0.0, blend: Some((&picked, 2.0, true)) };
             let mut rounded = ops::copy_body(&mut naming, &b, 1)?;
             let rounded_names = [names::carry(&naming, &mut rounded, &mut extrusion, &source_names, &blend)?];
             let shell_names = |shell: &mut Body, wall| {
-                let mut k = new_kernel();
+                let mut k = new_kernel(Modelling::Exact);
                 let mut inputs = [ops::copy_body(&mut k, &b, 2)?];
                 let step = names::Step { key: [3; 32], offset: 0.0, shell: wall, blend: None };
                 names::carry(&k, shell, &mut inputs, &rounded_names, &step)
@@ -953,9 +1320,10 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 volume: f64,
             }
 
-            let build = |wall: f64| -> Result<Snapshot, BrepError> {
-                let mut k = new_kernel();
+            let build = |wall: f64| -> Result<(Body, Snapshot), BrepError> {
+                let mut k = new_kernel(Modelling::Exact);
                 let mut shell = ops::shell(&mut k, &b, wall, &open)?;
+                exact_work(&format!("smooth corners {wall} mm wall"), &k);
                 let vertex_tol = sorted_tolerances(&shell, bp1::vertices(&shell, None)?, vertex::tolerance)?;
                 let edge_tol = sorted_tolerances(&shell, bp1::edges(&shell, None)?, edge::tolerance)?;
                 let face_tol = sorted_tolerances(&shell, bp1::faces(&shell, None)?, face::p2::tolerance)?;
@@ -1016,11 +1384,11 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 face_strings.sort();
                 let names = shell_names(&mut shell, wall)?;
                 assert!(names.iter().any(|n| !n.is_empty()), "{wall} mm wall has no named faces");
-                Ok(Snapshot { vertex_tol, edge_tol, face_tol, faces: face_strings, names, volume })
+                Ok((shell, Snapshot { vertex_tol, edge_tol, face_tol, faces: face_strings, names, volume }))
             };
             for wall in [1.0, 1.9] {
-                let a = build(wall)?;
-                let again = build(wall)?;
+                let (exact, a) = build(wall)?;
+                let (_, again) = build(wall)?;
                 assert_eq!(a.vertex_tol, again.vertex_tol, "{wall} mm wall vertex tolerances differ between builds");
                 assert_eq!(a.edge_tol, again.edge_tol, "{wall} mm wall edge tolerances differ between builds");
                 assert_eq!(a.face_tol, again.face_tol, "{wall} mm wall face tolerances differ between builds");
@@ -1028,6 +1396,11 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 assert_eq!(a.names, again.names, "{wall} mm wall face names differ between builds");
                 assert!((a.volume - again.volume).abs() < 1e-9 * a.volume,
                     "{wall} mm wall volumes differ between builds, {} and {}", a.volume, again.volume);
+                compare_fast(&format!("smooth corners {wall} mm wall"), 0.05, [false; 4], &exact, |k| {
+                    let mut extrusion = ops::extrude(k, &sketch, &frame, [0.0, 1.0, 0.0], 10.0)?;
+                    let open = round_and_open(k, &mut extrusion)?;
+                    ops::shell(k, &extrusion, wall, &open)
+                })?;
             }
             Ok::<(), BrepError>(())
         })
@@ -1046,27 +1419,36 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
 fn a_shell_holds_the_volume_of_its_wall() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            let mut k = new_kernel();
             let frame = makepad_csg_brep_model::profile::Frame { origin: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
             // (size, corner, wall): 30 tall (+Y), its top edges rounded 1 mm; stayed solid, failed
             // bare, crossed
             for (size, corner, wall) in [(100.0, 10.0, 1.2), (120.0, 10.0, 1.2), (100.0, 4.0, 1.2)] {
                 let name = format!("{size} mm, corners {corner}, a {wall} mm wall");
                 let sketch = Sketch::new(vec![Shape::Rect { center: [0.0, 0.0], size: [size, size], corner, chamfer: 0.0 }]);
-                let mut b = ops::extrude(&mut k, &sketch, &frame, [0.0, 1.0, 0.0], 30.0)?;
-                let top: Vec<_> = query::edges(&k, &mut b)?.into_iter().filter(|e| [e.start[1], e.end[1], e.mid[1]].iter().all(|y| (y - 30.0).abs() < 1e-6)).map(|e| e.id).collect();
-                ops::fillet(&mut k, &mut b, &top, 1.0)?;
-                let faces = query::faces(&k, &mut b)?;
-                let open: Vec<_> = faces.iter().filter(|f| f.normal.is_some_and(|n| n[1] < -0.9)).map(|f| f.id).collect();
-                let walls: f64 = faces.iter().filter(|f| !open.contains(&f.id)).map(|f| f.area).sum();
-                match ops::shell(&mut k, &b, wall, &open) {
-                    Ok(mut s) => {
+                let build = |k: &mut makepad_csg_brep::kernel::Kernel| -> Result<_, BrepError> {
+                    let mut b = ops::extrude(k, &sketch, &frame, [0.0, 1.0, 0.0], 30.0)?;
+                    let top: Vec<_> = query::edges(k, &mut b)?.into_iter().filter(|e| [e.start[1], e.end[1], e.mid[1]].iter().all(|y| (y - 30.0).abs() < 1e-6)).map(|e| e.id).collect();
+                    ops::fillet(k, &mut b, &top, 1.0)?;
+                    let faces = query::faces(k, &mut b)?;
+                    let open: Vec<_> = faces.iter().filter(|f| f.normal.is_some_and(|n| n[1] < -0.9)).map(|f| f.id).collect();
+                    let walls: f64 = faces.iter().filter(|f| !open.contains(&f.id)).map(|f| f.area).sum();
+                    Ok((ops::shell(k, &b, wall, &open)?, walls))
+                };
+                let mut k = new_kernel(Modelling::Exact);
+                let exact = build(&mut k);
+                exact_work(&name, &k);
+                match exact {
+                    Ok((mut s, walls)) => {
                         let ratio = query::measure(&k, &mut s)?.volume / (wall * walls);
                         assert!((0.75..=1.25).contains(&ratio), "{name}: the volume of its wall, not {ratio:.2} times it");
+                        compare_fast(&name, 0.05, [false; 4], &s, |k| Ok(build(k)?.0))?;
                     }
                     Err(e) => {
                         let words = e.to_string();
                         assert!(words.contains(&format!("a wall of {wall} mm is just over the 1 mm round at [")), "{name}: refused naming the round: {words}");
+                        let mut fast = new_kernel(Modelling::Fast);
+                        let refused = fast.with_sampled_trim_raise(build).expect_err("Fast must also refuse the same wall");
+                        assert_eq!(refused, e, "{name}: Fast and Exact shell refusal");
                     }
                 }
             }
@@ -1093,7 +1475,7 @@ fn a_lofted_vase_shells_open_at_its_top_as_upstream_does() {
                 ));
                 ops::loft(k, &sections, 2)
             };
-            let mut k = new_kernel();
+            let mut k = new_kernel(Modelling::Exact);
             let mut loft = vase_loft(&mut k)?;
             let top: Vec<_> = query::faces(&k, &mut loft)?.into_iter()
                 .filter(|f| f.normal.is_some_and(|n| n[1] > 0.99)).map(|f| f.id).collect();
@@ -1104,7 +1486,7 @@ fn a_lofted_vase_shells_open_at_its_top_as_upstream_does() {
             assert_eq!(ours.faces, 5, "the vase's faces: its outside and inside, its base's two sides, its rim");
 
             // upstream's shell of the same loft, built again: the same faces, so the same top
-            let reference = makepad_csg_brep_ops::Body::from_kernel(vase_loft(&mut new_kernel())?);
+            let reference = makepad_csg_brep_ops::Body::from_kernel(vase_loft(&mut new_kernel(Modelling::Exact))?);
             let order = reference.to_record().expect("record the reference loft").1;
             let open = order.faces.iter().position(|f| *f == top[0]).expect("the reference loft has the same top cap");
             shell(&reference, &order, &[open], -0.25).expect("upstream's ops shell builds the vase");

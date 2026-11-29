@@ -1505,7 +1505,7 @@ impl FabModel {
     /// value dragged back to a shape built before. No when it does not compile.
     pub fn bodies_built(&self, changes: &[Change], head: &Compiled) -> bool {
         let Ok((_, c)) = self.edited(changes) else { return false };
-        eval::exact_keys(&c, head).is_some_and(|keys| makepad_csg_brep_model::engine().built(&keys))
+        eval::exact_keys(&c, head).is_some_and(|keys| makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact).built(&keys))
     }
 
     fn fingerprint(expected: Head, changes: &[Change]) -> [u8; 32] {

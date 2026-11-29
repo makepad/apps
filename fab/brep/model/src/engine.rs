@@ -27,6 +27,7 @@ use crate::profile::Frame;
 use crate::query::{self, EdgeInfo, EdgeShape};
 use crate::step::{import_step, StepImport, StepMesh};
 use crate::tess::{tessellate, TessOptions};
+use makepad_csg_brep::geom::check_memo::CheckMemo;
 use makepad_csg_brep::kernel::Kernel;
 use makepad_csg_brep::makepad_fast::{hits, set_shortcuts, Shortcuts};
 use makepad_csg_brep::math::{Point3, Vec3, EFF_ZERO};
@@ -501,6 +502,8 @@ struct Kept {
 struct Worker {
     shared: Arc<Shared>,
     fast: Shortcuts,
+    /// Neighbourhoods proved clean by full hand-out checks on proofs-on kernels.
+    clean: CheckMemo,
     #[cfg(test)]
     last_fast_hits: [u64; 4],
     #[cfg(test)]
@@ -620,6 +623,7 @@ impl Worker {
         Worker {
             shared,
             fast: Shortcuts::FAST,
+            clean: CheckMemo::default(),
             #[cfg(test)]
             last_fast_hits: [0; 4],
             #[cfg(test)]
@@ -926,8 +930,13 @@ impl Worker {
         #[cfg(test)]
         { self.full_checks += 1; }
         caught(|| {
+            // Take it before renewal so an unwind anywhere in the check leaves the next check cold.
+            let clean = std::mem::take(&mut self.clean);
             let mut k = ops::renewed(&self.kernel, seed(&key.0), Modelling::Exact);
-            ops::check_valid(&mut k, &self.bodies[&key].body, op)?;
+            *k.check_memo.get_mut() = clean;
+            let result = ops::check_valid(&mut k, &self.bodies[&key].body, op);
+            self.clean = k.check_memo.take();
+            result?;
             #[cfg(test)]
             if self.fail_check == Some(key.0) {
                 return Err(BrepError::Kernel("test full check failed".into()));
@@ -1719,6 +1728,73 @@ mod tests {
             BrepStep { key: [1; 32], op: BrepOp::Box { size: [40.0, 20.0, 30.0] }, inputs: vec![] },
             BrepStep { key: [2; 32], op: BrepOp::Fillet { radius: 2.0, edges: top }, inputs: vec![[1; 32]] },
         ]
+    }
+
+    fn through_bore_steps(input: Key) -> [BrepStep; 2] {
+        let bore = [134; 32];
+        [
+            BrepStep { key: bore, op: BrepOp::Cylinder { radius: 2.0, top_radius: 2.0, height: 40.0 }, inputs: vec![] },
+            BrepStep { key: [135; 32], op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![input, bore] },
+        ]
+    }
+
+    #[test]
+    fn a_checked_body_is_clean_on_the_next_check() {
+        on_kernel_stack(|| {
+            let mut w = Worker::new(Arc::default());
+            let block = BrepStep { key: [131; 32], op: BrepOp::Box { size: [24.0, 8.0, 24.0] }, inputs: vec![] };
+            let [bore, cut] = through_bore_steps(block.key);
+            let key = (cut.key, Modelling::Fast);
+            w.build_steps(&[block, bore, cut], &Want::Body, &CancelToken::new(), key.1)?;
+            w.full_check(key, "bored box")?;
+            w.full_check(key, "bored box")?;
+            let body = &w.bodies[&key].body;
+            let total = [body.face_list().len(), body.edge_list().len(), body.vertex_list().len()];
+            assert_eq!(w.clean.last_clean(), total, "the second check reuses every face, edge and vertex neighbourhood");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_warm_memo_still_fails_an_invalid_body() {
+        on_kernel_stack(|| {
+            use Modelling::{Exact, Fast};
+            let mut w = Worker::new(Arc::default());
+            let steps = micro_torus_steps();
+            let cut = steps.last().unwrap().key;
+            let cancel = CancelToken::new();
+            w.build_steps(&steps, &Want::Body, &cancel, Exact)?;
+            w.full_check((cut, Exact), "proved micro torus")?;
+            let proved = w.clean.len();
+            assert!(proved > 0, "the valid cut must warm the memo");
+            w.fast.trim_floor = 0;
+            w.build_steps(&steps, &Want::Body, &cancel, Fast)?;
+            let result = w.full_check((cut, Fast), "zero-floor micro torus");
+            assert!(matches!(result, Err(BrepError::Kernel(ref why)) if why.contains("Bad CurveKink")),
+                "the zero-floor cut must fail the full check with its kink: {result:?}");
+            assert_eq!(w.clean.len(), proved, "the failed check keeps only the earlier proofs");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_later_body_reuses_what_an_earlier_one_proved() {
+        on_kernel_stack(|| {
+            let mut w = Worker::new(Arc::default());
+            let mut steps = filleted_box_steps().to_vec();
+            let round = steps[1].key;
+            let cancel = CancelToken::new();
+            w.build_steps(&steps, &Want::Body, &cancel, Modelling::Fast)?;
+            w.full_check((round, Modelling::Fast), "filleted box")?;
+            let [bore, cut] = through_bore_steps(round);
+            let key = (cut.key, Modelling::Fast);
+            steps.extend([bore, cut]);
+            w.build_steps(&steps, &Want::Body, &cancel, key.1)?;
+            w.full_check(key, "bored filleted box")?;
+            let clean = w.clean.last_clean();
+            assert!(clean[0] > 0, "the bore preserves previously proved face neighbourhoods: {clean:?}");
+            Ok(())
+        });
     }
 
     #[test]

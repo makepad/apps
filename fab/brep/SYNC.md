@@ -100,73 +100,55 @@ the sync and lists the sites for review. The dry run builds the transformed sour
 
 ## Install and verify
 
-From the root of a real checkout, run a dry sync with either full commit ID named in
-the pack. Review its counts, inventory changes and private scan before installing.
+Run the registered recipe once with `devhub upstream run solidcore`. The master fetches
+the pin, runs the box round and patch guards, then checks Linux, macOS and Windows.
+A green change makes one commit. If the tip matches the installed pin or the last attempted
+pin, the run ends before opening a lane.
 
-```sh
-makepad run --unattended makepad-solidsync -- sync --dry-run --pin <full-sha> --pack <dir>
-makepad run --unattended makepad-solidsync -- sync --pin <full-sha> --pack <dir>
-makepad run --unattended makepad-solidsync -- verify
+The timer defaults to off and hand-in defaults to hold. For the first three nights, the
+lead sets `devhub upstream handin solidcore hold` and `devhub upstream on solidcore --every 24`.
+The interval starts when a sync finishes, parks or is dropped. With no prior attempt, the
+first nightly run is due immediately. An active or parked sync blocks the next one.
+`devhub upstream off solidcore` stops future starts. After the three nights, main can set
+`devhub upstream handin solidcore auto` to hand in a green commit automatically.
+
+A stop posts the report path to the upstream inbox. `devhub upstream status solidcore` also
+shows it. Make repairs in the parked lane. Run `devhub upstream resume solidcore` to retry.
+Use `--accept` only for a key the report requests.
+
+| Stop | Who acts | What to do |
+|---|---|---|
+| `rules` | Lead, architect or user, as named in the row | Fix the rule in the lane and resume. |
+| `patch` | Agent briefed by the lead | Resolve the conflicting patch seeds in `target/solidsync/carry/work/` and resume. |
+| `review` | Architect through main | Review the changed patch or file set. Resume with the exact `--accept <patch>@<sha256>` from the report, once per reviewed patch. |
+| `inventory` | Architect | Review the capability sites the patch adds. Fix the patch and resume. |
+| `docs` | Architect | Check the newly enabled upstream test or changed watched item. Update prose or code and resume. |
+| `gate` | Lead | Read the failing guard, gate or warning. Fix it and resume. |
+| `handin` | Main | Inspect the green commit and resume to hand it in. |
+| `land` | Lead | Resolve the conflict or refusal and resume the hand-in. |
+| `internal` | Lead | Inspect the parse, journal or re-derive error. If the tool needs a fix, land it with a same-pin sync first. |
+
+The driver reruns a red test once natively. A JIT error (exit 3) with a clean native pass
+can proceed. A failing JIT test with a native pass goes to main as a Relax bug. If both
+fail on one platform only, measure the difference before adding a platform skip.
+
+Under `hold`, accepting a review item lets the run hand in once green. Add `--no-land` to
+a manual run to require a hand-in stop even after review. Resuming a `handin` or `land`
+stop uses the existing commit.
+
+For a trial or repair, run these tool arguments after `makepad run --unattended makepad-solidsync --`.
+
+```text
+sync --dry-run --pin <full-sha> --pack <pack-dir>
+sync --pin <full-sha> --pack <pack-dir> --dest <trial-dir>
+verify --dest <trial-dir>
+drive --pack <pack-dir> --out <outbox>
 ```
 
-For a trial install, add `--dest target/solidsync/dest-test` to the sync and verify commands.
-An empty trial destination takes its initial patch queue from `sync/patches/`.
-Subsequent trial runs use that destination's own queue.
-The tool copies each crate's `src/`, declared `build.rs`, generated `Cargo.toml` and the
-workspace's root `LICENSE`, `NOTICE` and `ATTRIBUTION.md`. Other crate files, including
-`ci.toml`, belong to Fab. A1 appends the section from `sync/attribution.md` once per crate.
-If upstream already has its heading, review the attribution before continuing.
-
-After applying the patches, N1 compares each surviving file with its raw-stage bytes.
-Every changed Rust, TOML or Markdown file ends in a single comment naming its rules and
-patch numbers. A Rust line uses `//`, TOML uses `#` and Markdown uses an HTML comment.
-The notice goes below the existing content to preserve source line numbers. LICENSE
-and NOTICE keep their upstream bytes.
-
-The tool private-scans the diff with paths relative to the apps repository. A hit stops
-installation. After a clean scan it records the destination, staged replacements and file
-hashes in `target/solidsync/<pin>/install.journal`. If interrupted, repeat the install
-command. The tool resumes the journal for that destination, checks the result, writes
-`summary.txt` beside the stage and removes the journal.
-
-`sync/manifest.txt` records the SHA-256, byte count and destination-relative path of each
-owned crate file and patch, sorted by path. Run `verify` to find changed, missing or extra
-files. `sync/pin.toml` records the commit, committer date, subject, tool version and inventory
-counts. The summary compares inventories, fix flags, manifest settings and file and line counts.
-
-Land a tool or rule change with a re-sync at the installed pin. A same-pin sync installs the
-current rules and restores owned source files to the derived bytes. A pin move first derives
-the installed pin again, with the tool being run and the `rules.toml`, `skip.txt`,
-`attribution.md` and patch queue committed at the lane's HEAD, and compares the result with
-the installed manifest. It then checks the installed crate files and derives the new pin with
-the working rules and queue. So a rule that upstream made stale, or a patch re-ported at the
-new pin, is fixed in the working copy during the move, while the installed pin keeps the
-inputs that made it. A pin move is one commit: the rules, skips, queue, attribution and the
-installed tree go in together. Committing the new pin's rules or a re-ported patch before the
-install makes the next run's re-derive fail, by design. Resolve any difference at the
-installed pin before advancing it. A `--dest` trial has no HEAD of its own, so both of its
-derivations use the working inputs.
-
-For an automated box round, pass the pack tar to devhub with
-`--tree --input UPSTREAM_PACK=<tar>`. Devhub unpacks it at `$UPSTREAM_PACK`.
-Its `pack.txt` has two lines, `old <sha> <tree>` and `new <sha> <tree>`.
-Its `pins.bundle` carries `refs/pins/<sha>` for both commits. A same-pin round uses
-the same ref and tree for both lines. The tool opens a temporary shallow repository
-under `target/solidsync/` and checks both tree hashes before using the pack.
-
-```sh
-makepad run --unattended makepad-solidsync -- drive --pack "$UPSTREAM_PACK" --out "$DEVHUB_KEEP/outbox"
-```
-
-`drive` syncs the new pin with `--fix-rules` and runs `doc` and `verify` after install.
-Read `status` (`ok` or `stop`), `stops.txt` and `report.md` in the outbox. Apply
-the files under `tree/` and the deletions in `deleted.txt` relative to the apps repository.
-They include rule fixes made before a stop. `guards.txt` lists the patch guards and
-`commit.txt` supplies the commit message. To resume, pass `--carry <previous-outbox>/carry`.
-The carry contains the patch work directories and, for a conflict or stale patch, the
-ruled tree needed for the re-port. On a stop, `carry/made/` contains a review copy of
-each patch made from an editable work directory. Compare it with `carry/work/NNNN/lines.txt`.
-The next round reads `carry/work/` and remakes those patches from the seeds.
+Omit `--dest` to install or verify in the checkout. Repeat an interrupted install with the
+same arguments to finish its journal. Keep pin-move edits together until install verifies.
+To retry a manual box round, read `report.md` in the outbox, edit the seeds if needed and
+pass `--carry <previous-outbox>/carry` to `drive` with a fresh outbox.
 
 ## Behaviour patches
 

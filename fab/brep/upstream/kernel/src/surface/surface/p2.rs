@@ -7804,6 +7804,8 @@ pub fn cs_are_perpen_disjoint_in<O: Copy + PartialEq>(
 /// The line/surface intersection global solver (`SmLSIGlobalSolver`): one tree (the
 /// surface cache tree), solutions `[line t, surface u, surface v]`.
 pub struct LsiGlobalSolver<'t, 's, O> {
+    /// Seam answers for this solve's surface.
+    pub(crate) seam_memo: crate::makepad_seam_memo::SeamMemo,
     /// Caller context for virtual evaluations.
     pub kernel: &'s Kernel,
 
@@ -9162,6 +9164,7 @@ mod tests {
         };
         let id: NodeId = tree.add_node(node);
         let mut solver = LsiGlobalSolver {
+            seam_memo: crate::makepad_seam_memo::SeamMemo::default(),
             base: GlobalSolver::with_tree(&tree, 3),
             surface: None,
             uv_domain: Extent2d::new(),
@@ -9977,4 +9980,4 @@ mod swap_definition_tests {
         }
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006, patch 0014.

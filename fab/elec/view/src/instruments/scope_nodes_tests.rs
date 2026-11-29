@@ -21,7 +21,7 @@ fn lane_height_lookup_and_handle_share_the_resize_contract() {
     });
     let query = Query::parse("name=height").unwrap();
     let mut nodes = Vec::new();
-    lane.lookup(&cx, &Lookup::new(&SemanticLookup::Terms(&query), None).unwrap(), &mut nodes);
+    lane.lookup(&cx, &Lookup::new(&SemanticLookup::Terms(&query), None).unwrap(), &mut nodes, &mut HashMap::new());
     assert_eq!(nodes.len(), 1, "every lane exposes one height value before drawing");
     let key = nodes[0].0;
     assert_eq!(nodes[0].2.value, "160 pt", "lookup reports the default in points");
@@ -210,7 +210,7 @@ fn runt_level_lookup_sets_volts_and_refuses_invalid_pairs() {
     let query = Query::parse("name=\"runt level\"").unwrap();
     let lookup = SemanticLookup::Terms(&query);
     let mut nodes = Vec::new();
-    items.lookup(&Lookup::new(&lookup, None).unwrap(), &mut nodes);
+    items.lookup(&Lookup::new(&lookup, None).unwrap(), &mut nodes, &mut HashMap::new());
     assert_eq!(nodes.len(), 1, "a configured runt exposes one stable level node");
     assert_eq!(nodes[0].2.value, "2.4 V", "lookup reports the second level in volts");
     assert!(nodes[0].2.actions.contains(A::SET_VALUE) && !nodes[0].2.bounds.is_empty(), "the drawn runt marker advertises a typed value action");
@@ -273,7 +273,7 @@ fn answer_lookup_dismiss_removes_plain_answers_and_refuses_expected_ones() {
     let lookup = |lane: &SignalLane, cx: &Cx, name: &str| {
         let query = Query::parse(&format!("name={name}")).unwrap();
         let mut nodes = Vec::new();
-        lane.lookup(cx, &Lookup::new(&SemanticLookup::Terms(&query), None).unwrap(), &mut nodes);
+        lane.lookup(cx, &Lookup::new(&SemanticLookup::Terms(&query), None).unwrap(), &mut nodes, &mut HashMap::new());
         assert_eq!(nodes.len(), 1, "{name} resolves to exactly one answer node");
         nodes.remove(0)
     };
@@ -327,7 +327,7 @@ fn scope_lookup_has_stable_pressable_parts_and_exact_typed_values() {
     };
     let lookup = |lookup: &SemanticLookup, id| {
         let mut out = Vec::new();
-        if let Some(lookup) = Lookup::new(lookup, id) { items.lookup(&lookup, &mut out); }
+        if let Some(lookup) = Lookup::new(lookup, id) { items.lookup(&lookup, &mut out, &mut HashMap::new()); }
         out
     };
     let query = |text| Query::parse(text).expect("fixture query parses");
@@ -372,7 +372,7 @@ fn scope_lookup_has_stable_pressable_parts_and_exact_typed_values() {
     assert_eq!(wrapped_rect(&[30.0, 50.0], &[0, 2], &[0..2], dvec2(8.0, 160.0), 1), None, "the omitted answer has no wrapped hit target during preview");
     let clipped = Items { clip: None, time: None, holdoff: None, ..items };
     let mut offscreen = Vec::new();
-    clipped.lookup(&Lookup::new(&SemanticLookup::Key(trigger[0].0), None).unwrap(), &mut offscreen);
+    clipped.lookup(&Lookup::new(&SemanticLookup::Key(trigger[0].0), None).unwrap(), &mut offscreen, &mut HashMap::new());
     assert_eq!(offscreen.len(), 1, "an offscreen trigger keeps its identity");
     assert!(offscreen[0].2.bounds.is_empty() && offscreen[0].2.states.contains(States::OFFSCREEN), "offscreen items never advertise stale bounds");
 
@@ -454,7 +454,10 @@ fn scope_lookup_has_stable_pressable_parts_and_exact_typed_values() {
         install(&mut cx, channels.clone());
         let mut parts = Parts::new(&mut cx);
         let publish = |parts: &mut Parts, cx: &mut Cx| {
-            cx.a11y.request_lookup(makepad_platform::a11y::LookupSource::Native(1), r#"name~="""#);
+            // A single frame can publish answers to several independent requests.
+            for (seq, query) in [(1, "name~=scale"), (2, "name~=offset"), (3, "name=probe")] {
+                cx.a11y.request_lookup(makepad_platform::a11y::LookupSource::Native(seq), query);
+            }
             parts.draw(cx, &owner);
             parts.tree.nodes.values().filter(|n| cx.a11y.action_owner(n.id).uid() == owner.widget_uid().0 &&
                 (n.name.ends_with(" scale") || n.name.ends_with(" offset")) && (n.value.contains('V') || n.value.contains('A')))
@@ -462,11 +465,12 @@ fn scope_lookup_has_stable_pressable_parts_and_exact_typed_values() {
         };
         let saved = publish(&mut parts, &mut cx);
         assert_eq!(saved.len(), if hosted { 6 } else { 4 }, "the owner must publish both axes for every channel, including the neighboring bench lane");
-        let set = |cx: &mut Cx, node, value| {
-            let req = ActionRequest { req: 1, node, action: A::SET_VALUE, arg: ActionArg::Number(value) };
+        let act = |cx: &mut Cx, node, action, arg| {
+            let req = ActionRequest { req: 1, node, action, arg };
             if hosted { owner.borrow_mut::<BenchInstruments>().unwrap().handle_action(cx, &req, &mut Scope::empty()) }
             else { owner.borrow_mut::<SignalLane>().unwrap().handle_action(cx, &req, &mut Scope::empty()) }
         };
+        let set = |cx: &mut Cx, node, value| act(cx, node, A::SET_VALUE, ActionArg::Number(value));
         let b_scale = saved[&("A scale".into(), true)];
         let b_offset = saved[&("A offset".into(), true)];
         assert_eq!(set(&mut cx, b_scale, 2.0), ActionResult::Handled, "B's saved scale must accept a value");
@@ -478,6 +482,18 @@ fn scope_lookup_has_stable_pressable_parts_and_exact_typed_values() {
         }
         assert_eq!(publish(&mut parts, &mut cx), saved, "changing scale and offset must preserve every published axis id");
         install(&mut cx, vec![channels[1].clone()]);
+        assert_eq!(act(&mut cx, b_scale, A::FOCUS, ActionArg::None), ActionResult::Unsupported, "the stale channel scale owns FOCUS and must refuse it");
+        assert_eq!(act(&mut cx, b_scale, A::INCREMENT, ActionArg::None), ActionResult::Unhandled, "the stale channel scale leaves INCREMENT to the dispatcher");
+        assert_eq!(act(&mut cx, b_scale, A::PRESS, ActionArg::None), ActionResult::Unsupported, "the stale channel scale must refuse PRESS");
+        if hosted {
+            let probe = parts.tree.nodes.values().find(|n| n.name == "probe" && cx.a11y.action_owner(n.id).uid() == owner.widget_uid().0)
+                .expect("the bench lookup publishes its probe chip").id;
+            assert_eq!(act(&mut cx, probe, A::FOCUS, ActionArg::None), ActionResult::Unhandled, "FOCUS on the stale bench probe chip must reach the owner fallback");
+            assert_eq!(act(&mut cx, probe, A::PRESS, ActionArg::None), ActionResult::Unsupported, "the stale bench probe chip must refuse PRESS");
+        }
+        for action in [A::SELECT, A::TOGGLE] {
+            assert_eq!(act(&mut cx, b_scale, action, ActionArg::None), ActionResult::Unsupported, "the stale channel scale must refuse keyed {action:?}");
+        }
         for id in saved.values() {
             assert_eq!(set(&mut cx, *id, 4.0), ActionResult::Unsupported, "the publisher must refuse every old id before redraw");
         }

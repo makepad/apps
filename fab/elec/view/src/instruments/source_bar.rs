@@ -655,30 +655,33 @@ impl Widget for SourceBar {
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
-        if self.source_parts_stale() { return ActionResult::Unsupported; }
         let Some(key) = cx.a11y.action_part_key(request.node) else {
             return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
         };
+        let handles = match key {
+            1 | 2 => matches!(request.action, Actions::INCREMENT | Actions::DECREMENT),
+            3 => matches!(request.action, Actions::FOCUS | Actions::PRESS),
+            _ => key & (1 << 63) != 0 && request.action == Actions::PRESS,
+        };
+        if !handles {
+            return if matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE) { ActionResult::Unsupported } else { ActionResult::Unhandled };
+        }
+        if self.source_parts_stale() { return ActionResult::Unsupported; }
         if key == 3 {
-            let Some(see_as) = self.see_as else { return ActionResult::Unhandled };
+            let Some(see_as) = self.see_as else { return ActionResult::Unsupported };
             if request.action == Actions::FOCUS { cx.set_key_focus(self.area); self.area.redraw(cx); }
-            else if request.action == Actions::PRESS { self.choose_see_as(cx, see_as.other()); }
-            else { return ActionResult::Unhandled; }
+            else { self.choose_see_as(cx, see_as.other()); }
             return ActionResult::Handled;
         }
         if key & (1 << 63) != 0 {
-            if request.action == Actions::PRESS {
-                if let Some(i) = self.detail_keys.iter().position(|&k| k == key) {
-                    let Some((_, _, drawn)) = self.published_sources.get(&self.sources[i].info.id) else { return ActionResult::Unsupported };
-                    let Some(&anchor) = self.chip_rects.get(*drawn) else { return ActionResult::Unsupported };
-                    self.open_sheet(cx, i, anchor);
-                    return ActionResult::Handled;
-                }
-            }
-            return ActionResult::Unsupported;
+            let Some(i) = self.detail_keys.iter().position(|&k| k == key) else { return ActionResult::Unsupported };
+            let Some((_, _, drawn)) = self.published_sources.get(&self.sources[i].info.id) else { return ActionResult::Unsupported };
+            let Some(&anchor) = self.chip_rects.get(*drawn) else { return ActionResult::Unsupported };
+            self.open_sheet(cx, i, anchor);
+            return ActionResult::Handled;
         }
-        let part = match key { 1 => Part::Afterglow, 2 => Part::Grade, _ => return ActionResult::Unhandled };
-        let delta = if request.action == Actions::INCREMENT { 0.02 } else if request.action == Actions::DECREMENT { -0.02 } else { return ActionResult::Unhandled };
+        let part = if key == 1 { Part::Afterglow } else { Part::Grade };
+        let delta = if request.action == Actions::INCREMENT { 0.02 } else { -0.02 };
         self.change(cx, part, self.fraction(part) + delta);
         ActionResult::Handled
     }
@@ -701,6 +704,7 @@ fn saved_details_open_the_same_source_until_its_descriptor_retires() {
         caps: Arc::new(simulation_caps(vec![])), resolved: None, note: None, state: SourceState::Live, trigger_kind: TriggerKind::Edge,
     };
     let (a, b, c) = (chip(1, "A"), chip(2, "B"), chip(3, "C"));
+    widget.borrow_mut::<SourceBar>().unwrap().set_see_as(SeeAs::Exact);
     let install = |chips: &[SourceChip]| { widget.borrow_mut::<SourceBar>().unwrap().set_sources(chips); };
     let act = |cx: &mut Cx, id, expected| {
         let mut bar = widget.borrow_mut::<SourceBar>().unwrap();
@@ -717,6 +721,10 @@ fn saved_details_open_the_same_source_until_its_descriptor_retires() {
     assert_eq!(parts.id("B source details"), second, "reordering and adding a source must keep B's id");
     assert_eq!(act(&mut cx, second, ActionResult::Handled).as_deref(), Some("B"), "the saved press must open B's detail sheet");
     install(&[a.clone(), c.clone()]);
+    let focus = |cx: &mut Cx, id| widget.borrow_mut::<SourceBar>().unwrap().handle_action(cx,
+        &a11y_tree::ActionRequest { action: a11y_tree::Actions::FOCUS, ..press(id) }, &mut Scope::empty());
+    assert_eq!(focus(&mut cx, second), ActionResult::Unhandled, "FOCUS on the stale B details button must reach the owner fallback");
+    assert_eq!(focus(&mut cx, parts.id("see as")), ActionResult::Unsupported, "see-as owns FOCUS and must refuse it while stale");
     assert_eq!(act(&mut cx, second, ActionResult::Unsupported), None, "the removed source must not open another sheet before draw");
     parts.draw(&mut cx, &widget);
     assert_ne!(parts.id("A source details"), first, "a removal must retire even the surviving source's old id");

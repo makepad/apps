@@ -836,7 +836,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let tls_server = TlsServer::new(TlsIdentity::in_memory(generate_p256().unwrap(), "fab firmware transport test", None).unwrap()).unwrap();
-        let pin = tls_server.identity().fingerprint;
+        let pin = tls_server.fingerprint();
         let server = websocket_server(listener, 2, move |tcp| {
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
             tls_server.accept(tcp).ok().map(|s| Box::new(s) as Box<dyn Duplex>)

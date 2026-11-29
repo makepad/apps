@@ -530,6 +530,8 @@ struct Worker {
     #[cfg(test)]
     keep_bodies: usize,
     #[cfg(test)]
+    keep_trim_caches: bool,
+    #[cfg(test)]
     steps_built: usize,
     #[cfg(test)]
     last_fast_hits: [u64; 4],
@@ -654,6 +656,8 @@ impl Worker {
             #[cfg(test)]
             keep_bodies: KEEP_BODIES,
             #[cfg(test)]
+            keep_trim_caches: false,
+            #[cfg(test)]
             steps_built: 0,
             #[cfg(test)]
             last_fast_hits: [0; 4],
@@ -668,6 +672,18 @@ impl Worker {
             failing: None, kernel: ops::new_kernel(Modelling::Exact), serial: 0,
             bodies: HashMap::new(), body_count: 0, meshes: HashMap::new(), clock: 0,
             input_names: None, taken: Vec::new(), note: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn audit(&self) {
+        for (key, kept) in &self.bodies {
+            for (id, face) in kept.body.faces().iter() {
+                if let Some(surface) = &face.surface {
+                    assert!(!surface.has_trim_cache() || surface.trim_cache_in_use(),
+                        "I1: kept body {key:?}, face {id:?} holds a stored trim cache");
+                }
+            }
         }
     }
 
@@ -790,6 +806,13 @@ impl Worker {
                 };
                 let distinct = Rc::strong_count(&body) == 1;
                 cancel.check()?;
+                #[cfg(test)]
+                let shed = distinct && !self.keep_trim_caches;
+                #[cfg(not(test))]
+                let shed = distinct;
+                if shed {
+                    query::shed_trim_caches(&body);
+                }
                 // A displayed mesh can outlive its body. Keep its measure through eviction,
                 // until a Fast rebuild of the key can take a different (repaired) input.
                 if mode == Modelling::Fast {
@@ -2119,6 +2142,108 @@ mod tests {
             steps.push(BrepStep { key: [n; 32], op, inputs: vec![[n - 1; 32]] });
         }
         steps
+    }
+
+    #[test]
+    fn a_kept_body_sheds_its_trim_caches_and_answers_the_same() {
+        fn key(name: &str) -> Key {
+            let mut key = [0; 32];
+            key[..name.len()].copy_from_slice(name.as_bytes());
+            key
+        }
+
+        fn cached_faces(body: &Body) -> usize {
+            body.faces().iter().filter(|(_, f)| f.surface.as_ref().is_some_and(|s| s.has_trim_cache())).count()
+        }
+
+        fn assert_shed(w: &Worker, property: &str) {
+            w.audit();
+            for (key, kept) in &w.bodies {
+                assert_eq!(cached_faces(&kept.body), 0, "{property}: kept body {key:?} has a trim cache");
+            }
+        }
+
+        fn compare<T: Eq + std::fmt::Debug>(workers: &mut [Worker; 2], steps: &[BrepStep], want: Want, property: &str, bits: impl Fn(Answer) -> T) {
+            let cancel = CancelToken::new();
+            let [untouched, shed] = workers.each_mut().map(|w| {
+                w.run(steps, &want, &cancel, Modelling::Exact).map(&bits).map_err(|e| e.to_string())
+            });
+            assert_eq!(untouched, shed, "P3: {property}");
+        }
+
+        fn mesh_and_measure(workers: &mut [Worker; 2], steps: &[BrepStep], part: &str) {
+            compare(workers, steps, Want::Mesh(0.05), &format!("{part} mesh"), |answer| {
+                let Answer::Mesh(m) = answer else { unreachable!() };
+                let bits = |p: &makepad_csg_math::Vec3d| [p.x, p.y, p.z].map(f64::to_bits);
+                (m.vertices.iter().map(bits).collect::<Vec<_>>(), m.triangles.clone(),
+                    m.tags.clone(), m.corner_normals.iter().map(bits).collect::<Vec<_>>())
+            });
+            compare(workers, steps, Want::Measure, &format!("{part} measure"), |answer| {
+                let Answer::Measure(m) = answer else { unreachable!() };
+                (m.volume.to_bits(), m.area.to_bits(), m.min.map(f64::to_bits), m.max.map(f64::to_bits), m.faces, m.edges)
+            });
+        }
+
+        on_kernel_stack(|| {
+            let (block, hollow) = (key("demo block"), key("demo hollow"));
+            let housing = [
+                BrepStep { key: block, op: BrepOp::Box { size: [96.0, 30.0, 96.0] }, inputs: vec![] },
+                BrepStep { key: hollow, op: BrepOp::Shell { thickness: 2.4, open: Open::Bottom }, inputs: vec![block] },
+            ];
+            let mode = Modelling::Exact;
+            let cancel = CancelToken::new();
+            let mut workers = [Worker::new(Arc::default()), Worker::new(Arc::default())];
+            workers[0].keep_trim_caches = true;
+            for w in &mut workers {
+                w.build_steps(&housing, &Want::Body, &cancel, mode)?;
+            }
+            let original = &workers[0].bodies[&(hollow, mode)].body;
+            assert_eq!(cached_faces(original), 11, "P1: all 11 faces of the untouched hollow retain a build cache");
+            assert_shed(&workers[1], "P1");
+            let copy = ops::copy_body(&mut ops::new_kernel(mode), original, 1)?;
+            assert_eq!(cached_faces(&copy), 0, "P2: an ordinary copy of the untouched hollow starts without trim caches");
+            drop(copy);
+
+            mesh_and_measure(&mut workers, &housing, "housing");
+            compare(&mut workers, &housing, Want::Centroid, "housing centroid", |answer| {
+                let Answer::Centroid(p) = answer else { unreachable!() };
+                p.map(f64::to_bits)
+            });
+            compare(&mut workers, &housing, Want::Entities, "housing edges and faces", |answer| {
+                let Answer::Entities(edges, faces) = answer else { unreachable!() };
+                let point = |p: P3| p.map(f64::to_bits);
+                let bits = |e: BrepEntity| (e.id, e.kind, e.size.to_bits(), point(e.at), e.normal.map(point),
+                    e.convex, e.smooth, e.radius.map(f64::to_bits), e.names, e.faces, e.points.into_iter().map(point).collect::<Vec<_>>());
+                (edges.into_iter().map(bits).collect::<Vec<_>>(), faces.into_iter().map(bits).collect::<Vec<_>>())
+            });
+            compare(&mut workers, &housing, Want::At([0.0, 15.0, 0.0], 0.05), "pick at the centre of the housing's top face", |answer| {
+                let Answer::At(pick) = answer else { unreachable!() };
+                (pick.face, pick.off.to_bits(), pick.edge, pick.chain)
+            });
+
+            let bottom = EdgeSel { any: vec![EdgeFilter { bottom: true, ..EdgeFilter::default() }], ..EdgeSel::default() };
+            for (name, op) in [
+                ("bottom fillet", BrepOp::Fillet { radius: 1.0, edges: bottom }),
+                ("second shell", BrepOp::Shell { thickness: 0.8, open: Open::Bottom }),
+            ] {
+                let mut steps = housing.to_vec();
+                steps.push(BrepStep { key: key(name), op, inputs: vec![hollow] });
+                workers[0].build_steps(&steps, &Want::Body, &cancel, mode)
+                    .unwrap_or_else(|err| panic!("P3: {name} must build on the untouched hollow: {err}"));
+                let faces = workers[0].bodies[&(key(name), mode)].body.face_list().len();
+                eprintln!("P3: {name} built on the untouched hollow with {faces} faces");
+                mesh_and_measure(&mut workers, &steps, name);
+            }
+
+            assert_shed(&workers[1], "P4");
+            let original = &workers[0].bodies[&(hollow, mode)].body;
+            assert_eq!(cached_faces(original), 11, "P4: reads and modelling preserve all 11 build caches on the untouched hollow");
+            let mut fast = Worker::new(Arc::default());
+            fast.run(&housing, &Want::Mesh(0.05), &cancel, Modelling::Fast)?;
+            assert_shed(&fast, "Fast after mesh hand-out");
+            assert_eq!(query::shed_trim_caches(original), 11, "P1: shedding the untouched hollow removes all 11 build caches");
+            Ok(())
+        });
     }
 
     #[test]

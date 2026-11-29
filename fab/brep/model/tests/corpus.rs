@@ -1016,7 +1016,7 @@ fn housing_inputs(k: &mut Kernel) -> Result<(Body, Vec<FaceId>), BrepError> {
 
 fn housing_via_worker(direct_exact: &Body) -> Result<(), BrepError> {
     use makepad_csg_graph::{BrepOp, BrepStep, Open, edges::{Face, FaceName, Role}};
-    use makepad_csg_brep_model::{engine_for, engine::{fallbacks, recipe_body}};
+    use makepad_csg_brep_model::{engine_for, engine::{fallbacks, fast_panics, recipe_body}};
     let start = std::time::Instant::now();
     let (block, round, hollow) = ([131; 32], [132; 32], [133; 32]);
     // Name the housing's bottom so the selection comparison observes an actual face.
@@ -1036,6 +1036,7 @@ fn housing_via_worker(direct_exact: &Body) -> Result<(), BrepError> {
         let retries = fallbacks() - before;
         eprintln!("worker housing {mode:?} fallbacks {retries}");
         assert_eq!(retries, 0, "worker housing {mode:?} required a fallback");
+        assert_eq!(fast_panics(), 0, "worker housing {mode:?} encountered a Fast panic");
         (body, taken, mesh)
     };
     let (mut exact, exact_taken, exact_mesh) = read(Modelling::Exact);
@@ -1192,6 +1193,19 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             assert!(on_bisections < off_bisections, "the face-copy memo must save a bisection: {on_bisections} on, {off_bisections} off");
             assert_eq!(off_body, body_digest(&s)?, "curve memos changed the rounded shell body or trims");
             exact_work("rounded-box shell", &k);
+            let mut fast = new_kernel(Modelling::Fast);
+            let shell = fast.with_sampled_trim_raise(|k| {
+                let (rounded, open) = rounded_box_for_shell(k, false)?;
+                ops::shell(k, &rounded, 2.0, &open)
+            })?;
+            ops::check_valid(&mut new_kernel(Modelling::Exact), &shell, "rounded-box Fast shell").expect("rounded-box Fast shell passes Level 2");
+            let counts = |body: &Body| -> Result<_, BrepError> {
+                use makepad_csg_brep::topology::brep::p1;
+                Ok([p1::faces(body, None)?.len(), p1::edges(body, None)?.len(), p1::vertices(body, None)?.len()])
+            };
+            assert_eq!(counts(&shell)?, counts(&s)?, "rounded-box Fast shell has Exact's face, edge and vertex counts");
+            let hits = makepad_csg_brep::makepad_fast::hits(&fast);
+            assert!(hits[0] > 0 && hits[1] > 0, "rounded-box Fast shell exercised S1 and S2: {hits:?}");
             // a box of core a x b x c grown by a ball of r; the inside is the core grown by r - t,
             // up to the rim over the core's top (a x c, t tall)
             let pi = std::f64::consts::PI;

@@ -204,6 +204,18 @@ The guard for 0008–0013 is `fast_gates_fire_and_exact_never_does`. S4 depends 
 `Kernel::with_sampled_trim_raise`. Only an import enters this seam with `trim_raise` off.
 When upstream removes that method, retire 0013 and the model's call in the same sync.
 
+### Known upstream failures at the pin
+
+Fab carries no fix for these: a fix would change Exact's bodies, and upstream's own fix is pending.
+Each one comes back with the sync that un-ignores its upstream test.
+
+- **A box with a lofted tunnel, shelled 1 mm inward, open at its side or at its floor.**
+  - **What fails.** Fast and Exact build the same closed shell of the right shape (14 faces, 30 edges, 20 vertices). It fails the kernel's full check with `SmFace::Test #36 Face Near missing Seam: Face Surface Seam has suspicious Edge near seam`. The inner offset loft is a B-spline surface with its seam along U, and the seam edge ends just off the vertex beside the seam.
+  - **Open at the side.** The seam edge misses the vertex on the inner floor by 4.33e-9 of the loft's turn, which is 3.58e-7 mm. This is the case upstream's comment names.
+  - **Open at the floor.** The seam edge misses the vertex on the inner side wall by -1.07e-8 of a turn, which is 7.32e-7 mm. Its trim ends at V = 0.999999989250789. Upstream's comment does not name this case.
+  - **Upstream.** Upstream ignores `a_box_with_a_lofted_tunnel_shelled_passes_the_full_check` (`solidcore-ops/src/offset/tests.rs`) "until #17608 is fixed", so the sync drops it. The active tests on the same fixture check counts, one manifold shell, Level 0 validity and outward volume, and they pass.
+  - **Before the sync**, the kernel refused both shells.
+
 ## Rule table
 
 Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules.

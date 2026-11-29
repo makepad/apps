@@ -1,7 +1,9 @@
 Solidsync-Patch: 0008 fast-shortcuts
+Crate: upstream/kernel
+What: Adds per-kernel Fast flags, four shared gate counters and a trim floor of 10,000 zone tolerances. New kernels use Exact. The boolean's `cache_kernel` copies the flags onto upstream's `metadata_view`; the assignment stays there, so optional proof views (`optional_proof_view`) start in Exact.
 Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: Share four per-kernel modelling gate counts and require the trim-image shortcut to span the configured number of zone tolerances. New kernels use Exact.
-Guard: fast_gates_fire_and_exact_never_does
+Guard: makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
 Files: src/boolean/merge/p4/kernel_adapter.rs base=4b27ce723bb6304f4ed531d175d46abbf60d3d32f9a87ab5249c308cb61f42d0 result=2c48e551e977506fc42d1e5cbb76589e2a4ff7f1bccb6c3ed6359702d08a890d
 Files: src/kernel.rs base=bcfd42078d0c7fcb2b6175190fd2490175efaa7069a4a1498a65aca46da93170 result=cd41bc30381ce78d6eecd883d98aa7756faec26a8280c43c16d387f3bd231275

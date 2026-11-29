@@ -1,7 +1,9 @@
 Solidsync-Patch: 0003 shell-tangent-open-face-bridge
+Crate: upstream/kernel
+What: a shell closes where a round runs tangent onto its open face
 Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: Pair an inset round with the mapped use of the copied open face so the shell closes along its tangent rim.
-Guard: a_rounded_box_shells_open_with_walls_that_follow_its_rounds
+Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds
 Upstreamable: yes: pairs an inset shell's offset and copied face uses across a tangent open-face edge
 Files: src/kernel/fixes/shell_tangent_open_face_bridge.md base=- result=9069b8788a85e7925e1de17fa1b4deb8dde9f8b5df60d8771025ff0ff0153f62
 Files: src/offset/offset_executive/p1.rs base=043b287922a51865960360dbbf5779430dc1eb639a36860e3be2185f1492e8c3 result=5d8d6ad1cd757dbd312b224d960b9c815d85fe04579590a51b202584a6cd9a0a

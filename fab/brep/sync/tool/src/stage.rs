@@ -12,6 +12,7 @@ pub struct Upstream {
     repo: Scratch,
     pins: BTreeSet<String>,
     pub new: String,
+    deny: Deny,
 }
 
 fn git_output(cmd: &mut Command, action: &str) -> Result<Vec<u8>, SyncError> {
@@ -30,7 +31,7 @@ fn git(upstream: &Upstream, args: &[&str], paths: &[String]) -> Result<Vec<u8>, 
         .arg("-C").arg(&upstream.repo.0).args(args).args(paths), args[0])
 }
 
-fn full_sha(s: &str) -> bool {
+pub(crate) fn full_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -54,7 +55,7 @@ pub fn open_pack(pack: &Path, scratch: &Path) -> Result<Upstream, SyncError> {
     }
     let bundle = bundle.canonicalize().map_err(|e| files::error(&bundle, e))?;
     let upstream = Upstream { repo: Scratch::new(scratch, "upstream")?,
-        pins: BTreeSet::from([old.0.clone(), new.0.clone()]), new: new.0.clone() };
+        pins: BTreeSet::from([old.0.clone(), new.0.clone()]), new: new.0.clone(), deny: Table::load()?.deny };
     git(&upstream, &["init", "--bare", "--template="], &[])?;
     let shallow: String = upstream.pins.iter().map(|pin| format!("{pin}\n")).collect();
     files::write(&upstream.repo.0, "shallow", shallow.as_bytes())?;
@@ -67,6 +68,25 @@ pub fn open_pack(pack: &Path, scratch: &Path) -> Result<Upstream, SyncError> {
         if found != format!("{tree}\n").as_bytes() { return Err(format!("pack: tree hash mismatch for {pin}")); }
     }
     Ok(upstream)
+}
+
+// Watches can name files outside the copy set. Read only the regular blob
+// identified by the literal path at a verified pack commit.
+pub fn file_at(upstream: &Upstream, pin: &str, path: &str) -> Result<Option<String>, SyncError> {
+    let pin = resolve(upstream, pin)?;
+    files::local(path)?;
+    if upstream.deny.matches(path) { return Err(format!("C2: denied path {path}")); }
+    let listing = git(upstream, &["ls-tree", "-z", &pin, "--"], &[path.to_owned()])?;
+    if listing.is_empty() { return Ok(None); }
+    let entry = str::from_utf8(&listing).map_err(|e| e.to_string())?.strip_suffix('\0')
+        .and_then(|s| s.split_once('\t')).filter(|(_, found)| *found == path)
+        .ok_or_else(|| format!("unexpected ls-tree entry for {path} at {pin}"))?;
+    let mut meta = entry.0.split(' ');
+    if !matches!(meta.next(), Some("100644" | "100755")) || meta.next() != Some("blob") {
+        return Err(format!("{path} is not a regular file at {pin}"));
+    }
+    let oid = meta.next().filter(|s| full_sha(s)).ok_or("invalid blob id")?;
+    String::from_utf8(git(upstream, &["cat-file", "blob", oid], &[])?).map(Some).map_err(|e| format!("{path} at {pin}: {e}"))
 }
 
 // Only names proven to be dependencies of removed code are probed here.
@@ -326,6 +346,10 @@ pub(crate) mod tests {
     // Both advertised commits are shallow roots. The parent of old is absent
     // from the bundle, just as it is in a pack built in a depth-one store.
     pub(crate) fn fixture_pack(pack: &Path) -> (String, String, String) {
+        pack_with_file(pack, "file", ["parent", "old", "new"])
+    }
+
+    pub(crate) fn pack_with_file(pack: &Path, name: &str, versions: [&str; 3]) -> (String, String, String) {
         files::directory(pack).unwrap();
         let git = |args: &[&str]| {
             let out = crate::patch::git(pack, args).unwrap();
@@ -333,9 +357,9 @@ pub(crate) mod tests {
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         };
         git(&["init", "-q", "--template="]);
-        for version in ["parent", "old", "new"] {
-            fs::write(pack.join("file"), version).unwrap();
-            git(&["add", "file"]);
+        for version in versions {
+            fs::write(pack.join(name), version).unwrap();
+            git(&["add", name]);
             git(&["-c", "commit.gpgsign=false", "-c", "user.name=solidsync", "-c", "user.email=solidsync@example.invalid",
                 "commit", "-qm", "fixture upstream subject"]);
         }

@@ -2,7 +2,7 @@ use std::fmt::Write;
 use makepad_solidsync::drive::{self, Failure, Round};
 use makepad_solidsync::stage::Upstream;
 use makepad_solidsync::stops::{Stop, Who};
-use makepad_solidsync::{fix, stops, install, notices, patch, summary::{self, Counts, Pin, Report}};
+use makepad_solidsync::{fix, stops, install, notices, patch, summary::{self, Counts, Pin, Report, Status}};
 use makepad_solidsync::{build_script, inventory, manifest, rules::{parse_skips, prepare_with_manifests, settle_with_manifests}, stage, table::{dest_root, Rules, Table, Tree}, SyncError};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -124,7 +124,7 @@ fn sync_pin(root: &Path, upstream: &Upstream, requested: &str, dry_run: bool, fi
             let mut historical_stops = None;
             install::rederive(&old.commit, &pin, expected, |old_pin| {
                 let resolved = stage::resolve(upstream, old_pin)?;
-                let (tree, report, _) = derive(upstream, &resolved, &dest, old_rules, None,
+                let (tree, report, _, _) = derive(upstream, &resolved, &dest, old_rules, None,
                     patch::Queue { working: head, head }, alternate.is_some(), RuleMode::Installed, Some(old), &mut Round::default()).map_err(|failure| {
                         historical_stops = Some(failure.stops);
                         failure.message
@@ -146,12 +146,12 @@ fn sync_pin(root: &Path, upstream: &Upstream, requested: &str, dry_run: bool, fi
         println!("first sync: nothing to re-derive");
     }
     let mode = if fix_rules { RuleMode::Apply } else { RuleMode::Propose };
-    let (mut after, report, rule_report) = derive(upstream, &pin, &dest, &mut rules, accepted,
+    let (mut after, report, rule_report, status) = derive(upstream, &pin, &dest, &mut rules, accepted,
         patch::Queue { working: &patches, head }, alternate.is_some(), mode, previous.as_ref(), round)?;
     let table = &rules.table;
     let (date, subject) = stage::metadata(upstream, &pin)?;
     let metadata = Pin { commit: pin, date, subject, tool: env!("CARGO_PKG_VERSION").into(), inventory: report.inventory.clone(),
-        inventory_patched: Some(report.inventory_patched.clone()) };
+        status, inventory_patched: Some(report.inventory_patched.clone()) };
     after.insert(install::MANIFEST.into(), install::manifest(&after).into_bytes());
     after.insert(install::PIN.into(), metadata.encode()?);
     let mut summary = summary::summarize(&dir, &dest, table, &before, &after, previous.as_ref(), &metadata, &report)?;
@@ -174,10 +174,22 @@ fn sync_pin(root: &Path, upstream: &Upstream, requested: &str, dry_run: bool, fi
 enum RuleMode { Installed, Propose, Apply }
 
 fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accepted: Option<&str>, patches: patch::Queue<'_>,
-    alternate: bool, mode: RuleMode, previous: Option<&Pin>, round: &mut Round) -> Result<(Tree, Report, String), Failure> {
+    alternate: bool, mode: RuleMode, previous: Option<&Pin>, round: &mut Round) -> Result<(Tree, Report, String, Status), Failure> {
     let persist = mode != RuleMode::Installed;
     let table = &rules.table;
     let mut tree = stage::stage_at(upstream, pin, table, persist)?;
+    let dir = Path::new("target/solidsync").join(pin);
+    // A first trial install can use the tracked pin's reviewed status.
+    let seed = if previous.is_none() && alternate {
+        match std::fs::read(dest_root().join(install::PIN)) {
+            Ok(data) => Some(Pin::read(&data)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("read tracked pin.toml: {e}").into()),
+        }
+    } else { None };
+    let status = makepad_solidsync::rules::doc_status(table, pin, previous, seed.as_ref(), &dir,
+        |at, file| stage::file_at(upstream, at, file))
+        .map_err(|stops| Failure { message: stops::messages(&stops), stops })?;
     let mut counts = Counts::new();
     for id in ["C1", "C2", "C3", "B1", "D1", "S1", "S2", "S3", "S4", "M1", "F1", "I1", "I2", "A1", "N1"] {
         counts.insert(id.into(), 0);
@@ -299,7 +311,6 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
         }
         if let Err(error) = inv.check(&table.inventory) { issues.push(error); }
     }
-    let dir = Path::new("target/solidsync").join(&pin);
     if persist {
         let tmp = dir.join(format!("i2.{}.tmp", std::process::id()));
         let mut output = std::fs::File::create_new(&tmp).map_err(|e| format!("I2 {}: {e}", tmp.display()))?;
@@ -308,7 +319,7 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
         std::fs::rename(&tmp, dir.join("i2.txt")).map_err(|e| format!("I2: {e}"))?;
     }
     for (kind, count) in &inventory { writeln!(round.inventory, "{kind}: {count}").unwrap(); }
-    if !issues.is_empty() { return Err(issues.join("\n").into()); }
+    check_issues(issues)?;
     let mut changes = notices::rule_changes(&table, &prepared.outcomes);
     let mut files = notices::project(&tree, &table)?;
     let a1 = notices::attribution(&mut files, table, &rules.attribution, &mut changes)?;
@@ -353,7 +364,13 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
     counts.insert("A1".into(), a1);
     counts.insert("N1".into(), n1);
     for (name, bytes) in applied.patches { files.insert(format!("sync/patches/{name}"), bytes); }
-    Ok((files, Report::from_rows(counts, inventory, inventory_patched, applied.rows), rule_report))
+    Ok((files, Report::from_rows(counts, inventory, inventory_patched, applied.rows), rule_report, status))
+}
+
+fn check_issues(issues: Vec<String>) -> Result<(), Failure> {
+    if issues.is_empty() { return Ok(()); }
+    let stops: Vec<_> = issues.into_iter().map(|message| Stop { class: "rules", who: Who::Architect, message, fix: None }).collect();
+    Err(Failure { message: stops::messages(&stops), stops })
 }
 
 fn patch_command(root: &Path, mut args: impl Iterator<Item=String>) -> Result<(), String> {
@@ -410,5 +427,23 @@ fn main() {
     if let Err(error) = sync() {
         eprintln!("solidsync: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_inventory_kind_stops_for_rules_review() {
+        let mut inv = inventory::Inventory::default();
+        inv.i1.insert("unreviewed helper".into(), 1);
+        inv.i2.insert("unreviewed capability".into(), vec!["src/lib.rs:1".into()]);
+        let issue = inv.check(&Table::load().unwrap().inventory).unwrap_err();
+        let failure = check_issues(vec![issue]).unwrap_err();
+        assert_eq!(failure.stops.len(), 1);
+        let stop = &failure.stops[0];
+        assert_eq!((stop.class, stop.who), ("rules", Who::Architect));
+        assert!(stop.message.contains("unreviewed helper") && stop.message.contains("unreviewed capability"));
     }
 }

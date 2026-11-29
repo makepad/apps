@@ -58,6 +58,26 @@ pub struct Orphan {
     pub trait_impl: Option<String>,
 }
 
+pub struct KnownFailure {
+    pub upstream: String,
+    pub test: String,
+    pub ignore: String,
+}
+
+impl KnownFailure {
+    pub fn key(&self) -> String { format!("{}::{}", self.upstream, self.test) }
+}
+
+pub struct Watch {
+    pub file: String,
+    pub item: String,
+    pub ported: String,
+}
+
+impl Watch {
+    pub fn key(&self) -> String { format!("{}::{}", self.file, self.item) }
+}
+
 pub struct DropModule {
     pub upstream: String,
     pub file: String,
@@ -126,6 +146,9 @@ pub struct Table {
     pub(crate) source: String,
     pub attribution_section: String,
     pub inventory: InventorySpec,
+    pub first_pin: Option<String>,
+    pub known_failures: Vec<KnownFailure>,
+    pub watches: Vec<Watch>,
     pub workspace_manifest: String,
     pub root_files: Vec<String>,
     pub shim_root: String,
@@ -188,6 +211,9 @@ impl Table {
     pub fn parse(path: &str, src: &str) -> Result<Self, String> {
         let (mut workspace, mut deny, mut expect, mut build) = (None, None, None, None);
         let mut inventory = None;
+        let mut first_pin = None;
+        let mut known_failures = Vec::new();
+        let mut watches = Vec::new();
         let mut crates = Vec::new();
         let mut dependencies = BTreeMap::new();
         let mut removals = Vec::new();
@@ -202,6 +228,11 @@ impl Table {
             let at = row.location.clone();
             match (row.name.as_str(), row.array) {
                 ("workspace", false) => {
+                    if row.fields.contains_key("first_pin") {
+                        let pin = row.string("first_pin")?;
+                        if !crate::stage::full_sha(&pin) { return Err(format!("{at}: invalid first_pin")); }
+                        first_pin = Some(pin);
+                    }
                     let manifest = row.string("manifest")?;
                     let root_files = row.strings("root_files")?;
                     let shim_root = row.string("shim_root")?;
@@ -268,6 +299,24 @@ impl Table {
                     if spec.copy.is_empty() { return Err(format!("{at}: empty crate copy set")); }
                     crates.push(spec);
                 }
+                ("known_failure", true) => {
+                    let rule = KnownFailure { upstream: row.string("upstream")?, test: row.string("test")?, ignore: row.string("ignore")? };
+                    if rule.test.trim().is_empty() || rule.ignore.trim().is_empty()
+                        || known_failures.iter().any(|r: &KnownFailure| r.upstream == rule.upstream && r.test == rule.test) {
+                        return Err(format!("{at}: empty or duplicate known failure {}", rule.key()));
+                    }
+                    known_failures.push(rule);
+                }
+                ("watch", true) => {
+                    let rule = Watch { file: row.string("file")?, item: row.string("item")?, ported: row.string("ported")? };
+                    crate::files::local(&rule.file)?;
+                    crate::files::local(&rule.ported)?;
+                    if rule.item.split("::").any(|s| s.is_empty() || !s.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                        || watches.iter().any(|r: &Watch| r.file == rule.file && r.item == rule.item) {
+                        return Err(format!("{at}: invalid or duplicate watch {}", rule.key()));
+                    }
+                    watches.push(rule);
+                }
                 ("dependency", true) => {
                     let name = row.string("name")?;
                     let version = row.string("version")?;
@@ -333,10 +382,13 @@ impl Table {
                 if !dependencies.contains_key(name) { return Err(format!("{path}:1: {}: no dependency map for {name}", spec.upstream)); }
             }
         }
+        for rule in &known_failures {
+            if !upstreams.contains(&rule.upstream) { return Err(format!("{path}: known failure {} has unknown crate", rule.key())); }
+        }
         for rule in &orphans {
             if !upstreams.contains(&rule.upstream) { return Err(format!("{path}: O1 {}: unknown crate {}", rule.item, rule.upstream)); }
         }
-        Ok(Self { source: src.into(), attribution_section, inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, literals, removals, orphans, orphan_reasons,
+        Ok(Self { first_pin, known_failures, watches, source: src.into(), attribution_section, inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, literals, removals, orphans, orphan_reasons,
             expect: expect.ok_or_else(|| missing("expect"))?, deny: deny.ok_or_else(|| missing("deny"))?,
             build: build.ok_or_else(|| missing("build"))? })
     }

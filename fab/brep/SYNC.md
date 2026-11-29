@@ -1,8 +1,11 @@
 # Staging the solidcore kernel for Fab
 
-From the repository root, run the tool against a local clone of the upstream solidcore repository.
-The kernel pin is `faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8` (2026-11-29). The first was
-`88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
+From the repository root, run the tool against a pack of upstream solidcore pins.
+<!-- solidsync pin: begin -->
+
+The kernel pin is `faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8` (2026-11-29). The first was `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
+
+<!-- solidsync pin: end -->
 The same pin supplies `upstream/kernel` (solidcore), `upstream/record` (solidcore-record),
 `upstream/convert` (solidcore-convert), `upstream/ops` (solidcore-ops) and
 `upstream/step` (solidcore-step).
@@ -11,8 +14,7 @@ The same pin supplies `upstream/kernel` (solidcore), `upstream/record` (solidcor
 makepad run --unattended makepad-solidsync -- sync --dry-run --pin <full-sha> --pack <dir>
 ```
 
-The tool resolves the pin to a commit on the clone's local `origin/main`.
-All objects must already be present in the clone. The raw stage lives in
+The pin must be one of the pack's two pins. The tool checks both trees against the hashes in `pack.txt`. The raw stage lives in
 `target/solidsync/<full-commit>/raw/` and uses the upstream directory names.
 A repeat run checks the files there against a fresh archive of the same pin.
 
@@ -232,25 +234,34 @@ db12878e8b then moved the copy into this repository, beside Fab, and the sync re
 
 ### Ported into Fab's own code
 
-When updating solidcore from `faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8`, compare
-`model/src/tess.rs` with `crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and
-`crates/solidcore-tess/src/mesher/edges.rs::split_segments`. From `88c4e8eb9e` to `faa0d7aaf1`
-`split_segments` is unchanged and `split_thin_loops` changed only in formatting. Fab splits parameters only,
+<!-- solidsync watch: begin -->
+
+When updating solidcore from `faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8`, compare `model/src/tess.rs` with `solidcore/crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and `solidcore/crates/solidcore-tess/src/mesher/edges.rs::split_segments`. From `88c4e8eb9e` to `faa0d7aaf1` `split_thin_loops` changed only in formatting and `split_segments` is unchanged.
+
+<!-- solidsync watch: end -->
+
+Fab splits parameters only,
 omits the node cap, and fails tessellation with the face ID if its loop still cannot enclose area.
 
-### Patches added at the pin
+### Behaviour patch queue at the pin
 
-| Patch | What it does | Upstreamable |
-|---|---|---|
-| 0006 `face-copy-trim-bound-memo` | memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches` | yes: a sibling of `TrimBoundMemo` for a bound upstream already has |
-| 0007 `step-read-polls-cancel` | Adds `read_solids_until`, which polls the kernel cancellation token before each item and each shell face. | yes, the existing readers keep their signatures and callers can opt into cancellation |
-| 0008 `fast-shortcuts` | Adds per-kernel Fast flags, four shared gate counters and a trim floor of 10,000 zone tolerances. New kernels use Exact. The boolean's `cache_kernel` copies the flags onto upstream's `metadata_view`; the assignment stays there, so optional proof views (`optional_proof_view`) start in Exact. | no, this opt-in mode trades proofs for speed |
-| 0009 `fast-line-solve-keeps-guesses` | S1 lets the line solver keep its guesses when Fast skips certification. | no, this opt-in mode trades proofs for speed |
-| 0010 `fast-trim-carry-unproved` | S2 lets the merge carry the trim when Fast skips the same-parameter deviation bound. | no, this opt-in mode trades proofs for speed |
-| 0011 `fast-seam-reach-unbounded` | S3 returns an unproved intersection reach. Callers use their unbounded reach and the summed tolerance band. | no, this opt-in mode trades proofs for speed |
-| 0012 `fast-trim-image-unbounded` | S5 skips the fitted trim-image gap bound in Fast only when the 3D edge spans the trim floor, at both entries of the bound: `trim_image_gap_bound_within` and, since `faa0d7aaf1`, `trim_image_gap_bound_within_any`, which the trim-deviation callers now use. An edited trim keeps its tolerance, a raised trim adds no bound to the maximum, and the curve-class calculation makes no tube. | no, this opt-in mode trades proofs for speed |
-| 0014 `line-solve-seam-memo` | `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs. | yes, a per-solve memo of a pure predicate, disabled when `memoize_curve_caches` is off |
-| 0015 `read-only-face-point-class` | The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim. | yes, the read-only twin uses upstream’s prepared classification, and the diff through `ac5d71cb` leaves these lines untouched |
+<!-- solidsync patches: begin -->
+
+| Patch | What | Why | Upstreamable | Guard |
+|---|---|---|---|---|
+| 0001 `makepad-hooks` | a poll observer on `CancelToken` | Fab checks the guarded worker stack and gives way to previews at kernel cancellation polls. | yes: a poll observer on CancelToken | makepad-csg-brep-model/corpus::stack_limit_and_cancel_are_errors; makepad-csg-brep/lib::poll_observer_runs_once_per_public_poll |
+| 0003 `shell-tangent-open-face-bridge` | a shell closes where a round runs tangent onto its open face | Pair an inset round with the mapped use of the copied open face so the shell closes along its tangent rim. | yes: pairs an inset shell's offset and copied face uses across a tangent open-face edge | makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds |
+| 0006 `face-copy-trim-bound-memo` | memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches` | Memoize the face-copy trim deviation bound by its exact inputs and entry evaluation flags, so a shell's successive Booleans stop recomputing it on identical inputs (performance only: bodies, trims and meshes are bit-for-bit unchanged). | yes: a sibling of #22467's TrimBoundMemo for the WR-450 face-copy bound, off with memoize_curve_caches | makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep/lib::face_copy_bound_reuses_only_identical_inputs |
+| 0007 `step-read-polls-cancel` | Adds `read_solids_until`, which polls the kernel cancellation token before each item and each shell face. | A cancelled STEP import must release the model worker while decoding a large solid. | yes: callers can interrupt STEP topology at item and face boundaries using the kernel cancellation token. | makepad-csg-brep-model/corpus::step_read_stops_when_cancelled |
+| 0008 `fast-shortcuts` | Adds per-kernel Fast flags, four shared gate counters and a trim floor of 10,000 zone tolerances. New kernels use Exact. The boolean's `cache_kernel` copies the flags onto upstream's `metadata_view`; the assignment stays there, so optional proof views (`optional_proof_view`) start in Exact. | Share four per-kernel modelling gate counts and require the trim-image shortcut to span the configured number of zone tolerances. New kernels use Exact. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
+| 0009 `fast-line-solve-keeps-guesses` | S1 lets the line solver keep its guesses when Fast skips certification. | When Fast skips the line certificate, the existing line solver keeps its leaf guesses. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
+| 0010 `fast-trim-carry-unproved` | S2 lets the merge carry the trim when Fast skips the same-parameter deviation bound. | When Fast skips the deviation bound, the merge carries the trim on its existing unproved path. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
+| 0011 `fast-seam-reach-unbounded` | S3 returns an unproved intersection reach. Callers use their unbounded reach and the summed tolerance band. | When Fast skips the normal-cone reach enclosure, callers use their existing unbounded reach. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
+| 0012 `fast-trim-image-unbounded` | S5 skips the fitted trim-image gap bound in Fast only when the 3D edge spans the trim floor, at both entries of the bound: `trim_image_gap_bound_within` and, since `faa0d7aaf1`, `trim_image_gap_bound_within_any`, which the trim-deviation callers now use. An edited trim keeps its tolerance, a raised trim adds no bound to the maximum, and the curve-class calculation makes no tube. | Fast may skip the fitted trim-image gap bound on a trim spanning the modelling floor. Smaller trims retain the fit proof. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
+| 0014 `line-solve-seam-memo` | `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs. | Performance only. The line solver in surface/surface/p1.rs keeps repeated seam answers. Bodies, trims and meshes are bit for bit unchanged. | yes: a per-solve memo of a pure predicate, off with memoize_curve_caches | makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep-model/corpus::a_rounded_shell_matches_with_the_seam_memo_verified |
+| 0015 `read-only-face-point-class` | The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim. | WR-647 reaches the read-only face point classification while shelling a box cut by a three-circle loft. Resolve the face and classify on its prepared B-rep. | yes: a read-only twin of sm_ComputeFacePointClass on upstream's prepared classification; the head's diff does not touch the lines it edits | makepad-csg-brep-model/corpus::a_box_less_a_three_circle_loft_shells_open_at_its_floor |
+
+<!-- solidsync patches: end -->
 
 #### Notes on the patches
 
@@ -287,7 +298,11 @@ Each one comes back with the sync that un-ignores its upstream test.
   - **Open at the floor.** The seam edge misses the vertex on the inner side wall by -1.07e-8 of a turn, which is 7.32e-7 mm. Its trim ends at V = 0.999999989250789. Upstream's comment does not name this case.
   - **Upstream.** Upstream ignores `a_box_with_a_lofted_tunnel_shelled_passes_the_full_check` (`solidcore-ops/src/offset/tests.rs`) "until #17608 is fixed", so the sync drops it. The active tests on the same fixture check counts, one manifold shell, Level 0 validity and outward volume, and they pass.
   - **Before the sync**, the kernel refused both shells.
-  - **At `faa0d7aaf1`** upstream's full-check test is still ignored for #17608.
+  <!-- solidsync known solidcore/crates/solidcore-ops::offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check: begin -->
+
+  - **At `faa0d7aaf1`** upstream still ignores `offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check` for #17608.
+
+  <!-- solidsync known solidcore/crates/solidcore-ops::offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check: end -->
 
 ### For upstream: restarts in `with_face_caches` (measured, not sent)
 

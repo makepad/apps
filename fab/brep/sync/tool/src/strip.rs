@@ -733,12 +733,18 @@ impl<'a> Source<'a> {
             let head = self.after_attrs(start);
             let mut cfg = false;
             let mut test = false;
-            let mut ignored = false;
+            let mut ignore = None;
             for at in start..head {
                 let Some(a) = self.attr(at) else { continue; };
                 cfg |= self.test_cfg(a).map_err(|e| self.error(at, e))?;
                 test |= self.word(a + 1) == "test" && self.mate[a] == a + 2;
-                ignored |= self.word(a + 1) == "ignore";
+                if self.word(a + 1) == "ignore" && self.parent[at] == self.parent[start] {
+                    let reason = if self.kind(a + 2) == T::Eq && matches!(self.kind(a + 3), T::Str | T::RawStr)
+                        && self.mate[a] == a + 4 {
+                        self.text(a + 3).split_once('"').and_then(|(_, tail)| tail.rsplit_once('"')).map_or("", |(text, _)| text)
+                    } else { "" };
+                    ignore = Some(reason.to_owned());
+                }
             }
             let keyword = self.item_head(head);
             let parent = self.parent[start];
@@ -756,15 +762,15 @@ impl<'a> Source<'a> {
             };
             let span = self.toks[start].lo as usize..extent;
             if self.in_macro(i) || !is_item {
-                if ignored || test { return Err(self.error(i, "test/ignore outside a proven function item")); }
+                if ignore.is_some() || test { return Err(self.error(i, "test/ignore outside a proven function item")); }
                 let statement_level = !self.in_macro(i) && self.context(parent) != Context::Items;
                 scan.contexts.push((span, i, statement_level));
                 continue;
             }
-            if (test || ignored) && (self.kind(keyword) != T::KwFn || !test) {
+            if (test || ignore.is_some()) && (self.kind(keyword) != T::KwFn || !test) {
                 return Err(self.error(i, "ignore/test requires a #[test] function"));
             }
-            scan.items.push(Item { span, hits: 0..0, keyword, path: self.item_path(keyword), cfg, test, ignored,
+            scan.items.push(Item { span, hits: 0..0, keyword, path: self.item_path(keyword), cfg, test, ignore,
                 module: self.kind(keyword) == T::KwMod, line: self.line(i) });
         }
         for (range, i, _) in &scan.contexts {
@@ -833,7 +839,7 @@ impl<'a> Source<'a> {
                 } else {
                     scan.items.push(Item { span: self.toks[i].lo as usize..self.end(end), hits: 0..0,
                         keyword, path: self.item_path(keyword), cfg: false, test: false,
-                        ignored: false, module, line: self.line(keyword) });
+                        ignore: None, module, line: self.line(keyword) });
                 }
                 i = if module && self.kind(keyword + 2) == T::OpenBrace { keyword + 3 } else { end };
             }
@@ -849,6 +855,17 @@ impl<'a> Source<'a> {
             item.hits = first..end;
         }
         Ok(())
+    }
+
+    pub(crate) fn watched_item(&self, name: &str) -> Result<Option<&'a str>, String> {
+        // Index the file's direct items, including inline modules, with the
+        // same delimiter walker that indexes out-of-line test modules.
+        let mut scan = Scan::default();
+        self.index_test_items(&mut scan, true)?;
+        let mut matches = scan.items.into_iter().filter(|item| item.path == name);
+        let item = matches.next();
+        if matches.next().is_some() { return Err(format!("ambiguous watched item {name} in {}", self.path)); }
+        Ok(item.map(|item| &self.src[item.span]))
     }
 
     pub(crate) fn helper_reason(&self, item: &Item, hits: &[(usize, &'static str)]) -> String {
@@ -942,7 +959,7 @@ pub(crate) struct Item {
     pub path: String,
     pub cfg: bool,
     pub test: bool,
-    pub ignored: bool,
+    pub ignore: Option<String>,
     pub module: bool,
     pub line: usize,
 }

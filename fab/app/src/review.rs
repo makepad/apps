@@ -1247,7 +1247,7 @@ mod tests {
         let red = "let red = Material{albedo: [0.8 0.05 0.05]}\n";
         let ball = "let body = m.sdf({field: fn(p) { return sdf_sphere(p, 20mm) } bounds: [[-20mm, -20mm, -20mm] [20mm, 20mm, 20mm]] cell: 0.5mm})\nobject(body)\nm.fill(m.sphere({radius: 8mm at: [0 20mm 0]}), red)\n";
         for body in [ball, "let body = m.box({size: [30mm 20mm 30mm]})\nobject(body)\nm.fill(m.sphere({radius: 6mm at: [0 10mm 0]}), red)\n"] {
-            let mut session = fab_ai::Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+            let mut session = fab_ai::Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
             session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
             let (reply, _) = session.set_source("t.cad.splash", &format!("{}{red}{body}", fab_model::program::EMPTY));
             assert!(reply.ok, "{}", reply.text);
@@ -1315,7 +1315,7 @@ mod tests {
         let block = "let body = m.box({size: [30mm 20mm 30mm]})\nobject(body)\nm.fill(m.sphere({radius: 6mm at: [0 10mm 0]}), pink)\n";
         let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 0.01);
         for body in [ball, block] {
-            let mut session = fab_ai::Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+            let mut session = fab_ai::Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
             session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
             let (reply, _) = session.set_source("t.cad.splash", &format!("{}{material}{body}", fab_model::program::EMPTY));
             assert!(reply.ok, "{}", reply.text);

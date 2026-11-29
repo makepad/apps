@@ -40,6 +40,7 @@ pub mod volumes;
 pub mod veins;
 pub mod weave;
 
+pub use makepad_csg_brep_model::Modelling;
 pub use makepad_model_script::lang::edit::{Anchor, Edit};
 pub use makepad_model_script::lang::{self, Diag};
 
@@ -484,6 +485,7 @@ fn script_key(file: &str, source: &str, assets: &Arc<program::Assets>, facets: &
     h.update(&(Arc::as_ptr(facets) as usize).to_le_bytes());
     h.update(&(Arc::as_ptr(pictures) as usize).to_le_bytes());
     // So are the printer's weave sizes.
+    h.update(&[context.modelling as u8]);
     let w = &context.weave;
     for v in [w.bar, w.clearance, w.clearance_z] {
         h.update(&v.to_bits().to_le_bytes());
@@ -816,9 +818,10 @@ impl FabModel {
     /// One script with these parameter values, compiled once.
     /// The project's imports and the paint files a script reads both come from `state`.
     /// `skip`: the solids it builds as their input ([`Self::preview`]).
-    fn script(&self, file: &str, source: &str, names: Option<Arc<lang::names::Names>>, overrides: &[((u32, u32), f64)], state: &State, skip: &[String]) -> Result<Arc<Script>, Failure> {
+    fn script(&self, modelling: Modelling, file: &str, source: &str, names: Option<Arc<lang::names::Names>>, overrides: &[((u32, u32), f64)], state: &State, skip: &[String]) -> Result<Arc<Script>, Failure> {
         let solved = self.solved.get(file).cloned().unwrap_or_default();
-        let key = script_key(file, source, &self.assets, &self.facets, &self.pictures, &self.context, &self.env, overrides, state, &solved, skip);
+        let context = program::CompileContext { modelling, ..self.context };
+        let key = script_key(file, source, &self.assets, &self.facets, &self.pictures, &context, &self.env, overrides, state, &solved, skip);
         // The key holds the inputs the syntax names; a read it could not see (a library fn reading
         // one, an aliased call) is caught here, so a cached compile never outlives its inputs.
         let same = |s: &Script| s.program.inputs_read.iter().all(|k| self.env.inputs.stamp(k) == s.env.inputs.stamp(k));
@@ -827,7 +830,7 @@ impl FabModel {
         }
         let mut env = self.env.clone();
         env.imports = state.project.imports.clone();
-        let s = Arc::new(program::compile_document(file, source, names, &self.assets, &self.facets, &self.pictures, &self.context, env, overrides.iter().copied().collect(), &solved, skip, &HashMap::new(), &|f| state.scripts.get(f).cloned()).map_err(|d| first(file, d))?);
+        let s = Arc::new(program::compile_document(file, source, names, &self.assets, &self.facets, &self.pictures, &context, env, overrides.iter().copied().collect(), &solved, skip, &HashMap::new(), &|f| state.scripts.get(f).cloned()).map_err(|d| first(file, d))?);
         if !s.program.inputs_read.is_empty() {
             let seen = input_reads(source, &self.env);
             for read in s.program.inputs_read.iter().filter(|r| self.env.gives(&r.0) && !seen.contains(r)) {
@@ -839,10 +842,10 @@ impl FabModel {
     }
 
     /// One script reference with its shared parameter overrides.
-    fn compile_ref(&self, state: &State, sref: &ScriptRef, skip: &[String]) -> Result<Arc<Script>, Failure> {
+    fn compile_ref(&self, modelling: Modelling, state: &State, sref: &ScriptRef, skip: &[String]) -> Result<Arc<Script>, Failure> {
         let fail = |file: &str, message: String| Failure { lost: None, file: file.to_string(), line: 1, col: 1, id: String::new(), op: String::new(), message };
         let Some(source) = state.scripts.get(&sref.file) else { return Err(fail(&sref.file, format!("'{}' is not open in the project", sref.file))) };
-        let base = self.script(&sref.file, source, None, &[], state, skip)?;
+        let base = self.script(modelling, &sref.file, source, None, &[], state, skip)?;
         let mut overrides = Vec::with_capacity(sref.params.len());
         for (name, v) in &sref.params {
             let Some((_, loc)) = base.param(name) else {
@@ -852,20 +855,20 @@ impl FabModel {
             overrides.push((loc, *v));
         }
         overrides.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(if overrides.is_empty() { base } else { self.script(&sref.file, source, Some(base.program.names.clone()), &overrides, state, skip)? })
+        Ok(if overrides.is_empty() { base } else { self.script(modelling, &sref.file, source, Some(base.program.names.clone()), &overrides, state, skip)? })
     }
 
     /// A state compiled: every instance's script with its values, and its placements.
-    fn compile_state(&self, state: &State) -> Result<Compiled, Failure> {
-        self.compile_skipping(state, &BTreeMap::new())
+    fn compile_state(&self, modelling: Modelling, state: &State) -> Result<Compiled, Failure> {
+        self.compile_skipping(modelling, state, &BTreeMap::new())
     }
 
     /// [`Self::compile_state`], the solids `skip` names (by script) built as their input.
-    fn compile_skipping(&self, state: &State, skip: &BTreeMap<String, Vec<String>>) -> Result<Compiled, Failure> {
+    fn compile_skipping(&self, modelling: Modelling, state: &State, skip: &BTreeMap<String, Vec<String>>) -> Result<Compiled, Failure> {
         let mut instances = Vec::with_capacity(state.project.scripts.len());
         let fail = |file: &str, message: String| Failure { lost: None, file: file.to_string(), line: 1, col: 1, id: String::new(), op: String::new(), message };
         for sref in &state.project.scripts {
-            let script = self.compile_ref(state, sref, skip.get(&sref.file).map_or(&[], |s| s.as_slice()))?;
+            let script = self.compile_ref(modelling, state, sref, skip.get(&sref.file).map_or(&[], |s| s.as_slice()))?;
             let mut links = BTreeSet::from([0]);
             links.extend(state.project.places.iter().filter(|p| p.instance == sref.name).map(|p| p.link));
             for link in links {
@@ -918,7 +921,7 @@ impl FabModel {
 
     /// The current project, compiled (no meshes).
     pub fn compile(&self) -> Result<Compiled, Failure> {
-        self.compile_state(&self.state)
+        self.compile_state(self.context.modelling, &self.state)
     }
 
     /// One script compiled at its own values (for code views and edits).
@@ -939,7 +942,15 @@ impl FabModel {
 
     /// Set the printer inputs scripts compile with (the next compile rebuilds what they change).
     pub fn set_context(&mut self, context: program::CompileContext) {
+        self.set_modelling(context.modelling);
         self.context = context;
+    }
+
+    pub fn set_modelling(&mut self, modelling: Modelling) {
+        if self.context.modelling != modelling {
+            self.context.modelling = modelling;
+            *self.cache.get_mut().unwrap() = Scripts::default();
+        }
     }
 
     /// What a graded part's stress now depends on (`None` when nothing poses it). True when that
@@ -1008,12 +1019,12 @@ impl FabModel {
 
     pub fn compile_script(&self, file: &str) -> Result<Arc<Script>, Failure> {
         let source = self.state.scripts.get(file).ok_or_else(|| Failure { lost: None, file: file.into(), line: 1, col: 1, id: String::new(), op: String::new(), message: format!("no script '{file}'") })?;
-        self.script(file, source, None, &[], &self.state, &[])
+        self.script(self.context.modelling, file, source, None, &[], &self.state, &[])
     }
 
     /// Evaluate the current project.
     pub fn evaluate(&self, eval: &mut Evaluator, cancelled: Option<&dyn Fn() -> bool>) -> Result<(Compiled, Evaluated), Failure> {
-        let c = self.compile()?;
+        let c = self.compile_state(eval.modelling(), &self.state)?;
         eval.evaluate_compiled(c, self.state.project.arrange_gap, cancelled)
     }
 
@@ -1038,6 +1049,10 @@ impl FabModel {
 
     /// The state after `changes` and the project it compiles to, without committing.
     pub fn edited(&self, changes: &[Change]) -> Result<(State, Compiled), ApplyError> {
+        self.edited_in(changes, self.context.modelling)
+    }
+
+    fn edited_in(&self, changes: &[Change], modelling: Modelling) -> Result<(State, Compiled), ApplyError> {
         if changes.is_empty() {
             return Err(ApplyError::Invalid { index: 0, message: "empty batch".into() });
         }
@@ -1068,7 +1083,7 @@ impl FabModel {
                         let roots: Vec<&str> = program::ROOTS.iter().map(|r| r.name).collect();
                         lang::edit::add(&source, code, at, &roots).map_err(invalid)?
                     } else if edit.names_solids() {
-                        let s = self.script(file, &source, None, &[], &state, &[]).map_err(|f| if index == 0 { ApplyError::Build(f) } else { invalid(format!("follows changes that leave {file} not evaluating: {f}")) })?;
+                        let s = self.script(modelling, file, &source, None, &[], &state, &[]).map_err(|f| if index == 0 { ApplyError::Build(f) } else { invalid(format!("follows changes that leave {file} not evaluating: {f}")) })?;
                         lang::edit::apply(&s.program, edit).map_err(invalid)?
                     } else {
                         match edit {
@@ -1080,7 +1095,7 @@ impl FabModel {
                                 format!("{}{text}{}", &source[..range.start], &source[range.end..])
                             }
                             other => {
-                                let s = self.script(file, &source, None, &[], &state, &[]).map_err(ApplyError::Build)?;
+                                let s = self.script(modelling, file, &source, None, &[], &state, &[]).map_err(ApplyError::Build)?;
                                 lang::edit::apply(&s.program, other).map_err(invalid)?
                             }
                         }
@@ -1099,7 +1114,7 @@ impl FabModel {
                     let Some(sref) = state.project.script(base).cloned() else { return Err(invalid(format!("no instance '{instance}'"))) };
                     // No object named: the instance's only one.
                     let object = if object.is_empty() {
-                        let s = self.compile_ref(&state, &sref, &[]).map_err(ApplyError::Build)?;
+                        let s = self.compile_ref(modelling, &state, &sref, &[]).map_err(ApplyError::Build)?;
                         match s.objects.as_slice() {
                             _ if s.object(base).is_some() => base.to_string(),
                             [one] => one.name.clone(),
@@ -1269,7 +1284,7 @@ impl FabModel {
                     if at.is_some_and(|p| p.iter().any(|n| !n.is_finite())) {
                         return Err(invalid("'at' must be two finite coordinates in mm".into()));
                     }
-                    let script = self.compile_ref(&state, &sref, &[]).map_err(ApplyError::Build)?;
+                    let script = self.compile_ref(modelling, &state, &sref, &[]).map_err(ApplyError::Build)?;
                     if script.objects.is_empty() && matches!(change, Change::Clone { .. }) {
                         return Err(invalid(format!("'{instance}' emits no objects to clone")));
                     }
@@ -1296,7 +1311,7 @@ impl FabModel {
                             }
                         }
                         Change::Copy { .. } => {
-                            let compiled = self.compile_state(&state).map_err(ApplyError::Build)?;
+                            let compiled = self.compile_state(modelling, &state).map_err(ApplyError::Build)?;
                             let mut names: BTreeSet<String> = compiled.instances.iter().flat_map(|i| i.placed.iter()).map(|p| p.name.as_ref().unwrap_or(&p.object).clone()).collect();
                             names.extend(state.project.places.iter().map(|p| p.name.as_ref().unwrap_or(&p.object).clone()));
                             let stem = project::stem(&sref.file);
@@ -1421,7 +1436,7 @@ impl FabModel {
         // A script placed at a point: its first object goes there.
         for (instance, at) in placed_at {
             let Some(sref) = state.project.script(&instance).cloned() else { continue };
-            let Some(first) = self.compile_ref(&state, &sref, &[]).map_err(ApplyError::Build)?.objects.first().map(|o| o.name.clone()) else { continue };
+            let Some(first) = self.compile_ref(modelling, &state, &sref, &[]).map_err(ApplyError::Build)?.objects.first().map(|o| o.name.clone()) else { continue };
             state.project.place_mut(&instance, &first).at = Some(at);
         }
         // The naming moment (`program::named_objects`): an object the project knows by its
@@ -1439,9 +1454,9 @@ impl FabModel {
                 continue;
             }
             // A script that does not build says so when the state compiles.
-            let Ok(after) = self.script(file, source, None, &[], &state, &[]) else { continue };
+            let Ok(after) = self.script(modelling, file, source, None, &[], &state, &[]) else { continue };
             let before = match was {
-                Some(was) if was != source => self.script(file, was, None, &[], &self.state, &[]).ok(),
+                Some(was) if was != source => self.script(modelling, file, was, None, &[], &self.state, &[]).ok(),
                 _ => None,
             };
             let tool = changes.iter().any(|c| matches!(c, Change::Script { file: f, edit } if f == file && !matches!(edit, Edit::Program { .. })));
@@ -1460,14 +1475,14 @@ impl FabModel {
             let mut emitted: Vec<(String, Vec<String>)> = Vec::new();
             for sref in state.project.scripts.iter().filter(|r| edited.contains(&&r.file)) {
                 let Some(source) = state.scripts.get(&sref.file) else { continue };
-                if let Ok(s) = self.script(&sref.file, source, None, &[], &state, &[]) {
+                if let Ok(s) = self.script(modelling, &sref.file, source, None, &[], &state, &[]) {
                     emitted.push((sref.name.clone(), s.objects.iter().map(|o| o.name.clone()).collect()));
                 }
             }
             state.project.places.retain(|p| emitted.iter().find(|(i, _)| *i == p.instance).is_none_or(|(_, objects)| objects.contains(&p.object)));
             state.project.test_prints.retain(|t| emitted.iter().find(|(i, _)| *i == t.instance).is_none_or(|(_, objects)| objects.contains(&t.object)));
         }
-        let c = self.compile_state(&state).map_err(ApplyError::Build)?;
+        let c = self.compile_state(modelling, &state).map_err(ApplyError::Build)?;
         Ok((state, c))
     }
 
@@ -1479,7 +1494,8 @@ impl FabModel {
     /// so in [`Evaluated::lost`]: the view shows what is left to pick the edge or face on. Each
     /// statement is skipped once; a commit of the draft fails at it.
     pub fn preview(&self, eval: &mut Evaluator, changes: &[Change], cancelled: Option<&dyn Fn() -> bool>) -> Result<(State, Compiled, Evaluated), ApplyError> {
-        let (state, mut c) = self.edited(changes)?;
+        let modelling = eval.modelling();
+        let (state, mut c) = self.edited_in(changes, modelling)?;
         let mut skip: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut lost = Vec::new();
         loop {
@@ -1494,7 +1510,7 @@ impl FabModel {
                     let (_, kind, verb) = eval::lost_words(&f.op);
                     lost.push(eval::Lost { file: f.file.clone(), id: f.id.clone(), index, line: f.line, kind, hint: format!("{}: pick the {kind} it should {verb}", eval::lost_what(&f.id, &f.op)), message: f.message.clone() });
                     skip.entry(f.file.clone()).or_default().push(f.id.clone());
-                    c = self.compile_skipping(&state, &skip).map_err(ApplyError::Build)?;
+                    c = self.compile_skipping(modelling, &state, &skip).map_err(ApplyError::Build)?;
                 }
             }
         }
@@ -1505,7 +1521,7 @@ impl FabModel {
     /// value dragged back to a shape built before. No when it does not compile.
     pub fn bodies_built(&self, changes: &[Change], head: &Compiled) -> bool {
         let Ok((_, c)) = self.edited(changes) else { return false };
-        eval::exact_keys(&c, head).is_some_and(|keys| makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact).built(&keys))
+        eval::exact_keys(&c, head).is_some_and(|keys| makepad_csg_brep_model::engine_for(self.context.modelling).built(&keys))
     }
 
     fn fingerprint(expected: Head, changes: &[Change]) -> [u8; 32] {
@@ -1566,6 +1582,7 @@ impl FabModel {
             return Err(ApplyError::StaleHead { current: self.head });
         }
         let parts = |c: &Compiled| -> Vec<String> { c.instances.iter().flat_map(|i| i.script.program.solids.iter().filter(|s| s.named).map(|s| program::part_id(&i.name, &s.id))).collect() };
+        self.set_modelling(eval.modelling());
         let before_compiled = self.compile().ok();
         let before: Vec<String> = before_compiled.as_ref().map(|c| parts(c)).unwrap_or_default();
         let (state, c) = self.edited(changes)?;
@@ -1692,6 +1709,7 @@ impl FabModel {
         }
         // What the state being left asks stays too, as an edit's does: going back and forth
         // compiles nothing.
+        self.set_modelling(eval.modelling());
         let _ = self.compile();
         let before = self.undo_top();
         let step = match action {
@@ -1699,7 +1717,7 @@ impl FabModel {
             HistoryAction::Redo => self.redo.pop(),
         }
         .ok_or(ApplyError::NoHistory)?;
-        let built = self.compile_state(&step.state).and_then(|c| eval.evaluate_compiled(c, step.state.project.arrange_gap, cancelled));
+        let built = self.compile_state(eval.modelling(), &step.state).and_then(|c| eval.evaluate_compiled(c, step.state.project.arrange_gap, cancelled));
         let (c, ev) = match built {
             Ok(x) => x,
             Err(f) => {

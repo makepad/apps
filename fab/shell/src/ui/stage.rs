@@ -1671,6 +1671,7 @@ pub enum StageAction {
     TestsSidebar(bool),
     /// How the 3D views take the mouse (the caption's Settings), kept per machine.
     Nav(NavScheme),
+    Modelling(Modelling),
     /// The wheel zooms the other way (Settings), kept per machine.
     InvertWheel(bool),
     /// Design's Part sidebar in the Plate view, shown or put away.
@@ -1739,6 +1740,10 @@ pub fn apply(state: &mut AppState, action: &StageAction) {
         StageAction::Zones(on) => state.ui.show_zones = *on,
         StageAction::CameraPip(on) => state.ui.camera_pip = *on,
         StageAction::TestsSidebar(on) => state.ui.tests_sidebar = *on,
+        StageAction::Modelling(mode) => {
+            state.ui.modelling = *mode;
+            crate::view_prefs::save_modelling(*mode);
+        }
         StageAction::Nav(scheme) => {
             state.ui.nav = *scheme;
             crate::view_prefs::save_nav(*scheme);

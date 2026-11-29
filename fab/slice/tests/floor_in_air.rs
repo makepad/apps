@@ -18,7 +18,7 @@ fn setup() -> JobSetup {
 /// The part's `floor_in_air` findings, from its field where it has one (a field part has no mesh).
 fn floors(source: &str) -> Vec<String> {
     let m = FabModel::with_script("part", "part.cad.splash", source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
     let sliced = match ev.fields[0].as_ref() {
         Some(pf) => {

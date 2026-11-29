@@ -19,7 +19,7 @@ const PARTS: [(&str, &str, &str); 3] = [
 /// field costs seconds to evaluate at the default size, and the box under it is the same).
 fn build(name: &str, file: &str, source: &str) -> Evaluated {
     let mut m = FabModel::with_script(name, file, source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
     if name != "lattice_cube" {
         return ev;
@@ -98,7 +98,7 @@ fn a_box_bigger_than_its_solid_rests_on_the_solid() {
     assert!(source.contains(exact) && source.contains(size), "the demo's box is its solid's, 24 mm");
     let source = source.replace(exact, margin).replace(size, small);
     let m = FabModel::with_script("lattice_cube", file, &source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
     let gap = ev.fields[0].as_ref().and_then(|f| f.bottom_gap).expect("a solid point found");
     assert!(gap > EXTENT_TOL && ev.warnings.iter().any(|w| w.contains("may sit up to")), "the open gap is said: {gap} {:?}", ev.warnings);

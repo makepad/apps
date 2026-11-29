@@ -16,7 +16,7 @@ fn args(text: &str) -> Value {
 /// A session with one object script, `source` after the prelude.
 fn figure(tag: &str, source: &str) -> Session {
     let dir = std::env::temp_dir().join(format!("fab-compare-{tag}-{}", std::process::id()));
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir);
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir, fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let head = s.model.head().text();
     let call = Value::Obj(vec![

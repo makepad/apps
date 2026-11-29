@@ -24,7 +24,7 @@ place(\"lattice_cube\", object: \"lattice\", at: [80mm 165mm], scale: 1.6, name:
 fn evaluated() -> Evaluated {
     let scripts: BTreeMap<String, String> = SCRIPTS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     let m = FabModel::load("plate", PLATE, scripts).unwrap_or_else(|f| panic!("{f}"));
-    m.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350()), None).unwrap_or_else(|f| panic!("{f}")).1
+    m.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact), None).unwrap_or_else(|f| panic!("{f}")).1
 }
 
 fn setup(ev: &Evaluated) -> JobSetup {

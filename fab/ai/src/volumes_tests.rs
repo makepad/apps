@@ -27,7 +27,7 @@ object(m.union(m.box({size: [40mm 80mm 24mm] at: [0 40mm 0]}), m.capsule({a: [15
 ";
 
 fn plate(script: &str) -> Session {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let scripts = BTreeMap::from([("shape.cad.splash".to_string(), format!("use mod.model.*\nuse mod.fab.*\n{script}"))]);
     let project = "use mod.fab.*\nsettings({layer_height: \"0.2\"})\nscript(\"shape.cad.splash\")\nplace(\"shape\", at: [100mm 100mm])\n";
     session.model = FabModel::load("volumes", project, scripts).unwrap_or_else(|f| panic!("{f}"));
@@ -179,7 +179,7 @@ fn shapes_fitted_round_a_feature_hold_it_tightly_and_reload() {
     let text = source(&s);
     let scripts = BTreeMap::from([("shape.cad.splash".to_string(), text.clone())]);
     let project = "use mod.fab.*\nsettings({layer_height: \"0.2\"})\nscript(\"shape.cad.splash\")\nplace(\"shape\", at: [100mm 100mm])\n";
-    let mut again = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut again = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     again.model = FabModel::load("volumes", project, scripts).unwrap_or_else(|f| panic!("{f}"));
     again.rebuild().unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(source(&again), text);

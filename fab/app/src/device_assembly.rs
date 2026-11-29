@@ -511,7 +511,7 @@ mod tests {
         let demo = crate::demo_part::demo("tonebox").expect("the tone box demo");
         let mut model = demo.model().unwrap_or_else(|e| panic!("the demo loads: {e}"));
         model.set_env(crate::elec_host::doc_env(model.docs(), model.elec_assets()));
-        let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (_, ev) = model.evaluate(&mut evaluator, None).unwrap_or_else(|f| panic!("the case builds: {f}"));
         let design = crate::elec_host::docs_design(model.docs(), model.elec_assets(), None)
             .unwrap_or_else(|e| panic!("the demo's documents build: {e}"));

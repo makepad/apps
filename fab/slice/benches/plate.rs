@@ -45,7 +45,7 @@ fn scripts() -> std::collections::BTreeMap<String, String> {
 
 pub fn evaluate(project: &str) -> Evaluated {
     let m = FabModel::load("bench", project, scripts()).expect("the project loads");
-    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     m.evaluate(&mut e, None).expect("the plate builds").1
 }
 

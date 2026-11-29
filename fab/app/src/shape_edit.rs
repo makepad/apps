@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn a_cut_before_a_named_let_leaves_an_unnamed_object_in_place() {
         let source = format!("{}let lid = m.box({{size: [30mm 4mm 30mm]}})\nobject(lid)\nobject(m.box({{size: [10mm 10mm 10mm]}}))\n", fab_model::program::EMPTY);
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let mut first = FabModel::with_script("t", FILE, &source);
         let place = [Change::Place { instance: "t".into(), object: "box@7".into(), arg: PlaceArg::At(Some([60.0, 70.0])) }];
         first.apply(&mut e, "place", first.head(), &place, None).unwrap();
@@ -417,7 +417,7 @@ mod tests {
         let script = |w: f64| format!("{}let body = m.box({{size: [{w}mm 20mm {w}mm]}})\nobject(body)\n", fab_model::program::EMPTY);
         let project = |cube_prints: bool| format!("use mod.fab.*\n\nscript(\"bracket.cad.splash\")\nscript(\"vase.cad.splash\")\nscript(\"cube.cad.splash\")\n\nplace(\"bracket\", object: \"body\", at: [150mm, 165mm], name: \"Shelf bracket\", print: false)\nplace(\"vase\", object: \"body\", at: [222mm, 165mm], name: \"Bud vase\", print: false)\nplace(\"cube\", object: \"body\", at: [80mm, 165mm], scale: 1.6, name: \"Lattice cube\"{})\n", if cube_prints { "" } else { ", print: false" });
         let scripts = || std::collections::BTreeMap::from([("bracket.cad.splash".to_string(), script(40.0)), ("vase.cad.splash".to_string(), script(30.0)), ("cube.cad.splash".to_string(), script(27.0))]);
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let mut m = FabModel::load("p", &project(true), scripts()).unwrap();
         let (c, ev) = m.evaluate(&mut e, None).unwrap();
         assert_eq!(ev.plate.parts.iter().map(|p| p.object.as_str()).collect::<Vec<_>>(), ["cube/body"], "only the cube prints");
@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn a_drawn_no_trees_area_lands_in_the_script_and_the_tree_deletes_it() {
         let source = format!("{}let lid = m.box({{size: [30mm 4mm 30mm]}})\nobject(lid)\n", fab_model::program::EMPTY);
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let mut m = FabModel::with_script("t", FILE, &source);
         let place = [Change::Place { instance: "t".into(), object: "lid".into(), arg: PlaceArg::Scale([1.5; 3]) }];
         m.apply(&mut e, "scale", m.head(), &place, None).unwrap();
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn a_drawn_settings_volume_lands_in_the_script_and_its_rows_edit_it() {
         let source = format!("{}let body = m.box({{size: [20mm 20mm 20mm]}})\nobject(body)\n", fab_model::program::EMPTY);
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let mut m = FabModel::with_script("t", FILE, &source);
         let place = [Change::Place { instance: "t".into(), object: "body".into(), arg: PlaceArg::Scale([1.5; 3]) }];
         m.apply(&mut e, "scale", m.head(), &place, None).unwrap();

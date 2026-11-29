@@ -53,6 +53,7 @@ pub enum Job {
     OverhangList { key: (u64, u64) },
     /// Mesh the field parts too (Mesh shading) or not: the plate built again.
     MeshFields(bool),
+    Modelling(fab_model::Modelling),
     ExactDetail(f64),
     /// A `fab.*` tool call (`tool` is the short name).
     Call { id: u64, tool: String, args: Value },
@@ -384,6 +385,12 @@ pub struct Status {
 }
 
 #[derive(Debug)]
+pub enum Shown {
+    View(Arc<Evaluated>, Arc<Scene>),
+    Rebuilt(Box<Done>),
+}
+
+#[derive(Debug)]
 pub enum HostAction {
     CaseFailed { generation: u64, inputs: std::sync::Weak<makepad_model_script::lang::Inputs>, reason: String },
     Ready,
@@ -409,7 +416,7 @@ pub enum HostAction {
     DocsLanded { bed: u64, docs: Arc<fab_model::Docs>, all: Arc<fab_model::Docs> },
     /// The plate with its display meshes as the view shows them (exact parts' detail, the Mesh
     /// look), and its scene: what shows changes, nothing else.
-    Shown(Box<(Arc<Evaluated>, Arc<Scene>)>),
+    Shown(Shown),
     Colours(Box<(Arc<Evaluated>, Arc<Scene>)>),
     /// A job that changed the shape is over ([`SliceHold`]): when none is left the live slice
     /// goes on, on the plate it made (its `Done` or `Preview` came first), else on the plate as
@@ -1004,6 +1011,7 @@ impl WorkerWords {
 fn job_words(job: &Job) -> String {
     match job {
         Job::MakeCalibration { .. } => "the test part".to_string(),
+        Job::Modelling(mode) => format!("rebuilding in {mode:?} mode"),
         Job::MeshFields(false) => "meshing the field parts".to_string(),
         Job::Thumbnail(_) => "a thumbnail".to_string(),
         Job::Painted(_) => "the plates' pictures".to_string(),
@@ -1073,6 +1081,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::History { undo, .. } => if *undo { "Undoing" } else { "Redoing" }.to_string(),
         Job::Quit { .. } => "Saving the plate before quitting".to_string(),
         Job::SaveView { .. } | Job::Fit { .. } | Job::ViewPick { .. } => return None,
+        Job::Modelling(mode) => format!("Rebuilding in {mode:?} mode"),
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
         Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
@@ -1270,7 +1279,7 @@ mod load_hold {
 /// Whether a job builds (or rebuilds) the model on the plate, for the viewport's progress.
 fn builds_model(job: &Job) -> bool {
     match job {
-        Job::SetEnv { .. } | Job::SnapshotOpen { .. } => true,
+        Job::Modelling(_) | Job::SetEnv { .. } | Job::SnapshotOpen { .. } => true,
         Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
         Job::Call { tool, .. } => matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new" | "plates"),
         _ => false,
@@ -1892,7 +1901,7 @@ struct HostState {
 impl HostState {
     fn init(&mut self) {
         let machine = crate::print::CheckSetup::fab_defaults().machine().expect("Fab defaults have a valid machine");
-        let mut session = Session::new(machine, self.documents.clone());
+        let mut session = Session::new(machine, self.documents.clone(), crate::modelling_of(fab::view_prefs::load_modelling()));
         session.holds_bodies = true;
         session.model.set_steps(self.steps.clone(), self.logged.clone());
         // The scripts' standard env: a case script reads its board whether or not the
@@ -2029,7 +2038,7 @@ impl HostState {
         let plate = session.plates().into_iter().filter(|p| session.plate.as_ref() != Some(&p.id) && wanted_key(&p.id) && unread(Some(&store), p).is_none()).find_map(|p| {
             let picture = store.picture(&p.id);
             let wanted = store.picture_of(&p).is_none() || painted(&picture);
-            (wanted && seen.insert(p.id.clone())).then(|| crate::plate_paint::Order { key: p.id.clone(), out: picture, subject: crate::plate_paint::Subject::Plate { store: store.clone(), id: p.id, file: p.file }, machine: session.eval.machine.clone(), alone: false })
+            (wanted && seen.insert(p.id.clone())).then(|| crate::plate_paint::Order { key: p.id.clone(), out: picture, subject: crate::plate_paint::Subject::Plate { store: store.clone(), id: p.id, file: p.file }, machine: session.eval.machine.clone(), modelling: session.eval.modelling(), alone: false })
         });
         plate.or_else(|| {
             crate::demo_part::listed().iter().filter(|d| session.demo_key() != Some(d.key)).find_map(|d| {
@@ -2039,7 +2048,7 @@ impl HostState {
                 }
                 let picture = store.demo_picture(d.key);
                 let wanted = !fab_ai::plates::has_picture(&picture) || painted(&picture);
-                (wanted && seen.insert(key)).then(|| crate::plate_paint::Order { key: d.key.to_string(), out: picture, subject: crate::plate_paint::Subject::Demo(d), machine: session.eval.machine.clone(), alone: false })
+                (wanted && seen.insert(key)).then(|| crate::plate_paint::Order { key: d.key.to_string(), out: picture, subject: crate::plate_paint::Subject::Demo(d), machine: session.eval.machine.clone(), modelling: session.eval.modelling(), alone: false })
             })
         })
     }
@@ -2717,6 +2726,29 @@ impl HostState {
                 }
                 return;
             }
+            Job::Modelling(mode) => {
+                let built = session.set_modelling(mode);
+                if let Some(j) = running.take() {
+                    match &built {
+                        Some(result) => j.finish(result, false),
+                        None => j.done(),
+                    }
+                }
+                match built {
+                    Some(Ok(ev)) => {
+                        if *xr {
+                            post_xr_plate(&ev, 0);
+                        }
+                        let scene = scenes.of(session, &ev, *overhangs);
+                        let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None };
+                        log!("fab: rebuilt the plate in {mode:?} modelling mode");
+                        Cx::post_action(HostAction::Shown(Shown::Rebuilt(Box::new(done))));
+                    }
+                    Some(Err(e)) => log!("fab: rebuilding in {mode:?} modelling mode: {e}"),
+                    None => {}
+                }
+                return;
+            }
             Job::MeshFields(on) => {
                 let built = session.set_mesh_fields(on);
                 if let Some(j) = running.take() {
@@ -2731,7 +2763,7 @@ impl HostState {
                             post_xr_plate(&ev, 0);
                         }
                         let scene = scenes.of(session, &ev, *overhangs);
-                        Cx::post_action(HostAction::Shown(Box::new((ev, scene))));
+                        Cx::post_action(HostAction::Shown(Shown::View(ev, scene)));
                     }
                     Some(Err(e)) => log!("fab: meshing the field parts: {e}"),
                     None => {}
@@ -2752,7 +2784,7 @@ impl HostState {
                             post_xr_plate(&ev, 0);
                         }
                         let scene = scenes.of(session, &ev, *overhangs);
-                        Cx::post_action(HostAction::Shown(Box::new((ev, scene))));
+                        Cx::post_action(HostAction::Shown(Shown::View(ev, scene)));
                     }
                     Some(Err(e)) => log!("fab: refining the exact parts: {e}"),
                     None => {}
@@ -3900,6 +3932,10 @@ impl ModelHost {
     }
 
     /// Mesh the field parts too (Mesh shading) or not.
+    pub fn modelling(&mut self, mode: fab_model::Modelling) {
+        self.queue(Job::Modelling(mode));
+    }
+
     pub fn mesh_fields(&mut self, on: bool) {
         self.queue(Job::MeshFields(on));
     }
@@ -4222,7 +4258,7 @@ object(block)
     #[test]
     fn measurement_delete_action_is_undoable_and_rename_keeps_points() {
         let mut model = FabModel::new("measurements");
-        let mut eval = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+        let mut eval = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let saved = project::Measure { name: None, kind: "distance".into(), points: vec![[0.0; 3], [30.0, 40.0, 0.0]] };
         model.apply(&mut eval, "add", model.head(), &[Change::MeasureAdd { measure: saved.clone() }], None).unwrap();
         let rename = measurement_action(&MeasureAction::Rename(0, "Width".into())).unwrap();
@@ -4302,7 +4338,7 @@ mod scene_tests {
         let host = ModelHost::start_in(&cx, false, &crate::dirs::FabDirs::system());
         let (done, ran) = std::sync::mpsc::channel();
         host.strand.submit(Class::Interactive, Ticket::none(), move |state| {
-            let mut s = Session::new(Machine::dual_nozzle_350(), home.clone());
+            let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
             s.store = Some(store.clone());
             s.replace_model(block("a"), None).unwrap();
             let a = s.plate.clone().unwrap();
@@ -4336,7 +4372,7 @@ mod scene_tests {
             assert_eq!(status(s).docs, docs, "status carries the bed's documents");
             assert!(s.needs_autosave(), "the owner has documents to save");
             s.autosave().unwrap();
-            let mut recovered = Session::new(Machine::dual_nozzle_350(), home);
+            let mut recovered = Session::new(Machine::dual_nozzle_350(), home, fab_model::Modelling::Exact);
             recovered.store = Some(store.clone());
             recovered.recover().expect("a plate was left on the bed").unwrap();
             assert_eq!(recovered.model.docs(), &docs, "the next autosave recovers equal documents");
@@ -4425,7 +4461,7 @@ mod scene_tests {
         let plate_docs = docs.clone();
         let (made, plates) = std::sync::mpsc::channel();
         host.strand.submit(Class::Interactive, Ticket::none(), move |state| {
-            let mut s = Session::new(Machine::dual_nozzle_350(), home.clone());
+            let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
             s.store = Some(store.clone());
             s.replace_model(block("b"), None).unwrap();
             let b = s.plate.clone().unwrap();
@@ -4500,7 +4536,7 @@ mod scene_tests {
         let root = std::env::temp_dir().join(format!("fab-scenes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = root.join("Documents").join("Fab");
-        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone());
+        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
         s.store = Some(fab_ai::plates::PlateStore::under(&root.join("fab"), &home));
         let mut scenes = Scenes::default();
         let on_bed = |s: &mut Session, scenes: &mut Scenes, overhangs: bool| {
@@ -4614,7 +4650,7 @@ mod plate_list_tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let old = "use mod.fab.*\n\nscript(\"vase.cad.splash\")\n\nplace(\"vase\", object: \"vase\", filament: 3, color: #x3f89da, nozzle: @right)\n";
         std::fs::write(&file, old).unwrap();
-        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone());
+        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
         s.store = Some(fab_ai::plates::PlateStore::under(&fab, &home));
         assert!(s.recover().is_none(), "nothing was on the bed");
         let mut reads = ListReads::default();
@@ -4652,7 +4688,7 @@ mod plate_list_tests {
         let _ = std::fs::remove_dir_all(&root);
         let (fab, home) = (root.join("fab"), root.join("Documents").join("Fab"));
         let session = || {
-            let mut s = Session::new(Machine::dual_nozzle_350(), home.clone());
+            let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
             s.store = Some(fab_ai::plates::PlateStore::under(&fab, &home));
             s
         };
@@ -4694,7 +4730,7 @@ mod plate_list_tests {
         let root = std::env::temp_dir().join(format!("fab-in-flight-picture-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (fab, home) = (root.join("fab"), root.join("Documents").join("Fab"));
-        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone());
+        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
         s.store = Some(fab_ai::plates::PlateStore::under(&fab, &home));
         let source = format!("{}let block = m.box({{size: [10mm 10mm 10mm]}})\nobject(block)\n", fab_model::program::EMPTY);
         s.replace_model(fab_model::FabModel::with_script("block", "block.cad.splash", &source), None).unwrap();
@@ -4735,7 +4771,7 @@ mod plate_list_tests {
         assert!(fab_model::FabModel::load("old", old, Default::default()).is_err());
         let heard = filed::take();
         assert!(heard.iter().any(|l| l.contains("unknown named arg filament")), "the hook hears this thread's script errors: {heard:?}");
-        Session::new(Machine::dual_nozzle_350(), std::env::temp_dir()).rebuild().expect("the empty plate builds");
+        Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact).rebuild().expect("the empty plate builds");
         let heard = filed::take();
         assert!(heard.is_empty(), "the empty plate: {heard:?}");
     }
@@ -5107,7 +5143,7 @@ mod person_first {
         cx.handle_actions();
         assert_eq!(*answered.lock().unwrap(), vec![quit], "the quit answers once, with its id");
         let dirs = crate::dirs::FabDirs::under(&root);
-        let mut s = Session::new(Machine::dual_nozzle_350(), dirs.documents.clone());
+        let mut s = Session::new(Machine::dual_nozzle_350(), dirs.documents.clone(), fab_model::Modelling::Exact);
         s.store = Some(fab_ai::plates::PlateStore::under(&dirs.app_data, &dirs.documents));
         assert!(s.recover().is_some_and(|built| built.is_ok()), "the plate left on the bed comes back");
         assert_eq!(s.model.state().scripts.get("block.cad.splash"), Some(&typed), "the edit queued behind the long job is in the working copy when the quit answers");
@@ -5172,7 +5208,7 @@ mod load_hold_tests {
         let build = |job: &JobHandle, gate: Option<BuildGate>| {
             let (source, job) = (source.clone(), job.reporter());
             std::thread::spawn(move || {
-                let mut eval = Evaluator::new(Machine::dual_nozzle_350());
+                let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
                 eval.gate = gate;
                 let _current = jobs::enter(Some(job));
                 fab_model::FabModel::with_script("held", "block.cad.splash", &source).evaluate(&mut eval, None).is_ok()

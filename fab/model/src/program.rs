@@ -172,19 +172,20 @@ impl std::fmt::Debug for ScriptEnv {
 /// printer and filament are calibrated). Held by the model, set by the app.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompileContext {
+    pub modelling: crate::Modelling,
     pub weave: WeaveDefaults,
 }
 
 impl CompileContext {
-    pub fn from_profile(p: &makepad_csg_mech::Profile) -> CompileContext {
-        CompileContext { weave: WeaveDefaults { bar: (2.0 * p.nozzle).max(0.6), clearance: p.c_xy(), clearance_z: p.c_z() } }
+    pub fn from_profile(p: &makepad_csg_mech::Profile, modelling: crate::Modelling) -> CompileContext {
+        CompileContext { modelling, weave: WeaveDefaults { bar: (2.0 * p.nozzle).max(0.6), clearance: p.c_xy(), clearance_z: p.c_z() } }
     }
 }
 
 impl Default for CompileContext {
     /// A 0.4 mm nozzle, 0.2 mm layers, PLA.
     fn default() -> CompileContext {
-        CompileContext::from_profile(&makepad_csg_mech::Profile::default())
+        CompileContext::from_profile(&makepad_csg_mech::Profile::default(), crate::Modelling::Exact)
     }
 }
 
@@ -617,9 +618,9 @@ pub(crate) fn compile_document(file: &str, source: &str, names: Option<Arc<lang:
         }
         t
     };
-    let paint = crate::paint::compile(&program, &objects, assets, facets, pictures, &reading)?;
+    let paint = crate::paint::compile(&program, &objects, assets, facets, pictures, context.modelling, &reading)?;
     let paint_files = Arc::new(read.into_inner());
-    let study = crate::study::compile(&program, &objects)?;
+    let study = crate::study::compile(&program, &objects, context.modelling)?;
     let expects = crate::expect::compile(&program)?;
     Ok(Script { file: file.to_string(), program, assets: assets.clone(), facets: facets.clone(), pictures: pictures.clone(), context: *context, env, objects, panel, paint, paint_files, study, expects, solved: solved.clone(), overrides, skip: skip.to_vec(), generated: generated.clone(), generated_key: [0; 32] })
 }

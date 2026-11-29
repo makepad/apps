@@ -32,7 +32,7 @@ place("dome", at: [160mm 160mm], settings: {fab_nonplanar_top: true})
 fn dome() -> fab_model::eval::Evaluated {
     let scripts = [("dome.cad.splash".to_string(), DOME.to_string())].into_iter().collect();
     let m = FabModel::load("np", PROJECT, scripts).unwrap_or_else(|f| panic!("{f}"));
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     m.evaluate(&mut e, None).expect("evaluates").1
 }
 

@@ -991,7 +991,7 @@ mod tests {
             })
             .collect();
         let model = fab_model::FabModel::load(d.title, &text, scripts).unwrap_or_else(|f| panic!("{f}"));
-        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         Arc::new(model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1)
     }
 
@@ -1008,7 +1008,7 @@ mod tests {
         );
         let scripts = BTreeMap::from([("hinge.cad.splash".to_string(), source)]);
         let model = fab_model::FabModel::load("hinge", "use mod.fab.*\nscript(\"hinge.cad.splash\")\nplace(\"hinge\", at: [100mm 100mm])\n", scripts).unwrap_or_else(|f| panic!("{f}"));
-        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         Arc::new(model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1)
     }
 

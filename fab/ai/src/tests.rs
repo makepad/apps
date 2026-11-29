@@ -31,7 +31,7 @@ fn head(s: &Session) -> String {
 
 #[test]
 fn code_tabs_list_the_plate_then_placed_scripts_then_their_paint_files() {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let scripts: BTreeMap<String, String> = [
         ("bracket.cad.splash", "let m = mod.model\nm.paint_file(\"bracket.paint.splash\")\n"),
         ("lid.cad.splash", "let m = mod.model\nm.paint_file(\"lid.paint.splash\")\n"),
@@ -62,7 +62,7 @@ fn code_tabs_list_the_plate_then_placed_scripts_then_their_paint_files() {
 
 #[test]
 fn the_bed_keeps_its_exact_bodies_through_previews_and_thumbnails() {
-    let mut bed = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut bed = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     bed.holds_bodies = true;
     let file = "bars.cad.splash";
     let bars = "let width = param(2mm, min: 1mm, max: 5mm)
@@ -90,7 +90,7 @@ object(bars, name: \"Bars\")
 
     let tile = |width| format!("{PRELUDE}let tile = m.brep.box({{size: [{width}mm 2mm 1mm]}})\nobject(tile)\n");
     bed.preview_source(file, &tile(13), None).expect("the source preview builds").expect("the source differs");
-    let mut painter = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut painter = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     painter.model = FabModel::with_script("Tile", "tile.cad.splash", &tile(14));
     painter.rebuild().expect("the thumbnail builds");
     assert!(kept(&bed), "an unflagged preview must leave the bed protected at the next eviction");
@@ -98,13 +98,13 @@ object(bars, name: \"Bars\")
     // Force another eviction after the painter has accepted its own build.
     painter.preview_source("tile.cad.splash", &tile(15), None).expect("the fresh box builds").expect("the source differs");
     let survived = kept(&bed);
-    fab_model::eval::keep_exact_bodies(None);
+    fab_model::eval::keep_exact_bodies(None, fab_model::Modelling::Exact);
     assert!(survived, "accepting a thumbnail must leave every step of the bed's build protected");
 }
 
 #[test]
 fn project_tab_previews_commits_replaces_and_reports_parse_lines() {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let script = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet cube = m.box({size: [10mm 10mm 10mm]})\nobject(cube)\n";
     session.model = FabModel::load("Plate", "use mod.fab.*\nscript(\"cube.cad.splash\")\n", [("cube.cad.splash".into(), script.into())].into()).unwrap();
     session.rebuild().unwrap();
@@ -139,7 +139,7 @@ fn project_tab_previews_commits_replaces_and_reports_parse_lines() {
 
 #[test]
 fn paint_tab_edits_use_the_paint_files_text_and_error_lines() {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let script = format!("{}let cube = m.box({{size: [10mm 10mm 10mm]}})\nobject(cube)\nm.paint_file(\"cube.paint.splash\")\n", fab_model::program::EMPTY);
     let paint = format!("{}m.fill(m.sphere({{radius: 20mm}}), Material{{albedo: [0.8 0.05 0.05]}})\n", fab_model::program::EMPTY);
     session.model = FabModel::load("Plate", "use mod.fab.*\nscript(\"cube.cad.splash\")\n", [
@@ -166,7 +166,7 @@ fn paint_tab_edits_use_the_paint_files_text_and_error_lines() {
 
 #[test]
 fn place_parts_moves_a_part_as_one_undo_step() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet cube = m.box({size: [20mm 20mm 20mm] at: [12mm 10mm 4mm]})\nobject(cube)\n";
     // A project may also have a source file that no script line has placed yet.
     s.model = FabModel::load("Plate", "use mod.fab.*\n", [("spare.cad.splash".into(), source.into())].into()).unwrap();
@@ -328,7 +328,7 @@ fn a_misspelt_argument_is_refused_with_its_name() {
 fn colors_lists_the_two_colour_program() {
     // Keep this program identical to TWO_COLOUR in fab/model/src/tests.rs.
     const TWO_COLOUR: &str = "let red = Material{albedo: [0.8 0.05 0.05]}\nlet body = m.blend([m.box({size: [30mm 30mm 20mm]}) m.sphere({radius: 13mm})], 1mm)\nobject(body)\nm.fill(m.sphere({radius: 13mm at: [0 20mm 0]}), red)\n";
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     session.model = FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
     let (reply, _) = session.set_source("t.cad.splash", &format!("{}{TWO_COLOUR}", fab_model::program::EMPTY));
     assert!(reply.ok, "{}", reply.text);
@@ -347,7 +347,7 @@ fn colors_lists_the_two_colour_program() {
 /// as the views do, and says what the design asks.
 #[test]
 fn colors_says_what_the_design_asks_where_its_tray_differs() {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     session.model = FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
     let src = "let red = Material{albedo: [0.8 0.05 0.05] name: \"Red\"}\nlet body = m.box({size: [30mm 30mm 20mm]})\nobject(body)\nm.fill(m.sphere({radius: 8mm at: [0 10mm 0]}), red)\n";
     let (reply, _) = session.set_source("t.cad.splash", &format!("{}{src}", fab_model::program::EMPTY));
@@ -372,7 +372,7 @@ fn colors_says_what_the_design_asks_where_its_tray_differs() {
 
 #[test]
 fn check_answers_are_splash_with_a_cap_and_slice_routing() {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let reply = session.call("check", &args("{}"), None);
     assert!(reply.ok && reply.render.is_none(), "{}", reply.text);
     let v = makepad_script::syntax::parse_value(&reply.text).expect("the answer is a Splash value");
@@ -419,7 +419,7 @@ fn check_answers_are_splash_with_a_cap_and_slice_routing() {
 /// its name and its placement.
 #[test]
 fn an_apply_keeps_an_unnamed_objects_placement() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let program = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet lid = m.box({size: [12mm 2mm 12mm]})\nobject(lid)\nobject(m.box({size: [10mm 10mm 10mm]}))\n";
@@ -476,7 +476,7 @@ fn an_apply_keeps_an_unnamed_objects_placement() {
 
 #[test]
 fn an_off_bed_pull_is_refused_only_for_the_ai() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let empty = s.model.content();
     let source = format!("{PRELUDE}let b = m.brep.box({{size: [4mm 4mm 4mm]}})\nobject(b)\n");
     let r = s.commit("add", vec![Change::AddInstance {
@@ -504,7 +504,7 @@ fn an_off_bed_pull_is_refused_only_for_the_ai() {
 /// by its line (`box@6`) leaves it where it was placed, whose name placing it wrote.
 #[test]
 fn a_line_typed_above_an_unnamed_object_leaves_it_in_place() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let program = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet lid = m.box({size: [12mm 2mm 12mm]})\nobject(lid)\nobject(m.box({size: [10mm 10mm 10mm]}))\n";
@@ -537,7 +537,7 @@ fn a_project_file_opens_under_the_session_env() {
     std::fs::write(&project, "use mod.fab.*\nscript(\"case.cad.splash\")\nplace(\"case\")\n").unwrap();
     let board = fab_model::lang::Input { source: "{width: 30mm}".into(), hash: [1; 16] };
     let inputs = fab_model::lang::Inputs { kinds: vec!["board".into()], values: [(("board".to_string(), "b".to_string()), board)].into_iter().collect(), lazy: None };
-    let mut session = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut session = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     session.model.set_env(fab_model::program::ScriptEnv::new(Vec::new(), inputs));
     let opened = session.open(&project);
     std::fs::remove_dir_all(&dir).ok();
@@ -549,7 +549,7 @@ fn a_project_file_opens_under_the_session_env() {
 #[test]
 fn a_session_builds_edits_exports_and_undoes() {
     let dir = std::env::temp_dir().join(format!("fab-ai-test-{}", std::process::id()));
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let r = s.call("inspect", &args("{}"), None);
     assert!(r.ok && r.text.contains("project:") && r.text.contains("scripts:"), "{}", r.text);
@@ -597,7 +597,7 @@ fn a_session_builds_edits_exports_and_undoes() {
 
     // The saved project opens again and builds the same plate.
     let saved = s.path.clone().unwrap();
-    let mut t = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut t = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     let ev = t.open(&saved).unwrap();
     assert_eq!(ev.plate.parts.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -610,7 +610,7 @@ fn a_session_builds_edits_exports_and_undoes() {
 #[test]
 fn a_field_part_reports_its_solids_volume() {
     let dir = std::env::temp_dir().join(format!("fab-ai-field-volume-{}", std::process::id()));
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let program = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet ball = m.sdf({bounds: [[-16mm, -1mm, -16mm], [16mm, 31mm, 16mm]] cell: 0.5mm field: fn(p) { return sdf_sphere(p - vec3(0, 15mm, 0), 15mm) }})\nlet brick = m.sdf({bounds: [[-11mm, -1mm, -16mm], [11mm, 11mm, 16mm]] cell: 0.5mm field: fn(p) { return sdf_box(p - vec3(0, 5mm, 0), vec3(20mm, 10mm, 30mm)) }})\nobject(ball)\nobject(brick)\n";
@@ -645,7 +645,7 @@ fn a_field_part_reports_its_solids_volume() {
 #[test]
 fn render_camera_arguments_are_checked_not_clamped() {
     let dir = std::env::temp_dir().join(format!("fab-ai-render-camera-{}", std::process::id()));
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     let source = format!("{PRELUDE}let bracket = m.box({{size: [2mm 2mm 2mm]}})\nobject(bracket, name: \"wall_bracket\")\nlet lid = m.box({{size: [2mm 1mm 2mm]}})\nobject(lid)\n");
     let project = "use mod.fab.*\nscript(\"parts.cad.splash\", name: \"first\")\nscript(\"parts.cad.splash\", name: \"second\")\nplace(\"first\", object: \"wall_bracket\", name: \"second/bracket\")\n";
     s.model = FabModel::load("Parts", project, [("parts.cad.splash".into(), source)].into()).unwrap();
@@ -699,7 +699,7 @@ fn render_camera_arguments_are_checked_not_clamped() {
 /// focus with an object is in that solid's model frame.
 #[test]
 fn render_focus_follows_a_named_solid() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let torso = m.ellipsoid({{radii: [10mm 20mm 10mm] at: [0 20mm 0]}})\nlet head = m.sphere({{radius: 6mm at: [0 46mm 0]}})\nlet doll = m.blend([torso head], 1mm)\nobject(doll)\n");
@@ -735,7 +735,7 @@ fn render_focus_follows_a_named_solid() {
 /// blend), its normal, signed distance and node; a mesh solid's from its faces.
 #[test]
 fn surface_finds_the_nearest_point_and_normal() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let torso = m.ellipsoid({{radii: [10mm 20mm 10mm] at: [0 20mm 0]}})\nlet head = m.sphere({{radius: 6mm at: [0 46mm 0]}})\nlet doll = m.blend([torso head], 1mm)\nobject(doll)\nlet block = m.box({{size: [20mm 10mm 20mm] at: [60mm 5mm 0]}})\nobject(block)\n");
@@ -800,7 +800,7 @@ fn surface_finds_the_nearest_point_and_normal() {
 /// nothing.
 #[test]
 fn pick_names_what_a_pixel_shows() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let torso = m.ellipsoid({{radii: [10mm 20mm 10mm] at: [0 20mm 0]}})\nlet head = m.sphere({{radius: 6mm at: [0 46mm 0]}})\nlet doll = m.blend([torso head], 1mm)\nobject(doll)\nlet block = m.box({{size: [20mm 10mm 20mm] at: [60mm 5mm 0]}})\nobject(block)\n");
@@ -952,7 +952,7 @@ fn pick_names_what_a_pixel_shows() {
 /// and a plate where nothing moves is not checked.
 #[test]
 fn parts_that_meet_in_their_travel_are_found_where_they_meet() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let r = call(&mut s, "interference", &[]);
     assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{check:@not_checked") && r.text.contains("nothing moves"), "no joints, not checked: {}", r.text);
@@ -984,7 +984,7 @@ fn parts_that_meet_in_their_travel_are_found_where_they_meet() {
 /// (The mechanics themselves, including a two-armed ball-and-hinge puppet, are csg_mech's tests.)
 #[test]
 fn ai_loop_chain_checks_and_runs() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let r = call(&mut s, "joints", &[]);
     assert!(r.ok && r.text.trim_start_matches(['{', ' ', '\n']).starts_with("check: @not_checked") && r.text.contains("why: \"no object has joints"), "no joints, nothing checked, and why: {}", r.text);
@@ -1005,7 +1005,7 @@ fn ai_loop_chain_checks_and_runs() {
 /// The AI's loop on chainmail: write a heart of mail, check its links, drape and hang it, read the verdicts.
 #[test]
 fn ai_loop_weave_checks_and_runs() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let src = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet heart = m.mail(Path{from: [0, -35mm] segs: [SplineTo{points: [[30mm, -5mm] [30mm, 20mm] [15mm, 30mm] [0, 18mm]]} SplineTo{points: [[-15mm, 30mm] [-30mm, 20mm] [-30mm, -5mm] [0, -35mm]]}]})\nobject(heart)\n";
@@ -1107,7 +1107,7 @@ fn volume_mail_candidates_judged_by_the_slicer() {
 /// The language's volume fill: a box filled with leaning links, checked as printed through fab.weave.
 #[test]
 fn volume_mail_prints_without_support() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let src = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet block = m.mail(m.box({size: [24mm, 14mm, 18mm], at: [0, 7mm, 0]}), {fill: @volume})\nobject(block)\n";
@@ -1237,7 +1237,7 @@ fn guide_names_the_actual_api() {
 #[test]
 fn an_embedded_item_reads_back_with_its_room() {
     use makepad_script::syntax::{parse_value, Node};
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     // the app's preludes, as every document builds with
     s.model.set_env(fab_elec_mech::bridge::CaseInputs::default().env());
     s.rebuild().unwrap();
@@ -1274,7 +1274,7 @@ fn guide_examples_build() {
     let blocks = guide_blocks("splash");
     assert!(blocks.len() >= 3, "{}", blocks.len());
     for (i, block) in blocks.iter().enumerate() {
-        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         // the app's preludes (`heat_insert`, `enclosure`), as every document builds with
         s.model.set_env(fab_elec_mech::bridge::CaseInputs::default().env());
         s.rebuild().unwrap();
@@ -1286,7 +1286,7 @@ fn guide_examples_build() {
 }
 
 fn edit_base() -> Session {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let height = param(20mm, min: 5mm, max: 90mm)\nlet width = 30mm\nlet hole = m.cylinder({{radius: 3mm height: height}})\nlet lid = m.box({{size: [10mm 2mm 10mm]}})\nlet lightening = m.cylinder({{radius: 1mm height: 8mm}})\nlet bracket = m.subtract(m.box({{size: [20mm 6mm 20mm]}}), [hole])\nlet ears = m.blend([m.ellipsoid({{radii: [3mm 5mm 2mm] at: [-6mm 0 0]}}) m.ellipsoid({{radii: [3mm 5mm 2mm] at: [6mm 0 0]}})], 1mm)\nobject(hole)\nlet red = Material{{albedo: [0.8 0.05 0.05]}}\nlet blue = Material{{albedo: [0.1 0.3 0.8]}}\nm.fill(hole, blue)\nm.fill(hole, red)\nm.stroke([[0 0 3mm] [5mm 0 3mm]], 1mm, red)\n");
@@ -1299,7 +1299,7 @@ fn edit_base() -> Session {
 /// the plate the AI reads back, and in the build's warnings (Fab's status line).
 #[test]
 fn a_minus_inside_brackets_warns_the_ai_and_fab() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let toy = m.box({{size: [10mm 10mm 12mm -2mm]}})\nobject(toy)\n");
@@ -1315,7 +1315,7 @@ fn a_minus_inside_brackets_warns_the_ai_and_fab() {
 /// colour with what uses it, a default name marked.
 #[test]
 fn a_colour_rename_reaches_the_scripts_and_the_palette_lists_it() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let toy = m.box({{size: [20mm 20mm 20mm]}})\nobject(toy)\nm.fill(m.sphere({{radius: 3mm at: [0 10mm 0]}}), Material{{albedo: [0.1 0.1 0.8] name: \"Colour 2\"}})\nm.stroke([[-5mm 10mm 5mm] [5mm 10mm 5mm]], 1mm, Material{{albedo: [0.8 0.1 0.1] name: \"Colour 2\"}})\n");
@@ -1368,7 +1368,7 @@ fn guide_edits_apply() {
 /// call's vector (`radii.1` is one site, not `radii` set to `.1`) and a vector whole, one batch.
 #[test]
 fn apply_sets_the_keys_params_lists() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let cut = m.box({{size: [30mm 10mm 30mm] at: [0, -2mm, 0]}})\nlet body = m.carve(m.blend([m.ellipsoid({{radii: [6mm 4mm 5mm] at: [0 5mm 0]}}) m.sphere({{radius: 3mm at: [0 9mm 0]}})], 1mm), [cut], 0.5mm)\nobject(body)\n");
@@ -1388,7 +1388,7 @@ fn apply_sets_the_keys_params_lists() {
 /// one part (`#2`), whole and by element, written bare or quoted.
 #[test]
 fn apply_sets_a_numbered_site_as_params_prints_it() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let ears = m.blend([m.ellipsoid({{radii: [3mm 5mm 2mm] at: [-6mm 0 0]}}) m.ellipsoid({{radii: [3mm 5mm 2mm] at: [6mm 0 0]}})], 1mm)\nobject(ears)\n");
@@ -1417,7 +1417,7 @@ fn apply_sets_a_numbered_site_as_params_prints_it() {
 /// removes one by that number; a material only a fill uses names the fill to remove.
 #[test]
 fn apply_reaches_fills_by_number() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let body = m.box({{size: [20mm 10mm 20mm]}})\nlet knob = m.sphere({{radius: 4mm at: [0 7mm 0]}})\nlet toy = m.union(body, [knob])\nobject(toy)\nlet cream = Material{{albedo: [0.9 0.85 0.7]}}\nlet red = Material{{albedo: [0.8 0.05 0.05]}}\nlet blue = Material{{albedo: [0.1 0.3 0.8]}}\nm.fill(toy, cream)\nm.fill(knob, red)\nm.fill(body, blue)\n");
@@ -1467,7 +1467,7 @@ fn apply_reaches_fills_by_number() {
 /// and fab.apply sets an argument, a point or one coordinate, moves one and removes one.
 #[test]
 fn apply_reaches_strokes_by_number() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let body = m.box({{size: [20mm 10mm 20mm]}})\nobject(body)\nlet lid = m.box({{size: [10mm 2mm 10mm] at: [40mm 0 0]}})\nobject(lid)\nlet red = Material{{albedo: [0.8 0.05 0.05]}}\nlet blue = Material{{albedo: [0.1 0.3 0.8]}}\nm.stroke([[0 5mm 0] [5mm 5mm 0]], 1mm, red)\nm.stroke([[-10mm 0 0] [-10mm 2mm 3mm]], 0.5mm, blue)\nm.stroke([[40mm 1mm 0] [42mm 1mm 0]], 1mm, red)\n");
@@ -1502,7 +1502,7 @@ fn apply_reaches_strokes_by_number() {
 /// `before(name)` before that name's statement.
 #[test]
 fn apply_adds_statements_before_their_use() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let base = m.box({{size: [20mm 4mm 20mm] at: [0 2mm 0]}})\nlet knob = m.sphere({{radius: 4mm at: [0 8mm 0]}})\nlet toy = m.union(base, knob)\nobject(toy)\n");
@@ -1563,7 +1563,7 @@ fn apply_adds_statements_before_their_use() {
 /// so, both together narrow both ways; a name that is neither part nor solid is refused.
 #[test]
 fn params_filter_by_solid_and_prefix() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let w = param(30mm, min: 10mm, max: 60mm)\nlet base = m.box({{size: [w 6mm 20mm] at: [0 3mm 0]}})\nlet head = m.blend([m.ellipsoid({{radii: [6mm 7mm 6mm] at: [0 20mm 0]}}) m.sphere({{radius: 2mm at: [0 26mm 5mm]}})], 1mm)\nlet toy = m.blend([base head], 2mm)\nobject(toy)\n");
@@ -1621,7 +1621,7 @@ fn guide_placements_apply() {
 /// that is no solid is refused and nothing is committed.
 #[test]
 fn a_face_pulled_by_a_step_of_its_own() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let plate = m.brep.box({{size: [40mm 10mm 30mm]}})\nlet bore = m.brep.cylinder({{radius: 4mm height: 30mm at: [-10mm 0 0]}})\nlet boss = m.brep.box({{size: [10mm 4mm 10mm] at: [10mm 7mm 0]}})\nlet body = m.brep.subtract(m.brep.union(plate, boss), bore)\nlet round = m.brep.fillet(body, 2mm, {{edges: m.edge(plate.top, plate.back)}})\nlet r = m.brep.chamfer(round, 1mm, {{edges: m.edge(plate.top, plate.front)}})\nobject(r)\n");
@@ -1690,7 +1690,7 @@ fn a_face_pulled_by_a_step_of_its_own() {
 /// names, and Pull, Hole, Shell and Round by them refuse.
 #[test]
 fn holes_and_shells_from_picks() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}let b = m.brep.box({{size: [40mm 20mm 30mm]}})\nlet c = m.brep.box({{size: [40mm 20mm 30mm] at: [60mm 0 0]}})\nlet leg1 = m.brep.box({{size: [10mm 10mm 10mm] at: [-20mm 0 0]}})\nlet leg2 = m.brep.box({{size: [10mm 10mm 10mm] at: [20mm 0 0]}})\nlet legs = m.brep.union(leg1, leg2)\nobject(b)\nobject(c)\nobject(legs)\n");
@@ -1815,7 +1815,7 @@ let body = m.brep.extrude({sketch: section height: 30mm})
 #[test]
 fn viewport_step_points_rows_and_marker_moves() {
     use crate::picks::{Gesture, ViewHit, ViewPick};
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}{CUT_SECTION}let eased = m.brep.fillet(body, 3mm, {{edges: m.edge(body.side(section.front), body.side(section.right))}})\nlet shelled = m.brep.shell(eased, 2mm, {{open: body.top}})\nobject(shelled)\n");
@@ -1851,7 +1851,7 @@ fn viewport_step_points_rows_and_marker_moves() {
 
 #[test]
 fn exact_picks_follow_a_step_through_an_insert() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let source = format!("{PRELUDE}{CUT_SECTION}{}", r#"let eased = m.brep.fillet(body, 3mm, {edges: m.edge(body.side(section.front), body.side(section.right))})
@@ -1931,7 +1931,7 @@ fn apply_inserts_a_step_in_the_middle_of_a_part() {
         assert_eq!(s.model.source(FILE), Some(source), "one undo must restore the exact source");
     };
     let measure = |s: &mut Session| s.exact_body("cut/shelled").unwrap().expect("the shell is an exact body").measure;
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
 
     for (marker, was, first, second) in [
@@ -1994,7 +1994,7 @@ object(drill(inset))
 
 #[test]
 fn a_filleted_bracket_through_the_tools() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let guide = call(&mut s, "guide", &[]);
     assert!(guide.ok && guide.text.contains("m.brep.fillet"), "{}", guide.text);
@@ -2212,7 +2212,7 @@ fn a_filleted_bracket_through_the_tools() {
 /// fab.fill paints a feature by name: one m.fill statement, the shape untouched.
 #[test]
 fn fill_paints_a_feature_by_name() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let bracket = include_str!("../../app/resources/bracket.cad.splash");
     let h = head(&s);
@@ -2241,7 +2241,7 @@ fn fill_paints_a_feature_by_name() {
 /// fab.fill with a seed writes a smooth-region flood, resolved on the part.
 #[test]
 fn fill_with_a_seed_floods_the_smooth_region() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let bracket = include_str!("../../app/resources/bracket.cad.splash");
     let h = head(&s);
@@ -2431,7 +2431,7 @@ fn image_to_mesh_arguments_and_pictures_are_checked() {
 
 #[test]
 fn an_imported_mesh_is_an_object_script_on_the_plate_and_survives_a_crash() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.print_setup = Some(Arc::new(|ev| {
         let mut setup = weave::default_setup(&ev.machine, ev.plate.parts.len());
         setup.process.values.set_str("wall_loops", "8");
@@ -2487,7 +2487,7 @@ fn an_imported_mesh_is_an_object_script_on_the_plate_and_survives_a_crash() {
     let store = crate::plates::PlateStore::under(&dir.join("fab"), &dir.join("home"));
     s.store = Some(store.clone());
     s.autosave().unwrap();
-    let mut back = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut back = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     back.store = Some(store);
     let ev = back.recover().unwrap().unwrap();
     assert_eq!(ev.plate.parts.len(), 2);
@@ -2530,7 +2530,7 @@ fn holed_icosphere() -> makepad_model_script::lang::csg_sdf::mesh_field::MeshDat
 
 #[test]
 fn make_printable_replaces_the_asset_at_current_size_and_undo_restores_it() {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let fitted = img2mesh::fit(&holed_icosphere(), 12.0).unwrap();
     assert!(fitted.open_edges > 0);
     let from = img2mesh::Provenance { image: "figure.png".into(), model: img2mesh::MODEL.into() };
@@ -2580,7 +2580,7 @@ fn make_printable_replaces_the_asset_at_current_size_and_undo_restores_it() {
 
 #[test]
 fn open_mesh_printability_offers_make_printable_and_import_keeps_repair_errors() {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let fitted = img2mesh::fit(&holed_icosphere(), 12.0).unwrap();
     let from = img2mesh::Provenance { image: "figure.png".into(), model: img2mesh::MODEL.into() };
     let repair = Err("repair could not close this mesh".to_string());
@@ -2603,7 +2603,7 @@ fn the_guides_bolt_and_nut_builds_clean_and_checks_its_fit() {
     let section = guide_section(Some("threads")).unwrap();
     let block = section.split("```splash\n").nth(1).and_then(|b| b.split("```").next()).expect("a script in the section");
     let source = format!("{PRELUDE}{block}");
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     tool_ok(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("script", "bolts.cad.splash"), ("source", &source)]);
@@ -2656,7 +2656,7 @@ let lid = m.union(plate, lip)
 object(tray)
 object(lid)
 "#;
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.model = FabModel::with_script("Case", "case.cad.splash", &format!("{PRELUDE}{parts}"));
     s.rebuild().expect("the mesh box and upside-down lid should build");
     let mut measure = |b: &str, at: &str, extra: &str| {
@@ -2714,7 +2714,7 @@ fn mutation(s: &mut Session, tool: &str, id: &str, fields: &str) -> Reply {
 
 #[test]
 fn duplicate_tools_link_copy_and_inspect_script_ownership() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.model = FabModel::with_script("brackets", "bracket.cad.splash", include_str!("../../app/resources/bracket.cad.splash"));
     s.rebuild().unwrap();
     let before = s.last.clone().unwrap();
@@ -2764,7 +2764,7 @@ fn duplicate_tools_link_copy_and_inspect_script_ownership() {
 
 #[test]
 fn ruler_tools_add_set_remove_inspect_and_undo_preserve_geometric_measurements() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let r = mutation(&mut s, "measure", "add", r#""action":"add","points":[[10,20,0],[30,20,0]],"name":"Gap A""#);
     assert!(r.ok, "{}", r.text);
@@ -2799,7 +2799,7 @@ fn ruler_tools_add_set_remove_inspect_and_undo_preserve_geometric_measurements()
 
 #[test]
 fn inspect_and_place_keep_excluded_clones_editable() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.model = FabModel::with_script("eyes", "body.cad.splash", &format!("{}let body = m.box({{size: [20mm 12mm 8mm]}})\nobject(body)\n", fab_model::program::EMPTY));
     s.rebuild().unwrap();
     let r = s.commit("clone", vec![Change::Clone { instance: "body".into(), at: Some([240.0, 160.0]) }]);
@@ -2839,7 +2839,7 @@ fn the_working_copy_keeps_the_viewport_picture_across_a_relaunch() {
     let root = std::env::temp_dir().join(format!("fab-thumb-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let store = crate::plates::PlateStore::under(&root.join("fab"), &root.join("documents"));
-    let mut s = Session::new(Machine::dual_nozzle_350(), root.join("documents"));
+    let mut s = Session::new(Machine::dual_nozzle_350(), root.join("documents"), fab_model::Modelling::Exact);
     s.store = Some(store.clone());
     s.rebuild().unwrap();
     s.import_mesh("cube", &img2mesh::fit(&cube_mesh(), 40.0).unwrap(), &img2mesh::Provenance { image: "p.png".into(), model: img2mesh::MODEL.into() }, None, vec![]);
@@ -2852,7 +2852,7 @@ fn the_working_copy_keeps_the_viewport_picture_across_a_relaunch() {
     let made: Vec<_> = store.list().into_iter().filter(|p| p.origin == crate::plates::Origin::Made).collect();
     assert_eq!(made.len(), 1, "{made:?}");
     assert!(made[0].file.as_ref().is_some_and(|f| f.is_file() && f.starts_with(root.join("documents"))), "{made:?}");
-    let mut t = Session::new(Machine::dual_nozzle_350(), root.join("documents"));
+    let mut t = Session::new(Machine::dual_nozzle_350(), root.join("documents"), fab_model::Modelling::Exact);
     t.store = Some(store.clone());
     assert!(t.recover().unwrap().is_ok());
     assert!(t.thumb.is_some());
@@ -2887,7 +2887,7 @@ fn colour_tiles(tag: &str, tiles: usize) -> Session {
     let image = fab_colour::Image { width: w, height: h, pixels: (0..w * h).map(|i| [(i % w) as f32 / w as f32, 0.3, 0.7]).collect() };
     let path = dir.join("ramp.png");
     std::fs::write(&path, image.png().unwrap()).unwrap();
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let colour = |name: &str, rgb: u32| Change::Color { name: name.into(), set: Some(fab_model::project::ColorDef { rgb: Some(rgb), ..fab_model::project::ColorDef::new(name) }) };
     let r = s.commit("colours", vec![colour("Cyan", 0x00a0e0ff), colour("Magenta", 0xe0208cff), colour("Yellow", 0xf8e000ff), colour("White", 0xf4f4f0ff)]);
@@ -2963,7 +2963,7 @@ fn a_photo_lands_as_a_colour_tile() {
     let image = fab_colour::Image { width: w, height: h, pixels: (0..w * h).map(|i| if i % w < w / 2 { [0.8, 0.1, 0.1] } else { [0.1, 0.2, 0.8] }).collect() };
     let path = dir.join("halves.png");
     std::fs::write(&path, image.png().unwrap()).unwrap();
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let r = call(&mut s, "picture", &[("image", path.to_str().unwrap())]);
     std::fs::remove_file(&path).unwrap();
@@ -2985,7 +2985,7 @@ fn a_photo_lands_as_a_colour_tile() {
 fn swatch_photo(docs: &Path) -> (Session, (Vec<u8>, usize, usize), fab_colour::FilamentSet, fab_colour::FilamentSet) {
     let size = fab_model::picture::swatch_size(4);
     let src = format!("{}let cyan = Material{{albedo: #00a0e0 name: \"Cyan\"}}\nlet magenta = Material{{albedo: #e0007a name: \"Magenta\"}}\nlet yellow = Material{{albedo: #ffe000 name: \"Yellow\"}}\nlet white = Material{{albedo: #f2f2f2 name: \"White\"}}\nlet swatch = m.colour_swatch({{size: [{}mm {}mm] filaments: [cyan magenta yellow white]}})\nobject(swatch)\n", fab_model::program::EMPTY, size[0], size[1]);
-    let mut s = Session::new(Machine::dual_nozzle_350(), docs.to_path_buf());
+    let mut s = Session::new(Machine::dual_nozzle_350(), docs.to_path_buf(), fab_model::Modelling::Exact);
     s.model = FabModel::with_script("swatch", "swatch.cad.splash", &src);
     s.rebuild().unwrap();
     // the swatch as its filaments really print: a little off the guess, scattering less
@@ -3031,7 +3031,7 @@ fn a_swatch_photo_is_kept_as_a_calibrated_set() {
     let r = call(&mut s, "colour_read", &[("image", photo.to_str().unwrap()), ("name", "Test CMYW")]);
     assert!(r.ok, "{}", r.text);
     assert!(r.text.contains("set: \"Test CMYW\"") && r.text.contains("stacks: "), "{}", r.text);
-    let kept = Session::new(Machine::dual_nozzle_350(), docs.clone()).eval.calibrated.get("Test CMYW").cloned().expect("a new session finds the set");
+    let kept = Session::new(Machine::dual_nozzle_350(), docs.clone(), fab_model::Modelling::Exact).eval.calibrated.get("Test CMYW").cloned().expect("a new session finds the set");
     std::fs::remove_file(&photo).unwrap();
     std::fs::remove_file(fab_model::colour_sets::path(&docs, "Test CMYW").unwrap()).unwrap();
     std::fs::remove_dir(docs.join("calibration")).unwrap();
@@ -3074,7 +3074,7 @@ fn a_swatch_photo_reads_as_a_webp_and_as_a_gif() {
         std::fs::write(&photo, bytes).unwrap();
         let r = call(&mut s, "colour_read", &[("image", photo.to_str().unwrap()), ("name", name)]);
         assert!(r.ok, "{file}: {}", r.text);
-        let kept = Session::new(Machine::dual_nozzle_350(), docs.clone()).eval.calibrated.get(name).cloned().expect("a new session finds the set");
+        let kept = Session::new(Machine::dual_nozzle_350(), docs.clone(), fab_model::Modelling::Exact).eval.calibrated.get(name).cloned().expect("a new session finds the set");
         let (read_off, guess_off) = swatch_read_off(&kept, &truth, &guess);
         assert!(kept.measured.len() >= 16 && read_off < 0.03 && guess_off > 2.0 * read_off, "{file}: {} stacks, read {read_off:.4} off at worst, the guess {guess_off:.4}", kept.measured.len());
         std::fs::remove_file(&photo).unwrap();
@@ -3110,7 +3110,7 @@ fn a_check_while_waiting_runs_on_a_permit_of_its_own() {
 
 #[test]
 fn the_test_print_tool_places_edits_and_reads_back_in_one_undo_step_each() {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.model = FabModel::with_script("brackets", "bracket.cad.splash", include_str!("../../app/resources/bracket.cad.splash"));
     s.rebuild().unwrap();
     let b = s.last.as_ref().unwrap().plate.parts[0].bounds();
@@ -3160,7 +3160,7 @@ fn the_test_print_tool_places_edits_and_reads_back_in_one_undo_step_each() {
 
 /// A small asymmetric demo: a rectangular base with a raised square boss.
 fn lay_flat_demo() -> Session {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let source = format!("{}let base = m.box({{size: [20mm 8mm 12mm] at: [0 4mm 0]}})\nlet boss = m.box({{size: [6mm 10mm 6mm] at: [2mm 10mm 1mm]}})\nlet part = m.union(base, boss)\nobject(part)\n", fab_model::program::EMPTY);
     session.model = FabModel::load("Demo", "use mod.fab.*\nscript(\"demo.cad.splash\")\nplace(\"demo\", object: \"part\", at: [70mm 90mm], rotate: 30deg)\n", [("demo.cad.splash".into(), source)].into()).unwrap();
     session.rebuild().unwrap();
@@ -3278,7 +3278,7 @@ fn lay_flat_keeps_what_a_test_print_cuts() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("demo.fab.splash");
     project::save(&session.model, &path).unwrap();
-    let mut reloaded = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut reloaded = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     reloaded.model = project::load(&path, &ScriptEnv::default()).unwrap();
     reloaded.rebuild().unwrap();
     assert_eq!(reloaded.model.project_text(), session.model.project_text(), "save and reload keep the placement and cut");
@@ -3328,7 +3328,7 @@ fn apply_turns_a_value_let_into_a_param() {
     let jellyfish = include_str!("../../app/resources/demos/flex_jellyfish/flex_jellyfish.cad.splash");
     let from = jellyfish.find("let rim = ").unwrap() + "let rim = ".len();
     let rim = &jellyfish[from..from + jellyfish[from..].find("\nfn bell_out").unwrap()];
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let file = "toy.cad.splash";
@@ -3360,7 +3360,7 @@ fn dragged_scripts_preview_the_plate_their_drop_commits() {
     };
     let paths = vec![script("a", "peg", "30mm 20mm 30mm"), script("b", "peg", "20mm 10mm 20mm")];
     let slab = script("c", "slab", "500mm 5mm 500mm");
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     // A part placed by hand in the bed's centre, where the shelf pack puts what comes next to
     // its slot: the drop keeps off it.
@@ -3404,7 +3404,7 @@ fn dragged_scripts_preview_the_plate_their_drop_commits() {
 #[test]
 fn edits_lead_with_what_they_built() {
     let dir = std::env::temp_dir().join(format!("fab-ai-built-{}", std::process::id()));
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let h = head(&s);
     let program = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet a = m.box({size: [20mm, 6mm, 20mm] at: [0, 3mm, 0]})\nlet b = m.box({size: [20mm, 6mm, 20mm] at: [22mm, 3mm, 0]})\nlet pa = m.union(a, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet pb = m.union(b, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet h = m.hinge(pa, pb, {at: [11mm, 0, 0]})\nobject(pa)\nlet tag = m.box({size: [8mm, 2mm, 12mm] at: [0, 1mm, 40mm]})\nobject(tag)\n";
@@ -3438,7 +3438,7 @@ fn edits_lead_with_what_they_built() {
 #[test]
 fn the_persons_numbers_hold_the_ai_to_them() {
     let dir = std::env::temp_dir().join(format!("fab-ai-expect-{}", std::process::id()));
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let source = |r: &str, x: &str| format!("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet hole = m.cylinder({{radius: {r} height: 20mm at: [0, 5mm, 0]}})\nlet body = m.subtract(m.box({{size: [20mm, 10mm, 20mm] at: [0, 5mm, 0]}}), hole)\nobject(body)\nm.expect(\"8 mm hole\", hole, {{x: {x}}})\n");
     let h = head(&s);

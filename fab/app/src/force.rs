@@ -2856,7 +2856,7 @@ mod tests {
         let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet cube = m.box({size: [20mm 20mm 20mm] at: [0 10mm 0]})\nobject(cube)\nm.settings(m.box({size: [8mm 8mm 8mm] at: [0 10mm 0]}), {sparse_infill_density: \"100%\"})\n";
         let model = fab_model::FabModel::with_script_files("part", "part.cad.splash", source, Default::default(), Default::default());
         let setup = crate::print::CheckSetup::fab_defaults();
-        let mut e = fab_model::eval::Evaluator::new(setup.machine().expect("Fab's default printer"));
+        let mut e = fab_model::eval::Evaluator::new(setup.machine().expect("Fab's default printer"), fab_model::Modelling::Exact);
         let ev = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
         let (print, _, _, zones) = print_of(&setup, &ev, 0).expect("the part's settings");
         let read: Vec<_> = zones.iter().map(|z| (z.density, z.infill, z.wall_loops)).collect();

@@ -27,7 +27,7 @@ const PARTS: [(&str, &str); 8] = [
 /// default size).
 fn build(name: &str, source: &str) -> Evaluated {
     let mut m = FabModel::with_script(name, &format!("{name}.cad.splash"), source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{name}: {f}")).1;
     if name != "lattice_cube" {
         return ev;
@@ -179,7 +179,7 @@ fn a_belly_raise_keeps_every_layer_and_the_place() {
     let source = format!("{}\nm.strokes(\"vase.strokes\")\n", include_str!("../../app/resources/vase.cad.splash"));
     let logs = BTreeMap::from([("vase.strokes".to_string(), Arc::new(Strokes::new()))]);
     let mut model = FabModel::with_script_files("vase", "vase.cad.splash", &source, BTreeMap::new(), logs);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let (c, before) = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
     let pf = before.fields[0].as_ref().expect("the vase is a field part");
     let object = before.plate.parts[0].object.clone();

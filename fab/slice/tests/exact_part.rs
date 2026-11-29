@@ -22,7 +22,7 @@ fn closed(m: &fab_plate::PartMesh) -> bool {
 fn the_motor_mount_slices_at_print_tolerance() {
     makepad_fab_toolpath::par::set_threads(makepad_fab_toolpath::par::budget_threads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)));
     let m = FabModel::with_script("motor_mount", "motor_mount.cad.splash", MOUNT);
-    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let (_, ev) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
     let part = &ev.plate.parts[0];
     let fine = (part.print_mesh.as_ref().expect("an exact part has a print mesh").0)().unwrap();
@@ -44,7 +44,7 @@ fn an_exact_part_sliced_from_its_frame_lands_where_the_view_shows_it() {
     use makepad_fab_slice::live::{slice_frames, Frame};
     makepad_fab_toolpath::par::set_threads(makepad_fab_toolpath::par::budget_threads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)));
     let m = FabModel::with_script("motor_mount", "motor_mount.cad.splash", MOUNT);
-    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let (_, ev) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
     let (part, frame) = (&ev.plate.parts[0], &ev.frames[0]);
     assert!(part.print_mesh.is_some() && ev.fields[0].is_none(), "an exact part");

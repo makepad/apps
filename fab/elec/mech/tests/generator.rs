@@ -167,7 +167,7 @@ fn the_generator_maps_parameters_panel_geometry_and_board_items() {
     let sink: BoardItemSink = Arc::new(Mutex::new(BTreeMap::new()));
     let generator = elec_generator("stub", stub, design.clone(), sink.clone());
     let env = inputs.env().with_generator("stub", generator.clone());
-    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350());
+    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
 
     let source = format!(
         "{CASE}\nlet part = m.generated(\"stub\", {{panel: lid on: {:?} height: 5mm radius: {radius}mm mode: @polished colour: #12345678 enabled: true omitted: nil}})\nobject(part, name: \"Part\")\n",

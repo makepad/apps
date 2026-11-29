@@ -355,7 +355,7 @@ pub(crate) mod tests {
         if !model.docs().is_empty() {
             model.set_env(crate::elec_host::doc_env(model.docs(), model.elec_assets()));
         }
-        let mut evaluator = fab_model::eval::Evaluator::new(crate::print::CheckSetup::fab_defaults().machine().expect("Fab's default printer"));
+        let mut evaluator = fab_model::eval::Evaluator::new(crate::print::CheckSetup::fab_defaults().machine().expect("Fab's default printer"), fab_model::Modelling::Exact);
         let (compiled, ev) = model.evaluate(&mut evaluator, None).unwrap_or_else(|f| panic!("{key}: {f}"));
         DemoBuild { model, evaluator, compiled, ev, filed: crate::model_host::filed::take() }
     }
@@ -364,7 +364,7 @@ pub(crate) mod tests {
     #[test]
     fn the_demo_builds_and_a_vase_edit_rebuilds_only_the_vase() {
         let mut m = model();
-        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (_, ev) = m.evaluate(&mut e, None).expect("the demo builds");
         assert_eq!(ev.plate.parts.len(), 3);
         let head = m.head();
@@ -583,7 +583,7 @@ pub(crate) mod tests {
         use makepad_fab_toolpath::{par, support};
         let d = DEMOS.iter().find(|d| d.key == "mould_relief").expect("the relief demo");
         let mut m = d.model().unwrap_or_else(|e| panic!("{e}"));
-        let mut e = fab_model::eval::Evaluator::new(crate::print::CheckSetup::fab_defaults().machine().expect("Fab's default printer"));
+        let mut e = fab_model::eval::Evaluator::new(crate::print::CheckSetup::fab_defaults().machine().expect("Fab's default printer"), fab_model::Modelling::Exact);
         let (c, bare) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
         assert_eq!(bare.plate.parts.len(), 1);
         let (inst, _) = c.object(&bare.plate.parts[0].object).expect("the dish's object");
@@ -702,7 +702,7 @@ pub(crate) mod tests {
     #[test]
     fn the_two_material_jellyfish_prints_two() {
         let mut m = demo("flex_jellyfish").and_then(|d| d.model().ok()).expect("the jellyfish loads");
-        let mut e = fab_model::eval::Evaluator::new(crate::print::CheckSetup::fab_defaults().machine().expect("Fab's default printer"));
+        let mut e = fab_model::eval::Evaluator::new(crate::print::CheckSetup::fab_defaults().machine().expect("Fab's default printer"), fab_model::Modelling::Exact);
         m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
         let head = m.head();
         let change = fab_model::Change::Param { instance: "flex_jellyfish".into(), name: "materials".into(), value: Some(2.0) };
@@ -828,7 +828,7 @@ pub(crate) mod tests {
         let root = std::env::temp_dir().join(format!("fab-demo-reopen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = || {
-            let mut s = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().expect("Fab's default printer"), root.join("Documents"));
+            let mut s = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().expect("Fab's default printer"), root.join("Documents"), fab_model::Modelling::Exact);
             s.model.set_env(crate::elec_host::shared_env());
             s.env_for = Some(Arc::new(crate::elec_host::doc_env));
             s

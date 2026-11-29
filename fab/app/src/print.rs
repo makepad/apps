@@ -6840,7 +6840,7 @@ mod tests {
         let mut state = PrintState::default();
         let mut model = fab_model::FabModel::with_script("cube", "cube.cad.splash",
             "use mod.fab.*\nobject(mod.model.box({size: [1mm 1mm 1mm]}))");
-        let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone());
+        let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone(), fab_model::Modelling::Exact);
         let (compiled, plate) = model.evaluate(&mut evaluator, None).unwrap();
         let action = fab::api::PartAction::SetPrint { objects: vec![plate.plate.parts[0].object.clone()], print: false };
         let edits = crate::plate_edit::edits(&compiled, &plate, &action).unwrap();
@@ -7173,7 +7173,7 @@ mod tests {
         printing.action(&mut state, &edit(owner, "PLA"), None);
         let model = fab_model::FabModel::with_script("cube", "cube.cad.splash",
             "use mod.fab.*\nobject(mod.model.box({size: [1.2mm 0.2mm 1.2mm]}))");
-        let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone());
+        let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone(), fab_model::Modelling::Exact);
         let (_, mut plate) = model.evaluate(&mut evaluator, None).unwrap();
         remap(&mut printing, &mut state, &mut plate);
         let a_text = printing.loadout_text.clone().unwrap();
@@ -8344,7 +8344,7 @@ object(pa, name: "Probe")
         // One mesh layer in the plate's first colour is enough to map and settle a print.
         let model = fab_model::FabModel::with_script("cube", "cube.cad.splash",
             "use mod.fab.*\nobject(mod.model.box({size: [1.2mm 0.2mm 1.2mm]}))");
-        let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone());
+        let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone(), fab_model::Modelling::Exact);
         model.evaluate(&mut evaluator, None).unwrap().1
     }
 
@@ -10006,7 +10006,7 @@ m.fill(block, Material{albedo: #3030cc name: "Body"})
 m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020 name: "Stripe"})
 "#;
         let model = fab_model::FabModel::with_script("block", "block.cad.splash", script);
-        let mut evaluator = fab_model::eval::Evaluator::new(machine);
+        let mut evaluator = fab_model::eval::Evaluator::new(machine, fab_model::Modelling::Exact);
         let (_, mut ev) = model.evaluate(&mut evaluator, None).unwrap();
         ev.part_colors[0] = "Body".into();
         let mut tray_colours = Vec::new();
@@ -10974,7 +10974,7 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
         let source = format!("{}let a = m.box({{size: [10mm 8mm 10mm]}})\nlet b = m.box({{size: [10mm 4mm 10mm]}})\nobject(a)\nobject(b)\n", fab_model::program::EMPTY);
         let mut model = FabModel::with_script("eyes", "eyes.cad.splash", &source);
         let machine = Machine::dual_nozzle_350();
-        let mut evaluator = Evaluator::new(machine.clone());
+        let mut evaluator = Evaluator::new(machine.clone(), fab_model::Modelling::Exact);
         let place = |object: &str, arg| Change::Place { instance: "eyes".into(), object: object.into(), arg };
         model.apply(&mut evaluator, "positions", model.head(), &[
             place("a", PlaceArg::At(Some([100.0, 160.0]))),
@@ -11168,7 +11168,7 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
     /// and a cylinder, sliced with Fab defaults.
     #[test]
     fn a_modelled_plate_slices_with_fab_defaults() {
-        let mut session = fab_ai::Session::new(Machine::dual_nozzle_350(), std::env::temp_dir().join("fab-print-test"));
+        let mut session = fab_ai::Session::new(Machine::dual_nozzle_350(), std::env::temp_dir().join("fab-print-test"), fab_model::Modelling::Exact);
         session.rebuild().unwrap();
         let tower = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet tower = m.box({size: [24mm 30mm 24mm] radius: 2mm})\nobject(tower)\n";
         let post = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet post = m.cylinder({radius: 10mm height: 22mm segments: 64})\nobject(post)\n";
@@ -11235,7 +11235,7 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
     /// back, which maps the same).
     #[test]
     fn a_param_that_drops_a_colour_prints_the_rest_on_their_tools() {
-        let mut session = fab_ai::Session::new(Machine::dual_nozzle_350(), std::env::temp_dir().join(format!("fab-remap-test-{}", std::process::id())));
+        let mut session = fab_ai::Session::new(Machine::dual_nozzle_350(), std::env::temp_dir().join(format!("fab-remap-test-{}", std::process::id())), fab_model::Modelling::Exact);
         session.rebuild().unwrap();
         let src = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet colours = param(3, min: 2, max: 3, step: 1)\nlet gold = Material{albedo: [0.9 0.7 0.1] name: \"Gold\"}\nlet ember = Material{albedo: [0.7 0.1 0.1] name: \"Ember\"}\nlet body = m.box({size: [40mm 10mm 20mm]})\nif colours >= 3 { m.fill(m.box({size: [8mm 12mm 22mm] at: [-12mm, 0, 0]}), gold) }\nm.fill(m.box({size: [8mm 12mm 22mm] at: [12mm, 0, 0]}), ember)\nobject(body)\n";
         let q = |t: &str| fab_ai::out::quote(t);
@@ -11285,7 +11285,7 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
         let script = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet spine = m.cylinder({radius: 1.5mm height: 50mm at: [25mm 2.5mm 0] rotate: [0, 0, 90°]})\nlet segs = for i in 0..3 { m.box({size: [10mm 5mm 8mm] at: [i * 8mm + 9mm 2.5mm 0]}) }\nlet back = m.bond(spine, segs)\nm.fill(spine, Material{albedo: [0.1 0.1 0.12] name: \"Spine\"})\n";
         let project = "use mod.fab.*\nscript(\"row.cad.splash\")\ncolor(\"Spine\", rgb: #x1a1a20, material: \"TPU\")\n";
         let model = fab_model::FabModel::load("row", project, [("row.cad.splash".to_string(), script.to_string())].into_iter().collect()).unwrap();
-        let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let ev = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("the plate builds: {f}")).1;
         assert!(ev.mech.first().is_some_and(|m| m.flexing()), "the spine is TPU");
         assert_eq!(bends_refusal(&ev.mech, false), None, "not measured yet: a commit waits for them");
@@ -11303,7 +11303,7 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
         let script = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nobject(m.box({size: [400mm 10mm 1mm]}), name: \"Long\")\n";
         let project = "use mod.fab.*\nscript(\"long.cad.splash\")\n";
         let model = fab_model::FabModel::load("long", project, [("long.cad.splash".to_string(), script.to_string())].into_iter().collect()).unwrap();
-        let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let ev = Arc::new(model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("the plate builds: {f}")).1);
         assert!(ev.reports.iter().any(|r| r.blocking()), "400 mm is wider than the 350 mm bed: {:?}", ev.reports);
         let (printing, mut state) = (Printing::default(), PrintState::default());
@@ -11546,7 +11546,7 @@ pub(crate) mod slice_bench {
 
     pub(crate) fn plate((project, scripts): &Sources) -> Arc<Evaluated> {
         let m = fab_model::FabModel::load("bench", project, scripts.clone()).expect("the project loads");
-        let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         Arc::new(m.evaluate(&mut e, None).expect("the plate builds").1)
     }
 

@@ -30,7 +30,7 @@ fn root_of(ev: &Evaluated, name: &str) -> SdfNode {
 
 fn part(name: &'static str, source: &str) -> Part {
     let model = FabModel::with_script(name, &format!("{name}.cad.splash"), source);
-    let mut eval = Evaluator::new(Machine::dual_nozzle_350());
+    let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let root = root_of(&model.evaluate(&mut eval, None).unwrap_or_else(|f| panic!("{name}: {f}")).1, name);
     Part { name, model, eval, root }
 }

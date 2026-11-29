@@ -36,7 +36,7 @@ fn demo_parts() -> Vec<GatePart> {
         ("lattice_cube.cad.splash", include_str!("../../app/resources/lattice_cube.cad.splash")),
     ].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     let m = FabModel::load("quick", include_str!("../../app/resources/demo.fab.splash"), scripts).expect("the demo project loads");
-    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let ev = m.evaluate(&mut e, None).expect("the demo plate builds").1;
     let plate = ev.plate.printable();
     let frames: Vec<Frame> = ev.frames.iter().enumerate().map(|(i, f)| {

@@ -6104,7 +6104,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         let script = format!("{}let pcb = board(\"{name}\")\nlet a = m.box({{size: [10mm 10mm pcb.thickness]}})\nobject(a)\n", fab_model::program::EMPTY);
         let project = "use mod.fab.*\nscript(\"t.cad.splash\")\nplace(\"t\", object: \"a\", at: [150mm 150mm], name: \"Part\")\n";
         let load = || fab_model::FabModel::load("t", project, [("t.cad.splash".to_string(), script.clone())].into()).expect("loads");
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = load();
         session.path = None;
         session.model.set_env(case.env());
@@ -6245,7 +6245,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         assert_eq!(units, 0, "the plain plate's design has no unit for a board pane or a list to show");
 
         crate::chat::register_elec_actions();
-        let mut plate = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut plate = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         let mut fresh = ElecHost::start(&mut cx, 3, None, plate.model.docs().clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         assert!(next_scene(&mut fresh, &mut cx, "a plain plate first").boards.is_empty(), "a plain plate opened first shows no board either");
         idle(&mut fresh, &mut cx, "the empty plate opens");
@@ -8020,7 +8020,7 @@ test_t1()
         let root = std::env::temp_dir().join(format!("fab-elec-doc-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = || {
-            let mut s = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), root.join("Documents"));
+            let mut s = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), root.join("Documents"), fab_model::Modelling::Exact);
             s.store = Some(fab_ai::plates::PlateStore::under(&root.join("fab"), &root.join("Documents")));
             s.model.set_env(shared_env());
             s.env_for = Some(Arc::new(doc_env));
@@ -8073,7 +8073,7 @@ test_t1()
         let root = std::env::temp_dir().join(format!("fab-elec-broken-doc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = || {
-            let mut s = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), root.join("Documents"));
+            let mut s = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), root.join("Documents"), fab_model::Modelling::Exact);
             s.store = Some(fab_ai::plates::PlateStore::under(&root.join("fab"), &root.join("Documents")));
             s.model.set_env(shared_env());
             s.env_for = Some(Arc::new(doc_env));
@@ -8486,7 +8486,7 @@ test_t1()
         let demo = crate::demo_part::demo("tonebox").expect("the tone box demo");
         let mut model = demo.model().unwrap_or_else(|e| panic!("the demo loads: {e}"));
         model.set_env(doc_env(model.docs(), model.elec_assets()));
-        let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (_, ev) = model.evaluate(&mut evaluator, None).unwrap_or_else(|f| panic!("the case builds: {f}"));
         let design = docs_design(model.docs(), model.elec_assets(), None).unwrap_or_else(|e| panic!("the demo's documents build: {e}"));
         let unit = design.unit_by_name("tonebox").expect("the board unit");
@@ -8523,7 +8523,7 @@ object(lid, name: "Lid")
             }
             assert_eq!(location.next().map(str::trim), Some("assertion failed: pipes.row must be @x or @y"));
         }
-        let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (_, ev) = model.evaluate(&mut evaluator, None).expect("the controller's piped lid builds");
         let design = design();
         let publications = case_keepouts(&ev, &design);
@@ -8616,7 +8616,7 @@ object(lid, name: "Lid")
         let demo = crate::demo_part::demo("ledavr").expect("the LED chaser demo");
         let mut model = demo.model().unwrap_or_else(|e| panic!("the demo loads: {e}"));
         model.set_env(doc_env(model.docs(), model.elec_assets()));
-        let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (compiled, ev) = model.evaluate(&mut evaluator, None).unwrap_or_else(|f| panic!("the case builds: {f}"));
         // The lid's object: the lid and a light pipe per LED, glued, each pipe with its optics.
         let pipes: Vec<&fab_plate::Part> = ev.plate.parts.iter().filter(|part| part.optics.is_some()).collect();
@@ -8832,7 +8832,7 @@ object(lid, name: "Lid")
         std::fs::create_dir_all(&dir).expect("the plate's folder");
         let path = dir.join("case.cad.splash");
         std::fs::write(&path, "use mod.model.*\nuse mod.fab.*\nlet pcb = board(\"ledctl\")\nlet case = enclosure(pcb, {})\nobject(case.base, name: \"Base\")\nobject(board_solid(pcb, board_bodies(\"ledctl\"), case.frame), name: \"Board\")\n").expect("the case script");
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), dir.clone());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
         session.model.set_env(env);
         let opened = session.open(&path);
         std::fs::remove_dir_all(&dir).ok();
@@ -8966,7 +8966,7 @@ object(board_solid(pcb, board_bodies("ledctl"), frame), name: "Board")
         model.set_docs(docs.clone());
         model.set_elec_assets(assets.clone());
         let session = || {
-            let mut s = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), dir.join("Documents"));
+            let mut s = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), dir.join("Documents"), fab_model::Modelling::Exact);
             s.model.set_env(shared_env());
             s.env_for = Some(Arc::new(doc_env));
             s
@@ -9267,7 +9267,7 @@ object(case.lid_on, name: "LidOn")
 object(board_solid(pcb, board_bodies("ledctl"), case.frame), name: "Board")
 "#);
         model.set_env(inputs.env());
-        let mut evaluator = Evaluator::new(Machine::dual_nozzle_350());
+        let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let place = |object: &str, arg| Change::Place { instance: "case".into(), object: object.into(), arg };
         let changes = [
             place("Base", PlaceArg::At(Some([150.0, 150.0]))),

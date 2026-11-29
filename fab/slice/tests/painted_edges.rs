@@ -35,7 +35,7 @@ fn pupil() -> String {
 
 fn build(source: &str) -> Evaluated {
     let m = FabModel::with_script("eye", "eye.cad.splash", source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let mut ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
     // black prints in tool 2, the rest in tool 1
     let colors = ev.part_colors.clone();

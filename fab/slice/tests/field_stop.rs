@@ -10,7 +10,7 @@ const SOURCE: &str = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nobject(
 fn stops(loops: &str) -> bool {
     let source = SOURCE.replace("LOOPS", loops);
     let m = FabModel::with_script("stop", "stop.cad.splash", &source);
-    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
     let (field, frame) = (ev.fields[0].as_ref().expect("a field part"), &ev.frames[0]);
     let mut to = field.to_printer;

@@ -302,7 +302,7 @@ fn woven_scenario<W: Sim>(woven: &Weave, scenario: &str, substeps: Option<u32>) 
 fn demo(engines: &[&str], name: &str, file: &str, source: &str, is_weave: bool, substeps: Option<u32>, tsv: &mut Option<File>) -> Result<(), String> {
     eprintln!("mech_bench: evaluating {name}");
     let model = FabModel::with_script(name, file, source);
-    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350());
+    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let (_, ev) = model.evaluate(&mut evaluator, None).map_err(|e| e.to_string())?;
     if is_weave {
         let w = ev.weaves.first().ok_or("demo has no weave")?;

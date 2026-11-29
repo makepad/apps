@@ -529,7 +529,7 @@ impl Runner {
             previous
         } else {
             let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine()?,
-                path.parent().ok_or("missing plate directory")?.to_owned());
+                path.parent().ok_or("missing plate directory")?.to_owned(), crate::modelling_of(fab::view_prefs::load_modelling()));
             session.path = Some(path.to_owned());
             session.model = model;
             session

@@ -114,11 +114,11 @@ impl Study {
 /// The study statements of a compiled program, per emitted object name (an object with none
 /// has no entry). A statement on a feature belongs to the feature's object, any other to
 /// every object of the script.
-pub fn compile(p: &Program, objects: &[Emitted]) -> Result<HashMap<String, Arc<Study>>, Vec<Diag>> {
+pub fn compile(p: &Program, objects: &[Emitted], modelling: crate::Modelling) -> Result<HashMap<String, Arc<Study>>, Vec<Diag>> {
     let mut loads: Vec<(Load, Option<usize>)> = Vec::new();
     let mut errors = Vec::new();
     for root in p.roots.iter().filter(|r| CALLS.contains(&r.kind)) {
-        match load(p, objects, root) {
+        match load(p, objects, root, modelling) {
             Ok(l) => loads.push(l),
             Err(message) => {
                 let (line, col) = root.loc.unwrap_or((1, 1));
@@ -156,7 +156,7 @@ fn value_key(kind: &str) -> Option<&'static str> {
     }
 }
 
-fn load(p: &Program, objects: &[Emitted], root: &Root) -> Result<(Load, Option<usize>), String> {
+fn load(p: &Program, objects: &[Emitted], root: &Root, modelling: crate::Modelling) -> Result<(Load, Option<usize>), String> {
     let number = |key: &str| match root.get(key) {
         Some(Arg::Value(v)) => v.num().filter(|x| x.is_finite()),
         _ => None,
@@ -176,7 +176,7 @@ fn load(p: &Program, objects: &[Emitted], root: &Root) -> Result<(Load, Option<u
         Some(Arg::Value(V::Bool(b))) => *b,
         Some(_) => return Err("rigid is true or false: m.fixed(holes[1], rigid: true) holds the hole's wall itself, not a bolt's clamp".into()),
     };
-    let (at, names, owner) = place(p, objects, root)?;
+    let (at, names, owner) = place(p, objects, root, modelling)?;
     let source = p.source();
     let call = root.loc.and_then(|loc| p.names.offset(loc)).and_then(|at| call_at(&p.names.syntax, at));
     let args = call.and_then(|c| match &c.kind {
@@ -218,14 +218,14 @@ const WHERE: &str = "a feature of the object (holes[1]), the object itself, a re
 
 /// Where a statement holds or loads the part, the solids it names, and for a feature the
 /// object it belongs to.
-fn place(p: &Program, objects: &[Emitted], root: &Root) -> Result<(Where, Vec<String>, Option<usize>), String> {
+fn place(p: &Program, objects: &[Emitted], root: &Root, modelling: crate::Modelling) -> Result<(Where, Vec<String>, Option<usize>), String> {
     let id = |i: usize| p.solids[i].id.clone();
     match root.get("region") {
-        Some(Arg::Solid(i)) => one(p, objects, *i).map(|(w, o)| (w, vec![id(*i)], o)),
+        Some(Arg::Solid(i)) => one(p, objects, *i, modelling).map(|(w, o)| (w, vec![id(*i)], o)),
         Some(Arg::Solids(ids)) => {
             let (mut features, mut regions, mut owner) = (Vec::new(), Vec::new(), None);
             for &i in ids {
-                match one(p, objects, i)? {
+                match one(p, objects, i, modelling)? {
                     (Where::Feature(Region::Field { node, .. }), o) => {
                         features.push(node);
                         owner = owner.or(o);
@@ -254,8 +254,8 @@ fn place(p: &Program, objects: &[Emitted], root: &Root) -> Result<(Where, Vec<St
 
 /// One solid as a region: the object itself, a feature of it (with its object), or a region
 /// solid outside every object.
-fn one(p: &Program, objects: &[Emitted], i: usize) -> Result<(Where, Option<usize>), String> {
-    match crate::paint::solid_region(p, objects, i, crate::paint::Form::Meshed) {
+fn one(p: &Program, objects: &[Emitted], i: usize, modelling: crate::Modelling) -> Result<(Where, Option<usize>), String> {
+    match crate::paint::solid_region(p, objects, i, crate::paint::Form::Meshed(modelling)) {
         Ok((Region::All, o)) => Ok((Where::All, o)),
         Ok((r, Some(o))) => Ok((Where::Feature(r), Some(o))),
         Ok((r, None)) => Ok((Where::Inside(r), None)),

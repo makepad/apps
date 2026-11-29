@@ -26,7 +26,7 @@ let horns = for s in [-1, 1] { m.ellipsoid({radii: [4mm, 6mm, 13mm] at: [s * 13m
             let joint = if hinged { "m.hinge(a, b, {at: [0, 3.95mm, 0] pin: 1.6mm lower: -25° upper: 25°})" } else { "object(b, name: \"b\")" };
             let script = format!("{common}{holes}\nlet b = m.carve(m.blend([skull hub cap horns[0] horns[1] bells[0] bells[1]], 2.5mm), [ground holes[0] holes[1]], 0)\n{joint}\nobject(a, name: \"a\")\n");
             let model = FabModel::with_script("assembly", "assembly.cad.splash", &script);
-            let mut evaluator = Evaluator::new(Machine::dual_nozzle_350());
+            let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
             let (_, evaluated) = model.evaluate(&mut evaluator, None).unwrap_or_else(|e| panic!("{name} hinged={hinged}: {e}"));
             assert_eq!(evaluated.plate.parts.len(), 2);
             for ((part, field), frame) in evaluated.plate.parts.iter().zip(&evaluated.fields).zip(&evaluated.model_to_plate) {

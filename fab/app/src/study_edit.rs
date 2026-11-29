@@ -240,7 +240,7 @@ mod tests {
     /// value edit rewrites only the value, a removal only its line, each one undo step.
     #[test]
     fn the_force_tab_writes_the_study_into_the_script_and_reads_it_back() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
         let source = format!("{}let hole = m.cylinder({{radius: 3mm height: 30mm}})\nlet body = m.subtract(m.box({{size: [40mm 10mm 20mm]}}), hole)\nobject(body)\n", fab_model::program::EMPTY);
         let (reply, _) = session.set_source("t.cad.splash", &source);
@@ -285,7 +285,7 @@ mod tests {
     /// at its statement's line with its value; removing the load's row removes its line.
     #[test]
     fn the_feature_tree_lists_the_study_and_removes_a_load_by_its_line() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = crate::demo_part::model();
         session.path = None;
         session.rebuild().expect("the demo builds");

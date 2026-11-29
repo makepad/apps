@@ -444,7 +444,7 @@ use makepad_fab_toolpath::{ExtrusionPath, ObjectInput, ObjectLayer};
 fn layer_grab_input(fitted: &crate::img2mesh::Fitted) -> (ObjectInput, makepad_fab_settings::machine::Job) {
     use crate::{img2mesh, Session};
     use makepad_fab_settings::profiles::{JobSetup, Preset};
-    let mut session = Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::path::PathBuf::new());
+    let mut session = Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::path::PathBuf::new(), fab_model::Modelling::Exact);
     session.rebuild().expect("start a session");
     let from = img2mesh::Provenance { image: "figure.png".into(), model: img2mesh::MODEL.into() };
     let reply = session.import_mesh("figure", fitted, &from, None, vec![]);

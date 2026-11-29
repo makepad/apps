@@ -58,7 +58,7 @@ fn the_flagship_board_gets_a_clean_case_that_slices_round_it() {
     inputs.update(board_inputs(&unit.name, pcb, &unit.circuit, &pcb.drills()));
     let mut model = FabModel::with_script("case", "sbc.cad.splash", CASE);
     model.set_env(inputs.env());
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let place = |object: &str, arg| Change::Place { instance: "sbc".into(), object: object.into(), arg };
     // Base and Lid keep the script's own layout, the lid upside down beside the base, with their
     // shared model origin on the bed; the insert follows Base.

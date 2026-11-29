@@ -12,7 +12,7 @@ fn args(text: &str) -> Value {
 /// A session with one block `width` wide, 20 mm deep and tall: the width a parameter, `w`.
 fn block(tag: &str, width: f64) -> Session {
     let dir = std::env::temp_dir().join(format!("fab-variants-{tag}-{}", std::process::id()));
-    let mut s = Session::new(Machine::dual_nozzle_350(), dir);
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir, fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let head = s.model.head().text();
     let source = format!("{PRELUDE}let w = param({width}mm, min: 5mm, max: 60mm)\nlet b = m.box({{size: [w 20mm 20mm] at: [0 10mm 0]}})\nobject(b)\n");

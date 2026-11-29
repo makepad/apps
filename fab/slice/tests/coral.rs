@@ -19,7 +19,7 @@ place(\"lattice_cube\", object: \"lattice\", at: [90mm 160mm], name: \"Block\")
 fn slice_plate(plate: &str) -> (makepad_fab_slice::SliceResult, Vec<(prof::Stage, f64)>) {
     let scripts: BTreeMap<String, String> = [("lattice_cube.cad.splash", include_str!("../../app/resources/lattice_cube.cad.splash"))].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     let model = FabModel::load("plate", plate, scripts).expect("plate loads");
-    let ev = model.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350()), None).expect("plate evaluates").1;
+    let ev = model.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact), None).expect("plate evaluates").1;
     let mut setup = JobSetup { machine: Preset::default(), process: Preset::default(), filaments: vec![Preset::default(); 2], filament_map: vec![1, 2], nozzle_volume_type: vec!["Standard".into(); 2], bed_type: "Textured PEI Plate".into(), filament_map_mode: "Manual".into(), filament_colours: vec![None; 2] };
     for (k, v) in &ev.plate.settings { setup.process.values.set_str(k, v); }
     let frames: Vec<Frame> = ev.frames.iter().enumerate().map(|(i, f)| {

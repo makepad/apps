@@ -47,6 +47,7 @@ pub struct Order {
     pub subject: Subject,
     pub out: PathBuf,
     pub machine: fab_plate::machine::Machine,
+    pub modelling: fab_model::Modelling,
     /// No other picture builds beside this one: its build stopping at the memory budget is its end.
     pub alone: bool,
 }
@@ -139,12 +140,12 @@ fn paint(order: &Order) -> Result<bool, Unpainted> {
 
 /// What the picture's build read, in order. A read with a line or field separator has no name
 /// this file can keep, so its picture is painted each time.
-fn key_text(content: &[u8; 32], machine: &Machine, calibrated: &fab_model::colour_sets::Sets, env: &ScriptEnv, reads: &[(String, String)]) -> Option<String> {
+fn key_text(content: &[u8; 32], machine: &Machine, modelling: fab_model::Modelling, calibrated: &fab_model::colour_sets::Sets, env: &ScriptEnv, reads: &[(String, String)]) -> Option<String> {
     if reads.iter().any(|(kind, name)| kind.contains(['\t', '\n', '\r']) || name.contains(['\t', '\n', '\r'])) {
         return None;
     }
     let mut text = format!(
-        "look\t{LOOK}\ncontent\t{}\nmachine\t{}\ncalibrated\t{}\n",
+        "look\t{LOOK}\nmodelling\t{modelling:?}\ncontent\t{}\nmachine\t{}\ncalibrated\t{}\n",
         fab_ai::plates::content_text(content),
         sha256_hex(format!("{machine:?}").as_bytes()),
         sha256_hex(format!("{calibrated:?}").as_bytes()),
@@ -175,12 +176,12 @@ fn paint_built(order: &Order, shared: ScriptEnv, env_for: fab_ai::EnvFor) -> Res
         },
         Subject::Demo(demo) => demo.model()?,
     };
-    paint_model(model, &order.out, &order.machine, shared, env_for)
+    paint_model(model, &order.out, &order.machine, order.modelling, shared, env_for)
 }
 
 /// [`paint_built`] for a loaded `model`: the picture at `out` for the plate built for `machine`,
 /// its scripts reading `shared` (a plate's documents name their own env, `env_for`).
-fn paint_model(model: fab_model::FabModel, out: &Path, machine: &Machine, shared: ScriptEnv, env_for: fab_ai::EnvFor) -> Result<bool, Unpainted> {
+fn paint_model(model: fab_model::FabModel, out: &Path, machine: &Machine, modelling: fab_model::Modelling, shared: ScriptEnv, env_for: fab_ai::EnvFor) -> Result<bool, Unpainted> {
     let content = model.content();
     let calibrated = Arc::new(fab_model::colour_sets::load_all(&crate::model_host::documents_dir()).0);
     let named = fab_ai::plates::painted_content(out);
@@ -191,12 +192,12 @@ fn paint_model(model: fab_model::FabModel, out: &Path, machine: &Machine, shared
             Some((kind.to_string(), name.to_string()))
         }).collect();
         let env = env_for(model.docs(), model.elec_assets());
-        key_text(&content, machine, &calibrated, &env, &reads).as_deref() == Some(text.as_str())
+        key_text(&content, machine, modelling, &calibrated, &env, &reads).as_deref() == Some(text.as_str())
     }) {
         return Ok(false);
     }
     let name = model.name.clone();
-    let mut session = fab_ai::Session::new(machine.clone(), std::env::temp_dir());
+    let mut session = fab_ai::Session::new(machine.clone(), std::env::temp_dir(), modelling);
     // the process's memory budget stops the build, and says so to the host
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     session.eval.memory_guard = Some({
@@ -221,7 +222,7 @@ fn paint_model(model: fab_model::FabModel, out: &Path, machine: &Machine, shared
             }
         }
     }
-    let key = key_text(&content, machine, &calibrated, session.model.env(), &reads);
+    let key = key_text(&content, machine, modelling, &calibrated, session.model.env(), &reads);
     let rgba = render(&ev, session.compiled.as_deref(), &name);
     let png = fab_ai::plates::thumbnail_png(WIDTH, HEIGHT, &rgba)?;
     // Mark as painter-owned (empty/stale) before replacing `out`, so a crash after writing `out`
@@ -351,7 +352,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let machine = crate::print::CheckSetup::fab_defaults().machine().unwrap();
         let demo = crate::demo_part::demo("demo").expect("the demo plate");
-        let order = Order { key: demo.key.to_string(), subject: Subject::Demo(demo), out: dir.join(format!("{}.png", demo.key)), machine, alone: false };
+        let order = Order { key: demo.key.to_string(), subject: Subject::Demo(demo), out: dir.join(format!("{}.png", demo.key)), machine, modelling: fab_model::Modelling::Exact, alone: false };
         assert!(paint(&order).unwrap(), "{} is painted", demo.key);
         let png = std::fs::read(&order.out).unwrap();
         assert!(png.starts_with(b"\x89PNG"), "{}: the picture is a PNG", demo.key);
@@ -376,7 +377,7 @@ mod tests {
                 values: [(("board".into(), "b1".into()), lang::Input { source: "{width: 3mm}".into(), hash: [hash; 16] })].into_iter().collect(),
                 lazy: None,
             });
-            paint_model(model, &out, &machine, ScriptEnv::default(), Arc::new(move |_: &Arc<fab_model::Docs>, _: &Arc<fab_model::ElecAssets>| env.clone())).unwrap()
+            paint_model(model, &out, &machine, fab_model::Modelling::Exact, ScriptEnv::default(), Arc::new(move |_: &Arc<fab_model::Docs>, _: &Arc<fab_model::ElecAssets>| env.clone())).unwrap()
         };
         assert!(paint_with(wide, 1), "the picture is painted the first time");
         assert!(!paint_with(wide, 1), "the picture is not painted again with nothing changed");
@@ -401,7 +402,7 @@ mod tests {
         std::fs::write(&file, "use mod.fab.*\n\nscript(\"vase.cad.splash\")\n\nplace(\"vase\", object: \"vase\", filament: 3, color: #x3f89da, nozzle: @right)\n").unwrap();
         let store = fab_ai::plates::PlateStore::under(&fab, &home);
         let machine = crate::print::CheckSetup::fab_defaults().machine().unwrap();
-        let order = Order { key: "m-old".into(), subject: Subject::Plate { store, id: "m-old".into(), file: Some(file) }, out: dir.join("m-old.png"), machine, alone: false };
+        let order = Order { key: "m-old".into(), subject: Subject::Plate { store, id: "m-old".into(), file: Some(file) }, out: dir.join("m-old.png"), machine, modelling: fab_model::Modelling::Exact, alone: false };
         let why = paint(&order).expect_err("an earlier format's plate builds nothing").why;
         assert!(why.contains("unknown named arg"), "{why}");
         let heard = crate::model_host::filed::take();

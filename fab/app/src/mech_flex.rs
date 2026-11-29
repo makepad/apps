@@ -182,7 +182,7 @@ mod tests {
             let script = String::from("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet spine = m.cylinder({radius: 1.5mm height: 50mm at: [25mm 2.5mm 0] rotate: [0, 0, 90°]})\nlet segs = for i in 0..3 { m.box({size: [10mm 5mm 8mm] at: [i * ") + pitch + " + 9mm 2.5mm 0]}) }\nlet back = m.bond(spine, segs)\nm.fill(spine, Material{albedo: [0.1 0.1 0.12] name: \"Spine\"})\n";
             let project = "use mod.fab.*\nscript(\"row.cad.splash\")\ncolor(\"Spine\", rgb: #x1a1a20, material: \"TPU\")\n";
             let model = fab_model::FabModel::load("row", project, [("row.cad.splash".to_string(), script)].into_iter().collect()).unwrap();
-            let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+            let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
             model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1.mech[0].clone()
         };
         let first = build("16mm");

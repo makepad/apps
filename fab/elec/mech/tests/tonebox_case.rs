@@ -30,7 +30,7 @@ fn the_case_fits_its_board_opens_for_its_jack_and_binds_its_key_knob_and_pipe() 
     model.set_env(inputs.env());
     let changes: Vec<_> = project::changes(PLATE).expect("the demo plate parses").into_iter()
         .filter(|c| !matches!(c, Change::AddInstance { .. })).collect();
-    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350());
+    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let head = model.head();
     let (_, evaluated) = model.apply(&mut evaluator, "case", head, &changes, None)
         .unwrap_or_else(|e| panic!("the tone box's case builds: {e}"));

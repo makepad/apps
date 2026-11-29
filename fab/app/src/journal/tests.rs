@@ -739,7 +739,7 @@ fn demo_reserves_its_journal_privately_and_save_adopts_it() {
     use fab_plate::machine::Machine;
     use makepad_widgets::Cx;
     let root = temp();
-    let make = || Session::new(Machine::dual_nozzle_350(), root.join("Documents"));
+    let make = || Session::new(Machine::dual_nozzle_350(), root.join("Documents"), fab_model::Modelling::Exact);
     let store = PlateStore::under(&root.join("fab"), &root.join("Documents"));
     let mut remote = make();
     assert!(Plate::opened(&mut remote).is_none());
@@ -776,7 +776,7 @@ fn new_plate_import_links_the_origin_and_rebuilds_each_plate_independently() {
     use fab_elec_design::By;
     let root = temp();
     let store = fab_ai::plates::PlateStore::under(&root.join("settings"), &root.join("projects"));
-    let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), root.join("documents"));
+    let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), root.join("documents"), fab_model::Modelling::Exact);
     session.store = Some(store.clone());
     let context = ModelJournal::default();
     context.install(&mut session, None);
@@ -1146,7 +1146,7 @@ fn prefix_unknown_loss_note_refuses_any_journal_field() {
 fn absolute_loss_notes_never_recreate_a_deleted_adopted_plate() {
     let root = temp();
     let store = fab_ai::plates::PlateStore::under(&root, &root.join("projects"));
-    let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone());
+    let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone(), fab_model::Modelling::Exact);
     session.store = Some(store.clone());
     let id = session.working_id.id().to_owned();
     let project = session.save(None).unwrap();
@@ -1479,7 +1479,7 @@ pub(crate) fn calls_fixture(root: &Path, print: bool, corrupt: bool, reserved: b
     let path = root.join(manifest);
     fs::create_dir_all(root).unwrap();
     fs::write(&path, initial).unwrap();
-    let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), root.to_owned());
+    let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), root.to_owned(), fab_model::Modelling::Exact);
     session.open(&path).unwrap();
     let mut files = Files::from([(manifest.to_string(), Arc::from(initial.as_bytes()))]);
     if reserved { files.insert(replay::REPORT_FILE.into(), Arc::from(&b"plate file"[..])); }
@@ -2270,9 +2270,9 @@ mod removal {
     #[test]
     fn remove_refuses_during_shared_prepare_row_contention_rollover_and_adoption() {
         let (root, store) = store();
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone(), fab_model::Modelling::Exact);
         session.store = Some(store.clone());
-        let second = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone());
+        let second = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone(), fab_model::Modelling::Exact);
         let id = session.working_id.id().to_owned();
         assert_ne!(id, second.working_id.id(), "two sessions must mint different working ids");
         let dir = seed(&store, &id);
@@ -2649,7 +2649,7 @@ mod removal {
 
 pub(super) fn saved_opening(root: &Path) -> (fab_ai::Session, Plate, PathBuf) {
     let store = fab_ai::plates::PlateStore::under(root, &root.join("projects"));
-    let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone());
+    let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone(), fab_model::Modelling::Exact);
     session.store = Some(store.clone());
     let opening = Plate::opened(&mut session).unwrap();
     let id = session.working_id.id().to_owned();

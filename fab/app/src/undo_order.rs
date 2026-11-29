@@ -175,7 +175,7 @@ mod tests {
         let source = |width| format!("{}object(m.box({{size: [{width}mm 1mm 1mm]}}))\n", fab_model::program::EMPTY);
         let mut model = FabModel::with_script("shared history", "block.cad.splash", &source(1));
         model.set_steps(steps.clone(), logged.clone());
-        let mut eval = Evaluator::new(Machine::dual_nozzle_350());
+        let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let model_tops = |model: &FabModel| Tops { undo: model.undo_top(), redo: model.redo_top() };
         let commit_object = |model: &mut FabModel, eval: &mut Evaluator, id, width| {
             let changes = [Change::Script { file: "block.cad.splash".into(), edit: Edit::Program { source: source(width) } }];

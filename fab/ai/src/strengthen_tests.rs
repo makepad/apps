@@ -31,7 +31,7 @@ object(m.blend([m.box({size: [40mm 80mm 24mm] at: [0 40mm 0]}) m.capsule({a: [15
 ";
 
 pub(crate) fn plate(script: &str) -> (Session, Arc<EngineSlices>) {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let scripts = BTreeMap::from([("shape.cad.splash".to_string(), format!("use mod.model.*\nuse mod.fab.*\n{script}"))]);
     let project = "use mod.fab.*\nsettings({layer_height: \"0.2\"})\nscript(\"shape.cad.splash\")\nplace(\"shape\", at: [150mm 150mm])\n";
     session.model = FabModel::load("strength", project, scripts).unwrap_or_else(|f| panic!("{f}"));

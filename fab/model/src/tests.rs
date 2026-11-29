@@ -3221,6 +3221,42 @@ object(row)
     }
 }
 
+#[test]
+fn a_flawed_exact_shape_warns_at_its_line() {
+    use makepad_csg_graph::{BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepStep, BrepTaken, Key, P3, StepNote, TriMesh};
+
+    struct NotedBox(Key);
+    impl BrepEngine for NotedBox {
+        fn mesh(&self, steps: Vec<BrepStep>, _: f64, _: Option<&dyn Fn() -> bool>) -> Result<Arc<TriMesh>, BrepFailure> {
+            assert_eq!(steps.last().unwrap().key, self.0, "the note belongs to the displayed body");
+            Ok(Arc::new(makepad_csg_mesh::make_unit_cube()))
+        }
+        fn bounds(&self, _: Vec<BrepStep>) -> Result<(P3, P3), BrepFailure> { Ok(([-0.5; 3], [0.5; 3])) }
+        fn measure(&self, _: Vec<BrepStep>) -> Result<BrepMeasure, BrepFailure> {
+            Ok(BrepMeasure { volume: 1.0, area: 6.0, centroid: [0.0; 3], min: [-0.5; 3], max: [0.5; 3], faces: 6, edges: 12 })
+        }
+        fn entities(&self, _: Vec<BrepStep>) -> Result<(Vec<BrepEntity>, Vec<BrepEntity>), BrepFailure> { unreachable!() }
+        fn at(&self, _: Vec<BrepStep>, _: P3, _: f64) -> Result<BrepAt, BrepFailure> { unreachable!() }
+        fn built(&self, _: &[Key]) -> bool { true }
+        fn taken(&self, _: Key) -> Option<Vec<BrepTaken>> { None }
+        fn note(&self, key: Key) -> Option<StepNote> { (key == self.0).then_some(StepNote::FailsFullCheck) }
+    }
+
+    let model = FabModel::with_script("test", F, &src("let part = m.brep.box({size: [1mm 1mm 1mm]})\nobject(part)"));
+    let compiled = model.compile().unwrap();
+    let program = &compiled.instances[0].script.program;
+    let part = program.solid("part").unwrap();
+    let (line, col) = part.loc.unwrap();
+    assert_eq!(line, 5);
+    let engine = NotedBox(program.graph.node(part.node).key);
+    let mut eval = Evaluator::with_brep(Machine::dual_nozzle_350(), Modelling::Fast, Arc::new(engine));
+    let ev = eval.evaluate(&compiled, None).expect("the part with a note builds");
+    assert_eq!(ev.warnings, [format!("{F}:5:{col}: this shape builds and can be printed, but the modelling kernel's full check reports a small flaw in it, in Fast and in Exact alike. Another CAD tool may reject an export of it.")]);
+    assert_eq!(ev.plate.parts.len(), 1);
+    assert_eq!(ev.plate.parts[0].object, "t/part");
+    assert!(!ev.plate.parts[0].mesh.triangles.is_empty(), "the placed part has geometry");
+}
+
 /// An exact body through the whole path: Splash builders, graph, worker, plate; failures land at the line.
 #[test]
 fn brep_parts_build_on_the_plate() {

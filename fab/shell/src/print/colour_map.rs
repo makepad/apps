@@ -136,6 +136,15 @@ enum Spot {
     Warn,
 }
 
+impl Spot {
+    fn key(self) -> Option<u64> {
+        match self {
+            Self::Swatch => Some(1), Self::Tray => Some(2),
+            Self::Differs => Some(3), Self::Warn => Some(4), Self::Mapping => None,
+        }
+    }
+}
+
 #[derive(Script, Widget)]
 pub struct FabColorLink {
     #[uid]
@@ -202,7 +211,9 @@ pub struct FabColorLink {
     #[rust]
     tray_editing: Option<(EditOwner, super::colours::Position)>,
     #[rust]
-    owner: EditOwner,
+    published: Option<(EditOwner, Option<PartPick>)>,
+    #[rust]
+    retire_binding: bool,
     /// Each drawn spot: its rect, row (colour name) and kind.
     #[rust]
     spots: Vec<(Rect, String, Spot)>,
@@ -410,18 +421,18 @@ impl FabColorLink {
     }
 
     /// Open the design colour's editor for `row`: it fades in under the swatch.
-    fn open_editor(&mut self, cx: &mut Cx, row: &Row) {
+    fn open_editor(&mut self, cx: &mut Cx, row: &Row) -> bool {
+        let Some(e) = self.editor(cx) else { return false };
         self.editing = Some(row.name.clone());
         self.closing = false;
         cx.stop_timer(self.close_timer);
-        if let Some(e) = self.editor(cx) {
-            e.label(cx, ids!(title)).set_text(cx, &format!("{}: model colour", row.name));
-            e.color_picker(cx, ids!(picker)).set_color(cx, to_srgb(row.design));
-            e.button(cx, ids!(buttons.material)).set_enabled(cx, row.over.is_some());
-            e.as_view().animator_play(cx, ids!(open.on));
-        }
+        e.label(cx, ids!(title)).set_text(cx, &format!("{}: model colour", row.name));
+        e.color_picker(cx, ids!(picker)).set_color(cx, to_srgb(row.design));
+        e.button(cx, ids!(buttons.material)).set_enabled(cx, row.over.is_some());
+        e.as_view().animator_play(cx, ids!(open.on));
         self.relock(cx);
         self.redraw_overlay(cx);
+        true
     }
 
     /// Close the editor: with `fade` it fades out (drawn until the fade ends, deaf meanwhile),
@@ -486,24 +497,50 @@ impl FabColorLink {
         cx.sweep_lock_area() == Some(self.lock_area)
     }
 
-    fn press(&mut self, cx: &mut Cx, state: &AppState, name: &str, spot: Spot, rect: Rect) {
+    fn publish_binding(&mut self, cx: &mut Cx, state: &AppState) {
+        if let Some((owner, part)) = &self.published {
+            if !self.retire_binding && owner.matches(&state.print) && part == &self.part { return; }
+            cx.a11y.retire_parts(self.uid.0);
+            self.redraw(cx);
+            self.menu_for = None;
+            self.tray_editing = None;
+        }
+        let mut owner = EditOwner::default();
+        capture_tray_owner(&mut owner, &state.print);
+        self.published = Some((owner, self.part.clone()));
+        self.retire_binding = false;
+    }
+
+    fn current_owner(&mut self, state: &AppState, name: &str) -> Option<&EditOwner> {
+        let (owner, part) = self.published.as_ref()?;
+        self.retire_binding |= !owner.matches(&state.print) || part != &self.part
+            || part.as_ref().is_some_and(|pick| !pick.matches(state, name, self.base));
+        (!self.retire_binding).then_some(owner)
+    }
+
+    fn press(&mut self, cx: &mut Cx, state: &AppState, name: &str, spot: Spot, rect: Rect) -> bool {
         let m = &state.print.colors;
-        let Some(row) = m.row(name).cloned() else { return };
+        let Some(row) = m.row(name) else { return false };
+        if (self.part.is_none() && !row.used && row.implicit)
+            || (spot == Spot::Differs && row.mismatch.is_none())
+            || (spot == Spot::Warn && row.warnings.is_empty()) { return false; }
+        let Some(owner) = self.current_owner(state, name) else { return false };
         match spot {
             Spot::Swatch => {
                 if self.editing.as_deref() == Some(name) {
                     self.close_editor(cx, true);
                 } else {
-                    self.open_editor(cx, &row);
+                    return self.open_editor(cx, row);
                 }
             }
             Spot::Mapping | Spot::Tray | Spot::Differs | Spot::Warn => {
-                if !self.owner.matches(&state.print) { return; }
+                let owner = owner.clone();
                 self.close_editor(cx, true);
-                self.menu_for = Some((self.owner.clone(), row.name.clone()));
+                self.menu_for = Some((owner, row.name.clone()));
                 open_menu(cx, self.menu_id(), tray_menu(m, row.pos), rect, MenuPlace::Below);
             }
         }
+        true
     }
 }
 
@@ -515,7 +552,8 @@ impl Widget for FabColorLink {
     }
 
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (i, (rect, name, spot)) in self.spots.iter().enumerate().filter(|(_, (_, _, s))| matches!(s, Spot::Swatch | Spot::Tray | Spot::Differs | Spot::Warn)) {
+        for (rect, name, spot) in &self.spots {
+            let Some(key) = spot.key() else { continue };
             let mut node = a11y_tree::Node {
                 role: a11y_tree::Role::Button,
                 bounds: makepad_platform::a11y::semantic_rect(*rect),
@@ -529,20 +567,20 @@ impl Widget for FabColorLink {
                 _ => self.text.clone(),
             };
             makepad_platform::a11y::set_string(&mut node.name, &label);
-            out.push((i as u64 + 1, None, node));
+            out.push((key, None, node));
         }
     }
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
-        if request.action != Actions::PRESS {
-            return ActionResult::Unhandled;
-        }
-        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        let Some((rect, name, spot)) = key.checked_sub(1).and_then(|i| self.spots.get(i as usize)).cloned() else { return ActionResult::Unsupported };
+        let Some(key) = cx.a11y.action_part_key(request.node) else {
+            return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
+        };
+        if matches!(request.action, Actions::SELECT | Actions::TOGGLE) { return ActionResult::Unsupported; }
+        if request.action != Actions::PRESS { return ActionResult::Unhandled; }
         let Some(state) = scope.data.get::<AppState>() else { return ActionResult::Disabled };
-        self.press(cx, state, &name, spot, rect);
-        ActionResult::Handled
+        let Some((rect, name, spot)) = self.spots.iter().find(|(_, _, spot)| spot.key() == Some(key)).cloned() else { return ActionResult::Unsupported };
+        if self.press(cx, state, &name, spot, rect) { ActionResult::Handled } else { ActionResult::Unsupported }
     }
 
     fn visit_cancel(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
@@ -611,11 +649,11 @@ impl Widget for FabColorLink {
                     return;
                 }
                 let Some(state) = scope.data.get::<AppState>() else { return };
-                if !self.owner.matches(&state.print) { return; }
+                let Some((owner, _)) = self.published.as_ref().filter(|(owner, _)| owner.matches(&state.print)) else { return };
                 let m = &state.print.colors;
                 let tray = self.spots.iter().find(|(r, _, spot)| *spot == Spot::Mapping && r.contains(fe.abs)).and_then(|(_, name, _)| m.row(name)).and_then(|row| row.pos).filter(|_| !m.layout.live || state.print.target_printer().is_some_and(|p| p.virtual_printer)).and_then(|pos| m.layout.tray(pos));
                 if let Some(t) = tray {
-                    self.tray_editing = Some((self.owner.clone(), t.pos));
+                    self.tray_editing = Some((owner.clone(), t.pos));
                     self.hint.clear(cx, uid);
                     open_menu(cx, self.tray_edit_id(), super::colours::tray_edit_menu(t, &m.layout.heads), Rect { pos: fe.abs, size: dvec2(0.0, 0.0) }, MenuPlace::At);
                 }
@@ -638,7 +676,7 @@ impl Widget for FabColorLink {
             }
         }
         if let Some(pick) = menu_picked(actions, self.menu_id()) {
-            let menu = self.menu_for.take().filter(|(owner, _)| owner.matches(&state.print));
+            let menu = self.menu_for.take().filter(|(owner, name)| self.current_owner(state, name) == Some(owner));
             if let (Some((_, name)), Some(pos)) = (menu, tray_pick(&state.print.colors, pick)) {
                 cx.action(match &self.part {
                     Some(part) => crate::ui::parts::assign_tray(state, part.objects.clone(), pos, part.paint.clone()),
@@ -667,7 +705,7 @@ impl Widget for FabColorLink {
         self.spots.clear();
         self.text.clear();
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
-        capture_tray_owner(&mut self.owner, &state.print);
+        self.publish_binding(cx, state);
         let heads = &state.print.colors.layout.heads;
         let row = self.row.clone();
         if self.editing.as_ref().is_some_and(|n| row.as_ref().is_none_or(|r| r.name != *n)) {
@@ -834,16 +872,50 @@ impl Widget for FabColorLink {
     }
 }
 
+/// Both colour lists keep a row's widget (and its part ids) when its position moves.
+#[derive(Default)]
+pub(crate) struct ColorLinkRows {
+    widgets: ComponentMap<LiveId, WidgetRef>,
+    order: Vec<LiveId>,
+}
+
+impl ColorLinkRows {
+    pub(crate) fn sync(&mut self, cx: &mut Cx, parent: WidgetUid, template: Option<&ScriptObjectRef>, keys: impl Iterator<Item = LiveId> + Clone) {
+        if self.order.iter().copied().eq(keys.clone()) { return; }
+        self.order.clear();
+        if let Some(template) = template {
+            for key in keys {
+                self.widgets.get_or_insert(cx, key, |cx| cx.with_vm(|vm| WidgetRef::script_from_value(vm, template.as_object().into())));
+                self.order.push(key);
+            }
+        }
+        self.widgets.retain_visible_with(|row| {
+            if let Some(mut link) = row.borrow_mut::<FabColorLink>() { link.close_editor(cx, false); }
+        });
+        // Report the whole ordered membership, so the same refresh unlinks obsolete rows.
+        cx.widget_tree_mark_dirty(parent);
+        cx.widget_tree().refresh_from_borrowed(parent, |visit| self.children(visit));
+    }
+
+    pub(crate) fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
+        for &key in &self.order { visit(key, self.widgets[key].clone()); }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &WidgetRef> {
+        self.order.iter().map(|&key| &self.widgets[key])
+    }
+}
+
 /// The print editor and printer card share a list of the same rows as the Part panel.
-#[derive(Script, Widget)]
+#[derive(Script, WidgetRegister, WidgetRef)]
 pub struct FabColorMap {
     #[uid] uid: WidgetUid,
     #[source] source: ScriptObjectRef,
     #[walk] walk: Walk,
     #[live] draw_small: DrawText,
     #[rust] template: Option<ScriptObjectRef>,
-    #[rust] rows: Vec<WidgetRef>,
-    #[redraw] #[rust] area: Area,
+    #[rust] rows: ColorLinkRows,
+    #[rust] area: Area,
     #[rust] text: String,
 }
 
@@ -863,9 +935,18 @@ impl ScriptHook for FabColorMap {
             }
         }
         if apply.is_reload() {
-            self.rows.clear();
+            self.rows.sync(vm.cx_mut(), self.uid, None, std::iter::empty());
         }
     }
+}
+
+impl WidgetNode for FabColorMap {
+    fn widget_uid(&self) -> WidgetUid { self.uid }
+    fn walk(&mut self, _: &mut Cx) -> Walk { self.walk }
+    fn area(&self) -> Area { self.area }
+    fn redraw(&mut self, cx: &mut Cx) { self.area.redraw(cx); }
+    fn layer_areas(&self) -> Vec<(&'static str, Area)> { vec![("draw_small", self.draw_small.area())] }
+    fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) { self.rows.children(visit); }
 }
 
 impl Widget for FabColorMap {
@@ -875,15 +956,8 @@ impl Widget for FabColorMap {
         makepad_platform::a11y::set_string(&mut node.value, &self.text);
     }
 
-    fn visit_cancel(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
-        for (i, row) in self.rows.iter().enumerate() {
-            visit(LiveId(i as u64 + 1), row.clone());
-        }
-        true
-    }
-
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        for row in &self.rows {
+        for row in self.rows.iter() {
             row.handle_event(cx, event, scope);
         }
     }
@@ -907,20 +981,12 @@ impl Widget for FabColorMap {
         self.draw_small.draw_abs(cx, rect.pos + dvec2(0.0, 2.0), &head);
         let mut rows: Vec<&Row> = m.rows.iter().filter(|r| r.used).collect();
         rows.extend(m.rows.iter().filter(|r| !r.used && !r.implicit));
-        self.rows.truncate(rows.len());
+        self.rows.sync(cx, self.uid, self.template.as_ref(), rows.iter().map(|row| LiveId::from_str(&row.name)));
         if rows.is_empty() {
             let rect = cx.walk_turtle(Walk { width: Size::fill(), height: Size::Fixed(20.0), ..Walk::default() });
             self.draw_small.draw_abs(cx, rect.pos + dvec2(0.0, 3.0), "No parts on the plate yet.");
         }
-        for (i, row) in rows.into_iter().enumerate() {
-            if self.rows.len() <= i {
-                let Some(template) = &self.template else { break };
-                let value = template.as_object().into();
-                let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
-                cx.widget_tree_insert_child(self.uid, LiveId(i as u64 + 1), w.clone());
-                self.rows.push(w);
-            }
-            let w = &self.rows[i];
+        for (row, w) in rows.into_iter().zip(self.rows.iter()) {
             if let Some(mut link) = w.borrow_mut::<FabColorLink>() {
                 link.row = Some(row.clone());
             }
@@ -948,5 +1014,217 @@ impl Widget for FabColorMap {
         }
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{api::{ElementId, PlatePart}, ui::{parts, popover::FabUiAction, shell::tests::PartTest, stage::StageAction}};
+    use a11y_tree::{ActionResult, Actions as A, NodeId};
+    use fab_plate::paint::{PaintColor, PartPaint};
+
+    fn colour_widget(create: impl FnOnce(&mut ScriptVm) -> ScriptValue) -> PartTest {
+        let test = PartTest::new(|vm| {
+            vm.capture_errors();
+            super::super::trays::script_mod(vm);
+            let value = create(vm);
+            let widget = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "colour widget fixture must register cleanly: {errors:?}");
+            widget
+        });
+        let mut state = test.state.borrow_mut();
+        state.plate.colors = ["B", "A", "C"].map(|name| fab_plate::PrintColor {
+            name: name.into(), rgb: None, fallback: [0.5; 3], design: None, at: vec![], material: None, implicit: false,
+        }).into();
+        state.print.colors = super::super::colours::resolve(&state.plate.colors, &["A".into()], Default::default(), "", &[], &[]);
+        drop(state);
+        test
+    }
+
+    fn swap_use(test: &PartTest) {
+        for row in &mut test.state.borrow_mut().print.colors.rows { row.used = row.name == "B"; }
+    }
+
+    fn refused(test: &mut PartTest, id: NodeId, expected: ActionResult, why: &str) {
+        let (result, actions) = test.act(id, A::PRESS);
+        assert_eq!(result, expected, "{why}");
+        assert!(actions.is_empty(), "{why}: a refused press must emit nothing");
+    }
+
+    #[test]
+    fn colour_map_saved_spots_follow_the_colour_and_retire_with_the_printer() {
+        let mut test = colour_widget(|vm| {
+            makepad_widgets_extras::color_mod(vm);
+            crate::ui::icons::script_mod(vm);
+            crate::ui::widgets::script_mod(vm);
+            super::script_mod(vm);
+            vm.eval(script! {mod.widgets.FabColorMap{}})
+        });
+        test.draw();
+        let a = test.named("A design colour").id;
+        let tray = test.named("A: no tray").id;
+        let b = test.named("B design colour").id;
+        let a_uid = WidgetUid(test.cx.a11y.action_owner(a).uid());
+        let parent = test.root.widget_uid();
+        let by_name = |test: &PartTest| test.cx.widget_tree().find_within(parent, &[LiveId::from_str("A")]);
+        assert_eq!(by_name(&test).widget_uid(), a_uid, "the registered A child owns the published swatch");
+
+        swap_use(&test);
+        test.state.borrow_mut().print.colors.rows.iter_mut().find(|r| r.name == "A").unwrap().mismatch = Some([1.0; 4]);
+        test.draw();
+        assert!(test.named("B design colour").bounds.y < test.named("A design colour").bounds.y, "B must actually move ahead of A");
+        assert_eq!((test.named("A design colour").id, test.named("B design colour").id), (a, b), "both swatches follow their colours across the reorder");
+        assert_eq!(test.named("A: no tray").id, tray, "inserting the differs mark must preserve A's tray id");
+        let differs = test.named("A differs: its spool's colour is not the design's");
+        assert_eq!(differs.role, a11y_tree::Role::Button, "the mismatch adds its own published spot");
+        let differs = differs.id;
+        let (result, actions) = test.act(tray, A::PRESS);
+        assert_eq!(result, ActionResult::Handled, "the saved Tray press must open the picker");
+        let row = by_name(&test);
+        let menu = row.borrow::<FabColorLink>().unwrap().menu_id();
+        assert!(actions.iter().any(|a| matches!(a.downcast_ref::<FabUiAction>(), Some(FabUiAction::OpenMenu { owner, .. }) if *owner == menu)),
+            "the picker must belong to A after a spot shifts inside the row");
+        assert_eq!(test.act(a, A::PRESS).0, ActionResult::Handled, "the saved Swatch press must open its editor");
+        assert_eq!(row.borrow::<FabColorLink>().unwrap().editing.as_deref(), Some("A"), "the editor must edit A after the reorder");
+        drop(row);
+
+        let old_a: Vec<_> = test.tree.children(NodeId::widget(a_uid.0)).map(|n| n.id).collect();
+        test.state.borrow_mut().print.colors.rows.iter_mut().find(|r| r.name == "A").unwrap().mismatch = None;
+        refused(&mut test, differs, ActionResult::Unsupported, "a resolved mismatch must refuse its former spot before draw");
+        test.state.borrow_mut().print.colors.rows.iter_mut().find(|r| r.name == "A").unwrap().implicit = true;
+        refused(&mut test, a, ActionResult::Unsupported, "an unused implicit colour must refuse its hidden swatch before draw");
+        test.state.borrow_mut().print.colors.rows.retain(|r| r.name != "A");
+        refused(&mut test, a, ActionResult::Unsupported, "a missing colour must refuse before draw");
+        test.draw();
+        for id in old_a { refused(&mut test, id, ActionResult::NoSuchNode, "every spot of the removed colour must disappear"); }
+        assert!(by_name(&test).is_empty() && test.cx.widget_tree().parent_of(a_uid).is_none(), "the widget tree must unregister the obsolete row");
+        assert!(test.cx.sweep_lock_area().is_none(), "removing a row with an open editor must release its pointer lock");
+
+        let tray_b = test.named("B: no tray").id;
+        let owner_b = test.cx.a11y.action_owner(b);
+        let old_b: Vec<_> = test.tree.children(owner_b).map(|n| n.id).collect();
+        let original = test.state.borrow().print.links.picked.clone();
+        test.state.borrow_mut().print.links.picked = PrinterChoice::Real("other".into());
+        refused(&mut test, tray_b, ActionResult::Unsupported, "a changed target printer must refuse the old Tray before draw");
+        test.state.borrow_mut().print.links.picked = original.clone();
+        refused(&mut test, tray_b, ActionResult::Unsupported, "returning before redraw must not revive an already refused Tray");
+        test.state.borrow_mut().print.links.picked = PrinterChoice::Real("other".into());
+        test.draw();
+        for id in old_b { refused(&mut test, id, ActionResult::NoSuchNode, "changing the printer must retire every published B spot"); }
+        let other = test.named("B: no tray").id;
+        assert_ne!(other, tray_b, "the new printer must publish fresh wire ids");
+        test.state.borrow_mut().print.links.picked = original;
+        test.draw();
+        for id in [b, tray_b, other] { refused(&mut test, id, ActionResult::NoSuchNode, "returning to the original printer must not revive either binding"); }
+    }
+
+    #[test]
+    fn part_colour_rows_keep_their_roles_and_retire_rebound_picks() {
+        let mut test = colour_widget(|vm| {
+            let rows = parts::FabColorRows::register_widget(vm);
+            let link = FabColorLink::register_widget(vm);
+            let template = script! {
+                use mod.prelude.fab.*
+                #(rows){width: Fill height: Fit flow: Down Row := #(link){width: Fill draw_chip: mod.draw.DrawFabChip{}}}
+            };
+            vm.eval(template)
+        });
+        let first = ElementId(1);
+        let second = ElementId(2);
+        let paint = |name: &str| PaintColor { rgb: [0.5; 3], color: Some(name.into()), nozzle: None, filament: None };
+        {
+            let mut state = test.state.borrow_mut();
+            let paints = Arc::new(PartPaint { colors: vec![paint("A"), paint("B"), paint("C")], tri: vec![] });
+            state.plate.parts = [(first, "first"), (second, "second")].map(|(element, name)| PlatePart {
+                object: name.into(), element: Some(element), print_color: "A".into(), paint: Some(paints.clone()), ..Default::default()
+            }).into();
+            state.scene_state.selection.set.extend([first, second]);
+            state.scene_state.selection.active = Some(first);
+        }
+        test.draw();
+        let base = test.named("A design colour").id;
+        let painted = test.named("B design colour").id;
+        let tray = test.named("B: no tray").id;
+        let uid = WidgetUid(test.cx.a11y.action_owner(painted).uid());
+        {
+            let mut state = test.state.borrow_mut();
+            state.plate.parts.swap(0, 1);
+            Arc::make_mut(state.plate.parts[1].paint.as_mut().unwrap()).colors.swap(1, 2);
+        }
+        test.draw();
+        assert_eq!(test.named("A design colour").id, base, "enumerating the same selected objects in reverse must preserve the base binding");
+        assert!(test.named("C design colour").bounds.y < test.named("B design colour").bounds.y, "the painted rows must actually reorder");
+        assert_eq!((test.named("B design colour").id, test.named("B: no tray").id), (painted, tray), "a painted row keeps both saved ids across reorder");
+
+        test.state.borrow_mut().scene_state.selection.active = Some(second);
+        refused(&mut test, tray, ActionResult::Unsupported, "a changed active part must refuse the old painted-material destination before draw");
+        test.draw();
+        assert_eq!(test.cx.a11y.action_owner(test.named("B: no tray").id).uid(), uid.0, "rebinding preserves the keyed child itself");
+        for id in [painted, tray] { refused(&mut test, id, ActionResult::NoSuchNode, "rebinding must retire the painted row's Swatch and Tray"); }
+        test.state.borrow_mut().scene_state.selection.active = Some(first);
+        test.draw();
+        refused(&mut test, tray, ActionResult::NoSuchNode, "reselecting the original part must not revive its saved Tray id");
+
+        test.state.borrow_mut().scene_state.selection.set.remove(&second);
+        refused(&mut test, base, ActionResult::Unsupported, "changing the selected set must refuse even the base Swatch before redraw");
+        test.draw();
+        refused(&mut test, base, ActionResult::NoSuchNode, "the base Swatch must be retired with the selected objects");
+        let painted = test.named("B design colour").id;
+        test.state.borrow_mut().plate.parts[1].print_color = "B".into();
+        test.draw();
+        assert_ne!(test.cx.a11y.action_owner(test.named("B design colour").id).uid(), uid.0, "changing from paint to base must give B a different child");
+        refused(&mut test, painted, ActionResult::NoSuchNode, "the former painted B row must disappear");
+    }
+
+    #[test]
+    fn paint_palette_resolves_saved_ids_and_pointer_hits_on_the_current_plate() {
+        use makepad_platform::studio::{RemoteMouseDown, RemoteMouseUp, StudioToApp};
+        let mut test = colour_widget(|vm| {
+            let palette = parts::FabPaintPalette::register_widget(vm);
+            let template = script! {use mod.prelude.fab.* #(palette){width: Fill height: Fit draw_chip: mod.draw.DrawFabChip{}}};
+            vm.eval(template)
+        });
+        let picks = |actions: &ActionsBuf| actions.iter().filter_map(|a| match a.downcast_ref::<StageAction>() {
+            Some(StageAction::PaintColor(i)) => Some(*i), _ => None,
+        }).collect::<Vec<_>>();
+        test.draw();
+        let a = test.named("A").id;
+        let b = test.named("B").id;
+        assert_eq!((test.named("A").role, test.named("A").pos_in_set), (a11y_tree::Role::Radio, 1), "the first named radio must be used A");
+        swap_use(&test);
+        test.draw();
+        assert_eq!((test.named("B").id, test.named("A").id, test.named("B").pos_in_set), (b, a, 1), "saved chip ids follow the colours when B moves first");
+        let (result, actions) = test.act(a, A::SELECT);
+        assert_eq!((result, picks(&actions)), (ActionResult::Handled, vec![1]), "SELECT on saved A must paint A at its original plate index");
+        test.state.borrow_mut().plate.colors.remove(0);
+        let (result, actions) = test.act(a, A::PRESS);
+        assert_eq!((result, picks(&actions)), (ActionResult::Handled, vec![0]), "PRESS on A must resolve its new index before a draw");
+        refused(&mut test, b, ActionResult::Unsupported, "deleted B must not paint the colour now at its old index");
+
+        let (x, y) = test.named("A").bounds.center();
+        let window = test.cx.a11y.node_window(a).expect("A's wire id belongs to the test window");
+        test.cx.global::<ActionsBuf>().clear();
+        for event in [
+            StudioToApp::MouseDown(RemoteMouseDown { x: x.into(), y: y.into(), button_raw_bits: 1, time: 1.0, ..Default::default() }),
+            StudioToApp::MouseUp(RemoteMouseUp { x: x.into(), y: y.into(), button_raw_bits: 1, time: 1.01, ..Default::default() }),
+        ] { test.cx.dispatch_studio_msg(event, window, DVec2::default()); }
+        assert_eq!(picks(test.cx.global::<ActionsBuf>()), [0], "clicking drawn A must paint the same current colour as its saved PRESS");
+
+        test.draw();
+        refused(&mut test, b, ActionResult::NoSuchNode, "deleted B must leave the published palette");
+        let c = test.named("C").id;
+        test.state.borrow_mut().plates.on_demo = true;
+        refused(&mut test, a, ActionResult::Unsupported, "a plate switch must refuse the previous colour before redraw");
+        test.state.borrow_mut().plates.on_demo = false;
+        refused(&mut test, a, ActionResult::Unsupported, "returning before redraw must not revive a refused chip");
+        test.state.borrow_mut().plates.on_demo = true;
+        test.draw();
+        for id in [a, c] { refused(&mut test, id, ActionResult::NoSuchNode, "every old chip id must be dead on a new plate with the same colours"); }
+        let demo_a = test.named("A").id;
+        test.state.borrow_mut().plates.on_bed = Some("another plate".into());
+        test.draw();
+        refused(&mut test, demo_a, ActionResult::NoSuchNode, "changing the bed must retire its chips independently of the demo flag");
     }
 }

@@ -39,6 +39,7 @@ pub struct DepMap {
     pub default_features: bool,
 }
 
+#[derive(Clone)]
 pub struct NamedRemoval {
     pub upstream: String,
     pub item: String,
@@ -47,6 +48,7 @@ pub struct NamedRemoval {
     pub expected: usize,
 }
 
+#[derive(Clone)]
 pub struct Orphan {
     pub upstream: String,
     pub item: String,
@@ -121,6 +123,7 @@ pub struct InventorySpec {
 }
 
 pub struct Table {
+    pub(crate) source: String,
     pub attribution_section: String,
     pub inventory: InventorySpec,
     pub workspace_manifest: String,
@@ -130,6 +133,7 @@ pub struct Table {
     pub dependencies: BTreeMap<String, DepMap>,
     pub removals: Vec<NamedRemoval>,
     pub orphans: Vec<Orphan>,
+    pub orphan_reasons: BTreeMap<(String, String, Option<String>), String>,
     pub drops: Vec<DropModule>,
     pub literals: Vec<Literal>,
     pub deny: Deny,
@@ -188,6 +192,7 @@ impl Table {
         let mut dependencies = BTreeMap::new();
         let mut removals = Vec::new();
         let mut orphans = Vec::new();
+        let mut orphan_reasons = BTreeMap::new();
         let mut drops = Vec::new();
         let mut literals = Vec::new();
         let mut upstreams = BTreeSet::new();
@@ -296,11 +301,13 @@ impl Table {
                     if production && row.string("scope")? != "production" {
                         return Err(format!("{at}: O1 {item}: unknown scope"));
                     }
-                    if row.count("expected")? != 1 || row.string("reason")?.trim().is_empty() {
+                    let reason = row.string("reason")?;
+                    if row.count("expected")? != 1 || reason.trim().is_empty() {
                         return Err(format!("{at}: O1 {item}: expected = 1 and a reason required"));
                     }
                     let shadowed = row.fields.contains_key("shadowed").then(|| row.count("shadowed")).transpose()?;
                     let trait_impl = if row.fields.contains_key("trait_impl") { Some(row.string("trait_impl")?) } else { None };
+                    orphan_reasons.insert((upstream.clone(), item.clone(), name.clone()), reason);
                     orphans.push(Orphan { upstream, item, name, production, shadowed, trait_impl });
                 }
                 ("literal", true) => {
@@ -329,7 +336,7 @@ impl Table {
         for rule in &orphans {
             if !upstreams.contains(&rule.upstream) { return Err(format!("{path}: O1 {}: unknown crate {}", rule.item, rule.upstream)); }
         }
-        Ok(Self { attribution_section, inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, literals, removals, orphans,
+        Ok(Self { source: src.into(), attribution_section, inventory: inventory.ok_or_else(|| missing("inventory"))?, workspace_manifest, root_files, shim_root, dependencies, crates, drops, literals, removals, orphans, orphan_reasons,
             expect: expect.ok_or_else(|| missing("expect"))?, deny: deny.ok_or_else(|| missing("deny"))?,
             build: build.ok_or_else(|| missing("build"))? })
     }

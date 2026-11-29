@@ -15,3 +15,5 @@ pub mod patch;
 pub mod install;
 pub mod summary;
 pub mod doc;
+pub mod stops;
+pub mod fix;

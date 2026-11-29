@@ -1,11 +1,11 @@
 use std::fmt::Write;
-use makepad_solidsync::{install, notices, patch, summary::{self, Counts, Pin, Report}};
-use makepad_solidsync::{build_script, manifest, rules::{parse_skips, prepare_with_manifests}, stage, table::{dest_root, Rules, Table, Tree}, SyncError};
+use makepad_solidsync::{fix, stops, install, notices, patch, summary::{self, Counts, Pin, Report}};
+use makepad_solidsync::{build_script, manifest, rules::{parse_skips, prepare_with_manifests, settle_with_manifests}, stage, table::{dest_root, Rules, Table, Tree}, SyncError};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
-const USAGE: &str = "usage: solidsync sync [--dry-run] --no-fetch --pin <sha> --clone <dir> [--accept-build-rs <sha256>] [--dest <dir>] | verify [--dest <dir>] | patch save <NNNN> <name> | doc";
+const USAGE: &str = "usage: solidsync sync [--dry-run] [--fix-rules] --no-fetch --pin <sha> --clone <dir> [--accept-build-rs <sha256>] [--dest <dir>] | verify [--dest <dir>] | patch save <NNNN> <name> | doc";
 
 fn report_paths(label: &str, paths: &BTreeSet<String>, krate: &str) {
     println!("{label}: {}", paths.len());
@@ -43,12 +43,13 @@ fn sync() -> Result<(), SyncError> {
         Some("report") => return Err("not yet implemented".into()),
         _ => return Err(USAGE.into()),
     }
-    let (mut dry_run, mut no_fetch) = (false, false);
+    let (mut dry_run, mut no_fetch, mut fix_rules) = (false, false, false);
     let mut accepted = None;
     let mut alternate = None;
     let (mut pin, mut clone) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--fix-rules" if !fix_rules => fix_rules = true,
             "--dry-run" if !dry_run => dry_run = true,
             "--no-fetch" if !no_fetch => no_fetch = true,
             "--accept-build-rs" if accepted.is_none() => accepted = Some(args.next().ok_or(USAGE)?),
@@ -63,7 +64,7 @@ fn sync() -> Result<(), SyncError> {
     let clone = clone.ok_or(USAGE)?;
     let clone = Path::new(&clone);
     let requested = pin.ok_or(USAGE)?;
-    let rules = Rules::working()?;
+    let mut rules = Rules::working()?;
     let table = &rules.table;
     let dest = install::destination(&root, alternate.as_deref())?;
     let stages = root.join("target/solidsync");
@@ -88,15 +89,15 @@ fn sync() -> Result<(), SyncError> {
     if let Some(old) = &previous {
         let expected = before.get(install::MANIFEST).ok_or("missing installed manifest.txt")?;
         if pin != old.commit {
-            let committed_rules;
-            let old_rules = if alternate.is_some() { &rules } else {
+            let mut committed_rules;
+            let old_rules = if alternate.is_some() { &mut rules } else {
                 committed_rules = Rules::committed(&dest)?;
-                &committed_rules
+                &mut committed_rules
             };
             install::rederive(&old.commit, &pin, expected, |old_pin| {
                 let resolved = stage::resolve(clone, old_pin)?;
-                let (tree, report) = derive(clone, &resolved, &dest, old_rules, None,
-                    patch::Queue { working: head, head }, alternate.is_some(), false)?;
+                let (tree, report, _) = derive(clone, &resolved, &dest, old_rules, None,
+                    patch::Queue { working: head, head }, alternate.is_some(), RuleMode::Installed)?;
                 if !report.refreshed.is_empty() {
                     let source = if alternate.is_some() { "the working" } else { "HEAD's" };
                     return Err(format!("{source} queue is not the installed pin's: refreshed {:?}", report.refreshed));
@@ -110,25 +111,35 @@ fn sync() -> Result<(), SyncError> {
         if before.contains_key(install::MANIFEST) { return Err("manifest.txt exists without pin.toml".into()); }
         println!("first sync: nothing to re-derive");
     }
-    let (mut after, report) = derive(clone, &pin, &dest, &rules, accepted.as_deref(),
-        patch::Queue { working: &patches, head }, alternate.is_some(), true)?;
+    let mode = if fix_rules { RuleMode::Apply } else { RuleMode::Propose };
+    let (mut after, report, rule_report) = derive(clone, &pin, &dest, &mut rules, accepted.as_deref(),
+        patch::Queue { working: &patches, head }, alternate.is_some(), mode)?;
+    let table = &rules.table;
     let (date, subject) = stage::metadata(clone, &pin)?;
     let metadata = Pin { commit: pin, date, subject, tool: env!("CARGO_PKG_VERSION").into(), inventory: report.inventory.clone() };
     after.insert(install::MANIFEST.into(), install::manifest(&after).into_bytes());
     after.insert(install::PIN.into(), metadata.encode()?);
-    let summary = summary::summarize(&dir, &dest, table, &before, &after, previous.as_ref(), &metadata, &report)?;
-    if dry_run {
+    let mut summary = summary::summarize(&dir, &dest, table, &before, &after, previous.as_ref(), &metadata, &report)?;
+    let summary_body = summary.len();
+    summary.push_str(&rule_report);
+    let proposed = !fix_rules && !rule_report.is_empty();
+    if dry_run || proposed {
         std::fs::write(dir.join("summary.txt"), &summary).map_err(|e| format!("summary.txt: {e}"))?;
     } else {
         install::install(&dir, &dest, &table.crates, &before, &after, &summary)?;
     }
-    print!("{summary}");
+    print!("{}", &summary[..summary_body]);
     println!("elapsed {:.3} s", start.elapsed().as_secs_f64());
+    if proposed { return Err("rule changes proposed; use --fix-rules to apply them".into()); }
     Ok(())
 }
 
-fn derive(clone: &Path, pin: &str, dest: &Path, rules: &Rules, accepted: Option<&str>, patches: patch::Queue<'_>,
-    alternate: bool, persist: bool) -> Result<(Tree, Report), String> {
+#[derive(PartialEq, Eq)]
+enum RuleMode { Installed, Propose, Apply }
+
+fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Option<&str>, patches: patch::Queue<'_>,
+    alternate: bool, mode: RuleMode) -> Result<(Tree, Report, String), String> {
+    let persist = mode != RuleMode::Installed;
     let table = &rules.table;
     let mut tree = stage::stage_at(clone, pin, table, persist)?;
     let mut counts = Counts::new();
@@ -146,7 +157,27 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &Rules, accepted: Option<
         let generated = manifest::generate(&tree, spec, table, pin)?;
         manifests.insert(format!("{}/Cargo.toml", spec.upstream), generated.into_bytes());
     }
-    let mut prepared = prepare_with_manifests(&tree, table, &parse_skips(&rules.skips)?, manifests)?;
+    let old_skips = rules.skips.clone();
+    let (mut prepared, fixes) = if mode == RuleMode::Installed {
+        (prepare_with_manifests(&tree, table, &parse_skips(&rules.skips)?, manifests)
+            .map_err(|s| stops::messages(&s))?, Vec::new())
+    } else {
+        settle_with_manifests(&tree, rules, pin, manifests).map_err(|stops| {
+            stops.iter().map(|s| match &s.fix {
+                Some(f) => format!("{}\n{}", s.message, fix::proposal(f, pin)),
+                None if s.class == "refusal" => s.message.clone(),
+                None => format!("{:?} review: {}", s.who, s.message),
+            }).collect::<Vec<_>>().join("\n")
+        })?
+    };
+    let table = &rules.table;
+    let mut rule_report = String::new();
+    if !fixes.is_empty() {
+        for message in &prepared.evidence { writeln!(rule_report, "{message}").unwrap(); }
+        for fix in &fixes { writeln!(rule_report, "{}", fix::proposal(fix, pin)).unwrap(); }
+        writeln!(rule_report, "tests kept {} -> {}, removed by new rows: {}", prepared.tests_before, prepared.tests_after, prepared.tests_lost).unwrap();
+        print!("{rule_report}");
+    }
     let fixtures = prepared.graphs.values().flat_map(|g| g.external.keys().cloned()).collect::<Vec<_>>();
     let blobs = stage::fixture_blobs(clone, &pin, &fixtures)?;
     prepared.apply_to(&mut tree, &blobs)?;
@@ -244,6 +275,9 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &Rules, accepted: Option<
     let a1 = notices::attribution(&mut files, table, &rules.attribution, &mut changes)?;
     println!("A1: {a1} attribution sections appended");
     if persist { patch::stage_ruled(&dir, &files)?; }
+    if mode == RuleMode::Apply && !fixes.is_empty() {
+        fix::write_working(&dest_root().join("sync"), table, &old_skips, &fixes, pin)?;
+    }
     let applied = patch::run(&dir, &pin, &table.crates, &mut files, patches, &mut changes,
         |path| patch::installed_file(dest, alternate, path))?;
     summary::write_patch_table(&dir, &applied.rows)?;
@@ -261,7 +295,7 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &Rules, accepted: Option<
     counts.insert("A1".into(), a1);
     counts.insert("N1".into(), n1);
     for (name, bytes) in applied.patches { files.insert(format!("sync/patches/{name}"), bytes); }
-    Ok((files, Report::from_rows(counts, inventory, applied.rows)))
+    Ok((files, Report::from_rows(counts, inventory, applied.rows), rule_report))
 }
 
 fn save_patch(root: &Path, mut args: impl Iterator<Item=String>) -> Result<(), String> {

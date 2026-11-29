@@ -1,55 +1,58 @@
 Solidsync-Patch: 0008 fast-shortcuts
-Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: Share four per-kernel modelling gate counts and require the trim-image shortcut to span the configured number of zone tolerances. New kernels use Exact.
 Guard: fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
-Files: src/boolean/merge/p4/kernel_adapter.rs base=70809dd4bbe610e913bb71784d1c06ccade2b817e3ed5b71f6faf0a711eee6b5 result=c9ea7bc80cd8cb095dd42c06f82803e770df99ace381ab7c53a5889a1c4b4115
-Files: src/kernel.rs base=088bf13d0ccaac116dc104b3572fc0e0d34b4094117151076a714dd70f02a534 result=688819be9a8fe69bffb2fcb28673441d3b1a9a237c37f10e6c4ad93a8fa47348
-Files: src/lib.rs base=d1cff771a5935e8a27d8dda929490e7781d3c5ca4bbf3b36547cee5174c7925c result=25f22beb71df3396bfc7a300ad873b48edc91cca1bf8b9a862590d2d9703ba08
+Files: src/boolean/merge/p4/kernel_adapter.rs base=4b27ce723bb6304f4ed531d175d46abbf60d3d32f9a87ab5249c308cb61f42d0 result=2c48e551e977506fc42d1e5cbb76589e2a4ff7f1bccb6c3ed6359702d08a890d
+Files: src/kernel.rs base=bcfd42078d0c7fcb2b6175190fd2490175efaa7069a4a1498a65aca46da93170 result=cd41bc30381ce78d6eecd883d98aa7756faec26a8280c43c16d387f3bd231275
+Files: src/lib.rs base=507eb306ec85af31575e4208fe91214c0bdbcce41136d401b1d5e802d91f1ab4 result=74aa46a45af6d13028109f8725254549dda2f95d29a21dac088d20b54f92ea69
 Files: src/makepad_fast.rs base=- result=920ed5c06e01814d2cbd28689acf58912b7bb61b2cd9e6801afe8fdbc907f56d
 ---
 diff --git a/src/boolean/merge/p4/kernel_adapter.rs b/src/boolean/merge/p4/kernel_adapter.rs
-index d2ef538..d658614 100644
+index 9f3dd83..dec1667 100644
 --- a/src/boolean/merge/p4/kernel_adapter.rs
 +++ b/src/boolean/merge/p4/kernel_adapter.rs
-@@ -63,6 +63,7 @@ fn cache_kernel(k: &Kernel, context: &Context) -> Kernel {
-         seed: k.seed,
-         caches: crate::kernel::Caches {
-             fit_gap_memo: std::sync::Arc::clone(&k.caches.fit_gap_memo),
-+            fast: k.caches.fast.clone(),
-             prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
-             ..crate::kernel::Caches::default()
-         },
+@@ -58,7 +58,9 @@ fn key(namespace: u32, other: bool, kind: u64, index: u32) -> ObjectKey {
+ // Cache construction takes only &Kernel; preserve the caller's settings and
+ // seed for that read-only work rather than evaluating under defaults.
+ fn cache_kernel(k: &Kernel, context: &Context) -> Kernel {
+-    k.metadata_view(context)
++    let mut view = k.metadata_view(context);
++    view.caches.fast = k.caches.fast.clone();
++    view
+ }
+ 
+ fn cache_kernels(k: &Kernel, other: Option<&Kernel>, context: &Context) -> [Kernel; 2] {
 diff --git a/src/kernel.rs b/src/kernel.rs
-index 6c43446..689f3ee 100644
+index e9df0d8..c6b22a5 100644
 --- a/src/kernel.rs
 +++ b/src/kernel.rs
-@@ -140,6 +140,7 @@ pub struct Caches {
-     /// is not solved again. A [`RefCell`] so the check can fill it through the `&Kernel`
-     /// it takes (the kernel stays `Send`; it is not shared between threads).
-     pub(crate) curve_analysis: RefCell<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>,
+@@ -141,6 +141,7 @@ pub struct Caches {
+     /// `&Kernel` it takes, and in an [`Arc`] so kernels may share it ([`SharedMemos`]): a
+     /// hit is what the analysis computes, on any kernel.
+     pub(crate) curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
 +    pub(crate) fast: crate::makepad_fast::State,
      /// Not upstream (#22467): exact-input memo of trim-image gap outcomes
      /// (`query::curve_surface_gap::TrimBoundMemo`), keyed by the pair's data and bound
      /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
-@@ -185,6 +186,7 @@ impl Default for Caches {
+@@ -194,6 +195,7 @@ impl Default for Caches {
      fn default() -> Self {
          Self {
-             curve_analysis: RefCell::default(),
+             curve_analysis: Arc::default(),
 +            fast: crate::makepad_fast::State::default(),
-             trim_move_bounds: RefCell::default(),
+             trim_move_bounds: Arc::default(),
              trim_copy_bounds: RefCell::default(),
              fit_gap_memo: Arc::default(),
-@@ -203,6 +205,7 @@ impl Caches {
-             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
+@@ -214,6 +216,7 @@ impl Caches {
              hold_trim_raise: self.hold_trim_raise,
              refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
+             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
 +            fast: self.fast.clone(),
              ..Self::default()
          };
      }
 diff --git a/src/lib.rs b/src/lib.rs
-index 2881cc4..52f6104 100644
+index 88987af..b5544a5 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -42,6 +42,7 @@

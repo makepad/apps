@@ -1,5 +1,5 @@
 Solidsync-Patch: 0009 fast-line-solve-keeps-guesses
-Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: When Fast skips the line certificate, the existing line solver keeps its leaf guesses.
 Guard: fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.

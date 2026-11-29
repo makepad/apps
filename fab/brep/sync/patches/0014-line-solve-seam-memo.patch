@@ -1,16 +1,16 @@
 Solidsync-Patch: 0014 line-solve-seam-memo
-Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: Performance only. The line solver in surface/surface/p1.rs keeps repeated seam answers. Bodies, trims and meshes are bit for bit unchanged.
 Guard: a_rounded_box_shells_open_with_walls_that_follow_its_rounds
 Upstreamable: yes: a per-solve memo of a pure predicate, off with memoize_curve_caches
-Files: src/lib.rs base=25f22beb71df3396bfc7a300ad873b48edc91cca1bf8b9a862590d2d9703ba08 result=f1ea51fa3dc200de08b8ff44882b1487b8feadabb312537e1b5256f9a0e0e385
+Files: src/lib.rs base=74aa46a45af6d13028109f8725254549dda2f95d29a21dac088d20b54f92ea69 result=1a786d14aa928fcf262043b1fe6174a8a13b21195cad370b39d09e732a1a23be
 Files: src/makepad_seam_memo.rs base=- result=ef313730f74a0702feba814b36387915fa094d23cae0b3e8fb9a03129c3baad0
-Files: src/surface/surface/p1.rs base=799b1073b8ec75b85eb124d7297334d6baf8098d82d374cebc20cd40fd0e18e7 result=cac724e189141e0024b173a52242eb3ea519d8ef2c253da9d8ab0b28d55bcbbf
-Files: src/surface/surface/p2.rs base=eb68a29339f75c8324701ca4d293a3536a7cfa1db1199e89887504aa751490d3 result=707c72548b3a10659b2d786449c4b08427748a77d0b3489af5d1c5783e75430b
+Files: src/surface/surface/p1.rs base=27f9f44e636dc1e37bb7fec38f413f41aa65bd6ebb19e4ce3aed329f16836e85 result=e604477753478f4a08cbb41cfa1f90bfe4a76703aeac019198d97f9ed07699bc
+Files: src/surface/surface/p2.rs base=1ff752a3296176939cf1ae14e0c878d83d68749f7c450a526bb683cdb445a1c8 result=9e8d22a68bbbbcb2365b5a5e6940798c7d146419aac94ba39f3fc64a945a6dfe
 Files: src/surface/surface/p5.rs base=e2fe77dfd50b19f616fadd8181d5dc36724a5afcd3b7bfbd43d9b4e8e0a22dfa result=96846828cc0615a8f43f7e9a8fd511403209f4add0bb58af4bf46c04c1f6763a
 ---
 diff --git a/src/lib.rs b/src/lib.rs
-index 52f6104..0648cba 100644
+index b5544a5..031aa07 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -44,6 +44,7 @@ pub mod kernel;
@@ -145,10 +145,10 @@ index 0000000..ef09546
 +    }
 +}
 diff --git a/src/surface/surface/p1.rs b/src/surface/surface/p1.rs
-index f18db12..b75f00e 100644
+index ce5c605..045cb20 100644
 --- a/src/surface/surface/p1.rs
 +++ b/src/surface/surface/p1.rs
-@@ -4667,6 +4667,7 @@ impl<'t, 's, O: SolutionObject> LsiGlobalSolver<'t, 's, O> {
+@@ -4674,6 +4674,7 @@ impl<'t, 's, O: SolutionObject> LsiGlobalSolver<'t, 's, O> {
          Self {
              kernel: k,
              base: GlobalSolver::with_tree_and_kernel(k, surface_tree, 2),
@@ -157,10 +157,10 @@ index f18db12..b75f00e 100644
              uv_domain,
              line_point,
 diff --git a/src/surface/surface/p2.rs b/src/surface/surface/p2.rs
-index 45f95ab..ac34746 100644
+index 9ed2616..b6ed1d4 100644
 --- a/src/surface/surface/p2.rs
 +++ b/src/surface/surface/p2.rs
-@@ -7804,6 +7804,8 @@ pub fn cs_are_perpen_disjoint_in<O: Copy + PartialEq>(
+@@ -8015,6 +8015,8 @@ pub fn cs_are_perpen_disjoint_in<O: Copy + PartialEq>(
  /// The line/surface intersection global solver (`SmLSIGlobalSolver`): one tree (the
  /// surface cache tree), solutions `[line t, surface u, surface v]`.
  pub struct LsiGlobalSolver<'t, 's, O> {
@@ -169,7 +169,7 @@ index 45f95ab..ac34746 100644
      /// Caller context for virtual evaluations.
      pub kernel: &'s Kernel,
  
-@@ -9162,6 +9164,7 @@ mod tests {
+@@ -9373,6 +9375,7 @@ mod tests {
          };
          let id: NodeId = tree.add_node(node);
          let mut solver = LsiGlobalSolver {

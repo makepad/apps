@@ -1,11 +1,11 @@
 Solidsync-Patch: 0015 read-only-face-point-class
-Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: WR-647 reaches the read-only face point classification while shelling a box cut by a three-circle loft. Resolve the face and classify on its prepared B-rep.
 Guard: a_box_less_a_three_circle_loft_shells_open_at_its_floor
 Upstreamable: yes: a read-only twin of sm_ComputeFacePointClass on upstream's prepared classification; the head's diff does not touch the lines it edits
 Files: src/intersect/curve_class/p1.rs base=f983015a3911da91340f277daaee85dae2fffa03bb4ce8ff86c1a0e966bb22da result=ad22793900a19cefd0a764a2a6837d4510aebaf72ee941aec7485ef2539b3815
-Files: src/intersect/curve_class/p6.rs base=7bda09ba0ec249bd9c0f35bdd3f16b7aca95c1be5cbdc618d7102d97dbb466ce result=a0038248a6b4b9bb6f146e9b0e7a145e9f5415cb1a12e91be054c418988a5d88
-Files: src/kernel.rs base=688819be9a8fe69bffb2fcb28673441d3b1a9a237c37f10e6c4ad93a8fa47348 result=3b89d4cbee1987e2aa00633e1395b7ebfd55d82542c00944f169cf1f5178cb17
+Files: src/intersect/curve_class/p6.rs base=bc19700925dcf7ab32980106141bb2c678b47a6855fbe5448a9ebaeb6e91174a result=3847b219ff6582b8ad22ce1149ecc82a1e1c009ce90c83fb30f61fc31b1f0415
+Files: src/kernel.rs base=cd41bc30381ce78d6eecd883d98aa7756faec26a8280c43c16d387f3bd231275 result=e06c3f73acb41fcb9b3cad43a30f81f81ff174d6d2b60d139e226d13129e14c6
 ---
 diff --git a/src/intersect/curve_class/p1.rs b/src/intersect/curve_class/p1.rs
 index 5000c35..b4f67a5 100644
@@ -142,7 +142,7 @@ index 5000c35..b4f67a5 100644
  /// space the classification works in (`sm_GetXSectTol2dOr3d_ForClassifyPair`): for a
  /// 3D curve the intersection tolerance of the two zone tolerances; for a UV curve on
 diff --git a/src/intersect/curve_class/p6.rs b/src/intersect/curve_class/p6.rs
-index 2c69dd3..9d43f24 100644
+index a0dad16..d3559f4 100644
 --- a/src/intersect/curve_class/p6.rs
 +++ b/src/intersect/curve_class/p6.rs
 @@ -49,8 +49,8 @@
@@ -156,7 +156,7 @@ index 2c69dd3..9d43f24 100644
  };
  use super::p3::{
      are_coincident_maybe, classify_crv_loc_by_index, connect_intervals, point_class_loc_by_index,
-@@ -1599,7 +1599,23 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
+@@ -1623,7 +1623,23 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
          face: O,
          pc: &mut PointClassification<O>,
      ) -> Result<()> {
@@ -182,10 +182,10 @@ index 2c69dd3..9d43f24 100644
      fn set_do_filleting_geometry(
          &mut self,
 diff --git a/src/kernel.rs b/src/kernel.rs
-index 689f3ee..6f556ad 100644
+index c6b22a5..4f77082 100644
 --- a/src/kernel.rs
 +++ b/src/kernel.rs
-@@ -267,6 +267,7 @@ pub struct WorkCounters {
+@@ -278,6 +278,7 @@ pub struct WorkCounters {
      contact_stretch_certifications: Cell<u64>,
      uv_trim_builds: Cell<u64>,
      trim_deviation_bounds: Cell<u64>,
@@ -193,7 +193,7 @@ index 689f3ee..6f556ad 100644
      split_face_classifications: Cell<u64>,
      face_intersections: Cell<u64>,
      same_parameter_bisections: Cell<u64>,
-@@ -650,6 +651,12 @@ impl WorkCounters {
+@@ -661,6 +662,12 @@ impl WorkCounters {
          self.trim_deviation_bounds.get()
      }
  
@@ -206,7 +206,7 @@ index 689f3ee..6f556ad 100644
      /// Points a boolean's imprint classifies on the two faces a face was just split into,
      /// to tell which of them a definition still to be imprinted lies on
      /// (`ProtoTopologyManager::update_faces`): one for each classification past the faces'
-@@ -810,6 +817,7 @@ impl WorkCounters {
+@@ -821,6 +828,7 @@ impl WorkCounters {
          self.contact_stretch_certifications.set(0);
          self.uv_trim_builds.set(0);
          self.trim_deviation_bounds.set(0);
@@ -214,7 +214,7 @@ index 689f3ee..6f556ad 100644
          self.split_face_classifications.set(0);
          self.face_intersections.set(0);
          self.same_parameter_bisections.set(0);
-@@ -889,6 +897,12 @@ impl WorkCounters {
+@@ -900,6 +908,12 @@ impl WorkCounters {
              .set(self.trim_deviation_bounds.get().saturating_add(1));
      }
  
@@ -227,7 +227,7 @@ index 689f3ee..6f556ad 100644
      /// Counts one point classified on the two faces a face was split into.
      pub(crate) fn add_split_face_classification(&self) {
          self.split_face_classifications
-@@ -1987,9 +2001,10 @@ mod tests {
+@@ -2222,9 +2236,10 @@ mod tests {
                  w.merge_record_visits(),
                  w.infinite_region_searches(),
                  w.curved_edge_runs(),
@@ -239,7 +239,7 @@ index 689f3ee..6f556ad 100644
          w.add_face_pair();
          w.add_face_pair();
          w.add_loop_classified();
-@@ -2005,11 +2020,13 @@ mod tests {
+@@ -2240,11 +2255,13 @@ mod tests {
          w.add_infinite_region_search();
          w.add_infinite_region_search();
          w.add_curved_edge_run();

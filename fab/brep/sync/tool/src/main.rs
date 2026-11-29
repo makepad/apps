@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
-const USAGE: &str = "usage: solidsync sync [--dry-run] [--fix-rules] --no-fetch --pin <sha> --clone <dir> [--accept-build-rs <sha256>] [--dest <dir>] | verify [--dest <dir>] | patch save <NNNN> <name> | doc";
+const USAGE: &str = "usage: solidsync sync [--dry-run] [--fix-rules] --no-fetch --pin <sha> --clone <dir> [--accept-build-rs <sha256>] [--dest <dir>] | verify [--dest <dir>] | patch save <NNNN> [<name>] [--files-changed] | patch new <NNNN> <name> --file <dest/path>.. --why <reason> --guard <test> --upstreamable <yes|no: note> | doc";
 
 fn report_paths(label: &str, paths: &BTreeSet<String>, krate: &str) {
     println!("{label}: {}", paths.len());
@@ -24,7 +24,7 @@ fn sync() -> Result<(), SyncError> {
     match args.next().as_deref() {
         Some("sync") => {}
         Some("doc") if args.next().is_none() => return makepad_solidsync::doc::write(),
-        Some("patch") => return save_patch(&root, args),
+        Some("patch") => return patch_command(&root, args),
         Some("verify") => {
             let alternate = match args.next().as_deref() {
                 None => None,
@@ -278,8 +278,15 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Opt
     if mode == RuleMode::Apply && !fixes.is_empty() {
         fix::write_working(&dest_root().join("sync"), table, &old_skips, &fixes, pin)?;
     }
-    let applied = patch::run(&dir, &pin, &table.crates, &mut files, patches, &mut changes,
-        |path| patch::installed_file(dest, alternate, path))?;
+    let installed = |path: &str| patch::installed_file(dest, alternate, path);
+    let applied = if persist {
+        patch::run(&dir, pin, &table.crates, &mut files, patches, &mut changes, &dir.join("work"), installed)?
+    } else {
+        patch::replay(&dir, pin, &table.crates, &mut files, patches, &mut changes, installed)?
+    };
+    for row in &applied.rows {
+        if let Some(same) = row.same_change { println!("{} same_change={same}", row.file); }
+    }
     summary::write_patch_table(&dir, &applied.rows)?;
     applied.ensure_clean()?;
     let n1 = notices::apply(&raw, &mut files, &changes)?;
@@ -298,21 +305,29 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Opt
     Ok((files, Report::from_rows(counts, inventory, applied.rows), rule_report))
 }
 
-fn save_patch(root: &Path, mut args: impl Iterator<Item=String>) -> Result<(), String> {
-    if args.next().as_deref() != Some("save") { return Err("expected patch save <NNNN> <name>".into()); }
+fn patch_command(root: &Path, mut args: impl Iterator<Item=String>) -> Result<(), String> {
+    let new = match args.next().as_deref() {
+        Some("new") => true,
+        Some("save") => false,
+        _ => return Err(USAGE.into()),
+    };
     let number = args.next().ok_or("expected patch number")?;
-    let name = args.next().ok_or("expected patch name")?;
-    let mut pin = None;
-    let mut alternate = None;
-    let mut info = patch::Save { number: &number, name: &name, why: None, guard: None, upstreamable: None };
+    let mut args = args.peekable();
+    let name = args.next_if(|s| !s.starts_with("--"));
+    if new && name.is_none() { return Err("expected patch name".into()); }
+    let mut info = patch::New { number: &number, name: name.as_deref().unwrap_or(""), files: Vec::new(),
+        why: None, guard: None, upstreamable: None };
+    let (mut pin, mut alternate, mut files_changed) = (None, None, false);
     while let Some(key) = args.next() {
-        let value = args.next().ok_or_else(|| format!("missing value for {key}"))?;
+        let mut value = || args.next_if(|v| !v.starts_with("--")).ok_or_else(|| format!("missing value for {key}"));
         match key.as_str() {
-            "--pin" if pin.is_none() => pin = Some(value),
-            "--dest" if alternate.is_none() => alternate = Some(value),
-            "--why" if info.why.is_none() => info.why = Some(value),
-            "--guard" if info.guard.is_none() => info.guard = Some(value),
-            "--upstreamable" if info.upstreamable.is_none() => info.upstreamable = Some(value),
+            "--pin" if pin.is_none() => pin = Some(value()?),
+            "--dest" if alternate.is_none() => alternate = Some(value()?),
+            "--files-changed" if !new && !files_changed => files_changed = true,
+            "--file" if new => info.files.push(value()?),
+            "--why" if new && info.why.is_none() => info.why = Some(value()?),
+            "--guard" if new && info.guard.is_none() => info.guard = Some(value()?),
+            "--upstreamable" if new && info.upstreamable.is_none() => info.upstreamable = Some(value()?),
             _ => return Err(format!("unexpected option {key}")),
         }
     }
@@ -321,8 +336,21 @@ fn save_patch(root: &Path, mut args: impl Iterator<Item=String>) -> Result<(), S
         Some(p) => p,
         None => Pin::read(&std::fs::read(dest.join(install::PIN)).map_err(|e| format!("pin.toml: {e}; provide --pin for a first sync"))?)?.commit,
     };
-    println!("{}", patch::save(&Path::new("target/solidsync").join(&pin), &dest, &pin, &Table::load()?.crates, info,
-        |path| patch::installed_file(&dest, alternate.is_some(), path))?);
+    let dir = root.join("target/solidsync").join(&pin);
+    let table = Table::load()?;
+    let working = if alternate.is_some() && !dest.join(install::PIN).exists() && !dest.join("sync/patches").exists() {
+        patch::load(&dest_root())?
+    } else { patch::load(&dest)? };
+    let committed;
+    let head = if alternate.is_some() { &working } else { committed = patch::committed_patches(&dest)?; &committed };
+    let queue = patch::Queue { working: &working, head };
+    let installed = |path: &str| patch::installed_file(&dest, alternate.is_some(), path);
+    let message = if new {
+        patch::new(&dir, &pin, &table.crates, queue, info, installed)?
+    } else {
+        patch::save(&dir, &dest, &pin, &table.crates, queue, &number, name.as_deref(), files_changed, installed)?
+    };
+    println!("{message}");
     Ok(())
 }
 

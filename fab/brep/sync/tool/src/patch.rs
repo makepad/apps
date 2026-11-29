@@ -3,6 +3,7 @@ use crate::notices::{self, Changes};
 use crate::table::{CrateSpec, Tree};
 use makepad_core_util::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -35,10 +36,7 @@ fn commit(pin: &str) -> bool { pin.len() == 40 && pin.bytes().all(|b| b.is_ascii
 impl Patch {
     fn filename(&self) -> String { format!("{}-{}.patch", self.number, self.name) }
 
-    fn parse(name: &str, data: &[u8]) -> Result<Self, String> {
-        let text = std::str::from_utf8(data).map_err(|e| format!("{name}: {e}"))?;
-        let (header, diff) = text.split_once("\n---\n").ok_or("missing patch header separator")?;
-        let mut lines = header.lines();
+    fn header_fields(name: &str, lines: &mut std::str::Lines<'_>) -> Result<Self, String> {
         let mut field = |key: &str| -> Result<String, String> {
             lines.next().and_then(|l| l.strip_prefix(key)).filter(|s| !s.trim().is_empty())
                 .map(String::from).ok_or_else(|| format!("{name}: expected {key}"))
@@ -53,6 +51,15 @@ impl Patch {
         if !commit(&patch_pin) || !matches!(upstreamable.split_once(": "), Some(("yes" | "no", note)) if !note.trim().is_empty()) {
             return Err(format!("{name}: invalid Refreshed-At or Upstreamable"));
         }
+        Ok(Self { number: number.into(), name: slug.into(), pin: patch_pin, why, guard, upstreamable,
+            files: BTreeMap::new(), diff: Vec::new() })
+    }
+
+    fn parse(name: &str, data: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(data).map_err(|e| format!("{name}: {e}"))?;
+        let (header, diff) = text.split_once("\n---\n").ok_or("missing patch header separator")?;
+        let mut lines = header.lines();
+        let mut p = Self::header_fields(name, &mut lines)?;
         let mut paths = BTreeMap::new();
         for line in lines {
             let (path, hashes) = line.strip_prefix("Files: ").and_then(|l| l.split_once(" base=")).ok_or("expected Files header")?;
@@ -70,15 +77,19 @@ impl Patch {
                 return Err(format!("{name}: duplicate file {path}"));
             }
         }
-        let p = Self { number: number.into(), name: slug.into(), pin: patch_pin, why, guard, upstreamable,
-            files: paths, diff: diff.as_bytes().into() };
+        p.files = paths;
+        p.diff = diff.as_bytes().into();
         if p.filename() != name || p.files.is_empty() { return Err(format!("{name}: filename/header mismatch or no files")); }
         Ok(p)
     }
 
+    fn header(&self) -> String {
+        format!("Solidsync-Patch: {} {}\nRefreshed-At: {}\nWhy: {}\nGuard: {}\nUpstreamable: {}\n",
+            self.number, self.name, self.pin, self.why, self.guard, self.upstreamable)
+    }
+
     fn encode(&self) -> Vec<u8> {
-        let mut s = format!("Solidsync-Patch: {} {}\nRefreshed-At: {}\nWhy: {}\nGuard: {}\nUpstreamable: {}\n",
-            self.number, self.name, self.pin, self.why, self.guard, self.upstreamable);
+        let mut s = self.header();
         for (path, (base, result)) in &self.files { s.push_str(&format!("Files: {path} base={base} result={result}\n")); }
         s.push_str("---\n");
         let mut bytes = s.into_bytes();
@@ -253,15 +264,17 @@ fn reconstruct(dir: &Path, crates: &[CrateSpec], head: &BTreeMap<String, (&[u8],
     Ok(bases)
 }
 
-enum Refreshed { Clean(Tree), Conflict(Vec<String>) }
+#[derive(PartialEq, Eq)]
+enum MergeSource { Head, ResolvedWork }
 
-fn refresh(dir: &Path, p: &mut Patch, current: &Tree, base: &Base, pin: &str) -> Result<Refreshed, String> {
+fn merge(dir: &Path, current: &Tree, before: &Tree, after: &Tree, source: MergeSource) -> Result<(Tree, Vec<String>), String> {
     let mut merged = Tree::new();
     let mut conflicts = Vec::new();
     let scratch = Scratch::new(dir, "merge")?;
-    for path in p.files.keys() {
-        let (new, before, after) = (current.get(path), base.before.get(path), base.after.get(path));
+    for path in before.keys().chain(after.keys()).chain(current.keys()).collect::<BTreeSet<_>>() {
+        let (new, before, after) = (current.get(path), before.get(path), after.get(path));
         let result = if new == before { after.cloned() }
+        else if before == after || source == MergeSource::ResolvedWork && new == after { new.cloned() }
         else {
             for (name, bytes) in [("new", new), ("before", before), ("after", after)] {
                 fs::write(scratch.0.join(name), bytes.map_or(&[][..], Vec::as_slice)).map_err(|e| e.to_string())?;
@@ -269,10 +282,9 @@ fn refresh(dir: &Path, p: &mut Patch, current: &Tree, base: &Base, pin: &str) ->
             let out = git(&scratch.0, &["merge-file", "-p", "-L", "new upstream", "-L", "installed base", "-L", "installed patch",
                 "new", "before", "after"])?;
             match out.status.code() {
-                Some(0) if new.is_some() && before.is_some() && after.is_some() && new != after && new != Some(&out.stdout) => Some(out.stdout),
+                Some(0) if new.is_some() && before.is_some() && after.is_some()
+                    && (source == MergeSource::ResolvedWork || new != after && new != Some(&out.stdout)) => Some(out.stdout),
                 Some(0..=127) => {
-                    let target = files::checked(dir, &format!("conflicts/{}/{path}", p.number))?;
-                    files::directory(target.parent().unwrap())?;
                     let bytes = if out.status.success() {
                         let mut marked = b"<<<<<<< new upstream\n".to_vec();
                         for (body, label) in [(new, &b"=======\n"[..]), (after, &b">>>>>>> installed patch\n"[..])] {
@@ -282,21 +294,15 @@ fn refresh(dir: &Path, p: &mut Patch, current: &Tree, base: &Base, pin: &str) ->
                         }
                         marked
                     } else { out.stdout };
-                    let tmp = Scratch::new(target.parent().unwrap(), "conflict")?;
-                    files::write(&tmp.0, "file", &bytes)?;
-                    fs::rename(tmp.0.join("file"), &target).map_err(|e| files::error(&target, e))?;
                     conflicts.push(path.to_owned());
-                    None
+                    Some(bytes)
                 }
                 _ => return Err(format!("git merge-file {path}: {}", String::from_utf8_lossy(&out.stderr))),
             }
         };
         if let Some(bytes) = result { merged.insert(path.clone(), bytes); }
     }
-    if !conflicts.is_empty() { return Ok(Refreshed::Conflict(conflicts)); }
-    (p.files, p.diff) = diff(dir, current, &merged)?;
-    p.pin = pin.into();
-    apply(dir, p, current, false).map(Refreshed::Clean)
+    Ok((merged, conflicts))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -312,6 +318,7 @@ pub struct Row {
 pub struct Applied {
     pub patches: Tree,
     pub rows: Vec<Row>,
+    tainted: BTreeMap<String, String>,
 }
 
 impl Applied {
@@ -348,58 +355,388 @@ fn parse_queue(patches: &Tree) -> Result<BTreeMap<String, (&[u8], Patch)>, Strin
     Ok(queue)
 }
 
-pub fn run(dir: &Path, pin: &str, crates: &[CrateSpec], files: &mut Tree, queue: Queue<'_>, changes: &mut Changes,
-    mut installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<Applied, String> {
-    let working = parse_queue(queue.working)?;
-    let head = parse_queue(queue.head)?;
-    let mut result = Applied { patches: Tree::new(), rows: Vec::new() };
-    let mut bases = None;
-    let mut tainted: BTreeMap<String, String> = BTreeMap::new();
-    for (number, (bytes, mut p)) in working {
-        let candidates: Vec<_> = crates.iter().enumerate().filter(|(_, c)| p.files.keys().all(|n| owned(c, n))
-            && matches(&selection(files, c, &p), &p, false)).map(|(i, _)| i).collect();
-        let old_pin_error = || format!("patch {number}: edited at an old pin, or new and not applicable");
-        let (spec, historical) = if let [idx] = candidates.as_slice() {
-            (&crates[*idx], None)
-        } else if let Some((committed, _)) = head.get(&number) {
-            if bases.is_none() { bases = Some(reconstruct(dir, crates, &head, &mut installed)?); }
-            let base = &bases.as_ref().unwrap()[&number];
-            (&crates[base.krate], Some((base, *committed == bytes)))
-        } else if p.pin == pin {
-            return Err(format!("patch {number}: stale at this pin (base hashes must match exactly one crate)"));
-        } else {
-            return Err(old_pin_error());
+// A Tree in a work directory uses crate-relative keys in memory and
+// destination-relative paths on disk, just like the patch and installed tree.
+struct Work {
+    patch: Patch,
+    base: Tree,
+    edited: Tree,
+    identity: String,
+}
+
+fn identity(pin: &str, p: &Patch, spec: &CrateSpec, base: &Tree) -> String {
+    let mut record = format!("{pin} {}\n", p.filename());
+    for (path, bytes) in base {
+        writeln!(record, "{} {}/{path}", sha256_hex(bytes), spec.dest).unwrap();
+    }
+    sha256_hex(record.as_bytes())
+}
+
+fn read_text(root: &Path, path: &str) -> Result<String, String> {
+    let bytes = files::read_file(&files::checked(root, path)?)?.ok_or_else(|| format!("missing {path}"))?;
+    String::from_utf8(bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+fn patchable<'a>(crates: &'a [CrateSpec], path: &str) -> Result<(&'a CrateSpec, String), String> {
+    files::local(path)?;
+    for spec in crates {
+        if let Some(rel) = path.strip_prefix(&format!("{}/", spec.dest)) {
+            if owned(spec, rel) { return Ok((spec, rel.into())); }
+        }
+    }
+    Err(format!("cannot patch {path}"))
+}
+
+fn marked(tree: &Tree) -> Vec<String> {
+    tree.iter().filter(|(_, bytes)| bytes.split(|&b| b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line == b"<<<<<<< new upstream" || line == b">>>>>>> installed patch"
+    })).map(|(path, _)| path.clone()).collect()
+}
+
+impl Work {
+    fn read<'a>(path: &Path, number: &str, crates: &'a [CrateSpec]) -> Result<(Self, &'a CrateSpec), String> {
+        let header = read_text(path, "header")?;
+        let mut lines = header.lines();
+        let patch = Patch::header_fields("work header", &mut lines)?;
+        if lines.next().is_some() || patch.number != number { return Err(format!("invalid work/{number}/header")); }
+        let identity = read_text(path, ".solidsync-base")?;
+        if identity.len() != 64 || !identity.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid work/{number}/.solidsync-base"));
+        }
+        // The destination directory also identifies the crate of an empty base
+        // (a new file) or an empty result (a deletion).
+        let mut owners = crates.iter().filter(|spec| path.join("base").join(&spec.dest).is_dir());
+        let spec = owners.next().ok_or("missing crate directory in patch base")?;
+        if owners.next().is_some() { return Err("a patch must change files in exactly one crate".into()); }
+        let read = |side: &str| -> Result<Tree, String> {
+            let mut entries = Tree::new();
+            files::collect(path, side, &mut entries)?;
+            if !path.join(side).is_dir() { return Err(format!("missing work/{number}/{side} directory")); }
+            let prefix = format!("{side}/{}/", spec.dest);
+            let mut tree = Tree::new();
+            for (name, data) in entries {
+                let rel = name.strip_prefix(&prefix).filter(|rel| owned(spec, rel))
+                    .ok_or_else(|| format!("file outside patchable paths in {}: {name}", spec.dest))?;
+                tree.insert(rel.to_owned(), data);
+            }
+            Ok(tree)
         };
-        let dest_path = |path: &str| format!("{}/{path}", spec.dest);
-        let root = p.files.keys().filter_map(|path| tainted.get(&dest_path(path))).min();
+        let base = read("base")?;
+        let edited = read("tree")?;
+        Ok((Self { patch, base, edited, identity }, spec))
+    }
+
+    fn publish(&self, path: &Path, spec: &CrateSpec, previous: Option<&str>) -> Result<(), String> {
+        let root = path.parent().unwrap();
+        let fresh = Scratch::new(root, "seed")?;
+        for (side, tree) in [("base", &self.base), ("tree", &self.edited)] {
+            files::directory(&fresh.0.join(side).join(&spec.dest))?;
+            for (name, bytes) in tree { files::write(&fresh.0, &format!("{side}/{}/{name}", spec.dest), bytes)?; }
+        }
+        files::write(&fresh.0, "header", self.patch.header().as_bytes())?;
+        files::write(&fresh.0, ".solidsync-base", self.identity.as_bytes())?;
+        let mut archive = None;
+        if let Some(old) = previous {
+            let name = format!(".archive/{}-{}", self.patch.number, &old[..8]);
+            let first = files::checked(root, &name)?;
+            files::directory(first.parent().unwrap())?;
+            let mut target = first;
+            let mut n = 1;
+            while target.try_exists().map_err(|e| files::error(&target, e))? {
+                target = files::checked(root, &format!("{name}-{n}"))?;
+                n += 1;
+            }
+            fs::rename(path, &target).map_err(|e| files::error(path, e))?;
+            archive = Some(target);
+        } else if path.try_exists().map_err(|e| files::error(path, e))? {
+            return Err(format!("work/{} already exists", self.patch.number));
+        }
+        if let Err(e) = fs::rename(&fresh.0, path) {
+            if let Some(old) = archive { fs::rename(&old, path).map_err(|e| files::error(&old, e))?; }
+            return Err(files::error(path, e));
+        }
+        Ok(())
+    }
+
+    fn seed(path: &Path, pin: &str, mut patch: Patch, spec: &CrateSpec, base: Tree, edited: Tree) -> Result<(), String> {
+        patch.pin = pin.into();
+        let identity = identity(pin, &patch, spec, &base);
+        Self { patch, base, edited, identity }.publish(path, spec, None)
+    }
+
+    fn make(&self, dir: &Path, pin: &str, current: &Tree) -> Result<Patch, String> {
+        let mut p = self.patch.clone();
+        p.pin = pin.into();
+        (p.files, p.diff) = diff(dir, current, &self.edited)?;
+        if p.files.is_empty() { return Err(format!("patch {} has no changed files", p.number)); }
+        let p = Patch::parse(&p.filename(), &p.encode())?;
+        apply(dir, &p, current, false)?;
+        Ok(p)
+    }
+}
+
+enum FromWork { Marked(Vec<String>), Made(Patch), Reseeded { clean: bool } }
+
+#[derive(PartialEq, Eq)]
+enum WorkMode { Sync, Save }
+
+// Keep both sides in memory through a re-seed: the caller can finish a clean
+// merge at this turn without opening the directory or replaying the queue.
+fn from_work(dir: &Path, path: &Path, work: &mut Work, pin: &str, spec: &CrateSpec,
+    current: &Tree, original: Option<&Patch>, mode: WorkMode) -> Result<FromWork, String> {
+    let markers = marked(&work.edited);
+    if !markers.is_empty() { return Ok(FromWork::Marked(markers)); }
+    // An editor can bring an existing source file into the patch. It belongs
+    // in the diff against current, but was outside the original seed's hash.
+    let added_to_scope = |path: &String| !work.base.contains_key(path)
+        && original.is_some_and(|p| !p.files.contains_key(path));
+    let initial;
+    let expected = if current.keys().any(added_to_scope) {
+        initial = current.iter().filter(|(path, _)| !added_to_scope(path)).map(|(p, b)| (p.clone(), b.clone())).collect();
+        &initial
+    } else { current };
+    let id = identity(pin, &work.patch, spec, expected);
+    if work.identity == id {
+        if work.base != *expected { return Err(format!("work/{}/base differs from its identity", work.patch.number)); }
+        return work.make(dir, pin, current).map(FromWork::Made);
+    }
+    if mode == WorkMode::Save {
+        return Err(format!("work/{} is on an older base: run sync, which re-seeds it", work.patch.number));
+    }
+    let (merged, conflicts) = merge(dir, expected, &work.base, &work.edited, MergeSource::ResolvedWork)?;
+    let old = std::mem::replace(&mut work.identity, id);
+    work.patch.pin = pin.into();
+    work.base = expected.clone();
+    work.edited = merged;
+    work.publish(path, spec, Some(&old))?;
+    Ok(FromWork::Reseeded { clean: conflicts.is_empty() && marked(&work.edited).is_empty() })
+}
+
+fn atomic_write(root: &Path, name: &str, data: &[u8]) -> Result<(), String> {
+    let path = files::checked(root, name)?;
+    let tmp = Scratch::new(path.parent().unwrap(), "write")?;
+    files::write(&tmp.0, "file", data)?;
+    fs::rename(tmp.0.join("file"), &path).map_err(|e| files::error(&path, e))
+}
+
+type Lines = BTreeMap<String, BTreeMap<String, usize>>;
+
+fn changed_lines(dir: &Path, p: &Patch) -> Result<Lines, String> {
+    // Git supplies the real path (including quoted names) and the exact
+    // counts. Inside a hunk even "---" and "+++" can be source lines.
+    let tmp = Scratch::new(dir, "lines")?;
+    files::write(&tmp.0, "patch", &p.diff)?;
+    let stat = success(git(&tmp.0, &["apply", "--numstat", "-z", "patch"])?, "git apply --numstat")?;
+    let mut diff = std::str::from_utf8(&p.diff).map_err(|e| e.to_string())?.split_terminator('\n');
+    let mut result = Lines::new();
+    for rec in stat.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let rec = std::str::from_utf8(rec).map_err(|e| e.to_string())?;
+        let mut fields = rec.splitn(3, '\t');
+        let mut count = || fields.next().and_then(|v| v.parse::<usize>().ok()).ok_or("invalid text diff numstat");
+        let (mut plus, mut minus) = (count()?, count()?);
+        let path = fields.next().ok_or("missing diff path")?;
+        let lines = result.entry(path.into()).or_default();
+        let mut hunk = false;
+        while plus > 0 || minus > 0 {
+            let line = diff.next().ok_or("truncated patch hunk")?;
+            if line.starts_with("@@ ") { hunk = true; continue; }
+            if !hunk { continue; }
+            let count = match line.as_bytes().first() {
+                Some(b'+') => &mut plus,
+                Some(b'-') => &mut minus,
+                _ => continue,
+            };
+            *count = count.checked_sub(1).ok_or("patch hunk exceeds numstat")?;
+            *lines.entry(line.into()).or_default() += 1;
+        }
+    }
+    Ok(result)
+}
+
+fn comparison(dir: &Path, head: Option<&Patch>, p: &Patch) -> Result<(bool, String), String> {
+    let mut evidence = String::new();
+    let mut same = head.is_some_and(|h| h.files.keys().eq(p.files.keys()));
+    if let Some(old) = head {
+        for (a, b) in old.header().lines().zip(p.header().lines()) {
+            if a != b && !a.starts_with("Refreshed-At: ") {
+                writeln!(evidence, "only HEAD: {a}\nonly saved: {b}").unwrap();
+                same = false;
+            }
+        }
+    } else { evidence.push_str("new patch (absent from HEAD)\n"); }
+    let before = head.map(|old| changed_lines(dir, old)).transpose()?.unwrap_or_default();
+    let after = changed_lines(dir, p)?;
+    for path in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        writeln!(evidence, "{path}").unwrap();
+        if !before.contains_key(path) || !after.contains_key(path) {
+            same = false;
+            writeln!(evidence, "  Files: only {}", if before.contains_key(path) { "HEAD" } else { "saved" }).unwrap();
+        }
+        let empty = BTreeMap::new();
+        let a = before.get(path).unwrap_or(&empty);
+        let b = after.get(path).unwrap_or(&empty);
+        for (label, left, right) in [("HEAD", a, b), ("saved", b, a)] {
+            let mut counts = [0, 0];
+            let mut body = String::new();
+            for (line, n) in left {
+                let only = n.saturating_sub(*right.get(line).unwrap_or(&0));
+                counts[usize::from(line.starts_with('-'))] += only;
+                for _ in 0..only { writeln!(body, "{line}").unwrap(); }
+            }
+            same &= counts == [0, 0];
+            writeln!(evidence, "  only {label}: +{} -{}", counts[0], counts[1]).unwrap();
+            evidence.push_str(&body);
+        }
+    }
+    Ok((same, evidence))
+}
+
+fn check_paths(head: Option<&Patch>, working: Option<&Patch>, p: &Patch, files_changed: bool) -> Result<(), String> {
+    if !files_changed && head.is_some_and(|old| old.files.keys().ne(p.files.keys()))
+        && !working.is_some_and(|old| old.files.keys().eq(p.files.keys()))
+    { return Err(format!("patch {}: changed Files set; use patch save --files-changed", p.number)); }
+    Ok(())
+}
+
+fn work_numbers(work: &Path) -> Result<BTreeSet<String>, String> {
+    files::checked(work, ".archive")?;
+    let entries = match fs::read_dir(work) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(files::error(work, e)),
+    };
+    let mut numbers = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| files::error(work, e))?;
+        let name = entry.file_name().into_string().map_err(|_| "non-UTF-8 patch work directory")?;
+        if name == ".solidsync-base" { return Err("move the old whole-tree work directory aside before syncing".into()); }
+        if name.starts_with('.') { continue; }
+        number_name(&name, "work")?;
+        if !entry.file_type().map_err(|e| files::error(&entry.path(), e))?.is_dir() {
+            return Err(format!("expected directory: work/{name}"));
+        }
+        numbers.insert(name);
+    }
+    Ok(numbers)
+}
+
+fn current_files(files: &Tree, spec: &CrateSpec, paths: &BTreeSet<String>) -> Tree {
+    paths.iter().filter_map(|path| files.get(&format!("{}/{path}", spec.dest)).map(|v| (path.clone(), v.clone()))).collect()
+}
+
+pub fn run(dir: &Path, pin: &str, crates: &[CrateSpec], files: &mut Tree, queue: Queue<'_>, changes: &mut Changes,
+    work: &Path, installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<Applied, String> {
+    run_until(dir, pin, crates, files, queue, changes, Some(work), None, installed)
+}
+
+// Historical verification uses only the committed queue, even if the old
+// pin still has editable work from an earlier sync.
+pub fn replay(dir: &Path, pin: &str, crates: &[CrateSpec], files: &mut Tree, queue: Queue<'_>, changes: &mut Changes,
+    installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<Applied, String> {
+    run_until(dir, pin, crates, files, queue, changes, None, None, installed)
+}
+
+fn run_until(dir: &Path, pin: &str, crates: &[CrateSpec], files: &mut Tree, queue: Queue<'_>, changes: &mut Changes,
+    work: Option<&Path>, stop: Option<&str>, mut installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<Applied, String> {
+    let mut working = parse_queue(queue.working)?;
+    let head = parse_queue(queue.head)?;
+    let dirs = work.map(work_numbers).transpose()?.unwrap_or_default();
+    let numbers: BTreeSet<_> = working.keys().chain(&dirs).cloned().collect();
+    let mut result = Applied { patches: Tree::new(), rows: Vec::new(), tainted: BTreeMap::new() };
+    let mut bases = None;
+    for number in numbers {
+        if stop.is_some_and(|stop| number.as_str() >= stop) { break; }
+        let old = head.get(&number).map(|(_, p)| p);
+        let entry = working.remove(&number);
+        let path = work.map(|root| root.join(&number));
+        let seed = if dirs.contains(&number) {
+            Some(Work::read(path.as_deref().unwrap(), &number, crates)?)
+        } else { None };
+        let old_pin_error = || format!("patch {number}: edited at an old pin, or new and not applicable");
+        let (mut p, spec, historical, mut paths) = if let Some((seed, spec)) = &seed {
+            let paths = seed.base.keys().chain(seed.edited.keys()).cloned().collect::<BTreeSet<_>>();
+            (seed.patch.clone(), *spec, None, paths)
+        } else {
+            let (bytes, p) = entry.as_ref().unwrap();
+            let candidates: Vec<_> = crates.iter().filter(|c| p.files.keys().all(|n| owned(c, n))
+                && matches(&selection(files, c, p), p, false)).collect();
+            let (spec, historical) = if let [spec] = candidates.as_slice() { (*spec, None) }
+            else if let Some((committed, _)) = head.get(&number) {
+                if bases.is_none() { bases = Some(reconstruct(dir, crates, &head, &mut installed)?); }
+                let base = &bases.as_ref().unwrap()[&number];
+                (&crates[base.krate], Some((base, committed == bytes)))
+            } else if p.pin == pin {
+                return Err(format!("patch {number}: stale at this pin (base hashes must match exactly one crate)"));
+            } else { return Err(old_pin_error()); };
+            (p.clone(), spec, historical, p.files.keys().cloned().collect())
+        };
+        let dest_path = |name: &str| format!("{}/{name}", spec.dest);
+        if let Some((_, working)) = &entry { paths.extend(working.files.keys().cloned()); }
+        let root = paths.iter().filter_map(|name| result.tainted.get(&dest_path(name))).min().cloned();
+        let mut same_change = None;
         let (state, after) = if let Some(root) = root {
-            (State::Blocked(root.clone()), None)
+            (State::Blocked(root), None)
+        } else if let Some((mut seed, _)) = seed {
+            let path = path.as_deref().unwrap();
+            let current = current_files(files, spec, &paths);
+            let mode = if stop.is_none() { WorkMode::Sync } else { WorkMode::Save };
+            let made = match from_work(dir, path, &mut seed, pin, spec, &current, old, mode)? {
+                FromWork::Marked(names) => Err(names),
+                FromWork::Made(p) => Ok(p),
+                FromWork::Reseeded { clean: true } => Ok(seed.make(dir, pin, &current)?),
+                FromWork::Reseeded { clean: false } => Err(marked(&seed.edited)),
+            };
+            match made {
+                Err(names) => (State::Conflict(names), None),
+                Ok(made) => {
+                    check_paths(old, entry.as_ref().map(|(_, p)| p), &made, false)?;
+                    let (same, evidence) = comparison(dir, old, &made)?;
+                    atomic_write(path, "lines.txt", evidence.as_bytes())?;
+                    same_change = Some(same);
+                    let unchanged = entry.as_ref().is_some_and(|(bytes, _)| *bytes == made.encode());
+                    p = made;
+                    (if unchanged { State::Applied } else { State::Refreshed }, Some(seed.edited))
+                }
+            }
         } else {
             match historical {
                 None => (State::Applied, Some(apply(dir, &p, &selection(files, spec, &p), false)?)),
-                Some((base, true)) => {
-                    let current = selection(files, spec, &p);
-                    match refresh(dir, &mut p, &current, base, pin)? {
-                        Refreshed::Clean(after) => (State::Refreshed, Some(after)),
-                        Refreshed::Conflict(paths) => (State::Conflict(paths), None),
+                Some((base, unchanged)) if unchanged || p.pin == pin => {
+                    let original = old.unwrap();
+                    let current = selection(files, spec, original);
+                    let (merged, conflicts) = merge(dir, &current, &base.before, &base.after, MergeSource::Head)?;
+                    if unchanged && conflicts.is_empty() {
+                        (p.files, p.diff) = diff(dir, &current, &merged)?;
+                        p.pin = pin.into();
+                        let after = apply(dir, &p, &current, false)?;
+                        (State::Refreshed, Some(after))
+                    } else {
+                        paths.extend(original.files.keys().cloned());
+                        if let Some(path) = path.as_ref().filter(|_| stop.is_none()) {
+                            Work::seed(path, pin, original.clone(), spec, current, merged)?;
+                        }
+                        (if unchanged { State::Conflict(conflicts) } else { State::Stale }, None)
                     }
                 }
-                Some((_, false)) if p.pin == pin => (State::Stale, None),
                 Some(_) => return Err(old_pin_error()),
             }
         };
         let file = p.filename();
         if let Some(after) = after {
+            if same_change.is_none() && old.is_some() && (state == State::Refreshed
+                || entry.as_ref().is_some_and(|(bytes, _)| *bytes != head[&number].0)) {
+                same_change = Some(comparison(dir, old, &p)?.0);
+            }
             replace(files, spec, &p, &after);
             for path in p.files.keys() { notices::record(changes, &dest_path(path), &format!("patch {number}")); }
             p.pin = pin.into();
             result.patches.insert(file.clone(), p.encode());
         } else {
-            // No part of a conflicting, stale or blocked patch has been applied.
             let root = match &state { State::Blocked(root) => root, _ => &number };
-            for path in p.files.keys() { tainted.insert(dest_path(path), root.clone()); }
+            for name in paths { result.tainted.insert(dest_path(&name), root.clone()); }
         }
-        result.rows.push(Row { file, state, same_change: None });
+        result.rows.push(Row { file, state, same_change });
     }
     Ok(result)
 }
@@ -433,90 +770,91 @@ fn crate_tree(root: &Path, crates: &[CrateSpec]) -> Result<Tree, String> {
     Ok(tree)
 }
 
-pub struct Save<'a> {
+pub struct New<'a> {
     pub number: &'a str,
     pub name: &'a str,
+    pub files: Vec<String>,
     pub why: Option<String>,
     pub guard: Option<String>,
     pub upstreamable: Option<String>,
 }
 
-pub fn save(dir: &Path, dest: &Path, pin: &str, crates: &[CrateSpec], info: Save<'_>,
-    installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<String, String> {
-    number_name(info.number, info.name)?;
-    if !commit(pin) { return Err("patch save requires the full staged pin".into()); }
-    let filename = format!("{}-{}.patch", info.number, info.name);
+fn prepared(dir: &Path, pin: &str, crates: &[CrateSpec], queue: Queue<'_>, number: &str,
+    paths: &BTreeSet<String>, installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<Tree, String> {
+    number_name(number, "work")?;
+    if !commit(pin) { return Err("patch command requires the full staged pin".into()); }
     let mut tree = crate_tree(&dir.join("ruled"), crates)?;
     if tree.is_empty() { return Err(format!("run sync --dry-run at {pin} first")); }
-    let mut queue = load(dest)?;
-    let old = queue.remove(&filename).map(|data| Patch::parse(&filename, &data)).transpose()?;
-    let mut previous = Tree::new();
-    for (name, data) in queue {
-        let p = Patch::parse(&name, &data)?;
-        if p.number == info.number { return Err(format!("patch {} already named {name}", info.number)); }
-        if p.number.as_str() < info.number { previous.insert(name, data); }
+    let prefix = run_until(dir, pin, crates, &mut tree, queue, &mut Changes::new(), Some(&dir.join("work")), Some(number), installed)?;
+    for path in paths {
+        if let Some(root) = prefix.tainted.get(path) { return Err(format!("patch {number} blocked by {root} on {path}")); }
     }
-    run(dir, pin, crates, &mut tree, Queue { working: &previous, head: &previous }, &mut Changes::new(), installed)?.ensure_clean()?;
-    let mut identity = format!("{pin} {filename}\n");
-    for (path, bytes) in &tree { identity.push_str(&format!("{} {path}\n", sha256_hex(bytes))); }
-    let identity = sha256_hex(identity.as_bytes());
-    let work = dir.join("work");
-    if !work.exists() {
-        let fresh = Scratch::new(dir, "work")?;
-        let mut edited = tree;
-        if let Some(p) = &old {
-            let queue = Tree::from([(p.filename(), p.encode())]);
-            run(dir, pin, crates, &mut edited, Queue { working: &queue, head: &queue }, &mut Changes::new(),
-                |_| Err("existing patch needs a sync first".into()))?.ensure_clean()?;
-        }
-        for (path, data) in &edited { files::write(&fresh.0, path, data)?; }
-        files::write(&fresh.0, ".solidsync-base", identity.as_bytes())?;
-        fs::rename(&fresh.0, &work).map_err(|e| files::error(&work, e))?;
-        return Ok(format!("edit {} and repeat patch save with its Why, Guard and Upstreamable fields", work.display()));
+    Ok(tree)
+}
+
+pub fn new(dir: &Path, pin: &str, crates: &[CrateSpec], queue: Queue<'_>, info: New<'_>,
+    installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<String, String> {
+    number_name(info.number, info.name)?;
+    let p = Patch { number: info.number.into(), name: info.name.into(), pin: pin.into(),
+        why: info.why.ok_or("supply --why <reason>")?, guard: info.guard.ok_or("supply --guard <test>")?,
+        upstreamable: info.upstreamable.ok_or("supply --upstreamable 'yes|no: note'")?, files: BTreeMap::new(), diff: Vec::new() };
+    let header = p.header();
+    let mut lines = header.lines();
+    let parsed = Patch::header_fields(&p.filename(), &mut lines)?;
+    if lines.next().is_some() || parsed.header() != header { return Err("invalid multiline patch header".into()); }
+    if parse_queue(queue.working)?.contains_key(info.number) || parse_queue(queue.head)?.contains_key(info.number) {
+        return Err(format!("patch {} already exists", info.number));
     }
-    if files::read_file(&work.join(".solidsync-base"))?.as_deref() != Some(identity.as_bytes()) {
-        return Err("work/ belongs to a different base or patch; move it aside before preparing another".into());
+    let paths: BTreeSet<_> = info.files.into_iter().collect();
+    let first = paths.first().ok_or("supply --file <dest/path>")?;
+    let (spec, _) = patchable(crates, first)?;
+    let mut rel = BTreeSet::new();
+    for path in &paths {
+        let (owner, name) = patchable(crates, path)?;
+        if owner.dest != spec.dest { return Err("a patch must change files in exactly one crate".into()); }
+        rel.insert(name);
     }
-    let mut edited = Tree::new();
-    for entry in fs::read_dir(&work).map_err(|e| files::error(&work, e))? {
-        let name = entry.map_err(|e| files::error(&work, e))?.file_name().into_string().map_err(|_| "non-UTF-8 work path")?;
-        if name != ".solidsync-base" { files::collect(&work, &name, &mut edited)?; }
+    let tree = prepared(dir, pin, crates, queue, info.number, &paths, installed)?;
+    let base = current_files(&tree, spec, &rel);
+    let path = dir.join("work").join(info.number);
+    Work::seed(&path, pin, p, spec, base.clone(), base)?;
+    Ok(format!("edit {}/tree and run sync", path.display()))
+}
+
+pub fn save(dir: &Path, dest: &Path, pin: &str, crates: &[CrateSpec], queue: Queue<'_>,
+    number: &str, name: Option<&str>, files_changed: bool,
+    installed: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<String, String> {
+    number_name(number, name.unwrap_or("work"))?;
+    if !commit(pin) { return Err("patch save requires the full staged pin".into()); }
+    let path = files::checked(&dir.join("work"), number)?;
+    let (mut seed, spec) = Work::read(&path, number, crates)?;
+    if name.is_some_and(|name| name != seed.patch.name) { return Err("patch name differs from work header".into()); }
+    let filename = seed.patch.filename();
+    if let Some((_, working)) = parse_queue(queue.working)?.get(number) {
+        if working.name != seed.patch.name { return Err(format!("patch {number} already named {}", working.name)); }
     }
-    for name in edited.keys() {
-        if !crates.iter().any(|c| name.starts_with(&format!("{}/", c.dest))) {
-            return Err(format!("edited file outside patchable crates: {name}"));
-        }
+    let head = parse_queue(queue.head)?;
+    let old = head.get(number).map(|(_, p)| p);
+    let names: BTreeSet<_> = seed.base.keys().chain(seed.edited.keys()).cloned().collect();
+    let paths = names.iter().map(|p| format!("{}/{p}", spec.dest)).collect();
+    let tree = prepared(dir, pin, crates, queue, number, &paths, installed)?;
+    let current = current_files(&tree, spec, &names);
+    let p = match from_work(dir, &path, &mut seed, pin, spec, &current, old, WorkMode::Save)? {
+        FromWork::Made(p) => p,
+        FromWork::Marked(names) => return Err(format!("work/{number} contains markers: {}", names.join(", "))),
+        FromWork::Reseeded { .. } => unreachable!("manual save never re-seeds"),
+    };
+    check_paths(old, None, &p, files_changed)?;
+    let (same, evidence) = comparison(dir, old, &p)?;
+    if seed.base != current {
+        let old_id = std::mem::replace(&mut seed.identity, identity(pin, &p, spec, &current));
+        seed.base = current;
+        seed.patch.pin = pin.into();
+        seed.publish(&path, spec, Some(&old_id))?;
     }
-    let mut changed = Vec::new();
-    for spec in crates {
-        let prefix = format!("{}/", spec.dest);
-        let select = |t: &Tree| t.iter().filter_map(|(path, data)| path.strip_prefix(&prefix)
-            .map(|s| (s.into(), data.clone()))).collect::<Tree>();
-        let (before, after) = (select(&tree), select(&edited));
-        if before != after {
-            let (files, diff) = diff(dir, &before, &after)?;
-            if let Some(path) = files.keys().find(|path| !owned(spec, path)) {
-                return Err(format!("cannot patch {path}"));
-            }
-            changed.push((before, files, diff));
-        }
-    }
-    if changed.len() != 1 { return Err("a patch must change files in exactly one crate".into()); }
-    let (before, records, diff) = changed.pop().unwrap();
-    let p = Patch { number: info.number.into(), name: info.name.into(), pin: pin.into(), files: records, diff,
-        why: info.why.or_else(|| old.as_ref().map(|p| p.why.clone())).ok_or("supply --why <reason>")?,
-        guard: info.guard.or_else(|| old.as_ref().map(|p| p.guard.clone())).ok_or("supply --guard <test>")?,
-        upstreamable: info.upstreamable.or_else(|| old.as_ref().map(|p| p.upstreamable.clone())).ok_or("supply --upstreamable 'yes|no: note'")? };
-    let data = p.encode();
-    let parsed = Patch::parse(&filename, &data)?;
-    let selected = before.into_iter().filter(|(name, _)| parsed.files.contains_key(name)).collect();
-    apply(dir, &parsed, &selected, false)?;
-    let target = files::checked(dest, &format!("sync/patches/{filename}"))?;
-    let parent = target.parent().unwrap();
-    let tmp = Scratch::new(parent, "save")?;
-    files::write(&tmp.0, "patch", &data)?;
-    fs::rename(tmp.0.join("patch"), &target).map_err(|e| files::error(&target, e))?;
-    Ok(format!("saved {filename}"))
+    atomic_write(dest, &format!("sync/patches/{filename}"), &p.encode())?;
+    atomic_write(&path, "lines.txt", evidence.as_bytes())?;
+    Ok(format!("saved {filename}, same_change={same}"))
 }
 
 #[cfg(test)]
@@ -545,7 +883,7 @@ mod tests {
         patches.iter().map(|p| (p.filename(), p.encode())).collect()
     }
 
-    fn row(p: &Patch, state: State) -> Row { Row { file: p.filename(), state, same_change: None } }
+    fn row(p: &Patch, state: State) -> Row { Row { file: p.filename(), same_change: (state == State::Refreshed).then_some(true), state } }
 
     #[test]
     fn patches_apply_in_order_and_a_skipped_hunk_fails() {
@@ -556,7 +894,7 @@ mod tests {
         let run_queue = |patches| {
             let mut files = installed("a\n");
             run(&dir.0, OLD, &table.crates, &mut files, Queue { working: &patches, head: &Tree::new() },
-                &mut Changes::new(), |_| panic!("unexpected refresh"))?;
+                &mut Changes::new(), &dir.0.join("work"), |_| panic!("unexpected refresh"))?;
             Ok::<_, String>(files)
         };
         assert_eq!(run_queue(Tree::from([(second.filename(), second.encode()), (first.filename(), first.encode())])).unwrap(), installed("c\n"));
@@ -577,13 +915,13 @@ mod tests {
         // patch save must round-trip a hook that adds an entirely new file.
         stage_ruled(&dir.0, &installed("a\n")).unwrap();
         let dest = dir.0.join("install");
-        let save_hook = || save(&dir.0, &dest, OLD, &table.crates, Save {
-            number: "0001", name: "hook", why: Some("observe changes".into()),
-            guard: Some("hook test".into()), upstreamable: Some("yes: observer".into()),
-        }, |_| panic!("unexpected refresh"));
-        save_hook().unwrap();
-        files::write(&dir.0.join("work"), "dest/src/hook.rs", b"fn hook() {}\n").unwrap();
-        save_hook().unwrap();
+        let empty = Tree::new();
+        let q = || Queue { working: &empty, head: &empty };
+        new(&dir.0, OLD, &table.crates, q(), New { number: "0001", name: "hook", files: vec!["dest/src/hook.rs".into()],
+            why: Some("observe changes".into()), guard: Some("hook test".into()), upstreamable: Some("yes: observer".into()) },
+            |_| panic!("unexpected refresh")).unwrap();
+        files::write(&dir.0.join("work/0001/tree"), "dest/src/hook.rs", b"fn hook() {}\n").unwrap();
+        save(&dir.0, &dest, OLD, &table.crates, q(), "0001", None, false, |_| panic!("unexpected refresh")).unwrap();
         let result = run_queue(load(&dest).unwrap()).unwrap();
         assert_eq!(result["dest/src/hook.rs"], b"fn hook() {}\n");
     }
@@ -604,20 +942,19 @@ mod tests {
         let upstream = base.replacen("a\n", "new upstream\n", 1);
         let mut files = installed(&upstream);
         let mut apply_queue = |files: &mut Tree, working: &Tree| run(&dir.0, NEW, &table.crates, files,
-            Queue { working, head: &queue }, &mut changes, |path| Ok(old.get(path).cloned()));
+            Queue { working, head: &queue }, &mut changes, &dir.0.join("work"), |path| Ok(old.get(path).cloned()));
         let result = apply_queue(&mut files, &queue).unwrap();
         assert_eq!(result.rows, [row(&patch, State::Refreshed)]);
         assert_eq!(files, installed(&changed.replacen("a\n", "new upstream\n", 1)));
         assert_ne!(result.patches, queue);
-        let result = apply_queue(&mut installed(&base.replace("old", "different")), &queue).unwrap();
-        assert_eq!(result.rows, [row(&patch, State::Conflict(vec!["src/lib.rs".into()]))]);
-        assert!(fs::read_to_string(dir.0.join("conflicts/0001/src/lib.rs")).unwrap().contains("<<<<<<<"));
-
         // This edit parses to the same header but changes the working patch's bytes.
         let edited = String::from_utf8(patch.encode()).unwrap().replace("Why: fixture\n", "Why: fixture\r\n");
         let working = Tree::from([(patch.filename(), edited.into_bytes())]);
         let err = apply_queue(&mut installed(&upstream), &working).err().unwrap();
         assert_eq!(err, "patch 0001: edited at an old pin, or new and not applicable");
+        let result = apply_queue(&mut installed(&base.replace("old", "different")), &queue).unwrap();
+        assert_eq!(result.rows, [row(&patch, State::Conflict(vec!["src/lib.rs".into()]))]);
+        assert!(fs::read_to_string(dir.0.join("work/0001/tree/dest/src/lib.rs")).unwrap().contains("<<<<<<<"));
     }
 
     #[test]
@@ -637,8 +974,8 @@ mod tests {
         let working = Tree::from([(reported.filename(), reported.encode()), (second.filename(), second.encode())]);
         let mut files = installed(upstream);
         let result = run(&dir.0, NEW, &table.crates, &mut files, Queue { working: &working, head: &head },
-            &mut Changes::new(), |path| Ok(old.get(path).cloned())).unwrap();
-        assert_eq!(result.rows, [row(&reported, State::Applied), row(&second, State::Refreshed)]);
+            &mut Changes::new(), &dir.0.join("work"), |path| Ok(old.get(path).cloned())).unwrap();
+        assert_eq!(result.rows, [Row { same_change: Some(true), ..row(&reported, State::Applied) }, row(&second, State::Refreshed)]);
         let report = crate::summary::Report::from_rows(Default::default(), Default::default(), result.rows);
         assert_eq!(report.applied, [reported.filename(), second.filename()]);
         assert_eq!(report.refreshed, [second.filename()]);
@@ -656,12 +993,12 @@ mod tests {
         let upstream = Tree::from([("dest/src/a.rs".into(), b"new a\n".to_vec()), ("dest/src/b.rs".into(), b"new b\n".to_vec())]);
         let mut files = upstream.clone();
         let result = run(&dir.0, NEW, &table.crates, &mut files, Queue { working: &head, head: &head },
-            &mut Changes::new(), |path| Ok(installed.get(path).cloned())).unwrap();
+            &mut Changes::new(), &dir.0.join("work"), |path| Ok(installed.get(path).cloned())).unwrap();
         assert_eq!(result.rows, [row(&first, State::Conflict(vec!["src/a.rs".into()])),
             row(&second, State::Conflict(vec!["src/b.rs".into()]))]);
         assert_eq!(files, upstream);
         for (number, file) in [("0001", "a"), ("0002", "b")] {
-            let marked = fs::read_to_string(dir.0.join(format!("conflicts/{number}/src/{file}.rs"))).unwrap();
+            let marked = fs::read_to_string(dir.0.join(format!("work/{number}/tree/dest/src/{file}.rs"))).unwrap();
             assert!(marked.contains(&format!("<<<<<<< new upstream\nnew {file}\n=======\npatch {file}\n")), "{marked}");
         }
         crate::summary::write_patch_table(&dir.0, &result.rows).unwrap();
@@ -682,10 +1019,10 @@ mod tests {
         let mut files = Tree::from([("dest/src/a.rs".into(), b"moved\n".to_vec()), ("dest/src/b.rs".into(), b"before\n".to_vec())]);
         let mut changes = Changes::new();
         let result = run(&dir.0, NEW, &table.crates, &mut files, Queue { working: &head, head: &head },
-            &mut changes, |path| Ok(installed.get(path).cloned())).unwrap();
+            &mut changes, &dir.0.join("work"), |path| Ok(installed.get(path).cloned())).unwrap();
         assert_eq!(result.rows, [row(&first, State::Conflict(vec!["src/a.rs".into()])),
             row(&second, State::Blocked("0001".into())), row(&third, State::Applied)]);
-        assert!(!dir.0.join("conflicts/0002").exists());
+        assert!(!dir.0.join("work/0002").exists());
         assert_eq!(files["dest/src/a.rs"], b"moved\n");
         assert_eq!(files["dest/src/b.rs"], b"after\n");
         assert_eq!(changes, Changes::from([("dest/src/b.rs".into(), vec!["patch 0003".into()])]));
@@ -716,11 +1053,182 @@ mod tests {
         let mut expected = files.clone();
         expected.insert("other/src/lib.rs".into(), b"independent\n".to_vec());
         let result = run(&dir.0, NEW, &table.crates, &mut files, Queue { working: &working, head: &head },
-            &mut Changes::new(), |path| Ok(old.get(path).cloned())).unwrap();
+            &mut Changes::new(), &dir.0.join("work"), |path| Ok(old.get(path).cloned())).unwrap();
         assert_eq!(result.rows, [row(&saved, State::Stale), row(&second, State::Blocked("0001".into())),
             row(&third, State::Blocked("0001".into())), row(&fourth, State::Applied)]);
         assert_eq!(files, expected);
-        assert!(!dir.0.join("conflicts").exists());
+        assert!(dir.0.join("work/0001/tree/dest/src/lib.rs").is_file());
+        assert!(!dir.0.join("work/0002").exists());
+    }
+
+    fn seed(dir: &Path, p: &Patch, before: &str, edited: &str) {
+        let spec = &crate::modules::tests::sample_rules().crates[0];
+        let side = |text: &str| Tree::from([("src/lib.rs".into(), text.as_bytes().into())]);
+        Work::seed(&dir.join("work").join(&p.number), NEW, p.clone(), spec, side(before), side(edited)).unwrap();
+    }
+
+    fn round(dir: &Path, files: &mut Tree, working: &Tree, head: &Tree, installed: &Tree) -> Applied {
+        run(dir, NEW, &crate::modules::tests::sample_rules().crates, files, Queue { working, head },
+            &mut Changes::new(), &dir.join("work"), |name| Ok(installed.get(name).cloned())).unwrap()
+    }
+
+    fn moved_base(overlap: bool) {
+        let dir = scratch();
+        let initial = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        let before = initial.replace("one", "first");
+        let first = patch(&dir.0, "0001", initial, &before);
+        let second = patch(&dir.0, "0002", &before, &before.replace("six", "old result"));
+        let head = queue(&[&first, &second]);
+        let resolved = before.replace("six", "resolved");
+        seed(&dir.0, &second, &before, &resolved);
+        let changed = if overlap { before.replace("six", "changed") } else { before.replace("first", "new first") };
+        let mut replacement = patch(&dir.0, "0001", initial, &changed);
+        replacement.pin = NEW.into();
+        let working = queue(&[&replacement, &second]);
+        let mut files = installed(initial);
+        if !overlap {
+            stage_ruled(&dir.0, &files).unwrap();
+            let err = save(&dir.0, &dir.0, NEW, &crate::modules::tests::sample_rules().crates,
+                Queue { working: &working, head: &head }, "0002", None, false, |_| panic!("unexpected replay")).unwrap_err();
+            assert!(err.contains("on an older base: run sync"), "{err}");
+            assert!(!dir.0.join("work/.archive").exists());
+        }
+        let applied = round(&dir.0, &mut files, &working, &head, &Tree::new());
+        assert_eq!(applied.rows[0].state, State::Applied);
+        let archive: Vec<_> = fs::read_dir(dir.0.join("work/.archive")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(archive.len(), 1);
+        assert_eq!(read_text(&archive[0], "tree/dest/src/lib.rs").unwrap(), resolved);
+        let edited = read_text(&dir.0, "work/0002/tree/dest/src/lib.rs").unwrap();
+        if overlap {
+            assert_eq!(applied.rows[1].state, State::Conflict(vec!["src/lib.rs".into()]));
+            assert!(edited.lines().any(|line| line == "<<<<<<< new upstream"));
+            assert!(!applied.patches.contains_key(&second.filename()));
+            assert_eq!(files, installed(&changed));
+        } else {
+            assert_eq!(applied.rows[1].state, State::Refreshed);
+            let expected = changed.replace("six", "resolved");
+            assert_eq!(edited, expected);
+            assert_eq!(files, installed(&expected));
+            let p = Patch::parse(&second.filename(), &applied.patches[&second.filename()]).unwrap();
+            assert_eq!(p.pin, NEW);
+            assert_eq!(p.files["src/lib.rs"].1, sha256_hex(expected.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn a_moved_base_reseeds_the_resolved_work() { moved_base(false); }
+
+    #[test]
+    fn a_reseed_that_overlaps_waits_with_markers() { moved_base(true); }
+
+    #[test]
+    fn stacked_work_directories_are_saved_in_one_run() {
+        let dir = scratch();
+        let first = patch(&dir.0, "0001", "base\n", "first\n");
+        let second = patch(&dir.0, "0002", "first\n", "second\n");
+        let head = queue(&[&first, &second]);
+        seed(&dir.0, &first, "base\n", "resolved 1\n");
+        seed(&dir.0, &second, "resolved 1\n", "resolved 2\n");
+        let mut files = installed("base\n");
+        let applied = round(&dir.0, &mut files, &head, &head, &Tree::new());
+        assert_eq!(applied.rows.iter().map(|r| &r.state).collect::<Vec<_>>(), [&State::Refreshed, &State::Refreshed]);
+        assert_eq!(applied.patches.len(), 2);
+        assert_eq!(files, installed("resolved 2\n"));
+        assert!(!dir.0.join("work/.archive").exists());
+    }
+
+    #[test]
+    fn a_work_directory_wins_over_its_patch_file() {
+        let dir = scratch();
+        let old = patch(&dir.0, "0001", "base\n", "repeated\n");
+        let head = queue(&[&old]);
+        seed(&dir.0, &old, "base\n", "repeated\nrepeated\n");
+        let mut files = installed("base\n");
+        let applied = round(&dir.0, &mut files, &head, &head, &Tree::new());
+        assert_eq!(applied.rows[0].state, State::Refreshed);
+        assert_eq!(applied.rows[0].same_change, Some(false));
+        assert_eq!(files, installed("repeated\nrepeated\n"));
+        let evidence = read_text(&dir.0, "work/0001/lines.txt").unwrap();
+        assert!(evidence.contains("only saved: +1 -0\n+repeated\n"), "{evidence}");
+    }
+
+    #[test]
+    fn a_new_patch_needs_no_explicit_save() {
+        let dir = scratch();
+        let table = crate::modules::tests::sample_rules();
+        let empty = Tree::new();
+        let mut files = installed("start\n");
+        stage_ruled(&dir.0, &files).unwrap();
+        let create = |why| new(&dir.0, NEW, &table.crates, Queue { working: &empty, head: &empty },
+            New { number: "0003", name: "hook", files: vec!["dest/src/lib.rs".into()], why,
+                guard: Some("b".into()), upstreamable: Some("yes: c".into()) }, |_| panic!("unexpected replay"));
+        assert!(create(None).unwrap_err().contains("supply --why"));
+        create(Some("a".into())).unwrap();
+        fs::write(dir.0.join("work/0003/tree/dest/src/lib.rs"), b"hook\n").unwrap();
+        let applied = round(&dir.0, &mut files, &empty, &empty, &empty);
+        let file = "0003-hook.patch";
+        let p = Patch::parse(file, &applied.patches[file]).unwrap();
+        assert_eq!((p.why.as_str(), p.guard.as_str(), p.upstreamable.as_str()), ("a", "b", "yes: c"));
+        assert_eq!(applied.rows[0].same_change, Some(false));
+        assert_eq!(files, installed("hook\n"));
+    }
+
+    #[test]
+    fn an_edited_header_is_not_the_same_change() {
+        let dir = scratch();
+        let old = patch(&dir.0, "0001", "old\n", "new\n");
+        let head = queue(&[&old]);
+        seed(&dir.0, &old, "context\nold\n", "context\nnew\n");
+        let base = installed("context\nold\n");
+        assert_eq!(round(&dir.0, &mut base.clone(), &head, &head, &Tree::new()).rows[0].same_change, Some(true));
+        let path = dir.0.join("work/0001/header");
+        let header = fs::read_to_string(&path).unwrap().replace("Why: fixture", "Why: edited");
+        fs::write(&path, header).unwrap();
+        assert_eq!(round(&dir.0, &mut base.clone(), &head, &head, &Tree::new()).rows[0].same_change, Some(false));
+        let lines = read_text(&dir.0, "work/0001/lines.txt").unwrap();
+        assert!(lines.contains("only HEAD: Why: fixture\nonly saved: Why: edited"), "{lines}");
+    }
+
+    #[test]
+    fn save_seeds_markers_and_refuses_them() {
+        let dir = scratch();
+        let table = crate::modules::tests::sample_rules();
+        let old = patch(&dir.0, "0001", "old\n", "patched\n");
+        let head = queue(&[&old]);
+        let mut base = installed("upstream\n");
+        base.insert("dest/src/extra.rs".into(), b"before extra\n".to_vec());
+        let original = installed("patched\n");
+        stage_ruled(&dir.0, &base).unwrap();
+        let conflict = State::Conflict(vec!["src/lib.rs".into()]);
+        assert_eq!(round(&dir.0, &mut base.clone(), &head, &head, &original).rows[0].state, conflict);
+        let file = dir.0.join("work/0001/tree/dest/src/lib.rs");
+        let markers = fs::read_to_string(&file).unwrap();
+        assert!(markers.contains("<<<<<<< new upstream\n"));
+        fs::write(&file, "partial\n>>>>>>> installed patch\n").unwrap();
+        assert_eq!(round(&dir.0, &mut base.clone(), &head, &head, &original).rows[0].state, conflict);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "partial\n>>>>>>> installed patch\n");
+        let dest = dir.0.join("install");
+        let save = |flag| save(&dir.0, &dest, NEW, &table.crates, Queue { working: &head, head: &head },
+            "0001", None, flag, |_| panic!("unexpected replay"));
+        assert!(save(false).unwrap_err().contains("markers"));
+        fs::write(&file, "resolved\n=======\n").unwrap();
+        let mut files = base.clone();
+        let fixed = round(&dir.0, &mut files, &head, &head, &original);
+        let p = Patch::parse(&old.filename(), &fixed.patches[&old.filename()]).unwrap();
+        let mut expected = old.clone();
+        expected.pin = NEW.into();
+        assert_eq!(p.header(), expected.header());
+        assert_eq!(files["dest/src/lib.rs"], b"resolved\n=======\n");
+        save(false).unwrap();
+        assert_eq!(round(&dir.0, &mut base.clone(), &load(&dest).unwrap(), &head, &original).rows[0].state, State::Applied);
+        files::write(&dir.0.join("work/0001/tree"), "dest/src/extra.rs", b"extra\n").unwrap();
+        assert!(save(false).unwrap_err().contains("--files-changed"));
+        save(true).unwrap();
+        let mut expanded = base;
+        let applied = round(&dir.0, &mut expanded, &load(&dest).unwrap(), &head, &original);
+        assert_eq!(expanded["dest/src/extra.rs"], b"extra\n");
+        assert_eq!(applied.rows[0].same_change, Some(false));
+        assert!(read_text(&dir.0, "work/0001/lines.txt").unwrap().contains("Files: only saved"));
     }
 }
 

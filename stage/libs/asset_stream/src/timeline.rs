@@ -128,6 +128,9 @@ pub enum Origin {
     /// A segment index under `store`, reached from `root` (absent while the
     /// timeline has no segment yet).
     Indexed { store: PathBuf, root: Option<PageRef> },
+    /// One fragmented MP4 that may still grow. Only bytes below its durable
+    /// end belong to this snapshot.
+    Fragmented { path: PathBuf, bytes: u64 },
 }
 
 /// The container a single file is, since a cache object's name says nothing.
@@ -210,6 +213,11 @@ impl TimelineSnapshot {
                 return Err(SnapshotError::RootMismatch);
             }
         }
+        if let Origin::Fragmented { bytes, .. } = &self.origin {
+            if *bytes == 0 || self.retained_start != 0 {
+                return Err(SnapshotError::BadRange);
+            }
+        }
         if let MediaIdentity::Completed { .. } = self.media {
             if self.state != TimelineState::Complete {
                 return Err(SnapshotError::CompletedMustBeFinal);
@@ -232,6 +240,12 @@ impl TimelineSnapshot {
         }
         let same_origin = match (&self.origin, &next.origin) {
             (Origin::Indexed { store: a, .. }, Origin::Indexed { store: b, .. }) => a == b,
+            (Origin::Fragmented { path, bytes }, Origin::Fragmented { path: next_path, bytes: next_bytes }) if path == next_path => {
+                if next_bytes < bytes {
+                    return Err(SnapshotError::Regressed("durable bytes"));
+                }
+                true
+            }
             _ => false,
         };
         if !same_origin {
@@ -250,6 +264,40 @@ impl TimelineSnapshot {
             return Err(SnapshotError::Regressed("retained start"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::TimelineId;
+    use makepad_asset_data::AssetId;
+
+    #[test]
+    fn snapshots_of_a_fragmented_file_succeed_each_other() {
+        let origin = |path: &str, bytes| Origin::Fragmented { path: path.into(), bytes };
+        let first = TimelineSnapshot {
+            media: MediaIdentity::Growing { asset: AssetId::from_bytes([1; 16]), incarnation: 1, timeline: TimelineId(1) },
+            publication: PublicationSeq(1),
+            time_base: TimeBase::sample_rate(48_000),
+            retained_start: 0,
+            committed_end: 4800,
+            audio: Some(AudioCaps { sample_rate: 48_000, source_channels: 2 }),
+            video: None,
+            origin: origin("recording.mp4", 20_000),
+            state: TimelineState::Recording,
+        };
+        let mut next = TimelineSnapshot { publication: PublicationSeq(2), committed_end: 9600, origin: origin("recording.mp4", 40_000), ..first.clone() };
+        assert_eq!(first.check_successor(&next), Ok(()));
+        next.origin = origin("recording.mp4", 19_999);
+        assert_eq!(first.check_successor(&next), Err(SnapshotError::Regressed("durable bytes")));
+        next.origin = origin("another.mp4", 40_000);
+        assert_eq!(first.check_successor(&next), Err(SnapshotError::OriginChanged));
+        next.origin = origin("recording.mp4", 0);
+        assert_eq!(next.validate(), Err(SnapshotError::BadRange));
+        next.origin = first.origin.clone();
+        next.retained_start = 1;
+        assert_eq!(next.validate(), Err(SnapshotError::BadRange));
     }
 }
 

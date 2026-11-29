@@ -13,9 +13,13 @@ name = "makepad_stage_asset_stream"
 # the audio media helpers. Without it the crate is pure contracts: identity,
 # timelines, the index, payloads, the page window, transport.
 default = ["reader"]
-reader = ["dep:makepad-platform", "dep:makepad-stage-audio-media"]
+reader = ["dep:makepad-platform", "dep:makepad-stage-audio-media", "dep:makepad-mp4-index"]
 
 [dependencies]
 makepad-asset-data = { path = "../../../../apps/engine/asset/data" }
 makepad-platform = { path = "../../../../../platform", optional = true }
 makepad-stage-audio-media = { path = "../../../engine/audio_media", optional = true }
+makepad-mp4-index = { path = "../../../../../libs/mp4_index", optional = true }
+
+[dev-dependencies]
+makepad-mp4-write = { path = "../../../../../libs/mp4_write" }

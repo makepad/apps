@@ -1,4 +1,4 @@
-use crate::strip::{apply, qualify, Scan, Source};
+use crate::strip::{apply, qualify, Item, Scan, Source};
 use crate::modules::{collect, drop_module, inspect_graph, module_paths, Graph};
 use crate::table::{at_least, CrateSpec, Outcome, Table, Tree};
 use crate::SyncError;
@@ -13,6 +13,7 @@ pub struct Skip {
     pub item: String,
     pub kind: String,
     pub reason: String,
+    pub platform: Option<(String, Option<String>)>,
     pub line: usize,
 }
 
@@ -30,9 +31,49 @@ pub fn parse_skips(input: &str) -> Result<Vec<Skip>, String> {
         if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module" | "feature")
             || !seen.insert((krate, item)) { return Err(format!("skip.txt:{}: unknown kind or duplicate item", i + 1)); }
         let reason = std::iter::once(first).chain(words).collect::<Vec<_>>().join(" ");
-        skips.push(Skip { krate: krate.into(), item: item.into(), kind: kind.into(), reason, line: i + 1 });
+        let platform = if kind == "platform" {
+            let invalid = || format!("skip.txt:{}: expected platform <linux|macos|windows> [x64|arm64]:", i + 1);
+            let (target, _) = reason.split_once(':').ok_or_else(invalid)?;
+            let mut words = target.split_whitespace();
+            let os = words.next().filter(|os| matches!(*os, "linux" | "macos" | "windows")).ok_or_else(invalid)?;
+            let arch = match (words.next(), words.next()) {
+                (None, None) => None,
+                (Some("x64"), None) => Some("x86_64".into()),
+                (Some("arm64"), None) => Some("aarch64".into()),
+                _ => return Err(invalid()),
+            };
+            Some((os.into(), arch))
+        } else { None };
+        skips.push(Skip { krate: krate.into(), item: item.into(), kind: kind.into(), reason, platform, line: i + 1 });
     }
     Ok(skips)
+}
+
+fn platform_gate(s: &Source<'_>, item: &Item, os: &str, arch: Option<&str>) -> Result<(usize, String), String> {
+    let mut i = s.toks.partition_point(|t| (t.lo as usize) < item.span.start);
+    while i < item.keyword {
+        if s.kind(i) == relax_lex::lexer::T::Pound && s.kind(i + 1) == relax_lex::lexer::T::OpenBracket {
+            let next = s.after(i + 1);
+            if next == i + 4 && s.text(i + 2).trim_start_matches("r#") == "test" {
+                let at = s.toks[i].lo as usize;
+                let line_start = s.lines()[s.line(i) - 1] as usize;
+                let prefix = &s.src[line_start..at];
+                let indent = &prefix[..prefix.len() - prefix.trim_start_matches([' ', '\t']).len()];
+                let newline = if s.src[at..].split_once('\n').is_some_and(|(line, _)| line.ends_with('\r')) { "\r\n" } else { "\n" };
+                let predicate = match arch {
+                    Some(arch) => format!("all(target_os = {os:?}, target_arch = {arch:?})"),
+                    None => format!("target_os = {os:?}"),
+                };
+                let mut gate = format!("#[cfg(not({predicate}))]{newline}{indent}");
+                if prefix != indent { gate = format!("{newline}{indent}{gate}"); }
+                return Ok((at, gate));
+            }
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    Err(s.error(item.keyword, "S4: missing outer #[test] attribute"))
 }
 
 #[derive(Default)]
@@ -257,7 +298,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 errors.push(format!("skip.txt:{}: stale module {}: expected exactly 1, found 0", skip.line, skip.item));
             }
         }
-        named.insert(skip.item.as_str(), (format!("skip.txt:{} ({})", skip.line, skip.kind), skip.kind.as_str(), 0));
+        named.insert(skip.item.as_str(), (format!("skip.txt:{} ({})", skip.line, skip.kind), skip.kind.as_str(), skip.platform.as_ref(), 0));
     }
     for key in &whole {
         if !summary.whole_modules.contains_key(key) {
@@ -268,7 +309,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     if !errors.is_empty() { return Err(errors.join("\n")); }
     let rules: Vec<_> = table.removals.iter().filter(|r| r.upstream == *krate).collect();
     for rule in &rules {
-        if named.insert(&rule.item, (rule.reason.clone(), "remove", 0)).is_some() {
+        if named.insert(&rule.item, (rule.reason.clone(), "remove", None, 0)).is_some() {
             return Err(format!("duplicate named removal {}", rule.item));
         }
     }
@@ -280,6 +321,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     let mut individual = BTreeMap::new();
     let mut s1_files = BTreeSet::new();
     let mut skips_applied = outcome("S4");
+    let mut gates = BTreeMap::<&str, Vec<(usize, String)>>::new();
     for (&path, file) in &mut files {
         for item in &file.scan.items {
             let hits = &file.scan.denied[item.hits.clone()];
@@ -300,7 +342,8 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 if ancestors(&key).skip(1).any(|a| whole.contains(a)) {
                     // Per-function skip entries count their upstream match
                     // even when the enclosing module already supplies the cut.
-                    if let Some((label, kind, count)) = named.get_mut(key.as_str()) {
+                    if let Some((label, kind, platform, count)) = named.get_mut(key.as_str()) {
+                        if platform.is_some() { return Err(format!("{label}: cannot gate {key} in a removed module")); }
                         if item.test && !matches!(*kind, "module" | "remove") {
                             *count += 1;
                             summary.skips.push(format!("{label} {key}"));
@@ -314,7 +357,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 let automatic = whole_module || by_token || item.ignored;
                 let mut cut = automatic;
                 let mut named_caller = false;
-                if let Some((label, kind, count)) = named.get_mut(key.as_str()) {
+                if let Some((label, kind, platform, count)) = named.get_mut(key.as_str()) {
                     let matches = match *kind {
                         "module" => whole_module,
                         "remove" if item.module => {
@@ -328,12 +371,23 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                             return Err(format!("{label}: cannot remove {key} independently in shared file {path} ({:?})", file.modules));
                         }
                         *count += 1;
-                        cut = true;
+                        if let Some((os, arch)) = platform {
+                            if automatic { return Err(format!("{label}: S1 already removes {key}")); }
+                            gates.entry(path).or_default().push(platform_gate(&file.source, item, os, arch.as_deref())?);
+                        } else {
+                            cut = true;
+                        }
                         if *kind == "remove" {
                             named_caller = true;
                             summary.named_removals.push(format!("{key}: {label}"));
                         } else if *kind != "module" {
                             summary.skips.push(format!("{label} {key}"));
+                            if !automatic {
+                                skips_applied.count += 1;
+                                if skips_applied.files.last().map(String::as_str) != Some(path) {
+                                    skips_applied.files.push(path.into());
+                                }
+                            }
                         }
                     }
                 }
@@ -342,11 +396,6 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                     if !named_caller { removed.insert(key); }
                     if automatic || named_caller {
                         s1_files.insert(path);
-                    } else {
-                        skips_applied.count += 1;
-                        if skips_applied.files.last().map(String::as_str) != Some(path) {
-                            skips_applied.files.push(path.into());
-                        }
                     }
                 }
                 if by_token && item.test {
@@ -361,7 +410,7 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         }
         outer_ranges(&mut file.cuts)?;
     }
-    for (item, (label, _, n)) in named {
+    for (item, (label, _, _, n)) in named {
         if n != 1 { return Err(format!("{label}: {item}: expected exactly 1, found {n}")); }
     }
     // A named chain must end at a real removal. Two stale entries cannot
@@ -403,6 +452,12 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     let mut candidates = BTreeSet::new();
     for (&path, file) in &files {
         let deleted = graph.deleted.contains(path);
+        let inserts = gates.get(path).map_or(&[][..], Vec::as_slice);
+        for (at, _) in inserts {
+            if deleted || contains(&file.cuts, *at) {
+                return Err(format!("S4: cannot gate a removed test in {path} at byte {at}"));
+            }
+        }
         let module = &file.modules[0];
         let s = &file.source;
         for item in file.scan.items.iter().filter(|i| i.test) {
@@ -450,8 +505,8 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 }
             }
         }
-        if !file.cuts.is_empty() {
-            result.replacements.insert(path.into(), apply(s.src.as_bytes(), &file.cuts));
+        if !file.cuts.is_empty() || !inserts.is_empty() {
+            result.replacements.insert(path.into(), apply(s.src.as_bytes(), &file.cuts, inserts));
         }
     }
     if !errors.is_empty() {

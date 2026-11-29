@@ -257,9 +257,18 @@ Before a sync lands, its suites run once per platform under the JIT (`devhub tes
 batch is the five upstream suites (`makepad-csg-brep`, `makepad-csg-brep-record`,
 `makepad-csg-brep-convert`, `makepad-csg-brep-ops`, `makepad-csg-brep-step`),
 `makepad-csg-brep-model` (lib and corpus) and `fab-model`. A red test is rerun with
-`--native "platform spread baseline"` only to tell a JIT miss from a platform difference. A
-test red on one platform only goes on `sync/skip.txt` as `platform` with the platform if it is
-an upstream test; if it is ours, it is rewritten to the rule above.
+`--native "platform spread baseline"` only to tell a JIT miss from a platform difference.
+A test red on one platform only, and red there natively too, is a platform difference.
+
+- **An upstream test** goes on `sync/skip.txt` as `platform`, naming the operating system and,
+  when only one was measured, the architecture. S4 gates it off that platform with a `cfg` and
+  leaves it whole on the others; it is never removed for a platform's sake. The entry gives the
+  measured values and what the platform loses.
+- If the gated test also holds checks that pass on that platform and nothing else there covers
+  them, a test of ours in `fab/brep/model` asserts them on every platform, to the rule above.
+  Upstream's test file is not patched for it.
+- **A test of ours** is rewritten to the rule above.
+- A platform nobody measured is not named: the test runs there and reports.
 
 ## Rule table
 
@@ -278,7 +287,7 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 | O1 | Remove reviewed items and import names left unused by earlier removals. | 56 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
 | S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
 | S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
-| S4 | Remove tests named in the skip list for a reviewed runtime, platform, test failure or default-off feature. | Each entry matches once |
+| S4 | Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform. | Each entry matches once |
 | D3 | Replace literal text in `solidcore/crates/solidcore-record/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``([`native`])`` → ``(`native`)`` |
 | M1 | Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings. | One manifest per crate, 9 dependency mappings |
 | F1 | Check the crate-level prohibition on unsafe code. | Exactly one per library |

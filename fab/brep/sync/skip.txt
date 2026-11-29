@@ -1,5 +1,6 @@
 # <upstream crate name> <module path>::<test fn> <slow|rustc|platform|relax-bug|feature> <reason>
 # Give the time and profile for slow, the failing shim/patch for rustc, the platform for platform, and the pin for relax-bug.
+# For platform, start the reason with "<linux|macos|windows> [x64|arm64]:"; the test is gated off that platform, not removed.
 # Start a feature reason with the required, default-off Cargo feature name.
 # <upstream crate name> <module path> module <direct use or shared helper, source line and denied token>
 solidcore boolean::topology_intersector::curved_strip::tests module curved_strip_join (line 1930) loads both B-rep fixtures with include_bytes! and CARGO_MANIFEST_DIR (lines 1952–1957).
@@ -20,3 +21,4 @@ solidcore-record profile::line_family::tests module use serde_json::json (line 3
 solidcore-ops test_corpus module entry reads the upstream kernel_cases corpus with std::fs and serde_json (lines 27–34), and operand reads its compressed records with flate2 (lines 39–49).
 solidcore-ops blend::overflow_contract_tests module entry decodes the upstream fillet fixture with serde_json and std::fs::read_to_string (lines 31–34).
 solidcore-ops split::tests module corpus_tool and its coordinate readers take serde_json::Value from the upstream rig (lines 73–75).
+solidcore blend::fillet_section::section::tests::equal_area_thumbweights_are_the_fork_s platform windows x64: at n 2, alpha pi/2 it gives -0.5252124045875599 where the fork's bits are -0.52521240458755813 (16 ulps), the same under the JIT and natively; the test pins float bits from one machine's sin and cos (SYNC.md, Platforms); Windows loses its refusals and values, which `equal_area_thumbweights_hold_on_every_platform` asserts.

@@ -593,6 +593,45 @@ fn upstream_fixes_at_the_pin() {
     assert!(new_kernel(Modelling::Exact).fixes.flags().all(|(_, enabled)| enabled));
 }
 
+/// The platform entry for `blend::fillet_section::section::tests::equal_area_thumbweights_are_the_fork_s`
+/// in `sync/skip.txt` gates the fork's bit comparison on Windows x64. Its values and refusals hold here.
+#[test]
+fn equal_area_thumbweights_hold_on_every_platform() {
+    use core::f64::consts::{FRAC_PI_2, PI};
+    use makepad_csg_brep::blend::fillet_section::section::{GnSectionFsg, GN_DEFAULT_THUMBWEIGHT};
+
+    let angles = [0.05, 0.3, 1.0, FRAC_PI_2, 2.0, 2.5, 3.0, 3.1];
+    let fork: [[f64; 8]; 3] = [
+        [-40.158432198687606, -5.9593132523273784, -1.2200674332497643, -0.52521240458755813,
+         -0.29072725674815347, -0.1505880430432826, -0.097163726970223796, -0.094769962349426001],
+        [-41.536688806991449, -6.1966199386802323, -1.299175030152564, -0.58094928730219575,
+         -0.3385247245324452, -0.19361792885821072, -0.13837023281846145, -0.13589468192029808],
+        [-42.664956195284432, -6.3873279899518245, -1.3609708400917411, -0.62397886337619157,
+         -0.37522338561877655, -0.22652960634299257, -0.16983693311526854, -0.16729661577416338],
+    ];
+    for (order, row) in (2..=4).zip(fork) {
+        for (alpha, want) in angles.into_iter().zip(row) {
+            let got = GnSectionFsg::equal_area_thumbweight(order, alpha).unwrap();
+            assert!((got - want).abs() <= 1e-12 * want.abs(),
+                "order {order}, alpha {alpha}: got {got}, expected {want} within 1e-12 relative for the root solve under a last-bit difference in the host's sin and cos; measured 3.4e-15 on Windows x64");
+        }
+    }
+    for order in [1, 5] {
+        for alpha in angles {
+            assert!(GnSectionFsg::equal_area_thumbweight(order, alpha).is_err(), "accepted order {order}, alpha {alpha}");
+        }
+    }
+    for alpha in [0.0, PI] {
+        assert!(GnSectionFsg::equal_area_thumbweight(2, alpha).is_err(), "accepted wedge angle {alpha}");
+    }
+    let k = new_kernel(Modelling::Exact);
+    assert_eq!(GnSectionFsg::new(2, 0.3).thumbweight_at(&k, 0.7).unwrap(), 0.3, "given thumbweight");
+    let equal_area = GnSectionFsg::new(2, GN_DEFAULT_THUMBWEIGHT);
+    for cos_radii in [1.0, -1.0] {
+        assert!(equal_area.thumbweight_at(&k, cos_radii).is_err(), "accepted cos_radii {cos_radii}");
+    }
+}
+
 /// How far a point is from a mesh's surface.
 fn nearest(m: &makepad_csg_mesh::mesh::TriMesh, p: makepad_csg_math::Vec3d) -> f64 {
     m.triangles.iter().map(|t| {

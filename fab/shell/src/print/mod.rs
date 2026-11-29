@@ -1756,11 +1756,16 @@ impl PrintState {
         // The slider is the person's: a live preview never pulls it down (a partial one has few
         // layers yet). Only a slider at the top of the stack (or none yet) follows a taller part up.
         let old_top = self.preview.as_ref().map(|p| p.max_layer());
+        // While the planner's preview grows, the view rests at its end ([`Self::grow_preview`]): a
+        // tile's own total (none: tiles carry no times) would put the playhead inside it, which
+        // reads as the person playing it back ([`Self::played_growing`]), and the whole preview
+        // would then keep that early layer ([`Self::time_preview`]).
+        let rest = self.growing.as_ref().map_or(preview.total, |g| g.total.max(preview.total));
         for play in self.slice_views() {
             if old_top.is_none_or(|t| play.layer_hi >= t) && preview.max_layer() > play.layer_hi {
                 play.layer_hi = preview.max_layer();
             }
-            play.time = preview.total;
+            play.time = rest;
             play.playing = false;
         }
         self.focus_layer = Some(self.play.layer_hi);
@@ -2708,6 +2713,30 @@ mod tests {
         assert_eq!((s.play.layer_hi, s.focus_layer), (80, Some(80)), "a seek in the slice's time leaves the resin layer");
         assert!(apply(&mut s, &PrintAction::SetTopLayer(500)));
         assert_eq!(s.play.layer_hi, 159, "at most the stack's top layer");
+    }
+
+    /// A tile that arrives while the planner's preview grows leaves the view at rest on the whole
+    /// print: it neither plays the growing preview back nor keeps an early layer once timed.
+    #[test]
+    fn a_tile_while_the_preview_grows_keeps_the_whole_print_shown() {
+        let with = |total: f64, grown: Option<f64>| {
+            let mut pv = follow::tests::preview_of(60);
+            let m = Arc::get_mut(&mut pv).unwrap();
+            m.total = total;
+            m.grown = grown;
+            pv
+        };
+        let mut s = PrintState::default();
+        s.play.active = true;
+        // Live tiles carry no times.
+        s.stream_preview(with(0.0, None));
+        s.grow_preview(with(1609.0, Some(200.0)));
+        s.stream_preview(with(0.0, None));
+        assert!(s.played_growing().is_none(), "a tile must not read as the person playing the growing preview back");
+        s.time_preview(with(1609.0, None));
+        let shown = s.showing().cloned().expect("the timed preview shows");
+        assert_eq!(shown.total, 1609.0, "the timed preview is the one shown");
+        assert_eq!(timeline::shown_top_layer(&s, &shown), shown.max_layer(), "a fresh slice shows the whole print");
     }
 
     #[test]

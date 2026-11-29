@@ -642,7 +642,7 @@ fn a_sweep_runs_through_its_points_at_their_sizes() {
             ];
             for (name, path, scale) in paths {
                 let chord = 0.01;
-                let mut b = compare_builds(name, chord, [false; 5], |k| ops::sweep(k, &round, &path, &scale))?;
+                let mut b = compare_builds(name, chord, [false; 4], |k| ops::sweep(k, &round, &path, &scale))?;
                 let k = new_kernel(Modelling::Exact);
                 let measured = query::measure(&k, &mut b)?;
                 let t = tessellate(&k, &mut b, &TessOptions { chord, ..TessOptions::default() })?;
@@ -658,7 +658,7 @@ fn a_sweep_runs_through_its_points_at_their_sizes() {
                 }
             }
             let mut k = new_kernel(Modelling::Exact);
-            let mut cone = compare_builds("two-point taper", 0.01, [false; 5], |k| {
+            let mut cone = compare_builds("two-point taper", 0.01, [false; 4], |k| {
                 ops::sweep(k, &round, &[[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]], &[1.0, 0.5])
             })?;
             let frustum = std::f64::consts::PI * 20.0 / 3.0 * (r * r + r * r * 0.5 + r * r * 0.25);
@@ -892,21 +892,18 @@ fn exact_work(name: &str, k: &Kernel) {
     let counts = makepad_csg_brep::makepad_fast::hits(k);
     let trims = k.work_counters.trim_deviation_bounds();
     eprintln!("{name} Exact: {counts:?}, trim bounds {trims}");
-    assert_eq!(counts, [0; 5], "{name} engaged: Exact skipped a proof");
+    assert_eq!(counts, [0; 4], "{name} engaged: Exact skipped a proof");
     assert!(trims > 0, "{name} engaged: Exact must run the trim bound");
 }
 
 fn built_direct(
     name: &str, mode: Modelling,
     build: &impl Fn(&mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError>,
-) -> Result<(Body, [u64; 5]), BrepError> {
+) -> Result<(Body, [u64; 4]), BrepError> {
     use makepad_csg_brep::makepad_fast::hits;
     let start = std::time::Instant::now();
     let mut k = new_kernel(mode);
-    let body = match mode {
-        Modelling::Fast => k.with_sampled_trim_raise(build),
-        Modelling::Exact => build(&mut k),
-    }.map_err(|e| BrepError::Kernel(format!("{name} {mode:?} direct build: {e}")))?;
+    let body = build(&mut k).map_err(|e| BrepError::Kernel(format!("{name} {mode:?} direct build: {e}")))?;
     let counts = hits(&k);
     let leaves = k.work_counters.line_leaves_finished();
     let trims = k.work_counters.trim_deviation_bounds();
@@ -921,7 +918,7 @@ fn built_direct(
 }
 
 fn compare_builds(
-    name: &str, chord: f64, gates: [bool; 5],
+    name: &str, chord: f64, gates: [bool; 4],
     build: impl Fn(&mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError>,
 ) -> Result<Body, BrepError> {
     let start = std::time::Instant::now();
@@ -932,7 +929,7 @@ fn compare_builds(
 }
 
 fn compare_fast(
-    name: &str, chord: f64, gates: [bool; 5], exact: &Body,
+    name: &str, chord: f64, gates: [bool; 4], exact: &Body,
     build: impl Fn(&mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError>,
 ) -> Result<(), BrepError> {
     let fast = fast_with_gates(name, gates, &build)?;
@@ -941,17 +938,17 @@ fn compare_fast(
 }
 
 fn fast_with_gates(
-    name: &str, gates: [bool; 5], build: &impl Fn(&mut Kernel) -> Result<Body, BrepError>,
+    name: &str, gates: [bool; 4], build: &impl Fn(&mut Kernel) -> Result<Body, BrepError>,
 ) -> Result<Body, BrepError> {
     let (fast, counts) = built_direct(name, Modelling::Fast, build)?;
-    for ((gate, count), expected) in ["S1", "S2", "S3", "S5", "S4 trim raise"].into_iter().zip(counts).zip(gates) {
+    for ((gate, count), expected) in ["S1", "S2", "S3", "S5"].into_iter().zip(counts).zip(gates) {
         if expected { assert!(count > 0, "{name} engaged: {gate} must fire"); }
     }
     Ok(fast)
 }
 
 fn compare_bench_part(
-    name: &str, gates: [bool; 5], build: impl Fn(&mut Kernel) -> Result<Body, BrepError>,
+    name: &str, gates: [bool; 4], build: impl Fn(&mut Kernel) -> Result<Body, BrepError>,
 ) -> Result<Body, BrepError> {
     let start = std::time::Instant::now();
     let (exact, _) = built_direct(name, Modelling::Exact, &build)?;
@@ -1058,9 +1055,9 @@ fn housing_via_worker(direct_exact: &Body) -> Result<(), BrepError> {
 }
 
 /// Fast inputs feed a final step with proofs on. Compare it to the same all-Exact body
-/// used for the full Fast build, outside the Fast sampled-trim seam.
+/// used for the full Fast build.
 fn compare_final_step<I>(
-    name: &str, gates: [bool; 5],
+    name: &str, gates: [bool; 4],
     inputs: impl Fn(&mut Kernel) -> Result<I, BrepError>,
     last: impl Fn(&mut Kernel, I) -> Result<Body, BrepError>,
 ) -> Result<Body, BrepError> {
@@ -1071,13 +1068,13 @@ fn compare_final_step<I>(
     let start = std::time::Instant::now();
     let mixed = format!("mixed {name} (a_fast_body_feeds_a_step_with_proofs_on)");
     let mut fast = new_kernel(Modelling::Fast);
-    let bodies = fast.with_sampled_trim_raise(inputs)?;
+    let bodies = inputs(&mut fast)?;
     let input_hits = makepad_csg_brep::makepad_fast::hits(&fast);
     let mut proof = new_kernel(Modelling::Exact);
     let body = last(&mut proof, bodies)?;
     let proof_hits = makepad_csg_brep::makepad_fast::hits(&proof);
     eprintln!("{mixed} Fast inputs {input_hits:?}, proofs-on last {proof_hits:?}");
-    assert_eq!(proof_hits, [0; 5], "{mixed}: the final step ran with proofs on");
+    assert_eq!(proof_hits, [0; 4], "{mixed}: the final step ran with proofs on");
     fast_matches_exact(&mixed, &exact, &body, 0.05)?;
     eprintln!("{mixed} all checks {:.3}s", start.elapsed().as_secs_f64());
     Ok(exact)
@@ -1087,9 +1084,9 @@ fn compare_final_step<I>(
 fn fast_bench_parts_match_exact() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            compare_final_step("four-bore boolean", [false, false, true, false, false],
+            compare_final_step("four-bore boolean", [false, false, true, false],
                 perforated_block_inputs, cut_block)?;
-            let exact = compare_final_step("housing", [true, true, false, false, false],
+            let exact = compare_final_step("housing", [true, true, false, false],
                 housing_inputs, |k, (b, open)| ops::shell(k, &b, HOUSING_WALL, &open))?;
             housing_via_worker(&exact)
         })
@@ -1102,26 +1099,26 @@ fn fast_matches_exact_on_seams_poles_and_trims() {
     use ops::BoolMode::{Difference, Union};
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            compare_bench_part("crossed cylinders", [false, false, true, false, false], |k| {
+            compare_bench_part("crossed cylinders", [false, false, true, false], |k| {
                 let base = ops::make_cylinder(k, 2.0, 6.0)?;
                 let mut tool = ops::make_cylinder(k, 1.5, 6.0)?;
                 ops::place(k, &mut tool, [0.0; 3], [0.0, 0.0, 90.0])?;
                 ops::boolean(k, Difference, base, tool)
             })?;
-            compare_bench_part("sphere pole cut", [false, false, true, false, false], |k| {
+            compare_bench_part("sphere pole cut", [false, false, true, false], |k| {
                 let sphere = ops::make_sphere(k, 2.0)?;
                 let mut tool = ops::make_box(k, [2.0, 2.0, 3.0])?;
                 ops::place(k, &mut tool, [1.0, 0.0, 2.0], [0.0; 3])?;
                 ops::boolean(k, Difference, sphere, tool)
             })?;
-            compare_bench_part("tangent torus cut", [true, false, true, false, false], |k| {
+            compare_bench_part("tangent torus cut", [true, false, true, false], |k| {
                 let torus = ops::make_torus(k, 3.0, 1.0)?;
                 let mut tool = ops::make_box(k, [2.0, 1.0, 4.0])?;
                 // The edge along Z touches the top of the tube.
                 ops::place(k, &mut tool, [2.0, 0.5, 0.0], [0.0; 3])?;
                 ops::boolean(k, Difference, torus, tool)
             })?;
-            compare_bench_part("carried fillet trim", [false, false, false, true, false], |k| {
+            compare_bench_part("carried fillet trim", [false, false, false, true], |k| {
                 let mut rounded = ops::make_box(k, [4.0; 3])?;
                 let edges = query::edges(k, &mut rounded)?.into_iter().map(|e| e.id).collect::<Vec<_>>();
                 ops::fillet(k, &mut rounded, &edges, 0.5)?;
@@ -1152,10 +1149,10 @@ fn fast_gates_fire_and_exact_never_does() {
                 ops::boolean(k, ops::BoolMode::Difference, block, cutter)
             };
             let parts = [
-                ("cylinder seam cut", [true, true, true, false, false], seam),
-                ("closed triangular loft shell", [true, true, false, true, true], closed_triangular_loft_shell),
+                ("cylinder seam cut", [true, true, true, false], seam),
+                ("closed triangular loft shell", [true, true, false, true], closed_triangular_loft_shell),
             ];
-            for gate in 0..5 {
+            for gate in 0..4 {
                 assert!(parts.iter().any(|(_, gates, _)| gates[gate]), "no guard part names gate {gate}");
             }
             for (name, gates, build) in parts {
@@ -1212,10 +1209,8 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             assert_eq!(off_trim, on_trim, "curve memos changed the rounded shell trims");
             exact_work("rounded-box shell", &k);
             let mut fast = new_kernel(Modelling::Fast);
-            let shell = fast.with_sampled_trim_raise(|k| {
-                let (rounded, open) = rounded_box_for_shell(k, false)?;
-                ops::shell(k, &rounded, 2.0, &open)
-            })?;
+            let (rounded, open) = rounded_box_for_shell(&mut fast, false)?;
+            let shell = ops::shell(&mut fast, &rounded, 2.0, &open)?;
             ops::check_valid(&mut new_kernel(Modelling::Exact), &shell, "rounded-box Fast shell").expect("rounded-box Fast shell passes Level 2");
             let counts = |body: &Body| -> Result<_, BrepError> {
                 use makepad_csg_brep::topology::brep::p1;

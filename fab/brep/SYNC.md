@@ -317,7 +317,7 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 | B1 | Check the build script, its inputs and its generated include. | One consumer of `upstream_fixes.rs` and the reviewed script hash `03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949` |
 | D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied |
 | S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 67 configured caller(s) each matched once, zero surviving denied tokens |
-| O1 | Remove reviewed items and import names left unused by earlier removals. | 54 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
+| O1 | Remove reviewed items and import names left unused by earlier removals. | 57 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
 | S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
 | S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
 | S4 | Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform. | Each entry matches once |

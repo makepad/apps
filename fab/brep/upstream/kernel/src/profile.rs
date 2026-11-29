@@ -559,24 +559,11 @@ mod enabled {
 
     #[cfg(test)]
     mod tests {
-        use crate::Kernel;
+        
 
-        fn inner(k: &mut Kernel, fail: bool) -> Result<(), &'static str> {
-            profile_scope!(k, "inner");
-            profile_count!(k, Evaluations, 3);
-            if fail {
-                return Err("an early return closes the scope");
-            }
-            k.memoize_curve_caches = !k.memoize_curve_caches;
-            Ok(())
-        }
+        
 
-        fn outer(k: &mut Kernel) {
-            profile_scope!(k, "outer");
-            let _ = inner(k, false);
-            let _ = inner(k, true);
-            profile_count!(k, Evaluations, 1);
-        }
+        
 
         
 
@@ -585,4 +572,4 @@ mod enabled {
         
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, S4.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, S4, O1.

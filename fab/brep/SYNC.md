@@ -213,6 +213,17 @@ Each one comes back with the sync that un-ignores its upstream test.
   - **Upstream.** Upstream ignores `a_box_with_a_lofted_tunnel_shelled_passes_the_full_check` (`solidcore-ops/src/offset/tests.rs`) "until #17608 is fixed", so the sync drops it. The active tests on the same fixture check counts, one manifold shell, Level 0 validity and outward volume, and they pass.
   - **Before the sync**, the kernel refused both shells.
 
+### For upstream: restarts in `with_face_caches` (measured, not sent)
+
+The port's `with_face_caches` restarts a boolean's solve on each face-cache preparation request. Its comment says it "keeps no record" of a cache an earlier call built, where upstream's C++ does. Measured natively on a rounded shell (a box with every edge filleted, shelled open at the top) after carry 0014:
+- **Invocations.** 112 per build. 28 finish on the first attempt and 84 take 3 to 10. Together they discard 348 attempts.
+- **Discarded time.** The intermediate attempts (every discarded attempt but the first discovery one), net of retained searches, take 10.9% of the build in Exact and 13.7% in Fast.
+- **No exact local fix.**
+  - A kept cache keyed by the B-rep's write stamps would serve none of them: `faces` and `surface_owner_cleared` move between a build and its next request in every case.
+  - Pairing each face's state with its tree would write UV trims that the fast-drop test avoids.
+
+The saving is upstream's to make. The measurements are in the lane's local notes.
+
 ## Rule table
 
 Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules.

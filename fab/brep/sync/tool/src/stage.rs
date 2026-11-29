@@ -1,5 +1,5 @@
 use crate::files::{self, Scratch};
-use crate::table::{at_least, Deny, Table, Tree};
+use crate::table::{at_least, CrateSpec, Deny, Table, Tree};
 use crate::SyncError;
 use std::collections::BTreeSet;
 use std::fs;
@@ -10,7 +10,7 @@ use std::str;
 
 pub struct Upstream {
     repo: Scratch,
-    pins: BTreeSet<String>,
+    old: String,
     pub new: String,
     deny: Deny,
 }
@@ -55,9 +55,9 @@ pub fn open_pack(pack: &Path, scratch: &Path) -> Result<Upstream, SyncError> {
     }
     let bundle = bundle.canonicalize().map_err(|e| files::error(&bundle, e))?;
     let upstream = Upstream { repo: Scratch::new(scratch, "upstream")?,
-        pins: BTreeSet::from([old.0.clone(), new.0.clone()]), new: new.0.clone(), deny: Table::load()?.deny };
+        old: old.0.clone(), new: new.0.clone(), deny: Table::load()?.deny };
     git(&upstream, &["init", "--bare", "--template="], &[])?;
-    let shallow: String = upstream.pins.iter().map(|pin| format!("{pin}\n")).collect();
+    let shallow: String = BTreeSet::from([&upstream.old, &upstream.new]).into_iter().map(|pin| format!("{pin}\n")).collect();
     files::write(&upstream.repo.0, "shallow", shallow.as_bytes())?;
     git_output(Command::new("git").env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "file")
         .arg("-C").arg(&upstream.repo.0).arg("fetch").arg(bundle).arg("refs/pins/*:refs/pins/*"), "fetch")?;
@@ -319,7 +319,27 @@ fn write_raw(pin: &str, tree: &Tree) -> Result<(), SyncError> {
 
 pub fn resolve(upstream: &Upstream, pin: &str) -> Result<String, SyncError> {
     if !full_sha(pin) { return Err("expected a full hexadecimal commit id for --pin".into()); }
-    upstream.pins.get(&pin.to_ascii_lowercase()).cloned().ok_or_else(|| format!("pin {pin} is outside the pack"))
+    [&upstream.old, &upstream.new].into_iter().find(|id| pin.eq_ignore_ascii_case(id)).cloned()
+        .ok_or_else(|| format!("pin {pin} is outside the pack"))
+}
+
+pub fn write_upstream_diffs(upstream: &Upstream, crates: &[CrateSpec], out: &Path) -> Result<(), SyncError> {
+    for spec in crates {
+        let mut diff = Vec::new();
+        if upstream.old != upstream.new {
+            let paths: Vec<_> = spec.copy.iter().map(|p| format!("{}/{p}", spec.upstream)).collect();
+            // A stopped round can reach this before staging. Apply the same copy and
+            // deny checks to both sides, allowing an added or deleted path to be absent.
+            for pin in [&upstream.old, &upstream.new] {
+                let listing = git(upstream, &["ls-tree", "-rz", pin, "--"], &paths)?;
+                inventory(&listing, &paths, &upstream.deny, 0)?;
+            }
+            diff = git(upstream, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+                &upstream.old, &upstream.new, "--"], &paths)?;
+        }
+        files::write(out, &format!("upstream-diff/{}.diff", spec.dest), &diff)?;
+    }
+    Ok(())
 }
 
 pub fn metadata(upstream: &Upstream, resolved: &str) -> Result<(String, String), SyncError> {

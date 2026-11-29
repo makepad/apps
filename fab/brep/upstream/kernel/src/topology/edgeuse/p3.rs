@@ -2148,8 +2148,25 @@ pub(crate) fn trim_raise_distance(
     let raises = tol < 2.0 * upstream;
     // (a file import takes upstream's raise, through [`Kernel::with_sampled_trim_raise`])
     if !raises || !k.caches.prove_lazy_trim_raise {
+        // (makepad patch 0013) A small Fast trim still needs the proved raise.
+        if raises && crate::makepad_fast::shortcuts(k).trim_raise && !sample_trim_raise(k, b.edge(e)?) {
+            return proved_trim_raise_distance(k, b, eu, e, trim, upstream, tol);
+        }
         return Ok(upstream);
     }
+    proved_trim_raise_distance(k, b, eu, e, trim, upstream, tol)
+}
+
+fn sample_trim_raise(k: &Kernel, edge: &crate::topology::Edge) -> bool {
+    use crate::makepad_fast::{skips, trim_spans_floor, Gate};
+    edge.curve.as_ref().is_some_and(|curve| {
+        trim_spans_floor(k, curve, [edge.interval.min(), edge.interval.max()])
+    }) && skips(k, Gate::TrimRaise)
+}
+
+fn proved_trim_raise_distance(
+    k: &Kernel, b: &mut Brep, eu: EdgeuseId, e: EdgeId, trim: &Curve, upstream: f64, tol: f64,
+) -> Result<f64> {
     // (the bounds are as tight as the tolerance the trim is fitted at asks: a tolerance the
     // healer raised to cover a gap leaves them as they are, as it leaves the fit)
     let fit = fit_tolerance(k, b, e)?;
@@ -2266,10 +2283,28 @@ pub(crate) fn trims_before_move(
     edges: &[EdgeId],
 ) -> Result<Option<TrimsBeforeMove>> {
     if !k.caches.prove_lazy_trim_raise || b.validate_only() {
+        // (makepad patch 0013) A move can contain both large and small trims.
+        if !b.validate_only() && crate::makepad_fast::shortcuts(k).trim_raise {
+            return collect_trims_before_move(b, edges, |e| {
+                b.edge(e).is_ok_and(|rec| {
+                    rec.edgeuses.iter().any(|&eu| b.edgeuse(eu).is_ok_and(|u| u.uv_trim_curve.is_some()))
+                        && sample_trim_raise(k, rec)
+                })
+            });
+        }
         return Ok(None);
     }
+    collect_trims_before_move(b, edges, |_| false)
+}
+
+fn collect_trims_before_move(
+    b: &Brep, edges: &[EdgeId], sampled: impl Fn(EdgeId) -> bool,
+) -> Result<Option<TrimsBeforeMove>> {
     let mut out = Vec::new();
     for &e in edges {
+        if sampled(e) {
+            continue;
+        }
         // (the check is not upstream: an edge it cannot copy is not checked, as before it; only
         // unported and cancelled work is passed on)
         match edge_before_move(b, e) {
@@ -5981,4 +6016,4 @@ mod tests {
         assert_eq!(fit_child.to_bits(), fit_exact.to_bits());
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006, patch 0010.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006, patch 0010, patch 0013.

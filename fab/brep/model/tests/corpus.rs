@@ -636,7 +636,7 @@ fn a_sweep_runs_through_its_points_at_their_sizes() {
             ];
             for (name, path, scale) in paths {
                 let chord = 0.01;
-                let mut b = compare_builds(name, chord, [false; 4], |k| ops::sweep(k, &round, &path, &scale))?;
+                let mut b = compare_builds(name, chord, [false; 5], |k| ops::sweep(k, &round, &path, &scale))?;
                 let k = new_kernel(Modelling::Exact);
                 let measured = query::measure(&k, &mut b)?;
                 let t = tessellate(&k, &mut b, &TessOptions { chord, ..TessOptions::default() })?;
@@ -652,7 +652,7 @@ fn a_sweep_runs_through_its_points_at_their_sizes() {
                 }
             }
             let mut k = new_kernel(Modelling::Exact);
-            let mut cone = compare_builds("two-point taper", 0.01, [false; 4], |k| {
+            let mut cone = compare_builds("two-point taper", 0.01, [false; 5], |k| {
                 ops::sweep(k, &round, &[[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]], &[1.0, 0.5])
             })?;
             let frustum = std::f64::consts::PI * 20.0 / 3.0 * (r * r + r * r * 0.5 + r * r * 0.25);
@@ -886,14 +886,14 @@ fn exact_work(name: &str, k: &Kernel) {
     let counts = makepad_csg_brep::makepad_fast::hits(k);
     let trims = k.work_counters.trim_deviation_bounds();
     eprintln!("{name} Exact: {counts:?}, trim bounds {trims}");
-    assert_eq!(counts, [0; 4], "{name} engaged: Exact skipped a proof");
+    assert_eq!(counts, [0; 5], "{name} engaged: Exact skipped a proof");
     assert!(trims > 0, "{name} engaged: Exact must run the trim bound");
 }
 
 fn built_direct(
     name: &str, mode: Modelling,
     build: &impl Fn(&mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError>,
-) -> Result<(Body, [u64; 4]), BrepError> {
+) -> Result<(Body, [u64; 5]), BrepError> {
     use makepad_csg_brep::makepad_fast::hits;
     let start = std::time::Instant::now();
     let mut k = new_kernel(mode);
@@ -915,7 +915,7 @@ fn built_direct(
 }
 
 fn compare_builds(
-    name: &str, chord: f64, gates: [bool; 4],
+    name: &str, chord: f64, gates: [bool; 5],
     build: impl Fn(&mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError>,
 ) -> Result<Body, BrepError> {
     let start = std::time::Instant::now();
@@ -926,28 +926,26 @@ fn compare_builds(
 }
 
 fn compare_fast(
-    name: &str, chord: f64, gates: [bool; 4], exact: &Body,
+    name: &str, chord: f64, gates: [bool; 5], exact: &Body,
     build: impl Fn(&mut makepad_csg_brep::kernel::Kernel) -> Result<Body, BrepError>,
 ) -> Result<(), BrepError> {
     let fast = fast_with_gates(name, gates, &build)?;
-    let (again, _) = built_direct(name, Modelling::Fast, &build)?;
-    assert_eq!(body_digest(&fast)?, body_digest(&again)?, "{name} stability: fresh Fast body digests");
     fast_matches_exact(name, exact, &fast, chord)?;
     Ok(())
 }
 
 fn fast_with_gates(
-    name: &str, gates: [bool; 4], build: &impl Fn(&mut Kernel) -> Result<Body, BrepError>,
+    name: &str, gates: [bool; 5], build: &impl Fn(&mut Kernel) -> Result<Body, BrepError>,
 ) -> Result<Body, BrepError> {
     let (fast, counts) = built_direct(name, Modelling::Fast, build)?;
-    for ((gate, count), expected) in ["S1", "S2", "S3", "S5"].into_iter().zip(counts).zip(gates) {
+    for ((gate, count), expected) in ["S1", "S2", "S3", "S5", "S4 trim raise"].into_iter().zip(counts).zip(gates) {
         if expected { assert!(count > 0, "{name} engaged: {gate} must fire"); }
     }
     Ok(fast)
 }
 
 fn compare_bench_part(
-    name: &str, gates: [bool; 4], build: impl Fn(&mut Kernel) -> Result<Body, BrepError>,
+    name: &str, gates: [bool; 5], build: impl Fn(&mut Kernel) -> Result<Body, BrepError>,
 ) -> Result<Body, BrepError> {
     let start = std::time::Instant::now();
     let (exact, _) = built_direct(name, Modelling::Exact, &build)?;
@@ -1058,7 +1056,7 @@ fn housing_via_worker(direct_exact: &Body) -> Result<(), BrepError> {
 /// Fast inputs feed a final step with proofs on. Compare it to the same all-Exact body
 /// used for the full Fast build, outside the Fast sampled-trim seam.
 fn compare_final_step<I>(
-    name: &str, gates: [bool; 4],
+    name: &str, gates: [bool; 5],
     inputs: impl Fn(&mut Kernel) -> Result<I, BrepError>,
     last: impl Fn(&mut Kernel, I) -> Result<Body, BrepError>,
 ) -> Result<Body, BrepError> {
@@ -1075,7 +1073,7 @@ fn compare_final_step<I>(
     let body = last(&mut proof, bodies)?;
     let proof_hits = makepad_csg_brep::makepad_fast::hits(&proof);
     eprintln!("{mixed} Fast inputs {input_hits:?}, proofs-on last {proof_hits:?}");
-    assert_eq!(proof_hits, [0; 4], "{mixed}: the final step ran with proofs on");
+    assert_eq!(proof_hits, [0; 5], "{mixed}: the final step ran with proofs on");
     fast_matches_exact(&mixed, &exact, &body, 0.05)?;
     eprintln!("{mixed} all checks {:.3}s", start.elapsed().as_secs_f64());
     Ok(exact)
@@ -1085,9 +1083,9 @@ fn compare_final_step<I>(
 fn fast_bench_parts_match_exact() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            compare_final_step("four-bore boolean", [false, false, true, false],
+            compare_final_step("four-bore boolean", [false, false, true, false, false],
                 perforated_block_inputs, cut_block)?;
-            let exact = compare_final_step("housing", [true, true, false, false],
+            let exact = compare_final_step("housing", [true, true, false, false, false],
                 housing_inputs, |k, (b, open)| ops::shell(k, &b, HOUSING_WALL, &open))?;
             housing_via_worker(&exact)
         })
@@ -1100,26 +1098,26 @@ fn fast_matches_exact_on_seams_poles_and_trims() {
     use ops::BoolMode::{Difference, Union};
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            compare_bench_part("crossed cylinders", [false, false, true, false], |k| {
+            compare_bench_part("crossed cylinders", [false, false, true, false, false], |k| {
                 let base = ops::make_cylinder(k, 2.0, 6.0)?;
                 let mut tool = ops::make_cylinder(k, 1.5, 6.0)?;
                 ops::place(k, &mut tool, [0.0; 3], [0.0, 0.0, 90.0])?;
                 ops::boolean(k, Difference, base, tool)
             })?;
-            compare_bench_part("sphere pole cut", [false, false, true, false], |k| {
+            compare_bench_part("sphere pole cut", [false, false, true, false, false], |k| {
                 let sphere = ops::make_sphere(k, 2.0)?;
                 let mut tool = ops::make_box(k, [2.0, 2.0, 3.0])?;
                 ops::place(k, &mut tool, [1.0, 0.0, 2.0], [0.0; 3])?;
                 ops::boolean(k, Difference, sphere, tool)
             })?;
-            compare_bench_part("tangent torus cut", [true, false, true, false], |k| {
+            compare_bench_part("tangent torus cut", [true, false, true, false, false], |k| {
                 let torus = ops::make_torus(k, 3.0, 1.0)?;
                 let mut tool = ops::make_box(k, [2.0, 1.0, 4.0])?;
                 // The edge along Z touches the top of the tube.
                 ops::place(k, &mut tool, [2.0, 0.5, 0.0], [0.0; 3])?;
                 ops::boolean(k, Difference, torus, tool)
             })?;
-            compare_bench_part("carried fillet trim", [false, false, false, true], |k| {
+            compare_bench_part("carried fillet trim", [false, false, false, true, false], |k| {
                 let mut rounded = ops::make_box(k, [4.0; 3])?;
                 let edges = query::edges(k, &mut rounded)?.into_iter().map(|e| e.id).collect::<Vec<_>>();
                 ops::fillet(k, &mut rounded, &edges, 0.5)?;
@@ -1144,12 +1142,25 @@ fn fast_gates_fire_and_exact_never_does() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
             assert_eq!(shortcuts(&Kernel::default()), Shortcuts::EXACT, "a new kernel must default to Exact");
-            compare_builds("cylinder seam cut", 0.05, [true, true, true, false], |k| {
+            let seam: fn(&mut Kernel) -> Result<Body, BrepError> = |k| {
                 let block = ops::make_box(k, [4.0, 2.0, 4.0])?;
                 let cutter = ops::make_cylinder(k, 1.0, 4.0)?;
                 ops::boolean(k, ops::BoolMode::Difference, block, cutter)
-            })?;
-            compare_builds("closed triangular loft shell", 0.05, [true, true, false, true], closed_triangular_loft_shell)?;
+            };
+            let parts = [
+                ("cylinder seam cut", [true, true, true, false, false], seam),
+                ("closed triangular loft shell", [true, true, false, true, true], closed_triangular_loft_shell),
+            ];
+            for gate in 0..5 {
+                assert!(parts.iter().any(|(_, gates, _)| gates[gate]), "no guard part names gate {gate}");
+            }
+            for (name, gates, build) in parts {
+                let (exact, _) = built_direct(name, Modelling::Exact, &build)?;
+                let fast = fast_with_gates(name, gates, &build)?;
+                let (again, _) = built_direct(name, Modelling::Fast, &build)?;
+                assert_eq!(body_digest(&fast)?, body_digest(&again)?, "{name} stability: fresh Fast body digests");
+                fast_matches_exact(name, &exact, &fast, 0.05)?;
+            }
             Ok::<(), BrepError>(())
         })
     }).unwrap();
@@ -1182,7 +1193,7 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             let mut s = ops::shell(&mut k, &b, 2.0, &top)?;
             assert_eq!(off_body, body_digest(&s)?, "curve memos changed the rounded shell body or trims");
             exact_work("rounded-box shell", &k);
-            compare_fast("rounded-box shell", fine.chord, [true, true, false, false], &s, rounded_shell)?;
+            compare_fast("rounded-box shell", fine.chord, [true, true, false, false, false], &s, rounded_shell)?;
             // a box of core a x b x c grown by a ball of r; the inside is the core grown by r - t,
             // up to the rim over the core's top (a x c, t tall)
             let pi = std::f64::consts::PI;
@@ -1213,7 +1224,7 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             // core, 4 mm in from each side and the floor (x 32, y 28, z 12), open under the top face
             let mut thick = ops::shell(&mut k, &r, 4.0, &open)?;
             exact_work("4 mm wall on 3 mm rounds", &k);
-            compare_fast("4 mm wall on 3 mm rounds", fine.chord, [false; 4], &thick, |k| {
+            compare_fast("4 mm wall on 3 mm rounds", fine.chord, [false; 5], &thick, |k| {
                 let (rounded, open) = rounded_box_for_shell(k, true)?;
                 ops::shell(k, &rounded, 4.0, &open)
             })?;
@@ -1396,7 +1407,7 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 assert_eq!(a.names, again.names, "{wall} mm wall face names differ between builds");
                 assert!((a.volume - again.volume).abs() < 1e-9 * a.volume,
                     "{wall} mm wall volumes differ between builds, {} and {}", a.volume, again.volume);
-                compare_fast(&format!("smooth corners {wall} mm wall"), 0.05, [false; 4], &exact, |k| {
+                compare_fast(&format!("smooth corners {wall} mm wall"), 0.05, [false; 5], &exact, |k| {
                     let mut extrusion = ops::extrude(k, &sketch, &frame, [0.0, 1.0, 0.0], 10.0)?;
                     let open = round_and_open(k, &mut extrusion)?;
                     ops::shell(k, &extrusion, wall, &open)
@@ -1441,7 +1452,7 @@ fn a_shell_holds_the_volume_of_its_wall() {
                     Ok((mut s, walls)) => {
                         let ratio = query::measure(&k, &mut s)?.volume / (wall * walls);
                         assert!((0.75..=1.25).contains(&ratio), "{name}: the volume of its wall, not {ratio:.2} times it");
-                        compare_fast(&name, 0.05, [false; 4], &s, |k| Ok(build(k)?.0))?;
+                        compare_fast(&name, 0.05, [false; 5], &s, |k| Ok(build(k)?.0))?;
                     }
                     Err(e) => {
                         let words = e.to_string();

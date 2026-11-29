@@ -1094,6 +1094,42 @@ fn fast_bench_parts_match_exact() {
     handle.join().unwrap().unwrap();
 }
 
+/// The cutter's long edge follows the line whose first crossing the guesses miss near the torus crown.
+#[test]
+fn fast_matches_exact_when_certification_adds_a_torus_crown_crossing() {
+    use makepad_csg_brep::{makepad_fast::hits, math::Vec3};
+
+    let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
+        guard::guarded(stack_size(), &CancelToken::new(), None, || {
+            // p10's 30/5 torus and unit line, rotated from the kernel's +Z axis to Fab's +Y.
+            let origin = Vec3::new(82.388_988_497_226_59, 10.000_04, -82.388_988_497_226_59);
+            let along = Vec3::new(-0.850_300_871_283_819_5, -0.049_801_099_552_871_67, 0.523_935_376_527_776_1);
+            let across = along.cross(Vec3::Y).unitize()?;
+            let down = along.cross(across);
+            // One edge spans t = 99..105, including the crossings at 100.40993 and 103.16392.
+            let center = origin + along * 102.0 + across - down;
+            let build = |mode| -> Result<_, BrepError> {
+                let mut k = new_kernel(mode);
+                let torus = ops::make_torus(&mut k, 30.0, 5.0)?;
+                let mut cutter = ops::make_box(&mut k, [6.0, 2.0, 2.0])?;
+                ops::place_frame(&mut k, &mut cutter, center.to_array(), along.to_array(), across.to_array())?;
+                let roots = k.work_counters.line_roots_added();
+                let skips = hits(&k)[0];
+                let body = ops::boolean(&mut k, ops::BoolMode::Difference, torus, cutter)?;
+                Ok((body, k.work_counters.line_roots_added() - roots, hits(&k)[0] - skips))
+            };
+            let (exact, roots, _) = build(Modelling::Exact)?;
+            assert!(roots > 0, "torus crown: Exact certification must add a crossing during the cut");
+            let (fast, _, skips) = build(Modelling::Fast)?;
+            assert!(skips > 0, "torus crown: Fast must skip line certification during the cut");
+            eprintln!("torus crown boolean: {roots} Exact roots added, {skips} Fast S1 hits");
+            fast_matches_exact("torus crown", &exact, &fast, 0.01)?;
+            Ok::<(), BrepError>(())
+        })
+    }).unwrap();
+    handle.join().unwrap().expect("the torus crown cut must build in both modes and Fast must match Exact");
+}
+
 #[test]
 fn fast_matches_exact_on_seams_poles_and_trims() {
     use ops::BoolMode::{Difference, Union};

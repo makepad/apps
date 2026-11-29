@@ -28,7 +28,7 @@ impl Stop {
 
 impl From<String> for Stop {
     fn from(message: String) -> Self {
-        Self { class: "refusal", who: Who::Lead, message, fix: None }
+        Self { class: "internal", who: Who::Lead, message, fix: None }
     }
 }
 

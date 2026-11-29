@@ -71,7 +71,7 @@ pub fn rederive(installed_pin: &str, requested: &str, manifest: &[u8],
     Ok(())
 }
 
-struct Unit { path: String, directory: bool }
+pub(crate) struct Unit { path: String, directory: bool }
 fn units(crates: &[CrateSpec], metadata: bool) -> Vec<Unit> {
     let mut result = Vec::new();
     for c in crates {
@@ -85,6 +85,18 @@ fn units(crates: &[CrateSpec], metadata: bool) -> Vec<Unit> {
         for name in [MANIFEST, PIN] { result.push(Unit { path: name.into(), directory: false }); }
     }
     result
+}
+
+pub(crate) fn owned(crates: &[CrateSpec]) -> Vec<Unit> {
+    let mut owned = units(crates, true);
+    owned.extend(["sync/rules.toml", "sync/skip.txt", "SYNC.md"].map(|path| Unit { path: path.into(), directory: false }));
+    owned
+}
+
+pub(crate) fn snapshot_units(dest: &Path, units: &[Unit]) -> Result<Tree, String> {
+    let mut tree = Tree::new();
+    for unit in units { collect(dest, unit, &mut tree)?; }
+    Ok(tree)
 }
 
 fn collect(root: &Path, unit: &Unit, output: &mut Tree) -> Result<(), String> {
@@ -103,9 +115,7 @@ fn collect(root: &Path, unit: &Unit, output: &mut Tree) -> Result<(), String> {
 }
 
 pub fn snapshot(dest: &Path, crates: &[CrateSpec], metadata: bool) -> Result<Tree, String> {
-    let mut files = Tree::new();
-    for unit in units(crates, metadata) { collect(dest, &unit, &mut files)?; }
-    Ok(files)
+    snapshot_units(dest, &units(crates, metadata))
 }
 
 pub fn verify(dest: &Path, crates: &[CrateSpec]) -> Result<usize, String> {
@@ -185,7 +195,7 @@ fn move_path(src: &Path, dest: &Path) -> Result<(), String> {
     fs::rename(src, dest).map_err(|e| format!("rename {} to {}: {e}", src.display(), dest.display()))
 }
 
-fn atomic_file(dir: &Path, name: &str, data: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_file(dir: &Path, name: &str, data: &[u8]) -> Result<(), String> {
     let tmp = Scratch::new(dir, "write")?;
     files::write(&tmp.0, "file", data)?;
     move_path(&tmp.0.join("file"), &dir.join(name))

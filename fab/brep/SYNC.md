@@ -8,7 +8,7 @@ The same pin supplies `upstream/kernel` (solidcore), `upstream/record` (solidcor
 `upstream/step` (solidcore-step).
 
 ```sh
-makepad run --unattended makepad-solidsync -- sync --dry-run --no-fetch --pin <sha> --clone <dir>
+makepad run --unattended makepad-solidsync -- sync --dry-run --pin <full-sha> --pack <dir>
 ```
 
 The tool resolves the pin to a commit on the clone's local `origin/main`.
@@ -98,17 +98,16 @@ the sync and lists the sites for review. The dry run builds the transformed sour
 
 ## Install and verify
 
-Run the dry run first and read its counts, inventory changes and private-scan result.
-Remove `--dry-run` to install that result. The clone must contain the requested commit and
-its local `origin/main`. Run these commands from the root of a real checkout, not one served through a virtual
-filesystem, so the tool and the git processes it starts see the same stage.
+From the root of a real checkout, run a dry sync with either full commit ID named in
+the pack. Review its counts, inventory changes and private scan before installing.
 
 ```sh
-makepad run --unattended makepad-solidsync -- sync --no-fetch --pin <sha> --clone <dir>
+makepad run --unattended makepad-solidsync -- sync --dry-run --pin <full-sha> --pack <dir>
+makepad run --unattended makepad-solidsync -- sync --pin <full-sha> --pack <dir>
 makepad run --unattended makepad-solidsync -- verify
 ```
 
-For a trial install, add `--dest target/solidsync/dest-test` to both commands.
+For a trial install, add `--dest target/solidsync/dest-test` to the sync and verify commands.
 An empty trial destination takes its initial patch queue from `sync/patches/`.
 Subsequent trial runs use that destination's own queue.
 The tool copies each crate's `src/`, declared `build.rs`, generated `Cargo.toml` and the
@@ -146,17 +145,26 @@ install makes the next run's re-derive fail, by design. Resolve any difference a
 installed pin before advancing it. A `--dest` trial has no HEAD of its own, so both of its
 derivations use the working inputs.
 
-The sync runs on a devhub box, not on a developer's computer. A box holds no upstream clone,
-so the pin travels as a git bundle. In the local clone, which may be a `blob:none` partial
-clone whose history cannot be bundled offline, fetch the pin at depth 1 into a fresh bare
-repository with `GIT_NO_LAZY_FETCH=1`, then `git bundle create <pin>.bundle
-refs/remotes/origin/main` there, and pack the bundle in a tar for `devhub run --input`. On
-the box, `git init --bare` a temporary repository, write the pin into its `shallow` file (the
-bundle's commit has parents it does not carry), fetch
-`refs/remotes/origin/main:refs/remotes/origin/main` from the bundle, and check
-`<pin>^{tree}` against the local clone's before running the tool with `--clone` set to it.
-Run it with `--tree`, so the tool sees the real checkout. The run returns the files it
-changed for the lane worktree.
+For an automated box round, pass the pack tar to devhub with
+`--tree --input UPSTREAM_PACK=<tar>`. Devhub unpacks it at `$UPSTREAM_PACK`.
+Its `pack.txt` has two lines, `old <sha> <tree>` and `new <sha> <tree>`.
+Its `pins.bundle` carries `refs/pins/<sha>` for both commits. A same-pin round uses
+the same ref and tree for both lines. The tool opens a temporary shallow repository
+under `target/solidsync/` and checks both tree hashes before using the pack.
+
+```sh
+makepad run --unattended makepad-solidsync -- drive --pack "$UPSTREAM_PACK" --out "$DEVHUB_KEEP/outbox"
+```
+
+`drive` syncs the new pin with `--fix-rules` and runs `doc` and `verify` after install.
+Read `status` (`ok` or `stop`), `stops.txt` and `report.md` in the outbox. Apply
+the files under `tree/` and the deletions in `deleted.txt` relative to the apps repository.
+They include rule fixes made before a stop. `guards.txt` lists the patch guards and
+`commit.txt` supplies the commit message. To resume, pass `--carry <previous-outbox>/carry`.
+The carry contains the patch work directories and, for a conflict or stale patch, the
+ruled tree needed for the re-port. On a stop, `carry/made/` contains a review copy of
+each patch made from an editable work directory. Compare it with `carry/work/NNNN/lines.txt`.
+The next round reads `carry/work/` and remakes those patches from the seeds.
 
 ## Behaviour patches
 

@@ -78,6 +78,25 @@ fn a_mode_change_builds_in_the_new_mode() {
 }
 
 #[test]
+fn a_lofted_tunnel_shells_in_fab() {
+    let source = src(r#"let block = m.brep.box({size: [9.40625mm 3.125mm 7mm] at: [1.484375mm 1.5625mm 0.28125mm]})
+let tunnel = m.brep.loft({sections: [
+    Section{sketch: Circle{radius: 1mm at: [0.25mm 0.28125mm]} at: -0.375mm}
+    Section{sketch: Circle{radius: 0.84375mm at: [1.71875mm 0.28125mm]} at: 1.5625mm}
+    Section{sketch: Circle{radius: 0.691875mm at: [3.125mm 0.28125mm]} at: 3.5mm}
+] plane: @xz})
+let cut = m.brep.subtract(block, tunnel)
+let hollow = m.brep.shell(cut, 1mm, {open: @bottom})
+object(hollow)"#);
+    let model = FabModel::with_script("tunnel", F, &source);
+    let mut eval = Evaluator::new(Machine::dual_nozzle_350(), Modelling::Fast);
+    let (_, ev) = model.evaluate(&mut eval, None).expect("Fab builds the shelled tunnel in Fast");
+    assert!(ev.warnings.is_empty(), "Fast tunnel warnings: {:?}", ev.warnings);
+    assert_eq!(ev.plate.parts.len(), 1, "one shelled part on the plate");
+    assert!(!ev.plate.parts[0].mesh.triangles.is_empty(), "the shelled tunnel has triangles");
+}
+
+#[test]
 fn inner_solids_take_their_bounds_from_the_body() {
     let source = src("let block = m.brep.box({size: [20mm 8mm 16mm]})\nlet bore = m.brep.cylinder({radius: 3mm height: 12mm})\nlet part = m.brep.subtract(block, bore)\nobject(part)");
     let model = FabModel::with_script("test", F, &source);

@@ -75,7 +75,7 @@
 //! | [`make_consistent_classifications`]                    | `sm_MakeConsistentClassifications` (static)      |
 //! | [`get_curve_curve_angle`]                              | `sm_GetCurveCurveAngle` (static)                 |
 //! | [`cull_or_refine_cci_in_3d`]                           | `sm_CullOrRefineCCIIn3d` (static)                |
-//! | [`compute_face_point_class`], [`compute_face_point_class_in`] | `sm_ComputeFacePointClass` (static)              |
+//! | [`compute_face_point_class`], [`compute_face_point_class_in`], [`compute_face_point_class_prepared`] | `sm_ComputeFacePointClass` (static)              |
 //! | [`xsect_tol_2d_or_3d_for_classify_pair`]               | `sm_GetXSectTol2dOr3d_ForClassifyPair`           |
 //! | [`object_dimension`]                                   | `sm_ObjectDimension` (static)                    |
 //!
@@ -3046,9 +3046,9 @@ pub fn compute_face_point_class<O: ClassObject>(
 ) -> Result<()> {
     let _ = (point, src_zone_tol_3d, face, point_class);
     // UNPORTED(topology.face_p2): SmFace::GetSurface
-    // Proof (unreachable): trait default of FaceQueries::compute_face_point_class; the
-    // B-rep-backed impl uses compute_face_point_class_in; 0 hits in the green difftest
-    // sweep.
+    // DISPATCH GAP: the trait default has no B-rep. WR-647 reaches the read-only
+    // adapter through insert_curve_interval -> part_lies_on -> point_lies_on;
+    // that adapter uses compute_face_point_class_prepared for B-rep handles.
     Err(SolidError::unported(
         "SmFace::GetSurface",
         "topology.face_p2",
@@ -3178,6 +3178,107 @@ pub fn compute_face_point_class_in(
             tgt_loops: None,
             uv_space_okay: true,
             trim_cache: trim_cache.as_mut(),
+        },
+    ))?;
+
+    // all done
+    Ok(())
+}
+
+/// [`compute_face_point_class_in`] on a prepared B-rep. The drop keeps all solutions
+/// with point testing off. The closest solution is classified read-only against the
+/// face, using its kept trim cache when applicable. No UV trim or cache is made.
+/// A surface for which no cache can be built reaches the point solve instead of
+/// returning `SurfaceCacheNotBuilt`.
+///
+/// # Errors
+///
+/// Those of the surface lookup and point solves, including a drop with no foot.
+/// [`SolidError::Unported`] when the classification would create a UV trim curve
+/// or build the tree of an applicable trim cache.
+pub fn compute_face_point_class_prepared(
+    k: &Kernel,
+    b: &crate::topology::Brep,
+    f: crate::topology::FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    point_class: &mut PointClassification<EntityRef>,
+) -> Result<()> {
+    use crate::query::face::p2::{point_classify_prepared, PointClassifyOptions};
+    use crate::surface::surface::p4::NoObject;
+    use crate::topology::face::p2 as fp2;
+    const OP: &str = "intersect::curve_class::p1::compute_face_point_class_prepared";
+
+    // locals: SmSurface *pSurface = pFace->GetSurface(); NER(pSurface);
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::FaceWithoutSurface))?
+        .clone_for_evaluation()?;
+    let uv_domain = fp2::uv_domain(b, f)?;
+    let face_zone_tol_3d = fp2::tolerance(b, f)?;
+
+    // Project Point to Face->Surface, point testing off (every solution is kept
+    // without classifying it against the trim boundaries)
+    let xsect_tol_3d = xsect_tol_3d_from_zones(k, src_zone_tol_3d, face_zone_tol_3d);
+    let solve = |tol: f64| {
+        surface.global_point_solve_point_test_off::<NoObject>(
+            k,
+            Some(NoObject),
+            &uv_domain,
+            SolverOperation::Intersect,
+            point,
+            tol,
+            None,
+            SolutionRequested::All,
+        )
+    };
+    let mut solutions = solve(src_zone_tol_3d)?;
+
+    // If global point solve fails, try again with a bigger tolerance.
+    if solutions.is_empty() {
+        // increased tol in hopes of a solution
+        solutions = solve(10.0 * xsect_tol_3d)?;
+
+        // If point still fails to project, give it one more try.
+        if solutions.is_empty() {
+            // additional increased tol in hopes of a solution
+            solutions = solve(100.0 * xsect_tol_3d)?;
+            // signal error and give up if point still fails to project
+            if solutions.is_empty() {
+                return Err(SolidError::intersect(OP, IntersectFailure::NoFoot));
+            }
+        }
+    }
+
+    // Find the best solution, and classify it to the face.
+    let mut best_dist = crate::math::BIG_DOUBLE;
+    let mut uv = Point2::new(0.0, 0.0);
+    for sol in solutions.as_slice() {
+        if sol.start.solution_value < best_dist {
+            best_dist = sol.start.solution_value;
+            let missing = || SolidError::invalid_input(OP, "point solve without parameters");
+            uv = Point2::new(
+                *sol.start.parameters.first().ok_or_else(missing)?,
+                *sol.start.parameters.get(1).ok_or_else(missing)?,
+            );
+        }
+    }
+
+    // pFace->PointClassify(sUV, sSrcZoneTol3d, TRUE, TRUE, rPointClass) (status
+    // ignored)
+    ignored(point_classify_prepared(
+        k,
+        b,
+        f,
+        uv,
+        point_class,
+        PointClassifyOptions {
+            src_zone_tol_3d,
+            do_boundary_intersections: true,
+            use_uv_classification: true,
+            tgt_loops_only: false,
+            tgt_loops: None,
+            uv_space_okay: true,
+            trim_cache: None,
         },
     ))?;
 
@@ -3453,3 +3554,4 @@ mod tests {
         assert_eq!(object_dimension::<H>(None), 4);
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0015.

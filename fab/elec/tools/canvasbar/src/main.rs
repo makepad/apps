@@ -22,7 +22,6 @@ use fab_elec_view::canvas::{
         PinInst, PinTemplate,
     },
     looks::{ease_out, MOVE_SECONDS, REVEAL_SECONDS},
-    pane::CanvasLookupItems,
     Camera2d, CanvasInput, CanvasItems, CanvasNode, CanvasPane, Ladder, Look, Rung, Tokens,
 };
 use fab_elec_view::live::{pin_row, LiveRows, PinLiveMode, PIN_OFF};
@@ -548,12 +547,6 @@ impl CanvasItems for Scene {
 
     fn nodes(&self, cam: &Camera2d) -> Vec<CanvasNode<u32>> {
         self.0.iter().filter_map(|item| item.node(cam)).collect()
-    }
-}
-
-impl CanvasLookupItems for Scene {
-    fn node(&self, cam: &Camera2d, &id: &u32) -> Option<CanvasNode<u32>> {
-        self.item(id)?.node(cam)
     }
 }
 

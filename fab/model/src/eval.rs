@@ -2096,7 +2096,11 @@ const IDENTITY3: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0
 
 impl Evaluator {
     pub fn new(machine: Machine, modelling: crate::Modelling) -> Evaluator {
-        let graph = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine_for(modelling));
+        Self::with_brep(machine, modelling, makepad_csg_brep_model::engine_for(modelling))
+    }
+
+    pub(super) fn with_brep(machine: Machine, modelling: crate::Modelling, engine: Arc<dyn makepad_csg_graph::BrepEngine>) -> Evaluator {
+        let graph = makepad_csg_graph::Evaluator::with_brep(engine);
         Evaluator { modelling, committed: Vec::new(), memory_guard: None, machine, profile: Default::default(), materials: Default::default(), mapped: Default::default(), colour_mode: Default::default(), printer_linked: true, calibrated: Default::default(), draft: None, mesh_fields: false, picture: false, patterns_wait: true, evaluations: 0, gate: None, print_chord: default_print_chord(), rim: Rim::default(), view: View { chord: graph.brep_chord, meshes: false }, graph, last: None, last_parts: Vec::new(), generated: Default::default(), complete: false, evaluated: None }
     }
 
@@ -2514,7 +2518,7 @@ impl Evaluator {
             let p = &inst.script.program;
             let file = inst.script.file.as_str();
             warnings.extend(p.notes.iter().map(|n| format!("{file}:{}:{}: {}", n.line, n.col, n.message)));
-            // where the instance's splits that placed no pins say so, once built
+            // Where the instance's bodies report their notes, once built.
             let notes_end = warnings.len();
             let fail = |id: usize, f: makepad_csg_graph::Failure| {
                 // The failing node's solid (the innermost one that owns it), else the placed one.
@@ -2773,19 +2777,26 @@ impl Evaluator {
                 m.names = m.names.iter().map(|n| part_id(&inst.name, n)).collect();
                 mechs.push(m);
             }
-            // A split asked for pins whose cut had room for none says so beside the script's
-            // notes (the status line shows the first), with the pin that would stand: a lookup
-            // per split piece, nothing built; its pieces say it once.
-            let mut pinless: Vec<String> = Vec::new();
-            for s in p.solids.iter().filter(|s| s.proto == "Split") {
-                let Some(StepNote::SplitWithoutPins(no_room)) = self.graph.note(&p.graph, made_node(&p.graph, s.node)) else { continue };
+            // A flaw belongs to the body handed out, including its placement. A split's
+            // pin note belongs to the cut under its placement, and its pieces say it once.
+            let mut body_notes = Vec::new();
+            for (s, &node) in p.solids.iter().zip(&nodes) {
                 let (line, col) = s.loc.unwrap_or((1, 1));
-                let text = format!("{file}:{line}:{col}: {}", split_without_pins(no_room));
-                if !pinless.contains(&text) {
-                    pinless.push(text);
+                if s.proto == "Split" {
+                    if let Some(StepNote::SplitWithoutPins(no_room)) = self.graph.note(&p.graph, made_node(&p.graph, s.node)) {
+                        let text = format!("{file}:{line}:{col}: {}", split_without_pins(no_room));
+                        if !body_notes.contains(&text) {
+                            body_notes.push(text);
+                        }
+                    }
+                }
+                if self.modelling == crate::Modelling::Fast && matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. })
+                    && self.graph.note(&graph, node) == Some(StepNote::FailsFullCheck)
+                {
+                    body_notes.push(format!("{file}:{line}:{col}: this shape builds and can be printed, but the modelling kernel's full check reports a small flaw in it, in Fast and in Exact alike. Another CAD tool may reject an export of it."));
                 }
             }
-            warnings.splice(notes_end..notes_end, pinless);
+            warnings.splice(notes_end..notes_end, body_notes);
             // the person's numbers, judged on what was just built; a failing one is also a warning
             // at its line (a person's edit commits with it, an AI edit is refused by its caller)
             let judged = judge_expects(&mut self.graph, &graph, &nodes, inst, cancelled);

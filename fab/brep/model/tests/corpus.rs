@@ -1022,7 +1022,7 @@ fn housing_inputs(k: &mut Kernel) -> Result<(Body, Vec<FaceId>), BrepError> {
 
 fn housing_via_worker(direct_exact: &Body) -> Result<(), BrepError> {
     use makepad_csg_graph::{BrepOp, BrepStep, Open, edges::{Face, FaceName, Role}};
-    use makepad_csg_brep_model::{engine_for, engine::{fallbacks, fast_panics, recipe_body}};
+    use makepad_csg_brep_model::{engine_for, engine::{fallbacks, fast_panics, flawed, recipe_body}};
     let start = std::time::Instant::now();
     let (block, round, hollow) = ([131; 32], [132; 32], [133; 32]);
     // Name the housing's bottom so the selection comparison observes an actual face.
@@ -1035,6 +1035,7 @@ fn housing_via_worker(direct_exact: &Body) -> Result<(), BrepError> {
     let read = |mode| {
         let engine = engine_for(mode);
         let before = fallbacks();
+        let flawed_before = flawed();
         let mesh = engine.mesh(steps.clone(), 0.05, None).expect("worker housing meshes");
         let taken: Vec<_> = steps.iter().map(|s| engine.taken(s.key).expect("worker kept the step's selections")).collect();
         assert_eq!(taken[2].len(), 1, "worker housing recorded its named opening");
@@ -1042,6 +1043,7 @@ fn housing_via_worker(direct_exact: &Body) -> Result<(), BrepError> {
         let retries = fallbacks() - before;
         eprintln!("worker housing {mode:?} fallbacks {retries}");
         assert_eq!(retries, 0, "worker housing {mode:?} required a fallback");
+        assert_eq!(flawed() - flawed_before, 0, "worker housing {mode:?} failed the full check with proofs on");
         assert_eq!(fast_panics(), 0, "worker housing {mode:?} encountered a Fast panic");
         (body, taken, mesh)
     };

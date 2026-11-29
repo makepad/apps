@@ -4,6 +4,8 @@ use super::*;
 use crate::instruments::semantics::{self, Lookup};
 use a11y_tree::{ActionArg, ActionResult, Actions as A, Node, Role, States};
 
+const STATUS_ACTIONS: A = A::FOCUS;
+
 // The lookup key is opaque once a channel or a whole lane disappears. Keep the
 // verbs of the published lookup answers so dispatch can still distinguish a stale
 // edit from a verb that belongs to the dispatcher.
@@ -19,7 +21,11 @@ impl PublishedLookupActions {
     }
 
     pub(in crate::instruments) fn refusal(&self, key: u64, action: A) -> Option<ActionResult> {
-        if self.0.borrow().get(&key).is_some_and(|verbs| verbs.contains(action)) { return None; }
+        if let Some(&verbs) = self.0.borrow().get(&key) {
+            if verbs.contains(action) { return None; }
+            // Status lines advertise only focus. Keep explicit reveals and dismiss refusals.
+            if verbs == STATUS_ACTIONS && matches!(action, A::SCROLL_INTO_VIEW | A::DISMISS) { return None; }
+        }
         Some(if matches!(action, A::PRESS | A::SELECT | A::TOGGLE) { ActionResult::Unsupported } else { ActionResult::Unhandled })
     }
 }
@@ -83,10 +89,25 @@ struct Items<'a> {
 impl Items<'_> {
     fn label(&self) -> &str { self.settings.channels.first().map_or(self.net, Channel::title) }
     fn unit(&self) -> &str { self.settings.channels.first().map_or("V", |c| c.unit.as_str()) }
-    fn key(&self, item: Item) -> u64 { semantics::key("scope lane", self.net, item.key()) }
+    fn answer_name(&self, i: usize) -> Option<&'static str> { self.names.get(i).copied().flatten() }
 
-    fn each(&self, mut visit: impl FnMut(Item)) {
+    fn each(&self, mut visit_key: impl FnMut(Item, u64)) {
         use Item::*;
+        let mut status_index = 0;
+        let mut visit = |item: Item| {
+            let key = match item {
+                Control(Part::Answer(i)) => match self.answer_name(i) {
+                    Some(name) => semantics::key("scope answer", self.net, LiveId::from_str(name).0),
+                    None => {
+                        let key = semantics::key("scope answer status", self.net, status_index);
+                        status_index += 1;
+                        key
+                    }
+                },
+                _ => semantics::key("scope lane", self.net, item.key()),
+            };
+            visit_key(item, key);
+        };
         for part in [Part::Tag, Part::TriggerChannel, Part::Collapse, Part::Domain, Part::AddAnswer, Part::Resize] { visit(Control(part)); }
         if self.closable { visit(Control(Part::Close)); }
         if self.sources.len() > 1 { visit(Control(Part::Secondary)); }
@@ -116,7 +137,7 @@ impl Items<'_> {
 
     fn find(&self, key: u64) -> Option<Item> {
         let mut found = None;
-        self.each(|item| { if self.key(item) == key { found = Some(item); } });
+        self.each(|item, current| { if current == key { found = Some(item); } });
         found
     }
 
@@ -201,6 +222,7 @@ impl Items<'_> {
     fn node(&self, item: Item) -> Node {
         use Item::*;
         let mut node = Node { role: if item.numeric() { Role::Slider } else { Role::Button }, actions: A::FOCUS | A::PRESS, states: States::FOCUSABLE, ..Default::default() };
+        semantics::bounds(&mut node, self.rect(item));
         if item.numeric() { node.actions.insert(A::SET_VALUE); }
         let end_name = |end| if end == End::Start { "start" } else { "end" };
         match item {
@@ -230,9 +252,14 @@ impl Items<'_> {
             }
             Control(Part::Answer(i)) => {
                 let a = &self.answers.items[i];
-                if self.names.get(i).copied().flatten().is_some_and(|name| self.lane.is_none_or(|lane| !lane.answer_expected(name))) { node.actions.insert(A::DISMISS); }
+                let name = self.answer_name(i);
+                if let Some(name) = name {
+                    if self.lane.is_none_or(|lane| !lane.answer_expected(name)) { node.actions.insert(A::DISMISS); }
+                } else {
+                    node.actions = STATUS_ACTIONS;
+                }
                 node.name = a.name.trim().into();
-                node.description = self.names.get(i).and_then(|name| *name).unwrap_or("answer").into();
+                node.description = name.unwrap_or("answer").into();
                 if node.name.is_empty() { node.name.clone_from(&node.description); }
                 node.value = a.value.clone();
                 if !a.unit.is_empty() { node.value.push(' '); node.value.push_str(&a.unit); }
@@ -264,20 +291,18 @@ impl Items<'_> {
             node.states.set(States::FOCUSED, self.focused == Some(part));
         }
         if item == Holdoff { node.states.set(States::FOCUSED, self.focused == Some(Part::Holdoff)); }
-        semantics::bounds(&mut node, self.rect(item));
         node
     }
 
     fn lookup(&self, lookup: &Lookup, out: &mut Vec<(u64, Option<u64>, Node)>, verbs: &mut HashMap<u64, A>) {
-        self.each(|item| {
-            let key = self.key(item);
+        self.each(|item, key| {
             if !lookup.wants(key) { return; }
             let start = out.len();
             lookup.push(key, self.node(item), out);
             if let Some((_, _, node)) = out.get(start) {
                 let mut actions = node.actions;
                 // The owner explicitly refuses DISMISS on protected answers.
-                if matches!(item, Item::Control(Part::Answer(_))) { actions.insert(A::DISMISS); }
+                if matches!(item, Item::Control(Part::Answer(i)) if self.answer_name(i).is_some()) { actions.insert(A::DISMISS); }
                 verbs.insert(key, actions);
             }
         });
@@ -649,6 +674,9 @@ impl SignalLane {
             }
         } else if request.action == A::FOCUS || request.action == A::SCROLL_INTO_VIEW || request.action == A::PRESS {
             let part = match item { Item::Control(part) => part, Item::Holdoff => Part::Holdoff, _ => Part::Plot(self.trace_channel().unwrap_or(0)) };
+            if request.action == A::PRESS && matches!(part, Part::Answer(i) if self.answer_names.get(i).copied().flatten().is_none()) {
+                return ActionResult::Unsupported;
+            }
             if request.action == A::SCROLL_INTO_VIEW { self.reveal_item(cx, item); }
             self.focused = Some(part);
             cx.set_key_focus(self.area);

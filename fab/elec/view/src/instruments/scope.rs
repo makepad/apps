@@ -1895,10 +1895,12 @@ impl SignalLane {
         names
     }
 
+    /// Names are distinct in first-selected order. Each name identifies one accessibility part.
     fn selected_answer_names(&self, meter: bool) -> Vec<&'static str> {
-        let mut names = if meter { self.automatic_answer_names(true) }
-            else { self.settings.answers.as_ref().map_or_else(|| self.automatic_answer_names(false), |names| names.iter().filter_map(|name| answer_name(name)).collect()) };
-        for name in self.pins.iter().map(|q| q.name()).chain(self.expects.iter().filter_map(|expect| Self::expected_answer_name(&expect.answer))) {
+        let explicit = self.settings.answers.as_deref().filter(|_| !meter);
+        let mut names = if explicit.is_some() { Vec::new() } else { self.automatic_answer_names(meter) };
+        let selected = explicit.into_iter().flatten().filter_map(|name| answer_name(name));
+        for name in selected.chain(self.pins.iter().map(|q| q.name())).chain(self.expects.iter().filter_map(|expect| Self::expected_answer_name(&expect.answer))) {
             if !names.contains(&name) { names.push(name); }
         }
         names

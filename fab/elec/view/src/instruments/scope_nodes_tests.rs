@@ -295,6 +295,24 @@ fn answer_lookup_dismiss_removes_plain_answers_and_refuses_expected_ones() {
     assert_eq!(lane.source_answers().items, vec![before.1.items[0].clone(), before.1.items[2].clone(), before.1.items[3].clone()], "the dismissed answer leaves the lane while the other values and expectation marks stay intact");
     assert_eq!(actions.filter_widget_actions_cast::<ScopeAction>(lane.uid).collect::<Vec<_>>(), vec![ScopeAction::Reconfigure(lane.settings().clone())], "DISMISS publishes the shared removal's settings action");
     assert!(!lookup(&lane, &cx, "rise").2.actions.contains(A::DISMISS), "the expected node keeps its refusal after the preceding answer is removed");
+
+    let mut settings = lane.settings().clone();
+    settings.answers = Some(vec!["Vpp".into(), "Vpp".into()]);
+    lane.set_settings(&mut cx, settings.clone());
+    let mut rows = rows;
+    rows.push(Measurement::exact(0, "held", 1.0, ""));
+    lane.set_lane_measurements(&mut cx, &rows, 0);
+    lane.refresh_answers(&mut cx);
+    let vpp = lookup(&lane, &cx, "Vpp");
+    assert_eq!(vpp.2.description, "Vpp", "the duplicate explicit choice publishes a single Vpp measurement");
+    assert_eq!(lane.settings(), &settings, "deduplicating the display preserves the stored explicit list");
+    let held = lookup(&lane, &cx, "held");
+    assert_eq!(held.2.actions, A::FOCUS, "held advertises only FOCUS");
+    assert_ne!(vpp.0, held.0, "the status key is distinct from the measurement key");
+    for action in [A::PRESS, A::DISMISS] {
+        assert_eq!(lane.lookup_action(&mut cx, held.0, &ActionRequest { action, ..request.clone() }), ActionResult::Unsupported,
+            "direct delivery of {action:?} to a status line is refused");
+    }
 }
 
 #[test]
@@ -504,5 +522,60 @@ fn scope_lookup_has_stable_pressable_parts_and_exact_typed_values() {
             assert_eq!(set(&mut cx, *id, 4.0), ActionResult::Unsupported, "no retired id may operate the surviving channel");
         }
         assert_eq!(lane.borrow::<SignalLane>().unwrap().settings().channels, channels[1..], "a refused edit must leave B untouched");
+
+        let select_answers = |cx: &mut Cx, names: &[&str]| {
+            let mut lane = lane.borrow_mut::<SignalLane>().unwrap();
+            let mut settings = lane.settings().clone();
+            settings.answers = Some(names.iter().map(|&name| name.to_owned()).collect());
+            lane.set_settings(cx, settings);
+        };
+        let publish_answers = |parts: &mut Parts, cx: &mut Cx| {
+            for (seq, query) in [(1, "name=Vpp"), (2, "name=duty"), (3, "name=held")] {
+                cx.a11y.request_lookup(makepad_platform::a11y::LookupSource::Native(seq), query);
+            }
+            parts.draw(cx, &owner);
+        };
+        let rows = [Measurement::exact(0, "Vpp", 3.3, "V"), Measurement::exact(0, "duty", 50.0, "%"), Measurement::exact(0, "held", 1.0, "")];
+        lane.borrow_mut::<SignalLane>().unwrap().set_lane_measurements(&mut cx, &rows, 0);
+        select_answers(&mut cx, &["duty", "Vpp"]);
+        publish_answers(&mut parts, &mut cx);
+        let (duty, vpp, held) = (parts.id("duty"), parts.id("Vpp"), parts.id("held"));
+        assert_ne!(duty, vpp, "the two measurements publish distinct wire ids");
+        assert!(![duty, vpp].contains(&held), "the held line has its own wire id before a dismissal");
+        assert_eq!(parts.tree.node(held).unwrap().actions, A::FOCUS, "the owner publishes only FOCUS for held");
+
+        let answer_state = || {
+            let lane = lane.borrow::<SignalLane>().unwrap();
+            (lane.settings().clone(), lane.answers.clone(), lane.focused, lane.answers_popover_widget.as_ref().is_some_and(|w| w.as_popover().is_open()))
+        };
+        let refuse = |cx: &mut Cx, id, name| {
+            let before = answer_state();
+            for action in [A::PRESS, A::DISMISS] {
+                assert_eq!(act(cx, id, action, ActionArg::None), ActionResult::Unsupported, "{action:?} on {name} must be refused");
+                assert_eq!(answer_state(), before, "{action:?} on {name} must preserve the answers, settings, focus and popover");
+            }
+        };
+        refuse(&mut cx, held, "held");
+        select_answers(&mut cx, &["Vpp", "duty"]);
+        publish_answers(&mut parts, &mut cx);
+        assert_eq!((parts.id("Vpp"), parts.id("duty")), (vpp, duty), "both wire ids follow their measurements across a reorder");
+        assert_eq!(act(&mut cx, vpp, A::DISMISS, ActionArg::None), ActionResult::Handled, "the first measurement accepts DISMISS on its saved id");
+        refuse(&mut cx, vpp, "the removed Vpp before republication");
+        publish_answers(&mut parts, &mut cx);
+        assert!(parts.tree.node(vpp).is_none(), "the dismissed measurement's id disappears from the tree");
+        assert_eq!(parts.id("duty"), duty, "duty keeps its name and saved id after the preceding Vpp disappears");
+        assert_eq!(parts.id("held"), held, "removing a measurement keeps the status id distinct from both saved measurement ids");
+        refuse(&mut cx, vpp, "the removed Vpp after republication");
+        refuse(&mut cx, held, "held after the dismissal");
+        assert_eq!(act(&mut cx, held, A::FOCUS, ActionArg::None), ActionResult::Handled, "held still accepts FOCUS");
+        assert_eq!(act(&mut cx, held, A::SCROLL_INTO_VIEW, ActionArg::None), ActionResult::Handled, "an explicit request can still reveal held");
+        assert_eq!(act(&mut cx, duty, A::DISMISS, ActionArg::None), ActionResult::Handled, "the second saved id still dismisses duty");
+        assert_eq!(lane.borrow::<SignalLane>().unwrap().settings().answers, Some(Vec::new()), "dismissing duty removes the last selected answer");
+
+        select_answers(&mut cx, &["Vpp", "Vpp"]);
+        publish_answers(&mut parts, &mut cx);
+        let restored = parts.id("Vpp");
+        assert_eq!(restored, vpp, "the platform retains the part key across lookup expiry and restores Vpp's id for Vpp");
+        assert!(parts.tree.node(duty).is_none(), "re-adding Vpp leaves the former duty id absent");
     }
 }

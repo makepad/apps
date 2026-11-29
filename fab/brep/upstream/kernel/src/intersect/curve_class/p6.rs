@@ -1612,6 +1612,7 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
                 .map(|(_, e)| e)
                 .ok_or_else(unresolved)
         })?;
+        self.k.work_counters.add_read_only_face_point_class();
         compute_face_point_class_prepared(self.k, b, f, point, src_zone_tol_3d, &mut ids)?;
         *pc = ids.map_objects(&mut |e| self.g.topology_handle_in(b, e).ok_or_else(unresolved))?;
         Ok(())

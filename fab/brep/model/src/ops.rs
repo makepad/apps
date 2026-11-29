@@ -531,7 +531,10 @@ pub fn shell(k: &mut Kernel, b: &Body, thickness: f64, open: &[FaceId]) -> Resul
     if thickness <= 0.0 {
         return Err(input("a shell needs a positive thickness"));
     }
-    let options = ShellOptions { offset: OffsetOptions { distance: -thickness, extend_convex_edges: false, merge_results: true }, ..ShellOptions::default() };
+    // Convex edges extended, as upstream's `SmApiShellBrepFull` offsets (its ops' shell): without
+    // that the kernel builds a non-manifold body for a vase open at its top
+    // (`a_lofted_vase_shells_open_at_its_top_as_upstream_does`).
+    let options = ShellOptions { offset: OffsetOptions { distance: -thickness, extend_convex_edges: true, merge_results: true }, ..ShellOptions::default() };
     let mut out = match shell_brep_simple(k, b, options, open) {
         Ok(out) => out,
         Err(e) if e.root_cause().is_cancelled() || e.is_unported() => return Err(e.into()),

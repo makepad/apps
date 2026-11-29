@@ -18,7 +18,7 @@
 //! Kinetic energy at rest is the largest over the last second of hang and rest, from the poses of
 //! consecutive steps (the same for both engines), in nJ (1 nJ = 1 g mm^2/s^2).
 
-use fab_model::{eval::Evaluator, FabModel};
+use fab_model::{eval::Evaluator, FabModel, Modelling};
 use fab_plate::machine::Machine;
 use makepad_csg_mech::{
     geom::{add, dot, len, madd, norm, scale, sub, P3},
@@ -29,6 +29,8 @@ use makepad_csg_mech::{
     Profile,
 };
 use std::{fs::File, io::Write, path::PathBuf, time::Instant};
+
+const MODELLING: Modelling = Modelling::Fast;
 
 /// What the bench needs of an engine's world.
 trait Sim: Sized {
@@ -302,7 +304,7 @@ fn woven_scenario<W: Sim>(woven: &Weave, scenario: &str, substeps: Option<u32>) 
 fn demo(engines: &[&str], name: &str, file: &str, source: &str, is_weave: bool, substeps: Option<u32>, tsv: &mut Option<File>) -> Result<(), String> {
     eprintln!("mech_bench: evaluating {name}");
     let model = FabModel::with_script(name, file, source);
-    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
+    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), MODELLING);
     let (_, ev) = model.evaluate(&mut evaluator, None).map_err(|e| e.to_string())?;
     if is_weave {
         let w = ev.weaves.first().ok_or("demo has no weave")?;
@@ -356,6 +358,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(other) => return Err(format!("unknown engine {other}: box3d or dynamics").into()),
     };
     let mut failed = 0;
+    println!("mech_bench: modelling {MODELLING:?}");
     for (name, file, source, is_weave) in demos {
         if let Err(error) = demo(&engines, name, file, source, is_weave, substeps, &mut tsv) {
             eprintln!("mech_bench: {name} failed: {error}");

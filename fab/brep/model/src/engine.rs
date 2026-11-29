@@ -46,8 +46,10 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// How many distinct bodies stay on the worker. The committed build's steps go out last.
-const KEEP_BODIES: usize = 64;
+/// The budget for kept bodies, in `query::weight`'s estimated bytes. Real bytes at the
+/// limit: about 70 to 200 MiB for the measured workloads, about 300 MiB for a history of
+/// nothing but shelled bodies. Over it the engine evicts and rebuilds; it never refuses.
+const KEEP_BODY_BYTES: usize = 128 << 20;
 /// How many meshes stay on the worker, likewise: a few bodies' display and print detail.
 const KEEP_MESHES: usize = 32;
 /// How many steps' notes or measures stay in each map, least recently used out first.
@@ -511,6 +513,7 @@ enum StepBuild {
 struct Kept {
     /// Shared with identity placements. Kernel work that changes a body takes a private copy.
     body: Rc<Body>,
+    weight: usize,
     trust: Trust,
     verdict: Option<Verdict>,
     used: u64,
@@ -528,7 +531,7 @@ struct Worker {
     /// Neighbourhoods proved clean by full hand-out checks on proofs-on kernels.
     clean: CheckMemo,
     #[cfg(test)]
-    keep_bodies: usize,
+    keep_bytes: usize,
     #[cfg(test)]
     keep_trim_caches: bool,
     #[cfg(test)]
@@ -550,8 +553,9 @@ struct Worker {
     /// Copies of inputs the step being built took: each its own key domain.
     serial: u64,
     bodies: HashMap<BodyKey, Kept>,
-    /// Distinct allocations in `bodies`. Only kept keys own references between steps.
-    body_count: usize,
+    /// Sum of the weights of distinct allocations in `bodies`. Only kept keys own references between steps.
+    body_bytes: usize,
+    over_alone: bool,
     meshes: Meshes,
     clock: u64,
     /// The names of the first input of the step being built, when its selection names faces.
@@ -654,7 +658,7 @@ impl Worker {
             fast: Shortcuts::FAST,
             clean: CheckMemo::default(),
             #[cfg(test)]
-            keep_bodies: KEEP_BODIES,
+            keep_bytes: KEEP_BODY_BYTES,
             #[cfg(test)]
             keep_trim_caches: false,
             #[cfg(test)]
@@ -670,14 +674,19 @@ impl Worker {
             #[cfg(test)]
             fail_fast_step: None,
             failing: None, kernel: ops::new_kernel(Modelling::Exact), serial: 0,
-            bodies: HashMap::new(), body_count: 0, meshes: HashMap::new(), clock: 0,
+            bodies: HashMap::new(), body_bytes: 0, over_alone: false, meshes: HashMap::new(), clock: 0,
             input_names: None, taken: Vec::new(), note: None,
         }
     }
 
     #[cfg(test)]
     fn audit(&self) {
+        let mut distinct = HashSet::new();
+        let mut bytes = 0;
         for (key, kept) in &self.bodies {
+            if distinct.insert(Rc::as_ptr(&kept.body)) {
+                bytes += kept.weight;
+            }
             for (id, face) in kept.body.faces().iter() {
                 if let Some(surface) = &face.surface {
                     assert!(!surface.has_trim_cache() || surface.trim_cache_in_use(),
@@ -685,6 +694,7 @@ impl Worker {
                 }
             }
         }
+        assert_eq!(self.body_bytes, bytes, "I2: each distinct kept body contributes its weight once");
     }
 
     fn serve(&mut self, job: &Job) -> Served {
@@ -813,13 +823,20 @@ impl Worker {
                 if shed {
                     query::shed_trim_caches(&body);
                 }
+                let weight = if distinct {
+                    let weight = query::weight(&body);
+                    self.body_bytes += weight;
+                    weight
+                } else {
+                    // An identity placement shares its input's allocation.
+                    self.bodies[&(step.inputs[0], mode)].weight
+                };
                 // A displayed mesh can outlive its body. Keep its measure through eviction,
                 // until a Fast rebuild of the key can take a different (repaired) input.
                 if mode == Modelling::Fast {
                     self.shared.forget_measure((step.key, mode));
                 }
-                self.bodies.insert((step.key, mode), Kept { body, trust, verdict, used: self.clock, bounds: None, measure: None, centroid: None, entities: None, names: None });
-                self.body_count += usize::from(distinct);
+                self.bodies.insert((step.key, mode), Kept { body, weight, trust, verdict, used: self.clock, bounds: None, measure: None, centroid: None, entities: None, names: None });
                 #[cfg(test)]
                 { self.steps_built += 1; }
                 let flaw = mode == Modelling::Fast && verdict == Some(Verdict::Flawed);
@@ -867,23 +884,25 @@ impl Worker {
             _ => None,
         };
         #[cfg(not(test))]
-        let budget = KEEP_BODIES;
+        let budget = KEEP_BODY_BYTES;
         #[cfg(test)]
-        let budget = self.keep_bodies;
-        if self.body_count > budget {
+        let budget = self.keep_bytes;
+        if self.body_bytes > budget {
             let committed = self.shared.committed().clone();
             let mut warned = false;
-            while self.body_count > budget {
+            let mb = |bytes: usize| bytes as f64 / 1_000_000.0;
+            while self.body_bytes > budget {
                 let oldest = self.bodies.iter()
                     .filter(|(key, _)| *key != &last_key)
                     .min_by_key(|(key, kept)| (committed.keys.contains(*key), Some(key.1) == committed.mode, kept.used));
                 let Some((&key, kept)) = oldest else { break };
                 if !warned && committed.keys.contains(&key) {
-                    eprintln!("[brep] the committed build and current answer exceed the {budget}-body budget; evicting committed steps");
+                    eprintln!("[brep] the committed build and current answer are estimated at {} MB, over the {} MB body budget; evicting committed steps",
+                        mb(self.body_bytes), mb(budget));
                     warned = true;
                 }
                 if Rc::strong_count(&kept.body) == 1 {
-                    self.body_count -= 1;
+                    self.body_bytes -= kept.weight;
                 }
                 // Rebuilding a Fast key after eviction can now start from repaired ancestors.
                 // Its cached mesh must describe the same allocation as its measures and picks.
@@ -893,6 +912,14 @@ impl Worker {
                 self.bodies.remove(&key);
                 self.shared.held().remove(&key);
             }
+            let over_alone = self.body_bytes > budget;
+            if over_alone && !self.over_alone {
+                eprintln!("[brep] the current answer alone is estimated at {} MB, over the {} MB body budget; kept",
+                    mb(self.body_bytes), mb(budget));
+            }
+            self.over_alone = over_alone;
+        } else {
+            self.over_alone = false;
         }
         let Worker { kernel, bodies, meshes, clock, .. } = self;
         let kept = bodies.get_mut(&last_key).ok_or_else(|| BrepError::Input("a recipe's body is gone".into()))?;
@@ -1099,11 +1126,13 @@ impl Worker {
                 continue;
             }
             let verdict = proved.verdict;
-            let alias = Kept { body: Rc::clone(&proved.body), trust: Trust::Exact, verdict, used: proved.used,
+            let alias = Kept { body: Rc::clone(&proved.body), weight: proved.weight, trust: Trust::Exact, verdict, used: proved.used,
                 names: proved.names.clone(), bounds: None, measure: None, centroid: None, entities: None };
             self.shared.forget_measure(fast);
             if let Some(old) = self.bodies.insert(fast, alias) {
-                self.body_count -= usize::from(Rc::strong_count(&old.body) == 1);
+                if Rc::strong_count(&old.body) == 1 {
+                    self.body_bytes -= old.weight;
+                }
             }
             let mut held = self.shared.held();
             let taken = held[&exact].clone();
@@ -2062,8 +2091,7 @@ mod tests {
             assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 1, "one retry for the chain");
             w.run(&steps, &Want::Measure, &cancel, Fast)?;
             assert_eq!((w.hand_out_checks, w.shared.fallbacks.load(Ordering::Relaxed)), (1, 1), "another read neither checks nor rebuilds the proved body");
-            let distinct: HashSet<_> = w.bodies.values().map(|kept| Rc::as_ptr(&kept.body)).collect();
-            assert_eq!(w.body_count, distinct.len(), "aliases charge the shared body budget once");
+            w.audit();
 
             let boxes = [
                 BrepStep { key: [21; 32], op: BrepOp::Box { size: [1.0; 3] }, inputs: vec![] },
@@ -2083,8 +2111,7 @@ mod tests {
             assert_eq!(recovered, reference, "a step refused on the unchecked cut returns the Exact measure");
             assert_eq!((w.shared.fallbacks.load(Ordering::Relaxed), w.hand_out_checks), (2, 1), "the prefix retry alone proved the second answer");
             assert!(Rc::ptr_eq(&w.bodies[&(alias, Fast)].body, &w.bodies[&(alias, Exact)].body), "the prefix retry replaced its input");
-            let distinct: HashSet<_> = w.bodies.values().map(|kept| Rc::as_ptr(&kept.body)).collect();
-            assert_eq!(w.body_count, distinct.len(), "replacing the last alias refunds the kinked cut");
+            w.audit();
 
             // Make a fresh cut at the normal floor, reusing the already-built tool and torus.
             w.fast = Shortcuts::FAST;
@@ -2142,6 +2169,12 @@ mod tests {
             steps.push(BrepStep { key: [n; 32], op, inputs: vec![[n - 1; 32]] });
         }
         steps
+    }
+
+    fn kept_weight(steps: &[BrepStep], mode: Modelling) -> Result<usize, BrepError> {
+        let mut scratch = Worker::new(Arc::default());
+        scratch.build_steps(steps, &Want::Bounds, &CancelToken::new(), mode)?;
+        Ok(scratch.bodies[&(steps.last().unwrap().key, mode)].weight)
     }
 
     #[test]
@@ -2247,13 +2280,141 @@ mod tests {
     }
 
     #[test]
+    fn a_heavy_body_gives_way_before_many_light_ones() {
+        on_kernel_stack(|| {
+            let mode = Modelling::Exact;
+            let cancel = CancelToken::new();
+            let mut w = Worker::new(Arc::default());
+            w.keep_bytes = usize::MAX;
+            let [block, shell, hollow] = ["demo block", "demo hollow", "second shell"].map(|name| {
+                let mut key = [0; 32];
+                key[..name.len()].copy_from_slice(name.as_bytes());
+                key
+            });
+            let housing = [
+                BrepStep { key: block, op: BrepOp::Box { size: [96.0, 30.0, 96.0] }, inputs: vec![] },
+                BrepStep { key: shell, op: BrepOp::Shell { thickness: 2.4, open: Open::Bottom }, inputs: vec![block] },
+                BrepStep { key: hollow, op: BrepOp::Shell { thickness: 0.8, open: Open::Bottom }, inputs: vec![shell] },
+            ];
+            let bits = |m: BrepMeasure| (m.volume.to_bits(), m.area.to_bits(), m.min.map(f64::to_bits), m.max.map(f64::to_bits), m.faces, m.edges);
+            let Answer::Measure(first) = w.run(&housing, &Want::Measure, &cancel, mode)? else { unreachable!() };
+            w.audit();
+            let weights = [block, shell, hollow].map(|key| w.bodies[&(key, mode)].weight);
+            let box_weight = weights[0];
+            let housing_bytes: usize = weights.iter().sum();
+            assert!(housing_bytes > 3 * box_weight, "H={housing_bytes}, W={box_weight}, housing weights={weights:?}");
+            w.keep_bytes = 30 * box_weight;
+
+            let boxes: Vec<_> = (1..=30u8).map(|n| BrepStep {
+                key: [n; 32], op: BrepOp::Box { size: [f64::from(n), 1.0, 1.0] }, inputs: vec![],
+            }).collect();
+            let mut first_eviction = None;
+            for (i, step) in boxes.iter().enumerate() {
+                let n = i + 1;
+                let before: Vec<_> = w.bodies.iter().map(|(&key, b)| (key, b.used)).collect();
+                w.run(std::slice::from_ref(step), &Want::Bounds, &cancel, mode)?;
+                w.audit();
+                assert_eq!(w.bodies[&(step.key, mode)].weight, box_weight, "the current box is kept at W");
+                assert!(w.body_bytes <= w.keep_bytes, "the boxes fit after eviction");
+                let oldest_kept = w.bodies.values().map(|b| b.used).min().unwrap();
+                for &(key, used) in &before {
+                    if !w.bodies.contains_key(&key) {
+                        assert!(used < oldest_kept, "an evicted entry must be older than every kept one");
+                        first_eviction.get_or_insert((n, before.len() + 1));
+                    }
+                }
+                if housing_bytes + n * box_weight <= w.keep_bytes {
+                    assert_eq!(w.bodies.len(), housing.len() + n, "all entries survive while their weights fit");
+                }
+            }
+            let (n, at_insert) = first_eviction.expect("the heavy housing must give way");
+            assert_eq!(n, w.keep_bytes.saturating_sub(housing_bytes) / box_weight + 1, "the first box that crosses the byte budget evicts");
+            assert!(at_insert <= 30, "a count of 30 would still have kept all {at_insert} entries");
+            assert!(!w.bodies.contains_key(&(hollow, mode)), "the hollow gave way");
+            assert!(boxes.iter().all(|s| w.bodies.contains_key(&(s.key, mode))), "all thirty light boxes survived");
+
+            let Answer::Measure(rebuilt) = w.run(&housing, &Want::Measure, &cancel, mode)? else { unreachable!() };
+            w.audit();
+            assert_eq!(bits(rebuilt), bits(first), "rebuilding the hollow gives the same measure bit for bit");
+            assert!(w.bodies.contains_key(&(hollow, mode)) && w.body_bytes <= w.keep_bytes, "the rebuilt hollow fits");
+            let evicted = housing_bytes.div_ceil(box_weight);
+            for (i, step) in boxes.iter().enumerate() {
+                assert_eq!(w.bodies.contains_key(&(step.key, mode)), i >= evicted, "the oldest {evicted} boxes make room for the housing");
+            }
+
+            w.keep_bytes = w.bodies[&(hollow, mode)].weight - 1;
+            let Answer::Measure(alone) = w.run(&housing, &Want::Measure, &cancel, mode)? else { unreachable!() };
+            w.audit();
+            assert_eq!(bits(alone), bits(first), "the over-budget hollow still answers");
+            assert!(w.bodies.len() == 1 && w.bodies.contains_key(&(hollow, mode)), "only the current answer remains");
+            assert!(w.body_bytes > w.keep_bytes && w.over_alone, "the hollow exceeds the budget alone");
+            w.run(&boxes[..1], &Want::Bounds, &cancel, mode)?;
+            w.audit();
+            assert!(!w.bodies.contains_key(&(hollow, mode)) && w.bodies.contains_key(&(boxes[0].key, mode)), "the next box replaces the hollow");
+            assert!(w.body_bytes <= w.keep_bytes && !w.over_alone, "the box fits again");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn committed_bodies_survive_drafts() {
+        on_kernel_stack(|| {
+            let boxes = |range: std::ops::Range<u8>| -> Vec<BrepStep> {
+                range.map(|n| BrepStep { key: [n; 32], op: BrepOp::Box { size: [1.0 + f64::from(n), 1.0, 1.0] }, inputs: vec![] }).collect()
+            };
+            let mode = Modelling::Exact;
+            let engine = Arc::new(Engine::default());
+            let exact = engine.for_mode(mode);
+            let mut w = Worker::new(engine.shared.clone());
+            let cancel = CancelToken::new();
+            let recipe = boxes(0..30);
+            let weight = kept_weight(&recipe[..1], mode)?;
+            w.keep_bytes = 64 * weight;
+            let measure = |w: &mut Worker, step: &BrepStep| -> Result<_, BrepError> {
+                let Answer::Measure(m) = w.run(std::slice::from_ref(step), &Want::Measure, &cancel, mode)? else { unreachable!() };
+                assert_eq!(w.bodies[&(step.key, mode)].weight, weight, "boxes of different sizes have the same weight");
+                Ok(m)
+            };
+            let built = |w: &Worker, keys: &[Key]| keys.iter().all(|k| w.bodies.contains_key(&(*k, mode)));
+            let committed: Vec<_> = recipe.iter().map(|s| s.key).collect();
+            for step in &recipe {
+                measure(&mut w, step).expect("the committed boxes build");
+            }
+            exact.keep(committed.clone());
+            for step in boxes(30..60) {
+                measure(&mut w, &step).expect("the first draft builds");
+            }
+            for step in boxes(60..90) {
+                measure(&mut w, &step).expect("the second draft builds");
+            }
+            w.audit();
+            assert!(built(&w, &committed), "all committed boxes must survive both drafts");
+            assert!(!built(&w, &[[30; 32]]), "the oldest draft box must give way first");
+            let recent: Vec<_> = (56..90).map(|n| [n; 32]).collect();
+            assert!(built(&w, &recent), "the newest 34 draft boxes must fill the remaining slots");
+
+            exact.keep([committed, recent].concat());
+            let answer = measure(&mut w, &boxes(90..91)[0]).expect("the draft must answer even with all 64 bodies protected");
+            assert!((answer.volume - 91.0).abs() < 1e-6, "the answer must measure the new box");
+            assert!(built(&w, &[[90; 32]]), "the current answer must survive eviction");
+            assert!(!built(&w, &[[0; 32]]), "the oldest protected box must make room for the answer");
+
+            exact.keep(vec![[1; 32]]);
+            measure(&mut w, &boxes(91..92)[0]).expect("a draft after the committed set changes builds");
+            w.audit();
+            assert!(built(&w, &[[1; 32]]) && !built(&w, &[[2; 32]]), "replacing the set must release the previous build's other keys");
+            Ok(())
+        });
+    }
+
+    #[test]
     fn a_kept_answer_builds_nothing() {
         on_kernel_stack(|| {
             let steps = moved_box_steps();
             let cancel = CancelToken::new();
             for mode in [Modelling::Exact, Modelling::Fast] {
                 let mut w = Worker::new(Arc::default());
-                w.keep_bodies = 2;
+                w.keep_bytes = 2 * kept_weight(&steps[..1], mode)?;
                 let key = (steps.last().unwrap().key, mode);
                 let Answer::Measure(first) = w.run(&steps, &Want::Measure, &cancel, mode)? else { unreachable!() };
                 assert_eq!(w.steps_built, steps.len());
@@ -2275,9 +2436,9 @@ mod tests {
         on_kernel_stack(|| {
             let mode = Modelling::Exact;
             let mut w = Worker::new(Arc::default());
-            w.keep_bodies = 2;
             let cancel = CancelToken::new();
             let mut steps = moved_box_steps();
+            w.keep_bytes = 2 * kept_weight(&steps[..1], mode)?;
             w.run(&steps, &Want::Bounds, &cancel, mode)?;
             let built = w.steps_built;
             let input = (steps[2].key, mode);
@@ -2308,9 +2469,10 @@ mod tests {
             let pull = [4; 32];
             let input = steps.last().unwrap().key;
             steps.push(BrepStep { key: pull, op: BrepOp::Pull { face: top.clone(), by: 1.0 }, inputs: vec![input] });
+            let weight = kept_weight(&steps[..1], mode)?;
             let read = |budget| -> Result<_, BrepError> {
                 let mut w = Worker::new(Arc::default());
-                w.keep_bodies = budget;
+                w.keep_bytes = usize::saturating_mul(budget, weight);
                 w.run(&steps[..steps.len() - 1], &Want::Bounds, &cancel, mode)?;
                 if budget == 1 {
                     assert_eq!(w.bodies.len(), 1);
@@ -2335,17 +2497,18 @@ mod tests {
             let (a, b, c) = (steps[0].key, steps[1].key, [3; 32]);
             steps.push(BrepStep { key: c, op: BrepOp::Place { at: [1.0, 0.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![b] });
             let cancel = CancelToken::new();
+            let weight = kept_weight(&steps[..2], Exact)?;
             for fail_during_build in [false, true] {
                 let engine = Arc::new(Engine::default());
                 engine.for_mode(Exact).keep(vec![b]);
                 let mut w = Worker::new(engine.shared.clone());
-                w.keep_bodies = 2;
+                w.keep_bytes = 2 * weight;
                 for mode in [Exact, Fast] {
                     w.run(&steps[..2], &Want::Bounds, &cancel, mode)?;
                 }
                 assert!(!w.bodies.contains_key(&(a, Exact)) && !w.bodies.contains_key(&(a, Fast)), "both ancestor entries were evicted");
                 assert!(w.bodies[&(b, Fast)].trust == Trust::Unchecked);
-                w.keep_bodies = 3;
+                w.keep_bytes = 3 * weight;
                 if fail_during_build {
                     w.fail_fast_step = Some(c);
                 } else {

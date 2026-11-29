@@ -441,7 +441,7 @@ fn identity_placements_share_the_body_budget() {
         BrepStep { key: round, op: BrepOp::Fillet { radius: 1.0, edges: EdgeSel { named: vec![edge], ..EdgeSel::default() } }, inputs: vec![placed] },
     ];
 
-    // Cross the 64-body budget in keys while building just the box and its fillet.
+    // All these placement keys share the two allocations for the box and its fillet.
     let mut previous = round;
     for n in 3..65 {
         let key = [n; 32];
@@ -456,43 +456,6 @@ fn identity_placements_share_the_body_budget() {
     assert_eq!(original, moved, "the box and its identity placement must have the same measure");
     let one_edge = (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
     assert!((original.volume - rounded.volume - one_edge).abs() < one_edge * 1e-3, "only the filleted body must lose one edge's volume");
-}
-
-#[test]
-fn committed_bodies_survive_drafts() {
-    use makepad_csg_brep_model::engine::Engine;
-    use makepad_csg_graph::{BrepOp, BrepStep};
-
-    let boxes = |range: std::ops::Range<u8>| -> Vec<BrepStep> {
-        range.map(|n| BrepStep { key: [n; 32], op: BrepOp::Box { size: [1.0 + f64::from(n), 1.0, 1.0] }, inputs: vec![] }).collect()
-    };
-    let engine = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact);
-    let recipe = boxes(0..30);
-    let committed: Vec<_> = recipe.iter().map(|s| s.key).collect();
-    for step in recipe {
-        engine.measure(vec![step]).expect("the committed boxes build");
-    }
-    engine.keep(committed.clone());
-    for step in boxes(30..60) {
-        engine.measure(vec![step]).expect("the first draft builds");
-    }
-    for step in boxes(60..90) {
-        engine.measure(vec![step]).expect("the second draft builds");
-    }
-    assert!(engine.built(&committed), "all committed boxes must survive both drafts");
-    assert!(!engine.built(&[[30; 32]]), "the oldest draft box must give way first");
-    let recent: Vec<_> = (56..90).map(|n| [n; 32]).collect();
-    assert!(engine.built(&recent), "the newest 34 draft boxes must fill the remaining slots");
-
-    engine.keep([committed, recent].concat());
-    let answer = engine.measure(boxes(90..91)).expect("the draft must answer even with all 64 bodies protected");
-    assert!((answer.volume - 91.0).abs() < 1e-6, "the answer must measure the new box");
-    assert!(engine.built(&[[90; 32]]), "the current answer must survive eviction");
-    assert!(!engine.built(&[[0; 32]]), "the oldest protected box must make room for the answer");
-
-    engine.keep(vec![[1; 32]]);
-    engine.measure(boxes(91..92)).expect("a draft after the committed set changes builds");
-    assert!(engine.built(&[[1; 32]]) && !engine.built(&[[2; 32]]), "replacing the set must release the previous build's other keys");
 }
 
 /// A Background build gives way to a preview sent while it builds: the preview's answer comes

@@ -71,11 +71,81 @@ struct LoopPoints {
     vertex: Vec<u32>,
 }
 
+/// Curve edges in loop order, once per use, and the UV points contributed by curve-less poles.
+struct LoopEdges {
+    face: FaceId,
+    edges: Vec<EdgeId>,
+    pole_points: usize,
+}
+
+/// A loop needs at least three segments to enclose area in its face's parameters.
+const MIN_LOOP_SEGMENTS: usize = 3;
+
+// Ported from solidcore at 88c4e8eb9e54, crates/solidcore-tess/src/mesher/mod.rs
+// (split_thin_loops, lines 1313–1350) and edges.rs (split_segments, lines 202–240).
+// Fab splits parameters only, has no node cap, and returns an error if a loop
+// stays deficient so that a face cannot be left out.
+fn split_thin_loops(loops: &[LoopEdges], params: &mut HashMap<EdgeId, Vec<f64>>) -> Result<(), BrepError> {
+    for l in loops {
+        let count = |params: &HashMap<EdgeId, Vec<f64>>| {
+            l.pole_points + l.edges.iter().map(|e| params[e].len() - 1).sum::<usize>()
+        };
+        if count(params) >= MIN_LOOP_SEGMENTS {
+            continue;
+        }
+        let mut edges = l.edges.clone();
+        edges.sort_unstable();
+        edges.dedup();
+        for _ in 0..MIN_LOOP_SEGMENTS {
+            for e in &edges {
+                let samples = params.get_mut(e).expect("curve edge collected with its parameters");
+                let segs = (0..(samples.len() - 1) as u32).collect::<Vec<_>>();
+                split_segments(samples, &segs);
+            }
+            if count(params) >= MIN_LOOP_SEGMENTS {
+                break;
+            }
+        }
+        if count(params) < MIN_LOOP_SEGMENTS {
+            let ids: Vec<_> = l.edges.iter().map(|e| e.index()).collect();
+            let why = match edges.first() {
+                Some(e) => format!("edge {}'s parameter span cannot be halved", e.index()),
+                None => "the loop has only pole points".into(),
+            };
+            return Err(BrepError::Kernel(format!("face {}: its loop of edges {ids:?} encloses no area: {why}", l.face.index())));
+        }
+    }
+    Ok(())
+}
+
+/// Insert the parameter midpoint of each selected segment if it lies strictly inside the span.
+fn split_segments(params: &mut Vec<f64>, segs: &[u32]) {
+    let mut segs = segs.to_vec();
+    segs.sort_unstable();
+    segs.dedup();
+    let mut split = Vec::with_capacity(params.len() + segs.len());
+    let mut next = segs.into_iter().peekable();
+    for (i, &t) in params.iter().enumerate() {
+        split.push(t);
+        if next.next_if_eq(&(i as u32)).is_some() {
+            if let Some(&u) = params.get(i + 1) {
+                let m = t.midpoint(u);
+                if m > t.min(u) && m < t.max(u) {
+                    split.push(m);
+                }
+            }
+        }
+    }
+    *params = split;
+}
+
 struct Tess<'a> {
     k: &'a Kernel,
     chord: f64,
     out: TriMesh,
     vertex_of: HashMap<VertexId, u32>,
+    /// Each curve edge's parameters, fixed for the whole body before triangulation.
+    edge_params: HashMap<EdgeId, Vec<f64>>,
     /// An edge's samples: parameters and their mesh vertices.
     edge_samples: HashMap<EdgeId, (Vec<f64>, Vec<u32>)>,
 }
@@ -118,6 +188,41 @@ fn sample_params(k: &Kernel, curve: &Curve, lo: f64, hi: f64, chord: f64) -> Res
 }
 
 impl Tess<'_> {
+    fn prepare(&mut self, b: &Body, faces: &[FaceId]) -> Result<(), BrepError> {
+        let mut loops = Vec::new();
+        for &f in faces {
+            self.collect_loops(b, f, &mut loops).map_err(|e| face_error(f, e))?;
+        }
+        split_thin_loops(&loops, &mut self.edge_params)
+    }
+
+    fn collect_loops(&mut self, b: &Body, f: FaceId, loops: &mut Vec<LoopEdges>) -> Result<(), BrepError> {
+        crate::guard::check_entry(self.k, "tessellate")?;
+        let (fu, _) = material_use(b, f)?;
+        for lu in eu::faceuse_loopuses(b, fu, false, None)? {
+            let uses = eu::loopuse_edgeuses(b, lu)?;
+            // A vertex loop has no edge uses and contributes no boundary in loop_points.
+            if uses.is_empty() {
+                continue;
+            }
+            let mut l = LoopEdges { face: f, edges: Vec::with_capacity(uses.len()), pole_points: 0 };
+            for u in uses {
+                let e = eu::edge(b, u)?.ok_or_else(|| BrepError::Kernel("an edge use without an edge".into()))?;
+                let Some(curve) = edge::curve(b, e)? else {
+                    l.pole_points += 2;
+                    continue;
+                };
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.edge_params.entry(e) {
+                    let interval = b.edge(e)?.interval;
+                    slot.insert(sample_params(self.k, curve, interval.min(), interval.max(), self.chord)?);
+                }
+                l.edges.push(e);
+            }
+            loops.push(l);
+        }
+        Ok(())
+    }
+
     fn vertex(&mut self, v: Option<VertexId>, at: Point3) -> u32 {
         match v {
             Some(id) => *self.vertex_of.entry(id).or_insert_with(|| self.out.add_vertex(p(at))),
@@ -134,7 +239,7 @@ impl Tess<'_> {
         let curve = edge::curve(b, e)?.ok_or_else(|| BrepError::Kernel("an edge without a curve".into()))?;
         let interval = b.edge(e)?.interval;
         let (lo, hi) = (interval.min(), interval.max());
-        let mut params = sample_params(self.k, curve, lo, hi, self.chord)?;
+        let mut params = self.edge_params[&e].clone();
         let start = curve.evaluate_point(self.k, lo)?;
         let mut collapsed = true;
         for t in &params {
@@ -581,15 +686,20 @@ fn triangulate_face(
     }
 }
 
+fn face_error(f: FaceId, e: BrepError) -> BrepError {
+    match e {
+        BrepError::Kernel(m) => BrepError::Kernel(format!("tessellating face {}: {m}", f.index())),
+        other => other,
+    }
+}
+
 fn once(k: &Kernel, b: &mut Body, chord: f64) -> Result<TessMesh, BrepError> {
-    let mut t = Tess { k, chord, out: TriMesh::new(), vertex_of: HashMap::new(), edge_samples: HashMap::new() };
+    let mut t = Tess { k, chord, out: TriMesh::new(), vertex_of: HashMap::new(), edge_params: HashMap::new(), edge_samples: HashMap::new() };
     let mut tri_face = Vec::new();
     let faces = makepad_csg_brep::topology::brep::p1::faces(b, None)?;
+    t.prepare(b, &faces)?;
     for f in faces {
-        t.face(b, f, &mut tri_face, f.index() as u32).map_err(|e| match e {
-            BrepError::Kernel(m) => BrepError::Kernel(format!("tessellating face {}: {m}", f.index())),
-            other => other,
-        })?;
+        t.face(b, f, &mut tri_face, f.index() as u32).map_err(|e| face_error(f, e))?;
     }
     Ok(TessMesh { mesh: t.out, tri_face, chord })
 }
@@ -715,4 +825,41 @@ pub fn face_kind(k: &Kernel, b: &mut Body, f: FaceId) -> Result<(&'static str, O
     let n = oriented_normal(k, b, f, domain.mid())?;
     let l = n.length().max(1e-30);
     Ok((kind, Some([n.x / l, n.y / l, n.z / l])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thin_loops_are_split_until_they_enclose_area() {
+        let edge = EdgeId::from_index;
+        let boundary = |face, edges: &[u32], pole_points| LoopEdges {
+            face: FaceId::from_index(face), edges: edges.iter().copied().map(edge).collect(), pole_points,
+        };
+        let three = vec![0.0, 1.0, 2.0, 3.0];
+        let mut params = HashMap::from([
+            (edge(0), vec![0.0, 1.0]), (edge(1), vec![2.0, 3.0]),
+            (edge(2), three.clone()), (edge(3), vec![4.0, 6.0]),
+            (edge(4), vec![0.0, 1.0, 2.0]), (edge(5), vec![0.0, 1.0]),
+        ]);
+        let loops = [
+            boundary(0, &[0, 1], 0), boundary(1, &[2], 0),
+            boundary(2, &[3, 2], 0), boundary(3, &[3, 3], 0),
+            boundary(4, &[4], 0), boundary(5, &[5], 2),
+        ];
+        split_thin_loops(&loops, &mut params).unwrap();
+        assert_eq!((&params[&edge(0)][..], &params[&edge(1)][..]), (&[0.0, 0.5, 1.0][..], &[2.0, 2.5, 3.0][..]),
+            "both sides of a two-edge lens split in one round");
+        assert_eq!(params[&edge(2)], three, "three segments already enclose area");
+        assert_eq!(params[&edge(3)], [4.0, 5.0, 6.0], "the repeated edge splits once and its four-segment neighbour shares the split");
+        assert_eq!(params[&edge(4)], [0.0, 0.5, 1.0, 1.5, 2.0], "both segments of a small closed rim split");
+        assert_eq!(params[&edge(5)], [0.0, 1.0], "two pole points complete a loop with one curve segment");
+
+        let adjacent = vec![1.0, f64::from_bits(1.0_f64.to_bits() + 1)];
+        let mut params = HashMap::from([(edge(6), adjacent.clone()), (edge(7), adjacent)]);
+        let err = split_thin_loops(&[boundary(23, &[6, 7], 0)], &mut params).unwrap_err();
+        assert_eq!(err, BrepError::Kernel("face 23: its loop of edges [6, 7] encloses no area: edge 6's parameter span cannot be halved".into()),
+            "an unrepresentable midpoint reports the face, loop and edge");
+    }
 }

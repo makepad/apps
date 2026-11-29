@@ -267,9 +267,10 @@ impl FabTestCube {
 impl Widget for FabTestCube {
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         let Some(s) = &self.shapes else { return };
+        // Drag-only handles use Role::Generic until a keyed value would let them use Slider with SET_VALUE.
         let mut push = |key: u64, name: &str, at: DVec2, r: f64| {
             let mut node = a11y_tree::Node {
-                role: a11y_tree::Role::Button,
+                role: a11y_tree::Role::Generic,
                 bounds: makepad_platform::a11y::semantic_rect(Rect { pos: at - dvec2(r, r), size: dvec2(r * 2.0, r * 2.0) }),
                 ..Default::default()
             };

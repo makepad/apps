@@ -68,7 +68,7 @@ fn wait<T>(app: &TestApp, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
         for l in app.log_since(0).map(|t| t.lines).unwrap_or_default().iter().filter(|l| l.contains("fab")).rev().take(40).collect::<Vec<_>>().into_iter().rev() {
             println!("[app] {l}");
         }
-        for w in app.widget_snapshot().nodes().into_iter().filter(|w| w.visible() && matches!(w.node.role, Role::Button | Role::List | Role::ListItem | Role::SpinButton | Role::CheckBox) && !w.node.name.is_empty()) {
+        for w in app.widget_snapshot().nodes().into_iter().filter(|w| w.visible() && matches!(w.node.role, Role::Generic | Role::Button | Role::List | Role::ListItem | Role::SpinButton | Role::CheckBox) && !w.node.name.is_empty()) {
             println!("[test-cubes] {:?} {:?} {:?} {:?} {}", w.node.role, w.node.name, w.bounds, w.node.states, w.node.path);
         }
         println!("[test-cubes] the project:\n{}", inspect(app).field("project").and_then(|f| f.value.string()).unwrap_or_default());
@@ -126,7 +126,7 @@ fn rows(app: &TestApp) -> Vec<(String, bool)> {
 }
 
 fn handle(app: &TestApp, name: &str) -> bool {
-    shown(app, Role::Button).iter().any(|w| w.node.name == name)
+    shown(app, Role::Generic).iter().any(|w| w.node.name == name)
 }
 
 fn undo(app: &TestApp) {
@@ -184,6 +184,14 @@ fn a_test_cube_is_added_edited_and_picked_like_a_settings_box_one_undo_step_each
     assert!(near(cube.size, [20.0; 3], 1e-3), "a true cube: {cube:?}");
     wait(&app, "its row, lit", || (rows(&app) == [("Test 1".to_string(), true)]).then_some(()));
     wait(&app, "its handles", || handle(&app, SIZE_X).then_some(()));
+    let size_x = app.locator(Selector::all().name(SIZE_X));
+    let size_node = size_x.snapshot().node;
+    assert_eq!(size_node.role, Role::Generic, "{SIZE_X} must publish a Generic handle");
+    assert!(size_node.actions.is_empty(), "{SIZE_X} must advertise no actions");
+    let before_press = listed(&app);
+    let error = size_x.try_click().expect_err("the size +X handle must refuse a keyed press");
+    assert!(error.message().contains("unsupported"), "pressing the live {SIZE_X} handle must answer unsupported: {error}");
+    assert_eq!(listed(&app), before_press, "pressing {SIZE_X} must preserve the listed cube");
     render_mode::wait_not_shown(&app, "Sliced");
 
     // A feature of the block in the tree, listed by fab.tree; not in the Parts list.
@@ -203,7 +211,7 @@ fn a_test_cube_is_added_edited_and_picked_like_a_settings_box_one_undo_step_each
 
     // A face dragged: its side changes, the opposite face stays; one undo step.
     wait(&app, "its handles", || handle(&app, SIZE_X).then_some(()));
-    app.locator(Selector::role(Role::Button).name(SIZE_X)).drag_by(40.0, 0.0);
+    app.locator(Selector::role(Role::Generic).name(SIZE_X)).drag_by(40.0, 0.0);
     let dragged = wait(&app, "the dragged face", || listed(&app).first().filter(|t| (t.size[0] - cube.size[0]).abs() > 0.5).cloned());
     let foot = |t: &Listed| t.at[0] - 0.5 * t.size[0];
     assert!((foot(&dragged) - foot(&cube)).abs() < 1e-2, "the opposite face stays: {dragged:?} from {cube:?}");
@@ -214,7 +222,7 @@ fn a_test_cube_is_added_edited_and_picked_like_a_settings_box_one_undo_step_each
     // A click on the model picks the part, through the cube: its handles go, its row is not lit.
     // (between two of its handles, on the block)
     let spot = |name: &str| {
-        let w = shown(&app, Role::Button).into_iter().find(|w| w.node.name == name).unwrap_or_else(|| panic!("no handle {name}"));
+        let w = shown(&app, Role::Generic).into_iter().find(|w| w.node.name == name).unwrap_or_else(|| panic!("no handle {name}"));
         w.bounds.center()
     };
     let (a, b) = (spot("Test cube: move freely"), spot(SIZE_X));

@@ -171,8 +171,7 @@ impl Grab {
 
 /// The centre of the gizmo's "Move freely" square (none when no gizmo shows).
 fn gizmo(app: &TestApp) -> Option<(f64, f64)> {
-    let n = app.widget_snapshot().nodes().into_iter().find(|w| w.visible() && w.node.role == Role::Button && w.node.name == "Move freely")?;
-    Some((n.x() as f64 + n.width() as f64 * 0.5, n.y() as f64 + n.height() as f64 * 0.5))
+    handle(app, "Move freely")
 }
 
 /// App log lines since `from` that rebuild, re-mesh or trace a new shape.
@@ -199,7 +198,7 @@ fn panel_number(app: &TestApp, name: &str) -> f64 {
 
 /// A gizmo handle's centre by name (none when it does not show).
 fn handle(app: &TestApp, name: &str) -> Option<(f64, f64)> {
-    let n = app.widget_snapshot().nodes().into_iter().find(|w| w.visible() && w.node.role == Role::Button && w.node.name == name)?;
+    let n = app.widget_snapshot().nodes().into_iter().find(|w| w.visible() && w.node.role == Role::Generic && w.node.name == name)?;
     Some((n.x() as f64 + n.width() as f64 * 0.5, n.y() as f64 + n.height() as f64 * 0.5))
 }
 
@@ -274,6 +273,15 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
     assert!(n0 > 400, "no vase over the gizmo ({n0} px)");
     let head0 = head(&app);
     let (x0, y0) = panel_xy(&app);
+    let move_freely = app.locator(Selector::all().name("Move freely"));
+    let move_node = move_freely.snapshot().node;
+    let saved_id = move_node.id;
+    assert_eq!(move_node.role, Role::Generic, "Move freely must publish a Generic handle");
+    assert!(move_node.actions.is_empty(), "Move freely must advertise no actions");
+    let error = move_freely.try_click().expect_err("Move freely must refuse a keyed press");
+    assert!(error.message().contains("unsupported"), "pressing the live Move freely handle must answer unsupported: {error}");
+    assert_eq!(head(&app), head0, "pressing Move freely must preserve the model head");
+    assert_eq!(panel_xy(&app), (x0, y0), "pressing Move freely must preserve the Part panel position");
 
     // ---- Move: drag the centre square sideways in steps and hold ----
     let from = log_end(&app);
@@ -321,6 +329,17 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
     // ---- Scale: the part, its handle and the panel follow, before any commit ----
     app.locator(Selector::role(Role::Radio).name("Scale")).click();
     wait_for(&app, "the scale handle", || handle(&app, "Scale").is_some());
+    {
+        let client = makepad_remote::Client::connect(&app.remote_endpoint()).expect("connect to press the saved Move freely id");
+        let args = ["ui".into(), "act".into(), "press".into(), format!("node={}", saved_id.short()), "wait=1".into()];
+        let mut reply = String::new();
+        let refused = makepad_remote::app::run(&client, &args, &mut |line| {
+            reply.push_str(line);
+            reply.push('\n');
+            true
+        }).expect("send the press on the saved Move freely id");
+        assert!(refused && reply.contains("no such node"), "pressing Move freely #{} in Scale mode must answer no such node: {reply}", saved_id.short());
+    }
     let h0 = handle(&app, "Scale").expect("the handle");
     let g = (h0.0, h0.1 + 120.0);
     let (n0, _) = grab(&picture::finished_screenshot(&app)).vase(g, 200.0, (-1000.0, -1000.0));
@@ -411,6 +430,9 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
     // ---- A click on the vase in the view selects it too: another part first, then the click ----
     app.locator(Selector::id("t_move")).click();
     let g3 = steady_gizmo(&app);
+    let returned_id = move_freely.snapshot().node.id;
+    println!("[fab-gizmo] Move freely wire ids: saved #{}, returned #{}", saved_id.short(), returned_id.short());
+    assert_eq!(returned_id, saved_id, "Move freely must regain its saved id when Move mode returns");
     let (_, v3) = grab(&picture::finished_screenshot(&app)).vase(g3, 120.0, g3);
     parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Shelf bracket")).wait_visible().click();

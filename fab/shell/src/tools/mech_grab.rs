@@ -38,8 +38,11 @@ struct Hold {
 #[derive(Clone, Copy)]
 enum TargetKind { Plate, Piece }
 
+#[derive(Clone, Copy)]
+enum TargetId { Element(ElementId), PlateObject(LiveId) }
+
 struct MechTarget {
-    element: Option<ElementId>,
+    id: TargetId,
     kind: TargetKind,
     label: String,
     selected: bool,
@@ -49,15 +52,15 @@ struct MechTarget {
 }
 
 impl MechTarget {
-    fn key(&self, i: usize) -> u64 {
-        match self.element {
-            Some(e) => (u64::from(e.0) << 1) | u64::from(matches!(self.kind, TargetKind::Piece)),
-            None => (1 << 63) | i as u64,
+    fn key(&self) -> u64 {
+        match self.id {
+            TargetId::Element(e) => (u64::from(e.0) << 1) | u64::from(matches!(self.kind, TargetKind::Piece)),
+            TargetId::PlateObject(object) => (1 << 63) | object.0,
         }
     }
 
     fn current_element(&self, state: &AppState) -> Option<ElementId> {
-        let id = self.element?;
+        let TargetId::Element(id) = self.id else { return None };
         let element = state.scene.element(id)?;
         let current = match self.kind {
             TargetKind::Plate => state.plate.part_of(id).is_some_and(|i| !state.part_unposed(i)),
@@ -200,14 +203,14 @@ fn point(v: Vec3f) -> [f64; 3] {
 impl Widget for FabMechGrab {
     /// Each part as a grab target, so a test or an automation client can take hold of one.
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (i, target) in self.targets.iter().enumerate() {
+        for target in &self.targets {
             let r = 8.0;
             let mut node = a11y_tree::Node {
                 role: a11y_tree::Role::Button,
                 bounds: makepad_platform::a11y::semantic_rect(Rect { pos: target.screen - dvec2(r, r), size: dvec2(r * 2.0, r * 2.0) }),
                 ..Default::default()
             };
-            if target.element.is_some() {
+            if matches!(target.id, TargetId::Element(_)) {
                 node.name = format!("{:?} {}", self.drawn_tool, target.label);
                 node.actions = a11y_tree::Actions::SELECT;
                 if matches!(self.drawn_tool, MechTool::Pin | MechTool::Poke) {
@@ -217,7 +220,7 @@ impl Widget for FabMechGrab {
                 node.name.clone_from(&target.label);
             }
             node.states.set(a11y_tree::States::SELECTED, target.selected);
-            out.push((target.key(i), None, node));
+            out.push((target.key(), None, node));
         }
     }
 
@@ -228,7 +231,7 @@ impl Widget for FabMechGrab {
         }
         if request.action == Actions::TOGGLE { return ActionResult::Unsupported; }
         let target = cx.a11y.action_part_key(request.node).and_then(|key| {
-            self.targets.iter().enumerate().find(|(i, t)| t.key(*i) == key).map(|(_, t)| t)
+            self.targets.iter().find(|t| t.key() == key)
         });
         let state = scope.data.get::<AppState>().filter(|s| active(s) && self.drawn_revision == Some(s.scene_revision));
         let Some((target, state, element)) = target.zip(state).and_then(|(t, s)| Some((t, s, t.current_element(s)?))) else {
@@ -394,7 +397,8 @@ impl Widget for FabMechGrab {
             }
             if let Some(s) = proj.project(w) {
                 let selected = p.element.is_some_and(|e| state.scene_state.selection.set.contains(&e));
-                self.targets.push(MechTarget { element: p.element, kind: TargetKind::Plate, label: p.name.clone(),
+                let id = p.element.map_or_else(|| TargetId::PlateObject(LiveId::from_str(&p.object)), TargetId::Element);
+                self.targets.push(MechTarget { id, kind: TargetKind::Plate, label: p.name.clone(),
                     selected, screen: s, point: w, dir: proj.ray(s).dir });
             }
         }
@@ -403,7 +407,7 @@ impl Widget for FabMechGrab {
             let [x, y, z] = piece.grip;
             let at = state.scene_state.pose(e).map_or(vec3(x, y, z), |pose| pose_apply(&pose, vec3(x, y, z)));
             if let Some(s) = proj.project(at) {
-                self.targets.push(MechTarget { element: Some(e), kind: TargetKind::Piece, label: piece.label.clone(),
+                self.targets.push(MechTarget { id: TargetId::Element(e), kind: TargetKind::Piece, label: piece.label.clone(),
                     selected: state.scene_state.selection.set.contains(&e), screen: s, point: at, dir: proj.ray(s).dir });
             }
         }
@@ -452,7 +456,8 @@ mod tests {
             state.scene = Arc::new(crate::model::Scene::from_model(crate::model::fixture::parts(), &mut |_| {}));
             let e = state.scene.elements[0].clone();
             state.plate.parts = vec![PlatePart { element: Some(e.id), name: "Body".into(), ..Default::default() },
-                PlatePart { name: "Pending".into(), ..Default::default() }];
+                PlatePart { object: "plate-a".into(), name: "Pending".into(), ..Default::default() },
+                PlatePart { object: "plate-b".into(), name: "Other plate".into(), min_mm: [20.; 3], max_mm: [20.; 3], ..Default::default() }];
             state.mech.pieces = vec![MechPieceView { name: e.name, label: "Grip".into(), grip: [grip.x, grip.y, grip.z], ..Default::default() }];
             state.ui.enter(Workspace::Mechanics);
             state.mech.ready = true;
@@ -514,6 +519,26 @@ mod tests {
             }
         }
         let (body, piece) = ids.unwrap();
+        let pending = test.named("Pending").clone();
+        let other = test.named("Other plate").clone();
+        assert_ne!(pending.id, other.id, "distinct element-less plate objects have distinct IDs");
+        assert_ne!(pending.bounds, other.bounds, "the two plate targets project to distinct bounds");
+        {
+            let mut state = test.state.borrow_mut();
+            *state.view.camera_mut(pane) = camera;
+            state.plate.parts.swap(1, 2);
+            state.plate.parts[2].name = "Renamed plate".into();
+        }
+        test.draw();
+        for (name, saved) in [("Renamed plate", &pending), ("Other plate", &other)] {
+            let target = test.named(name);
+            assert_eq!((target.id, target.bounds), (saved.id, saved.bounds), "the plate object keeps its ID and bounds through reorder and renaming");
+        }
+        test.state.borrow_mut().plate.parts.remove(1);
+        test.draw();
+        assert_eq!(test.named("Renamed plate").id, pending.id, "the surviving plate keeps its ID");
+        test.assert_refused(other.id, A::PRESS, ActionResult::NoSuchNode, "the removed plate cannot be pressed");
+        test.assert_refused(pending.id, A::SELECT, ActionResult::Unsupported, "the surviving plate is still descriptive");
         test.state.borrow_mut().mech.pieces.clear();
         let (result, actions) = test.act(piece, A::SELECT);
         assert!(result == ActionResult::Unsupported && actions.is_empty(), "the plate target cannot receive a removed piece's SELECT");
@@ -522,5 +547,8 @@ mod tests {
         assert!(result == ActionResult::Unsupported && actions.is_empty(), "a reused dense ID is refused before republishing");
         test.draw();
         assert_eq!(test.act(body, A::SELECT).0, ActionResult::NoSuchNode, "scene replacement retires the old target IDs");
+        for target in [piece, pending.id] {
+            test.assert_refused(target, A::PRESS, ActionResult::NoSuchNode, "scene replacement retires each old part");
+        }
     }
 }

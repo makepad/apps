@@ -15,6 +15,8 @@
 //! * [`transport`] — the authority link record and its validation.
 
 pub mod budget;
+#[cfg(feature = "reader")]
+mod fragmented;
 pub mod identity;
 pub mod index;
 pub mod payload;

@@ -1,11 +1,14 @@
 use std::fmt::Write;
+use makepad_solidsync::drive::{self, Failure, Round};
+use makepad_solidsync::stage::Upstream;
+use makepad_solidsync::stops::{Stop, Who};
 use makepad_solidsync::{fix, stops, install, notices, patch, summary::{self, Counts, Pin, Report}};
 use makepad_solidsync::{build_script, inventory, manifest, rules::{parse_skips, prepare_with_manifests, settle_with_manifests}, stage, table::{dest_root, Rules, Table, Tree}, SyncError};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
-const USAGE: &str = "usage: solidsync sync [--dry-run] [--fix-rules] --no-fetch --pin <sha> --clone <dir> [--accept-build-rs <sha256>] [--dest <dir>] | verify [--dest <dir>] | patch save <NNNN> [<name>] [--files-changed] | patch new <NNNN> <name> --file <dest/path>.. --what <description> --why <reason> --guard <tests> --upstreamable <yes|no: note> | doc";
+const USAGE: &str = "usage: solidsync sync [--dry-run] [--fix-rules] --pin <full-sha> --pack <dir> [--accept-build-rs <sha256>] [--dest <dir>] | drive --pack <dir> --out <dir> [--carry <dir>] | verify [--dest <dir>] | patch save <NNNN> [<name>] [--files-changed] | patch new <NNNN> <name> --file <dest/path>.. --what <description> --why <reason> --guard <tests> --upstreamable <yes|no: note> | doc";
 
 fn report_paths(label: &str, paths: &BTreeSet<String>, krate: &str) {
     println!("{label}: {}", paths.len());
@@ -19,9 +22,25 @@ fn line_count(bytes: &[u8]) -> usize {
 
 fn sync() -> Result<(), SyncError> {
     let mut args = std::env::args().skip(1);
+    let command = args.next();
+    if command.as_deref() == Some("drive") {
+        let (mut pack, mut out, mut carry) = (None, None, None);
+        while let Some(arg) = args.next() {
+            let slot = match arg.as_str() {
+                "--pack" if pack.is_none() => &mut pack,
+                "--out" if out.is_none() => &mut out,
+                "--carry" if carry.is_none() => &mut carry,
+                _ => return Err(format!("unexpected option {arg}: {USAGE}")),
+            };
+            *slot = Some(args.next().ok_or(USAGE)?);
+        }
+        return drive::run(Path::new(&pack.ok_or(USAGE)?), Path::new(&out.ok_or(USAGE)?),
+            carry.as_deref().map(Path::new), |root, upstream, round|
+                sync_pin(root, upstream, &upstream.new, false, true, None, None, round));
+    }
     let root = install::checkout()?;
     let _lock = install::lock(&root)?;
-    match args.next().as_deref() {
+    match command.as_deref() {
         Some("sync") => {}
         Some("doc") if args.next().is_none() => return makepad_solidsync::doc::write(),
         Some("patch") => return patch_command(&root, args),
@@ -43,38 +62,46 @@ fn sync() -> Result<(), SyncError> {
         Some("report") => return Err("not yet implemented".into()),
         _ => return Err(USAGE.into()),
     }
-    let (mut dry_run, mut no_fetch, mut fix_rules) = (false, false, false);
+    let (mut dry_run, mut fix_rules) = (false, false);
     let mut accepted = None;
     let mut alternate = None;
-    let (mut pin, mut clone) = (None, None);
+    let (mut pin, mut pack) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fix-rules" if !fix_rules => fix_rules = true,
             "--dry-run" if !dry_run => dry_run = true,
-            "--no-fetch" if !no_fetch => no_fetch = true,
             "--accept-build-rs" if accepted.is_none() => accepted = Some(args.next().ok_or(USAGE)?),
             "--dest" if alternate.is_none() => alternate = Some(args.next().ok_or(USAGE)?),
             "--pin" if pin.is_none() => pin = Some(args.next().ok_or(USAGE)?),
-            "--clone" if clone.is_none() => clone = Some(args.next().ok_or(USAGE)?),
+            "--pack" if pack.is_none() => pack = Some(args.next().ok_or(USAGE)?),
             _ => return Err(format!("unexpected option {arg}: {USAGE}")),
         }
     }
-    if !no_fetch { return Err(format!("use the local clone with --no-fetch: {USAGE}")); }
-    let start = Instant::now();
-    let clone = clone.ok_or(USAGE)?;
-    let clone = Path::new(&clone);
     let requested = pin.ok_or(USAGE)?;
+    let upstream = stage::open_pack(Path::new(&pack.ok_or(USAGE)?), &root.join("target/solidsync"))?;
+    sync_pin(&root, &upstream, &requested, dry_run, fix_rules, accepted.as_deref(), alternate.as_deref(),
+        &mut Round::default()).map_err(|e| e.message)
+}
+
+fn sync_pin(root: &Path, upstream: &Upstream, requested: &str, dry_run: bool, fix_rules: bool,
+    accepted: Option<&str>, alternate: Option<&str>, round: &mut Round) -> Result<(), Failure> {
+    let start = Instant::now();
+    let pin = stage::resolve(upstream, requested)?;
     let mut rules = Rules::working()?;
     let table = &rules.table;
-    let dest = install::destination(&root, alternate.as_deref())?;
+    let dest = install::destination(root, alternate)?;
     let stages = root.join("target/solidsync");
     if let Some(dir) = install::interrupted(&stages, &dest)? {
         if dry_run { return Err("pending install journal; run sync to resume".into()); }
         println!("resuming journaled install");
-        print!("{}", install::resume(&dir, &dest, &table.crates)?);
-        if dir.file_name().and_then(|n| n.to_str()) == Some(&stage::resolve(clone, &requested)?) { return Ok(()); }
+        let summary = install::resume(&dir, &dest, &table.crates)?;
+        print!("{summary}");
+        if dir.file_name().and_then(|n| n.to_str()) == Some(&pin) {
+            round.summary = summary;
+            round.resumed = true;
+            return Ok(());
+        }
     }
-    let pin = stage::resolve(clone, &requested)?;
     let dir = stages.join(&pin);
     let before = install::snapshot(&dest, &table.crates, true)?;
     let previous = before.get(install::PIN).map(|data| Pin::read(data)).transpose()?;
@@ -94,15 +121,22 @@ fn sync() -> Result<(), SyncError> {
                 committed_rules = Rules::committed(&dest)?;
                 &mut committed_rules
             };
+            let mut historical_stops = None;
             install::rederive(&old.commit, &pin, expected, |old_pin| {
-                let resolved = stage::resolve(clone, old_pin)?;
-                let (tree, report, _) = derive(clone, &resolved, &dest, old_rules, None,
-                    patch::Queue { working: head, head }, alternate.is_some(), RuleMode::Installed, Some(old))?;
+                let resolved = stage::resolve(upstream, old_pin)?;
+                let (tree, report, _) = derive(upstream, &resolved, &dest, old_rules, None,
+                    patch::Queue { working: head, head }, alternate.is_some(), RuleMode::Installed, Some(old), &mut Round::default()).map_err(|failure| {
+                        historical_stops = Some(failure.stops);
+                        failure.message
+                    })?;
                 if !report.refreshed.is_empty() {
                     let source = if alternate.is_some() { "the working" } else { "HEAD's" };
                     return Err(format!("{source} queue is not the installed pin's: refreshed {:?}", report.refreshed));
                 }
                 Ok(tree)
+            }).map_err(|message| match historical_stops {
+                Some(stops) => Failure { message, stops },
+                None => Failure::from(message),
             })?;
             install::verify_crates(&dest, &old_rules.table.crates)?;
             println!("re-derived installed pin {}", old.commit);
@@ -112,15 +146,16 @@ fn sync() -> Result<(), SyncError> {
         println!("first sync: nothing to re-derive");
     }
     let mode = if fix_rules { RuleMode::Apply } else { RuleMode::Propose };
-    let (mut after, report, rule_report) = derive(clone, &pin, &dest, &mut rules, accepted.as_deref(),
-        patch::Queue { working: &patches, head }, alternate.is_some(), mode, previous.as_ref())?;
+    let (mut after, report, rule_report) = derive(upstream, &pin, &dest, &mut rules, accepted,
+        patch::Queue { working: &patches, head }, alternate.is_some(), mode, previous.as_ref(), round)?;
     let table = &rules.table;
-    let (date, subject) = stage::metadata(clone, &pin)?;
+    let (date, subject) = stage::metadata(upstream, &pin)?;
     let metadata = Pin { commit: pin, date, subject, tool: env!("CARGO_PKG_VERSION").into(), inventory: report.inventory.clone(),
         inventory_patched: Some(report.inventory_patched.clone()) };
     after.insert(install::MANIFEST.into(), install::manifest(&after).into_bytes());
     after.insert(install::PIN.into(), metadata.encode()?);
     let mut summary = summary::summarize(&dir, &dest, table, &before, &after, previous.as_ref(), &metadata, &report)?;
+    round.summary = summary.clone();
     let summary_body = summary.len();
     summary.push_str(&rule_report);
     let proposed = !fix_rules && !rule_report.is_empty();
@@ -138,11 +173,11 @@ fn sync() -> Result<(), SyncError> {
 #[derive(PartialEq, Eq)]
 enum RuleMode { Installed, Propose, Apply }
 
-fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Option<&str>, patches: patch::Queue<'_>,
-    alternate: bool, mode: RuleMode, previous: Option<&Pin>) -> Result<(Tree, Report, String), String> {
+fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accepted: Option<&str>, patches: patch::Queue<'_>,
+    alternate: bool, mode: RuleMode, previous: Option<&Pin>, round: &mut Round) -> Result<(Tree, Report, String), Failure> {
     let persist = mode != RuleMode::Installed;
     let table = &rules.table;
-    let mut tree = stage::stage_at(clone, pin, table, persist)?;
+    let mut tree = stage::stage_at(upstream, pin, table, persist)?;
     let mut counts = Counts::new();
     for id in ["C1", "C2", "C3", "B1", "D1", "S1", "S2", "S3", "S4", "M1", "F1", "I1", "I2", "A1", "N1"] {
         counts.insert(id.into(), 0);
@@ -161,14 +196,16 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Opt
     let old_skips = rules.skips.clone();
     let (mut prepared, fixes) = if mode == RuleMode::Installed {
         (prepare_with_manifests(&tree, table, &parse_skips(&rules.skips)?, manifests)
-            .map_err(|s| stops::messages(&s))?, Vec::new())
+            .map_err(|stops| Failure { message: stops::messages(&stops), stops })?, Vec::new())
     } else {
-        settle_with_manifests(&tree, rules, pin, manifests).map_err(|stops| {
-            stops.iter().map(|s| match &s.fix {
-                Some(f) => format!("{}\n{}", s.message, fix::proposal(f, pin)),
-                None if s.class == "refusal" => s.message.clone(),
-                None => format!("{:?} review: {}", s.who, s.message),
-            }).collect::<Vec<_>>().join("\n")
+        settle_with_manifests(&tree, rules, pin, manifests).map_err(|mut stops| {
+            let mut messages = Vec::new();
+            for s in &mut stops {
+                if let Some(f) = &s.fix { write!(s.message, "\n{}", fix::proposal(f, pin)).unwrap(); }
+                messages.push(if s.fix.is_some() || s.class == "internal" { s.message.clone() }
+                    else { format!("{:?} review: {}", s.who, s.message) });
+            }
+            Failure { message: messages.join("\n"), stops }
         })?
     };
     let table = &rules.table;
@@ -180,7 +217,7 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Opt
         print!("{rule_report}");
     }
     let fixtures = prepared.graphs.values().flat_map(|g| g.external.keys().cloned()).collect::<Vec<_>>();
-    let blobs = stage::fixture_blobs(clone, &pin, &fixtures)?;
+    let blobs = stage::fixture_blobs(upstream, &pin, &fixtures)?;
     prepared.apply_to(&mut tree, &blobs)?;
     for outcome in &prepared.outcomes {
         *counts.entry(outcome.rule.clone()).or_default() += outcome.count;
@@ -270,7 +307,8 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Opt
         drop(output);
         std::fs::rename(&tmp, dir.join("i2.txt")).map_err(|e| format!("I2: {e}"))?;
     }
-    if !issues.is_empty() { return Err(issues.join("\n")); }
+    for (kind, count) in &inventory { writeln!(round.inventory, "{kind}: {count}").unwrap(); }
+    if !issues.is_empty() { return Err(issues.join("\n").into()); }
     let mut changes = notices::rule_changes(&table, &prepared.outcomes);
     let mut files = notices::project(&tree, &table)?;
     let a1 = notices::attribution(&mut files, table, &rules.attribution, &mut changes)?;
@@ -278,6 +316,7 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Opt
     if persist { patch::stage_ruled(&dir, &files)?; }
     if mode == RuleMode::Apply && !fixes.is_empty() {
         fix::write_working(&dest_root().join("sync"), table, &old_skips, &fixes, pin)?;
+        round.rules = rule_report.clone();
     }
     let installed = |path: &str| patch::installed_file(dest, alternate, path);
     let applied = if persist {
@@ -285,14 +324,22 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Opt
     } else {
         patch::replay(&dir, pin, &table.crates, &mut files, patches, &mut changes, installed)?
     };
+    let mut patch_stops = Vec::new();
     for row in &applied.rows {
         if let Some(same) = row.same_change { println!("{} same_change={same}", row.file); }
+        if matches!(row.state, patch::State::Conflict(_) | patch::State::Stale | patch::State::Blocked(_)) {
+            let state = drive::patch_state(&row.state);
+            patch_stops.push(Stop { class: "patch", who: Who::Agent, message: format!("{} {state}", row.file), fix: None });
+        }
     }
-    summary::write_patch_table(&dir, &applied.rows)?;
-    applied.ensure_clean()?;
+    round.record_queue(&dir, &applied)?;
+    applied.ensure_clean().map_err(|message| Failure { message, stops: patch_stops })?;
     let inventory_patched = inventory::after_queue(&files, table, &inventory, previous, &raw, &prepared.summaries)
-        .map_err(|s| format!("{}: {}", s.class, s.message))?;
-    if persist { patch::write_guards(&dir, &dest_root(), &table.crates, &files, &applied.patches)?; }
+        .map_err(|s| Failure { message: format!("{}: {}", s.class, s.message), stops: vec![s] })?;
+    if persist {
+        patch::write_guards(&dir, &dest_root(), &table.crates, &files, &applied.patches)?;
+        round.guards = std::fs::read(dir.join("guards.txt")).map_err(|e| format!("guards.txt: {e}"))?;
+    }
     let n1 = notices::apply(&raw, &mut files, &changes)?;
     println!("N1: {n1} files given a modification notice");
     for spec in &table.crates {

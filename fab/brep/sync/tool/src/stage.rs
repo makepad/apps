@@ -1,3 +1,4 @@
+use crate::files::{self, Scratch};
 use crate::table::{at_least, Deny, Table, Tree};
 use crate::SyncError;
 use std::collections::BTreeSet;
@@ -7,26 +8,74 @@ use std::path::Path;
 use std::process::Command;
 use std::str;
 
-fn git(clone: &Path, args: &[&str], paths: &[String]) -> Result<Vec<u8>, SyncError> {
-    let out = Command::new("git")
+pub struct Upstream {
+    repo: Scratch,
+    pins: BTreeSet<String>,
+    pub new: String,
+}
+
+fn git_output(cmd: &mut Command, action: &str) -> Result<Vec<u8>, SyncError> {
+    let out = cmd.output().map_err(|e| format!("git {action}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git {action}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(out.stdout)
+}
+
+fn git(upstream: &Upstream, args: &[&str], paths: &[String]) -> Result<Vec<u8>, SyncError> {
+    git_output(Command::new("git")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_LITERAL_PATHSPECS", "1")
-        .arg("-C").arg(clone).args(args).args(paths)
-        .output().map_err(|e| format!("git {}: {e}", args[0]))?;
-    if !out.status.success() {
-        return Err(format!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim()));
+        .arg("-C").arg(&upstream.repo.0).args(args).args(paths), args[0])
+}
+
+fn full_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn open_pack(pack: &Path, scratch: &Path) -> Result<Upstream, SyncError> {
+    let manifest = files::read_file(&files::checked(pack, "pack.txt")?)?.ok_or("missing pack.txt")?;
+    let mut lines = str::from_utf8(&manifest).map_err(|e| format!("pack.txt: {e}"))?.lines();
+    let mut entry = |label: &str| -> Result<(String, String), String> {
+        let mut fields = lines.next().unwrap_or("").split_whitespace();
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(name), Some(pin), Some(tree), None) if name == label && full_sha(pin) && full_sha(tree) =>
+                Ok((pin.to_ascii_lowercase(), tree.to_ascii_lowercase())),
+            _ => Err(format!("pack.txt: expected {label} <full commit sha> <full tree sha>")),
+        }
+    };
+    let old = entry("old")?;
+    let new = entry("new")?;
+    if lines.next().is_some() { return Err("pack.txt: extra line".into()); }
+    let bundle = files::checked(pack, "pins.bundle")?;
+    if !fs::symlink_metadata(&bundle).map_err(|e| files::error(&bundle, e))?.is_file() {
+        return Err("expected pins.bundle to be a regular file".into());
     }
-    Ok(out.stdout)
+    let bundle = bundle.canonicalize().map_err(|e| files::error(&bundle, e))?;
+    let upstream = Upstream { repo: Scratch::new(scratch, "upstream")?,
+        pins: BTreeSet::from([old.0.clone(), new.0.clone()]), new: new.0.clone() };
+    git(&upstream, &["init", "--bare", "--template="], &[])?;
+    let shallow: String = upstream.pins.iter().map(|pin| format!("{pin}\n")).collect();
+    files::write(&upstream.repo.0, "shallow", shallow.as_bytes())?;
+    git_output(Command::new("git").env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "file")
+        .arg("-C").arg(&upstream.repo.0).arg("fetch").arg(bundle).arg("refs/pins/*:refs/pins/*"), "fetch")?;
+    for (pin, tree) in [old, new] {
+        let commit = git(&upstream, &["rev-parse", "--verify", &format!("refs/pins/{pin}^{{commit}}")], &[])?;
+        if commit != format!("{pin}\n").as_bytes() { return Err(format!("pack: wrong commit at refs/pins/{pin}")); }
+        let found = git(&upstream, &["rev-parse", "--verify", &format!("{pin}^{{tree}}")], &[])?;
+        if found != format!("{tree}\n").as_bytes() { return Err(format!("pack: tree hash mismatch for {pin}")); }
+    }
+    Ok(upstream)
 }
 
 // Only names proven to be dependencies of removed code are probed here.
 // No fixture content enters the stage. A directory or symlink cannot stand
 // in for the regular file required by include_str! or include_bytes!.
-pub fn fixture_blobs(clone: &Path, pin: &str, paths: &[String]) -> Result<BTreeSet<String>, SyncError> {
+pub fn fixture_blobs(upstream: &Upstream, pin: &str, paths: &[String]) -> Result<BTreeSet<String>, SyncError> {
     let mut blobs = BTreeSet::new();
     if paths.is_empty() { return Ok(blobs); }
-    let listing = git(clone, &["ls-tree", "-z", pin, "--"], paths)?;
+    let listing = git(upstream, &["ls-tree", "-z", pin, "--"], paths)?;
     for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         let (meta, path) = str::from_utf8(record).map_err(|e| e.to_string())?
             .split_once('\t').ok_or("S2: malformed ls-tree record")?;
@@ -248,43 +297,82 @@ fn write_raw(pin: &str, tree: &Tree) -> Result<(), SyncError> {
     result
 }
 
-pub fn resolve(clone: &Path, pin: &str) -> Result<String, SyncError> {
-    if !(4..=40).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("expected a hexadecimal commit id for --pin".into());
-    }
-    let resolved = git(clone, &["rev-parse", "--verify", &format!("{pin}^{{commit}}")], &[])?;
-    let resolved = str::from_utf8(&resolved).map_err(|e| e.to_string())?.trim();
-    if resolved.len() != 40 || !resolved.bytes().all(|b| b.is_ascii_hexdigit())
-        || !resolved.starts_with(&pin.to_ascii_lowercase())
-    {
-        return Err(format!("expected a commit object for --pin {pin}"));
-    }
-    if !git(clone, &["log", "-1", "--format=%H", resolved, "--not", "refs/remotes/origin/main", "--"], &[])?.is_empty() {
-        return Err(format!("pin {resolved} is outside origin/main"));
-    }
-    Ok(resolved.into())
+pub fn resolve(upstream: &Upstream, pin: &str) -> Result<String, SyncError> {
+    if !full_sha(pin) { return Err("expected a full hexadecimal commit id for --pin".into()); }
+    upstream.pins.get(&pin.to_ascii_lowercase()).cloned().ok_or_else(|| format!("pin {pin} is outside the pack"))
 }
 
-pub fn metadata(clone: &Path, resolved: &str) -> Result<(String, String), SyncError> {
-    let out = git(clone, &["log", "-1", "--first-parent", "--format=%cI%x00%s", resolved, "--"], &[])?;
+pub fn metadata(upstream: &Upstream, resolved: &str) -> Result<(String, String), SyncError> {
+    let out = git(upstream, &["log", "-1", "--first-parent", "--format=%cI%x00%s", resolved, "--"], &[])?;
     let text = str::from_utf8(&out).map_err(|e| e.to_string())?.strip_suffix('\n').ok_or("invalid git log output")?;
     let (date, subject) = text.split_once('\0').ok_or("missing commit metadata")?;
     Ok((date.into(), subject.into()))
 }
 
-pub fn stage_at(clone: &Path, resolved: &str, table: &Table, persist: bool) -> Result<Tree, SyncError> {
+pub fn stage_at(upstream: &Upstream, resolved: &str, table: &Table, persist: bool) -> Result<Tree, SyncError> {
     let copy = table.copy_set();
-    let listing = git(clone, &["ls-tree", "-rz", resolved, "--"], &copy)?;
+    let listing = git(upstream, &["ls-tree", "-rz", resolved, "--"], &copy)?;
     let expected = inventory(&listing, &copy, &table.deny, table.expect.c1_each_path_min)?;
-    let archive = git(clone, &["archive", "--format=tar", resolved, "--"], &copy)?;
+    let archive = git(upstream, &["archive", "--format=tar", resolved, "--"], &copy)?;
     let tree = unpack(&archive, resolved, &copy, &table.deny, expected)?;
     if persist { write_raw(resolved, &tree)?; }
     Ok(tree)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    // Both advertised commits are shallow roots. The parent of old is absent
+    // from the bundle, just as it is in a pack built in a depth-one store.
+    pub(crate) fn fixture_pack(pack: &Path) -> (String, String, String) {
+        files::directory(pack).unwrap();
+        let git = |args: &[&str]| {
+            let out = crate::patch::git(pack, args).unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "--template="]);
+        for version in ["parent", "old", "new"] {
+            fs::write(pack.join("file"), version).unwrap();
+            git(&["add", "file"]);
+            git(&["-c", "commit.gpgsign=false", "-c", "user.name=solidsync", "-c", "user.email=solidsync@example.invalid",
+                "commit", "-qm", "fixture upstream subject"]);
+        }
+        let ids = git(&["rev-parse", "HEAD^^", "HEAD^", "HEAD", "HEAD^^{tree}", "HEAD^{tree}"]);
+        let mut ids = ids.lines();
+        let (third, old, new) = (ids.next().unwrap(), ids.next().unwrap(), ids.next().unwrap());
+        let (old_tree, new_tree) = (ids.next().unwrap(), ids.next().unwrap());
+        for pin in [old, new] { git(&["update-ref", &format!("refs/pins/{pin}"), pin]); }
+        fs::write(pack.join(".git/shallow"), format!("{old}\n{new}\n")).unwrap();
+        git(&["bundle", "create", "pins.bundle", &format!("refs/pins/{old}"), &format!("refs/pins/{new}")]);
+        fs::write(pack.join("pack.txt"), format!("old {old} {old_tree}\nnew {new} {new_tree}\n")).unwrap();
+        (old.into(), new.into(), third.into())
+    }
+
+    #[test]
+    fn a_pack_opens_and_names_its_pins() {
+        let temp = Scratch::new(&std::env::temp_dir(), "solidsync-pack").unwrap();
+        let pack = temp.0.join("pack");
+        let (old, new, third) = fixture_pack(&pack);
+        let upstream = open_pack(&pack, &temp.0).unwrap();
+        assert_eq!(resolve(&upstream, &old).unwrap(), old);
+        assert_eq!(resolve(&upstream, &new).unwrap(), upstream.new);
+        assert!(resolve(&upstream, &third).unwrap_err().contains("outside the pack"));
+        assert!(resolve(&upstream, &new[..12]).is_err());
+        let manifest = fs::read_to_string(pack.join("pack.txt")).unwrap();
+        let old_tree = manifest.split_whitespace().nth(2).unwrap();
+        fs::write(pack.join("pack.txt"), manifest.replace(old_tree, &new)).unwrap();
+        assert!(open_pack(&pack, &temp.0).err().unwrap().contains("tree hash mismatch"));
+
+        let single = crate::patch::git(&pack, &["bundle", "create", "pins.bundle", &format!("refs/pins/{new}")]).unwrap();
+        assert!(single.status.success(), "{}", String::from_utf8_lossy(&single.stderr));
+        let same = manifest.lines().nth(1).unwrap().strip_prefix("new ").unwrap();
+        fs::write(pack.join("pack.txt"), format!("old {same}\nnew {same}\n")).unwrap();
+        let single = open_pack(&pack, &temp.0).unwrap();
+        assert_eq!(resolve(&single, &new).unwrap(), new);
+        assert!(resolve(&single, &old).is_err());
+    }
 
     #[test]
     fn staging_refuses_symlinks_and_brand_paths() {

@@ -186,6 +186,13 @@ impls). Sixteen commits of ours changed it after that. Their fates at pin `88c4e
 
 db12878e8b then moved the copy into this repository, beside Fab, and the sync replaced it.
 
+### Ported into Fab's own code
+
+When updating solidcore from `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`, compare
+`model/src/tess.rs` with `crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and
+`crates/solidcore-tess/src/mesher/edges.rs::split_segments`. Fab splits parameters only,
+omits the node cap, and fails tessellation with the face ID if its loop still cannot enclose area.
+
 ### Patches added at the pin
 
 | Patch | What it does | Why | Upstreamable |

@@ -1565,3 +1565,141 @@ fn a_lofted_vase_shells_open_at_its_top_as_upstream_does() {
     }).unwrap();
     handle.join().unwrap().unwrap();
 }
+
+/// A short arc and its straight chord can bound a real planar face even when the
+/// entire arc is within display tolerance of the chord.
+#[test]
+fn thin_lens_faces_tessellate_at_the_display_chord() {
+    use makepad_csg_brep::blend::fillet_overflow::distance_to_surface;
+    use makepad_csg_brep::math::{Point3, Vec3};
+    use makepad_csg_brep::topology::brep::{p1::faces, p3::brep_copy};
+    use std::collections::{HashMap, HashSet};
+
+    type Operands = fn(&mut Kernel) -> Result<(Body, Body), BrepError>;
+
+    fn rounded_corner(k: &mut Kernel) -> Result<(Body, Body), BrepError> {
+        let mut stock = ops::make_box(k, [8.0; 3])?;
+        let edges = query::edges(k, &mut stock)?.into_iter().map(|e| e.id).collect::<Vec<_>>();
+        ops::fillet(k, &mut stock, &edges, 2.0)?;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let along = Vec3::new(q, -q, 0.0);
+        let across = Vec3::new(q, q, 0.0);
+        let height = 99.325_240_096_431_43_f64 - 98.0;
+        let offset = (4.0 - height * height - 0.3 * 0.3).sqrt();
+        let midpoint = Vec3::new(2.0, 2.0, 2.0) + across * offset + Vec3::Z * height;
+        let center = midpoint + across * (-0.075) + Vec3::Z * 0.5;
+        let mut cutter = ops::make_box(k, [4.0, 0.15, 1.0])?;
+        ops::place_frame(k, &mut cutter, center.to_array(), along.to_array(), across.to_array())?;
+        Ok((stock, cutter))
+    }
+
+    // The long edge of the cutter follows the secant from lo to hi.
+    fn secant_cutter(k: &mut Kernel, origin: Vec3, dir: Vec3, lo: f64, hi: f64, depth: f64) -> Result<Body, BrepError> {
+        let along = dir / dir.length();
+        let side = Vec3::new(-dir.z, 0.0, dir.x);
+        let across = side / side.length();
+        let center = origin + dir * (0.5 * (lo + hi)) + across + along.cross(across) * (0.5 * depth);
+        let mut cutter = ops::make_box(k, [(hi - lo) * dir.length(), 2.0, depth.abs()])?;
+        ops::place_frame(k, &mut cutter, center.to_array(), along.to_array(), across.to_array())?;
+        Ok(cutter)
+    }
+
+    fn shallow_cylinder(k: &mut Kernel) -> Result<(Body, Body), BrepError> {
+        let (sin, cos) = 67.5_f64.to_radians().sin_cos();
+        let radial = Vec3::new(cos, 0.0, -sin);
+        let tangent = Vec3::new(-sin, 0.0, -cos);
+        let dir = radial * 1e-5 + tangent * 0.01 + Vec3::Y;
+        let stock = ops::make_cylinder(k, 500.0, 2000.0)?;
+        Ok((stock, secant_cutter(k, radial * 500.0, dir, -500.0, 250.0, 3.0)?))
+    }
+
+    fn unit_cylinder(k: &mut Kernel) -> Result<(Body, Body), BrepError> {
+        let stock = ops::make_cylinder(k, 1.0, 1.0)?;
+        let boundary = -(1.0 - 2e-3 / 22.0);
+        let mut cutter = ops::make_box(k, [2.0, 0.25, 0.15])?;
+        ops::place(k, &mut cutter, [0.0, 0.125, boundary - 0.075], [0.0; 3])?;
+        Ok((stock, cutter))
+    }
+
+    fn torus_cap(k: &mut Kernel) -> Result<(Body, Body), BrepError> {
+        let origin = Vec3::new(82.388_988_497_226_59, 10.000_04, -82.388_988_497_226_59);
+        let dir = Vec3::new(-0.850_300_871_283_819_5, -0.049_801_099_552_871_67, 0.523_935_376_527_776_1);
+        let stock = ops::make_torus(k, 30.0, 5.0)?;
+        Ok((stock, secant_cutter(k, origin, dir, 99.0, 105.0, -2.0)?))
+    }
+
+    fn check(name: &str, operands: Operands, mode: Modelling, lens: &[u32]) -> Result<(), BrepError> {
+        let mut k = new_kernel(mode);
+        let (stock, cutter) = operands(&mut k)?;
+        let input = ops::boolean(&mut k, ops::BoolMode::Difference, stock, cutter)?;
+        let mut read = new_kernel(Modelling::Exact);
+        let mut body = brep_copy(&mut read, &input)?;
+        let tess = tessellate(&read, &mut body, &TessOptions { chord: 0.05, ..TessOptions::default() })
+            .unwrap_or_else(|e| panic!("{name} {mode:?} at the display chord: {e}"));
+        let mesh = &tess.mesh;
+        assert_eq!(tess.chord, 0.05, "{name} {mode:?} must use the display chord");
+        assert_eq!(tess.tri_face.len(), mesh.triangle_count(), "{name} {mode:?} must name every triangle's face");
+        let drawn: HashSet<_> = tess.tri_face.iter().copied().collect();
+        for face in faces(&body, None)? {
+            assert!(drawn.contains(&face.index()), "{name} {mode:?} face {} has no triangles", face.index());
+        }
+        assert_eq!(mesh.corner_normals.len(), 3 * mesh.triangle_count(), "{name} {mode:?} must have a normal at every corner");
+        assert!(mesh.corner_normals.iter().all(|n| n.is_finite()), "{name} {mode:?} has a non-finite corner normal");
+        assert!(mesh.triangles.iter().flatten().all(|&i| mesh.vertices[i as usize].is_finite()),
+            "{name} {mode:?} has a non-finite triangle corner");
+        let mut edges = HashMap::<(u32, u32), [usize; 2]>::new();
+        for &[a, b, c] in &mesh.triangles {
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                edges.entry((i.min(j), i.max(j))).or_default()[usize::from(i > j)] += 1;
+            }
+        }
+        for (edge, uses) in edges {
+            assert_eq!(uses, [1, 1], "{name} {mode:?} mesh edge {edge:?} must occur once in each direction");
+        }
+        // A body's whole count rests on the platform's sampling of its large faces; a lens face's
+        // count rests only on the split: one arc segment and one line segment each halved.
+        for &f in lens {
+            let tris: Vec<_> = tess.tri_face.iter().zip(&mesh.triangles).filter(|(g, _)| **g == f).map(|(_, t)| *t).collect();
+            assert_eq!(tris.len(), 2, "{name} {mode:?} lens face {f} triangles");
+            for t in tris {
+                let [a, b, c] = t.map(|i| mesh.vertices[i as usize]);
+                let at = |w: [f64; 3]| Point3::new(w[0] * a.x + w[1] * b.x + w[2] * c.x,
+                    w[0] * a.y + w[1] * b.y + w[2] * c.y, w[0] * a.z + w[1] * b.z + w[2] * c.z);
+                // A flat triangle strays furthest from the surface between its corners.
+                let third = 1.0 / 3.0;
+                for w in [[third; 3], [0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5]] {
+                    let gap = distance_to_surface(&read, &body, FaceId::from_index(f), at(w))?;
+                    assert!(gap <= tess.chord, "{name} {mode:?} lens face {f} triangle {t:?} is {gap} mm off its surface at {w:?}");
+                }
+            }
+        }
+        eprintln!("{name} {mode:?} display mesh: {} triangles", mesh.triangle_count());
+        Ok(())
+    }
+
+    // Each body's lens faces: the faces T0 found with no triangles at this chord.
+    let cases: [(&str, Operands, &[u32]); 4] = [
+        ("rounded corner", rounded_corner, &[28]), ("radius-500 shallow cut", shallow_cylinder, &[3, 5]),
+        ("unit-cylinder secant", unit_cylinder, &[4, 5]), ("torus-crown cap", torus_cap, &[2]),
+    ];
+    let mut jobs = Vec::new();
+    for mode in [Modelling::Exact, Modelling::Fast] {
+        for (name, operands, lens) in cases {
+            jobs.push((name, operands, mode, lens));
+        }
+    }
+    // Each independent build needs a guarded kernel stack. Use the core budget for the test process.
+    let group_size = jobs.len().div_ceil(makepad_cpu_budget::cores() as usize);
+    std::thread::scope(|scope| {
+        for group in jobs.chunks(group_size) {
+            std::thread::Builder::new().stack_size(stack_size()).spawn_scoped(scope, move || {
+                guard::guarded(stack_size(), &CancelToken::new(), None, || {
+                    for &(name, operands, mode, lens) in group {
+                        check(name, operands, mode, lens)?;
+                    }
+                    Ok(())
+                }).unwrap();
+            }).unwrap();
+        }
+    });
+}

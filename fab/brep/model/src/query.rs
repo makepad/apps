@@ -7,10 +7,45 @@ use makepad_csg_brep::kernel::Kernel;
 use makepad_csg_brep::mass::integrator::properties::{brep_area, brep_mass_properties, brep_volume, PropertyAttributes};
 use makepad_csg_brep::math::Point3;
 use makepad_csg_brep::query::api_queries::{brep_bounding_box, brep_is_manifold_solid, edge_parameter_range};
+use makepad_csg_brep::surface::surface::{Surface, SurfaceKind};
 use makepad_csg_brep::topology::{edge, EdgeId, FaceId};
 
 /// Volume, area and centroid to this relative accuracy.
 const ACCURACY: f64 = 1e-6;
+
+fn surface_points(surface: &Surface) -> usize {
+    use SurfaceKind::*;
+    let base = match surface.kind() {
+        BSpline(s) => s,
+        Plane(s) => s.base(),
+        Cone(s) => s.rev().base(),
+        Sphere(s) => s.base().base(),
+        Torus(s) => s.base().base(),
+        SurfOfRevolution(s) => s.base(),
+        SurfOfExtrusion(s) => s.base(),
+        ProceduralBlend(s) => s.net(),
+        BallPatch(s) => s.net(),
+        CurveBounded(_) | Step(_) | OffsetSurface(_) | SrfInVolume(_) => return 0,
+    };
+    base.gw_nurb().map_or(0, |n| (n.n() + 1) * (n.m() + 1))
+}
+
+fn curve_points(curve: &makepad_csg_brep::curve::curve::Curve) -> usize {
+    curve.b_spline_base().and_then(|b| b.gw_nurb()).map_or(0, |n| n.n() + 1)
+}
+
+/// Estimated bytes a kept, shed body holds, from counts alone: 220 per control point plus
+/// 13,000 per face. Materialises nothing.
+/// This is a budget unit, not a measurement. Measured against real bodies, one body holds
+/// 0.42x to 2.37x of it and the sum over a workload's kept bodies 0.64x to 1.86x. Only the
+/// sum steers eviction. Do not add terms to tighten single bodies: bodies with identical
+/// counts hold 3x apart, so no count can.
+pub fn weight(b: &Body) -> usize {
+    let surface: usize = b.faces().iter().filter_map(|(_, f)| f.surface.as_ref()).map(surface_points).sum();
+    let curve: usize = b.edges().iter().filter_map(|(_, e)| e.curve.as_ref()).map(curve_points).sum();
+    let trim: usize = b.edgeuses().iter().filter_map(|(_, e)| e.uv_trim_curve.as_ref()).map(curve_points).sum();
+    220 * (surface + curve + trim) + 13_000 * b.faces().len()
+}
 
 /// Deletes the stored trimmed-surface caches of the body's face surfaces and returns their count.
 /// A slot in use is left alone.

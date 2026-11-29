@@ -1343,7 +1343,7 @@ impl Widget for FabPartsPanel {
             if row.kind != RowKind::Part || row.parent.and_then(|k| row_of(&self.tree, k)).is_some_and(|p| p.kind == RowKind::Object) { continue; }
             let Some(p) = state.plate.parts.get(row.rename) else { continue };
             let Some((instance, _)) = p.object.split_once('/') else { continue };
-            let has = if instance == state.source.instance { !state.source.features.is_empty() } else { state.source.trees.get(instance).is_some_and(|t| !t.is_empty()) };
+            let has = if instance == state.source.instance { !state.source.features.is_empty() } else { state.source.trees.get(instance).is_some_and(|t| !t.rows.is_empty()) };
             if has { self.tree_of.insert(row.key, instance.to_string()); }
         }
         // (a part whose tree is being read again keeps it closed: kept while its row stays)

@@ -29,6 +29,8 @@ use makepad_code_editor::text::Position;
 use makepad_code_values::{CodeValues, ValueKind, ValueSite};
 use makepad_widgets_core::*;
 use makepad_widgets_core::tab_bar::{TabBar, TabBarAction};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 script_mod! {
@@ -211,6 +213,10 @@ pub const SETTINGS_KIND: &str = "print settings";
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeatureRow {
     pub id: String,
+    /// The model binds this id by name, independent of source position.
+    pub named: bool,
+    /// Occurrence in the complete projection, including folded descendants.
+    pub occurrence: usize,
     pub op: String,
     /// The builder verb or group kind shown and spoken for this row.
     pub verb: String,
@@ -250,7 +256,7 @@ pub struct FeatureRow {
 impl FeatureRow {
     /// A test print's row: a feature of its model in the tree, with no code of its own, so no eye.
     pub fn test_print(name: &str, object: &str) -> FeatureRow {
-        FeatureRow { id: format!("{TEST_PRINT_ID}{name}"), op: TEST_PRINT_KIND.to_string(), verb: TEST_PRINT_KIND.to_string(), object: object.to_string(), detail: TEST_PRINT.to_string(), ..Default::default() }
+        FeatureRow { id: format!("{TEST_PRINT_ID}{name}"), named: true, op: TEST_PRINT_KIND.to_string(), verb: TEST_PRINT_KIND.to_string(), object: object.to_string(), detail: TEST_PRINT.to_string(), ..Default::default() }
     }
 
     /// What the tree calls it.
@@ -277,6 +283,48 @@ impl SourceTab {
     }
 }
 
+pub(super) fn model_row_hash(owner: &str, id: &str, occurrence: usize) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (owner, id, occurrence).hash(&mut hash);
+    hash.finish()
+}
+
+/// Hash only source-position identities, in build order. Zero also represents a fresh empty state.
+pub(super) fn generated_ids_hash<'a>(ids: impl Iterator<Item = &'a str>) -> u64 {
+    let mut ids = ids.peekable();
+    if ids.peek().is_none() { return 0; }
+    let mut hash = DefaultHasher::new();
+    for id in ids { id.hash(&mut hash); }
+    hash.finish()
+}
+
+/// Identity of the committed script rows. Counts also validate a saved hit between install and draw.
+#[derive(Clone, Debug, Default)]
+pub struct FeatureIds {
+    generated_hash: u64,
+    counts: HashMap<String, usize>,
+}
+
+/// One committed instance's rows, before folding.
+#[derive(Clone, Debug, Default)]
+pub struct FeatureProjection {
+    pub rows: Vec<FeatureRow>,
+    pub feature_ids: FeatureIds,
+}
+
+impl FeatureProjection {
+    pub fn new(mut rows: Vec<FeatureRow>) -> Self {
+        let mut counts = HashMap::new();
+        for row in &mut rows {
+            let count = counts.entry(row.id.clone()).or_insert(0);
+            row.occurrence = *count;
+            *count += 1;
+        }
+        let generated_hash = generated_ids_hash(rows.iter().filter(|r| !r.named).map(|r| r.id.as_str()));
+        Self { rows, feature_ids: FeatureIds { generated_hash, counts } }
+    }
+}
+
 /// The program as the code panel and the feature tree see it.
 #[derive(Clone, Debug, Default)]
 pub struct SourceState {
@@ -294,9 +342,10 @@ pub struct SourceState {
     pub rev: u64,
     /// The committed program's features.
     pub features: Vec<FeatureRow>,
+    pub feature_ids: FeatureIds,
     /// Every placed instance's tree by instance name, made with each committed program: the
     /// Parts outliner shows a part's tree under it. The selected script's is `features`.
-    pub trees: std::collections::HashMap<String, Arc<Vec<FeatureRow>>>,
+    pub trees: HashMap<String, Arc<FeatureProjection>>,
     /// The selected script's problem, also marked in the feature tree.
     pub problem: Option<(Option<usize>, String)>,
     /// The panel's text differs from the committed program (a preview shows, or none builds).
@@ -322,6 +371,20 @@ pub struct SourceState {
 }
 
 impl SourceState {
+    pub fn install_features(&mut self, rows: Vec<FeatureRow>) {
+        let projection = FeatureProjection::new(rows);
+        self.features = projection.rows;
+        self.feature_ids = projection.feature_ids;
+    }
+
+    fn projection(&self, instance: &str) -> (&[FeatureRow], Option<&FeatureIds>) {
+        if instance == self.instance {
+            (&self.features, Some(&self.feature_ids))
+        } else {
+            self.trees.get(instance).map_or((&[], None), |tree| (tree.rows.as_slice(), Some(&tree.feature_ids)))
+        }
+    }
+
     pub fn tab(&self) -> Option<&SourceTab> {
         self.tabs.iter().find(|t| Some(&t.file) == self.viewed.as_ref())
     }
@@ -905,11 +968,19 @@ fn group_tip(f: &FeatureRow) -> Option<String> {
     })
 }
 
-const FEATURE_KIND_KEY_BIT: u64 = 1 << 32;
+const FEATURE_KIND_KEY_BIT: u64 = 1 << 63;
+
+impl FeatureRow {
+    fn part_key(&self, instance: &str) -> u64 {
+        (model_row_hash(instance, &self.id, self.occurrence) & !FEATURE_KIND_KEY_BIT).max(1)
+    }
+}
 
 /// Hit regions and source identity of a visible row.
 #[derive(Clone)]
 struct FeatureHit {
+    part_key: u64,
+    occurrence: usize,
     rect: Rect,
     name: Rect,
     verb: String,
@@ -1032,6 +1103,8 @@ pub struct FabFeatureTree {
     #[rust]
     rows: Vec<FeatureHit>,
     #[rust]
+    published: Option<(String, u64)>,
+    #[rust]
     rename: Option<String>,
     #[rust]
     rename_focus: bool,
@@ -1116,9 +1189,13 @@ impl FabFeatureTree {
         LiveId::from_str(&format!("fab_feature_role:{:?}", self.uid))
     }
 
+    fn published_identity(&self) -> Option<(&str, u64)> {
+        self.published.as_ref().map(|(instance, hash)| (instance.as_str(), *hash))
+    }
+
     /// The rows this tree shows: the selected script's, or its instance's.
     fn feature_rows<'a>(&self, s: &'a SourceState) -> &'a [FeatureRow] {
-        if self.current { &s.features } else { self.instance.as_ref().and_then(|i| s.trees.get(i)).map_or(&[], |t| t.as_slice()) }
+        s.projection(self.instance.as_deref().unwrap_or(&s.instance)).0
     }
 
     /// Why a disc's role cannot change here, said in its menu (every disc opens one).
@@ -1215,7 +1292,7 @@ impl Widget for FabFeatureTree {
                 node.states.set(a11y_tree::States::SELECTED, true);
             }
             makepad_platform::a11y::set_string(&mut node.name, &hit.label);
-            let row_key = n as u64 + 1;
+            let row_key = hit.part_key;
             out.push((row_key, None, node));
             if let Some(kind) = hit.kind.filter(|_| !hit.verb.is_empty()) {
                 let mut kind_node = a11y_tree::Node {
@@ -1230,14 +1307,26 @@ impl Widget for FabFeatureTree {
         }
     }
 
-    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
-        if request.action != Actions::PRESS && request.action != Actions::SELECT {
-            return ActionResult::Unhandled;
-        }
-        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        if key == 0 || (key & FEATURE_KIND_KEY_BIT) != 0 { return ActionResult::Unsupported; }
-        let Some(hit) = self.rows.get((key as usize).wrapping_sub(1)) else { return ActionResult::Unsupported };
+        // Other verbs (FOCUS) stay Unhandled, so the dispatcher's owner fallback keeps working.
+        if !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE) { return ActionResult::Unhandled; }
+        let Some(state) = scope.data.get::<AppState>() else { return ActionResult::Unsupported };
+        let instance = self.instance.as_deref().unwrap_or(&state.source.instance);
+        let (rows, ids) = state.source.projection(instance);
+        let current = instance == state.source.instance;
+        if self.published_identity() != Some((instance, ids.map_or(0, |ids| ids.generated_hash))) { return ActionResult::Unsupported; }
+        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unsupported };
+        let Some(hit) = self.rows.iter().find(|row| row.part_key == key) else { return ActionResult::Unsupported };
+        if request.action == Actions::TOGGLE { return ActionResult::Unsupported; }
+        // Project test prints are appended after the script, all at top level, and can change separately.
+        let present = if hit.id.starts_with(TEST_PRINT_ID) {
+            rows.iter().rev().take_while(|r| r.detail == TEST_PRINT).any(|r| r.id == hit.id)
+        } else {
+            ids.and_then(|ids| ids.counts.get(&hit.id)).is_some_and(|count| hit.occurrence < *count)
+        };
+        if !present { return ActionResult::Unsupported; }
+        self.current = current;
         cx.set_key_focus(self.area);
         let id = hit.id.clone();
         self.act(cx, SourceAction::Select { id, reveal: true });
@@ -1440,13 +1529,15 @@ impl Widget for FabFeatureTree {
         let s = &state.source;
         // The selected script's tree is the one edits apply to, with its picks, folds and marks;
         // another instance's shows its rows as built (function calls folded), unpicked.
-        let current = self.instance.as_ref().is_none_or(|i| *i == s.instance);
+        let instance = self.instance.as_deref().unwrap_or(&s.instance);
+        let (features, ids) = s.projection(instance);
+        let current = instance == s.instance;
         self.current = current;
-        let features: &[FeatureRow] = if current {
-            &s.features
-        } else {
-            self.instance.as_ref().and_then(|i| s.trees.get(i)).map_or(&[], |t| t.as_slice())
-        };
+        let hash = ids.map_or(0, |ids| ids.generated_hash);
+        if self.published_identity() != Some((instance, hash)) {
+            cx.a11y.retire_parts(self.uid.0);
+            self.published = Some((instance.to_string(), hash));
+        }
         let is_folded = |f: &FeatureRow| if current { s.collapsed.contains(&f.id) != is_loop(f) } else { f.group };
         // a copy of a folded loop picked (in the view): its loop's row shows it
         let selected = if current { s.selected.clone() } else { None }.map(|id| {
@@ -1638,7 +1729,7 @@ impl Widget for FabFeatureTree {
                 self.draw_row.draw_abs(cx, Rect { pos: dvec2(x, if *after { r.pos.y + ROW - 2.0 } else { r.pos.y - 2.0 }), size: dvec2((r.pos.x + r.size.x - x).max(0.0), 2.0) });
             }
             if partial { cx.end_turtle(); }
-            self.rows.push(FeatureHit { rect: r, name: name_rect, verb: f.verb.clone(), kind: kind_rect, fold, folded: is_folded(f), eye, link, key: f.link.clone(), label: format!("{role} {} {} level {}{}{}{}", f.verb, f.name(), f.depth + 1, if f.off { " bypassed" } else { "" }, if f.link.is_empty() { "" } else { " linked" }, mark.as_ref().map(|what| format!(", {what}")).unwrap_or_default()), id: f.id.clone(), parent: f.parent.clone(), editable: f.editable, bypass: f.editable && !f.root && f.op != "call" && !settings, off: f.off, mark: mark_rect, role: f.role, can_role: f.can_role });
+            self.rows.push(FeatureHit { part_key: f.part_key(instance), occurrence: f.occurrence, rect: r, name: name_rect, verb: f.verb.clone(), kind: kind_rect, fold, folded: is_folded(f), eye, link, key: f.link.clone(), label: format!("{role} {} {} level {}{}{}{}", f.verb, f.name(), f.depth + 1, if f.off { " bypassed" } else { "" }, if f.link.is_empty() { "" } else { " linked" }, mark.as_ref().map(|what| format!(", {what}")).unwrap_or_default()), id: f.id.clone(), parent: f.parent.clone(), editable: f.editable, bypass: f.editable && !f.root && f.op != "call" && !settings, off: f.off, mark: mark_rect, role: f.role, can_role: f.can_role });
         }
         cx.end_turtle();
         self.draw_name.color = name_color;
@@ -1674,48 +1765,111 @@ impl Widget for FabFeatureTree {
 #[cfg(test)]
 #[test]
 fn fab_feature_tree_exposes_kind_child_bounds() {
-    use a11y_tree::{ActionArg, ActionRequest, ActionResult, Actions, NodeId, Role};
-    let mut cx = Cx::new(Box::new(|_, _| {}));
-    let mut tree = cx.with_vm(FabFeatureTree::script_new);
-    for (y, label, verb, width) in [(4.0, "base", "box", 20.0), (26.0, "hole", "cylinder", 33.0)] {
-        let rect = Rect { pos: dvec2(4.0, y), size: dvec2(160.0, 20.0) };
-        let name = Rect { pos: dvec2(34.0, y), size: dvec2(104.0, 20.0) };
-        let kind = Rect { pos: dvec2(70.0, y), size: dvec2(width, 20.0) };
-        tree.rows.push(FeatureHit {
-            rect, name, verb: verb.into(), kind: Some(kind), fold: None, folded: false,
-            eye: None, link: None, key: String::new(), label: label.into(), id: label.into(),
-            parent: None, editable: true, bypass: false, off: false, mark: None, role: "", can_role: false,
-        });
-    }
-    let mut parts = Vec::new();
-    tree.semantics_parts(&cx, &mut parts);
-    assert_eq!(parts.len(), 2 * tree.rows.len(), "each drawn kind has its own part");
-    for (n, hit) in tree.rows.iter().enumerate() {
-        let row_key = n as u64 + 1;
-        let (_, parent, row) = parts.iter().find(|(key, _, _)| *key == row_key).expect("the feature row");
-        assert_eq!((*parent, row.role), (None, Role::ListItem));
-        let (_, parent, kind) = parts.iter().find(|(key, _, _)| *key == (FEATURE_KIND_KEY_BIT | row_key)).expect("the feature kind");
-        assert_eq!((*parent, kind.role), (Some(row_key), Role::StaticText));
-        assert_eq!(kind.name, hit.verb);
-        assert_eq!(kind.role_description, "feature kind");
-        assert_eq!(kind.bounds, makepad_platform::a11y::semantic_rect(hit.kind.unwrap()));
-        assert!(kind.bounds.w > 0.0 && kind.bounds.x > row.bounds.x && kind.bounds.x + kind.bounds.w <= row.bounds.x + row.bounds.w);
-    }
+    use crate::ui::shell::tests::PartTest;
+    use a11y_tree::{ActionResult, Actions, NodeId, Role};
 
-    let uid = tree.widget_uid().0;
-    cx.a11y.on = true;
-    cx.a11y.begin_frame();
-    let owner = cx.a11y.begin_node(uid, None);
-    cx.a11y.begin_window(WindowId(0, 1));
-    for (index, (key, parent, node)) in parts.into_iter().enumerate() {
-        cx.a11y.set_part(owner, key, parent, node, Area::Empty, || WidgetUid::new().0);
-        if key & FEATURE_KIND_KEY_BIT != 0 {
-            let id = NodeId::part(uid, (index + 1) as u16);
-            assert_eq!(cx.a11y.action_part_key(id), Some(key));
-            let press = ActionRequest { req: 1, node: id, action: Actions::PRESS, arg: ActionArg::None };
-            assert_eq!(tree.handle_action(&mut cx, &press, &mut Scope::empty()), ActionResult::Unsupported);
+    let mut test = PartTest::new(|vm| {
+        makepad_code_editor::script_mod(vm);
+        makepad_code_values::script_mod(vm);
+        crate::ui::script_mod_kit(vm);
+        crate::print::trays::script_mod(vm);
+        script_mod(vm);
+        let value = vm.eval(script! { mod.widgets.FabFeatureTree{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    let group = FeatureRow { id: "group".into(), named: true, op: "call".into(), verb: "call".into(), group: true, children: 1, ..Default::default() };
+    let mut child = FeatureRow { id: "box@6".into(), depth: 1, parent: Some("group".into()), verb: "box".into(), ..Default::default() };
+    let mut later = FeatureRow { id: "hole".into(), named: true, verb: "cylinder".into(), ..Default::default() };
+    let install = |test: &PartTest, instance: &str, rows| {
+        let s = &mut test.state.borrow_mut().source;
+        s.instance = instance.into();
+        s.install_features(rows);
+    };
+    let hole = "base cylinder hole level 1";
+    let check_press = |test: &mut PartTest, id, result, target: Option<&str>| {
+        let (actual, actions) = test.act(id, Actions::PRESS);
+        assert_eq!(actual, result, "saved feature press on {id:?} has the expected disposition");
+        if let Some(target) = target {
+            assert_eq!(actions.len(), 1, "one press selects exactly one feature");
+            assert!(matches!(actions[0].downcast_ref(), Some(SourceAction::Select { id, reveal: true }) if id == target),
+                "the press selects and reveals {target}");
+        } else {
+            assert!(actions.is_empty(), "a refused press must neither focus an instance nor select a feature");
         }
+    };
+    install(&test, "A", vec![group.clone(), child.clone(), later.clone()]);
+    test.draw();
+    let owner = NodeId::widget(test.root.widget_uid().0);
+    let saved = test.named(hole).id;
+    let hidden = test.named("base box box@6 level 2").id;
+    let rows = test.root.borrow::<FabFeatureTree>().unwrap();
+    for hit in &rows.rows {
+        let row = test.named(&hit.label);
+        assert_eq!((test.tree.parent(row.id), row.role), (Some(owner), Role::ListItem), "row belongs to the tree");
+        let kind = test.tree.children(row.id).next().expect("each drawn kind has its own part");
+        assert_eq!((kind.role, kind.name.as_str(), kind.role_description.as_str()), (Role::StaticText, hit.verb.as_str(), "feature kind"), "the kind describes the row");
+        assert_eq!(kind.bounds, makepad_platform::a11y::semantic_rect(hit.kind.expect("the visible kind has bounds")), "kind bounds match the drawn text");
+        assert!(kind.bounds.w > 0.0 && kind.bounds.x > row.bounds.x && kind.bounds.x + kind.bounds.w <= row.bounds.x + row.bounds.w, "kind bounds lie within the row");
+        assert!(kind.actions.is_empty(), "kind text offers no action");
     }
-    cx.a11y.end_window();
-    cx.a11y.end_node(owner, a11y_tree::Node::default(), Area::Empty);
+    drop(rows);
+    let kind = test.named("cylinder").id;
+    check_press(&mut test, kind, ActionResult::Unsupported, None);
+
+    test.state.borrow_mut().source.collapsed.insert(group.id.clone());
+    // Draw the settled fold directly, without waiting for animation frames.
+    test.root.borrow_mut::<FabFeatureTree>().unwrap().folds.clear();
+    test.draw();
+    assert_eq!((test.named(hole).id, test.named(hole).pos_in_set), (saved, 2), "the moved row keeps its id in the hidden child's slot");
+    check_press(&mut test, saved, ActionResult::Handled, Some("hole"));
+    check_press(&mut test, hidden, ActionResult::NoSuchNode, None);
+
+    later.detail = "changed value".into();
+    install(&test, "A", vec![group.clone(), child.clone(), later.clone()]);
+    test.draw();
+    assert_eq!(test.named(hole).id, saved, "a value change preserves the row");
+    install(&test, "A", vec![group.clone(), child.clone()]);
+    check_press(&mut test, saved, ActionResult::Unsupported, None);
+    install(&test, "A", vec![later.clone(), group.clone(), child.clone()]);
+    check_press(&mut test, saved, ActionResult::Handled, Some("hole"));
+    test.draw();
+    assert_eq!(test.named(hole).id, saved, "a named reorder preserves the row");
+    check_press(&mut test, saved, ActionResult::Handled, Some("hole"));
+
+    let before: Vec<_> = test.tree.children(owner).flat_map(|r| std::iter::once(r.id).chain(r.children.iter().copied())).collect();
+    child.id = "box@7".into();
+    install(&test, "A", vec![later.clone(), group.clone(), child.clone()]);
+    check_press(&mut test, saved, ActionResult::Unsupported, None);
+    test.draw();
+    for id in before { check_press(&mut test, id, ActionResult::NoSuchNode, None); }
+
+    let from_a = test.named(hole).id;
+    // The outliner reuses this widget for B. B even has the same row and generated list.
+    let b = FeatureProjection::new(vec![later.clone(), group.clone(), child.clone()]);
+    test.state.borrow_mut().source.trees.insert("B".into(), Arc::new(b));
+    test.root.borrow_mut::<FabFeatureTree>().unwrap().show_instance("B", 0.0, 1.0);
+    check_press(&mut test, from_a, ActionResult::Unsupported, None);
+    test.draw();
+    check_press(&mut test, from_a, ActionResult::NoSuchNode, None);
+    let from_b = test.named(hole).id;
+    let (result, actions) = test.act(from_b, Actions::SELECT);
+    assert_eq!(result, ActionResult::Handled, "the mounted outliner tree answers SELECT");
+    assert!(matches!(actions.as_slice(), [focus, select]
+        if matches!(focus.downcast_ref(), Some(SourceAction::Focus(i)) if i == "B")
+        && matches!(select.downcast_ref(), Some(SourceAction::Select {id, reveal: true}) if id == "hole")),
+        "an outliner selection focuses its instance before selecting its row");
+    child.id = "box@8".into();
+    let twin = FeatureRow { depth: 0, parent: None, ..child.clone() };
+    install(&test, "A", vec![group, child, twin, later]);
+    test.root.borrow_mut::<FabFeatureTree>().unwrap().show_instance("A", 0.0, 1.0);
+    test.draw();
+    assert_ne!(test.named(hole).id, from_a, "A is republished with fresh ids after editing it while away");
+    check_press(&mut test, from_a, ActionResult::NoSuchNode, None);
+    let outside = test.named("base box box@8 level 1").id;
+    test.state.borrow_mut().source.collapsed.clear();
+    test.root.borrow_mut::<FabFeatureTree>().unwrap().folds.clear();
+    test.draw();
+    let inside = test.named("base box box@8 level 2").id;
+    assert_ne!(inside, outside, "duplicate model ids publish distinct wire ids");
+    assert_eq!(test.named("base box box@8 level 1").id, outside, "unfolding an earlier occurrence preserves the later row's id");
 }

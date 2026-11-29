@@ -67,6 +67,8 @@ pub struct Step {
     pub n: usize,
     /// The solid's existing script id, including for an inline call.
     pub id: String,
+    /// The script binds this id by name.
+    pub named: bool,
     /// Index in the compiled program's solids.
     pub solid: usize,
     /// Person-facing builder verb.
@@ -270,6 +272,7 @@ impl<'a> History<'a> {
             result.push(Step {
                 n: 0,
                 id: solid.id.clone(),
+                named: solid.named,
                 solid: i,
                 verb: verb(call),
                 call,

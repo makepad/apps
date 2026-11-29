@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::api::AppState;
+use fab_printer_link::model::TrayId;
 
 script_mod! {
     use mod.prelude.fab.*
@@ -148,9 +149,9 @@ pub struct FabTrayGrid {
     draw_name: DrawText,
     #[live]
     draw_small: DrawText,
-    /// Each tray as drawn: (label, rect), its accessible items.
+    /// Drawn cell and the ID it can edit on this printer.
     #[rust]
-    items: Vec<(String, Rect, Option<fab_printer_link::model::TrayId>)>,
+    items: Vec<(String, Rect, Option<TrayId>)>,
     /// The drawn grid receives presses on virtual spools.
     #[rust] area: Area,
     /// A menu pick applies to the cell that opened it.
@@ -176,6 +177,26 @@ const SPOOL: f64 = 34.0;
 const CELL_W: f64 = 64.0;
 const CELL_H: f64 = 74.0;
 
+fn tray_key(id: TrayId) -> u64 {
+    1 + u64::from(u16::from_be_bytes([id.ams, id.slot]))
+}
+
+impl FabTrayGrid {
+    fn menu_id(&self) -> LiveId {
+        LiveId::from_str(&format!("fab_grid_tray:{:?}", self.uid))
+    }
+
+    fn open_tray(&mut self, cx: &mut Cx, p: &PrintState, id: TrayId, rect: Rect) -> bool {
+        use crate::ui::popover::{open_menu, MenuPlace};
+        if !self.owner.matches(p) { return false; }
+        let Some(layout) = editable_layout(p) else { return false };
+        let Some(tray) = layout.trays.iter().find(|t| t.pos.tray == id) else { return false };
+        self.editing = Some((self.owner.clone(), tray.pos));
+        open_menu(cx, self.menu_id(), colours::tray_edit_menu(tray, &layout.heads), rect, MenuPlace::Below);
+        true
+    }
+}
+
 impl Widget for FabTrayGrid {
     fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
         node.role = a11y_tree::Role::List;
@@ -184,44 +205,62 @@ impl Widget for FabTrayGrid {
     }
 
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (i, (label, rect, _)) in self.items.iter().enumerate() {
+        for (i, (label, rect, id)) in self.items.iter().enumerate() {
             let mut node = a11y_tree::Node { role: a11y_tree::Role::ListItem, bounds: makepad_platform::a11y::semantic_rect(*rect), pos_in_set: i as u32 + 1, set_size: self.items.len() as u32, ..Default::default() };
             makepad_platform::a11y::set_string(&mut node.name, label);
-            out.push((i as u64 + 1, None, node));
+            if id.is_some() { node.actions = a11y_tree::Actions::PRESS; }
+            out.push((id.map_or((1 << 63) | i as u64, tray_key), None, node));
         }
     }
 
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions};
+        if request.node == a11y_tree::NodeId::widget(self.uid.0) || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE) {
+            return ActionResult::Unhandled;
+        }
+        if request.action != Actions::PRESS { return ActionResult::Unsupported; }
+        if let (Some(key), Some(state)) = (cx.a11y.action_part_key(request.node), scope.data.get::<AppState>()) {
+            if key >> 63 != 0 { return ActionResult::Unsupported; }
+            if let Some((_, rect, Some(id))) = self.items.iter().find(|(_, _, id)| id.map(tray_key) == Some(key)) {
+                if self.open_tray(cx, &state.print, *id, *rect) { return ActionResult::Handled; }
+            }
+        }
+        log!("FabTrayGrid: no current editable tray for {:?}", request.node);
+        ActionResult::Unsupported
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        use crate::ui::popover::{menu_picked, open_menu, MenuPlace};
+        use crate::ui::popover::menu_picked;
         let Some(state) = scope.data.get::<AppState>() else { return };
         let p = &state.print;
-        let menu = LiveId::from_str(&format!("fab_grid_tray:{:?}", self.uid));
         if let Event::Actions(actions) = event {
-            if let Some(edit) = menu_picked(actions, menu).and_then(colours::tray_edit_pick) {
+            if let Some(edit) = menu_picked(actions, self.menu_id()).and_then(colours::tray_edit_pick) {
                 if let Some((owner, pos)) = self.editing.take() { cx.action(PrintAction::EditTray(owner, pos, edit)); }
             }
         }
-        if !self.owner.matches(p) || !p.shown_printer().is_some_and(|s| s.virtual_printer) { return; }
+        if !p.shown_printer().is_some_and(|s| s.virtual_printer) || !self.owner.matches(p) { return; }
         if let Hit::FingerUp(fe) = event.hits(cx, self.area) {
             if !fe.is_over || fe.cancelled { return; }
             let Some((_, rect, Some(id))) = self.items.iter().find(|(_, r, _)| r.contains(fe.abs)) else { return };
-            let Some(layout) = editable_layout(p) else { return };
-            if let Some(tray) = layout.trays.iter().find(|t| t.pos.tray == *id) {
-                self.editing = Some((self.owner.clone(), tray.pos));
-                open_menu(cx, menu, colours::tray_edit_menu(tray, &layout.heads), *rect, MenuPlace::Below);
-            }
+            self.open_tray(cx, p, *id, *rect);
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.items.clear();
-        let Some(printer) = scope.data.get::<AppState>().and_then(|s| {
-            self.owner.capture(PrinterScope::Shown, &s.print);
-            s.print.shown_printer().cloned()
-        }) else {
+        let print = scope.data.get::<AppState>().map(|s| &s.print);
+        if let Some(p) = print {
+            if self.owner.scope != PrinterScope::Shown || !self.owner.matches(p) {
+                cx.a11y.retire_parts(self.uid.0);
+                self.owner.capture(PrinterScope::Shown, p);
+            }
+        }
+        let Some((p, printer)) = print.and_then(|p| Some((p, p.shown_printer()?))) else {
             cx.walk_turtle(Walk { height: Size::Fixed(0.0), ..walk });
             return DrawStep::done();
         };
+        let editable: std::collections::HashSet<_> = editable_layout(p).into_iter()
+            .flat_map(|layout| layout.trays.into_iter().map(|tray| tray_key(tray.pos.tray))).collect();
         let s = &printer.state;
         // Rows: each AMS unit, then the external spool(s).
         let mut rows: Vec<(String, Vec<&fab_printer_link::model::Tray>)> = Vec::new();
@@ -310,7 +349,8 @@ impl Widget for FabTrayGrid {
                     None if name.is_empty() => label.clone(),
                     None => format!("{name} {label}"),
                 };
-                self.items.push((format!("{said}{colour}{left}{printing}"), Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, CELL_H) }, tray.id));
+                self.items.push((format!("{said}{colour}{left}{printing}"), Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, CELL_H) },
+                    tray.id.filter(|id| editable.contains(&tray_key(*id)))));
                 // An external spool has no tag to read what is left from (it reports 0).
                 let external = tray.id.is_some_and(|i| matches!(i.ams, 254 | 255));
                 if tag.is_some() {
@@ -325,5 +365,71 @@ impl Widget for FabTrayGrid {
             y += lines(trays.len()) * CELL_H + 6.0;
         }
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{popover::{FabUiAction, MenuPlace}, shell::tests::PartTest};
+    use a11y_tree::{ActionResult, Actions as A, NodeId};
+    use fab_printer_link::{model::{AmsUnit, CloudNozzleId, Extruder, PrinterState, Tray}, Snapshot};
+
+    #[test]
+    fn tray_press_edits_only_the_drawn_tray() {
+        let mut test = PartTest::new(|vm| {
+            super::script_mod(vm);
+            let value = vm.eval(script! { use mod.widgets.* FabTrayGrid{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let choice = PrinterChoice::Real("printer".into());
+        let id = TrayId { ams: 0, slot: 1 };
+        let cell = |slot| Tray { id: Some(TrayId { ams: 0, slot }), ..Default::default() };
+        let mut printer = PrinterState {
+            extruders: vec![Extruder { id: Some(CloudNozzleId(1)), ..Default::default() }],
+            ams: vec![
+                AmsUnit { id: Some(0), extruder: Some(CloudNozzleId(1)), trays: vec![cell(0), cell(1), Tray::default()], ..Default::default() },
+                AmsUnit { id: Some(1), trays: vec![Tray { id: Some(TrayId { ams: 1, slot: 0 }), ..Default::default() }], ..Default::default() },
+            ], ..Default::default()
+        };
+        let set_report = |state: &mut AppState, report: &PrinterState, virtual_printer| {
+            state.print.links.picked = choice.clone();
+            state.print.printers.set(&choice, 1, Arc::new(Snapshot { name: "printer".into(),
+                virtual_printer, state: Arc::new(report.clone()), ..Default::default() }));
+        };
+        set_report(&mut test.state.borrow_mut(), &printer, true);
+        test.draw();
+        let owner = NodeId::widget(test.root.widget_uid().0);
+        let cells: Vec<_> = test.tree.children(owner).cloned().collect();
+        assert_eq!(cells.iter().map(|n| n.actions).collect::<Vec<_>>(), [A::PRESS, A::PRESS, A::empty(), A::empty()],
+            "only the two mapped virtual cells offer PRESS");
+        let node = cells[1].id;
+        let (result, actions) = test.act(node, A::PRESS);
+        assert_eq!(result, ActionResult::Handled, "the editable cell handles PRESS");
+        assert_eq!(actions.len(), 1, "tray PRESS emits exactly the menu open");
+        let Some(FabUiAction::OpenMenu { owner: menu, anchor, place: MenuPlace::Below, .. }) = actions[0].downcast_ref() else {
+            panic!("the requested tray opens its menu below the grid cell");
+        };
+        assert_eq!(makepad_platform::a11y::semantic_rect(*anchor), cells[1].bounds, "the menu uses the requested cell rect");
+        let picked = test.cx.capture_actions(|cx| cx.action(FabUiAction::MenuPicked { owner: *menu, id: LiveId::from_str("fab_tray_edit:empty") }));
+        let edited = test.cx.capture_actions(|cx| test.root.handle_event(cx, &Event::Actions(picked), &mut Scope::with_data(&mut *test.state.borrow_mut())));
+        assert!(edited.iter().any(|a| matches!(a.downcast_ref::<PrintAction>(), Some(PrintAction::EditTray(owner, pos, colours::TrayEdit::Empty))
+            if owner.matches(&test.state.borrow().print) && pos.tray == id)), "a menu pick edits the chosen owner's tray");
+        for (node, verb) in [(node, A::SELECT), (node, A::TOGGLE), (cells[2].id, A::PRESS), (cells[3].id, A::PRESS)] {
+            let (result, actions) = test.act(node, verb);
+            assert!(result == ActionResult::Unsupported && actions.is_empty(), "unavailable tray action {verb:?} must have no effect");
+        }
+        printer.ams[0].trays[1] = cell(2);
+        set_report(&mut test.state.borrow_mut(), &printer, true);
+        let (result, actions) = test.act(node, A::PRESS);
+        assert!(result == ActionResult::Unsupported && actions.is_empty(), "a replacement in the same cell must not open a menu");
+        set_report(&mut test.state.borrow_mut(), &printer, false);
+        assert_eq!(test.act(cells[0].id, A::PRESS).0, ActionResult::Unsupported, "a mode change refuses the old editable owner before draw");
+        test.draw();
+        assert_eq!(test.act(cells[0].id, A::PRESS).0, ActionResult::NoSuchNode, "the old printer incarnation is retired");
+        let physical = test.tree.children(owner).next().expect("physical cell");
+        assert!(physical.actions.is_empty(), "physical cells have no actions");
+        let (result, actions) = test.act(physical.id, A::PRESS);
+        assert!(result == ActionResult::Unsupported && actions.is_empty(), "physical tray PRESS must have no effect");
     }
 }

@@ -161,6 +161,18 @@ enum Target {
     Count { key: String, delta: f64 },
 }
 
+struct HandleNode {
+    name: String,
+    value: String,
+    rect: Rect,
+    key: u64,
+    count: Option<(String, f64)>,
+}
+
+fn count_key(object: &str, param: &str, delta: f64) -> u64 {
+    (1 << 63) | (LiveId::from_str(object).str_append(param).0 << 1) | u64::from(delta > 0.0)
+}
+
 #[derive(Clone, Debug)]
 struct Drag {
     key: String,
@@ -287,6 +299,10 @@ pub struct FabShapeHandles {
     /// Keep grips and other widgets underneath the ring from capturing its next click.
     #[rust]
     menu_lock: Option<makepad_platform::event::SweepLock>,
+    #[rust]
+    menu_opening: u64,
+    #[rust]
+    menu_repeat: Option<(String, f64)>,
     /// Where the last click picked, until the pointer moves off it: a press there is the pick's
     /// (a double click's second), though the first click's part now shows a handle under it.
     #[rust]
@@ -296,7 +312,9 @@ pub struct FabShapeHandles {
     next_frame: NextFrame,
     /// The handles drawn, for their semantic nodes: (name, value text, grip rect).
     #[rust]
-    nodes: Vec<(String, String, Rect)>,
+    nodes: Vec<HandleNode>,
+    #[rust]
+    drawn_object: String,
     /// The print settings box drawn (it is drawn while picked): its name, its size and middle on
     /// the plate as drawn, its screen rect; for its semantic node.
     #[rust]
@@ -670,6 +688,14 @@ impl FabShapeHandles {
         cx.action(ParamAction::Commit { object: object.to_string(), key: key.to_string(), value });
     }
 
+    fn step_count(cx: &mut Cx, pp: &PartParamsView, p: &ParamView, delta: f64) -> bool {
+        let ParamValue::Num(v) = p.value else { return false };
+        if !matches!(p.handle, Some(ParamHandle::Count { .. })) { return false; }
+        let next = clamp_value(p, v + delta);
+        if next != v { Self::commit(cx, &pp.object, &p.key, ParamValue::Num(next)); }
+        true
+    }
+
     /// The pick of a part's feature under a click: the smallest box the ray passes through.
     fn pick_feature(&self, cx: &Cx, state: &AppState, screen: DVec2, pp: &PartParamsView) -> Option<String> {
         let ptr = self.pointer(cx, state, screen);
@@ -730,6 +756,10 @@ impl FabShapeHandles {
         let Some((at, pointer)) = self.menu_down.take() else { return };
         let Some(&view) = state.ui.plate_keys.get(self.pane.0 as usize) else { return };
         if state.picks.other.is_some() || !cx.fingers.is_area_captured(view) { return; }
+        self.open_menu_at(cx, state, view, at, pointer);
+    }
+
+    pub(super) fn open_menu_at(&mut self, cx: &mut Cx, state: &mut AppState, view: Area, at: DVec2, pointer: DVec2) {
         let mut items = picks::menu_items(&state.picks.list, state.picks.repeat.as_ref());
         if let Some(why) = state.pick_tool_block_reason() {
             for item in items.iter_mut().filter(|item| picks::modelling_command(item.command)) {
@@ -741,6 +771,8 @@ impl FabShapeHandles {
         let Some(lock) = cx.acquire_sweep_lock(view) else { return };
         let mut menu = picks::MarkingMenu::open(self.pane, view.rect(cx), at, items);
         menu.pointer = pointer;
+        self.menu_opening = self.menu_opening.wrapping_add(1);
+        self.menu_repeat = state.picks.repeat.as_ref().map(|r| (r.command.clone(), r.value));
         self.menu_lock = Some(lock);
         state.picks.menu = Some(menu);
         self.press = None;
@@ -755,6 +787,27 @@ impl FabShapeHandles {
         self.menu_lock = None;
         state.picks.menu = None;
         crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
+    }
+
+    pub(super) fn opening(&self) -> Option<u64> {
+        self.menu_lock.as_ref().filter(|lock| lock.is_active()).map(|_| self.menu_opening)
+    }
+
+    /// Whether Repeat Last still runs the exact command and value the open ring's label showed.
+    pub(super) fn repeat_unchanged(&self, state: &AppState) -> bool {
+        self.menu_repeat.as_ref().zip(state.picks.repeat.as_ref())
+            .is_some_and(|((command, value), live)| command == &live.command && *value == live.value)
+    }
+
+    /// Activate one slot. The calling gesture owns disabled feedback and dismissal.
+    pub(super) fn activate_menu_slot(&mut self, cx: &mut Cx, state: &mut AppState, slot: u8) -> a11y_tree::ActionResult {
+        use a11y_tree::ActionResult;
+        let Some(item) = state.picks.menu.as_ref().filter(|m| m.pane == self.pane)
+            .and_then(|m| m.items.iter().find(|item| item.slot == slot)) else { return ActionResult::Unsupported };
+        if item.disabled { return ActionResult::Disabled; }
+        cx.action(ShellAction::Command(item.command.into()));
+        self.close_menu(cx, state);
+        ActionResult::Handled
     }
 
     /// The stage forwards the viewport's pointer even when the navigator consumed it.
@@ -790,11 +843,12 @@ impl FabShapeHandles {
                         menu.stroke = false;
                         changed = true;
                     } else {
-                        if let Some(item) = menu.items.iter().find(|item| Some(item.slot) == menu.hot) {
-                            if item.disabled {
+                        if let Some(slot) = menu.hot {
+                            if let Some(item) = menu.items.iter().find(|item| item.slot == slot && item.disabled) {
                                 super::session::with(|s| s.hint = item.words.clone());
-                            } else {
-                                cx.action(ShellAction::Command(item.command.into()));
+                            }
+                            if self.activate_menu_slot(cx, state, slot) == a11y_tree::ActionResult::Handled {
+                                return true;
                             }
                         }
                         self.close_menu(cx, state);
@@ -1007,18 +1061,41 @@ impl Widget for FabShapeHandles {
             makepad_platform::a11y::set_string(&mut node.name, text);
             out.push((u64::MAX, None, node));
         }
-        for (i, (name, value, rect)) in self.nodes.iter().enumerate() {
+        for (i, part) in self.nodes.iter().enumerate() {
             let mut node = a11y_tree::Node {
                 role: a11y_tree::Role::Slider,
-                bounds: makepad_platform::a11y::semantic_rect(*rect),
+                bounds: makepad_platform::a11y::semantic_rect(part.rect),
                 pos_in_set: i as u32 + 1,
                 set_size: self.nodes.len() as u32,
                 ..Default::default()
             };
-            makepad_platform::a11y::set_string(&mut node.name, name);
-            makepad_platform::a11y::set_string(&mut node.description, value);
-            out.push((i as u64 + 1, None, node));
+            makepad_platform::a11y::set_string(&mut node.name, &part.name);
+            makepad_platform::a11y::set_string(&mut node.description, &part.value);
+            if part.count.is_some() { node.actions = a11y_tree::Actions::PRESS; }
+            out.push((part.key, None, node));
         }
+    }
+
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions};
+        if request.node == a11y_tree::NodeId::widget(self.uid.0) || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE) {
+            return ActionResult::Unhandled;
+        }
+        if request.action != Actions::PRESS { return ActionResult::Unsupported; }
+        if let (Some(key), Some(state)) = (cx.a11y.action_part_key(request.node), scope.data.get::<AppState>()) {
+            if key >> 63 == 0 || key >= u64::MAX - 2 { return ActionResult::Unsupported; }
+            let count = self.nodes.iter().find(|part| part.key == key).and_then(|part| part.count.as_ref());
+            let pp = Self::wanted(state).and_then(|i| state.params.part(i)).filter(|pp| pp.object == self.drawn_object);
+            if let (Some((param, delta)), Some(pp)) = (count, pp) {
+                if let Some(p) = state.params.param_of(pp, param) {
+                    if shown_params(state, pp).into_iter().any(|shown| std::ptr::eq(shown, p)) && Self::step_count(cx, pp, p, *delta) {
+                        return ActionResult::Handled;
+                    }
+                }
+            }
+        }
+        log!("FabShapeHandles: no current Count for {:?}", request.node);
+        ActionResult::Unsupported
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -1128,12 +1205,7 @@ impl Widget for FabShapeHandles {
                 match target {
                     Target::Count { key, delta } => {
                         if let Some(p) = state.params.param_of(&pp, &key) {
-                            if let ParamValue::Num(v) = p.value {
-                                let nv = clamp_value(p, v + delta);
-                                if nv != v {
-                                    Self::commit(cx, &pp.object, &key, ParamValue::Num(nv));
-                                }
-                            }
+                            Self::step_count(cx, &pp, p, delta);
                         }
                     }
                     Target::HandleGrip { key, grip } => {
@@ -1302,6 +1374,7 @@ impl Widget for FabShapeHandles {
                 for w in pp.wires.iter().filter(|w| state.params.focus.as_ref().is_none_or(|f| *f == w.object)) {
                     self.draw_wire(cx, &proj, state, &pp, w);
                 }
+                self.drawn_object.clone_from(&pp.object);
                 for p in shown_params(state, &pp) {
                     let lit = hover.as_deref() == Some(p.key.as_str());
                     let first = self.shapes.len();
@@ -1319,7 +1392,13 @@ impl Widget for FabShapeHandles {
                             Target::HandleGrip { .. } => format!("{label} handle"),
                             Target::Count { delta, .. } => format!("{label} {}", if *delta > 0.0 { "more" } else { "fewer" }),
                         };
-                        self.nodes.push((name, value.clone(), Rect { pos: s.at - dvec2(GRAB, GRAB), size: dvec2(GRAB * 2.0, GRAB * 2.0) }));
+                        let (key, count) = match &s.target {
+                            Target::Count { key, delta } if matches!(p.value, ParamValue::Num(_)) =>
+                                (count_key(&pp.object, key, *delta), Some((key.clone(), *delta))),
+                            _ => (self.nodes.len() as u64 + 1, None),
+                        };
+                        let rect = Rect { pos: s.at - dvec2(GRAB, GRAB), size: dvec2(GRAB * 2.0, GRAB * 2.0) };
+                        self.nodes.push(HandleNode { name, value: value.clone(), rect, key, count });
                     }
                 }
                 // The live value follows the pointer during a drag, or stays by a hovered handle.
@@ -1374,6 +1453,75 @@ impl Widget for FabShapeHandles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_press_commits_only_the_drawn_parameter() {
+        use crate::ui::shell::tests::PartTest;
+        use crate::model::ElementId;
+        use a11y_tree::{ActionResult, Actions as A};
+        let mut test = PartTest::new(|vm| {
+            super::script_mod(vm);
+            let value = vm.eval(script! { use mod.widgets.* FabShapeHandles{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let count = ParamView { key: "copies".into(), label: "Copies".into(), kind: ParamKind::Count,
+            value: ParamValue::Num(2.0), min: 1., max: 3., declared: true,
+            handle: Some(ParamHandle::Count { at: [0.; 3], axis: [1., 0., 0.] }), ..Default::default() };
+        let grip = ParamView { key: "profile".into(), label: "Profile".into(), kind: ParamKind::Profile,
+            value: ParamValue::Profile(vec![[0., 0.]]), declared: true,
+            handle: Some(ParamHandle::Profile { origin: [0.; 3], u: [1., 0., 0.], v: [0., 1., 0.], points: vec![[0., 0.]] }), ..Default::default() };
+        {
+            let mut state = test.state.borrow_mut();
+            state.ui.enter(Workspace::Design);
+            state.ui.gizmo = GizmoMode::Shape;
+            for (i, object) in ["first", "second"].into_iter().enumerate() {
+                state.plate.parts.push(PlatePart { element: Some(ElementId(i as u32)), object: object.into(), ..Default::default() });
+                state.params.parts.push(Arc::new(PartParamsView { object: object.into(), params: vec![count.clone(), grip.clone()], ..Default::default() }));
+            }
+            state.scene_state.select_only(ElementId(0));
+            state.source.selected = Some("box".into());
+            state.params.areas = Arc::new(vec![MarkedArea { object: format!("{}/box", state.source.instance), kind: AreaKind::Settings,
+                bodies: vec![GhostBody { positions: vec![[0.; 3], [1.; 3]], ..Default::default() }], ..Default::default() }]);
+            state.params.rebuilding = Some(Rebuilding { object: "first".into(), since: 0.0 });
+        }
+        test.draw();
+        let more = test.named("Copies more").id;
+        let fewer = test.named("Copies fewer").id;
+        let owner = a11y_tree::NodeId::widget(test.root.widget_uid().0);
+        for node in test.tree.children(owner) {
+            let expected = if [more, fewer].contains(&node.id) { A::PRESS } else { A::empty() };
+            assert_eq!(node.actions, expected, "only numeric Count steppers offer PRESS: {}", node.name);
+        }
+        for (node, expected) in [(more, 3.), (fewer, 1.)] {
+            let (result, actions) = test.act(node, A::PRESS);
+            assert_eq!(result, ActionResult::Handled, "the Count direction is handled");
+            assert!(actions.len() == 1 && matches!(actions[0].downcast_ref::<ParamAction>(), Some(ParamAction::Commit { object, key, value: ParamValue::Num(n) })
+                if object == "first" && key == "copies" && *n == expected), "each direction commits its own value to the drawn object");
+        }
+        Arc::make_mut(&mut test.state.borrow_mut().params.parts[0]).params[0].value = ParamValue::Num(3.);
+        let (result, actions) = test.act(more, A::PRESS);
+        assert!(result == ActionResult::Handled && actions.is_empty(), "a step at its limit commits nothing");
+        {
+            let mut handles = test.root.borrow_mut::<FabShapeHandles>().unwrap();
+            handles.editing = Some(("copies".into(), 0, "first".into(), dvec2(80., 80.)));
+            handles.editor_name = "Typed count".into();
+        }
+        test.draw();
+        let image = test.tree.children(owner).find(|n| n.role == a11y_tree::Role::Image).expect("the settings box is published").id;
+        for node in [test.named("Typed count").id, test.named("Rebuilding…").id, test.named("Profile point 1").id, image] {
+            assert!(test.tree.node(node).unwrap().actions.is_empty(), "the descriptive part offers no actions");
+            for verb in [A::PRESS, A::SELECT, A::TOGGLE] {
+                let (result, actions) = test.act(node, verb);
+                assert!(result == ActionResult::Unsupported && actions.is_empty(), "a descriptive handle must refuse {verb:?}");
+            }
+        }
+        test.root.borrow_mut::<FabShapeHandles>().unwrap().editing = None;
+        test.state.borrow_mut().scene_state.select_only(ElementId(1));
+        let (result, actions) = test.act(fewer, A::PRESS);
+        assert!(result == ActionResult::Unsupported && actions.is_empty(), "a reused parameter name cannot edit the newly selected object");
+        test.draw();
+        assert_ne!(test.named("Copies fewer").id, fewer, "the second object's Count owns a distinct identity");
+    }
 
     /// A shape handle's drag is continuous, a tenth of the speed with Shift, and snaps with
     /// Cmd/Ctrl: to whole millimetres (5° for an angle), or to a face within reach first.

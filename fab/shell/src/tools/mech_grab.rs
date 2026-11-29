@@ -35,6 +35,38 @@ struct Hold {
     target: Vec3f,
 }
 
+#[derive(Clone, Copy)]
+enum TargetKind { Plate, Piece }
+
+struct MechTarget {
+    element: Option<ElementId>,
+    kind: TargetKind,
+    label: String,
+    selected: bool,
+    screen: DVec2,
+    point: Vec3f,
+    dir: Vec3f,
+}
+
+impl MechTarget {
+    fn key(&self, i: usize) -> u64 {
+        match self.element {
+            Some(e) => (u64::from(e.0) << 1) | u64::from(matches!(self.kind, TargetKind::Piece)),
+            None => (1 << 63) | i as u64,
+        }
+    }
+
+    fn current_element(&self, state: &AppState) -> Option<ElementId> {
+        let id = self.element?;
+        let element = state.scene.element(id)?;
+        let current = match self.kind {
+            TargetKind::Plate => state.plate.part_of(id).is_some_and(|i| !state.part_unposed(i)),
+            TargetKind::Piece => state.mech.pieces.iter().any(|piece| piece.name == element.name),
+        };
+        current.then_some(id)
+    }
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabMechGrab {
     #[uid]
@@ -54,7 +86,9 @@ pub struct FabMechGrab {
     velocity: crate::VelocityTrack,
     /// Each grabbable part's and support piece's name and where it shows on screen (for semantics).
     #[rust]
-    targets: Vec<(String, DVec2, bool)>,
+    targets: Vec<MechTarget>,
+    #[rust] drawn_revision: Option<u64>,
+    #[rust] drawn_tool: MechTool,
 }
 
 fn active(state: &AppState) -> bool {
@@ -64,6 +98,22 @@ fn active(state: &AppState) -> bool {
 impl FabMechGrab {
     pub(crate) fn is_holding(&self) -> bool {
         self.hold.is_some()
+    }
+
+    fn select(cx: &mut Cx, element: ElementId, toggle: bool) {
+        cx.action(if toggle { ShellAction::SelectToggle(element) } else { ShellAction::SelectOnly(element) });
+    }
+
+    fn point_action(tool: MechTool, element: ElementId, at: Vec3f, dir: Vec3f) -> Option<MechAction> {
+        match tool {
+            MechTool::Pin => Some(MechAction::Pin { element, point: point(at) }),
+            MechTool::Poke => Some(MechAction::Poke { element, point: point(at), dv: point(dir * 1.5) }),
+            _ => None,
+        }
+    }
+
+    fn redraw_mechanics(cx: &mut Cx) {
+        crate::ui::redraw(cx, &[ids!(viewport), ids!(mech_grab), ids!(tab_mechanics), ids!(xr)]);
     }
 
     fn ray(&self, cx: &Cx, state: &AppState, at: DVec2) -> crate::model::query::Ray {
@@ -108,7 +158,7 @@ impl FabMechGrab {
             cx.action(MechAction::Release { velocity });
             cx.set_cursor(MouseCursor::Default);
             // Grab feedback and mechanics readouts share the simulated state; selection actions refresh other panels.
-            crate::ui::redraw(cx, &[ids!(viewport), ids!(mech_grab), ids!(tab_mechanics), ids!(xr)]);
+            Self::redraw_mechanics(cx);
         }
     }
 
@@ -150,17 +200,55 @@ fn point(v: Vec3f) -> [f64; 3] {
 impl Widget for FabMechGrab {
     /// Each part as a grab target, so a test or an automation client can take hold of one.
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (i, (name, at, selected)) in self.targets.iter().enumerate() {
+        for (i, target) in self.targets.iter().enumerate() {
             let r = 8.0;
             let mut node = a11y_tree::Node {
                 role: a11y_tree::Role::Button,
-                bounds: makepad_platform::a11y::semantic_rect(Rect { pos: *at - dvec2(r, r), size: dvec2(r * 2.0, r * 2.0) }),
+                bounds: makepad_platform::a11y::semantic_rect(Rect { pos: target.screen - dvec2(r, r), size: dvec2(r * 2.0, r * 2.0) }),
                 ..Default::default()
             };
-            makepad_platform::a11y::set_string(&mut node.name, &format!("Grab {name}"));
-            node.states.set(a11y_tree::States::SELECTED, *selected);
-            out.push((i as u64 + 1, None, node));
+            if target.element.is_some() {
+                node.name = format!("{:?} {}", self.drawn_tool, target.label);
+                node.actions = a11y_tree::Actions::SELECT;
+                if matches!(self.drawn_tool, MechTool::Pin | MechTool::Poke) {
+                    node.actions = node.actions | a11y_tree::Actions::PRESS;
+                }
+            } else {
+                node.name.clone_from(&target.label);
+            }
+            node.states.set(a11y_tree::States::SELECTED, target.selected);
+            out.push((target.key(i), None, node));
         }
+    }
+
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions};
+        if request.node == a11y_tree::NodeId::widget(self.uid.0) || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE) {
+            return ActionResult::Unhandled;
+        }
+        if request.action == Actions::TOGGLE { return ActionResult::Unsupported; }
+        let target = cx.a11y.action_part_key(request.node).and_then(|key| {
+            self.targets.iter().enumerate().find(|(i, t)| t.key(*i) == key).map(|(_, t)| t)
+        });
+        let state = scope.data.get::<AppState>().filter(|s| active(s) && self.drawn_revision == Some(s.scene_revision));
+        let Some((target, state, element)) = target.zip(state).and_then(|(t, s)| Some((t, s, t.current_element(s)?))) else {
+            log!("FabMechGrab: no current element for {:?}", request.node);
+            return ActionResult::Unsupported;
+        };
+        if request.action == Actions::PRESS {
+            if self.drawn_tool != state.mech.tool {
+                log!("FabMechGrab: the tool changed since the target was drawn");
+                return ActionResult::Unsupported;
+            }
+            let Some(action) = Self::point_action(self.drawn_tool, element, target.point, target.dir) else { return ActionResult::Unsupported };
+            Self::select(cx, element, false);
+            cx.set_key_focus(self.area);
+            cx.action(action);
+        } else {
+            Self::select(cx, element, false);
+        }
+        Self::redraw_mechanics(cx);
+        ActionResult::Handled
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -213,7 +301,7 @@ impl Widget for FabMechGrab {
                         self.velocity.push(se.time, target);
                         cx.action(MechAction::Drag { point: point(target) });
                         // Grab feedback and mechanics readouts share the simulated state; selection actions refresh other panels.
-                        crate::ui::redraw(cx, &[ids!(viewport), ids!(mech_grab), ids!(tab_mechanics), ids!(xr)]);
+                        Self::redraw_mechanics(cx);
                     }
                 }
                 se.handled_x.set(true);
@@ -229,27 +317,26 @@ impl Widget for FabMechGrab {
                     return;
                 };
                 log!("fab mech: a press took element {element:?} at {at:?}");
-                cx.action(if fe.modifiers.shift { ShellAction::SelectToggle(element) } else { ShellAction::SelectOnly(element) });
+                Self::select(cx, element, fe.modifiers.shift);
                 cx.set_key_focus(self.area);
-                match state.mech.tool {
-                    MechTool::Pin => cx.action(MechAction::Pin { element, point: point(at) }),
-                    MechTool::Poke => cx.action(MechAction::Poke { element, point: point(at), dv: point(dir * 1.5) }),
-                    tool @ (MechTool::Grab | MechTool::Throw | MechTool::Dangle) => {
-                        // A camera-facing plane, including for an off-centre pick.
-                        let normal = (state.view.camera(self.pane).eye - state.view.camera(self.pane).target).normalize();
-                        self.hold = Some(Hold { element, tool, origin: at, normal, target: at });
-                        self.velocity = Default::default();
-                        self.velocity.push(fe.time, at);
-                        cx.action(if tool == MechTool::Dangle {
-                            MechAction::Dangle { element, point: point(at) }
-                        } else {
-                            MechAction::Grab { element, point: point(at), hand: false }
-                        });
-                    }
+                let tool = state.mech.tool;
+                if let Some(action) = Self::point_action(tool, element, at, dir) {
+                    cx.action(action);
+                } else {
+                    // A camera-facing plane, including for an off-centre pick.
+                    let normal = (state.view.camera(self.pane).eye - state.view.camera(self.pane).target).normalize();
+                    self.hold = Some(Hold { element, tool, origin: at, normal, target: at });
+                    self.velocity = Default::default();
+                    self.velocity.push(fe.time, at);
+                    cx.action(if tool == MechTool::Dangle {
+                        MechAction::Dangle { element, point: point(at) }
+                    } else {
+                        MechAction::Grab { element, point: point(at), hand: false }
+                    });
                 }
                 cx.set_cursor(if self.hold.is_some() { MouseCursor::Grabbing } else { Self::cursor(state.mech.tool) });
                 // Grab feedback and mechanics readouts share the simulated state; selection actions refresh other panels.
-                crate::ui::redraw(cx, &[ids!(viewport), ids!(mech_grab), ids!(tab_mechanics), ids!(xr)]);
+                Self::redraw_mechanics(cx);
             }
             Hit::FingerMove(fe) => {
                 let Some(h) = self.hold else { return };
@@ -259,7 +346,7 @@ impl Widget for FabMechGrab {
                     self.velocity.push(fe.time, p);
                     cx.action(MechAction::Drag { point: point(p) });
                     // Grab feedback and mechanics readouts share the simulated state; selection actions refresh other panels.
-                    crate::ui::redraw(cx, &[ids!(viewport), ids!(mech_grab), ids!(tab_mechanics), ids!(xr)]);
+                    Self::redraw_mechanics(cx);
                 }
             }
             Hit::FingerUp(fe) if fe.device.is_primary_hit() => {
@@ -285,6 +372,11 @@ impl Widget for FabMechGrab {
         cx.add_rect_area(&mut self.area, rect);
         self.targets.clear();
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
+        if self.drawn_revision != Some(state.scene_revision) {
+            cx.a11y.retire_parts(self.uid.0);
+            self.drawn_revision = Some(state.scene_revision);
+        }
+        self.drawn_tool = state.mech.tool;
         if !active(state) {
             return DrawStep::done();
         }
@@ -302,7 +394,8 @@ impl Widget for FabMechGrab {
             }
             if let Some(s) = proj.project(w) {
                 let selected = p.element.is_some_and(|e| state.scene_state.selection.set.contains(&e));
-                self.targets.push((p.name.clone(), s, selected));
+                self.targets.push(MechTarget { element: p.element, kind: TargetKind::Plate, label: p.name.clone(),
+                    selected, screen: s, point: w, dir: proj.ray(s).dir });
             }
         }
         for piece in &state.mech.pieces {
@@ -310,7 +403,8 @@ impl Widget for FabMechGrab {
             let [x, y, z] = piece.grip;
             let at = state.scene_state.pose(e).map_or(vec3(x, y, z), |pose| pose_apply(&pose, vec3(x, y, z)));
             if let Some(s) = proj.project(at) {
-                self.targets.push((piece.label.clone(), s, state.scene_state.selection.set.contains(&e)));
+                self.targets.push(MechTarget { element: Some(e), kind: TargetKind::Piece, label: piece.label.clone(),
+                    selected: state.scene_state.selection.set.contains(&e), screen: s, point: at, dir: proj.ray(s).dir });
             }
         }
         for element in &state.mech.pinned {
@@ -333,5 +427,100 @@ impl Widget for FabMechGrab {
             }
         }
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::shell::tests::PartTest;
+    use a11y_tree::{ActionResult, Actions as A};
+    use std::sync::Arc;
+
+    #[test]
+    fn mech_press_uses_the_drawn_element_and_ray() {
+        let mut test = PartTest::new(|vm| {
+            crate::tools::transform::script_mod(vm);
+            super::script_mod(vm);
+            let value = vm.eval(script! { use mod.widgets.* FabMechGrab{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let grip = vec3(0.018, 0.01, 0.012);
+        let pane = PaneId::PLATE_ZERO;
+        let element = {
+            let mut state = test.state.borrow_mut();
+            state.scene = Arc::new(crate::model::Scene::from_model(crate::model::fixture::parts(), &mut |_| {}));
+            let e = state.scene.elements[0].clone();
+            state.plate.parts = vec![PlatePart { element: Some(e.id), name: "Body".into(), ..Default::default() },
+                PlatePart { name: "Pending".into(), ..Default::default() }];
+            state.mech.pieces = vec![MechPieceView { name: e.name, label: "Grip".into(), grip: [grip.x, grip.y, grip.z], ..Default::default() }];
+            state.ui.enter(Workspace::Mechanics);
+            state.mech.ready = true;
+            e.id
+        };
+        let mut ids = None;
+        let camera = *test.state.borrow().view.camera(pane);
+        for tool in [MechTool::Pin, MechTool::Poke, MechTool::Grab, MechTool::Throw, MechTool::Dangle] {
+            {
+                let mut state = test.state.borrow_mut();
+                state.mech.tool = tool;
+                *state.view.camera_mut(pane) = camera;
+            }
+            test.draw();
+            let body = test.named(&format!("{tool:?} Body")).id;
+            let piece = test.named(&format!("{tool:?} Grip")).id;
+            assert_ne!(body, piece, "the two kinds on the same element have distinct keys");
+            assert_eq!(*ids.get_or_insert((body, piece)), (body, piece), "changing tools preserves both identities");
+            let instant = matches!(tool, MechTool::Pin | MechTool::Poke);
+            let mask = if instant { A::SELECT | A::PRESS } else { A::SELECT };
+            let area = test.root.borrow::<FabMechGrab>().unwrap().area;
+            let proj = ViewProjector::new(camera, area.rect(&test.cx));
+            test.state.borrow_mut().view.camera_mut(pane).eye.x += 0.5;
+            for (node, at) in [(body, vec3(0., 0., 0.)), (piece, grip)] {
+                assert_eq!(test.tree.node(node).unwrap().actions, mask, "{tool:?} offers exactly its supported actions");
+                test.cx.set_key_focus(Area::Empty);
+                let (result, actions) = test.act(node, A::SELECT);
+                assert_eq!(result, ActionResult::Handled, "{tool:?} SELECT selects either kind");
+                assert!(actions.len() == 2 && matches!(actions[0].downcast_ref(), Some(ShellAction::SelectOnly(e)) if *e == element)
+                    && actions[1].downcast_ref::<crate::ui::Redraw>().is_some(), "SELECT emits only selection and redraw");
+                assert_eq!(test.cx.next_key_focus(), Area::Empty, "SELECT leaves key focus alone");
+                let (result, actions) = test.act(node, A::PRESS);
+                if instant {
+                    let dir = proj.ray(proj.project(at).expect("the target projects")).dir;
+                    let expected = if tool == MechTool::Pin { MechAction::Pin { element, point: point(at) } }
+                        else { MechAction::Poke { element, point: point(at), dv: point(dir * 1.5) } };
+                    assert_eq!(result, ActionResult::Handled, "Pin and Poke accept PRESS");
+                    assert!(actions.len() == 3 && matches!(actions[0].downcast_ref(), Some(ShellAction::SelectOnly(e)) if *e == element)
+                        && actions[1].downcast_ref::<MechAction>() == Some(&expected) && actions[2].downcast_ref::<crate::ui::Redraw>().is_some(),
+                        "PRESS uses this kind's world point and the drawn camera ray after selecting");
+                    assert_eq!(test.cx.next_key_focus(), area, "Pin and Poke focus the picker");
+                } else {
+                    assert!(result == ActionResult::Unsupported && actions.is_empty(), "a hold-only tool refuses PRESS before selecting");
+                }
+                assert!(!test.root.borrow::<FabMechGrab>().unwrap().is_holding(), "semantic actions never begin a hold");
+            }
+            let pending = test.named("Pending");
+            assert!(pending.actions.is_empty(), "the element-less part is named without a verb and offers no actions");
+            let pending = pending.id;
+            for (node, verb) in [(pending, A::PRESS), (pending, A::SELECT), (body, A::TOGGLE)] {
+                let (result, actions) = test.act(node, verb);
+                assert!(result == ActionResult::Unsupported && actions.is_empty(), "an unavailable mechanics verb {verb:?} has no effect");
+            }
+            if tool == MechTool::Pin {
+                test.state.borrow_mut().mech.tool = MechTool::Poke;
+                let (result, actions) = test.act(piece, A::PRESS);
+                assert!(result == ActionResult::Unsupported && actions.is_empty(), "a drawn Pin cannot turn into a Poke");
+                assert_eq!(test.act(piece, A::SELECT).0, ActionResult::Handled, "SELECT survives a tool change before redraw");
+            }
+        }
+        let (body, piece) = ids.unwrap();
+        test.state.borrow_mut().mech.pieces.clear();
+        let (result, actions) = test.act(piece, A::SELECT);
+        assert!(result == ActionResult::Unsupported && actions.is_empty(), "the plate target cannot receive a removed piece's SELECT");
+        test.state.borrow_mut().scene_revision += 1;
+        let (result, actions) = test.act(body, A::SELECT);
+        assert!(result == ActionResult::Unsupported && actions.is_empty(), "a reused dense ID is refused before republishing");
+        test.draw();
+        assert_eq!(test.act(body, A::SELECT).0, ActionResult::NoSuchNode, "scene replacement retires the old target IDs");
     }
 }

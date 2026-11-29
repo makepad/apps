@@ -113,30 +113,38 @@ pub fn finish_at(left_minutes: f64) -> String {
     }
 }
 
+/// One head or filament within the readout's current printer or job.
+pub struct ColourRow {
+    pub key: u64,
+    pub colour: Option<[f32; 4]>,
+    pub text: String,
+}
+
 /// Each head: what feeds it, in that filament's colour, and which one is printing.
-pub fn head_rows(printer: &Snapshot) -> Vec<(Option<[f32; 4]>, String)> {
+pub fn head_rows(printer: &Snapshot) -> Vec<ColourRow> {
     let s = &printer.state;
     s.heads().into_iter().filter_map(|extruder| {
         let id = extruder.id?;
+        let row = |colour, text| ColourRow { key: u64::from(id.0), colour, text };
         let printing = if s.busy() && s.active_extruder == Some(id) { ", printing" } else { "" };
         let name = s.head_name(id)?;
         if s.numbered_heads {
             let tray = s.tray(fab_printer_link::model::TrayId { ams: id.0, slot: 0 });
             if tray.is_some_and(|t| t.present == Some(false)) {
-                return Some((None, format!("{name}{printing}: empty")));
+                return Some(row(None, format!("{name}{printing}: empty")));
             }
             let material = tray.and_then(|t| t.material.as_deref()).filter(|m| !m.is_empty()).unwrap_or("no filament reported");
             let colour = tray.and_then(|t| t.colour.as_ref()).map(|c| c.0);
-            return Some((colour, format!("{name}{printing}: {material}")));
+            return Some(row(colour, format!("{name}{printing}: {material}")));
         }
         let Some(LoadedSlot::Tray(id)) = extruder.loaded else {
-            return Some((None, format!("{name}{printing}: no tray feeding it")));
+            return Some(row(None, format!("{name}{printing}: no tray feeding it")));
         };
         let tray = s.tray(id);
         let material = tray.and_then(|t| t.material.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| "filament".into());
         let left = tray.and_then(|t| t.remain).filter(|_| !matches!(id.ams, 254 | 255)).map(|r| format!(", {r:.0} % left")).unwrap_or_default();
         let colour = tray.and_then(|t| t.colour.as_ref()).map(|c| c.0);
-        Some((colour, format!("{name}{printing}: {material} from {}{left}", super::trays::tray_label(Some(id)))))
+        Some(row(colour, format!("{name}{printing}: {material} from {}{left}", super::trays::tray_label(Some(id)))))
     }).collect()
 }
 
@@ -238,17 +246,17 @@ pub fn job_lines(p: &PrintState, pv: &PrintPreview, stats: &JobStats, now: f64) 
 }
 
 /// Each filament of the job, in its colour: used and left, by Fab's slice timing.
-pub fn filament_rows(mode: fab_plate::ColourMode, p: &PrintState, pv: &PrintPreview, stats: &JobStats) -> Vec<(Option<[f32; 4]>, String)> {
+pub fn filament_rows(mode: fab_plate::ColourMode, p: &PrintState, pv: &PrintPreview, stats: &JobStats) -> Vec<ColourRow> {
     pv.filament_use.iter().map(|f| {
         let done = stats.printed(pv, f.slot, p.follow.live);
         let colour = pv.colours.shown(mode).get(f.slot).map(|c| {
             let s = to_srgb([c[0], c[1], c[2]]);
             [s.x, s.y, s.z, 1.0]
         });
-        (colour, format!(
+        ColourRow { key: f.slot as u64, colour, text: format!(
             "Filament {}: {:.1} g used, {:.1} g left of {:.1} g · {:.2} of {:.2} m",
             f.slot + 1, f.grams * done, f.grams * (1.0 - done), f.grams, f.metres * done, f.metres,
-        ))
+        ) }
     }).collect()
 }
 
@@ -269,7 +277,11 @@ pub struct FabColourRows {
     job: bool,
     /// Each line as drawn, its accessible items.
     #[rust]
-    items: Vec<(String, Rect)>,
+    items: Vec<(u64, String, Rect)>,
+    #[rust]
+    drawn_printer: EditOwner,
+    #[rust]
+    drawn_job: Option<String>,
 }
 
 const ROW_H: f64 = 18.0;
@@ -283,10 +295,10 @@ impl Widget for FabColourRows {
     }
 
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (i, (label, rect)) in self.items.iter().enumerate() {
+        for (key, label, rect) in &self.items {
             let mut node = a11y_tree::Node { role: a11y_tree::Role::ListItem, bounds: makepad_platform::a11y::semantic_rect(*rect), ..Default::default() };
             makepad_platform::a11y::set_string(&mut node.name, label);
-            out.push((i as u64 + 1, None, node));
+            out.push((*key, None, node));
         }
     }
 
@@ -296,6 +308,12 @@ impl Widget for FabColourRows {
         self.items.clear();
         let rows = scope.data.get::<AppState>().map_or_else(Vec::new, |state| {
             let p = &state.print;
+            let job = if self.job { p.follow.shown().map(|j| j.meta.id.as_str()) } else { None };
+            if self.drawn_printer.scope != PrinterScope::Shown || !self.drawn_printer.matches(p) || self.drawn_job.as_deref() != job {
+                cx.a11y.retire_parts(self.uid.0);
+                self.drawn_printer.capture(PrinterScope::Shown, p);
+                self.drawn_job = job.map(str::to_owned);
+            }
             if self.job {
                 p.job_stats().map_or_else(Vec::new, |(pv, stats)| filament_rows(state.view.colours, p, pv, stats))
             } else {
@@ -303,7 +321,7 @@ impl Widget for FabColourRows {
             }
         });
         let rect = cx.walk_turtle(Walk { height: Size::Fixed(rows.len() as f64 * ROW_H), ..walk });
-        for (i, (colour, text)) in rows.into_iter().enumerate() {
+        for (i, ColourRow { key, colour, text }) in rows.into_iter().enumerate() {
             let y = rect.pos.y + i as f64 * ROW_H;
             if let Some([r, g, b, a]) = colour {
                 self.draw_chip.spool = 0.0;
@@ -314,7 +332,7 @@ impl Widget for FabColourRows {
                 self.draw_chip.draw_abs(cx, Rect { pos: dvec2(rect.pos.x, y + 2.0), size: dvec2(CHIP, CHIP) });
             }
             self.draw_text.draw_abs(cx, dvec2(rect.pos.x + CHIP + 6.0, y + 1.0), &text);
-            self.items.push((text, Rect { pos: dvec2(rect.pos.x, y), size: dvec2(rect.size.x, ROW_H) }));
+            self.items.push((key, text, Rect { pos: dvec2(rect.pos.x, y), size: dvec2(rect.size.x, ROW_H) }));
         }
         DrawStep::done()
     }
@@ -344,7 +362,7 @@ mod tests {
 
     #[test]
     fn the_jobs_numbers_come_from_its_slice() {
-        let pv = two_colours();
+        let mut pv = two_colours();
         let stats = JobStats::of(&pv);
         // The changes: into filament 2, and back.
         assert_eq!(stats.changes_at(29.0), (0, 2));
@@ -354,15 +372,18 @@ mod tests {
         // Half way through the second layer: half of filament 1's three layers' first two thirds.
         p.follow.live = 25.0;
         let rows = filament_rows(fab_plate::ColourMode::Material, &p, &pv, &stats);
-        assert_eq!(rows[0].1, "Filament 1: 1.5 g used, 1.5 g left of 3.0 g · 0.75 of 1.50 m");
-        assert_eq!(rows[1].1, "Filament 2: 0.0 g used, 1.0 g left of 1.0 g · 0.00 of 0.50 m");
+        assert_eq!(rows[0].text, "Filament 1: 1.5 g used, 1.5 g left of 3.0 g · 0.75 of 1.50 m");
+        assert_eq!(rows[1].text, "Filament 2: 0.0 g used, 1.0 g left of 1.0 g · 0.00 of 0.50 m");
+        let keys = [rows[0].key, rows[1].key];
+        assert_ne!(keys[0], keys[1], "two filament slots have distinct keys");
         let model = filament_rows(fab_plate::ColourMode::Model, &p, &pv, &stats);
-        assert_eq!(model[0].1, rows[0].1, "changing mode keeps the quantities");
-        assert_ne!(model[0].0, rows[0].0, "the job's model and spool swatches differ");
+        assert_eq!(model[0].text, rows[0].text, "changing mode keeps the quantities");
+        assert_ne!(model[0].colour, rows[0].colour, "the job's model and spool swatches differ");
         // Printed through: all of it.
         p.follow.live = pv.total;
         let rows = filament_rows(fab_plate::ColourMode::Material, &p, &pv, &stats);
-        assert_eq!(rows[1].1, "Filament 2: 1.0 g used, 0.0 g left of 1.0 g · 0.50 of 0.50 m");
+        assert_eq!(rows[1].text, "Filament 2: 1.0 g used, 0.0 g left of 1.0 g · 0.50 of 0.50 m");
+        assert_eq!(rows[1].key, keys[1], "printing changes the quantity under the same key");
         // The lines: planned, the layers and their heights, the changes.
         p.follow.live = 30.0;
         let lines = job_lines(&p, &pv, &stats, 0.0);
@@ -370,6 +391,12 @@ mod tests {
         assert!(lines.contains("4 layers, 0.80 mm tall, layer height 0.20 mm"), "{lines}");
         assert!(lines.contains("Tool changes: 1 of 2 done"), "{lines}");
         assert!(lines.contains("0:30 of 0:50 done by Fab's slice timing"), "{lines}");
+        Arc::get_mut(&mut pv).unwrap().filament_use.reverse();
+        let rows = filament_rows(fab_plate::ColourMode::Material, &p, &pv, &stats);
+        assert_eq!([rows[0].key, rows[1].key], [keys[1], keys[0]], "the keys follow the slots through reorder");
+        Arc::get_mut(&mut pv).unwrap().filament_use.remove(0);
+        let rows = filament_rows(fab_plate::ColourMode::Material, &p, &pv, &stats);
+        assert_eq!(rows[0].key, keys[0], "removing the first row keeps the remaining slot's key");
     }
 
     #[test]
@@ -396,9 +423,9 @@ mod tests {
             assert!(lines.contains(want), "{want} in {lines}");
         }
         let heads = head_rows(&printer);
-        assert_eq!(heads[0].1, "Left nozzle, printing: PLA from B2, 80 % left");
-        assert!(heads[0].0.is_some());
-        assert_eq!(heads[1], (None, "Right nozzle: no tray feeding it".to_string()));
+        assert_eq!(heads[0].text, "Left nozzle, printing: PLA from B2, 80 % left");
+        assert!(heads[0].colour.is_some());
+        assert_eq!((heads[1].colour, heads[1].text.as_str()), (None, "Right nozzle: no tray feeding it"));
     }
 
     #[test]
@@ -419,14 +446,23 @@ mod tests {
     fn numbered_head_rows_show_printing_empty_and_unknown_spools() {
         let mut state = super::super::panel::tests::numbered_report();
         let rows = |state| head_rows(&Snapshot { state: Arc::new(state), ..Default::default() });
-        assert_eq!(rows(state.clone()).into_iter().map(|(_, text)| text).collect::<Vec<_>>(), [
+        let numbered = rows(state.clone());
+        assert_eq!(numbered.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), [
             "Tool 1: PLA", "Tool 2: PLA", "Tool 3, printing: PLA", "Tool 4: PLA",
         ]);
+        let mut sides = state.clone();
+        sides.numbered_heads = false;
+        let by_side = rows(sides.clone());
+        assert_ne!(numbered[0].key, numbered[1].key, "two extruders have distinct keys");
+        assert_eq!([by_side[0].key, by_side[1].key], [numbered[1].key, numbered[0].key], "each head keeps its key in side order");
+        sides.extruders.retain(|e| e.id != Some(fab_printer_link::model::CloudNozzleId(1)));
+        assert_eq!(rows(sides)[0].key, numbered[0].key, "removing the left head preserves the right head's key");
         state.ams[0].trays[0].present = Some(false);
         state.extruders.iter_mut().find(|e| e.id == Some(fab_printer_link::model::CloudNozzleId(0))).unwrap().loaded = None;
         state.ams[3].trays[0].material = None;
         let rows = rows(state);
-        assert_eq!(rows[0], (None, "Tool 1: empty".into()));
-        assert_eq!(rows[3], (None, "Tool 4: no filament reported".into()));
+        assert_eq!((rows[0].colour, rows[0].text.as_str()), (None, "Tool 1: empty"));
+        assert_eq!((rows[3].colour, rows[3].text.as_str()), (None, "Tool 4: no filament reported"));
+        assert_eq!(rows[0].key, numbered[0].key, "emptying the spool keeps the extruder's key");
     }
 }

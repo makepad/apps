@@ -136,6 +136,13 @@ pub fn tray_label(id: Option<fab_printer_link::model::TrayId>) -> String {
     }
 }
 
+struct TrayCell {
+    key: u64,
+    label: String,
+    rect: Rect,
+    edit_id: Option<TrayId>,
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabTrayGrid {
     #[uid]
@@ -149,9 +156,12 @@ pub struct FabTrayGrid {
     draw_name: DrawText,
     #[live]
     draw_small: DrawText,
-    /// Drawn cell and the ID it can edit on this printer.
+    /// A reported bay keeps its key even when this printer cannot edit it.
     #[rust]
-    items: Vec<(String, Rect, Option<TrayId>)>,
+    items: Vec<TrayCell>,
+    /// Anonymous bays have positions only within the immutable state that supplied them.
+    #[rust]
+    anonymous_report: Option<std::sync::Weak<fab_printer_link::model::PrinterState>>,
     /// The drawn grid receives presses on virtual spools.
     #[rust] area: Area,
     /// A menu pick applies to the cell that opened it.
@@ -205,11 +215,11 @@ impl Widget for FabTrayGrid {
     }
 
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (i, (label, rect, id)) in self.items.iter().enumerate() {
-            let mut node = a11y_tree::Node { role: a11y_tree::Role::ListItem, bounds: makepad_platform::a11y::semantic_rect(*rect), pos_in_set: i as u32 + 1, set_size: self.items.len() as u32, ..Default::default() };
-            makepad_platform::a11y::set_string(&mut node.name, label);
-            if id.is_some() { node.actions = a11y_tree::Actions::PRESS; }
-            out.push((id.map_or((1 << 63) | i as u64, tray_key), None, node));
+        for (i, cell) in self.items.iter().enumerate() {
+            let mut node = a11y_tree::Node { role: a11y_tree::Role::ListItem, bounds: makepad_platform::a11y::semantic_rect(cell.rect), pos_in_set: i as u32 + 1, set_size: self.items.len() as u32, ..Default::default() };
+            makepad_platform::a11y::set_string(&mut node.name, &cell.label);
+            if cell.edit_id.is_some() { node.actions = a11y_tree::Actions::PRESS; }
+            out.push((cell.key, None, node));
         }
     }
 
@@ -221,7 +231,7 @@ impl Widget for FabTrayGrid {
         if request.action != Actions::PRESS { return ActionResult::Unsupported; }
         if let (Some(key), Some(state)) = (cx.a11y.action_part_key(request.node), scope.data.get::<AppState>()) {
             if key >> 63 != 0 { return ActionResult::Unsupported; }
-            if let Some((_, rect, Some(id))) = self.items.iter().find(|(_, _, id)| id.map(tray_key) == Some(key)) {
+            if let Some(TrayCell { rect, edit_id: Some(id), .. }) = self.items.iter().find(|cell| cell.key == key) {
                 if self.open_tray(cx, &state.print, *id, *rect) { return ActionResult::Handled; }
             }
         }
@@ -241,7 +251,7 @@ impl Widget for FabTrayGrid {
         if !p.shown_printer().is_some_and(|s| s.virtual_printer) || !self.owner.matches(p) { return; }
         if let Hit::FingerUp(fe) = event.hits(cx, self.area) {
             if !fe.is_over || fe.cancelled { return; }
-            let Some((_, rect, Some(id))) = self.items.iter().find(|(_, r, _)| r.contains(fe.abs)) else { return };
+            let Some(TrayCell { rect, edit_id: Some(id), .. }) = self.items.iter().find(|cell| cell.rect.contains(fe.abs)) else { return };
             self.open_tray(cx, p, *id, *rect);
         }
     }
@@ -250,9 +260,12 @@ impl Widget for FabTrayGrid {
         self.items.clear();
         let print = scope.data.get::<AppState>().map(|s| &s.print);
         if let Some(p) = print {
-            if self.owner.scope != PrinterScope::Shown || !self.owner.matches(p) {
+            let replaced = self.anonymous_report.as_ref().is_some_and(|old|
+                p.shown_printer().is_none_or(|printer| old.as_ptr() != Arc::as_ptr(&printer.state)));
+            if replaced || self.owner.scope != PrinterScope::Shown || !self.owner.matches(p) {
                 cx.a11y.retire_parts(self.uid.0);
                 self.owner.capture(PrinterScope::Shown, p);
+                self.anonymous_report = None;
             }
         }
         let Some((p, printer)) = print.and_then(|p| Some((p, p.shown_printer()?))) else {
@@ -349,8 +362,16 @@ impl Widget for FabTrayGrid {
                     None if name.is_empty() => label.clone(),
                     None => format!("{name} {label}"),
                 };
-                self.items.push((format!("{said}{colour}{left}{printing}"), Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, CELL_H) },
-                    tray.id.filter(|id| editable.contains(&tray_key(*id)))));
+                let key = match tray.id {
+                    Some(id) => tray_key(id),
+                    None => {
+                        self.anonymous_report.get_or_insert_with(|| Arc::downgrade(s));
+                        (1 << 63) | self.items.len() as u64
+                    }
+                };
+                self.items.push(TrayCell { key, label: format!("{said}{colour}{left}{printing}"),
+                    rect: Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, CELL_H) },
+                    edit_id: tray.id.filter(|_| editable.contains(&key)) });
                 // An external spool has no tag to read what is left from (it reports 0).
                 let external = tray.id.is_some_and(|i| matches!(i.ams, 254 | 255));
                 if tag.is_some() {
@@ -423,13 +444,46 @@ mod tests {
         set_report(&mut test.state.borrow_mut(), &printer, true);
         let (result, actions) = test.act(node, A::PRESS);
         assert!(result == ActionResult::Unsupported && actions.is_empty(), "a replacement in the same cell must not open a menu");
+        printer.ams[0].trays.push(Tray::default());
         set_report(&mut test.state.borrow_mut(), &printer, false);
         assert_eq!(test.act(cells[0].id, A::PRESS).0, ActionResult::Unsupported, "a mode change refuses the old editable owner before draw");
         test.draw();
-        assert_eq!(test.act(cells[0].id, A::PRESS).0, ActionResult::NoSuchNode, "the old printer incarnation is retired");
+        for cell in &cells {
+            test.assert_refused(cell.id, A::PRESS, ActionResult::NoSuchNode, "the old printer incarnation is retired");
+        }
         let physical = test.tree.children(owner).next().expect("physical cell");
         assert!(physical.actions.is_empty(), "physical cells have no actions");
         let (result, actions) = test.act(physical.id, A::PRESS);
         assert!(result == ActionResult::Unsupported && actions.is_empty(), "physical tray PRESS must have no effect");
+        let ids = |test: &PartTest| test.tree.children(owner).map(|n| n.id).collect::<Vec<_>>();
+        let before = ids(&test);
+        assert_ne!(before[2], before[3], "two anonymous bays in one report have distinct IDs");
+        test.draw();
+        assert_eq!(ids(&test), before, "a redraw of the same report keeps anonymous IDs");
+        printer.ams[0].trays.swap(2, 3);
+        set_report(&mut test.state.borrow_mut(), &printer, false);
+        test.draw();
+        for id in before {
+            test.assert_refused(id, A::PRESS, ActionResult::NoSuchNode, "a replacement report with indistinguishable anonymous bays retires every old ID");
+        }
+        let before = ids(&test);
+        printer.ams[0].trays.retain(|t| t.id.is_some());
+        set_report(&mut test.state.borrow_mut(), &printer, false);
+        test.draw();
+        for id in before {
+            test.assert_refused(id, A::PRESS, ActionResult::NoSuchNode, "removing the anonymous bays retires their report's IDs");
+        }
+        let bays: Vec<_> = test.tree.children(owner).cloned().collect();
+        printer.ams[0].trays.swap(0, 1);
+        set_report(&mut test.state.borrow_mut(), &printer, false);
+        test.draw();
+        assert_eq!(ids(&test), [bays[1].id, bays[0].id, bays[2].id], "physical bay IDs follow their TrayId through reorder");
+        assert_eq!(test.named(&bays[0].name).bounds, bays[1].bounds, "the surviving ID describes its new grid position");
+        printer.ams[0].trays.remove(0);
+        set_report(&mut test.state.borrow_mut(), &printer, false);
+        test.draw();
+        assert_eq!(ids(&test), [bays[0].id, bays[2].id], "removing a physical bay preserves its neighbours' IDs");
+        test.assert_refused(bays[1].id, A::PRESS, ActionResult::NoSuchNode, "the removed bay cannot open a menu");
+        test.assert_refused(bays[0].id, A::PRESS, ActionResult::Unsupported, "the survivor stays read-only");
     }
 }

@@ -409,13 +409,13 @@ fn a_body_is_the_same_whatever_was_built_before() {
     let measure = fresh.measure(part_40.clone()).expect("the part measures");
     let busy = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact);
     let part_56 = part(56.0);
-    for n in 1..=part_56.len() {
-        busy.mesh(part_56[..n].to_vec(), 0.05, None).expect("the other part builds");
+    for recipe in [&part_56[..1], &part_56[..2], &part_56[2..3], &part_56[..]] {
+        busy.mesh(recipe.to_vec(), 0.05, None).expect("the other part builds");
     }
     busy.measure(part_56.clone()).expect("the other part measures");
     busy.entities(part_56).expect("the other part lists its entities");
-    for n in 1..part_40.len() {
-        busy.mesh(part_40[..n].to_vec(), 0.05, None).expect("a step builds");
+    for recipe in [&part_40[..1], &part_40[..2], &part_40[2..3]] {
+        busy.mesh(recipe.to_vec(), 0.05, None).expect("a step builds");
     }
     busy.mesh(part_40.clone(), 0.1, None).expect("the part builds");
     assert!(bits(&busy.mesh(part_40.clone(), 0.05, None).unwrap()) == bits(&display), "the display mesh depends on what was built before");
@@ -469,10 +469,16 @@ fn committed_bodies_survive_drafts() {
     let engine = std::sync::Arc::new(Engine::default()).for_mode(Modelling::Exact);
     let recipe = boxes(0..30);
     let committed: Vec<_> = recipe.iter().map(|s| s.key).collect();
-    engine.measure(recipe).expect("the committed boxes build");
+    for step in recipe {
+        engine.measure(vec![step]).expect("the committed boxes build");
+    }
     engine.keep(committed.clone());
-    engine.measure(boxes(30..60)).expect("the first draft builds");
-    engine.measure(boxes(60..90)).expect("the second draft builds");
+    for step in boxes(30..60) {
+        engine.measure(vec![step]).expect("the first draft builds");
+    }
+    for step in boxes(60..90) {
+        engine.measure(vec![step]).expect("the second draft builds");
+    }
     assert!(engine.built(&committed), "all committed boxes must survive both drafts");
     assert!(!engine.built(&[[30; 32]]), "the oldest draft box must give way first");
     let recent: Vec<_> = (56..90).map(|n| [n; 32]).collect();

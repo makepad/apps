@@ -14,7 +14,7 @@
 //! reads nor keeps the machine's choice, so a test that picks Mesh leaves no
 //! Mesh behind for the next run on that box.
 
-use crate::api::{Lighting, MechContact, Overlays, PartLook, Shading, SlicedDetail, TracedDetail};
+use crate::api::{Lighting, MechContact, Modelling, Overlays, PartLook, Shading, SlicedDetail, TracedDetail};
 use fab_sdf_tiles::trace::DragDetail;
 use makepad_math::makepad_micro_serde::{DeJson, SerJson};
 use std::path::PathBuf;
@@ -79,6 +79,7 @@ pub struct ViewPrefs {
     pub slice: bool,
     pub surface: bool,
     pub nav: crate::api::NavScheme,
+    pub modelling: Modelling,
     pub invert_wheel: bool,
     pub part_side_w: Option<f64>,
     pub arm: bool,
@@ -106,6 +107,7 @@ impl ViewPrefs {
             overlays: v("overlays").map(parse_overlays),
             slice: v("slice") == Some("1"),
             surface: v("surface") == Some("1"),
+            modelling: parse_modelling(v("modelling")),
             nav: v("nav").and_then(crate::api::NavScheme::from_key).unwrap_or_default(),
             invert_wheel: v("invert_wheel") == Some("1"),
             part_side_w: v("part_side_w").and_then(parse_part_side_w),
@@ -470,6 +472,8 @@ mod tests {
         save_sliced_detail(SlicedDetail::Exact);
         save_traced_detail(TracedDetail::Exact);
         save_soldered(false);
+        assert_eq!(ViewPrefs::load().modelling, Modelling::Fast, "absent modelling preference starts Fast");
+        save_modelling(Modelling::Exact);
         save_nav(NavScheme::Blender);
         save_invert_wheel(true);
         save_part_side_w(420.0);
@@ -500,6 +504,7 @@ mod tests {
         assert_eq!(state.view.traced_detail, TracedDetail::Exact);
         assert!(!state.view.soldered);
         assert_eq!(state.ui.nav, NavScheme::Blender);
+        assert_eq!(state.ui.modelling, Modelling::Exact, "startup restores the saved Exact preference");
         assert!(state.ui.invert_wheel);
         assert_eq!(state.ui.part_side_w, 420.0);
         assert!(!state.ui.code_shown(), "Design restores the saved code split");
@@ -616,6 +621,24 @@ pub fn load_mech_speed() -> Option<f64> {
 /// Keeps the Mechanics sim speed for the next start.
 pub fn save_mech_speed(speed: f64) {
     save("mech_speed", &format!("{speed}"));
+}
+
+fn parse_modelling(value: Option<&str>) -> Modelling {
+    match value.map(str::trim) {
+        Some("exact") => Modelling::Exact,
+        _ => Modelling::Fast,
+    }
+}
+
+pub fn load_modelling() -> Modelling {
+    parse_modelling(load("modelling").as_deref())
+}
+
+pub fn save_modelling(modelling: Modelling) {
+    save("modelling", match modelling {
+        Modelling::Fast => "fast",
+        Modelling::Exact => "exact",
+    });
 }
 
 /// The contact setting chosen on this machine (Fast when none was).

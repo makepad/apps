@@ -30,7 +30,7 @@ fn store(root: &Path) -> PlateStore {
 }
 
 fn session(root: &Path) -> Session {
-    let mut s = Session::new(Machine::dual_nozzle_350(), home(root));
+    let mut s = Session::new(Machine::dual_nozzle_350(), home(root), fab_model::Modelling::Exact);
     s.store = Some(store(root));
     s
 }
@@ -414,7 +414,7 @@ fn the_lists_and_crash_copy_of_earlier_versions_become_plates_with_nothing_lost(
     let saved = home(&root).join("demo 2026-11-04").join("demo.fab.splash");
     project::save(&block("demo"), &saved).unwrap();
     // the old single crash copy, one edit further than its file
-    let mut old = Session::new(Machine::dual_nozzle_350(), home(&root));
+    let mut old = Session::new(Machine::dual_nozzle_350(), home(&root), fab_model::Modelling::Exact);
     old.open(&saved).unwrap();
     edit(&mut old, "50%");
     autosave::Snapshot::default().save(&fab.join("autosave"), &old.model, Some(&saved)).unwrap();

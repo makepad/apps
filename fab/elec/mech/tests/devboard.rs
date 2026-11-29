@@ -59,7 +59,7 @@ fn case_model(source: &str) -> (FabModel, Arc<Mutex<Option<RecordValue>>>) {
 /// Evaluate each case once, retaining the measurements its board call actually supplied.
 fn evaluate_case(source: &str) -> (Evaluated, RecordValue, usize) {
     let (mut model, record) = case_model(source);
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let place = |object: &str| Change::Place {
         instance: "devboard".into(), object: object.into(), arg: PlaceArg::At(Some([110.0, 160.0])),
     };

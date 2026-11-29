@@ -82,7 +82,7 @@ fn hollow(path: &SupportPath, under: &[SupportPath]) -> bool {
 fn evaluated(project: &str) -> Evaluated {
     let scripts: BTreeMap<String, String> = SCRIPTS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     let m = FabModel::load("plate", project, scripts).unwrap_or_else(|f| panic!("{f}"));
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1
 }
 

@@ -1113,13 +1113,13 @@ mod tests {
     #[test]
     fn the_resin_census_keeps_the_rules() {
         let profile = census_printer();
-        let mut e = fab_model::eval::Evaluator::new(profile.machine());
+        let mut e = fab_model::eval::Evaluator::new(profile.machine(), fab_model::Modelling::Exact);
         for (key, _) in CENSUS {
             prints_alone(key, &profile, &mut e);
         }
         // the bud vase, on the printer whose layers its cup is read in
         let profile = fab_sla::printer::simulated();
-        let mut e = fab_model::eval::Evaluator::new(profile.machine());
+        let mut e = fab_model::eval::Evaluator::new(profile.machine(), fab_model::Modelling::Exact);
         let mut m = crate::demo_part::model();
         let (c, ev) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("demo: {f}"));
         let placements = placements_of(&c, &ev);

@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn cuts_become_builder_lines_joined_to_the_parts_cutters() {
         let model = FabModel::with_script("bracket", FILE, BRACKET);
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (c, ev) = model.evaluate(&mut e, None).unwrap();
         let (inst, solid) = c.part(&ev.plate.parts[0].object).unwrap_or_else(|| panic!("no part {}", ev.plate.parts[0].object));
         let p = &inst.script.program;
@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn the_bracket_script_takes_the_holes_its_study_plans_and_holds() {
         let model = FabModel::with_script("bracket", FILE, BRACKET);
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (c, ev) = model.evaluate(&mut e, None).unwrap();
         let m = ev.model_to_plate[0];
         let at = |p: V3| to_plate(&m, p, 1.0);
@@ -550,7 +550,7 @@ mod tests {
     fn an_optimiser_pass_leaves_an_unnamed_object_in_place() {
         const T: &str = "t.cad.splash";
         let source = format!("{}let plate = m.box({{size: [40mm 6mm 30mm]}})\nobject(plate)\nobject(m.box({{size: [10mm 10mm 10mm]}}))\n", fab_model::program::EMPTY);
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let mut first = FabModel::with_script("t", T, &source);
         let place = [Change::Place { instance: "t".into(), object: "box@7".into(), arg: fab_model::PlaceArg::At(Some([60.0, 70.0])) }];
         first.apply(&mut e, "place", first.head(), &place, None).unwrap();

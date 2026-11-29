@@ -19,7 +19,7 @@ const HALF: f64 = 4.0;
 
 fn build(source: &str) -> Evaluated {
     let m = FabModel::with_script_files("part", "part.cad.splash", source, BTreeMap::new(), BTreeMap::new());
-    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1
 }
 
@@ -512,7 +512,7 @@ fn a_regions_wall_count_steps_where_its_edge_crosses_the_walls() {
 fn the_settings_statement_says_what_it_takes() {
     let error = |statement: &str| {
         let m = FabModel::with_script_files("part", "part.cad.splash", &format!("{CUBE}{statement}\n"), BTreeMap::new(), BTreeMap::new());
-        let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         m.evaluate(&mut e, None).err().map(|f| f.to_string())
     };
     for (statement, says) in [

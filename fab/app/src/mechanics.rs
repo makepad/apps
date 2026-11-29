@@ -1857,7 +1857,7 @@ pub(crate) mod tests {
     fn jewellery_box() -> (Arc<Evaluated>, Built, std::time::Instant) {
         let d = crate::demo_part::demo("jewellery_box").expect("the jewellery box demo");
         let model = d.model().unwrap_or_else(|e| panic!("{e}"));
-        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (_, ev) = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
         let mech = ev.mech.first().expect("the box and lid are jointed");
         let opened = std::time::Instant::now();
@@ -1878,7 +1878,7 @@ pub(crate) mod tests {
         let evaluate = |object: &str| {
             let source = format!("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet slab = m.box({{size: [40mm 1.6mm 30mm]}})\nlet chip = m.box({{size: [5mm 1mm 5mm] at: [0 3mm 0]}})\nobject({object}, name: \"Board\")\n");
             let model = fab_model::FabModel::with_script("board", "board.cad.splash", &source);
-            let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+            let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
             let (_, ev) = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
             ev
         };
@@ -1919,7 +1919,7 @@ pub(crate) mod tests {
     #[test]
     fn a_click_while_the_plate_is_built_waits_for_its_sim() {
         let model = fab_model::FabModel::with_script("block", "block.cad.splash", "use mod.model.*\nuse mod.fab.*\nobject(mod.model.box({size: [20mm 20mm 20mm]}))\n");
-        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (_, ev) = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
         let ev = Arc::new(ev);
         let built = free_parts(&ev, "block", None, &BTreeMap::new()).unwrap_or_else(|e| panic!("{e}"));
@@ -2137,7 +2137,7 @@ pub(crate) mod tests {
         let built = |anchor: &str| {
             let src = format!("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet body = m.box({{size: [30mm 8mm 12mm] at: [0, 4mm, 0]}})\nlet flap = m.box({{size: [12mm 8mm 12mm] at: [21mm, 4mm, 0]}})\nlet h = m.hinge(body, flap, {{at: [15mm, 0, 0]}})\nm.anchor(body, {{at: [-10mm, 4mm, 0] {anchor}}})\n");
             let model = fab_model::FabModel::with_script("held", "held.cad.splash", &src);
-            let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+            let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
             let (_, ev) = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
             jointed(ev.mech.first().expect("the body and flap are jointed"), &[]).unwrap()
         };
@@ -2163,7 +2163,7 @@ pub(crate) mod tests {
     fn the_roller_bearing_held_by_its_outer_ring_rolls_its_rollers() {
         let d = crate::demo_part::demo("roller_bearing").expect("the roller bearing demo");
         let model = d.model().unwrap_or_else(|e| panic!("{e}"));
-        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut e = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (_, ev) = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
         let t = std::time::Instant::now();
         let built = free_parts(&ev, "bearing", None, &BTreeMap::new()).unwrap_or_else(|e| panic!("{e}"));

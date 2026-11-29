@@ -17,6 +17,7 @@ use makepad_widgets::makepad_platform::thread::{Class, Strand, Version};
 
 /// What a ghost is built from.
 pub struct GhostRequest {
+    pub modelling: fab_model::Modelling,
     pub gen: u64,
     pub program: Arc<fab_model::program::Compiled>,
     pub model: Arc<Vec<PartParams>>,
@@ -35,6 +36,7 @@ pub struct GhostAction(pub u64, pub Option<Arc<GhostView>>);
 /// What a plate's marked areas are built from: the program, and the parts with their
 /// model-to-plate frames (row-major 3x4).
 pub struct AreasRequest {
+    pub modelling: fab_model::Modelling,
     pub gen: u64,
     pub program: Arc<fab_model::program::Compiled>,
     pub frames: Vec<(String, [[f64; 4]; 3])>,
@@ -46,6 +48,7 @@ pub struct AreasAction(pub u64, pub Arc<Vec<MarkedArea>>);
 /// One step of a part's build to show: the part's mesh as it was at `solid`, built off the UI
 /// thread from the program the plate was made from.
 pub struct StepRequest {
+    pub modelling: fab_model::Modelling,
     pub gen: u64,
     pub program: Arc<fab_model::program::Compiled>,
     pub model: Arc<Vec<PartParams>>,
@@ -101,8 +104,8 @@ pub struct GhostWorker {
 }
 
 impl GhostWorker {
-    pub fn start(cx: &Cx, machine: fab_plate::machine::Machine) -> GhostWorker {
-        let mut eval = fab_model::eval::Evaluator::new(machine);
+    pub fn start(cx: &Cx, machine: fab_plate::machine::Machine, modelling: fab_model::Modelling) -> GhostWorker {
+        let mut eval = fab_model::eval::Evaluator::new(machine, modelling);
         eval.memory_guard = Some(crate::live_slice::model_memory_guard());
         GhostWorker {
             strand: Strand::with_state(&cx.task_pool(), "fab ghost", eval),
@@ -115,6 +118,7 @@ impl GhostWorker {
     /// Replace queued area builds with this plate's.
     pub fn areas(&self, req: AreasRequest) {
         self.strand.submit(Class::Interactive, self.areas.next(), move |eval| {
+            eval.set_modelling(req.modelling);
             let areas = build_areas(eval, &req);
             Cx::post_action(AreasAction(req.gen, Arc::new(areas)));
         }).detach();
@@ -126,6 +130,7 @@ impl GhostWorker {
         let ticket = self.steps.next();
         let stale = ticket.clone();
         self.strand.submit(Class::Interactive, ticket, move |eval| {
+            eval.set_modelling(req.modelling);
             let started = std::time::Instant::now();
             let cancelled = || stale.is_stale();
             let render = match req.render(eval, &cancelled) {
@@ -159,6 +164,7 @@ impl GhostWorker {
     /// Replace queued ghosts; publish the running ghost before taking the newest.
     pub fn request(&self, req: GhostRequest) {
         self.strand.submit(Class::Interactive, self.version.next(), move |eval| {
+            eval.set_modelling(req.modelling);
             let ghost = build(eval, &req);
             Cx::post_action(GhostAction(req.gen, ghost.map(Arc::new)));
         }).detach();
@@ -286,15 +292,15 @@ mod step_tests {
     #[test]
     fn command_draft_renders_the_rebound_step_in_the_committed_placement() {
         let machine = fab_plate::machine::Machine::dual_nozzle_350();
-        let mut session = fab_ai::Session::new(machine.clone(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(machine.clone(), std::env::temp_dir(), fab_model::Modelling::Exact);
         let file = "block.cad.splash";
         let src = format!("{}let left = m.brep.box({{size: [20mm 20mm 20mm]}})\nlet right = m.brep.box({{size: [10mm 10mm 10mm] at: [40mm 0 0]}})\nlet legs = m.brep.union(left, right)\nobject(legs)\n", fab_model::program::EMPTY);
         let plate = session.replace_model(fab_model::FabModel::with_script("block", file, &src), None).unwrap();
         let whole = plate.render[0].indices.clone();
         let compiled = session.compiled.clone().unwrap();
         let (draft, _, model) = session.preview_changes(&[fab_model::Change::Script { file: file.into(), edit: makepad_model_script::lang::edit::Edit::After { solid: "left".into(), code: "m.brep.fillet(left, 1mm)".into() } }], None).unwrap();
-        let mut eval = fab_model::eval::Evaluator::new(machine);
-        let mut req = StepRequest { gen: 1, program: compiled, model, value: None, plate, name: "block".into(), instance: "block".into(), solid: "left".into(), part: 0, n: 1, of: 2 };
+        let mut eval = fab_model::eval::Evaluator::new(machine, fab_model::Modelling::Exact);
+        let mut req = StepRequest { modelling: plate.modelling, gen: 1, program: compiled, model, value: None, plate, name: "block".into(), instance: "block".into(), solid: "left".into(), part: 0, n: 1, of: 2 };
         let original = req.render(&mut eval, &|| false).unwrap();
         req.program = draft;
         let rounded = req.render(&mut eval, &|| false).unwrap();

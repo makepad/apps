@@ -49,7 +49,7 @@ m.fill(block, Material{albedo: #3030cc name: "Body"})
 m.fill(m.box({size: [3mm 1mm 5mm] at: [2mm 0 0]}), Material{albedo: #f02020 name: "Stripe"})
 "#;
     let mut with_cubes = FabModel::with_script("block", "block.cad.splash", source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     e.mapped = std::sync::Arc::new(Mapped {
         inks: [("Body".into(), [0.8, 0.8, 0.8]), ("Stripe".into(), [0.0, 0.75, 0.0])].into(),
         tools: [("Body".into(), (1, 0)), ("Stripe".into(), (2, 0))].into(),

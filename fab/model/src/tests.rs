@@ -6,6 +6,73 @@ use fab_plate::machine::Machine;
 const F: &str = "t.cad.splash";
 
 #[test]
+fn a_mode_change_builds_in_the_new_mode() {
+    use makepad_csg_brep_model::{engine, engine_for, guarded, new_kernel, ops, stack_size, Body, CancelToken};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    // Hash the exact boundary representation, including every plane, edge curve and UV trim of this box.
+    fn digest(body: &Body) -> u64 {
+        let mut h = DefaultHasher::new();
+        body.tolerance().to_bits().hash(&mut h);
+        for (_, face) in body.faces().iter() {
+            face.loops.hash(&mut h);
+            face.tolerance.to_bits().hash(&mut h);
+            [face.uv_domain.min().x, face.uv_domain.min().y, face.uv_domain.max().x, face.uv_domain.max().y].map(f64::to_bits).hash(&mut h);
+            let surface = face.surface.as_ref().expect("box face has a surface");
+            surface.content_id().expect("analytic surface has a geometry digest").hash(&mut h);
+        }
+        for (_, edge) in body.edges().iter() {
+            edge.vertices.hash(&mut h);
+            edge.edgeuses.hash(&mut h);
+            [edge.tolerance, edge.interval.min(), edge.interval.max()].map(f64::to_bits).hash(&mut h);
+            edge.curve.as_ref().map(|c| c.content_id().expect("analytic edge has a geometry digest")).hash(&mut h);
+        }
+        for (_, u) in body.edgeuses().iter() {
+            (u.edge, u.orientation, u.cw, u.ccw).hash(&mut h);
+            u.uv_trim_curve.as_ref().map(|c| c.content_id().expect("trim has a geometry digest")).hash(&mut h);
+        }
+        for (_, v) in body.vertices().iter() {
+            [v.point.x, v.point.y, v.point.z, v.tolerance].map(f64::to_bits).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    let size = [13.0, 7.0, 9.0];
+    let model = FabModel::with_script("box", F, &src("let block = m.brep.box({size: [13mm 7mm 9mm]})\nobject(block)"));
+    let mut eval = Evaluator::new(Machine::dual_nozzle_350(), Modelling::Fast);
+    let (c, fast) = model.evaluate(&mut eval, None).expect("Fast builds the box");
+    let p = &c.instances[0].script.program;
+    let steps = makepad_csg_graph::eval::brep_steps(&p.graph, p.solid("block").unwrap().node);
+    let keys: Vec<_> = steps.iter().map(|s| s.key).collect();
+    assert!(!keys.is_empty() && engine_for(Modelling::Fast).built(&keys), "the Fast engine holds the box's recipe");
+    assert!(!engine_for(Modelling::Exact).built(&keys), "the Fast evaluation did not build the Exact box");
+    eval.set_modelling(Modelling::Exact);
+    (fast.plate.parts[0].print_mesh.as_ref().unwrap().0)().expect("the previous evaluation can still be printed");
+    assert!(!engine_for(Modelling::Exact).built(&keys), "a deferred Fast print keeps the mode in which the part was evaluated");
+    let (_, exact) = model.evaluate(&mut eval, None).expect("Exact rebuilds the box");
+    assert!(engine_for(Modelling::Exact).built(&keys), "switching builds the recipe in the Exact engine");
+    assert_ne!(exact.content, fast.content, "slices and checks distinguish the two evaluations");
+
+    let tri = engine_for(Modelling::Exact).mesh(steps.clone(), eval.print_chord, None).expect("Exact body meshes at the print chord");
+    let placed = &exact.model_to_plate[0];
+    let printed = (exact.plate.parts[0].print_mesh.as_ref().unwrap().0)().expect("the deferred Exact print mesh builds");
+    assert_eq!(printed.triangles, tri.triangles, "the print mesh has the Exact body's connectivity");
+    assert!(printed.positions.iter().copied().eq(tri.vertices.iter().map(|v| {
+        placed.map(|r| r[0] * v.x + r[1] * v.y + r[2] * v.z + r[3])
+    })), "the print mesh has the Exact body's vertices in the displayed placement");
+
+    let actual = digest(&engine::recipe_body(steps, Modelling::Exact).expect("read the Exact boundary representation"));
+    let fresh = std::thread::Builder::new().stack_size(stack_size()).spawn(move || {
+        guarded(stack_size(), &CancelToken::new(), None, || {
+            let mut k = new_kernel(Modelling::Exact);
+            let block = ops::make_box(&mut k, size)?;
+            Ok(digest(&ops::copy_body(&mut k, &block, 1)?))
+        })
+    }).unwrap().join().unwrap().expect("fresh Exact kernel builds the reference");
+    assert_eq!(actual, fresh, "the switched Exact body has a fresh Exact kernel's geometry and topology");
+}
+
+#[test]
 fn a_script_rebuilds_only_for_the_inputs_it_reads() {
     let m = FabModel::new("test");
     let solved = program::Solved::new();
@@ -60,7 +127,7 @@ fn a_script_rebuilds_only_for_the_inputs_it_reads() {
 
     // The plate's content follows what the script read, so the slice and the views take a
     // rebuilt part as a new plate; an input it does not read changes nothing downstream.
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let mut content_with = |b1: u8, b2: u8| {
         model.set_env(ScriptEnv::new(Vec::new(), inputs(b1, Some(b2))));
         model.evaluate(&mut ev, None).expect("the aliased script builds").1.content
@@ -99,7 +166,7 @@ fn a_script_rebuilds_only_for_the_inputs_it_reads() {
 }
 
 fn setup() -> (FabModel, Evaluator) {
-    (FabModel::with_script("test", F, &src("")), Evaluator::new(Machine::dual_nozzle_350()))
+    (FabModel::with_script("test", F, &src("")), Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact))
 }
 
 /// A script of `body` (after the `use` lines).
@@ -233,7 +300,7 @@ fn by_local(other) {
     assert_eq!(steps::object_steps(script, "bracket")[0].1[2].value.as_deref(), Some("3 mm"), "the headline follows this instance's current param value");
 
     let rollback = |solid: &str, to: &str| sc(Edit::Truncate { solid: solid.into(), to: to.into() });
-    let mut eval = Evaluator::new(Machine::dual_nozzle_350());
+    let mut eval = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let (_, rolled, ev) = apply(&mut model, &mut eval, "shorten", vec![rollback("bracket", "rounded")]);
     assert!(ev.plate.parts.iter().any(|p| p.object == "t/bracket"));
     let short = steps::part_steps(&rolled, "t/bracket");
@@ -294,7 +361,7 @@ object(c)
 fn a_step_shows_as_it_was_built() {
     let source = src("let base = m.brep.box({size: [20mm 10mm 20mm]})\nlet eased = m.brep.fillet(base, 2mm)\nlet hole = m.brep.cylinder({radius: 3mm height: 40mm})\nlet bracket = m.brep.subtract(eased, hole)\nobject(bracket)\nlet pin = m.brep.cylinder({radius: 2mm height: 8mm})\nobject(pin)\n");
     let model = FabModel::with_script("test", F, &source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let (compiled, ev) = model.evaluate(&mut e, None).expect("the bracket builds");
     let script = compiled.instances[0].script.clone();
     let spine = steps::part_steps(&compiled, "t/bracket");
@@ -522,7 +589,7 @@ fn a_generated_part_cuts_its_panel_and_reruns_only_when_its_request_changes() {
 
     let mut first = FabModel::with_script("test", F, &src(body));
     first.set_env(broken);
-    let mut initial = Evaluator::new(Machine::dual_nozzle_350());
+    let mut initial = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let (partial, shown) = first.evaluate(&mut initial, None).expect("without a complete result the first pass can show");
     assert!(partial.instances[0].script.generated.is_empty(), "the initial fallback carries only pass one's program");
     assert!(initial.object_mesh("t/p").unwrap().triangles.is_empty(), "the initial fallback's generated placeholder is empty");
@@ -1362,23 +1429,23 @@ fn a_project_saves_its_scripts_and_loads_back() {
 
     let mut state = m.state().clone();
     state.scripts.insert(F.to_string(), format!("{source}    m.param(\"invalid\")\n"));
-    let err = m.compile_ref(&state, &state.project.scripts[0], &[]).expect_err("the invalid param call must report a script error");
+    let err = m.compile_ref(Modelling::Exact, &state, &state.project.scripts[0], &[]).expect_err("the invalid param call must report a script error");
     assert!(err.file == F && err.message.contains("param needs a number"), "the error belongs to the failing object script: {err}");
     assert_eq!((err.line, err.col), (5, 12), "the error points to m.param's opening parenthesis in the script's own text");
 
     state.scripts.insert(F.to_string(), source);
     state.project = project::parse("use mod.model.param\nmod.fab.script(\"t.cad.splash\")\n").expect("a selective import project parses");
-    let err = m.compile_ref(&state, &state.project.scripts[0], &[]).expect_err("removing the Fab import must invalidate the compiled cube");
+    let err = m.compile_ref(Modelling::Exact, &state, &state.project.scripts[0], &[]).expect_err("removing the Fab import must invalidate the compiled cube");
     assert!(err.file == F && err.message.contains("variable object not found"), "the script reports the missing import: {err}");
     state.scripts.insert(F.to_string(), src("let param = 2mm\nlet cube = m.box({size: [param param param]})\nobject(cube)\n"));
-    let explicit = m.compile_ref(&state, &state.project.scripts[0], &[]).expect("a script with its own use lines still builds");
+    let explicit = m.compile_ref(Modelling::Exact, &state, &state.project.scripts[0], &[]).expect("a script with its own use lines still builds");
     assert!(explicit.object("cube").is_some(), "the script's own Fab import and shadowing let build the cube");
 
     state.project = project::parse("let project_math = mod.math\nuse project_math.*\nmod.fab.script(\"t.cad.splash\")\n").expect("the import resolves in its original project");
-    let err = m.compile_ref(&state, &state.project.scripts[0], &[]).expect_err("the import alone cannot resolve a project-local let");
+    let err = m.compile_ref(Modelling::Exact, &state, &state.project.scripts[0], &[]).expect_err("the import alone cannot resolve a project-local let");
     assert!(err.file.is_empty() && err.message.contains("use project_math.*"), "an invalid inherited import identifies the project and statement: {err}");
 
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let (_, c, ev) = apply(&mut m, &mut e, "r2", vec![
         Change::AddInstance { file: F.into(), source: None, name: Some("big".into()), at: Some([250.0, 100.0]) },
         Change::Param { instance: "big".into(), name: "size".into(), value: Some(0.04) },
@@ -1661,7 +1728,7 @@ pub(crate) fn demo() -> FabModel {
 /// both: the vase (a field) on the bracket (a mesh), the vase on the lattice (two fields).
 #[test]
 fn a_part_placed_on_another_on_the_demo_plate_is_an_overlap_error() {
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let m = demo();
     let overlaps = |ev: &eval::Evaluated| -> Vec<String> {
         ev.printability.issues.iter().filter(|i| i.kind == "overlap").map(|i| { assert_eq!(i.severity, fab_printability::Severity::Error, "{}", i.message); i.message.clone() }).collect()
@@ -1680,7 +1747,7 @@ fn a_part_placed_on_another_on_the_demo_plate_is_an_overlap_error() {
 /// outer surface: the belly is its radius wide.
 #[test]
 fn the_demo_plate_builds() {
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let m = demo();
     let (c, ev) = m.evaluate(&mut e, None).unwrap();
     let names: Vec<&str> = ev.plate.parts.iter().map(|p| p.name.as_str()).collect();
@@ -2781,7 +2848,7 @@ fn the_vase_mouth_is_open_at_every_size() {
         (70.0, 3.0, 5.0, 8.0, 0.5),
     ] {
         let at = format!("height {h}, neck {neck}, wall {wall}, belly {belly}, blend {blend}");
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
         let m = FabModel::with_script("test", F, &vase_script(h, neck, wall, belly, blend));
         let (_, ev) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{at}: {f}"));
         let field = ev.fields[0].as_ref().expect("the vase is a field part").shape.field();
@@ -2792,7 +2859,7 @@ fn the_vase_mouth_is_open_at_every_size() {
         }
         // The mouth takes the cap and the rim's fillet under it, nothing lower.
         let solid = FabModel::with_script("test", F, &vase_script(h, neck, wall, belly, blend).replacen("m.carve(rimmed, mouth, 0, {cell: 0.9mm})", "rimmed", 1));
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
         let (_, uncut) = solid.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{at}: {f}"));
         let uncut = uncut.fields[0].as_ref().expect("a field part").shape.field();
         let lowest = (h * 0.95 - wall).min(h * 0.94 - 3.3) - 0.05;
@@ -2820,7 +2887,7 @@ fn the_vase_mouth_is_open_in_its_sections_and_mesh() {
     use makepad_csg_math::Vec3d;
     let (neck, wall) = (9.5, 1.6);
     for &h in &[30.0, 200.0] {
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
         e.mesh_fields = true;
         let m = FabModel::with_script("test", F, &vase_script(h, neck, wall, 21.0, 9.0));
         let (_, ev) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
@@ -3002,7 +3069,7 @@ object(legs)
         let (_, edited) = m.edited(&[sc(Edit::Program { source: src(&resized) })]).expect("resizing leg1 compiles");
         let edited_right = box_keys(&edited, "leg2");
         assert_eq!(edited_right, right_keys, "resizing leg1 must preserve leg2's generator and placement keys");
-        assert!(makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact).built(&edited_right), "leg2's generator and placement must already be built after the edit");
+        assert!(makepad_csg_brep_model::engine_for(e.modelling()).built(&edited_right), "leg2's generator and placement must already be built after the edit");
 
         let rounded = script.replace("object(legs)", "let round = m.brep.fillet(legs, 1mm, {edges: m.edge(leg2.top, leg2.front)})\nobject(round)");
         program(&mut m, &mut e, &format!("{case} fillet"), &rounded);
@@ -3117,7 +3184,7 @@ object(row)
 fn brep_parts_build_on_the_plate() {
     let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet h = param(20mm, min: 5mm, max: 60mm)\nlet body = m.brep.box({size: [40mm h 30mm] at: [0, h / 2, 0]})\nlet round = m.brep.fillet(body, 2mm, {edges: {top: true}})\nlet bore = m.brep.cylinder({radius: 5mm height: h * 3 at: [0, h / 2, 0]})\nlet part = m.brep.subtract(round, bore)\nobject(part)\n";
     let m = FabModel::with_script("t", "t.cad.splash", source);
-    let mut e = crate::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+    let mut e = crate::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let (_, ev) = m.evaluate(&mut e, None).expect("an exact part builds");
     assert_eq!(ev.plate.parts.len(), 1);
     assert!(!ev.render[0].indices.is_empty());
@@ -3157,7 +3224,7 @@ fn brep_parts_build_on_the_plate() {
 fn motor_mount_builds() {
     let source = include_str!("../../app/resources/motor_mount.cad.splash");
     let m = FabModel::with_script("motor_mount", "motor_mount.cad.splash", source);
-    let mut e = crate::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+    let mut e = crate::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let (_, ev) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
     assert_eq!(ev.plate.parts.len(), 1);
     let exact = ev.objects.iter().find_map(|o| o.exact).expect("the printed body is measured");
@@ -3175,7 +3242,7 @@ fn motor_mount_builds() {
 fn engines_mix_on_a_plate() {
     let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet exact = m.brep.fillet(m.brep.box({size: [20mm 10mm 20mm] at: [0, 5mm, 0]}), 2mm, {edges: {top: true}})\nlet mesh = m.cylinder({radius: 3mm height: 30mm at: [0, 5mm, 0]})\nlet cut = m.subtract(exact, mesh)\nlet blob = m.sdf({field: fn(p) { return sdf_sphere(p, 8mm) } bounds: [[-9mm, -9mm, -9mm] [9mm, 9mm, 9mm]] cell: 0.5mm})\nobject(exact)\nobject(cut)\nobject(blob)\n";
     let m = FabModel::with_script("t", "t.cad.splash", source);
-    let mut e = crate::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+    let mut e = crate::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let (_, ev) = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
     assert_eq!(ev.plate.parts.len(), 3);
     assert!(ev.warnings.iter().any(|w| w.contains("goes through the mesh") && w.contains("t.cad.splash:6")), "{:?}", ev.warnings);
@@ -3228,7 +3295,7 @@ fn a_shared_parameters_tool_is_framed_by_the_part_it_cuts() {
 }
 
 fn linked_bracket() -> (FabModel, Evaluator) {
-    (FabModel::with_script("brackets", "bracket.cad.splash", include_str!("../../app/resources/bracket.cad.splash")), Evaluator::new(Machine::dual_nozzle_350()))
+    (FabModel::with_script("brackets", "bracket.cad.splash", include_str!("../../app/resources/bracket.cad.splash")), Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact))
 }
 
 fn part_size(ev: &Evaluated, id: &str) -> [f64; 3] {
@@ -3343,7 +3410,7 @@ fn linked_placements_copy_every_override_and_keep_multi_object_offsets() {
 #[test]
 fn linked_copy_measure_project_round_trip_preserves_links_and_overrides() {
     let mut m = FabModel::with_script("vases", "vase.cad.splash", include_str!("../../app/resources/vase.cad.splash"));
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
     apply(&mut m, &mut e, "plate", vec![
         Change::Color { name: "Blue".into(), set: Some(crate::project::ColorDef { material: Some("TPU".into()), ..crate::project::ColorDef::new("Blue") }) },
         Change::Clone { instance: "vase".into(), at: Some([240.0, 100.0]) },
@@ -3726,7 +3793,7 @@ fn arrange_keeps_each_footprint_where_its_nozzles_reach() {
     let body = src("let a = m.box({size: [12mm 2mm 12mm]})\nlet b = m.box({size: [8mm 2mm 8mm]})\nlet fixed = m.box({size: [2mm 2mm 2mm]})\nobject(a)\nobject(b)\nobject(fixed)\n");
     let project = "use mod.fab.*\nscript(\"t.cad.splash\")\nplace(\"t\", object: \"fixed\", at: [45mm 55mm], scale: 2)\n";
     let mut m = FabModel::load("gap", project, [(F.to_string(), body)].into()).expect("the plate with a fixed part must load");
-    let mut e = Evaluator::new(machine);
+    let mut e = Evaluator::new(machine, crate::Modelling::Exact);
     let check_gap = |ev: &Evaluated, want: f64| {
         let bounds = |id: &str| ev.plate.parts.iter().find(|p| p.object == id).unwrap_or_else(|| panic!("the pack must keep {id}")).bounds();
         let (a, b) = (bounds("t/a"), bounds("t/b"));
@@ -3924,7 +3991,7 @@ m.expect("material", body, {volume_mm3: {min: 11000 max: 13000}})
 m.expect("volume", body, {volume_mm3: 12000})
 m.expect("wall", body, {wall: 2mm at: [0 10mm 30mm] tol: 0.2mm})
 "#].concat());
-    let preview = m.script(F, &edited, None, &[], &m.state, &[]).expect("the edited checks compile");
+    let preview = m.script(Modelling::Exact, F, &edited, None, &[], &m.state, &[]).expect("the edited checks compile");
     let after = &preview.expects;
     let fan = &after[1].wants[0];
     assert_eq!(describe(fan), "at least 60.4 mm", "a lower bound keeps its fractional millimetres");

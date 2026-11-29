@@ -225,7 +225,7 @@ mod tests {
         let project = format!("use mod.fab.*\nsettings({{enable_support: \"1\" support_type: \"{kind}\" support_threshold_angle: \"45\" fab_support_inside: \"1\"}})\nscript(\"lattice_cube.cad.splash\", params: {{lattice_size: {size}mm lattice_period: 6mm}})\nplace(\"lattice_cube\", object: \"lattice\", at: [100mm 100mm], name: \"Lattice\")\n");
         let scripts = BTreeMap::from([("lattice_cube.cad.splash".to_string(), include_str!("../resources/lattice_cube.cad.splash").to_string())]);
         let m = FabModel::load("lattice", &project, scripts).unwrap_or_else(|f| panic!("{f}"));
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         Arc::new(m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1)
     }
 

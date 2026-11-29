@@ -28,7 +28,7 @@ fn evaluated(settings: &str) -> Evaluated {
     let scripts: BTreeMap<String, String> = SCRIPTS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     let project = PLATE.replacen("use mod.fab.*\n", &format!("use mod.fab.*\nsettings({{{settings}}})\n"), 1);
     let m = FabModel::load("plate", &project, scripts).unwrap_or_else(|f| panic!("{f}"));
-    m.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350()), None).unwrap_or_else(|f| panic!("{f}")).1
+    m.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact), None).unwrap_or_else(|f| panic!("{f}")).1
 }
 
 fn setup(ev: &Evaluated) -> JobSetup {

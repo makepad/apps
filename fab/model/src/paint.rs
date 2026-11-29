@@ -131,7 +131,7 @@ enum Only {
 
 /// Each emitted body's paint, by its solid (an unjointed object's one body is its solid); none
 /// for an unpainted one.
-pub fn compile(program: &Program, objects: &[Emitted], assets: &Assets, facets: &FacetAssets, pictures: &crate::picture::Pictures, files: &dyn Fn(&str) -> Option<String>) -> Result<HashMap<usize, ObjectPaint>, Vec<Diag>> {
+pub fn compile(program: &Program, objects: &[Emitted], assets: &Assets, facets: &FacetAssets, pictures: &crate::picture::Pictures, modelling: crate::Modelling, files: &dyn Fn(&str) -> Option<String>) -> Result<HashMap<usize, ObjectPaint>, Vec<Diag>> {
     let mut palette: Vec<Swatch> = Vec::new();
     let mut settings: Vec<RegionSettings> = Vec::new();
     // (layer, the parts it is limited to)
@@ -145,7 +145,7 @@ pub fn compile(program: &Program, objects: &[Emitted], assets: &Assets, facets: 
             Err(message) => errors.push(diag(solid.loc, format!("m.{}: {message}", if arg.image.is_some() { "picture" } else { "colour_swatch" }))),
         }
     }
-    statements(program, objects, &Bodies::default(), assets, facets, files, true, &mut palette, &mut settings, &mut layers, &mut errors);
+    statements(program, objects, &Bodies::default(), assets, facets, files, modelling, true, &mut palette, &mut settings, &mut layers, &mut errors);
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -181,10 +181,10 @@ pub fn compile(program: &Program, objects: &[Emitted], assets: &Assets, facets: 
 /// A program's paint statements in order; a paint file's at its `m.paint_file` (one level: a
 /// paint file reads no other).
 #[allow(clippy::too_many_arguments)]
-fn statements(program: &Program, objects: &[Emitted], bodies: &Bodies, assets: &Assets, facets: &FacetAssets, files: &dyn Fn(&str) -> Option<String>, top: bool, palette: &mut Vec<Swatch>, settings: &mut Vec<RegionSettings>, layers: &mut Vec<(Layer, Option<Only>)>, errors: &mut Vec<Diag>) {
+fn statements(program: &Program, objects: &[Emitted], bodies: &Bodies, assets: &Assets, facets: &FacetAssets, files: &dyn Fn(&str) -> Option<String>, modelling: crate::Modelling, top: bool, palette: &mut Vec<Swatch>, settings: &mut Vec<RegionSettings>, layers: &mut Vec<(Layer, Option<Only>)>, errors: &mut Vec<Diag>) {
     for root in &program.roots {
         let r = match root.kind {
-            "fill" => region(program, objects, bodies, root, "region").and_then(|(region, only)| {
+            "fill" => region(program, objects, bodies, root, "region", modelling).and_then(|(region, only)| {
                 let op = match root.get("material") {
                     Some(Arg::Mix(m)) => mix(m, palette)?,
                     _ => PaintOp::Paint { channel: Channel::Color, slot: swatch(material(root), palette)? },
@@ -203,22 +203,22 @@ fn statements(program: &Program, objects: &[Emitted], bodies: &Bodies, assets: &
                 }
                 _ => Err(format!("give it a strokes file: m.strokes(\"name.{}\")", crate::program::STROKES_EXTENSION)),
             },
-            "erase" => region(program, objects, bodies, root, "region").map(|(region, only)| vec![(Layer { region, op: PaintOp::Erase { channel: Channel::Color } }, only)]),
-            "support_block" => support_region(program, objects, bodies, root).map(|(region, only)| vec![(Layer { region, op: PaintOp::Paint { channel: Channel::SupportBlock, slot: 1 } }, only)]),
-            "support_enforce" => support_region(program, objects, bodies, root).map(|(region, only)| vec![(Layer { region, op: PaintOp::Paint { channel: Channel::SupportEnforce, slot: 1 } }, only)]),
-            "settings" => settings_volume(program, objects, root).and_then(|(region, only)| {
+            "erase" => region(program, objects, bodies, root, "region", modelling).map(|(region, only)| vec![(Layer { region, op: PaintOp::Erase { channel: Channel::Color } }, only)]),
+            "support_block" => support_region(program, objects, bodies, root, modelling).map(|(region, only)| vec![(Layer { region, op: PaintOp::Paint { channel: Channel::SupportBlock, slot: 1 } }, only)]),
+            "support_enforce" => support_region(program, objects, bodies, root, modelling).map(|(region, only)| vec![(Layer { region, op: PaintOp::Paint { channel: Channel::SupportEnforce, slot: 1 } }, only)]),
+            "settings" => settings_volume(program, objects, root, modelling).and_then(|(region, only)| {
                 let slot = settings_slot(region_settings(root)?, settings)?;
                 Ok(vec![(Layer { region, op: PaintOp::Paint { channel: Channel::Settings, slot } }, only)])
             }),
             // A volume, never brushed: no strokes file.
-            "no_trees" => region(program, objects, bodies, root, "region").map(|(region, only)| vec![(Layer { region, op: PaintOp::Paint { channel: Channel::NoTrees, slot: 1 } }, only)]),
+            "no_trees" => region(program, objects, bodies, root, "region", modelling).map(|(region, only)| vec![(Layer { region, op: PaintOp::Paint { channel: Channel::NoTrees, slot: 1 } }, only)]),
             "paint_file" if !top => Err("a paint file reads no other paint file".into()),
             "paint_file" => match root.get("file") {
                 Some(Arg::Value(V::Str(f))) if crate::program::is_paint_file(f) => match files(f) {
                     Some(text) => match lang::evaluate(&text, &Options { generated: &Default::default(), assets, images: &Default::default(), extension: "fab", libraries: &[], inputs: &lang::NO_INPUTS, unit: UNIT, roots: crate::program::PAINT_ROOTS, overrides: Default::default(), weave: None, solved: Default::default() }) {
                         Ok(p) => {
                             let mut inner = Vec::new();
-                            statements(&p, &[], &Bodies::default(), assets, facets, files, false, palette, settings, layers, &mut inner);
+                            statements(&p, &[], &Bodies::default(), assets, facets, files, modelling, false, palette, settings, layers, &mut inner);
                             match inner.first() {
                                 None => continue,
                                 Some(d) => Err(format!("{f}:{}:{}: {}", d.line, d.col, d.message)),
@@ -455,7 +455,7 @@ const SETTINGS_HOW: &str = "m.settings(region, {sparse_infill_density: \"100%\" 
 
 /// An `m.settings` statement's region: a volume, each solid's own (a feature of the object its
 /// own solid, not the surface it makes; the object itself all of it); never a surface flood.
-fn settings_volume(p: &Program, objects: &[Emitted], root: &Root) -> Result<(Region, Option<Only>), String> {
+fn settings_volume(p: &Program, objects: &[Emitted], root: &Root, modelling: crate::Modelling) -> Result<(Region, Option<Only>), String> {
     let ids: Vec<usize> = match root.get("region") {
         Some(Arg::Solid(i)) => vec![*i],
         Some(Arg::Solids(ids)) if !ids.is_empty() => ids.clone(),
@@ -465,7 +465,7 @@ fn settings_volume(p: &Program, objects: &[Emitted], root: &Root) -> Result<(Reg
     let (mut nodes, mut owners) = (Vec::new(), Vec::new());
     for i in ids {
         let solid = &p.solids[i];
-        match solid_region(p, objects, i, Form::Meshed) {
+        match solid_region(p, objects, i, Form::Meshed(modelling)) {
             Ok((Region::All, _)) => return Ok((Region::All, Some(Only::Body(i)))),
             Ok((Region::Field { node, .. }, owner)) => {
                 nodes.push(node);
@@ -490,7 +490,7 @@ fn settings_volume(p: &Program, objects: &[Emitted], root: &Root) -> Result<(Reg
 pub fn volume_region(script: &crate::program::Script, name: &str) -> Option<Region> {
     let p = &script.program;
     let i = p.solids.iter().position(|s| s.id == name)?;
-    match solid_region(p, &script.objects, i, Form::Meshed).ok()? {
+    match solid_region(p, &script.objects, i, Form::Meshed(script.context.modelling)).ok()? {
         (Region::Field { node, grow }, _) => Some(Region::Field { node, grow }),
         _ => None,
     }
@@ -581,22 +581,22 @@ fn settings_slot(set: RegionSettings, all: &mut Vec<RegionSettings>) -> Result<u
 /// A statement's region and, for a feature, the object it belongs to.
 /// A support statement's region: any a fill takes, or a strokes file the brush paints
 /// (`m.support_block("bracket.block.strokes")`), read as one layer where the statement stands.
-fn support_region(p: &Program, objects: &[Emitted], bodies: &Bodies, root: &Root) -> Result<(Region, Option<Only>), String> {
+fn support_region(p: &Program, objects: &[Emitted], bodies: &Bodies, root: &Root, modelling: crate::Modelling) -> Result<(Region, Option<Only>), String> {
     match root.get("region") {
         Some(Arg::Value(V::Str(f))) if crate::program::is_strokes_file(f) => Ok((Region::Strokes { file: f.clone(), strokes: Default::default(), slots: Default::default() }, None)),
         Some(Arg::Value(V::Str(f))) => Err(format!("'{f}' is no strokes file (.{}): give it a region, or the brush's strokes file", crate::program::STROKES_EXTENSION)),
-        _ => region(p, objects, bodies, root, "region"),
+        _ => region(p, objects, bodies, root, "region", modelling),
     }
 }
 
-fn region(p: &Program, objects: &[Emitted], bodies: &Bodies, root: &Root, key: &str) -> Result<(Region, Option<Only>), String> {
+fn region(p: &Program, objects: &[Emitted], bodies: &Bodies, root: &Root, key: &str, modelling: crate::Modelling) -> Result<(Region, Option<Only>), String> {
     let i = match root.get(key) {
         Some(Arg::Solid(i)) => i,
         // a list of solids: their union, all features of the object or all regions
         Some(Arg::Solids(ids)) => {
             let (mut features, mut regions, mut owner) = (Vec::new(), Vec::new(), None);
             for i in ids {
-                match one_region(p, objects, bodies, *i)? {
+                match one_region(p, objects, bodies, *i, modelling)? {
                     (Region::Operand(of), o) => {
                         features.extend(of.iter().cloned());
                         owner = owner.or(o);
@@ -622,13 +622,13 @@ fn region(p: &Program, objects: &[Emitted], bodies: &Bodies, root: &Root, key: &
         }
         _ => return Err("give it a solid: a feature of the object (holes), the object itself, a region (m.box({..})), or a smooth-region flood (Flood{seed: [x y z] angle: 30deg})".into()),
     };
-    one_region(p, objects, bodies, *i)
+    one_region(p, objects, bodies, *i, modelling)
 }
 
 /// One solid's region and the parts it is limited to: a body all of its own part (a jointed
 /// object's other bodies are parts of their own), a feature its object's.
-fn one_region(p: &Program, objects: &[Emitted], bodies: &Bodies, i: usize) -> Result<(Region, Option<Only>), String> {
-    match solid_region(p, objects, i, Form::Meshed) {
+fn one_region(p: &Program, objects: &[Emitted], bodies: &Bodies, i: usize, modelling: crate::Modelling) -> Result<(Region, Option<Only>), String> {
+    match solid_region(p, objects, i, Form::Meshed(modelling)) {
         Ok((Region::All, _)) => Ok((Region::All, Some(Only::Body(i)))),
         Ok((Region::Field { node, .. }, Some(oi))) => Ok((feature_region(p, bodies, &objects[oi], i, node), Some(Only::Object(oi)))),
         Ok((region, owner)) => Ok((region, owner.map(Only::Object))),
@@ -646,7 +646,7 @@ pub(crate) enum Form {
     Exact,
     /// Those, and an op with none of its own (an extrusion, a revolve, a loft, a fillet, an
     /// exact body) takes the solid it produces: its mesh's.
-    Meshed,
+    Meshed(crate::Modelling),
 }
 
 /// One solid's region and, for a feature, the object it belongs to: the object's own solid is
@@ -782,10 +782,10 @@ pub(crate) fn sdf_of(g: &Graph, id: NodeId, form: Form) -> Result<SdfNode, Strin
             SdfNode::Combine { op, blend: 0.0, of }
         }
         Op::Offset { source, distance, .. } => SdfNode::Round { radius: *distance, of: Box::new(sdf_of(g, *source, form)?) },
-        other if form == Form::Exact => return Err(format!("it is made by {}, which has no distance of its own", other.name())),
         other => {
+            let Form::Meshed(modelling) = form else { return Err(format!("it is made by {}, which has no distance of its own", other.name())) };
             // the solid the op produces, as the part's own build makes it
-            let mut e = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact));
+            let mut e = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine_for(modelling));
             let mesh = e.mesh(g, id, None).map_err(|f| format!("its {} does not build: {}", other.name(), f.message))?;
             if mesh.triangles.is_empty() {
                 return Err(format!("its {} builds no solid", other.name()));

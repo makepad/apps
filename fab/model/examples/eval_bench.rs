@@ -119,7 +119,7 @@ fn main() {
     let mut edit_ms: Vec<Vec<f64>> = vec![Vec::new(); edits.len()];
     for run in 0..runs {
         let mut model = open();
-        let mut eval = Evaluator::new(Machine::dual_nozzle_350());
+        let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let t = Instant::now();
         let (c, ev) = model.evaluate(&mut eval, None).unwrap_or_else(|f| panic!("{f}"));
         let mut last = ev.clone();

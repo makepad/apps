@@ -13,7 +13,7 @@ use makepad_fab_slice::live::{slice_frames, Frame, PartField};
 /// costs seconds to evaluate at 24 mm and 8 mm, and the gyroid sheet is the same).
 fn build() -> Evaluated {
     let mut m = FabModel::with_script("lattice_cube", "lattice_cube.cad.splash", include_str!("../../app/resources/lattice_cube.cad.splash"));
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
     let head = m.head();
     let param = |name: &str, metres: f64| fab_model::Change::Param { instance: "lattice_cube".into(), name: name.into(), value: Some(metres) };

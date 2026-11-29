@@ -274,7 +274,7 @@ mod tests {
         let machine = Machine::dual_nozzle_350();
         for step in Step::ALL {
             let Some(c) = fab_calibrate::make(step, &CouponSetup::default()) else { continue };
-            let mut session = fab_ai::Session::new(machine.clone(), std::env::temp_dir());
+            let mut session = fab_ai::Session::new(machine.clone(), std::env::temp_dir(), fab_model::Modelling::Exact);
             let reply = session.calibration(&c, [0.8, 0.8, 0.8, 1.0]);
             assert!(reply.ok, "{}", reply.text);
             let plate = &session.last.as_ref().unwrap().plate;

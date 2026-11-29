@@ -44,7 +44,7 @@ for k in case.knobs {
     // exists in with_script. This checks the actual plate without building the case twice.
     let changes: Vec<_> = project::changes(PLATE).expect("the demo plate parses").into_iter()
         .filter(|c| !matches!(c, Change::AddInstance { .. })).collect();
-    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350());
+    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let head = model.head();
     let (_, evaluated) = model.apply(&mut evaluator, "case", head, &changes, None)
         .unwrap_or_else(|e| panic!("the drum machine's case builds: {e}"));

@@ -420,7 +420,7 @@ mod tests {
 
     fn model(body: &str) -> (FabModel, Evaluator, Compiled, Evaluated) {
         let model = FabModel::with_script("parts", "bracket.cad.splash", &format!("{}{body}", fab_model::program::EMPTY));
-        let mut evaluator = Evaluator::new(Machine::dual_nozzle_350());
+        let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let (c, ev) = model.evaluate(&mut evaluator, None).expect("test model builds");
         (model, evaluator, c, ev)
     }

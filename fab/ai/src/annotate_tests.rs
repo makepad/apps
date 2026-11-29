@@ -12,7 +12,7 @@ fn args(text: &str) -> Value {
 
 /// Three parts side by side on the plate: a mesh box each, 20 mm apart.
 fn plate() -> Session {
-    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();
     let head = s.model.head().text();
     let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet a = m.box({size: [20mm 20mm 20mm] at: [0 10mm 0]})\nobject(a)\nlet b = m.box({size: [20mm 20mm 20mm] at: [40mm 10mm 0]})\nobject(b)\nlet c = m.box({size: [20mm 20mm 20mm] at: [80mm 10mm 0]})\nobject(c)\n";

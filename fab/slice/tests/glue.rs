@@ -44,7 +44,7 @@ const PLATE: &str = "use mod.fab.*\nscript(\"hair.cad.splash\")\nplace(\"hair\",
 fn plate(source: &str, glued: bool, tools: &[(&str, u32)]) -> (Evaluated, Vec<Frame>) {
     let scripts = BTreeMap::from([("hair.cad.splash".to_string(), source.to_string())]);
     let model = FabModel::load("hair", PLATE, scripts).expect("the plate loads");
-    let mut ev = model.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350()), None).unwrap_or_else(|f| panic!("{f}")).1;
+    let mut ev = model.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact), None).unwrap_or_else(|f| panic!("{f}")).1;
     assert_eq!(ev.plate.parts.len(), 3, "a head and two locks");
     assert!(ev.fields[0].is_some() && ev.plate.parts[1..].iter().all(|p| p.print_mesh.is_some()), "the head a field, the locks exact");
     assert_eq!(ev.plate.groups(), vec![vec![0, 1, 2]], "the object's bodies are one group, in its order");
@@ -339,7 +339,7 @@ const LEG_PLATE: &str = "use mod.fab.*\nscript(\"leg.cad.splash\")\nplace(\"leg\
 fn leg_layers(tail: &str) -> [BTreeMap<i64, Vec<ExPolygon>>; 2] {
     let scripts = BTreeMap::from([("leg.cad.splash".to_string(), leg(tail))]);
     let model = FabModel::load("leg", LEG_PLATE, scripts).expect("the plate loads");
-    let mut ev = model.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350()), None).unwrap_or_else(|f| panic!("{f}")).1;
+    let mut ev = model.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact), None).unwrap_or_else(|f| panic!("{f}")).1;
     let colors = ev.part_colors.clone();
     ev.plate.map_colors(&colors, &|name| Some((if name == "Copper" { 2 } else { 1 }, 0)));
     let res = slice_frames(&setup(&ev, 2), &ev.plate, &frames_of(&ev), &[], None).expect("slices");

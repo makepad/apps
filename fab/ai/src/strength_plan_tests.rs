@@ -22,7 +22,7 @@ object(m.blend([torso head neck armL armR legL legR], 1mm), name: \"figure\")
 ";
 
 fn plate(script: &str) -> Session {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let scripts = BTreeMap::from([("shape.cad.splash".to_string(), format!("use mod.model.*\nuse mod.fab.*\n{script}"))]);
     let project = "use mod.fab.*\nsettings({layer_height: \"0.2\"})\nscript(\"shape.cad.splash\")\nplace(\"shape\", at: [170mm 170mm])\n".to_string();
     session.model = FabModel::load("plan", &project, scripts).unwrap_or_else(|f| panic!("{f}"));

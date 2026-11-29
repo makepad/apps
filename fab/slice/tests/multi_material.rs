@@ -16,7 +16,7 @@ const TWO_COLOUR: &str = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n\nl
 const PLAIN: &str = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n\nlet body = m.blend([m.box({size: [30mm 30mm 20mm]}) m.sphere({radius: 13mm})], 1mm)\nobject(body)\n";
 
 fn model(src: &str) -> fab_model::eval::Evaluated {
-    let (m, mut e) = (FabModel::with_script("mm", "mm.cad.splash", src), Evaluator::new(Machine::dual_nozzle_350()));
+    let (m, mut e) = (FabModel::with_script("mm", "mm.cad.splash", src), Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact));
     let mut ev = m.evaluate(&mut e, None).expect("evaluates").1;
     // The job puts red on tool 2 (right) and the part's own colour on tool 1 (left).
     let colors = ev.part_colors.clone();

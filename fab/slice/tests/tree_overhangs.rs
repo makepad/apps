@@ -34,7 +34,7 @@ fn overhangs(plate: &str, cell: &str, layers: usize) -> [Overhangs; 2] {
     let script = LATTICE.replace("cell: 0.5mm", cell);
     let scripts = BTreeMap::from([("lattice_cube.cad.splash".to_string(), script)]);
     let model = FabModel::load("bench", plate, scripts).unwrap_or_else(|f| panic!("{f}"));
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     e.mesh_fields = true;
     let ev: Evaluated = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
     let part = &ev.plate.parts[0].mesh;

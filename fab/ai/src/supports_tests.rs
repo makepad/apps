@@ -104,7 +104,7 @@ impl SliceSource for EngineSlices {
 
 /// A session whose support tools plan as the app's do.
 fn sliced_session() -> Session {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     session.slices = Some(Arc::new(EngineSlices::default()));
     session
 }
@@ -798,7 +798,7 @@ fn user_cube() -> (Session, Arc<EngineSlices>) {
 /// [`user_cube`] with `footprint` its only-outside-its-footprint setting: "1" on, "0" off.
 fn user_cube_with(footprint: &str) -> (Session, Arc<EngineSlices>) {
     let slices = Arc::new(EngineSlices::default());
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     session.slices = Some(slices.clone());
     let scripts = BTreeMap::from([("lattice_cube.cad.splash".to_string(), include_str!("../../app/resources/lattice_cube.cad.splash").to_string())]);
     let project = "use mod.fab.*\nsettings({layer_height: \"0.2\" enable_support: \"1\" support_type: \"tree(auto)\" support_object_xy_distance: \"2\" support_threshold_angle: \"46\" fab_tree_outside_footprint: \"1\"})\nscript(\"lattice_cube.cad.splash\", params: {lattice_size: 27mm lattice_period: 13.2195mm})\nplace(\"lattice_cube\", object: \"lattice\", at: [80mm 165mm], scale: 1.6, name: \"Lattice cube\", settings: {sparse_infill_density: \"100%\" support_on_build_plate_only: \"1\"})\n".replace("fab_tree_outside_footprint: \"1\"", &format!("fab_tree_outside_footprint: \"{footprint}\""));

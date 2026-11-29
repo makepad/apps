@@ -359,7 +359,7 @@ mod tests {
     fn a_picture_tile_paints_its_picture_on_the_first_layers() {
         let mut m = FabModel::with_script("tile", "tile.cad.splash", SCRIPT);
         m.pictures = Arc::new(Pictures::from([("halves.png".to_string(), halves())]));
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
         let ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
         assert!(ev.warnings.is_empty(), "{:?}", ev.warnings);
         let part = &ev.plate.parts[0];
@@ -415,7 +415,7 @@ mod tests {
     fn the_views_show_a_pictures_face_in_its_stacks_colours() {
         let mut m = FabModel::with_script("tile", "tile.cad.splash", SCRIPT);
         m.pictures = Arc::new(Pictures::from([("halves.png".to_string(), halves())]));
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
         let ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
         let paint = ev.paint[0].as_ref().expect("the tile's paint");
         let (program, shown) = paint.seen.as_ref().expect("the tile's face as the views show it");
@@ -465,7 +465,7 @@ mod tests {
         let size = swatch_size(4);
         let src = SCRIPT.replace("m.picture({image: \"halves.png\" width: 24mm filaments: [cyan magenta yellow white]})", &format!("m.colour_swatch({{size: [{}mm {}mm] filaments: [cyan magenta yellow white]}})", size[0], size[1]));
         let m = FabModel::with_script("swatch", "swatch.cad.splash", &src);
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
         let ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
         assert!(ev.warnings.is_empty(), "{:?}", ev.warnings);
         let part = &ev.plate.parts[0];

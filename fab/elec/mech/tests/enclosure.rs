@@ -171,7 +171,7 @@ fn the_ledctl_case_builds_closed_prints_clean_and_leaves_its_ports_open() {
     let env = inputs.env();
     let mut model = FabModel::with_script("case", "case.cad.splash", CASE);
     model.set_env(env);
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     // The board is an insert: it rides in the base, on its frame, and never prints. The printed
     // parts stand as the script lays them out, each object's origin at (150, 150): the lid 64.8 mm
     // and the button's press pin 102.2 mm right of the base. (Placing the base alone leaves the

@@ -781,7 +781,7 @@ fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
     let _guard = crate::cx_shared();
     let root = test_dir();
     let store = PlateStore::under(&root, &root.join("copies"));
-    let mut session = Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone());
+    let mut session = Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone(), fab_model::Modelling::Exact);
     session.store = Some(store.clone());
     let plate = Plate::opened(&mut session).unwrap();
     let current = plate.reader_location().1;
@@ -880,7 +880,7 @@ fn journal_tab_removes_and_empties_only_confirmed_sessions_and_relists() {
     let _guard = crate::cx_shared();
     let root = test_dir();
     let store = PlateStore::under(&root, &root.join("copies"));
-    let mut session = Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone());
+    let mut session = Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone(), fab_model::Modelling::Exact);
     session.store = Some(store.clone());
     let plate = Plate::opened(&mut session).unwrap();
     let folder: Arc<str> = "working-a-b-c".into();

@@ -1596,7 +1596,7 @@ pub(crate) mod journal {
             assert_eq!(file.parent().unwrap().parent(), Some(store.home.as_path()));
             assert_eq!(contents(file.parent().unwrap()), [(PathBuf::from("piece.fab.splash"), manifest)].into());
             assert!(!f.calls.answers.contains_key(&4));
-            let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone());
+            let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone(), fab_model::Modelling::Exact);
             session.store = Some(store.clone());
             assert!(session.open(&file).is_ok());
             let copy_journal = crate::journal::Plate::opened(&mut session).unwrap();
@@ -1755,7 +1755,7 @@ pub(crate) mod journal {
             f.press_replay(7);
             f.update_until(|f| f.browser.ready.is_some());
             let (file, _) = f.browser.project_to_open().unwrap();
-            let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone());
+            let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone(), fab_model::Modelling::Exact);
             let open = session.open(&file);
             assert!(open.as_ref().err().is_some_and(|e| e.contains("missing.cad.splash")));
             f.answer_open(open.is_ok());

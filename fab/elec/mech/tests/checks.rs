@@ -56,7 +56,7 @@ fn the_ledctl_case_passes_its_checks_and_a_moved_part_fails_them() {
     inputs.update(first_inputs);
     let env = inputs.env();
     let mut model = FabModel::with_script("case", "case.cad.splash", CASE);
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let place = |object: &str, arg| Change::Place { instance: "case".into(), object: object.into(), arg };
     let changes = [
         place("Base", PlaceArg::At(Some([150.0, 150.0]))),
@@ -146,7 +146,7 @@ fn port_check_case(pcb: &fab_elec_board::Board, circuit: &fab_elec_circuit::Circ
     inputs.update(board_inputs("ledctl", pcb, circuit, &pcb.drills()));
     let env = inputs.env();
     let mut model = FabModel::with_script("case", "case.cad.splash", script);
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let place = |object: &str, arg| Change::Place { instance: "case".into(), object: object.into(), arg };
     let changes = [
         place("Base", PlaceArg::At(Some([150.0, 150.0]))),
@@ -351,7 +351,7 @@ fn a_header_plugged_from_above_opens_the_lid_round_its_whole_body() {
     inputs.update(board_inputs(&unit.name, pcb, &unit.circuit, &pcb.drills()));
     let mut model = FabModel::with_script("ledavr", "ledavr.cad.splash", include_str!("../../fixtures/ledavr.cad.splash"));
     model.set_env(inputs.env());
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let (_, e) = model.evaluate(&mut ev, None).unwrap_or_else(|e| panic!("the LED chaser's case builds: {e}"));
     let case = case_solids(&e, "ledavr");
     assert_eq!(case.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Base", "Lid"], "the base and the lid in place");
@@ -417,7 +417,7 @@ fn board_solid_generates_mesh_hulls_and_missing_file_boxes_once() {
     let source = "use mod.model.*\nuse mod.fab.*\nlet pcb = board(\"ledctl\")\nlet case = enclosure(pcb, {})\nobject(board_solid(pcb, board_bodies(\"ledctl\"), case.frame), name: \"Board\")";
     let mut model = FabModel::with_script("case", "case.cad.splash", source);
     model.set_env(env);
-    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350());
+    let mut evaluator = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let (compiled, evaluated) = model.evaluate(&mut evaluator, None).expect("mesh bodies and a missing file evaluate together");
     assert_eq!(runs.load(Ordering::Relaxed), 3, "the first evaluation runs once for each mesh body's distinct request");
     assert_eq!(compiled.instances[0].script.generated.len(), 3, "all three requests resolve without a preview fallback");

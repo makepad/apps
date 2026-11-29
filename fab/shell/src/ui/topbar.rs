@@ -268,6 +268,10 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
     if let Some(pick) = menu_picked(actions, SETTINGS_MENU) {
         if let Some(scheme) = NavScheme::ALL.into_iter().find(|s| nav_row(*s) == pick) {
             cx.action(crate::ui::stage::StageAction::Nav(scheme));
+        } else if pick == live_id!(modelling_fast) {
+            cx.action(crate::ui::stage::StageAction::Modelling(Modelling::Fast));
+        } else if pick == live_id!(modelling_exact) {
+            cx.action(crate::ui::stage::StageAction::Modelling(Modelling::Exact));
         } else if pick == live_id!(settings_invert_wheel) {
             cx.action(crate::ui::stage::StageAction::InvertWheel(!state.ui.invert_wheel));
         }
@@ -306,6 +310,10 @@ fn settings_menu(state: &AppState) -> Vec<MenuItem> {
     items.extend(NavScheme::ALL.into_iter().map(|s| MenuItem::new(nav_row(s), s.name()).radio(state.ui.nav == s).note(s.summary())));
     items.push(MenuItem::sep());
     items.push(MenuItem::new(live_id!(settings_invert_wheel), "Invert zoom wheel").checked(state.ui.invert_wheel));
+    items.push(MenuItem::sep());
+    items.push(MenuItem::heading("Modelling"));
+    items.push(MenuItem::new(live_id!(modelling_fast), "Fast").radio(state.ui.modelling == Modelling::Fast));
+    items.push(MenuItem::new(live_id!(modelling_exact), "Exact").radio(state.ui.modelling == Modelling::Exact).note("Exact checks every surface exactly; slower"));
     items
 }
 

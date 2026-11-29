@@ -65,7 +65,7 @@ fn a_vented_snapped_case_with_a_cable_exit_builds_closed_and_prints_clean() {
     let env = inputs.env();
     let mut model = FabModel::with_script("case", "case.cad.splash", CASE);
     model.set_env(env);
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let place = |object: &str, arg| Change::Place { instance: "case".into(), object: object.into(), arg };
     let changes = [place("Base", PlaceArg::At(Some([150.0, 150.0])))];
     let head = model.head();
@@ -188,7 +188,7 @@ fn light_pipes_carry_each_led_through_the_lid_and_print_into_it() {
     inputs.update(board_inputs(&unit.name, pcb, &unit.circuit, &pcb.drills()));
     let mut model = FabModel::with_script("case", "case.cad.splash", PIPED);
     model.set_env(inputs.env());
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let place = |object: &str, arg| Change::Place { instance: "case".into(), object: object.into(), arg };
     let head = model.head();
     let (_, evaluated) = model.apply(&mut ev, "case", head, &[place("Base", PlaceArg::At(Some([150.0, 150.0])))], None)
@@ -378,7 +378,7 @@ insert(f.part, name: "F", into: "Solid", melt: f)
 fn heat_set_inserts_seat_in_their_holes_and_warn_where_the_part_holds_them_thinly() {
     let mut model = FabModel::with_script("seats", "seats.cad.splash", SEATS);
     model.set_env(CaseInputs::default().env());
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let place = |object: &str| Change::Place { instance: "seats".into(), object: object.into(), arg: PlaceArg::At(Some([150.0, 150.0])) };
     let head = model.head();
     let (_, evaluated) = model.apply(&mut ev, "seats", head, &[place("Block")], None).unwrap_or_else(|e| panic!("the seats build: {e}"));
@@ -449,7 +449,7 @@ fn each_hole_takes_its_screw_insert_and_standoff_from_the_screw_table() {
     inputs.update(board_inputs(&unit.name, pcb, &unit.circuit, &pcb.drills()));
     let mut model = FabModel::with_script("case", "case.cad.splash", MIXED);
     model.set_env(inputs.env());
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let place = |object: &str, arg| Change::Place { instance: "case".into(), object: object.into(), arg };
     let head = model.head();
     let (_, evaluated) = model.apply(&mut ev, "case", head, &[place("Base", PlaceArg::At(Some([150.0, 150.0])))], None)

@@ -50,7 +50,7 @@ fn least_support_plate(script: &str) -> Session {
 }
 
 fn placed(script: &str, settings: &str, place: &str) -> Session {
-    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     let scripts = BTreeMap::from([("shape.cad.splash".to_string(), format!("use mod.model.*\nuse mod.fab.*\n{script}"))]);
     let project = format!("use mod.fab.*\nsettings({{{settings}}})\nscript(\"shape.cad.splash\")\nplace(\"shape\", at: [170mm 170mm]{place})\n");
     session.model = FabModel::load("tubes", &project, scripts).unwrap_or_else(|f| panic!("{f}"));

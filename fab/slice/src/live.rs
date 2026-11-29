@@ -9194,7 +9194,7 @@ mod tests {
         use fab_model::eval::{Evaluator, Mapped};
         let source = format!("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet white = Material{{albedo: [0.95 0.95 0.95] name: \"White\"}}\nlet black = Material{{albedo: [0.02 0.02 0.02] name: \"Black\"}}\nlet ball = m.blend([m.sphere({{radius: 6mm at: [0 6mm 0]}}) m.sphere({{radius: 3mm at: [0 6mm 0]}})], 1mm)\nobject(ball)\nm.fill(ball, white)\nm.fill(m.ellipsoid({{radii: [{rod}mm {rod}mm 300mm] at: [0 6mm 0]}}), black)\n");
         let tools = Arc::new(Mapped { inks: Default::default(), tools: [("White".to_string(), (1, 0)), ("Black".to_string(), (2, 1))].into() });
-        let mut e = Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         if !mapped_after {
             e.mapped = tools.clone();
         }

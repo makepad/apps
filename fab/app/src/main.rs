@@ -407,6 +407,8 @@ pub struct App {
     #[rust]
     meshing_fields: bool,
     #[rust]
+    modelling: Option<fab::api::Modelling>,
+    #[rust]
     chat: ChatDock,
     /// The headset's microphone into the chat (`voice`).
     #[rust]
@@ -2831,7 +2833,7 @@ impl App {
             let machine_changed = before.as_ref().is_some_and(|old| !old.machine.same_volume(&ev.machine));
             switch_watch::mark("params");
             if machine_changed {
-                self.ghosts = Some(ghost::GhostWorker::start(cx, ev.machine.clone()));
+                self.ghosts = Some(ghost::GhostWorker::start(cx, ev.machine.clone(), modelling_of(self.state.ui.modelling)));
                 self.drop_ghost();
             }
             let old_objects: Vec<String> = if picture { self.state.plate.parts.iter().map(|p| p.object.clone()).collect() } else { Vec::new() };
@@ -3991,10 +3993,8 @@ impl App {
         if selected.as_ref().is_some_and(|o| o.split('/').next() != key.split('/').next()) {
             return self.request_selected_ghost();
         }
-        let frames: Vec<(String, [[f64; 4]; 3])> = match &self.plate {
-            Some(ev) => ev.plate.placed_parts().enumerate().filter(|(_, p)| selected.is_some() || !self.field_drawn(&p.object)).filter_map(|(i, p)| ev.placed_frame(i).map(|f| (p.object.clone(), *f))).collect(),
-            None => Vec::new(),
-        };
+        let Some(ev) = &self.plate else { return self.drop_ghost() };
+        let frames: Vec<_> = ev.plate.placed_parts().enumerate().filter(|(_, p)| selected.is_some() || !self.field_drawn(&p.object)).filter_map(|(i, p)| ev.placed_frame(i).map(|f| (p.object.clone(), *f))).collect();
         let (Some(ghosts), Some((program, model))) = (&self.ghosts, &self.program) else { return };
         if frames.is_empty() {
             return self.drop_ghost();
@@ -4002,7 +4002,7 @@ impl App {
         self.ghost_gen += 1;
         self.ghost_key = Some(key.to_string());
         self.ghost_node = selected.clone();
-        ghosts.request(ghost::GhostRequest { gen: self.ghost_gen, program: program.clone(), model: model.clone(), key: key.to_string(), value: Some(param_view::model_value(value)), solid: selected, frames });
+        ghosts.request(ghost::GhostRequest { modelling: ev.modelling, gen: self.ghost_gen, program: program.clone(), model: model.clone(), key: key.to_string(), value: Some(param_view::model_value(value)), solid: selected, frames });
     }
 
     /// A selected subtractive row keeps its own tool visible, without needing a parameter; so
@@ -4020,7 +4020,7 @@ impl App {
         self.ghost_gen += 1;
         self.ghost_key = Some(object.clone());
         self.ghost_node = Some(object.clone());
-        ghosts.request(ghost::GhostRequest { gen: self.ghost_gen, program: program.clone(), model: model.clone(), key: object.clone(), value: None, solid: Some(object), frames });
+        ghosts.request(ghost::GhostRequest { modelling: ev.modelling, gen: self.ghost_gen, program: program.clone(), model: model.clone(), key: object.clone(), value: None, solid: Some(object), frames });
     }
 
     /// The plate's marked areas (no trees, print settings), built off the UI thread
@@ -4039,7 +4039,7 @@ impl App {
             return;
         }
         let frames = ev.plate.placed_parts().enumerate().filter_map(|(i, p)| ev.placed_frame(i).map(|f| (p.object.clone(), *f))).collect();
-        ghosts.areas(ghost::AreasRequest { gen: self.areas_gen, program: program.clone(), frames });
+        ghosts.areas(ghost::AreasRequest { modelling: ev.modelling, gen: self.areas_gen, program: program.clone(), frames });
     }
 
     /// No tool ghost: none showing, and one still being built never shows.
@@ -4509,6 +4509,7 @@ impl App {
         // A rejected drag value posts no mesh. Keep the last good step visible.
         self.state.steps.busy = committed.then_some(i);
         ghosts.step(ghost::StepRequest {
+            modelling: plate.modelling,
             gen: self.step_view.gen,
             program: program.clone(),
             model: model.clone(),
@@ -6126,7 +6127,7 @@ impl MatchEvent for App {
                             elec.case_reply(inputs, Some(*generation), Err(reason.clone()));
                         }
                     }
-                    HostAction::Done(done) => {
+                    HostAction::Done(done) | HostAction::Shown(model_host::Shown::Rebuilt(done)) => {
                         if done.model_changed {
                             if let (Some(update), Some(elec)) = (&done.update, &mut self.elec) {
                                 elec.case_reply(&done.status.board_inputs, done.status.case_generation, Ok(update.0.clone()));
@@ -6174,8 +6175,8 @@ impl MatchEvent for App {
                             log!("fab colours: published to the viewport in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
                         }
                     }
-                    HostAction::Shown(shown) => {
-                        self.host_shown(cx, &shown.0, &shown.1);
+                    HostAction::Shown(model_host::Shown::View(ev, scene)) => {
+                        self.host_shown(cx, ev, scene);
                     }
                     HostAction::Preview(p) => {
                         self.host_preview(cx, p);
@@ -6344,6 +6345,12 @@ impl MatchEvent for App {
             self.follow_printer(cx);
         }
         self.slice_view_follow(cx);
+        if self.modelling != Some(self.state.ui.modelling) {
+            if let Some(host) = &mut self.host {
+                self.modelling = Some(self.state.ui.modelling);
+                host.modelling(modelling_of(self.state.ui.modelling));
+            }
+        }
         // Field parts have meshes only while the view shows meshes, or a pane path-traces the
         // plate: the tracer takes triangles alone, so without them a field part (a vase, a
         // lattice) is missing from the shot.
@@ -6373,6 +6380,13 @@ impl MatchEvent for App {
 enum Eye {
     Print(bool),
     Hidden(bool),
+}
+
+fn modelling_of(mode: fab::api::Modelling) -> fab_model::Modelling {
+    match mode {
+        fab::api::Modelling::Fast => fab_model::Modelling::Fast,
+        fab::api::Modelling::Exact => fab_model::Modelling::Exact,
+    }
 }
 
 /// The plate's parts, inserts and solids as the caption counts them:
@@ -6813,7 +6827,7 @@ impl AppMain for App {
                 self.printing.dirs = self.dirs.clone();
                 self.printing.start(&mut self.state.print);
                 self.printing.sync_calibration(&mut self.state.print);
-                self.ghosts = Some(ghost::GhostWorker::start(cx, self.printing.machine().expect("Fab defaults have a valid machine").clone()));
+                self.ghosts = Some(ghost::GhostWorker::start(cx, self.printing.machine().expect("Fab defaults have a valid machine").clone(), modelling_of(self.state.ui.modelling)));
                 live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
                 // The AI column starts folded: the header's spark button opens it.
                 shell_chat::set_open(self, cx, false);

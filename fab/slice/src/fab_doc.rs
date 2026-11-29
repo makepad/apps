@@ -58,7 +58,7 @@ pub fn machine(setup: &JobSetup) -> Result<Machine, String> {
 /// `model` built on `setup`'s machine, its pictures printing with the `calibrated` sets as Fab
 /// prints them: compiled, evaluated, and the nozzle (mm) it was built for.
 pub fn evaluate(setup: &JobSetup, model: &FabModel, calibrated: &Arc<colour_sets::Sets>) -> Result<(Compiled, Evaluated, f64), String> {
-    let mut e = Evaluator::new(machine(setup)?);
+    let mut e = Evaluator::new(machine(setup)?, fab_model::Modelling::Exact);
     e.calibrated = calibrated.clone();
     if let Some(n) = setup.machine.values.get("nozzle_diameter").and_then(|v| v.as_vec().first().and_then(|s| s.trim().parse::<f64>().ok())) {
         e.profile.nozzle = n;

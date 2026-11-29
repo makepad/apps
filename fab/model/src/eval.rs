@@ -443,6 +443,7 @@ pub struct LibraryCall {
 /// The evaluated model: the plate, its render meshes and the bed check.
 #[derive(Clone, Debug)]
 pub struct Evaluated {
+    pub modelling: crate::Modelling,
     /// The requested project gap in mm, before any object-by-object clearance.
     pub arrange_gap: Option<f64>,
     /// One per plate part, same order: how its `place(...)` call reads.
@@ -1624,6 +1625,8 @@ pub struct Inspected(Option<Vec<Last>>);
 pub type MemoryGuard = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct Evaluator {
+    modelling: crate::Modelling,
+    committed: Vec<makepad_csg_graph::Key>,
     /// Says why an evaluation must stop for memory: a mesh in progress ends at its next check,
     /// and the evaluation fails with this reason.
     pub memory_guard: Option<MemoryGuard>,
@@ -2061,7 +2064,7 @@ pub fn exact_keys(c: &Compiled, head: &Compiled) -> Option<Vec<makepad_csg_graph
 }
 
 /// Give the worker the exact steps of the build on the bed. An empty bed releases its keys.
-pub fn keep_exact_bodies(compiled: Option<&Compiled>) {
+pub fn keep_exact_bodies(compiled: Option<&Compiled>, modelling: crate::Modelling) {
     let mut keys = std::collections::HashSet::new();
     for inst in compiled.into_iter().flat_map(|c| &c.instances) {
         let p = &inst.script.program;
@@ -2073,14 +2076,14 @@ pub fn keep_exact_bodies(compiled: Option<&Compiled>) {
             }
         }
     }
-    makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact).keep(keys.into_iter().collect());
+    makepad_csg_brep_model::engine_for(modelling).keep(keys.into_iter().collect());
 }
 
 /// An exact part's slicer mesh at `chord` (mm), cut from the engine's body of the part when a
 /// slice asks.
-fn print_mesh(steps: Vec<makepad_csg_graph::BrepStep>, m: [[f64; 4]; 3], chord: f64) -> fab_plate::PrintMesh {
+fn print_mesh(steps: Vec<makepad_csg_graph::BrepStep>, m: [[f64; 4]; 3], chord: f64, modelling: crate::Modelling) -> fab_plate::PrintMesh {
     fab_plate::PrintMesh(Arc::new(move || {
-        let tri = makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact).mesh(steps.clone(), chord, None).map_err(|f| f.message)?;
+        let tri = makepad_csg_brep_model::engine_for(modelling).mesh(steps.clone(), chord, None).map_err(|f| f.message)?;
         let at = |v: &makepad_csg_math::Vec3d, r: &[f64; 4]| r[0] * v.x + r[1] * v.y + r[2] * v.z + r[3];
         Ok(PartMesh {
             positions: tri.vertices.iter().map(|v| [at(v, &m[0]), at(v, &m[1]), at(v, &m[2])]).collect(),
@@ -2092,9 +2095,32 @@ fn print_mesh(steps: Vec<makepad_csg_graph::BrepStep>, m: [[f64; 4]; 3], chord: 
 const IDENTITY3: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
 impl Evaluator {
-    pub fn new(machine: Machine) -> Evaluator {
-        let graph = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine_for(makepad_csg_brep_model::Modelling::Exact));
-        Evaluator { memory_guard: None, machine, profile: Default::default(), materials: Default::default(), mapped: Default::default(), colour_mode: Default::default(), printer_linked: true, calibrated: Default::default(), draft: None, mesh_fields: false, picture: false, patterns_wait: true, evaluations: 0, gate: None, print_chord: default_print_chord(), rim: Rim::default(), view: View { chord: graph.brep_chord, meshes: false }, graph, last: None, last_parts: Vec::new(), generated: Default::default(), complete: false, evaluated: None }
+    pub fn new(machine: Machine, modelling: crate::Modelling) -> Evaluator {
+        let graph = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine_for(modelling));
+        Evaluator { modelling, committed: Vec::new(), memory_guard: None, machine, profile: Default::default(), materials: Default::default(), mapped: Default::default(), colour_mode: Default::default(), printer_linked: true, calibrated: Default::default(), draft: None, mesh_fields: false, picture: false, patterns_wait: true, evaluations: 0, gate: None, print_chord: default_print_chord(), rim: Rim::default(), view: View { chord: graph.brep_chord, meshes: false }, graph, last: None, last_parts: Vec::new(), generated: Default::default(), complete: false, evaluated: None }
+    }
+
+    pub fn modelling(&self) -> crate::Modelling {
+        self.modelling
+    }
+
+    pub fn set_modelling(&mut self, modelling: crate::Modelling) {
+        if self.modelling == modelling {
+            return;
+        }
+        let mut graph = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine_for(modelling));
+        graph.brep_chord = self.graph.brep_chord;
+        graph.tolerance = self.graph.tolerance;
+        graph.finest_cell = self.graph.finest_cell;
+        graph.draft = self.graph.draft;
+        graph.keep(self.committed.iter().copied());
+        self.graph = graph;
+        self.modelling = modelling;
+        self.generated = Default::default();
+        self.last_parts.clear();
+        self.last = None;
+        self.evaluated = None;
+        self.complete = false;
     }
 
     /// A solid of the last evaluated project (`instance/solid`) as a model-frame mesh.
@@ -2279,7 +2305,9 @@ impl Evaluator {
     /// Keep the meshes of `compiled`, the build the person has, in this evaluator's cache however
     /// long a drag's drafts run, so letting go where it started shows it again at once.
     pub fn keep_meshes(&mut self, compiled: Option<&Compiled>) {
-        self.graph.keep(compiled.into_iter().flat_map(|c| &c.instances).flat_map(|i| i.script.program.graph.nodes.iter().map(|n| n.key)));
+        self.committed.clear();
+        self.committed.extend(compiled.into_iter().flat_map(|c| &c.instances).flat_map(|i| i.script.program.graph.nodes.iter().map(|n| n.key)));
+        self.graph.keep(self.committed.iter().copied());
     }
 
     pub fn put_back(&mut self, was: Inspected) {
@@ -2350,6 +2378,32 @@ impl Evaluator {
     }
 
     fn evaluate_unguarded(&mut self, c: &Compiled, arrange_gap: Option<f64>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
+        if c.instances.iter().any(|i| i.script.context.modelling != self.modelling) {
+            let mut next = c.clone();
+            let mut scripts = std::collections::HashMap::new();
+            for inst in &mut next.instances {
+                let script = &inst.script;
+                if script.context.modelling == self.modelling {
+                    continue;
+                }
+                let key = Arc::as_ptr(script);
+                let rebound = match scripts.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let context = crate::program::CompileContext { modelling: self.modelling, ..script.context };
+                        let first = crate::program::compile_generated(&script.file, script.source(), Some(script.program.names.clone()),
+                            &script.assets, &script.facets, &script.pictures, &context, &script.env, script.overrides.clone(),
+                            &script.solved, &script.skip, &Default::default(), &|f| script.paint_files.get(f).cloned())
+                            .map_err(|d| crate::first(&script.file, d))?;
+                        e.insert(Arc::new(first))
+                    }
+                };
+                inst.script = rebound.clone();
+            }
+            let ev = self.evaluate_unguarded(&next, arrange_gap, cancelled)?;
+            self.evaluated.get_or_insert(next);
+            return Ok(ev);
+        }
         let started = std::time::Instant::now();
         self.evaluations += 1;
         self.evaluated = None;
@@ -2845,7 +2899,7 @@ impl Evaluator {
         warnings.extend(unplaced.into_iter().map(|(g, size)| no_room(&self.machine, &g, size, &nozzles[&g])));
         for ((part, steps), m) in parts.iter_mut().zip(print_steps).zip(&model_to_plate) {
             // A drag slices what it shows; the finished part slices at print tolerance.
-            part.print_mesh = steps.map(|steps| print_mesh(steps, *m, self.print_chord));
+            part.print_mesh = steps.map(|steps| print_mesh(steps, *m, self.print_chord, self.modelling));
         }
         let fields: Vec<Option<PartField>> = part_fields
             .into_iter()
@@ -3111,6 +3165,7 @@ impl Evaluator {
         content.update(format!("{:?}", self.calibrated).as_bytes());
         // The tolerance its exact parts slice at.
         content.update(&self.print_chord.to_bits().to_le_bytes());
+        content.update(&[self.modelling as u8]);
         // What the job prints round the parts: where the layout puts them.
         content.update(format!("{:?}", self.rim).as_bytes());
         if gap != DEFAULT_ARRANGE_GAP || by_object {
@@ -3153,6 +3208,7 @@ impl Evaluator {
         self.last_parts = last_parts;
         self.last = Some(built);
         let mut ev = Evaluated {
+            modelling: self.modelling,
             arrange_gap,
             view: View { chord: self.graph.brep_chord, meshes: self.mesh_fields },
             viewed: vec![false; kept_shapes.len() + excluded_shapes.len()],
@@ -4433,7 +4489,7 @@ mod cancel_tests {
         // measured, joints fitted, the plate laid out, painted and checked)
         let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n\nlet a = m.box({size: [20mm, 6mm, 20mm] at: [0, 3mm, 0]})\nlet b = m.box({size: [20mm, 6mm, 20mm] at: [22mm, 3mm, 0]})\nlet pa = m.union(a, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet pb = m.union(b, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet h = m.hinge(pa, pb, {at: [11mm, 0, 0]})\nobject(pa, name: \"Probe\")\nm.fill(pb, Material{albedo: [0.9 0.7 0.1] name: \"Gold\"})\n";
         let c = crate::FabModel::with_script("test", "t.cad.splash", source).compile().unwrap_or_else(|f| panic!("{f}"));
-        let mut e = Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), crate::Modelling::Exact);
         e.evaluate(&c, None).unwrap_or_else(|f| panic!("{f}"));
         let mut before = record(&e);
         assert!(before.0.is_some(), "a build keeps its record");
@@ -4757,6 +4813,7 @@ impl Evaluated {
             render.push(shown);
         }
         Evaluated {
+            modelling: self.modelling,
             arrange_gap: self.arrange_gap,
             handles: vec![PartHandles::default(); n],
             printability: Arc::new(fab_printability::Report::default()),

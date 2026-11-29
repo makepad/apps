@@ -22,7 +22,7 @@ fn setup() -> JobSetup {
 fn evaluate(project: &str, script: (&str, &str)) -> Evaluated {
     let scripts = [(script.0.to_string(), script.1.to_string())].into_iter().collect();
     let m = FabModel::load("cores", project, scripts).unwrap_or_else(|f| panic!("{f}"));
-    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1
 }
 

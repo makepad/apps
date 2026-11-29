@@ -12,7 +12,7 @@ const KERNEL: &str = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet vas
 
 fn build(source: &str) -> Evaluated {
     let m = FabModel::with_script("vase", "vase.cad.splash", source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1
 }
 

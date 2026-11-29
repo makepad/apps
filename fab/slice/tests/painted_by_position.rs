@@ -18,7 +18,7 @@ const MATERIALS: &str = "let base = Material{albedo: [0.05 0.2 0.85] name: \"Blu
 
 fn build(source: &str) -> Evaluated {
     let m = FabModel::with_script("vase", "vase.cad.splash", source);
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let mut ev = m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1;
     // The job maps blue (and the part's own colour) to tool 1, red and yellow to tool 2.
     let colors = ev.part_colors.clone();

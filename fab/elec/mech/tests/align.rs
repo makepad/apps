@@ -51,7 +51,7 @@ fn pose(origin: [f64; 3], turn: f64, shift: [f64; 2]) -> [[f64; 4]; 3] {
 #[test]
 fn a_board_set_askew_fits_onto_its_bosses_and_a_boss_out_of_place_is_named() {
     let mut model = FabModel::with_script("parts", "parts.cad.splash", PARTS);
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     let place = |object: &str, at: [f64; 2]| Change::Place { instance: "parts".into(), object: object.into(), arg: PlaceArg::At(Some(at)) };
     let head = model.head();
     let (_, evaluated) = model.apply(&mut ev, "parts", head, &[place("Square", [100.0, 100.0]), place("Off", [200.0, 100.0])], None)
@@ -138,7 +138,7 @@ fn align_reads_back_the_mount_that_seats_a_board_on_a_bracket() {
     let build = |mount: &str| -> Evaluated {
         let mut model = FabModel::with_script("bracket", "bracket.cad.splash", &BRACKET.replace("MOUNT", mount));
         model.set_env(inputs.env());
-        let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+        let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         let head = model.head();
         let place = Change::Place { instance: "bracket".into(), object: "Bracket".into(), arg: PlaceArg::At(Some([150.0, 150.0])) };
         let (_, evaluated) = model.apply(&mut ev, "bracket", head, &[place], None).unwrap_or_else(|e| panic!("the bracket on {mount} builds: {e}"));

@@ -32,7 +32,7 @@ pub const WAVY: (f64, f64) = (6.0, 3.0);
 pub fn evaluate(project: &str, scripts: &[(&str, &str)]) -> Evaluated {
     let scripts: BTreeMap<String, String> = scripts.iter().map(|(f, s)| (f.to_string(), s.to_string())).collect();
     let m = FabModel::load("gate", project, scripts).unwrap_or_else(|f| panic!("the project loads: {f}"));
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("the plate builds: {f}")).1
 }
 

@@ -4756,7 +4756,7 @@ mod tests {
     fn paintable_part() -> fab_ai::Session {
         let script = format!("{}let body = m.blend([m.cylinder({{radius: 8mm height: 12mm at: [0, 6mm, 0]}}) m.cylinder({{radius: 3mm height: 12mm at: [0, 6mm, 0]}})], 1mm)\nobject(body)\n", fab_model::program::EMPTY);
         let project = "use mod.fab.*\ncolor(\"Blue\", rgb: #x1a4fd8)\ncolor(\"Yellow\", rgb: #xe6c00d)\nscript(\"t.cad.splash\")\nplace(\"t\", object: \"body\", at: [150mm 150mm], name: \"Part\", color: \"Blue\")\n";
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::load("t", project, [("t.cad.splash".to_string(), script)].into()).expect("loads");
         session.path = None;
         session.rebuild().expect("builds");

@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn strokes_paint_every_part_type_and_a_bad_one_says_why() {
         for (name, model) in [("demo", crate::demo_part::model()), ("motor mount", crate::demo_part::demo("motor_mount").unwrap().model().unwrap())] {
-            let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+            let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
             session.model = model;
             session.path = None;
             let ev = session.rebuild().expect("it builds");
@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn strokes_are_records_of_a_strokes_file_keep_placement_and_undo_once() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
         let source = format!("{}let body = m.box({{size: [20mm 20mm 20mm]}})\nobject(body)\n", fab_model::program::EMPTY);
         let (reply, _) = session.set_source("t.cad.splash", &source);
@@ -388,7 +388,7 @@ mod tests {
     /// it off. A fill writes the statement with the feature.
     #[test]
     fn a_support_stroke_is_a_record_of_its_own_file_read_by_its_statement() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
         let source = format!("{}let body = m.box({{size: [20mm 20mm 20mm]}})\nobject(body)\n", fab_model::program::EMPTY);
         let (reply, _) = session.set_source("t.cad.splash", &source);
@@ -447,7 +447,7 @@ mod tests {
     /// and the paint colour at the top.
     #[test]
     fn a_pattern_fill_writes_a_mix_of_the_part_and_the_paint_colour() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
         let source = format!("{}let body = m.box({{size: [20mm 20mm 20mm] at: [0 10mm 0]}})\nobject(body)\n", fab_model::program::EMPTY);
         for kind in PatternKind::ALL {
@@ -504,7 +504,7 @@ mod tests {
     /// keeps its name and its placement.
     #[test]
     fn support_paint_keeps_an_unnamed_objects_placement() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
         let source = format!("{}object(m.box({{size: [20mm 20mm 20mm]}}))\nlet spare = m.sphere({{radius: 2mm}})\n", fab_model::program::EMPTY);
         let (reply, _) = session.set_source("t.cad.splash", &source);
@@ -539,7 +539,7 @@ mod tests {
     /// blend's share about half, blending nearly everywhere, the cells sharp.
     #[test]
     fn the_noise_vase_mixes_two_colours_by_a_field() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = crate::demo_part::demo("noise_vase").unwrap().model().unwrap();
         session.path = None;
         let ev = session.rebuild().expect("the noise vase builds");
@@ -583,7 +583,7 @@ mod tests {
         let vase = include_str!("../resources/vase.cad.splash");
         let colours = "let blue = Material{albedo: [0.05 0.2 0.85] name: \"Blue\"}\nlet yellow = Material{albedo: [0.9 0.75 0.05] name: \"Yellow\"}\n";
         for (name, fill) in [("blend", "Mix{materials: [blue yellow] field: fn(p) { 0.5 + 0.5 * noise.fbm(p / 8mm, 1, 3) }}"), ("cells", "Mix{materials: [blue yellow] field: fn(p) { noise.cell_id(p / 6mm, 1) } sharp: 1}")] {
-            let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+            let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
             session.model = fab_model::FabModel::with_script(name, "mix.cad.splash", &format!("{vase}\n{colours}m.fill(vase, {fill})\n"));
             session.path = None;
             let ev = session.rebuild().unwrap_or_else(|e| panic!("the {name} vase builds: {e:?}"));

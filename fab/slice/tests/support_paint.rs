@@ -25,10 +25,10 @@ fn build_with(source: &str, strokes: BTreeMap<String, Arc<Strokes>>) -> Evaluate
 fn build_placed(source: &str, strokes: BTreeMap<String, Arc<Strokes>>, changes: &[Change]) -> Evaluated {
     let m = FabModel::with_script_files("part", "part.cad.splash", source, BTreeMap::new(), strokes);
     if !changes.is_empty() {
-        let mut e = Evaluator::new(Machine::dual_nozzle_350());
+        let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
         return m.preview(&mut e, changes, None).unwrap_or_else(|f| panic!("{f:?}")).2;
     }
-    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     m.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}")).1
 }
 

@@ -32,7 +32,7 @@ fn build(design: &fab_elec_design::Design, script: &str) -> Evaluated {
     inputs.update(board_inputs(&unit.name, pcb, &unit.circuit, &pcb.drills()));
     let mut model = FabModel::with_script("case", "case.cad.splash", script);
     model.set_env(inputs.env());
-    let mut ev = Evaluator::new(Machine::dual_nozzle_350());
+    let mut ev = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
     model.evaluate(&mut ev, None).unwrap_or_else(|e| panic!("the case script builds: {e}")).1
 }
 

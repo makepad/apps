@@ -697,7 +697,7 @@ mod tests {
     /// rebuilds with the object on it, under its name.
     #[test]
     fn the_tree_deletes_a_cutter_its_carve_uses_and_the_plate_rebuilds() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
         let empty = fab_model::program::EMPTY;
         let source = format!("{empty}let body = m.sphere({{radius: 10mm}})\nlet mouth = m.cylinder({{radius: 3mm height: 30mm}})\nlet cut1 = m.box({{size: [8mm 8mm 8mm] at: [-9mm 0 0]}})\nlet vase = m.carve(body, [mouth cut1], 0)\nobject(vase)\n");
@@ -724,7 +724,7 @@ mod tests {
 
     #[test]
     fn a_linked_solid_s_row_carries_its_key() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
         let empty = fab_model::program::EMPTY;
         let source = format!("{empty}let a = m.link(m.box({{size: [10mm 10mm 10mm]}}), \"elec:port:0:3:0\")\nlet b = m.subtract(m.box({{size: [20mm 20mm 20mm]}}), a)\nobject(b, name: \"b\")\n");
@@ -743,7 +743,7 @@ mod tests {
     /// is not theirs.
     #[test]
     fn a_feature_row_picks_its_part() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
         let empty = fab_model::program::EMPTY;
         let source = format!("{empty}let body = m.sphere({{radius: 10mm}})\nlet cut1 = m.box({{size: [8mm 8mm 8mm] at: [-9mm 0 0]}})\nlet vase = m.carve(body, [cut1], 0)\nobject(vase)\nlet no_trees1 = m.box({{size: [5mm 5mm 5mm] at: [20mm 2.5mm 0]}})\nm.no_trees(no_trees1)\n");

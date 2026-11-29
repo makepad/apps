@@ -1015,6 +1015,7 @@ impl WorkingId {
 /// these are the bed's now: one made at an old tolerance is built again when it comes back.
 #[derive(Clone, Copy, PartialEq)]
 struct BuiltOf {
+    modelling: fab_model::Modelling,
     head: [u8; 32],
     print_chord: u64,
     mesh_fields: bool,
@@ -1928,11 +1929,13 @@ fn test_print_edits(args: &Value, fit: &mut dyn FnMut(&str, Option<&str>) -> Res
 }
 
 impl Session {
-    pub fn new(machine: Machine, documents: PathBuf) -> Session {
-        let mut eval = Evaluator::new(machine);
+    pub fn new(machine: Machine, documents: PathBuf, modelling: fab_model::Modelling) -> Session {
+        let mut eval = Evaluator::new(machine, modelling);
         // the calibrated filament sets kept (one that cannot be read, fab.colour_read names)
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
-        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, on_model_open: None, switched: 0, kept: Vec::new(), built_of: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
+        let mut model = FabModel::new("Untitled");
+        model.set_modelling(modelling);
+        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model, eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, on_model_open: None, switched: 0, kept: Vec::new(), built_of: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
     }
 
     /// The accepted build's meshes stay in this session's evaluator; the bed's also tells the
@@ -1940,7 +1943,7 @@ impl Session {
     fn keep_bodies(&mut self) {
         self.eval.keep_meshes(self.compiled.as_deref());
         if self.holds_bodies {
-            fab_model::eval::keep_exact_bodies(self.compiled.as_deref());
+            fab_model::eval::keep_exact_bodies(self.compiled.as_deref(), self.eval.modelling());
         }
     }
 
@@ -1978,12 +1981,13 @@ impl Session {
     /// being built again. Not the view's: a build put back shows as the view shows it now.
     /// What a build made now is made of ([`BuiltOf`]).
     fn built_now(&self) -> BuiltOf {
-        BuiltOf { head: self.model.head().content, print_chord: self.eval.print_chord.to_bits(), mesh_fields: self.eval.mesh_fields }
+        BuiltOf { modelling: self.eval.modelling(), head: self.model.head().content, print_chord: self.eval.print_chord.to_bits(), mesh_fields: self.eval.mesh_fields }
     }
 
     fn build_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.eval.modelling().hash(&mut h);
         format!("{:?}|{:?}|{}|{}", self.eval.machine, self.eval.profile, self.eval.mesh_fields, self.eval.print_chord).hash(&mut h);
         h.finish()
     }
@@ -2497,7 +2501,7 @@ impl Session {
     fn keep_made(&mut self, name: &str, changes: Vec<Change>) -> Result<(), String> {
         let Some(store) = self.store.clone() else { return Ok(()) };
         let machine = self.last.as_ref().map(|e| e.machine.clone()).ok_or("nothing is built yet")?;
-        let mut own = Session::new(machine, PathBuf::new());
+        let mut own = Session::new(machine, PathBuf::new(), self.eval.modelling());
         own.model.name = name.to_string();
         let mut assets = (*own.model.assets).clone();
         assets.insert(name.to_string(), self.model.assets.get(name).ok_or("the made mesh is missing")?.clone());
@@ -2564,7 +2568,7 @@ impl Session {
         if self.eval.profile == profile {
             return false;
         }
-        self.model.set_context(fab_model::program::CompileContext::from_profile(&profile));
+        self.model.set_context(fab_model::program::CompileContext::from_profile(&profile, self.eval.modelling()));
         self.eval.profile = profile;
         true
     }
@@ -2692,6 +2696,21 @@ impl Session {
         std::mem::replace(&mut self.eval.rim, rim) != rim
     }
 
+    /// Switch the modelling engine and rebuild the current document on the host worker.
+    pub fn set_modelling(&mut self, modelling: fab_model::Modelling) -> Option<Result<Arc<Evaluated>, String>> {
+        if self.eval.modelling() == modelling {
+            return None;
+        }
+        self.eval.set_modelling(modelling);
+        self.model.set_modelling(modelling);
+        self.draft = None;
+        self.test_bed = None;
+        if self.holds_bodies {
+            fab_model::eval::keep_exact_bodies(self.compiled.as_deref(), modelling);
+        }
+        Some(self.rebuild())
+    }
+
     /// Field parts shown as meshes (the Mesh look) or from their fields: their display meshes
     /// only, no build (they are laid out, checked and sliced from their fields either way).
     /// `None`: nothing shows differently.
@@ -2713,6 +2732,7 @@ impl Session {
 
     /// Rebuild under the current print profile, keeping the evaluator's diagnostic.
     pub fn rebuild_eval(&mut self) -> Result<Arc<Evaluated>, fab_model::eval::Failure> {
+        self.model.set_modelling(self.eval.modelling());
         let (c, ev) = self.model.evaluate(&mut self.eval, None)?;
         Ok(self.keep(c, ev).1)
     }
@@ -2861,7 +2881,7 @@ impl Session {
         };
         let env_moved = !doc.model.env().same(&env);
         doc.model.set_env(env);
-        doc.model.set_context(fab_model::program::CompileContext::from_profile(&self.eval.profile));
+        doc.model.set_context(fab_model::program::CompileContext::from_profile(&self.eval.profile, self.eval.modelling()));
         doc.model.set_steps(self.model.steps().clone(), self.model.logged().clone());
         let reuse = doc.built.filter(|b| b.2 == stamp && !env_moved);
         // the document's own build goes aside with it
@@ -4623,7 +4643,7 @@ fn session_take_refuses_stale_profile_build_on_switch_back() {
     let root = std::env::temp_dir().join(format!("fab-profile-switch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let mut session = Session::new(Machine::dual_nozzle_350(), root.join("documents"));
+    let mut session = Session::new(Machine::dual_nozzle_350(), root.join("documents"), fab_model::Modelling::Exact);
     session.store = Some(plates::PlateStore::under(&root.join("plates"), &root.join("documents")));
     let save = |name: &str, body: &str| {
         let file = root.join(format!("{name}.fab.splash"));

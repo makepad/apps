@@ -159,7 +159,7 @@ mod tests {
 
     /// A session whose one block is `w` wide, and its fab.variants answer to `call`.
     fn job(call: &str) -> Arc<VariantJob> {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", fab_model::program::EMPTY);
         let source = format!("{}let w = param(20mm, min: 5mm, max: 60mm)\nlet b = m.box({{size: [w 20mm 20mm]}})\nobject(b)\n", fab_model::program::EMPTY);
         let (reply, _) = session.set_source("t.cad.splash", &source);

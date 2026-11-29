@@ -1433,6 +1433,13 @@ pub enum NavScheme {
     Maya,
 }
 
+/// The person's precision preference for B-rep builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modelling {
+    Fast,
+    Exact,
+}
+
 impl NavScheme {
     pub const ALL: [NavScheme; 7] = [
         NavScheme::Fab, NavScheme::Slicer, NavScheme::Blender, NavScheme::Fusion,
@@ -1499,6 +1506,7 @@ pub struct UiState {
     /// How the 3D views take the mouse (Settings › 3D navigation), and the wheel zooming the
     /// other way; both kept per machine (`view_prefs`).
     pub nav: NavScheme,
+    pub modelling: Modelling,
     pub invert_wheel: bool,
     /// The caption's workspaces and the one shown ([`Self::kind`] is what it is).
     /// Edit > Undo the AI's Last Turn: the presses of Undo that take the AI's last turn back,
@@ -1738,6 +1746,7 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             nav: NavScheme::default(),
+            modelling: Modelling::Fast,
             invert_wheel: false,
             undo_turn: None,
             workspaces: crate::workspaces::Workspaces::default(),
@@ -4214,6 +4223,7 @@ impl AppState {
         self.print.play.active = prefs.slice;
         self.print.finish = prefs.surface;
         self.ui.nav = prefs.nav;
+        self.ui.modelling = prefs.modelling;
         self.ui.invert_wheel = prefs.invert_wheel;
         self.ui.part_side_w = prefs
             .part_side_w

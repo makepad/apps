@@ -740,11 +740,11 @@ fn fast_gates_fire_and_exact_never_does() {
     use makepad_csg_brep::kernel::Kernel;
     use makepad_csg_brep::makepad_fast::{hits, set_shortcuts, shortcuts, Shortcuts};
 
-    fn check_gates(k: &Kernel, mode: Shortcuts, part: &str, reached: [bool; 3]) {
+    fn check_gates(k: &Kernel, mode: Shortcuts, part: &str, reached: [bool; 4]) {
         let counts = hits(k);
         let finished = k.work_counters.line_leaves_finished();
         eprintln!("{part} {mode:?}: gate hits {counts:?}, line_leaves_finished {finished}");
-        let gates = ["S1 line certification", "S2 trim carry", "S3 seam reach"];
+        let gates = ["S1 line certification", "S2 trim carry", "S3 seam reach", "S5 trim image"];
         for ((gate, count), expected) in gates.into_iter().zip(counts).zip(reached) {
             if mode == Shortcuts::EXACT {
                 assert_eq!(count, 0, "{part}: Exact must never skip {gate}");
@@ -767,7 +767,7 @@ fn fast_gates_fire_and_exact_never_does() {
                 // Exact's shell matched the pre-patch digest once (the F1 report); a pinned digest
                 // would break with any upstream change to the shell, and zero hits prove Exact.
                 let _shell = ops::shell(&mut k, &rounded, 2.0, &open)?;
-                check_gates(&k, mode, "rounded-box shell", [true, true, false]);
+                check_gates(&k, mode, "rounded-box shell", [true, true, false, false]);
 
                 let mut k = new_kernel();
                 set_shortcuts(&mut k, mode);
@@ -775,7 +775,23 @@ fn fast_gates_fire_and_exact_never_does() {
                 let block = ops::make_box(&mut k, [4.0, 2.0, 4.0])?;
                 let cutter = ops::make_cylinder(&mut k, 1.0, 4.0)?;
                 ops::boolean(&mut k, ops::BoolMode::Difference, block, cutter)?;
-                check_gates(&k, mode, "cylinder seam cut", [true, true, true]);
+                check_gates(&k, mode, "cylinder seam cut", [true, true, true, false]);
+
+                // Shell the whole closed loft inward to build the plan's thickened loft on the model path.
+                // Shifting one triangle tip gives the loft twisted walls whose trims reach S5.
+                let mut k = new_kernel();
+                set_shortcuts(&mut k, mode);
+                let sections = [(0.0, 0.0), (3.0, 0.5)].map(|(y, tip)| (
+                    Sketch::new(vec![Shape::Polygon {
+                        points: vec![[-2.0, -1.0], [2.0, -1.0], [tip, 2.0]], fillet: 0.0,
+                    }]),
+                    makepad_csg_brep_model::profile::Frame {
+                        origin: [0.0, y, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0],
+                    },
+                ));
+                let loft = ops::loft(&mut k, &sections, 1)?;
+                ops::shell(&mut k, &loft, 0.2, &[])?;
+                check_gates(&k, mode, "closed triangular loft shell", [true, true, true, true]);
             }
             Ok::<(), BrepError>(())
         })

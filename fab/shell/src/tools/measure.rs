@@ -217,7 +217,7 @@ pub fn select(state: &mut AppState, index: usize) -> bool {
 }
 
 /// Install the worker's derived view without letting an erased index select its neighbour.
-pub fn install(state: &mut AppState, mut measurements: Vec<Measurement>) {
+pub fn install(state: &mut AppState, mut measurements: Vec<Measurement>, structure: u64) {
     session::with(|s| s.measure_drag = None);
     if measurements.len() < state.measurements.len()
         || state.selected_measure.is_some_and(|i| i >= measurements.len()) {
@@ -225,6 +225,7 @@ pub fn install(state: &mut AppState, mut measurements: Vec<Measurement>) {
     }
     for m in &mut measurements { m.label = measurement_label(m, &state.units); }
     state.measurements = measurements;
+    state.measures_structure = structure;
 }
 
 /// The feature's dimension line (the circle and face witness line are drawn separately).
@@ -420,7 +421,7 @@ mod tests {
         state.set_scene(std::sync::Arc::new(small_box_scene()));
         let id = state.scene.elements[0].id;
         let m = commit(MeasureKind::Distance, vec![vec3(0.0, 0.0, 0.0), vec3(0.04, 0.0, 0.0)], &state.units).unwrap();
-        install(&mut state, vec![m.clone()]);
+        install(&mut state, vec![m.clone()], 1);
         for action in [ShellAction::SelectOnly(id), ShellAction::SelectToggle(id), ShellAction::SelectAdd(id), ShellAction::SelectSet(vec![id])] {
             assert!(select(&mut state, 0));
             assert!(state.scene_state.selection.is_empty());
@@ -437,9 +438,9 @@ mod tests {
         state.apply_core(&ShellAction::ClearSelection);
         assert_eq!(state.selected_measure, None);
         select(&mut state, 0);
-        install(&mut state, Vec::new());
+        install(&mut state, Vec::new(), 2);
         assert_eq!(state.selected_measure, None);
-        install(&mut state, vec![m]);
+        install(&mut state, vec![m], 3);
         select(&mut state, 0);
         state.set_scene(state.scene.clone());
         assert_eq!(state.selected_measure, None);

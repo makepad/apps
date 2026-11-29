@@ -7,6 +7,8 @@ use super::stepper::{self, RowPart};
 use super::trays::DrawFabChip;
 use crate::api::{AppState, MechLight, ShellAction};
 use fab_printability::{OverhangLine, Unheld};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use makepad_widgets_core::*;
 use makepad_widgets_core::tip::{TipAction, TipPlace, TipRequest};
 
@@ -65,6 +67,8 @@ pub struct FabSupportList {
     draw_next: DrawSvg,
     #[rust]
     area: Area,
+    #[rust]
+    published: Option<u64>,
     /// Each drawn row.
     #[rust]
     lines: Vec<ListLine>,
@@ -77,6 +81,7 @@ pub struct FabSupportList {
 /// A row as drawn: its hit box, its step buttons (a cluster's), what a press does, its tip and
 /// its name.
 struct ListLine {
+    target: SupportTarget,
     rect: Rect,
     steps: Option<(Rect, Rect)>,
     action: RowAction,
@@ -130,7 +135,31 @@ pub fn picked_line<'a>(state: &'a PrintState, picked: &Picked) -> Option<&'a Ove
     }
 }
 
+#[derive(Hash)]
+enum SupportTarget {
+    Patch(usize),
+    Cluster(u64),
+    KeptOut(String, Option<std::mem::Discriminant<Unheld>>, usize),
+    Removal(String),
+    NotChecked,
+    Green,
+    More,
+}
+
+fn support_hash(value: impl Hash) -> u64 {
+    let mut hash = DefaultHasher::new();
+    value.hash(&mut hash);
+    hash.finish()
+}
+
+impl SupportTarget {
+    fn key(&self, part: RowPart) -> u64 {
+        support_hash((self, part as u8))
+    }
+}
+
 struct Row {
+    target: SupportTarget,
     name: String,
     right: String,
     tip: String,
@@ -257,9 +286,23 @@ fn entries(state: &PrintState) -> Vec<Entry> {
             None => "OVERHANGS · no supports planned".into(),
         };
         entries.push(Entry::Head(head));
+        let mut occurrences = HashMap::new();
         for (i, line) in list.lines.iter().enumerate() {
+            let target = if let Some(id) = line.id {
+                SupportTarget::Patch(id)
+            } else if !line.members.is_empty() {
+                let mut ids: Vec<_> = line.members.iter().filter_map(|m| m.id).collect();
+                ids.sort_unstable();
+                SupportTarget::Cluster(support_hash(ids))
+            } else {
+                let reason = line.unheld.as_ref().map(std::mem::discriminant);
+                let count = occurrences.entry((line.part.as_str(), reason)).or_insert(0);
+                let target = SupportTarget::KeptOut(line.part.clone(), reason, *count);
+                *count += 1;
+                target
+            };
             entries.push(Entry::Row(Row {
-                name: line_name(line), right: line_right(line), tip: line_tip(line), colour: line_colour(line),
+                target, name: line_name(line), right: line_right(line), tip: line_tip(line), colour: line_colour(line),
                 dim: false, action: RowAction::Frame(i), members: line.members.len(),
                 short: (line.members.len() > 1).then(|| line.part.clone()),
             }));
@@ -270,7 +313,7 @@ fn entries(state: &PrintState) -> Vec<Entry> {
             None => {
                 entries.push(Entry::Head("SUPPORT REMOVAL".into()));
                 entries.push(Entry::Row(Row {
-                    name: "Not checked".into(), right: "Check".into(),
+                    target: SupportTarget::NotChecked, name: "Not checked".into(), right: "Check".into(),
                     tip: "Mechanics, Supports, cuts each support piece free and checks it has a way out and room for a tool. Click to open it.".into(),
                     colour: light_colour(MechLight::Waiting), dim: false, action: RowAction::Check, members: 0, short: None,
                 }));
@@ -287,7 +330,7 @@ fn entries(state: &PrintState) -> Vec<Entry> {
                         }
                         shown += 1;
                         entries.push(Entry::Row(Row {
-                            name: piece.label.clone(), right: String::new(),
+                            target: SupportTarget::Removal(piece.name.clone()), name: piece.label.clone(), right: String::new(),
                             tip: format!("{}: {}. Click to see it in Mechanics.", piece.label, piece.words),
                             colour: light_colour(light), dim: false, action: RowAction::Check, members: 0, short: None,
                         }));
@@ -296,14 +339,14 @@ fn entries(state: &PrintState) -> Vec<Entry> {
                 let green = pieces.iter().filter(|p| p.light == MechLight::Green).count();
                 if green > 0 {
                     entries.push(Entry::Row(Row {
-                        name: format!("{green} come out"), right: String::new(),
+                        target: SupportTarget::Green, name: format!("{green} come out"), right: String::new(),
                         tip: format!("{green} come out. Click to see them in Mechanics."),
                         colour: light_colour(MechLight::Green), dim: false, action: RowAction::Check, members: 0, short: None,
                     }));
                 }
                 if more > 0 {
                     entries.push(Entry::Row(Row {
-                        name: format!("{more} more"), right: String::new(),
+                        target: SupportTarget::More, name: format!("{more} more"), right: String::new(),
                         tip: format!("{more} more pieces. Click to see them in Mechanics."),
                         colour: [0.0; 4], dim: true, action: RowAction::Check, members: 0, short: None,
                     }));
@@ -322,20 +365,28 @@ impl FabSupportList {
         Some((n, stepper::part_at(self.lines[n].steps, abs)))
     }
 
-    fn press(&mut self, cx: &mut Cx, scope: &mut Scope, n: usize, part: RowPart) {
-        // the arrow keys step on from here
-        cx.set_key_focus(self.area);
-        let Some(action) = self.lines.get(n).map(|l| l.action) else { return };
+    fn press(&self, cx: &mut Cx, scope: &mut Scope, key: u64) -> bool {
+        let Some(state) = scope.data.get::<AppState>() else { return false };
+        let p = &state.print;
+        if self.published != Some(p.overhang_generation) { return false; }
+        let action = entries(p).into_iter().find_map(|entry| {
+            let Entry::Row(row) = entry else { return None };
+            let parts = [RowPart::Row, RowPart::Prev, RowPart::Next];
+            parts.into_iter().take(if row.members > 1 { 3 } else { 1 })
+                .find(|&part| row.target.key(part) == key).map(|part| (row.action, part))
+        });
+        let Some((action, part)) = action else { return false };
         match action {
             RowAction::Frame(line) => {
-                let Some(state) = scope.data.get::<AppState>() else { return };
-                let Some(picked) = overhang_pressed(&state.print, state.print.picked_overhang, line, part) else { return };
-                let Some(shown) = picked_line(&state.print, &picked) else { return };
+                let Some(picked) = overhang_pressed(p, p.picked_overhang, line, part) else { return false };
+                let Some(shown) = picked_line(p, &picked) else { return false };
                 cx.action(ShellAction::FrameBox(line_box(shown)));
                 cx.action(PrintAction::PickOverhang(picked));
             }
             RowAction::Check => cx.action(PrintAction::OpenSupportCheck),
         }
+        cx.set_key_focus(self.area);
+        true
     }
 
     fn hover_tip(&self, cx: &mut Cx, now: Option<(usize, RowPart)>) {
@@ -365,12 +416,11 @@ impl Widget for FabSupportList {
     }
 
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (n, l) in self.lines.iter().enumerate() {
-            let key = n as u64 * 3;
-            let mut parts = vec![(key + 1, l.rect, l.name.clone())];
+        for l in &self.lines {
+            let mut parts = vec![(l.target.key(RowPart::Row), l.rect, l.name.clone())];
             if let Some((prev, next)) = l.steps {
-                parts.push((key + 2, prev, format!("Previous patch of {}", l.name)));
-                parts.push((key + 3, next, format!("Next patch of {}", l.name)));
+                parts.push((l.target.key(RowPart::Prev), prev, format!("Previous patch of {}", l.name)));
+                parts.push((l.target.key(RowPart::Next), next, format!("Next patch of {}", l.name)));
             }
             for (key, rect, label) in parts {
                 let mut node = a11y_tree::Node {
@@ -387,17 +437,12 @@ impl Widget for FabSupportList {
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
-        if request.action != Actions::PRESS {
-            return ActionResult::Unhandled;
-        }
         let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        let Some(key) = key.checked_sub(1) else { return ActionResult::Unsupported };
-        let (n, part) = (key as usize / 3, [RowPart::Row, RowPart::Prev, RowPart::Next][key as usize % 3]);
-        if n >= self.lines.len() {
-            return ActionResult::Unsupported;
+        match request.action {
+            Actions::SELECT | Actions::TOGGLE => ActionResult::Unsupported,
+            Actions::PRESS => if self.press(cx, scope, key) { ActionResult::Handled } else { ActionResult::Unsupported },
+            _ => ActionResult::Unhandled,
         }
-        self.press(cx, scope, n, part);
-        ActionResult::Handled
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -405,7 +450,7 @@ impl Widget for FabSupportList {
             Hit::FingerDown(_) => cx.set_key_focus(self.area),
             Hit::FingerUp(fe) if !fe.cancelled => {
                 if let Some((n, part)) = self.line_at(fe.abs) {
-                    self.press(cx, scope, n, part);
+                    self.press(cx, scope, self.lines[n].target.key(part));
                 }
             }
             Hit::KeyDown(ke) => {
@@ -413,7 +458,7 @@ impl Widget for FabSupportList {
                 let picked = scope.data.get::<AppState>().and_then(|s| s.print.picked_overhang);
                 let line = picked.and_then(|p| self.lines.iter().position(|l| l.action == RowAction::Frame(p.line) && l.steps.is_some()));
                 if let (Some(forward), Some(n)) = (stepper::key_step(ke.key_code), line) {
-                    self.press(cx, scope, n, if forward { RowPart::Next } else { RowPart::Prev });
+                    self.press(cx, scope, self.lines[n].target.key(if forward { RowPart::Next } else { RowPart::Prev }));
                 }
             }
             Hit::FingerHoverIn(fh) | Hit::FingerHoverOver(fh) => {
@@ -436,6 +481,14 @@ impl Widget for FabSupportList {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
+        let generation = state.print.overhang_list.as_ref().map(|_| state.print.overhang_generation);
+        if self.published != generation {
+            if self.published.is_some() {
+                cx.a11y.retire_parts(self.uid.0);
+                self.redraw(cx);
+            }
+            self.published = generation;
+        }
         let entries = entries(&state.print);
         let rect = cx.walk_turtle(Walk { height: Size::Fixed(entries.len() as f64 * ROW_H), ..walk });
         self.lines.clear();
@@ -520,7 +573,7 @@ impl Widget for FabSupportList {
                         Some(member) => line_tip(member),
                         None => row.tip,
                     };
-                    self.lines.push(ListLine { rect: line, steps, action: row.action, tip, name: row.name });
+                    self.lines.push(ListLine { target: row.target, rect: line, steps, action: row.action, tip, name: row.name });
                 }
             }
             y += ROW_H;
@@ -540,6 +593,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn support_ids_frame_their_own_line_until_the_list_is_replaced() {
+        use crate::ui::shell::tests::PartTest;
+        use a11y_tree::{ActionResult as R, Actions as A};
+
+        let mut test = PartTest::new(|vm| {
+            crate::print::trays::script_mod(vm);
+            super::script_mod(vm);
+            let value = vm.eval(script! {mod.widgets.FabSupportList{}});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let cluster = OverhangLine { id: None, patches: 2, members: vec![patch(2, 1.0), patch(1, 2.0)], ..patch(0, 1.0) };
+        let kept = |z| OverhangLine { id: None, unheld: Some(Unheld::Footprint), ..patch(0, z) };
+        let list = fab_printability::OverhangList { patches: 3, left_mm2: Some(1.0),
+            lines: vec![cluster, patch(3, 3.0), kept(4.0), kept(5.0)], ..Default::default() };
+        let piece = |name: &str| crate::api::MechPieceView { name: name.into(), label: name.into(), light: MechLight::Red, ..Default::default() };
+        test.state.borrow_mut().print.set_overhang_list(Some(list.clone()));
+        test.draw();
+        let owner = test.named("Supports").id;
+        let next = test.named("Next patch of Sponge · 2 patches").id;
+        let single = test.named("Sponge p3").id;
+        let unchecked = test.named("Not checked").id;
+        let totals: Vec<_> = test.tree.children(owner).filter(|n| n.name == line_name(&list.lines[2])).map(|n| n.id).collect();
+        assert_eq!(totals.len(), 2, "both kept-out totals with the same name and reason are published");
+        assert_ne!(totals[0], totals[1], "occurrence distinguishes otherwise identical kept-out totals");
+        assert!(!test.tree.children(owner).any(|n| n.name.ends_with("patch of Sponge p3")), "a singleton publishes no arrow");
+        assert_eq!(test.owner_action::<FabSupportList>(owner, A::PRESS), R::Unhandled, "the owner delegates its own node");
+        assert_eq!(test.owner_action::<FabSupportList>(single, A::FOCUS), R::Unhandled, "FOCUS is left to the platform");
+        test.assert_refused(next, A::SELECT, R::Unsupported, "a support button only handles PRESS");
+
+        let frames = |test: &mut PartTest, id, index: usize, member: Option<usize>| {
+            let (result, actions) = test.act(id, A::PRESS);
+            assert_eq!(result, R::Handled, "a current overhang responds to PRESS");
+            let line = &list.lines[index];
+            let shown = member.map_or(line, |m| &line.members[m]);
+            assert!(matches!(actions.as_slice(), [frame, pick]
+                if matches!(frame.downcast_ref(), Some(ShellAction::FrameBox(b)) if *b == line_box(shown))
+                && matches!(pick.downcast_ref(), Some(PrintAction::PickOverhang(p)) if p.line == index && p.member == member)),
+                "the wire id frames and picks line {index}, member {member:?}");
+        };
+        test.state.borrow_mut().print.support_pieces = Some(vec![piece("first"), piece("second")]);
+        test.assert_refused(unchecked, A::PRESS, R::Unsupported, "an arriving check removes the Not checked command before draw");
+        frames(&mut test, next, 0, Some(0));
+        frames(&mut test, single, 1, None);
+        test.draw();
+        let first = test.named("first").id;
+        let second = test.named("second").id;
+        test.state.borrow_mut().print.support_pieces = Some(vec![piece("second")]);
+        test.assert_refused(first, A::PRESS, R::Unsupported, "a missing removal piece cannot open another check row");
+        let (result, actions) = test.act(second, A::PRESS);
+        assert_eq!(result, R::Handled, "a surviving removal piece handles PRESS");
+        assert!(matches!(actions.as_slice(), [a] if matches!(a.downcast_ref(), Some(PrintAction::OpenSupportCheck))), "the piece opens the support check");
+        test.draw();
+        assert_eq!([test.named("Next patch of Sponge · 2 patches").id, test.named("Sponge p3").id, test.named("second").id],
+            [next, single, second], "surviving rows keep their wire ids as removal rows move");
+        for (i, &id) in totals.iter().enumerate() { frames(&mut test, id, i + 2, None); }
+        frames(&mut test, next, 0, Some(0));
+        frames(&mut test, single, 1, None);
+
+        let old: Vec<_> = test.tree.children(owner).map(|n| n.id).collect();
+        test.state.borrow_mut().print.set_overhang_list(None);
+        test.assert_refused(next, A::PRESS, R::Unsupported, "clearing the installed list refuses the still-drawn cluster");
+        let mut replacement = list.clone();
+        replacement.lines.swap(0, 1);
+        test.state.borrow_mut().print.set_overhang_list(Some(replacement));
+        assert_eq!(test.owner_action::<FabSupportList>(single, A::FOCUS), R::Unhandled, "verb order survives a new installation");
+        for &id in &old { test.assert_refused(id, A::PRESS, R::Unsupported, "installing reused patch numbers must emit neither frame nor pick"); }
+        test.draw();
+        for id in old { test.assert_refused(id, A::PRESS, R::NoSuchNode, "a new installed list retires every old part"); }
+        assert_ne!(test.named("Sponge p3").id, single, "a reused patch number gets a new wire id");
+    }
+
     /// A cluster's row steps through each of its patches and wraps round, each shown at the layer
     /// it starts on; its row shows what it shows, another line starts from none.
     #[test]
@@ -548,7 +673,7 @@ mod tests {
         let cluster = OverhangLine { id: None, patches: 3, min: [1.0, 0.0, 0.2], max: [5.0, 2.0, 1.0], members, ..patch(0, 0.2) };
         let mut state = PrintState::default();
         state.set_preview(crate::print::follow::tests::preview_of(8));
-        state.overhang_list = Some(fab_printability::OverhangList { patches: 4, area_mm2: 40.0, left_mm2: None, lines: vec![cluster, patch(4, 1.0)] });
+        state.set_overhang_list(Some(fab_printability::OverhangList { patches: 4, area_mm2: 40.0, left_mm2: None, lines: vec![cluster, patch(4, 1.0)] }));
         let shows = |p: Option<Picked>| p.and_then(|p| p.member);
         let first = overhang_pressed(&state, None, 0, RowPart::Row);
         assert_eq!(shows(first), None, "the row alone frames the whole cluster");
@@ -575,7 +700,9 @@ mod tests {
         assert_eq!(state.play.layer_hi, 2);
         assert_eq!((state.picked_overhang, state.picked_issue), (first, None));
         // a new list with another line in its place is not the one picked
-        state.overhang_list.as_mut().unwrap().lines[0].min[0] = 9.0;
+        let mut next = state.overhang_list.clone().unwrap();
+        next.lines[0].min[0] = 9.0;
+        state.set_overhang_list(Some(next));
         assert_eq!(shows(overhang_pressed(&state, at, 0, RowPart::Next)), Some(0));
         assert!(!crate::print::apply(&mut state, &PrintAction::PickOverhang(at.unwrap())), "nothing to show");
     }
@@ -591,7 +718,7 @@ mod tests {
         let footprint = OverhangLine { id: None, patches: 9, area_mm2: 1000.0, left_mm2: Some(1000.0), unheld: Some(Unheld::Footprint), ..held.clone() };
         let no_trees = OverhangLine { area_mm2: 12.0, left_mm2: Some(12.0), unheld: Some(Unheld::NoTrees), ..footprint.clone() };
         let mut state = PrintState::default();
-        state.overhang_list = Some(fab_printability::OverhangList { patches: 11, area_mm2: 80.0, left_mm2: Some(8.0), lines: vec![held, footprint.clone(), no_trees] });
+        state.set_overhang_list(Some(fab_printability::OverhangList { patches: 11, area_mm2: 80.0, left_mm2: Some(8.0), lines: vec![held, footprint.clone(), no_trees] }));
         let shown = entries(&state);
         let Entry::Head(head) = &shown[0] else { panic!("the header first") };
         assert_eq!(head, "OVERHANGS · 90% held", "held of what the supports are asked to hold");
@@ -600,7 +727,7 @@ mod tests {
         assert_eq!((rows[2].name.as_str(), rows[2].right.as_str(), rows[2].colour), ("Lattice cube · inside a no-trees box, unsupported by your setting", "12 mm²", UNASKED));
         assert!(rows[1].tip.contains("nothing holds this, by your setting") && rows[2].tip.contains("No trees here"), "{} / {}", rows[1].tip, rows[2].tip);
         // All of it the part's own choice: no share held to tell.
-        state.overhang_list = Some(fab_printability::OverhangList { patches: 9, area_mm2: 0.0, left_mm2: Some(0.0), lines: vec![footprint] });
+        state.set_overhang_list(Some(fab_printability::OverhangList { patches: 9, area_mm2: 0.0, left_mm2: Some(0.0), lines: vec![footprint] }));
         let Entry::Head(head) = &entries(&state)[0] else { panic!("the header first") };
         assert_eq!(head, "OVERHANGS · all kept out by your settings");
     }

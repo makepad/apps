@@ -294,7 +294,7 @@ pub struct PreviewDone {
 
 /// A plate the view swaps in: the evaluation, its scene, issue markers, parameter views, and
 /// the program with its parameter model (tool ghosts build from them off this thread).
-pub type PlateUpdate = (Arc<Evaluated>, Arc<Scene>, RetainedInstances, Vec<Arc<PartParamsView>>, Program, Vec<fab::api::Measurement>, Vec<fab::api::TestPrintView>);
+pub type PlateUpdate = (Arc<Evaluated>, Arc<Scene>, RetainedInstances, Vec<Arc<PartParamsView>>, Program, Vec<fab::api::Measurement>, Vec<fab::api::TestPrintView>, u64);
 
 /// A program and its parameter model.
 pub type Program = Option<(Arc<fab_model::program::Compiled>, Arc<Vec<fab_model::params::PartParams>>)>;
@@ -849,7 +849,7 @@ fn plate_update(session: &mut Session, ev: Arc<Evaluated>, scene: Arc<Scene>) ->
     };
     let measurements = project_measurements(session);
     let test_prints = project_test_prints(session, &ev);
-    (ev, scene, markers, params, program, measurements, test_prints)
+    (ev, scene, markers, params, program, measurements, test_prints, session.model.measures_structure())
 }
 
 /// The project's test prints where they stand on the plate `ev`, as the views show them.
@@ -2974,7 +2974,7 @@ impl HostState {
                     let params = crate::param_view::views(&model, &ev);
                     stages[3] = ms(t);
                     let test_prints = project_test_prints(&session, &ev);
-                    (ev, scene, markers, params, Some((c, model)), project_measurements(&session), test_prints)
+                    (ev, scene, markers, params, Some((c, model)), project_measurements(&session), test_prints, session.model.measures_structure())
                 });
                 if logged {
                     let eval = result.as_ref().map(|r| r.0.millis).unwrap_or(0.0);

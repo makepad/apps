@@ -3606,25 +3606,54 @@ fn saved_measures_add_set_remove_round_trip_and_undo_without_geometry_changes() 
     let (_, before) = m.evaluate(&mut e, None).unwrap();
     let changes = project::changes("measure(points: [[1cm 20mm 0mm] [30mm 40mm 5mm]], name: \"Gap A\")").unwrap();
     let initial = m.state().clone();
+    let mut seen = std::collections::HashSet::from([m.measures_structure()]);
+    assert_ne!(m.measures_structure(), 0, "an open model has its own nonzero measurement token");
     let (_, _, measured) = apply(&mut m, &mut e, "add-ruler", changes);
     assert_eq!(measured.content, before.content);
     assert_eq!(part_size(&measured, "t/bracket"), part_size(&before, "t/bracket"));
     assert_eq!(m.project().measures[0], project::Measure { name: Some("Gap A".into()), kind: "distance".into(), points: vec![[10.0, 20.0, 0.0], [30.0, 40.0, 5.0]] });
     let added = m.state().clone();
+    let add_token = m.measures_structure();
+    assert!(seen.insert(add_token), "adding a ruler issues a fresh token");
     apply(&mut m, &mut e, "edit-ruler", vec![Change::MeasureSet { index: 0, points: Some(vec![[0.0; 3], [40.0, 0.0, 0.0]]), name: Some(None) }]);
     assert_eq!(m.project().measures[0].name, None);
     assert_eq!(project::parse(&m.project_text()).unwrap(), *m.project());
+    assert_eq!(m.measures_structure(), add_token, "changing a ruler's name and points keeps its token");
+    let load = || FabModel::load("loaded", &m.project_text(), m.state().scripts.clone()).unwrap();
+    for copy in [load(), load()] {
+        assert!(seen.insert(copy.measures_structure()), "loading identical project text gives each model a fresh token");
+        assert_eq!(copy.head().content, m.head().content, "the runtime token stays out of the content hash");
+    }
     let edited = m.state().clone();
     apply(&mut m, &mut e, "remove-ruler", vec![Change::MeasureRemove { index: 0 }]);
     assert_eq!(m.state(), &initial);
-    for expected in [&edited, &added, &initial] {
+    assert!(seen.insert(m.measures_structure()), "removing a ruler issues a fresh token");
+    for (expected, structural) in [(&edited, true), (&added, false), (&initial, true)] {
+        let previous = m.measures_structure();
         m.history(&mut e, m.head(), HistoryAction::Undo, None).unwrap();
-        assert_eq!(m.state(), expected);
+        assert_eq!(m.state(), expected, "undo restores the previous project");
+        if structural {
+            assert!(seen.insert(m.measures_structure()), "undoing an add or removal issues a fresh token");
+        } else {
+            assert_eq!(m.measures_structure(), previous, "undoing MeasureSet keeps the token");
+        }
     }
+    let before_failure = m.measures_structure();
     let head = m.head();
     assert!(m.apply(&mut e, "bad-index", head, &[Change::MeasureRemove { index: 0 }], None).is_err());
     assert!(m.apply(&mut e, "bad-point", head, &[Change::MeasureAdd { measure: project::Measure { name: None, kind: "distance".into(), points: vec![[f64::NAN, 0.0, 0.0]] } }], None).is_err());
-    assert_eq!(m.head(), head);
+    assert_eq!(m.head(), head, "a rejected batch preserves the head");
+    assert_eq!(m.measures_structure(), before_failure, "a rejected structural edit preserves the token");
+    for (expected, structural) in [(&added, true), (&edited, false), (&initial, true)] {
+        let previous = m.measures_structure();
+        m.history(&mut e, m.head(), HistoryAction::Redo, None).unwrap();
+        assert_eq!(m.state(), expected, "redo restores the committed project");
+        if structural {
+            assert!(seen.insert(m.measures_structure()), "redoing an add or removal issues a fresh token");
+        } else {
+            assert_eq!(m.measures_structure(), previous, "redoing MeasureSet keeps the token");
+        }
+    }
 }
 
 #[test]

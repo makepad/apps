@@ -3051,6 +3051,18 @@ pub(crate) mod tests {
             self.tree.nodes.values().find(|node| node.name == name).unwrap_or_else(|| panic!("missing published part {name}"))
         }
 
+        /// The owner's answer before the platform applies fallback (particularly for FOCUS).
+        pub fn owner_action<W: Widget + 'static>(&mut self, node: a11y_tree::NodeId, action: a11y_tree::Actions) -> a11y_tree::ActionResult {
+            let req = a11y_tree::ActionRequest { req: 1, node, action, arg: a11y_tree::ActionArg::None };
+            self.root.borrow_mut::<W>().unwrap().handle_action(&mut self.cx, &req, &mut Scope::with_data(&mut *self.state.borrow_mut()))
+        }
+
+        pub fn assert_refused(&mut self, node: a11y_tree::NodeId, action: a11y_tree::Actions, expected: a11y_tree::ActionResult, why: &str) {
+            let (result, emitted) = self.act(node, action);
+            assert_eq!(result, expected, "{why}: {action:?} on {node:?}");
+            assert!(emitted.is_empty(), "{why}: a refused action emits nothing");
+        }
+
         pub fn act(&mut self, node: a11y_tree::NodeId, action: a11y_tree::Actions) -> (a11y_tree::ActionResult, ActionsBuf) {
             use a11y_tree::{ActionArg, ActionRequest, ActionResult};
             self.cx.global::<ActionsBuf>().clear();

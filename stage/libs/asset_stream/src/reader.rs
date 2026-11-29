@@ -58,6 +58,7 @@ pub use upload::{
 };
 use upload::{nv12_bytes, DecodeCredit, GroupHold};
 
+use crate::fragmented::FragmentedFile;
 use crate::identity::{ConsumerLoad, MediaIdentity, PublicationSeq, ReadTag};
 use crate::index::{FileName, IndexStore, PageRef, SegmentEntry, SegmentKind, VideoSegmentRef};
 use crate::limits::*;
@@ -65,7 +66,8 @@ use crate::payload::{BufOrigin, PAGE_BYTES};
 use crate::sidecar::{SidecarFile, SIDECAR_READ_FRAMES};
 use crate::timeline::{AudioCaps, Container, GapReason, Origin, SampleRange, TimeBase, TimelineSnapshot, TimelineState, VideoCaps};
 use makepad_asset_data::MediaType;
-use makepad_platform::video_file::{DecodedAudioChunk, VideoColor, VideoFileDecoder};
+use makepad_mp4_index::SampleAt;
+use makepad_platform::video_file::{DecodedAudioChunk, StreamVideoCodec, VideoColor, VideoFileDecoder, VideoStreamDecoder};
 use makepad_stage_audio_media::decode::DecoderInput;
 use makepad_stage_audio_media::dsp_math::stereo_pair;
 use std::collections::VecDeque;
@@ -165,7 +167,7 @@ pub enum ReadSource {
     /// A finished container; the worker probes it and answers `Opened` with
     /// its fixed-frontier snapshot. `media` must be `Completed`.
     CompletedFile { media: MediaIdentity, path: PathBuf, container: Container },
-    /// A published, indexed timeline snapshot (growing or final).
+    /// A published recording snapshot (growing or final).
     Timeline(Arc<TimelineSnapshot>),
 }
 
@@ -368,6 +370,7 @@ struct Consumer {
 enum AudioCursor {
     File(FileAudio),
     Sidecar(Option<(FileName, SidecarFile)>),
+    Fragmented(Option<FragmentedFile>),
 }
 
 struct FileAudio {
@@ -382,6 +385,15 @@ struct FileAudio {
 enum VideoCursor {
     File(FileVideo),
     Segments(SegmentVideo),
+    Fragmented(FragmentedVideo),
+}
+
+#[derive(Default)]
+struct FragmentedVideo {
+    file: Option<FragmentedFile>,
+    decoder: Option<VideoStreamDecoder>,
+    held: [Option<(u64, Arc<VideoFramePayload>)>; 2],
+    credits: Option<FrameGroup>,
 }
 
 struct FileVideo {
@@ -653,16 +665,19 @@ impl Worker {
             OpenSource::Described(_) => return Err(ReaderError::Unsupported("only a strict audio load opens a described file")),
             OpenSource::Read(ReadSource::Timeline(snapshot)) => {
                 snapshot.validate().map_err(|error| ReaderError::Snapshot(format!("{error:?}")))?;
-                match &snapshot.origin {
-                    Origin::Indexed { root: Some(root), .. } => root.validate().map_err(index_error)?,
-                    Origin::Indexed { root: None, .. } => {}
+                let (audio, video) = match &snapshot.origin {
+                    Origin::Indexed { root, .. } => {
+                        if let Some(root) = root { root.validate().map_err(index_error)?; }
+                        (AudioCursor::Sidecar(None), VideoCursor::Segments(SegmentVideo::default()))
+                    }
+                    Origin::Fragmented { .. } => (AudioCursor::Fragmented(None), VideoCursor::Fragmented(FragmentedVideo::default())),
                     Origin::SingleFile { .. } => return Err(ReaderError::Unsupported("single-file snapshots are opened as CompletedFile")),
-                }
+                };
                 Consumer {
                     load,
                     serial,
-                    audio: snapshot.audio.filter(|_| matches!(purpose, Purpose::Combined | Purpose::Audio)).map(|_| AudioCursor::Sidecar(None)),
-                    video: snapshot.video.filter(|_| purpose != Purpose::Audio).map(|_| VideoCursor::Segments(SegmentVideo::default())),
+                    audio: snapshot.audio.filter(|_| matches!(purpose, Purpose::Combined | Purpose::Audio)).map(|_| audio),
+                    video: snapshot.video.filter(|_| purpose != Purpose::Audio).map(|_| video),
                     frames: None,
                     snapshot,
                     group: None,
@@ -692,10 +707,9 @@ impl Worker {
         let index = self.consumer_index(&load).ok_or(ReaderError::UnknownLoad)?;
         let consumer = &mut self.consumers[index];
         consumer.snapshot.check_successor(&snapshot).map_err(|error| ReaderError::Snapshot(format!("{error:?}")))?;
-        let (Origin::Indexed { store, root: old }, Origin::Indexed { root: new, .. }) = (&consumer.snapshot.origin, &snapshot.origin) else {
-            return Err(ReaderError::Unsupported("only indexed timelines grow"));
-        };
-        IndexStore::existing(store.clone()).verify_extends(old.as_ref(), new.as_ref()).map_err(index_error)?;
+        if let (Origin::Indexed { store, root: old }, Origin::Indexed { root: new, .. }) = (&consumer.snapshot.origin, &snapshot.origin) {
+            IndexStore::existing(store.clone()).verify_extends(old.as_ref(), new.as_ref()).map_err(index_error)?;
+        }
         let publication = snapshot.publication;
         consumer.snapshot = snapshot;
         Ok(publication)
@@ -732,6 +746,9 @@ impl Worker {
                 flow = match consumer.audio.as_mut() {
                     None => Err(ReaderError::Unsupported("no audio stream")),
                     Some(AudioCursor::File(file)) => read_file_audio(file, rate, inside, &mut out, &mut self.scratch, &stale),
+                    Some(AudioCursor::Fragmented(open)) => {
+                        read_fragmented_audio(open, &consumer.snapshot.origin, inside, &mut out, &mut self.scratch, &stale)
+                    }
                     Some(AudioCursor::Sidecar(open)) => match &consumer.snapshot.origin {
                         Origin::Indexed { store, root: Some(root) } => {
                             read_sidecars(&IndexStore::existing(store.clone()), root, open, rate, inside, &mut out, &stale)
@@ -795,6 +812,7 @@ impl Worker {
                 file.kept.budget = keep;
                 frames_around(file, caps, origin, target, &stale, &|pts| to_ticks(time_base, pts))?
             }
+            Some(VideoCursor::Fragmented(video)) => video.frames_at(&consumer.snapshot, caps, origin, at, pair, &stale)?,
             Some(VideoCursor::Segments(segments)) => {
                 let Origin::Indexed { store, root: Some(root) } = &consumer.snapshot.origin else {
                     self.emit(ReaderResult::NoFrame { tag, at });
@@ -857,6 +875,7 @@ impl Worker {
                 }
                 _ => return Ok(None),
             },
+            Some(VideoCursor::Fragmented(video)) => video.frames_at(&consumer.snapshot, caps, origin, at, false, &stale),
         };
         let frame = match around {
             Err(error) => return Err(error),
@@ -899,6 +918,7 @@ fn admit_frames(consumer: &mut Consumer, hold: &GroupHold) -> Result<(), ReaderE
     match consumer.video.as_mut() {
         Some(VideoCursor::File(file)) => file.credits = Some(group.clone()),
         Some(VideoCursor::Segments(segments)) => segments.credits = Some(group.clone()),
+        Some(VideoCursor::Fragmented(video)) => video.credits = Some(group.clone()),
         None => return Err(ReaderError::Unsupported("no video stream")),
     }
     group.set_opened(caps.width, caps.height);
@@ -1295,6 +1315,47 @@ fn read_file_audio(
     Ok(Flow::Continue)
 }
 
+fn current_fragmented_file<'a>(open: &'a mut Option<FragmentedFile>, origin: &Origin) -> Result<&'a mut FragmentedFile, ReaderError> {
+    let Origin::Fragmented { path, bytes } = origin else {
+        return Err(ReaderError::Unsupported("fragmented cursor needs a fragmented origin"));
+    };
+    match open {
+        Some(file) => {
+            file.grow(*bytes)?;
+            Ok(file)
+        }
+        None => Ok(open.insert(FragmentedFile::open(path, *bytes)?)),
+    }
+}
+
+fn read_fragmented_audio(
+    open: &mut Option<FragmentedFile>,
+    origin: &Origin,
+    range: SampleRange,
+    out: &mut Emitter,
+    scratch: &mut Vec<[i16; 2]>,
+    stale: &dyn Fn() -> bool,
+) -> Result<Flow, ReaderError> {
+    let file = current_fragmented_file(open, origin)?;
+    if file.pcm_rate().is_some_and(|rate| rate != out.rate) {
+        return Err(ReaderError::FormatChanged);
+    }
+    let mut pos = range.start;
+    while pos < range.end {
+        if stale() { return Ok(Flow::Stale); }
+        let count = file.read_pcm(pos, (range.end - pos).min(MAX_PAGE_FRAMES as u64) as usize, scratch)?;
+        if count == 0 {
+            let end = file.next_pcm_start(pos).unwrap_or(range.end).min(range.end);
+            if !out.gap(SampleRange { start: pos, end }, GapReason::Source) { return Ok(Flow::Stopped); }
+            pos = end;
+        } else {
+            if out.push(pos, scratch) < count { return Ok(Flow::Stopped); }
+            pos += count as u64;
+        }
+    }
+    Ok(Flow::Continue)
+}
+
 /// Exact frames `range` of an indexed timeline, segment by segment through
 /// the bounded index, reading the verified PCM sidecars directly.
 fn read_sidecars(
@@ -1355,6 +1416,72 @@ fn read_sidecars(
 enum Around {
     Pair(Option<Arc<VideoFramePayload>>, Option<Arc<VideoFramePayload>>),
     Stale,
+}
+
+impl FragmentedVideo {
+    fn frames_at(
+        &mut self, snapshot: &TimelineSnapshot, caps: VideoCaps, origin: BufOrigin,
+        at: u64, pair: bool, stale: &dyn Fn() -> bool,
+    ) -> Result<Around, ReaderError> {
+        if stale() { return Ok(Around::Stale); }
+        let file = current_fragmented_file(&mut self.file, &snapshot.origin)?;
+        let Some((before, next)) = file.picture_at(to_hns(snapshot.time_base, at)?) else {
+            return Ok(Around::Pair(None, None));
+        };
+        let after = if let Some(next) = next.filter(|_| pair) {
+            let time = i64::try_from(next.time).map_err(|_| ReaderError::OverLimit("picture timestamp"))?;
+            let tick = to_ticks(snapshot.time_base, time)? as u64; // Both time and time base are nonnegative.
+            snapshot.committed().contains(tick).then_some(next)
+        } else { None };
+        let samples = [Some(before), after];
+        // Move cache hits into their new slots before decoding. A reverse
+        // step reuses the old first frame as the new second one.
+        let mut previous = std::mem::take(&mut self.held);
+        self.held = samples.map(|sample| {
+            let time = sample?.time;
+            previous.iter_mut().find(|slot| slot.as_ref().is_some_and(|(key, _)| *key == time))?.take()
+        });
+        drop(previous);
+        for (slot, sample) in self.held.iter_mut().zip(samples) {
+            if stale() { return Ok(Around::Stale); }
+            if let Some(sample) = sample {
+                if slot.is_none() {
+                    let frame = decode_fragmented_frame(file, &mut self.decoder, &sample, self.credits.as_ref(), snapshot.time_base, caps, origin)?;
+                    *slot = Some((sample.time, frame));
+                }
+            }
+        }
+        let [before, after] = self.held.each_ref().map(|slot| slot.as_ref().map(|(_, frame)| frame.clone()));
+        Ok(Around::Pair(before, after))
+    }
+}
+
+fn decode_fragmented_frame(
+    file: &mut FragmentedFile, decoder: &mut Option<VideoStreamDecoder>, sample: &SampleAt, credits: Option<&FrameGroup>,
+    base: TimeBase, caps: VideoCaps, origin: BufOrigin,
+) -> Result<Arc<VideoFramePayload>, ReaderError> {
+    let credit = match credits {
+        Some(group) => Some(group.try_decode_credit().ok_or(ReaderError::OverLimit("video decode credits"))?),
+        None => None,
+    };
+    let time = i64::try_from(sample.time).map_err(|_| ReaderError::OverLimit("picture timestamp"))?;
+    let au = file.access_unit(sample)?;
+    let decoder = match decoder {
+        Some(decoder) => decoder,
+        None => decoder.insert(VideoStreamDecoder::new(StreamVideoCodec::H264).map_err(codec)?),
+    };
+    let mut frames = decoder.push_packet(au, time).map_err(codec)?;
+    if frames.is_empty() { frames = decoder.flush().map_err(codec)?; }
+    let frame = frames.into_iter().find(|frame| frame.pts_100ns == time).ok_or_else(|| codec("decoder did not return the requested keyframe"))?;
+    if frame.width != caps.width || frame.height != caps.height { return Err(ReaderError::FormatChanged); }
+    validate_nv12(frame.width, frame.height, frame.nv12.len())?;
+    if credit.is_some() && frame.nv12.capacity() > nv12_bytes(caps.width, caps.height) {
+        return Err(ReaderError::OverLimit("decoded frame allocation"));
+    }
+    Ok(Arc::new(VideoFramePayload {
+        at: to_ticks(base, time)?, local_pts_100ns: time, width: frame.width, height: frame.height, nv12: frame.nv12, color: frame.color,
+        origin, _credit: credit,
+    }))
 }
 
 fn decode_frame(
@@ -1728,5 +1855,118 @@ mod kept_frames_tests {
         let kept = walk(0);
         assert!(kept.frames.is_empty());
         assert!(kept.pair(15).is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod fragmented_reader_tests {
+    use super::*;
+    use crate::fragmented::tests::{recording, FRAMES, HEIGHT, STEP, WIDTH};
+    use crate::{ConsumerId, TimelineId};
+    use makepad_asset_data::AssetId;
+    use makepad_platform::video_file::{annex_b, VideoStreamEncoder, VideoStreamEncoderOptions};
+
+    fn receive(reader: &mut AvReader) -> ReaderResult {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(result) = reader.try_recv() { return result; }
+            assert!(start.elapsed() < Duration::from_secs(10), "reader did not answer");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_fragmented_timeline_decodes_through_the_reader() {
+        let options = VideoStreamEncoderOptions { width: WIDTH.into(), height: HEIGHT.into(), keyint: 1, fps: 40, ..Default::default() };
+        let mut encoder = VideoStreamEncoder::new(options).unwrap();
+        let pixels = usize::from(WIDTH) * usize::from(HEIGHT);
+        let mut nv12 = vec![128; pixels * 3 / 2];
+        let mut samples = Vec::new();
+        let mut config = None;
+        for n in 0..12 {
+            nv12[..pixels].fill(32 + 8 * n);
+            let packets = encoder.push_frame_nv12(&nv12, i64::from(n) * STEP as i64).unwrap();
+            assert_eq!(packets.len(), 1);
+            let mut sample = Vec::new();
+            let sets = annex_b::avc_sample_into(&packets[0].data, &mut sample);
+            if config.is_none() { config = Some(annex_b::avc_decoder_config(&sets.sps, &sets.pps).unwrap()); }
+            samples.push(sample);
+        }
+        drop(encoder);
+        let rec = recording(config.unwrap(), &samples);
+        let load = ConsumerLoad { consumer: ConsumerId(1), load: 1 };
+        let media = MediaIdentity::Growing { asset: AssetId::from_bytes([7; 16]), incarnation: 1, timeline: TimelineId(1) };
+        let tag = ReadTag { media, load, seek_serial: 0 };
+        let first = TimelineSnapshot {
+            media, publication: PublicationSeq(1), time_base: TimeBase::sample_rate(48_000), retained_start: 0, committed_end: FRAMES,
+            audio: Some(AudioCaps { sample_rate: 48_000, source_channels: 2 }),
+            video: Some(VideoCaps { width: WIDTH.into(), height: HEIGHT.into(), fps_num: 40, fps_den: 1 }),
+            origin: Origin::Fragmented { path: rec.path.clone(), bytes: rec.ends[0] }, state: TimelineState::Recording,
+        };
+        let cx = makepad_platform::Cx::new(Box::new(|_, _| {}));
+        let mut reader = AvReader::spawn(&cx.thread_spawner(), "fragmented-reader").unwrap();
+        assert!(reader.open(load, ReadSource::Timeline(Arc::new(first.clone()))).is_ok());
+        assert!(matches!(receive(&mut reader), ReaderResult::Opened { .. }));
+
+        assert!(reader.send(ReaderCommand::ReadVideoPair { tag, at: 3600 }).is_ok());
+        assert!(matches!(receive(&mut reader), ReaderResult::VideoPair { before: Some(frame), after: None, .. } if frame.at == 3600));
+        assert!(matches!(receive(&mut reader), ReaderResult::Done { .. }));
+        assert!(reader.send(ReaderCommand::ReadAudio { tag, range: SampleRange { start: 4799, end: 4800 } }).is_ok());
+        assert!(matches!(receive(&mut reader), ReaderResult::Audio(page) if page.frames() == [[4799, -4799]]));
+        assert!(matches!(receive(&mut reader), ReaderResult::Done { .. }));
+
+        let next = TimelineSnapshot {
+            publication: PublicationSeq(2), origin: Origin::Fragmented { path: rec.path.clone(), bytes: rec.ends[1] },
+            committed_end: FRAMES * 2, ..first
+        };
+        assert!(reader.send(ReaderCommand::Advance { load, snapshot: Arc::new(next.clone()) }).is_ok());
+        assert!(matches!(receive(&mut reader), ReaderResult::Advanced { publication: PublicationSeq(2), .. }));
+        assert!(reader.send(ReaderCommand::ReadVideoPair { tag, at: 6000 }).is_ok());
+        match receive(&mut reader) {
+            ReaderResult::VideoPair { before: Some(before), after: Some(after), .. } => {
+                for (frame, n) in [(before, 5), (after, 6)] {
+                    assert_eq!(frame.at, n * 1200);
+                    assert_eq!(frame.local_pts_100ns, n * STEP as i64);
+                    assert!(frame.nv12[0].abs_diff(32 + 8 * n as u8) <= 3, "luma of picture {n}: {}", frame.nv12[0]);
+                }
+            }
+            ReaderResult::Failed { error, .. } => panic!("video pair failed: {error:?}"),
+            _ => panic!("expected pictures 5 and 6"),
+        }
+        assert!(matches!(receive(&mut reader), ReaderResult::Done { .. }));
+
+        assert!(reader.send(ReaderCommand::ReadAudio { tag, range: SampleRange { start: 4000, end: 6000 } }).is_ok());
+        let ReaderResult::Audio(page) = receive(&mut reader) else { panic!("expected PCM across the fragment boundary") };
+        assert_eq!(page.range(), SampleRange { start: 4000, end: 6000 });
+        for (n, frame) in (4000..6000).zip(page.frames()) { assert_eq!(*frame, [n, -n]); }
+        assert!(matches!(receive(&mut reader), ReaderResult::Done { reached: 6000, .. }));
+
+        let wrong = TimelineSnapshot {
+            publication: PublicationSeq(3), origin: Origin::Fragmented { path: rec.path.with_extension("other.mp4"), bytes: rec.ends[2] }, ..next.clone()
+        };
+        assert!(reader.send(ReaderCommand::Advance { load, snapshot: Arc::new(wrong) }).is_ok());
+        assert!(matches!(receive(&mut reader), ReaderResult::Failed { error: ReaderError::Snapshot(_), .. }));
+        assert!(reader.close(load).is_ok());
+        assert!(matches!(receive(&mut reader), ReaderResult::Closed { .. }));
+
+        let load = ConsumerLoad { load: 2, ..load };
+        let group = FrameGroup::new(media, load, WIDTH.into(), HEIGHT.into(), Box::new(())).unwrap();
+        assert!(reader.open_video_admitted(load, ReadSource::Timeline(Arc::new(next)), group.clone()).is_ok());
+        assert!(matches!(receive(&mut reader), ReaderResult::Opened { .. }));
+        let tag = ReadTag { load, ..tag };
+        assert!(reader.read_video_upload(tag, 6000, 1, group.try_ticket().unwrap()).is_ok());
+        match receive(&mut reader) {
+            ReaderResult::VideoUpload { outcome: Ok(Some(frame)), .. } => {
+                assert_eq!(frame.info().at, 6000);
+                assert!(frame.nv12()[0].abs_diff(72) <= 3, "luma of picture 5: {}", frame.nv12()[0]);
+                assert_eq!(group.decodes_outstanding(), 1, "a single read decodes only its requested picture");
+                assert!(reader.return_upload(frame.into_return()).is_ok());
+            }
+            ReaderResult::VideoUpload { outcome: Err(error), .. } => panic!("upload failed: {error:?}"),
+            _ => panic!("expected admitted upload"),
+        }
+        assert!(reader.close(load).is_ok());
+        assert!(matches!(receive(&mut reader), ReaderResult::Closed { .. }));
+        assert!(group.settled(), "closing releases the picture credit and the upload permit");
     }
 }

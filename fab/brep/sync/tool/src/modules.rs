@@ -579,7 +579,7 @@ pub(crate) mod tests {
         Table::parse("rules.toml", SAMPLE_RULES).unwrap()
     }
 
-    const SAMPLE_RULES: &str = r#"
+    pub(crate) const SAMPLE_RULES: &str = r#"
 [workspace]
 manifest = "Cargo.toml"
 root_files = ["Cargo.toml"]

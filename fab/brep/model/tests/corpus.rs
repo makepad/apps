@@ -1505,6 +1505,52 @@ fn a_shell_holds_the_volume_of_its_wall() {
     handle.join().unwrap().unwrap();
 }
 
+/// The full part's three-circle loft at 1/16 scale, with the box widened for a 1 mm wall.
+/// This reproduces the full part's trace in both modes: four calls at `point_lies_on`
+/// on face 6 of operand 0, with its trim cache Stored (Edge, Vertex, Edge, Vertex).
+#[test]
+fn a_box_less_a_three_circle_loft_shells_open_at_its_floor() {
+    use makepad_csg_brep_model::profile::Frame;
+
+    let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
+        guard::guarded(stack_size(), &CancelToken::new(), None, || {
+            let build = |mode| -> Result<Body, BrepError> {
+                let mut k = new_kernel(mode);
+                let mut block = ops::make_box(&mut k, [9.40625, 3.125, 7.0])?;
+                ops::place(&mut k, &mut block, [1.484375, 1.5625, 0.28125], [0.0; 3])?;
+                let sections = [(-0.375, 0.25, 1.0), (1.5625, 1.71875, 0.84375), (3.5, 3.125, 0.691875)].map(|(y, x, r)| (
+                    Sketch::new(vec![Shape::Circle { center: [x, 0.28125], r }]),
+                    Frame { origin: [0.0, y, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] },
+                ));
+                let tunnel = ops::loft(&mut k, &sections, 2)?;
+                let mut cut = ops::boolean(&mut k, ops::BoolMode::Difference, block, tunnel)?;
+                let floor: Vec<_> = query::faces(&k, &mut cut)?.into_iter()
+                    .filter(|f| f.normal.is_some_and(|n| n[1] < -0.99)).map(|f| f.id).collect();
+                assert_eq!(floor.len(), 1, "{mode:?}: one bottom face to open");
+                ops::shell(&mut k, &cut, 1.0, &floor)
+            };
+            let exact = build(Modelling::Exact)?;
+            let fast = build(Modelling::Fast)?;
+            ops::check_solid(&exact, "Exact tunnel shell")?;
+            if let Err(failure) = ops::check_valid(&mut new_kernel(Modelling::Exact), &exact, "Exact tunnel shell") {
+                let fast_check = ops::check_valid(&mut new_kernel(Modelling::Exact), &fast, "Fast tunnel shell");
+                panic!("Exact tunnel shell Level 2: {failure}; Fast: {fast_check:?}");
+            }
+            let shells: usize = exact.regions().iter().filter(|(_, r)| r.is_void() == 0).map(|(_, r)| r.shells.len()).sum();
+            assert_eq!(shells, 1, "one closed shell bounds the material");
+            assert_eq!([exact.face_list().len(), exact.edge_list().len(), exact.vertex_list().len()], [13, 33, 22],
+                "faces, edges and vertices of the open-floor tunnel shell");
+            // The comparison checks Fast at Level 2 and measures the Exact reference volume.
+            let reference = fast_matches_exact("three-circle tunnel shell", &exact, &fast, 0.05)?;
+            let volume = 146.9903;
+            assert!((reference.volume - volume).abs() <= 1e-3 * volume,
+                "1 mm wall volume {} mm³, allowing 0.1% for a refit of the offset loft", reference.volume);
+            Ok::<(), BrepError>(())
+        })
+    }).unwrap();
+    handle.join().unwrap().unwrap();
+}
+
 /// A vase: three circles lofted (quadratic), shelled 0.25 mm inward and open at its top. The
 /// model's shell offsets as upstream's `SmApiShellBrepFull` does, convex edges extended. Without
 /// that the kernel built a non-manifold body here and the shell was refused, where upstream's own

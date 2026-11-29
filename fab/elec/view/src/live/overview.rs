@@ -226,6 +226,7 @@ pub struct ElecOverview {
     #[uid] uid: WidgetUid,
     #[source] script_source: ScriptObjectRef,
     #[walk] walk: Walk,
+    #[live(true)] #[visible] visible: bool,
     /// The take's timeline (the recorder's top edge), else the read-out: the clock, the badge
     /// and the status line.
     #[live] track: bool,
@@ -400,6 +401,7 @@ fn tick_step(raw: f64) -> f64 {
 
 impl Widget for ElecOverview {
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if !self.visible { return DrawStep::done(); }
         let view = cx.walk_turtle(walk);
         cx.add_rect_area(&mut self.area, view);
         self.drawn_at = view.pos;
@@ -447,6 +449,7 @@ impl Widget for ElecOverview {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if !self.visible && event.requires_visibility() { return; }
         if self.window != cx.get_global_ref::<ScopeWindowShown>().and_then(|w| w.0) { self.area.redraw(cx); }
         let origin = self.area.rect(cx).pos;
         self.bar.pos += origin - self.drawn_at;

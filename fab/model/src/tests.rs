@@ -5,6 +5,10 @@ use fab_plate::machine::Machine;
 /// The test document's one script and its instance.
 const F: &str = "t.cad.splash";
 
+fn mode_test_box() -> FabModel {
+    FabModel::with_script("box", F, &src("let block = m.brep.box({size: [13mm 7mm 9mm]})\nobject(block)"))
+}
+
 #[test]
 fn a_mode_change_builds_in_the_new_mode() {
     use makepad_csg_brep_model::{engine, engine_for, guarded, new_kernel, ops, stack_size, Body, CancelToken};
@@ -38,7 +42,7 @@ fn a_mode_change_builds_in_the_new_mode() {
     }
 
     let size = [13.0, 7.0, 9.0];
-    let model = FabModel::with_script("box", F, &src("let block = m.brep.box({size: [13mm 7mm 9mm]})\nobject(block)"));
+    let model = mode_test_box();
     let mut eval = Evaluator::new(Machine::dual_nozzle_350(), Modelling::Fast);
     let (c, fast) = model.evaluate(&mut eval, None).expect("Fast builds the box");
     let p = &c.instances[0].script.program;
@@ -70,6 +74,25 @@ fn a_mode_change_builds_in_the_new_mode() {
         })
     }).unwrap().join().unwrap().expect("fresh Exact kernel builds the reference");
     assert_eq!(actual, fresh, "the switched Exact body has a fresh Exact kernel's geometry and topology");
+}
+
+#[test]
+fn set_modelling_with_the_same_mode_keeps_the_caches() {
+    let mut model = mode_test_box();
+    model.set_modelling(Modelling::Fast);
+    let mut eval = Evaluator::new(Machine::dual_nozzle_350(), Modelling::Fast);
+    model.evaluate(&mut eval, None).expect("Fast builds the box");
+
+    // With the same mode the graph reuses its mesh (built == 0), and the engine serves the
+    // placed box's measure from its kept body. Switching away and back must rebuild the mesh.
+    eval.set_modelling(Modelling::Fast);
+    let (_, second) = model.evaluate(&mut eval, None).expect("Fast evaluates the box again");
+    assert_eq!(second.built, 0, "same mode: set_modelling dropped the graph's meshes");
+
+    eval.set_modelling(Modelling::Exact);
+    eval.set_modelling(Modelling::Fast);
+    let (_, third) = model.evaluate(&mut eval, None).expect("Fast rebuilds after the mode change");
+    assert!(third.built > 0, "control: a real mode change must drop the graph's meshes");
 }
 
 #[test]

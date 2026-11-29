@@ -12,13 +12,15 @@
 use fab_gpuslice::batch::{Batch, CoreKernels, NONE, SCAN_MAX};
 use fab_gpuslice::trace::{self, Caps, Opts, PartTrace, TraceKernels};
 use fab_gpuslice::{field::{self, PartProgram}, gpu::Gpu, probe};
-use fab_model::FabModel;
+use fab_model::{FabModel, Modelling};
 use fab_plate::machine::Machine;
 use makepad_fab_settings::profiles::{JobSetup, Preset};
 use makepad_fab_slice::gate::{self, GatePart};
 use makepad_fab_slice::live::{Frame, PartField};
 use makepad_fab_slicer::sdf::SdfSource;
 use std::collections::BTreeMap;
+
+const MODELLING: Modelling = Modelling::Fast;
 
 fn setup() -> JobSetup {
     let mut process = Preset::default();
@@ -36,7 +38,7 @@ fn demo_parts() -> Vec<GatePart> {
         ("lattice_cube.cad.splash", include_str!("../../app/resources/lattice_cube.cad.splash")),
     ].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     let m = FabModel::load("quick", include_str!("../../app/resources/demo.fab.splash"), scripts).expect("the demo project loads");
-    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
+    let mut e = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), MODELLING);
     let ev = m.evaluate(&mut e, None).expect("the demo plate builds").1;
     let plate = ev.plate.printable();
     let frames: Vec<Frame> = ev.frames.iter().enumerate().map(|(i, f)| {
@@ -80,7 +82,7 @@ fn main() {
             return;
         }
     };
-    println!("QUICK backend {}", gpu.backend);
+    println!("QUICK backend {} modelling {MODELLING:?}", gpu.backend);
     let costs = probe::costs(&mut gpu).unwrap_or_else(|e| panic!("the probe failed: {e}"));
     for l in &costs.lines { println!("{l}"); }
     core_costs(&mut gpu);

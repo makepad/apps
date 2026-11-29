@@ -1,0 +1,240 @@
+Solidsync-Patch: 0014 line-solve-seam-memo
+Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Why: Performance only. The line solver in surface/surface/p1.rs keeps repeated seam answers. Bodies, trims and meshes are bit for bit unchanged.
+Guard: a_rounded_box_shells_open_with_walls_that_follow_its_rounds
+Upstreamable: yes: a per-solve memo of a pure predicate, off with memoize_curve_caches
+Files: src/lib.rs base=25f22beb71df3396bfc7a300ad873b48edc91cca1bf8b9a862590d2d9703ba08 result=f1ea51fa3dc200de08b8ff44882b1487b8feadabb312537e1b5256f9a0e0e385
+Files: src/makepad_seam_memo.rs base=- result=ef313730f74a0702feba814b36387915fa094d23cae0b3e8fb9a03129c3baad0
+Files: src/surface/surface/p1.rs base=799b1073b8ec75b85eb124d7297334d6baf8098d82d374cebc20cd40fd0e18e7 result=cac724e189141e0024b173a52242eb3ea519d8ef2c253da9d8ab0b28d55bcbbf
+Files: src/surface/surface/p2.rs base=eb68a29339f75c8324701ca4d293a3536a7cfa1db1199e89887504aa751490d3 result=707c72548b3a10659b2d786449c4b08427748a77d0b3489af5d1c5783e75430b
+Files: src/surface/surface/p5.rs base=e2fe77dfd50b19f616fadd8181d5dc36724a5afcd3b7bfbd43d9b4e8e0a22dfa result=96846828cc0615a8f43f7e9a8fd511403209f4add0bb58af4bf46c04c1f6763a
+---
+diff --git a/src/lib.rs b/src/lib.rs
+index 52f6104..0648cba 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -44,6 +44,7 @@ pub mod kernel;
+ pub mod limits;
+ pub mod makepad_fast;
+ pub mod makepad_hooks;
++pub mod makepad_seam_memo;
+ pub mod math;
+ pub mod mesh_reconstruction;
+ pub mod topology;
+diff --git b/src/makepad_seam_memo.rs b/src/makepad_seam_memo.rs
+new file mode 100644
+index 0000000..ef09546
+--- /dev/null
++++ b/src/makepad_seam_memo.rs
+@@ -0,0 +1,117 @@
++//! Seam answers for repeated UV points within one line/surface solve.
++
++use std::cell::{Cell, RefCell};
++use std::collections::HashMap;
++
++use crate::curve::curve::p5::CurveMemoKey;
++use crate::kernel::Kernel;
++use crate::math::Point2;
++use crate::surface::surface::Surface;
++use crate::Result;
++
++/// The surface is fixed for the lifetime of the solver that owns this table.
++#[derive(Debug, Default)]
++pub(crate) struct SeamMemo(RefCell<Table>);
++
++#[derive(Debug, Default)]
++struct Table {
++    /// The kernel inputs under which every answer was evaluated.
++    kernel: Option<CurveMemoKey>,
++    answers: HashMap<[u64; 2], bool>,
++}
++
++thread_local! {
++    static HITS: Cell<u64> = const { Cell::new(0) };
++    static VERIFY: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Number of seam answers served from a memo on the current thread.
++pub fn hits() -> u64 {
++    HITS.with(Cell::get)
++}
++
++/// When enabled, evaluate every hit again and check its answer on this thread.
++pub fn set_verify(on: bool) {
++    VERIFY.with(|verify| verify.set(on));
++}
++
++/// Evaluates unseen points in place and caches successful answers when memos are enabled.
++pub(crate) fn on_seam(
++    memo: Option<&SeamMemo>,
++    k: &Kernel,
++    surf: &Surface,
++    uv: Point2,
++) -> Result<bool> {
++    let evaluate = || Ok(surf.is_on_seam(k, uv, None)?.on_seam);
++    let Some(memo) = memo else {
++        return evaluate();
++    };
++    let kernel = CurveMemoKey::of_kernel(k);
++    let bits = [uv.x.to_bits(), uv.y.to_bits()];
++    let cached = {
++        let mut table = memo.0.borrow_mut();
++        if table.kernel != kernel {
++            table.answers.clear();
++            table.kernel = kernel;
++        }
++        table.answers.get(&bits).copied()
++    };
++    if let Some(answer) = cached {
++        if VERIFY.with(Cell::get) {
++            assert_eq!(evaluate()?, answer, "seam answer changed at UV bits {bits:x?}");
++        }
++        HITS.with(|hits| hits.set(hits.get() + 1));
++        return Ok(answer);
++    }
++    let answer = evaluate()?;
++    if kernel.is_some() {
++        memo.0.borrow_mut().answers.insert(bits, answer);
++    }
++    Ok(answer)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::geom::axis2_placement::Axis2Placement;
++    use crate::surface::cone::Cone;
++
++    #[test]
++    fn a_kept_seam_answer_equals_a_fresh_one() -> Result<()> {
++        let mut k = Kernel::default();
++        k.memoize_curve_caches = true;
++        let cylinder = Surface::from(Cone::create_canonical_cylinder(&k, &Axis2Placement::IDENTITY, 1.0)?);
++        let domain = cylinder.natural_uv_domain_with_nurb(&k)?;
++        let interior = domain.mid();
++        let seam = Point2::new(domain.min().x, interior.y);
++        let memo = SeamMemo::default();
++        let ask_twice = |k: &Kernel| -> Result<()> {
++            for (uv, expected) in [(seam, true), (interior, false)] {
++                let fresh = cylinder.is_on_seam(k, uv, None)?.on_seam;
++                assert_eq!(fresh, expected, "unit cylinder seam classification at {uv:?}");
++                for _ in 0..2 {
++                    assert_eq!(on_seam(Some(&memo), k, &cylinder, uv)?, fresh,
++                        "unit cylinder memo differs from fresh evaluation at {uv:?}");
++                }
++            }
++            Ok(())
++        };
++        set_verify(true);
++        let before = hits();
++        ask_twice(&k)?;
++        assert_eq!(hits() - before, 2, "each repeated UV must hit once");
++
++        k.tolerances.zone_tol_3d *= 2.0;
++        let before_change = hits();
++        let fresh = cylinder.is_on_seam(&k, seam, None)?.on_seam;
++        assert_eq!(on_seam(Some(&memo), &k, &cylinder, seam)?, fresh,
++            "the new tolerance must give the fresh seam answer");
++        assert_eq!(hits(), before_change, "a change of tolerance must miss at a kept UV");
++
++        k.memoize_curve_caches = false;
++        ask_twice(&k)?;
++        assert_eq!(hits(), before_change, "disabled memos must serve neither point");
++        set_verify(false);
++        Ok(())
++    }
++}
+diff --git a/src/surface/surface/p1.rs b/src/surface/surface/p1.rs
+index f18db12..b75f00e 100644
+--- a/src/surface/surface/p1.rs
++++ b/src/surface/surface/p1.rs
+@@ -4667,6 +4667,7 @@ impl<'t, 's, O: SolutionObject> LsiGlobalSolver<'t, 's, O> {
+         Self {
+             kernel: k,
+             base: GlobalSolver::with_tree_and_kernel(k, surface_tree, 2),
++            seam_memo: crate::makepad_seam_memo::SeamMemo::default(),
+             surface,
+             uv_domain,
+             line_point,
+diff --git a/src/surface/surface/p2.rs b/src/surface/surface/p2.rs
+index 45f95ab..ac34746 100644
+--- a/src/surface/surface/p2.rs
++++ b/src/surface/surface/p2.rs
+@@ -7804,6 +7804,8 @@ pub fn cs_are_perpen_disjoint_in<O: Copy + PartialEq>(
+ /// The line/surface intersection global solver (`SmLSIGlobalSolver`): one tree (the
+ /// surface cache tree), solutions `[line t, surface u, surface v]`.
+ pub struct LsiGlobalSolver<'t, 's, O> {
++    /// Seam answers for this solve's surface.
++    pub(crate) seam_memo: crate::makepad_seam_memo::SeamMemo,
+     /// Caller context for virtual evaluations.
+     pub kernel: &'s Kernel,
+ 
+@@ -9162,6 +9164,7 @@ mod tests {
+         };
+         let id: NodeId = tree.add_node(node);
+         let mut solver = LsiGlobalSolver {
++            seam_memo: crate::makepad_seam_memo::SeamMemo::default(),
+             base: GlobalSolver::with_tree(&tree, 3),
+             surface: None,
+             uv_domain: Extent2d::new(),
+diff --git a/src/surface/surface/p5.rs b/src/surface/surface/p5.rs
+index bf85c01..a153641 100644
+--- a/src/surface/surface/p5.rs
++++ b/src/surface/surface/p5.rs
+@@ -2445,6 +2445,7 @@ fn surface_identical_solutions<O: SolutionObject>(
+     uv_at: usize,
+     require_single: bool,
+     domains: &dyn ParameterDomains<O>,
++    seams: Option<&crate::makepad_seam_memo::SeamMemo>,
+ ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
+     // If the parent thinks they're identical, then they are.
+     let (pair, preferred) = base.identical_solutions_in(sol1, sol2, domains)?;
+@@ -2495,8 +2496,8 @@ fn surface_identical_solutions<O: SolutionObject>(
+ 
+         // We're at a pole. Distinct only if they're both on a seam. When one is on a seam
+         // prefer that. Else prefer the best solution.
+-        let on_seam1 = surf.is_on_seam(k, uv1, None)?.on_seam;
+-        let on_seam2 = surf.is_on_seam(k, uv2, None)?.on_seam;
++        let on_seam1 = crate::makepad_seam_memo::on_seam(seams, k, surf, uv1)?;
++        let on_seam2 = crate::makepad_seam_memo::on_seam(seams, k, surf, uv2)?;
+         if on_seam1 && !on_seam2 {
+             return Ok((SolutionPairType::Identical, Some(PreferredSolution::First)));
+         }
+@@ -2547,7 +2548,7 @@ pub fn cs_identical_solutions_in<O: SolutionObject>(
+     sol2: &Solution<O>,
+     domains: &dyn ParameterDomains<O>,
+ ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
+-    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains)
++    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains, None)
+ }
+ 
+ pub(super) fn curve_operand<O: SolutionObject>(
+@@ -2611,7 +2612,7 @@ pub fn csi_identical_solutions_in<O: SolutionObject>(
+     sol2: &Solution<O>,
+     domains: &dyn ParameterDomains<O>,
+ ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
+-    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains)
++    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains, None)
+ }
+ 
+ impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
+@@ -2632,7 +2633,9 @@ impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
+                 None,
+             ],
+         };
+-        surface_identical_solutions(k, &self.base, self.surface, sol1, sol2, 1, true, &domains)
++        surface_identical_solutions(
++            k, &self.base, self.surface, sol1, sol2, 1, true, &domains, Some(&self.seam_memo),
++        )
+     }
+ }
+ 
+@@ -2654,7 +2657,7 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
+                 None,
+             ],
+         };
+-        surface_identical_solutions(k, &self.base, self.surface, sol1, sol2, 0, false, &domains)
++        surface_identical_solutions(k, &self.base, self.surface, sol1, sol2, 0, false, &domains, None)
+     }
+ }
+ 

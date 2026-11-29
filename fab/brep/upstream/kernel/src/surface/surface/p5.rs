@@ -2445,6 +2445,7 @@ fn surface_identical_solutions<O: SolutionObject>(
     uv_at: usize,
     require_single: bool,
     domains: &dyn ParameterDomains<O>,
+    seams: Option<&crate::makepad_seam_memo::SeamMemo>,
 ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
     // If the parent thinks they're identical, then they are.
     let (pair, preferred) = base.identical_solutions_in(sol1, sol2, domains)?;
@@ -2495,8 +2496,8 @@ fn surface_identical_solutions<O: SolutionObject>(
 
         // We're at a pole. Distinct only if they're both on a seam. When one is on a seam
         // prefer that. Else prefer the best solution.
-        let on_seam1 = surf.is_on_seam(k, uv1, None)?.on_seam;
-        let on_seam2 = surf.is_on_seam(k, uv2, None)?.on_seam;
+        let on_seam1 = crate::makepad_seam_memo::on_seam(seams, k, surf, uv1)?;
+        let on_seam2 = crate::makepad_seam_memo::on_seam(seams, k, surf, uv2)?;
         if on_seam1 && !on_seam2 {
             return Ok((SolutionPairType::Identical, Some(PreferredSolution::First)));
         }
@@ -2547,7 +2548,7 @@ pub fn cs_identical_solutions_in<O: SolutionObject>(
     sol2: &Solution<O>,
     domains: &dyn ParameterDomains<O>,
 ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains)
+    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains, None)
 }
 
 pub(super) fn curve_operand<O: SolutionObject>(
@@ -2611,7 +2612,7 @@ pub fn csi_identical_solutions_in<O: SolutionObject>(
     sol2: &Solution<O>,
     domains: &dyn ParameterDomains<O>,
 ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains)
+    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains, None)
 }
 
 impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
@@ -2632,7 +2633,9 @@ impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
                 None,
             ],
         };
-        surface_identical_solutions(k, &self.base, self.surface, sol1, sol2, 1, true, &domains)
+        surface_identical_solutions(
+            k, &self.base, self.surface, sol1, sol2, 1, true, &domains, Some(&self.seam_memo),
+        )
     }
 }
 
@@ -2654,7 +2657,7 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
                 None,
             ],
         };
-        surface_identical_solutions(k, &self.base, self.surface, sol1, sol2, 0, false, &domains)
+        surface_identical_solutions(k, &self.base, self.surface, sol1, sol2, 0, false, &domains, None)
     }
 }
 
@@ -3156,3 +3159,4 @@ mod tests {
         }
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0014.

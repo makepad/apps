@@ -4667,6 +4667,7 @@ impl<'t, 's, O: SolutionObject> LsiGlobalSolver<'t, 's, O> {
         Self {
             kernel: k,
             base: GlobalSolver::with_tree_and_kernel(k, surface_tree, 2),
+            seam_memo: crate::makepad_seam_memo::SeamMemo::default(),
             surface,
             uv_domain,
             line_point,
@@ -5762,3 +5763,4 @@ mod tests {
         }
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0014.

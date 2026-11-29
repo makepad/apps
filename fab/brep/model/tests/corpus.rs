@@ -193,7 +193,7 @@ fn ops_box_round_trips_through_the_record() {
 
 /// Exact geometry in the body's traversal order. For a kind without a public content
 /// ID, use its native binary geometry record, including its type and curve dimension.
-fn body_digest(b: &Body) -> makepad_csg_brep::Result<u64> {
+fn body_and_trim_digests(b: &Body) -> makepad_csg_brep::Result<(u64, u64)> {
     use makepad_csg_brep::curve::curve::Curve;
     use makepad_csg_brep::topology::{
         brep::{p1, p2}, brep_data_write::DATABASE_VERSION,
@@ -245,15 +245,21 @@ fn body_digest(b: &Body) -> makepad_csg_brep::Result<u64> {
         [edge.interval.min(), edge.interval.max()].map(f64::to_bits).hash(&mut d);
         curve(&mut d, edge.curve.as_ref())?;
     }
+    // Keep the original body digest and also report the edgeuse trims on their own.
+    let mut trims = DefaultHasher::new();
     let uses = p2::edgeuses(b, None)?;
     uses.len().hash(&mut d);
+    uses.len().hash(&mut trims);
     for eu in uses {
         let u = b.edgeuse(eu)?;
-        u.orientation.hash(&mut d);
-        u.cw.hash(&mut d);
-        u.ccw.hash(&mut d);
-        edgeuse::p1::tolerance(b, eu)?.to_bits().hash(&mut d);
-        curve(&mut d, u.uv_trim_curve.as_ref())?;
+        let tolerance = edgeuse::p1::tolerance(b, eu)?.to_bits();
+        for h in [&mut d, &mut trims] {
+            u.orientation.hash(h);
+            u.cw.hash(h);
+            u.ccw.hash(h);
+            tolerance.hash(h);
+            curve(h, u.uv_trim_curve.as_ref())?;
+        }
     }
     let vertices = p1::vertices(b, None)?;
     vertices.len().hash(&mut d);
@@ -261,7 +267,7 @@ fn body_digest(b: &Body) -> makepad_csg_brep::Result<u64> {
         let v = b.vertex(id)?;
         [v.point.x, v.point.y, v.point.z, v.tolerance].map(f64::to_bits).hash(&mut d);
     }
-    Ok(d.finish())
+    Ok((d.finish(), trims.finish()))
 }
 
 /// Mesh positions and connectivity in tessellation order.
@@ -1154,7 +1160,7 @@ fn fast_gates_fire_and_exact_never_does() {
                 let (exact, _) = built_direct(name, Modelling::Exact, &build)?;
                 let fast = fast_with_gates(name, gates, &build)?;
                 let (again, _) = built_direct(name, Modelling::Fast, &build)?;
-                assert_eq!(body_digest(&fast)?, body_digest(&again)?, "{name} stability: fresh Fast body digests");
+                assert_eq!(body_and_trim_digests(&fast)?, body_and_trim_digests(&again)?, "{name} stability: fresh Fast body digests");
                 fast_matches_exact(name, &exact, &fast, 0.05)?;
             }
             Ok::<(), BrepError>(())
@@ -1171,27 +1177,37 @@ fn fast_gates_fire_and_exact_never_does() {
 /// for is refused in words, with where.
 #[test]
 fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
+    use makepad_csg_brep::makepad_seam_memo;
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
             let fine = TessOptions { chord: 0.01, ..TessOptions::default() };
             let (mut b, top) = rounded_box_for_shell(&mut new_kernel(Modelling::Exact), false)?;
-            let (off_body, off_mesh, off_bisections) = {
+            let before_off = makepad_seam_memo::hits();
+            let ((off_body, off_trim), off_mesh, off_bisections) = {
                 let mut off = new_kernel(Modelling::Exact);
                 off.memoize_curve_caches = false;
                 let mut shell = ops::shell(&mut off, &b, 2.0, &top)?;
                 let bisections = off.work_counters.same_parameter_bisections();
-                let digest = body_digest(&shell)?;
+                let digest = body_and_trim_digests(&shell)?;
                 query::measure(&off, &mut shell)?;
                 (digest, mesh_digest(&tessellate(&off, &mut shell, &fine)?.mesh), bisections)
             };
+            let off_hits = makepad_seam_memo::hits() - before_off;
+            eprintln!("rounded shell off: body={off_body:016x} trim={off_trim:016x} mesh={off_mesh:016x} hits={off_hits}");
+            assert_eq!(off_hits, 0, "rounded shell served seam hits with memos off");
             let mut k = new_kernel(Modelling::Exact);
             k.memoize_curve_caches = true;
+            let before_on = makepad_seam_memo::hits();
             let mut s = ops::shell(&mut k, &b, 2.0, &top)?;
+            let on_hits = makepad_seam_memo::hits() - before_on;
+            assert!(on_hits > 0, "rounded shell did not reuse any seam answers with memos on");
             // Only the 2 mm shell saves same-parameter bisections on a face-copy memo hit.
             let on_bisections = k.work_counters.same_parameter_bisections();
             eprintln!("2 mm wall same-parameter bisections: memo off {off_bisections}, on {on_bisections}");
             assert!(on_bisections < off_bisections, "the face-copy memo must save a bisection: {on_bisections} on, {off_bisections} off");
-            assert_eq!(off_body, body_digest(&s)?, "curve memos changed the rounded shell body or trims");
+            let (on_body, on_trim) = body_and_trim_digests(&s)?;
+            assert_eq!(off_body, on_body, "curve memos changed the rounded shell body");
+            assert_eq!(off_trim, on_trim, "curve memos changed the rounded shell trims");
             exact_work("rounded-box shell", &k);
             let mut fast = new_kernel(Modelling::Fast);
             let shell = fast.with_sampled_trim_raise(|k| {
@@ -1217,7 +1233,9 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             // the wall at a round: on a vertical edge's round, halfway round, the inside is 2 mm in
             let q = [17.0 + 0.5f64.sqrt(), 0.0, 7.0 + 0.5f64.sqrt()];
             let (inside, outside) = (tessellate(&k, &mut s, &fine)?, tessellate(&k, &mut b, &fine)?);
-            assert_eq!(off_mesh, mesh_digest(&inside.mesh), "curve memos changed the rounded shell mesh");
+            let on_mesh = mesh_digest(&inside.mesh);
+            eprintln!("rounded shell on: body={on_body:016x} trim={on_trim:016x} mesh={on_mesh:016x} hits={on_hits}");
+            assert_eq!(off_mesh, on_mesh, "curve memos changed the rounded shell mesh");
             let on_shell = query::nearest_face(&inside.mesh, &inside.tri_face, q).map_or(f64::INFINITY, |(_, d)| d);
             let wall = query::nearest_face(&outside.mesh, &outside.tri_face, q).map_or(0.0, |(_, d)| d);
             assert!(on_shell < 0.02 && (wall - 2.0).abs() < 0.02, "the inside of the round is the shell's surface ({on_shell:.3} off it), 2 mm from the outside ({wall:.3})");

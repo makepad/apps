@@ -351,6 +351,8 @@ pub fn cell_layout(plot: Rect, lens: bool, collapsed: bool, share: f64) -> (Rect
 /// The host applies these settings to acquisition on its worker.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScopeSettings {
+    /// Revision of the ordered channel labels. Axis edits preserve it.
+    pub channel_structure: u64,
     pub channels: Vec<Channel>,
     /// None selects automatically; an explicit list retains the user's answer order.
     pub answers: Option<Vec<String>>,
@@ -368,6 +370,7 @@ pub struct ScopeSettings {
 impl Default for ScopeSettings {
     fn default() -> Self {
         Self {
+            channel_structure: 0,
             channels: vec![Channel::default()],
             answers: None,
             time_per_div: 10e-6,
@@ -577,6 +580,9 @@ impl ScopeSettings {
             return Vec::new();
         }
         self.edit(true, |s| {
+            if !s.channels.iter().map(|c| &c.name).eq(channels.iter().map(|c| &c.name)) {
+                s.channel_structure += 1;
+            }
             s.channels = channels;
             for c in &mut s.channels {
                 c.volts_per_div = div_steps(c.volts_per_div, 0);
@@ -1466,6 +1472,8 @@ pub struct SignalLane {
     #[rust]
     settings: ScopeSettings,
     #[rust]
+    published_channels: u64,
+    #[rust]
     measurements: Vec<Measurement>,
     #[rust]
     expects: Vec<LaneExpect>,
@@ -2071,8 +2079,19 @@ impl SignalLane {
         self.area.redraw(cx);
     }
 
+    fn publish_channels(&mut self, cx: &mut Cx) {
+        if self.published_channels != self.settings.channel_structure {
+            self.published_channels = self.settings.channel_structure;
+            cx.a11y.retire_parts(self.uid.0);
+            self.redraw(cx);
+        }
+    }
+
     /// Hears an authoritative snapshot without echoing actions to the host.
-    pub fn set_settings(&mut self, cx: &mut Cx, settings: ScopeSettings) {
+    pub fn set_settings(&mut self, cx: &mut Cx, mut settings: ScopeSettings) {
+        // Hosts can also build a fresh settings record without calling set_channels.
+        let changed = !self.settings.channels.iter().map(|c| &c.name).eq(settings.channels.iter().map(|c| &c.name));
+        settings.channel_structure = settings.channel_structure.max(self.settings.channel_structure + u64::from(changed));
         if self.settings != settings { self.zone_drag = None; }
         if self.settings.answers != settings.answers { self.answers_at = None; self.answers_layout_key = None; }
         if self.settings.domain != settings.domain { self.clear_ghost(cx); self.measurements.clear(); self.secondary_measurements.clear(); self.set_spectrum_measurements(cx, None); self.focused = None; self.drag = None; self.view_drag = None; self.clear_bracket_drag(); self.clear_value_bracket_drag(); }
@@ -2721,6 +2740,7 @@ impl SignalLane {
         if let Some(channel) = self.settings.channels.get_mut(channel) {
             if channel.name != label {
                 channel.name = label.to_owned();
+                self.settings.channel_structure += 1;
                 self.area.redraw(cx);
             }
         }
@@ -4370,6 +4390,8 @@ impl WidgetNode for SignalLane {
 
 impl Widget for SignalLane {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, mut walk: Walk) -> DrawStep {
+        // BenchInstruments draws its lanes directly and publishes their parts on its own uid.
+        if self.semantic_summary.is_none() { self.publish_channels(cx); }
         let theme = base_theme(cx);
         self.dark = theme != BaseTheme::Light;
         self.label_cache.begin_frame(&self.draw_label, theme);
@@ -5061,6 +5083,7 @@ impl Widget for SignalLane {
     }
 
     fn semantics_lookup(&self, cx: &Cx, lookup: &SemanticLookup, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        if self.published_channels != self.settings.channel_structure { return; }
         let id_key = match lookup {
             SemanticLookup::Terms(q) => q.id_term().filter(|id| cx.a11y.action_owner(*id).uid() == self.uid.0).and_then(|id| cx.a11y.action_part_key(id)),
             SemanticLookup::Key(_) => None,
@@ -5069,7 +5092,11 @@ impl Widget for SignalLane {
     }
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
-        let Some(key) = cx.a11y.action_part_key(request.node) else { return a11y_tree::ActionResult::Unhandled };
+        if self.published_channels != self.settings.channel_structure { return a11y_tree::ActionResult::Unsupported; }
+        use a11y_tree::ActionResult;
+        let Some(key) = cx.a11y.action_part_key(request.node) else {
+            return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
+        };
         self.lookup_action(cx, key, request)
     }
 

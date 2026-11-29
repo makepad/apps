@@ -366,6 +366,7 @@ struct Flip {
 
 struct BenchLane {
     widget: WidgetRef,
+    published_channels: Option<u64>,
     /// On screen in the bench's viewport (or dragged, or moving).
     visible: bool,
     /// The time view holds a picture. Only a primed card off screen is Hidden: a card below the fold
@@ -470,6 +471,7 @@ pub fn new_lane_height(lanes: usize) -> f64 {
 pub(crate) fn initial_settings(label: &str) -> ScopeSettings {
     ScopeSettings {
         answers: None,
+        channel_structure: 0,
         channels: vec![Channel {
             name: label.to_owned(),
             unit: "V".into(),
@@ -655,6 +657,8 @@ pub struct BenchInstruments {
     violation_jump: Option<f64>,
     #[rust]
     cards: HashMap<String, BenchLane>,
+    #[rust]
+    published_stack: Option<(u64, usize)>,
     #[rust]
     heights: HashMap<String, f64>,
     #[rust]
@@ -1168,6 +1172,24 @@ impl BenchInstruments {
         }
     }
 
+    fn channel_parts_current(&self) -> bool {
+        self.published_stack == Some((self.stack.generation, self.cards.len())) && self.cards.values().all(|entry| {
+            entry.widget.borrow::<SignalLane>().is_some_and(|lane| entry.published_channels == Some(lane.settings().channel_structure))
+        })
+    }
+
+    fn publish_channels(&mut self, cx: &mut Cx) {
+        if self.channel_parts_current() { return; }
+        if self.published_stack.is_some() {
+            cx.a11y.retire_parts(self.uid.0);
+            self.redraw(cx);
+        }
+        for entry in self.cards.values_mut() {
+            entry.published_channels = entry.widget.borrow::<SignalLane>().map(|lane| lane.settings().channel_structure);
+        }
+        self.published_stack = Some((self.stack.generation, self.cards.len()));
+    }
+
     fn sync_cards(&mut self, cx: &mut Cx) {
         let shown = self.visible.clone();
         let new_height = new_lane_height(self.stack.channels.len());
@@ -1187,6 +1209,7 @@ impl BenchInstruments {
                 host.set_latency_enabled(false);
                 BenchLane {
                     widget,
+                    published_channels: None,
                     visible: false,
                     primed: false,
                     reveal_at: None,
@@ -2707,6 +2730,7 @@ impl Widget for BenchInstruments {
     }
 
     fn semantics_lookup(&self, cx: &Cx, lookup: &SemanticLookup, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        if !self.channel_parts_current() { return; }
         let id_key = match lookup {
             SemanticLookup::Terms(q) => q.id_term().filter(|id| cx.a11y.action_owner(*id).uid() == self.uid.0).and_then(|id| cx.a11y.action_part_key(id)),
             SemanticLookup::Key(_) => None,
@@ -2732,7 +2756,10 @@ impl Widget for BenchInstruments {
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions as A};
-        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
+        if !self.channel_parts_current() { return ActionResult::Unsupported; }
+        let Some(key) = cx.a11y.action_part_key(request.node) else {
+            return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
+        };
         if key == LiveId::from_str("probe chip").0 {
             if request.action == A::SCROLL_INTO_VIEW {
                 self.scroll_bars.scroll_into_view_abs(cx, self.draw_probe.area().rect(cx)); self.redraw(cx); return ActionResult::Handled;
@@ -2995,6 +3022,7 @@ impl Widget for BenchInstruments {
         }
         self.update_ghosts(cx);
         if self.visible.iter().any(|probe| !self.cards.contains_key(&probe.net)) { self.sync_cards(cx); }
+        self.publish_channels(cx);
         self.sync_record(cx);
         self.push_delays(cx);
         let shown = std::mem::take(&mut self.visible);

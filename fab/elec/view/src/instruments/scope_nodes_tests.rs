@@ -420,4 +420,73 @@ fn scope_lookup_has_stable_pressable_parts_and_exact_typed_values() {
     assert_eq!(summary.text, "3 lanes; trigger PA0 rising 1.65 V, firing; PA0 10.00 kHz 51.3 %; D1.2 402 mV pp; 3V3 3.299 V", "the three-lane summary uses the cached displayed strings");
     summary.lanes([("power", "3V3"), ("pa0-net", "PA0"), ("d1-net", "D1.2")].into_iter());
     assert!(summary.text.ends_with("3V3 3.299 V; PA0 10.00 kHz 51.3 %; D1.2 402 mV pp"), "reordering retains answers by lane identity");
+
+    // Exercise the wire ids owned by the standalone widget and by the bench's delegated lookup.
+    use crate::instruments::{bench::{BenchInstruments, BenchProbe}, bench_setup::part_tests::{context, Parts}};
+    let mut cx = context();
+    for hosted in [false, true] {
+        let owner = cx.with_vm(|vm| {
+            let value = if hosted {
+                script_eval!(vm, { use mod.widgets.* BenchInstruments{} })
+            } else {
+                script_eval!(vm, { use mod.widgets.* SignalLane{} })
+            };
+            WidgetRef::script_from_value(vm, value)
+        });
+        let lane = if hosted {
+            let mut bench = owner.borrow_mut::<BenchInstruments>().unwrap();
+            bench.set_probes(&mut cx, vec![
+                BenchProbe { net: "host".into(), label: "A".into() },
+                BenchProbe { net: "neighbor".into(), label: "C".into() },
+            ]);
+            let mut found = None;
+            bench.children(&mut |id, child| { if id == LiveId::from_str("host") { found = Some(child); } });
+            found.expect("the bench owns a SignalLane for the host probe")
+        } else { owner.clone() };
+        let channels = vec![Channel { name: "A".into(), ..Default::default() },
+            Channel { name: "B".into(), unit: "A".into(), ..Default::default() }];
+        let install = |cx: &mut Cx, channels| {
+            let mut lane = lane.borrow_mut::<SignalLane>().unwrap();
+            let mut next = lane.settings().clone();
+            next.set_channels(channels);
+            lane.set_settings(cx, next);
+        };
+        install(&mut cx, channels.clone());
+        let mut parts = Parts::new(&mut cx);
+        let publish = |parts: &mut Parts, cx: &mut Cx| {
+            cx.a11y.request_lookup(makepad_platform::a11y::LookupSource::Native(1), r#"name~="""#);
+            parts.draw(cx, &owner);
+            parts.tree.nodes.values().filter(|n| cx.a11y.action_owner(n.id).uid() == owner.widget_uid().0 &&
+                (n.name.ends_with(" scale") || n.name.ends_with(" offset")) && (n.value.contains('V') || n.value.contains('A')))
+                .map(|n| ((n.name.clone(), n.value.contains('A')), n.id)).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let saved = publish(&mut parts, &mut cx);
+        assert_eq!(saved.len(), if hosted { 6 } else { 4 }, "the owner must publish both axes for every channel, including the neighboring bench lane");
+        let set = |cx: &mut Cx, node, value| {
+            let req = ActionRequest { req: 1, node, action: A::SET_VALUE, arg: ActionArg::Number(value) };
+            if hosted { owner.borrow_mut::<BenchInstruments>().unwrap().handle_action(cx, &req, &mut Scope::empty()) }
+            else { owner.borrow_mut::<SignalLane>().unwrap().handle_action(cx, &req, &mut Scope::empty()) }
+        };
+        let b_scale = saved[&("A scale".into(), true)];
+        let b_offset = saved[&("A offset".into(), true)];
+        assert_eq!(set(&mut cx, b_scale, 2.0), ActionResult::Handled, "B's saved scale must accept a value");
+        assert_eq!(set(&mut cx, b_offset, 3.0), ActionResult::Handled, "B's saved offset must accept a value");
+        {
+            let lane = lane.borrow::<SignalLane>().unwrap();
+            let b = lane.settings().channels.iter().find(|c| c.name == "B").unwrap();
+            assert_eq!((b.volts_per_div, b.offset_div), (2.0, 1.5), "the value edits must both land on B");
+        }
+        assert_eq!(publish(&mut parts, &mut cx), saved, "changing scale and offset must preserve every published axis id");
+        install(&mut cx, vec![channels[1].clone()]);
+        for id in saved.values() {
+            assert_eq!(set(&mut cx, *id, 4.0), ActionResult::Unsupported, "the publisher must refuse every old id before redraw");
+        }
+        let current = publish(&mut parts, &mut cx);
+        assert_eq!(current.len(), if hosted { 4 } else { 2 }, "only the removed channel’s axes should disappear");
+        for id in saved.values() {
+            assert!(cx.a11y.action_part_key(*id).is_none(), "retiring the publisher must kill every old channel id");
+            assert_eq!(set(&mut cx, *id, 4.0), ActionResult::Unsupported, "no retired id may operate the surviving channel");
+        }
+        assert_eq!(lane.borrow::<SignalLane>().unwrap().settings().channels, channels[1..], "a refused edit must leave B untouched");
+    }
 }

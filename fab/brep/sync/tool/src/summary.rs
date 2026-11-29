@@ -1,6 +1,7 @@
 use crate::config::{self, Value};
 use crate::files::{self, Scratch};
 use crate::install;
+use crate::patch::{Row, State};
 use crate::table::{Table, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -47,6 +48,36 @@ pub struct Report {
     pub inventory: Counts,
     pub applied: Vec<String>,
     pub refreshed: Vec<String>,
+}
+
+impl Report {
+    pub fn from_rows(rules: Counts, inventory: Counts, rows: Vec<Row>) -> Self {
+        let mut report = Self { rules, inventory, applied: Vec::new(), refreshed: Vec::new() };
+        for row in rows {
+            if row.state == State::Refreshed { report.refreshed.push(row.file.clone()); }
+            if matches!(row.state, State::Applied | State::Refreshed) { report.applied.push(row.file); }
+        }
+        report
+    }
+}
+
+pub fn write_patch_table(dir: &Path, rows: &[Row]) -> Result<(), String> {
+    let mut table = String::new();
+    for row in rows {
+        let state = match &row.state {
+            State::Applied => "Applied".into(),
+            State::Refreshed => "Refreshed".into(),
+            State::Conflict(paths) => format!("Conflict({})", paths.join(", ")),
+            State::Blocked(root) => format!("Blocked({root})"),
+            State::Stale => "Stale".into(),
+        };
+        writeln!(table, "{}\t{state}", row.file).unwrap();
+    }
+    print!("{table}");
+    let scratch = Scratch::new(dir, "patches")?;
+    files::write(&scratch.0, "patches.txt", table.as_bytes())?;
+    let target = dir.join("patches.txt");
+    fs::rename(scratch.0.join("patches.txt"), &target).map_err(|e| files::error(&target, e))
 }
 
 #[derive(Default)]

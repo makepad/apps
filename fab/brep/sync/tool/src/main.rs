@@ -246,7 +246,8 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &Rules, accepted: Option<
     if persist { patch::stage_ruled(&dir, &files)?; }
     let applied = patch::run(&dir, &pin, &table.crates, &mut files, patches, &mut changes,
         |path| patch::installed_file(dest, alternate, path))?;
-    println!("patches applied: {:?}; refreshed: {:?}", applied.applied, applied.refreshed);
+    summary::write_patch_table(&dir, &applied.rows)?;
+    applied.ensure_clean()?;
     let n1 = notices::apply(&raw, &mut files, &changes)?;
     println!("N1: {n1} files given a modification notice");
     for spec in &table.crates {
@@ -260,7 +261,7 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &Rules, accepted: Option<
     counts.insert("A1".into(), a1);
     counts.insert("N1".into(), n1);
     for (name, bytes) in applied.patches { files.insert(format!("sync/patches/{name}"), bytes); }
-    Ok((files, Report { rules: counts, inventory, applied: applied.applied, refreshed: applied.refreshed }))
+    Ok((files, Report::from_rows(counts, inventory, applied.rows)))
 }
 
 fn save_patch(root: &Path, mut args: impl Iterator<Item=String>) -> Result<(), String> {

@@ -672,7 +672,7 @@ fn a_sweep_runs_through_its_points_at_their_sizes() {
 /// A shell or an inward offset never builds a wall the part has no room for: the kernel trims
 /// inner faces that ran past each other into a closed solid of the wrong shape (a 40 x 32 x 20
 /// box shelled 15.6 mm came out with 4.4 mm walls one way), so the op refuses in words, with
-/// where. Walls that fit still build, on a box, a cylinder and an L-shaped extrude.
+/// where, or (a wall past half the part's thinnest extent) how thin the part is. Walls that fit still build, on a box, a cylinder and an L-shaped extrude.
 #[test]
 fn a_shell_never_builds_a_wall_the_part_has_no_room_for() {
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
@@ -684,7 +684,7 @@ fn a_shell_never_builds_a_wall_the_part_has_no_room_for() {
             // (part, wall, the volume it leaves, or None: refused, with these words)
             let cases: Vec<(&str, Body, f64, Result<f64, &str>)> = vec![
                 ("box", ops::make_box(&mut k, [40.0, 32.0, 20.0])?, 2.0, Ok(40.0 * 32.0 * 20.0 - 36.0 * 30.0 * 16.0)),
-                ("box", ops::make_box(&mut k, [40.0, 32.0, 20.0])?, 15.6, Err("a wall of 15.6 mm is thicker than the part allows at [")),
+                ("box", ops::make_box(&mut k, [40.0, 32.0, 20.0])?, 15.6, Err("a wall of 15.6 mm is thicker than the part allows: it is 20 mm across at its thinnest")),
                 ("cylinder", ops::make_cylinder(&mut k, 10.0, 20.0)?, 2.0, Ok(pi * 100.0 * 20.0 - pi * 64.0 * 18.0)),
                 ("cylinder", ops::make_cylinder(&mut k, 10.0, 20.0)?, 12.0, Err("a wall of 12 mm ")),
                 ("L extrude", ops::extrude(&mut k, &ell, &frame, [0.0, 1.0, 0.0], 20.0)?, 2.5, Ok(f64::NAN)),
@@ -791,7 +791,7 @@ fn fast_gates_fire_and_exact_never_does() {
                 ));
                 let loft = ops::loft(&mut k, &sections, 1)?;
                 ops::shell(&mut k, &loft, 0.2, &[])?;
-                check_gates(&k, mode, "closed triangular loft shell", [true, true, true, true]);
+                check_gates(&k, mode, "closed triangular loft shell", [true, true, false, true]);
             }
             Ok::<(), BrepError>(())
         })
@@ -841,7 +841,7 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             assert!(on_shell < 0.02 && (wall - 2.0).abs() < 0.02, "the inside of the round is the shell's surface ({on_shell:.3} off it), 2 mm from the outside ({wall:.3})");
             // the rim's taper passes, and only it: straight under the rim of a top round (1 mm under
             // it, a 2 mm wall) is the shape's own; beside the rim, about as near, is a crossing
-            let (r, open) = rounded_box_for_shell(&mut k, true)?;
+            let (mut r, open) = rounded_box_for_shell(&mut k, true)?;
             let probe = |k: &mut makepad_csg_brep::kernel::Kernel, at: [f64; 3]| -> Result<Option<[f64; 3]>, BrepError> {
                 let mut dot = ops::make_box(k, [0.02; 3])?;
                 ops::place(k, &mut dot, at, [0.0; 3])?;
@@ -850,11 +850,12 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             assert_eq!(probe(&mut k, [0.0, 15.0, 7.0])?, None, "1 mm straight under a round's rim is the rim's taper");
             let beside = probe(&mut k, [0.0, 15.3, 6.0])?;
             assert!(beside.is_some_and(|p| (p[1] - 15.3).abs() < 0.1 && (p[2] - 6.0).abs() < 0.1), "beside the rim, 1.2 mm from the round, is a crossing, found there: {beside:?}");
-            // a wall the rounds have no room for: the round says where
-            let e = ops::shell(&mut k, &r, 4.0, &open).expect_err("a 4 mm wall on 3 mm rounds is refused");
-            let words = e.to_string();
-            let at: Vec<f64> = words.split("round at [").nth(1).and_then(|w| w.split(']').next()).map(|w| w.split_whitespace().filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
-            assert!(words.contains("a wall of 4 mm is thicker than the 3 mm round at [") && at.len() == 3 && at[1] > 13.0, "refused in words, at a round by the rim: {words}");
+            // a wall thicker than the rounds: their inside goes sharp, so the cavity is the box's
+            // core, 4 mm in from each side and the floor (x 32, y 28, z 12), open under the top face
+            let mut thick = ops::shell(&mut k, &r, 4.0, &open)?;
+            let (outer, walls) = (query::measure(&k, &mut r)?.volume, query::measure(&k, &mut thick)?.volume);
+            let cavity = 32.0 * 28.0 * 12.0;
+            assert!((outer - walls - cavity).abs() < 1e-3 * cavity, "a 4 mm wall on 3 mm rounds leaves a sharp 32 x 28 x 12 cavity: {} mm³", outer - walls);
             Ok::<(), BrepError>(())
         })
     }).unwrap();
@@ -1069,6 +1070,47 @@ fn a_shell_holds_the_volume_of_its_wall() {
                     }
                 }
             }
+            Ok::<(), BrepError>(())
+        })
+    }).unwrap();
+    handle.join().unwrap().unwrap();
+}
+
+/// A vase: three circles lofted (quadratic), shelled 0.25 mm inward and open at its top. The
+/// model's shell offsets as upstream's `SmApiShellBrepFull` does, convex edges extended. Without
+/// that the kernel built a non-manifold body here and the shell was refused, where upstream's own
+/// ops shell of the same loft builds it. That ops shell, of the same loft built again, is the
+/// reference: a valid solid of the same volume.
+#[test]
+fn a_lofted_vase_shells_open_at_its_top_as_upstream_does() {
+    use makepad_csg_brep_ops::{offset::shell, CheckLevel};
+    let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
+        guard::guarded(stack_size(), &CancelToken::new(), None, || {
+            let vase_loft = |k: &mut makepad_csg_brep::kernel::Kernel| {
+                let sections = [(0.0, 4.0), (3.0, 3.75), (6.0, 3.0)].map(|(y, r)| (
+                    Sketch::new(vec![Shape::Circle { center: [0.0; 2], r }]),
+                    makepad_csg_brep_model::profile::Frame { origin: [0.0, y, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] },
+                ));
+                ops::loft(k, &sections, 2)
+            };
+            let mut k = new_kernel();
+            let mut loft = vase_loft(&mut k)?;
+            let top: Vec<_> = query::faces(&k, &mut loft)?.into_iter()
+                .filter(|f| f.normal.is_some_and(|n| n[1] > 0.99)).map(|f| f.id).collect();
+            assert_eq!(top.len(), 1, "the loft has one top cap");
+            let mut vase = ops::shell(&mut k, &loft, 0.25, &top)?;
+            let ours = query::measure(&k, &mut vase)?;
+            assert!(ours.solid, "the vase is a solid");
+            assert_eq!(ours.faces, 5, "the vase's faces: its outside and inside, its base's two sides, its rim");
+
+            // upstream's shell of the same loft, built again: the same faces, so the same top
+            let reference = makepad_csg_brep_ops::Body::from_kernel(vase_loft(&mut new_kernel())?);
+            let order = reference.to_record().expect("record the reference loft").1;
+            let open = order.faces.iter().position(|f| *f == top[0]).expect("the reference loft has the same top cap");
+            shell(&reference, &order, &[open], -0.25).expect("upstream's ops shell builds the vase");
+            assert!(reference.check(CheckLevel::All).expect("check upstream's vase").is_valid(), "upstream's vase is valid");
+            let theirs = reference.volume(1e-8).expect("measure upstream's vase");
+            assert!((ours.volume - theirs).abs() <= 1e-8 * theirs, "the vase's volume: ours {} against upstream's {theirs}", ours.volume);
             Ok::<(), BrepError>(())
         })
     }).unwrap();

@@ -50,9 +50,8 @@ use std::time::{Duration, Instant};
 const KEEP_BODIES: usize = 64;
 /// How many meshes stay on the worker, likewise: a few bodies' display and print detail.
 const KEEP_MESHES: usize = 32;
-/// How many steps' notes stay, the least recently built or asked for out first: a host asks for
-/// the notes of the steps it shows at each build, so theirs stay however many it made since.
-const KEEP_NOTES: usize = 256;
+/// How many steps' notes or measures stay in each map, least recently used out first.
+const KEEP_READS: usize = 256;
 /// Chords below this are print detail (mm): a slice's mesh, which speaks for no job (the slice
 /// says its own stages).
 const PRINT_DETAIL: f64 = 0.02;
@@ -183,6 +182,8 @@ pub struct Engine {
 
 type BodyKey = (Key, Modelling);
 
+type Recent<T> = Mutex<(HashMap<BodyKey, (T, u64)>, u64)>;
+
 #[derive(Default)]
 struct Committed {
     mode: Option<Modelling>,
@@ -200,7 +201,8 @@ struct Shared {
     /// What steps noted when built ([`BrepEngine::note`]), with when each was last built or asked
     /// for, and the clock of those: kept past the step's body, since a mesh made from it may
     /// still show.
-    notes: Mutex<(HashMap<BodyKey, (StepNote, u64)>, u64)>,
+    notes: Recent<StepNote>,
+    measures: Recent<BrepMeasure>,
     /// Jobs of a class above Background sent and not started: a Background job running gives way
     /// while there are any. Counted once sent, so a job counted is in the channel or waiting; the
     /// worker may start one before it is counted (below zero meanwhile).
@@ -220,23 +222,32 @@ impl Shared {
         self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Step `key`'s note, as used now. O(1); O(KEEP_NOTES) when one goes out.
+    /// Step `key`'s note, as used now.
     fn note(&self, key: BodyKey, note: Option<StepNote>) -> Option<StepNote> {
-        let mut guard = self.notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (notes, clock) = &mut *guard;
+        Self::recent(&self.notes, key, note)
+    }
+
+    fn forget_measure(&self, key: BodyKey) {
+        self.measures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.remove(&key);
+    }
+
+    /// Read or publish a value. O(1) on lookup, O(KEEP_READS) when one goes out.
+    fn recent<T: Copy>(cache: &Recent<T>, key: BodyKey, value: Option<T>) -> Option<T> {
+        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (values, clock) = &mut *guard;
         *clock += 1;
         let now = *clock;
-        if let Some(note) = note {
-            notes.insert(key, (note, now));
-            if notes.len() > KEEP_NOTES {
-                if let Some(oldest) = notes.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) {
-                    notes.remove(&oldest);
+        if let Some(value) = value {
+            values.insert(key, (value, now));
+            if values.len() > KEEP_READS {
+                if let Some(oldest) = values.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) {
+                    values.remove(&oldest);
                 }
             }
         }
-        notes.get_mut(&key).map(|(note, used)| {
+        values.get_mut(&key).map(|(value, used)| {
             *used = now;
-            *note
+            *value
         })
     }
 }
@@ -331,6 +342,9 @@ impl BrepEngine for Moded {
             Answer::Measure(m) => Ok(m),
             _ => Err(gone()),
         }
+    }
+    fn measured(&self, key: Key) -> Option<BrepMeasure> {
+        Shared::recent(&self.engine.shared.measures, (key, self.mode), None)
     }
     fn entities(&self, steps: Vec<BrepStep>) -> Result<(Vec<BrepEntity>, Vec<BrepEntity>), BrepFailure> {
         match self.ask(steps, Want::Entities, None)? {
@@ -717,6 +731,11 @@ impl Worker {
             };
             let distinct = Rc::strong_count(&body) == 1;
             cancel.check()?;
+            // A displayed mesh can outlive its body. Keep its measure through eviction,
+            // until a Fast rebuild of the key can take a different (repaired) input.
+            if mode == Modelling::Fast {
+                self.shared.forget_measure((step.key, mode));
+            }
             self.bodies.insert((step.key, mode), Kept { body, trust, verdict, used: self.clock, bounds: None, measure: None, entities: None, names: None });
             self.body_count += usize::from(distinct);
             let flaw = mode == Modelling::Fast && verdict == Some(Verdict::Flawed);
@@ -794,6 +813,7 @@ impl Worker {
             }
             Want::Measure => {
                 if let Some(m) = kept.measure {
+                    Shared::recent(&self.shared.measures, last_key, Some(m));
                     return Ok(Answer::Measure(m));
                 }
             }
@@ -850,6 +870,7 @@ impl Worker {
                 let m = BrepMeasure { volume: m.volume, area: m.area, centroid: m.centroid, min: m.min, max: m.max, faces: m.faces, edges: m.edges };
                 cancel.check()?;
                 kept.measure = Some(m);
+                Shared::recent(&self.shared.measures, last_key, Some(m));
                 Answer::Measure(m)
             }
             Want::Entities => {
@@ -958,6 +979,7 @@ impl Worker {
             let verdict = proved.verdict;
             let alias = Kept { body: Rc::clone(&proved.body), trust: Trust::Exact, verdict, used: proved.used,
                 names: proved.names.clone(), bounds: None, measure: None, entities: None };
+            self.shared.forget_measure(fast);
             if let Some(old) = self.bodies.insert(fast, alias) {
                 self.body_count -= usize::from(Rc::strong_count(&old.body) == 1);
             }
@@ -1986,6 +2008,24 @@ mod tests {
         let before = fallbacks();
         engine_for(Modelling::Fast).measure(steps).expect("worker measures the tangent cut");
         assert_eq!(fallbacks(), before, "the small tangent cut succeeds on its first Fast build");
+    }
+
+    #[test]
+    fn a_kept_measure_is_read_without_the_worker() {
+        on_kernel_stack(|| {
+            let engine = Arc::new(Engine::default());
+            let exact = engine.for_mode(Modelling::Exact);
+            let key = [17; 32];
+            let steps = [BrepStep { key, op: BrepOp::Box { size: [2.0, 3.0, 4.0] }, inputs: vec![] }];
+            let mut worker = Worker::new(engine.shared.clone());
+            let Answer::Measure(value) = worker.run(&steps, &Want::Measure, &CancelToken::new(), Modelling::Exact)? else { unreachable!() };
+            drop(worker);
+            assert_eq!(exact.measured(key), Some(value));
+            assert_eq!(exact.measured([18; 32]), None, "the unbuilt key has no measure");
+            assert_eq!(engine.for_mode(Modelling::Fast).measured(key), None, "each mode has its own body");
+            assert!(engine.jobs.get().is_none(), "neither lookup started a worker");
+            Ok(())
+        });
     }
 
     #[test]

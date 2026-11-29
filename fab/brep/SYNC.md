@@ -164,23 +164,33 @@ applied pin. Each file entry names a crate-relative path and its before and afte
 dash denotes an absent file. The tool checks applicability, applies the diff and checks both
 the changed files and their result hashes.
 
-To prepare a patch, dry-run the pin first. The first save prepares an editable tree under
-`target/solidsync/<pin>/work/` with the preceding patches applied. Edit the crate files there
-and repeat the save with the review information. Supply `--pin <full-sha>` before the first
-install. Later saves default to the installed pin. Move a previous patch's work directory aside
-before starting a different patch.
+Dry-run the target pin to prepare its source. To start a patch, give its number, name,
+review fields and one `--file` per destination-relative path, all in one crate.
+Pass `--pin <full-sha>` when preparing work for a pin other than the installed one.
 
 ```sh
-makepad run --unattended makepad-solidsync -- patch save <NNNN> <name> --pin <full-sha>
-makepad run --unattended makepad-solidsync -- patch save <NNNN> <name> --pin <full-sha> \
-  --why "<reason>" --guard "<test>" --upstreamable "yes: <note>"
+makepad run --unattended makepad-solidsync -- patch new <NNNN> <name> --pin <full-sha> \
+  --file <dest/path> --why "<reason>" --guard "<test>" --upstreamable "yes: <note>"
 ```
 
-When upstream changes a patch's base, the tool takes the installed files from the lane's HEAD,
-removes their notices and reverses the installed patches newest first. It checks the recovered
-bases and results against the headers, then merges the old change into the new staged files.
-A clean refresh is staged with the install. Read each refreshed diff and run its guard test.
-Conflicting files are left under `target/solidsync/<pin>/conflicts/` for review.
+Each patch has its own directory under `target/solidsync/<pin>/work/NNNN/`. Edit the files
+under `tree/<dest>/` and the review fields in `header`. The files in `base/<dest>/` are their
+before-images. Removing a file from `tree/` deletes it in the patch. The queue makes and
+checks the patch from this directory at its turn, after applying the lower patches.
+
+When a patch conflicts or goes stale, the queue recovers its base and result by reversing
+HEAD's patches on the installed source, then seeds the directory with the three-way merge.
+Resolve the files marked with `<<<<<<< new upstream` and `>>>>>>> installed patch`, then
+run sync again. Patches that share a blocked path wait. If a lower patch moves a resolved
+file's base, the queue archives the old directory under `work/.archive/` and merges the
+resolution onto the new base. A clean merge continues in the same run.
+
+To write a resolved patch to the working queue explicitly, run `patch save <NNNN>` at the
+target pin. Use `--files-changed` to accept a change to HEAD's file set. A moved base needs
+a sync first. Each patch made from work records its comparison with HEAD in `lines.txt`.
+The same change has the same header except for `Refreshed-At`, the same files and, in each
+file, the same added and removed lines with the same multiplicities. Review other changes
+before landing and run the patch guards.
 
 ## Our changes since 1.0.1
 

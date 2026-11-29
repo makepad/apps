@@ -2,6 +2,8 @@ use crate::strip::{apply, qualify, Item, Scan, Source};
 use crate::modules::{collect, drop_module, inspect_graph, module_paths, Graph};
 use crate::table::{at_least, CrateSpec, Outcome, Table, Tree};
 use crate::SyncError;
+use crate::stops::{messages, Fix, Stop};
+use crate::table::Rules;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::manifest::edition;
@@ -93,7 +95,12 @@ pub struct Summary {
     pub production_denied: Vec<String>,
 }
 
+#[derive(Default)]
 pub struct Prepared {
+    pub evidence: Vec<String>,
+    pub tests_before: usize,
+    pub tests_after: usize,
+    pub tests_lost: usize,
     pub outcomes: Vec<Outcome>,
     pub graphs: BTreeMap<String, Graph>,
     pub summaries: BTreeMap<String, Summary>,
@@ -116,6 +123,13 @@ pub(crate) struct File<'a> {
     pub scan: Scan,
     pub modules: Vec<String>,
     pub cuts: Vec<Range<usize>>,
+}
+
+impl File<'_> {
+    pub(crate) fn owner(&self, pos: usize) -> Option<&Item> {
+        let end = self.scan.items.partition_point(|i| i.span.start <= pos);
+        self.scan.items[..end].iter().rev().find(|i| i.span.contains(&pos))
+    }
 }
 
 pub(crate) fn contains(cuts: &[Range<usize>], pos: usize) -> bool {
@@ -183,22 +197,37 @@ pub(crate) fn outer_ranges(cuts: &mut Vec<Range<usize>>) -> Result<(), String> {
 }
 
 pub fn prepare(tree: &Tree, table: &Table, skips: &[Skip]) -> Result<Prepared, SyncError> {
-    prepare_with_manifests(tree, table, skips, Tree::new())
+    prepare_with_manifests(tree, table, skips, Tree::new()).map_err(|stops| messages(&stops))
 }
 
-pub fn prepare_with_manifests(tree: &Tree, table: &Table, skips: &[Skip], manifests: Tree) -> Result<Prepared, SyncError> {
-    let mut result = Prepared { outcomes: Vec::new(), graphs: BTreeMap::new(), replacements: manifests, summaries: BTreeMap::new() };
+fn check_crates(table: &Table, skips: &[Skip]) -> Result<(), Vec<Stop>> {
+    let mut stops = Vec::new();
     for skip in skips {
         if !table.crates.iter().any(|c| c.upstream.rsplit('/').next() == Some(&skip.krate)) {
-            return Err(format!("skip.txt:{}: unknown crate {}", skip.line, skip.krate));
+            stops.push(format!("skip.txt:{}: unknown crate {}", skip.line, skip.krate).into());
         }
     }
     for rule in &table.removals {
-        if !table.crates.iter().any(|c| c.upstream == rule.upstream) { return Err(format!("unknown crate for named removal {}", rule.item)); }
+        if !table.crates.iter().any(|c| c.upstream == rule.upstream) {
+            stops.push(format!("unknown crate for named removal {}", rule.item).into());
+        }
     }
+    if stops.is_empty() { Ok(()) } else { Err(stops) }
+}
+
+pub fn prepare_with_manifests(tree: &Tree, table: &Table, skips: &[Skip], manifests: Tree) -> Result<Prepared, Vec<Stop>> {
+    check_crates(table, skips)?;
+    let mut result = Prepared { replacements: manifests, ..Prepared::default() };
+    let mut stops = Vec::new();
     for spec in &table.crates {
-        prepare_crate(tree, table, spec, skips, &mut result)?;
+        if let Err(errors) = prepare_crate(tree, table, spec, skips, &mut result, None) { stops.extend(errors); }
     }
+    if !stops.is_empty() { return Err(stops); }
+    apply_literals(tree, table, &mut result).map_err(|e| vec![Stop::from(e)])?;
+    Ok(result)
+}
+
+fn apply_literals(tree: &Tree, table: &Table, result: &mut Prepared) -> Result<(), String> {
     for rule in &table.literals {
         let path = format!("{}/{}", rule.upstream, rule.file);
         let graph = result.graphs.get(&rule.upstream).ok_or_else(|| format!("{}: unknown crate {}", rule.id, rule.upstream))?;
@@ -210,10 +239,26 @@ pub fn prepare_with_manifests(tree: &Tree, table: &Table, skips: &[Skip], manife
         result.replacements.insert(path.clone(), source.replace(&rule.find, &rule.replace).into_bytes());
         result.outcomes.push(Outcome { rule: rule.id.clone(), crate_: rule.upstream.clone(), count, files: vec![path] });
     }
-    Ok(result)
+    Ok(())
 }
 
-fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], result: &mut Prepared) -> Result<(), String> {
+#[derive(Default)]
+struct Discovery {
+    kept_tests: BTreeSet<(String, usize)>,
+    unused: Vec<Stop>,
+}
+
+fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], result: &mut Prepared,
+    discovery: Option<&mut Discovery>) -> Result<(), Vec<Stop>> {
+    let mut stops = Vec::new();
+    if let Err(error) = analyze_crate(tree, table, spec, skips, result, discovery, &mut stops) {
+        stops.push(error.into());
+    }
+    if stops.is_empty() { Ok(()) } else { Err(stops) }
+}
+
+fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], result: &mut Prepared,
+    mut discovery: Option<&mut Discovery>, stops: &mut Vec<Stop>) -> Result<(), String> {
     let krate = &spec.upstream;
     let edition = edition(tree, krate, &table.workspace_manifest)?;
     let prefix = format!("{krate}/");
@@ -295,18 +340,19 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
             if whole.contains(&skip.item) {
                 summary.whole_modules.insert(skip.item.clone(), skip.reason.clone());
             } else {
-                errors.push(format!("skip.txt:{}: stale module {}: expected exactly 1, found 0", skip.line, skip.item));
+                stops.push(Stop::rule("S1", format!("skip.txt:{}: stale module {}: expected exactly 1, found 0", skip.line, skip.item),
+                    Some(Fix::DropSkip { krate: crate_name.into(), item: skip.item.clone() })));
             }
         }
         named.insert(skip.item.as_str(), (format!("skip.txt:{} ({})", skip.line, skip.kind), skip.kind.as_str(), skip.platform.as_ref(), 0));
     }
     for key in &whole {
         if !summary.whole_modules.contains_key(key) {
-            errors.push(format!("S1 {key} needs whole removal; proposed skip.txt entry:\n{crate_name} {key} module {}",
-                whole_hits[key].join("; ")));
+            let reason = whole_hits[key].join("; ");
+            stops.push(Stop::rule("S1", format!("S1 {key} needs whole removal; proposed skip.txt entry:\n{crate_name} {key} module {reason}"),
+                Some(Fix::AddModuleSkip { krate: crate_name.into(), item: key.clone(), reason })));
         }
     }
-    if !errors.is_empty() { return Err(errors.join("\n")); }
     let rules: Vec<_> = table.removals.iter().filter(|r| r.upstream == *krate).collect();
     for rule in &rules {
         if named.insert(&rule.item, (rule.reason.clone(), "remove", None, 0)).is_some() {
@@ -410,8 +456,20 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         }
         outer_ranges(&mut file.cuts)?;
     }
-    for (item, (label, _, _, n)) in named {
-        if n != 1 { return Err(format!("{label}: {item}: expected exactly 1, found {n}")); }
+    let mut missed = BTreeSet::new();
+    let mut missing_skips = Vec::new();
+    for (item, (label, kind, _, count)) in &named {
+        if *count == 1 || (*kind == "module" && !whole.contains(*item)) { continue; }
+        let message = format!("{label}: {item}: expected exactly 1, found {count}");
+        if *count != 0 || *kind == "module" {
+            if *kind == "remove" { missed.insert(*item); }
+            stops.push(Stop::rule("S1", message, None));
+        } else if *kind == "remove" {
+            missed.insert(*item);
+            stops.push(Stop::rule("S1", message, Some(Fix::DropRemove { upstream: krate.clone(), item: item.to_string() })));
+        } else {
+            missing_skips.push((*item, *kind, message));
+        }
     }
     // A named chain must end at a real removal. Two stale entries cannot
     // justify each other, regardless of their order in the table.
@@ -426,8 +484,9 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         }
     }
     for rule in rules {
-        if !removed.contains(&rule.uses) {
-            return Err(format!("stale named removal {}: uses {} which is not removed", rule.item, rule.uses));
+        if !removed.contains(&rule.uses) && !missed.contains(rule.item.as_str()) {
+            stops.push(Stop::rule("S1", format!("stale named removal {}: uses {} which is not removed", rule.item, rule.uses),
+                Some(Fix::DropRemove { upstream: krate.clone(), item: rule.item.clone() })));
         }
     }
     for d in &mut decls { d.mark(&files[d.from.as_str()].cuts); }
@@ -441,15 +500,26 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     }
     let orphan_rules: Vec<_> = table.orphans.iter().filter(|r| r.upstream == *krate).collect();
     let mut orphans = outcome("O1");
-    let graph = if orphan_rules.is_empty() { graph } else {
-        orphans.files = crate::strip::orphans::remove(&orphan_rules, &mut files, &graph, &cfg_modules, &module_names)?;
-        orphans.count = orphan_rules.len();
-        for d in &mut decls { d.mark(&files[d.from.as_str()].cuts); }
-        inspect_graph(tree, krate, &decls, &spec.keep, table.expect.s3_each_pattern_min)?
-    };
+    let mut projected = BTreeMap::new();
+    let mut graph = graph;
+    if !orphan_rules.is_empty() {
+        let before = stops.len();
+        projected = crate::strip::orphans::remove(&orphan_rules, &files, &graph, &cfg_modules, &module_names, stops)?;
+        if stops.len() == before {
+            orphans.count = orphan_rules.len();
+            for (path, cuts) in std::mem::take(&mut projected) {
+                orphans.files.push(path.into());
+                files.get_mut(path).unwrap().cuts = cuts;
+            }
+            for d in &mut decls { d.mark(&files[d.from.as_str()].cuts); }
+            graph = inspect_graph(tree, krate, &decls, &spec.keep, table.expect.s3_each_pattern_min)?;
+        }
+    }
     let bindings = removed_bindings(&files, &removed, &graph);
     let removed_names: HashSet<_> = bindings.keys().map(|s| s.rsplit("::").next().unwrap()).collect();
-    let mut candidates = BTreeSet::new();
+    let mut candidates = BTreeMap::<String, BTreeMap<String, BTreeSet<String>>>::new();
+
+    let mut kept_names = BTreeMap::<String, BTreeSet<String>>::new();
     for (&path, file) in &files {
         let deleted = graph.deleted.contains(path);
         let inserts = gates.get(path).map_or(&[][..], Vec::as_slice);
@@ -460,6 +530,9 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         }
         let module = &file.modules[0];
         let s = &file.source;
+        // On an O1 refusal do not apply its cuts. Its projection still identifies
+        // references covered by existing rules while S1 inspects independent callers.
+        let reference_cuts = projected.get(path).unwrap_or(&file.cuts);
         for item in file.scan.items.iter().filter(|i| i.test) {
             if deleted || contains(&file.cuts, item.span.start) {
                 summary.removed_tests += 1;
@@ -471,7 +544,24 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                         for kind in kinds { *summary.kinds.entry(kind.to_string()).or_default() += 1; }
                     }
                 }
-            } else { summary.kept_tests += 1; }
+            } else {
+                summary.kept_tests += 1;
+                if !missing_skips.is_empty() {
+                    for route in &file.modules {
+                        kept_names.entry(item.path.rsplit("::").next().unwrap().into()).or_default().insert(qualify(route, &item.path));
+                    }
+                }
+            }
+            if let Some(scan) = discovery.as_deref_mut() {
+                let key = qualify(module, &item.path);
+                // The tentative S1 graph already reflects a proposed whole-module cut.
+                // Count tests it alone would cost against the rows present at entry.
+                let proposed_module = ancestors(&key).skip(1).any(|m| whole.contains(m) && !summary.whole_modules.contains_key(m));
+                let covered = item.ignored || !item.hits.is_empty() || named.get(key.as_str()).is_some_and(|(_, _, gate, _)| gate.is_none());
+                if !deleted && !contains(&file.cuts, item.span.start) || proposed_module && !covered {
+                    scan.kept_tests.insert((path.into(), item.span.start));
+                }
+            }
         }
         if deleted { continue; }
         summary.statements += file.scan.contexts.iter().filter(|(r, _, statement)| *statement && !contains(&file.cuts, r.start)).count();
@@ -491,16 +581,17 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         for i in 0..s.toks.len() {
             if !s.kind(i).is_ident_like() || !removed_names.contains(s.text(i).trim_start_matches("r#")) { continue; }
             let pos = s.toks[i].lo as usize;
-            if contains(&file.cuts, pos) { continue; }
+            if contains(reference_cuts, pos) { continue; }
             for m in &file.modules {
                 for target in s.reference(i, m) {
                     let Some(causes) = bindings.get(&target) else { continue; };
-                    let owner = file.scan.items.iter().rev().find(|item| item.span.contains(&pos))
+                    let owner = file.owner(pos)
                         .map(|item| qualify(m, &item.path))
                         .or_else(|| ancestors(m).find(|a| cfg_modules.contains(*a)).map(String::from))
                         .unwrap_or_else(|| format!("unclassified in {m}"));
                     for cause in causes {
-                        candidates.insert(format!("{path}:{} {owner} -> {cause}", s.line(i)));
+                        candidates.entry(owner.clone()).or_default().entry(cause.clone()).or_default()
+                            .insert(format!("{path}:{} {owner} -> {cause}", s.line(i)));
                     }
                 }
             }
@@ -509,12 +600,44 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
             result.replacements.insert(path.into(), apply(s.src.as_bytes(), &file.cuts, inserts));
         }
     }
+    for (item, kind, mut message) in missing_skips {
+        let leaf = item.rsplit("::").next().unwrap();
+        let moves = kept_names.get(leaf).filter(|_| kind != "feature" && kind != "module");
+        let fix = if let Some(moves) = moves {
+            let skip = skips.iter().find(|s| s.krate == crate_name && s.item == item).unwrap();
+            for name in moves { message.push_str(&format!("\n{crate_name} {name} {kind} {}", skip.reason)); }
+            None
+        } else { Some(Fix::DropSkip { krate: crate_name.into(), item: item.into() }) };
+        stops.push(Stop::rule("S4", message, fix));
+    }
     if !errors.is_empty() {
-        return Err(format!("S1 denied tokens in kept source:\n{}\nnon-test sites:\n{}", errors.join("\n"), summary.production_denied.join("\n")));
+        stops.push(format!("S1 denied tokens in kept source:\n{}\nnon-test sites:\n{}", errors.join("\n"), summary.production_denied.join("\n")).into());
     }
+    let mut owners = BTreeMap::new();
     if !candidates.is_empty() {
-        return Err(format!("S1 {} cross-module helper candidates:\n{}", candidates.len(), candidates.into_iter().collect::<Vec<_>>().join("\n")));
+        for file in files.values() {
+            for item in &file.scan.items {
+                for route in &file.modules {
+                    let key = qualify(route, &item.path);
+                    if candidates.contains_key(&key) {
+                        let unique_fn = file.modules.len() == 1 && file.source.kind(item.keyword) == relax_lex::lexer::T::KwFn
+                            && (item.test || item.cfg || in_test_module(&key));
+                        owners.entry(key).and_modify(|unique| *unique = false).or_insert(unique_fn);
+                    }
+                }
+            }
+        }
     }
+    for (owner, causes) in candidates {
+        let sites: Vec<_> = causes.values().flatten().cloned().collect();
+        let message = format!("S1 {} cross-module helper candidates:\n{}", sites.len(), sites.join("\n"));
+        let fix = (owners.get(&owner) == Some(&true)).then(|| {
+            let mut names = causes.into_keys();
+            Fix::AddRemove { upstream: krate.clone(), item: owner, uses: names.next().unwrap(), also: names.collect() }
+        });
+        stops.push(Stop::rule("S1", message, fix));
+    }
+    if !stops.is_empty() { return Ok(()); }
     for probe in &spec.report_sites {
         let (rel, line) = probe.rsplit_once(':').ok_or_else(|| format!("bad report site {probe}"))?;
         let line = line.parse::<usize>().map_err(|_| format!("bad report site {probe}"))?;
@@ -526,6 +649,9 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     }
     at_least(&format!("S1 {krate}"), spec.s1_min.unwrap_or(table.expect.s1_min), strip.count)?;
     at_least("S2", table.expect.s2_min, graph.deleted.len())?;
+    if let Some(scan) = discovery {
+        scan.unused = crate::strip::orphans::unused(krate, &files, &graph, &cfg_modules, &module_names, &orphan_rules);
+    }
     result.outcomes.push(strip);
     result.outcomes.push(skips_applied);
     result.outcomes.push(orphans);
@@ -539,4 +665,307 @@ pub fn run_rules(tree: &mut Tree, table: &Table) -> Result<Vec<Outcome>, SyncErr
     let mut prepared = prepare(tree, table, &[])?;
     prepared.apply_to(tree, &BTreeSet::new())?;
     Ok(prepared.outcomes)
+}
+
+type RowKey = (String, String, String, Option<String>);
+
+#[derive(Default)]
+struct Changes {
+    fixes: Vec<Fix>,
+    // Remember the deleted row's uses field for a possible retarget.
+    changed: BTreeMap<RowKey, (usize, Option<String>)>,
+}
+
+impl Changes {
+    fn record(&mut self, fix: &Fix, table: &Table) -> Result<(), Stop> {
+        let (kind, krate, item, name) = fix.key();
+        let key = (kind.into(), krate.into(), item.into(), name.map(String::from));
+        if let Some((i, old)) = self.changed.get_mut(&key) {
+            if let Fix::AddRemove { upstream, item, uses, also } = fix {
+                if old.take().is_some_and(|prior| prior != *uses) {
+                    self.fixes[*i] = Fix::RetargetRemove { upstream: upstream.clone(), item: item.clone(),
+                        uses: uses.clone(), also: also.clone() };
+                    return Ok(());
+                }
+            }
+            return Err(Stop::rule("settle", format!("rules do not settle: {kind} {krate} {item}{}", name.map(|n| format!(" (name {n})")).unwrap_or_default()), None));
+        }
+        let old = if matches!(fix, Fix::DropRemove { .. }) {
+            table.removals.iter().find(|r| r.upstream == krate && r.item == item).map(|r| r.uses.clone())
+        } else { None };
+        self.changed.insert(key, (self.fixes.len(), old));
+        self.fixes.push(fix.clone());
+        Ok(())
+    }
+}
+
+pub fn settle(tree: &Tree, rules: &mut Rules, pin: &str) -> Result<(Prepared, Vec<Fix>), Vec<Stop>> {
+    settle_with_manifests(tree, rules, pin, Tree::new())
+}
+
+pub fn settle_with_manifests(tree: &Tree, rules: &mut Rules, pin: &str, manifests: Tree) -> Result<(Prepared, Vec<Fix>), Vec<Stop>> {
+    let original = crate::fix::RuleRows::save(rules);
+    let settled = settle_passes(tree, rules, pin, manifests);
+    if let Ok((_, fixes)) = &settled {
+        if fixes.iter().any(|f| matches!(f, Fix::RetargetRemove { .. })) {
+            // Replaying the folded edits keeps the retarget in its original slot,
+            // just as it will be when the two fields are replaced on disk.
+            original.restore(rules);
+            crate::fix::apply(rules, fixes, pin).map_err(|e| vec![e.into()])?;
+        }
+    } else {
+        original.restore(rules);
+    }
+    settled
+}
+
+fn settle_passes(tree: &Tree, rules: &mut Rules, pin: &str, manifests: Tree) -> Result<(Prepared, Vec<Fix>), Vec<Stop>> {
+    let mut result = Prepared { replacements: manifests, ..Prepared::default() };
+    let mut changes = Changes::default();
+    let mut baseline = BTreeMap::new();
+    let mut stable = BTreeMap::new();
+    let mut evidence = Vec::<Stop>::new();
+    loop {
+        let skips = parse_skips(&rules.skips).map_err(|s| vec![s.into()])?;
+        check_crates(&rules.table, &skips)?;
+        let mut stops = Vec::new();
+        for spec in &rules.table.crates {
+            if stable.contains_key(&spec.upstream) { continue; }
+            let mut scan = Discovery::default();
+            let mut prepared = Prepared::default();
+            let pass = prepare_crate(tree, &rules.table, spec, &skips, &mut prepared, Some(&mut scan));
+            let first = baseline.entry(spec.upstream.clone()).or_insert_with(|| scan.kept_tests.clone());
+            match pass {
+                Err(errors) => stops.extend(errors),
+                Ok(()) if !scan.unused.is_empty() => stops.extend(scan.unused),
+                Ok(()) => {
+                    result.tests_before += first.len();
+                    result.tests_after += scan.kept_tests.len();
+                    result.tests_lost += first.difference(&scan.kept_tests).count();
+                    stable.insert(spec.upstream.clone(), prepared);
+                }
+            }
+        }
+        if stops.is_empty() { break; }
+        if stops.iter().any(|s| s.fix.is_none()) {
+            evidence.extend(stops);
+            return Err(evidence);
+        }
+        let mut fixes = Vec::new();
+        for stop in &stops {
+            let fix = stop.fix.as_ref().unwrap();
+            if let Err(error) = changes.record(fix, &rules.table) {
+                evidence.extend(stops);
+                evidence.push(error);
+                return Err(evidence);
+            }
+            fixes.push(fix.clone());
+        }
+        evidence.extend(stops);
+        crate::fix::apply(rules, &fixes, pin).map_err(|s| vec![s.into()])?;
+    }
+    for spec in &rules.table.crates {
+        let mut prepared = stable.remove(&spec.upstream).unwrap();
+        result.outcomes.append(&mut prepared.outcomes);
+        result.graphs.append(&mut prepared.graphs);
+        result.replacements.append(&mut prepared.replacements);
+        result.summaries.append(&mut prepared.summaries);
+    }
+    if let Err(error) = apply_literals(tree, &rules.table, &mut result) {
+        evidence.push(error.into());
+        return Err(evidence);
+    }
+    result.evidence = evidence.into_iter().map(|s| s.message).collect();
+    Ok((result, changes.fixes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fix;
+    use crate::modules::tests::sample_rules;
+    use crate::table::{NamedRemoval, Orphan};
+
+    const NEW: &str = "2222222222222222222222222222222222222222";
+
+    fn fixture(source: &str) -> (Tree, Rules) {
+        let mut table = sample_rules();
+        table.drops.clear();
+        table.crates[0].keep.clear();
+        table.expect.s1_min = 0;
+        let tree = Tree::from([
+            ("sample/Cargo.toml".into(), b"[package]\nedition = \"2021\"".to_vec()),
+            ("sample/src/lib.rs".into(), source.as_bytes().to_vec()),
+        ]);
+        (tree, Rules { table, skips: String::new(), attribution: String::new() })
+    }
+
+    fn orphan(name: &str) -> Orphan {
+        Orphan { upstream: "sample".into(), item: format!("tests::{name}"), name: None,
+            production: false, shadowed: None, trait_impl: None }
+    }
+
+    fn stops(tree: &Tree, rules: &Rules) -> Vec<Stop> {
+        prepare_with_manifests(tree, &rules.table, &parse_skips(&rules.skips).unwrap(), Tree::new()).err().unwrap()
+    }
+
+    fn removal(item: &str, uses: &str) -> NamedRemoval {
+        NamedRemoval { upstream: "sample".into(), item: item.into(), uses: uses.into(), reason: "original".into(), expected: 1 }
+    }
+
+    #[test]
+    fn stale_orphans_are_all_listed_and_dropped() {
+        let (mut tree, mut rules) = fixture("#[cfg(test)] mod tests { fn a() {} fn b() {} #[test] fn live() { a(); b(); } }");
+        rules.table.orphans = ["a", "b", "gone"].map(orphan).into();
+        let batch = stops(&tree, &rules);
+        assert_eq!(batch.len(), 3);
+        assert!(batch.iter().all(|s| matches!(s.fix, Some(Fix::DropOrphan { .. }))));
+        let (mut prepared, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+        assert_eq!(fixes.len(), 3);
+        assert!(rules.table.orphans.is_empty());
+        let original = tree.clone();
+        prepared.apply_to(&mut tree, &BTreeSet::new()).unwrap();
+        assert_eq!(original, tree);
+    }
+
+    #[test]
+    fn an_import_orphaned_by_a_cut_gets_a_row() {
+        let (tree, mut rules) = fixture(r#"#[cfg(test)] mod tests {
+            use a::det;
+            use std::fmt::Write;
+            #[ignore] #[test] fn removed() { det::cos(); }
+            #[test] fn live() { write!(String::new(), "test"); }
+        }"#);
+        let (_, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+        assert_eq!(fixes, [Fix::AddOrphan { upstream: "sample".into(), item: "tests::det".into(),
+            name: Some("det".into()), users: vec!["tests::removed".into()] }]);
+    }
+
+    #[test]
+    fn a_helper_chain_settles_in_two_passes() {
+        let (tree, mut rules) = fixture("#[cfg(test)] mod tests { fn a() {} fn b() { a(); } #[test] #[ignore] fn gone() { b(); } }");
+        let (_, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+        let evidence = fixes.into_iter().map(|f| match f {
+            Fix::AddOrphan { item, users, .. } => (item, users),
+            other => panic!("unexpected {other:?}"),
+        }).collect::<Vec<_>>();
+        assert_eq!(evidence, [("tests::b".into(), vec!["tests::gone".into()]), ("tests::a".into(), vec!["tests::b".into()])]);
+    }
+
+    #[test]
+    fn a_caller_of_a_removed_helper_gets_a_remove_row() {
+        let (tree, mut rules) = fixture("#[cfg(test)] mod tests { #[test] #[ignore] fn help() {} #[test] fn caller() { help(); } }");
+        let (prepared, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+        assert!(matches!(&fixes[..], [Fix::AddRemove { item, uses, also, .. }]
+            if item == "tests::caller" && uses == "tests::help" && also.is_empty()));
+        assert_eq!((prepared.tests_before, prepared.tests_after, prepared.tests_lost), (1, 0, 1));
+        rules.table.removals.clear();
+        rules.table.orphans.push(orphan("missing"));
+        let mixed = stops(&tree, &rules);
+        assert_eq!(mixed.len(), 2);
+        assert!(mixed.iter().any(|s| matches!(s.fix, Some(Fix::AddRemove { .. }))));
+        assert!(mixed.iter().any(|s| matches!(s.fix, Some(Fix::DropOrphan { .. }))));
+        let (tree, rules) = fixture("#[cfg(test)] mod tests { #[test] #[ignore] fn help() {} const PTR: fn() = help; }");
+        let batch = stops(&tree, &rules);
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].fix.is_none() && batch[0].message.contains("tests::PTR -> tests::help"));
+    }
+
+    #[test]
+    fn a_measured_skip_is_dropped_only_when_its_test_is_gone() {
+        let (mut tree, mut rules) = fixture("#[cfg(test)] mod next { #[test] fn other() {} }");
+        rules.skips = "sample old::cost slow measured 4 s\n".into();
+        let batch = stops(&tree, &rules);
+        assert!(matches!(&batch[..], [Stop { fix: Some(Fix::DropSkip { item, .. }), .. }] if item == "old::cost"));
+        tree.insert("sample/src/lib.rs".into(), b"#[cfg(test)] mod next { #[test] fn cost() {} }".to_vec());
+        let batch = stops(&tree, &rules);
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].fix.is_none() && batch[0].message.contains("sample next::cost slow measured 4 s"));
+
+        let (tree, mut rules) = fixture("#[cfg(test)] mod clean {} #[cfg(test)] mod fixtures {
+            fn helper() { serde_json::read(); } #[test] fn uses_it() { helper(); } }");
+        rules.skips = "sample clean module previous fixture\n".into();
+        let (prepared, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+        assert_eq!(fixes.len(), 2);
+        assert!(fixes.iter().any(|f| matches!(f, Fix::DropSkip { item, .. } if item == "clean")));
+        assert!(fixes.iter().any(|f| matches!(f, Fix::AddModuleSkip { item, .. } if item == "fixtures")));
+        assert_eq!((prepared.tests_before, prepared.tests_after, prepared.tests_lost), (1, 0, 1));
+    }
+
+    #[test]
+    fn rows_that_flip_twice_stop() {
+        let (_, mut rules) = fixture("");
+        rules.table.removals.push(removal("caller", "help"));
+        let drop = Fix::DropRemove { upstream: "sample".into(), item: "caller".into() };
+        let add = Fix::AddRemove { upstream: "sample".into(), item: "caller".into(), uses: "help".into(), also: vec![] };
+        for (one, two) in [(&drop, &add), (&add, &drop)] {
+            let mut changes = Changes::default();
+            changes.record(one, &rules.table).unwrap();
+            let stop = changes.record(two, &rules.table).unwrap_err();
+            assert!(stop.fix.is_none() && stop.message.contains("rules do not settle: remove sample caller"));
+        }
+    }
+
+    #[test]
+    fn the_1129_stops_settle() {
+        let (tree, mut rules) = fixture("mod offset { #[cfg(test)] mod tests {
+            #[test] fn basin() { let integral = |x: i32| x; assert_eq!(integral(1), 1); }
+        } }");
+        rules.table.orphans = ["disc_segment", "integral", "discs_overlap"].map(|name| {
+            let mut row = orphan(name);
+            row.item = format!("offset::tests::{name}");
+            row
+        }).into();
+        rules.table.orphans[1].shadowed = Some(1);
+        let batch = settle(&tree, &mut rules, NEW).err().unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.iter().filter(|s| matches!(s.fix, Some(Fix::DropOrphan { .. }))).count(), 2);
+        assert!(batch.iter().any(|s| s.fix.is_none() && s.message.contains("integral") && s.message.contains("expected exactly 1 item, found 0")));
+        assert_eq!(rules.table.orphans.len(), 3, "a mixed batch needs review");
+    }
+
+    #[test]
+    fn an_owner_with_two_removed_causes_gets_one_row() {
+        let (tree, mut rules) = fixture("#[cfg(test)] mod tests {
+            #[test] #[ignore] fn b_help() {} #[test] #[ignore] fn a_help() {}
+            #[test] fn caller() { b_help();
+                a_help(); b_help(); }
+        }");
+        let (prepared, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+        assert_eq!(fixes, [Fix::AddRemove { upstream: "sample".into(), item: "tests::caller".into(),
+            uses: "tests::a_help".into(), also: vec!["tests::b_help".into()] }]);
+        assert_eq!(rules.table.removals.len(), 1);
+        assert_eq!(rules.table.removals[0].reason, "Uses removed tests::a_help; also tests::b_help. (auto, 222222222222)");
+        for site in ["3 tests::caller -> tests::b_help", "4 tests::caller -> tests::a_help", "4 tests::caller -> tests::b_help"] {
+            assert!(prepared.evidence[0].contains(site));
+        }
+        prepare(&tree, &rules.table, &[]).unwrap();
+    }
+
+    #[test]
+    fn a_remove_row_whose_cause_came_back_is_retargeted() {
+        let (tree, mut rules) = fixture("#[cfg(test)] mod tests {
+            pub fn a_help() {} #[test] #[ignore] fn b_help() {}
+            #[test] fn caller() { a_help(); b_help(); }
+        }");
+        rules.table.removals.push(removal("tests::caller", "tests::a_help"));
+        let (_, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+        assert_eq!(fixes, [Fix::RetargetRemove { upstream: "sample".into(), item: "tests::caller".into(), uses: "tests::b_help".into(), also: Vec::new() }]);
+        let text = "# owner\r\n[[remove]]\r\nupstream = \"sample\"\r\nitem = \"tests::caller\"\r\n  reason= \"original\" # reviewed\r\nexpected = 1\r\nuses = \"tests::a_help\"";
+        let (written, _) = fix::apply_text(text, "", &fixes, NEW).unwrap();
+        assert_eq!(written, text.replace("tests::a_help", "tests::b_help").replace("original", &rules.table.removals[0].reason));
+        assert_eq!(rules.table.removals[0].uses, "tests::b_help");
+    }
+
+    #[test]
+    fn a_person_owner_lists_all_its_causes_once() {
+        let (tree, rules) = fixture("#[cfg(test)] mod tests {
+            #[test] #[ignore] fn b() {} #[test] #[ignore] fn a() {}
+            const BOTH: [fn(); 2] = [b, a];
+        }");
+        let batch = stops(&tree, &rules);
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].fix.is_none());
+        for cause in ["a", "b"] { assert!(batch[0].message.contains(&format!("tests::BOTH -> tests::{cause}"))); }
+    }
 }

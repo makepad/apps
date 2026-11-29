@@ -14,6 +14,7 @@ pub(crate) struct Row {
     pub name: String,
     pub array: bool,
     pub location: String,
+    pub end_line: usize,
     pub fields: BTreeMap<String, (String, Value)>,
 }
 
@@ -195,7 +196,7 @@ pub(crate) fn document(path: &str, source: &str, cargo: bool) -> Result<Vec<Row>
                 return Err(reader.error(&format!("duplicate or conflicting table {name}")));
             }
             if array { arrays.insert(name.clone()); } else { singles.insert(name.clone()); }
-            rows.push(Row { name, array, location, fields: BTreeMap::new() });
+            rows.push(Row { name, array, location, end_line: reader.line, fields: BTreeMap::new() });
         } else {
             let row = rows.last_mut().ok_or_else(|| reader.error("expected a table before its keys"))?;
             let key = if reader.rest.starts_with('"') { reader.string()? } else { reader.dotted_key()? };
@@ -203,6 +204,7 @@ pub(crate) fn document(path: &str, source: &str, cargo: bool) -> Result<Vec<Row>
             if !reader.eat("=") { return Err(reader.error("expected = after key")); }
             reader.spaces();
             let value = reader.value()?;
+            row.end_line = reader.line;
             if row.fields.insert(key.clone(), (location.clone(), value)).is_some() {
                 return Err(format!("{location}: duplicate key {key}"));
             }

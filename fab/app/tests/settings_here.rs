@@ -620,7 +620,12 @@ fn on_the_box_off_its_grips(app: &TestApp) -> (f64, f64) {
     let r = drawn_box(app).expect("the box drawn").bounds;
     let view = app.locator(Selector::id("viewport")).snapshot().bounds;
     let (mx, my) = view.center();
-    let grips: Vec<(f32, f32)> = shown(app, Role::Slider).into_iter().chain(shown(app, Role::Button)).filter(|w| view.contains(w.bounds.center().0, w.bounds.center().1)).map(|w| w.bounds.center()).collect();
+    let grips: Vec<(f32, f32)> = shown(app, Role::Slider).into_iter()
+        .chain(shown(app, Role::Button))
+        .chain(shown(app, Role::Generic))
+        .map(|w| w.bounds.center())
+        .filter(|&(x, y)| view.contains(x, y))
+        .collect();
     let clear = |(x, y): (f32, f32)| grips.iter().all(|g| (g.0 - x).hypot(g.1 - y) > 24.0);
     let points = (1..10).flat_map(|i| (1..10).map(move |j| (r.x + r.w * i as f32 / 10.0, r.y + r.h * j as f32 / 10.0)));
     let (x, y) = points.filter(|p| clear(*p)).min_by(|a, b| (a.0 - mx).hypot(a.1 - my).total_cmp(&(b.0 - mx).hypot(b.1 - my))).unwrap_or_else(|| panic!("no point of the drawn box {r:?} clear of the grips {grips:?}"));
@@ -747,7 +752,7 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     // (framed again: the camera's drag above may have left the Scale grip past the view's edge)
     frame(&app);
     app.locator(Selector::id("t_scale")).wait_visible().click();
-    let (hx, hy) = steady(&app, Role::Button, "Scale");
+    let (hx, hy) = steady(&app, Role::Generic, "Scale");
     let view = app.locator(Selector::id("viewport")).snapshot().bounds;
     assert!(view.contains(hx as f32, hy as f32), "the Scale grip at ({hx:.0}, {hy:.0}) is off the view {view:?}");
     mouse(&app, "down", hx, hy, 0);

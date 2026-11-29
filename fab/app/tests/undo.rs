@@ -301,7 +301,7 @@ object(post)
     pick_part(&app, "Post");
     round_trip(&app, "the move gizmo", || {
         // The gizmo starts as Move.
-        app.locator(Selector::role(Role::Button).name("Move freely")).wait_visible().drag_by(60.0, 0.0);
+        app.locator(Selector::role(Role::Generic).name("Move freely")).wait_visible().drag_by(60.0, 0.0);
     }, |p| post_x(&p.project).is_some_and(|x| (x - 120.0).abs() > 1e-3));
 
 }

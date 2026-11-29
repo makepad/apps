@@ -519,6 +519,10 @@ struct Worker {
     /// Neighbourhoods proved clean by full hand-out checks on proofs-on kernels.
     clean: CheckMemo,
     #[cfg(test)]
+    keep_bodies: usize,
+    #[cfg(test)]
+    steps_built: usize,
+    #[cfg(test)]
     last_fast_hits: [u64; 4],
     #[cfg(test)]
     hand_out_checks: usize,
@@ -639,6 +643,10 @@ impl Worker {
             fast: Shortcuts::FAST,
             clean: CheckMemo::default(),
             #[cfg(test)]
+            keep_bodies: KEEP_BODIES,
+            #[cfg(test)]
+            steps_built: 0,
+            #[cfg(test)]
             last_fast_hits: [0; 4],
             #[cfg(test)]
             hand_out_checks: 0,
@@ -683,104 +691,163 @@ impl Worker {
         Served::Answer(answer.map_err(|e| BrepFailure { step: self.failing, lost: match &e { BrepError::Lost { index, .. } => Some(*index), _ => None }, message: e.to_string() }))
     }
 
-    /// Build missing steps in recipe order, keeping every input available until hand-out.
-    fn build_steps(&mut self, steps: &[BrepStep], want: &Want, cancel: &CancelToken, mode: Modelling) -> Result<(), BrepError> {
-        // What is left to build, by kind: the job says "fillets 3/7".
-        let job = want.job();
-        let mut total = 0usize;
-        let mut kinds: HashMap<&'static str, (u32, u32)> = HashMap::new();
-        for s in steps.iter().filter(|s| !self.bodies.contains_key(&(s.key, mode))) {
-            if let Some(kind) = op_kind(&s.op) {
-                kinds.entry(kind).or_default().1 += 1;
-                total += 1;
-            }
-        }
-        let mut built = 0usize;
-        for (index, step) in steps.iter().enumerate() {
+    /// Walk the inputs backwards. Each pending key needs its body, and may also need its face
+    /// names. A kept body stops the body walk; kept names stop the names walk. Reaching even a
+    /// named input keeps its body available for a combining step to copy.
+    fn needed_steps(&self, steps: &[BrepStep], want: &Want, cancel: &CancelToken, mode: Modelling) -> Result<Vec<usize>, BrepError> {
+        let Some(last) = steps.last() else { return Ok(Vec::new()) };
+        let names = matches!(want, Want::Entities | Want::At(..))
+            && !self.bodies.get(&(last.key, mode)).is_some_and(|b| b.entities.is_some());
+        let mut pending = HashMap::from([(last.key, names)]);
+        let mut needed = Vec::new();
+        for (index, step) in steps.iter().enumerate().rev() {
             cancel.check()?;
-            self.clock += 1;
-            if let Some(b) = self.bodies.get_mut(&(step.key, mode)) {
-                b.used = self.clock;
-                continue;
-            }
-            if let (Some(job), Some(kind)) = (&job, op_kind(&step.op)) {
-                let count = kinds.entry(kind).or_default();
-                count.0 += 1;
-                let (i, n) = *count;
-                job.stage(kind, (n > 1).then_some((i, n)), Some(built as f32 / total.max(1) as f32));
-                built += 1;
-            }
-            self.failing = Some(step.key);
-            self.taken.clear();
-            self.note = None;
-            let built_step = self.step_with_floor(&steps[..=index], step, cancel, mode)?;
-            self.input_names = None;
-            let (body, trust, verdict) = match built_step {
-                StepBuild::Body(body, trust, verdict) => (body, trust, verdict),
-                StepBuild::Fast(body, counts) => {
-                    #[cfg(test)]
-                    { self.last_fast_hits = counts; }
-                    let exact = counts == [0; 4] && step.inputs.iter()
-                        .all(|key| self.bodies.get(&(*key, mode)).is_some_and(|b| b.trust == Trust::Exact));
-                    (body, if exact { Trust::Exact } else { Trust::Unchecked }, None)
+            let Some(names) = pending.remove(&step.key) else { continue };
+            needed.push(index);
+            let kept = self.bodies.get(&(step.key, mode));
+            if names && !kept.is_some_and(|b| b.names.is_some()) {
+                for input in &step.inputs {
+                    pending.insert(*input, true);
                 }
-                StepBuild::Rebuilt => {
-                    self.failing = None;
+            } else if kept.is_none() {
+                for input in &step.inputs {
+                    pending.entry(*input).or_insert(false);
+                }
+            }
+            if kept.is_none() && names_by(&step.op) {
+                if let Some(first) = step.inputs.first() {
+                    pending.insert(*first, true);
+                }
+            }
+            if pending.is_empty() { break; }
+        }
+        Ok(needed)
+    }
+
+    /// Build in recipe order, touching the kept inputs at the boundary of the walk too.
+    fn build_steps(&mut self, steps: &[BrepStep], want: &Want, cancel: &CancelToken, mode: Modelling) -> Result<(), BrepError> {
+        let job = want.job();
+        // A prefix retry can replace Fast bodies and their cached names. Plan the remaining
+        // work against those replacements before the next step selects faces.
+        'plan: loop {
+            let needed = self.needed_steps(steps, want, cancel, mode)?;
+            let mut total = 0usize;
+            let mut kinds: HashMap<&'static str, (u32, u32)> = HashMap::new();
+            if job.is_some() {
+                for &index in &needed {
+                    let step = &steps[index];
+                    if !self.bodies.contains_key(&(step.key, mode)) {
+                        if let Some(kind) = op_kind(&step.op) {
+                            kinds.entry(kind).or_default().1 += 1;
+                            total += 1;
+                        }
+                    }
+                }
+            }
+            let mut built = 0usize;
+            for index in needed.into_iter().rev() {
+                let step = &steps[index];
+                cancel.check()?;
+                self.clock += 1;
+                if let Some(b) = self.bodies.get_mut(&(step.key, mode)) {
+                    b.used = self.clock;
                     continue;
                 }
-            };
-            let distinct = Rc::strong_count(&body) == 1;
-            cancel.check()?;
-            // A displayed mesh can outlive its body. Keep its measure through eviction,
-            // until a Fast rebuild of the key can take a different (repaired) input.
-            if mode == Modelling::Fast {
-                self.shared.forget_measure((step.key, mode));
+                if let (Some(job), Some(kind)) = (&job, op_kind(&step.op)) {
+                    let count = kinds.entry(kind).or_default();
+                    count.0 += 1;
+                    let (i, n) = *count;
+                    job.stage(kind, (n > 1).then_some((i, n)), Some(built as f32 / total.max(1) as f32));
+                    built += 1;
+                }
+                self.failing = Some(step.key);
+                self.taken.clear();
+                self.note = None;
+                let built_step = self.step_with_floor(&steps[..=index], step, cancel, mode)?;
+                self.input_names = None;
+                let (body, trust, verdict) = match built_step {
+                    StepBuild::Body(body, trust, verdict) => (body, trust, verdict),
+                    StepBuild::Fast(body, counts) => {
+                        #[cfg(test)]
+                        { self.last_fast_hits = counts; }
+                        let exact = counts == [0; 4] && step.inputs.iter()
+                            .all(|key| self.bodies.get(&(*key, mode)).is_some_and(|b| b.trust == Trust::Exact));
+                        (body, if exact { Trust::Exact } else { Trust::Unchecked }, None)
+                    }
+                    StepBuild::Rebuilt => {
+                        self.failing = None;
+                        continue 'plan;
+                    }
+                };
+                let distinct = Rc::strong_count(&body) == 1;
+                cancel.check()?;
+                // A displayed mesh can outlive its body. Keep its measure through eviction,
+                // until a Fast rebuild of the key can take a different (repaired) input.
+                if mode == Modelling::Fast {
+                    self.shared.forget_measure((step.key, mode));
+                }
+                self.bodies.insert((step.key, mode), Kept { body, trust, verdict, used: self.clock, bounds: None, measure: None, entities: None, names: None });
+                self.body_count += usize::from(distinct);
+                #[cfg(test)]
+                { self.steps_built += 1; }
+                let flaw = mode == Modelling::Fast && verdict == Some(Verdict::Flawed);
+                if let Some(note) = self.note.take().or(flaw.then_some(StepNote::FailsFullCheck)) {
+                    self.shared.note((step.key, mode), Some(note));
+                }
+                self.shared.held().insert((step.key, mode), std::mem::take(&mut self.taken));
+                self.failing = None;
             }
-            self.bodies.insert((step.key, mode), Kept { body, trust, verdict, used: self.clock, bounds: None, measure: None, entities: None, names: None });
-            self.body_count += usize::from(distinct);
-            let flaw = mode == Modelling::Fast && verdict == Some(Verdict::Flawed);
-            if let Some(note) = self.note.take().or(flaw.then_some(StepNote::FailsFullCheck)) {
-                self.shared.note((step.key, mode), Some(note));
-            }
-            self.shared.held().insert((step.key, mode), std::mem::take(&mut self.taken));
-            self.failing = None;
+            return Ok(());
         }
-        Ok(())
     }
 
     /// Build the recipe and validate Fast geometry before handing it out, including cached replies.
     fn run(&mut self, steps: &[BrepStep], want: &Want, cancel: &CancelToken, mode: Modelling) -> Result<Answer, BrepError> {
         let Some(last) = steps.last() else { return Err(BrepError::Input("an empty recipe".into())) };
         let last_key = (last.key, mode);
-        self.build_steps(steps, want, cancel, mode)?;
-        if mode == Modelling::Fast && want.hands_out() {
-            self.hand_out(steps, last, cancel)?;
-        }
+        cancel.check()?;
+        let was_kept = if let Some(kept) = self.bodies.get_mut(&last_key) {
+            self.clock += 1;
+            kept.used = self.clock;
+            true
+        } else {
+            self.build_steps(steps, want, cancel, mode)?;
+            false
+        };
+        let repaired = mode == Modelling::Fast && want.hands_out() && self.hand_out(steps, last, cancel)?;
         let job = want.job();
-        // A tool reading the entities reads the faces' names too: built while every step's body
-        // of the recipe is still kept. Names that cannot be worked out leave the listing without
-        // them, not failed.
+        // Cached entities (also used by point picks) need no names walk. On a miss, a kept
+        // or just-repaired answer may still need ancestors for its face names.
         let entity_names = match want {
-            Want::Entities | Want::At(..) if self.bodies.get(&last_key).is_some_and(|k| k.entities.is_none()) => match caught(|| self.names_of(steps, &last.key, cancel, mode)) {
-                Ok(names) => Some(names),
-                Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
-                Err(e) => {
-                    eprintln!("[brep] the faces' names: {e}; the entities are listed without them");
-                    None
+            Want::Entities | Want::At(..) if self.bodies[&last_key].entities.is_none() => {
+                if (was_kept || repaired) && self.bodies[&last_key].names.is_none() {
+                    self.build_steps(steps, want, cancel, mode)?;
                 }
-            },
+                match caught(|| self.names_of(steps, &last.key, cancel, mode)) {
+                    Ok(names) => Some(names),
+                    Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
+                    Err(e) => {
+                        eprintln!("[brep] the faces' names: {e}; the entities are listed without them");
+                        None
+                    }
+                }
+            }
             _ => None,
         };
-        if self.body_count > KEEP_BODIES {
+        #[cfg(not(test))]
+        let budget = KEEP_BODIES;
+        #[cfg(test)]
+        let budget = self.keep_bodies;
+        if self.body_count > budget {
             let committed = self.shared.committed().clone();
             let mut warned = false;
-            while self.body_count > KEEP_BODIES {
+            while self.body_count > budget {
                 let oldest = self.bodies.iter()
                     .filter(|(key, _)| *key != &last_key)
                     .min_by_key(|(key, kept)| (committed.keys.contains(*key), Some(key.1) == committed.mode, kept.used));
                 let Some((&key, kept)) = oldest else { break };
                 if !warned && committed.keys.contains(&key) {
-                    eprintln!("[brep] the committed build and current answer exceed the {KEEP_BODIES}-body budget; evicting committed steps");
+                    eprintln!("[brep] the committed build and current answer exceed the {budget}-body budget; evicting committed steps");
                     warned = true;
                 }
                 if Rc::strong_count(&kept.body) == 1 {
@@ -897,18 +964,18 @@ impl Worker {
         Ok(answer)
     }
 
-    /// Only the last body leaves the worker. Later reads of this key reuse its verdict.
-    fn hand_out(&mut self, steps: &[BrepStep], last: &BrepStep, cancel: &CancelToken) -> Result<(), BrepError> {
+    /// Only the last body leaves the worker. Return whether a retry replaced it.
+    fn hand_out(&mut self, steps: &[BrepStep], last: &BrepStep, cancel: &CancelToken) -> Result<bool, BrepError> {
         let fast = (last.key, Modelling::Fast);
         let kept = &self.bodies[&fast];
         if kept.verdict.is_some() || kept.trust != Trust::Unchecked {
-            return Ok(());
+            return Ok(false);
         }
         self.failing = Some(last.key);
         #[cfg(test)]
         { self.hand_out_checks += 1; }
         let op = op_name(&last.op);
-        if let Err(error) = self.full_check(fast, op) {
+        let repaired = if let Err(error) = self.full_check(fast, op) {
             let (why, panicked) = self.start_fallback(error)?;
             if let Err(error) = self.build_steps(steps, &Want::Body, cancel, Modelling::Exact) {
                 eprintln!("[brep] {op}: failed in Fast and with proofs on");
@@ -938,13 +1005,15 @@ impl Worker {
             } else {
                 eprintln!("[brep] {op}: Fast gave {why}; built its chain with proofs on");
             }
+            true
         } else {
             let kept = self.bodies.get_mut(&fast).unwrap();
             kept.trust = Trust::Checked;
             kept.verdict = Some(Verdict::Valid);
-        }
+            false
+        };
         self.failing = None;
-        Ok(())
+        Ok(repaired)
     }
 
     fn full_check(&mut self, key: BodyKey, op: &'static str) -> Result<(), BrepError> {
@@ -966,16 +1035,23 @@ impl Worker {
         })
     }
 
-    /// The Exact prefix is complete before any Fast entry is replaced. A step that failed
-    /// while building may have no Fast entry yet.
+    /// A Fast entry is replaced only by an Exact body the engine holds. The retry built every
+    /// step from the last down to a kept Exact body; a step above that keeps its Fast entry
+    /// until something needs it proved.
     fn alias_exact_chain(&mut self, steps: &[BrepStep]) {
-        for step in steps {
+        for (index, step) in steps.iter().enumerate() {
             let fast = (step.key, Modelling::Fast);
+            let exact = (step.key, Modelling::Exact);
+            let proved = if index + 1 == steps.len() {
+                &self.bodies[&exact]
+            } else if let Some(proved) = self.bodies.get(&exact) {
+                proved
+            } else {
+                continue;
+            };
             if self.bodies.get(&fast).is_some_and(|b| b.trust != Trust::Unchecked) {
                 continue;
             }
-            let exact = (step.key, Modelling::Exact);
-            let proved = &self.bodies[&exact];
             let verdict = proved.verdict;
             let alias = Kept { body: Rc::clone(&proved.body), trust: Trust::Exact, verdict, used: proved.used,
                 names: proved.names.clone(), bounds: None, measure: None, entities: None };
@@ -1001,8 +1077,7 @@ impl Worker {
 
     /// The names of a kept step's faces, in its body's face order (`steps`: the recipe it is in).
     /// Built once and kept with the body, on a kernel of their own: never the one a step is
-    /// being built in, whose input copies live there. Every body of the recipe is kept while it
-    /// runs.
+    /// being built in, whose input copies live there. The bodies on this walk stay until hand-out.
     fn names_of(&mut self, steps: &[BrepStep], key: &Key, cancel: &CancelToken, mode: Modelling) -> Result<Arc<Vec<Names>>, BrepError> {
         cancel.check()?;
         if let Some(n) = self.bodies.get(&(*key, mode)).and_then(|k| k.names.clone()) {
@@ -1948,7 +2023,9 @@ mod tests {
                 BrepStep { key: [21; 32], op: BrepOp::Box { size: [1.0; 3] }, inputs: vec![] },
                 BrepStep { key: [22; 32], op: BrepOp::Box { size: [2.0; 3] }, inputs: vec![] },
             ];
-            w.run(&boxes, &Want::Body, &cancel, Exact)?;
+            for step in &boxes {
+                w.run(std::slice::from_ref(step), &Want::Body, &cancel, Exact)?;
+            }
             assert!(boxes.iter().all(|s| w.bodies[&(s.key, Exact)].trust == Trust::Exact), "each Exact box keeps Exact trust");
             assert_eq!(w.hand_out_checks, 1, "Exact boxes add no hand-out check");
 
@@ -1980,7 +2057,9 @@ mod tests {
             w.build_steps(&steps, &Want::Body, &cancel, Fast)?;
             assert!(w.last_fast_hits == [0; 4] && w.bodies[&(next, Fast)].trust == Trust::Unchecked,
                 "a zero-hit move of a checked Fast input requires a new check");
-            w.build_steps(&boxes, &Want::Body, &cancel, Fast)?;
+            for step in &boxes {
+                w.build_steps(std::slice::from_ref(step), &Want::Body, &cancel, Fast)?;
+            }
             assert!(boxes.iter().all(|s| w.bodies[&(s.key, Fast)].trust == Trust::Exact), "zero-hit primitives have Exact ancestry");
             Ok(())
         });
@@ -2008,6 +2087,136 @@ mod tests {
         let before = fallbacks();
         engine_for(Modelling::Fast).measure(steps).expect("worker measures the tangent cut");
         assert_eq!(fallbacks(), before, "the small tangent cut succeeds on its first Fast build");
+    }
+
+    fn moved_box_steps() -> Vec<BrepStep> {
+        let mut steps = vec![BrepStep { key: [0; 32], op: BrepOp::Box { size: [10.0; 3] }, inputs: vec![] }];
+        for n in 1..=3 {
+            let op = BrepOp::Place { at: [1.0, 0.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] };
+            steps.push(BrepStep { key: [n; 32], op, inputs: vec![[n - 1; 32]] });
+        }
+        steps
+    }
+
+    #[test]
+    fn a_kept_answer_builds_nothing() {
+        on_kernel_stack(|| {
+            let steps = moved_box_steps();
+            let cancel = CancelToken::new();
+            for mode in [Modelling::Exact, Modelling::Fast] {
+                let mut w = Worker::new(Arc::default());
+                w.keep_bodies = 2;
+                let key = (steps.last().unwrap().key, mode);
+                let Answer::Measure(first) = w.run(&steps, &Want::Measure, &cancel, mode)? else { unreachable!() };
+                assert_eq!(w.steps_built, steps.len());
+                assert!(!w.bodies.contains_key(&(steps[0].key, mode)), "the prefix was evicted");
+                w.shared.forget_measure(key);
+                let checks = w.hand_out_checks;
+                let Answer::Measure(second) = w.run(&steps, &Want::Measure, &cancel, mode)? else { unreachable!() };
+                assert_eq!(second, first);
+                assert_eq!(Shared::recent(&w.shared.measures, key, None), Some(first), "the repeat republishes the measure");
+                assert_eq!(w.steps_built, steps.len(), "the repeat builds nothing in {mode:?}");
+                assert_eq!(w.hand_out_checks, checks, "the repeat reuses the verdict");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_edit_builds_only_what_its_last_step_needs() {
+        on_kernel_stack(|| {
+            let mode = Modelling::Exact;
+            let mut w = Worker::new(Arc::default());
+            w.keep_bodies = 2;
+            let cancel = CancelToken::new();
+            let mut steps = moved_box_steps();
+            w.run(&steps, &Want::Bounds, &cancel, mode)?;
+            let built = w.steps_built;
+            let input = (steps[2].key, mode);
+            let stamp = w.bodies[&input].used;
+            let edited = [4; 32];
+            steps[3] = BrepStep { key: edited, op: BrepOp::Place { at: [2.0, 0.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![input.0] };
+            w.run(&steps, &Want::Bounds, &cancel, mode)?;
+            assert_eq!(w.steps_built - built, 1, "only the edited placement needs building");
+            assert!(w.bodies[&input].used > stamp, "its kept input was touched");
+
+            let block = steps[0].key;
+            assert!(!w.bodies.contains_key(&(block, mode)), "the second input to the intersection was evicted");
+            steps.push(BrepStep { key: [5; 32], op: BrepOp::Boolean { mode: BoolMode::Intersection }, inputs: vec![edited, block] });
+            let built = w.steps_built;
+            w.run(&steps, &Want::Bounds, &cancel, mode)?;
+            assert_eq!(w.steps_built - built, 2, "the intersection and its evicted direct input");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn names_resolve_after_their_ancestors_were_evicted() {
+        on_kernel_stack(|| {
+            let mode = Modelling::Exact;
+            let cancel = CancelToken::new();
+            let mut steps = moved_box_steps();
+            let top = FaceName { origin: steps[0].key, role: Role::Named(Face::Top) };
+            let pull = [4; 32];
+            let input = steps.last().unwrap().key;
+            steps.push(BrepStep { key: pull, op: BrepOp::Pull { face: top.clone(), by: 1.0 }, inputs: vec![input] });
+            let read = |budget| -> Result<_, BrepError> {
+                let mut w = Worker::new(Arc::default());
+                w.keep_bodies = budget;
+                w.run(&steps[..steps.len() - 1], &Want::Bounds, &cancel, mode)?;
+                if budget == 1 {
+                    assert_eq!(w.bodies.len(), 1);
+                    assert!(w.bodies[&(input, mode)].names.is_none(), "the named selection must walk past its kept input");
+                }
+                let Answer::Measure(measure) = w.run(&steps, &Want::Measure, &cancel, mode)? else { unreachable!() };
+                let taken = w.shared.held()[&(pull, mode)].clone();
+                let Answer::Entities(_, faces) = w.run(&steps, &Want::Entities, &cancel, mode)? else { unreachable!() };
+                assert!(faces.iter().any(|f| f.names.contains(&top)), "the pulled face still answers its original name");
+                Ok((measure, taken, faces))
+            };
+            assert_eq!(read(1)?, read(usize::MAX)?, "the selection, resulting body and named faces match");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_exact_retry_above_an_evicted_ancestor_aliases_what_it_holds() {
+        on_kernel_stack(|| {
+            use Modelling::{Exact, Fast};
+            let mut steps = filleted_box_steps().to_vec();
+            let (a, b, c) = (steps[0].key, steps[1].key, [3; 32]);
+            steps.push(BrepStep { key: c, op: BrepOp::Place { at: [1.0, 0.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![b] });
+            let cancel = CancelToken::new();
+            for fail_during_build in [false, true] {
+                let engine = Arc::new(Engine::default());
+                engine.for_mode(Exact).keep(vec![b]);
+                let mut w = Worker::new(engine.shared.clone());
+                w.keep_bodies = 2;
+                for mode in [Exact, Fast] {
+                    w.run(&steps[..2], &Want::Bounds, &cancel, mode)?;
+                }
+                assert!(!w.bodies.contains_key(&(a, Exact)) && !w.bodies.contains_key(&(a, Fast)), "both ancestor entries were evicted");
+                assert!(w.bodies[&(b, Fast)].trust == Trust::Unchecked);
+                w.keep_bodies = 3;
+                if fail_during_build {
+                    w.fail_fast_step = Some(c);
+                } else {
+                    w.run(&steps, &Want::Bounds, &cancel, Fast)?;
+                    w.fail_check = Some(c);
+                }
+                let built = w.steps_built;
+                let stamp = w.bodies[&(b, Exact)].used;
+                w.run(&steps, &Want::Body, &cancel, Fast)?;
+                assert_eq!(w.steps_built - built, 1, "only the Exact answer was built");
+                assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 1);
+                for key in [b, c] {
+                    assert!(Rc::ptr_eq(&w.bodies[&(key, Fast)].body, &w.bodies[&(key, Exact)].body), "the held Exact body is shared");
+                }
+                assert!(w.bodies[&(b, Exact)].used > stamp, "the walk touched its kept Exact input");
+                assert!(!w.bodies.contains_key(&(a, Fast)), "the retry did not recreate its evicted ancestor");
+            }
+            Ok(())
+        });
     }
 
     #[test]

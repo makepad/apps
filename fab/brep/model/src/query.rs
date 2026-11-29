@@ -12,6 +12,20 @@ use makepad_csg_brep::topology::{edge, EdgeId, FaceId};
 /// Volume, area and centroid to this relative accuracy.
 const ACCURACY: f64 = 1e-6;
 
+/// Deletes the stored trimmed-surface caches of the body's face surfaces and returns their count.
+/// A slot in use is left alone.
+pub fn shed_trim_caches(b: &Body) -> usize {
+    let mut removed = 0;
+    for (_, face) in b.faces().iter() {
+        let Some(surface) = &face.surface else { continue };
+        if surface.has_trim_cache() && !surface.trim_cache_in_use() {
+            surface.delete_trim_cache();
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Measure {
     pub volume: f64,

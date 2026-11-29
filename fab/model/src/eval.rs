@@ -23,9 +23,9 @@ use fab_plate::{Bounds, ExcludedPart, FieldFloor, Part, PartMesh, Plate};
 pub use fab_plate::{PartHandles, RenderMesh};
 pub use makepad_csg_sdf::Extent;
 use makepad_core_util::sha256::Sha256;
-use makepad_csg_graph::{Graph, NodeId, SplitNoRoom, StepNote, TriMesh};
+use makepad_csg_graph::{BrepEngine, BrepMeasure, Graph, NodeId, SplitNoRoom, StepNote, TriMesh};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// A free spot on the bed for a new part of footprint `size` (mm), `height` tall, that prints
 /// with `nozzles` ([`Evaluated::nozzles_for`]): right of everything, else the spot nearest the
@@ -392,6 +392,69 @@ pub struct ExactBody {
     pub repeated: Vec<makepad_csg_graph::Key>,
 }
 
+/// An exact part's measure, shared by copies of the build. A new body stays pending until
+/// a host reads it on a background task.
+#[derive(Clone)]
+pub struct ExactMeasure {
+    read: Arc<MeasureRead>,
+}
+
+type MeasureFn = Box<dyn FnOnce() -> Result<BrepMeasure, String> + Send + Sync>;
+
+enum MeasureRead {
+    Known(BrepMeasure),
+    Pending(LazyLock<Result<BrepMeasure, String>, MeasureFn>),
+}
+
+impl ExactMeasure {
+    fn for_node(graph: &Graph, id: NodeId, engine: Option<&Arc<dyn BrepEngine>>) -> Option<Self> {
+        let node = graph.node(id);
+        if !matches!(node.op, makepad_csg_graph::Op::Brep { .. }) {
+            return None;
+        }
+        let read = match engine.and_then(|e| e.measured(node.key)) {
+            Some(value) => MeasureRead::Known(value),
+            None => {
+                let engine = engine.cloned();
+                let steps = makepad_csg_graph::eval::brep_steps(graph, id);
+                MeasureRead::Pending(LazyLock::new(Box::new(move || {
+                    let engine = engine.ok_or("this build has no B-rep engine")?;
+                    engine.measure(steps).map_err(|f| f.message)
+                })))
+            }
+        };
+        Some(Self { read: Arc::new(read) })
+    }
+
+    /// The completed answer, including a failure. Never starts or waits for a measure.
+    pub fn known(&self) -> Option<Result<BrepMeasure, String>> {
+        match self.read.as_ref() {
+            MeasureRead::Known(value) => Some(Ok(*value)),
+            MeasureRead::Pending(read) => LazyLock::get(read).cloned(),
+        }
+    }
+
+    /// Measure on this thread if pending. All readers share the one answer.
+    pub fn read(&self) -> Result<BrepMeasure, String> {
+        match self.read.as_ref() {
+            MeasureRead::Known(value) => Ok(*value),
+            MeasureRead::Pending(read) => LazyLock::force(read).clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ExactMeasure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ExactMeasure").field(&self.known()).finish()
+    }
+}
+
+impl PartialEq for ExactMeasure {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.read, &other.read) || self.known().is_some_and(|value| other.known() == Some(value))
+    }
+}
+
 /// One solid of the program after evaluation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjectInfo {
@@ -407,7 +470,7 @@ pub struct ObjectInfo {
     /// Its mesh's bounds in the model frame (`None` when empty or not built).
     pub bounds: Option<([f64; 3], [f64; 3])>,
     /// An exact body's exact properties (not measured during a drag).
-    pub exact: Option<makepad_csg_graph::BrepMeasure>,
+    pub exact: Option<ExactMeasure>,
     /// Its named frame (`frame: Frame{name at rotate}`) in the model frame, row-major: the frame
     /// as written with `world` applied, so it follows the part's placements.
     pub frame: Option<(String, [[f64; 4]; 3])>,
@@ -2670,13 +2733,8 @@ impl Evaluator {
                 part_colors.push(color);
                 info.part = prints.then_some(printable_count);
                 printable_count += usize::from(prints);
-                // What a part weighs is worth one more question to the engine, once the drag is over.
                 if self.graph.draft == 1.0 {
-                    match self.graph.brep_measure(&graph, nodes[placed.solid]) {
-                        Some(Ok(m)) => info.exact = Some(m),
-                        Some(Err(f)) => warnings.push(format!("{id}: no exact measure: {}", f.message)),
-                        None => {}
-                    }
+                    info.exact = ExactMeasure::for_node(&graph, nodes[placed.solid], self.graph.brep.as_ref());
                 }
                 printed.push(prints);
                 visible.push(placed.show);

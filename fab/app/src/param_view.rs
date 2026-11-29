@@ -4,7 +4,7 @@
 //! headset and the panel work.
 
 use fab::params::{ObjectBox, ParamHandle, ParamKind, ParamValue, ParamView, PartParamsView, Wire};
-use fab_model::eval::Evaluated;
+use fab_model::eval::{Evaluated, ExactMeasure, ObjectInfo};
 use fab_model::params::{xf_point, Anchor, Kind, PValue, PartParams};
 use std::sync::Arc;
 
@@ -59,6 +59,33 @@ fn handle(a: &Anchor) -> ParamHandle {
 
 /// The density an exact body's readout weighs it at.
 const PLA_G_PER_CM3: f64 = 1.24;
+const MEASURING: &str = "Exact: measuring…";
+
+fn measured_line(measure: &ExactMeasure) -> Option<String> {
+    measure.known().map(|result| match result {
+        Ok(m) => {
+            let cm3 = m.volume / 1000.0;
+            format!("Exact: {cm3:.2} cm³ · {:.2} cm² · {:.1} g in PLA · {} faces", m.area / 100.0, cm3 * PLA_G_PER_CM3, m.faces)
+        }
+        Err(why) => format!("Exact: {why}"),
+    })
+}
+
+/// Finish a pending line from the displayed build. A preview can have different parameters
+/// in the same slot, so only update it when it still shares the committed view.
+pub fn refresh_measure(info: &ObjectInfo, ev: &Evaluated, parts: &mut [Arc<PartParamsView>], shown: &mut [Arc<PartParamsView>]) -> bool {
+    let Some(measure) = &info.exact else { return false };
+    let Some(i) = info.part.or_else(|| ev.plate.excluded.iter().position(|p| p.part.object == info.name).map(|i| ev.plate.parts.len() + i)) else { return false };
+    let Some(part) = parts.get_mut(i).filter(|p| p.object == info.name && p.readout == MEASURING) else { return false };
+    let Some(line) = measured_line(measure) else { return false };
+    let showing = shown.get_mut(i).filter(|s| Arc::ptr_eq(s, part));
+    Arc::make_mut(part).readout = line;
+    if let Some(s) = showing {
+        *s = part.clone();
+        return true;
+    }
+    false
+}
 
 /// One view per plate part, same order.
 pub fn views(model: &[PartParams], ev: &Evaluated) -> Vec<Arc<PartParamsView>> {
@@ -112,11 +139,8 @@ pub fn views(model: &[PartParams], ev: &Evaluated) -> Vec<Arc<PartParamsView>> {
             })
             .collect();
         if let Some(slot) = out.get_mut(pp.part) {
-            let exact = pp.objects.iter().find_map(|o| ev.objects.iter().find(|i| &i.name == o).and_then(|i| i.exact));
-            let readout = exact.map_or_else(String::new, |m| {
-                let cm3 = m.volume / 1000.0;
-                format!("Exact: {cm3:.2} cm³ · {:.2} cm² · {:.1} g in PLA · {} faces", m.area / 100.0, cm3 * PLA_G_PER_CM3, m.faces)
-            });
+            let exact = ev.objects.iter().find(|i| i.name == pp.object).and_then(|i| i.exact.as_ref());
+            let readout = exact.map_or_else(String::new, |m| measured_line(m).unwrap_or_else(|| MEASURING.to_string()));
             let wires = pp.wires.iter().map(|w| Wire { object: w.object.clone(), points: w.points.iter().map(|q| xf_point(m, *q)).collect(), edges: w.edges.clone(), keys: w.keys.clone() }).collect();
             *slot = Arc::new(PartParamsView { object: pp.object.clone(), readout, params, boxes, wires });
         }

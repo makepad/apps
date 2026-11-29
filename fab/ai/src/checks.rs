@@ -67,12 +67,21 @@ pub fn built_value(before: Option<&Evaluated>, ev: &Evaluated, all: bool) -> S {
     let bodies: Vec<S> = listed.iter().map(|&i| {
         let p = placed[i];
         let engine = ev.engine(i);
-        let exact = infos.get(p.object.as_str()).and_then(|o| o.exact.as_ref()).filter(|_| matches!(engine, Engine::Exact)).map(|m| m.volume);
+        let exact = infos.get(p.object.as_str()).and_then(|o| o.exact.as_ref()).filter(|_| matches!(engine, Engine::Exact));
         let mut row = vec![("part", s(&p.object)), ("engine", name(engine.name()))];
         if let Some((lo, hi)) = model_box(p) {
             row.push(("size", mm3(std::array::from_fn(|k| hi[k] - lo[k]))));
         }
-        match exact.map(Some).or_else(|| super::part_volume(ev, i)) {
+        let volume = match exact.map(|m| m.known()) {
+            Some(Some(Ok(m))) => Some(Some(m.volume)),
+            Some(Some(Err(why))) => {
+                row.push(("volume_error", s(why)));
+                None
+            }
+            Some(None) => Some(None),
+            None => super::part_volume(ev, i),
+        };
+        match volume {
             Some(Some(v)) => row.push(("volume_mm3", n(v))),
             Some(None) => {
                 pending = true;
@@ -95,7 +104,7 @@ pub fn built_value(before: Option<&Evaluated>, ev: &Evaluated, all: bool) -> S {
         fields.push(("expects", expects));
     }
     if pending {
-        fields.push(("volume_pending", s("a field body's volume is read from its field in the background once the build is in; fab.inspect has it then. Pending is not a failure.")));
+        fields.push(("volume_pending", s("Body volumes are being measured in the background. fab.inspect has them once they are ready.")));
     }
     obj(fields)
 }

@@ -10,6 +10,57 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub type Counts = BTreeMap<String, usize>;
+#[derive(Clone, Debug, PartialEq)]
+pub enum WatchStatus {
+    Unchanged(String),
+    Formatting(String),
+}
+
+impl WatchStatus {
+    pub fn fields(&self) -> (&str, &str) {
+        match self {
+            Self::Unchanged(from) => ("unchanged", from),
+            Self::Formatting(from) => ("formatting", from),
+        }
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct Status {
+    pub known: BTreeSet<String>,
+    pub watches: BTreeMap<String, WatchStatus>,
+}
+
+impl Status {
+    fn read(mut row: config::Row) -> Result<Self, String> {
+        let mut status = Self::default();
+        for key in row.fields.keys().cloned().collect::<Vec<_>>() {
+            if let Some(name) = key.strip_prefix("known ") {
+                if row.string(&key)? != "ignored" { return Err(format!("invalid status for {key}")); }
+                status.known.insert(name.to_owned());
+            } else if let Some(name) = key.strip_prefix("watch ") {
+                let fields = row.strings(&key)?;
+                let [kind, from] = fields.as_slice() else { return Err(format!("{key}: expected status and compared-from pin")); };
+                if !crate::stage::full_sha(from) { return Err(format!("{key}: invalid compared-from pin")); }
+                status.watches.insert(name.to_owned(), match kind.as_str() {
+                    "unchanged" => WatchStatus::Unchanged(from.clone()),
+                    "formatting" => WatchStatus::Formatting(from.clone()),
+                    _ => return Err(format!("invalid status for {key}")),
+                });
+            } else { return Err(format!("unknown status row {key}")); }
+        }
+        Ok(status)
+    }
+
+    pub(crate) fn require_known(&self, key: &str) -> Result<(), String> {
+        if self.known.contains(key) { Ok(()) } else { Err(format!("missing status for known failure {key}")) }
+    }
+
+    pub(crate) fn watch(&self, key: &str) -> Result<&WatchStatus, String> {
+        self.watches.get(key).ok_or_else(|| format!("missing status for watch {key}"))
+    }
+}
+
 pub struct Pin {
     pub commit: String,
     pub date: String,
@@ -17,6 +68,7 @@ pub struct Pin {
     pub tool: String,
     pub inventory: Counts,
     pub inventory_patched: Option<Counts>,
+    pub status: Status,
 }
 impl Pin {
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
@@ -24,7 +76,7 @@ impl Pin {
         let mut rows = config::parse("pin.toml", &format!("[pin]\n{text}"))?.into_iter();
         let mut meta = rows.next().ok_or("missing pin")?;
         let mut pin = Self { commit: meta.string("commit")?, date: meta.string("date")?,
-            subject: meta.string("subject")?, tool: meta.string("tool")?, inventory: Counts::new(), inventory_patched: None };
+            subject: meta.string("subject")?, tool: meta.string("tool")?, inventory: Counts::new(), inventory_patched: None, status: Status::default() };
         meta.finish()?;
         if pin.commit.len() != 40 || !pin.commit.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid installed pin".into()); }
         let counts = |mut row: config::Row| -> Result<Counts, String> {
@@ -36,11 +88,13 @@ impl Pin {
         };
         let inv = rows.next().filter(|r| r.name == "inventory" && !r.array).ok_or("missing pin inventory")?;
         pin.inventory = counts(inv)?;
-        if let Some(row) = rows.next() {
-            if row.name != "inventory_patched" || row.array { return Err("unexpected table in pin.toml".into()); }
-            pin.inventory_patched = Some(counts(row)?);
+        for row in rows {
+            match (row.name.as_str(), row.array) {
+                ("inventory_patched", false) => pin.inventory_patched = Some(counts(row)?),
+                ("status", false) => pin.status = Status::read(row)?,
+                _ => return Err("unexpected table in pin.toml".into()),
+            }
         }
-        if rows.next().is_some() { return Err("unexpected table in pin.toml".into()); }
         Ok(pin)
     }
     pub fn encode(&self) -> Result<Vec<u8>, String> {
@@ -50,6 +104,14 @@ impl Pin {
         if let Some(patched) = &self.inventory_patched {
             s.push_str("\n[inventory_patched]\n");
             for (k, v) in patched { writeln!(s, "{k:?} = {v}").unwrap(); }
+        }
+        s.push_str("\n[status]\n");
+        for key in &self.status.known {
+            writeln!(s, "{:?} = \"ignored\"", format!("known {key}")).unwrap();
+        }
+        for (key, status) in &self.status.watches {
+            let (kind, from) = status.fields();
+            writeln!(s, "{:?} = [{kind:?}, {from:?}]", format!("watch {key}")).unwrap();
         }
         Self::read(s.as_bytes())?;
         Ok(s.into_bytes())

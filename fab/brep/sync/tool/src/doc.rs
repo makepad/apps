@@ -1,9 +1,8 @@
-use crate::table::{dest_root, Table};
+use crate::summary::{Pin, WatchStatus};
+use crate::table::{dest_root, Table, Tree, Watch};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
-
-const BEGIN: &str = "<!-- solidsync doc: begin -->";
-const END: &str = "<!-- solidsync doc: end -->";
 
 fn rule_table(t: &Table) -> String {
     let mut out = String::from("| Rule | Operation | Expectation |\n|---|---|---|\n");
@@ -45,19 +44,111 @@ fn rule_table(t: &Table) -> String {
     out
 }
 
-fn render(source: &str, table: &Table) -> Result<String, String> {
-    if source.lines().filter(|l| *l == BEGIN).count() != 1 || source.lines().filter(|l| *l == END).count() != 1 {
-        return Err("SYNC.md needs one solidsync doc begin/end marker pair".into());
+fn patch_table(patches: &Tree) -> Result<String, String> {
+    let mut out = String::from("| Patch | What | Why | Upstreamable | Guard |\n|---|---|---|---|---|\n");
+    for (name, bytes) in patches {
+        let source = std::str::from_utf8(bytes).map_err(|e| format!("{name}: {e}"))?;
+        let (header, _) = source.split_once("\n---\n").ok_or_else(|| format!("{name}: missing patch header"))?;
+        let field = |key: &str| -> Result<&str, String> {
+            let mut values = header.lines().filter_map(|l| l.strip_prefix(key));
+            match (values.next(), values.next()) {
+                (Some(v), None) if !v.trim().is_empty() => Ok(v),
+                _ => Err(format!("{name}: expected one {key}header")),
+            }
+        };
+        let (number, slug) = field("Solidsync-Patch: ")?.split_once(' ').ok_or("missing patch name")?;
+        if format!("{number}-{slug}.patch") != *name { return Err(format!("{name}: header filename mismatch")); }
+        write!(out, "| {number} `{slug}` |").unwrap();
+        for key in ["What: ", "Why: ", "Upstreamable: ", "Guard: "] {
+            write!(out, " {} |", field(key)?.replace('|', "\\|")).unwrap();
+        }
+        out.push('\n');
     }
-    let (head, rest) = source.split_once(&format!("{BEGIN}\n")).ok_or("missing begin marker")?;
-    let (_, tail) = rest.split_once(&format!("\n{END}")).ok_or("end marker must follow begin marker")?;
-    Ok(format!("{head}{BEGIN}\n\n{}\n{END}{tail}", rule_table(table)))
+    Ok(out)
+}
+
+fn joined(parts: &[String]) -> String {
+    match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.to_owned(),
+        Some((last, others)) => format!("{} and {last}", others.join(", ")),
+    }
+}
+
+fn watch_text(table: &Table, pin: &Pin) -> Result<String, String> {
+    let mut ports: BTreeMap<&str, Vec<&Watch>> = BTreeMap::new();
+    for rule in &table.watches { ports.entry(&rule.ported).or_default().push(rule); }
+    let mut paragraphs = Vec::new();
+    for (ported, watches) in ports {
+        let mut references = Vec::new();
+        let mut changes: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for watch in watches {
+            let key = watch.key();
+            references.push(format!("`{key}`"));
+            let status = pin.status.watch(&key)?;
+            let change = match status {
+                WatchStatus::Unchanged(_) => "is unchanged",
+                WatchStatus::Formatting(_) => "changed only in formatting",
+            };
+            changes.entry(status.fields().1).or_default().push(format!("`{}` {change}", watch.item));
+        }
+        let mut text = format!("When updating solidcore from `{}`, compare `{ported}` with {}.", pin.commit, joined(&references));
+        for (from, facts) in changes {
+            write!(text, " From `{}` to `{}` {}.", &from[..10], &pin.commit[..10], joined(&facts)).unwrap();
+        }
+        paragraphs.push(text);
+    }
+    Ok(paragraphs.join("\n\n"))
+}
+
+fn render(source: &str, table: &Table, pin: &Pin, patches: &Tree) -> Result<String, String> {
+    let first = table.first_pin.as_deref().ok_or("missing workspace.first_pin in rules.toml")?;
+    let date = pin.date.split('T').next().unwrap();
+    let mut blocks = BTreeMap::from([
+        ("doc".to_owned(), rule_table(table)),
+        ("pin".into(), format!("The kernel pin is `{}` ({date}). The first was `{first}`.", pin.commit)),
+        ("patches".into(), patch_table(patches)?),
+        ("watch".into(), watch_text(table, pin)?),
+    ]);
+    for rule in &table.known_failures {
+        let key = rule.key();
+        pin.status.require_known(&key)?;
+        blocks.insert(format!("known {key}"), format!("  - **At `{}`** upstream still ignores `{}` for {}.",
+            &pin.commit[..10], rule.test, rule.ignore));
+    }
+    let mut output = String::new();
+    let mut lines = source.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        output.push_str(line);
+        let Some(marker) = line.trim().strip_prefix("<!-- solidsync ") else { continue; };
+        let name = marker.strip_suffix(": begin -->").ok_or_else(|| format!("unexpected SYNC.md marker {marker}"))?;
+        let block = blocks.remove(name).ok_or_else(|| format!("unknown or duplicate SYNC.md block {name}"))?;
+        let end = format!("<!-- solidsync {name}: end -->");
+        loop {
+            let line = lines.next().ok_or_else(|| format!("missing end of SYNC.md block {name}"))?;
+            if line.trim() == end {
+                writeln!(output, "\n{}\n", block.trim_end()).unwrap();
+                output.push_str(line);
+                break;
+            }
+            if line.trim_start().starts_with("<!-- solidsync ") { return Err(format!("nested or mismatched SYNC.md block {name}")); }
+        }
+    }
+    if let Some(name) = blocks.keys().next() { return Err(format!("missing SYNC.md block {name}")); }
+    Ok(output)
+}
+
+fn tracked(source: &str) -> Result<String, String> {
+    let root = dest_root();
+    let path = root.join(crate::install::PIN);
+    let pin = Pin::read(&fs::read(&path).map_err(|e| crate::files::error(&path, e))?)?;
+    render(source, &Table::load()?, &pin, &crate::patch::load(&root)?)
 }
 
 pub fn write() -> Result<(), String> {
     let path = dest_root().join("SYNC.md");
     let source = fs::read_to_string(&path).map_err(|e| crate::files::error(&path, e))?;
-    let new = render(&source, &Table::load()?)?;
+    let new = tracked(&source)?;
     if new != source { fs::write(&path, new).map_err(|e| crate::files::error(&path, e))?; }
     Ok(())
 }
@@ -65,9 +156,29 @@ pub fn write() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn sync_md_rule_table_is_current() {
+    fn sync_md_generated_blocks_are_current() {
         let source = fs::read_to_string(dest_root().join("SYNC.md")).unwrap();
-        assert_eq!(source, render(&source, &Table::load().unwrap()).unwrap(), "regenerate the rule table with solidsync doc");
+        assert_eq!(source, tracked(&source).unwrap(), "regenerate SYNC.md with solidsync doc");
+    }
+
+    #[test]
+    fn doc_renders_the_pin_and_patch_blocks() {
+        let mut table = crate::modules::tests::sample_rules();
+        table.first_pin = Some("1".repeat(40));
+        let pin = Pin::read(format!("commit = {:?}\ndate = \"2026-11-29T12:00:00Z\"\nsubject = \"pin\"\ntool = \"1\"\n[inventory]\n", "2".repeat(40)).as_bytes()).unwrap();
+        let patches = Tree::from([("0001-hook.patch".into(), b"Solidsync-Patch: 0001 hook\nWhat: one | two\nWhy: observe\nGuard: sample/lib::poll\nUpstreamable: yes: general\n---\nWhat: diff body".to_vec())]);
+        let mut fixture = String::from("Introduction.\n");
+        for name in ["pin", "patches", "watch", "doc"] {
+            writeln!(fixture, "<!-- solidsync {name}: begin -->\nstale\n<!-- solidsync {name}: end -->").unwrap();
+        }
+        fixture.push_str("History.\n");
+        let new = render(&fixture, &table, &pin, &patches).unwrap();
+        assert!(new.contains(&format!("The kernel pin is `{}` (2026-11-29). The first was `{}`.", pin.commit, "1".repeat(40))));
+        assert!(new.contains("| 0001 `hook` | one \\| two | observe | yes: general | sample/lib::poll |"));
+        assert!(!new.contains("\nstale\n"));
+        assert!(new.starts_with("Introduction.\n") && new.ends_with("History.\n"));
+        assert_eq!(render(&new, &table, &pin, &patches).unwrap(), new);
     }
 }

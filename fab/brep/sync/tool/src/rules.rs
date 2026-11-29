@@ -3,7 +3,9 @@ use crate::modules::{collect, drop_module, inspect_graph, module_paths, Graph};
 use crate::table::{at_least, CrateSpec, Outcome, Table, Tree};
 use crate::SyncError;
 use crate::stops::{messages, Fix, Stop};
-use crate::table::Rules;
+use crate::table::{Rules, Watch};
+use crate::summary::{Pin, Status, WatchStatus};
+use std::path::Path;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::manifest::edition;
@@ -285,6 +287,18 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     for (&path, file) in &mut files {
         file.modules = paths.remove(path).unwrap_or_else(|| vec![format!("<{path}>")]);
     }
+    for rule in table.known_failures.iter().filter(|r| r.upstream == *krate) {
+        let mut matches = files.values().flat_map(|f| f.scan.items.iter().filter(|i| i.test)
+            .filter(move |i| f.modules.iter().any(|m| qualify(m, &i.path) == rule.test)));
+        let message = match (matches.next(), matches.next()) {
+            (None, _) => format!("{} is gone", rule.test),
+            (Some(_), Some(_)) => format!("ambiguous upstream test {}", rule.test),
+            (Some(item), None) if item.ignore.as_ref().is_some_and(|text| text.contains(&rule.ignore)) => continue,
+            _ => format!("upstream un-ignored {}", rule.test),
+        };
+        stops.push(Stop::rule("docs", message, None));
+    }
+    if !stops.is_empty() { return Ok(()); }
     let outcome = |rule: &str| Outcome { rule: rule.into(), crate_: krate.clone(), count: 0, files: Vec::new() };
     for drop in table.drops.iter().filter(|d| d.upstream == *krate) {
         let path = format!("{prefix}{}", drop.file);
@@ -384,7 +398,7 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                         return Err(format!("stale feature skip {key}: missing required cfg(feature = {feature:?})"));
                     }
                 }
-                if item.ignored { summary.ignored.push(format!("{path}:{} {key}", item.line)); }
+                if item.ignore.is_some() { summary.ignored.push(format!("{path}:{} {key}", item.line)); }
                 if ancestors(&key).skip(1).any(|a| whole.contains(a)) {
                     // Per-function skip entries count their upstream match
                     // even when the enclosing module already supplies the cut.
@@ -400,7 +414,7 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 live_routes += 1;
                 let whole_module = item.module && whole.contains(&key);
                 let by_token = !hits.is_empty() && (item.cfg || item.test && in_test_module(&key));
-                let automatic = whole_module || by_token || item.ignored;
+                let automatic = whole_module || by_token || item.ignore.is_some();
                 let mut cut = automatic;
                 let mut named_caller = false;
                 if let Some((label, kind, platform, count)) = named.get_mut(key.as_str()) {
@@ -557,7 +571,7 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 // The tentative S1 graph already reflects a proposed whole-module cut.
                 // Count tests it alone would cost against the rows present at entry.
                 let proposed_module = ancestors(&key).skip(1).any(|m| whole.contains(m) && !summary.whole_modules.contains_key(m));
-                let covered = item.ignored || !item.hits.is_empty() || named.get(key.as_str()).is_some_and(|(_, _, gate, _)| gate.is_none());
+                let covered = item.ignore.is_some() || !item.hits.is_empty() || named.get(key.as_str()).is_some_and(|(_, _, gate, _)| gate.is_none());
                 if !deleted && !contains(&file.cuts, item.span.start) || proposed_module && !covered {
                     scan.kept_tests.insert((path.into(), item.span.start));
                 }
@@ -659,6 +673,64 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     result.graphs.insert(krate.clone(), graph);
     result.summaries.insert(krate.clone(), summary);
     Ok(())
+}
+
+fn compare_watch(rule: &Watch, from: &str, pin: &str, dir: &Path,
+    read: &impl Fn(&str, &str) -> Result<Option<String>, String>) -> Result<WatchStatus, String> {
+    let old_file = read(from, &rule.file)?.unwrap_or_default();
+    let new_file = read(pin, &rule.file)?.unwrap_or_default();
+    let old = Source::parse(&rule.file, old_file.as_bytes(), 2021)?.watched_item(&rule.item)?;
+    let new = Source::parse(&rule.file, new_file.as_bytes(), 2021)?.watched_item(&rule.item)?;
+    if let (Some(a), Some(b)) = (old, new) {
+        if a == b { return Ok(WatchStatus::Unchanged(from.into())); }
+        let tokens = |text: &str| {
+            let mut tokens = Vec::new();
+            relax_lex::lexer::lex(text.as_bytes(), 2021, &mut tokens).map_err(|e| e.msg.to_string())?;
+            Ok::<_, String>(tokens)
+        };
+        let (left, right) = (tokens(a)?, tokens(b)?);
+        if left.iter().map(|t| (t.kind, t.text(a))).eq(right.iter().map(|t| (t.kind, t.text(b)))) {
+            return Ok(WatchStatus::Formatting(from.into()));
+        }
+    }
+    let location = format!("watch/{}/{}", rule.file, rule.item.replace("::", "/"));
+    let evidence = crate::files::checked(dir, &format!("{location}/old.rs"))?;
+    let parent = evidence.parent().unwrap();
+    for (name, source) in [("old.rs", old), ("new.rs", new)] {
+        crate::install::atomic_file(parent, name, source.unwrap_or_default().as_bytes())?;
+    }
+    let change = if new.is_none() { "is gone at the new pin" } else if old.is_none() { "is absent at the old pin" } else { "changed" };
+    Err(format!("{change} from {from} to {pin}; see {location}/old.rs and new.rs"))
+}
+
+// The caller checks known failures against the staged sources on every derive.
+// Only a move can produce a fresh comparison of the two upstream item texts.
+pub fn doc_status(table: &Table, pin: &str, previous: Option<&Pin>, seed: Option<&Pin>, dir: &Path,
+    read: impl Fn(&str, &str) -> Result<Option<String>, String>) -> Result<Status, Vec<Stop>> {
+    let moving_from = previous.filter(|old| old.commit != pin);
+    let empty = Status::default();
+    let carried = previous.or(seed).filter(|p| p.commit == pin).map_or(&empty, |p| &p.status);
+    let mut result = Status::default();
+    let mut stops = Vec::new();
+    for rule in &table.known_failures {
+        let key = rule.key();
+        if moving_from.is_none() {
+            if let Err(e) = carried.require_known(&key) { stops.push(Stop::rule("docs", e, None)); continue; }
+        }
+        result.known.insert(key);
+    }
+    for rule in &table.watches {
+        let key = rule.key();
+        let status = match moving_from {
+            Some(old) => compare_watch(rule, &old.commit, pin, dir, &read).map_err(|e| format!("watch {key}: {e}")),
+            None => carried.watch(&key).cloned(),
+        };
+        match status {
+            Ok(value) => { result.watches.insert(key, value); }
+            Err(e) => stops.push(Stop::rule("docs", e, None)),
+        }
+    }
+    if stops.is_empty() { Ok(result) } else { Err(stops) }
 }
 
 pub fn run_rules(tree: &mut Tree, table: &Table) -> Result<Vec<Outcome>, SyncError> {
@@ -811,6 +883,84 @@ mod tests {
 
     fn removal(item: &str, uses: &str) -> NamedRemoval {
         NamedRemoval { upstream: "sample".into(), item: item.into(), uses: uses.into(), reason: "original".into(), expected: 1 }
+    }
+
+    #[test]
+    fn an_unignored_known_failure_stops() {
+        let (mut tree, mut rules) = fixture("mod offset { mod tests; }");
+        let path = "sample/src/offset/tests.rs";
+        rules.table.known_failures.push(crate::table::KnownFailure {
+            upstream: "sample".into(), test: "offset::tests::fails".into(), ignore: "#42".into(),
+        });
+        tree.insert(path.into(), br##"#[test] #[ignore = r#"pending #42"#] fn fails() {}"##.to_vec());
+        prepare_with_manifests(&tree, &rules.table, &[], Tree::new()).unwrap_or_else(|s| panic!("{}", messages(&s)));
+        for (source, expected) in [
+            ("#[test] fn fails() {}", "upstream un-ignored offset::tests::fails"),
+            (r#"#[ignore = "other"] #[test] fn fails() {}"#, "upstream un-ignored offset::tests::fails"),
+            ("#[ignore] #[test] fn fails() {}", "upstream un-ignored offset::tests::fails"),
+            ("#[test] fn sibling() {}", "offset::tests::fails is gone"),
+        ] {
+            tree.insert(path.into(), source.as_bytes().to_vec());
+            let found = stops(&tree, &rules);
+            assert_eq!(found.len(), 1);
+            assert_eq!((found[0].class, found[0].who, found[0].message.as_str()), ("docs", crate::stops::Who::Architect, expected));
+        }
+    }
+
+    fn watch_fixture() -> (Table, Pin) {
+        let mut table = sample_rules();
+        table.watches.push(Watch { file: "mesher.rs".into(), item: "split".into(), ported: "model.rs".into() });
+        let meta = format!("commit = {:?}\ndate = \"2026-11-29\"\nsubject = \"pin\"\ntool = \"1\"\n[inventory]\n", "1".repeat(40));
+        (table, Pin::read(meta.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn a_watched_item_reports_formatting_only() {
+        let (mut table, mut old) = watch_fixture();
+        let dir = Path::new(".");
+        let key = table.watches[0].key();
+        let run = |new_source: &str| doc_status(&table, NEW, Some(&old), None, dir, |at, file| {
+            assert_eq!(file, "mesher.rs");
+            Ok(Some(if at == NEW { new_source } else { "pub(crate) fn split() { call(1); }" }.into()))
+        }).unwrap();
+        assert_eq!(run("fn sibling() {} pub(crate) fn split() { call(1); }").watches[&key], WatchStatus::Unchanged(old.commit.clone()));
+        let formatted = run("pub(crate) fn split() {\n    call(1);\n}");
+        assert_eq!(formatted.watches[&key], WatchStatus::Formatting(old.commit.clone()));
+        old.commit = NEW.into();
+        old.status = formatted;
+        let stored = Pin::read(&old.encode().unwrap()).unwrap();
+        for (previous, seed) in [(Some(&stored), None), (None, Some(&stored))] {
+            let carried = doc_status(&table, NEW, previous, seed, dir, |_, _| panic!("carry read the pack")).unwrap();
+            assert_eq!(carried, stored.status, "keep the original compared-from pin");
+        }
+        table.known_failures.push(crate::table::KnownFailure { upstream: "sample".into(), test: "old_test".into(), ignore: "#42".into() });
+        let missing = doc_status(&table, NEW, None, None, dir, |_, _| panic!("missing seed read the pack")).unwrap_err();
+        assert_eq!(missing.len(), 2);
+        assert!(missing.iter().all(|s| s.class == "docs" && s.who == crate::stops::Who::Architect));
+        assert!(messages(&missing).contains("sample::old_test") && messages(&missing).contains(&key));
+    }
+
+    #[test]
+    fn a_changed_watched_item_stops_with_both_texts() {
+        let (table, mut old) = watch_fixture();
+        let tmp = crate::files::Scratch::new(&std::env::temp_dir(), "solidsync-watch").unwrap();
+        let before = "pub(crate) fn split() { call(1); }";
+        let after = "pub(crate) fn split() { call(2); }";
+        let pack = tmp.0.join("pack");
+        let file_text = |item: &str| format!("// outside the item\n{item}\nfn sibling() {{}}");
+        let (from, to, third) = crate::stage::tests::pack_with_file(&pack, "mesher.rs", ["", &file_text(before), &file_text(after)]);
+        old.commit = from;
+        let upstream = crate::stage::open_pack(&pack, &tmp.0).unwrap();
+        let read = |at: &str, path: &str| crate::stage::file_at(&upstream, at, path);
+        assert!(read(&third, "mesher.rs").unwrap_err().contains("outside the pack"));
+        assert!(read(&to, "assets/watch.rs").unwrap_err().contains("C2"));
+        assert_eq!(read(&to, "missing.rs").unwrap(), None);
+        let found = doc_status(&table, &to, Some(&old), None, &tmp.0, read).unwrap_err();
+        assert_eq!((found[0].class, found[0].who), ("docs", crate::stops::Who::Architect));
+        assert!(found[0].message.contains("mesher.rs::split") && found[0].message.contains("changed"));
+        let evidence = tmp.0.join("watch/mesher.rs/split");
+        assert_eq!(std::fs::read_to_string(evidence.join("old.rs")).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(evidence.join("new.rs")).unwrap(), after);
     }
 
     #[test]

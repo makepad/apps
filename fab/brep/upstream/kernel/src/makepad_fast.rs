@@ -13,9 +13,7 @@ pub struct Shortcuts {
     pub trim_carry: bool,
     pub seam_reach: bool,
     pub trim_image: bool,
-    /// Apply the modelling floor and count sampled raises inside `with_sampled_trim_raise`.
-    pub trim_raise: bool,
-    /// Minimum 3D trim span for a trim-image or sampled-raise shortcut, in zone tolerances.
+    /// Minimum 3D trim span for the trim-image shortcut, in zone tolerances.
     pub trim_floor: u32,
 }
 
@@ -25,7 +23,6 @@ impl Shortcuts {
         trim_carry: false,
         seam_reach: false,
         trim_image: false,
-        trim_raise: false,
         trim_floor: 10_000,
     };
     pub const FAST: Self = Self {
@@ -33,7 +30,6 @@ impl Shortcuts {
         trim_carry: true,
         seam_reach: true,
         trim_image: true,
-        trim_raise: true,
         trim_floor: Self::EXACT.trim_floor,
     };
 }
@@ -50,14 +46,13 @@ pub(crate) enum Gate {
     TrimCarry = 1,
     SeamReach = 2,
     TrimImage = 3,
-    TrimRaise = 4,
 }
 
 /// The flags and how often each gate fired. Shared with the cache kernels of one operation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct State {
     shortcuts: Shortcuts,
-    hits: Arc<[AtomicU64; 5]>,
+    hits: Arc<[AtomicU64; 4]>,
 }
 
 pub(crate) fn skips(k: &Kernel, g: Gate) -> bool {
@@ -67,7 +62,6 @@ pub(crate) fn skips(k: &Kernel, g: Gate) -> bool {
         Gate::TrimCarry => state.shortcuts.trim_carry,
         Gate::SeamReach => state.shortcuts.seam_reach,
         Gate::TrimImage => state.shortcuts.trim_image,
-        Gate::TrimRaise => state.shortcuts.trim_raise && !k.caches.prove_lazy_trim_raise,
     };
     if skip {
         state.hits[g as usize].fetch_add(1, Ordering::Relaxed);
@@ -113,8 +107,8 @@ pub fn shortcuts(k: &Kernel) -> Shortcuts {
     k.caches.fast.shortcuts
 }
 
-/// Counts in line certification, trim carry, seam reach, trim image and trim raise order.
-pub fn hits(k: &Kernel) -> [u64; 5] {
+/// Counts in line certification, trim carry, seam reach and trim image order.
+pub fn hits(k: &Kernel) -> [u64; 4] {
     std::array::from_fn(|i| k.caches.fast.hits[i].load(Ordering::Relaxed))
 }
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0008.

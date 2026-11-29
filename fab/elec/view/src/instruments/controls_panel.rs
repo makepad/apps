@@ -11,12 +11,13 @@
 use super::look::InstrumentLook;
 use super::panel_model::{arranged, panel_model, ControlKind, Group, PanelModel};
 use crate::live::sim::SimAction;
-use crate::snapshot::ElecLive;
+use crate::snapshot::{DesignSnapshot, ElecLive};
 use crate::trace::cursor::eng;
 use fab_elec_bench::SimCmd;
 use fab_elec_core::{BoardId, CompId, CompRef};
+use fab_elec_design::Design;
 use makepad_widgets_core::*;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -118,7 +119,10 @@ pub struct ControlsPanel {
     area: Area,
     /// The model and the lowering generation it was made for.
     #[rust]
-    model: Option<((u64, usize, usize), Arc<PanelModel>)>,
+    model: Option<(Weak<DesignSnapshot>, u64, usize, Arc<PanelModel>)>,
+    /// The design whose board and component indices the placed controls use.
+    #[rust]
+    placed_design: Option<Weak<Design>>,
     #[rust]
     placed: Vec<Placed>,
     /// The scroll down the controls, its most, and the room they were drawn in.
@@ -168,9 +172,10 @@ impl ControlsPanel {
         let live = cx.get_global_ref::<ElecLive>()?;
         let bench = live.run_bench()?;
         let board = bench.out.scope_id();
-        let key = (live.sim.index.generation, Arc::as_ptr(&live.snap) as usize, bench as *const _ as usize);
-        if let Some((seen, model)) = &self.model {
-            if *seen == key {
+        let generation = live.sim.index.generation;
+        let bench_ptr = bench as *const _ as usize;
+        if let Some((snap, seen_generation, seen_bench, model)) = &self.model {
+            if snap.as_ptr() == Arc::as_ptr(&live.snap) && *seen_generation == generation && *seen_bench == bench_ptr {
                 return Some((board, model.clone()));
             }
         }
@@ -181,8 +186,22 @@ impl ControlsPanel {
             Some(panel) => arranged(model, panel),
             None => model,
         });
-        self.model = Some((key, model.clone()));
+        self.model = Some((Arc::downgrade(&live.snap), generation, bench_ptr, model.clone()));
         Some((board, model))
+    }
+
+    /// A rebuilt design can assign an old index to a different control. A new snapshot of the
+    /// same design, or a different bench on it, keeps those indices and their wire ids.
+    fn sync_placed_design(&mut self, cx: &mut Cx) {
+        let design = cx.get_global_ref::<ElecLive>().map(|live| live.snap.live());
+        if self.placed_design.as_ref().map(Weak::as_ptr) == design.map(Arc::as_ptr) {
+            return;
+        }
+        if std::mem::replace(&mut self.placed_design, design.map(Arc::downgrade)).is_some() {
+            self.placed.clear();
+            cx.a11y.retire_parts(self.uid.0);
+            self.area.redraw(cx);
+        }
     }
 
     fn text_width(&mut self, cx: &mut Cx2d, which: u8, text: &str) -> DVec2 {
@@ -273,6 +292,7 @@ impl ControlsPanel {
     pub fn draw_in(&mut self, cx: &mut Cx2d, rect: Rect) {
         cx.add_rect_area(&mut self.area, rect);
         self.drawn_at = rect.pos;
+        self.sync_placed_design(cx);
         self.placed.clear();
         // what it shows, for every host (some draw it here, not through `draw_walk`)
         self.shown = Some(Self::key(cx));
@@ -406,9 +426,9 @@ impl ControlsPanel {
         }
     }
 
-    /// A control's stable part key in the semantic tree.
+    /// One stable key per visited control. Component ids are 32-bit indices within a board.
     fn part_key(comp: CompRef) -> u64 {
-        LiveId::from_str(&format!("control:{}", comp.comp.ix())).0
+        (u64::from(comp.board.0) << 32) | u64::from(comp.comp.0)
     }
 
     /// A knob's value at `place`: the pot's resistance on its wiper's side, or its place in
@@ -474,6 +494,8 @@ impl Widget for ControlsPanel {
     /// value or by a step, as a drag turns it.
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionArg, ActionResult, Actions as A};
+        // The host may have published a rebuild since the last draw.
+        self.sync_placed_design(cx);
         let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
         let Some(p) = self.placed.iter().find(|p| Self::part_key(p.comp) == key) else { return ActionResult::Unhandled };
         let (comp, place) = (p.comp, p.place);
@@ -555,5 +577,115 @@ impl Widget for ControlsPanel {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions, Node, NodeId, Role};
+
+    fn snapshot(evaluated: &fab_elec_lang::Evaluated, sources: &fab_elec_lang::Sources) -> Arc<DesignSnapshot> {
+        let mut snap = crate::snapshot::tests::snapshot(Arc::new(evaluated.design.clone()));
+        snap.benches = Arc::new(fab_elec_lang::bench_views(evaluated, sources));
+        Arc::new(snap)
+    }
+
+    #[test]
+    fn controls_panel_keys_name_board_and_component() {
+        use fab_elec_design::TextEdit;
+        use fab_elec_lang::{evaluate, std_libs, text_verified, Sources, NO_CANCEL};
+        use makepad_widgets_core::ui_checks::UiCheckTarget;
+        use std::collections::BTreeMap;
+
+        const GAIN: &str = "let gain = e.part(mod.std.pot_9mm(), {fields: {label: \"Gain\"}})\n";
+        const TONE: &str = "let tone = e.part(mod.std.pot_9mm(), {fields: {label: \"Tone\"}})\n";
+        let prelude = "let e = mod.elec\n";
+        let libs = std_libs();
+        let mut sources = Sources::new();
+        let first_doc = sources.add("first.ckt.splash", format!("{prelude}{GAIN}{TONE}")).unwrap();
+        sources.add("second.ckt.splash", format!("{prelude}{GAIN}")).unwrap();
+        sources.add("controls.bench.splash", r#"bench("a", {circuit: "first"}, fn(b, c) {})
+bench("b", {circuit: "second"}, fn(b, c) {})"#).unwrap();
+        let evaluated = evaluate(&sources, &libs).expect("both control boards build");
+        let initial = snapshot(&evaluated, &sources);
+        let mut live = ElecLive::new(initial.clone());
+        live.chosen_bench = Some("a".into());
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.set_global(live);
+        let panel = cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod(vm);
+            script_mod(vm);
+            let value = script_eval!(vm, { use mod.widgets.* ControlsPanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut target = UiCheckTarget::new(&mut cx);
+        let window = WidgetUid::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut draw = |cx: &mut Cx| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window.0, None);
+            cx.a11y.begin_window(WindowId(1, 1));
+            target.draw(cx, &panel, dvec2(250.0, 100.0));
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+        };
+        let mut tree = Tree::default();
+        let mut published = |cx: &mut Cx| {
+            cx.a11y.finish_frame(Area::Empty, |_| None, |_| None, |_| None, |_, bytes| {
+                tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap());
+            });
+            tree.nodes.values().filter(|n| n.role == Role::Slider)
+                .map(|n| (n.name.clone(), n.id)).collect::<BTreeMap<_, _>>()
+        };
+        let set_value = |cx: &mut Cx, node: NodeId, expected| {
+            let request = ActionRequest { req: 1, node, action: Actions::SET_VALUE, arg: ActionArg::Number(0.75) };
+            cx.capture_actions(|cx| {
+                let mut panel = panel.borrow_mut::<ControlsPanel>().expect("the controls panel");
+                assert_eq!(panel.handle_action(cx, &request, &mut Scope::empty()), expected,
+                    "only the currently placed knob handles its wire id");
+            })
+        };
+
+        draw(&mut cx);
+        let knobs = published(&mut cx);
+        let first_id = knobs["Gain"];
+        assert_ne!(first_id, knobs["Tone"], "different components on one board need distinct wire ids");
+        cx.get_global::<ElecLive>().chosen_bench = Some("b".into());
+        draw(&mut cx);
+        let second_id = published(&mut cx)["Gain"];
+        assert_ne!(second_id, first_id, "equal component indices on different boards need distinct wire ids");
+        let actions = set_value(&mut cx, second_id, ActionResult::Handled);
+        assert_eq!(actions.len(), 1, "setting one knob emits exactly one command");
+        let second = CompRef { board: BoardId(1), comp: CompId(0) };
+        assert!(matches!(actions[0].downcast_ref::<SimAction>(), Some(SimAction::Cmd(cmd))
+            if *cmd == (SimCmd::SetParam { comp: second, value: 0.75 })), "the knob command must target the second board's component");
+
+        let live = cx.get_global::<ElecLive>();
+        live.chosen_bench = Some("a".into());
+        live.snap = Arc::new((*initial).clone());
+        draw(&mut cx);
+        assert!(set_value(&mut cx, second_id, ActionResult::Unhandled).is_empty(),
+            "the saved id must emit nothing with only the first board present");
+        assert_eq!(published(&mut cx)["Gain"], first_id, "a new snapshot of the same design preserves the first knob's wire id");
+
+        let edit = TextEdit { doc: first_doc, span: prelude.len() as u32..(prelude.len() + GAIN.len()) as u32, text: String::new() };
+        let rebuilt = text_verified(&sources, &libs, &evaluated, vec![edit], &NO_CANCEL).expect("removing Gain rebuilds the first board");
+        let first = BoardId(0);
+        let gain = evaluated.design.unit(first).unwrap().circuit.comp("gain").unwrap().id;
+        let tone = rebuilt.evaluated.design.unit(first).unwrap().circuit.comp("tone").unwrap().id;
+        assert_eq!(tone, gain, "the rebuild must reuse Gain's component index for Tone");
+        cx.get_global::<ElecLive>().snap = snapshot(&rebuilt.evaluated, &rebuilt.sources);
+        draw(&mut cx);
+        let tone_id = published(&mut cx)["Tone"];
+        assert_ne!(tone_id, first_id, "the replacement knob at the old index needs a fresh wire id");
+        assert!(set_value(&mut cx, first_id, ActionResult::Unhandled).is_empty(),
+            "the removed knob's saved id must emit nothing after the renumbering");
+
+        cx.get_global::<ElecLive>().snap = initial;
+        assert!(set_value(&mut cx, tone_id, ActionResult::Unhandled).is_empty(),
+            "a request arriving between design reload and redraw must emit nothing");
     }
 }

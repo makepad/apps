@@ -2730,7 +2730,9 @@ impl Evaluator {
                 } else if let Some((_, shape)) = field_of(&graph, nodes[i], &p.solids[i].id) {
                     objects[base + i].bounds = Some((shape.min, shape.max));
                 } else if self.mesh_fields || root_field.is_none() {
-                    if let Ok(m) = self.graph.mesh(&graph, nodes[i], cancelled) {
+                    if let Some(Ok((min, max))) = self.graph.brep_bounds(&graph, nodes[i]) {
+                        objects[base + i].bounds = Some((min, max));
+                    } else if let Ok(m) = self.graph.mesh(&graph, nodes[i], cancelled) {
                         objects[base + i].triangles = m.triangles.len();
                         objects[base + i].bounds = mesh_bounds(&m);
                     }
@@ -2744,6 +2746,8 @@ impl Evaluator {
                 }
                 if let Some((_, shape)) = field_of(&graph, nodes[i], &p.solids[i].id) {
                     objects[base + i].bounds = Some((shape.min, shape.max));
+                } else if let Some(Ok((min, max))) = self.graph.brep_bounds(&graph, nodes[i]) {
+                    objects[base + i].bounds = Some((min, max));
                 } else if let Ok(m) = self.graph.mesh(&graph, nodes[i], cancelled) {
                     objects[base + i].triangles = m.triangles.len();
                     objects[base + i].bounds = mesh_bounds(&m);

@@ -16,6 +16,7 @@ pub struct Pin {
     pub subject: String,
     pub tool: String,
     pub inventory: Counts,
+    pub inventory_patched: Option<Counts>,
 }
 impl Pin {
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
@@ -23,13 +24,21 @@ impl Pin {
         let mut rows = config::parse("pin.toml", &format!("[pin]\n{text}"))?.into_iter();
         let mut meta = rows.next().ok_or("missing pin")?;
         let mut pin = Self { commit: meta.string("commit")?, date: meta.string("date")?,
-            subject: meta.string("subject")?, tool: meta.string("tool")?, inventory: Counts::new() };
+            subject: meta.string("subject")?, tool: meta.string("tool")?, inventory: Counts::new(), inventory_patched: None };
         meta.finish()?;
         if pin.commit.len() != 40 || !pin.commit.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid installed pin".into()); }
-        let mut inv = rows.next().filter(|r| r.name == "inventory" && !r.array).ok_or("missing pin inventory")?;
-        for key in inv.fields.keys().cloned().collect::<Vec<_>>() {
-            let value = inv.count(&key)?;
-            pin.inventory.insert(key, value);
+        let counts = |mut row: config::Row| -> Result<Counts, String> {
+            let mut counts = Counts::new();
+            for key in row.fields.keys().cloned().collect::<Vec<_>>() {
+                counts.insert(key.clone(), row.count(&key)?);
+            }
+            Ok(counts)
+        };
+        let inv = rows.next().filter(|r| r.name == "inventory" && !r.array).ok_or("missing pin inventory")?;
+        pin.inventory = counts(inv)?;
+        if let Some(row) = rows.next() {
+            if row.name != "inventory_patched" || row.array { return Err("unexpected table in pin.toml".into()); }
+            pin.inventory_patched = Some(counts(row)?);
         }
         if rows.next().is_some() { return Err("unexpected table in pin.toml".into()); }
         Ok(pin)
@@ -38,6 +47,10 @@ impl Pin {
         let mut s = format!("commit = {:?}\ndate = {:?}\nsubject = {:?}\ntool = {:?}\n\n[inventory]\n",
             self.commit, self.date, self.subject, self.tool);
         for (k,v) in &self.inventory { writeln!(s, "{k:?} = {v}").unwrap(); }
+        if let Some(patched) = &self.inventory_patched {
+            s.push_str("\n[inventory_patched]\n");
+            for (k, v) in patched { writeln!(s, "{k:?} = {v}").unwrap(); }
+        }
         Self::read(s.as_bytes())?;
         Ok(s.into_bytes())
     }
@@ -46,13 +59,14 @@ impl Pin {
 pub struct Report {
     pub rules: Counts,
     pub inventory: Counts,
+    pub inventory_patched: Counts,
     pub applied: Vec<String>,
     pub refreshed: Vec<String>,
 }
 
 impl Report {
-    pub fn from_rows(rules: Counts, inventory: Counts, rows: Vec<Row>) -> Self {
-        let mut report = Self { rules, inventory, applied: Vec::new(), refreshed: Vec::new() };
+    pub fn from_rows(rules: Counts, inventory: Counts, inventory_patched: Counts, rows: Vec<Row>) -> Self {
+        let mut report = Self { rules, inventory, inventory_patched, applied: Vec::new(), refreshed: Vec::new() };
         for row in rows {
             if row.state == State::Refreshed { report.refreshed.push(row.file.clone()); }
             if matches!(row.state, State::Applied | State::Refreshed) { report.applied.push(row.file); }
@@ -266,6 +280,12 @@ pub fn summarize(dir: &Path, dest: &Path, table: &Table, before: &Tree, after: &
         if a != b { writeln!(summary, "{k}: {a} -> {b}").unwrap(); n += 1; }
     }
     if n == 0 { summary.push_str("I1 and I2 counts unchanged\n"); }
+    for kind in &table.inventory.i2 {
+        let key = format!("I2 {kind}");
+        let raw = report.inventory.get(&key).copied().unwrap_or(0);
+        let patched = report.inventory_patched.get(&key).copied().unwrap_or(0);
+        if patched != raw { writeln!(summary, "{key}: raw {raw}, patched {patched}").unwrap(); }
+    }
     summary.push_str("private scan: passed\n");
     Ok(summary)
 }

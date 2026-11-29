@@ -1321,6 +1321,44 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
     handle.join().unwrap().unwrap();
 }
 
+#[test]
+fn a_rounded_shell_matches_with_the_seam_memo_verified() {
+    use makepad_csg_brep::makepad_seam_memo;
+
+    let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
+        guard::guarded(stack_size(), &CancelToken::new(), None, || {
+            let mut setup = new_kernel(Modelling::Exact);
+            let mut rounded = ops::make_box(&mut setup, [40.0, 32.0, 20.0])?;
+            // The three fillets meet in a corner patch where the line solver repeats seam queries.
+            let corner = |point: [f64; 3]| point.iter().all(|&v| v > 0.0);
+            let edges: Vec<_> = query::edges(&setup, &mut rounded)?.into_iter()
+                .filter(|e| corner(e.start) || corner(e.end)).map(|e| e.id).collect();
+            ops::fillet(&mut setup, &mut rounded, &edges, 3.0)?;
+            let open = query::faces(&setup, &mut rounded)?.into_iter()
+                .filter(|f| f.normal.is_some_and(|n| n[1] > 0.9)).map(|f| f.id).collect::<Vec<_>>();
+            let tess_options = TessOptions { chord: 0.05, ..TessOptions::default() };
+            let build = |verify| -> Result<_, BrepError> {
+                let mut k = new_kernel(Modelling::Exact);
+                k.memoize_curve_caches = true;
+                makepad_seam_memo::set_verify(verify);
+                let hits = makepad_seam_memo::hits();
+                let mut shell = ops::shell(&mut k, &rounded, 2.0, &open)?;
+                assert!(makepad_seam_memo::hits() > hits, "rounded shell must exercise the seam memo");
+                let (body, trims) = body_and_trim_digests(&shell)?;
+                query::measure(&k, &mut shell)?;
+                let mesh = mesh_digest(&tessellate(&k, &mut shell, &tess_options)?.mesh);
+                Ok((body, trims, mesh))
+            };
+            let ordinary = build(false)?;
+            let verified = build(true)?;
+            makepad_seam_memo::set_verify(false);
+            assert_eq!(verified, ordinary, "verified seam hits changed the body, trim or mesh digest");
+            Ok::<(), BrepError>(())
+        })
+    }).unwrap();
+    handle.join().unwrap().unwrap();
+}
+
 /// Shelling a rounded extrusion open at the bottom preserves its analytic corner walls, even
 /// just below the top fillet's radius. Fresh kernels agree on the geometry, tolerances and names.
 #[test]

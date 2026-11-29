@@ -1,7 +1,9 @@
 Solidsync-Patch: 0014 line-solve-seam-memo
+Crate: upstream/kernel
+What: `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs.
 Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: Performance only. The line solver in surface/surface/p1.rs keeps repeated seam answers. Bodies, trims and meshes are bit for bit unchanged.
-Guard: a_rounded_box_shells_open_with_walls_that_follow_its_rounds
+Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep-model/corpus::a_rounded_shell_matches_with_the_seam_memo_verified
 Upstreamable: yes: a per-solve memo of a pure predicate, off with memoize_curve_caches
 Files: src/lib.rs base=74aa46a45af6d13028109f8725254549dda2f95d29a21dac088d20b54f92ea69 result=1a786d14aa928fcf262043b1fe6174a8a13b21195cad370b39d09e732a1a23be
 Files: src/makepad_seam_memo.rs base=- result=ef313730f74a0702feba814b36387915fa094d23cae0b3e8fb9a03129c3baad0

@@ -1,5 +1,9 @@
-use crate::strip::Source;
-use crate::table::InventorySpec;
+use crate::files::{self, Scratch};
+use crate::rules::{ancestors, outer_ranges, Summary};
+use crate::stops::Stop;
+use crate::strip::{qualify, Source};
+use crate::summary::{Counts, Pin};
+use crate::table::{InventorySpec, Table, Tree};
 use relax_lex::lexer::T;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -225,12 +229,147 @@ pub(crate) fn inventory(s: &Source<'_>, cuts: &[Range<usize>], test_ranges: &[Ra
 }
 
 impl Inventory {
+    fn counts(&self) -> Counts {
+        self.i1.iter().map(|(k, n)| (format!("I1 {k}"), *n))
+            .chain(self.i2.iter().map(|(k, sites)| (format!("I2 {k}"), sites.len()))).collect()
+    }
+
     pub fn check(&self, spec: &InventorySpec) -> Result<(), String> {
         let new_i1: Vec<_> = self.i1.keys().filter(|k| !spec.i1.contains(k)).collect();
         let new_i2: Vec<_> = self.i2.keys().filter(|k| !spec.i2.contains(k)).collect();
         if new_i1.is_empty() && new_i2.is_empty() { return Ok(()); }
         Err(format!("inventory changed: I1 new {new_i1:?}, I2 new {new_i2:?}"))
     }
+}
+
+fn tree_inventory(files: &Tree, table: &Table) -> Result<Inventory, String> {
+    let mut inv = Inventory::default();
+    for spec in &table.crates {
+        let krate = &spec.dest;
+        let prefix = format!("{krate}/");
+        let edition = crate::manifest::edition(files, krate, &table.workspace_manifest)?;
+        let mut sources = Vec::new();
+        let mut decls = Vec::new();
+        let mut module_names = BTreeSet::new();
+        for (path, bytes) in files.range(prefix.clone()..).take_while(|(p, _)| p.starts_with(&prefix)) {
+            let rel = &path[prefix.len()..];
+            if !rel.ends_with(".rs") || !spec.rust_roots.iter().any(|root| rel.starts_with(root)) { continue; }
+            let source = Source::parse(path, bytes, edition)?;
+            let scan = source.scan()?;
+            decls.extend(crate::modules::collect(&source, krate, &[], &mut module_names)?);
+            sources.push((source, scan));
+        }
+        // A test-gated module may live in another file. Use the same routes
+        // and enclosing cfg(test) ranges as the pre-queue inventory.
+        let paths = crate::modules::module_paths(files, krate, &mut decls, &BTreeSet::new())?;
+        let mut cfg_modules = BTreeSet::new();
+        for (s, scan) in &sources {
+            for route in paths.get(s.path).into_iter().flatten() {
+                for item in scan.items.iter().filter(|i| i.module && i.cfg) {
+                    cfg_modules.insert(qualify(route, &item.path));
+                }
+            }
+        }
+        for (s, scan) in sources {
+            let test_file = paths.get(s.path).is_some_and(|routes|
+                routes.iter().all(|m| ancestors(m).any(|a| cfg_modules.contains(a))));
+            let mut ranges: Vec<_> = scan.items.into_iter().filter(|i| i.test || i.cfg).map(|i| i.span)
+                .chain(scan.contexts.into_iter().map(|(span, _, _)| span)).collect();
+            outer_ranges(&mut ranges)?;
+            inventory(&s, &[], &ranges, test_file, table, s.path == format!("{krate}/src/lib.rs"), &mut inv)?;
+        }
+    }
+    inv.check(&table.inventory)?;
+    Ok(inv)
+}
+
+pub fn of_tree(files: &Tree, table: &Table) -> Result<Counts, String> {
+    Ok(tree_inventory(files, table)?.counts())
+}
+
+// On a refusal, map surviving lines back to their pre-cut locations. Insertions
+// above an existing capability must not make it look like a new patch site.
+fn changed_ranges(before: &[u8], after: &[u8]) -> Result<Vec<(Range<usize>, Range<usize>)>, String> {
+    if before == after { return Ok(Vec::new()); }
+    let tmp = Scratch::new(&std::env::temp_dir(), "solidsync-sites")?;
+    files::write(&tmp.0, "before", before)?;
+    files::write(&tmp.0, "after", after)?;
+    let diff = crate::patch::git(&tmp.0, &["diff", "--no-index", "--no-ext-diff", "--no-textconv",
+        "--no-color", "--unified=0", "--inter-hunk-context=0", "--", "before", "after"])?;
+    if diff.status.code() != Some(1) { return Err(format!("inventory diff: {}", String::from_utf8_lossy(&diff.stderr))); }
+    let range = |word: &str| -> Result<Range<usize>, String> {
+        let (start, len) = word[1..].split_once(',').unwrap_or((&word[1..], "1"));
+        let len: usize = len.parse().map_err(|e| format!("inventory hunk: {e}"))?;
+        let start = start.parse::<usize>().map_err(|e| format!("inventory hunk: {e}"))? + usize::from(len == 0);
+        Ok(start..start + len)
+    };
+    let mut ranges = Vec::new();
+    for line in std::str::from_utf8(&diff.stdout).map_err(|e| e.to_string())?.lines() {
+        if let Some(hunk) = line.strip_prefix("@@ ") {
+            let mut words = hunk.split_ascii_whitespace();
+            let old = range(words.next().ok_or("missing old hunk range")?)?;
+            let new = range(words.next().ok_or("missing new hunk range")?)?;
+            ranges.push((old, new));
+        }
+    }
+    Ok(ranges)
+}
+
+fn added_sites(kind: &str, table: &Table, summaries: &BTreeMap<String, Summary>, raw: &Tree,
+    files: &Tree, patched: &Inventory) -> Result<Vec<String>, String> {
+    let mut original = BTreeMap::new();
+    for spec in &table.crates {
+        for site in summaries[&spec.upstream].inventory.i2.get(kind).into_iter().flatten() {
+            let rel = site.strip_prefix(&spec.upstream).ok_or("invalid raw inventory path")?;
+            *original.entry(format!("{}{rel}", spec.dest)).or_insert(0usize) += 1;
+        }
+    }
+    let mut by_file = BTreeMap::<&str, Vec<usize>>::new();
+    for site in patched.i2.get(kind).into_iter().flatten() {
+        let (path, line) = site.rsplit_once(':').ok_or("missing inventory line")?;
+        by_file.entry(path).or_default().push(line.parse().map_err(|e| format!("inventory site: {e}"))?);
+    }
+    let mut added = Vec::new();
+    for (path, lines) in by_file {
+        let before = raw.get(path).map_or(&[][..], Vec::as_slice);
+        let ranges = changed_ranges(before, &files[path])?;
+        for line in lines {
+            let n = ranges.partition_point(|(_, new)| new.end <= line);
+            if !ranges.get(n).is_some_and(|(_, new)| new.contains(&line)) {
+                let old_line = if n == 0 { line } else {
+                    let (old, new) = &ranges[n - 1];
+                    old.end + (line - new.end)
+                };
+                if let Some(count) = original.get_mut(&format!("{path}:{old_line}")) {
+                    if *count > 0 { *count -= 1; continue; }
+                }
+            }
+            added.push(format!("{path}:{line}"));
+        }
+    }
+    Ok(added)
+}
+
+pub fn after_queue(files: &Tree, table: &Table, raw_counts: &Counts, previous: Option<&Pin>,
+    raw: &Tree, summaries: &BTreeMap<String, Summary>) -> Result<Counts, Stop> {
+    let stop = |message| Stop::rule("inventory", message, None);
+    let Some((old_raw, old_patched)) = previous.and_then(|p| p.inventory_patched.as_ref().map(|i| (&p.inventory, i))) else {
+        return of_tree(files, table).map_err(stop);
+    };
+    let evidence = tree_inventory(files, table).map_err(stop)?;
+    let patched = evidence.counts();
+    let mut errors = Vec::new();
+    for kind in &table.inventory.i2 {
+        let key = format!("I2 {kind}");
+        let count = |counts: &Counts| counts.get(&key).copied().unwrap_or(0) as i128;
+        let installed = count(old_patched) - count(old_raw);
+        let now = count(&patched) - count(raw_counts);
+        if now <= installed { continue; }
+        let sites = added_sites(kind, table, summaries, raw, files, &evidence).map_err(stop)?;
+        errors.push(format!("I2 {kind}: patched - raw {installed} -> {now}; sites the patches add: {}",
+            if sites.is_empty() { "none".into() } else { sites.join(", ") }));
+    }
+    if errors.is_empty() { Ok(patched) } else { Err(stop(errors.join("\n"))) }
 }
 
 #[cfg(test)]

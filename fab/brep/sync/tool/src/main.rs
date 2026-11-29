@@ -1,11 +1,11 @@
 use std::fmt::Write;
 use makepad_solidsync::{fix, stops, install, notices, patch, summary::{self, Counts, Pin, Report}};
-use makepad_solidsync::{build_script, manifest, rules::{parse_skips, prepare_with_manifests, settle_with_manifests}, stage, table::{dest_root, Rules, Table, Tree}, SyncError};
+use makepad_solidsync::{build_script, inventory, manifest, rules::{parse_skips, prepare_with_manifests, settle_with_manifests}, stage, table::{dest_root, Rules, Table, Tree}, SyncError};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
-const USAGE: &str = "usage: solidsync sync [--dry-run] [--fix-rules] --no-fetch --pin <sha> --clone <dir> [--accept-build-rs <sha256>] [--dest <dir>] | verify [--dest <dir>] | patch save <NNNN> [<name>] [--files-changed] | patch new <NNNN> <name> --file <dest/path>.. --why <reason> --guard <test> --upstreamable <yes|no: note> | doc";
+const USAGE: &str = "usage: solidsync sync [--dry-run] [--fix-rules] --no-fetch --pin <sha> --clone <dir> [--accept-build-rs <sha256>] [--dest <dir>] | verify [--dest <dir>] | patch save <NNNN> [<name>] [--files-changed] | patch new <NNNN> <name> --file <dest/path>.. --what <description> --why <reason> --guard <tests> --upstreamable <yes|no: note> | doc";
 
 fn report_paths(label: &str, paths: &BTreeSet<String>, krate: &str) {
     println!("{label}: {}", paths.len());
@@ -97,7 +97,7 @@ fn sync() -> Result<(), SyncError> {
             install::rederive(&old.commit, &pin, expected, |old_pin| {
                 let resolved = stage::resolve(clone, old_pin)?;
                 let (tree, report, _) = derive(clone, &resolved, &dest, old_rules, None,
-                    patch::Queue { working: head, head }, alternate.is_some(), RuleMode::Installed)?;
+                    patch::Queue { working: head, head }, alternate.is_some(), RuleMode::Installed, Some(old))?;
                 if !report.refreshed.is_empty() {
                     let source = if alternate.is_some() { "the working" } else { "HEAD's" };
                     return Err(format!("{source} queue is not the installed pin's: refreshed {:?}", report.refreshed));
@@ -113,10 +113,11 @@ fn sync() -> Result<(), SyncError> {
     }
     let mode = if fix_rules { RuleMode::Apply } else { RuleMode::Propose };
     let (mut after, report, rule_report) = derive(clone, &pin, &dest, &mut rules, accepted.as_deref(),
-        patch::Queue { working: &patches, head }, alternate.is_some(), mode)?;
+        patch::Queue { working: &patches, head }, alternate.is_some(), mode, previous.as_ref())?;
     let table = &rules.table;
     let (date, subject) = stage::metadata(clone, &pin)?;
-    let metadata = Pin { commit: pin, date, subject, tool: env!("CARGO_PKG_VERSION").into(), inventory: report.inventory.clone() };
+    let metadata = Pin { commit: pin, date, subject, tool: env!("CARGO_PKG_VERSION").into(), inventory: report.inventory.clone(),
+        inventory_patched: Some(report.inventory_patched.clone()) };
     after.insert(install::MANIFEST.into(), install::manifest(&after).into_bytes());
     after.insert(install::PIN.into(), metadata.encode()?);
     let mut summary = summary::summarize(&dir, &dest, table, &before, &after, previous.as_ref(), &metadata, &report)?;
@@ -138,7 +139,7 @@ fn sync() -> Result<(), SyncError> {
 enum RuleMode { Installed, Propose, Apply }
 
 fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Option<&str>, patches: patch::Queue<'_>,
-    alternate: bool, mode: RuleMode) -> Result<(Tree, Report, String), String> {
+    alternate: bool, mode: RuleMode, previous: Option<&Pin>) -> Result<(Tree, Report, String), String> {
     let persist = mode != RuleMode::Installed;
     let table = &rules.table;
     let mut tree = stage::stage_at(clone, pin, table, persist)?;
@@ -289,6 +290,9 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Opt
     }
     summary::write_patch_table(&dir, &applied.rows)?;
     applied.ensure_clean()?;
+    let inventory_patched = inventory::after_queue(&files, table, &inventory, previous, &raw, &prepared.summaries)
+        .map_err(|s| format!("{}: {}", s.class, s.message))?;
+    if persist { patch::write_guards(&dir, &dest_root(), &table.crates, &files, &applied.patches)?; }
     let n1 = notices::apply(&raw, &mut files, &changes)?;
     println!("N1: {n1} files given a modification notice");
     for spec in &table.crates {
@@ -302,7 +306,7 @@ fn derive(clone: &Path, pin: &str, dest: &Path, rules: &mut Rules, accepted: Opt
     counts.insert("A1".into(), a1);
     counts.insert("N1".into(), n1);
     for (name, bytes) in applied.patches { files.insert(format!("sync/patches/{name}"), bytes); }
-    Ok((files, Report::from_rows(counts, inventory, applied.rows), rule_report))
+    Ok((files, Report::from_rows(counts, inventory, inventory_patched, applied.rows), rule_report))
 }
 
 fn patch_command(root: &Path, mut args: impl Iterator<Item=String>) -> Result<(), String> {
@@ -316,7 +320,7 @@ fn patch_command(root: &Path, mut args: impl Iterator<Item=String>) -> Result<()
     let name = args.next_if(|s| !s.starts_with("--"));
     if new && name.is_none() { return Err("expected patch name".into()); }
     let mut info = patch::New { number: &number, name: name.as_deref().unwrap_or(""), files: Vec::new(),
-        why: None, guard: None, upstreamable: None };
+        what: None, why: None, guard: None, upstreamable: None };
     let (mut pin, mut alternate, mut files_changed) = (None, None, false);
     while let Some(key) = args.next() {
         let mut value = || args.next_if(|v| !v.starts_with("--")).ok_or_else(|| format!("missing value for {key}"));
@@ -325,6 +329,7 @@ fn patch_command(root: &Path, mut args: impl Iterator<Item=String>) -> Result<()
             "--dest" if alternate.is_none() => alternate = Some(value()?),
             "--files-changed" if !new && !files_changed => files_changed = true,
             "--file" if new => info.files.push(value()?),
+            "--what" if new && info.what.is_none() => info.what = Some(value()?),
             "--why" if new && info.why.is_none() => info.why = Some(value()?),
             "--guard" if new && info.guard.is_none() => info.guard = Some(value()?),
             "--upstreamable" if new && info.upstreamable.is_none() => info.upstreamable = Some(value()?),

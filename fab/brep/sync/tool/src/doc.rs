@@ -36,7 +36,7 @@ fn rule_table(t: &Table) -> String {
     row("F1", "Check the crate-level prohibition on unsafe code.", "Exactly one per library".into());
     row("I1", "Count serde helpers and thiserror forms across kept production and test code.",
         format!("Only the {} reviewed kinds", t.inventory.i1.len()));
-    row("I2", "Count production capability sites and record their upstream locations.",
+    row("I2", "Count production capability sites before and after the queue. Check the patches' increase against the installed pin.",
         format!("Only the {} reviewed kinds", t.inventory.i2.len()));
     row("A1", "Append the attribution section. Refuse a heading already present upstream.",
         format!("{} section per crate from `{}`", t.expect.a1_per_crate, t.attribution_section));

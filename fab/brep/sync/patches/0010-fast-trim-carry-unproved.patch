@@ -1,7 +1,9 @@
 Solidsync-Patch: 0010 fast-trim-carry-unproved
+Crate: upstream/kernel
+What: S2 lets the merge carry the trim when Fast skips the same-parameter deviation bound.
 Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
 Why: When Fast skips the deviation bound, the merge carries the trim on its existing unproved path.
-Guard: fast_gates_fire_and_exact_never_does
+Guard: makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
 Files: src/topology/edgeuse/p3.rs base=3eb3ab2175917a5685b5b1862c4e2fc56a094b19546a4229540dadc63d53d6d3 result=8fc3416e17d68259c1786edaad19a6cb3c093062b65870186f262d6a49255836
 ---

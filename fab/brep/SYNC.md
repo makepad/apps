@@ -92,7 +92,9 @@ F1 requires exactly one crate-level `#![forbid(unsafe_code)]`. I1 counts the ser
 thiserror forms in all kept library code, including the tests. I2 counts capability sites in
 production library code. The summary shows up to ten original source locations per kind and
 writes every site to `target/solidsync/<full-commit>/i2.txt`. A newly observed kind stops the
-run for review. The dry run builds the transformed source and manifest in memory.
+run for review. After the queue the tool scans the patched sources again. The pin records
+both inventories. An increase in the number of sites the queue adds for any I2 kind stops
+the sync and lists the sites for review. The dry run builds the transformed source and manifest in memory.
 
 ## Install and verify
 
@@ -159,9 +161,9 @@ changed for the lane worktree.
 ## Behaviour patches
 
 Keep one behaviour fix or hook per `sync/patches/NNNN-name.patch`. The queue runs in filename
-order after A1 and before N1. Each header gives its reason, guard test, upstreamability and last
-applied pin. Each file entry names a crate-relative path and its before and after hashes. A
-dash denotes an absent file. The tool checks applicability, applies the diff and checks both
+order after A1 and before N1. Each header gives its crate destination, a one-line description, the last
+applied pin, its reason, its guard tests and its upstreamability. Each file entry names a
+crate-relative path and its before and after hashes. A dash denotes an absent file. The tool checks applicability, applies the diff and checks both
 the changed files and their result hashes.
 
 Dry-run the target pin to prepare its source. To start a patch, give its number, name,
@@ -170,7 +172,8 @@ Pass `--pin <full-sha>` when preparing work for a pin other than the installed o
 
 ```sh
 makepad run --unattended makepad-solidsync -- patch new <NNNN> <name> --pin <full-sha> \
-  --file <dest/path> --why "<reason>" --guard "<test>" --upstreamable "yes: <note>"
+  --file <dest/path> --what "<description>" --why "<reason>" \
+  --guard "<package>/<lib-or-test-target>::<test-fn>" --upstreamable "yes: <note>"
 ```
 
 Each patch has its own directory under `target/solidsync/<pin>/work/NNNN/`. Edit the files
@@ -190,7 +193,9 @@ target pin. Use `--files-changed` to accept a change to HEAD's file set. A moved
 a sync first. Each patch made from work records its comparison with HEAD in `lines.txt`.
 The same change has the same header except for `Refreshed-At`, the same files and, in each
 file, the same added and removed lines with the same multiplicities. Review other changes
-before landing and run the patch guards.
+before landing and run the patch guards. `Guard:` accepts a semicolon-separated list.
+The sync checks the named functions and writes one devhub test argument line per distinct
+guard to `target/solidsync/<pin>/guards.txt`.
 
 ## Our changes since 1.0.1
 
@@ -227,17 +232,29 @@ omits the node cap, and fails tessellation with the face ID if its loop still ca
 
 ### Patches added at the pin
 
-| Patch | What it does | Why | Upstreamable |
-|---|---|---|---|
-| 0006 `face-copy-trim-bound-memo` | memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches` | performance: a shelled rounded box repeats 56 of its 172 face-copy bounds on identical inputs across its Booleans. The native A/B on one bench box: the shell 1,230 to 976 ms (-21%), the motor mount 1,686 to 1,673 ms, the housing build 241 to 238 ms, and a boolean with no repeats 241 to 244 ms (its keys' cost). Bodies, trims and meshes are unchanged bit for bit: the guard compares their digests with the memos off and on | yes: a sibling of `TrimBoundMemo` for a bound upstream already has |
-| 0007 `step-read-polls-cancel` | Adds `read_solids_until`, which polls the kernel cancellation token before each item and each shell face. | An import can release the worker while decoding a large solid. The guard is `step_read_stops_when_cancelled`. | yes, the existing readers keep their signatures and callers can opt into cancellation |
-| 0008 `fast-shortcuts` | Adds per-kernel Fast flags, four shared gate counters and a trim floor of 10,000 zone tolerances. New kernels use Exact. The boolean's `cache_kernel` copies the flags onto upstream's `metadata_view`; the assignment stays there, so optional proof views (`optional_proof_view`) start in Exact. | Cache clears preserve the mode and boolean cache kernels count hits for the same operation. | no, this opt-in mode trades proofs for speed |
-| 0009 `fast-line-solve-keeps-guesses` | S1 lets the line solver keep its guesses when Fast skips certification. | Line certification used 11.92% of Exact time on the motor mount. The leave-one-out saving is pending the F3 benchmark. | no, this opt-in mode trades proofs for speed |
-| 0010 `fast-trim-carry-unproved` | S2 lets the merge carry the trim when Fast skips the same-parameter deviation bound. | The bound used 31.89% of Exact time when thickening the whole closed loft. The leave-one-out saving is pending F3. | no, this opt-in mode trades proofs for speed |
-| 0011 `fast-seam-reach-unbounded` | S3 returns an unproved intersection reach. Callers use their unbounded reach and the summed tolerance band. | The reach calculation used 21.63% of Exact time on the boolean difference. The leave-one-out saving is pending F3. | no, this opt-in mode trades proofs for speed |
-| 0012 `fast-trim-image-unbounded` | S5 skips the fitted trim-image gap bound in Fast only when the 3D edge spans the trim floor, at both entries of the bound: `trim_image_gap_bound_within` and, since `faa0d7aaf1`, `trim_image_gap_bound_within_any`, which the trim-deviation callers now use. An edited trim keeps its tolerance, a raised trim adds no bound to the maximum, and the curve-class calculation makes no tube. | F0 measured 17.3% of Exact time across the closed-loft thickens and 29.9% on the cut loft. The bound used under 5% on all kernel-direct workloads and up to 6.1% on individual ops shells. The leave-one-out saving is pending F3. | no, this opt-in mode trades proofs for speed |
-| 0014 `line-solve-seam-memo` | `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs. | Rounded-box corner patches repeatedly test the same points. The rounded-shell guard compares body, trim and mesh digests with memos off and on. After a refresh of 0014, run the rounded shell once with `set_verify(true)` and compare all three digests with the guard before landing. | yes, a per-solve memo of a pure predicate, disabled when `memoize_curve_caches` is off |
-| 0015 `read-only-face-point-class` | The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim. | WR-647 reaches this path while shelling a box cut by a three-circle loft. The guard is `a_box_less_a_three_circle_loft_shells_open_at_its_floor`. | yes, the read-only twin uses upstream’s prepared classification, and the diff through `ac5d71cb` leaves these lines untouched |
+| Patch | What it does | Upstreamable |
+|---|---|---|
+| 0006 `face-copy-trim-bound-memo` | memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches` | yes: a sibling of `TrimBoundMemo` for a bound upstream already has |
+| 0007 `step-read-polls-cancel` | Adds `read_solids_until`, which polls the kernel cancellation token before each item and each shell face. | yes, the existing readers keep their signatures and callers can opt into cancellation |
+| 0008 `fast-shortcuts` | Adds per-kernel Fast flags, four shared gate counters and a trim floor of 10,000 zone tolerances. New kernels use Exact. The boolean's `cache_kernel` copies the flags onto upstream's `metadata_view`; the assignment stays there, so optional proof views (`optional_proof_view`) start in Exact. | no, this opt-in mode trades proofs for speed |
+| 0009 `fast-line-solve-keeps-guesses` | S1 lets the line solver keep its guesses when Fast skips certification. | no, this opt-in mode trades proofs for speed |
+| 0010 `fast-trim-carry-unproved` | S2 lets the merge carry the trim when Fast skips the same-parameter deviation bound. | no, this opt-in mode trades proofs for speed |
+| 0011 `fast-seam-reach-unbounded` | S3 returns an unproved intersection reach. Callers use their unbounded reach and the summed tolerance band. | no, this opt-in mode trades proofs for speed |
+| 0012 `fast-trim-image-unbounded` | S5 skips the fitted trim-image gap bound in Fast only when the 3D edge spans the trim floor, at both entries of the bound: `trim_image_gap_bound_within` and, since `faa0d7aaf1`, `trim_image_gap_bound_within_any`, which the trim-deviation callers now use. An edited trim keeps its tolerance, a raised trim adds no bound to the maximum, and the curve-class calculation makes no tube. | no, this opt-in mode trades proofs for speed |
+| 0014 `line-solve-seam-memo` | `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs. | yes, a per-solve memo of a pure predicate, disabled when `memoize_curve_caches` is off |
+| 0015 `read-only-face-point-class` | The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim. | yes, the read-only twin uses upstream’s prepared classification, and the diff through `ac5d71cb` leaves these lines untouched |
+
+#### Notes on the patches
+
+- **0006** — performance: a shelled rounded box repeats 56 of its 172 face-copy bounds on identical inputs across its Booleans. The native A/B on one bench box: the shell 1,230 to 976 ms (-21%), the motor mount 1,686 to 1,673 ms, the housing build 241 to 238 ms, and a boolean with no repeats 241 to 244 ms (its keys' cost). Bodies, trims and meshes are unchanged bit for bit. The guards are `a_rounded_box_shells_open_with_walls_that_follow_its_rounds` (memos off vs on: equal body, trim and mesh digests) and `face_copy_bound_reuses_only_identical_inputs`.
+- **0007** — An import can release the worker while decoding a large solid. The guard is `step_read_stops_when_cancelled`.
+- **0008** — Cache clears preserve the mode and boolean cache kernels count hits for the same operation.
+- **0009** — Line certification used 11.92% of Exact time on the motor mount. The leave-one-out saving is pending the F3 benchmark.
+- **0010** — The bound used 31.89% of Exact time when thickening the whole closed loft. The leave-one-out saving is pending F3.
+- **0011** — The reach calculation used 21.63% of Exact time on the boolean difference. The leave-one-out saving is pending F3.
+- **0012** — F0 measured 17.3% of Exact time across the closed-loft thickens and 29.9% on the cut loft. The bound used under 5% on all kernel-direct workloads and up to 6.1% on individual ops shells. The leave-one-out saving is pending F3.
+- **0014** — Rounded-box corner patches repeatedly test the same points. The rounded-shell guard compares body, trim and mesh digests with memos off and on. The verification guard repeats the memo-on build with `set_verify(true)` and compares all three digests in the same run.
+- **0015** — WR-647 reaches this path while shelling a box cut by a three-circle loft. The guard is `a_box_less_a_three_circle_loft_shells_open_at_its_floor`.
 
 A patch's guard proves the patched code runs. Where a passing build does not prove that, the
 patch carries a work counter and the guard asserts it is above zero. When that assert fails
@@ -335,7 +352,7 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 | M1 | Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings. | One manifest per crate, 9 dependency mappings |
 | F1 | Check the crate-level prohibition on unsafe code. | Exactly one per library |
 | I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 19 reviewed kinds |
-| I2 | Count production capability sites and record their upstream locations. | Only the 4 reviewed kinds |
+| I2 | Count production capability sites before and after the queue. Check the patches' increase against the installed pin. | Only the 4 reviewed kinds |
 | A1 | Append the attribution section. Refuse a heading already present upstream. | 1 section per crate from `sync/attribution.md` |
 | N1 | Append a language-appropriate last-line notice naming the rules and patches that changed the bytes. | One per changed, surviving file |
 

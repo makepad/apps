@@ -6056,8 +6056,9 @@ pub fn trim_image_gap_bound_within(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
-    // (not upstream, makepad patch 0012) Fast modelling: nothing is proved here
-    if crate::makepad_fast::skips(k, crate::makepad_fast::Gate::TrimImage) {
+    // (makepad patch 0012) Keep the fitted trim-image proof on small trims.
+    use crate::makepad_fast::{shortcuts, skips, trim_spans_floor, Gate};
+    if shortcuts(k).trim_image && trim_spans_floor(k, curve, range) && skips(k, Gate::TrimImage) {
         return Ok(None);
     }
     trim_gap_bound_with(

@@ -28,6 +28,7 @@ use crate::query::{self, EdgeInfo, EdgeShape};
 use crate::step::{import_step, StepImport, StepMesh};
 use crate::tess::{tessellate, TessOptions};
 use makepad_csg_brep::kernel::Kernel;
+use makepad_csg_brep::makepad_fast::hits;
 use makepad_csg_brep::math::{Point3, Vec3, EFF_ZERO};
 use makepad_csg_brep::query::api_queries::face_internal_point;
 use makepad_csg_brep::topology::{brep, FaceId};
@@ -859,8 +860,10 @@ impl Worker {
         ops::copy_body(k, &kept.body, self.serial)
     }
 
-    /// Fast never refuses a step that proofs-on builds from the same inputs, and never returns a
-    /// body that fails the validity check: such a body is built again with proofs on.
+    /// Retry a Fast kernel error or invalid result once with proofs on. All five gates count
+    /// skipped proofs on the step's kernel, including its boolean cache kernels. With zero
+    /// hits the build computed exactly what Exact computes from these inputs, so it needs
+    /// no additional validity check.
     fn step_with_floor(&mut self, step: &BrepStep, mode: Modelling) -> Result<Rc<Body>, BrepError> {
         let name = op_name(&step.op);
         let body = if identity_place(&step.op) {
@@ -878,10 +881,11 @@ impl Worker {
                 let mut k = ops::renewed(&w.kernel, seed, mode);
                 match mode {
                     Modelling::Fast => {
-                        // S4 applies to the build. Check the result on its own proofs-on kernel.
                         let body = k.with_sampled_trim_raise(|k| w.build(k, step, mode))?;
-                        let mut proof = ops::renewed(&w.kernel, seed, Modelling::Exact);
-                        ops::check_valid(&mut proof, &body, name)?;
+                        if hits(&k) != [0; 5] {
+                            let mut proof = ops::renewed(&w.kernel, seed, Modelling::Exact);
+                            ops::check_valid(&mut proof, &body, name)?;
+                        }
                         Ok(body)
                     }
                     Modelling::Exact => w.build(&mut k, step, mode),
@@ -1367,31 +1371,77 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
 mod tests {
     use super::*;
 
+    const MICRO_TUBE: f64 = 1.0 / 2048.0;
+
+    fn micro_torus_cut(k: &mut Kernel) -> Result<Body, BrepError> {
+        let s = MICRO_TUBE;
+        let torus = ops::make_torus(k, 3.0 * s, s)?;
+        let mut tool = ops::make_box(k, [2.0 * s, s, 4.0 * s])?;
+        ops::place(k, &mut tool, [2.0 * s, 0.5 * s, 0.0], [0.0; 3])?;
+        ops::boolean(k, ops::BoolMode::Difference, torus, tool)
+    }
+
+    fn on_kernel_stack(f: impl FnOnce() -> Result<(), BrepError> + Send + 'static) {
+        std::thread::Builder::new().stack_size(stack_size())
+            .spawn(|| guarded(stack_size(), &CancelToken::new(), None, f))
+            .unwrap().join().unwrap().unwrap();
+    }
+
     #[test]
     fn fast_or_exact_retries_exact_once() {
-        let mut w = Worker::new(Arc::default());
-        let builds = Cell::new(0);
-        let first = |_: &mut Worker, error| {
-            builds.set(builds.get() + 1);
-            Err::<(), _>(error)
-        };
-        let kernel = || BrepError::Kernel("fast".into());
-        let input = BrepError::Input("bad dimension".into());
-        let ok = w.fast_or_exact(Modelling::Fast, "test", |w| first(w, kernel()), |_| {
-            builds.set(builds.get() + 1);
-            Ok(())
-        });
-        assert_eq!((ok, builds.replace(0)), (Ok(()), 2), "one retry succeeds");
-        let refused = w.fast_or_exact(Modelling::Fast, "test", |w| first(w, input.clone()), |_| panic!("retried Input"));
-        assert_eq!((refused, builds.replace(0)), (Err(input), 1), "input errors take one build");
-        let second = BrepError::Kernel("proofs".into());
-        let failed = w.fast_or_exact(Modelling::Fast, "test", |w| first(w, kernel()), |w| first(w, second.clone()));
-        assert_eq!((failed, builds.get()), (Err(second), 2), "two failures return the proofs-on error");
-        assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 2, "count both attempted retries");
+        on_kernel_stack(|| {
+            let mut w = Worker::new(Arc::default());
+            let builds = Cell::new(0);
+            let first = |_: &mut Worker, error| {
+                builds.set(builds.get() + 1);
+                Err::<(), _>(error)
+            };
+            let kernel = || BrepError::Kernel("fast".into());
+            let input = BrepError::Input("bad dimension".into());
+            let ok = w.fast_or_exact(Modelling::Fast, "test", |w| first(w, kernel()), |_| {
+                builds.set(builds.get() + 1);
+                Ok(())
+            });
+            assert_eq!((ok, builds.replace(0)), (Ok(()), 2), "one retry succeeds");
+            let refused = w.fast_or_exact(Modelling::Fast, "test", |w| first(w, input.clone()), |_| panic!("retried Input"));
+            assert_eq!((refused, builds.replace(0)), (Err(input), 1), "input errors take one build");
+            let second = BrepError::Kernel("proofs".into());
+            let failed = w.fast_or_exact(Modelling::Fast, "test", |w| first(w, kernel()), |w| first(w, second.clone()));
+            assert_eq!((failed, builds.get()), (Err(second), 2), "two failures return the proofs-on error");
+            assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 2, "count both attempted retries");
 
-        // The real worker's fourth case: at 49 zone tolerances the sampled tangent cut kinks
-        // two fitted trims. Rebuilding that same cut with proofs on yields a valid body.
-        let s = 1.0 / 2048.0;
+            // With the size floor disabled the sampled tangent cut has two kinked trims.
+            use makepad_csg_brep::makepad_fast::{set_shortcuts, Shortcuts};
+            let body = w.fast_or_exact(Modelling::Fast, "tangent cut", |_| {
+                let mut k = ops::new_kernel(Modelling::Fast);
+                set_shortcuts(&mut k, Shortcuts { trim_floor: 0, ..Shortcuts::FAST });
+                let body = k.with_sampled_trim_raise(micro_torus_cut)?;
+                let counts = hits(&k);
+                eprintln!("micro torus zero floor Fast: {counts:?}");
+                assert!(counts[3] > 0 && counts[4] > 0, "both trim shortcuts fired");
+                let invalid = ops::check_valid(&mut ops::new_kernel(Modelling::Exact), &body, "tangent cut");
+                assert!(matches!(&invalid, Err(BrepError::Kernel(why)) if why.contains("CurveKink")),
+                    "the sampled cut must fail Level 2 on a kinked trim: {invalid:?}");
+                invalid?;
+                Ok(body)
+            }, |_| micro_torus_cut(&mut ops::new_kernel(Modelling::Exact)))?;
+            assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 3, "one retry for the invalid body");
+            ops::check_valid(&mut ops::new_kernel(Modelling::Exact), &body, "rebuilt tangent cut")
+        });
+    }
+
+    #[test]
+    fn small_tangent_cut_keeps_its_trim_proofs() {
+        on_kernel_stack(|| {
+            let mut k = ops::new_kernel(Modelling::Fast);
+            let body = k.with_sampled_trim_raise(micro_torus_cut)?;
+            let counts = hits(&k);
+            eprintln!("micro torus default floor Fast: {counts:?}");
+            assert_eq!([counts[3], counts[4]], [0; 2], "the small trims retain both proofs");
+            ops::check_valid(&mut ops::new_kernel(Modelling::Exact), &body, "direct tangent cut")
+        });
+
+        let s = MICRO_TUBE;
         let (torus, tool, placed, cut) = ([141; 32], [142; 32], [143; 32], [144; 32]);
         let steps = vec![
             BrepStep { key: torus, op: BrepOp::Torus { radius: 3.0 * s, tube: s }, inputs: vec![] },
@@ -1400,11 +1450,8 @@ mod tests {
             BrepStep { key: cut, op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![torus, placed] },
         ];
         let before = fallbacks();
-        engine_for(Modelling::Fast).measure(steps.clone()).expect("worker measures the tangent cut");
-        let body = recipe_body(steps, Modelling::Fast).expect("read the rebuilt tangent cut");
-        assert_eq!(fallbacks() - before, 1, "the kinked cut takes exactly one retry");
-        ops::check_valid(&mut ops::new_kernel(Modelling::Exact), &body, "tangent cut")
-            .expect("the returned proofs-on cut has valid trims");
+        engine_for(Modelling::Fast).measure(steps).expect("worker measures the tangent cut");
+        assert_eq!(fallbacks(), before, "the small tangent cut succeeds on its first Fast build");
     }
 
     #[test]

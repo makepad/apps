@@ -1,4 +1,21 @@
 //! Exact-kernel parts through the tessellator: watertight meshes, guarded errors, edge convexity.
+//!
+//! Bodies and meshes are bit for bit stable within one run, and from run to run on one box. They
+//! are not stable across operating systems, CPU architectures, or a native build against the JIT:
+//! the host's math library decides the last bits, and a split test at its threshold can then add
+//! or drop strips on a large curved face.
+//! - A test may compare bits, digests and counts only between results built in the same run.
+//! - A test may assert against a written number only where the number is exact by construction:
+//!   the faces, edges and vertices of a body, the two triangles of a planar quad, a count the test
+//!   derives.
+//! - A measured quantity (volume, area, a distance) is asserted with a tolerance that says what it
+//!   is a tolerance of.
+//! - A test never pins a triangle count, a vertex count of a mesh, a mesh or body digest, or float
+//!   bits taken from one machine.
+//! - A series that compares against an earlier run names its box (`--node`) or its platform.
+//!
+//! A built body or mesh is never an identity across machines: the source (the script, the kernel
+//! pin and the settings) identifies a part. See `fab/brep/SYNC.md`, "Platforms".
 use makepad_csg_brep_model::ops::{self, Body};
 use makepad_csg_brep_model::query;
 use makepad_csg_brep_model::step::import_step;

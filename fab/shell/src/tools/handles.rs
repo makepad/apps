@@ -793,10 +793,15 @@ impl FabShapeHandles {
         self.menu_lock.as_ref().filter(|lock| lock.is_active()).map(|_| self.menu_opening)
     }
 
+    /// The opening's Repeat binding, keyed above all fixed slot keys.
+    pub(super) fn repeat_part_key(&self) -> Option<u64> {
+        self.menu_repeat.as_ref().map(|(command, value)| (1 << 63) | LiveId::from_str_num(command, value.to_bits()).0)
+    }
+
     /// Whether Repeat Last still runs the exact command and value the open ring's label showed.
     pub(super) fn repeat_unchanged(&self, state: &AppState) -> bool {
         self.menu_repeat.as_ref().zip(state.picks.repeat.as_ref())
-            .is_some_and(|((command, value), live)| command == &live.command && *value == live.value)
+            .is_some_and(|((command, value), live)| command == &live.command && value.to_bits() == live.value.to_bits())
     }
 
     /// Activate one slot. The calling gesture owns disabled feedback and dismissal.

@@ -12,6 +12,8 @@ use makepad_csg_math::{dvec3, Mat4d};
 use std::collections::HashMap;
 
 pub struct StepImport {
+    /// Messages from the exchange translator, including geometry it could only partially read.
+    pub warnings: Vec<String>,
     pub bodies: Vec<(Body, Placement)>,
     pub failures: Vec<StepItemFailure>,
 }
@@ -47,7 +49,7 @@ pub fn import_step(text: &str, cancel: &CancelToken) -> Result<StepImport, BrepE
         }
     }
     let mut kernel = new_kernel(Modelling::Exact);
-    let mut out = StepImport { bodies: Vec::new(), failures: decoded.failures };
+    let mut out = StepImport { bodies: Vec::new(), failures: decoded.failures, warnings: Vec::new() };
     for solid in decoded.solids {
         cancel.check()?;
         let item = solid.item;

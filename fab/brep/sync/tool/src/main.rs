@@ -178,6 +178,11 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
     let persist = mode != RuleMode::Installed;
     let table = &rules.table;
     let mut tree = stage::stage_at(upstream, pin, table, persist)?;
+    let working_root = dest_root();
+    table.stage_local(&mut tree, |path| {
+        if mode == RuleMode::Installed && !alternate { patch::committed_file(dest, path) }
+        else { install::read_local(&working_root, path) }
+    })?;
     let dir = Path::new("target/solidsync").join(pin);
     // A first trial install can use the tracked pin's reviewed status.
     let seed = if previous.is_none() && alternate {
@@ -351,6 +356,7 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
         patch::write_guards(&dir, &dest_root(), &table.crates, &files, &applied.patches)?;
         round.guards = std::fs::read(dir.join("guards.txt")).map_err(|e| format!("guards.txt: {e}"))?;
     }
+    notices::check_local(&raw, &files, table)?;
     let n1 = notices::apply(&raw, &mut files, &changes)?;
     println!("N1: {n1} files given a modification notice");
     for spec in &table.crates {

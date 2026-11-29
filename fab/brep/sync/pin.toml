@@ -26,7 +26,7 @@ tool = "0.1.0"
 "I2 Instant" = 5
 "I2 std::io" = 5
 "I2 std::thread" = 1
-"I2 thread_local!" = 5
+"I2 thread_local!" = 6
 
 [inventory_patched]
 "I1 serde.content" = 1
@@ -51,7 +51,7 @@ tool = "0.1.0"
 "I2 Instant" = 5
 "I2 std::io" = 5
 "I2 std::thread" = 1
-"I2 thread_local!" = 7
+"I2 thread_local!" = 8
 
 [status]
 "known solidcore/crates/solidcore-ops::offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check" = "ignored"

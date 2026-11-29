@@ -71,11 +71,16 @@ pub fn rederive(installed_pin: &str, requested: &str, manifest: &[u8],
     Ok(())
 }
 
+pub fn read_local(root: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
+    files::read_file(&files::checked(root, path)?)
+}
+
 pub(crate) struct Unit { path: String, directory: bool }
 fn units(crates: &[CrateSpec], metadata: bool) -> Vec<Unit> {
     let mut result = Vec::new();
     for c in crates {
-        for name in ["src", "Cargo.toml", "LICENSE", "NOTICE", "ATTRIBUTION.md", "build.rs"] {
+        for name in ["src", "Cargo.toml", "ATTRIBUTION.md", "build.rs"].into_iter()
+            .chain(c.legal_names().filter(|name| *name != "ATTRIBUTION.md")) {
             if name == "build.rs" && !c.copy.iter().any(|p| p == name) { continue; }
             result.push(Unit { path: format!("{}/{name}", c.dest), directory: name == "src" });
         }

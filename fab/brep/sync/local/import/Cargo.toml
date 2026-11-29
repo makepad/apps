@@ -1,0 +1,12 @@
+[package]
+name = "makepad-csg-brep-import"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+solidcraft-profile = { package = "makepad-solidcraft-profile-shim", path = "../../sync/shims/solidcraft-profile" }

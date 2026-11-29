@@ -3,7 +3,7 @@ use crate::table::{at_least, CrateSpec, Deny, Table, Tree};
 use crate::SyncError;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::str;
@@ -256,65 +256,77 @@ fn ensure_directory(path: &Path) -> Result<(), SyncError> {
     }
 }
 
-fn verify_raw(root: &Path, relative: &Path, tree: &Tree) -> Result<usize, SyncError> {
+// Count matching files and flag extra files. Visit the whole stage even after
+// finding an extra, so a changed shared file still refuses replacement.
+fn verify_raw(root: &Path, relative: &Path, tree: &Tree) -> Result<(usize, bool), SyncError> {
     let dir = root.join(relative);
-    let mut count = 0;
+    let mut shared = 0;
+    let mut extra = false;
     for entry in fs::read_dir(&dir).map_err(|e| fs_error(&dir, e))? {
         let entry = entry.map_err(|e| fs_error(&dir, e))?;
         let path = relative.join(entry.file_name());
+        let name = path.to_str().ok_or("C1: non-UTF-8 raw path")?.replace(std::path::MAIN_SEPARATOR, "/");
         let kind = entry.file_type().map_err(|e| fs_error(&path, e))?;
         if kind.is_dir() {
-            count += verify_raw(root, &path, tree)?;
-        } else {
-            let name = path.to_str().ok_or("C1: non-UTF-8 raw path")?.replace('\\', "/");
-            if !kind.is_file() || !tree.contains_key(&name) {
-                return Err(format!("C1: unexpected entry in raw stage: {name}"));
-            }
-            if fs::read(entry.path()).map_err(|e| fs_error(&path, e))? != tree[&name] {
+            let (matches, other) = verify_raw(root, &path, tree)?;
+            shared += matches;
+            extra |= other;
+        } else if !kind.is_file() {
+            return Err(format!("C1: unexpected entry in raw stage: {name}"));
+        } else if let Some(expected) = tree.get(&name) {
+            if fs::read(entry.path()).map_err(|e| fs_error(&path, e))? != *expected {
                 return Err(format!("C1: existing raw file differs: {name}"));
             }
-            count += 1;
+            shared += 1;
+        } else {
+            extra = true;
         }
     }
-    Ok(count)
+    Ok((shared, extra))
 }
 
-fn write_raw(pin: &str, tree: &Tree) -> Result<(), SyncError> {
-    let target = Path::new("target");
+fn write_raw(target: &Path, pin: &str, tree: &Tree) -> Result<(), SyncError> {
     let stages = target.join("solidsync");
     let dir = stages.join(pin);
     for parent in [target, &stages, &dir] {
         ensure_directory(parent)?;
     }
     let raw = dir.join("raw");
-    match fs::symlink_metadata(&raw) {
+    let replace = match fs::symlink_metadata(&raw) {
         Ok(meta) if meta.is_dir() => {
-            if verify_raw(&raw, Path::new(""), tree)? != tree.len() {
-                return Err("C1: existing raw stage is incomplete".into());
-            }
-            return Ok(());
+            let (shared, extra) = verify_raw(&raw, Path::new(""), tree)?;
+            if shared == tree.len() && !extra { return Ok(()); }
+            true
         }
         Ok(_) => return Err(format!("C1: expected directory at {}", raw.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(fs_error(&raw, e)),
-    }
-    let tmp = dir.join(format!(".raw-{}", std::process::id()));
-    fs::create_dir(&tmp).map_err(|e| fs_error(&tmp, e))?;
-    let write = || -> Result<(), SyncError> {
-        for (path, bytes) in tree {
-            let dest = tmp.join(path);
-            fs::create_dir_all(dest.parent().unwrap()).map_err(|e| fs_error(&dest, e))?;
-            let mut file = fs::OpenOptions::new().write(true).create_new(true)
-                .open(&dest).map_err(|e| fs_error(&dest, e))?;
-            file.write_all(bytes).map_err(|e| fs_error(&dest, e))?;
-        }
-        fs::rename(&tmp, &raw).map_err(|e| fs_error(&raw, e))
     };
-    let result = write();
-    if result.is_err() {
-        fs::remove_dir_all(&tmp).map_err(|e| fs_error(&tmp, e))?;
+    let pid = std::process::id();
+    let tmp = dir.join(format!(".raw-{pid}"));
+    let old = dir.join(format!(".raw-old-{pid}"));
+    fs::create_dir(&tmp).map_err(|e| format!("C1: create fresh raw stage: {e}"))?;
+    let publish = || -> Result<(), SyncError> {
+        for (path, bytes) in tree {
+            files::write(&tmp, path, bytes).map_err(|e| format!("C1: write fresh raw stage: {e}"))?;
+        }
+        if replace {
+            fs::rename(&raw, &old).map_err(|e| format!("C1: park old raw stage: {e}"))?;
+        }
+        if let Err(error) = fs::rename(&tmp, &raw) {
+            if replace {
+                fs::rename(&old, &raw).map_err(|e| format!("C1: publish raw stage: {error}; restore {}: {e}", old.display()))?;
+            }
+            return Err(format!("C1: publish raw stage: {error}"));
+        }
+        Ok(())
+    };
+    if let Err(error) = publish() {
+        fs::remove_dir_all(&tmp).map_err(|e| format!("{error}; remove fresh stage: {e}"))?;
+        return Err(error);
     }
-    result
+    if replace { fs::remove_dir_all(&old).map_err(|e| format!("C1: remove old raw stage: {e}"))?; }
+    Ok(())
 }
 
 pub fn resolve(upstream: &Upstream, pin: &str) -> Result<String, SyncError> {
@@ -355,13 +367,33 @@ pub fn stage_at(upstream: &Upstream, resolved: &str, table: &Table, persist: boo
     let expected = inventory(&listing, &copy, &table.deny, table.expect.c1_each_path_min)?;
     let archive = git(upstream, &["archive", "--format=tar", resolved, "--"], &copy)?;
     let tree = unpack(&archive, resolved, &copy, &table.deny, expected)?;
-    if persist { write_raw(resolved, &tree)?; }
+    if persist { write_raw(Path::new("target"), resolved, &tree)?; }
     Ok(tree)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_copy_set_at_the_same_pin_replaces_the_raw_stage() {
+        let temp = Scratch::new(&std::env::temp_dir(), "raw-copy-set").unwrap();
+        let pin = "1111111111111111111111111111111111111111";
+        let raw = temp.0.join("solidsync").join(pin).join("raw");
+        let a = Tree::from([("a".into(), b"kept".to_vec())]);
+        let mut expanded = a.clone();
+        expanded.insert("b/source".into(), b"new".to_vec());
+        write_raw(&temp.0, pin, &a).unwrap();
+        write_raw(&temp.0, pin, &expanded).unwrap();
+        assert_eq!(fs::read(raw.join("a")).unwrap(), b"kept");
+        assert_eq!(fs::read(raw.join("b/source")).unwrap(), b"new");
+        write_raw(&temp.0, pin, &a).unwrap();
+        assert_eq!(fs::read(raw.join("a")).unwrap(), b"kept");
+        assert!(!raw.join("b").exists());
+        fs::write(raw.join("a"), b"changed").unwrap();
+        assert!(write_raw(&temp.0, pin, &a).unwrap_err().contains("existing raw file differs: a"));
+        assert_eq!(fs::read(raw.join("a")).unwrap(), b"changed");
+    }
 
     // Both advertised commits are shallow roots. The parent of old is absent
     // from the bundle, just as it is in a pack built in a depth-one store.

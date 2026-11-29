@@ -16,6 +16,7 @@
 //!
 //! A built body or mesh is never an identity across machines: the source (the script, the kernel
 //! pin and the settings) identifies a part. See `fab/brep/SYNC.md`, "Platforms".
+use makepad_csg_brep_model::iges::import_iges;
 use makepad_csg_brep_model::ops::{self, Body};
 use makepad_csg_brep_model::query;
 use makepad_csg_brep_model::step::import_step;
@@ -54,6 +55,82 @@ fn step_box() -> String {
         #53=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#52)) REPRESENTATION_CONTEXT('',''));\n\
         #54=FACETED_BREP_SHAPE_REPRESENTATION('',(#51),#53);\nENDSEC;\nEND-ISO-10303-21;\n");
     text
+}
+
+/// A manifold-solid unit cube (186). The directory pointers are the odd numbers
+/// starting at 1. Each loop uses the shared edge list with its own orientations.
+fn iges_box() -> String {
+    use std::fmt::Write;
+    let entities = [
+        // Vertex list 1, then line segments 3..25 (bottom, top and upright edges).
+        "502,8,0,0,0,1,0,0,1,1,0,0,1,0,0,0,1,1,0,1,1,1,1,0,1,1;",
+        "110,0,0,0,1,0,0;", "110,1,0,0,1,1,0;", "110,1,1,0,0,1,0;", "110,0,1,0,0,0,0;",
+        "110,0,0,1,1,0,1;", "110,1,0,1,1,1,1;", "110,1,1,1,0,1,1;", "110,0,1,1,0,0,1;",
+        "110,0,0,0,0,0,1;", "110,1,0,0,1,0,1;", "110,1,1,0,1,1,1;", "110,0,1,0,0,1,1;",
+        // Edge list 27. Each edge names its line and both indexed endpoints in list 1.
+        concat!("504,12,3,1,1,1,2,5,1,2,1,3,7,1,3,1,4,9,1,4,1,1,\n",
+                "11,1,5,1,6,13,1,6,1,7,15,1,7,1,8,17,1,8,1,5,\n",
+                "19,1,1,1,5,21,1,2,1,6,23,1,3,1,7,25,1,4,1,8;"),
+        // Outward planes 29..39 and counter-clockwise loops 41..51.
+        "108,0,0,-1,0,0,0,0,0,0;", "108,0,0,1,1,0,0,0,0,0;",
+        "108,0,-1,0,0,0,0,0,0,0;", "108,0,1,0,1,0,0,0,0,0;",
+        "108,-1,0,0,0,0,0,0,0,0;", "108,1,0,0,1,0,0,0,0,0;",
+        "508,4,0,27,4,0,0,0,27,3,0,0,0,27,2,0,0,0,27,1,0,0;",
+        "508,4,0,27,5,1,0,0,27,6,1,0,0,27,7,1,0,0,27,8,1,0;",
+        "508,4,0,27,1,1,0,0,27,10,1,0,0,27,5,0,0,0,27,9,0,0;",
+        "508,4,0,27,12,1,0,0,27,7,0,0,0,27,11,0,0,0,27,3,1,0;",
+        "508,4,0,27,9,1,0,0,27,8,0,0,0,27,12,0,0,0,27,4,1,0;",
+        "508,4,0,27,2,1,0,0,27,11,1,0,0,27,6,0,0,0,27,10,0,0;",
+        // Faces 53..63, outer shell 65, solid 67.
+        "510,29,1,1,41;", "510,31,1,1,43;", "510,33,1,1,45;",
+        "510,35,1,1,47;", "510,37,1,1,49;", "510,39,1,1,51;",
+        "514,6,53,1,55,1,57,1,59,1,61,1,63,1;", "186,65,1,0;",
+    ];
+    let global = "1H,,1H;,3HFab,3Hbox,3HFab,3HFab,32,38,6,308,15,,1.,2,2HMM;";
+    let mut text = format!("{:<72}S{:7}\n{global:<72}G{:7}\n", "Unit cube", 1, 1);
+    let mut parameters = String::new();
+    let mut next = 1;
+    for (i, data) in entities.iter().enumerate() {
+        let id = 2 * i + 1;
+        let typ = data.split_once(',').unwrap().0.parse::<usize>().unwrap();
+        let first = next;
+        for line in data.lines() {
+            assert!(line.len() <= 64);
+            writeln!(parameters, "{line:<64} {id:7}P{next:7}").unwrap();
+            next += 1;
+        }
+        let count = next - first;
+        let zero = 0;
+        let status = if typ == 186 { "00000000" } else { "00010000" };
+        let form = usize::from(matches!(typ, 502 | 504 | 508 | 510 | 514));
+        writeln!(text, "{typ:8}{first:8}{zero:8}{zero:8}{zero:8}{zero:8}{zero:8}{zero:8}{status}D{id:7}").unwrap();
+        writeln!(text, "{typ:8}{zero:8}{zero:8}{count:8}{form:8}{zero:8}{zero:8}        {zero:8}D{:7}", id + 1).unwrap();
+    }
+    text.push_str(&parameters);
+    let totals = format!("S{:7}G{:7}D{:7}P{:7}", 1, 1, entities.len() * 2, next - 1);
+    writeln!(text, "{totals:<72}T{:7}", 1).unwrap();
+    text
+}
+
+#[test]
+fn an_iges_box_imports_as_one_solid() {
+    use makepad_csg_brep::topology::brep::p1;
+    let mut import = import_iges(&iges_box(), &CancelToken::new()).expect("read the IGES box");
+    assert!(import.warnings.is_empty(), "IGES warnings: {:?}", import.warnings);
+    assert!(import.failures.is_empty(), "STEP failures: {:?}", import.failures);
+    assert_eq!(import.bodies.len(), 1, "one manifold solid");
+    let body = &mut import.bodies[0].0;
+    let m = query::measure(&new_kernel(Modelling::Exact), body).unwrap();
+    assert!(m.solid, "the six faces form a closed solid");
+    assert_eq!([m.faces, m.edges, p1::vertices(body, None).unwrap().len()], [6, 12, 8]);
+    assert!((m.volume - 1.0).abs() < 1e-9, "unit cube volume: {}", m.volume);
+}
+
+#[test]
+fn iges_import_stops_when_cancelled() {
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert!(matches!(import_iges("", &cancel), Err(BrepError::Cancelled)));
 }
 
 #[test]

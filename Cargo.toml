@@ -99,12 +99,14 @@ makepad-csg-brep-record = { path = "fab/brep/upstream/record" }
 makepad-csg-brep-convert = { path = "fab/brep/upstream/convert" }
 makepad-csg-brep-ops  = { path = "fab/brep/upstream/ops" }
 makepad-csg-brep-step = { path = "fab/brep/upstream/step" }
+makepad-csg-brep-import = { path = "fab/brep/upstream/import" }
 makepad-csg-brep-model = { path = "fab/brep/model" }
 makepad-uv-unwrap-corpus = { path = "fab/tools/uv_unwrap_corpus" }
 # Stand-ins for thiserror, serde and spade, under those names, so the synced kernel compiles unchanged.
 makepad-solidsync-thiserror = { path = "fab/brep/sync/shims/thiserror" }
 makepad-solidsync-serde = { path = "fab/brep/sync/shims/serde" }
 makepad-solidsync-spade = { path = "fab/brep/sync/shims/spade" }
+makepad-solidcraft-profile-shim = { path = "fab/brep/sync/shims/solidcraft-profile" }
 makepad-solidsync = { path = "fab/brep/sync/tool" }
 fab-optimise          = { path = "fab/optimise" }
 makepad-fab-package   = { path = "fab/package" }

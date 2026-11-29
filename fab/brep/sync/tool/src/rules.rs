@@ -32,7 +32,7 @@ pub fn parse_skips(input: &str) -> Result<Vec<Skip>, String> {
             (words.next(), words.next(), words.next(), words.next()) else {
             return Err(format!("skip.txt:{}: expected crate, item, kind and reason", i + 1));
         };
-        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module" | "feature")
+        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module" | "feature" | "subset")
             || !seen.insert((krate, item)) { return Err(format!("skip.txt:{}: unknown kind or duplicate item", i + 1)); }
         let reason = std::iter::once(first).chain(words).collect::<Vec<_>>().join(" ");
         let platform = if kind == "platform" {
@@ -282,7 +282,12 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     }
     if !errors.is_empty() { return Err(format!("{} S1 refusals\n{}", errors.len(), errors.join("\n"))); }
     let crate_name = krate.rsplit('/').next().unwrap();
-    let skipped = skips.iter().filter(|s| s.krate == crate_name && s.kind == "module").map(|s| s.item.as_str()).collect();
+    let subset: BTreeSet<_> = skips.iter().filter(|s| s.krate == crate_name && s.kind == "subset")
+        .map(|s| s.item.as_str()).collect();
+    if spec.local.is_none() && !subset.is_empty() {
+        return Err(format!("S1 {crate_name}: subset skips require a local crate"));
+    }
+    let skipped = skips.iter().filter(|s| s.krate == crate_name && matches!(s.kind.as_str(), "module" | "subset")).map(|s| s.item.as_str()).collect();
     let mut paths = module_paths(tree, krate, &mut decls, &skipped)?;
     for (&path, file) in &mut files {
         file.modules = paths.remove(path).unwrap_or_else(|| vec![format!("<{path}>")]);
@@ -331,6 +336,9 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     }
     // A whole parent takes its descendants with it. Their declarations
     // are never visited by the recursive rule and need no skip entries.
+    for &module in &subset {
+        if cfg_modules.contains(module) { whole_hits.entry(module.into()).or_default(); }
+    }
     let whole: BTreeSet<_> = whole_hits.keys().filter(|m|
         !ancestors(m).skip(1).any(|p| whole_hits.contains_key(p))).cloned().collect();
     let mut named = BTreeMap::new();
@@ -350,8 +358,10 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 modules
             });
         }
-        if skip.kind == "module" {
-            if whole.contains(&skip.item) {
+        if matches!(skip.kind.as_str(), "module" | "subset") {
+            if skip.kind == "subset" && !cfg_modules.contains(&skip.item) {
+                stops.push(Stop::rule("S1", format!("skip.txt:{}: stale subset module {}: expected a cfg(test) module", skip.line, skip.item), None));
+            } else if whole.contains(&skip.item) {
                 summary.whole_modules.insert(skip.item.clone(), skip.reason.clone());
             } else {
                 stops.push(Stop::rule("S1", format!("skip.txt:{}: stale module {}: expected exactly 1, found 0", skip.line, skip.item),
@@ -404,7 +414,7 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                     // even when the enclosing module already supplies the cut.
                     if let Some((label, kind, platform, count)) = named.get_mut(key.as_str()) {
                         if platform.is_some() { return Err(format!("{label}: cannot gate {key} in a removed module")); }
-                        if item.test && !matches!(*kind, "module" | "remove") {
+                        if item.test && !matches!(*kind, "module" | "subset" | "remove") {
                             *count += 1;
                             summary.skips.push(format!("{label} {key}"));
                         }
@@ -419,7 +429,7 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 let mut named_caller = false;
                 if let Some((label, kind, platform, count)) = named.get_mut(key.as_str()) {
                     let matches = match *kind {
-                        "module" => whole_module,
+                        "module" | "subset" => whole_module,
                         "remove" if item.module => {
                             return Err(format!("named removal {key}: whole modules require a matching module entry in skip.txt"));
                         }
@@ -440,7 +450,7 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                         if *kind == "remove" {
                             named_caller = true;
                             summary.named_removals.push(format!("{key}: {label}"));
-                        } else if *kind != "module" {
+                        } else if !matches!(*kind, "module" | "subset") {
                             summary.skips.push(format!("{label} {key}"));
                             if !automatic {
                                 skips_applied.count += 1;
@@ -473,9 +483,9 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     let mut missed = BTreeSet::new();
     let mut missing_skips = Vec::new();
     for (item, (label, kind, _, count)) in &named {
-        if *count == 1 || (*kind == "module" && !whole.contains(*item)) { continue; }
+        if *count == 1 || (matches!(*kind, "module" | "subset") && !whole.contains(*item)) { continue; }
         let message = format!("{label}: {item}: expected exactly 1, found {count}");
-        if *count != 0 || *kind == "module" {
+        if *count != 0 || matches!(*kind, "module" | "subset") {
             if *kind == "remove" { missed.insert(*item); }
             stops.push(Stop::rule("S1", message, None));
         } else if *kind == "remove" {
@@ -872,9 +882,44 @@ mod tests {
         (tree, Rules { table, skips: String::new(), attribution: String::new() })
     }
 
+    #[test]
+    fn a_subset_skip_removes_a_test_module_without_denied_tokens() {
+        let (mut tree, mut rules) = fixture("mod reader;");
+        tree.insert("sample/src/reader.rs".into(), b"pub fn read() {}\n#[cfg(test)] mod tests;".to_vec());
+        tree.insert("sample/src/reader/tests.rs".into(), b"#[test] fn upstream_only() { crate::body(); }".to_vec());
+        let skips = parse_skips("sample reader::tests subset needs upstream body").unwrap();
+        assert!(prepare(&tree, &rules.table, &skips).err().unwrap().contains("require a local crate"));
+        rules.table.crates[0].local = Some("local/sample".into());
+        let mut prepared = prepare(&tree, &rules.table, &skips).unwrap();
+        prepared.apply_to(&mut tree, &BTreeSet::new()).unwrap();
+        assert_eq!(tree["sample/src/reader.rs"], b"pub fn read() {}\n");
+        assert!(!tree.contains_key("sample/src/reader/tests.rs"));
+        assert!(prepare(&tree, &rules.table, &skips).err().unwrap().contains("stale subset module"));
+    }
+
+    #[test]
+    fn a_public_orphan_needs_its_flag_and_zero_uses() {
+        let (mut tree, mut rules) = fixture("mod reader; mod sibling;");
+        tree.insert("sample/src/reader.rs".into(), b"pub fn wrapper() {}".to_vec());
+        tree.insert("sample/src/sibling.rs".into(), Vec::new());
+        let mut row = orphan("wrapper");
+        row.item = "reader::wrapper".into();
+        row.production = true;
+        rules.table.orphans.push(row);
+        assert!(prepare(&tree, &rules.table, &[]).err().unwrap().contains("must be private"));
+        rules.table.orphans[0].public = true;
+        let mut output = tree.clone();
+        prepare(&tree, &rules.table, &[]).unwrap().apply_to(&mut output, &BTreeSet::new()).unwrap();
+        assert!(output["sample/src/reader.rs"].is_empty());
+        tree.insert("sample/src/sibling.rs".into(), b"fn uses() { crate::reader::wrapper(); }".to_vec());
+        assert!(prepare(&tree, &rules.table, &[]).err().unwrap().contains("kept identifier wrapper"));
+        tree.insert("sample/src/lib.rs".into(), b"pub mod reader; mod sibling;".to_vec());
+        assert!(prepare(&tree, &rules.table, &[]).err().unwrap().contains("in a private module"));
+    }
+
     fn orphan(name: &str) -> Orphan {
         Orphan { upstream: "sample".into(), item: format!("tests::{name}"), name: None,
-            production: false, shadowed: None, trait_impl: None }
+            production: false, public: false, shadowed: None, trait_impl: None }
     }
 
     fn stops(tree: &Tree, rules: &Rules) -> Vec<Stop> {

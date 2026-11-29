@@ -58,9 +58,12 @@ fn locate<'a>(rule: &'a Orphan, files: &BTreeMap<&'a str, File<'_>>, graph: &Gra
             let public = s.kind(head) == T::KwPub;
             let test = ancestors(module).any(|p| cfg_modules.contains(p)) ||
                 file.scan.items.iter().any(|i| i.cfg && i.span.contains(&(s.toks[keyword].lo as usize)));
-            if rule.production && public { return Err(format!("{}: production item must be private", rule.label())); }
+            if rule.production && public && !rule.public { return Err(format!("{}: production item must be private", rule.label())); }
+            if rule.public && (!public || test || !in_private_module(module, files, graph)) {
+                return Err(format!("{}: public orphan requires a public production item in a private module", rule.label()));
+            }
             if !test && !rule.production { return Err(format!("{}: production item requires scope = \"production\"", rule.label())); }
-            let scope = if !public { module } else {
+            let scope = if rule.public { "" } else if !public { module } else {
                 match (s.kind(head + 1), s.kind(head + 2), s.kind(head + 3)) {
                     (T::OpenParen, T::KwSuper, T::CloseParen) => parent_path(module),
                     (T::OpenParen, T::KwSelfValue, T::CloseParen) => module,
@@ -74,6 +77,24 @@ fn locate<'a>(rule: &'a Orphan, files: &BTreeMap<&'a str, File<'_>>, graph: &Gra
         }
     }
     Ok(found)
+}
+
+// Locate a private module declaration on the actual route (including #[path]
+// and inline modules). A private leaf name elsewhere is insufficient.
+fn in_private_module(module: &str, files: &BTreeMap<&str, File<'_>>, graph: &Graph) -> bool {
+    files.iter().any(|(&path, file)| {
+        if graph.deleted.contains(path) { return false; }
+        let s = &file.source;
+        (0..s.toks.len()).any(|i| {
+            if s.kind(i) != T::KwMod || !s.module_scope(i) || s.in_macro(i) || s.in_attribute(i)
+                || contains(&file.cuts, s.toks[i].lo as usize) { return false; }
+            // A plain mod declaration is private. Restricted pub visibility
+            // also keeps the module inside the crate.
+            if i > 0 && s.kind(i - 1) == T::KwPub { return false; }
+            let local = s.item_path(i);
+            file.modules.iter().any(|m| within(module, &qualify(m, &local)))
+        })
+    })
 }
 
 // Return whether every leaf of this use tree goes. Only emit cuts at

@@ -87,10 +87,9 @@ impl Raw {
             let (path, hashes) = line.strip_prefix("Files: ").and_then(|l| l.split_once(" base=")).ok_or("expected Files header")?;
             files::local(path)?;
             let (base, result) = hashes.split_once(" result=").ok_or("missing result hash")?;
-            if matches!(path, "LICENSE" | "NOTICE" | "ATTRIBUTION.md")
-                || result == "-" && matches!(path, "Cargo.toml" | "src/lib.rs" | "build.rs")
+            if result == "-" && matches!(path, "Cargo.toml" | "src/lib.rs" | "build.rs")
             {
-                return Err(format!("{name}: patch would change legal text or delete a required crate file: {path}"));
+                return Err(format!("{name}: patch would delete a required crate file: {path}"));
             }
             if [base, result].iter().any(|s| *s != "-" && !(s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))) {
                 return Err(format!("{name}: invalid file hash for {path}"));
@@ -142,6 +141,9 @@ impl Patch {
     fn spec<'a>(&self, crates: &'a [CrateSpec]) -> Result<&'a CrateSpec, String> {
         let spec = crates.iter().find(|spec| spec.dest == self.krate)
             .ok_or_else(|| format!("patch {}: unknown crate {}", self.number, self.krate))?;
+        if let Some(path) = self.files.keys().find(|path| *path == "ATTRIBUTION.md" || spec.legal_names().any(|n| n == path.as_str())) {
+            return Err(format!("patch {}: cannot change legal text {}/{path}", self.number, spec.dest));
+        }
         if let Some(path) = self.files.keys().find(|path| !owned(spec, path)) {
             return Err(format!("patch {}: cannot patch {}/{path}", self.number, spec.dest));
         }
@@ -187,6 +189,7 @@ fn success(out: Output, action: &str) -> Result<Vec<u8>, String> {
 }
 
 fn owned(spec: &CrateSpec, path: &str) -> bool {
+    if spec.local.is_some() && crate::table::LOCAL_FILES.contains(&path) { return false; }
     path.starts_with("src/") || path == "Cargo.toml"
         || path == "build.rs" && spec.copy.iter().any(|f| f == path)
 }

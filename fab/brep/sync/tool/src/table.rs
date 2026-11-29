@@ -13,6 +13,8 @@ pub struct CrateSpec {
     pub upstream: String,
     pub dest: String,
     pub package: String,
+    pub local: Option<String>,
+    pub legal: Vec<String>,
     pub s1_min: Option<usize>,
     pub report_sites: Vec<String>,
     pub rust_roots: Vec<String>,
@@ -23,6 +25,26 @@ pub struct CrateSpec {
     pub local_lints: Vec<String>,
     pub dev_dependencies: Vec<String>,
     pub dependencies: Vec<String>,
+}
+
+pub const LOCAL_FILES: [&str; 2] = ["Cargo.toml", "src/lib.rs"];
+
+impl CrateSpec {
+    // An omitted list selects the workspace legal files. An explicit list
+    // selects files at the root of the upstream repository.
+    pub fn legal_names(&self) -> impl Iterator<Item = &str> {
+        self.legal.iter().map(String::as_str).chain(
+            ["LICENSE", "NOTICE", "ATTRIBUTION.md"].into_iter().filter(|_| self.legal.is_empty()))
+    }
+
+    pub fn legal_path(&self, workspace_manifest: &str, name: &str) -> String {
+        if self.legal.is_empty() {
+            if let Some((workspace, _)) = workspace_manifest.rsplit_once('/') {
+                return format!("{workspace}/{name}");
+            }
+        }
+        name.into()
+    }
 }
 
 pub enum DepTarget {
@@ -54,6 +76,7 @@ pub struct Orphan {
     pub item: String,
     pub name: Option<String>,
     pub production: bool,
+    pub public: bool,
     pub shadowed: Option<usize>,
     pub trait_impl: Option<String>,
 }
@@ -275,6 +298,20 @@ impl Table {
                 ("crate", true) => {
                     let spec = CrateSpec {
                         upstream: row.string("upstream")?, dest: row.string("dest")?, package: row.string("package")?,
+                        local: row.fields.contains_key("local").then(|| row.string("local")).transpose()?,
+                        legal: if row.fields.contains_key("legal") {
+                            let names = row.strings("legal")?;
+                            if names.is_empty() || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+                                return Err(format!("{at}: expected a nonempty list of distinct legal files"));
+                            }
+                            for name in &names {
+                                crate::files::local(name)?;
+                                if name.contains('/') || matches!(name.as_str(), "Cargo.toml" | "src" | "build.rs") {
+                                    return Err(format!("{at}: expected an upstream root legal file: {name}"));
+                                }
+                            }
+                            names
+                        } else { Vec::new() },
                         s1_min: if row.fields.contains_key("s1_min") { Some(row.count("s1_min")?) } else { None },
                         sections: row.strings("sections")?, dev_dependencies: row.strings("dev_dependencies")?,
                         has_rust_version: !row.fields.contains_key("has_rust_version") || row.boolean("has_rust_version")?,
@@ -285,10 +322,20 @@ impl Table {
                     };
                     relative(&spec.upstream, &at)?;
                     relative(&spec.dest, &at)?;
+                    if let Some(local) = &spec.local {
+                        crate::files::local(local)?;
+                        for path in &spec.copy {
+                            crate::files::local(path.strip_suffix('/').unwrap_or(path))?;
+                            if LOCAL_FILES.iter().any(|file| path == file || path.ends_with('/') && file.starts_with(path))
+                                || path.trim_end_matches('/') == "build.rs" {
+                                return Err(format!("{at}: local crate copy overlaps a local root or build script: {path}"));
+                            }
+                        }
+                    }
                     if spec.rust_roots.is_empty() { return Err(format!("{at}: missing Rust source roots")); }
                     for root in &spec.rust_roots {
                         relative(root, &at)?;
-                        if !root.ends_with('/') || !spec.copy.contains(root) {
+                        if !root.ends_with('/') || spec.local.is_none() && !spec.copy.contains(root) {
                             return Err(format!("{at}: Rust root {root} must be a copied directory"));
                         }
                     }
@@ -356,8 +403,10 @@ impl Table {
                     }
                     let shadowed = row.fields.contains_key("shadowed").then(|| row.count("shadowed")).transpose()?;
                     let trait_impl = if row.fields.contains_key("trait_impl") { Some(row.string("trait_impl")?) } else { None };
+                    let public = row.fields.contains_key("public") && row.boolean("public")?;
+                    if public && !production { return Err(format!("{at}: public orphan needs production scope")); }
                     orphan_reasons.insert((upstream.clone(), item.clone(), name.clone()), reason);
-                    orphans.push(Orphan { upstream, item, name, production, shadowed, trait_impl });
+                    orphans.push(Orphan { upstream, item, name, production, public, shadowed, trait_impl });
                 }
                 ("literal", true) => {
                     let rule = Literal { id: row.string("id")?, upstream: row.string("upstream")?, file: row.string("file")?,
@@ -393,9 +442,28 @@ impl Table {
             build: build.ok_or_else(|| missing("build"))? })
     }
 
+    pub fn stage_local(&self, tree: &mut Tree,
+        read: impl Fn(&str) -> Result<Option<Vec<u8>>, String>) -> Result<(), String> {
+        for spec in &self.crates {
+            let Some(local) = &spec.local else { continue; };
+            for file in LOCAL_FILES {
+                let source = format!("{local}/{file}");
+                let bytes = read(&source)?.ok_or_else(|| format!("missing local file {source}"))?;
+                let path = format!("{}/{file}", spec.upstream);
+                if tree.insert(path.clone(), bytes).is_some() {
+                    return Err(format!("local file overlaps the upstream copy set: {path}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn copy_set(&self) -> Vec<String> {
         let mut paths = self.root_files.clone();
         for spec in &self.crates {
+            for name in &spec.legal {
+                if !paths.contains(name) { paths.push(name.clone()); }
+            }
             paths.extend(spec.copy.iter().map(|file| format!("{}/{file}", spec.upstream)));
         }
         paths

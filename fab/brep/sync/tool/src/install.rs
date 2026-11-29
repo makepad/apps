@@ -43,12 +43,21 @@ fn differences(expected: &Index, found: &Index) -> Vec<String> {
         }).collect()
 }
 
-pub fn compare(data: &[u8], tree: &Tree) -> Result<(), String> {
-    let text = std::str::from_utf8(data).map_err(|e| e.to_string())?;
+fn parse_index(text: &str) -> Result<Index, String> {
     let mut expected = Index::new();
     for line in text.lines() { parse_row(line, &mut expected)?; }
-    let diff = differences(&expected, &index(tree));
-    if !diff.is_empty() { return Err(diff.join("\n")); }
+    Ok(expected)
+}
+
+fn compare_files(expected: &Index, tree: &Tree) -> Result<(), String> {
+    let diff = differences(expected, &index(tree));
+    if diff.is_empty() { Ok(()) } else { Err(diff.join("\n")) }
+}
+
+pub fn compare(data: &[u8], tree: &Tree) -> Result<(), String> {
+    let text = std::str::from_utf8(data).map_err(|e| e.to_string())?;
+    let expected = parse_index(text)?;
+    compare_files(&expected, tree)?;
     if text != rows(&expected, "") { return Err("manifest.txt is not in canonical path order and format".into()); }
     Ok(())
 }
@@ -57,7 +66,7 @@ pub fn rederive(installed_pin: &str, requested: &str, manifest: &[u8],
     derive: impl FnOnce(&str) -> Result<Tree, String>) -> Result<(), String> {
     if installed_pin != requested {
         derive(installed_pin).and_then(|t| compare(manifest, &t)).map_err(|e|
-            format!("re-derive {installed_pin}: {e}\nland the tool change with a re-sync at the installed pin first"))?;
+            format!("re-derive {installed_pin}: {e}\nland the tool or rule change with a re-sync at the installed pin first"))?;
     }
     Ok(())
 }
@@ -104,6 +113,15 @@ pub fn verify(dest: &Path, crates: &[CrateSpec]) -> Result<usize, String> {
     let tree = snapshot(dest, crates, false)?;
     compare(&data, &tree)?;
     Ok(tree.len())
+}
+
+pub fn verify_crates(dest: &Path, crates: &[CrateSpec]) -> Result<(), String> {
+    let data = files::read_file(&files::checked(dest, MANIFEST)?)?.ok_or("missing sync/manifest.txt")?;
+    let mut expected = parse_index(std::str::from_utf8(&data).map_err(|e| e.to_string())?)?;
+    let mut tree = snapshot(dest, crates, false)?;
+    expected.retain(|path, _| !path.starts_with("sync/patches/"));
+    tree.retain(|path, _| !path.starts_with("sync/patches/"));
+    compare_files(&expected, &tree)
 }
 
 pub fn checkout() -> Result<PathBuf, String> {
@@ -325,15 +343,79 @@ mod tests {
     }
     #[test]
     fn a_pin_move_re_derives_the_installed_tree_first() {
+        use crate::modules::tests::SAMPLE_RULES;
+        use crate::table::{Rules, Table};
+
         let temp = Scratch::new(&std::env::temp_dir(), "solidsync-pin").unwrap();
         let table = crate::modules::tests::sample_rules();
         let mut tree = fixture();
         let expected = manifest(&tree);
         tree.insert("dest/src/lib.rs".into(), b"tool changed".into());
         let fail = rederive("old", "new", expected.as_bytes(), |pin| { assert_eq!(pin, "old"); Ok(tree.clone()) }).unwrap_err();
-        assert!(fail.contains("changed dest/src/lib.rs") && fail.contains("land the tool change with a re-sync at the installed pin first"));
+        assert_eq!(fail, "re-derive old: changed dest/src/lib.rs\nland the tool or rule change with a re-sync at the installed pin first");
         rederive("old", "old", expected.as_bytes(), |_| panic!("same pin re-derived")).unwrap();
         install(&temp.0.join("stage"), &temp.0.join("dest"), &table.crates, &Tree::new(), &tree, "same pin").unwrap();
         assert_eq!(snapshot(&temp.0.join("dest"), &table.crates, true).unwrap(), tree);
+
+        let git = |args: &[&str]| {
+            let output = crate::patch::git(&temp.0, args).unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        let commit_inputs = || {
+            git(&["-c", "commit.gpgsign=false", "-c", "user.name=solidsync", "-c", "user.email=solidsync@example.invalid",
+                "commit", "-qm", "sync inputs"]);
+        };
+        git(&["init", "-q", "--template="]);
+        let repo = temp.0.join("brep");
+        files::write(&repo, "sync/rules.toml", SAMPLE_RULES.as_bytes()).unwrap();
+        files::write(&repo, "sync/skip.txt", b"# installed skips\n").unwrap();
+        files::write(&repo, "section.md", b"installed attribution\n").unwrap();
+        let patch_path = "sync/patches/0001-change.patch";
+        files::write(&repo, patch_path, b"installed patch\n").unwrap();
+        git(&["add", "--", "brep"]);
+        commit_inputs();
+
+        let derive = |rules: &Rules, queue: &Tree| {
+            let bytes = format!("orphans: {}\n{}{}", rules.table.orphans.len(), rules.skips, rules.attribution).into_bytes();
+            let mut tree = Tree::from([("dest/src/lib.rs".into(), bytes)]);
+            for (name, bytes) in queue { tree.insert(format!("sync/patches/{name}"), bytes.clone()); }
+            tree
+        };
+        let installed = derive(&Rules::committed(&repo).unwrap(), &crate::patch::load(&repo).unwrap());
+        let expected = manifest(&installed);
+        files::write(&repo, "dest/src/lib.rs", &installed["dest/src/lib.rs"]).unwrap();
+        files::write(&repo, MANIFEST, expected.as_bytes()).unwrap();
+
+        let rules_path = repo.join("sync/rules.toml");
+        let skips_path = repo.join("sync/skip.txt");
+        let edited = format!("{SAMPLE_RULES}\n[[orphan]]\nupstream = \"sample\"\nitem = \"tests::helper\"\nreason = \"unused\"\nexpected = 1\n");
+        fs::write(&rules_path, edited).unwrap();
+        fs::write(&skips_path, "# working skips\n").unwrap();
+        fs::write(repo.join("section.md"), "working attribution\n").unwrap();
+        fs::write(repo.join(patch_path), "working patch\n").unwrap();
+        let working = Rules {
+            table: Table::parse("sync/rules.toml", &fs::read_to_string(rules_path).unwrap()).unwrap(),
+            skips: fs::read_to_string(skips_path).unwrap(),
+            attribution: fs::read_to_string(repo.join("section.md")).unwrap(),
+        };
+        let committed = Rules::committed(&repo).unwrap();
+        let queue = crate::patch::committed_patches(&repo).unwrap();
+        assert_eq!(queue, Tree::from([("0001-change.patch".into(), b"installed patch\n".into())]), "HEAD supplies the patch by queue-relative name");
+        assert!(committed.table.orphans.is_empty() && working.table.orphans.len() == 1, "only the working table has the new orphan");
+        assert_eq!(committed.skips, "# installed skips\n", "committed skips come from HEAD");
+        assert_eq!(working.skips, "# working skips\n", "the working skips differ");
+        assert_eq!(committed.attribution, "installed attribution\n", "the committed table selects attribution from HEAD");
+        let check = |rules: &Rules| rederive("old", "new", expected.as_bytes(), |_| Ok(derive(rules, &queue)));
+        assert_eq!(check(&committed), Ok(()), "the committed rules reproduce the installed manifest");
+        assert_eq!(check(&working), Err(fail.clone()), "working rules change the old pin's derived source");
+        assert_eq!(verify_crates(&repo, &committed.table.crates), Ok(()), "a working patch edit passes crate verification");
+        assert_eq!(verify(&repo, &committed.table.crates), Err(format!("changed {patch_path}")), "full verification detects the working patch edit");
+        git(&["add", "--", "brep/sync/rules.toml", "brep/sync/skip.txt"]);
+        commit_inputs();
+        assert_eq!(check(&Rules::committed(&repo).unwrap()), Err(fail), "committing rules before a re-sync invalidates the installed manifest");
+        let missing = Rules::committed(&temp.0).err().expect("the repository root has no committed rules");
+        assert_eq!(missing, "missing HEAD:sync/rules.toml", "a missing committed file is named");
+        fs::write(repo.join("dest/src/lib.rs"), "edited crate").unwrap();
+        assert_eq!(verify_crates(&repo, &committed.table.crates), Err("changed dest/src/lib.rs".into()), "crate verification detects edited source");
     }
 }

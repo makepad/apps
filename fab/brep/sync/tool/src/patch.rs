@@ -87,7 +87,7 @@ impl Patch {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<Output, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<Output, String> {
     // Git must resolve the stage on its own filesystem before any command
     // (especially init). A virtual process cwd is insufficient for native Git.
     let dir = dir.canonicalize().map_err(|e| files::error(dir, e))?;
@@ -543,17 +543,40 @@ mod tests {
 // copy edits cannot become part of a refreshed patch.
 pub fn installed_file(dest: &Path, alternate: bool, path: &str) -> Result<Option<Vec<u8>>, String> {
     if alternate { return files::read_file(&files::checked(dest, path)?); }
-    files::local(path)?;
-    let object = format!("HEAD:./{path}");
+    committed_file(dest, path)
+}
+
+fn head_git(dest: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let dest = dest.canonicalize().map_err(|e| files::error(dest, e))?;
     let out = Command::new("git").arg("-C").arg(&dest).env("GIT_NO_LAZY_FETCH", "1").env("GIT_LITERAL_PATHSPECS", "1")
-        .args(["ls-tree", "-z", "HEAD", "--", path]).output().map_err(|e| e.to_string())?;
-    let listing = success(out, "git ls-tree HEAD")?;
+        .args(args).output().map_err(|e| e.to_string())?;
+    success(out, &format!("git {} HEAD", args[0]))
+}
+
+fn committed_blob<'a>(dest: &Path, entry: &'a [u8]) -> Result<(&'a str, Vec<u8>), String> {
+    let (meta, path) = std::str::from_utf8(entry).map_err(|e| e.to_string())?
+        .split_once('\t').ok_or("malformed git ls-tree HEAD record")?;
+    files::local(path)?;
+    let id = meta.strip_prefix("100644 blob ").or_else(|| meta.strip_prefix("100755 blob "))
+        .ok_or_else(|| format!("expected a regular installed blob at {path}"))?;
+    Ok((path, head_git(dest, &["cat-file", "blob", id])?))
+}
+
+pub fn committed_file(dest: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
+    files::local(path)?;
+    let listing = head_git(dest, &["ls-tree", "-z", "HEAD", "--", path])?;
     if listing.is_empty() { return Ok(None); }
-    if !listing.starts_with(b"100644 blob ") && !listing.starts_with(b"100755 blob ") {
-        return Err(format!("expected a regular installed blob at {path}"));
+    let entry = listing.strip_suffix(b"\0").ok_or("unterminated git ls-tree HEAD record")?;
+    committed_blob(dest, entry).map(|(_, bytes)| Some(bytes))
+}
+
+pub fn committed_patches(dest: &Path) -> Result<Tree, String> {
+    let listing = head_git(dest, &["ls-tree", "-rz", "HEAD", "--", "sync/patches"])?;
+    let mut patches = Tree::new();
+    for entry in listing.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let (path, bytes) = committed_blob(dest, entry)?;
+        let name = path.strip_prefix("sync/patches/").ok_or("expected sync/patches directory")?;
+        patches.insert(name.to_owned(), bytes);
     }
-    let out = Command::new("git").arg("-C").arg(&dest).env("GIT_NO_LAZY_FETCH", "1").args(["cat-file", "blob", &object])
-        .output().map_err(|e| e.to_string())?;
-    success(out, "git cat-file HEAD").map(Some)
+    Ok(patches)
 }

@@ -132,8 +132,16 @@ counts. The summary compares inventories, fix flags, manifest settings and file 
 
 Land a tool or rule change with a re-sync at the installed pin. A same-pin sync installs the
 current rules and restores owned source files to the derived bytes. A pin move first derives
-the old pin with the current rules and patches, compares it with the installed manifest and
-checks the installed files. Resolve any difference at the installed pin before advancing it.
+the installed pin again, with the tool being run and the `rules.toml`, `skip.txt`,
+`attribution.md` and patch queue committed at the lane's HEAD, and compares the result with
+the installed manifest. It then checks the installed crate files and derives the new pin with
+the working rules and queue. So a rule that upstream made stale, or a patch re-ported at the
+new pin, is fixed in the working copy during the move, while the installed pin keeps the
+inputs that made it. A pin move is one commit: the rules, skips, queue, attribution and the
+installed tree go in together. Committing the new pin's rules or a re-ported patch before the
+install makes the next run's re-derive fail, by design. Resolve any difference at the
+installed pin before advancing it. A `--dest` trial has no HEAD of its own, so both of its
+derivations use the working inputs.
 
 ## Behaviour patches
 

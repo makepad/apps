@@ -1,4 +1,4 @@
-use crate::config;
+use crate::{config, patch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -135,6 +135,34 @@ pub struct Table {
     pub deny: Deny,
     pub expect: Expected,
     pub build: Generated,
+}
+
+pub struct Rules {
+    pub table: Table,
+    pub skips: String,
+    pub attribution: String,
+}
+
+impl Rules {
+    pub fn working() -> Result<Self, String> {
+        let table = Table::load()?;
+        let root = dest_root();
+        let skips = fs::read_to_string(root.join("sync/skip.txt")).map_err(|e| format!("skip.txt: {e}"))?;
+        let attribution = fs::read_to_string(root.join(&table.attribution_section))
+            .map_err(|e| format!("A1 {}: {e}", table.attribution_section))?;
+        Ok(Self { table, skips, attribution })
+    }
+
+    pub fn committed(dest: &Path) -> Result<Self, String> {
+        let text = |path: &str| {
+            let data = patch::committed_file(dest, path)?.ok_or_else(|| format!("missing HEAD:{path}"))?;
+            String::from_utf8(data).map_err(|e| format!("HEAD:{path}: {e}"))
+        };
+        let table = Table::parse("HEAD:sync/rules.toml", &text("sync/rules.toml")?)?;
+        let skips = text("sync/skip.txt")?;
+        let attribution = text(&table.attribution_section)?;
+        Ok(Self { table, skips, attribution })
+    }
 }
 
 fn relative(path: &str, at: &str) -> Result<(), String> {

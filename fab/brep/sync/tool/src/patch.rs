@@ -477,13 +477,10 @@ impl Work {
             return Err(format!("invalid work/{number}/.solidsync-base"));
         }
         let spec = patch.spec(crates)?;
-        if !path.join("base").join(&spec.dest).is_dir() {
-            return Err(format!("work/{number}/base has no directory for {}", spec.dest));
-        }
         let read = |side: &str| -> Result<Tree, String> {
             let mut entries = Tree::new();
+            // The lease's keep transfers files. A side with no files has no directory on return.
             files::collect(path, side, &mut entries)?;
-            if !path.join(side).is_dir() { return Err(format!("missing work/{number}/{side} directory")); }
             let prefix = format!("{side}/{}/", spec.dest);
             let mut tree = Tree::new();
             for (name, data) in entries {
@@ -1041,6 +1038,27 @@ mod tests {
 
     fn scratch() -> Scratch {
         Scratch::new(&std::env::temp_dir(), "solidsync-patch-test").unwrap()
+    }
+
+    #[test]
+    fn a_missing_base_or_tree_directory_is_empty() {
+        let dir = scratch();
+        let crates = crate::modules::tests::sample_rules().crates;
+        let p = patch(&dir.0, "0001", "before\n", "after\n");
+        let path = dir.0.join("work/0001");
+        files::write(&path, "header", p.header().as_bytes()).unwrap();
+        files::write(&path, ".solidsync-base", identity(NEW, &p, &crates[0], &Tree::new()).as_bytes()).unwrap();
+        files::write(&path, "tree/dest/src/new.rs", b"added").unwrap();
+        let (work, _) = Work::read(&path, "0001", &crates).unwrap();
+        assert!(work.base.is_empty());
+        assert_eq!(work.edited["src/new.rs"], b"added");
+
+        fs::rename(path.join("tree"), path.join("base")).unwrap();
+        let (work, _) = Work::read(&path, "0001", &crates).unwrap();
+        assert_eq!(work.base["src/new.rs"], b"added");
+        assert!(work.edited.is_empty());
+        fs::write(path.join("tree"), b"not a directory").unwrap();
+        assert!(Work::read(&path, "0001", &crates).is_err());
     }
 
     fn installed(s: &str) -> Tree { Tree::from([("dest/src/lib.rs".into(), s.as_bytes().into())]) }

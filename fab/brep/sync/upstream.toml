@@ -1,0 +1,24 @@
+name = "solidcore"
+url = "https://github.com/tangency-labs/solidcraft"
+branch = "main"
+lane = "sync-solidcore"
+with = ["apps"]
+commercial = false
+repo = "apps/apps"
+owns = ["fab/brep/"]
+installed = "fab/brep/sync/pin.toml"
+step = ["makepad", "run", "--unattended", "makepad-solidsync", "--", "drive"]
+step_needs = "os=linux"
+carry = "target/solidsync/carry"
+platforms = ["linux", "macos", "windows"]
+gates = [
+    "makepad-csg-brep --lib",
+    "makepad-csg-brep-record --lib",
+    "makepad-csg-brep-convert --lib",
+    "makepad-csg-brep-ops --lib",
+    "makepad-csg-brep-step --lib",
+    "makepad-csg-brep-model --lib",
+    "makepad-csg-brep-model --test corpus",
+    "fab-model --lib",
+]
+gates_once = ["makepad-solidsync"]

@@ -878,6 +878,8 @@ pub struct FabPartsPanel {
     #[rust]
     measurement_labels: Vec<(Option<String>, String, MeasureKind)>,
     #[rust]
+    published_measures: Option<u64>,
+    #[rust]
     tree: Vec<Row>,
     #[rust]
     order: Vec<usize>,
@@ -1073,7 +1075,25 @@ impl FabPartsPanel {
         open_menu(cx, PART_MENU, items, anchor, MenuPlace::At);
     }
 
-    fn sync_tree(&mut self, state: &AppState) {
+    fn forget_measurement_targets(&mut self) {
+        if matches!(self.rename, Some((_, RenameTarget::Measurement(_), _))) {
+            self.rename = None;
+            self.rename_focus = false;
+        }
+        let measurement = |key| row_of(&self.tree, key).is_some_and(|row| matches!(row.kind, RowKind::Measurement(_)));
+        if self.context_row.is_some_and(measurement) { self.context_row = None; }
+        if self.focused.is_some_and(measurement) { self.focused = None; }
+    }
+
+    fn sync_tree(&mut self, cx: &mut Cx, state: &AppState) {
+        if self.published_measures != Some(state.measures_structure) {
+            if self.published_measures.is_some() {
+                self.forget_measurement_targets();
+                cx.a11y.retire_parts(self.widget_uid().0);
+                self.redraw(cx);
+            }
+            self.published_measures = Some(state.measures_structure);
+        }
         // Compare just the displayed metadata, never clone points/normals per frame.
         // Measurement edits can arrive without a change to the plate's revision.
         let measurements_changed = self.measurement_labels.len() != state.measurements.len()
@@ -1081,19 +1101,6 @@ impl FabPartsPanel {
                 name != &m.name || label != &m.label || *kind != m.kind
             });
         if self.revision == Some(state.plate.revision) && !measurements_changed { return; }
-        if self.measurement_labels.len() > state.measurements.len() {
-            // Deletion shifts document indices. Do not let an open editor or menu
-            // act on the measurement that inherited the old row's index.
-            if self.rename.as_ref().is_some_and(|(_, target, _)| matches!(target, RenameTarget::Measurement(_))) {
-                self.rename = None;
-            }
-            if self.tree.iter().any(|row| Some(row.key) == self.context_row && matches!(row.kind, RowKind::Measurement(_))) {
-                self.context_row = None;
-            }
-            if self.tree.iter().any(|row| Some(row.key) == self.focused && matches!(row.kind, RowKind::Measurement(_))) {
-                self.focused = None;
-            }
-        }
         self.display_revision = None;
         self.tree = tree_rows(&state.plate, &[measurement_group(&state.measurements)]);
         self.revision = Some(state.plate.revision);
@@ -1168,8 +1175,24 @@ impl Widget for FabPartsPanel {
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
         let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
+        match request.action {
+            Actions::TOGGLE => return ActionResult::Unsupported,
+            Actions::SELECT | Actions::PRESS | Actions::ADD_SELECTION | Actions::FOCUS |
+            Actions::SHOW_MENU | Actions::EXPAND | Actions::COLLAPSE => {}
+            _ => return ActionResult::Unhandled,
+        }
         let Some(i) = self.order.iter().copied().find(|i| self.tree[*i].key == key) else { return ActionResult::Unsupported };
         let row = self.tree[i].clone();
+        if matches!(row.kind, RowKind::Measurement(_)) {
+            if matches!(request.action, Actions::EXPAND | Actions::COLLAPSE) { return ActionResult::Unhandled; }
+            if !scope.data.get::<AppState>().is_some_and(|s| self.published_measures == Some(s.measures_structure)) {
+                return ActionResult::Unsupported;
+            }
+        }
+        if row.kind == RowKind::AnnotationGroup {
+            if request.action == Actions::SELECT { return ActionResult::Unsupported; }
+            if request.action == Actions::SHOW_MENU { return ActionResult::Unhandled; }
+        }
         if request.action == Actions::SELECT || request.action == Actions::PRESS || request.action == Actions::ADD_SELECTION {
             self.select_row(cx, scope, &row, request.action == Actions::ADD_SELECTION);
         } else if request.action == Actions::FOCUS {
@@ -1185,6 +1208,8 @@ impl Widget for FabPartsPanel {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let stale_measures = scope.data.get::<AppState>().is_some_and(|s| self.published_measures != Some(s.measures_structure));
+        if stale_measures { self.forget_measurement_targets(); }
         self.view.handle_event(cx, event, scope);
         match event {
             Event::MouseUp(_) => cx.global::<TreeFold>().open = None,
@@ -1228,6 +1253,7 @@ impl Widget for FabPartsPanel {
             let pos = self.visible_rows[visible];
             // an open part's tree handles its own events (the list hands them on)
             let Some(&(i, false)) = self.items.get(pos) else { continue };
+            if stale_measures && matches!(self.tree[i].kind, RowKind::Measurement(_)) { continue; }
             let key = self.tree[i].key;
             if let Some((_, item)) = list.get_item(pos) {
                 let input = item.text_input(cx, ids!(text.rename));
@@ -1319,7 +1345,7 @@ impl Widget for FabPartsPanel {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let Some(state) = scope.data.get::<AppState>() else { return self.view.draw_walk(cx, scope, walk) };
-        self.sync_tree(state);
+        self.sync_tree(cx, state);
         self.order.clear();
         if self.filter.trim().is_empty() {
             self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| !folded(&self.tree, &self.collapsed, r)).map(|(i, _)| i));
@@ -2701,6 +2727,84 @@ mod tree_tests {
         assert_eq!(rows[1].name, "Bore");
         assert_eq!(rows[1].key, first[1].key);
         assert_eq!(rows[1].parent, Some(rows[0].key));
+    }
+
+    #[test]
+    fn measurement_wire_ids_live_for_one_anonymous_sequence() {
+        use crate::tools::measure::install;
+        use crate::ui::shell::tests::PartTest;
+        use a11y_tree::{ActionResult as R, Actions as A};
+
+        let mut test = PartTest::new(|vm| {
+            let panel = FabPartsPanel::register_widget(vm);
+            let template = script! {
+                use mod.widgets.*
+                #(panel){width: Fill height: Fill list := PortalList{width: Fill height: Fill Row := View{width: Fill height: 34}}}
+            };
+            let value = vm.eval(template);
+            WidgetRef::script_from_value(vm, value)
+        });
+        let element = ElementId(7);
+        test.state.borrow_mut().plate.parts.push(PlatePart { element: Some(element), ..part("bracket", 0, "Bracket") });
+        let mut first = measurement(Some("Width"), MeasureKind::Distance, "");
+        let second = measurement(Some("Height"), MeasureKind::Distance, "");
+        install(&mut test.state.borrow_mut(), vec![first.clone()], 1);
+        test.draw();
+        let one = test.named("Width").id;
+        let part = test.named("Bracket").id;
+        let owner = test.cx.a11y.action_owner(one);
+        assert_eq!(test.owner_action::<FabPartsPanel>(owner, A::PRESS), R::Unhandled, "the outliner delegates its own node");
+        test.assert_refused(one, A::TOGGLE, R::Unsupported, "a measurement has no toggle");
+        install(&mut test.state.borrow_mut(), vec![first.clone(), second.clone()], 2);
+        for verb in [A::FOCUS, A::SHOW_MENU, A::SELECT, A::PRESS, A::ADD_SELECTION] {
+            test.assert_refused(one, verb, R::Unsupported, "a structural add refuses every measurement action before draw");
+        }
+        let (result, actions) = test.act(part, A::SELECT);
+        assert_eq!(result, R::Handled, "a part can still be selected during a measurement stamp mismatch");
+        assert!(actions.iter().any(|a| matches!(a.downcast_ref(), Some(ShellAction::SelectSet(ids)) if ids == &[element])),
+            "the unaffected part selects its own element");
+        test.draw();
+        for id in [part, one] { test.assert_refused(id, A::PRESS, R::NoSuchNode, "the structural add retires the whole outliner"); }
+        let ids = |test: &PartTest, name: &str| [test.named("Bracket").id, test.named("Measurements").id, test.named(name).id, test.named("Height").id];
+        let old = ids(&test, "Width");
+        first.name = Some("Length".into());
+        install(&mut test.state.borrow_mut(), vec![first.clone(), second.clone()], 2);
+        test.draw();
+        assert_eq!(ids(&test, "Length"), old, "a rename keeps every outliner id");
+        first.value = 0.125;
+        install(&mut test.state.borrow_mut(), vec![first.clone(), second.clone()], 2);
+        test.draw();
+        assert_eq!(ids(&test, "Length"), old, "a changed dimension keeps every outliner id");
+        let (result, actions) = test.act(old[3], A::PRESS);
+        assert_eq!(result, R::Handled, "the surviving second measurement responds to PRESS");
+        assert!(actions.iter().any(|a| matches!(a.downcast_ref(), Some(MeasureAction::Select(1)))), "the second ruler selects document index one");
+
+        // Keep the labels and length identical while replacing the anonymous sequence.
+        assert_eq!(test.act(old[2], A::SHOW_MENU).0, R::Handled, "the current ruler opens its context menu");
+        {
+            let mut panel = test.root.borrow_mut::<FabPartsPanel>().unwrap();
+            let row = panel.tree.iter().find(|r| r.kind == RowKind::Measurement(0)).unwrap().clone();
+            panel.begin_rename(&mut test.cx, &mut Scope::with_data(&mut *test.state.borrow_mut()), &row);
+            assert!(panel.rename.is_some() && panel.context_row == Some(row.key) && panel.focused == Some(row.key),
+                "the outgoing measurement owns the editor, context command and focus");
+        }
+        install(&mut test.state.borrow_mut(), vec![first, second.clone()], 3);
+        test.draw();
+        {
+            let panel = test.root.borrow::<FabPartsPanel>().unwrap();
+            assert!(panel.rename.is_none() && panel.context_row.is_none() && panel.focused.is_none(),
+                "identical labels cannot transfer rename, Delete or focus to a replacement ruler");
+        }
+        for id in old { test.assert_refused(id, A::PRESS, R::NoSuchNode, "an equal-length replacement retires every old id"); }
+        let old = ids(&test, "Length");
+        install(&mut test.state.borrow_mut(), vec![second], 4);
+        for id in &old[2..] { test.assert_refused(*id, A::PRESS, R::Unsupported, "deleting the first ruler refuses both old indices before draw"); }
+        test.draw();
+        for id in old { test.assert_refused(id, A::PRESS, R::NoSuchNode, "deleting the first ruler retires its sequence"); }
+        let height = test.named("Height").id;
+        let (result, actions) = test.act(height, A::PRESS);
+        assert_eq!(result, R::Handled, "the remaining ruler receives a fresh working id");
+        assert!(actions.iter().any(|a| matches!(a.downcast_ref(), Some(MeasureAction::Select(0)))), "the new id selects Height at its current index");
     }
 
     #[test]

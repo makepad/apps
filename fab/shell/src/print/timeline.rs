@@ -1231,6 +1231,8 @@ pub struct FabIssueSummary {
     draw_next: DrawSvg,
     #[rust]
     area: Area,
+    #[rust]
+    published: Option<ReportDomain>,
     /// Each line as drawn.
     #[rust]
     lines: Vec<IssueLine>,
@@ -1240,13 +1242,48 @@ pub struct FabIssueSummary {
     text: String,
 }
 
-/// A line as drawn: its rect, its step buttons when its kind has more than one issue, its issues
-/// in step order (none: the trapped supports, which open the support check), its tip and what a
-/// screen reader says of it.
+enum ReportDomain {
+    // A request witnessed departure before draw. Returning to the same model Arc must still retire.
+    Departed,
+    Model(Arc<fab_printability::Report>),
+    Slice(u64),
+}
+
+impl ReportDomain {
+    fn current(p: &PrintState) -> Self {
+        if p.report_preview().is_some() { Self::Slice(p.results) } else { Self::Model(p.printability.clone()) }
+    }
+
+    fn matches(&self, p: &PrintState) -> bool {
+        let model = p.report_preview().is_none();
+        match self {
+            Self::Departed => false,
+            Self::Model(report) => model && Arc::ptr_eq(report, &p.printability),
+            Self::Slice(results) => !model && *results == p.results,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum IssueTarget {
+    Kind(&'static str),
+    Trapped,
+}
+
+impl IssueTarget {
+    fn key(self, part: RowPart) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (self, part as u8).hash(&mut hash);
+        hash.finish()
+    }
+}
+
+/// The drawn hit areas and the identity they belonged to.
 struct IssueLine {
     rect: Rect,
     steps: Option<(Rect, Rect)>,
-    of: Vec<usize>,
+    target: IssueTarget,
     name: String,
     tip: String,
     label: String,
@@ -1254,6 +1291,7 @@ struct IssueLine {
 
 /// One kind of issue: its name, worst severity, how many, and its issues in step order.
 struct IssueKind {
+    target: IssueTarget,
     name: String,
     severity: fab_printability::Severity,
     count: usize,
@@ -1271,10 +1309,11 @@ pub(crate) fn issues_shown(p: &crate::print::PrintState) -> bool {
 }
 
 fn issue_kinds(report: &fab_printability::Report) -> Vec<IssueKind> {
-    let mut out: Vec<(&'static str, IssueKind)> = Vec::new();
+    let mut out: Vec<IssueKind> = Vec::new();
     for (i, issue) in report.issues.iter().enumerate() {
-        match out.iter_mut().find(|(k, _)| *k == issue.kind) {
-            Some((_, g)) => {
+        let target = IssueTarget::Kind(issue.kind);
+        match out.iter_mut().find(|g| g.target == target) {
+            Some(g) => {
                 g.count += 1;
                 g.of.push(i);
             }
@@ -1283,15 +1322,15 @@ fn issue_kinds(report: &fab_printability::Report) -> Vec<IssueKind> {
                 if let Some(c) = name.get_mut(0..1) {
                     c.make_ascii_uppercase();
                 }
-                out.push((issue.kind, IssueKind { name, severity: issue.severity, count: 1, of: vec![i] }));
+                out.push(IssueKind { target, name, severity: issue.severity, count: 1, of: vec![i] });
             }
         }
     }
-    for (_, g) in &mut out {
+    for g in &mut out {
         g.of.sort_by_key(|&i| report.issues[i].severity as u8);
         g.severity = report.issues[g.of[0]].severity;
     }
-    out.into_iter().map(|(_, g)| g).collect()
+    out
 }
 
 fn issue_tip(issue: &fab_printability::Issue) -> String {
@@ -1320,24 +1359,39 @@ impl FabIssueSummary {
         Some((n, stepper::part_at(self.lines[n].steps, abs)))
     }
 
-    fn press(&mut self, cx: &mut Cx, scope: &mut Scope, line: usize, part: RowPart) {
-        // the arrow keys step on from here
-        cx.set_key_focus(self.area);
-        let Some(l) = self.lines.get(line) else { return };
-        if l.of.is_empty() {
+    fn press(&mut self, cx: &mut Cx, scope: &mut Scope, key: u64) -> bool {
+        let Some(state) = scope.data.get::<AppState>() else { return false };
+        let p = &state.print;
+        let Some(domain) = &mut self.published else { return false };
+        if !domain.matches(p) {
+            *domain = ReportDomain::Departed;
+            return false;
+        }
+        if key == IssueTarget::Trapped.key(RowPart::Row) {
+            if !p.support_pieces.iter().flatten().any(|piece| piece.light == crate::api::MechLight::Red) { return false; }
+            cx.set_key_focus(self.area);
             cx.action(PrintAction::OpenSupportCheck);
-            return;
+            return true;
         }
-        let picked = scope.data.get::<AppState>().and_then(|s| s.print.picked_issue);
-        if let Some(i) = issue_pressed(&l.of, picked, part) {
-            cx.action(PrintAction::SelectIssue(i));
+        for group in issue_kinds(p.report()) {
+            let parts = [RowPart::Row, RowPart::Prev, RowPart::Next];
+            for part in parts.into_iter().take(if group.of.len() > 1 { 3 } else { 1 }) {
+                if group.target.key(part) == key {
+                    let Some(i) = issue_pressed(&group.of, p.picked_issue, part) else { return false };
+                    cx.set_key_focus(self.area);
+                    cx.action(PrintAction::SelectIssue(i));
+                    return true;
+                }
+            }
         }
+        false
     }
 
-    /// The line showing the picked issue: the one the arrow keys step.
+    /// The arrow keys step the kind of the currently picked issue.
     fn picked_line(&self, scope: &mut Scope) -> Option<usize> {
-        let picked = scope.data.get::<AppState>().and_then(|s| s.print.picked_issue)?;
-        self.lines.iter().position(|l| l.of.contains(&picked))
+        let p = &scope.data.get::<AppState>()?.print;
+        let kind = p.report().issues.get(p.picked_issue?)?.kind;
+        self.lines.iter().position(|l| l.target == IssueTarget::Kind(kind) && l.steps.is_some())
     }
 
     fn hover_tip(&self, cx: &mut Cx, now: Option<(usize, RowPart)>) {
@@ -1367,12 +1421,11 @@ impl Widget for FabIssueSummary {
     }
 
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (n, l) in self.lines.iter().enumerate() {
-            let key = n as u64 * 3;
-            let mut parts = vec![(key + 1, l.rect, l.label.clone())];
+        for l in &self.lines {
+            let mut parts = vec![(l.target.key(RowPart::Row), l.rect, l.label.clone())];
             if let Some((prev, next)) = l.steps {
-                parts.push((key + 2, prev, format!("Previous {}", l.name.to_lowercase())));
-                parts.push((key + 3, next, format!("Next {}", l.name.to_lowercase())));
+                parts.push((l.target.key(RowPart::Prev), prev, format!("Previous {}", l.name.to_lowercase())));
+                parts.push((l.target.key(RowPart::Next), next, format!("Next {}", l.name.to_lowercase())));
             }
             for (key, rect, label) in parts {
                 let mut node = a11y_tree::Node {
@@ -1389,17 +1442,12 @@ impl Widget for FabIssueSummary {
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
-        if request.action != Actions::PRESS {
-            return ActionResult::Unhandled;
-        }
         let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        let Some(key) = key.checked_sub(1) else { return ActionResult::Unsupported };
-        let (line, part) = (key as usize / 3, [RowPart::Row, RowPart::Prev, RowPart::Next][key as usize % 3]);
-        if line >= self.lines.len() {
-            return ActionResult::Unsupported;
+        match request.action {
+            Actions::SELECT | Actions::TOGGLE => ActionResult::Unsupported,
+            Actions::PRESS => if self.press(cx, scope, key) { ActionResult::Handled } else { ActionResult::Unsupported },
+            _ => ActionResult::Unhandled,
         }
-        self.press(cx, scope, line, part);
-        ActionResult::Handled
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -1407,12 +1455,12 @@ impl Widget for FabIssueSummary {
             Hit::FingerDown(_) => cx.set_key_focus(self.area),
             Hit::FingerUp(fe) if !fe.cancelled => {
                 if let Some((n, part)) = self.line_at(fe.abs) {
-                    self.press(cx, scope, n, part);
+                    self.press(cx, scope, self.lines[n].target.key(part));
                 }
             }
             Hit::KeyDown(ke) => {
                 if let (Some(forward), Some(n)) = (stepper::key_step(ke.key_code), self.picked_line(scope)) {
-                    self.press(cx, scope, n, if forward { RowPart::Next } else { RowPart::Prev });
+                    self.press(cx, scope, self.lines[n].target.key(if forward { RowPart::Next } else { RowPart::Prev }));
                 }
             }
             Hit::FingerHoverIn(fh) | Hit::FingerHoverOver(fh) => {
@@ -1437,13 +1485,20 @@ impl Widget for FabIssueSummary {
         use fab_printability::Severity;
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
         let p = &state.print;
+        if !self.published.as_ref().is_some_and(|domain| domain.matches(p)) {
+            if self.published.is_some() {
+                cx.a11y.retire_parts(self.uid.0);
+                self.redraw(cx);
+            }
+            self.published = Some(ReportDomain::current(p));
+        }
         let report = p.report().clone();
         let checking = p.streamed.as_ref().and_then(|s| s.checking()).filter(|_| !p.stale);
         let mut kinds = issue_kinds(&report);
         let trapped: Vec<_> = p.support_pieces.iter().flatten().filter(|p| p.light == crate::api::MechLight::Red).map(|p| p.label.as_str()).collect();
         let trapped_tip = format!("{}: no way out or no tool reach found. Mechanics, Supports, shows each one. You can still print.", trapped.join(", "));
         if !trapped.is_empty() {
-            kinds.push(IssueKind { name: "Trapped supports".to_string(), severity: Severity::Warning, count: trapped.len(), of: Vec::new() });
+            kinds.push(IssueKind { target: IssueTarget::Trapped, name: "Trapped supports".to_string(), severity: Severity::Warning, count: trapped.len(), of: Vec::new() });
         }
         // Nothing sliced and nothing found: the section has nothing to say.
         let shown = !kinds.is_empty() || p.showing().is_some();
@@ -1530,7 +1585,7 @@ impl Widget for FabIssueSummary {
                 Some(&i) => issue_tip(&report.issues[i]),
                 None => trapped_tip.clone(),
             };
-            self.lines.push(IssueLine { rect: line, steps, of: k.of.clone(), name: k.name.clone(), tip, label });
+            self.lines.push(IssueLine { rect: line, steps, target: k.target, name: k.name.clone(), tip, label });
             y += ISSUE_ROW_H;
         }
         DrawStep::done()
@@ -1548,6 +1603,96 @@ mod tests {
             kind, severity, object: Some("part".into()), at_mm: at, footprint: Footprint::square(at, 2.0), layer: Some(layer), layer_to: None,
             measure: 0.0, message: format!("{kind} at layer {layer}"), hint: String::new(), fix: None, area_mm2: 1.0, lowest_z: at[2], highest_z: at[2], flags: 0,
         }
+    }
+
+    #[test]
+    fn issue_ids_follow_the_current_kind_until_the_result_is_replaced() {
+        use crate::ui::shell::tests::PartTest;
+        use a11y_tree::{ActionResult as R, Actions as A};
+
+        let mut test = PartTest::new(|vm| {
+            crate::print::trays::script_mod(vm);
+            super::script_mod(vm);
+            let value = vm.eval(script! {mod.widgets.FabIssueSummary{}});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let report = |kinds: &[&'static str]| Arc::new(Report {
+            issues: kinds.iter().enumerate().map(|(i, &kind)| issue(kind, Severity::Warning, i as u32)).collect(),
+            ..Default::default()
+        });
+        let mixed = report(&["mid_air", "mid_air", "thin_wall"]);
+        let reordered = report(&["thin_wall", "mid_air", "mid_air"]);
+        let mut preview = crate::print::follow::tests::preview_of(3);
+        Arc::get_mut(&mut preview).unwrap().printability = mixed.clone();
+        let markers = preview.markers.clone();
+        {
+            let p = &mut test.state.borrow_mut().print;
+            p.printability = mixed.clone();
+            p.stream_preview(preview.clone());
+            p.support_pieces = Some(vec![crate::api::MechPieceView { light: crate::api::MechLight::Red, ..Default::default() }]);
+        }
+        test.draw();
+        let mid = test.named("Mid air, 2 (warning)").id;
+        let next = test.named("Next mid air").id;
+        let thin = test.named("Thin wall, 1 (warning)").id;
+        let trapped = test.named("Trapped supports, 1 (warning)").id;
+        let owner = test.cx.a11y.action_owner(mid);
+        assert_eq!(test.owner_action::<FabIssueSummary>(owner, A::PRESS), R::Unhandled, "the owner delegates its own node");
+        assert_eq!(test.owner_action::<FabIssueSummary>(next, A::FOCUS), R::Unhandled, "FOCUS is left to the platform");
+        test.assert_refused(next, A::SELECT, R::Unsupported, "an issue button only handles PRESS");
+
+        let selects = |test: &mut PartTest, id, expected| {
+            let (result, emitted) = test.act(id, A::PRESS);
+            assert_eq!(result, R::Handled, "a surviving kind handles PRESS");
+            assert!(matches!(emitted.as_slice(), [a] if matches!(a.downcast_ref(), Some(PrintAction::SelectIssue(i)) if *i == expected)),
+                "the saved id must select current report index {expected}");
+        };
+        {
+            let p = &mut test.state.borrow_mut().print;
+            p.stream_preview(preview.clone());
+            p.live_issues(&reordered, &markers);
+            p.time_preview(preview.clone());
+            p.grow_preview(preview.clone());
+        }
+        selects(&mut test, mid, 1);
+        selects(&mut test, thin, 0);
+        test.state.borrow_mut().print.picked_issue = Some(1);
+        selects(&mut test, next, 2);
+        test.state.borrow_mut().print.picked_issue = None;
+        test.draw();
+        assert_eq!([test.named("Mid air, 2 (warning)").id, test.named("Next mid air").id, test.named("Thin wall, 1 (warning)").id],
+            [mid, next, thin], "reordering streamed kinds preserves their wire ids");
+        {
+            let p = &mut test.state.borrow_mut().print;
+            p.live_issues(&report(&["mid_air"]), &markers);
+            p.support_pieces = None;
+        }
+        for id in [next, thin, trapped] {
+            test.assert_refused(id, A::PRESS, R::Unsupported, "a missing arrow, raw kind or trapped row refuses before draw");
+        }
+        test.state.borrow_mut().print.live_issues(&mixed, &markers);
+        test.draw();
+
+        // Each replacement keeps the same visible kinds, so only the domain can kill their ids.
+        fn replace(test: &mut PartTest, owner: a11y_tree::NodeId, change: &str, update: impl FnOnce(&mut PrintState)) {
+            let old: Vec<_> = test.tree.children(owner).map(|n| (n.name.clone(), n.id)).collect();
+            update(&mut test.state.borrow_mut().print);
+            assert_eq!(test.owner_action::<FabIssueSummary>(old[0].1, A::FOCUS), R::Unhandled, "verb order survives {change}");
+            for &(_, id) in &old { test.assert_refused(id, A::PRESS, R::Unsupported, change); }
+            test.draw();
+            for (name, id) in old {
+                test.assert_refused(id, A::PRESS, R::NoSuchNode, change);
+                assert_ne!(test.named(&name).id, id, "{change} must give {name} a fresh wire id");
+            }
+        }
+        replace(&mut test, owner, "settled slice", |p| p.set_preview(preview.clone()));
+        replace(&mut test, owner, "restored slice", |p| p.show_slice(p.shown_slice().expect("restorable slice"), 1));
+        replace(&mut test, owner, "stale slice", |p| p.stale = true);
+        replace(&mut test, owner, "new model report", |p| p.printability = report(&["mid_air", "mid_air", "thin_wall"]));
+        let model_id = test.named("Next mid air").id;
+        test.state.borrow_mut().print.time_preview(preview.clone());
+        test.assert_refused(model_id, A::PRESS, R::Unsupported, "time_preview enters a fresh slice from the model");
+        replace(&mut test, owner, "return to the same model before draw", |p| p.stale = true);
     }
 
     /// The Printability list's "Mid air 8" row steps through all eight of them and wraps round,

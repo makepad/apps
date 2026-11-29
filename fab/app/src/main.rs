@@ -2293,11 +2293,11 @@ impl App {
     /// A preview's plate in place of the committed one; `arriving` picks the parts of files
     /// dragged over the window (ghosts until dropped). Returns how many it picked.
     fn show_preview_plate(&mut self, cx: &mut Cx, update: &model_host::PlateUpdate, arriving: &dyn Fn(&fab::api::PlatePart) -> bool) -> usize {
-        let (ev, scene, markers, params, program, measurements, test_prints) = update;
+        let (ev, scene, markers, params, program, measurements, test_prints, measures_structure) = update;
         if self.state.tool == Tool::MeasureFit && self.plate.as_ref().is_none_or(|plate| plate.content != ev.content) {
             tools::session::with(|s| s.fit.clear());
         }
-        tools::measure::install(&mut self.state, measurements.clone());
+        tools::measure::install(&mut self.state, measurements.clone(), *measures_structure);
         self.state.test_prints = test_prints.clone();
         fab::ui::test_prints::show_rows(&mut self.state);
         self.previewing = true;
@@ -2780,7 +2780,7 @@ impl App {
                 self.slice_live_fields(cx);
             }
         }
-        if let Some((ev, scene, markers, mut params, program, measurements, _)) = done.update.clone() {
+        if let Some((ev, scene, markers, mut params, program, measurements, _, measures_structure)) = done.update.clone() {
             if self.state.tool == Tool::MeasureFit && (switched || self.plate.as_ref().is_none_or(|plate| plate.content != ev.content)) {
                 tools::session::with(|s| s.fit.clear());
             }
@@ -2790,7 +2790,7 @@ impl App {
                 self.drop_ghost();
             }
             if !self.framed { self.state.selected_measure = None; }
-            tools::measure::install(&mut self.state, measurements);
+            tools::measure::install(&mut self.state, measurements, measures_structure);
             if program.is_some() {
                 self.program = program;
                 self.publish_trees();
@@ -4223,11 +4223,12 @@ impl App {
 
     /// The overhang list follows the plate's whole toolpaths: it goes with them, and the Slice
     /// panel asks for the newest ones' once.
-    fn overhang_list_follow(&mut self) {
+    fn overhang_list_follow(&mut self, cx: &mut Cx) {
         let latest = live_slice::latest_toolpaths_key();
         if self.state.print.overhang_list.is_some() && latest != self.overhang_list_key {
-            self.state.print.overhang_list = None;
+            self.state.print.set_overhang_list(None);
             self.overhang_list_key = None;
+            fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_slice)]);
         }
         if self.support_list_visible() && latest.is_some() && latest != self.overhang_list_asked {
             if let (Some(key), Some(host)) = (latest, &mut self.host) {
@@ -4280,7 +4281,7 @@ impl App {
                 self.state.print.live_contours = None;
             }
         }
-        self.overhang_list_follow();
+        self.overhang_list_follow(cx);
         let wanted = self.slice_wanted();
         // What waits for the toolpaths without a view still has the slice made as shown work.
         if (wanted && !live) != self.toolpaths_wanted.is_some() {
@@ -6028,7 +6029,7 @@ impl MatchEvent for App {
                 live_slice::ai_answer(self.slice_refusal());
             }
             if let Some(live_slice::LiveAction::Updated) = action.downcast_ref::<live_slice::LiveAction>() {
-                self.overhang_list_follow();
+                self.overhang_list_follow(cx);
                 if let Some(r) = self.live_view.as_ref().and_then(|l| l.latest()) {
                     let p = &self.state.print;
                     let before = (p.revision, p.status.clone(), p.estimate.is_some(), p.growing.is_some());
@@ -6069,7 +6070,7 @@ impl MatchEvent for App {
             }
             // Without a view no tiles come: the whole toolpaths say the slice is done.
             if let Some(live_slice::LiveAction::Toolpaths { revision }) = action.downcast_ref::<live_slice::LiveAction>() {
-                self.overhang_list_follow();
+                self.overhang_list_follow(cx);
                 self.strength_follow();
                 cx.redraw_all();
                 if self.live_view.is_none() && self.printing.live_toolpaths(&mut self.state.print, *revision) {
@@ -6106,7 +6107,7 @@ impl MatchEvent for App {
                     HostAction::OverhangList(result) => {
                         let (key, list) = &**result;
                         if live_slice::latest_toolpaths_key() == Some(*key) {
-                            self.state.print.overhang_list = Some(list.clone());
+                            self.state.print.set_overhang_list(Some(list.clone()));
                             self.overhang_list_key = Some(*key);
                             fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_slice)]);
                         }

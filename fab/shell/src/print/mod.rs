@@ -1233,6 +1233,8 @@ pub struct PrintState {
     /// Comparison text, formatted only when a settled preview changes.
     pub mode_stats: String,
     pub play: Playback,
+    /// Identity of the installed slice results. Streamed issues keep their slice's identity.
+    pub results: u64,
     /// The plate changed since the shown slice.
     pub stale: bool,
     /// While `stale`: the parts (plate indices) whose toolpaths are out of date, the rest are
@@ -1294,6 +1296,8 @@ pub struct PrintState {
     pub follow: follow::Follow,
     /// The Calibrate panel (the app fills it).
     pub calibrate: calibrate::CalibrateState,
+    /// Changes on every installation or clear of the overhang list.
+    pub overhang_generation: u64,
     /// The committed slice's overhangs, worst unheld area first.
     pub overhang_list: Option<fab_printability::OverhangList>,
     /// All support removal results for the current shape and settings, once checked.
@@ -1499,12 +1503,20 @@ impl PrintState {
 }
 
 impl PrintState {
+    pub fn set_overhang_list(&mut self, list: Option<fab_printability::OverhangList>) {
+        self.overhang_generation = self.overhang_generation.wrapping_add(1);
+        self.overhang_list = list;
+    }
+
+    fn report_preview(&self) -> Option<&Arc<PrintPreview>> {
+        self.preview.as_ref().filter(|_| !self.stale)
+    }
+
     pub fn report(&self) -> &Arc<fab_printability::Report> {
-        if !self.stale {
-            if let (Some(_), Some(s)) = (&self.preview, &self.streamed) { return &s.report; }
-            if let Some(p) = &self.preview { return &p.printability; }
+        match self.report_preview() {
+            Some(preview) => self.streamed.as_ref().map_or(&preview.printability, |s| &s.report),
+            None => &self.printability,
         }
-        &self.printability
     }
 
     pub fn markers(&self) -> Option<&RetainedInstances> {
@@ -1606,6 +1618,7 @@ impl PrintState {
 
     /// A slice brought back as it stood, of the engine's input `revision`: nothing slices.
     pub fn show_slice(&mut self, shown: ShownSlice, revision: u64) {
+        self.results = self.results.wrapping_add(1);
         self.keep_layer(&shown.preview);
         self.last_settled = shown.last_settled;
         self.compare = shown.compare;
@@ -1627,6 +1640,7 @@ impl PrintState {
     /// A fresh, settled generation: show it whole, from the start of the top layer.
     /// Live/partial previews must not be published through this method.
     pub fn set_preview(&mut self, preview: Arc<PrintPreview>) {
+        self.results = self.results.wrapping_add(1);
         self.note_figures(&preview);
         self.estimate = None;
         self.growing = None;
@@ -1688,6 +1702,7 @@ impl PrintState {
     /// printer like a settled slice, and Print and Export still settle it. The live slice's
     /// issues stay with it ([`Self::live_issues`]).
     pub fn time_preview(&mut self, preview: Arc<PrintPreview>) {
+        if self.report_preview().is_none() { self.results = self.results.wrapping_add(1); }
         self.note_figures(&preview);
         self.estimate = None;
         let issues = match self.streamed.take() {
@@ -1737,6 +1752,7 @@ impl PrintState {
     /// Live tiles replace the shown slice as they arrive; the finished slice comes with
     /// [`Self::set_preview`].
     pub fn stream_preview(&mut self, preview: Arc<PrintPreview>) {
+        if self.report_preview().is_none() { self.results = self.results.wrapping_add(1); }
         // The slider is the person's: a live preview never pulls it down (a partial one has few
         // layers yet). Only a slider at the top of the stack (or none yet) follows a taller part up.
         let old_top = self.preview.as_ref().map(|p| p.max_layer());

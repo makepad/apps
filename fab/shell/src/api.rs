@@ -2727,6 +2727,7 @@ pub struct AppState {
     pub tool: Tool,
     pub snap: SnapOptions,
     pub measurements: Vec<Measurement>,
+    pub measures_structure: u64,
     /// The plate's test prints, as its project has them.
     pub test_prints: Vec<TestPrintView>,
     pub selected_measure: Option<usize>,
@@ -3918,6 +3919,7 @@ impl Default for AppState {
             tool: Tool::Select,
             snap: SnapOptions::default(),
             measurements: Vec::new(),
+            measures_structure: 0,
             test_prints: Vec::new(),
             selected_measure: None,
             scene_revision: 0,
@@ -4632,6 +4634,7 @@ impl AppState {
         let framing = framing_bounds(&scene);
         self.scene_state = SceneState::default();
         self.measurements.clear();
+        self.measures_structure = 0;
         self.selected_measure = None;
         let v = &mut self.view;
         for pane in v.plate_panes() {

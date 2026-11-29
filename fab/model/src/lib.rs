@@ -99,6 +99,7 @@ pub struct State {
 #[derive(Clone, Debug)]
 struct Step {
     state: State,
+    measures_structural: bool,
     label: Arc<str>,
     /// Its number from the window's step counter, taken at its commit.
     seq: u64,
@@ -278,7 +279,13 @@ pub trait JournalSink: Send + Sync {
     fn receive(&self, event: JournalEvent<'_>, old: &State, model: &FabModel);
 }
 
+fn next_measures_structure() -> u64 {
+    static TOKEN: AtomicU64 = AtomicU64::new(0);
+    TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 pub struct FabModel {
+    measures_structure: u64,
     journal: Option<Arc<dyn JournalSink>>,
     pub opened_files: Option<LoadedProject>,
     pub name: String,
@@ -583,7 +590,7 @@ impl FabModel {
     pub fn open(name: &str, mut state: State) -> FabModel {
         paint::migrate_strokes(&mut state);
         let head = Head { generation: 0, content: content_hash(&state) };
-        FabModel { journal: None, opened_files: None, name: name.into(), assets: Default::default(), facets: Default::default(), pictures: Default::default(), context: Default::default(), env: Default::default(), state, head, undo: VecDeque::new(), redo: Vec::new(), steps: Arc::new(AtomicU64::new(0)), logged: Arc::new(AtomicU64::new(0)), redo_mark: 0, receipts: VecDeque::new(), cache: Mutex::default(), solved: HashMap::new(), solved_asked: HashMap::new(), stored: HashMap::new(), docs: Arc::default(), docs_removed: BTreeMap::new(), docs_hashes: BTreeMap::new(), elec_assets: Arc::default(), elec_assets_hashes: BTreeMap::new(), elec_assets_removed: BTreeMap::new(), elec_memory: Arc::default() }
+        FabModel { measures_structure: next_measures_structure(), journal: None, opened_files: None, name: name.into(), assets: Default::default(), facets: Default::default(), pictures: Default::default(), context: Default::default(), env: Default::default(), state, head, undo: VecDeque::new(), redo: Vec::new(), steps: Arc::new(AtomicU64::new(0)), logged: Arc::new(AtomicU64::new(0)), redo_mark: 0, receipts: VecDeque::new(), cache: Mutex::default(), solved: HashMap::new(), solved_asked: HashMap::new(), stored: HashMap::new(), docs: Arc::default(), docs_removed: BTreeMap::new(), docs_hashes: BTreeMap::new(), elec_assets: Arc::default(), elec_assets_hashes: BTreeMap::new(), elec_assets_removed: BTreeMap::new(), elec_memory: Arc::default() }
     }
 
     pub fn set_journal(&mut self, journal: Option<Arc<dyn JournalSink>>) {
@@ -779,6 +786,11 @@ impl FabModel {
     pub fn head(&self) -> Head {
         self.head
     }
+    /// Process-wide identity of the current sequence of anonymous measurements.
+    pub fn measures_structure(&self) -> u64 {
+        self.measures_structure
+    }
+
     pub fn state(&self) -> &State {
         &self.state
     }
@@ -1599,7 +1611,9 @@ impl FabModel {
                 changed.push(id);
             }
         };
+        let mut measures_structural = false;
         for ch in changes {
+            measures_structural |= matches!(ch, Change::MeasureAdd { .. } | Change::MeasureRemove { .. });
             match ch {
                 Change::Script { file, edit } => {
                     let solid = match edit {
@@ -1665,7 +1679,7 @@ impl FabModel {
         }
         // An edit that leaves the project as it was is no undo step.
         if state != self.state {
-            self.commit(state, label.unwrap_or_else(|| label_of(changes)));
+            self.commit(state, label.unwrap_or_else(|| label_of(changes)), measures_structural);
         }
         let reply = Applied { head: self.head, replayed: false, added, changed };
         self.receipts.push_back(Receipt { request_id: request_id.into(), fingerprint, reply: reply.clone() });
@@ -1675,10 +1689,11 @@ impl FabModel {
         Ok((reply, Some((c, ev))))
     }
 
-    fn commit(&mut self, state: State, label: String) {
+    fn commit(&mut self, state: State, label: String, measures_structural: bool) {
+        if measures_structural { self.measures_structure = next_measures_structure(); }
         let old = std::mem::replace(&mut self.state, state);
         let seq = self.steps.fetch_add(1, SeqCst) + 1;
-        self.undo.push_back(Step { state: old, label: label.into(), seq });
+        self.undo.push_back(Step { state: old, measures_structural, label: label.into(), seq });
         self.logged.fetch_max(seq, SeqCst);
         if self.undo.len() > MAX_HISTORY {
             self.undo.pop_front();
@@ -1730,13 +1745,15 @@ impl FabModel {
         };
         let label = step.label.clone();
         let seq = step.seq;
+        let measures_structural = step.measures_structural;
+        if measures_structural { self.measures_structure = next_measures_structure(); }
         let old = std::mem::replace(&mut self.state, step.state);
         match action {
             HistoryAction::Undo => {
-                self.redo.push(Step { state: old, label, seq });
+                self.redo.push(Step { state: old, measures_structural, label, seq });
                 self.redo_mark = self.logged.load(SeqCst);
             }
-            HistoryAction::Redo => self.undo.push_back(Step { state: old, label, seq }),
+            HistoryAction::Redo => self.undo.push_back(Step { state: old, measures_structural, label, seq }),
         }
         self.advance();
         if let Some(sink) = &self.journal {

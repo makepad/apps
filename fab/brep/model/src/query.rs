@@ -24,6 +24,14 @@ pub struct Measure {
     pub solid: bool,
 }
 
+/// The body's box, as [`measure`] reads it, without its integrals.
+pub fn bounds(k: &Kernel, b: &mut Body) -> Result<([f64; 3], [f64; 3]), BrepError> {
+    crate::guard::check_entry(k, "bounds")?;
+    let bbox = brep_bounding_box(k, b, true)?;
+    let (lo, hi) = (bbox.min(), bbox.max());
+    Ok(([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]))
+}
+
 /// Exact volume, area, centroid and bounds (mm³, mm², mm).
 pub fn measure(k: &Kernel, b: &mut Body) -> Result<Measure, BrepError> {
     crate::guard::check_entry(k, "measure")?;
@@ -31,14 +39,13 @@ pub fn measure(k: &Kernel, b: &mut Body) -> Result<Measure, BrepError> {
     let attrs = PropertyAttributes { store: &store, key_of: &|_| ObjectKey(0) };
     let (volume, area) = volume_area(k, b, ACCURACY)?;
     let mass = brep_mass_properties(k, b, ACCURACY, 1.0, Point3::ZERO, &attrs)?;
-    let box3 = brep_bounding_box(k, b, true)?;
-    let (lo, hi) = (box3.min(), box3.max());
+    let (min, max) = bounds(k, b)?;
     Ok(Measure {
         volume,
         area,
         centroid: [mass.centroid.x, mass.centroid.y, mass.centroid.z],
-        min: [lo.x, lo.y, lo.z],
-        max: [hi.x, hi.y, hi.z],
+        min,
+        max,
         faces: makepad_csg_brep::topology::brep::p1::faces(b, None)?.len(),
         edges: makepad_csg_brep::topology::brep::p1::edges(b, None)?.len(),
         solid: brep_is_manifold_solid(b)?,

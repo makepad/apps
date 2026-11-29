@@ -29,7 +29,7 @@ use crate::canvas::{
     draw::{
         ArcTemplate, BoxTemplate, CanvasLayer, CanvasLive, CanvasUniforms, DrawCanvasArc, DrawCanvasBox, DrawCanvasLine, LineTemplate,
     },
-    pane::{CanvasLookupItems, BOARD_MAX_PPU}, Camera2d, CanvasInput, CanvasItems, CanvasNode, CanvasPane, Look, Tokens,
+    pane::BOARD_MAX_PPU, Camera2d, CanvasInput, CanvasItems, CanvasNode, CanvasPane, Look, Tokens,
 };
 use fab_elec_core::{LayerId, PolySet};
 use makepad_widgets_core::makepad_platform::a11y_tree;
@@ -117,12 +117,12 @@ impl CanvasItems for Pick<'_> {
             .chain(self.scene.layers.iter().enumerate()
                 .filter(|(i, _)| self.visible.get(*i).copied().unwrap_or(true))
                 .flat_map(|(_, layer)| layer.items.iter().map(|item| item.id)));
-        ids.filter_map(|id| self.node(cam, &id)).collect()
+        ids.filter_map(|id| self.node(cam, id)).collect()
     }
 }
 
-impl CanvasLookupItems for Pick<'_> {
-    fn node(&self, cam: &Camera2d, &id: &u32) -> Option<CanvasNode<u32>> {
+impl Pick<'_> {
+    fn node(&self, cam: &Camera2d, id: u32) -> Option<CanvasNode<u32>> {
         let around = |[x, y]: [f32; 2], radius: f64| {
             let (x, y) = (f64::from(x), f64::from(y));
             cam.rect_to_screen([x - radius, y - radius, x + radius, y + radius])
@@ -227,7 +227,7 @@ pub struct ProofPane {
 impl ProofPane {
     pub fn set_scene(&mut self, cx: &mut Cx, scene: Arc<ProofScene>) {
         if !Arc::ptr_eq(&self.scene, &scene) {
-            self.pane.retire_lookup(cx, self.uid);
+            self.pane.retire_items(cx, self.uid);
         }
         self.visible.resize(scene.layers.len(), true);
         self.scene = scene;

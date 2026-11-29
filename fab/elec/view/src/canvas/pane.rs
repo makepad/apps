@@ -17,7 +17,7 @@
 //! Cost per event: one `CanvasItems::hit` on pointer moves and presses (an index query in the
 //! view), O(1) otherwise. Per frame: `Nav::step`, the hover fade, nothing else; frames are asked
 //! only while the camera or the fade moves. An ordinary draw builds no item nodes.
-//! A semantic search or press walks O(items) on request against the current camera.
+//! A semantic lookup or press scans the current camera's visible items in O(visible items).
 pub(crate) mod review_chip;
 
 use super::camera::{Camera2d, CanvasItems, CanvasNode};
@@ -26,8 +26,6 @@ use super::nav::Nav;
 use makepad_widgets_core::makepad_micro_serde::*;
 use makepad_widgets_core::makepad_platform::a11y_tree;
 use makepad_widgets_core::*;
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -195,8 +193,6 @@ pub struct CanvasPane<K> {
     press: Option<Press<K>>,
     space_held: bool,
     frame: NextFrame,
-    /// Reverse the hash for ids a lookup has issued. Geometry always comes from the current items.
-    lookup_keys: RefCell<HashMap<u64, K>>,
     /// The pane has been laid out at least once (its camera has a view).
     pub placed: bool,
     /// The camera shows the content whole, as fitted: it fits again when the clear area changes,
@@ -223,7 +219,6 @@ impl<K> Default for CanvasPane<K> {
             press: None,
             space_held: false,
             frame: NextFrame::default(),
-            lookup_keys: RefCell::default(),
             placed: false,
             keeps_fit: false,
             covered_inset: [0.0; 4],
@@ -254,11 +249,6 @@ pub(crate) fn node_part<K: Hash>(n: &CanvasNode<K>) -> (u64, a11y_tree::Node) {
         makepad_platform::a11y::set_string(&mut node.value, v);
     }
     (part_key(&n.sel), node)
-}
-
-/// A host that can refresh a previously found item directly from its current geometry.
-pub trait CanvasLookupItems: CanvasItems {
-    fn node(&self, cam: &Camera2d, key: &Self::Key) -> Option<CanvasNode<Self::Key>>;
 }
 
 impl<K> CanvasPane<K> {
@@ -622,8 +612,8 @@ impl<K: Clone + PartialEq + Hash + std::fmt::Debug> CanvasPane<K> {
         }
     }
 
-    /// A search walks O(items). A resolved id reads just its item from the host's geometry.
-    pub fn lookup<I: CanvasLookupItems<Key = K>>(&self, cx: &Cx, items: &I, owner: WidgetUid,
+    /// A term, key or owned id lookup scans the current nodes in O(visible items).
+    pub fn lookup<I: CanvasItems<Key = K>>(&self, cx: &Cx, items: &I, owner: WidgetUid,
         lookup: &SemanticLookup, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         let (query, key) = match lookup {
             SemanticLookup::Key(key) => (None, Some(*key)),
@@ -649,30 +639,23 @@ impl<K: Clone + PartialEq + Hash + std::fmt::Debug> CanvasPane<K> {
             node.id = id.unwrap_or_default();
             if query.is_none_or(|q| q.matches(&node)) {
                 node.id = a11y_tree::NodeId::NONE;
-                self.lookup_keys.borrow_mut().insert(key, item.sel);
                 out.push((key, None, node));
             }
         };
+        let mut nodes = items.nodes(&self.cam).into_iter();
         if let Some(key) = key {
-            let sel = self.lookup_keys.borrow().get(&key).cloned();
-            let item = match sel {
-                Some(sel) => items.node(&self.cam, &sel),
-                None if id.is_some() => None,
-                None => items.nodes(&self.cam).into_iter().find(|item| part_key(&item.sel) == key),
-            };
-            if let Some(item) = item { answer(item); }
+            if let Some(item) = nodes.find(|item| part_key(&item.sel) == key) { answer(item); }
         } else {
-            items.nodes(&self.cam).into_iter().for_each(answer);
+            nodes.for_each(answer);
         }
     }
 
     /// Scene-local item ids can be reused after replacement. Retire their wire ids at the swap.
-    pub(crate) fn retire_lookup(&mut self, cx: &mut Cx, owner: WidgetUid) {
-        self.lookup_keys.get_mut().clear();
+    pub(crate) fn retire_items(&self, cx: &mut Cx, owner: WidgetUid) {
         cx.a11y.retire_parts(owner.0);
     }
 
-    /// Resolve a remote or assistive press against the items visible now, O(items) per press.
+    /// Resolve a remote or assistive press against the current nodes in O(visible items).
     pub fn a11y_press<I: CanvasItems<Key = K>>(&self, cx: &Cx, items: &I, request: &a11y_tree::ActionRequest) -> Option<CanvasInput<K>> {
         if request.action != a11y_tree::Actions::PRESS {
             return None;

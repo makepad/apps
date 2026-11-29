@@ -11,13 +11,12 @@ use crate::ui::code::TreeFold;
 use crate::api::*;
 use crate::ui::keymap::{self, ShortcutId as Key};
 use crate::model::state::{part_axes, pose_stretch_about, pose_turn_shift, Pose};
-use crate::print::colour_map::{FabColorLink, PartPick};
+use crate::print::colour_map::{ColorLinkRows, FabColorLink, PartPick};
 use crate::print::trays::DrawFabChip;
 use crate::tools::transform::{mm_to_world, shown_part};
 use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, MenuItem, MenuPlace};
 use std::collections::{HashMap, HashSet};
 use makepad_widgets_core::*;
-use makepad_widgets_core::widget_tree::CxWidgetExt;
 
 const ADD_MENU: LiveId = live_id!(fab_parts_add);
 const PART_MENU: LiveId = live_id!(fab_parts_context);
@@ -1534,17 +1533,41 @@ fn colour_tip(state: &AppState, name: &str) -> String {
     }
 }
 
+fn painted_materials(part: &PlatePart) -> impl Iterator<Item = (&str, [f32; 3])> {
+    part.paint.iter().flat_map(|paint| paint.colors.iter().skip(1)).filter_map(|color| {
+        let name = color.color.as_deref()?;
+        (name != part.print_color).then_some((name, color.rgb))
+    })
+}
+
+fn base_objects(state: &AppState, part: &PlatePart) -> Vec<String> {
+    let mut objects: Vec<_> = selected_parts(state).into_iter().map(|i| state.plate.parts[i].object.clone()).collect();
+    if !objects.contains(&part.object) { return vec![part.object.clone()]; }
+    objects.sort_unstable();
+    objects.dedup();
+    objects
+}
+
+impl PartPick {
+    /// Read the destination again on a press: selection can change before the parent redraws.
+    pub(crate) fn matches(&self, state: &AppState, name: &str, base: bool) -> bool {
+        let Some(part) = active_part(state).map(|i| &state.plate.parts[i]) else { return false };
+        if base { return part.print_color == name && self.objects == base_objects(state, part); }
+        self.objects.as_slice() == std::slice::from_ref(&part.object) && !self.paint.is_empty()
+            && painted_materials(part).filter(|(n, _)| *n == name).map(|(_, rgb)| rgb).eq(self.paint.iter().copied())
+    }
+}
+
 /// The print colours a part prints with, as the palette has them: its own (its `color:`)
 /// first, then each painted one (fills and strokes) once, with the painted materials (colour
 /// values) that print in it. A painted material without a colour of its own prints in the
 /// part's and moves with it.
 pub(crate) fn part_colours(m: &crate::print::colours::Mapping, p: &PlatePart) -> Vec<(crate::print::colours::Row, Vec<[f32; 3]>)> {
     let mut colours: Vec<(String, Vec<[f32; 3]>)> = vec![(p.print_color.clone(), Vec::new())];
-    for c in p.paint.iter().flat_map(|paint| paint.colors.iter().skip(1)) {
-        let Some(name) = c.color.clone().filter(|n| *n != p.print_color) else { continue };
-        match colours.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, rgbs)) => rgbs.push(c.rgb),
-            None => colours.push((name, vec![c.rgb])),
+    for (name, rgb) in painted_materials(p) {
+        match colours.iter_mut().find(|(n, _)| n == name) {
+            Some((_, rgbs)) => rgbs.push(rgb),
+            None => colours.push((name.to_owned(), vec![rgb])),
         }
     }
     colours.into_iter().filter_map(|(n, rgbs)| m.row(&n).map(|r| (r.clone(), rgbs))).collect()
@@ -1552,15 +1575,15 @@ pub(crate) fn part_colours(m: &crate::print::colours::Mapping, p: &PlatePart) ->
 
 /// The Part panel's Colours list: one [`FabColorLink`] row per colour the part prints with
 /// ([`part_colours`]), base first; each row's slot is the dropdown that picks its tray.
-#[derive(Script, Widget)]
+#[derive(Script, WidgetRegister, WidgetRef)]
 pub struct FabColorRows {
     #[uid] uid: WidgetUid,
     #[source] source: ScriptObjectRef,
     #[walk] walk: Walk,
     #[layout] layout: Layout,
     #[rust] template: Option<ScriptObjectRef>,
-    #[rust] rows: Vec<WidgetRef>,
-    #[redraw] #[rust] area: Area,
+    #[rust] rows: ColorLinkRows,
+    #[rust] area: Area,
 }
 
 impl ScriptHook for FabColorRows {
@@ -1576,8 +1599,16 @@ impl ScriptHook for FabColorRows {
                 });
             }
         }
-        if apply.is_reload() { self.rows.clear(); }
+        if apply.is_reload() { self.rows.sync(vm.cx_mut(), self.uid, None, std::iter::empty()); }
     }
+}
+
+impl WidgetNode for FabColorRows {
+    fn widget_uid(&self) -> WidgetUid { self.uid }
+    fn walk(&mut self, _: &mut Cx) -> Walk { self.walk }
+    fn area(&self) -> Area { self.area }
+    fn redraw(&mut self, cx: &mut Cx) { self.area.redraw(cx); }
+    fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) { self.rows.children(visit); }
 }
 
 impl Widget for FabColorRows {
@@ -1586,13 +1617,8 @@ impl Widget for FabColorRows {
         makepad_platform::a11y::set_string(&mut node.name, "Part colours");
     }
 
-    fn visit_cancel(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
-        for (i, w) in self.rows.iter().enumerate() { visit(LiveId(i as u64 + 1), w.clone()); }
-        true
-    }
-
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        for row in &mut self.rows { row.handle_event(cx, event, scope); }
+        for row in self.rows.iter() { row.handle_event(cx, event, scope); }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
@@ -1601,25 +1627,17 @@ impl Widget for FabColorRows {
                 let part = &state.plate.parts[k];
                 // The base colour's pick prints every selected part from the tray, as the part
                 // menu's does; a painted colour's only this part's materials.
-                let mut objects: Vec<String> = selected_parts(state).into_iter().map(|i| state.plate.parts[i].object.clone()).collect();
-                if !objects.contains(&part.object) {
-                    objects = vec![part.object.clone()];
-                }
+                let objects = base_objects(state, part);
                 (part_colours(&state.print.colors, part), part.print_color.clone(), part.object.clone(), objects)
             }
             None => (Vec::new(), String::new(), String::new(), Vec::new()),
         };
         cx.begin_turtle(walk, self.layout);
-        self.rows.truncate(colours.len());
-        for (i, (row, paint)) in colours.into_iter().enumerate() {
-            if self.rows.len() <= i {
-                let Some(template) = &self.template else { break };
-                let value = template.as_object().into();
-                let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
-                cx.widget_tree_insert_child(self.uid, LiveId(i as u64 + 1), w.clone());
-                self.rows.push(w);
-            }
-            let w = &self.rows[i];
+        self.rows.sync(cx, self.uid, self.template.as_ref(), colours.iter().map(|(row, _)| {
+            let role = if row.name == base { live_id!(base) } else { live_id!(paint) };
+            role.bytes_append(row.name.as_bytes())
+        }));
+        for ((row, paint), w) in colours.into_iter().zip(self.rows.iter()) {
             if let Some(mut link) = w.borrow_mut::<FabColorLink>() {
                 link.base = row.name == base;
                 link.part = Some(PartPick { objects: if link.base { objects.clone() } else { vec![object.clone()] }, paint });
@@ -1630,6 +1648,13 @@ impl Widget for FabColorRows {
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
+}
+
+struct PaintChip {
+    rect: Rect,
+    name: String,
+    key: u64,
+    plate_index: usize,
 }
 
 /// The brush's compact swatch row: the print colours (identity is the name, so two whites in
@@ -1645,8 +1670,9 @@ pub struct FabPaintPalette {
     #[live(14.0)] chip: f64,
     /// The swatches centred in the width (the rail's narrow strip), else from the left.
     #[live(true)] centred: bool,
-    /// Each swatch: its rect and its index in `PlateInfo::colors`.
-    #[rust] chips: Vec<(Rect, usize)>,
+    #[rust] chips: Vec<PaintChip>,
+    #[rust] published_plate: Option<(Option<String>, bool)>,
+    #[rust] retire_plate: bool,
     #[rust] current: Option<String>,
     #[rust] hint: PropHint,
     #[rust] area: Area,
@@ -1658,6 +1684,29 @@ fn repaint_brush_row(cx: &mut Cx) {
     crate::ui::redraw(cx, &[ids!(model_ui.context.paint_bar)]);
 }
 
+impl FabPaintPalette {
+    fn plate_matches(&self, state: &AppState) -> bool {
+        !self.retire_plate && self.published_plate.as_ref().is_some_and(|(bed, demo)| *bed == state.plates.on_bed && *demo == state.plates.on_demo)
+    }
+
+    fn pick(&mut self, cx: &mut Cx, state: &AppState, drawn: usize) -> bool {
+        if !self.plate_matches(state) {
+            self.retire_plate = true;
+            return false;
+        }
+        let chip = &self.chips[drawn];
+        let colors = &state.plate.colors;
+        let index = if colors.get(chip.plate_index).is_some_and(|color| color.name == chip.name) {
+            chip.plate_index
+        } else if let Some(index) = colors.iter().position(|color| color.name == chip.name) {
+            index
+        } else { return false };
+        cx.action(crate::ui::stage::StageAction::PaintColor(index));
+        repaint_brush_row(cx);
+        true
+    }
+}
+
 impl Widget for FabPaintPalette {
     fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
         node.role = a11y_tree::Role::RadioGroup;
@@ -1665,49 +1714,50 @@ impl Widget for FabPaintPalette {
     }
 
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
-        for (i, (rect, _)) in self.chips.iter().enumerate() {
+        for (i, chip) in self.chips.iter().enumerate() {
             let node = a11y_tree::Node {
                 role: a11y_tree::Role::Radio,
-                bounds: makepad_platform::a11y::semantic_rect(*rect),
+                name: chip.name.clone(),
+                bounds: makepad_platform::a11y::semantic_rect(chip.rect),
                 pos_in_set: i as u32 + 1,
                 set_size: self.chips.len() as u32,
                 actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::SELECT,
                 ..Default::default()
             };
-            out.push((i as u64 + 1, None, node));
+            out.push((chip.key, None, node));
         }
     }
 
-    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
-        if request.action != Actions::PRESS && request.action != Actions::SELECT { return ActionResult::Unhandled; }
-        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        let Some((_, index)) = key.checked_sub(1).and_then(|i| self.chips.get(i as usize)) else { return ActionResult::Unsupported };
-        cx.action(crate::ui::stage::StageAction::PaintColor(*index));
-        repaint_brush_row(cx);
-        ActionResult::Handled
+        let Some(key) = cx.a11y.action_part_key(request.node) else {
+            return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
+        };
+        if request.action == Actions::TOGGLE { return ActionResult::Unsupported; }
+        if !matches!(request.action, Actions::PRESS | Actions::SELECT) { return ActionResult::Unhandled; }
+        let Some(state) = scope.data.get::<AppState>() else { return ActionResult::Disabled };
+        let Some(drawn) = self.chips.iter().position(|chip| chip.key == key) else { return ActionResult::Unsupported };
+        if self.pick(cx, state, drawn) { ActionResult::Handled } else { ActionResult::Unsupported }
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let uid = self.uid;
         match event.hits(cx, self.area) {
             Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
-                let over = self.chips.iter().find(|(r, _)| r.contains(e.abs)).copied();
+                let over = self.chips.iter().find(|chip| chip.rect.contains(e.abs));
                 match (over, scope.data.get::<AppState>()) {
-                    (Some((r, index)), Some(state)) => {
-                        let name = state.plate.colors.get(index).map(|c| c.name.as_str()).unwrap_or("");
-                        let text = colour_tip(state, name);
-                        self.hint.hover(cx, uid, Some((LiveId(index as u64 + 1), r, text.as_str())));
+                    (Some(chip), Some(state)) if self.plate_matches(state) => {
+                        let text = colour_tip(state, &chip.name);
+                        self.hint.hover(cx, uid, Some((LiveId(chip.key), chip.rect, text.as_str())));
                     }
                     _ => self.hint.clear(cx, uid),
                 }
             }
             Hit::FingerHoverOut(_) | Hit::Nothing if matches!(event, Event::MouseMove(_)) => self.hint.clear(cx, uid),
             Hit::FingerUp(fe) if fe.is_over && !fe.cancelled => {
-                if let Some((_, index)) = self.chips.iter().find(|(r, _)| r.contains(fe.abs)) {
+                if let Some(drawn) = self.chips.iter().position(|chip| chip.rect.contains(fe.abs)) {
                     self.hint.clear(cx, uid);
-                    cx.action(crate::ui::stage::StageAction::PaintColor(*index));
-                    repaint_brush_row(cx);
+                    if let Some(state) = scope.data.get::<AppState>() { self.pick(cx, state, drawn); }
                 }
             }
             _ => {}
@@ -1717,6 +1767,14 @@ impl Widget for FabPaintPalette {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.chips.clear();
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
+        if !self.plate_matches(state) {
+            if self.published_plate.is_some() {
+                cx.a11y.retire_parts(self.uid.0);
+                self.redraw(cx);
+            }
+            self.published_plate = Some((state.plates.on_bed.clone(), state.plates.on_demo));
+            self.retire_plate = false;
+        }
         // painting a support channel, no colour is the brush's
         self.current = state.ui.paint_name.clone().filter(|_| state.ui.paint_target == PaintTarget::Color);
         let m = &state.print.colors;
@@ -1764,7 +1822,10 @@ impl Widget for FabPaintPalette {
             let mark = row.pos.map_or_else(|| "–".into(), |p| crate::print::colours::head_mark(&m.layout.heads[p.head]));
             let tw = self.draw_text.prepare_single_line_run(cx, &mark).map(|t| t.width_in_lpxs as f64).unwrap_or(6.0);
             self.draw_text.draw_abs(cx, dvec2(r.pos.x + (chip - tw) * 0.5, r.pos.y + chip + 1.0), &mark);
-            self.chips.push((Rect { pos: r.pos, size: dvec2(chip, cell_h) }, index));
+            self.chips.push(PaintChip {
+                rect: Rect { pos: r.pos, size: dvec2(chip, cell_h) },
+                key: LiveId::from_str(&row.name).0.max(1), name: row.name.clone(), plate_index: index,
+            });
         }
         cx.add_rect_area(&mut self.area, rect);
         DrawStep::done()

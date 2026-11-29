@@ -3409,11 +3409,22 @@ impl Widget for LogicScope {
         let Some(key) = cx.a11y.action_part_key(request.node) else {
             return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
         };
+        match request.action {
+            Actions::PRESS | Actions::INCREMENT | Actions::DECREMENT | Actions::SET_VALUE => {}
+            Actions::SELECT | Actions::TOGGLE => return ActionResult::Unsupported,
+            _ => return ActionResult::Unhandled,
+        }
         let button = self.placed.buttons.iter().find(|b| self.button_key(b) == key);
         if matches!(self.menu, Some(Menu::Decode)) && button.is_none_or(|b| matches!(b.control, Control::Scope(Chip::Offer(_)))) {
-            return if request.action == Actions::PRESS && self.pick_offer(cx, key) { ActionResult::Handled } else { ActionResult::Unsupported };
+            if request.action != Actions::PRESS { return ActionResult::Unhandled; }
+            return if self.pick_offer(cx, key) { ActionResult::Handled } else { ActionResult::Unsupported };
         }
-        let Some(button) = button else { return ActionResult::Unsupported };
+        let Some(button) = button else {
+            return if request.action == Actions::PRESS { ActionResult::Unsupported } else { ActionResult::Unhandled };
+        };
+        let slider = matches!(button.control, Control::Level(_) | Control::Scope(Chip::Master));
+        if slider && request.action == Actions::PRESS { return ActionResult::Unsupported; }
+        if !slider && request.action != Actions::PRESS { return ActionResult::Unhandled; }
         if !button.enabled { return ActionResult::Disabled }
         let control = button.control;
         let current = match control {
@@ -3494,6 +3505,9 @@ fn saved_decoder_offers_apply_their_ordered_bindings() {
     open();
     parts.draw(&mut cx, &widget);
     install(&mut cx, &["RX"]);
+    let focus = a11y_tree::ActionRequest { action: a11y_tree::Actions::FOCUS, ..press(removed) };
+    assert_eq!(widget.borrow_mut::<LogicScope>().unwrap().handle_action(&mut cx, &focus, &mut Scope::empty()), ActionResult::Unhandled,
+        "FOCUS on the removed TX decoder offer must reach the owner fallback before redraw");
     assert_eq!(act(&mut cx, removed), ActionResult::Unsupported, "a removed offer must refuse even before redraw");
     assert_eq!(widget.borrow::<LogicScope>().unwrap().decoders.len(), 1, "a stale offer must add no decoder");
     let key = |nets: &[Option<&str>], counts: &mut HashMap<_, _>| offer_key(uart, &nets.iter().map(|s| s.map(str::to_owned)).collect::<Vec<_>>(), counts);

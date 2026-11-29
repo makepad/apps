@@ -1283,6 +1283,10 @@ pub struct BenchSetup {
     row: Option<usize>,
     #[rust]
     published_page: Option<(u64, DocId, BoardId, String)>,
+    // A page change can close the menu before the next publication. Its old rows
+    // still leave SCROLL_INTO_VIEW to the dispatcher, unlike the page buttons.
+    #[rust]
+    published_menu_keys: std::cell::RefCell<Vec<u64>>,
     #[rust]
     retire_page: bool,
     /// Only a new refusal of the edit this menu sent belongs in its existing page note.
@@ -2067,6 +2071,8 @@ impl Widget for BenchSetup {
     }
 
     fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        let mut menu_keys = self.published_menu_keys.borrow_mut();
+        menu_keys.clear();
         if self.published_page.is_none() { return; }
         let corner = self.area.rect(cx).pos;
         let clip = self.area.clipped_rect(cx);
@@ -2093,6 +2099,7 @@ impl Widget for BenchSetup {
                 node.states.set(a11y_tree::States::SELECTED, item.current);
                 let row = rect(menu.rect.pos.x, menu.rect.pos.y + MENU_PAD + i as f64 * MENU_ROW - menu.scroll, menu.rect.size.x, MENU_ROW);
                 semantics::bounds(&mut node, semantics::intersect(at(row, corner), clip));
+                menu_keys.push(item.key);
                 out.push((item.key, None, node));
             }
         }
@@ -2103,26 +2110,28 @@ impl Widget for BenchSetup {
         let Some(key) = cx.a11y.action_part_key(request.node) else {
             return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
         };
+        match request.action {
+            A::PRESS => {}
+            A::SCROLL_INTO_VIEW if !self.published_menu_keys.borrow().contains(&key) => {}
+            A::SELECT | A::TOGGLE => return ActionResult::Unsupported,
+            _ => return ActionResult::Unhandled,
+        }
         self.follow(cx);
         if self.retire_page || self.published_page.is_none() || !self.page_matches(cx) { return ActionResult::Unsupported; }
-        let row = self.menu.as_ref().and_then(|menu| menu.items.iter().find(|item| item.key == key)).cloned();
-        if let Some(pick) = row {
-            if request.action != A::PRESS {
-                return ActionResult::Unsupported;
+        if request.action == A::PRESS {
+            if let Some(pick) = self.menu.as_ref().and_then(|menu| menu.items.iter().find(|item| item.key == key)).cloned() {
+                return self.pick(cx, pick);
             }
-            return self.pick(cx, pick);
         }
         let Some((choice, rect)) = self.buttons().find(|(b, _)| b.key == key).map(|(b, origin)| (b.choice, at(b.rect, origin))) else { return ActionResult::Unsupported };
         if request.action == A::PRESS {
             self.press(cx, key, choice, rect);
-        } else if request.action == A::SCROLL_INTO_VIEW {
+        } else {
             let top = rect.pos.y;
             let below = top + rect.size.y - self.area.rect(cx).size.y;
             let dy = if top < 0.0 { top } else { below.max(0.0) };
             self.scroll_y = (self.scroll_y + dy).clamp(0.0, self.scroll_max);
             self.area.redraw(cx);
-        } else {
-            return ActionResult::Unsupported;
         }
         ActionResult::Handled
     }
@@ -2430,6 +2439,11 @@ pub(super) mod part_tests {
         assert_eq!(parts.id("Remove probe"), remove_a, "the surviving target must keep its id when its menu reopens");
         show(&mut cx, vec![probes("second", &["A"])]);
         assert!(act(&mut cx, remove_a, ActionResult::Unsupported).is_empty(), "a page switch must refuse old ids before redraw");
+        let stale = |cx: &mut Cx, id, action| widget.borrow_mut::<BenchSetup>().unwrap().handle_action(cx,
+            &ActionRequest { action, ..press(id) }, &mut Scope::empty());
+        assert_eq!(stale(&mut cx, a, Actions::FOCUS), ActionResult::Unhandled, "FOCUS on the stale More button must reach the owner fallback");
+        assert_eq!(stale(&mut cx, remove_a, Actions::SCROLL_INTO_VIEW), ActionResult::Unhandled, "the stale Remove probe menu row does not own scrolling");
+        assert_eq!(stale(&mut cx, a, Actions::SCROLL_INTO_VIEW), ActionResult::Unsupported, "the stale More button must refuse its own scroll verb");
         parts.draw(&mut cx, &widget);
         let second = parts.id("More for A");
         assert_ne!(a, second, "switching pages must also retire the old canvas opener");

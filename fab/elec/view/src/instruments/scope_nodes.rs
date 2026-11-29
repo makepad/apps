@@ -4,6 +4,26 @@ use super::*;
 use crate::instruments::semantics::{self, Lookup};
 use a11y_tree::{ActionArg, ActionResult, Actions as A, Node, Role, States};
 
+// The lookup key is opaque once a channel or a whole lane disappears. Keep the
+// verbs of the published lookup answers so dispatch can still distinguish a stale
+// edit from a verb that belongs to the dispatcher.
+#[derive(Default)]
+pub(in crate::instruments) struct PublishedLookupActions(std::cell::RefCell<HashMap<u64, A>>);
+
+impl PublishedLookupActions {
+    pub(in crate::instruments) fn begin(&self, out: &[(u64, Option<u64>, Node)]) -> std::cell::RefMut<'_, HashMap<u64, A>> {
+        let mut verbs = self.0.borrow_mut();
+        // All queries in a lookup frame append to the same, initially empty output.
+        if out.is_empty() { verbs.clear(); }
+        verbs
+    }
+
+    pub(in crate::instruments) fn refusal(&self, key: u64, action: A) -> Option<ActionResult> {
+        if self.0.borrow().get(&key).is_some_and(|verbs| verbs.contains(action)) { return None; }
+        Some(if matches!(action, A::PRESS | A::SELECT | A::TOGGLE) { ActionResult::Unsupported } else { ActionResult::Unhandled })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item { Control(Part), TimeBracket, TimeEnd(End), ValueBracket, ValueEnd(End), Holdoff }
 
@@ -248,8 +268,19 @@ impl Items<'_> {
         node
     }
 
-    fn lookup(&self, lookup: &Lookup, out: &mut Vec<(u64, Option<u64>, Node)>) {
-        self.each(|item| { let key = self.key(item); if lookup.wants(key) { lookup.push(key, self.node(item), out); } });
+    fn lookup(&self, lookup: &Lookup, out: &mut Vec<(u64, Option<u64>, Node)>, verbs: &mut HashMap<u64, A>) {
+        self.each(|item| {
+            let key = self.key(item);
+            if !lookup.wants(key) { return; }
+            let start = out.len();
+            lookup.push(key, self.node(item), out);
+            if let Some((_, _, node)) = out.get(start) {
+                let mut actions = node.actions;
+                // The owner explicitly refuses DISMISS on protected answers.
+                if matches!(item, Item::Control(Part::Answer(_))) { actions.insert(A::DISMISS); }
+                verbs.insert(key, actions);
+            }
+        });
     }
 }
 
@@ -588,7 +619,9 @@ impl SignalLane {
         self.area.redraw(cx);
     }
 
-    pub(in crate::instruments) fn lookup(&self, cx: &Cx, lookup: &Lookup, out: &mut Vec<(u64, Option<u64>, Node)>) { self.semantic_items(cx).lookup(lookup, out); }
+    pub(in crate::instruments) fn lookup(&self, cx: &Cx, lookup: &Lookup, out: &mut Vec<(u64, Option<u64>, Node)>, verbs: &mut HashMap<u64, A>) {
+        self.semantic_items(cx).lookup(lookup, out, verbs);
+    }
 
     pub(in crate::instruments) fn lookup_action(&mut self, cx: &mut Cx, key: u64, request: &a11y_tree::ActionRequest) -> ActionResult {
         let Some(item) = self.semantic_items(cx).find(key) else { return ActionResult::Unhandled };

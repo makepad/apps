@@ -660,6 +660,8 @@ pub struct BenchInstruments {
     #[rust]
     published_stack: Option<(u64, usize)>,
     #[rust]
+    lookup_actions: super::scope::PublishedLookupActions,
+    #[rust]
     heights: HashMap<String, f64>,
     #[rust]
     resizing: Option<String>,
@@ -2736,36 +2738,51 @@ impl Widget for BenchInstruments {
             SemanticLookup::Key(_) => None,
         };
         let Some(lookup) = super::semantics::Lookup::new(lookup, id_key) else { return };
+        let mut verbs = self.lookup_actions.begin(out);
         let ghosts = self.ghosts.iter().filter(|ghost| !self.stack.display.contains(&ghost.net)).map(|ghost| &ghost.net);
         for net in self.stack.display.iter().chain(ghosts) {
             if self.overlay_routes.contains_key(net) { continue; }
-            if let Some(lane) = self.cards.get(net).and_then(|entry| entry.widget.borrow::<SignalLane>()) { lane.lookup(cx, &lookup, out); }
+            if let Some(lane) = self.cards.get(net).and_then(|entry| entry.widget.borrow::<SignalLane>()) { lane.lookup(cx, &lookup, out, &mut verbs); }
         }
+        let start = out.len();
         for stub in &self.generator_order {
             if let Some(lane) = self.generators.get(stub).and_then(|widget| widget.borrow::<DriveLane>()) { lane.lookup(cx, &lookup, out); }
         }
+        for (key, _, node) in &out[start..] {
+            let mut actions = node.actions;
+            if node.role == a11y_tree::Role::Slider {
+                // Read-only drive knobs still own (and refuse) requests to edit them.
+                use a11y_tree::Actions as A;
+                actions.insert(A::SET_VALUE | A::INCREMENT | A::DECREMENT);
+            }
+            verbs.insert(*key, actions);
+        }
+        // Firmware records have no delegated action handler.
         if let Some(lane) = self.fw_lane_widget.as_ref().and_then(|widget| widget.borrow::<FwLane>()) { lane.lookup(cx, &lookup, out); }
+        let start = out.len();
         self.lookup_delays(cx, &lookup, out);
+        verbs.extend(out[start..].iter().map(|(key, _, node)| (*key, node.actions)));
         let key = LiveId::from_str("probe chip").0;
         if lookup.wants(key) {
             let mut node = a11y_tree::Node { role: a11y_tree::Role::Button, name: "probe".into(), actions: a11y_tree::Actions::FOCUS | a11y_tree::Actions::PRESS, ..Default::default() };
             super::semantics::bounds(&mut node, makepad_platform::a11y::snapshot_rect(&self.draw_probe.area(), cx));
+            let start = out.len();
             lookup.push(key, node, out);
+            if out.len() > start { verbs.insert(key, a11y_tree::Actions::SCROLL_INTO_VIEW); }
         }
     }
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions as A};
-        if !self.channel_parts_current() { return ActionResult::Unsupported; }
         let Some(key) = cx.a11y.action_part_key(request.node) else {
             return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
         };
+        if let Some(result) = self.lookup_actions.refusal(key, request.action) { return result; }
+        if !self.channel_parts_current() { return ActionResult::Unsupported; }
         if key == LiveId::from_str("probe chip").0 {
-            if request.action == A::SCROLL_INTO_VIEW {
-                self.scroll_bars.scroll_into_view_abs(cx, self.draw_probe.area().rect(cx)); self.redraw(cx); return ActionResult::Handled;
-            }
-            // The platform's ordinary focus/centre-press fallback follows the probe gesture.
-            return ActionResult::Unhandled;
+            self.scroll_bars.scroll_into_view_abs(cx, self.draw_probe.area().rect(cx));
+            self.redraw(cx);
+            return ActionResult::Handled;
         }
         for (net, entry) in &self.cards {
             if self.overlay_routes.contains_key(net) { continue; }
@@ -2784,7 +2801,10 @@ impl Widget for BenchInstruments {
                 return result;
             }
         }
-        self.delay_lookup_action(cx, key, request)
+        match self.delay_lookup_action(cx, key, request) {
+            ActionResult::Unhandled => ActionResult::Unsupported,
+            result => result,
+        }
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {

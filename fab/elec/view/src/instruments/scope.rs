@@ -34,6 +34,7 @@ use std::{collections::HashMap, ops::Range, rc::Rc, time::{Duration, Instant}};
 
 #[path = "scope_nodes.rs"]
 mod nodes;
+pub(super) use nodes::PublishedLookupActions;
 
 #[path = "scope_distributions.rs"]
 mod distributions;
@@ -1473,6 +1474,8 @@ pub struct SignalLane {
     settings: ScopeSettings,
     #[rust]
     published_channels: u64,
+    #[rust]
+    lookup_actions: PublishedLookupActions,
     #[rust]
     measurements: Vec<Measurement>,
     #[rust]
@@ -5088,16 +5091,23 @@ impl Widget for SignalLane {
             SemanticLookup::Terms(q) => q.id_term().filter(|id| cx.a11y.action_owner(*id).uid() == self.uid.0).and_then(|id| cx.a11y.action_part_key(id)),
             SemanticLookup::Key(_) => None,
         };
-        if let Some(lookup) = super::semantics::Lookup::new(lookup, id_key) { self.lookup(cx, &lookup, out); }
+        if let Some(lookup) = super::semantics::Lookup::new(lookup, id_key) {
+            let mut verbs = self.lookup_actions.begin(out);
+            self.lookup(cx, &lookup, out, &mut verbs);
+        }
     }
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
-        if self.published_channels != self.settings.channel_structure { return a11y_tree::ActionResult::Unsupported; }
         use a11y_tree::ActionResult;
         let Some(key) = cx.a11y.action_part_key(request.node) else {
             return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
         };
-        self.lookup_action(cx, key, request)
+        if let Some(result) = self.lookup_actions.refusal(key, request.action) { return result; }
+        if self.published_channels != self.settings.channel_structure { return ActionResult::Unsupported; }
+        match self.lookup_action(cx, key, request) {
+            ActionResult::Unhandled => ActionResult::Unsupported,
+            result => result,
+        }
     }
 
 }

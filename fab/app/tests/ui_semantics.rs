@@ -17,8 +17,6 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
-#[path = "common/view_menu.rs"]
-mod view_menu;
 #[path = "common/toolbar_search.rs"]
 mod toolbar_search;
 #[path = "common/render_mode.rs"]
@@ -194,6 +192,26 @@ object(block)
     app.locator(Selector::role(Role::TextField).name("Rename part")).wait_visible().fill("Renamed placement").press_key(KeyCode::ReturnKey);
     assert_eq!(app.locator(Selector::role(Role::TreeItem).name("Renamed placement")).wait_visible().snapshot().node.id, linked.id, "F2 on a part renames that placement");
 
+    // Modify is a grid while this placement is selected. The Back row takes the group's label.
+    let row = |name: &str| app.locator(Selector::role(Role::MenuItem).name(name));
+    app.locator(Selector::role(Role::Button).name("Modify")).wait_visible().press();
+    let join = row("Join").wait_visible().snapshot().node.id;
+    let cut = row("Cut away").snapshot().node.id;
+    row("Cut away").press();
+    let cut_box = row("Box").wait_visible().snapshot().node.id;
+    assert_missing_press(&app, join, "a root tile must not pick the tile at its index after a drill");
+    assert_eq!(row("Box").snapshot().node.id, cut_box, "a stale tile press must leave the drilled grid open");
+    row("Cut away").press();
+    assert_eq!(row("Cut away").wait_visible().snapshot().node.id, cut, "Back must restore the opening tile's identity");
+    assert_missing_press(&app, cut_box, "a tile from the drilled grid must not activate a root tile after Back");
+    assert_eq!(row("Join").snapshot().node.id, join, "Back must restore the sibling tile's identity");
+    app.press_key(KeyCode::Escape);
+
+    app.locator(Selector::role(Role::Button).name("Settings")).wait_visible().press();
+    let heading = |name: &str| app.locator(Selector::role(Role::Heading).name(name)).wait_visible().snapshot().node.id;
+    assert_ne!(heading("3D navigation"), heading("Modelling"), "two zero-id headings in one level must have distinct node ids");
+    app.press_key(KeyCode::Escape);
+
     // ---- the workspace switch, then the Slice render mode ----
     // The plate view's bar carries the plate's mode beside its render mode, once: the header
     // never doubles it (it once doubled the workspace tabs).
@@ -206,18 +224,7 @@ object(block)
     // Sliced brings the Slice panel forward beside the parts.
     app.locator(Selector::role(Role::Tab).name("Slice")).wait_visible();
     app.locator(Selector::widget_type("FabSlicePanel")).wait_visible();
-    // ---- View > Code hides and shows the code split ----
-    // the code is an area of its own: alone in it, its nub and no tab
-    let code_tab = |app: &TestApp| app.locator(Selector::id("code")).count() > 0;
-    let shown = code_tab(&app);
-    view_menu::pick(&app, "Code");
-    wait_poll(&app, || {
-        if code_tab(&app) == shown { Err(format!("the Code toggle did not change the code split (shown: {shown})")) } else { Ok(()) }
-    });
-    view_menu::pick(&app, "Code");
-    wait_poll(&app, || {
-        if code_tab(&app) != shown { Err("the Code toggle did not bring the code split back".to_string()) } else { Ok(()) }
-    });
+    fab_menu_layer_keys_name_the_row(&app);
     // ---- the caption's menus: a click on a title's last letter opens that title's menu ----
     for (title, row) in [("File", "Open…"), ("Edit", "Undo"), ("View", "Frame All"), ("Help", "Keymap Reference")] {
         let b = app.locator(Selector::role(Role::Button).name(title)).wait_visible().snapshot().node.bounds;
@@ -279,6 +286,37 @@ object(block)
     assert!((moved as i64 - expected).abs() <= 1, "the top layer is {moved}, expected about {expected} of {count}");
 }
 
+fn fab_menu_layer_keys_name_the_row(app: &TestApp) {
+    let view = || app.locator(Selector::role(Role::Button).name("View")).wait_visible().press();
+    let row = |name: &str| app.locator(Selector::role(Role::MenuItem).name(name));
+    view();
+    let root = app.locator(Selector::role(Role::Menu)).wait_visible().snapshot().node.id;
+    let root_rows = || app.widget_snapshot().windows.iter().flat_map(|(_, tree)| tree.children(root))
+        .map(|node| (node.name.clone(), node.id)).collect::<Vec<_>>();
+    row("Viewpoint").press();
+    let front = row("Front").wait_visible().snapshot().node.id;
+    let before = root_rows();
+    assert!(before.iter().any(|(name, _)| name == "Viewpoint"), "the root menu must publish its rows under their container");
+    row("Shading").press();
+    let mesh = row("Mesh").wait_visible().snapshot().node.id;
+    assert_eq!(root_rows(), before, "switching sibling flyouts must preserve every root row's node id");
+    assert_missing_press(app, front, "a saved Viewpoint row must not pick the Shading command at the same index");
+    assert_eq!(row("Mesh").snapshot().node.id, mesh, "a stale flyout press must leave Shading open");
+
+    // View > Code toggles an observable app state through both input paths.
+    let code_tab = || app.locator(Selector::id("code")).count() > 0;
+    let shown = code_tab();
+    let code = row("Code").snapshot().node.id;
+    semantic_action(app, code, "press");
+    wait_poll(app, || if code_tab() != shown { Ok(()) } else { Err("pressing Code must toggle the code split".into()) });
+    view();
+    let reopened = row("Code").wait_visible().snapshot().node.id;
+    assert_ne!(reopened, code, "the same command must get a fresh node id on reopen");
+    assert_missing_press(app, code, "a press saved before close and reopen must answer NoSuchNode");
+    row("Code").focus().click_at_center();
+    wait_poll(app, || if code_tab() == shown { Ok(()) } else { Err("a pointer click must make the same Code pick and restore the split".into()) });
+}
+
 /// Click the row (real pointer input) and time until it reads as selected.
 fn click_row(app: &TestApp, name: &str) -> Duration {
     let selected = Selector::role(Role::TreeItem).name(name).state("selected");
@@ -304,13 +342,22 @@ fn mouse(app: &TestApp, kind: &str, x: f64, y: f64) {
     assert!(!lines.iter().any(|l| l.contains("\"err\":")), "mouse {kind} at {x},{y}: {lines:?}");
 }
 
-/// Exercise the tree's expand/collapse and context-menu semantic actions directly.
+/// Send the saved wire id verbatim, including when its row has disappeared.
+fn assert_missing_press(app: &TestApp, node: NodeId, property: &str) {
+    let result = try_semantic_action(app, node, "press");
+    assert!(matches!(&result, Err(error) if error.contains("no such node")), "{property}: {result:?}");
+}
+
 fn semantic_action(app: &TestApp, node: NodeId, action: &str) {
+    try_semantic_action(app, node, action).unwrap_or_else(|error| panic!("{action}: {error}"));
+}
+
+fn try_semantic_action(app: &TestApp, node: NodeId, action: &str) -> Result<(), String> {
     let client = makepad_remote::Client::connect(&app.remote_endpoint()).expect("connect");
     let args = vec!["ui".into(), "act".into(), action.into(), format!("node={}", node.short()), "wait=1".into()];
     let mut lines = Vec::new();
-    makepad_remote::app::run(&client, &args, &mut |line| { lines.push(line.to_string()); true }).expect("semantic action");
-    assert!(!lines.iter().any(|l| l.contains("\"err\":")), "{action}: {lines:?}");
+    let refused = makepad_remote::app::run(&client, &args, &mut |line| { lines.push(line.to_string()); true }).expect("semantic action");
+    if refused { Err(lines.join("\n")) } else { Ok(()) }
 }
 
 /// The app main thread's CPU budget per wait; the runtime also detects idle hangs.

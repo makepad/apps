@@ -192,6 +192,14 @@ db12878e8b then moved the copy into this repository, beside Fab, and the sync re
 |---|---|---|---|
 | 0006 `face-copy-trim-bound-memo` | memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches` | performance: a shelled rounded box repeats 56 of its 172 face-copy bounds on identical inputs across its Booleans. The native A/B on one bench box: the shell 1,230 to 976 ms (-21%), the motor mount 1,686 to 1,673 ms, the housing build 241 to 238 ms, and a boolean with no repeats 241 to 244 ms (its keys' cost). Bodies, trims and meshes are unchanged bit for bit: the guard compares their digests with the memos off and on | yes: a sibling of `TrimBoundMemo` for a bound upstream already has |
 | 0007 `step-read-polls-cancel` | Adds `read_solids_until`, which polls the kernel cancellation token before each item and each shell face. | An import can release the worker while decoding a large solid. The guard is `step_read_stops_when_cancelled`. | yes, the existing readers keep their signatures and callers can opt into cancellation |
+| 0008 `fast-shortcuts` | Adds per-kernel Fast flags and shared hit counters. New kernels use Exact. | Cache clears preserve the mode and boolean cache kernels count hits for the same operation. | no, this opt-in mode trades proofs for speed |
+| 0009 `fast-line-solve-keeps-guesses` | S1 lets the line solver keep its guesses when Fast skips certification. | Line certification used 11.92% of Exact time on the motor mount. The leave-one-out saving is pending the F3 benchmark. | no, this opt-in mode trades proofs for speed |
+| 0010 `fast-trim-carry-unproved` | S2 lets the merge carry the trim when Fast skips the same-parameter deviation bound. | The bound used 31.89% of Exact time when thickening the whole closed loft. The leave-one-out saving is pending F3. | no, this opt-in mode trades proofs for speed |
+| 0011 `fast-seam-reach-unbounded` | S3 returns an unproved intersection reach. Callers use their unbounded reach and the summed tolerance band. | The reach calculation used 21.63% of Exact time on the boolean difference. The leave-one-out saving is pending F3. | no, this opt-in mode trades proofs for speed |
+
+The guard for 0008–0011 is `fast_gates_fire_and_exact_never_does`. S4, the sampled trim raise,
+depends on upstream's `Kernel::with_sampled_trim_raise` and needs no patch. When upstream removes
+that method, remove the model's call in the same sync.
 
 ## Rule table
 

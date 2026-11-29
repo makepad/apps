@@ -1,0 +1,136 @@
+Solidsync-Patch: 0008 fast-shortcuts
+Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Why: Carry per-kernel Fast modelling flags and share gate counts with boolean cache kernels. New kernels use Exact.
+Guard: fast_gates_fire_and_exact_never_does
+Upstreamable: no: this opt-in modelling mode trades proofs for speed.
+Files: src/boolean/merge/p4/kernel_adapter.rs base=70809dd4bbe610e913bb71784d1c06ccade2b817e3ed5b71f6faf0a711eee6b5 result=c9ea7bc80cd8cb095dd42c06f82803e770df99ace381ab7c53a5889a1c4b4115
+Files: src/kernel.rs base=088bf13d0ccaac116dc104b3572fc0e0d34b4094117151076a714dd70f02a534 result=688819be9a8fe69bffb2fcb28673441d3b1a9a237c37f10e6c4ad93a8fa47348
+Files: src/lib.rs base=d1cff771a5935e8a27d8dda929490e7781d3c5ca4bbf3b36547cee5174c7925c result=25f22beb71df3396bfc7a300ad873b48edc91cca1bf8b9a862590d2d9703ba08
+Files: src/makepad_fast.rs base=- result=dc1d13fa9f5f6c77530eb1406035bcfb1cbefaa88766bb431919f288da16283a
+---
+diff --git a/src/boolean/merge/p4/kernel_adapter.rs b/src/boolean/merge/p4/kernel_adapter.rs
+index d2ef538..d658614 100644
+--- a/src/boolean/merge/p4/kernel_adapter.rs
++++ b/src/boolean/merge/p4/kernel_adapter.rs
+@@ -63,6 +63,7 @@ fn cache_kernel(k: &Kernel, context: &Context) -> Kernel {
+         seed: k.seed,
+         caches: crate::kernel::Caches {
+             fit_gap_memo: std::sync::Arc::clone(&k.caches.fit_gap_memo),
++            fast: k.caches.fast.clone(),
+             prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+             ..crate::kernel::Caches::default()
+         },
+diff --git a/src/kernel.rs b/src/kernel.rs
+index 6c43446..689f3ee 100644
+--- a/src/kernel.rs
++++ b/src/kernel.rs
+@@ -140,6 +140,7 @@ pub struct Caches {
+     /// is not solved again. A [`RefCell`] so the check can fill it through the `&Kernel`
+     /// it takes (the kernel stays `Send`; it is not shared between threads).
+     pub(crate) curve_analysis: RefCell<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>,
++    pub(crate) fast: crate::makepad_fast::State,
+     /// Not upstream (#22467): exact-input memo of trim-image gap outcomes
+     /// (`query::curve_surface_gap::TrimBoundMemo`), keyed by the pair's data and bound
+     /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
+@@ -185,6 +186,7 @@ impl Default for Caches {
+     fn default() -> Self {
+         Self {
+             curve_analysis: RefCell::default(),
++            fast: crate::makepad_fast::State::default(),
+             trim_move_bounds: RefCell::default(),
+             trim_copy_bounds: RefCell::default(),
+             fit_gap_memo: Arc::default(),
+@@ -203,6 +205,7 @@ impl Caches {
+             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
+             hold_trim_raise: self.hold_trim_raise,
+             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
++            fast: self.fast.clone(),
+             ..Self::default()
+         };
+     }
+diff --git a/src/lib.rs b/src/lib.rs
+index 2881cc4..52f6104 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -42,6 +42,7 @@
+ pub mod error;
+ pub mod kernel;
+ pub mod limits;
++pub mod makepad_fast;
+ pub mod makepad_hooks;
+ pub mod math;
+ pub mod mesh_reconstruction;
+diff --git b/src/makepad_fast.rs b/src/makepad_fast.rs
+new file mode 100644
+index 0000000..c29a73b
+--- /dev/null
++++ b/src/makepad_fast.rs
+@@ -0,0 +1,68 @@
++//! Per-kernel shortcuts for Fast modelling. A new kernel uses Exact.
++
++use crate::kernel::Kernel;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Arc;
++
++/// Proofs the kernel may skip when modelling a part.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Shortcuts {
++    pub line_certification: bool,
++    pub trim_carry: bool,
++    pub seam_reach: bool,
++}
++
++impl Shortcuts {
++    pub const EXACT: Self = Self {
++        line_certification: false,
++        trim_carry: false,
++        seam_reach: false,
++    };
++    pub const FAST: Self = Self {
++        line_certification: true,
++        trim_carry: true,
++        seam_reach: true,
++    };
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(crate) enum Gate {
++    LineCertification = 0,
++    TrimCarry = 1,
++    SeamReach = 2,
++}
++
++/// The flags and how often each gate fired. Shared with the cache kernels of one operation.
++#[derive(Clone, Debug, Default)]
++pub(crate) struct State {
++    shortcuts: Shortcuts,
++    hits: Arc<[AtomicU64; 3]>,
++}
++
++pub(crate) fn skips(k: &Kernel, g: Gate) -> bool {
++    let state = &k.caches.fast;
++    let skip = match g {
++        Gate::LineCertification => state.shortcuts.line_certification,
++        Gate::TrimCarry => state.shortcuts.trim_carry,
++        Gate::SeamReach => state.shortcuts.seam_reach,
++    };
++    if skip {
++        state.hits[g as usize].fetch_add(1, Ordering::Relaxed);
++    }
++    skip
++}
++
++/// Sets the flags and starts a fresh set of counters.
++pub fn set_shortcuts(k: &mut Kernel, s: Shortcuts) {
++    k.caches.fast = State { shortcuts: s, ..State::default() };
++}
++
++/// Returns the flags for this kernel.
++pub fn shortcuts(k: &Kernel) -> Shortcuts {
++    k.caches.fast.shortcuts
++}
++
++/// Returns the counts in line certification, trim carry and seam reach order.
++pub fn hits(k: &Kernel) -> [u64; 3] {
++    std::array::from_fn(|i| k.caches.fast.hits[i].load(Ordering::Relaxed))
++}

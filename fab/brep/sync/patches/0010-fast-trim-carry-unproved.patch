@@ -1,0 +1,22 @@
+Solidsync-Patch: 0010 fast-trim-carry-unproved
+Refreshed-At: 88c4e8eb9e548034e1af2a76f120a5727f2ef5ee
+Why: When Fast skips the deviation bound, the merge carries the trim on its existing unproved path.
+Guard: fast_gates_fire_and_exact_never_does
+Upstreamable: no: this opt-in modelling mode trades proofs for speed.
+Files: src/topology/edgeuse/p3.rs base=39af11122150a47d7ac235ea9c6c2b80fdfee3b96d5501291177753fa101a4e2 result=8b6f2937fe48fb301bbd11cfd6e637bc514ae8497ae636e711f61e6841b2bb59
+---
+diff --git a/src/topology/edgeuse/p3.rs b/src/topology/edgeuse/p3.rs
+index 8d992d0..0668de0 100644
+--- a/src/topology/edgeuse/p3.rs
++++ b/src/topology/edgeuse/p3.rs
+@@ -3432,6 +3432,10 @@ pub(crate) fn trim_same_parameter_deviation_bound(
+     [enough, over]: [f64; 2],
+     budget: Option<usize>,
+ ) -> Result<Option<f64>> {
++    // (not upstream, makepad patch 0010) Fast modelling: nothing is proved here
++    if crate::makepad_fast::skips(k, crate::makepad_fast::Gate::TrimCarry) {
++        return Ok(None);
++    }
+     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
+         return Ok(None);
+     };

@@ -8,8 +8,8 @@ use super::{
     trigger_ui::{afterglow_at, afterglow_position},
 };
 use makepad_widgets_core::*;
-use fab_elec_bench::source::{Atten, Caps, ChannelCaps, ChannelInfo, ChanKind, Coupling, Depth, Mode, Modes, Over, Powers, Ranges, RateCaps, Resolved, Side, SourceInfo, State, Status, TriggerCaps, TriggerKind, TrigResolved};
-use std::sync::Arc;
+use fab_elec_bench::source::{Atten, Caps, ChannelCaps, ChannelInfo, ChanKind, Coupling, Depth, Mode, Modes, Over, Powers, Ranges, RateCaps, Resolved, Side, SourceId, SourceInfo, State, Status, TriggerCaps, TriggerKind, TrigResolved};
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SeeAs { #[default] Exact, BenchScope }
@@ -294,6 +294,10 @@ pub struct SourceBar {
     /// The sheet was drawn open on the last draw.
     #[rust] sheet_shown: bool,
     #[rust] sources: Vec<SourceChip>,
+    #[rust] detail_keys: Vec<u64>,
+    #[rust] published_sources: HashMap<SourceId, (String, Side, usize)>,
+    #[rust] descriptors_changed: bool,
+    #[rust] retire_sources: bool,
     #[rust] answers: Answers,
     #[rust] placed: Vec<Placed>,
     #[rust] layout_width: Option<f64>,
@@ -321,10 +325,38 @@ impl SourceBar {
     /// whether the host should redraw. Unchanged chips do no formatting or measuring per frame.
     pub fn set_sources(&mut self, sources: &[SourceChip]) -> bool {
         if self.sources == sources { return false; }
-        self.open_source = self.open_source.and_then(|i| self.sources.get(i)).and_then(|old| sources.iter().position(|s| s.info.id == old.info.id));
+        let descriptor = |chip: &SourceChip, other: &SourceChip| {
+            chip.info.id == other.info.id && chip.info.name == other.info.name && chip.info.side == other.info.side
+        };
+        if self.sources.len() != sources.len() || !self.sources.iter().zip(sources).all(|(a, b)| descriptor(a, b)) {
+            // Preserve an intervening removal even if the id comes back before the next draw.
+            self.retire_sources = self.source_parts_stale();
+            self.descriptors_changed = true;
+            self.detail_keys.clear();
+            self.detail_keys.extend(sources.iter().map(|chip| super::semantics::key("source details", "", chip.info.id.0) | (1 << 63)));
+            self.open_source = self.open_source.and_then(|i| self.sources.get(i)).and_then(|old| sources.iter().position(|chip| descriptor(old, chip)));
+        }
         self.sources.clear(); self.sources.extend_from_slice(sources);
         self.layout_width = None; self.sheet_dirty = true;
         true
+    }
+
+    fn source_parts_stale(&self) -> bool {
+        self.retire_sources || self.descriptors_changed && self.sources.iter().filter(|chip| {
+            self.published_sources.get(&chip.info.id).is_some_and(|(name, side, _)| *name == chip.info.name && *side == chip.info.side)
+        }).count() != self.published_sources.len()
+    }
+
+    fn publish_sources(&mut self, cx: &mut Cx) {
+        if !self.descriptors_changed { return; }
+        if self.source_parts_stale() {
+            cx.a11y.retire_parts(self.uid.0);
+            self.redraw(cx);
+        }
+        self.retire_sources = false;
+        self.descriptors_changed = false;
+        self.published_sources.clear();
+        self.published_sources.extend(self.sources.iter().enumerate().map(|(i, chip)| (chip.info.id, (chip.info.name.clone(), chip.info.side, i))));
     }
 
     pub fn set_answers(&mut self, cx: &mut Cx, mut answers: Answers) {
@@ -361,11 +393,11 @@ impl SourceBar {
         }
     }
 
-    fn open_sheet(&mut self, cx: &mut Cx, index: usize) {
+    fn open_sheet(&mut self, cx: &mut Cx, index: usize, anchor: Rect) {
         self.open_source = Some(index); self.sheet_dirty = true;
         self.update_sheet(cx);
         let widget = self.sheet_widget(cx);
-        widget.as_popover().open_at(cx, self.chip_rects[index]);
+        widget.as_popover().open_at(cx, anchor);
         self.area.redraw(cx);
     }
 
@@ -425,6 +457,7 @@ impl WidgetNode for SourceBar {
 
 impl Widget for SourceBar {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.publish_sources(cx);
         let theme = base_theme(cx);
         let dark = theme != BaseTheme::Light;
         let look = InstrumentLook::for_theme(dark);
@@ -564,7 +597,15 @@ impl Widget for SourceBar {
                     self.choose_see_as(cx, if e.abs.x < self.see_as_rect.pos.x + 54.0 { SeeAs::Exact } else { SeeAs::BenchScope });
                     return;
                 }
-                if let Some(i) = self.chip_rects.iter().position(|r| r.contains(e.abs)) { self.open_sheet(cx, i); return; }
+                if let Some((i, rect)) = self.chip_rects.iter().copied().enumerate().find(|(_, r)| r.contains(e.abs)) {
+                    if !self.source_parts_stale() {
+                        let current = if self.descriptors_changed {
+                            self.sources.iter().position(|chip| self.published_sources.get(&chip.info.id).is_some_and(|d| d.2 == i))
+                        } else { Some(i) };
+                        if let Some(current) = current { self.open_sheet(cx, current, rect); }
+                    }
+                    return;
+                }
                 let part = if self.afterglow.contains(e.abs) { Part::Afterglow } else if self.grade.contains(e.abs) { Part::Grade } else { return; };
                 if part == Part::Afterglow && e.tap_count == 2 { self.drag = None; cx.widget_action(self.uid, SourceBarAction::Clear); }
                 else { self.drag = Some((part, e.abs.x, self.fraction(part))); }
@@ -585,6 +626,7 @@ impl Widget for SourceBar {
     }
 
     fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        if self.source_parts_stale() { return; }
         if let Some(see_as) = self.see_as {
             let mut node = a11y_tree::Node { role: a11y_tree::Role::Button, name: "see as".into(), value: see_as.label().into(),
                 bounds: makepad_platform::a11y::semantic_rect(Rect { pos: self.see_as_rect.pos + self.area.rect(cx).pos - self.drawn_at, ..self.see_as_rect }),
@@ -594,7 +636,7 @@ impl Widget for SourceBar {
         }
         for (i, source) in self.sources.iter().enumerate() {
             if let Some(rect) = self.chip_rects.get(i) {
-                out.push((100 + i as u64, None, a11y_tree::Node { role: a11y_tree::Role::Button,
+                out.push((self.detail_keys[i], None, a11y_tree::Node { role: a11y_tree::Role::Button,
                     name: format!("{} source details", source.info.name), bounds: makepad_platform::a11y::semantic_rect(Rect { pos: rect.pos + self.area.rect(cx).pos - self.drawn_at, ..*rect }),
                     actions: a11y_tree::Actions::PRESS, ..Default::default() }));
             }
@@ -613,20 +655,77 @@ impl Widget for SourceBar {
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
-        if cx.a11y.action_part_key(request.node) == Some(3) {
+        if self.source_parts_stale() { return ActionResult::Unsupported; }
+        let Some(key) = cx.a11y.action_part_key(request.node) else {
+            return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
+        };
+        if key == 3 {
             let Some(see_as) = self.see_as else { return ActionResult::Unhandled };
             if request.action == Actions::FOCUS { cx.set_key_focus(self.area); self.area.redraw(cx); }
             else if request.action == Actions::PRESS { self.choose_see_as(cx, see_as.other()); }
             else { return ActionResult::Unhandled; }
             return ActionResult::Handled;
         }
-        if let Some(key) = cx.a11y.action_part_key(request.node).filter(|key| *key >= 100) {
-            let i = (key - 100) as usize;
-            if request.action == Actions::PRESS && i < self.chip_rects.len() { self.open_sheet(cx, i); return ActionResult::Handled; }
+        if key & (1 << 63) != 0 {
+            if request.action == Actions::PRESS {
+                if let Some(i) = self.detail_keys.iter().position(|&k| k == key) {
+                    let Some((_, _, drawn)) = self.published_sources.get(&self.sources[i].info.id) else { return ActionResult::Unsupported };
+                    let Some(&anchor) = self.chip_rects.get(*drawn) else { return ActionResult::Unsupported };
+                    self.open_sheet(cx, i, anchor);
+                    return ActionResult::Handled;
+                }
+            }
+            return ActionResult::Unsupported;
         }
-        let part = match cx.a11y.action_part_key(request.node) { Some(1) => Part::Afterglow, Some(2) => Part::Grade, _ => return ActionResult::Unhandled };
+        let part = match key { 1 => Part::Afterglow, 2 => Part::Grade, _ => return ActionResult::Unhandled };
         let delta = if request.action == Actions::INCREMENT { 0.02 } else if request.action == Actions::DECREMENT { -0.02 } else { return ActionResult::Unhandled };
         self.change(cx, part, self.fraction(part) + delta);
         ActionResult::Handled
     }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_details_open_the_same_source_until_its_descriptor_retires() {
+    use super::bench_setup::part_tests::{context, press, Parts};
+    use a11y_tree::ActionResult;
+    use fab_elec_bench::source::ClockKind;
+    let mut cx = context();
+    let widget = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.widgets.* SourceBar{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    let mut parts = Parts::new(&mut cx);
+    let chip = |id, name: &str| SourceChip {
+        info: SourceInfo { id: SourceId(id), name: name.into(), side: Side::Sim, clock: ClockKind::Simulated, serial: None },
+        caps: Arc::new(simulation_caps(vec![])), resolved: None, note: None, state: SourceState::Live, trigger_kind: TriggerKind::Edge,
+    };
+    let (a, b, c) = (chip(1, "A"), chip(2, "B"), chip(3, "C"));
+    let install = |chips: &[SourceChip]| { widget.borrow_mut::<SourceBar>().unwrap().set_sources(chips); };
+    let act = |cx: &mut Cx, id, expected| {
+        let mut bar = widget.borrow_mut::<SourceBar>().unwrap();
+        assert_eq!(bar.handle_action(cx, &press(id), &mut Scope::empty()), expected, "only a source with a current wire id can open its sheet");
+        bar.open_source.map(|i| bar.sources[i].info.name.clone())
+    };
+    install(&[a.clone(), b.clone()]);
+    parts.draw(&mut cx, &widget);
+    let first = parts.id("A source details");
+    let second = parts.id("B source details");
+    install(&[c.clone(), a.clone(), b.clone()]);
+    assert_eq!(act(&mut cx, second, ActionResult::Handled).as_deref(), Some("B"), "an addition before redraw must resolve B even past the old list length");
+    parts.draw(&mut cx, &widget);
+    assert_eq!(parts.id("B source details"), second, "reordering and adding a source must keep B's id");
+    assert_eq!(act(&mut cx, second, ActionResult::Handled).as_deref(), Some("B"), "the saved press must open B's detail sheet");
+    install(&[a.clone(), c.clone()]);
+    assert_eq!(act(&mut cx, second, ActionResult::Unsupported), None, "the removed source must not open another sheet before draw");
+    parts.draw(&mut cx, &widget);
+    assert_ne!(parts.id("A source details"), first, "a removal must retire even the surviving source's old id");
+    assert_eq!(act(&mut cx, second, ActionResult::Unsupported), None, "the removed source must stay dead after publication");
+    let saved = [parts.id("A source details"), parts.id("C source details")];
+    let mut replacement = c;
+    replacement.info.side = Side::Replay;
+    install(&[chip(1, "Replacement"), replacement]);
+    for id in saved { assert_eq!(act(&mut cx, id, ActionResult::Unsupported), None, "reusing the same ids must refuse every saved press immediately"); }
+    parts.draw(&mut cx, &widget);
+    for id in saved { assert!(cx.a11y.action_part_key(id).is_none(), "a descriptor change must retire all previous wire ids"); }
 }

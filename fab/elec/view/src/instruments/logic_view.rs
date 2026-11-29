@@ -394,7 +394,7 @@ enum Chip {
     Save,
     /// Opens the decoder menu: the buses the lanes' names offer, then a protocol to pick lanes for.
     Decode,
-    Offer(usize),
+    Offer(u64),
     Pick(u8),
     /// While picking a decoder's lanes: leave an optional role empty, or stop.
     Skip,
@@ -427,6 +427,21 @@ struct ScopeDecoder {
     id: u64,
     protocol: Protocol,
     nets: Vec<Option<String>>,
+}
+
+fn offer_key(protocol: Protocol, nets: &[Option<String>], counts: &mut HashMap<u64, usize>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    ("decoder offer", std::mem::discriminant(&protocol), nets).hash(&mut hash);
+    match protocol {
+        Protocol::Uart { baud } => baud.map(f64::to_bits).hash(&mut hash),
+        Protocol::Spi { bits, mode, msb_first } => (bits, mode, msb_first).hash(&mut hash),
+        Protocol::I2c => {}
+    }
+    let occurrence = counts.entry(hash.finish()).or_default();
+    occurrence.hash(&mut hash);
+    *occurrence += 1;
+    hash.finish()
 }
 
 /// A decoder whose lanes the person is clicking, role by role.
@@ -489,11 +504,21 @@ pub struct ScopeView {
 
 /// The electronics host still shows this snapshot while it loads the opening plate.
 #[derive(Default)]
-struct LeavingSnapshot(std::sync::Weak<crate::DesignSnapshot>);
+pub(super) struct LeavingSnapshot {
+    snapshot: std::sync::Weak<crate::DesignSnapshot>,
+    plate: u64,
+}
 
 impl LeavingSnapshot {
+    /// Equal bench names and document ids can recur on the next plate.
+    pub(super) fn bench_plate(cx: &Cx) -> Option<u64> {
+        let Some(old) = cx.get_global_ref::<Self>() else { return Some(0) };
+        let live = cx.get_global_ref::<ElecLive>()?;
+        (old.snapshot.as_ptr() != Arc::as_ptr(&live.snap)).then_some(old.plate)
+    }
+
     fn is_leaving(cx: &Cx, live: &ElecLive) -> bool {
-        cx.get_global_ref::<Self>().is_some_and(|old| old.0.as_ptr() == Arc::as_ptr(&live.snap))
+        cx.get_global_ref::<Self>().is_some_and(|old| old.snapshot.as_ptr() == Arc::as_ptr(&live.snap))
     }
 }
 
@@ -783,9 +808,6 @@ pub struct LogicScope {
     pointer: Option<DVec2>,
     #[rust]
     focused_lane: Option<String>,
-    /// The buses the decoder menu offers (by its `Offer` chips).
-    #[rust]
-    offers: Vec<(Protocol, Vec<Option<String>>)>,
     #[rust]
     picking: Option<Picking>,
     /// A row's pieces of the window, reused frame to frame.
@@ -880,7 +902,9 @@ impl LogicScope {
     /// Called once at a plate switch, before the electronics host starts its load.
     pub fn leaving_plate(cx: &mut Cx) {
         if let Some(snap) = cx.get_global_ref::<ElecLive>().map(|live| Arc::downgrade(&live.snap)) {
-            cx.global::<LeavingSnapshot>().0 = snap;
+            let old = cx.global::<LeavingSnapshot>();
+            old.snapshot = snap;
+            old.plate += 1;
         }
     }
 
@@ -1415,11 +1439,7 @@ impl LogicScope {
             // a refusal shows in the status too
             Chip::Save => drop(listen::save_recording(cx, listen::recording_path())),
             Chip::Decode => self.open_menu(Menu::Decode),
-            Chip::Offer(i) => {
-                if let Some((protocol, nets)) = self.offers.get(i).cloned() {
-                    self.add_decoder(cx, protocol, nets);
-                }
-            }
+            Chip::Offer(key) => { self.pick_offer(cx, key); }
             Chip::Pick(i) => {
                 self.picking = Protocol::ALL.get(usize::from(i)).map(|&protocol| Picking { protocol, nets: Vec::new() });
             }
@@ -1506,6 +1526,25 @@ impl LogicScope {
         out.extend(self.lanes.iter().filter(|lane| plays(lane, &uart, 0)).map(|lane| (uart, vec![Some(lane.net.clone())])));
         out.retain(|(protocol, nets)| !self.decoders.iter().any(|d| d.protocol.name() == protocol.name() && d.nets == *nets));
         out
+    }
+
+    fn keyed_offers(&self) -> impl Iterator<Item = (u64, Protocol, Vec<Option<String>>)> {
+        let mut counts = HashMap::new();
+        self.offers().into_iter().map(move |(protocol, nets)| {
+            let key = offer_key(protocol, &nets, &mut counts);
+            (key, protocol, nets)
+        })
+    }
+
+    fn pick_offer(&mut self, cx: &mut Cx, key: u64) -> bool {
+        if !matches!(self.menu, Some(Menu::Decode)) { return false; }
+        self.sync_lanes(cx);
+        let Some((_, protocol, nets)) = self.keyed_offers().find(|(offer, _, _)| *offer == key) else { return false };
+        self.menu = None;
+        self.placed.buttons.clear();
+        self.add_decoder(cx, protocol, nets);
+        self.redraw_soon(cx);
+        true
     }
 
     /// Resolves the decoders to the record's signals (their nets' lanes) and hands them and the
@@ -2092,7 +2131,7 @@ impl LogicScope {
     }
 
     fn activate(&mut self, cx: &mut Cx, control: Control) {
-        if !matches!(control, Control::Scope(Chip::Master | Chip::Save | Chip::Mode)) {
+        if !matches!(control, Control::Scope(Chip::Master | Chip::Save | Chip::Mode | Chip::Offer(_))) {
             if self.menu.take().is_some() { self.placed.buttons.clear(); }
         }
         match control {
@@ -2263,10 +2302,9 @@ impl LogicScope {
                 if !status.is_empty() { item(None, status.into(), false); }
             }
             Menu::Decode => {
-                self.offers = self.offers();
-                for (i, (protocol, nets)) in self.offers.iter().enumerate() {
+                for (key, protocol, nets) in self.keyed_offers() {
                     let names: Vec<_> = nets.iter().flatten().map(|net| self.lanes.iter().find(|l| &l.net == net).map_or(net.as_str(), |l| l.label.as_str())).collect();
-                    rows.push((Some(Control::Scope(Chip::Offer(i))), format!("{} {}", protocol.name(), names.join(" ")), false));
+                    rows.push((Some(Control::Scope(Chip::Offer(key))), format!("{} {}", protocol.name(), names.join(" ")), false));
                 }
                 for (i, protocol) in Protocol::ALL.iter().enumerate() {
                     rows.push((Some(Control::Scope(Chip::Pick(i as u8))), format!("{}…", protocol.name()), false));
@@ -3091,7 +3129,7 @@ impl LogicScope {
             Control::Decoder(id, _) => semantics::key("decoder", &b.label, id),
             Control::Scope(Chip::Master) => LiveId::from_str("scope master").0,
             Control::Scope(Chip::Mode) => LiveId::from_str("trigger mode").0,
-            Control::Scope(Chip::Offer(i)) => semantics::key("decoder offer", &b.label, i as u64),
+            Control::Scope(Chip::Offer(key)) => key,
             Control::Scope(_) => semantics::key("scope", &b.label, 0),
         }
     }
@@ -3368,8 +3406,14 @@ impl Widget for LogicScope {
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
-        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        let Some(button) = self.placed.buttons.iter().find(|b| self.button_key(b) == key) else { return ActionResult::Unhandled };
+        let Some(key) = cx.a11y.action_part_key(request.node) else {
+            return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
+        };
+        let button = self.placed.buttons.iter().find(|b| self.button_key(b) == key);
+        if matches!(self.menu, Some(Menu::Decode)) && button.is_none_or(|b| matches!(b.control, Control::Scope(Chip::Offer(_)))) {
+            return if request.action == Actions::PRESS && self.pick_offer(cx, key) { ActionResult::Handled } else { ActionResult::Unsupported };
+        }
+        let Some(button) = button else { return ActionResult::Unsupported };
         if !button.enabled { return ActionResult::Disabled }
         let control = button.control;
         let current = match control {
@@ -3416,4 +3460,46 @@ fn trace_name(path: &str) -> &str {
 
 fn logic_of(store: &TraceStore, k: usize) -> Option<&LogicTrace> {
     store.logic(SignalId(u32::try_from(k).ok()?))
+}
+
+#[cfg(test)]
+#[test]
+fn saved_decoder_offers_apply_their_ordered_bindings() {
+    use super::bench_setup::part_tests::{context, press, probes, show, Parts};
+    use a11y_tree::ActionResult;
+    let mut cx = context();
+    let widget = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.widgets.* LogicScope{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    let mut parts = Parts::new(&mut cx);
+    let install = |cx: &mut Cx, nets: &[&str]| show(cx, vec![probes("logic", nets)]);
+    let open = || widget.borrow_mut::<LogicScope>().unwrap().open_menu(Menu::Decode);
+    install(&mut cx, &["TX", "RX"]);
+    open();
+    parts.draw(&mut cx, &widget);
+    let uart = Protocol::Uart { baud: None };
+    let rx_name = format!("{} RX", uart.name());
+    let removed = parts.id(&format!("{} TX", uart.name()));
+    let saved = parts.id(&rx_name);
+    install(&mut cx, &["RX", "TX"]);
+    parts.draw(&mut cx, &widget);
+    assert_eq!(parts.id(&rx_name), saved, "an offer must keep its wire id when the bindings move in the menu");
+    let act = |cx: &mut Cx, id| widget.borrow_mut::<LogicScope>().unwrap().handle_action(cx, &press(id), &mut Scope::empty());
+    assert_eq!(act(&mut cx, saved), ActionResult::Handled, "the saved RX offer must still apply");
+    {
+        let scope = widget.borrow::<LogicScope>().unwrap();
+        assert!(matches!(scope.decoders.as_slice(), [d] if d.protocol == uart && d.nets == [Some("RX".into())]), "the emitted decoder configuration must bind RX");
+    }
+    open();
+    parts.draw(&mut cx, &widget);
+    install(&mut cx, &["RX"]);
+    assert_eq!(act(&mut cx, removed), ActionResult::Unsupported, "a removed offer must refuse even before redraw");
+    assert_eq!(widget.borrow::<LogicScope>().unwrap().decoders.len(), 1, "a stale offer must add no decoder");
+    let key = |nets: &[Option<&str>], counts: &mut HashMap<_, _>| offer_key(uart, &nets.iter().map(|s| s.map(str::to_owned)).collect::<Vec<_>>(), counts);
+    let first = |nets: &[Option<&str>]| key(nets, &mut HashMap::new());
+    assert_ne!(first(&[Some("ab"), Some("c")]), first(&[Some("a"), Some("bc")]), "binding boundaries must be part of the key");
+    assert_ne!(first(&[None]), first(&[Some("")]), "an unbound role must differ from a bound empty name");
+    let mut counts = HashMap::new();
+    assert_ne!(key(&[Some("RX")], &mut counts), key(&[Some("RX")], &mut counts), "duplicate offers have distinct occurrence keys");
 }

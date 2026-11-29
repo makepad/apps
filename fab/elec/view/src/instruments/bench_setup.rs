@@ -21,7 +21,7 @@ use super::{
     bench::{bench_time_per_div, new_card, remove_probe, BenchProbe},
     controls_panel::ControlsPanel,
     drive_lane::{DriveLane, GeneratorAction},
-    logic_view::ShowInScope,
+    logic_view::{LeavingSnapshot, ShowInScope},
     look::InstrumentLook,
     scope::ScopeSettings,
     semantics,
@@ -40,14 +40,15 @@ use fab_elec_bench::expect::{Bound, CheckState, Expect, Outcome, Probe, Verdict}
 use fab_elec_bench::judge::Judged;
 use fab_elec_bench::{audio::output_jacks, bench::SourceKind, BenchReport, SimCmd};
 use fab_elec_circuit::{Circuit, NetKind};
-use fab_elec_core::ids::NetRef;
-use fab_elec_design::{BenchOp, DesignOp, ProbeQuantity};
+use fab_elec_core::ids::{BoardId, DocId, NetRef};
+use fab_elec_design::{BenchOp, DesignOp, ProbeOf, ProbeQuantity};
 use fab_elec_lang::sys_sim::AudioLoad;
 use fab_elec_parts::PartKind;
 use makepad_widgets_core::{makepad_draw::text::layouter::LaidoutText, *};
 use makepad_widgets_pickers::combo_box::ComboBoxWidgetRefExt;
 use std::{
     collections::{HashMap, HashSet},
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash},
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -345,10 +346,48 @@ enum Choice {
 }
 
 /// What a value field edits: the supply on a net, or the source or load between two nets.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum Stim {
     Supply { net: String },
-    Source { a: String, b: String },
+    Source { a: String, b: String, occurrence: usize, ambiguous: bool },
+}
+
+impl Stim {
+    // The page can be awaiting layout when a pick arrives. Resolve against the
+    // current evaluated bench, including whether the source pair is still ambiguous.
+    fn index(&self, out: &BenchOut, circuit: &Circuit) -> Option<usize> {
+        let terminal = |name: &str| circuit.net(name).map(|n| NetRef { board: circuit.unit, net: n.id });
+        match self {
+            Self::Supply { net } => {
+                let net = terminal(net)?;
+                out.spec.supplies.iter().position(|s| s.net == net)
+            }
+            Self::Source { a, b, occurrence, ambiguous } => {
+                let (a, b) = (terminal(a)?, terminal(b)?);
+                let mut matches = out.spec.sources.iter().enumerate().filter(|(_, s)| s.a == a && s.b == b).map(|(i, _)| i).peekable();
+                let first = matches.next()?;
+                if *ambiguous != matches.peek().is_some() { return None; }
+                if *occurrence == 0 { Some(first) } else { matches.nth(*occurrence - 1) }
+            }
+        }
+    }
+
+    fn field_value(&self, out: &BenchOut, circuit: &Circuit, key: &str, unit: &str) -> Option<Option<f64>> {
+        let i = self.index(out, circuit)?;
+        match self {
+            Self::Supply { .. } => {
+                let supply = &out.spec.supplies[i];
+                match (key, unit) {
+                    ("v", "V") => Some(Some(supply.v)),
+                    ("limit", "A") => Some(supply.limit),
+                    ("ramp", "s") => supply.ramp.map(Some),
+                    _ => None,
+                }
+            }
+            Self::Source { .. } => source_fields(&out.spec.sources[i].kind).1.into_iter()
+                .find(|(_, _, u, k)| *u == unit && *k == Some(key)).map(|(_, v, _, _)| Some(v)),
+        }
+    }
 }
 
 /// An editable value on the page: what it belongs to, its option, its value and unit, and the
@@ -363,17 +402,17 @@ struct Field {
 }
 
 /// What a menu row does.
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 enum Pick {
-    Value(usize, f64),
-    Remove(usize),
+    // IEEE bits keep menu identity independent of formatting.
+    Value { stim: Stim, key: &'static str, unit: &'static str, bits: u64, what: String },
+    Remove(ProbeOf),
     AddProbe(String),
     AddSupply(String),
     /// A kind of source picked (its bench call): the nets come next.
     SourceKind(&'static str),
-    AddSource(&'static str, String),
-    /// Take a supply or a source off (an index in the page's things on the bench).
-    RemoveStim(usize),
+    AddSource(&'static str, String, String),
+    RemoveStim(Stim),
 }
 
 /// The kinds of source "+ Add" offers: their names, bench calls and first options (a start the
@@ -388,10 +427,22 @@ pub const SOURCE_KINDS: [(&str, &str, &[(&str, f64)]); 4] = [
 /// A supply's first voltage when "+ Add" puts one on (the voltage menu changes it).
 pub const SUPPLY_V: f64 = 5.0;
 
+fn bench_key(fields: impl Hash) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(fields)
+}
+
+#[derive(Clone)]
 struct MenuItem {
+    key: u64,
     text: String,
     pick: Pick,
     current: bool,
+}
+
+impl MenuItem {
+    fn new(opener: u64, text: String, pick: Pick, current: bool) -> Self {
+        Self { key: bench_key(("bench menu", opener, &pick)), text, pick, current }
+    }
 }
 
 /// An open menu: what it offers, the button it hangs from (relative to the page's area), its
@@ -593,7 +644,7 @@ impl Column {
 
     /// A card for a thing on the bench: its glyph, its name, its values as caption and value, and
     /// the chip of what it connects to (beside, or under the values when the column is narrow).
-    fn device(&mut self, cx: &mut Cx, p: &Paint, icon: f32, title: &str, fields: &[(&str, String, Option<usize>)], chip: Option<Chip>, more: Option<usize>) {
+    fn device(&mut self, cx: &mut Cx, p: &Paint, icon: f32, title: &str, fields: &[(&str, String, Option<usize>)], chip: Option<Chip>, more: (usize, &Stim)) {
         let top = self.height;
         let card = self.tiles.len();
         self.tile(Rect::default(), p.ink.card, p.ink.card, p.radius_lg);
@@ -603,11 +654,10 @@ impl Column {
         let body_end = self.width - CARD_X - if beside { chip_w + CARD_X } else { 0.0 };
         // the card's menu at its top right, the title cut short of it
         let more_w = p.width(cx, Font::Body, "⋯") + 12.0;
-        if let Some(index) = more {
-            let name = format!("More for {title}");
-            let key = semantics::key("bench card", &name, 0);
-            self.button(cx, p, "⋯", p.ink.dim, Face::Flat, (Choice::CardMore(index), key, name), dvec2(self.width - 4.0 - more_w, top + 4.0), more_w);
-        }
+        let (index, stim) = more;
+        let name = format!("More for {title}");
+        let key = bench_key(("bench card", stim));
+        self.button(cx, p, "⋯", p.ink.dim, Face::Flat, (Choice::CardMore(index), key, name), dvec2(self.width - 4.0 - more_w, top + 4.0), more_w);
         let title_end = body_end.min(self.width - 4.0 - more_w - 4.0);
         let mut y = top + CARD_Y;
         y += self.label(cx, p, Font::Body, title, dvec2(body_x, y), title_end - body_x, false, p.ink.text) + 4.0;
@@ -632,7 +682,7 @@ impl Column {
             self.line(cx, p, Font::Body, &value, dvec2(value_x, y + (ROW - body_h) * 0.5), p.ink.text);
             if let Some(index) = *edit {
                 let name = format!("{title} {caption}");
-                let key = semantics::key("bench field", &name, 0);
+                let key = bench_key(("bench field", stim, caption));
                 self.buttons.push(Button { rect: rect(value_x - 4.0, y, value_w + 8.0, ROW), choice: Choice::Field(index), key, name, face: Face::Flat });
             }
             x += w + 14.0;
@@ -1017,7 +1067,7 @@ struct SetupPage {
 }
 
 impl SetupPage {
-    fn new(cx: &mut Cx, p: &Paint, width: f64, dark: bool, bench: Option<(&BenchOut, Option<&Circuit>)>, (controls, loads, project): (Option<(usize, usize)>, &JackLoads, &str), expects: &ExpectShelf) -> Self {
+    fn new(cx: &mut Cx, p: &Paint, width: f64, dark: bool, bench: Option<(&BenchOut, Option<&Circuit>)>, (controls, loads, project, intro): (Option<(usize, usize)>, &JackLoads, &str, &str), expects: &ExpectShelf) -> Self {
         let inner = (width - 2.0 * PAD).max(1.0);
         let columns = (((inner + GAP) / (COLUMN_MIN + GAP)).floor() as usize).clamp(1, 3);
         let column = ((inner - (columns - 1) as f64 * GAP) / columns as f64).max(1.0);
@@ -1043,7 +1093,7 @@ impl SetupPage {
             page.intro.note_past(cx, p, &format!("{}: {reason}", out.name), NOTCH_INDENT);
             return page;
         }
-        page.intro.note_past(cx, p, INTRO, NOTCH_INDENT);
+        page.intro.note_past(cx, p, intro, NOTCH_INDENT);
         let net = |r: NetRef| {
             circuit
                 .filter(|c| c.unit == r.board)
@@ -1078,7 +1128,7 @@ impl SetupPage {
                 fields.push(("Ramp", supply_value(ramp, "s"), edit("ramp", Some(ramp), "s", "ramp")));
             }
             page.stims.push(stim.clone());
-            let more = Some(page.stims.len() - 1);
+            let more = (page.stims.len() - 1, &stim);
             page.left.device(cx, p, SUPPLY, &title, &fields, Some(Chip { text: format!("→ {to}"), ink: p.ink.chip_in }), more);
             chips.push(Chip { text: format!("{to} ← {title}"), ink: p.ink.chip_in });
         }
@@ -1086,10 +1136,17 @@ impl SetupPage {
             page.left.note(cx, p, "No supply on the bench");
         }
         page.left.shelf(cx, p, "SOURCES", "", Some(("+ Add", Choice::AddSource)));
+        let mut pairs = HashMap::new();
+        for source in &out.spec.sources {
+            let (_, count) = pairs.entry((source.a, source.b)).or_insert((0usize, 0usize));
+            *count += 1;
+        }
         for source in &out.spec.sources {
             let a = jack(source.a);
             let (title, values) = source_fields(&source.kind);
-            let stim = Stim::Source { a: net_name(source.a).to_owned(), b: net_name(source.b).to_owned() };
+            let (occurrence, count) = pairs.get_mut(&(source.a, source.b)).unwrap();
+            let stim = Stim::Source { a: net_name(source.a).to_owned(), b: net_name(source.b).to_owned(), occurrence: *occurrence, ambiguous: *count > 1 };
+            *occurrence += 1;
             let fields: Vec<_> = values
                 .into_iter()
                 .map(|(caption, value, unit, key)| {
@@ -1107,7 +1164,7 @@ impl SetupPage {
                 None => format!("→ {a}"),
             };
             page.stims.push(stim.clone());
-            let more = Some(page.stims.len() - 1);
+            let more = (page.stims.len() - 1, &stim);
             page.left.device(cx, p, SOURCE, title, &fields, Some(Chip { text: to, ink: p.ink.chip_in }), more);
             chips.push(Chip { text: format!("{a} ← {title}"), ink: p.ink.chip_in });
         }
@@ -1225,6 +1282,15 @@ pub struct BenchSetup {
     #[rust]
     row: Option<usize>,
     #[rust]
+    published_page: Option<(u64, DocId, BoardId, String)>,
+    #[rust]
+    retire_page: bool,
+    /// Only a new refusal of the edit this menu sent belongs in its existing page note.
+    #[rust]
+    last_pick: Option<(String, u64)>,
+    #[rust]
+    edit_note: Option<String>,
+    #[rust]
     drives: Vec<(String, WidgetRef)>,
     #[rust]
     page: Option<SetupPage>,
@@ -1290,8 +1356,37 @@ impl BenchSetup {
         (!matches!(out.state, UnitState::Failed(_))).then_some(out)
     }
 
+    fn page_matches(&self, cx: &Cx) -> bool {
+        match (&self.published_page, self.bench().zip(LeavingSnapshot::bench_plate(cx))) {
+            (Some((plate, doc, board, name)), Some((out, current))) =>
+                *plate == current && *doc == out.doc && *board == out.scope_id() && name == &out.name,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn publish_page(&mut self, cx: &mut Cx) {
+        if !std::mem::take(&mut self.retire_page) && self.page_matches(cx) { return; }
+        if self.published_page.is_some() {
+            self.menu = None;
+            self.last_pick = None;
+            self.edit_note = None;
+            cx.a11y.retire_parts(self.uid.0);
+            self.redraw(cx);
+        }
+        self.published_page = self.bench().zip(LeavingSnapshot::bench_plate(cx))
+            .map(|(out, plate)| (plate, out.doc, out.scope_id(), out.name.clone()));
+    }
+
     fn follow(&mut self, cx: &mut Cx) {
         let Some(live) = cx.get_global_ref::<ElecLive>() else { return };
+        let note = self.last_pick.as_ref().and_then(|(label, seen)| live.snap.last_refusal.as_deref()
+            .filter(|r| r.op == "bench" && r.seq > *seen && r.label == *label).map(|r| r.reason.as_str()));
+        let note_changed = self.edit_note.as_deref() != note;
+        if note_changed {
+            self.edit_note = note.map(str::to_owned);
+            self.page = None;
+        }
         // what the jacks drive: the project's picks, else the host's (a line input by default);
         // O(jacks) a signal, a copy only when they change
         let (rest, own) = match live.snap.docs.as_ref() {
@@ -1324,10 +1419,13 @@ impl BenchSetup {
             self.reached_seen = reached.unwrap_or(0.0);
         }
         if self.project != live.title {
+            self.retire_page |= self.published_page.is_some();
+            self.menu = None;
             self.project.clone_from(&live.title);
             self.page = None;
             self.area.redraw(cx);
         }
+        if note_changed { self.area.redraw(cx); }
         if let Some(loads) = loads {
             self.loads = loads;
             self.page = None;
@@ -1381,7 +1479,10 @@ impl BenchSetup {
         self.page = None;
         self.pressed = None;
         self.hovered = None;
-        self.menu = None;
+        if !self.page_matches(cx) {
+            self.retire_page |= self.published_page.is_some();
+            self.menu = None;
+        }
         cx.widget_tree_mark_dirty(self.uid);
         self.area.redraw(cx);
     }
@@ -1402,7 +1503,8 @@ impl BenchSetup {
 
     /// A button pressed: a choice made at once, or its menu opened under `anchor` (the button's
     /// rect from the area's corner).
-    fn press(&mut self, cx: &mut Cx, choice: Choice, anchor: Rect) {
+    fn press(&mut self, cx: &mut Cx, opener: u64, choice: Choice, anchor: Rect) {
+        if self.published_page.is_none() || !self.page_matches(cx) { return; }
         let Some(out) = self.bench() else { return };
         let items = match choice {
             Choice::Scope(i) => {
@@ -1415,37 +1517,33 @@ impl BenchSetup {
                 }
                 return;
             }
-            Choice::More(i) => vec![MenuItem { text: "Remove probe".into(), pick: Pick::Remove(i), current: false }],
+            Choice::More(i) => vec![MenuItem::new(opener, "Remove probe".into(), Pick::Remove(out.probes[i].of.clone()), false)],
             Choice::Field(i) => {
                 let Some(field) = self.page.as_ref().and_then(|page| page.fields.get(i)) else { return };
                 ladder(field)
                     .into_iter()
-                    .map(|v| MenuItem {
-                        text: supply_value(v, field.unit),
-                        pick: Pick::Value(i, v),
-                        current: field.value.is_some_and(|c| same_value(c, v)),
-                    })
+                    .map(|v| MenuItem::new(opener, supply_value(v, field.unit), Pick::Value {
+                        stim: field.stim.clone(), key: field.key, unit: field.unit, bits: v.to_bits(), what: field.what.clone(),
+                    },
+                        field.value.is_some_and(|c| same_value(c, v))))
                     .collect()
             }
             Choice::AddProbe => {
                 let probed: HashSet<&str> = out.probes.iter().filter(|p| p.of.quantity == ProbeQuantity::V && p.of.reference.is_none()).map(|p| p.of.target.as_str()).collect();
-                self.net_items(cx, |net| !probed.contains(net), |net| Pick::AddProbe(net.to_owned()))
+                self.net_items(cx, opener, |net| !probed.contains(net), |net| Pick::AddProbe(net.to_owned()))
             }
             Choice::AddSupply => {
                 let supplied: HashSet<String> = self.page.iter().flat_map(|page| &page.stims).filter_map(|stim| match stim {
                     Stim::Supply { net } => Some(net.clone()),
                     Stim::Source { .. } => None,
                 }).collect();
-                self.net_items(cx, |net| !supplied.contains(net), |net| Pick::AddSupply(net.to_owned()))
+                self.net_items(cx, opener, |net| !supplied.contains(net), |net| Pick::AddSupply(net.to_owned()))
             }
-            Choice::AddSource => SOURCE_KINDS.iter().map(|&(text, kind, _)| MenuItem { text: text.into(), pick: Pick::SourceKind(kind), current: false }).collect(),
+            Choice::AddSource => SOURCE_KINDS.iter().map(|&(text, kind, _)| MenuItem::new(opener, text.into(), Pick::SourceKind(kind), false)).collect(),
             Choice::CardMore(i) => {
-                let text = match self.page.as_ref().and_then(|page| page.stims.get(i)) {
-                    Some(Stim::Supply { .. }) => "Remove supply",
-                    Some(Stim::Source { .. }) => "Remove source",
-                    None => return,
-                };
-                vec![MenuItem { text: text.into(), pick: Pick::RemoveStim(i), current: false }]
+                let Some(stim) = self.page.as_ref().and_then(|page| page.stims.get(i)) else { return };
+                let text = match stim { Stim::Supply { .. } => "Remove supply", Stim::Source { .. } => "Remove source" };
+                vec![MenuItem::new(opener, text.into(), Pick::RemoveStim(stim.clone()), false)]
             }
         };
         if items.is_empty() {
@@ -1457,14 +1555,14 @@ impl BenchSetup {
     }
 
     /// The run board's nets other than ground that `keep` keeps, by name, as menu rows.
-    fn net_items(&self, cx: &Cx, keep: impl Fn(&str) -> bool, pick: impl Fn(&str) -> Pick) -> Vec<MenuItem> {
+    fn net_items(&self, cx: &Cx, opener: u64, keep: impl Fn(&str) -> bool, pick: impl Fn(&str) -> Pick) -> Vec<MenuItem> {
         let (Some(out), Some(live)) = (self.bench(), cx.get_global_ref::<ElecLive>()) else { return Vec::new() };
         let snap = live.snap.clone();
         let Some(circuit) = out.circuit(snap.live()) else { return Vec::new() };
         let mut nets: Vec<&str> = circuit.nets.iter().filter(|n| n.kind != NetKind::Ground).map(|n| n.name.as_str()).filter(|n| keep(n)).collect();
         nets.sort_unstable();
         nets.dedup();
-        nets.into_iter().map(|net| MenuItem { text: net.to_owned(), pick: pick(net), current: false }).collect()
+        nets.into_iter().map(|net| MenuItem::new(opener, net.to_owned(), pick(net), false)).collect()
     }
 
     /// The run board's ground net's name: a source's return.
@@ -1477,41 +1575,51 @@ impl BenchSetup {
     }
 
     /// A menu row picked: the menu closes and its edit goes out.
-    fn pick(&mut self, cx: &mut Cx, pick: Pick) {
+    fn pick(&mut self, cx: &mut Cx, item: MenuItem) -> a11y_tree::ActionResult {
+        use a11y_tree::ActionResult;
+        self.follow(cx);
+        let stale = || {
+            log!("Bench menu target is no longer available");
+            ActionResult::Unsupported
+        };
+        if self.retire_page || !self.page_matches(cx) || self.menu.is_none() { return stale(); }
+        let pick = item.pick;
         let anchor = self.menu.take().map(|menu| menu.anchor);
         self.area.redraw(cx);
         // a kind of source picked: the nets it can drive, in a menu at the same place
         if let Pick::SourceKind(kind) = pick {
-            let items = self.net_items(cx, |_| true, |net| Pick::AddSource(kind, net.to_owned()));
+            let Some(b) = self.ground(cx) else { return stale() };
+            let items = self.net_items(cx, item.key, |_| true, |net| Pick::AddSource(kind, net.to_owned(), b.clone()));
             if let (Some(anchor), false) = (anchor, items.is_empty()) {
                 self.menu = Some(Menu { anchor, items, scroll: 0.0, hovered: None, pressed: None, rect: Rect::default() });
             }
-            return;
+            return ActionResult::Handled;
         }
+        let circuit = cx.get_global_ref::<ElecLive>().and_then(|live| self.bench()?.circuit(live.snap.live()));
+        let has_net = |name: &str| circuit.and_then(|c| c.net(name)).is_some_and(|net| net.kind != NetKind::Ground);
         let ground = self.ground(cx);
-        let Some(out) = self.bench() else { return };
+        let Some(out) = self.bench() else { return stale() };
         let action = match pick {
-            Pick::Value(i, value) => {
-                let Some(field) = self.page.as_ref().and_then(|page| page.fields.get(i)) else { return };
-                if field.value.is_some_and(|c| same_value(c, value)) {
-                    return;
-                }
-                let key = field.key.to_owned();
-                let op = match &field.stim {
-                    Stim::Supply { net } => BenchOp::SetSupply { net: net.clone(), key, value },
-                    Stim::Source { a, b } => BenchOp::SetSource { a: a.clone(), b: b.clone(), key, value },
+            Pick::Value { stim, key, unit, bits, what } => {
+                let Some(current) = circuit.and_then(|c| stim.field_value(out, c, key, unit)) else { return stale() };
+                let value = f64::from_bits(bits);
+                if current.is_some_and(|v| same_value(v, value)) { return ActionResult::Handled; }
+                let key = key.to_owned();
+                let op = match stim {
+                    Stim::Supply { net } => BenchOp::SetSupply { net, key, value },
+                    Stim::Source { a, b, .. } => BenchOp::SetSource { a, b, key, value },
                 };
                 ViewAction::Ops {
                     place: vec![],
-                    label: format!("{} {}", field.what, supply_value(value, field.unit)),
+                    label: format!("{what} {}", supply_value(value, unit)),
                     ops: vec![DesignOp::Bench { bench: out.name.clone(), op }],
                 }
             }
-            Pick::Remove(i) => {
-                let Some(probe) = out.probes.get(i) else { return };
+            Pick::Remove(of) => {
+                let Some(probe) = out.probes.iter().find(|probe| probe.of == of) else { return stale() };
                 if probe.of.quantity == ProbeQuantity::V && probe.of.reference.is_none() {
                     remove_probe(cx, self.uid, Some((&out.name, &out.probes)), probe.of.target.clone());
-                    return;
+                    return ActionResult::Handled;
                 }
                 ViewAction::Ops {
                     place: vec![],
@@ -1520,17 +1628,19 @@ impl BenchSetup {
                 }
             }
             Pick::AddProbe(net) => {
-                let Some(action) = click_probe_op(&out.name, &out.probes, &net) else { return };
+                if !has_net(&net) { return stale(); }
+                let Some(action) = click_probe_op(&out.name, &out.probes, &net) else { return stale() };
                 action
             }
+            Pick::AddSupply(net) if !has_net(&net) || circuit.and_then(|c| (Stim::Supply { net: net.clone() }).index(out, c)).is_some() => return stale(),
             Pick::AddSupply(net) => ViewAction::Ops {
                 place: vec![],
                 label: format!("Add a supply on {net}"),
                 ops: vec![DesignOp::Bench { bench: out.name.clone(), op: BenchOp::AddSupply { net, v: SUPPLY_V } }],
             },
-            Pick::AddSource(kind, a) => {
-                let Some(b) = ground else { return };
-                let Some(&(name, _, opts)) = SOURCE_KINDS.iter().find(|(_, k, _)| *k == kind) else { return };
+            Pick::AddSource(kind, a, b) => {
+                if !has_net(&a) || ground.as_ref() != Some(&b) { return stale(); }
+                let Some(&(name, _, opts)) = SOURCE_KINDS.iter().find(|(_, k, _)| *k == kind) else { return stale() };
                 let opts = opts.iter().map(|&(key, value)| (key.to_owned(), value)).collect();
                 ViewAction::Ops {
                     place: vec![],
@@ -1538,17 +1648,22 @@ impl BenchSetup {
                     ops: vec![DesignOp::Bench { bench: out.name.clone(), op: BenchOp::AddSource { kind: kind.to_owned(), a, b, opts } }],
                 }
             }
-            Pick::RemoveStim(i) => {
-                let Some(stim) = self.page.as_ref().and_then(|page| page.stims.get(i)) else { return };
+            Pick::RemoveStim(stim) => {
+                if circuit.and_then(|c| stim.index(out, c)).is_none() { return stale(); }
                 let (op, label) = match stim {
                     Stim::Supply { net } => (BenchOp::RemoveSupply { net: net.clone() }, format!("Remove the {net} supply")),
-                    Stim::Source { a, b } => (BenchOp::RemoveSource { a: a.clone(), b: b.clone() }, format!("Remove the source on {a}")),
+                    Stim::Source { a, b, .. } => (BenchOp::RemoveSource { a: a.clone(), b: b.clone() }, format!("Remove the source on {a}")),
                 };
                 ViewAction::Ops { place: vec![], label, ops: vec![DesignOp::Bench { bench: out.name.clone(), op }] }
             }
-            Pick::SourceKind(_) => return,
+            Pick::SourceKind(_) => unreachable!(),
         };
+        if let ViewAction::Ops { label, .. } = &action {
+            let seen = cx.get_global_ref::<ElecLive>().and_then(|live| live.snap.last_refusal.as_ref()).map_or(0, |r| r.seq);
+            self.last_pick = Some((label.clone(), seen));
+        }
         cx.widget_action(self.uid, action);
+        ActionResult::Handled
     }
 
     /// Events while a menu is open: its rows take the pointer; a press anywhere else closes it.
@@ -1583,7 +1698,7 @@ impl BenchSetup {
             Hit::FingerUp(e) => {
                 let pressed = menu.pressed.take();
                 if let Some(row) = menu.row_at(e.abs - corner).filter(|&row| Some(row) == pressed) {
-                    let pick = menu.items[row].pick.clone();
+                    let pick = menu.items[row].clone();
                     self.pick(cx, pick);
                 }
             }
@@ -1742,6 +1857,7 @@ impl Widget for BenchSetup {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.follow(cx);
+        self.publish_page(cx);
         let has_bench = self.bench().is_some();
         cx.begin_turtle(walk, Layout::flow_overlay());
         let view = cx.turtle().rect();
@@ -1780,7 +1896,7 @@ impl Widget for BenchSetup {
             let snap = cx.get_global_ref::<ElecLive>().map(|live| live.snap.clone());
             let out = self.row.and_then(|i| self.followed.as_ref()?.get(i)).map(|v| &v.out);
             let bench = out.map(|out| (out, snap.as_ref().and_then(|s| out.circuit(s.live()))));
-            let page = SetupPage::new(cx, &paint, width, dark, bench, (controls, &self.loads, &self.project), &self.expects);
+            let page = SetupPage::new(cx, &paint, width, dark, bench, (controls, &self.loads, &self.project, self.edit_note.as_deref().unwrap_or(INTRO)), &self.expects);
             // a field a jack, kept by its reference across layouts, showing the jack's load
             let mut old = std::mem::take(&mut self.jack_fields);
             for (refdes, load, _) in &page.jacks {
@@ -1935,9 +2051,9 @@ impl Widget for BenchSetup {
             Hit::FingerUp(e) => {
                 let pressed = self.pressed.take();
                 if e.was_tap() && e.is_over {
-                    let hit = self.button_at(cx, e.abs).filter(|(b, _)| Some(b.key) == pressed).map(|(b, origin)| (b.choice, at(b.rect, origin)));
-                    if let Some((choice, anchor)) = hit {
-                        self.press(cx, choice, anchor);
+                    let hit = self.button_at(cx, e.abs).filter(|(b, _)| Some(b.key) == pressed).map(|(b, origin)| (b.key, b.choice, at(b.rect, origin)));
+                    if let Some((key, choice, anchor)) = hit {
+                        self.press(cx, key, choice, anchor);
                     }
                 }
             }
@@ -1951,6 +2067,7 @@ impl Widget for BenchSetup {
     }
 
     fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        if self.published_page.is_none() { return; }
         let corner = self.area.rect(cx).pos;
         let clip = self.area.clipped_rect(cx);
         for (b, offset) in self.buttons() {
@@ -1976,27 +2093,28 @@ impl Widget for BenchSetup {
                 node.states.set(a11y_tree::States::SELECTED, item.current);
                 let row = rect(menu.rect.pos.x, menu.rect.pos.y + MENU_PAD + i as f64 * MENU_ROW - menu.scroll, menu.rect.size.x, MENU_ROW);
                 semantics::bounds(&mut node, semantics::intersect(at(row, corner), clip));
-                out.push((semantics::key("bench menu", &item.text, i as u64), None, node));
+                out.push((item.key, None, node));
             }
         }
     }
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions as A};
-        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        let row = self.menu.as_ref().and_then(|menu| {
-            menu.items.iter().enumerate().find(|(i, item)| semantics::key("bench menu", &item.text, *i as u64) == key).map(|(_, item)| item.pick.clone())
-        });
+        let Some(key) = cx.a11y.action_part_key(request.node) else {
+            return if request.node == a11y_tree::NodeId::widget(self.uid.0) { ActionResult::Unhandled } else { ActionResult::Unsupported };
+        };
+        self.follow(cx);
+        if self.retire_page || self.published_page.is_none() || !self.page_matches(cx) { return ActionResult::Unsupported; }
+        let row = self.menu.as_ref().and_then(|menu| menu.items.iter().find(|item| item.key == key)).cloned();
         if let Some(pick) = row {
             if request.action != A::PRESS {
                 return ActionResult::Unsupported;
             }
-            self.pick(cx, pick);
-            return ActionResult::Handled;
+            return self.pick(cx, pick);
         }
-        let Some((choice, rect)) = self.buttons().find(|(b, _)| b.key == key).map(|(b, origin)| (b.choice, at(b.rect, origin))) else { return ActionResult::Unhandled };
+        let Some((choice, rect)) = self.buttons().find(|(b, _)| b.key == key).map(|(b, origin)| (b.choice, at(b.rect, origin))) else { return ActionResult::Unsupported };
         if request.action == A::PRESS {
-            self.press(cx, choice, rect);
+            self.press(cx, key, choice, rect);
         } else if request.action == A::SCROLL_INTO_VIEW {
             let top = rect.pos.y;
             let below = top + rect.size.y - self.area.rect(cx).size.y;
@@ -2188,5 +2306,186 @@ pub fn expect_bound(expect: &Expect) -> String {
         },
         Bound::TextEquals(text) => format!("= {text:?}"),
         Bound::TextContains(text) => format!("has {text:?}"),
+    }
+}
+
+#[cfg(test)]
+pub(super) mod part_tests {
+    use super::*;
+    use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions, Node, NodeId, Role};
+    use makepad_widgets_core::ui_checks::UiCheckTarget;
+
+    pub(in crate::instruments) fn context() -> Cx {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod_with(vm, Default::default(), &[makepad_widgets_pickers::pickers_mod]);
+            crate::live::script_mod(vm);
+            crate::trace::script_mod(vm);
+            crate::instruments::script_mod(vm);
+        });
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        cx
+    }
+
+    pub(in crate::instruments) struct Parts {
+        target: UiCheckTarget,
+        window: WidgetUid,
+        pub(in crate::instruments) tree: Tree,
+    }
+
+    impl Parts {
+        pub(in crate::instruments) fn new(cx: &mut Cx) -> Self {
+            Self { target: UiCheckTarget::new(cx), window: WidgetUid::new(), tree: Tree::default() }
+        }
+
+        pub(in crate::instruments) fn draw(&mut self, cx: &mut Cx, widget: &WidgetRef) {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(self.window.0, None);
+            cx.a11y.begin_window(WindowId(1, 1));
+            self.target.draw(cx, widget, dvec2(1150.0, 740.0));
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            cx.a11y.finish_frame(Area::Empty, |_| None, |_| None, |_| None, |_, bytes| {
+                self.tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap());
+            });
+        }
+
+        pub(in crate::instruments) fn id(&self, name: &str) -> NodeId {
+            let mut matching = self.tree.nodes.values().filter(|n| n.name == name);
+            let id = matching.next().unwrap_or_else(|| panic!("missing part {name}")).id;
+            assert!(matching.next().is_none(), "{name} should identify a single published node");
+            id
+        }
+    }
+
+    pub(in crate::instruments) fn press(node: NodeId) -> ActionRequest {
+        ActionRequest { req: 1, node, action: Actions::PRESS, arg: ActionArg::None }
+    }
+
+    pub(in crate::instruments) fn probes(page: &str, nets: &[&str]) -> BenchView {
+        BenchView {
+            out: BenchOut {
+                name: page.into(), doc: DocId(0), scope: fab_elec_lang::BenchScope::Design(BoardId(0)),
+                spec: Default::default(), expects: vec![], stop: None, live: false, panel: None, state: UnitState::Built,
+                probes: nets.iter().map(|net| fab_elec_lang::BenchProbe {
+                    of: ProbeOf::v(*net), label: (*net).into(), tip: Default::default(), at: None,
+                }).collect(),
+            },
+            edits: vec![], insert: fab_elec_lang::BenchEdit::Literal,
+        }
+    }
+
+    pub(in crate::instruments) fn show(cx: &mut Cx, pages: Vec<BenchView>) {
+        let mut snap = crate::snapshot::tests::snapshot(Arc::default());
+        snap.benches = Arc::new(pages);
+        if let Some(live) = cx.get_global_ref::<ElecLive>() {
+            let mut next = (*live.snap).clone();
+            next.benches = snap.benches;
+            cx.get_global::<ElecLive>().snap = Arc::new(next);
+        } else {
+            cx.set_global(ElecLive::new(Arc::new(snap)));
+        }
+    }
+
+    #[test]
+    fn bench_menu_press_follows_its_opener_target_and_page() {
+        let mut cx = context();
+        show(&mut cx, vec![probes("first", &["A", "B"])]);
+        let widget = cx.with_vm(|vm| {
+            let value = script_eval!(vm, { use mod.widgets.* BenchSetup{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut parts = Parts::new(&mut cx);
+        let act = |cx: &mut Cx, id, expected| cx.capture_actions(|cx| {
+            let result = widget.borrow_mut::<BenchSetup>().unwrap().handle_action(cx, &press(id), &mut Scope::empty());
+            assert_eq!(result, expected, "a menu press must resolve only its current target on its own page");
+        });
+        parts.draw(&mut cx, &widget);
+        let a = parts.id("More for A");
+        let b = parts.id("More for B");
+        act(&mut cx, a, ActionResult::Handled);
+        parts.draw(&mut cx, &widget);
+        let remove_a = parts.id("Remove probe");
+        act(&mut cx, b, ActionResult::Handled);
+        parts.draw(&mut cx, &widget);
+        let remove_b = parts.id("Remove probe");
+        assert_ne!(remove_a, remove_b, "same text at the same menu position under different openers needs distinct ids");
+        assert_eq!(b, parts.id("More for B"), "opening a menu must preserve the opener's wire id");
+
+        show(&mut cx, vec![probes("first", &["B", "A"])]);
+        parts.draw(&mut cx, &widget);
+        assert_eq!(parts.id("Remove probe"), remove_b, "reordering probes must keep B's open menu id");
+        let actions = act(&mut cx, remove_b, ActionResult::Handled);
+        assert!(actions.filter_widget_actions(widget.widget_uid()).any(|action| matches!(action.action.downcast_ref::<ViewAction>(),
+            Some(ViewAction::Ops { ops, .. }) if matches!(ops.as_slice(), [DesignOp::Bench { bench, op: BenchOp::RemoveProbe { of } }] if bench == "first" && *of == ProbeOf::v("B")))),
+            "the saved press must emit the edit for probe B on the first page");
+        act(&mut cx, b, ActionResult::Handled);
+        show(&mut cx, vec![probes("first", &["A"])]);
+        assert!(act(&mut cx, remove_b, ActionResult::Unsupported).is_empty(), "a target removed under an open menu must emit no edit");
+
+        parts.draw(&mut cx, &widget);
+        act(&mut cx, a, ActionResult::Handled);
+        parts.draw(&mut cx, &widget);
+        assert_eq!(parts.id("Remove probe"), remove_a, "the surviving target must keep its id when its menu reopens");
+        show(&mut cx, vec![probes("second", &["A"])]);
+        assert!(act(&mut cx, remove_a, ActionResult::Unsupported).is_empty(), "a page switch must refuse old ids before redraw");
+        parts.draw(&mut cx, &widget);
+        let second = parts.id("More for A");
+        assert_ne!(a, second, "switching pages must also retire the old canvas opener");
+        act(&mut cx, second, ActionResult::Handled);
+        parts.draw(&mut cx, &widget);
+        assert_ne!(remove_a, parts.id("Remove probe"), "identical targets on separate pages need different wire ids");
+        assert!(act(&mut cx, remove_a, ActionResult::Unsupported).is_empty(), "the retired row must never operate the new page");
+
+        let prior_plate = parts.id("Remove probe");
+        super::super::logic_view::LogicScope::leaving_plate(&mut cx);
+        assert!(act(&mut cx, prior_plate, ActionResult::Unsupported).is_empty(), "a departing plate must stop accepting its old menu immediately");
+        show(&mut cx, vec![probes("second", &["A"])]);
+        parts.draw(&mut cx, &widget);
+        assert_ne!(parts.id("More for A"), second, "a different plate can reuse the entire bench name and document id");
+
+        let mut docs = fab_elec_lang::Sources::new();
+        docs.add("pair.bench.splash", r#"let e = mod.elec
+bench("pair", {circuit: fn() {
+    let out = e.net({name: "OUT"})
+    let gnd = e.net({name: "GND" kind: @ground})
+}}, fn(b, c) {
+    b.vsrc(c.net("OUT"), c.net("GND"), {dc: 2V})
+    b.isrc(c.net("OUT"), c.net("GND"), {dc: 10mA})
+})"#).unwrap();
+        let evaluated = fab_elec_lang::evaluate(&docs, &Default::default()).expect("the two-source bench evaluates");
+        let pages = fab_elec_lang::bench_views(&evaluated, &docs);
+        show(&mut cx, pages.clone());
+        parts.draw(&mut cx, &widget);
+        let voltage = parts.id("More for DC voltage");
+        let current = parts.id("More for DC current");
+        act(&mut cx, voltage, ActionResult::Handled);
+        parts.draw(&mut cx, &widget);
+        let first_remove = parts.id("Remove source");
+        act(&mut cx, current, ActionResult::Handled);
+        parts.draw(&mut cx, &widget);
+        let second_remove = parts.id("Remove source");
+        assert_ne!(first_remove, second_remove, "occurrences on the same source pair must have different wire ids");
+        let actions = act(&mut cx, second_remove, ActionResult::Handled);
+        let (label, why) = actions.filter_widget_actions(widget.widget_uid()).find_map(|action| {
+            let ViewAction::Ops { label, ops, .. } = action.action.downcast_ref::<ViewAction>()? else { return None };
+            let why = fab_elec_lang::splice(&docs, &evaluated.map, &evaluated.design, ops).err()?;
+            Some((label.clone(), why.message))
+        }).expect("the actual pick must produce an edit the splicer refuses");
+        assert!(why.contains("ambiguous source pair"), "the shared pair must reach the existing ambiguity diagnostic");
+        let live = cx.get_global::<ElecLive>();
+        Arc::make_mut(&mut live.snap).last_refusal = Some(Arc::new(crate::snapshot::Refusal {
+            label, seq: 1, op: "bench", reason: why.clone(), text: why.clone(), sample: None, site: None,
+        }));
+        parts.draw(&mut cx, &widget);
+        assert_eq!(widget.borrow::<BenchSetup>().unwrap().edit_note.as_deref(), Some(why.as_str()), "the engine's refusal must reach the bench page note");
+
+        // When just one source remains, an old ambiguous row cannot remove it.
+        act(&mut cx, voltage, ActionResult::Handled);
+        let mut unique = pages;
+        unique[0].out.spec.sources.retain(|s| matches!(s.kind, SourceKind::Vdc(_)));
+        show(&mut cx, unique);
+        assert!(act(&mut cx, first_remove, ActionResult::Unsupported).is_empty(), "an ambiguous saved pick must never become a single-source edit");
     }
 }

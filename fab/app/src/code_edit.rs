@@ -89,7 +89,7 @@ pub fn rows(inst: &Instance) -> Vec<FeatureRow> {
             Some(head) if done.insert(head.to_string()) => {
                 let members: Vec<usize> = tops.iter().copied().filter(|j| call_of(*j) == Some(head)).collect();
                 let range = p.names.syntax.find_let(head).and_then(|loc| p.names.syntax.node(&loc)).map_or(0..0, |n| n.span.clone());
-                out.push(FeatureRow { id: head.to_string(), op: "call".into(), verb: "call".into(), line: (tree.line_of)(range.start), range, depth: 0, editable: true, group: true, ..Default::default() });
+                out.push(FeatureRow { id: head.to_string(), named: true, op: "call".into(), verb: "call".into(), line: (tree.line_of)(range.start), range, depth: 0, editable: true, group: true, ..Default::default() });
                 let at = out.len() - 1;
                 tree.list(&members, 1, &mut out);
                 out[at].children = out[at + 1..].iter().filter(|r| r.depth == 1).count();
@@ -362,7 +362,7 @@ impl Tree<'_> {
                 let off = group.iter().all(|j| p.solids[list[*j]].off);
                 let root = group.iter().any(|j| self.roots.contains(&list[*j]));
                 let object = part_id(&self.inst.name, &id);
-                out.push(FeatureRow { id, object, verb: op.clone(), op, line: (self.line_of)(range.start), range, depth, role: role(p, list[k]), detail: format!("×{n}"), children: n, editable: true, group: true, off, root, ..Default::default() });
+                out.push(FeatureRow { id, named: head.is_some(), object, verb: op.clone(), op, line: (self.line_of)(range.start), range, depth, role: role(p, list[k]), detail: format!("×{n}"), children: n, editable: true, group: true, off, root, ..Default::default() });
                 for j in group {
                     self.solid(list[j], depth + 1, false, out);
                 }
@@ -392,6 +392,7 @@ impl Tree<'_> {
         };
         out.push(FeatureRow {
             id: s.id.clone(),
+            named: s.named,
             op,
             verb: verb.into(),
             object: part_id(&self.inst.name, &s.id),
@@ -435,7 +436,7 @@ pub fn committed(state: &mut SourceState, text: Arc<String>, own: bool, compiled
             Some(inst) if inst.script.source() == text.as_str() => {
                 // (a test print's row has no code: it stays)
                 let tests: Vec<FeatureRow> = state.features.iter().filter(|row| row.detail == fab::ui::code::TEST_PRINT).cloned().collect();
-                state.features = rows(inst);
+                state.install_features(rows(inst));
                 state.features.extend(tests);
                 for row in state.features.iter().filter(|row| row.group) {
                     if state.seen.insert(row.id.clone()) && row.op == "call" {
@@ -447,7 +448,7 @@ pub fn committed(state: &mut SourceState, text: Arc<String>, own: bool, compiled
             Some(_) => {}
             // The script is no longer placed (an undo took it off): no rows of it stay.
             None => {
-                state.features.clear();
+                state.install_features(Vec::new());
                 state.instance.clear();
             }
         }

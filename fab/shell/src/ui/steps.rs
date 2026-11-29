@@ -10,6 +10,8 @@
 //! Every form is priced from the full words each draw, so widening restores them.
 
 use crate::api::*;
+use crate::ui::code::{generated_ids_hash, model_row_hash};
+use std::collections::HashMap;
 use makepad_widgets_core::tip::TipAction;
 use makepad_widgets_core::*;
 
@@ -22,6 +24,10 @@ pub struct StepChip {
     pub n: usize,
     /// The solid's script id (its let name).
     pub id: String,
+    /// The script binds this id by name.
+    pub named: bool,
+    /// Accessibility key, assigned in build order when installing the chips.
+    pub part_key: u64,
     /// The person's word for the builder (Round, Cut, ...).
     pub verb: String,
     /// The headline value in display units (`1 mm`).
@@ -46,6 +52,18 @@ pub struct StepChip {
     pub broken: Option<String>,
 }
 
+impl StepChip {
+    pub fn install_keys(part: Option<&str>, chips: &mut [Self]) -> u64 {
+        let mut counts = HashMap::new();
+        for chip in chips.iter_mut() {
+            let count = counts.entry(chip.id.as_str()).or_insert(0);
+            chip.part_key = (1 << 63) | model_row_hash(part.unwrap_or_default(), &chip.id, *count);
+            *count += 1;
+        }
+        generated_ids_hash(chips.iter().filter(|c| !c.named).map(|c| c.id.as_str()))
+    }
+}
+
 /// What the strip shows. The app fills it on each commit and selection change; chips are
 /// addressed by their index in `chips` (step number minus one).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -55,6 +73,7 @@ pub struct StepsState {
     /// The part's name as the person reads it.
     pub name: String,
     pub chips: Vec<StepChip>,
+    pub generated_hash: u64,
     /// The chip the person marked; none: at the end, the whole part.
     pub marker: Option<usize>,
     /// The marked step whose parameter rows are being edited.
@@ -67,6 +86,12 @@ pub struct StepsState {
     pub installed: Option<u64>,
     /// Why a marked step does not show in the view (it shows in Design's model view only).
     pub preview_off: Option<&'static str>,
+}
+
+impl StepsState {
+    fn identity(&self) -> (Option<&str>, u64) {
+        (self.part.as_deref(), self.generated_hash)
+    }
 }
 
 /// What the strip asks of the app.
@@ -359,6 +384,13 @@ pub struct FabStepsPanel {
 }
 
 impl FabStepsPanel {
+    fn publish_steps(&mut self, cx: &mut Cx, steps: &StepsState) {
+        if self.seen.identity() != steps.identity() {
+            cx.a11y.retire_parts(self.uid.0);
+        }
+        self.seen.clone_from(steps);
+    }
+
     fn icon(&mut self, verb: &str) -> &mut DrawSvg {
         match verb {
             "Box" => &mut self.draw_icon_cube,
@@ -441,7 +473,7 @@ impl Widget for FabStepsPanel {
                 node.states.set(a11y_tree::States::SELECTED, true);
             }
             makepad_platform::a11y::set_string(&mut node.name, &chip_name(chip, of));
-            out.push((n as u64 + 1, None, node));
+            out.push((chip.part_key, None, node));
         }
         if of > 0 {
             let mut node = a11y_tree::Node { role: a11y_tree::Role::Status, bounds: makepad_platform::a11y::semantic_rect(self.rect), ..Default::default() };
@@ -457,33 +489,39 @@ impl Widget for FabStepsPanel {
         }
     }
 
-    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
-        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        let len = self.seen.chips.len();
-        if request.action == Actions::CUSTOM && (1..=len as u64).contains(&key) {
-            let i = key as usize - 1;
-            let a11y_tree::ActionArg::Custom(name) = &request.arg else { return ActionResult::Unhandled };
-            let action = match name.as_str() {
-                "edit" => StepsAction::Edit(Some(i)),
-                "roll back" if i + 1 < len => StepsAction::RollBack(i),
-                _ => return ActionResult::Unhandled,
-            };
-            cx.set_key_focus(self.area);
-            cx.action(action);
-            return ActionResult::Handled;
-        }
-        if request.action != Actions::PRESS && request.action != Actions::SELECT {
-            return ActionResult::Unhandled;
-        }
-        let to = match key {
-            PREVIOUS_KEY => step(self.seen.marker, len, -1),
-            NEXT_KEY => step(self.seen.marker, len, 1),
-            k if (1..=len as u64).contains(&k) => target(k as usize - 1, len),
-            _ => return ActionResult::Unsupported,
+        // Other verbs (FOCUS) stay Unhandled, so the dispatcher's owner fallback keeps working.
+        if !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE | Actions::CUSTOM) { return ActionResult::Unhandled; }
+        let Some(state) = scope.data.get::<AppState>() else { return ActionResult::Unsupported };
+        let steps = &state.steps;
+        if self.seen.identity() != steps.identity() { return ActionResult::Unsupported; }
+        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unsupported };
+        let len = steps.chips.len();
+        let action = match key {
+            PREVIOUS_KEY | NEXT_KEY => {
+                if request.action != Actions::PRESS || self.form != Some(Tier::Stepper) || self.seen.chips.is_empty() || len == 0 {
+                    return ActionResult::Unsupported;
+                }
+                StepsAction::Show(step(steps.marker, len, if key == PREVIOUS_KEY { -1 } else { 1 }))
+            }
+            STATUS_KEY => return ActionResult::Unsupported,
+            _ => {
+                let Some(i) = steps.chips.iter().position(|chip| chip.part_key == key) else { return ActionResult::Unsupported };
+                match request.action {
+                    Actions::PRESS | Actions::SELECT => StepsAction::Show(target(i, len)),
+                    Actions::CUSTOM => match &request.arg {
+                        a11y_tree::ActionArg::Custom(name) if name == "edit" => StepsAction::Edit(Some(i)),
+                        a11y_tree::ActionArg::Custom(name) if name == "roll back" && i + 1 < len => StepsAction::RollBack(i),
+                        _ => return ActionResult::Unsupported,
+                    },
+                    _ => return ActionResult::Unsupported,
+                }
+            }
         };
         cx.set_key_focus(self.area);
-        self.show(cx, to);
+        cx.action(action);
+        self.area.redraw(cx);
         ActionResult::Handled
     }
 
@@ -595,12 +633,12 @@ impl Widget for FabStepsPanel {
         self.hits.clear();
         self.pencil = None;
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
-        let s = state.steps.clone();
+        let s = &state.steps;
         if (s.part != self.seen.part || s.chips != self.seen.chips) && (self.hover.take().is_some() | self.hover_badge.take().is_some()) {
             self.hover_gone = true;
             cx.new_next_frame();
         }
-        self.seen = s.clone();
+        self.publish_steps(cx, s);
         let (muted, ink) = (self.draw_note.color, self.draw_verb.color);
         let mid = rect.pos.y + ROW_H * 0.5;
         if s.part.is_none() || s.chips.is_empty() {
@@ -860,9 +898,128 @@ mod tests {
     }
 
     #[test]
+    fn saved_step_actions_follow_the_installed_part_and_chip() {
+        use crate::ui::shell::tests::PartTest;
+        use a11y_tree::{ActionArg, ActionRequest, ActionResult, Actions, NodeId};
+
+        let mut test = PartTest::new(|vm| {
+            crate::print::trays::script_mod(vm);
+            super::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStepsPanel{width: 120} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let install = |test: &PartTest, part: &str, mut chips: Vec<StepChip>| {
+            let generated_hash = StepChip::install_keys(Some(part), &mut chips);
+            test.state.borrow_mut().steps = StepsState { part: Some(part.into()), generated_hash, chips, ..Default::default() };
+        };
+        let chip_id = |test: &PartTest, chip: &StepChip| test.named(&chip_name(chip, test.state.borrow().steps.chips.len())).id;
+        let refused = |test: &mut PartTest, id, verb, expected| {
+            let (result, actions) = test.act(id, verb);
+            assert_eq!(result, expected, "saved step request {verb:?} on {id:?} has the expected disposition");
+            assert!(actions.is_empty(), "a refused request cannot show, edit or roll back a step");
+        };
+        let shows = |test: &mut PartTest, id, index| {
+            let (result, actions) = test.act(id, Actions::PRESS);
+            assert_eq!(result, ActionResult::Handled, "the requested chip or arrow answers PRESS");
+            assert!(matches!(actions.as_slice(), [action] if matches!(action.downcast_ref(), Some(StepsAction::Show(to)) if *to == index)),
+                "PRESS shows the requested current step {index:?}");
+        };
+        // These three positions used to publish the fixed controls' keys. Only their identities
+        // are relevant to the new keys, so the fixture needs just the three chips and an end.
+        let mut chips: Vec<_> = [999, 2000, 2001].map(|i| StepChip {
+            n: i + 1, id: format!("binding{i}"), named: true, verb: "Box".into(), ..Default::default()
+        }).into();
+        chips.push(StepChip { n: 4, id: "box@6".into(), verb: "Box".into(), ..Default::default() });
+        install(&test, "P", chips.clone());
+        test.draw();
+        for (i, chip) in chips[..3].iter().enumerate() {
+            let id = chip_id(&test, chip);
+            let key = test.cx.a11y.action_part_key(id).expect("published chip resolves");
+            assert!(key >> 63 == 1 && ![STATUS_KEY, PREVIOUS_KEY, NEXT_KEY].contains(&key), "chip {} is disjoint from every fixed control", chip.n);
+            shows(&mut test, id, Some(i));
+        }
+        let saved = chip_id(&test, &chips[0]);
+        let prev = test.named("Previous step").id;
+        let next = test.named("Next step").id;
+        let status = test.named("Showing all 4 steps").id;
+        assert!(test.tree.node(status).unwrap().actions.is_empty(), "status advertises no verb");
+        refused(&mut test, status, Actions::PRESS, ActionResult::Unsupported);
+        for id in [prev, next] { refused(&mut test, id, Actions::SELECT, ActionResult::Unsupported); }
+        shows(&mut test, prev, Some(2));
+        shows(&mut test, next, None);
+
+        chips.swap(0, 1);
+        install(&test, "P", chips.clone());
+        shows(&mut test, saved, Some(1));
+        for verb in ["edit", "roll back"] {
+            let request = ActionRequest { req: 1, node: saved, action: Actions::CUSTOM, arg: ActionArg::Custom(verb.into()) };
+            let mut result = ActionResult::Unhandled;
+            let actions = test.cx.capture_actions(|cx| {
+                result = test.root.borrow_mut::<FabStepsPanel>().unwrap().handle_action(cx, &request, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            assert_eq!(result, ActionResult::Handled, "{verb} resolves the saved id before redraw");
+            assert!(matches!(actions.as_slice(), [a] if match a.downcast_ref() {
+                Some(StepsAction::Edit(Some(1))) => verb == "edit",
+                Some(StepsAction::RollBack(1)) => verb == "roll back",
+                _ => false,
+            }), "{verb} uses the chip's current index");
+        }
+        test.draw();
+        assert_eq!(chip_id(&test, &chips[1]), saved, "a named reorder preserves the chip's wire id");
+        chips[1].value = Some("2 mm".into());
+        install(&test, "P", chips.clone());
+        test.draw();
+        assert_eq!(chip_id(&test, &chips[1]), saved, "a value-only change preserves the chip's wire id");
+
+        // The old arrow keys still resolve while the new tier or empty list awaits publication.
+        test.root.borrow_mut::<FabStepsPanel>().unwrap().form = Some(Tier::Words);
+        for id in [prev, next] { refused(&mut test, id, Actions::PRESS, ActionResult::Unsupported); }
+        test.root.borrow_mut::<FabStepsPanel>().unwrap().form = Some(Tier::Stepper);
+        let last = chips.pop().unwrap();
+        install(&test, "P", chips.clone());
+        test.draw();
+        let prev = test.named("Previous step").id;
+        let next = test.named("Next step").id;
+        let removed = chip_id(&test, &chips[0]);
+        install(&test, "P", Vec::new());
+        for id in [prev, next] { refused(&mut test, id, Actions::PRESS, ActionResult::Unsupported); }
+        refused(&mut test, removed, Actions::PRESS, ActionResult::Unsupported);
+
+        chips.push(last);
+        install(&test, "P", chips.clone());
+        test.draw();
+        let owner = NodeId::widget(test.root.widget_uid().0);
+        let old: Vec<_> = test.tree.children(owner).map(|n| n.id).collect();
+        let before_rebind = chip_id(&test, &chips[1]);
+        chips[3].id = "box@7".into();
+        install(&test, "P", chips.clone());
+        refused(&mut test, before_rebind, Actions::PRESS, ActionResult::Unsupported);
+        test.draw();
+        for id in old { refused(&mut test, id, Actions::PRESS, ActionResult::NoSuchNode); }
+        let from_p = chip_id(&test, &chips[1]);
+        install(&test, "Q", chips.clone());
+        refused(&mut test, from_p, Actions::PRESS, ActionResult::Unsupported);
+        test.draw();
+        refused(&mut test, from_p, Actions::PRESS, ActionResult::NoSuchNode);
+        chips[3].id = "box@8".into();
+        install(&test, "P", chips.clone());
+        test.draw();
+        assert_ne!(chip_id(&test, &chips[1]), from_p, "returning to P after a rebind while away publishes a fresh id");
+        refused(&mut test, from_p, Actions::PRESS, ActionResult::NoSuchNode);
+        chips.push(StepChip { n: 5, ..chips[3].clone() });
+        install(&test, "P", chips.clone());
+        test.draw();
+        let first = chip_id(&test, &chips[3]);
+        let second = chip_id(&test, &chips[4]);
+        assert_ne!(first, second, "two occurrences of one generated id have separate wire ids");
+        shows(&mut test, first, Some(3));
+        shows(&mut test, second, None);
+    }
+
+    #[test]
     fn a_chip_is_named_with_what_marks_it() {
         let chip = StepChip {
-            n: 3, id: "rounded".into(), verb: "Round".into(), value: Some("1 mm".into()), line: 31, badges: vec!["+gussets ×2".into()], folded: 2,
+            n: 3, id: "rounded".into(), named: true, part_key: 0, verb: "Round".into(), value: Some("1 mm".into()), line: 31, badges: vec!["+gussets ×2".into()], folded: 2,
             off: true, made_in: Some("leg".into()), shared_with: vec!["lid".into()], drift: Some("2 edges".into()), lost: Some("a face".into()), broken: Some("edge vanished".into()),
         };
         assert_eq!(

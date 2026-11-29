@@ -4429,9 +4429,11 @@ impl App {
         let name = part.as_ref().and_then(|p| self.state.plate.parts.iter().find(|x| x.object == *p)).map(|p| p.name.clone()).unwrap_or_default();
         let s = &self.state.source;
         let old = &self.state.steps;
-        let chips: Vec<StepChip> = steps.iter().enumerate().map(|(i, st)| StepChip {
+        let mut chips: Vec<StepChip> = steps.iter().enumerate().map(|(i, st)| StepChip {
             n: st.n,
             id: st.id.clone(),
+            named: st.named,
+            part_key: 0,
             verb: st.verb.to_string(),
             value: st.value.clone(),
             line: st.line,
@@ -4446,7 +4448,8 @@ impl App {
                 old.chips.get(i).filter(|c| c.id == st.id).and_then(|c| c.broken.clone())
             } else { None },
         }).collect();
-        let same = old.part == part && old.name == name && old.chips == chips;
+        let generated_hash = StepChip::install_keys(part.as_deref(), &mut chips);
+        let same = old.part == part && old.generated_hash == generated_hash && old.name == name && old.chips == chips;
         if same && !plate_changed {
             return;
         }
@@ -4461,7 +4464,7 @@ impl App {
             self.end_step_edit(cx);
         }
         self.step_view.steps = steps;
-        self.state.steps = StepsState { part, name, chips, editing, ..Default::default() };
+        self.state.steps = StepsState { part, name, chips, generated_hash, editing, ..Default::default() };
         self.mark_step(cx, marker);
         if let Some(i) = editing {
             self.edit_step(cx, i);
@@ -5131,7 +5134,7 @@ impl App {
             self.state.source.file = file.clone();
             self.state.source.instance = instance;
             self.state.source.text = Arc::new(self.scripts.get(&file).cloned().unwrap_or_default());
-            self.state.source.features = inst.map(code_edit::rows).unwrap_or_default();
+            self.state.source.install_features(inst.map(code_edit::rows).unwrap_or_default());
             self.drop_ghost();
             self.state.source.selected = None;
             fab::ui::test_prints::show_rows(&mut self.state);
@@ -5538,7 +5541,7 @@ impl App {
                 source.instance = inst.name.clone();
                 source.file = inst.script.file.clone();
                 source.text = Arc::new(self.scripts.get(&source.file).cloned().unwrap_or_default());
-                source.features = code_edit::rows(inst);
+                source.install_features(code_edit::rows(inst));
                 source.selected = None;
                 let tab = source.tabs.iter().find(|t| t.file == source.file);
                 source.problem = tab.and_then(|t| t.problem.clone());
@@ -5620,7 +5623,7 @@ impl App {
     /// program, never per frame.
     fn publish_trees(&mut self) {
         self.state.source.trees = self.program.as_ref().map_or_else(Default::default, |(p, _)| {
-            p.instances.iter().map(|i| (i.name.clone(), Arc::new(code_edit::rows(i)))).collect()
+            p.instances.iter().map(|i| (i.name.clone(), Arc::new(fab::ui::code::FeatureProjection::new(code_edit::rows(i))))).collect()
         });
     }
 

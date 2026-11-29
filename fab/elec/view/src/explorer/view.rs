@@ -2430,6 +2430,8 @@ impl ExplorerView {
                     actions.iter().rev().find_map(|action| match action.downcast_ref::<StripAction>()? {
                         StripAction::Rail(name) => self.rail(name).or_else(|| {
                             log!("Power rail: '{name}' is no longer a power or ground net of this sheet, nothing to place");
+                            let at = self.pane.pointer_world().unwrap_or(self.pane.cam.center);
+                            self.show_note(cx, "That rail is no longer on this sheet.".into(), at, true);
                             None
                         }),
                         StripAction::PowerFlag => power_flag_entry(cx)
@@ -4481,3 +4483,14 @@ pub(super) fn draw_text(cx: &mut Cx2d, draw: &mut DrawText, cam: &crate::canvas:
     draw.draw_abs(cx, anchor - dvec2(x, size.height as f64 * 0.5), &text.text);
 }
 
+#[cfg(test)]
+#[test]
+fn missing_rail_pick_shows_the_sheet_refusal() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut view = cx.with_vm(ExplorerView::script_new);
+    let actions = cx.capture_actions(|cx| cx.action(StripAction::Rail("removed".into())));
+    view.carry_event(&mut cx, &Event::Actions(actions));
+    assert!(matches!(&view.note, Some((text, true)) if text.text == "That rail is no longer on this sheet."),
+        "the refused flyout pick shows the reason on the sheet");
+    assert!(view.carry_armed.is_none(), "the stale pick cannot arm a rail for placement");
+}

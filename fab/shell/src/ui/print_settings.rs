@@ -6,7 +6,7 @@
 //! (`settings(...)` and `place(..., settings: ...)` in the project, `m.settings` in the part's
 //! script), so undo, saving and the AI see them like any other edit.
 
-use crate::api::{AppState, PartAction, PlatePart};
+use crate::api::{AppState, NoticeView, PartAction, PlatePart, ShellAction};
 use crate::params::{ParamAction, ParamValue, ParamView};
 use crate::print::PrintState;
 use crate::ui::parts::{active_part, selected_parts};
@@ -244,25 +244,39 @@ impl CopySettingsMenu {
         }, items)
     }
 
-    fn pick(&self, state: &AppState, source: Option<&PlatePart>, row: LiveId) -> Result<PartAction, String> {
-        if self.plate != state.plates.on_bed || self.demo != state.plates.on_demo
-            || source.map(|p| &p.object) != Some(&self.from)
-        {
-            return Err(format!("source '{}' is no longer selected on the original plate", self.from));
+    fn pick(&self, state: &AppState, source: Option<&PlatePart>, row: LiveId) -> Result<PartAction, (&'static str, String)> {
+        let plate_changed = self.plate != state.plates.on_bed || self.demo != state.plates.on_demo;
+        if plate_changed || source.map(|p| &p.object) != Some(&self.from) {
+            let notice = if plate_changed { "The plate changed since Copy settings opened." }
+                else if state.plate.parts.iter().any(|p| p.object == self.from) { "The selection changed since Copy settings opened." }
+                else { "That object is no longer on the plate." };
+            return Err((notice, format!("source '{}' is no longer selected on the original plate", self.from)));
         }
         let to = if row == COPY_TO_OTHERS {
             let others: Vec<_> = state.plate.parts.iter().filter(|p| p.object != self.from).map(|p| p.object.clone()).collect();
-            if others.is_empty() { return Err(format!("no other objects remain beside '{}'", self.from)); }
+            if others.is_empty() { return Err(("There are no other objects on the plate.", format!("no other objects remain beside '{}'", self.from))); }
             others
         } else {
             let target = usize::try_from(row.0).ok().and_then(|i| self.targets.get(i))
-                .ok_or_else(|| format!("unknown destination row {}", row.0))?;
+                .ok_or_else(|| ("That destination is no longer available.", format!("unknown destination row {}", row.0)))?;
             if !state.plate.parts.iter().any(|p| &p.object == target) {
-                return Err(format!("destination '{target}' is no longer on the plate"));
+                return Err(("That object is no longer on the plate.", format!("destination '{target}' is no longer on the plate")));
             }
             vec![target.clone()]
         };
         Ok(PartAction::CopyPrintSettings { from: self.from.clone(), to })
+    }
+
+    fn picked(cx: &mut Cx, menu: Option<&Self>, state: &AppState, source: Option<&PlatePart>, row: LiveId) {
+        let pick = menu.ok_or_else(|| ("The Copy settings menu has closed.", format!("no open menu for destination row {}", row.0)))
+            .and_then(|menu| menu.pick(state, source, row));
+        match pick {
+            Ok(action) => cx.action(action),
+            Err((notice, reason)) => {
+                log!("Copy settings: {reason}");
+                cx.action(ShellAction::Notice { view: NoticeView::Plate, text: notice.into() });
+            }
+        }
     }
 }
 
@@ -279,16 +293,33 @@ mod tests {
         let row = |label| rows.iter().find(|row| row.label == label).expect("named destination was offered").id;
         let expected = |to: &[&str]| PartAction::CopyPrintSettings { from: "A".into(), to: to.iter().map(|key| key.to_string()).collect() };
 
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut refused = |menu: Option<&CopySettingsMenu>, state: &AppState, source: Option<&PlatePart>, pick, message| {
+            let actions = cx.capture_actions(|cx| CopySettingsMenu::picked(cx, menu, state, source, pick));
+            assert!(matches!(actions.as_slice(), [a] if matches!(a.downcast_ref(),
+                Some(ShellAction::Notice { view: NoticeView::Plate, text }) if text == message)),
+                "the refused copy emits just the plate notice {message:?}");
+        };
         state.plate.parts.remove(1);
         state.plate.parts.push(part("D"));
         let source = state.plate.parts.first();
         assert_eq!(menu.pick(&state, source, row("Part C")), Ok(expected(&["C"])), "C's row follows C to its new position");
-        assert!(menu.pick(&state, source, row("Part B")).is_err_and(|why| why.contains("'B'")), "the refusal sent to the log names the removed B");
+        assert!(menu.pick(&state, source, row("Part B")).is_err_and(|(_, why)| why.contains("'B'")), "the refusal sent to the log names the removed B");
         assert_eq!(menu.pick(&state, source, row("Every other object")), Ok(expected(&["C", "D"])), "all others includes newly added D and excludes A");
         assert!(menu.pick(&state, state.plate.parts.get(1), row("Part C")).is_err(), "changing the selected source refuses the copy");
         assert!(menu.pick(&state, None, row("Every other object")).is_err(), "losing the source selection refuses even a bulk copy");
+        refused(Some(&menu), &state, source, row("Part B"), "That object is no longer on the plate.");
+        refused(Some(&menu), &state, None, COPY_TO_OTHERS, "The selection changed since Copy settings opened.");
+        refused(Some(&menu), &state, source, LiveId(22), "That destination is no longer available.");
+        refused(None, &state, source, row("Part C"), "The Copy settings menu has closed.");
         state.plates.on_bed = Some("another plate".into());
         assert!(menu.pick(&state, state.plate.parts.first(), row("Part C")).is_err(), "matching object names on another plate cannot receive the copy");
+        refused(Some(&menu), &state, state.plate.parts.first(), row("Part C"), "The plate changed since Copy settings opened.");
+        state.plates.on_bed = menu.plate.clone();
+        state.plate.parts.truncate(1);
+        refused(Some(&menu), &state, state.plate.parts.first(), COPY_TO_OTHERS, "There are no other objects on the plate.");
+        state.plate.parts.clear();
+        refused(Some(&menu), &state, None, COPY_TO_OTHERS, "That object is no longer on the plate.");
     }
 }
 
@@ -552,12 +583,7 @@ impl Widget for FabSlicerPanel {
             _ => None,
         };
         if let Some(row) = menu_picked(actions, COPY_MENU) {
-            let pick = self.copy_menu.take().ok_or_else(|| format!("no open menu for destination row {}", row.0))
-                .and_then(|menu| menu.pick(state, source, row));
-            match pick {
-                Ok(action) => cx.action(action),
-                Err(reason) => { log!("Copy settings: {reason}"); }
-            }
+            CopySettingsMenu::picked(cx, self.copy_menu.take().as_ref(), state, source, row);
         } else if self.copy_menu.is_some() && open_after(ui_actions(actions), COPY_MENU) == Some(false) {
             self.copy_menu = None;
         }

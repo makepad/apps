@@ -49,8 +49,8 @@
 //! there (`Unported(topology.vertex)`).
 
 use super::p1::{
-    compute_face_point_class, compute_face_point_class_in, missing_defect, src_zone_tol_3d_of,
-    MutableParams, PointParams, ReadOnlyParams, EDGE_NO_VERTEX, EVAL_1ST,
+    compute_face_point_class_in, compute_face_point_class_prepared, missing_defect,
+    src_zone_tol_3d_of, MutableParams, PointParams, ReadOnlyParams, EDGE_NO_VERTEX, EVAL_1ST,
 };
 use super::p3::{
     are_coincident_maybe, classify_crv_loc_by_index, connect_intervals, point_class_loc_by_index,
@@ -1599,7 +1599,22 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
         face: O,
         pc: &mut PointClassification<O>,
     ) -> Result<()> {
-        compute_face_point_class(point, src_zone_tol_3d, face, pc)
+        // DISPATCH GAP: an adapter without B-reps cannot resolve the face or the
+        // topology objects carried by the classification.
+        let unresolved = || SolidError::unported("SmFace::GetSurface", "topology.face_p2");
+        let (b, target) = self.g.topology_entity(face).ok_or_else(unresolved)?;
+        let EntityRef::Face(f) = target else {
+            return Err(wrong_target("handle does not name a face"));
+        };
+        let mut ids = pc.map_objects(&mut |o| {
+            self.g
+                .topology_entity(o)
+                .map(|(_, e)| e)
+                .ok_or_else(unresolved)
+        })?;
+        compute_face_point_class_prepared(self.k, b, f, point, src_zone_tol_3d, &mut ids)?;
+        *pc = ids.map_objects(&mut |e| self.g.topology_handle_in(b, e).ok_or_else(unresolved))?;
+        Ok(())
     }
     fn set_do_filleting_geometry(
         &mut self,
@@ -2552,3 +2567,4 @@ mod tests {
         assert!(a.homogenize(&k, &g, &mut b).is_ok());
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0015.

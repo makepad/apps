@@ -1,12 +1,13 @@
 //! Exact STEP geometry in file axes, with lengths and occurrence translations in millimetres.
 use crate::{guard, new_kernel, tessellate, Body, BrepError, CancelToken, Modelling, TessOptions};
 use makepad_csg_brep::geom::step_matrix::IDENTITY;
-use makepad_csg_brep_convert::brep::to_kernel_body;
+use makepad_csg_brep_convert::brep::{to_kernel_body, to_record, Unsupported};
 use makepad_csg_brep_ops::step_assembly::placed_bodies;
 pub use makepad_csg_brep_ops::step_assembly::PlacedBody as Placement;
 use makepad_csg_brep_record::step::product;
 use makepad_csg_brep_step::{p21, topology};
 pub use makepad_csg_brep_step::topology::Failure as StepItemFailure;
+use makepad_csg_brep_step::write::product::{bodies as write_bodies, ExportBody, Header};
 use makepad_csg_graph::{TriMesh, PRINT_CHORD};
 use makepad_csg_math::{dvec3, Mat4d};
 use std::collections::HashMap;
@@ -72,6 +73,50 @@ pub fn import_step(text: &str, cancel: &CancelToken) -> Result<StepImport, BrepE
     }
     cancel.check()?;
     Ok(out)
+}
+
+/// Write one STEP part on the model worker. Bodies are written in their current coordinates
+/// (millimetres), with no placements. Apply any occurrence placements before calling.
+pub fn export_step(mut bodies: Vec<(String, Body)>, file_name: &str, cancel: &CancelToken) -> Result<String, BrepError> {
+    cancel.check()?;
+    if !crate::engine::on_worker() {
+        return crate::engine::step_text(bodies, file_name, cancel);
+    }
+    write_step(&mut bodies, file_name, cancel)
+}
+
+pub(crate) fn write_step(bodies: &mut [(String, Body)], file_name: &str, cancel: &CancelToken) -> Result<String, BrepError> {
+    if bodies.is_empty() {
+        return Err(BrepError::Input("nothing to export".into()));
+    }
+    let mut kernel = new_kernel(Modelling::Exact);
+    let mut records = Vec::with_capacity(bodies.len());
+    for (name, body) in bodies {
+        cancel.check()?;
+        let (record, _) = to_record(&mut kernel, body).map_err(|error| match error {
+            Unsupported::Kernel(e) => match BrepError::from(e) {
+                BrepError::Kernel(reason) => BrepError::Kernel(format!("{name}: {reason}")),
+                BrepError::Internal(reason) => BrepError::Internal(format!("{name}: {reason}")),
+                other => other,
+            },
+            Unsupported::Invalid(reason) | Unsupported::NotYet(reason) => BrepError::Input(format!("{name}: {reason}")),
+        })?;
+        if record.faces.is_empty() {
+            return Err(BrepError::Input(format!("{name}: body has no faces to export")));
+        }
+        records.push((name.as_str(), record));
+    }
+    cancel.check()?;
+    let bodies = records.iter().map(|(name, record)| ExportBody {
+        name: (*name).into(), record, color: None, faces: Vec::new(), layer: String::new(),
+    }).collect();
+    let header = Header {
+        file_name: file_name.into(), preprocessor_version: "Makepad Fab".into(),
+        originating_system: "Makepad Fab".into(), ..Default::default()
+    };
+    let text = write_bodies(bodies, &header).map_err(|e| BrepError::Input(e.to_string()))?;
+    cancel.check()?;
+    Ok(text)
 }
 
 impl StepImport {

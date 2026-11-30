@@ -125,7 +125,7 @@ Use `--accept` only for a key the report requests.
 | `docs` | Architect | Check the newly enabled upstream test or changed watched item. Update prose or code and resume. |
 | `gate` | Lead | Read the failing guard, gate or warning. Fix it and resume. |
 | `handin` | Main | Inspect the green commit and resume to hand it in. |
-| `land` | Lead | Resolve the conflict or refusal and resume the hand-in. |
+| `land` | Lead | Resolve the conflict or refusal and resume the hand-in. Resume runs a same-pin round if the sync and a landing both changed a path or the bot carried the sync commit onto a new tip. |
 | `merge` | Lead | Resolve the marked file using the person's copy under `kept/` and resume. |
 | `internal` | Lead | Inspect the parse, journal or re-derive error. If the tool needs a fix, land it with a same-pin sync first. |
 

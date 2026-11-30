@@ -3143,6 +3143,7 @@ pub enum ChatProviderKind {
     ClaudeCli,
     CodexCli,
     GrokCli,
+    AgyCli,
 }
 
 impl ChatProviderKind {
@@ -3155,6 +3156,7 @@ impl ChatProviderKind {
             Self::ClaudeCli => "claude-cli",
             Self::CodexCli => "codex-cli",
             Self::GrokCli => "grok-cli",
+            Self::AgyCli => "agy-cli",
         }
     }
 
@@ -3167,6 +3169,7 @@ impl ChatProviderKind {
             "claude-cli" => Some(Self::ClaudeCli),
             "codex-cli" => Some(Self::CodexCli),
             "grok-cli" => Some(Self::GrokCli),
+            "agy-cli" => Some(Self::AgyCli),
             _ => None,
         }
     }
@@ -3181,6 +3184,7 @@ impl ChatProviderKind {
             Self::ClaudeCli => "Claude Code · CLI on server",
             Self::CodexCli => "Codex · CLI on server",
             Self::GrokCli => "Grok · CLI on server",
+            Self::AgyCli => "Antigravity (agy) · CLI on server",
         }
     }
 
@@ -4080,13 +4084,15 @@ mod tests {
                 br#"{"providers":[
                     {"kind":"fleet-qwen","state":"available","model":"qwen-scripted"},
                     {"kind":"openai","state":"unavailable","reason":"OPENAI_API_KEY is not set"},
-                    {"kind":"claude-cli","locality":"cloud","state":"available","model":"claude-code"}
+                    {"kind":"claude-cli","locality":"cloud","state":"available","model":"claude-code"},
+                    {"kind":"agy-cli","state":"available","model":"agy"}
                 ]}"#,
             )
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(providers.len(), 3);
+        assert_eq!(providers.len(), 4);
+        assert_eq!((providers[3].kind, providers[3].locality), (ChatProviderKind::AgyCli, ChatProviderLocality::Cloud));
         assert_eq!(providers[0].kind, ChatProviderKind::FleetQwen);
         // No locality on the row: the fleet is local, everything else cloud.
         assert_eq!(providers[0].locality, ChatProviderLocality::Local);

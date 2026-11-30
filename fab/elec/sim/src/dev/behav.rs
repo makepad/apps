@@ -94,6 +94,7 @@ pub struct BBank {
     /// evaluation.
     side_at: Vec<usize>,
     kept_sides: Vec<f64>,
+    factor_sides: Vec<f64>,
 }
 
 /// An instance's last evaluation, which Fast's bypass reuses: the expression's value `f`, the
@@ -130,7 +131,7 @@ impl BBank {
             kept_grad: Vec::new(),
             in_current: Vec::new(),
             side_at: Vec::new(),
-            kept_sides: Vec::new(),
+            kept_sides: Vec::new(), factor_sides: Vec::new(),
         }
     }
     fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
@@ -186,6 +187,8 @@ impl BBank {
                 }
                 self.kept_grad[at..at + k].copy_from_slice(&w.grad[..k]);
             }
+            let sides = sa..sa + tape.corners();
+            self.factor_sides[sides.clone()].copy_from_slice(&self.kept_sides[sides]);
             let s = &self.slots[self.slot_at[i]..];
             match b.kind {
                 BKind::V => {
@@ -400,6 +403,7 @@ impl Bank for BBank {
             self.state.extend(std::iter::repeat(0.0).take(tape.steps()));
             self.side_at.push(self.kept_sides.len());
             self.kept_sides.extend(std::iter::repeat(0.0).take(tape.corners()));
+            self.factor_sides.resize(self.kept_sides.len(), 0.0);
             let c = tape.corners().max(w.sides.len());
             w.sides.resize(c, 0.0);
             self.kept.push(Kept::default());
@@ -426,6 +430,38 @@ impl Bank for BBank {
     }
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
+    }
+    fn residual(&mut self, x: &[f64], cx: &EvalCx, _: f64, st: &mut Stamps, insts: &[u32]) -> Option<bool> {
+        let w = self.work.get_mut();
+        for &i in insts {
+            let i = i as usize;
+            let (b, tape, o) = (&self.inst[i], &self.tapes[i], self.br[i]);
+            let f = tape.value(x, env(cx), &mut w.scratch);
+            let n = tape.steps();
+            tape.branches(&w.scratch, &mut w.states[..n]);
+            tape.sides(&w.scratch, &mut w.sides[..tape.corners()]);
+            let at = self.state_at[i];
+            let side = self.side_at[i];
+            if !f.is_finite() || w.states[..n] != self.state[at..at+n]
+                || w.sides[..tape.corners()] != self.factor_sides[side..side+tape.corners()] { return None; }
+            let (vpn, ctl) = control(b, o, x);
+            match b.kind {
+                BKind::I => st.i2(b.p, b.n, f),
+                BKind::R if f != 0.0 => st.i2(b.p, b.n, vpn / f),
+                BKind::R => return None,
+                BKind::C => st.q2(b.p, b.n, f * vpn),
+                BKind::V | BKind::L => {
+                    st.i2(b.p, b.n, x[o as usize]);
+                    if b.kind == BKind::V {
+                        st.f[o as usize] += vpn - f;
+                    } else {
+                        st.f[o as usize] += vpn;
+                        st.q[o as usize] -= f * ctl;
+                    }
+                }
+            }
+        }
+        Some(false)
     }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
         self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));

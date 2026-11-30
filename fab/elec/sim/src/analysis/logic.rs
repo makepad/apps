@@ -35,6 +35,7 @@ use crate::circuit::{Cell, Gpio, PinMode, PinPull, SimCircuit, Source};
 use crate::dev::sw::SwModel;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// What the caller knows of the circuit's pads, by their GPIO devices' names.
 #[derive(Clone, Debug, Default)]
@@ -979,6 +980,36 @@ pub struct CellTaken {
     pub delay: f64,
 }
 
+// Keep the last lowering's calibrations. Each entry describes the isolated experiment,
+// including the output load and held voltages. A soft switch or a changed bias can
+// invalidate an otherwise identical RC. Exact keys preserve the transient guard at
+// its acceptance boundary. Concurrent lowering jobs share immutable snapshots.
+#[derive(PartialEq)]
+struct CalibrationInput {
+    cell: Cell,
+    switches: [crate::circuit::Switch; 2],
+    models: [crate::circuit::ModelCard; 2],
+    resistors: Vec<crate::circuit::Res>,
+    capacitors: Vec<crate::circuit::Cap>,
+    nodes: Vec<(crate::circuit::NodeInfo, usize, f64)>,
+    options: crate::circuit::Options,
+    temp: f64,
+}
+
+type Calibration = Result<(f64, f64, f64), String>;
+type Calibrations = HashMap<String, Arc<(CalibrationInput, Calibration)>>;
+type CellLowering = (SimCircuit, Vec<CellTaken>, Vec<(String, String)>);
+
+#[derive(Default)]
+struct CalibrationCache {
+    cells: Calibrations,
+    // A layout-only edit has the same electrical circuit, including the
+    // operating point. Never keep a host's compiler or worker pool alive.
+    last: Option<(SimCircuit, CellLowering)>,
+}
+
+static CALIBRATIONS: LazyLock<Mutex<Arc<CalibrationCache>>> = LazyLock::new(Default::default);
+
 /// The circuit with each threshold inverter whose input network qualifies run as a timing cell
 /// (`dev::cell`, A-L1 section 3), the cells it made, and the inverters it left analog with why.
 /// - A threshold inverter is a pair of voltage-controlled switches, `down` from an output to a
@@ -996,8 +1027,12 @@ pub struct CellTaken {
 /// - The guard: each cell is calibrated against its switch pair ([`calibrate`]); one that fails
 ///   stays analog with why.
 /// Cost: O(devices) a pair; with any pair, one operating point of the circuit and two to four short
-/// transients of each candidate alone.
+/// transients per new calibration. A repeated electrical circuit needs only comparison and cloning.
 pub fn with_cells(c: &SimCircuit) -> (SimCircuit, Vec<CellTaken>, Vec<(String, String)>) {
+    let previous = CALIBRATIONS.lock().unwrap().clone();
+    if let Some((input, result)) = &previous.last {
+        if input == c { return result.clone(); }
+    }
     let d = &c.devices;
     let rail: Vec<bool> = c.nodes.iter().enumerate().map(|(i, n)| i == 0 || n.supply).collect();
     let pad: HashSet<u32> = d.gpio.iter().map(|g| g.pad).collect();
@@ -1041,6 +1076,7 @@ pub fn with_cells(c: &SimCircuit) -> (SimCircuit, Vec<CellTaken>, Vec<(String, S
     d.for_each_node(|n| refs[n as usize] += 1);
     let mut circuit = c.clone();
     let (mut cells, mut analog, mut gone) = (Vec::new(), Vec::new(), HashSet::new());
+    let mut measured = Calibrations::new();
     for &(i, j) in &pairs {
         let (dn, up) = (&d.sw[i], &d.sw[j]);
         let input = dn.cp;
@@ -1099,7 +1135,28 @@ pub fn with_cells(c: &SimCircuit) -> (SimCircuit, Vec<CellTaken>, Vec<(String, S
             down: (dn.name.clone(), dn.model.clone()), up: (up.name.clone(), up.model.clone()),
             caps, res, parts, inner, v0: volts.get(&name).copied().unwrap_or(0.0), high: closed.get(&up.name).copied().unwrap_or(up.on), delay: 0.0,
         };
-        let (period, cell_period, delay) = match calibrate(c, &devices, &cell, input, &volts) {
+        let resistors: Vec<_> = d.r.iter().filter(|r| r.a == cell.out || r.b == cell.out || cell.parts.iter().any(|p| p.0 == r.name)).cloned().collect();
+        let capacitors: Vec<_> = d.c.iter().filter(|k| [k.a, k.b].iter().any(|&n| n == cell.out || n == input)).cloned().collect();
+        let mut nodes = vec![0, input, cell.vdd, cell.vss, cell.out];
+        nodes.extend(resistors.iter().flat_map(|r| [r.a, r.b]));
+        nodes.extend(capacitors.iter().flat_map(|k| [k.a, k.b]));
+        nodes.sort_unstable();
+        nodes.dedup();
+        let key = CalibrationInput {
+            cell: cell.clone(), switches: [dn.clone(), up.clone()],
+            models: [c.find_model(&dn.model).unwrap().clone(), c.find_model(&up.model).unwrap().clone()],
+            resistors, capacitors, nodes: nodes.into_iter().map(|n| {
+                let meta = &c.nodes[n as usize];
+                (meta.clone(), refs[n as usize], volts.get(&meta.name).copied().unwrap_or(0.0))
+            }).collect(), options: crate::circuit::Options { plan_jit: None, ..c.opts.clone() }, temp: c.temp_c,
+        };
+        let entry = match previous.cells.get(&cell.name) {
+            Some(entry) if entry.0 == key => entry.clone(),
+            _ => Arc::new((key, calibrate(c, &devices, &cell, input, &volts))),
+        };
+        let result = entry.1.clone();
+        measured.insert(cell.name.clone(), entry);
+        let (period, cell_period, delay) = match result {
             Ok(k) => k,
             Err(why) => {
                 analog.push(refuse(format!("its calibration: {why}")));
@@ -1111,7 +1168,14 @@ pub fn with_cells(c: &SimCircuit) -> (SimCircuit, Vec<CellTaken>, Vec<(String, S
         gone.extend(devices);
         circuit.devices.cell.push(cell);
     }
-    (circuit.subcircuit(|n| !gone.contains(n)), cells, analog)
+    let result = (circuit.subcircuit(|n| !gone.contains(n)), cells, analog);
+    if !measured.is_empty() {
+        let last = c.opts.plan_jit.is_none().then(|| (c.clone(), result.clone()));
+        let cache = Arc::new(CalibrationCache { cells: measured, last });
+        let old = std::mem::replace(&mut *CALIBRATIONS.lock().unwrap(), cache);
+        drop(old);
+    }
+    result
 }
 
 /// Where resistor `first`, on node `from`, leads: through each node only resistors touch (no rail,

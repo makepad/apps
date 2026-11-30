@@ -283,6 +283,20 @@ impl Bank for GpioBank {
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
     }
+    fn residual(&mut self, x: &[f64], cx: &EvalCx, _: f64, st: &mut Stamps, insts: &[u32]) -> Option<bool> {
+        for &i in insts {
+            let i = i as usize;
+            let pin = &self.inst[i];
+            let memo = self.runtime[i].memo?;
+            if memo.t != cx.t {
+                let (gh, gl) = self.conductances(i, cx.t, cx.tran);
+                if gh != memo.gh || gl + 1.0 / pin.params.r_leak != memo.gl { return None; }
+            }
+            st.i2(pin.pad, pin.vdd, memo.gh * (x[pin.pad as usize] - x[pin.vdd as usize]));
+            st.i2(pin.pad, pin.vss, memo.gl * (x[pin.pad as usize] - x[pin.vss as usize]));
+        }
+        Some(true)
+    }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
         self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));
     }

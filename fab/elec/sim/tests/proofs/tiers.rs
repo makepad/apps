@@ -302,3 +302,30 @@ fn tiered_transient_matches_whole_loads() {
         }
     }
 }
+
+#[test]
+fn a_smooth_rc_reuses_the_lu_and_refactors_after_an_edit() {
+    let mut c = SimCircuit::new();
+    c.opts.profile = true;
+    c.v("drive", "in", "0", Source::wave(Wave::Sin { vo: 1.0, va: 0.5, freq: 1e3, td: 0.0, theta: 0.0, phase: 0.0 }));
+    c.r("feed", "in", "out", 1e3);
+    c.c("cap", "out", "0", 1e-8);
+    let mut reference = c.clone();
+    reference.opts.tiers = false;
+    for res in [0.0, 1e-6] {
+        let edit = Some((64e-6, "feed", 2e3));
+        let (s, points) = run(&c, res, 128e-6, edit, false);
+        let (_, expected) = run(&reference, res, 128e-6, edit, false);
+        let profile = s.profile.as_ref().unwrap();
+        assert!(profile.chord_updates > 0 && profile.refactors < s.stats.iterations - 1,
+            "res {res}: a smooth step reuses its LU, {} chord updates", profile.chord_updates);
+        let out = s.unknown("out").unwrap() as usize;
+        for (t, x) in points {
+            let k = expected.partition_point(|p| p.0 < t).min(expected.len() - 1);
+            let (t1, hi) = &expected[k];
+            let (t0, lo) = &expected[k.saturating_sub(1)];
+            let v = if t1 == t0 { hi[out] } else { lo[out] + (t - t0) / (t1 - t0) * (hi[out] - lo[out]) };
+            assert!((x[out] - v).abs() < 1e-5, "res {res} at {t}: {} V against {v} V", x[out]);
+        }
+    }
+}

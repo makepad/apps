@@ -272,6 +272,23 @@ impl Bank for RegBank {
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
     }
+    fn residual(&mut self, x: &[f64], cx: &EvalCx, _: f64, st: &mut Stamps, insts: &[u32]) -> Option<bool> {
+        let mut unchanged = true;
+        for &i in insts {
+            let i = i as usize;
+            let r = &self.inst[i];
+            let vg = x[r.gnd as usize];
+            let bias = [x[r.vin as usize] - vg, x[r.vout as usize] - vg, x[r.en as usize] - vg];
+            unchanged &= self.last[i].bias == bias;
+            if knee_step(&self.model[i], self.last[i].bias, bias).is_some() { return None; }
+            let mut currents = [0.0; 4];
+            self.terminal_currents(i, x, &[], cx, &mut currents);
+            for (node, value) in [r.vin, r.gnd, r.vout, r.en].into_iter().zip(currents) {
+                st.f[node as usize] += value;
+            }
+        }
+        Some(unchanged)
+    }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
         self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));
     }

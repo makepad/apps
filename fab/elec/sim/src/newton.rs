@@ -223,6 +223,8 @@ pub struct Profile {
     pub profile_overhead_ns: u64,
     pub factors: u64,
     pub refactors: u64,
+    /// Newton updates made with a retained numeric factor and freshly evaluated residual.
+    pub chord_updates: u64,
     /// Refactors whose matrix was bit for bit the one factored before it.
     pub same_matrix: u64,
     /// Refactor columns skipped (their inputs unchanged) and recomputed, so far (`Lu::column_counts`).
@@ -265,6 +267,19 @@ impl Stats {
 
 fn ns(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The numeric factor's integration coefficient and step length. Reuse may cross
+/// an accepted step boundary only after a measured contraction.
+#[derive(Clone, Copy, Default)]
+struct Chord {
+    h: f64,
+    time: f64,
+    end: f64,
+    last_h: f64,
+    commits: u64,
+    uses: u8,
+    contracting: bool,
 }
 
 #[derive(Clone)]
@@ -324,6 +339,7 @@ pub struct Solver {
     /// (`Bank::param`), in `edits`' order: None where the bank does not say, or for a part another
     /// device absorbed. An edit back to it is no edit to what the circuit is (`states::key`).
     pub edits_own: Vec<Option<f64>>,
+    chord: Chord,
     fresh: bool,
     // Reused Brent checkpoint and comparison scratch, first touched after eight iterations.
     cycle_x: Vec<f64>,
@@ -425,6 +441,7 @@ impl Solver {
             profile: ckt.opts.profile.then(Box::default),
             ics,
             nodesets,
+            chord: Chord::default(),
             fresh: true,
             cycle_x: Vec::new(),
             cycle_history: Vec::new(),
@@ -505,6 +522,7 @@ impl Solver {
     /// A value of instance `i` of bank `b` may have changed: a plan that folded it, or that would
     /// fold it now, is dropped, and the next transient load builds it again from the new values.
     fn edited(&mut self, b: usize, i: usize) {
+        self.chord.contracting = false;
         let folded = self.tiers.as_ref().is_some_and(|plan| plan.iterate[b].binary_search(&(i as u32)).is_err());
         if folded || self.banks[b].tier(i).folded() {
             self.tiers = None;
@@ -556,6 +574,7 @@ impl Solver {
     /// transient (`Options::tiers`) the iterating ones on top of the folded rest (`tiers`), which
     /// writes the same arrays. Returns the non-converged count and the last such (bank, instance).
     pub fn load(&mut self, cx: &EvalCx) -> (u32, Option<(usize, u32)>) {
+        self.chord.contracting = false;
         self.stats.loads += 1;
         let timed;
         // a transient load folds what does not iterate (`tiers`): every other load is the whole one
@@ -755,6 +774,11 @@ impl Solver {
             return Err(NewtonFail::Singular(s.col + 1));
         }
         self.fresh = false;
+        self.solve_rhs();
+        Ok(())
+    }
+
+    fn solve_rhs(&mut self) {
         let timed = self.profile.is_some().then(Instant::now);
         self.lu.solve(&mut self.dx[1..]);
         if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) {
@@ -762,7 +786,6 @@ impl Solver {
         }
         self.dx[0] = 0.0;
         self.stats.solves += 1;
-        Ok(())
     }
 
     /// Whether `x` moved from `x0` by more than Newton's own test allows at any unknown.
@@ -813,6 +836,55 @@ impl Solver {
     /// converging solve. Brent checkpoints
     /// start at eight iterations, so a Newton converging in under eight pays nothing for them.
     pub fn newton(&mut self, cx: &EvalCx, init: bool, integ: Option<Integ>, ex: &Extras, max_iter: u32) -> Result<u32, NewtonFail> {
+        self.chord.contracting = false;
+        self.iterate(cx, init, integ, ex, max_iter, 0.0)
+    }
+
+    pub(crate) fn transient_newton(&mut self, cx: &EvalCx, ig: Integ, itl: u32, start: f64, h: f64, smooth: bool) -> Result<u32, NewtonFail> {
+        let commits = self.banks.iter().map(|b| b.commits()).sum();
+        self.chord.contracting &= smooth && self.chord.end == start && self.chord.commits == commits
+            && (h - self.chord.last_h).abs() <= 0.02 * self.chord.last_h
+            && (h - self.chord.h).abs() <= 0.02 * self.chord.h;
+        self.chord.commits = commits;
+        let result = self.iterate(cx, false, Some(ig), &Extras::default(), itl, h);
+        self.chord.last_h = h;
+        self.chord.end = cx.t;
+        self.chord.contracting &= result.is_ok();
+        result
+    }
+
+    /// A chord uses the current residual with the frozen LU. A step that fails
+    /// to contract is discarded before changing x. A potentially changed
+    /// Jacobian always gets an ordinary Newton confirmation, so charge_at_solution
+    /// and the stiff error filter see the accepted step's C and numeric factors.
+    fn chord_step(&mut self, cx: &EvalCx, ig: Integ, previous: Option<f64>) -> Option<bool> {
+        let plan = self.tiers.as_mut()?;
+        if !plan.synced || (ig.a0 - plan.jac_a0).abs() > 0.02 * plan.jac_a0 { return None; }
+        let timed = self.profile.is_some().then(Instant::now);
+        let exact = plan.residual(&mut self.banks, &self.x, cx, self.chord.time, &mut self.f, &mut self.q);
+        if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) { p.load_ns += ns(since); }
+        self.stats.loads += 1;
+        let exact = exact? && ig.a0 == plan.jac_a0;
+        for i in 0..=self.n {
+            self.dx[i] = -(self.f[i] + ig.a0 * self.q[i] + ig.hist[i]);
+        }
+        self.solve_rhs();
+        if self.dx.iter().any(|d| !d.is_finite() || previous.is_some_and(|p| d.abs() > 0.4 * p)) {
+            return None;
+        }
+        // A small chord correction would finish Newton. Confirm with the
+        // current Jacobian from this same iterate before moving a single node.
+        if !exact && (1..=self.n).all(|i| {
+            let x = self.x[i];
+            let d = self.dx[i];
+            d.abs() <= self.opts.reltol * (x + d).abs().max(x.abs()) + self.abs_tol[i]
+        }) {
+            return None;
+        }
+        Some(exact)
+    }
+
+    fn iterate(&mut self, cx: &EvalCx, init: bool, integ: Option<Integ>, ex: &Extras, max_iter: u32, h: f64) -> Result<u32, NewtonFail> {
         self.first_move = (0.0, 0);
         // a step boundary: Fast takes compiled LU plans here (Exact keeps the interpreted ones)
         if cx.bypass {
@@ -823,21 +895,38 @@ impl Solver {
         let plain = ex.gshunt == 0.0 && ex.hold.is_empty() && ex.pt.is_none();
         let single_pass = plain && cx.bypass && cx.tran && self.opts.bypass && self.opts.single_pass > 0;
         cx.settle = single_pass && self.opts.single_pass > 1;
+        let chord_allowed = h > 0.0 && self.opts.tiers && self.profile.as_ref().is_none_or(|p| p.attrib.is_none());
+        let mut previous = None;
         let mut last_noncon = None;
         for iter in 0..max_iter {
             cx.init_junctions = init && iter == 0;
-            let (noncon, at) = self.load(&cx);
+            let trial = if chord_allowed && self.chord.contracting && !self.fresh && self.chord.uses < 6 && iter < 7 && iter + 1 < max_iter {
+                integ.and_then(|ig| self.chord_step(&cx, ig, previous))
+            } else { None };
+            let (noncon, at) = if trial.is_some() {
+                self.chord.uses += 1;
+                if let Some(p) = &mut self.profile { p.chord_updates += 1; }
+                (0, None)
+            } else {
+                let status = self.load(&cx);
+                self.solve_step(integ, ex)?;
+                self.chord.h = h;
+                self.chord.time = cx.t;
+                self.chord.uses = 0;
+                status
+            };
             if at.is_some() {
                 last_noncon = at;
             }
-            self.solve_step(integ, ex)?;
             self.stats.iterations += 1;
             let timed = self.profile.is_some().then(Instant::now);
             let mut moved = false;
             let profiling = self.profile.is_some();
             let mut worst = (0.0, 0);
+            let mut norm = 0.0_f64;
             for u in 1..=self.n {
                 let d = self.dx[u];
+                norm = norm.max(d.abs());
                 if iter == 0 && (self.first_move.1 == 0 || d.abs() > self.first_move.0) {
                     self.first_move = (d.abs(), u as Unk);
                 }
@@ -858,7 +947,13 @@ impl Solver {
                 }
                 self.x[u] = xn;
             }
-            let converged = !moved && noncon == 0 && !cx.init_junctions && (iter > 0 || !self.nonlinear);
+            // An affine system solved with its own Jacobian has zero
+            // contraction factor even when Fast omits its confirming solve.
+            self.chord.contracting = chord_allowed && noncon == 0
+                && ((!self.nonlinear && trial != Some(false)) || previous.is_some_and(|p| norm <= 0.4 * p));
+            previous = Some(norm);
+            let confirmed = trial != Some(false);
+            let converged = confirmed && !moved && noncon == 0 && !cx.init_junctions && (iter > 0 || !self.nonlinear);
             if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) {
                 p.update_ns += ns(since);
             }
@@ -872,7 +967,7 @@ impl Solver {
             // whatever raised the flag (a limiter that would act, a B branch step, a value not
             // finite, a device without `settle`), so the flag does not gate it.
             let mut refused = None;
-            if single_pass && !cx.init_junctions {
+            if confirmed && single_pass && !cx.init_junctions {
                 match self.settles(&cx) {
                     Ok(()) => return Ok(iter + 1),
                     Err(b) => refused = Some(b),

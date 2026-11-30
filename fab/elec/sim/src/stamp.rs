@@ -265,6 +265,16 @@ pub trait Bank: Send + BankClone {
     /// Evaluates only the listed instances, in order, with their own convergence indices.
     /// The indices are ascending and unique; the full list is identical to `eval`.
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]);
+    /// Add a Timed subset's f(0) and q(0) without its already folded Jacobian.
+    /// A bank using the ordinary eval_some fallback returns false without writing.
+    fn timed_rhs(&mut self, _cx: &EvalCx, _st: &mut Stamps, _insts: &[u32]) -> bool { false }
+    /// Stamp just current and charge at a chord iterate, leaving iteration history intact.
+    /// None requests ordinary Newton (including when a device changes region). Some(true)
+    /// certifies the frozen derivatives are still exact. Some(false) needs a full Newton
+    /// confirmation before acceptance. A refused partial residual is discarded.
+    fn residual(&mut self, _x: &[f64], _cx: &EvalCx, _factor_t: f64, _st: &mut Stamps, _insts: &[u32]) -> Option<bool> {
+        None
+    }
     /// Appends the values the next `eval` reads from earlier evaluations (its iteration
     /// history), so that equal `x` and equal history give an identical next iteration;
     /// banks whose `eval` reads none append nothing.

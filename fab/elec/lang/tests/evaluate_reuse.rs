@@ -5,8 +5,8 @@ use fab_elec_lang::{NO_CANCEL, DocId, DocKind, Evaluated, Libs, Sources, UnitSta
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const CIRCUIT: &str = include_str!("../../fixtures/ledctl.ckt.splash");
-const BENCH: &str = include_str!("../../fixtures/ledctl.bench.splash");
+const CIRCUIT: &str = include_str!("../stock/ledctl.ckt.splash");
+const BENCH: &str = include_str!("../stock/ledctl.bench.splash");
 const SMALL: &str = concat!(
     "use mod.elec.*\nlet e = mod.elec\n",
     "let a = e.net({name: \"A\"})\nlet r = e.r(1kohm, a, a)\n",

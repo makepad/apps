@@ -10,8 +10,8 @@ use fab_elec_lang::{
     evaluate_from, std_libs,
 };
 
-const CIRCUIT: &str = include_str!("../../fixtures/ledctl.ckt.splash");
-const BENCH: &str = include_str!("../../fixtures/ledctl.bench.splash");
+const CIRCUIT: &str = include_str!("../stock/ledctl.ckt.splash");
+const BENCH: &str = include_str!("../stock/ledctl.bench.splash");
 const DUTY: [f64; 8] = [0.0, 1.0, 0.1, 0.25, 0.3, 0.5, 0.75, 0.9];
 
 fn sources(bench: &str) -> Sources {

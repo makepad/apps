@@ -5,7 +5,7 @@ use fab_elec_core::{BoardId, CompId, CompRef, NetId, PinIx, SchPt, Sel};
 use fab_elec_design::DesignOp;
 use fab_elec_lang::{evaluate, splice, splice_verified, std_libs, Evaluated, Sources, NO_CANCEL};
 
-const LEDCTL: &str = include_str!("../../fixtures/ledctl.ckt.splash");
+const LEDCTL: &str = include_str!("../stock/ledctl.ckt.splash");
 
 fn component<'a>(c: &'a Circuit, path: &str) -> &'a Component {
     c.comps.iter().find(|c| c.path == path).unwrap_or_else(|| panic!("component {path} exists"))

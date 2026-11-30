@@ -31,7 +31,7 @@ use fab_elec_circuit::Circuit;
 use fab_elec_core::{to_mm, BoardId, Canon, CompRef, FeatureRef, Side, Writer};
 use fab_elec_design::options::Field;
 use fab_elec_design::Design;
-use fab_elec_fixtures::stock;
+use fab_elec_lang::stock;
 use fab_elec_parts::BodySource;
 use makepad_csg_graph::{Op, TriMesh};
 use makepad_model_script::lang::{input_key, Input, Inputs, Lazy, Library, Provide, RecordValue, Refusal};
@@ -182,7 +182,7 @@ impl BodyLookup for CaseInputs {
     }
 }
 
-/// The edited design's boards first, then [`fab_elec_fixtures::stock::boards()`], each built on
+/// The edited design's boards first, then [`fab_elec_lang::stock::boards()`], each built on
 /// its first read ([`Inputs::lazy`]). The edited design itself is made at the first read too.
 /// A failed design serves nothing, including stock boards.
 /// The provider's values are fixed for its life.

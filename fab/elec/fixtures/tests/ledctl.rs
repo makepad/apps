@@ -49,7 +49,7 @@ fn ledctl_documents_build_the_controller() {
     assert!(errors.is_empty(), "the controller has no error-severity findings besides its ratsnest (it is left unrouted on purpose): {errors:#?}");
     assert_eq!(
         fab_elec_lang::write(board, circuit).as_bytes(),
-        include_bytes!("../ledctl.pcb.splash"),
+        include_bytes!("../../lang/stock/ledctl.pcb.splash"),
         "the checked-in board document is the canonical writer's fixed point"
     );
 }

@@ -11,6 +11,7 @@
 //! - `splice`: the text side of a design op (`SpanEdit`), which keeps the map current by the
 //!   edit's length delta.
 //! - `write`: a board as canonical board statements.
+//! - `stock`: the stock boards Fab ships, the controller (`ledctl`) from its documents among them.
 //!
 //! Errors are `fab_elec_core::Diag`s located by `Sel::Source { doc, start, end }`; `Sources::describe`
 //! writes such a location as `file:line:col`.
@@ -38,6 +39,7 @@ pub mod resolve;
 mod series_splice;
 pub mod source;
 pub mod splice;
+pub mod stock;
 pub mod sys_actions;
 pub mod sys_doc;
 mod sys_splice;

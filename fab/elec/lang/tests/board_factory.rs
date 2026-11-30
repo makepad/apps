@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 #[test]
 fn factory_headers_splice_and_evaluate_with_the_board() {
-    let original = include_str!("../../fixtures/ledctl.pcb.splash");
+    let original = include_str!("../stock/ledctl.pcb.splash");
     let board_line = "board(\"ledctl\")\n";
     let factory_line = "factory(\"fab-a\")\n";
     let at = board_line.len() as u32;
     let libs = std_libs();
     let mut sources = Sources::new();
-    sources.add("ledctl.ckt.splash", include_str!("../../fixtures/ledctl.ckt.splash")).expect("setup: circuit document is added");
+    sources.add("ledctl.ckt.splash", include_str!("../stock/ledctl.ckt.splash")).expect("setup: circuit document is added");
     let no_board = evaluate(&sources, &libs).expect("setup: circuit without a board document evaluates");
     let unit_id = no_board.design.units[0].id;
     let factory = |profile: Option<&str>| DesignOp::Sys(SysOp::SetFactory { unit: unit_id, profile: profile.map(str::to_string) });

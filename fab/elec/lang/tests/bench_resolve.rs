@@ -13,8 +13,8 @@ use fab_elec_lang::{
 };
 use makepad_script::syntax;
 
-const CIRCUIT: &str = include_str!("../../fixtures/ledctl.ckt.splash");
-const FIXTURE: &str = include_str!("../../fixtures/ledctl.bench.splash");
+const CIRCUIT: &str = include_str!("../stock/ledctl.ckt.splash");
+const FIXTURE: &str = include_str!("../stock/ledctl.bench.splash");
 
 struct Setup {
     sources: Sources,

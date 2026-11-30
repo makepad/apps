@@ -9,7 +9,7 @@ use fab_elec_lang::led::forward_volts_at;
 use fab_elec_lang::{evaluate, source::line_col, splice, std_libs, Evaluated, Sources, ValueSite};
 use fab_elec_parts::Tol;
 
-const LEDCTL: &str = include_str!("../../fixtures/ledctl.ckt.splash");
+const LEDCTL: &str = include_str!("../stock/ledctl.ckt.splash");
 
 fn qty(si: f64, unit: QtyUnit, text: &str) -> Value {
     Value { text: text.into(), qty: Some(Quantity { si, unit }), tol: None }

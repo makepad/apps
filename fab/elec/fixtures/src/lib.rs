@@ -1,21 +1,16 @@
-//! Document-backed electronics fixtures and the stock board catalogue.
+//! Document-backed electronics fixtures. The stock board catalogue and the controller it ships
+//! (`ledctl`) live in [`fab_elec_lang::stock`] and are re-exported here.
 //! The controller and pair have circuit, board, bench and system documents; the pair
 //! also retains its Rust probe builder for comparison.
-//!
-//! Cost: one evaluation of the ledctl documents per process on first use, then a clone per
-//! call. A `Design` clone shares each unit's circuit and board through Arcs; `ledctl_eval`
-//! also clones the source map, bench specifications and evaluation metadata.
 
 mod grid;
 mod neck;
 mod pair;
-pub mod stock;
 
-use fab_elec_core::{Diag, Sel};
-use fab_elec_design::Design;
-use fab_elec_lang::{evaluate, std_libs, Evaluated, Libs, SourceRange, Sources, UnitState};
-use std::sync::OnceLock;
+use fab_elec_lang::stock::LEDCTL;
+use fab_elec_lang::Sources;
 
+pub use fab_elec_lang::stock::{self, ledctl, ledctl_eval};
 pub use grid::{ledctl_grid, ledctl_panel};
 pub use neck::pour_neck;
 pub use pair::ledctl_pair;
@@ -40,13 +35,6 @@ pub mod brief_ledctl {
     ];
     pub const ROUTED: &str = include_str!("../brief_ledctl/stage5_routed.pcb.splash");
 }
-
-/// ledctl's documents.
-const LEDCTL: [(&str, &str); 3] = [
-    ("ledctl.ckt.splash", include_str!("../ledctl.ckt.splash")),
-    ("ledctl.pcb.splash", include_str!("../ledctl.pcb.splash")),
-    ("ledctl.bench.splash", include_str!("../ledctl.bench.splash")),
-];
 
 /// ledavr's documents: ledctl's LED board on an ATmega328P, its MCU part, its parts' 3D models
 /// (named, not shipped: each waits for the project to hold it), its firmware and the bench that
@@ -170,67 +158,4 @@ pub fn docs(name: &str) -> Option<Sources> {
         .ensure_system()
         .expect("the stock project has a system document");
     Some(sources)
-}
-
-/// The controller's evaluated documents, cloned from the process-wide cache.
-/// Panics with located diagnostics if the checked-in documents do not build.
-pub fn ledctl_eval() -> Evaluated {
-    cached_ledctl().clone()
-}
-
-/// The controller design, sharing the cached evaluation's circuits and boards.
-pub fn ledctl() -> Design {
-    cached_ledctl().design.clone()
-}
-
-fn cached_ledctl() -> &'static Evaluated {
-    static LEDCTL: OnceLock<Evaluated> = OnceLock::new();
-    LEDCTL.get_or_init(|| {
-        let sources = docs("ledctl").expect("the controller has stock documents");
-        let libs = std_libs();
-        let evaluated = evaluate(&sources, &libs)
-            .unwrap_or_else(|diags| document_failure(&sources, &libs, &diags));
-        for state in evaluated
-            .units
-            .iter()
-            .map(|unit| &unit.state)
-            .chain(evaluated.benches.iter().map(|bench| &bench.state))
-        {
-            if !matches!(state, UnitState::Built) {
-                document_failure(&sources, &libs, state.diags());
-            }
-        }
-        evaluated
-    })
-}
-
-fn document_failure(sources: &Sources, libs: &Libs, diags: &[Diag]) -> ! {
-    let messages = diags
-        .iter()
-        .map(|diag| {
-            let locations = diag
-                .sel
-                .iter()
-                .filter_map(|sel| match sel {
-                    Sel::Source { doc, start, end } => Some(sources.describe(
-                        libs,
-                        &SourceRange {
-                            doc: *doc,
-                            span: *start..*end,
-                        },
-                    )),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            if locations.is_empty() {
-                diag.message.clone()
-            } else {
-                format!("{}: {}", locations.join(", "), diag.message)
-            }
-        })
-        .collect::<Vec<_>>();
-    panic!(
-        "the checked-in controller documents must build:\n{}",
-        messages.join("\n")
-    );
 }

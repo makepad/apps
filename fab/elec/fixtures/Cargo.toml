@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "Document-backed electronics fixtures and the stock board catalogue"
+description = "Document-backed electronics fixtures"
 
 [dependencies]
 fab-elec-lang = { path = "../lang" }

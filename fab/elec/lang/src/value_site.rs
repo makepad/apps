@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn value_sites_and_exact_literals() {
         let units = circuit_units();
-        let source = include_str!("../../fixtures/ledctl.ckt.splash");
+        let source = include_str!("../stock/ledctl.ckt.splash");
         let tree = syntax::parse_with(source, &units).expect("the fixture parses with circuit units");
         for (prefix, expected) in [("e.r(o.rd,", "rd"), ("e.c(o.c_in,", "c_in")] {
             let value = value_arg(&tree, call_span(&tree, prefix));

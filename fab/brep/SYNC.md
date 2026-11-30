@@ -126,6 +126,7 @@ Use `--accept` only for a key the report requests.
 | `gate` | Lead | Read the failing guard, gate or warning. Fix it and resume. |
 | `handin` | Main | Inspect the green commit and resume to hand it in. |
 | `land` | Lead | Resolve the conflict or refusal and resume the hand-in. |
+| `merge` | Lead | Resolve the marked file using the person's copy under `kept/` and resume. |
 | `internal` | Lead | Inspect the parse, journal or re-derive error. If the tool needs a fix, land it with a same-pin sync first. |
 
 The driver reruns a red test once natively. A JIT error (exit 3) with a clean native pass

@@ -338,6 +338,28 @@ pub(crate) fn remove<'a>(rules: &[&'a Orphan], files: &BTreeMap<&'a str, File<'_
     Ok(cuts)
 }
 
+fn suppresses_dead_code(s: &Source<'_>, attr: Range<usize>) -> bool {
+    let paren = attr.start + 1;
+    if s.kind(paren) != T::OpenParen || s.after(paren) != attr.end { return false; }
+    let conditional = match s.word(attr.start) {
+        "allow" | "expect" => false,
+        "cfg_attr" => true,
+        _ => return false,
+    };
+    let mut arg = paren + 1;
+    let close = s.mate[paren];
+    while arg < close {
+        let mut end = arg;
+        while end < close && s.kind(end) != T::Comma { end = s.after(end); }
+        if conditional {
+            // cfg_attr's first argument is its predicate; the rest are attributes.
+            if arg != paren + 1 && suppresses_dead_code(s, arg..end) { return true; }
+        } else if end == arg + 1 && matches!(s.word(arg), "dead_code" | "unused") { return true; }
+        arg = end + 1;
+    }
+    false
+}
+
 // Index candidates once, then visit tokens once. Only equal names need O1's
 // scope test. A cut through one leaf of a grouped import leaves its siblings.
 pub(crate) fn unused(krate: &str, files: &BTreeMap<&str, File<'_>>, graph: &Graph,
@@ -363,7 +385,8 @@ pub(crate) fn unused(krate: &str, files: &BTreeMap<&str, File<'_>>, graph: &Grap
             if !item.cfg && !ancestors(parent_path(&key)).any(|p| cfg_modules.contains(p)) { continue; }
             let first = s.toks.partition_point(|t| (t.lo as usize) < item.span.start);
             let head = s.after_attrs(first);
-            if s.kind(head) == T::KwPub || (first..head).any(|i| s.word(i) == "allow") { continue; }
+            if s.kind(head) == T::KwPub || (first..head).filter_map(|i| s.attr(i)).any(|open|
+                s.parent[open] == s.parent[head] && suppresses_dead_code(s, open + 1..s.mate[open])) { continue; }
             let import = kind == T::KwUse;
             let leaves = if import { s.use_names(item, route).0 } else { vec![key.rsplit("::").next().unwrap().into()] };
             for name in leaves {

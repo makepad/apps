@@ -1048,6 +1048,22 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_with_an_unrelated_allow_is_orphaned_like_a_plain_one() {
+        for quiet_attr in ["allow(dead_code)", "expect(unused)", "cfg_attr(unix, inline, allow(unused_variables, dead_code))"] {
+            let (tree, mut rules) = fixture(&format!("#[cfg(test)] mod tests {{
+                fn items_of() {{}}
+                #[allow(clippy::disallowed_methods)] fn notched_cylinder() {{}}
+                #[{quiet_attr}] fn quiet() {{}}
+                #[test] #[ignore] fn removed() {{ items_of(); notched_cylinder(); quiet(); }}
+            }}"));
+            let (_, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+            assert_eq!(fixes, ["tests::items_of", "tests::notched_cylinder"].map(|item| Fix::AddOrphan {
+                upstream: "sample".into(), item: item.into(), name: None, users: vec!["tests::removed".into()],
+            }), "{quiet_attr}");
+        }
+    }
+
+    #[test]
     fn a_caller_of_a_removed_helper_gets_a_remove_row() {
         let (tree, mut rules) = fixture("#[cfg(test)] mod tests { #[test] #[ignore] fn help() {} #[test] fn caller() { help(); } }");
         let (prepared, fixes) = settle(&tree, &mut rules, NEW).unwrap();

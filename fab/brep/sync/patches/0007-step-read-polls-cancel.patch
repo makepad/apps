@@ -1,7 +1,7 @@
 Solidsync-Patch: 0007 step-read-polls-cancel
 Crate: upstream/step
 What: Adds `read_solids_until`, which polls the kernel cancellation token before each item and each shell face.
-Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
+Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
 Why: A cancelled STEP import must release the model worker while decoding a large solid.
 Guard: makepad-csg-brep-model/corpus::step_read_stops_when_cancelled
 Upstreamable: yes: callers can interrupt STEP topology at item and face boundaries using the kernel cancellation token.

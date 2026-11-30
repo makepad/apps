@@ -1,7 +1,7 @@
 Solidsync-Patch: 0015 read-only-face-point-class
 Crate: upstream/kernel
 What: The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim.
-Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
+Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
 Why: WR-647 reaches the read-only face point classification while shelling a box cut by a three-circle loft. Resolve the face and classify on its prepared B-rep.
 Guard: makepad-csg-brep-model/corpus::a_box_less_a_three_circle_loft_shells_open_at_its_floor
 Upstreamable: yes: a read-only twin of sm_ComputeFacePointClass on upstream's prepared classification; the head's diff does not touch the lines it edits

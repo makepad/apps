@@ -5,7 +5,7 @@ use fab_elec_circuit::RefKind;
 use fab_elec_core::{BlockId, BoardId, CompRef, Diag, NetRef, Sel, Severity};
 use fab_elec_lang::{NO_CANCEL, evaluate, evaluate_from, source::line_col, std_libs, Sources, UnitState};
 
-const LEDCTL: &str = include_str!("../../fixtures/ledctl.ckt.splash");
+const LEDCTL: &str = include_str!("../stock/ledctl.ckt.splash");
 
 fn sources(text: &str) -> Sources {
     let mut s = Sources::new();

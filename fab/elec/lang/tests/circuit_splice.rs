@@ -5,7 +5,7 @@ use fab_elec_core::{BoardId, Canon, CompId, CompRef, NetRef, PinIx, SchPt, Sel};
 use fab_elec_design::{BenchOp, DesignOp};
 use fab_elec_lang::{evaluate, splice, std_libs, Evaluated, Sources};
 
-const LEDCTL: &str = include_str!("../../fixtures/ledctl.ckt.splash");
+const LEDCTL: &str = include_str!("../stock/ledctl.ckt.splash");
 
 fn comp(c: &Circuit, path: &str) -> CompId {
     c.comps.iter().find(|c| c.path == path).unwrap_or_else(|| panic!("{path} exists")).id
@@ -147,7 +147,7 @@ fn shared_add_parts_write_one_net_before_both_uses_and_undo_together() {
 #[test]
 fn circuit_and_bench_inverses_restore_text_and_selections() {
     let mut sources = sources(LEDCTL);
-    sources.add("ledctl.bench.splash", include_str!("../../fixtures/ledctl.bench.splash")).expect("the bench document is added");
+    sources.add("ledctl.bench.splash", include_str!("../stock/ledctl.bench.splash")).expect("the bench document is added");
     let ev = evaluate(&sources, &std_libs()).expect("the circuit and bench evaluate");
     let circuit = &ev.design.units[0].circuit;
     let Sel::Net(rail) = net(circuit, "3V3") else { unreachable!() };

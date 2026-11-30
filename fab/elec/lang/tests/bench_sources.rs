@@ -4,7 +4,7 @@ use fab_elec_bench::bench::{BenchSource, SourceKind, Supply};
 use fab_elec_core::{Diag, NetRef, Sel};
 use fab_elec_lang::{Sources, UnitState, evaluate, std_libs};
 
-const CIRCUIT: &str = include_str!("../../fixtures/ledctl.ckt.splash");
+const CIRCUIT: &str = include_str!("../stock/ledctl.ckt.splash");
 
 fn diag_text<'a>(diag: &Diag, sources: &'a Sources) -> &'a str {
     match diag.sel.first() {

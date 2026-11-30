@@ -78,7 +78,7 @@ pub use scope::SCOPE_ACTIONS;
 /// The demo design whose boards a script reads before the project's electronics documents load
 /// (ELANG, [`script_env`]). The host never loads it: a plate without documents has no board.
 pub fn design() -> Design {
-    fab_elec_fixtures::ledctl()
+    fab_elec_lang::stock::ledctl()
 }
 
 /// The model's script env from its start: the enclosure library and the boards of [`design`],
@@ -6493,9 +6493,9 @@ let s = e.r(2kohm, a, b, {package: "0402"})
         let _cx = crate::cx_shared();
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let bed: Arc<fab_model::Docs> = Arc::new([
-            ("ledctl.ckt.splash", include_str!("../../elec/fixtures/ledctl.ckt.splash")),
-            ("ledctl.pcb.splash", include_str!("../../elec/fixtures/ledctl.pcb.splash")),
-            ("ledctl.bench.splash", include_str!("../../elec/fixtures/ledctl.bench.splash")),
+            ("ledctl.ckt.splash", include_str!("../../elec/lang/stock/ledctl.ckt.splash")),
+            ("ledctl.pcb.splash", include_str!("../../elec/lang/stock/ledctl.pcb.splash")),
+            ("ledctl.bench.splash", include_str!("../../elec/lang/stock/ledctl.bench.splash")),
             ("notes.txt", "the bed's notes\n"),
         ].into_iter().map(|(file, text)| (file.to_string(), Arc::<str>::from(text))).collect());
         let mut host = ElecHost::start(&mut cx, 1, None, bed.clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
@@ -6778,9 +6778,9 @@ let s = e.r(2kohm, a, b, {package: "0402"})
         let mut cx = Cx::new(Box::new(|_, _| {}));
         crate::chat::register_elec_actions();
         let bed: Arc<fab_model::Docs> = Arc::new([
-            ("ledctl.ckt.splash", include_str!("../../elec/fixtures/ledctl.ckt.splash")),
-            ("ledctl.pcb.splash", include_str!("../../elec/fixtures/ledctl.pcb.splash")),
-            ("ledctl.bench.splash", include_str!("../../elec/fixtures/ledctl.bench.splash")),
+            ("ledctl.ckt.splash", include_str!("../../elec/lang/stock/ledctl.ckt.splash")),
+            ("ledctl.pcb.splash", include_str!("../../elec/lang/stock/ledctl.pcb.splash")),
+            ("ledctl.bench.splash", include_str!("../../elec/lang/stock/ledctl.bench.splash")),
         ].into_iter().map(|(file, text)| (file.to_string(), Arc::<str>::from(text))).collect());
         let mut host = ElecHost::start(&mut cx, 1, None, bed.clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let cues = |actions: &Actions| -> Vec<ElecOutsideEdit> { actions.iter().filter_map(|a| a.downcast_ref::<ElecOutsideEdit>()).cloned().collect() };
@@ -7420,8 +7420,8 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         let _cx = crate::cx_shared();
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let bed: Arc<fab_model::Docs> = Arc::new([
-            ("ledctl.ckt.splash", include_str!("../../elec/fixtures/ledctl.ckt.splash")),
-            ("ledctl.pcb.splash", include_str!("../../elec/fixtures/ledctl.pcb.splash")),
+            ("ledctl.ckt.splash", include_str!("../../elec/lang/stock/ledctl.ckt.splash")),
+            ("ledctl.pcb.splash", include_str!("../../elec/lang/stock/ledctl.pcb.splash")),
             ("blink.fw.splash", FW),
         ].into_iter().map(|(file, text)| (file.to_string(), Arc::<str>::from(text))).collect());
         let mut host = ElecHost::start(&mut cx, 1, None, bed.clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
@@ -7849,7 +7849,7 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         let path = dir.join("plate.fab.splash");
         let part = "parts/local/C1.part.splash";
         let docs: Arc<fab_model::Docs> = Arc::new([
-            ("ledctl.ckt.splash", include_str!("../../elec/fixtures/ledctl.ckt.splash")),
+            ("ledctl.ckt.splash", include_str!("../../elec/lang/stock/ledctl.ckt.splash")),
             (part, include_str!("../../elec/fixtures/parts/avr/ATMEGA328P_TQFP32.part.splash")),
         ].into_iter().map(|(name, text)| (name.to_string(), Arc::<str>::from(text))).collect());
         let mut model = fab_model::FabModel::new("plate");
@@ -7939,7 +7939,7 @@ let test_t1 = fn() {
 test_t1()
 "#;
         let docs: Arc<fab_model::Docs> = Arc::new([
-            ("ledctl.ckt.splash", include_str!("../../elec/fixtures/ledctl.ckt.splash")),
+            ("ledctl.ckt.splash", include_str!("../../elec/lang/stock/ledctl.ckt.splash")),
         ].into_iter().map(|(name, text)| (name.to_string(), Arc::<str>::from(text))).collect());
         let mut model = fab_model::FabModel::new("plate");
         model.set_docs(docs.clone());
@@ -8036,13 +8036,13 @@ test_t1()
             extent(0).max(extent(1))
         };
         let case = "use mod.model.*\nuse mod.fab.*\nlet pcb = board(\"ledctl\")\nlet case = enclosure(pcb, {})\nobject(case.base, name: \"Base\")\n";
-        let pcb = include_str!("../../elec/fixtures/ledctl.pcb.splash");
+        let pcb = include_str!("../../elec/lang/stock/ledctl.pcb.splash");
         let longer = pcb.replace("[50mm, 0mm], [50mm, 30mm]", "[60mm, 0mm], [60mm, 30mm]");
         assert_ne!(longer, pcb, "the board's outline is 10 mm longer");
         let docs: fab_model::Docs = [
-            ("ledctl.ckt.splash", include_str!("../../elec/fixtures/ledctl.ckt.splash")),
+            ("ledctl.ckt.splash", include_str!("../../elec/lang/stock/ledctl.ckt.splash")),
             ("ledctl.pcb.splash", longer.as_str()),
-            ("ledctl.bench.splash", include_str!("../../elec/fixtures/ledctl.bench.splash")),
+            ("ledctl.bench.splash", include_str!("../../elec/lang/stock/ledctl.bench.splash")),
         ].into_iter().map(|(file, text)| (file.to_string(), Arc::<str>::from(text))).collect();
 
         let mut s = session();
@@ -8080,11 +8080,11 @@ test_t1()
             s
         };
         let case = "use mod.model.*\nuse mod.fab.*\nlet pcb = board(\"ledctl\")\nlet case = enclosure(pcb, {})\nobject(case.base, name: \"Base\")\n";
-        let broken = format!("{}\nplace(\"nothing\", \n", include_str!("../../elec/fixtures/ledctl.pcb.splash"));
+        let broken = format!("{}\nplace(\"nothing\", \n", include_str!("../../elec/lang/stock/ledctl.pcb.splash"));
         let docs: Arc<fab_model::Docs> = Arc::new([
-            ("ledctl.ckt.splash", include_str!("../../elec/fixtures/ledctl.ckt.splash")),
+            ("ledctl.ckt.splash", include_str!("../../elec/lang/stock/ledctl.ckt.splash")),
             ("ledctl.pcb.splash", broken.as_str()),
-            ("ledctl.bench.splash", include_str!("../../elec/fixtures/ledctl.bench.splash")),
+            ("ledctl.bench.splash", include_str!("../../elec/lang/stock/ledctl.bench.splash")),
         ].into_iter().map(|(file, text)| (file.to_string(), Arc::<str>::from(text))).collect());
 
         let mut s = session();

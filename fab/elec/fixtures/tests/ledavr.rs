@@ -25,7 +25,7 @@ fn circuit(docs: &[(&str, &str)], name: &str) -> Circuit {
 #[test]
 fn ledavr_keeps_ledctls_led_currents_at_5v_and_clocks_from_its_crystal() {
     let avr = circuit(&[("ledavr.ckt.splash", include_str!("../ledavr.ckt.splash")), PART], "ledavr");
-    let ctl = circuit(&[("ledctl.ckt.splash", include_str!("../ledctl.ckt.splash"))], "ledctl");
+    let ctl = circuit(&[("ledctl.ckt.splash", include_str!("../../lang/stock/ledctl.ckt.splash"))], "ledctl");
 
     // One LED's current through its resistor and the sinking pin (the drivers' 25 ohm `sink`).
     let current = |c: &Circuit, i: usize, rail: f64| {

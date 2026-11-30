@@ -5,7 +5,7 @@ use fab_elec_core::{BoardId, Diag, SchPt, Sel, Severity};
 use fab_elec_design::DesignOp;
 use fab_elec_lang::{Evaluated, Libs, NO_CANCEL, Sources, evaluate, splice, splice_verified, std_libs};
 
-const FIXTURE: &str = include_str!("../../fixtures/ledctl.ckt.splash");
+const FIXTURE: &str = include_str!("../stock/ledctl.ckt.splash");
 
 fn sources(text: &str) -> Sources {
     let mut sources = Sources::new();

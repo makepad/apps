@@ -221,7 +221,7 @@ fn pair_halves_merging_locate_the_pair_and_the_join() {
 #[test]
 fn std_blocks_build_what_they_say() {
     let libs = std_libs();
-    let mut fixture = include_str!("../../fixtures/ledctl.ckt.splash").to_string();
+    let mut fixture = include_str!("../stock/ledctl.ckt.splash").to_string();
     for name in ["usb_c_power", "ldo", "led_driver", "button"] {
         let marker = format!("let {name} = e.block(");
         let start = fixture.find(&marker).unwrap_or_else(|| panic!("fixture: inline {name} definition exists"));

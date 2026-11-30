@@ -146,7 +146,7 @@ fn organic_relaxes_the_ledctl_fixture() {
     let mut unit = design.units[0].clone();
     unit.board = Some(Arc::new(b2.clone()));
     let mut sources = Sources::new();
-    for (name, text) in [("ledctl.ckt.splash", include_str!("../../fixtures/ledctl.ckt.splash").to_owned()), ("ledctl.pcb.splash", write_unit(&unit))] {
+    for (name, text) in [("ledctl.ckt.splash", include_str!("../../lang/stock/ledctl.ckt.splash").to_owned()), ("ledctl.pcb.splash", write_unit(&unit))] {
         sources.add(name, text).expect("round trip: ledctl's circuit and its written board are distinct documents");
     }
     sources.ensure_system().expect("round trip: ledctl has a system document");

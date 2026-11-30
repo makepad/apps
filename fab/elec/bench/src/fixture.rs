@@ -3,7 +3,7 @@
 use crate::bench::{BenchSpec, Stub};
 use crate::input::{Drive, Pull};
 
-/// MCU stimulus for `fixtures/ledctl.ckt.splash`, with duty measured HIGH.
+/// MCU stimulus for `lang/stock/ledctl.ckt.splash`, with duty measured HIGH.
 /// The LEDs sink into PA0..PA7: a LOW pin lights its LED.
 pub fn ledctl_bench(pwm_hz: f64, duty: [f64; 8]) -> BenchSpec {
     let mut stub: Vec<_> = duty.into_iter().enumerate().map(|(i, duty)| {

@@ -5,7 +5,7 @@ use fab_elec_core::{BoardId, CompId, Diag, NetId, NetRef, PinIx, Sel};
 use fab_elec_design::DesignOp;
 use fab_elec_lang::{evaluate, splice, std_libs, Evaluated, Sources};
 
-const FIXTURE: &str = include_str!("../../fixtures/ledctl.ckt.splash");
+const FIXTURE: &str = include_str!("../stock/ledctl.ckt.splash");
 const RESISTOR: &str = "e.r(0ohm, _a, _b, {package: \"0402\"})";
 
 fn component<'a>(circuit: &'a Circuit, path: &str) -> &'a Component {

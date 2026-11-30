@@ -87,7 +87,6 @@ fab-elec-tour         = { path = "fab/elec/tools/tour" }
 fab-elec-view         = { path = "fab/elec/view" }
 fab-force             = { path = "fab/force" }
 makepad-fab-gcode     = { path = "fab/gcode" }
-fab-gpuslice          = { path = "fab/gpuslice" }
 fab-loader-gltf       = { path = "fab/loaders/gltf" }
 fab-loose             = { path = "fab/loose" }
 fab-materials         = { path = "fab/materials" }

@@ -346,8 +346,8 @@ fn typed_deletion_and_reinsertion_preserve_surviving_item_ids() {
 #[test]
 fn verified_board_commits_keep_item_ids() {
     let mut sources = Sources::new();
-    sources.add("ledctl.ckt.splash", include_str!("../../fixtures/ledctl.ckt.splash")).expect("the circuit document is added");
-    let doc = sources.add("ledctl.pcb.splash", include_str!("../../fixtures/ledctl.pcb.splash")).expect("the board document is added");
+    sources.add("ledctl.ckt.splash", include_str!("../stock/ledctl.ckt.splash")).expect("the circuit document is added");
+    let doc = sources.add("ledctl.pcb.splash", include_str!("../stock/ledctl.pcb.splash")).expect("the board document is added");
     let libs = std_libs();
     let ev = evaluate(&sources, &libs).expect("ledctl evaluates with its board");
     let unit = &ev.design.units[0];

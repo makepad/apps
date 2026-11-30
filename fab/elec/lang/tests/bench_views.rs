@@ -7,8 +7,8 @@ use fab_elec_lang::{
     bench_views, evaluate, evaluate_from, splice, splice_verified, std_libs,
 };
 
-const CIRCUIT: &str = include_str!("../../fixtures/ledctl.ckt.splash");
-const FIXTURE: &str = include_str!("../../fixtures/ledctl.bench.splash");
+const CIRCUIT: &str = include_str!("../stock/ledctl.ckt.splash");
+const FIXTURE: &str = include_str!("../stock/ledctl.bench.splash");
 const EXTRA: &str = r#"bench("literal", {}, fn(b, c) {
     let lo = 1V
     b.stub(c.mcu.u, {PA0: b.pwm(1kHz, 0.3) PA1: b.high() PB7: b.input(@up)})

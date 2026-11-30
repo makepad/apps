@@ -12,8 +12,8 @@ use fab_elec_lang::{
 };
 use std::sync::Arc;
 
-const CIRCUIT: &str = include_str!("../../fixtures/ledctl.ckt.splash");
-const FIXTURE: &str = include_str!("../../fixtures/ledctl.bench.splash");
+const CIRCUIT: &str = include_str!("../stock/ledctl.ckt.splash");
+const FIXTURE: &str = include_str!("../stock/ledctl.bench.splash");
 const BENCH: &str = r#"bench("literal", {}, fn(b, c) {
     b.stub(c.mcu.u, {PA0: b.pwm(1kHz, 30%) PA1: b.high() PB7: b.input(@up)})
     b.press(c.btn.sw) // held button

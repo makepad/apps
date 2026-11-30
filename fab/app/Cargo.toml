@@ -20,7 +20,6 @@ default = ["tweaker"]
 tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
 
 [dependencies]
-fab-elec-fixtures = { path = "../elec/fixtures" }
 makepad-core-util = { path = "../../../../libs/core_util" }
 makepad-network = { path = "../../../../platform/network" }
 makepad-widgets = { path = "../../../../widgets", version = "2.0.0", default-features = false, features = ["data", "dock", "fab", "color", "pickers", "rich_text"] }
@@ -125,6 +124,7 @@ makepad-windows-sys = { path = "../../../../libs/windows/sys" }
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }
 
 [dev-dependencies]
+fab-elec-fixtures = { path = "../elec/fixtures" }
 fab-elec-parts = { path = "../elec/parts" }
 makepad-test = { path = "../../../../libs/makepad_test", version = "0.1.0" }
 # a hub on loopback with this machine's GPU device (tests/force_mode.rs, tests/grow_live.rs)

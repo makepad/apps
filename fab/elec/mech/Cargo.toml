@@ -12,13 +12,13 @@ windows = {}
 [dependencies]
 makepad-dynamics = { path = "../../../../../libs/dynamics" }
 fab-elec-import = { path = "../import" }
-fab-elec-fixtures = { path = "../fixtures" }
 makepad-csg-cad = { path = "../../../../../libs/csg/csg_cad" }
 fab-elec-core = { path = "../core" }
 fab-elec-parts = { path = "../parts" }
 fab-elec-circuit = { path = "../circuit" }
 fab-elec-board = { path = "../board" }
 fab-elec-design = { path = "../design" }
+fab-elec-lang = { path = "../lang" }
 fab-materials = { path = "../../materials" }
 makepad-csg-graph = { path = "../../../../../libs/csg/csg_graph" }
 makepad-csg-math = { path = "../../../../../libs/csg/csg_math" }
@@ -27,7 +27,7 @@ makepad-model-script = { path = "../../../engine/model_script" }
 fab-model = { path = "../../model" }
 
 [dev-dependencies]
-fab-elec-lang = { path = "../lang" }
+fab-elec-fixtures = { path = "../fixtures" }
 fab-plate = { path = "../../plate" }
 fab-printability = { path = "../../printability" }
 makepad-fab-slice = { path = "../../slice" }

@@ -8,7 +8,7 @@ use fab_elec_lang::{
     splice, std_libs,
 };
 
-const CIRCUIT: &str = include_str!("../../fixtures/ledctl.ckt.splash");
+const CIRCUIT: &str = include_str!("../stock/ledctl.ckt.splash");
 const LITERAL: &str = "    b.probe(c.net(\"LED0\"), {label: \"First\"}) // scope channel\n";
 const RAIL: &str = "    b.probe(c.net(\"3V3\"), {label: \"Rail\"})\n";
 const BENCH: &str = r#"bench("scope", {}, fn(b, c) {

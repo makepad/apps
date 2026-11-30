@@ -42,7 +42,7 @@ pub(crate) fn connect(name: &str, config: &PrinterConfig) -> Result<(SocketStrea
 pub(crate) fn pinned_leaf(name: &str) -> Option<[u8; 32]> {
     crate::entries::PINNED_LEAF.enter();
     let path = directory()?.join(format!("{name}.known-hosts"));
-    KnownHosts::new(path).get("printer")
+    KnownHosts::new(path).get("printer").ok().flatten()
 }
 
 fn authenticate(chain: &[Vec<u8>], ca_pin: &[u8; 32], serial: Option<&str>) -> Result<String, ConnectError> {
@@ -55,15 +55,13 @@ fn authenticate(chain: &[Vec<u8>], ca_pin: &[u8; 32], serial: Option<&str>) -> R
 fn pin(hosts: &KnownHosts, seen: &[u8; 32]) -> Result<(), ConnectError> {
     // Never call observe on a change: it would replace the trusted pin.
     match hosts.get("printer") {
-        Some(old) if old != *seen => return Err(ConnectError::PinMismatch),
-        Some(_) => return Ok(()),
-        None if hosts.path().try_exists().map_err(|_| ConnectError::Offline("cannot read printer pin"))? => {
-            return Err(ConnectError::Offline("printer pin file is invalid or unreadable"));
-        }
-        None => {}
+        Ok(Some(old)) if old != *seen => return Err(ConnectError::PinMismatch),
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(_) => return Err(ConnectError::Offline("printer pin file is invalid or unreadable")),
     }
-    hosts.observe("printer", seen);
-    if hosts.get("printer").as_ref() != Some(seen) {
+    hosts.observe("printer", seen).map_err(|_| ConnectError::Offline("cannot persist printer certificate pin"))?;
+    if hosts.get("printer").ok().flatten().as_ref() != Some(seen) {
         return Err(ConnectError::Offline("cannot persist printer certificate pin"));
     }
     Ok(())
@@ -433,7 +431,7 @@ mod tests {
         pin(&hosts, &[1; 32]).unwrap();
         pin(&hosts, &[1; 32]).unwrap();
         assert!(matches!(pin(&hosts, &[2; 32]), Err(ConnectError::PinMismatch)));
-        assert_eq!(hosts.get("printer"), Some([1; 32]));
+        assert_eq!(hosts.get("printer").unwrap(), Some([1; 32]));
         std::fs::write(hosts.path(), b"broken pin").unwrap();
         assert!(matches!(pin(&hosts, &[2; 32]), Err(ConnectError::Offline(_))));
     }

@@ -1,7 +1,7 @@
 Solidsync-Patch: 0011 fast-seam-reach-unbounded
 Crate: upstream/kernel
 What: S3 returns an unproved intersection reach. Callers use their unbounded reach and the summed tolerance band.
-Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
+Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
 Why: When Fast skips the normal-cone reach enclosure, callers use their existing unbounded reach.
 Guard: makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.

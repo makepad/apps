@@ -1,13 +1,13 @@
 Solidsync-Patch: 0006 face-copy-trim-bound-memo
 Crate: upstream/kernel
 What: memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches`
-Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
+Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
 Why: Memoize the face-copy trim deviation bound by its exact inputs and entry evaluation flags, so a shell's successive Booleans stop recomputing it on identical inputs (performance only: bodies, trims and meshes are bit-for-bit unchanged).
 Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep/lib::face_copy_bound_reuses_only_identical_inputs
 Upstreamable: yes: a sibling of #22467's TrimBoundMemo for the WR-450 face-copy bound, off with memoize_curve_caches
 Files: src/kernel.rs base=bb36f9d5ef00b6f77dd09c139894c77f54c09f78dd2e68733b9b3abadde250bd result=bcfd42078d0c7fcb2b6175190fd2490175efaa7069a4a1498a65aca46da93170
-Files: src/query/curve_surface_gap.rs base=64391eabe39674f6dc8154716220b0c5552de9359f2fcf86826175b4abc77d18 result=bfac41ee0361ca85d7d2ba243619195a6260a0f8509fe97135c228dd0f6a4a0b
-Files: src/surface/surface/p2.rs base=2ca97045da56b7fdc9459a2f2c3a6818c6f24b8b9b529abffdf0793738ead3a3 result=1ff752a3296176939cf1ae14e0c878d83d68749f7c450a526bb683cdb445a1c8
+Files: src/query/curve_surface_gap.rs base=16e0606612d3bbb6a0e11844fcb93e3e59a202325b1ef1644e2d7beede93ae61 result=f20559f6166ebc73fc3146c3b7a60f4a2f036070b3d9e95c18e0aba56fbb1d8d
+Files: src/surface/surface/p2.rs base=f571777a6da7b4925286447e5de0dd2ae77b7d2e32ce3b0f2926a83b59841db3 result=2aff24b8d47387b846f6baae511fed5d77fe201fe727cf54098fba7105c741a9
 Files: src/topology/edgeuse/p3.rs base=d24eb33e22544f256f4a5cacb162ac014fe604ac7e467cc1e7a95ee34ea50572 result=3eb3ab2175917a5685b5b1862c4e2fc56a094b19546a4229540dadc63d53d6d3
 ---
 diff --git a/src/kernel.rs b/src/kernel.rs
@@ -37,7 +37,7 @@ index 9cac87f..e9df0d8 100644
              prove_lazy_trim_raise: true,
              hold_trim_raise: false,
 diff --git a/src/query/curve_surface_gap.rs b/src/query/curve_surface_gap.rs
-index 04c6c7b..b37f9d3 100644
+index d575bd3..e3b5ee2 100644
 --- a/src/query/curve_surface_gap.rs
 +++ b/src/query/curve_surface_gap.rs
 @@ -124,6 +124,15 @@ pub(crate) struct TrimBoundKey {
@@ -320,7 +320,7 @@ index 04c6c7b..b37f9d3 100644
  }
  
  /// The identity reparametrisation `ψ(s) = s` over `[r0, r1]` (degree 1, two control points,
-@@ -6167,6 +6383,41 @@ pub fn trim_same_parameter_gap_bound_within(
+@@ -6289,6 +6505,41 @@ pub fn trim_same_parameter_gap_bound_within(
      )
  }
  
@@ -362,7 +362,7 @@ index 04c6c7b..b37f9d3 100644
  /// How [`trim_gap_bound_with`] pairs the curve's parameter with the trim's.
  #[derive(Clone, Copy, PartialEq, Eq)]
  enum Correspondence {
-@@ -11203,6 +11454,57 @@ mod tests {
+@@ -11325,6 +11576,57 @@ mod tests {
          assert!(about <= h * h, "{about:e} at h {h:e}");
      }
  
@@ -421,10 +421,10 @@ index 04c6c7b..b37f9d3 100644
      /// once the retained byte budget (`TRIM_MEMO_MAX_BYTES`) is reached, and updates existing
      /// keys in place without growing entry count or retained bytes.
 diff --git a/src/surface/surface/p2.rs b/src/surface/surface/p2.rs
-index 0525faf..9ed2616 100644
+index 96537d3..e0444d1 100644
 --- a/src/surface/surface/p2.rs
 +++ b/src/surface/surface/p2.rs
-@@ -1816,8 +1816,7 @@ impl Surface {
+@@ -1845,8 +1845,7 @@ impl Surface {
          s.base_with_nurb(k)
      }
  

@@ -1,14 +1,14 @@
 Solidsync-Patch: 0014 line-solve-seam-memo
 Crate: upstream/kernel
 What: `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs.
-Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
+Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
 Why: Performance only. The line solver in surface/surface/p1.rs keeps repeated seam answers. Bodies, trims and meshes are bit for bit unchanged.
 Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep-model/corpus::a_rounded_shell_matches_with_the_seam_memo_verified
 Upstreamable: yes: a per-solve memo of a pure predicate, off with memoize_curve_caches
 Files: src/lib.rs base=74aa46a45af6d13028109f8725254549dda2f95d29a21dac088d20b54f92ea69 result=1a786d14aa928fcf262043b1fe6174a8a13b21195cad370b39d09e732a1a23be
 Files: src/makepad_seam_memo.rs base=- result=ef313730f74a0702feba814b36387915fa094d23cae0b3e8fb9a03129c3baad0
 Files: src/surface/surface/p1.rs base=27f9f44e636dc1e37bb7fec38f413f41aa65bd6ebb19e4ce3aed329f16836e85 result=e604477753478f4a08cbb41cfa1f90bfe4a76703aeac019198d97f9ed07699bc
-Files: src/surface/surface/p2.rs base=1ff752a3296176939cf1ae14e0c878d83d68749f7c450a526bb683cdb445a1c8 result=9e8d22a68bbbbcb2365b5a5e6940798c7d146419aac94ba39f3fc64a945a6dfe
+Files: src/surface/surface/p2.rs base=2aff24b8d47387b846f6baae511fed5d77fe201fe727cf54098fba7105c741a9 result=9b59c2b41fbe9a8efa55167b5a78e141560602c1c866091875fb9e351da5d34d
 Files: src/surface/surface/p5.rs base=e2fe77dfd50b19f616fadd8181d5dc36724a5afcd3b7bfbd43d9b4e8e0a22dfa result=96846828cc0615a8f43f7e9a8fd511403209f4add0bb58af4bf46c04c1f6763a
 ---
 diff --git a/src/lib.rs b/src/lib.rs
@@ -159,10 +159,10 @@ index ce5c605..045cb20 100644
              uv_domain,
              line_point,
 diff --git a/src/surface/surface/p2.rs b/src/surface/surface/p2.rs
-index 9ed2616..b6ed1d4 100644
+index e0444d1..e42f490 100644
 --- a/src/surface/surface/p2.rs
 +++ b/src/surface/surface/p2.rs
-@@ -8015,6 +8015,8 @@ pub fn cs_are_perpen_disjoint_in<O: Copy + PartialEq>(
+@@ -8050,6 +8050,8 @@ pub fn cs_are_perpen_disjoint_in<O: Copy + PartialEq>(
  /// The line/surface intersection global solver (`SmLSIGlobalSolver`): one tree (the
  /// surface cache tree), solutions `[line t, surface u, surface v]`.
  pub struct LsiGlobalSolver<'t, 's, O> {
@@ -171,7 +171,7 @@ index 9ed2616..b6ed1d4 100644
      /// Caller context for virtual evaluations.
      pub kernel: &'s Kernel,
  
-@@ -9373,6 +9375,7 @@ mod tests {
+@@ -9408,6 +9410,7 @@ mod tests {
          };
          let id: NodeId = tree.add_node(node);
          let mut solver = LsiGlobalSolver {

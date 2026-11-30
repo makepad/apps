@@ -802,6 +802,13 @@ uses = "untrim::tests::block"
 reason = "Uses untrim::tests::block for the upstream kernel_cases corpus or its test support, which is outside the copy set."
 expected = 1
 
+[[remove]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis"
+uses = "test_corpus"
+reason = "Uses removed test_corpus. (auto, 5bc7fcb3fd08)"
+expected = 1
+
 [[orphan]]
 upstream = "solidcore/crates/solidcore-record"
 item = "accuracy::tests::CurveAccuracy"
@@ -846,12 +853,6 @@ expected = 1
 
 [[orphan]]
 upstream = "solidcore/crates/solidcore-record"
-item = "brep::tests::a_blend"
-reason = "Only used by the orphan blend_label and the excluded JSON test a_chamfer_of_setbacks_is_its_kind_and_the_edge."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-record"
 item = "brep::tests::blend_label"
 reason = "Only used by the excluded JSON tests a_blend_face_is_its_definition_on_its_net and an_older_reader_refuses_a_blend_face_by_name."
 expected = 1
@@ -867,6 +868,12 @@ upstream = "solidcore/crates/solidcore-record"
 item = "brep::tests::TAU"
 name = "TAU"
 reason = "Only used by the excluded JSON test analytic_records_are_unbounded_with_independent_frames and the orphan a_sweep."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-record"
+item = "brep::tests::items_of"
+reason = "Unused after the removal of brep::tests::a_blend_offset_face_validates_and_round_trips, brep::tests::an_offset_face_validates_and_round_trips. (auto, 5bc7fcb3fd08)"
 expected = 1
 
 [[orphan]]
@@ -897,6 +904,12 @@ expected = 1
 upstream = "solidcore/crates/solidcore-ops"
 item = "offset::tests::slotted_frustum"
 reason = "Only used by the removed a_lens_whose_offset_is_empty_leaves_the_shell."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-ops"
+item = "offset::tests::notched_cylinder"
+reason = "Only used by the removed a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis, which uses test_corpus."
 expected = 1
 
 [[orphan]]

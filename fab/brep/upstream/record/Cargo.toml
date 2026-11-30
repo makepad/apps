@@ -17,6 +17,6 @@ serde = { package = "makepad-solidsync-serde", path = "../../sync/shims/serde" }
 thiserror = { package = "makepad-solidsync-thiserror", path = "../../sync/shims/thiserror" }
 
 [package.metadata.source]
-pin = "faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8"
+pin = "5bc7fcb3fd08198aded492790acdef145074e582"
 path = "solidcore/crates/solidcore-record"
 # Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.

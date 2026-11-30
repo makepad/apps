@@ -1,7 +1,7 @@
 Solidsync-Patch: 0001 makepad-hooks
 Crate: upstream/kernel
 What: a poll observer on `CancelToken`
-Refreshed-At: faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8
+Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
 Why: Fab checks the guarded worker stack and gives way to previews at kernel cancellation polls.
 Guard: makepad-csg-brep-model/corpus::stack_limit_and_cancel_are_errors; makepad-csg-brep/lib::poll_observer_runs_once_per_public_poll
 Upstreamable: yes: a poll observer on CancelToken

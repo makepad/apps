@@ -774,7 +774,64 @@ fn degenerate_cone_and_torus_labels_are_valid_only_with_their_form() {
     }
 }
 
-
+/// A small, structurally valid procedural blend definition (its numbers mean nothing: the
+/// record checks structure only).
+fn a_blend(depth: u32) -> blend::BlendDefinitionRecord {
+    use blend::*;
+    let form = NurbsSurfaceRecord {
+        u_degree: 1,
+        v_degree: 1,
+        u_count: 2,
+        v_count: 2,
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 1., 0.]],
+        weights: None,
+    };
+    let curve = |dim: u32| NurbsCurveRecord {
+        dim,
+        points_3d: dim == 3,
+        degree: 1,
+        knots: vec![0., 0., 1., 1.],
+        points: vec![[0., 0., 0.], [1., 0., 0.]],
+        weights: None,
+    };
+    let support = if depth > 1 {
+        SupportRecord::Blend(Box::new(ProceduralBlendRecord {
+            definition: a_blend(depth - 1),
+            net: form.clone(),
+        }))
+    } else {
+        SupportRecord::Nurbs {
+            kind: SupportKindRecord::Plane,
+            form: form.clone(),
+            revolution: None,
+        }
+    };
+    BlendDefinitionRecord {
+        supports: [
+            support,
+            SupportRecord::Nurbs {
+                kind: SupportKindRecord::Plane,
+                form,
+                revolution: None,
+            },
+        ],
+        sides: [1., 1.],
+        radius: RadiusRecord::Constant { offsets: [1., 1.] },
+        order: 1,
+        thumbweight: 0.,
+        leader: curve(3),
+        seeds: [curve(2), curve(2)],
+        bound: 1e-6,
+        map: ParameterMapRecord {
+            a: [0., 0.],
+            b: [1., 1.],
+            swapped: false,
+        },
+        chamfer: None,
+    }
+}
 
 
 
@@ -803,4 +860,205 @@ fn validate_file_reports_a_collapsed_segment_past_the_cap() {
 
 
 
+
+/// A certified offset sheet's base: a bilinear patch of four points, valid as a record.
+fn an_offset_base() -> blend::NurbsSurfaceRecord {
+    blend::NurbsSurfaceRecord {
+        u_degree: 1,
+        v_degree: 1,
+        u_count: 2,
+        v_count: 2,
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 1., 0.]],
+        weights: None,
+    }
+}
+
+fn an_offset(distance: f64) -> blend::OffsetDefinitionRecord {
+    blend::OffsetDefinitionRecord {
+        base: an_offset_base(),
+        distance,
+        bound: 1e-7,
+        map: blend::ParameterMapRecord {
+            a: [0., 0.],
+            b: [1., 1.],
+            swapped: false,
+        },
+    }
+}
+
+/// `sheet()` with its face the certified offset of a base, on its net.
+fn offset_sheet(offset: blend::OffsetDefinitionRecord) -> Brep {
+    let mut b = sheet();
+    b.faces[0].surface = Surface::Blend {
+        definition: Box::new(blend::BlendDefinition::Offset(Box::new(offset))),
+    };
+    b.faces[0].nurbs = Some(Surface::Spline {
+        u_knots: vec![-10., -10., 10., 10.],
+        v_knots: vec![-10., -10., 10., 10.],
+        points: vec![
+            vec![[-10., -10., 0.], [-10., 10., 0.]],
+            vec![[10., -10., 0.], [10., 10., 0.]],
+        ],
+    });
+    b
+}
+
+fn a_blend_offset(depth: u32) -> blend::BlendOffsetRecord {
+    blend::BlendOffsetRecord {
+        blend: blend::ProceduralBlendRecord {
+            definition: a_blend(depth),
+            net: blend::NurbsSurfaceRecord {
+                u_degree: 1,
+                v_degree: 1,
+                u_count: 2,
+                v_count: 2,
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: vec![0., 0., 1., 1.],
+                points: vec![[0., 0., 1.], [0., 1., 1.], [1., 0., 1.], [1., 1., 1.]],
+                weights: None,
+            },
+        },
+        distance: 0.5,
+        net_bound: 1e-7,
+    }
+}
+
+/// `sheet()` with its face the offset of a blend by its definition, on its net.
+fn blend_offset_sheet(offset: blend::BlendOffsetRecord) -> Brep {
+    let mut b = sheet();
+    b.faces[0].surface = Surface::Blend {
+        definition: Box::new(blend::BlendDefinition::BlendOffset(Box::new(offset))),
+    };
+    b.faces[0].nurbs = Some(Surface::Spline {
+        u_knots: vec![-10., -10., 10., 10.],
+        v_knots: vec![-10., -10., 10., 10.],
+        points: vec![
+            vec![[-10., -10., 0.], [-10., 10., 0.]],
+            vec![[10., -10., 0.], [10., 10., 0.]],
+        ],
+    });
+    b
+}
+
+
+
+
+
+
+
+/// A version-4 record carrying an offset face, or an offset of a blend, is refused by name:
+/// neither is a version-4 record, and it is never read as one.
+#[test]
+fn a_version_4_record_with_an_offset_is_refused() {
+    let mut b = offset_sheet(an_offset(0.5));
+    b.version = 4;
+    let error = b.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("an offset needs record version 5"),
+        "{error}"
+    );
+    let mut blend = blend_offset_sheet(a_blend_offset(1));
+    blend.version = 4;
+    let error = blend.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("an offset of a blend by its definition needs record version 5"),
+        "{error}"
+    );
+}
+
+/// Each malformed piece of an offset is refused, by name: the distance, the bound, the map,
+/// the base's counts, and the blend offset's distance, bound, nesting and net.
+#[test]
+fn a_malformed_offset_is_refused_typed() {
+    let cases: Vec<(&str, &str, blend::OffsetDefinitionRecord)> = vec![
+        (
+            "NaN distance",
+            "a definition's numbers are finite",
+            an_offset(f64::NAN),
+        ),
+        ("NaN bound", "a definition's numbers are finite", {
+            let mut o = an_offset(0.5);
+            o.bound = f64::NAN;
+            o
+        }),
+        ("infinite bound", "a definition's numbers are finite", {
+            let mut o = an_offset(0.5);
+            o.bound = f64::INFINITY;
+            o
+        }),
+        ("NaN map entry", "a definition's numbers are finite", {
+            let mut o = an_offset(0.5);
+            o.map.a[1] = f64::NAN;
+            o
+        }),
+        ("base counts", "a surface has u_count * v_count points", {
+            let mut o = an_offset(0.5);
+            o.base.u_count = 3;
+            o
+        }),
+    ];
+    for (name, reason, offset) in cases {
+        let error = offset_sheet(offset).validate().expect_err(name).to_string();
+        assert!(error.contains(reason), "{name}: {error}");
+    }
+    let blend_cases: Vec<(&str, &str, blend::BlendOffsetRecord)> = vec![
+        (
+            "NaN distance",
+            "an offset's distance is finite and not zero",
+            {
+                let mut o = a_blend_offset(1);
+                o.distance = f64::NAN;
+                o
+            },
+        ),
+        (
+            "zero distance",
+            "an offset's distance is finite and not zero",
+            {
+                let mut o = a_blend_offset(1);
+                o.distance = 0.0;
+                o
+            },
+        ),
+        ("negative bound", "a bound is finite and not negative", {
+            let mut o = a_blend_offset(1);
+            o.net_bound = -1e-9;
+            o
+        }),
+        (
+            "too deep",
+            "blends nest at most 3 definitions deep",
+            a_blend_offset(4),
+        ),
+        ("net counts", "a surface has u_count * v_count points", {
+            let mut o = a_blend_offset(1);
+            o.blend.net.u_count = 3;
+            o
+        }),
+    ];
+    for (name, reason, offset) in blend_cases {
+        let error = blend_offset_sheet(offset)
+            .validate()
+            .expect_err(name)
+            .to_string();
+        assert!(error.contains(reason), "{name}: {error}");
+    }
+}
+
+
+
+
+
+/// A face's stand-in is fitted to half the least tolerance the record can state for it: its own
+/// when that is positive, finite and below the body's half, else the body's half; then half of
+/// that.
+#[test]
+fn a_face_stand_in_takes_half_the_least_stated_half_tolerance() {
+    assert_eq!(approximation_tolerance(1e-5, 2e-3), 5e-6);
+    assert_eq!(approximation_tolerance(1e-2, 2e-3), 5e-4);
+    assert_eq!(approximation_tolerance(f64::NAN, 2e-3), 5e-4);
+    assert_eq!(approximation_tolerance(0.0, 2e-3), 5e-4);
+}
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1.

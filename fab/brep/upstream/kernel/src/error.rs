@@ -31,6 +31,7 @@
 //! | [`sweep::SweepFailure`]     | none: why a sweep or loft refuses, and the sweep routines' failures |
 //! | [`teeth::TeethFailure`], [`teeth::Why`], [`teeth::PlanRefusal`], [`teeth::ProfileWhy`], [`teeth::SplineQuantity`], [`teeth::RequiredUnit`] | none: why numbers give no teeth, and the shaft-spline planner's refusals with the number each is about |
 //! | [`curve::CurveFailure`]     | none: why a curve query refuses, and the curve routines' failures |
+//! | [`datum::DatumFailure`]     | none: why a datum construction (a plane, line or point) refuses |
 //! | [`query::QueryFailure`]     | none: the query routines' failures               |
 //! | [`topology::TopologyFailure`] | none: the topology routines' failures          |
 //! | [`surface::SurfaceFailure`] | none: the surface routines' failures             |
@@ -94,6 +95,7 @@
 pub mod blend;
 pub mod boolean;
 pub mod curve;
+pub mod datum;
 pub mod defeature;
 pub mod fill;
 pub mod geom;
@@ -1103,6 +1105,8 @@ pub enum Reason {
     Geom(geom::GeomFailure),
     /// A curve query refused (#3184).
     Curve(curve::CurveFailure),
+    /// A datum construction refused ([`datum::DatumFailure`]).
+    Datum(datum::DatumFailure),
     /// A query failed.
     Query(query::QueryFailure),
     /// A topology routine failed.
@@ -1159,6 +1163,7 @@ impl Reason {
             | Self::Heal(_)
             | Self::Geom(_)
             | Self::Curve(_)
+            | Self::Datum(_)
             | Self::Query(_)
             | Self::Topology(_)
             | Self::Surface(_)
@@ -1189,6 +1194,7 @@ impl Reason {
             Self::Heal(h) => h.comparison_status(),
             Self::Geom(g) => g.comparison_status(),
             Self::Curve(c) => c.comparison_status(),
+            Self::Datum(d) => d.comparison_status(),
             Self::Query(q) => q.comparison_status(),
             Self::Topology(t) => t.comparison_status(),
             Self::Surface(s) => s.comparison_status(),
@@ -1216,6 +1222,7 @@ impl Reason {
             Self::Heal(h) => h.kind(),
             Self::Geom(g) => g.kind(),
             Self::Curve(c) => c.kind(),
+            Self::Datum(d) => d.kind(),
             Self::Query(q) => q.kind(),
             Self::Topology(t) => t.kind(),
             Self::Surface(s) => s.kind(),
@@ -1249,6 +1256,7 @@ impl core::fmt::Display for Reason {
             Self::Heal(h) => h.fmt(f),
             Self::Geom(g) => g.fmt(f),
             Self::Curve(c) => c.fmt(f),
+            Self::Datum(d) => d.fmt(f),
             Self::Query(q) => q.fmt(f),
             Self::Topology(t) => t.fmt(f),
             Self::Surface(s) => s.fmt(f),
@@ -1284,6 +1292,12 @@ impl From<nurbs::NurbsFailure> for Reason {
 impl From<fill::FillFailure> for Reason {
     fn from(w: fill::FillFailure) -> Self {
         Self::Fill(w)
+    }
+}
+
+impl From<datum::DatumFailure> for Reason {
+    fn from(d: datum::DatumFailure) -> Self {
+        Self::Datum(d)
     }
 }
 

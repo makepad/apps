@@ -3,7 +3,7 @@
 From the repository root, run the tool against a pack of upstream solidcore pins.
 <!-- solidsync pin: begin -->
 
-The kernel pin is `faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8` (2026-11-29). The first was `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
+The kernel pin is `5bc7fcb3fd08198aded492790acdef145074e582` (2026-11-29). The first was `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
 
 <!-- solidsync pin: end -->
 The same pin supplies `upstream/kernel` (solidcore), `upstream/record` (solidcore-record),
@@ -219,7 +219,7 @@ db12878e8b then moved the copy into this repository, beside Fab, and the sync re
 
 <!-- solidsync watch: begin -->
 
-When updating solidcore from `faa0d7aaf1c8a59729bf6edad2d3a150a0fdbda8`, compare `model/src/tess.rs` with `solidcore/crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and `solidcore/crates/solidcore-tess/src/mesher/edges.rs::split_segments`. From `88c4e8eb9e` to `faa0d7aaf1` `split_thin_loops` changed only in formatting and `split_segments` is unchanged.
+When updating solidcore from `5bc7fcb3fd08198aded492790acdef145074e582`, compare `model/src/tess.rs` with `solidcore/crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and `solidcore/crates/solidcore-tess/src/mesher/edges.rs::split_segments`. From `faa0d7aaf1` to `5bc7fcb3fd` `split_thin_loops` is unchanged and `split_segments` is unchanged.
 
 <!-- solidsync watch: end -->
 
@@ -283,7 +283,7 @@ Each one comes back with the sync that un-ignores its upstream test.
   - **Before the sync**, the kernel refused both shells.
   <!-- solidsync known solidcore/crates/solidcore-ops::offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check: begin -->
 
-  - **At `faa0d7aaf1`** upstream still ignores `offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check` for #17608.
+  - **At `5bc7fcb3fd`** upstream still ignores `offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check` for #17608.
 
   <!-- solidsync known solidcore/crates/solidcore-ops::offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check: end -->
 
@@ -349,8 +349,8 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 | C3 | Resolve the crate license and require the legal files in the stage. | Apache-2.0 or MIT OR Apache-2.0 |
 | B1 | Check the build script, its inputs and its generated include. | One consumer of `upstream_fixes.rs` and the reviewed script hash `03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949` |
 | D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied |
-| S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 67 configured caller(s) each matched once, zero surviving denied tokens |
-| O1 | Remove reviewed items and import names left unused by earlier removals. | 58 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
+| S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 68 configured caller(s) each matched once, zero surviving denied tokens |
+| O1 | Remove reviewed items and import names left unused by earlier removals. | 59 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
 | S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
 | S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
 | S4 | Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform. | Each entry matches once |

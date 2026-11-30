@@ -6,7 +6,7 @@
 use makepad_csg_sdf::lipschitz::{ellipsoid_slope, ellipsoid_slope_near};
 use makepad_csg_sdf::{transform_out_of, SdfDeform, SdfNode, SdfOp, SdfShape, TAPER_MIN};
 use makepad_draw::makepad_platform::retained_instances::RetainedInstances;
-use makepad_draw::makepad_platform::thread::{checkpoint, Class, TaskHandle, TaskPool};
+use makepad_draw::makepad_platform::thread::{checkpoint, current_class, Class, TaskClass, TaskHandle, TaskPool};
 use makepad_draw::makepad_platform::SignalToUI;
 use makepad_draw::Mat4f;
 use crate::field::{compile, CompiledField};
@@ -1753,6 +1753,15 @@ struct Kept {
     scan: Option<scan::Scan>,
 }
 
+/// The part's round in the pool, waiting or on a worker.
+struct Live {
+    round: u64,
+    /// The class it was last asked for.
+    class: Class,
+    /// Its class's handle, once the submit returned.
+    of: Option<TaskClass>,
+}
+
 struct Want {
     cam: Option<Cam>,
     /// A headset: `cam` is the view from between these two.
@@ -1785,10 +1794,10 @@ struct Want {
     owed: bool,
     /// Its scan has been all the way round since the shape last changed.
     scan_done: bool,
-    /// The worker's round that waits for a worker, by its number, and its class: a view that
-    /// wants it at a higher class meanwhile queues it again there, and the one left in the queue
-    /// ends as it begins ([`Shared::queue_round`]).
-    queued: Option<(u64, Class)>,
+    /// The number of the round waiting for a worker, cleared when the worker starts it.
+    queued: Option<u64>,
+    /// The round in the pool, queued or on a worker: the class a look raises it to.
+    live: Option<Live>,
     /// The rounds queued so far: their numbers.
     rounds: u64,
 }
@@ -1858,7 +1867,12 @@ impl Shared {
     /// already, and gives way to all of that.
     fn start(self: &Arc<Self>, pool: &TaskPool, mesh: bool) -> Result<TaskHandle<()>, ()> {
         let (round, class) = self.queue_round(&mut self.want.lock().unwrap(), mesh);
-        self.submit_round(pool, mesh, round, class)
+        let handle = self.submit_round(pool, mesh, round, class)?;
+        let mut w = self.want.lock().unwrap();
+        if let Some(live) = w.live.as_mut().filter(|live| live.round == round) {
+            live.of = handle.class();
+        }
+        Ok(handle)
     }
 
     /// The class of a round of the worker (`mesh`, or the drag's) as the view wants it now.
@@ -1870,13 +1884,12 @@ impl Shared {
         }
     }
 
-    /// The next round's number and class, as the one waiting for a worker: whatever was waiting
-    /// before it does nothing when it comes up. Under the want's lock, so that a round that has
-    /// begun is never queued again beside itself.
+    /// Records the next round and the class the view wants for it before submitting it.
     fn queue_round(&self, w: &mut Want, mesh: bool) -> (u64, Class) {
         w.rounds += 1;
         let class = Self::class_of(w, mesh);
-        w.queued = Some((w.rounds, class));
+        w.queued = Some(w.rounds);
+        w.live = Some(Live { round: w.rounds, class, of: None });
         (w.rounds, class)
     }
 
@@ -1886,7 +1899,7 @@ impl Shared {
         pool.submit_named(class, ROUND, move || {
             {
                 let mut w = shared.want.lock().unwrap();
-                if w.queued.is_none_or(|(r, _)| r != round) {
+                if w.queued != Some(round) {
                     return;
                 }
                 w.queued = None;
@@ -1902,7 +1915,10 @@ impl Shared {
                 }
             }
             let owed = {
-                let w = shared.want.lock().unwrap();
+                let mut w = shared.want.lock().unwrap();
+                if w.live.as_ref().is_some_and(|live| live.round == round) {
+                    w.live = None;
+                }
                 w.failed || (!w.cancelled && (w.quiet != mesh || w.owed))
             };
             if owed {
@@ -1924,6 +1940,7 @@ impl Shared {
     /// a pool of one worker (a test given two cores) a swinging vase's looks held it for 160 s
     /// while a plate load waited.
     fn goes_on(&self, pool: &TaskPool, mesh: bool, class: Class, look_ended: bool) -> bool {
+        let class = current_class().unwrap_or(class);
         Self::class_of(&self.want.lock().unwrap(), mesh) == class
             && pool.waiting(class, if look_ended { ANY_JOB } else { ROUND }) == 0
             && checkpoint().is_ok()
@@ -2312,7 +2329,7 @@ impl Tiles {
         if std::env::var_os("FAB_SDF_LOG").is_some() {
             LOG_PASSES.store(true, Ordering::Relaxed);
         }
-        let want = Want { cam: None, eyes: None, key: [0; 32], shape: None, still: false, running: false, cancelled: false, failed: false, converged: false, traced: 0.0, up: [0.0, 0.0, 1.0], to_light: None, scannable: true, selected: false, scanning: false, owed: false, scan_done: false, quiet: false, kept: None, queued: None, rounds: 0 };
+        let want = Want { cam: None, eyes: None, key: [0; 32], shape: None, still: false, running: false, cancelled: false, failed: false, converged: false, traced: 0.0, up: [0.0, 0.0, 1.0], to_light: None, scannable: true, selected: false, scanning: false, owed: false, scan_done: false, quiet: false, kept: None, queued: None, live: None, rounds: 0 };
         Tiles { shared: Arc::new(Shared { want: Mutex::new(want), out: Mutex::new(None), woke: AtomicBool::new(false), version: AtomicU64::new(0), step: AtomicU64::new(1f64.to_bits()), field: Mutex::new(None), tables: Mutex::new(Vec::new()), queue, detail: AtomicU8::new(0) }), handle: None, drawn: vec![None; CHUNKS], drawn_rev: 0, drawn_key: None, settled: false, last_cam: None, still_since: Instant::now(), still_at: None, quiet_at: None, head_at: None, edit_at: None, job_mesh: false, mesh_drawn: false, holding: None, held: Vec::new(), held_mesh: false, held_from: None, framed: false }
     }
 
@@ -2394,22 +2411,18 @@ impl Tiles {
                 }
                 self.job_mesh = job_mesh;
             }
-            // a round waiting for a worker below the class the view wants now goes again at that
-            // class: a part refining at rest as the view starts to move would wait behind the
-            // moving parts' looks for as long as they move
-            if w.queued.is_some_and(|(_, class)| Shared::class_of(&w, self.job_mesh) > class) {
-                raised = Some(self.shared.queue_round(&mut w, self.job_mesh));
-            }
-        }
-        if let Some((round, class)) = raised {
-            match self.shared.submit_round(pool, self.job_mesh, round, class) {
-                Ok(h) => self.handle = Some(h),
-                Err(_) => {
-                    let mut w = self.shared.want.lock().unwrap();
-                    w.running = false;
-                    w.failed = true;
+            // A moving view raises the same round, even when it is parked for a token.
+            // If submit is still returning its handle, the next look checks again.
+            let class = Shared::class_of(&w, self.job_mesh);
+            if let Some(live) = w.live.as_mut().filter(|live| live.class < class) {
+                if let Some(of) = &live.of {
+                    raised = Some((of.clone(), class));
+                    live.class = class;
                 }
             }
+        }
+        if let Some((of, class)) = raised {
+            of.raise(class);
         }
         if view_moved {
             // a moving view shows a moving look's detail anyway: what is held goes on

@@ -89,6 +89,7 @@ impl Want {
 enum Answer {
     Body(Box<Body>),
     StepBodies(Result<StepImport, BrepError>),
+    StepText(Result<String, BrepError>),
     StepMesh(StepMesh),
     Mesh(Arc<TriMesh>),
     Bounds([f64; 3], [f64; 3]),
@@ -101,6 +102,7 @@ enum Answer {
 enum Request {
     Recipe(Vec<BrepStep>, Want),
     Step { text: Arc<str>, tessellate: bool },
+    StepOut { bodies: Vec<(String, Body)>, file_name: String },
     Iges(Arc<str>),
 }
 
@@ -173,6 +175,17 @@ fn exchange_bodies(request: Request, cancel: &CancelToken) -> Result<StepImport,
         Ok(Answer::StepBodies(import)) => import,
         Err(failure) => Err(BrepError::Internal(failure.message)),
         _ => Err(BrepError::Internal("unexpected exchange body reply".into())),
+    }
+}
+
+pub(crate) fn step_text(bodies: Vec<(String, Body)>, file_name: &str, cancel: &CancelToken) -> Result<String, BrepError> {
+    let request = Request::StepOut { bodies, file_name: file_name.into() };
+    let result = shared_engine().request(Modelling::Exact, request, cancel.clone(), None);
+    cancel.check()?;
+    match result {
+        Ok(Answer::StepText(text)) => text,
+        Err(failure) => Err(BrepError::Internal(failure.message)),
+        _ => Err(BrepError::Internal("unexpected STEP text reply".into())),
     }
 }
 
@@ -406,11 +419,11 @@ fn serve(jobs: Receiver<Job>, w: &mut Worker) {
         }
         waiting.extend(jobs.try_iter());
         let Some(next) = (0..waiting.len()).min_by_key(|&i| waiting[i].class) else { continue };
-        let job = waiting.remove(next);
+        let mut job = waiting.remove(next);
         if job.class < makepad_cpu_budget::BACKGROUND {
             w.shared.ahead.fetch_sub(1, Ordering::AcqRel);
         }
-        match w.serve(&job) {
+        match w.serve(&mut job) {
             Served::Answer(answer) => {
                 let answer = if job.cancel.is_cancelled() { Err(cancelled(w.failing)) } else { answer };
                 let _ = job.reply.send(answer);
@@ -705,7 +718,7 @@ impl Worker {
         assert_eq!(self.body_bytes, bytes, "I2: each distinct kept body contributes its weight once");
     }
 
-    fn serve(&mut self, job: &Job) -> Served {
+    fn serve(&mut self, job: &mut Job) -> Served {
         self.failing = None;
         if job.cancel.is_cancelled() {
             return Served::Answer(Err(cancelled(None)));
@@ -716,8 +729,9 @@ impl Worker {
         // A call that failed or unwound leaves no half-made body: a step's body is kept once
         // it is whole, and the next step or read renews the kernel it left.
         let answer = makepad_jobs::with_current(job.job.clone(), || guarded(stack_size(), &cancel, Some(checkpoint), || {
-            match &job.request {
+            match &mut job.request {
                 Request::Recipe(steps, want) => self.run(steps, want, &cancel, job.mode),
+                Request::StepOut { bodies, file_name } => Ok(Answer::StepText(crate::step::write_step(bodies, file_name, &cancel))),
                 Request::Iges(text) => Ok(Answer::StepBodies(crate::iges::import_iges(text, &cancel))),
                 Request::Step { text, tessellate } => {
                     let import = import_step(text, &cancel);

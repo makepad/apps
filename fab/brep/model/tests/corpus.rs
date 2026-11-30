@@ -19,7 +19,7 @@
 use makepad_csg_brep_model::iges::import_iges;
 use makepad_csg_brep_model::ops::{self, Body};
 use makepad_csg_brep_model::query;
-use makepad_csg_brep_model::step::import_step;
+use makepad_csg_brep_model::step::{export_step, import_step};
 use makepad_csg_brep_model::{guard, new_kernel, stack_size, tessellate, BrepError, CancelToken, Modelling, TessOptions};
 use makepad_csg_cad::{Shape, Sketch};
 use makepad_csg_brep::kernel::Kernel;
@@ -55,6 +55,30 @@ fn step_box() -> String {
         #53=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#52)) REPRESENTATION_CONTEXT('',''));\n\
         #54=FACETED_BREP_SHAPE_REPRESENTATION('',(#51),#53);\nENDSEC;\nEND-ISO-10303-21;\n");
     text
+}
+
+/// Radius 2, height 3. Cap and wall uses share two circles and the wall uses the seam twice.
+fn step_cylinder() -> &'static str {
+    "ISO-10303-21; HEADER; FILE_SCHEMA(('AUTOMOTIVE_DESIGN')); ENDSEC; DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.)); #2=CARTESIAN_POINT('',(0.,0.,3.));
+#3=CARTESIAN_POINT('',(2.,0.,0.)); #4=CARTESIAN_POINT('',(2.,0.,3.));
+#5=DIRECTION('',(0.,0.,1.)); #6=DIRECTION('',(1.,0.,0.)); #7=DIRECTION('',(0.,0.,-1.));
+#8=AXIS2_PLACEMENT_3D('',#1,#5,#6); #9=AXIS2_PLACEMENT_3D('',#2,#5,#6);
+#10=AXIS2_PLACEMENT_3D('',#1,#7,#6);
+#11=CIRCLE('',#8,2.); #12=CIRCLE('',#9,2.);
+#13=VECTOR('',#5,1.); #14=LINE('',#3,#13);
+#15=VERTEX_POINT('',#3); #16=VERTEX_POINT('',#4);
+#17=EDGE_CURVE('',#15,#15,#11,.T.); #18=EDGE_CURVE('',#16,#16,#12,.T.);
+#19=EDGE_CURVE('',#15,#16,#14,.T.);
+#20=ORIENTED_EDGE('',*,*,#17,.T.); #21=ORIENTED_EDGE('',*,*,#19,.T.);
+#22=ORIENTED_EDGE('',*,*,#18,.F.); #23=ORIENTED_EDGE('',*,*,#19,.F.);
+#24=ORIENTED_EDGE('',*,*,#17,.F.); #25=ORIENTED_EDGE('',*,*,#18,.T.);
+#26=EDGE_LOOP('',(#20,#21,#22,#23)); #27=EDGE_LOOP('',(#24)); #28=EDGE_LOOP('',(#25));
+#29=FACE_OUTER_BOUND('',#26,.T.); #30=FACE_OUTER_BOUND('',#27,.T.); #31=FACE_OUTER_BOUND('',#28,.T.);
+#32=CYLINDRICAL_SURFACE('',#8,2.); #33=PLANE('',#10); #34=PLANE('',#9);
+#35=ADVANCED_FACE('',(#29),#32,.T.); #36=ADVANCED_FACE('',(#30),#33,.T.); #37=ADVANCED_FACE('',(#31),#34,.T.);
+#38=CLOSED_SHELL('',(#35,#36,#37)); #39=MANIFOLD_SOLID_BREP('cylinder',#38);
+ENDSEC; END-ISO-10303-21;"
 }
 
 /// A manifold-solid unit cube (186). The directory pointers are the odd numbers
@@ -188,28 +212,7 @@ fn step_units_and_placement_are_honoured() {
 
 #[test]
 fn step_cylinder_keeps_its_exact_surface() {
-    // Radius 2, height 3. Cap and wall uses share two circles and the wall uses the seam twice.
-    let text = "ISO-10303-21; HEADER; FILE_SCHEMA(('AUTOMOTIVE_DESIGN')); ENDSEC; DATA;
-#1=CARTESIAN_POINT('',(0.,0.,0.)); #2=CARTESIAN_POINT('',(0.,0.,3.));
-#3=CARTESIAN_POINT('',(2.,0.,0.)); #4=CARTESIAN_POINT('',(2.,0.,3.));
-#5=DIRECTION('',(0.,0.,1.)); #6=DIRECTION('',(1.,0.,0.)); #7=DIRECTION('',(0.,0.,-1.));
-#8=AXIS2_PLACEMENT_3D('',#1,#5,#6); #9=AXIS2_PLACEMENT_3D('',#2,#5,#6);
-#10=AXIS2_PLACEMENT_3D('',#1,#7,#6);
-#11=CIRCLE('',#8,2.); #12=CIRCLE('',#9,2.);
-#13=VECTOR('',#5,1.); #14=LINE('',#3,#13);
-#15=VERTEX_POINT('',#3); #16=VERTEX_POINT('',#4);
-#17=EDGE_CURVE('',#15,#15,#11,.T.); #18=EDGE_CURVE('',#16,#16,#12,.T.);
-#19=EDGE_CURVE('',#15,#16,#14,.T.);
-#20=ORIENTED_EDGE('',*,*,#17,.T.); #21=ORIENTED_EDGE('',*,*,#19,.T.);
-#22=ORIENTED_EDGE('',*,*,#18,.F.); #23=ORIENTED_EDGE('',*,*,#19,.F.);
-#24=ORIENTED_EDGE('',*,*,#17,.F.); #25=ORIENTED_EDGE('',*,*,#18,.T.);
-#26=EDGE_LOOP('',(#20,#21,#22,#23)); #27=EDGE_LOOP('',(#24)); #28=EDGE_LOOP('',(#25));
-#29=FACE_OUTER_BOUND('',#26,.T.); #30=FACE_OUTER_BOUND('',#27,.T.); #31=FACE_OUTER_BOUND('',#28,.T.);
-#32=CYLINDRICAL_SURFACE('',#8,2.); #33=PLANE('',#10); #34=PLANE('',#9);
-#35=ADVANCED_FACE('',(#29),#32,.T.); #36=ADVANCED_FACE('',(#30),#33,.T.); #37=ADVANCED_FACE('',(#31),#34,.T.);
-#38=CLOSED_SHELL('',(#35,#36,#37)); #39=MANIFOLD_SOLID_BREP('cylinder',#38);
-ENDSEC; END-ISO-10303-21;";
-    let import = import_step(text, &CancelToken::new()).expect("import the cylinder");
+    let import = import_step(step_cylinder(), &CancelToken::new()).expect("import the cylinder");
     assert_eq!(import.bodies.len(), 1, "one exact cylinder: {:?}", import.failures);
     let body = &import.bodies[0].0;
     let faces = makepad_csg_brep::topology::brep::p1::faces(body, None).expect("list the imported faces");
@@ -221,6 +224,69 @@ ENDSEC; END-ISO-10303-21;";
         }
     }).collect();
     assert_eq!(radii, [2.0], "the imported body must have one analytic cylinder of radius 2 mm");
+}
+
+#[test]
+fn a_body_exported_to_step_reads_back_the_same() {
+    let cancel = CancelToken::new();
+    let kernel = new_kernel(Modelling::Exact);
+    let measure = |body: &mut Body| {
+        let m = query::measure(&kernel, body).expect("measure the STEP body");
+        let vertices = makepad_csg_brep::topology::brep::p1::vertices(body, None).expect("list the STEP vertices");
+        (m, vertices.len())
+    };
+    let mut originals = Vec::new();
+    let mut copies = Vec::new();
+    let mut expected = Vec::new();
+    for (name, source) in [("Box", step_box().as_str()), ("Round", step_cylinder())] {
+        let mut import = import_step(source, &cancel).expect("read the source body");
+        assert!(import.failures.is_empty(), "{name} source failures: {:?}", import.failures);
+        let (mut body, _) = import.bodies.pop().expect("one source body");
+        expected.push((name, measure(&mut body)));
+        copies.push((name.into(), body.clone_standing_for_self_keeping_definitions().expect("copy the source body")));
+        originals.push((name.into(), body));
+    }
+    let text = export_step(originals, "parts.step", &cancel).expect("write both bodies");
+    assert!(text.starts_with("ISO-10303-21;"), "STEP exchange signature");
+    for name in ["Box", "Round"] {
+        assert!(text.contains(&format!("MANIFOLD_SOLID_BREP('{name}'")), "missing named solid {name}");
+    }
+    let again = export_step(copies, "parts.step", &cancel).expect("write the same bodies again");
+    assert!(text == again, "equal inputs must give identical STEP text");
+
+    let mut restored = import_step(&text, &cancel).expect("read the exported part");
+    assert!(restored.failures.is_empty(), "round-trip failures: {:?}", restored.failures);
+    assert_eq!(restored.bodies.len(), 2, "both bodies in the part");
+    for ((body, placement), (name, (original, vertices))) in restored.bodies.iter_mut().zip(expected) {
+        assert_eq!(placement.transform, makepad_csg_brep::geom::step_matrix::IDENTITY, "{name} placement");
+        let (read, read_vertices) = measure(body);
+        assert_eq!([read.faces, read.edges, read_vertices], [original.faces, original.edges, vertices],
+            "{name} face, edge and vertex counts");
+        assert!((read.volume - original.volume).abs() <= 1e-6 * original.volume.abs(),
+            "{name} volume {} vs {}, within one millionth of the original volume", read.volume, original.volume);
+        for axis in 0..3 {
+            let span = original.max[axis] - original.min[axis];
+            for (a, b) in [(read.min[axis], original.min[axis]), (read.max[axis], original.max[axis])] {
+                assert!((a - b).abs() <= 1e-6 * span, "{name} bound {a} vs {b} on axis {axis}, within one millionth of its original span {span}");
+            }
+        }
+    }
+
+    let (good, _) = restored.bodies.pop().unwrap();
+    let empty = Body::new_with_infinite_region().expect("an empty body");
+    let mixed = vec![("Round".into(), good), ("Empty".into(), empty)];
+    assert!(matches!(export_step(mixed, "mixed.step", &cancel), Err(BrepError::Input(reason)) if reason.starts_with("Empty:")),
+        "an unwritable body must fail the whole part by name");
+}
+
+#[test]
+fn step_export_stops_when_cancelled() {
+    let cancel = CancelToken::new();
+    assert_eq!(export_step(Vec::new(), "empty.step", &cancel), Err(BrepError::Input("nothing to export".into())));
+    let mut imported = import_step(&step_box(), &cancel).expect("read the box");
+    let (body, _) = imported.bodies.pop().expect("one box");
+    cancel.cancel();
+    assert_eq!(export_step(vec![("Box".into(), body)], "box.step", &cancel), Err(BrepError::Cancelled));
 }
 
 #[test]

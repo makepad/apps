@@ -61,6 +61,66 @@ fn ledctl_live_currents_balance() {
     eprintln!("ledctl live worst net KCL residual: {worst_residual:e} A");
 }
 
+/// Compare the current delivered through each ballast resistor on both PWM
+/// plateaus and both edges. Fast represents a hidden edge with coincident points.
+#[test]
+fn ledctl_fast_preserves_led_current_and_pwm_edges() {
+    let design = fab_elec_fixtures::ledctl();
+    let board = lower(&design, BoardId(0), &ledctl_bench(10e3, [0.3; 8]), &ModelLibs::generic());
+    let period = 1e-4;
+    let capture = |res| {
+        let spec = LiveSpec { rate: f64::INFINITY, res, ..LiveSpec::default() };
+        let mut sim = LiveSim::new(board.circuit.clone(), board.plan.clone(), 1, spec).unwrap();
+        let mut record = Record::default();
+        record.begin(&sim.solver().unknowns);
+        sim.values(1.0);
+        let setup = sim.solver().stats.iterations;
+        sim.apply(LiveCmd::Step(12.5 * period));
+        while sim.running() {
+            sim.advance(f64::INFINITY, None, &mut record).unwrap();
+            sim.values(1.0);
+        }
+        let iterations = sim.solver().stats.iterations - setup;
+        (record, iterations as f64 / sim.stats().points as f64)
+    };
+    let (exact, _) = capture(0.0);
+    let (fast, cost) = capture(period);
+    assert!(cost <= 2.0, "ledctl Fast used {cost:.3} Newton iterations per published trace point");
+    for lamp in 0..8 {
+        let r = board.circuit.devices.r.iter().find(|r| r.name == format!("lamps[{lamp}].r")).unwrap();
+        let (a, b) = (&board.circuit.nodes[r.a as usize].name, &board.circuit.nodes[r.b as usize].name);
+        let forward = (exact.at_time(a, 4.7 * period) - exact.at_time(b, 4.7 * period)).signum();
+        let current = |record: &Record, t| forward * (record.at_time(a, t) - record.at_time(b, t)) / r.r;
+        let on = current(&exact, 4.7 * period);
+        assert!(on > 1e-3, "lamp {lamp} draws current during the low plateau: {on} A");
+        for k in 2..12 {
+            for phase in [0.15, 0.7] {
+                let t = (k as f64 + phase) * period;
+                let (got, want) = (current(&fast, t), current(&exact, t));
+                assert!((got - want).abs() <= 0.02 * on, "lamp {lamp} at {t}: Fast {got} A, Exact {want} A");
+            }
+        }
+        let edges = |record: &Record| {
+            let (a, b) = (record.v(a), record.v(b));
+            let i = |k: usize| forward * (a[k] - b[k]) / r.r;
+            (1..record.at.len()).filter_map(|k| {
+                let (prev, next) = (i(k - 1), i(k));
+                let threshold = 0.5 * on;
+                if (prev < threshold) == (next < threshold) { return None; }
+                let t = record.at[k-1] + (record.at[k] - record.at[k-1]) * (threshold - prev) / (next - prev);
+                (t > 1.1 * period && t < 12.1 * period).then_some((next > prev, t))
+            }).collect::<Vec<_>>()
+        };
+        let (fast_edges, exact_edges) = (edges(&fast), edges(&exact));
+        assert_eq!(exact_edges.len(), 22, "lamp {lamp}: two Exact edges per period");
+        assert_eq!(fast_edges.len(), exact_edges.len(), "lamp {lamp}: same number of edges");
+        for ((rise, got), (expected_rise, want)) in fast_edges.into_iter().zip(exact_edges) {
+            assert!(rise == expected_rise && (got - want).abs() <= 0.02 * 0.3 * period,
+                "lamp {lamp} edge: Fast {got}, Exact {want}, rising {rise}/{expected_rise}");
+        }
+    }
+}
+
 /// The 10 % to 90 % rise of each rising edge of `node` after `from`, read from the recorded points by
 /// linear interpolation (as a scope reads it), with the edge's 10 % time.
 fn rises(record: &Record, node: &str, from: f64) -> Vec<(f64, f64)> {

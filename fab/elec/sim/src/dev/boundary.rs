@@ -546,6 +546,27 @@ impl Bank for BoundaryBank {
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
     }
+    fn timed_rhs(&mut self, cx: &EvalCx, st: &mut Stamps, insts: &[u32]) -> bool {
+        for &i in insts {
+            let i = i as usize;
+            match self.inst[i].kind {
+                BoundaryKind::Voltage => {
+                    let br = self.br[i] as usize;
+                    st.f[br] -= self.value(i, cx);
+                    if let Some(p) = self.ports[i] {
+                        let own = self.value(p.own as usize, cx);
+                        st.f[br] += p.r * own;
+                        st.q[br] += p.l * own;
+                        st.f[p.w as usize] += p.rb * own;
+                        if p.w2 != 0 { st.f[p.w2 as usize] += p.rb2 * own; }
+                    }
+                }
+                BoundaryKind::Current => st.i2(GND, self.inst[i].node, self.value(i, cx)),
+                _ => {}
+            }
+        }
+        true
+    }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
         self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));
     }

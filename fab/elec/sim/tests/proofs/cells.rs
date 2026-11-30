@@ -153,6 +153,16 @@ fn the_recogniser_takes_the_clock_the_pwm_the_debounce_and_the_delay_and_refuses
         }
         assert!(cells.devices.sw.iter().all(|s| !s.name.starts_with('u')), "{name}: the sections' switches leave the solve");
     }
+    // The clock's last calibration may be reused across an unrelated edit.
+    // Doubling its timing capacitor must perform a different calibration.
+    let mut edited = clock(10e-9);
+    let period = with_cells(&edited).1[0].period;
+    edited.r("unrelated", "vdd", "0", 100e3);
+    let repeated = with_cells(&edited).1[0].period;
+    assert!((repeated / period - 1.0).abs() < 0.01, "independent load preserves timing");
+    edited.devices.c.iter_mut().find(|c| c.name == "ct").unwrap().c *= 2.0;
+    let changed = with_cells(&edited).1[0].period;
+    assert!((changed / period - 2.0).abs() < 0.02, "new capacitance retimes the oscillator");
     // the soft section's calibration must refuse it: the clock is still a cell
     let (_, taken, analog) = with_cells(&soft_delay());
     assert_eq!(taken.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["u1lo.cell"], "the clock is a cell, the soft section is not");

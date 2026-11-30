@@ -210,6 +210,18 @@ impl Bank for SwBank {
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
     }
+    fn residual(&mut self, x: &[f64], cx: &EvalCx, _: f64, st: &mut Stamps, insts: &[u32]) -> Option<bool> {
+        for &i in insts {
+            let i = i as usize;
+            let vc = self.vc(i, x);
+            let vc = if cx.edge_hold && cx.limit { self.held(i, vc) } else { vc };
+            let (_, g, slope) = self.model[i].g(self.on[i], vc);
+            if slope != 0.0 || self.last[i][4] != 0.0 || g != self.last[i][3] { return None; }
+            let sw = &self.inst[i];
+            st.i2(sw.p, sw.n, g * (x[sw.p as usize] - x[sw.n as usize]));
+        }
+        Some(true)
+    }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
         self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));
     }

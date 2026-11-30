@@ -359,6 +359,7 @@ pub struct BjtBank {
     model: Vec<BjtModel>,
     der: Vec<Derived>,
     last: Vec<Last>,
+    factor_forward: Vec<(bool, bool)>,
     bi: Vec<Unk>,
     ci: Vec<Unk>,
     ei: Vec<Unk>,
@@ -378,7 +379,7 @@ impl BjtBank {
     pub fn new(inst: Vec<Bjt>, model: Vec<BjtModel>) -> Self {
         let n = inst.len();
         Self {
-            inst, model, der: vec![Derived::default(); n], last: vec![Last::default(); n],
+            inst, model, der: vec![Derived::default(); n], last: vec![Last::default(); n], factor_forward: vec![(false, false); n],
             bi: Vec::new(), ci: Vec::new(), ei: Vec::new(), slots: Vec::new(), temp: 300.15, tnom: 300.15,
             bypass: false, bypassed: 0,
         }
@@ -425,6 +426,7 @@ impl BjtBank {
                 self.last[i] = lin;
                 lin
             };
+            self.factor_forward[i] = (lin.vbe > 0.0, lin.vbc > 0.0);
             let delta = [be - lin.vbe, bc - lin.vbc];
             intrinsic(st.g, &s[0..9], [lin.ic, lin.ib, lin.ic.add(lin.ib).scale(-1.0)]);
             st.i2(ci, ei, m.p * lin.ic.linearised(delta));
@@ -567,6 +569,28 @@ impl Bank for BjtBank {
     }
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
+    }
+    fn residual(&mut self, x: &[f64], cx: &EvalCx, _: f64, st: &mut Stamps, insts: &[u32]) -> Option<bool> {
+        for &i in insts {
+            let i = i as usize;
+            let (q, m, d, old) = (&self.inst[i], &self.model[i], &self.der[i], self.last[i]);
+            let (bi, ci, ei) = (self.bi[i], self.ci[i], self.ei[i]);
+            let bias = |a: Unk, b: Unk| m.p * (x[a as usize] - x[b as usize]);
+            let (be, bc) = (bias(bi, ei), bias(bi, ci));
+            if !old.evaluated || old.gmin != cx.gmin || (be > 0.0, bc > 0.0) != self.factor_forward[i]
+                || pnjlim(be, old.vbe, m.nf * d.vt, d.vcrit_be).1 || pnjlim(bc, old.vbc, m.nr * d.vt, d.vcrit_bc).1 { return None; }
+            let v = evaluate(m, d, be, bc, bias(q.b, ci), bias(q.s, ci), cx.gmin);
+            st.i2(ci, ei, m.p * v.ic.v);
+            st.i2(bi, ei, m.p * v.ib.v);
+            st.q2(bi, ei, m.p * v.qbe.v);
+            st.q2(bi, ci, m.p * v.qbc.v);
+            st.q2(q.b, ci, m.p * v.qx);
+            st.q2(q.s, ci, m.p * v.qs);
+            if m.rb > 0.0 { st.i2(q.b, bi, (x[q.b as usize] - x[bi as usize]) / v.rbb.v); }
+            if d.gc > 0.0 { st.i2(q.c, ci, d.gc * (x[q.c as usize] - x[ci as usize])); }
+            if d.ge > 0.0 { st.i2(q.e, ei, d.ge * (x[q.e as usize] - x[ei as usize])); }
+        }
+        Some(false)
     }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
         self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));

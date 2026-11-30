@@ -86,6 +86,13 @@ impl Bank for VBank {
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
     }
+    fn timed_rhs(&mut self, cx: &EvalCx, st: &mut Stamps, insts: &[u32]) -> bool {
+        for &i in insts {
+            let i = i as usize;
+            st.f[self.br[i] as usize] -= src_value(&self.inst[i], cx, self.cell);
+        }
+        true
+    }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
         self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));
     }
@@ -208,6 +215,10 @@ impl Bank for IBank {
     }
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
+    }
+    fn timed_rhs(&mut self, cx: &EvalCx, st: &mut Stamps, insts: &[u32]) -> bool {
+        self.eval_iter(&[], cx, st, insts.iter().map(|&i| i as usize));
+        true
     }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
         self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));

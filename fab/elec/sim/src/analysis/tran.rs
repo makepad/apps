@@ -930,7 +930,8 @@ impl Stepper {
             profile_ns!(s, timed, predict_ns);
             let res = match warmed {
                 Some(res) => res,
-                None => s.newton(&cx, false, Some(Integ { a0, hist: &self.hist_vec }), &Extras::default(), itl),
+                None => s.transient_newton(&cx, Integ { a0, hist: &self.hist_vec }, itl, t0, h,
+                    kind == 0 && !(lands && t1 == self.next_bp) && !self.retried && self.since_restart > 0),
             };
             timed = s.profile.is_some().then(Instant::now);
             s.stats.steps += 1;

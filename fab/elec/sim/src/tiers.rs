@@ -44,10 +44,9 @@ pub struct TierPlan {
     timed_slots: Vec<u32>,
     /// The time `b` and `d` hold the `Timed` part for (NaN: none yet).
     at: f64,
-    /// The folded entries by row: `row_ptr[r]..row_ptr[r + 1]` index `ent_slot` and `ent_col`.
+    /// The folded entries by row: `row_ptr[r]..row_ptr[r + 1]` index the packed (column, G, C) entries.
     row_ptr: Vec<u32>,
-    ent_slot: Vec<u32>,
-    ent_col: Vec<u32>,
+    entries: Vec<(u32, f64, f64)>,
     /// The slots iterating instances write, and the column of each (0-based, as the LU numbers
     /// them); `nl_cols` counts the columns.
     pub nl_slots: Vec<u32>,
@@ -172,14 +171,13 @@ impl TierPlan {
             row_ptr[r + 1] += row_ptr[r];
         }
         let total = row_ptr[n + 1] as usize;
-        let (mut ent_slot, mut ent_col) = (vec![0u32; total], vec![0u32; total]);
+        let mut entries = vec![(0, 0.0, 0.0); total];
         let mut fill = row_ptr.clone();
         for s in 1..len {
             if is_folded[s] {
                 let r = slot_row[s] as usize;
                 let k = fill[r] as usize;
-                ent_slot[k] = s as u32;
-                ent_col[k] = slot_col[s];
+                entries[k] = (slot_col[s], gfix[s], cfix[s]);
                 fill[r] += 1;
             }
         }
@@ -209,8 +207,7 @@ impl TierPlan {
             timed_slots,
             at: f64::NAN,
             row_ptr,
-            ent_slot,
-            ent_col,
+            entries,
             nl_slots,
             nl_slot_cols,
             nl_cols: nl_cols.len(),
@@ -244,14 +241,17 @@ impl TierPlan {
             self.scratch_f[u as usize] = 0.0;
             self.scratch_q[u as usize] = 0.0;
         }
-        for &s in &self.timed_slots {
-            self.scratch_g[s as usize] = 0.0;
-            self.scratch_c[s as usize] = 0.0;
-        }
         for (bi, b) in banks.iter_mut().enumerate() {
             if !self.timed[bi].is_empty() {
-                let mut st = Stamps { g: &mut self.scratch_g, c: &mut self.scratch_c, f: &mut self.scratch_f, q: &mut self.scratch_q, noncon: 0, noncon_at: 0 };
-                b.eval_some(&self.zeros, cx, &mut st, &self.timed[bi]);
+                let mut rhs = Stamps { g: &mut [], c: &mut [], f: &mut self.scratch_f, q: &mut self.scratch_q, noncon: 0, noncon_at: 0 };
+                if !b.timed_rhs(cx, &mut rhs, &self.timed[bi]) {
+                    for &s in &self.timed_slots {
+                        self.scratch_g[s as usize] = 0.0;
+                        self.scratch_c[s as usize] = 0.0;
+                    }
+                    let mut st = Stamps { g: &mut self.scratch_g, c: &mut self.scratch_c, ..rhs };
+                    b.eval_some(&self.zeros, cx, &mut st, &self.timed[bi]);
+                }
             }
         }
         for &u in &self.timed_rows {
@@ -260,6 +260,36 @@ impl TierPlan {
             self.d[u] = self.d_const[u] + self.scratch_q[u];
         }
         self.at = cx.t;
+    }
+
+    fn folded(&mut self, banks: &mut [Box<dyn Bank>], x: &[f64], cx: &EvalCx, f: &mut [f64], q: &mut [f64]) {
+        self.at_time(banks, cx);
+        // the folded currents and charges: f = b + Gfix x, q = d + Cfix x
+        f[0] = 0.0;
+        q[0] = 0.0;
+        for r in 1..f.len() {
+            let (mut fr, mut qr) = (self.b[r], self.d[r]);
+            for &(col, g, c) in &self.entries[self.row_ptr[r] as usize..self.row_ptr[r + 1] as usize] {
+                let xc = x[col as usize];
+                fr += g * xc;
+                qr += c * xc;
+            }
+            f[r] = fr;
+            q[r] = qr;
+        }
+    }
+
+    pub(crate) fn residual(&mut self, banks: &mut [Box<dyn Bank>], x: &[f64], cx: &EvalCx, factor_t: f64,
+        f: &mut [f64], q: &mut [f64]) -> Option<bool> {
+        self.folded(banks, x, cx, f, q);
+        let mut st = Stamps { g: &mut [], c: &mut [], f, q, noncon: 0, noncon_at: 0 };
+        let mut exact = true;
+        for (bank, instances) in banks.iter_mut().zip(&self.iterate) {
+            if !instances.is_empty() {
+                exact &= bank.residual(x, cx, factor_t, &mut st, instances)?;
+            }
+        }
+        Some(exact)
     }
 
     /// A load at `x` and `cx` (transient, `src_scale` 1): `f`, `q` and every slot of `g` and `c`
@@ -276,20 +306,7 @@ impl TierPlan {
             self.jac_a0 = f64::NAN;
             self.synced = true;
         }
-        self.at_time(banks, cx);
-        // the folded currents and charges: f = b + Gfix x, q = d + Cfix x
-        f[0] = 0.0;
-        q[0] = 0.0;
-        for r in 1..f.len() {
-            let (mut fr, mut qr) = (self.b[r], self.d[r]);
-            for k in self.row_ptr[r] as usize..self.row_ptr[r + 1] as usize {
-                let (s, xc) = (self.ent_slot[k] as usize, x[self.ent_col[k] as usize]);
-                fr += self.gfix[s] * xc;
-                qr += self.cfix[s] * xc;
-            }
-            f[r] = fr;
-            q[r] = qr;
-        }
+        self.folded(banks, x, cx, f, q);
         for &s in &self.nl_slots {
             g[s as usize] = self.gfix[s as usize];
             c[s as usize] = self.cfix[s as usize];
@@ -320,7 +337,7 @@ impl TierPlan {
     pub fn report(&self, banks: &[Box<dyn Bank>]) -> String {
         let count = |v: &Vec<Vec<u32>>| v.iter().map(Vec::len).sum::<usize>();
         let mut out = format!("tiers: {} fixed, {} timed, {} iterating instances; {} folded entries, {} iterating slots over {} columns, {} a0 slots over {} more columns;",
-            count(&self.fixed), count(&self.timed), count(&self.iterate), self.ent_slot.len(), self.nl_slots.len(), self.nl_cols, self.a0_slots.len(), self.a0_cols);
+            count(&self.fixed), count(&self.timed), count(&self.iterate), self.entries.len(), self.nl_slots.len(), self.nl_cols, self.a0_slots.len(), self.a0_cols);
         for (bi, b) in banks.iter().enumerate() {
             if !self.iterate[bi].is_empty() {
                 out += &format!(" {}x{}", b.kind(), self.iterate[bi].len());

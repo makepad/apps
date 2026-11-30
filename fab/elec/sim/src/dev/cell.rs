@@ -173,14 +173,16 @@ impl CellBank {
         self.fresh[i] = false;
     }
 
-    fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
+    fn eval_iter<const MATRIX: bool>(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
         for i in insts {
             let c = &self.inst[i];
             let m = self.model[i];
             let (gu, gd) = if self.high[i] { (m.up.0, m.down.1) } else { (m.up.1, m.down.0) };
             let s0 = self.first[i];
-            st.g4(&self.slots[s0..s0 + 4], gu);
-            st.g4(&self.slots[s0 + 4..s0 + 8], gd);
+            if MATRIX {
+                st.g4(&self.slots[s0..s0 + 4], gu);
+                st.g4(&self.slots[s0 + 4..s0 + 8], gd);
+            }
             st.i2(c.out, c.vdd, gu * (x[c.out as usize] - x[c.vdd as usize]));
             st.i2(c.out, c.vss, gd * (x[c.out as usize] - x[c.vss as usize]));
             // the step from the form's start with the outside nodes held at x; at DC the input
@@ -193,18 +195,22 @@ impl CellBank {
             let n = c.res.len();
             for (j, &(_, a, ra)) in c.res.iter().enumerate() {
                 st.i2(a, 0, (x[a as usize] - v) / ra);
-                for (m, &(_, _, rb)) in c.res.iter().enumerate() {
-                    let d = if j == m { 1.0 / ra } else { 0.0 } - k / (ra * rb);
-                    st.g[self.slots[s0 + 8 + j * n + m] as usize] += d;
+                if MATRIX {
+                    for (m, &(_, _, rb)) in c.res.iter().enumerate() {
+                        let d = if j == m { 1.0 / ra } else { 0.0 } - k / (ra * rb);
+                        st.g[self.slots[s0 + 8 + j * n + m] as usize] += d;
+                    }
                 }
             }
             // the input node is that value, its row scaled by the network's conductance (a
             // current, as every node's row is); nothing reads it back
             let si = s0 + 8 + n * n;
             st.i2(c.inp, 0, g * (x[c.inp as usize] - v));
-            st.g[self.slots[si] as usize] += g;
-            for (j, &(_, _, rj)) in c.res.iter().enumerate() {
-                st.g[self.slots[si + 1 + j] as usize] -= g * k / rj;
+            if MATRIX {
+                st.g[self.slots[si] as usize] += g;
+                for (j, &(_, _, rj)) in c.res.iter().enumerate() {
+                    st.g[self.slots[si + 1 + j] as usize] -= g * k / rj;
+                }
             }
             // a chain's inner node stands its share of the way from the input to the chain's
             // outside node (the chain's current through the resistors between), its row scaled
@@ -214,9 +220,11 @@ impl CellBank {
                 let share = c.share(entry, between);
                 let sm = si + 1 + n + 3 * q;
                 st.i2(m, 0, (x[m as usize] - (1.0 - share) * x[c.inp as usize] - share * x[a as usize]) / r);
-                st.g[self.slots[sm] as usize] += 1.0 / r;
-                st.g[self.slots[sm + 1] as usize] -= (1.0 - share) / r;
-                st.g[self.slots[sm + 2] as usize] -= share / r;
+                if MATRIX {
+                    st.g[self.slots[sm] as usize] += 1.0 / r;
+                    st.g[self.slots[sm + 1] as usize] -= (1.0 - share) / r;
+                    st.g[self.slots[sm + 2] as usize] -= share / r;
+                }
             }
         }
     }
@@ -325,10 +333,14 @@ impl Bank for CellBank {
         &mut self.slots
     }
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
-        self.eval_iter(x, cx, st, 0..self.inst.len());
+        self.eval_iter::<true>(x, cx, st, 0..self.inst.len());
+    }
+    fn residual(&mut self, x: &[f64], cx: &EvalCx, factor_t: f64, st: &mut Stamps, insts: &[u32]) -> Option<bool> {
+        self.eval_iter::<false>(x, cx, st, insts.iter().map(|&i| i as usize));
+        Some(cx.t == factor_t)
     }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
-        self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));
+        self.eval_iter::<true>(x, cx, st, insts.iter().map(|&i| i as usize));
     }
     fn iter_state(&self, out: &mut Vec<f64>) {
         for ((f, &high), &(tl, vl)) in self.form.iter().zip(&self.high).zip(&self.late) {

@@ -499,7 +499,7 @@ impl SdfLayer {
                     Some(k) => SculptLive { instance: instance.to_string(), bases, added: old[k].added.clone(), strokes: old[k].strokes.clone(), fields: old[k].fields.clone() },
                     None => {
                         // the plate's log (every field part of the instance reads the same file)
-                        let log = parts.iter().find_map(|p| match &p.sdf.as_ref().unwrap().shape.root {
+                        let log = parts.iter().find_map(|p| match p.sdf.as_ref().unwrap().shape.sculpt_root() {
                             fab_sdf_engine::makepad_csg_sdf::SdfNode::Sculpt { strokes, .. } => Some(strokes.clone()),
                             _ => None,
                         });
@@ -516,7 +516,9 @@ impl SdfLayer {
                         }
                         Some(_) => {}
                         None => {
-                            Arc::make_mut(&mut live.strokes).push(g.op, g.radius, g.strength, &g.model);
+                            let log = Arc::make_mut(&mut live.strokes);
+                            log.begin_anchored(g.op, g.radius, g.strength, g.plane, 0);
+                            log.extend(&g.model);
                             live.added.push((g.id, g.model.len()));
                             moved = true;
                         }
@@ -528,7 +530,8 @@ impl SdfLayer {
                         .iter()
                         .map(|p| {
                             let sdf = p.sdf.as_ref().unwrap();
-                            let shape = Arc::new((*sdf.shape).clone().sculpted(live.strokes.clone()));
+                            let first_draft = live.strokes.len() - live.added.len();
+                            let shape = Arc::new((*sdf.shape).clone().sculpt_preview(live.strokes.clone(), first_draft));
                             let key = shape.key();
                             LiveSdf { object: p.object.clone(), sdf: PartSdf { shape, to_printer: sdf.to_printer, key }, asked, compile_ms: 0.0 }
                         })

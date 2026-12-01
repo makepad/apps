@@ -157,7 +157,7 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction, frame: Option<&[
             let file = inst.script.file.clone();
             // A support channel's strokes are a file of their own, read by its support statement.
             let strokes_file = strokes_file_of(&file, *target);
-            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: fab_paint_field::StrokeOp::Erase, rgb: (!erase).then_some(*rgb), radius: radius / scale, strength: 1.0, points }];
+            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: fab_paint_field::StrokeOp::Erase, rgb: (!erase).then_some(*rgb), radius: radius / scale, strength: 1.0, points, plane: None }];
             if let (false, Some(name), PaintTarget::Color) = (*erase, color, target) {
                 edits.extend(paint_as(c, ev, object, std::slice::from_ref(rgb), name, None)?);
             }
@@ -170,16 +170,11 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction, frame: Option<&[
             }
             Ok(edits)
         }
-        PartAction::SculptStroke { object, op, radius, strength, points } => {
-            // A shape record of the same strokes file: it sculpts the part's distance field
-            // (fab_model's eval wraps the field in an SdfNode::Sculpt), so only field parts take
-            // it. The points and radius are the model frame's, as the view drew them live.
+        PartAction::SculptStroke { object, op, radius, strength, points, plane } => {
+            // Brush points, radius and the press plane are already in the model frame.
             let i = ev.plate.placed_parts().position(|p| p.object == *object).ok_or("The sculpted part is no longer placed")?;
             if op.is_paint() {
                 return Err("Not a sculpt brush".into());
-            }
-            if ev.placed_field(i).is_none() {
-                return Err("Only distance-field parts can be sculpted (this part is a mesh or an exact body)".into());
             }
             if points.is_empty() || !radius.is_finite() || *radius <= 0.0 || !strength.is_finite() || !points.iter().flatten().all(|v| v.is_finite()) {
                 return Err("The sculpt stroke has no valid brush points".into());
@@ -187,12 +182,12 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction, frame: Option<&[
             let (inst, solid) = c.part(object).ok_or("The sculpted solid no longer exists")?;
             let file = inst.script.file.clone();
             let strokes_file = strokes_file_of(&file, PaintTarget::Color);
-            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: *op, rgb: None, radius: *radius, strength: *strength, points: points.clone() }];
+            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: *op, rgb: None, radius: *radius, strength: *strength, points: points.clone(), plane: *plane }];
             // A sculpt never moves its part: the plate arranges a free object by its box, which
             // a stroke can grow, so a free object is pinned where it is (its model origin's place
             // on the bed) in the same step.
             if inst.placed.iter().any(|p| p.solid == solid && p.at.is_none()) {
-                let m = ev.placed_field(i).map(|f| f.to_printer).ok_or("The sculpted part has no field")?;
+                let m = ev.placed_field(i).map(|f| f.to_printer).or_else(|| frame.copied()).ok_or("The sculpted part has no model frame")?;
                 edits.extend(Change::place(c, object, PlaceArg::At(Some([m[0][3], m[1][3]]))));
             }
             if !fab_model::program::strokes_files(inst.script.source()).contains(&strokes_file) {
@@ -279,6 +274,40 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction, frame: Option<&[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flatten_pins_a_free_mesh_and_keeps_its_press_plane() {
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+        let source = format!("{}let body = m.box({{size: [4mm 4mm 4mm]}})\nobject(body)\n", fab_model::program::EMPTY);
+        session.model = fab_model::FabModel::with_script("t", "t.cad.splash", &source);
+        let ev = session.rebuild().unwrap();
+        assert!(ev.placed_field(0).is_none());
+        let frame = ev.placed_frame(0).unwrap();
+        let at = [frame[0][3], frame[1][3]];
+        let plane = ([2., 0., 0.], [1., 0., 0.]);
+        let action = PartAction::SculptStroke { object: ev.plate.parts[0].object.clone(), op: fab_paint_field::StrokeOp::Flatten,
+            radius: 0.5, strength: 1., points: vec![[2., 0., 0.]], plane: Some(plane) };
+        let batch = edits(session.compiled.as_ref().unwrap(), &ev, &action, Some(frame)).unwrap();
+        assert!(batch.iter().any(|e| matches!(e, Change::Stroke { file, plane: Some(p), .. } if file == "t.strokes" && *p == plane)));
+        assert!(batch.iter().any(|e| matches!(e, Change::Place { arg: PlaceArg::At(Some(p)), .. } if *p == at)));
+        assert!(batch.iter().any(|e| matches!(e, Change::Script { edit: Edit::Splice { text, .. }, .. } if text.contains("m.strokes(\"t.strokes\")"))));
+        let reply = session.commit("flatten", batch);
+        assert!(reply.ok, "{}", reply.text);
+        // A second gesture on the newly hosted solid reaches the slicer.
+        let ev = session.last.as_ref().unwrap();
+        let add = PartAction::SculptStroke { object: ev.plate.parts[0].object.clone(), op: fab_paint_field::StrokeOp::ClayAdd,
+            radius: 0.6, strength: 1., points: vec![[2., 0., 0.]], plane: None };
+        let batch = edits(session.compiled.as_ref().unwrap(), ev, &add, ev.placed_frame(0)).unwrap();
+        assert_eq!(batch.len(), 1, "the pinned part already reads its log");
+        let reply = session.commit("add clay", batch);
+        assert!(reply.ok, "{}", reply.text);
+        let field = session.last.as_ref().unwrap().placed_field(0).unwrap();
+        let identity = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let source = makepad_fab_slice::live::PartField::new(field.shape.clone(), identity).source().unwrap();
+        let layers = source.contours(&[0.05, 1.5]);
+        let areas: Vec<f64> = layers.iter().map(|l| l.iter().map(|p| p.area_mm2()).sum()).collect();
+        assert!((areas[1] - 16.).abs() < 0.05 && areas[0] > areas[1] + 0.25, "sculpted and untouched layer areas: {areas:?}");
+    }
 
     /// Every engine's part takes a stroke: the bracket (CSG mesh), the vase (field), the motor
     /// mount (exact). A stroke that cannot paint says why and changes nothing.

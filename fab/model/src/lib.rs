@@ -239,7 +239,7 @@ pub enum Change {
     /// One hand-drawn stroke appended to a strokes file (made when new), points in the model
     /// frame (mm); a paint stroke's colour is `rgb` (linear; none: erase). The print colour it
     /// prints as is its placement's paint pair for that colour.
-    Stroke { file: String, op: fab_paint_field::StrokeOp, rgb: Option<[f32; 3]>, radius: f64, strength: f64, points: Vec<[f64; 3]> },
+    Stroke { file: String, op: fab_paint_field::StrokeOp, rgb: Option<[f32; 3]>, radius: f64, strength: f64, points: Vec<[f64; 3]>, plane: Option<([f32; 3], [f32; 3])> },
 }
 
 impl Change {
@@ -1421,7 +1421,7 @@ impl FabModel {
                         }
                     }
                 }
-                Change::Stroke { file, op, rgb, radius, strength, points } => {
+                Change::Stroke { file, op, rgb, radius, strength, points, plane } => {
                     project::script_file_name(file).map_err(invalid)?;
                     if !program::is_strokes_file(file) {
                         return Err(invalid(format!("'{file}' is no strokes file (.{})", program::STROKES_EXTENSION)));
@@ -1429,13 +1429,21 @@ impl FabModel {
                     if points.is_empty() || !radius.is_finite() || *radius <= 0.0 || !points.iter().flatten().all(|v| v.is_finite()) {
                         return Err(invalid("a stroke needs points and a radius over 0".into()));
                     }
+                    if !strength.is_finite() || plane.is_some_and(|(p, n)| !p.into_iter().chain(n).all(f32::is_finite)) {
+                        return Err(invalid("a stroke needs a finite strength and gesture plane".into()));
+                    }
                     let files = Arc::make_mut(&mut state.strokes);
                     let log = Arc::make_mut(files.entry(file.clone()).or_default());
                     let op = match rgb {
                         Some(rgb) => fab_paint_field::StrokeOp::Paint { slot: log.slot_for(fab_paint_field::StrokeSwatch { rgb: *rgb, filament: None }) },
                         None => *op,
                     };
-                    log.push(op, *radius, *strength, points);
+                    if plane.is_some() {
+                        log.begin_anchored(op, *radius, *strength, *plane, 0);
+                        log.extend(points);
+                    } else {
+                        log.push(op, *radius, *strength, points);
+                    }
                 }
                 Change::MeasureRemove { index: measure_index } => {
                     if *measure_index >= state.project.measures.len() {

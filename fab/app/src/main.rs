@@ -1708,9 +1708,13 @@ impl App {
             use fab_paint_field::StrokeOp;
             let st = &self.state.ui;
             let action = match ke.key_code {
+                KeyCode::KeyA => Some(StageAction::SculptOp(StrokeOp::ClayAdd)),
+                KeyCode::KeyX => Some(StageAction::SculptOp(StrokeOp::ClayCarve)),
                 KeyCode::KeyR => Some(StageAction::SculptOp(StrokeOp::Raise)),
                 KeyCode::KeyL => Some(StageAction::SculptOp(StrokeOp::Lower)),
                 KeyCode::KeyC => Some(StageAction::SculptOp(StrokeOp::Crease)),
+                KeyCode::KeyS => Some(StageAction::SculptOp(StrokeOp::Smooth)),
+                KeyCode::KeyF => Some(StageAction::SculptOp(StrokeOp::Flatten)),
                 KeyCode::LBracket => Some(StageAction::SculptRadius(st.sculpt_radius / 1.25)),
                 KeyCode::RBracket => Some(StageAction::SculptRadius(st.sculpt_radius * 1.25)),
                 _ => None,
@@ -5407,7 +5411,7 @@ impl App {
                 let paints_tray = matches!(a, PartAction::AssignTray { paint, .. } if !paint.is_empty());
                 if paints_tray || matches!(a, PartAction::SetPaintColor { .. } | PartAction::PaintStroke { .. } | PartAction::SculptStroke { .. } | PartAction::PaintFill { .. } | PartAction::PaintFlood { .. } | PartAction::PaintPattern { .. } | PartAction::Study { .. } | PartAction::ResetAreaSetting { .. }) {
                     let frame = match a {
-                        PartAction::PaintStroke { object, .. } | PartAction::PaintFlood { object, .. } | PartAction::PaintPattern { object, .. } | PartAction::Study { object, .. } => ev.plate.placed_parts().position(|p| p.object == *object).and_then(|i| ev.placed_frame(i)).copied(),
+                        PartAction::PaintStroke { object, .. } | PartAction::SculptStroke { object, .. } | PartAction::PaintFlood { object, .. } | PartAction::PaintPattern { object, .. } | PartAction::Study { object, .. } => ev.plate.placed_parts().position(|p| p.object == *object).and_then(|i| ev.placed_frame(i)).copied(),
                         _ => None,
                     };
                     if let Some(host) = &mut self.host {

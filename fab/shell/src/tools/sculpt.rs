@@ -27,6 +27,8 @@ pub struct Stroke {
     /// The brush in the model frame (mm) and its strength, as the press began.
     pub radius: f64,
     pub strength: f64,
+    /// Flatten's contact point and unit normal at press, in the model frame.
+    pub plane: Option<([f32; 3], [f32; 3])>,
     /// Printer mm: the sampling's spacing.
     points: Vec<[f64; 3]>,
     /// The same points in the part's model frame: what the views draw and release records.
@@ -83,6 +85,8 @@ fn with_alt(op: StrokeOp, alt: bool) -> StrokeOp {
     match (op, alt) {
         (StrokeOp::Raise, true) => StrokeOp::Lower,
         (StrokeOp::Lower, true) => StrokeOp::Raise,
+        (StrokeOp::ClayAdd, true) => StrokeOp::ClayCarve,
+        (StrokeOp::ClayCarve, true) => StrokeOp::ClayAdd,
         _ => op,
     }
 }
@@ -163,7 +167,7 @@ fn new_stroke(state: &AppState, i: usize, alt: bool) -> Stroke {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let part = state.plate.parts[i].clone();
     let radius = state.ui.sculpt_radius / scale_of(&part);
-    Stroke { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), part, op: with_alt(state.ui.sculpt_op, alt), radius, strength: state.ui.sculpt_strength.clamp(0.0, 1.0), points: Vec::new(), model: Vec::new() }
+    Stroke { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), part, op: with_alt(state.ui.sculpt_op, alt), radius, strength: state.ui.sculpt_strength.clamp(0.0, 1.0), plane: None, points: Vec::new(), model: Vec::new() }
 }
 
 fn sample(stroke: &mut Stroke, state: &AppState, i: usize, hit: RayHit) -> bool {
@@ -185,6 +189,13 @@ fn sample(stroke: &mut Stroke, state: &AppState, i: usize, hit: RayHit) -> bool 
 fn start(s: &mut session::ToolSession, state: &AppState, i: usize, hit: RayHit) {
     let mut stroke = new_stroke(state, i, s.sculpt.alt);
     if sample(&mut stroke, state, i, hit) {
+        if stroke.op == StrokeOp::Flatten {
+            let n = hit.normal;
+            let normal = stroke.part.model_from_printer.map(|r| r[0] * n.x as f64 + r[1] * n.y as f64 + r[2] * n.z as f64);
+            let length = normal.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let unit = if length > 0.0 && length.is_finite() { normal.map(|x| (x / length) as f32) } else { [0.0, 0.0, 1.0] };
+            stroke.plane = Some((stroke.model[0].map(|x| x as f32), unit));
+        }
         s.sculpt.sampled = Some(Instant::now());
     }
     s.sculpt.strokes.push(stroke);
@@ -204,7 +215,7 @@ fn commit(cx: &mut Cx) {
     });
     let Some(stroke) = stroke else { return };
     log!("fab sculpt: {:?} of {} points on {}", stroke.op, stroke.model.len(), stroke.part.object);
-    cx.action(PartAction::SculptStroke { object: stroke.part.object, op: stroke.op, radius: stroke.radius, strength: stroke.strength, points: stroke.model });
+    cx.action(PartAction::SculptStroke { object: stroke.part.object, op: stroke.op, radius: stroke.radius, strength: stroke.strength, points: stroke.model, plane: stroke.plane });
 }
 
 pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> Option<InputResponse> {
@@ -217,7 +228,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> Optio
     if let Some(alt) = paint::alt_of(input) {
         flipped = session::with(|s| std::mem::replace(&mut s.sculpt.alt, alt) != alt);
     }
-    if flipped && matches!(state.ui.sculpt_op, StrokeOp::Raise | StrokeOp::Lower) && session::with(|s| s.sculpt.drawing) {
+    if flipped && matches!(state.ui.sculpt_op, StrokeOp::Raise | StrokeOp::Lower | StrokeOp::ClayAdd | StrokeOp::ClayCarve) && session::with(|s| s.sculpt.drawing) {
         // Alt starts the opposite stroke here, just as it flips Paint and Erase.
         let at = session::with(|s| s.sculpt.hover);
         let hit = at.and_then(|h| state.plate.part_of(h.element).map(|i| (i, h)));

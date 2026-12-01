@@ -40,6 +40,15 @@ use makepad_widgets_core::tip::TipWidgetRefExt;
 use makepad_widgets_core::*;
 
 const SPEED_MENU: LiveId = live_id!(fab_stage_speed);
+const SCULPT_BRUSHES: &[(&[LiveId], StrokeOp)] = &[
+    (ids!(s_clay_add), StrokeOp::ClayAdd),
+    (ids!(s_clay_carve), StrokeOp::ClayCarve),
+    (ids!(s_raise), StrokeOp::Raise),
+    (ids!(s_lower), StrokeOp::Lower),
+    (ids!(s_crease), StrokeOp::Crease),
+    (ids!(s_smooth), StrokeOp::Smooth),
+    (ids!(s_flatten), StrokeOp::Flatten),
+];
 const CONTEXT_MENU: LiveId = live_id!(fab_stage_context);
 /// The navigation gizmo's row's top inset; Mechanics adds its header strip's height, the other
 /// modes the top toolbar's.
@@ -455,6 +464,12 @@ script_mod! {
                         padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
                         spacing: 1
                         a11y: {role: "radio_group" label: "Sculpt tools"}
+                        FabTip{ text: #(keymap::tooltip(Key::SculptClayAdd))
+                            s_clay_add := Tool{ a11y: {label: "Clay Add"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_clay_add.svg") } }
+                        }
+                        FabTip{ text: #(keymap::tooltip(Key::SculptClayCarve))
+                            s_clay_carve := Tool{ a11y: {label: "Clay Carve"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_clay_carve.svg") } }
+                        }
                         FabTip{ text: #(format!("{}: drag on a part. Hold {} to lower", keymap::tooltip(Key::SculptRaise), keymap::shortcut(Key::SculptInvert)))
                             s_raise := Tool{ a11y: {label: "Raise"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_raise.svg") } }
                         }
@@ -463,6 +478,12 @@ script_mod! {
                         }
                         FabTip{ text: #(format!("{}: cut a sharp groove", keymap::tooltip(Key::SculptCrease)))
                             s_crease := Tool{ a11y: {label: "Crease"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_crease.svg") } }
+                        }
+                        FabTip{ text: #(keymap::tooltip(Key::SculptSmooth))
+                            s_smooth := Tool{ a11y: {label: "Smooth"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_smooth.svg") } }
+                        }
+                        FabTip{ text: #(keymap::tooltip(Key::SculptFlatten))
+                            s_flatten := Tool{ a11y: {label: "Flatten"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_flatten.svg") } }
                         }
                         VSep{}
                         FabTip{ text: #(format!("Brush diameter in mm ({} in the view, {} and {}): drag up or down, or scroll", keymap::shortcut(Key::SculptSizeScroll), keymap::shortcut(Key::SculptSmaller), keymap::shortcut(Key::SculptLarger)))
@@ -2212,7 +2233,7 @@ impl Widget for FabStage {
             }
         }
         let sb = v.widget(cx, ids!(model_ui.context.sculpt_bar));
-        for (id, op) in [(ids!(s_raise), StrokeOp::Raise), (ids!(s_lower), StrokeOp::Lower), (ids!(s_crease), StrokeOp::Crease)] {
+        for &(id, op) in SCULPT_BRUSHES {
             if sb.radio_button(cx, id).clicked(actions) {
                 self.draw_keys.tools = None;
                 cx.action(StageAction::SculptOp(op));
@@ -2670,7 +2691,7 @@ impl Widget for FabStage {
                 let sb = v.widget(cx, ids!(model_ui.context.sculpt_bar));
                 sb.set_visible(cx, sculpt_on);
                 if let Some(op) = tools.sculpt {
-                    for (id, brush) in [(ids!(s_raise), StrokeOp::Raise), (ids!(s_lower), StrokeOp::Lower), (ids!(s_crease), StrokeOp::Crease)] {
+                    for &(id, brush) in SCULPT_BRUSHES {
                         sb.radio_button(cx, id).set_active(cx, op == brush, Animate::No);
                     }
                 }

@@ -2633,23 +2633,35 @@ impl Evaluator {
             // A placed solid that is one distance field is not meshed (unless asked), its eye on
             // or off: its field is its geometry for the layout, the checks, the slicer and the views.
             let mut meshes: Vec<(Option<Arc<TriMesh>>, Option<(NodeId, Arc<makepad_csg_graph::SdfShape>, [u8; 32])>)> = Vec::with_capacity(inst.placed.len());
-            // The shape strokes of the strokes file the script reads sculpt its fields.
+            // Each placed solid reads shape strokes in the script's model frame.
             let sculpt = crate::program::strokes_files(inst.script.source()).into_iter().find_map(|f| c.strokes.get(&f).filter(|l| l.has_shape()).cloned());
             for (k, placed) in inst.placed.iter().enumerate() {
                 let of = if inst.placed.len() > 1 { format!(" {}/{}", k + 1, inst.placed.len()) } else { String::new() };
                 let _step = steps.enter(format!("building {}{of}", shown(&p.solids[placed.solid].id)), 1)?;
-                let field = field_of(&graph, nodes[placed.solid], &p.solids[placed.solid].id).map(|(node, shape)| {
-                    let shape = match &sculpt {
-                        Some(strokes) => shape.sculpted(strokes.clone()),
-                        None => shape,
-                    };
+                let node = nodes[placed.solid];
+                let analytic = field_of(&graph, node, &p.solids[placed.solid].id);
+                let needs_mesh = self.mesh_fields || emitted[placed.object.as_str()].insert.is_some();
+                let mut mesh = if analytic.is_none() || needs_mesh {
+                    Some(self.graph.mesh(&graph, node, cancelled).map_err(|f| fail(placed.solid, f))?)
+                } else {
+                    None
+                };
+                let field = match (analytic, &sculpt) {
+                    (Some((node, shape)), Some(strokes)) => Some((node, shape.sculpted(strokes.clone()))),
+                    (None, Some(strokes)) => mesh.as_deref().filter(|m| !m.triangles.is_empty()).and_then(|m| {
+                        let (min, max) = mesh_bounds(m)?;
+                        let root = makepad_csg_graph::SdfNode::Mesh(Arc::new(crate::mech::mesh_field(m)));
+                        let base = makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() };
+                        Some((node, base.clay_sculpted(strokes.clone(), makepad_csg_sdf::clay::DEFAULT_PITCH_MM)))
+                    }),
+                    (field, None) => field,
+                }.map(|(node, shape)| {
                     let key = shape.key();
                     (node, Arc::new(shape), key)
                 });
-                let mesh = match field {
-                    Some(_) if !self.mesh_fields && emitted[placed.object.as_str()].insert.is_none() => None,
-                    _ => Some(self.graph.mesh(&graph, nodes[placed.solid], cancelled).map_err(|f| fail(placed.solid, f))?),
-                };
+                if field.is_some() && !needs_mesh {
+                    mesh = None;
+                }
                 meshes.push((mesh, field));
             }
             // measured one by one, then the solids inside them
@@ -2739,7 +2751,7 @@ impl Evaluator {
                 part_colors.push(color);
                 info.part = prints.then_some(printable_count);
                 printable_count += usize::from(prints);
-                if self.graph.draft == 1.0 {
+                if self.graph.draft == 1.0 && field.is_none() {
                     info.exact = ExactMeasure::for_node(&graph, nodes[placed.solid], self.graph.brep.as_ref());
                 }
                 printed.push(prints);
@@ -2757,8 +2769,8 @@ impl Evaluator {
                 render.push(rm);
                 let node = nodes[placed.solid];
                 part_shapes.push(match &graph.node(node).op {
-                    makepad_csg_graph::Op::Brep { .. } => Some(ViewShape::Exact(graph.clone(), node)),
                     _ if field.is_some() => Some(ViewShape::Field(graph.clone(), node)),
+                    makepad_csg_graph::Op::Brep { .. } => Some(ViewShape::Exact(graph.clone(), node)),
                     _ => None,
                 });
                 // Joint booleans mesh their operands, but those vertices approximate the
@@ -2875,11 +2887,12 @@ impl Evaluator {
         let plate_step = steps.next("laying out the plate", 1)?;
         let print_steps: Vec<Option<Vec<makepad_csg_graph::BrepStep>>> = part_src
             .iter()
-            .map(|(ii, s)| {
+            .zip(&part_fields)
+            .map(|((ii, s), field)| {
                 let inst = &c.instances[*ii];
-                // Only the dragged instance slices its draft; every other part keeps its print
-                // mesh (same steps, same mesh: the slicer's caches hit and it does no work).
-                if self.draft.as_ref().is_some_and(|(i, _)| *i == inst.name) {
+                // A sculpted B-Rep slices its field. An ordinary exact body keeps its
+                // print-tolerance recipe unless the drag is showing its draft.
+                if field.is_some() || self.draft.as_ref().is_some_and(|(i, _)| *i == inst.name) {
                     return None;
                 }
                 let (graph, node) = (&inst.script.program.graph, inst.script.program.solids[*s].node);

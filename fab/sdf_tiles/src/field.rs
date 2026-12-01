@@ -1995,6 +1995,36 @@ pub(super) mod tests {
         strokes.push(StrokeOp::Raise, 3.0, 0.8, &[[5.0, 0.0, 0.0], [5.0, 2.0, 0.0], [5.0, 4.0, 0.0]]);
         SdfNode::Sculpt { strokes: Arc::new(strokes), of: Box::new(of) }
     }
+
+    #[test]
+    fn clay_island_over_mesh_lowers_hosted_and_traces_with_finite_slope() {
+        use crate::trace::{rays_batch, slab, Cam, Field, Ray};
+        use makepad_draw::makepad_platform::thread::TaskPool;
+        use makepad_csg_sdf::{distance, SdfShape};
+
+        let shape = SdfShape { root: mesh(), min: [-5.; 3], max: [5.; 3], materials: vec![] };
+        let mut strokes = Strokes::new();
+        strokes.push(StrokeOp::ClayAdd, 0.75, 1., &[[5., 0., 0.]]);
+        let root = shape.clay_sculpted(Arc::new(strokes), 0.25).root;
+        let (_, _, leaves) = lowered(&root).expect("hosted lowering");
+        assert!(matches!(leaves.as_slice(), [SdfNode::Clay { of, .. }] if matches!(of.as_ref(), SdfNode::Mesh(_))));
+        let field = Field::new(&root, false, &TaskPool::closed()).expect("compiled clay field");
+        assert!(field.proven > 0.0 && field.step.recip().is_finite(), "tracer has a declared slope bound");
+        let pts = [[5.25, 0., 0.], [-5.25, 4., 4.]];
+        let values = field.value(&pts);
+        for (p, value) in pts.iter().zip(&values) {
+            assert!((*value - distance(&root, Vec3d::new(p[0], p[1], p[2]))).abs() < 1e-6);
+        }
+        assert!(values[0] < 0. && values[1] == 0.25);
+        let cam = Cam::looking([8., 0., 0.], [5., 0., 0.], 512., 512.);
+        let (o, d) = cam.ray(256., 256.);
+        let (t, t1) = slab(o, d, field.lo, field.hi).unwrap();
+        let mut ray = Ray { sample: 0, o, d, t, t1, prev_t: -1., prev_v: 0., lo: 0., hi: 0., lo_v: 0., hi_v: 0.,
+            phase: 0, polish: 0, best_t: t, best_v: f64::INFINITY, steps: 0, hit: false, done: false };
+        rays_batch(&field, &cam, std::slice::from_mut(&mut ray), &|| false);
+        let x = o[0] + ray.t * d[0];
+        assert!(ray.hit && x > 5.25 && distance(&root, Vec3d::new(x, 0., 0.)).abs() < 0.01, "ray reached x={x}");
+    }
     /// A kernel with no Splash program.
     fn opaque() -> SdfNode {
         SdfNode::Kernel(opaque_kernel())

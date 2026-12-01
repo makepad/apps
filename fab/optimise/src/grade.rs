@@ -62,7 +62,7 @@ pub fn part_places(root: &SdfNode, id: u32) -> Result<Vec<SdfPlace>, String> {
                     walk(c, id, out, found, rigid)?;
                 }
             }
-            SdfNode::Shell { of, .. } | SdfNode::Round { of, .. } | SdfNode::Material { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Id { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Texture { of, .. } => walk(of, id, out, found, rigid)?,
+            SdfNode::Shell { of, .. } | SdfNode::Round { of, .. } | SdfNode::Material { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Id { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Clay { of, .. } | SdfNode::Texture { of, .. } => walk(of, id, out, found, rigid)?,
             SdfNode::Deform { of, .. } | SdfNode::Instance { of, .. } => walk(of, id, out, found, false)?,
             _ => {}
         }
@@ -95,6 +95,7 @@ pub fn with_source(root: &SdfNode, id: u32, source: &SdfNode) -> SdfNode {
         SdfNode::Round { radius, of } => SdfNode::Round { radius: *radius, of: sub(of) },
         SdfNode::Material { slot, within, of } => SdfNode::Material { slot: *slot, within: within.clone(), of: sub(of) },
         SdfNode::Bone { id: b, rest, of } => SdfNode::Bone { id: *b, rest: *rest, of: sub(of) },
+        SdfNode::Clay { island, of } => SdfNode::Clay { island: island.clone(), of: sub(of) },
         SdfNode::Sculpt { strokes, of } => SdfNode::Sculpt { strokes: strokes.clone(), of: sub(of) },
         SdfNode::Texture { tex, of } => SdfNode::Texture { tex: tex.clone(), of: sub(of) },
         other => other.clone(),

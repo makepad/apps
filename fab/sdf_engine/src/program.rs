@@ -266,6 +266,7 @@ impl Lower<'_> {
         if self.hosted.is_some() {
             let answered = match n {
                 SdfNode::Mesh(_) | SdfNode::Links(_) | SdfNode::Tubes(_) | SdfNode::Sketch(_) => true,
+                SdfNode::Clay { island, .. } => !island.bricks.is_empty(),
                 SdfNode::Sculpt { strokes, .. } => !strokes.is_empty(),
                 SdfNode::Kernel(k) => !self.kernels.iter().any(|s| s.matches(k)),
                 _ => false,
@@ -369,6 +370,10 @@ impl Lower<'_> {
                 self.push_value();
             }
             // the capsules of its strokes (a brick's program holds only the ones near it)
+            SdfNode::Clay { island, of } => {
+                if !island.bricks.is_empty() { return Err(LowerError::Unsupported("clay islands require host evaluation")); }
+                self.node(of)?;
+            }
             SdfNode::Sculpt { strokes, of } => {
                 // hosted, only one with no strokes gets here
                 if self.hosted.is_some() {

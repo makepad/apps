@@ -408,7 +408,7 @@ fn ids_at(root: &SdfNode, p: P3) -> Vec<IdAt> {
                     joins.pop();
                 }
             }
-            SdfNode::Material { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Shell { of, .. } | SdfNode::Round { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Texture { of, .. } => walk(of, wraps, within, joins, p, out),
+            SdfNode::Material { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Shell { of, .. } | SdfNode::Round { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Clay { of, .. } | SdfNode::Texture { of, .. } => walk(of, wraps, within, joins, p, out),
             _ => {}
         }
     }

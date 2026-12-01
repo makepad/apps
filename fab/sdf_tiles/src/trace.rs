@@ -361,7 +361,7 @@ fn id_walk(n: &SdfNode, table: &mut Vec<u32>, seen: &mut std::collections::HashS
     }
     match n {
         SdfNode::Combine { of, .. } => of.iter().for_each(|c| id_walk(c, table, seen)),
-        SdfNode::Shell { of, .. } | SdfNode::Round { of, .. } | SdfNode::Transform { of, .. } | SdfNode::Instance { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Deform { of, .. } | SdfNode::Id { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Texture { of, .. } | SdfNode::Material { of, .. } => id_walk(of, table, seen),
+        SdfNode::Shell { of, .. } | SdfNode::Round { of, .. } | SdfNode::Transform { of, .. } | SdfNode::Instance { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Deform { of, .. } | SdfNode::Id { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Clay { of, .. } | SdfNode::Texture { of, .. } | SdfNode::Material { of, .. } => id_walk(of, table, seen),
         _ => {}
     }
 }
@@ -473,6 +473,12 @@ fn declared_slope(n: &SdfNode, ball: f64, out: &dyn Fn(V) -> V, scale: f64, spot
         }
         // a point reads only the strokes indexed to its brick, so past a stroke's reach the value may
         // stand for a surface further than the stroke's: nothing ties strokes to the surface
+        SdfNode::Clay { island, of } => {
+            let before = spots.len();
+            let base = declared_slope(of, ball, out, scale, spots)?;
+            if island.bricks.is_empty() { Some(base) }
+            else { (spots.len() == before).then(|| island.slope(base)) }
+        }
         SdfNode::Sculpt { strokes, of } => strokes.is_empty().then(|| declared_slope(of, ball, out, scale, spots)).flatten(),
         // its divisor covers the pattern, the masks and a 1-Lipschitz source; a steeper source stays
         // as steep. The smoothed gradient turns a jump in the source into any mask: no spot under it

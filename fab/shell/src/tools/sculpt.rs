@@ -124,6 +124,23 @@ pub fn with_live<R>(f: impl FnOnce(&[Stroke], Option<Instant>) -> R) -> R {
     session::with(|s| f(&s.sculpt.strokes, s.sculpt.sampled))
 }
 
+/// The same ordered draft list, with the id of the still-open gesture.
+pub(crate) fn with_drafts<R>(f: impl FnOnce(&[Stroke], Option<u64>) -> R) -> R {
+    session::with(|s| f(&s.sculpt.strokes, s.sculpt.strokes.last().filter(|_| s.sculpt.drawing).map(|d| d.id)))
+}
+
+/// The live slicer also follows completed worker revisions.
+pub(crate) fn preview_changed() { changed(); }
+
+pub(crate) fn hover_model(state: &AppState) -> Option<(usize, [f64; 3], f64)> {
+    if !active(state) { return None; }
+    let h = session::with(|s| s.sculpt.hover)?;
+    let i = state.plate.part_of(h.element)?;
+    let part = &state.plate.parts[i];
+    let point = [h.point.x, h.point.y, h.point.z].map(|v| f64::from(v) * 1000.);
+    Some((i, to_model(part, point), state.ui.sculpt_radius / scale_of(part)))
+}
+
 /// The live strokes' change count (see [`REVISION`]).
 pub fn revision() -> u64 {
     REVISION.load(Ordering::Relaxed)

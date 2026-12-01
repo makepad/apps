@@ -1,6 +1,6 @@
 //! The plate scene's GPU uploads and shared field data.
 
-use super::{board, casters, force, glass, paint, sdf, see_through, stage, tile_light};
+use super::{board, casters, clay, force, glass, paint, sdf, see_through, stage, tile_light};
 use crate::api::*;
 use fab_sdf_tiles::draw::TileLight;
 use makepad_render::material_surface::{device_texture_from_source, PixelSemantic, PreparedTexture};
@@ -48,6 +48,7 @@ pub struct SceneGpu {
     pub(super) sdf_drawn: Vec<ElementId>,
     /// View › See-Through's grids, and the box each is drawn in.
     pub(super) see: see_through::SeeThroughLayer,
+    pub(super) clay_layer: clay::ClayLayer,
     pub(super) force_layer: force::ForceLayer,
     pub(super) board_layer: board::BoardLayer,
     /// Bound light-pipe measurements and their lazy simulation-row texture, shared by panes.
@@ -80,7 +81,7 @@ impl Default for SceneGpu {
             renderer: Renderer::default(), host: None, hovered_pane: None, hover_tints: true, navigation_pane: Some(PaneId::PLATE_ZERO), camera_moving: false,
             synced_frame: None, fields_frame: None, batch_geometries: Vec::new(), uploaded_generation: 0,
             model_id: String::new(), model_revision: 0, sdf, casters, sdf_revision: 0, sdf_busy: false,
-            sdf_look: false, sdf_drawn: Vec::new(), see: Default::default(), force_layer: Default::default(),
+            sdf_look: false, sdf_drawn: Vec::new(), see: Default::default(), force_layer: Default::default(), clay_layer: Default::default(),
             board_layer, part_glow: Default::default(), glass_layer: Default::default(), product_scene: None, plate_index: None,
             star_map_asked: false, star_map_task: None, studios: Default::default(),
             studio_lit: false, lighting_revision: 0, mixed_poses: false,
@@ -312,8 +313,11 @@ impl SceneGpu {
             }
         }
         // A sculpt stroke being drawn shows in its part's field (the bricks it reaches build).
+        let clay_changed = self.clay_layer.sync(cx, state, &mut self.sdf.borrow_mut());
         self.sdf.borrow_mut().set_sculpt(state);
-        let sdf_sync = self.sdf.borrow_mut().sync(cx, state);
+        let mut sdf_sync = self.sdf.borrow_mut().sync(cx, state);
+        sdf_sync.record |= clay_changed;
+        if clay_changed { self.sdf_revision += 1; }
         self.sdf.borrow().scan.set_blocked(state.print.slice_state().0 == "Slicing", &cx.task_pool());
         // The stroke being drawn updates the traced field at once.
         let stroke = crate::tools::paint::stroke_preview(state);

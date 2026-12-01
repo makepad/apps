@@ -688,7 +688,7 @@ script_mod! {
                                         num_y := ValueInput{width: Fill height: Fill min_height: 0 a11y: {label: "Scale Y"} label: "Y" min: 1.0 max: 1000.0 step: 1.0 snap: 10.0 precision: 1 suffix: " %"}
                                         num_z := ValueInput{width: Fill height: Fill min_height: 0 a11y: {label: "Scale Z"} label: "Z" min: 1.0 max: 1000.0 step: 1.0 snap: 10.0 precision: 1 suffix: " %"}
                                     }
-                                    trail +: {width: 30 padding: Inset{left: 4} lock := mod.widgets.FabIconCheck{ a11y: {label: "Keep proportions"} width: Fill height: Fill padding: Inset{left: 4 right: 4 top: 3 bottom: 3} draw_icon +: { svg: crate_resource("self://resources/icons/link.svg") } }}
+                                    trail +: {width: 26 padding: Inset{left: 4} align: Align{x: 0.5 y: 0.5} lock := mod.widgets.FabIconCheck{ a11y: {label: "Keep proportions"} width: 20 height: 20 align: Align{x: 0.5 y: 0.5} padding: 0 icon_walk: Walk{ width: 12 height: 12 } draw_icon +: { svg: crate_resource("self://resources/icons/link.svg") } }}
                                 }
                             }
                             // The part's actions as a light strip (duplicate and delete are the parts list's menu;

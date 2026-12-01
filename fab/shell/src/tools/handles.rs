@@ -244,13 +244,14 @@ fn box_axis(state: &AppState, p: &ParamView) -> Option<PlateAxis> {
     plate_axis(p).filter(|_| boxed)
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, ScriptHook, WidgetRef, WidgetRegister)]
 pub struct FabShapeHandles {
     #[uid]
     uid: WidgetUid,
     #[walk]
     walk: Walk,
-    #[redraw]
+    #[rust(true)]
+    visible: bool,
     #[live]
     draw_prim: DrawHandlePrim,
     #[live]
@@ -368,7 +369,27 @@ pub fn shown_params<'a>(state: &'a AppState, pp: &'a PartParamsView) -> Vec<&'a 
     pp.params.iter().filter(with).filter(|p| p.objects.first() == Some(&pp.object)).collect()
 }
 
+/// The stage applies visibility when it draws. Input can see a new plate mode before that draw.
+pub(super) fn design_overlay_active(visible: bool, state: &AppState) -> bool {
+    // Look up the current workspace's editors only when the stored plate mode could apply.
+    visible && (state.ui.plate_mode != PlateMode::Mechanics || !state.ui.in_mode(PlateMode::Mechanics))
+}
+
 impl FabShapeHandles {
+    pub(crate) fn cancel_preview(&self, state: &mut AppState) {
+        if self.drag.is_some() {
+            state.params.dragging = None;
+        }
+        if let Some(Target::HandleGrip { key, .. } | Target::Count { key, .. }) = &self.hover {
+            if state.params.hover.as_ref() == Some(key) {
+                state.params.hover = None;
+            }
+        }
+        if state.picks.menu.as_ref().is_some_and(|menu| menu.pane == self.pane) {
+            state.picks.menu = None;
+        }
+    }
+
     fn projector(&self, cx: &Cx, state: &AppState) -> ViewProjector {
         ViewProjector::new(*state.view.camera(self.pane), self.area.rect(cx))
     }
@@ -610,7 +631,6 @@ impl FabShapeHandles {
     /// the Overrides or the Parts list (cyan), in every mode, none other: as its size and place
     /// rows stand this frame. Not in the Sliced view while its slice is a job's or the printer's.
     fn draw_areas(&mut self, cx: &mut Cx2d, proj: &ViewProjector, state: &AppState) {
-        self.drawn_box = None;
         let slice = state.render_mode() == RenderMode::Slice;
         if !state.ui.in_mode(PlateMode::Design) || (slice && state.slice_blocks_edits()) {
             return;
@@ -810,6 +830,7 @@ impl FabShapeHandles {
     /// Activate one slot. The calling gesture owns disabled feedback and dismissal.
     pub(super) fn activate_menu_slot(&mut self, cx: &mut Cx, state: &mut AppState, slot: u8) -> a11y_tree::ActionResult {
         use a11y_tree::ActionResult;
+        if !design_overlay_active(self.visible, state) { return ActionResult::Unhandled; }
         let Some(item) = state.picks.menu.as_ref().filter(|m| m.pane == self.pane)
             .and_then(|m| m.items.iter().find(|item| item.slot == slot)) else { return ActionResult::Unsupported };
         if item.disabled { return ActionResult::Disabled; }
@@ -998,6 +1019,7 @@ impl FabShapeHandles {
     }
 
     pub(crate) fn handle_viewport_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &mut AppState) {
+        if !design_overlay_active(self.visible, state) { return; }
         if self.menu_input(cx, input, state) { return; }
         if self.drag.is_some() || self.editing.is_some() { return; }
         self.pick_input(cx, input, state);
@@ -1039,6 +1061,49 @@ impl FabShapeHandles {
     }
 }
 
+impl WidgetNode for FabShapeHandles {
+    fn widget_uid(&self) -> WidgetUid { self.uid }
+    fn walk(&mut self, _cx: &mut Cx) -> Walk { self.walk }
+    fn area(&self) -> Area { self.draw_prim.area() }
+    fn redraw(&mut self, cx: &mut Cx) { self.area.redraw(cx); }
+    fn layer_areas(&self) -> Vec<(&'static str, Area)> {
+        vec![("draw_prim", self.draw_prim.area()), ("draw_text", self.draw_text.area()), ("draw_tag", self.draw_tag.area())]
+    }
+
+    fn visible(&self) -> bool { self.visible }
+
+    fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if self.visible == visible { return; }
+        self.visible = visible;
+        self.editor.set_read_only(cx, !visible);
+        if !visible {
+            if let Some(drag) = self.drag.take().filter(|d| d.moved) {
+                cx.action(ParamAction::Cancel { object: drag.object });
+            }
+            self.editing = None;
+            self.hover = None;
+            self.press = None;
+            self.held = None;
+            self.last_pick = None;
+            self.menu_down = None;
+            self.menu_lock = None;
+            self.menu_repeat = None;
+            cx.stop_timer(std::mem::take(&mut self.menu_hold));
+            cx.stop_timer(std::mem::take(&mut self.hold));
+            if !self.refusal.is_empty() {
+                cx.stop_timer(std::mem::take(&mut self.refusal));
+                cx.widget_action(self.uid, makepad_widgets_core::tip::TipAction::HoverOut);
+            }
+            self.next_frame = NextFrame::default();
+            self.shapes.clear();
+            self.nodes.clear();
+            self.drawn_box = None;
+            self.status = None;
+        }
+        self.redraw(cx);
+    }
+}
+
 impl Widget for FabShapeHandles {
     fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
         node.role = a11y_tree::Role::Group;
@@ -1047,9 +1112,10 @@ impl Widget for FabShapeHandles {
     }
 
     fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        if !self.visible { return; }
         // A double-clicked handle's typed box, as the box itself says it (its value, what it
         // reads or why it refuses). Typing reaches it by key focus, so the node takes no actions.
-        if self.editing.is_some() {
+        if self.editing.is_some() && self.editor.area().is_valid(cx) {
             let mut node = a11y_tree::Node::default();
             self.editor.semantics(cx, &mut node);
             makepad_platform::a11y::set_string(&mut node.name, &self.editor_name);
@@ -1086,6 +1152,9 @@ impl Widget for FabShapeHandles {
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
+        if !scope.data.get::<AppState>().is_some_and(|state| design_overlay_active(self.visible, state)) {
+            return ActionResult::Unhandled;
+        }
         if request.node == a11y_tree::NodeId::widget(self.uid.0) || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE) {
             return ActionResult::Unhandled;
         }
@@ -1107,10 +1176,11 @@ impl Widget for FabShapeHandles {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let Some(state) = scope.data.get_mut::<AppState>() else { return };
+        if !design_overlay_active(self.visible, state) { return; }
         if self.next_frame.is_event(event).is_some() {
             self.draw_prim.redraw(cx);
         }
-        let Some(state) = scope.data.get_mut::<AppState>() else { return };
         if self.menu_down.is_some() || self.menu_lock.is_some() {
             let cancel = match event {
                 // Once open, Escape closes the menu at the viewport before its tool sees the key.
@@ -1152,6 +1222,7 @@ impl Widget for FabShapeHandles {
             self.draw_prim.redraw(cx);
         }
         if self.refusal.is_event(event).is_some() {
+            self.refusal = Timer::empty();
             cx.widget_action(self.uid, makepad_widgets_core::tip::TipAction::HoverOut);
         }
         // The typed value of a double-clicked handle.
@@ -1289,12 +1360,14 @@ impl Widget for FabShapeHandles {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let rect = cx.walk_turtle(walk);
-        cx.add_rect_area(&mut self.area, rect);
         self.shapes.clear();
         self.nodes.clear();
         self.status = None;
+        self.drawn_box = None;
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
+        if !design_overlay_active(self.visible, state) { return DrawStep::done(); }
+        let rect = cx.walk_turtle(walk);
+        cx.add_rect_area(&mut self.area, rect);
         let proj = ViewProjector::new(*state.view.camera(self.pane), rect);
         // The tool bodies of the parameter being edited or hovered: translucent faces towards the
         // eye and their outline, drawn over the part (they show before the booleans are redone).

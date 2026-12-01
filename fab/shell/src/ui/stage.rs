@@ -1183,6 +1183,34 @@ fn bound_panes(own: PaneId) -> impl Iterator<Item = (PaneId, &'static [LiveId])>
 }
 
 impl FabStage {
+    fn sync_workspace_visibility(&mut self, cx: &mut Cx, state: &mut AppState, plate_mode: Option<PlateMode>, slice: bool) {
+        let workspace = (plate_mode, slice);
+        if self.workspace_shown == Some(workspace) { return; }
+        self.workspace_shown = Some(workspace);
+        let mechanics = plate_mode == Some(PlateMode::Mechanics);
+        let v = &self.view;
+        // A tool hidden since launch has no draw list of its own to redraw.
+        v.view(cx, ids!(model_ui.left.tools)).redraw(cx);
+        v.view(cx, ids!(model_ui)).set_visible(cx, !mechanics && (!slice || plate_mode == Some(PlateMode::Design)));
+        // Mechanics keeps tool_overlay for its joint check marks.
+        let gizmo = v.widget(cx, ids!(design_overlay.part_gizmo));
+        let handles = v.widget(cx, ids!(design_overlay.shape_handles));
+        let cube = v.widget(cx, ids!(design_overlay.test_cube));
+        let force = v.widget(cx, ids!(design_overlay.force_editor));
+        if mechanics {
+            // Release previews owned by these tools before hiding them discards their gestures.
+            if let Some(w) = gizmo.borrow::<crate::tools::transform::FabPartGizmo>() { w.cancel_part_preview(state); }
+            if let Some(w) = handles.borrow::<crate::tools::handles::FabShapeHandles>() { w.cancel_preview(state); }
+            if let Some(w) = cube.borrow::<crate::tools::test_cube::FabTestCube>() { w.cancel_preview(state); }
+            if let Some(w) = force.borrow::<crate::tools::force_edit::FabForceEditor>() { w.cancel_preview(state); }
+        }
+        for overlay in [gizmo, handles, cube, force] {
+            overlay.set_visible(cx, !mechanics);
+        }
+        v.view(cx, ids!(mechanics_ui)).set_visible(cx, mechanics);
+    }
+
+
     /// Binds the stage to its Plate view once; the shell calls it after each layout load,
     /// before the body hears an event or draws. Plate 0 shows pane 0; a later Plate leases a
     /// pane of its own, at the camera the plate's view file kept for it, else at the lead's.
@@ -2383,28 +2411,15 @@ impl Widget for FabStage {
             // the one-per-window chrome (the view's render row, the slice bars, the job and
             // loading cards, the camera picture) shows in the lead Plate alone
             let lead = self.pane == state.view.lead_plate();
-            let p = &state.print;
-            let print = self.draw_keys.print_chrome(p);
+            let print = self.draw_keys.print_chrome(&state.print);
             let PrintChrome { held, resin, resin_live } = print;
-            let slice = p.play.active || held;
-            let v = &self.view;
+            let slice = state.print.play.active || held;
             let (plate_mode, mode) = self.draw_keys.modes(state);
             let design = plate_mode == Some(PlateMode::Design);
             let mechanics = plate_mode == Some(PlateMode::Mechanics);
-            let workspace = (plate_mode, slice);
-            if self.workspace_shown != Some(workspace) {
-                self.workspace_shown = Some(workspace);
-                // which of the rail's tools show (one hidden since the start was never drawn,
-                // and its own redraw reaches no list)
-                v.view(cx, ids!(model_ui.left.tools)).redraw(cx);
-                // The tools stay over Design's slice: the plate is edited under it.
-                v.view(cx, ids!(model_ui)).set_visible(cx, !mechanics && (!slice || design));
-                // Mechanics keeps the tool overlay for its joint check's marks, without Design's handles.
-                for id in [ids!(design_overlay.part_gizmo), ids!(design_overlay.shape_handles), ids!(design_overlay.test_cube), ids!(design_overlay.force_editor)] {
-                    v.widget(cx, id).set_visible(cx, !mechanics);
-                }
-                v.view(cx, ids!(mechanics_ui)).set_visible(cx, mechanics);
-            }
+            self.sync_workspace_visibility(cx, state, plate_mode, slice);
+            let v = &self.view;
+            let p = &state.print;
             let mech_tool = mechanics.then_some(state.mech.tool);
             if self.draw_keys.mechanics_tool != mech_tool {
                 self.draw_keys.mechanics_tool = mech_tool;
@@ -2849,6 +2864,92 @@ impl Widget for FabStage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mechanics_hides_design_handles_and_releases_their_hit_targets() {
+        use crate::params::{ParamHandle, ParamKind, ParamValue, ParamView, PartParamsView};
+        use crate::ui::shell::tests::PartTest;
+
+        let mut test = PartTest::new(|vm| {
+            crate::ui::script_mod_kit(vm);
+            crate::tools::script_mod(vm);
+            let stage = FabStage::register_widget(vm);
+            let template = script! {
+                use mod.prelude.widgets_internal.*
+                use mod.widgets.*
+                let Stage = #(stage)
+                Stage{width: Fill height: Fill
+                    design_overlay := View{width: Fill height: Fill flow: Overlay
+                        tool_overlay := FabToolOverlay{}
+                        part_gizmo := FabPartGizmo{}
+                        shape_handles := FabShapeHandles{}
+                        test_cube := FabTestCube{}
+                        force_editor := FabForceEditor{}
+                    }
+                }
+            };
+            let value = vm.eval(template);
+            WidgetRef::script_from_value(vm, value)
+        });
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        {
+            let mut state = test.state.borrow_mut();
+            state.ui.enter(Workspace::Design);
+            state.plate.parts.push(PlatePart { object: "bracket".into(), element: Some(ElementId(0)), ..Default::default() });
+            let copies = ParamView { key: "copies".into(), label: "Copies".into(), kind: ParamKind::Count,
+                value: ParamValue::Num(2.0), min: 1., max: 3., declared: true,
+                handle: Some(ParamHandle::Count { at: [0.; 3], axis: [1., 0., 0.] }), ..Default::default() };
+            state.params.parts.push(std::sync::Arc::new(PartParamsView { object: "bracket".into(), params: vec![copies], ..Default::default() }));
+            state.scene_state.select_only(ElementId(0));
+            state.apply_core(&ShellAction::SetPlateMode(PlateMode::Mechanics));
+        }
+        let overlays = [ids!(design_overlay.part_gizmo), ids!(design_overlay.shape_handles),
+            ids!(design_overlay.test_cube), ids!(design_overlay.force_editor)].map(|id| test.root.widget(&test.cx, id));
+        let marks = test.root.widget(&test.cx, ids!(design_overlay.tool_overlay));
+        assert!(overlays.iter().all(|w| !w.is_empty() && w.visible()), "each Design widget starts visible");
+        test.draw();
+        assert!(overlays.iter().all(|w| !w.visible()), "launching directly in Mechanics hides all four");
+        assert!(!marks.is_empty() && marks.visible(), "joint check marks keep their overlay");
+
+        test.state.borrow_mut().apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        test.draw();
+        assert!(overlays.iter().all(WidgetRef::visible));
+        let count = test.named("Copies more").id;
+        // A hide followed by a show before the next draw must not revive the old hit map.
+        for overlay in &overlays {
+            overlay.set_visible(&mut test.cx, false);
+            assert!(!overlay.visible());
+            overlay.set_visible(&mut test.cx, true);
+        }
+        let mut parts = Vec::new();
+        overlays[1].borrow::<crate::tools::handles::FabShapeHandles>().unwrap().semantics_parts(&test.cx, &mut parts);
+        assert!(parts.is_empty(), "showing a hidden overlay cannot republish the previous frame's handles");
+        test.draw();
+        let (x, y) = test.named("Copies more").bounds.center();
+        let press = Event::MouseDown(MouseDownEvent { abs: dvec2(x as f64, y as f64), button: MouseButton::PRIMARY,
+            window_id: WindowId(1, 1), modifiers: Default::default(), time: 1., handled: Default::default() });
+        let actions = test.cx.capture_actions(|cx| {
+            overlays[1].handle_event(cx, &press, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        });
+        let owner = press.pointer_claimed_area();
+        assert!(!owner.is_empty() && actions.iter().any(|a| a.downcast_ref::<crate::params::ParamAction>().is_some()),
+            "in Design the projected count handle takes this press");
+        press.unhandle(&mut test.cx, &owner);
+        test.state.borrow_mut().apply_core(&ShellAction::SetPlateMode(PlateMode::Mechanics));
+        // A press can arrive after the mode switch, before the stage redraws and hides its children.
+        let actions = test.cx.capture_actions(|cx| {
+            for w in &overlays {
+                w.handle_event(cx, &press, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            }
+        });
+        assert!(actions.is_empty() && press.pointer_claimed_area() == Area::Empty, "the old grip leaves the physics press alone");
+        test.draw();
+        assert!(overlays.iter().all(|w| !w.visible()) && marks.visible());
+        assert!(test.tree.node(count).is_none(), "the Design handle left the semantic tree");
+        test.state.borrow_mut().apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        test.draw();
+        assert!(!test.named("Copies more").bounds.is_empty(), "returning to Design rebuilds its handles");
+    }
 
     #[test]
     fn volume_pick_names_the_feature_and_part() {

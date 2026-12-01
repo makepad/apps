@@ -82,6 +82,8 @@ fn gesture(scheme: NavScheme, button: PointerButton, mods: KeyModifiers, select:
         },
         NavScheme::Slicer => match button {
             Middle => now(Drag::Pan),
+            // Shift+LMB orbits in every tool, matching NavScheme::Fab.
+            Primary if mods.shift && !mods.alt && !ctrl => later(Drag::Orbit),
             Primary if select && bare => later(Drag::Orbit),
             Secondary if select && bare => later(Drag::Pan),
             _ => None,
@@ -631,8 +633,12 @@ impl Navigator {
                 // A marquee in the Select tool (`marquee_gesture`): once the pointer travels; a click
                 // without travel stays the tool's, so nothing is consumed here.
                 self.marquee = None;
-                // (not while the marker draws or Edit shape picks: their drags are their own)
-                let selecting = state.tool == Tool::Select && !crate::tools::annotate::active(state) && !crate::tools::picks::active(state);
+                // (not while the marker, Paint, Sculpt, or Edit shape picks are active: their drags are their own)
+                let selecting = state.tool == Tool::Select
+                    && !crate::tools::annotate::active(state)
+                    && !crate::tools::picks::active(state)
+                    && !crate::tools::paint::active(state)
+                    && !crate::tools::sculpt::active(state);
                 if button == PointerButton::Primary && tap_count < 2 && marquee_gesture(state.ui.nav, mods, selecting) {
                     let additive = mods.is_primary() || (mods.shift && !matches!(state.ui.nav, NavScheme::Fab | NavScheme::Slicer)) || state.ui.nav == NavScheme::Onshape;
                     self.marquee = Some(Marquee { from: pos, to: pos, additive, active: false });
@@ -1665,6 +1671,59 @@ mod tests {
         assert!(marquee_gesture(NavScheme::Fab, m(true, false, false), true) && !marquee_gesture(NavScheme::Fab, none, true));
         assert!(!marquee_gesture(NavScheme::Fab, m(true, false, false), false), "only in the Select tool");
         assert!(marquee_gesture(NavScheme::Blender, none, true) && !marquee_gesture(NavScheme::Maya, m(false, true, false), true));
+        assert_eq!(gesture(NavScheme::Slicer, Primary, m(true, false, false), false), Some((Drag::Orbit, false)));
+    }
+
+    /// In Sculpt and Paint, bare primary drags belong to the brush and secondary drags still pan,
+    /// while Shift+primary drags orbit the camera instead of starting a selection marquee.
+    #[test]
+    fn shift_left_drag_orbits_in_sculpt_and_paint_instead_of_marquee() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        let shift = KeyModifiers { shift: true, ..Default::default() };
+        let none = KeyModifiers::default();
+        let pos = dvec2(300.0, 240.0);
+        for scheme in [NavScheme::Fab, NavScheme::Slicer] {
+            for gizmo in [GizmoMode::Sculpt, GizmoMode::Paint] {
+                let mut state = AppState::default();
+                state.tool = Tool::Select;
+                state.ui.gizmo = gizmo;
+                state.ui.nav = scheme;
+                let before = *state.view.camera(pane);
+
+                // Bare primary press is left to the brush (not stolen by Navigator).
+                let mut nav = Navigator::default();
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods: none, tap_count: 1 });
+                assert!(nav.pending.is_none() && nav.marquee.is_none() && nav.drag.is_none(), "{scheme:?}/{gizmo:?}: bare LMB belongs to brush");
+
+                // Shift+primary drag orbits (never starts a marquee box).
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods: shift, tap_count: 1 });
+                assert!(nav.marquee.is_none(), "{scheme:?}/{gizmo:?}: Shift+LMB must not start a marquee");
+                for _ in 0..4 {
+                    send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerMove { pos, delta: dvec2(8.0, -4.0), mods: shift, buttons: 1 });
+                }
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 });
+                assert_eq!(nav.drag, Some(Drag::Orbit), "{scheme:?}/{gizmo:?}: Shift+LMB drag orbits");
+                assert_ne!(state.view.camera(pane).eye, before.eye, "{scheme:?}/{gizmo:?}: camera orbited");
+
+                // Secondary drag still pans (and Shift+RMB does not orbit).
+                let mut nav = Navigator::default();
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerDown { button: PointerButton::Secondary, pos, mods: none, tap_count: 1 });
+                for _ in 0..4 {
+                    send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerMove { pos, delta: dvec2(8.0, 0.0), mods: none, buttons: 2 });
+                }
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 });
+                assert_eq!(nav.drag, Some(Drag::Pan), "{scheme:?}/{gizmo:?}: RMB drag still pans");
+
+                let mut nav = Navigator::default();
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerDown { button: PointerButton::Secondary, pos, mods: shift, tap_count: 1 });
+                for _ in 0..4 {
+                    send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerMove { pos, delta: dvec2(8.0, -4.0), mods: shift, buttons: 2 });
+                }
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 });
+                assert_ne!(nav.drag, Some(Drag::Orbit), "{scheme:?}/{gizmo:?}: Shift+RMB must not orbit");
+            }
+        }
     }
 
     #[test]

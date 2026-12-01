@@ -72,8 +72,8 @@ fn gesture(scheme: NavScheme, button: PointerButton, mods: KeyModifiers, select:
             Middle if mods.shift => now(Drag::Pan),
             Middle if mods.is_primary() => now(Drag::Dolly),
             Middle => now(Drag::Orbit),
-            // Shift+LMB orbits in every tool
-            Primary if mods.shift && !mods.alt && !ctrl => later(Drag::Orbit),
+            // Shift+LMB and Shift+RMB orbit in every tool
+            Primary | Secondary if mods.shift && !mods.alt && !ctrl => later(Drag::Orbit),
             Secondary if select => later(Drag::Pan),
             Primary if select && mods.alt => later(Drag::Pan),
             Primary if select && mods.is_primary() => later(Drag::Dolly),
@@ -82,8 +82,8 @@ fn gesture(scheme: NavScheme, button: PointerButton, mods: KeyModifiers, select:
         },
         NavScheme::Slicer => match button {
             Middle => now(Drag::Pan),
-            // Shift+LMB orbits in every tool, matching NavScheme::Fab.
-            Primary if mods.shift && !mods.alt && !ctrl => later(Drag::Orbit),
+            // Shift+LMB and Shift+RMB orbit in every tool, matching NavScheme::Fab.
+            Primary | Secondary if mods.shift && !mods.alt && !ctrl => later(Drag::Orbit),
             Primary if select && bare => later(Drag::Orbit),
             Secondary if select && bare => later(Drag::Pan),
             _ => None,
@@ -1706,7 +1706,7 @@ mod tests {
                 assert_eq!(nav.drag, Some(Drag::Orbit), "{scheme:?}/{gizmo:?}: Shift+LMB drag orbits");
                 assert_ne!(state.view.camera(pane).eye, before.eye, "{scheme:?}/{gizmo:?}: camera orbited");
 
-                // Secondary drag still pans.
+                // Secondary drag still pans; Shift+secondary drag also orbits.
                 let mut nav = Navigator::default();
                 send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerDown { button: PointerButton::Secondary, pos, mods: none, tap_count: 1 });
                 for _ in 0..4 {
@@ -1714,6 +1714,16 @@ mod tests {
                 }
                 send(&mut nav, &mut cx, &mut state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 });
                 assert_eq!(nav.drag, Some(Drag::Pan), "{scheme:?}/{gizmo:?}: RMB drag still pans");
+
+                let before_rmb = *state.view.camera(pane);
+                let mut nav = Navigator::default();
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerDown { button: PointerButton::Secondary, pos, mods: shift, tap_count: 1 });
+                for _ in 0..4 {
+                    send(&mut nav, &mut cx, &mut state, ViewportInputKind::PointerMove { pos, delta: dvec2(8.0, -4.0), mods: shift, buttons: 2 });
+                }
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 });
+                assert_eq!(nav.drag, Some(Drag::Orbit), "{scheme:?}/{gizmo:?}: Shift+RMB drag orbits");
+                assert_ne!(state.view.camera(pane).eye, before_rmb.eye, "{scheme:?}/{gizmo:?}: camera orbited on Shift+RMB");
             }
         }
     }

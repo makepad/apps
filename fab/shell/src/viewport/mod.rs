@@ -3323,8 +3323,7 @@ impl FabViewport {
                     if opacity > 0.0 {
                         cx3d.begin_scene_3d(fab_state);
                         let vars = &mut self.draw_issue_spot.draw_vars;
-                        vars.set_uniform(cx3d.cx, live_id!(u_opacity), &[opacity]);
-                        let calls = print::draw_markers(cx3d, &spot.instances, &mut self.print_palette, None, vars);
+                        let calls = print::draw_issue_spot(cx3d, spot, &mut self.print_palette, opacity, vars);
                         self.draw_calls += calls;
                         if calls > 0 { self.issue_spot_drawn = Some((spot.clone(), opacity)); }
                         cx3d.end_scene_3d();

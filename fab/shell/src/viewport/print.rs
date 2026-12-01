@@ -1226,15 +1226,48 @@ script_mod! {
         }
     }
 
-    // The issue frame uses the preview's geometry and projection, blended over the
-    // composite so its fade never changes bead depth, picking, or look-ahead.
+    // The issue frame draws one flat XY quad over the problem footprint with an analytic
+    // rounded-rectangle SDF border, blended over the composite so its fade never changes
+    // bead depth, picking, or look-ahead and corners never double-blend.
     mod.draw.DrawFabIssueSpot = mod.std.set_type_default() do #(DrawFabIssueSpot::script_shader(vm)){
         ..mod.draw.DrawFabPath
+        cull_mode: @None
         alpha_blend: true
         depth_write: false
+        geom: vertex_buffer(mod.fab_print_geom.FabVertex, mod.fab_print_geom.FabQuadGeom)
         u_opacity: uniform(1.0)
+        v_local: varying(vec2f)
+        v_box: varying(vec4f)
+        vertex: fn() {
+            let c = self.u_parts.xy
+            let half = self.u_parts.zw
+            let z = self.u_offsets.x
+            let radius = self.u_offsets.y
+            let border = self.u_offsets.z
+            let pad = max(border * 3.0, max(half.x, half.y) * 0.25 + 2.5)
+            let span = half + vec2(pad, pad)
+            let lx = (self.geom.pos.x * 2.0 - 1.0) * span.x
+            let ly = self.geom.pos.y * span.y
+            let wp = vec3(c.x + lx, c.y + ly, z) * self.u_space.y
+            self.v_local = vec2(lx, ly)
+            self.v_box = vec4(half.x, half.y, radius, border)
+            self.v_color = vec2(self.u_offsets.w, 0.0)
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * vec4(wp.x, wp.y, wp.z, 1.0))
+        }
         pixel: fn() -> vec4f {
-            return vec4(self.bead_colour().xyz * self.u_opacity, self.u_opacity)
+            let half = self.v_box.xy
+            let r = min(self.v_box.z, min(half.x, half.y) * 0.92)
+            let border = self.v_box.w
+            let p = self.v_local
+            let q = abs(p) - (half - vec2(r, r))
+            let d = length(max(q, vec2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r
+            let px = max(length(vec2(dFdx(d), dFdy(d))), 0.0005)
+            let half_w = max(border * 0.5, px * 1.4)
+            let stroke = 1.0 - smoothstep(half_w - px, half_w + px, abs(d))
+            let fill = (1.0 - smoothstep(0.0 - px, px, d)) * 0.08
+            let alpha = clamp(max(stroke, fill) * self.u_opacity, 0.0, 1.0)
+            let col = self.bead_colour().xyz
+            return vec4(col * alpha, alpha)
         }
     }
 
@@ -1940,6 +1973,49 @@ pub fn draw_markers(cx: &mut Cx3d, markers: &RetainedInstances,
     ] { vars.set_uniform(cx.cx, id, &value); }
     bind_target(vars, cx.cx);
     vars.area = cx.cx.add_retained_instances_count(vars, markers, markers.count());
+    1
+}
+
+/// Draw the short-lived rounded-rectangle frame around a selected printability issue.
+/// Reads the frame bounds and severity directly from `spot.instances` (keeping its
+/// four-segment inspection contract intact) and submits one quad to `DrawFabIssueSpot`.
+pub fn draw_issue_spot(cx: &mut Cx3d, spot: &crate::print::IssueSpot,
+    palette: &mut PrintPalette, opacity: f32, vars: &mut DrawVars) -> u32 {
+    if spot.instances.count() == 0 { return 0; }
+    let mut lo = [f32::INFINITY; 2];
+    let mut hi = [f32::NEG_INFINITY; 2];
+    let mut z = 0.0f32;
+    let mut role = 1.0f32;
+    for chunk in spot.instances.data().chunks_exact(crate::print::PREVIEW_SLOTS) {
+        let b = crate::print::Bead::of(chunk);
+        for p in [b.a, b.b] {
+            lo[0] = lo[0].min(p[0]);
+            lo[1] = lo[1].min(p[1]);
+            hi[0] = hi[0].max(p[0]);
+            hi[1] = hi[1].max(p[1]);
+        }
+        z = b.a[2];
+        role = b.role;
+    }
+    if !lo[0].is_finite() { return 0; }
+    let cx_mm = 0.5 * (lo[0] + hi[0]);
+    let cy_mm = 0.5 * (lo[1] + hi[1]);
+    let hx = (0.5 * (hi[0] - lo[0])).max(0.5);
+    let hy = (0.5 * (hi[1] - lo[1])).max(0.5);
+    let min_h = hx.min(hy);
+    let radius = (min_h * 0.32).clamp(0.45, 1.8).min(min_h * 0.92);
+    let border = (min_h * 0.075).clamp(0.14, 0.34);
+
+    let texture = overlay_palette(cx.cx, palette);
+    let parts = palette.no_parts(cx.cx);
+    let unmarked = palette.unmarked(cx.cx);
+    bind_textures(vars, cx.cx, &texture, &unmarked, &parts, &unmarked);
+    vars.set_uniform(cx.cx, live_id!(u_parts), &[cx_mm, cy_mm, hx, hy]);
+    vars.set_uniform(cx.cx, live_id!(u_offsets), &[z + 0.08, radius, border, 54.0 + role]);
+    vars.set_uniform(cx.cx, live_id!(u_space), &[0.0, 0.001, 0.0, 0.0]);
+    vars.set_uniform(cx.cx, live_id!(u_opacity), &[opacity]);
+    bind_target(vars, cx.cx);
+    vars.area = cx.cx.add_retained_instances_count(vars, &spot.instances, 1);
     1
 }
 

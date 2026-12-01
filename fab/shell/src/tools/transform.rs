@@ -33,6 +33,7 @@ use crate::handle_style::{AXIS_X, AXIS_Y, AXIS_Z, COL_BOX, RING, SCALE, COL_HOT 
 use crate::params::{AreaKind, ObjectBox, ParamAction, PlaceGesture};
 use crate::model::state::{part_axes, pose_apply, pose_mul, pose_scale_about, pose_scale_turn, pose_stretch_about, pose_turn_shift, Pose, POSE_IDENTITY};
 use crate::ui::parts::active_part;
+use super::handles::design_overlay_active;
 use super::fine_drag::{readout_rect, Fine, SNAP_DEG, SNAP_MM, SNAP_SCALE};
 use makepad_widgets_core::*;
 
@@ -190,13 +191,14 @@ struct Settling {
     gesture: PlaceGesture,
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, ScriptHook, WidgetRef, WidgetRegister)]
 pub struct FabPartGizmo {
     #[uid]
     uid: WidgetUid,
     #[walk]
     walk: Walk,
-    #[redraw]
+    #[rust(true)]
+    visible: bool,
     #[live]
     draw_prim: DrawGizmoPrim,
     #[live]
@@ -322,6 +324,18 @@ pub(crate) fn seg_dist(p: DVec2, a: DVec2, b: DVec2) -> f64 {
 }
 
 impl FabPartGizmo {
+    /// Discard just the uncommitted placement if the stage hides a held gizmo.
+    pub(crate) fn cancel_part_preview(&self, state: &mut AppState) {
+        if let Some(drag) = self.drag.as_ref().filter(|drag| drag.feature.is_none()) {
+            Self::restore_part(state, drag);
+        }
+    }
+
+    fn restore_part(state: &mut AppState, drag: &Drag) {
+        let element = state.plate.parts.get(drag.part).and_then(|p| p.element);
+        state.scene_state.set_nudge(element.zip((drag.base != POSE_IDENTITY).then_some(drag.base)));
+    }
+
     fn projector(&self, cx: &Cx, state: &AppState) -> ViewProjector {
         ViewProjector::new(*state.view.camera(self.pane), self.area.rect(cx))
     }
@@ -577,6 +591,7 @@ impl FabPartGizmo {
 
 impl FabPartGizmo {
     pub(crate) fn handle_viewport_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &AppState) {
+        if !design_overlay_active(self.visible, state) { return; }
         if self.drag.is_some() { return; }
         let hover = match input.kind {
             ViewportInputKind::PointerMove { pos, buttons: 0, .. } => self.handle_at(cx, state, pos),
@@ -591,11 +606,38 @@ impl FabPartGizmo {
     }
 }
 
+impl WidgetNode for FabPartGizmo {
+    fn widget_uid(&self) -> WidgetUid { self.uid }
+    fn walk(&mut self, _cx: &mut Cx) -> Walk { self.walk }
+    fn area(&self) -> Area { self.draw_prim.area() }
+    fn redraw(&mut self, cx: &mut Cx) { self.area.redraw(cx); }
+    fn layer_areas(&self) -> Vec<(&'static str, Area)> {
+        vec![("draw_prim", self.draw_prim.area()), ("draw_text", self.draw_text.area()), ("draw_tag", self.draw_tag.area())]
+    }
+
+    fn visible(&self) -> bool { self.visible }
+
+    fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if self.visible == visible { return; }
+        self.visible = visible;
+        if !visible {
+            if let Some(drag) = self.drag.take().filter(|d| d.sent.is_some()) {
+                cx.action(ParamAction::Cancel { object: drag.object });
+            }
+            self.settling = None;
+            self.shapes = None;
+            self.hover = None;
+        }
+        self.redraw(cx);
+    }
+}
+
 impl Widget for FabPartGizmo {
     /// The handles on screen, so a test, an automation client or a screen
     /// reader finds them (they are direct-manipulation; the Part panel's
     /// fields are the keyboard path to the same edits).
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        if !self.visible { return; }
         let Some(s) = &self.shapes else { return };
         // Drag-only handles use Role::Generic until a keyed value would let them use Slider with SET_VALUE.
         let mut push = |key: u64, name: &str, at: DVec2, r: f64| {
@@ -641,6 +683,7 @@ impl Widget for FabPartGizmo {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
+        if !design_overlay_active(self.visible, state) { return; }
         let target = Self::wanted(state);
         if target.is_none() && self.drag.is_none() {
             self.hover = None;
@@ -853,13 +896,8 @@ impl Widget for FabPartGizmo {
                 let Some(drag) = self.drag.take() else { return };
                 // The part keeps showing where it was let go (the preview stays until the
                 // committed plate has it); a cancelled or empty drag goes back to where it was.
-                let element = state.plate.parts.get(drag.part).and_then(|p| p.element);
-                let back = |state: &mut AppState| {
-                    let base = (drag.base != POSE_IDENTITY).then_some(drag.base);
-                    state.scene_state.set_nudge(element.zip(base));
-                };
                 if fe.cancelled {
-                    back(state);
+                    Self::restore_part(state, &drag);
                     // Placement previews appear in the viewport and the part transform readouts.
                     crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
                     return;
@@ -870,7 +908,7 @@ impl Widget for FabPartGizmo {
                         if drag.offset != [0.0; 3] {
                             cx.action(PartAction::Place { object: drag.object, at: [o[0] + drag.offset[0], o[1] + drag.offset[1]], rotate: drag.rotate });
                         } else {
-                            back(state);
+                            Self::restore_part(state, &drag);
                         }
                     }
                     Handle::Turn => {
@@ -884,14 +922,14 @@ impl Widget for FabPartGizmo {
                             }
                             cx.action(PartAction::Place { object: drag.object, at: [o[0], o[1]], rotate: r });
                         } else {
-                            back(state);
+                            Self::restore_part(state, &drag);
                         }
                     }
                     Handle::Scale | Handle::ScaleAxis(_) => {
                         if drag.by.iter().any(|b| (b - 1.0).abs() > 1e-4) {
                             cx.action(PartAction::Scale { object: drag.object, scale: std::array::from_fn(|k| drag.scale[k] * drag.by[k]) });
                         } else {
-                            back(state);
+                            Self::restore_part(state, &drag);
                         }
                     }
                 }
@@ -903,10 +941,11 @@ impl Widget for FabPartGizmo {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let rect = cx.walk_turtle(walk);
-        cx.add_rect_area(&mut self.area, rect);
         self.shapes = None;
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
+        if !design_overlay_active(self.visible, state) { return DrawStep::done(); }
+        let rect = cx.walk_turtle(walk);
+        cx.add_rect_area(&mut self.area, rect);
         let Some(Target { part: i, feature }) = Self::wanted(state).or_else(|| self.drag.as_ref().map(|d| Target { part: d.part, feature: d.feature.clone() })) else { return DrawStep::done() };
         if let Some(b) = feature {
             // A feature dragged shows from the box its drag began with (the live preview moves

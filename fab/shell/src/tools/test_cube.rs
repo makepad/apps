@@ -4,6 +4,7 @@
 use crate::api::*;
 use crate::api::PaneId;
 use crate::handle_style::{AXIS_X, AXIS_Y, AXIS_Z, COL_HOT as HOT, MOVE_FREE, RING};
+use super::handles::design_overlay_active;
 use super::fine_drag::{readout_rect, Fine, SNAP_DEG, SNAP_MM};
 use super::transform::{mm_to_world, seg_dist, swept_deg, DrawGizmoPrim};
 use makepad_widgets_core::*;
@@ -54,13 +55,14 @@ struct Shapes {
     ring: Vec<DVec2>,
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, ScriptHook, WidgetRef, WidgetRegister)]
 pub struct FabTestCube {
     #[uid]
     uid: WidgetUid,
     #[walk]
     walk: Walk,
-    #[redraw]
+    #[rust(true)]
+    visible: bool,
     #[live]
     draw_prim: DrawGizmoPrim,
     #[live]
@@ -109,6 +111,12 @@ fn face_handle(k: usize) -> Handle {
 }
 
 impl FabTestCube {
+    pub(crate) fn cancel_preview(&self, state: &mut AppState) {
+        if self.drag.is_some() {
+            state.ui.test_drag = None;
+        }
+    }
+
     fn wanted(state: &AppState) -> Option<&TestPrintView> {
         if !state.ui.in_mode(PlateMode::Design) || state.slice_blocks_edits() || state.tool != Tool::Select {
             return None;
@@ -250,6 +258,7 @@ impl FabTestCube {
     }
 
     pub(crate) fn handle_viewport_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &AppState) {
+        if !design_overlay_active(self.visible, state) { return; }
         if self.drag.is_some() { return; }
         let hover = match input.kind {
             ViewportInputKind::PointerMove { pos, buttons: 0, .. } => self.handle_at(state, pos),
@@ -264,8 +273,32 @@ impl FabTestCube {
     }
 }
 
+impl WidgetNode for FabTestCube {
+    fn widget_uid(&self) -> WidgetUid { self.uid }
+    fn walk(&mut self, _cx: &mut Cx) -> Walk { self.walk }
+    fn area(&self) -> Area { self.draw_prim.area() }
+    fn redraw(&mut self, cx: &mut Cx) { self.area.redraw(cx); }
+    fn layer_areas(&self) -> Vec<(&'static str, Area)> {
+        vec![("draw_prim", self.draw_prim.area()), ("draw_text", self.draw_text.area()), ("draw_tag", self.draw_tag.area())]
+    }
+
+    fn visible(&self) -> bool { self.visible }
+
+    fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if self.visible == visible { return; }
+        self.visible = visible;
+        if !visible {
+            self.drag = None;
+            self.shapes = None;
+            self.hover = None;
+        }
+        self.redraw(cx);
+    }
+}
+
 impl Widget for FabTestCube {
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        if !self.visible { return; }
         let Some(s) = &self.shapes else { return };
         // Drag-only handles use Role::Generic until a keyed value would let them use Slider with SET_VALUE.
         let mut push = |key: u64, name: &str, at: DVec2, r: f64| {
@@ -289,6 +322,7 @@ impl Widget for FabTestCube {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
+        if !design_overlay_active(self.visible, state) { return; }
         let target = Self::wanted(state);
         let invalid = self.drag.as_ref().is_some_and(|d| target.is_none_or(|t| t.name != d.start.name));
         if invalid || matches!(event, Event::WindowLostFocus(_) | Event::Pause | Event::Background) {
@@ -400,10 +434,11 @@ impl Widget for FabTestCube {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let rect = cx.walk_turtle(walk);
-        cx.add_rect_area(&mut self.area, rect);
         self.shapes = None;
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
+        if !design_overlay_active(self.visible, state) { return DrawStep::done(); }
+        let rect = cx.walk_turtle(walk);
+        cx.add_rect_area(&mut self.area, rect);
         let Some(cube) = Self::wanted(state) else { return DrawStep::done() };
         let cube = Self::shown(state, cube);
         let Some(s) = self.build_shapes(cx, state, &cube) else { return DrawStep::done() };

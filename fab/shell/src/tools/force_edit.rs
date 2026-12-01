@@ -15,7 +15,7 @@
 use crate::api::*;
 use crate::api::PaneId;
 use crate::handle_style::*;
-use crate::tools::handles::DrawHandlePrim;
+use crate::tools::handles::{design_overlay_active, DrawHandlePrim};
 use crate::tools::overlay::{glyph_len, torque_frame, PRESSURE_LEN, TORQUE_RADIUS, TORQUE_SWEEP};
 use makepad_widgets_core::*;
 
@@ -195,13 +195,14 @@ fn shown(v: f64, places: i32) -> f64 {
     (v * k).round() / k
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, ScriptHook, WidgetRef, WidgetRegister)]
 pub struct FabForceEditor {
     #[uid]
     uid: WidgetUid,
     #[walk]
     walk: Walk,
-    #[redraw]
+    #[rust(true)]
+    visible: bool,
     #[rust]
     area: Area,
     #[rust(PaneId::PLATE_ZERO)]
@@ -230,6 +231,34 @@ pub struct FabForceEditor {
     loaded: Option<(usize, [f64; 3])>,
 }
 
+impl WidgetNode for FabForceEditor {
+    fn widget_uid(&self) -> WidgetUid { self.uid }
+    fn walk(&mut self, _cx: &mut Cx) -> Walk { self.walk }
+    fn area(&self) -> Area { self.area }
+    fn redraw(&mut self, cx: &mut Cx) { self.area.redraw(cx); }
+    fn layer_areas(&self) -> Vec<(&'static str, Area)> {
+        vec![("draw_prim", self.draw_prim.area()), ("draw_tag", self.draw_tag.area()), ("draw_text", self.draw_text.area())]
+    }
+
+    fn visible(&self) -> bool { self.visible }
+
+    fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if self.visible == visible { return; }
+        self.visible = visible;
+        for path in [ids!(sized.size), ids!(xyz.x), ids!(xyz.y), ids!(xyz.z)] {
+            self.card.value_input(cx, path).set_read_only(cx, !visible);
+        }
+        if !visible {
+            self.grips.clear();
+            self.hover = None;
+            self.drag = None;
+            self.drawn = None;
+            self.loaded = None;
+        }
+        self.redraw(cx);
+    }
+}
+
 impl Widget for FabForceEditor {
     fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
         node.role = a11y_tree::Role::Group;
@@ -237,6 +266,7 @@ impl Widget for FabForceEditor {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if !scope.data.get::<AppState>().is_some_and(|state| design_overlay_active(self.visible, state)) { return; }
         self.handle_grips(cx, event, scope);
         let Some((i, l)) = scope.data.get::<AppState>().and_then(open) else {
             self.loaded = None;
@@ -276,11 +306,12 @@ impl Widget for FabForceEditor {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let rect = cx.walk_turtle(walk);
-        cx.add_rect_area(&mut self.area, rect);
         self.drawn = None;
         self.grips.clear();
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
+        if !design_overlay_active(self.visible, state) { return DrawStep::done(); }
+        let rect = cx.walk_turtle(walk);
+        cx.add_rect_area(&mut self.area, rect);
         self.draw_grips(cx, state, rect);
         let Some((i, l)) = open(state) else {
             self.loaded = None;
@@ -316,6 +347,12 @@ impl Widget for FabForceEditor {
 }
 
 impl FabForceEditor {
+    pub(crate) fn cancel_preview(&self, state: &mut AppState) {
+        if self.hover.is_some() || self.drag.is_some() { state.force.grip = false; }
+        if self.drag.is_some() { state.force.held = None; }
+        if self.loaded.is_some() { state.force.typing = None; }
+    }
+
     fn grip_at(&self, p: DVec2) -> Option<Grip> {
         self.grips.iter().filter(|(_, at)| (*at - p).length() < GRAB).min_by(|a, b| (a.1 - p).length().total_cmp(&(b.1 - p).length())).map(|(g, _)| *g)
     }

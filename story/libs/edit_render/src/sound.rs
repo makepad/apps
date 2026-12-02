@@ -254,11 +254,9 @@ impl Feeder {
         while ring.queued() < AHEAD_FRAMES && ring.room() > BLOCK_FRAMES as u64 {
             // Timed only for the meter (wasm32 has no Instant).
             let t0 = self.meter.is_some().then(std::time::Instant::now);
-            let gain = mix.gain as f32;
-            let mut block = mix.mix_f32(*at, BLOCK_FRAMES);
-            for v in &mut block {
-                *v = (*v * gain).clamp(-1.0, 1.0);
-            }
+            // At the gain, through the master when the cut has one (fed
+            // in order, so its chain runs on; a seek warms it up again).
+            let block = mix.output_f32(*at, BLOCK_FRAMES);
             ring.push(&block);
             *at += BLOCK_FRAMES as u64;
             if let (Some(meter), Some(t0)) = (self.meter.as_mut(), t0) {

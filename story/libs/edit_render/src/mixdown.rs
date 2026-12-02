@@ -58,14 +58,14 @@ impl Mixdown {
     }
 
     /// `count` stereo frames of the mix from output sample `first`,
-    /// interleaved i16, at the mix's gain (as [`AudioMix::mix`]).
+    /// interleaved i16, at the mix's gain and through its mastering chain
+    /// (as [`AudioMix::mix`]).
     pub fn mix(&mut self, first: u64, count: usize) -> Vec<i16> {
         if first != self.next {
             self.ring.restart();
             self.next = first;
             self.fed = first;
         }
-        let gain = self.mix.gain as f32;
         let mut out = Vec::with_capacity(count * 2);
         let (mut left, mut right) = (vec![0.0f32; PIECE], vec![0.0f32; PIECE]);
         let mut done = 0usize;
@@ -74,10 +74,8 @@ impl Mixdown {
             // The deck reads a frame and the one after it: fed one ahead.
             let need = self.next + n as u64 + 1;
             if need > self.fed {
-                let mut block = self.mix.mix_f32(self.fed, (need - self.fed) as usize);
-                for v in &mut block {
-                    *v = (*v * gain).clamp(-1.0, 1.0);
-                }
+                // At the gain, through the master when the cut has one.
+                let block = self.mix.output_f32(self.fed, (need - self.fed) as usize);
                 self.ring.push(&block);
                 self.fed = need;
             }

@@ -808,6 +808,7 @@ impl CutEngine {
         }
         self.frames = Some(frames);
         let mut compositor = Compositor::new(cx);
+        compositor.set_hdr(self.doc.output.hdr);
         // Motion graphics draw in the compositor (lane M1); the videos
         // their documents show read like the cut's clips.
         for (asset, resolved) in &graphics.videos {
@@ -860,16 +861,25 @@ impl CutEngine {
                     if name.is_empty() {
                         continue;
                     }
-                    // Render-kit effects draw in the compositor itself.
+                    // Render-kit effects and transitions draw in the
+                    // compositor itself: checked here, named params too.
                     if crate::compose::is_kit_effect(name) {
-                        let dials = match &node.kind {
-                            CutNodeKind::Fx { .. } => [-1.0; 4],
-                            _ => return self.fail(format!("`{}`: `{name}` is not a transition", path)),
+                        let checked = match &node.kind {
+                            CutNodeKind::Fx { named_params, .. } => {
+                                let named: Vec<(String, f64)> = named_params.iter().map(|(param, value)| (param.clone(), value.at1(0.0))).collect();
+                                crate::compose::kit_effect(name, &[-1.0; 4], &named).map(|_| ())
+                            }
+                            _ => crate::compose::kit_transition(name, 0.5, &[-1.0; 4]).map(|_| ()),
                         };
-                        if let Err(error) = crate::compose::kit_effect(name, &dials) {
+                        if let Err(error) = checked {
                             return self.fail(format!("`{}`: {error}", path));
                         }
                         continue;
+                    }
+                    if let CutNodeKind::Fx { named_params, .. } = &node.kind {
+                        if let Some((param, _)) = named_params.first() {
+                            return self.fail(format!("`{}`: `params` ({param}: …) name a render-kit effect's parameters; `{name}` is not one (p1..p4 drive it)", path));
+                        }
                     }
                     let bare = name.strip_prefix("vjfx/").unwrap_or(name);
                     // A transition drives its preset's p4 with the mix, as
@@ -1298,7 +1308,7 @@ impl CutEngine {
         let mut standing: Vec<(String, MediaRef)> = Vec::new();
         self.waiting_note.clear();
         for op in &plan.ops {
-            let DrawKind::Source { media, still, source_ticks, src_rect, .. } = &op.kind else { continue };
+            let DrawKind::Source { media, still, source_ticks, src_rect, speed, .. } = &op.kind else { continue };
             if *still {
                 if !matches!(self.stills.get(media), Some(Still::Ready(_))) {
                     waiting.push(format!("still `{}`", op.node));
@@ -1351,14 +1361,21 @@ impl CutEngine {
                 },
                 FrameState::Ready(Some(frame)) => {
                     shown.push((op.node.clone(), frame));
-                    // A frame blend (renders that ask): the next source
-                    // frame too, mixed in by where `t` falls between them.
-                    if self.clip_blend && !stand_in {
+                    // A frame blend (renders that ask, and any record of
+                    // a clip in slow motion or sped up, but never a
+                    // preview's stand-in): the next source frame too.
+                    // Slow motion and a plain blend mix it in by where `t`
+                    // falls between them, so held frames dissolve instead
+                    // of stuttering; sped up, it weighs as much as the
+                    // frame (a two-sample shutter over the source time
+                    // the output frame skips).
+                    let (slow, fast) = (*speed > 0.0 && *speed < SLOW_MOTION, *speed > SPED_UP);
+                    if (self.clip_blend || slow || fast) && !stand_in {
                         match frames.following(&op.node, *hns) {
                             Some((FrameState::Ready(Some(next)), amount)) => {
                                 let key = format!("{}#next", op.node);
                                 shown.push((key, next));
-                                blends.insert(op.node.clone(), amount);
+                                blends.insert(op.node.clone(), if fast { 0.5 } else { amount });
                             }
                             Some((FrameState::Pending, _)) => waiting.push(format!("the next frame of clip `{}` (frame blend)", op.node)),
                             Some((FrameState::Failed(error), _)) => return Err(format!("clip `{}`: {error}", op.node)),
@@ -2178,10 +2195,17 @@ pub(crate) fn slot_inputs(kind: &DrawKind) -> Vec<usize> {
     }
 }
 
+/// Below this speed a clip is in slow motion: its frames are held over
+/// several output frames, so a record mixes in the next source frame.
+const SLOW_MOTION: f64 = 0.9;
+/// Above this speed a clip is sped up: an output frame skips source
+/// frames, so a record averages the frame with the next (a shutter).
+const SPED_UP: f64 = 1.5;
+
 /// `kind` with every slot it reads moved by `by`.
 fn shift_slots(kind: DrawKind, by: usize) -> DrawKind {
     match kind {
-        DrawKind::Effect { effect, input, local_time, beat, params } => DrawKind::Effect { effect, input: input.map(|slot| slot + by), local_time, beat, params },
+        DrawKind::Effect { effect, input, local_time, beat, params, named } => DrawKind::Effect { effect, input: input.map(|slot| slot + by), local_time, beat, params, named },
         DrawKind::Transition { effect, a, b, mix, local_time, beat, params, effect_asset } => {
             DrawKind::Transition { effect, a: a.map(|slot| slot + by), b: b.map(|slot| slot + by), mix, local_time, beat, params, effect_asset }
         }

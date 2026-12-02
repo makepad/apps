@@ -263,6 +263,10 @@ impl Fit {
     }
 }
 
+/// How a `Stack` layer meets what is under it: the 19 W3C compositing
+/// blend modes (premultiplied, `layer` over `below`). `Normal`, `Add`,
+/// `Screen` and `Multiply` draw as they always have; the rest are the
+/// render kit's W3C composite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Blend {
     #[default]
@@ -270,17 +274,58 @@ pub enum Blend {
     Add,
     Screen,
     Multiply,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    Subtract,
+    Divide,
 }
 
 impl Blend {
+    /// Every mode, in W3C order (with the three arithmetic ones last).
+    pub const ALL: [Blend; 19] = [
+        Self::Normal, Self::Multiply, Self::Screen, Self::Overlay, Self::Darken, Self::Lighten, Self::ColorDodge, Self::ColorBurn,
+        Self::HardLight, Self::SoftLight, Self::Difference, Self::Exclusion, Self::Hue, Self::Saturation, Self::Color, Self::Luminosity,
+        Self::Add, Self::Subtract, Self::Divide,
+    ];
+
     pub fn from_id(id: &str) -> Option<Self> {
-        Some(match id {
-            "normal" => Self::Normal,
-            "add" => Self::Add,
-            "screen" => Self::Screen,
-            "multiply" => Self::Multiply,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|blend| blend.id() == id)
+    }
+
+    /// The source spelling (`@color_dodge`), also the render kit's name.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Add => "add",
+            Self::Screen => "screen",
+            Self::Multiply => "multiply",
+            Self::Overlay => "overlay",
+            Self::Darken => "darken",
+            Self::Lighten => "lighten",
+            Self::ColorDodge => "color_dodge",
+            Self::ColorBurn => "color_burn",
+            Self::HardLight => "hard_light",
+            Self::SoftLight => "soft_light",
+            Self::Difference => "difference",
+            Self::Exclusion => "exclusion",
+            Self::Hue => "hue",
+            Self::Saturation => "saturation",
+            Self::Color => "color",
+            Self::Luminosity => "luminosity",
+            Self::Subtract => "subtract",
+            Self::Divide => "divide",
+        }
     }
 }
 
@@ -475,13 +520,20 @@ pub enum CutNodeKind {
     /// `MediaRef::Asset` of the cut revision (see
     /// [`CutNodeKind::nested_edit`]). `subtitles`: a compound clip shows its
     /// edit's own captions (off by default), placed by this cut.
-    Clip { src: MediaRef, source_in: SourceTime, speed: f64, fit: Fit, opacity: Animated<1>, audio: bool, gain: Animated<1>, pan: Animated<1>, shape: AudioShape, nested: bool, subtitles: bool },
+    ///
+    /// `speed_curve`: `speed: keys(...)` or `tween(...)`, a speed ramp. Source
+    /// time is then `in + ∫ speed(τ) dτ` from the span start
+    /// ([`crate::speed`]), and `speed` holds the ramp's mean speed over the
+    /// span (what a tool that reads one rate sees).
+    Clip { src: MediaRef, source_in: SourceTime, speed: f64, speed_curve: Option<Animated<1>>, fit: Fit, opacity: Animated<1>, audio: bool, gain: Animated<1>, pan: Animated<1>, shape: AudioShape, nested: bool, subtitles: bool },
     Still { src: MediaRef, fit: Fit, opacity: Animated<1> },
     /// `anchor` is in output fractions (0..1).
     Title { text: String, anchor: [f64; 2], font_size: Animated<1>, style: String },
     /// `params` are p1..p4; below 0 leaves the effect document's value, as
-    /// in the live renderer.
-    Fx { input: Option<Wire>, effect: EffectRef, params: [Animated<1>; 4], speed: f64 },
+    /// in the live renderer. `named_params` (`params: {name: value}`) set a
+    /// render-kit effect's parameters by name, in their own units; they win
+    /// over p1..p4.
+    Fx { input: Option<Wire>, effect: EffectRef, params: [Animated<1>; 4], speed: f64, named_params: Vec<(String, Animated<1>)> },
     /// `mix` is `None` when it ramps 0→1 over the span.
     /// `effect` is a bundled transition preset by name (empty: a
     /// dissolve), or empty with `effect_asset` set when the source wrote
@@ -516,6 +568,9 @@ pub enum CutNodeKind {
     /// colours, a caret and a soft highlight while a demo edit types). DECK
     /// draws it; elsewhere it is a placeholder naming the file.
     Code(CodeSpec),
+    /// Procedural cinema foley: synthesized sound cues
+    /// ([`crate::foley`]) at cut times, mixed like any audio source.
+    Foley { cues: Vec<crate::foley::FoleyCue>, gain: Animated<1>, pan: Animated<1>, shape: AudioShape },
     Output { frame: Option<Wire>, audio: Vec<Wire> },
 }
 
@@ -662,6 +717,7 @@ impl CutNodeKind {
             Self::AppView { .. } => "AppView",
             Self::Camera(_) => "Camera",
             Self::Code(_) => "Code",
+            Self::Foley { .. } => "Foley",
             Self::Output { .. } => "CutOutput",
         }
     }
@@ -710,6 +766,13 @@ pub struct OutputFormat {
     pub matrix: OutputMatrix,
     /// `range: @limited | @full` (default limited, the video range).
     pub range: OutputRange,
+    /// `hdr: true`: the picture composes in linear half-float light, so
+    /// glows, flares and additive light keep values over 1 until the output
+    /// maps them for display. Off by default (8-bit composition).
+    pub hdr: bool,
+    /// `mastering: @cinema | {…}`: the studio mastering chain on the mix
+    /// ([`crate::mastering`]); `None` leaves the mix as it was.
+    pub mastering: Option<crate::mastering::MasteringSpec>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

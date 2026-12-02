@@ -17,6 +17,7 @@ mod.cut.Graphic = mod.flow.Graphic
 mod.cut.AppView = mod.flow.AppView
 mod.cut.Camera = mod.flow.Camera
 mod.cut.Code = mod.flow.Code
+mod.cut.Foley = mod.flow.Foley
 
 /** An exact library revision. */
 mod.cut.graphic = fn(path) { {ref: @graphic path: path} }
@@ -40,6 +41,10 @@ mod.cut.keys = fn() {
     for i in 0..args.vec_len() { points.push(args[i]) }
     points
 }
+/** A speed ramp from `from` to `to` over `[start, end]` seconds of the clip's span (nil `end`: its whole span), eased. */
+mod.cut.tween = fn(from, to, ease = @ease_in_out, start = 0.0, end = nil) { {tween: [from, to] ease: ease start: start end: end} }
+/** A Foley cue: `cue(@whoosh, at: 4.2, dur: 0.45, pan: -0.7, pan_to: 0.7, gain_db: -4)`; nil `dur` is the sound's own length, nil `pan_to` keeps `pan`. */
+mod.cut.cue = fn(kind, at = 0.0, dur = nil, pan = 0.0, pan_to = nil, gain_db = 0.0, pitch = 1.0, weight = 1.0, seed = 0) { {cue: kind at: at dur: dur pan: pan pan_to: pan_to gain_db: gain_db pitch: pitch weight: weight seed: seed} }
 /** Musical and spoken time, counting from 0; offsets in seconds. */
 mod.cut.beat = fn(n, offset = 0.0) { {time: @beat n: n offset: offset} }
 mod.cut.bar = fn(n, beat = 0.0, offset = 0.0) { {time: @bar n: n beat: beat offset: offset} }

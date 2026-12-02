@@ -66,6 +66,23 @@ pub struct MusicFeatures {
     pub energy: Vec<f32>,
     pub bands: Vec<[f32; 6]>,
     pub sections: Vec<Section>,
+    /// Per frame at [`RATE`], 0..1, attack/release smoothed for
+    /// audio-reactive graphics ([`crate::envelope`]): kick hits, the bass
+    /// level, snare hits, hi-hat hits and the spectral flux. Derived from
+    /// `bands` ([`MusicFeatures::set_envelopes`]).
+    pub kick_env: Vec<f32>,
+    pub bass_env: Vec<f32>,
+    pub snare_env: Vec<f32>,
+    pub hihat_env: Vec<f32>,
+    pub flux_env: Vec<f32>,
+}
+
+impl MusicFeatures {
+    /// Derive the envelopes from `bands`.
+    pub fn set_envelopes(&mut self) {
+        let crate::envelope::Envelopes { kick, bass, snare, hihat, flux } = crate::envelope::envelopes(&self.bands);
+        (self.kick_env, self.bass_env, self.snare_env, self.hihat_env, self.flux_env) = (kick, bass, snare, hihat, flux);
+    }
 }
 
 pub fn analyze_music(mono: &[f32], sample_rate: f64) -> MusicFeatures {
@@ -99,7 +116,7 @@ pub fn analyze_music_with(mono: &[f32], sample_rate: f64, prior_bpm: Option<f64>
     let bar = if beat.grid.has_grid() { beat.grid.beat_secs * 4.0 } else { 2.0 };
     let first_bar = downbeats.first().copied().unwrap_or(0.0);
     let sections = sections(&energy, &bands, duration, bar, first_bar, &beat.changes_secs);
-    MusicFeatures {
+    let mut features = MusicFeatures {
         duration,
         bpm: if beat.grid.has_grid() { beat.grid.bpm } else { 0.0 },
         grid_confidence: beat.grid.confidence,
@@ -110,7 +127,10 @@ pub fn analyze_music_with(mono: &[f32], sample_rate: f64, prior_bpm: Option<f64>
         energy,
         bands,
         sections,
-    }
+        ..MusicFeatures::default()
+    };
+    features.set_envelopes();
+    features
 }
 
 /// Local maxima of the flux that stand out from their neighbourhood.

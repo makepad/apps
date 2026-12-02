@@ -33,7 +33,7 @@ const _: () = assert!(OCTAVES == 3);
 /// The powder reads the optical depth over this much cloud round a point (design §2.3), metres; the caller measures it.
 pub const POWDER_REACH_M: f32 = 60.0;
 /// The haze starts this far away (design §2.3): nearer clouds keep their own colour.
-const HAZE_FROM_M: f32 = 8000.0;
+pub(crate) const HAZE_FROM_M: f32 = 8000.0;
 /// The heap family's diffusion (design §2.3's multiple scattering inside a heap, Task 6a L1 of §12.7 item 5): the
 /// octaves fall as exp(-tau_sun / 4) at best, so past a few mean free paths toward the sun a heap had no sun left,
 /// where real cloud passes the slab law's T_d(tau) = 1 / (1 + 0.11 tau). A step adds K_MS x 4 x the third octave's
@@ -90,6 +90,15 @@ pub struct RayLight {
     /// crosses cloud far from the point while its diffuse light comes down through the cloud over it, so its thin
     /// rims are bright and its thick middles grey. The same in a uniform slab. False from [`RayLight::new`].
     pub diffuse_through_column: bool,
+    /// The diffuse share through the column fades in as the sun's octaves fade, by 1 - exp(-0.25 tau_sun): the octaves
+    /// carry the light near the sunlit skin (a layer drawn by the slab law, [`RayLight::by_slab_law`]). False from
+    /// [`RayLight::new`].
+    pub diffuse_fades_in: bool,
+    /// The diffused sun's lobe toward this ray (`cloud_light::SPREAD_G`), per unit of the even 1 / pi it replaces: pi x
+    /// 4 HG(cos, SPREAD_G) x `spread_norm`, or 0 where it is drawn even ([`RayLight::spreading`]). A layer drawn by the
+    /// slab law that sends it this way draws it as (1 - w) + w x this times the even share, w by the depth toward the sun
+    /// (`cloud_light::spread_share`).
+    pub diffuse_lobe: f32,
 }
 
 impl RayLight {
@@ -137,7 +146,42 @@ impl RayLight {
         } else {
             ([0.0; 2], 0.0)
         };
-        RayLight { forward, back, lining: silver_lining, powder_weight: POWDER * 0.5 * (1.0 - cos_view_sun), diffuse, sun_up, diffusion, open_side, diffuse_through_column: false }
+        RayLight { forward, back, lining: silver_lining, powder_weight: POWDER * 0.5 * (1.0 - cos_view_sun), diffuse, sun_up, diffusion, open_side, diffuse_through_column: false, diffuse_fades_in: false, diffuse_lobe: 0.0 }
+    }
+
+    /// A slab family's ray lit as the GPU export draws a layer by the slab law (a storm base, export/stormbase.rs
+    /// `sclight`, and the bright layer over it, export/stratus.rs `stlight`): its octaves at the heap's gain
+    /// (HEAP_SUN_GAIN: the export's k_light.z times the law's xf.x of 1, not SUN_GAIN), its diffuse share through the
+    /// column over the point, fading in as the octaves fade (`diffuse_fades_in`). Lit at SUN_GAIN with the diffuse share
+    /// whole, the CPU march of a thin veil drawn by the law took the sun about twice (storm round 8 review: the bright
+    /// layer's zenith 2.87 on the CPU against the GPU's 1.32).
+    pub fn by_slab_law(self) -> RayLight {
+        let k = HEAP_SUN_GAIN / SUN_GAIN;
+        RayLight { forward: self.forward.map(|f| f * k), back: self.back.map(|b| b * k), diffuse_through_column: true, diffuse_fades_in: true, ..self }
+    }
+
+    /// The same ray, `cos_view_sun` from the sun, drawing its diffused sun by its spread (the bright layer over a storm
+    /// base, export/stratus.rs `stlight`; `cloud_light::SPREAD_G`): a lobe toward the sun while the light has crossed
+    /// little cloud toward it, even past it.
+    pub fn spreading(self, cos_view_sun: f32) -> RayLight {
+        let lobe = std::f32::consts::PI * 4.0 * hg_phase(cos_view_sun, crate::cloud_light::SPREAD_G) * crate::cloud_light::spread_norm(self.sun_up);
+        RayLight { diffuse_lobe: lobe, ..self }
+    }
+
+    /// A slab type's ray (Stratus, Nimbostratus: `cloud_light::family_of` Slab), as [`RayLight::new`]'s slab family's
+    /// but each octave's forward lobe the water droplets' phase (`cloud_light::droplet_phase`): half of it in the
+    /// diffraction peak round the sun (about 2 degrees, which no octave widens: a diffracted ray turns by so little that
+    /// several such turns stay in the peak), the rest in the octave's broad lobe. The back lobes and the diffuse share
+    /// are the slab family's.
+    pub fn droplets(cos_view_sun: f32, sun_up: f32, silver_lining: f32) -> RayLight {
+        let mut light = RayLight::new(cos_view_sun, sun_up, silver_lining, LightFamily::Slab);
+        let (mut energy, mut round) = (1.0f32, 1.0f32);
+        for forward in light.forward.iter_mut() {
+            *forward = SUN_GAIN * energy * crate::cloud_light::droplet_phase(cos_view_sun, G_FORWARD * round);
+            energy *= OCTAVE_ENERGY;
+            round *= 0.5;
+        }
+        light
     }
 
     /// The same ray looked along a view `view_up` (its direction's y) high: a heap's open side is the sky its face
@@ -323,7 +367,20 @@ pub fn step(m: &mut VolumeMarch, light: &RayLight, sigma_t: f32, ds: f32, tau_su
     let lit = m.transmittance * light.powder(tau_local);
     let forward = (light.forward[0] * octaves[0] + light.forward[1] * octaves[1] + light.forward[2] * octaves[2]) * lit;
     let back = (light.back[0] * octaves[0] + light.back[1] * octaves[1] + light.back[2] * octaves[2]) * lit;
-    let diffuse = w * if light.diffuse_through_column { light.diffuse * diffuse_transmittance(tau_up) } else { light.diffuse_share(tau_sun) };
+    let diffuse = w * if light.diffuse_fades_in {
+        // (a layer that spreads it sends it along its lobe by the share its depth toward the sun leaves, RayLight::spreading)
+        let spread = if light.diffuse_lobe > 0.0 {
+            let share = crate::cloud_light::spread_share(tau_sun);
+            1.0 - share + share * light.diffuse_lobe
+        } else {
+            1.0
+        };
+        light.diffuse * diffuse_transmittance(tau_up) * (1.0 - (-0.25 * tau_sun).exp()) * spread
+    } else if light.diffuse_through_column {
+        light.diffuse * diffuse_transmittance(tau_up)
+    } else {
+        light.diffuse_share(tau_sun)
+    };
     // The heap's diffusion: the step's opacity seen through what is in front, times 1 - e of the third octave
     // integrated across the step (none at the skin), times T_d(tau_sun) across the step, weighted as that light falls
     // across it (its integrand e^(-a x) (1 - e) at the step's start, middle and end, by Simpson's weights).
@@ -872,6 +929,7 @@ mod tests {
                 rows: LightRows { brightness: 1.0, sky_light: 1.0, lining: FORWARD_SHARE, shade_below: 1.0 },
                 dome_share: 1.0,
                 mean_tau: tau,
+                peak_share: crate::cloud_light::SLAB_PEAK_SHARE,
             };
             let flat_shape = Shape { cover: 1.0, alpha: 1.0, tau, tau_sun: 0.0, hit_m: Vec2f::default(), height_m: BASE_M };
             let flat = radiance(&flat_light, &flat_shape, vec3f(0.0, 1.0, 0.0), vec3f(elevation.to_radians().cos(), sin_e, 0.0), 1.0).x;

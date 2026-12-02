@@ -187,7 +187,7 @@ pub fn legacy_cloud_layers(sky: &SkyParams) -> CloudStackParams {
             ..lifted(CloudGenus::Cirrus, clouds.cirrus, clouds.altitude_m)
         });
     }
-    let stack = CloudStackParams { cover: 1.0, wind_deg: None, march_steps: held.volumetric.as_ref().map_or(64, |volume| volume.steps), layers };
+    let stack = CloudStackParams { cover: 1.0, wind_deg: None, march_steps: held.volumetric.as_ref().map_or(64, |volume| volume.steps), layers, city_into_deck: None };
     // A NaN tops lands the type's own thickness over the base; every other field is in range already.
     stack.clamped()
 }

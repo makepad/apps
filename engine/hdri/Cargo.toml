@@ -23,3 +23,12 @@ makepad-half = { path = "../../../../libs/vulkan/makepad-half" }
 makepad-tween = { path = "../../../../libs/tween" }
 # Pattern lights (pattern.rs) parse their SVG with makepad free's parser.
 makepad-svg = { path = "../../../../libs/svg", version = "1.0.0" }
+# The stadium's lettering (stadium_text.rs) is shaped and rasterised by the text stack's font core, in Makepad's own
+# typefaces (draw already builds it).
+makepad-font-core = { path = "../../../../libs/font_core", version = "1.0.0" }
+# The yacht's cage (yacht/mod.rs) is zlib data; makepad-openexr already links this inflate.
+makepad-fast-inflate = { path = "../../../../libs/fast_inflate" }
+
+[features]
+# Counters and phase timers of the mesh tracer for the harnesses (trace_count.rs); off in the app.
+trace-counters = []

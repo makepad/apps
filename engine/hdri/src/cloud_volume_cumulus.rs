@@ -43,7 +43,7 @@ use crate::cloud_light::{CoverSample, LightFamily};
 use crate::cloud_sheets::{wave, Streams, WindFrame};
 use crate::cloud_volume::{blue_jitter, footprint_grid_key, kept_by_key, rows_by, shared_by_bytes, shared_by_key, shared_footprint_grid, FootprintGrid, GridCache, Node, SkipMargin};
 use crate::cloud_volume_light::{step, RayLight, VolumeMarch, POWDER_REACH_M};
-use crate::cloud_volume_sun::{SunDepthGrid, SunGridSpec, TauUpGrid, COARSE_RADIUS_M, SUN_CELL_M};
+use crate::cloud_volume_sun::{SunDepthGrid, SunFill, SunGridSpec, SunPlan, TauUpGrid, COARSE_RADIUS_M, SUN_CELL_M};
 use crate::noise::{fbm2, hash_u32};
 use crate::volumetric::{height_at, noise_for, shell_distance, Cancelled, NoiseVolume, Tile3, DETAIL_TILE_M, MIN_TRANSMITTANCE, RANGE_M, SHAPE_TILE_M};
 use crate::{arr, cloud_layer_seed, vec, CloudGenus, CloudLayerParams};
@@ -59,6 +59,9 @@ pub(crate) use stratus::horizon_fade as stratus_horizon_fade;
 mod stratocumulus;
 #[path = "cloud_volume_deck.rs"]
 pub(crate) mod deck;
+/// The storm base (its field the deck's third kind).
+#[path = "cloud_volume_stormbase.rs"]
+mod stormbase;
 
 /// A Cumulus' extinction per metre at Density 1 (design §2.2's table): a mean free path of about 17 m.
 pub const CUMULUS_SIGMA: f32 = 0.06;
@@ -292,7 +295,7 @@ const CLEAR_LEVEL_UP: usize = 2;
 /// at Size 0.3's 9.4 m. Smaller clouds get coarser light, not a stalled preview.
 const SUN_CELL_LEAST_M: f32 = 47.0;
 /// `cover_toward` marches at the released width.
-const COVER_WIDTH: usize = 1024;
+pub(crate) const COVER_WIDTH: usize = 1024;
 /// The density a march reads (the detail's fade, the footprint grid's level, the probe's footprint and the skip's level)
 /// is never that of a texel wider than one LAW_WIDTH_LEAST texels to a turn: a held bake (512) marches the released
 /// clouds at its own texel centres, its jitter at its own texels (design §12.1, held shows the same clouds). With the
@@ -328,7 +331,8 @@ const STEPS_LEAST: u32 = 16;
 const STEPS_MOST: u32 = 96;
 
 /// What a volume is built from: the layer, its type, its effective cover (Cover x the master Cover), the map's seed, its
-/// wind's way, the sun and the stack's step budget.
+/// wind's way, the sun and the stack's step budget; and whether it is the bright layer over a storm base (a Stratus the
+/// stack draws by the slab law, `cloud_light::draws_by_slab_law`: its holes thin over their whole taper).
 #[derive(Clone, Copy)]
 pub struct VolumeSpec<'a> {
     pub layer: &'a CloudLayerParams,
@@ -338,6 +342,7 @@ pub struct VolumeSpec<'a> {
     pub downwind: Vec2f,
     pub sun_dir: Vec3f,
     pub march_steps: u32,
+    pub bright_layer: bool,
 }
 
 /// The Cumulus footprint recipe (design §2.4): its rows that change the noise's spread.
@@ -675,6 +680,9 @@ impl VolumeShape {
         }
         if spec.genus == CloudGenus::Stratocumulus {
             return stratocumulus::build(spec, cancelled, run);
+        }
+        if spec.genus == CloudGenus::StormBase {
+            return stormbase::build(spec, cancelled, run);
         }
         if spec.genus == CloudGenus::Altocumulus {
             return crate::cloud_volume_altocumulus::build(spec, cancelled, run);
@@ -1632,13 +1640,46 @@ struct Waiting {
 /// A volume layer, ready to march (design §2, §12): its density field and its light's grids.
 pub struct CloudVolume {
     shape: VolumeShape,
-    sun: SunDepthGrid,
+    /// Its sun-depth grid with the ground's sunlit share under it: filled at the build, or where its bake left it to
+    /// the GPU (`SunFill::Deferred`) by the first CPU read (`fill_sun`, `lit`).
+    lit: OnceLock<SunLit>,
+    /// What fills a grid its bake left unfilled, and what the GPU reads of it meanwhile; None where it was filled at
+    /// the build.
+    plan: Option<SunPlan>,
     up: Arc<TauUpGrid>,
     lining: f32,
+    /// A Stratus drawn by the slab law (the bright layer over a storm base, `cloud_light::draws_by_slab_law`; the stack
+    /// sets it, `draw_by_slab_law`): its march's light is the slab family's, as a deck's, and its export upload carries
+    /// stratus::SLAB_LAW.
+    slab_law: bool,
+    /// A storm base sharing the sky with a placed storm (the stack sets it, `cut_at_storm`): its march is cut once more
+    /// where each look passes the storm (`StormSpan::cut`), one record more, so its masses in front of the storm
+    /// and those behind it each stand where they are in the walk by depth.
+    storm_cut: Option<crate::cloud_placed::StormSpan>,
+}
+
+/// A volume's sun-depth grid and what is read of it once a bake.
+struct SunLit {
+    sun: SunDepthGrid,
     /// The share of the sun the ground under it receives: the mean of exp(-tau toward the sun) from SUN_SHARE_POINTS^2
     /// points over its base within COVER_REACH_M of the viewer, through its sun-depth grid (the light pass's sunlit
     /// ground, `sun_share`).
     sun_share: f32,
+}
+
+impl SunLit {
+    /// The grid `sun` of a volume of `shape`, with its ground's sunlit share.
+    fn of(sun: SunDepthGrid, shape: &VolumeShape) -> SunLit {
+        let n = SUN_SHARE_POINTS;
+        let mut lit = 0.0f32;
+        for j in 0..n {
+            for i in 0..n {
+                let at = |k: usize| ((k as f32 + 0.5) / n as f32 * 2.0 - 1.0) * COVER_REACH_M;
+                lit += (-sun.grid_tau(vec3f(at(i), shape.base_m - 1.0, at(j)), 0.0)).exp();
+            }
+        }
+        SunLit { sun, sun_share: lit / (n * n) as f32 }
+    }
 }
 
 /// The ground's sunlit share is read at this many points along each side of the square round the viewer.
@@ -1652,32 +1693,105 @@ impl CloudVolume {
     /// `held` the coarse one, and the fine one a released bake left) and its tau_up grid, looked up or filled (design
     /// §12.1 item 5, §12.6 items 5-7). Rows are spread by `run`, `cancelled` polled.
     pub fn build(spec: &VolumeSpec, held: bool, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<Option<CloudVolume>, Cancelled> {
+        Self::build_for(spec, if held { SunFill::Held } else { SunFill::Whole }, cancelled, run)
+    }
+
+    /// [`Self::build`] with its sun-depth grid filled as `fill` says: both levels, a held bake's, or neither until a CPU
+    /// read needs them (`SunFill::Deferred`: the bake's clouds go to the GPU, whose shader for this type marches its own
+    /// sun). Its tau_up grid is filled whatever `fill` says: the light pass's stand-in reads it at every build.
+    pub fn build_for(spec: &VolumeSpec, fill: SunFill, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<Option<CloudVolume>, Cancelled> {
         let Some(shape) = VolumeShape::build(spec, cancelled, run)? else {
             return Ok(None);
         };
         let grid_spec = shape.sun_grid_spec(spec.sun_dir);
         let extinction = |p: Vec3f| shape.extinction(p);
         let clear = |a: Vec3f, b: Vec3f| shape.span_is_clear(a, b);
-        let sun = SunDepthGrid::shared(&grid_spec, shape.key, shape.cover, shape.stream, &extinction, Some(&clear), held, cancelled, run)?;
+        let (lit, plan) = match fill {
+            SunFill::Deferred { held } => (OnceLock::new(), Some(SunPlan::new(&grid_spec, shape.key, shape.cover, shape.stream, held))),
+            SunFill::Whole | SunFill::Held => {
+                let sun = SunDepthGrid::shared(&grid_spec, shape.key, shape.cover, shape.stream, &extinction, Some(&clear), fill == SunFill::Held, cancelled, run)?;
+                (OnceLock::from(SunLit::of(sun, &shape)), None)
+            }
+        };
         let up = TauUpGrid::shared(shape.base_m, shape.top_m, COARSE_RADIUS_M, shape.key, shape.cover, shape.stream, &extinction, Some(&clear), cancelled, run)?;
         let lining = spec.layer.lining.unwrap_or(spec.genus.default_lining());
-        let n = SUN_SHARE_POINTS;
-        let mut lit = 0.0f32;
-        for j in 0..n {
-            for i in 0..n {
-                let at = |k: usize| ((k as f32 + 0.5) / n as f32 * 2.0 - 1.0) * COVER_REACH_M;
-                lit += (-sun.grid_tau(vec3f(at(i), shape.base_m - 1.0, at(j)), 0.0)).exp();
-            }
+        Ok(Some(CloudVolume { shape, lit, plan, up, lining, slab_law: false, storm_cut: None }))
+    }
+
+    /// Whether its sun-depth grid is still unfilled: its bake left it to the GPU (`SunFill::Deferred`) and nothing read
+    /// it on the CPU yet.
+    pub fn sun_deferred(&self) -> bool {
+        self.lit.get().is_none()
+    }
+
+    /// Fills its sun-depth grid where its bake left it unfilled (`SunFill::Deferred`), as that bake would have filled it
+    /// at its build, the rows spread by `run`, `cancelled` polled: before anything marches it on the CPU. Nothing is
+    /// done for a grid that is filled.
+    pub fn fill_sun(&self, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<(), Cancelled> {
+        if self.lit.get().is_none() {
+            let lit = self.filled(cancelled, run)?;
+            let _ = self.lit.set(lit);
         }
-        let sun_share = lit / (n * n) as f32;
-        Ok(Some(CloudVolume { shape, sun, up, lining, sun_share }))
+        Ok(())
+    }
+
+    /// Its grid and what is read of it, filled where its bake left it unfilled: the plan's fill.
+    fn filled(&self, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<SunLit, Cancelled> {
+        let plan = self.plan.as_ref().expect("a grid unfilled at the build has its plan");
+        let shape = &self.shape;
+        let sun = plan.fill(&|p: Vec3f| shape.extinction(p), Some(&|a: Vec3f, b: Vec3f| shape.span_is_clear(a, b)), cancelled, run)?;
+        Ok(SunLit::of(sun, shape))
+    }
+
+    /// Its sun-depth grid and its ground's sunlit share, as every CPU read takes them. A bake that left the grid to the
+    /// GPU and then marches the clouds on the CPU fills it first (`fill_sun`, `Env::with_clouds_on_cpu_par`), so the
+    /// fill here, on the reading thread with the others waiting, never comes: it would be a read that path missed, and
+    /// says so.
+    fn lit(&self) -> &SunLit {
+        self.lit.get_or_init(|| {
+            log!("hdri clouds: a {} read its sun-depth grid on the CPU before it was filled: filled now, on one thread", self.shape.genus.label());
+            self.filled(&|| false, &crate::caster::serial_rows).expect("nothing cancels it")
+        })
+    }
+
+    /// Toward the sun as its grid and the march take it (`SunDepthGrid::light_dir`), filled or not.
+    fn light_dir(&self) -> Vec3f {
+        match (self.lit.get(), &self.plan) {
+            (None, Some(plan)) => plan.light_dir(),
+            _ => self.lit().sun.light_dir(),
+        }
+    }
+
+    /// Whether its grid has (or, unfilled, will have) the fine level, as its records' keys take it.
+    fn has_fine(&self) -> bool {
+        match (self.lit.get(), &self.plan) {
+            (None, Some(plan)) => plan.has_fine(),
+            _ => self.lit().sun.has_fine(),
+        }
     }
 
     /// The share of the sun the ground under it receives (its mean sun transmittance over its base round the viewer):
     /// the light pass's sunlit ground under a marched volume (design §2.3's bounce; a closed deck's base is lit by the
     /// dome's bounce alone).
     pub fn sun_share(&self) -> f32 {
-        self.sun_share
+        self.lit().sun_share
+    }
+
+    /// Draws a Stratus by the slab law (`slab_law`); another type is left as it is.
+    pub(crate) fn draw_by_slab_law(&mut self) {
+        self.slab_law = self.shape.stratus.is_some();
+    }
+
+    /// Cuts a storm base's march at the placed storm `span` (`storm_cut`); another type is left as it is.
+    pub(crate) fn cut_at_storm(&mut self, span: crate::cloud_placed::StormSpan) {
+        if self.shape.genus == CloudGenus::StormBase {
+            self.storm_cut = Some(span);
+        }
+    }
+
+    /// The records its march cut at the heights `cuts` fills: one a segment, one more where it is cut at a storm.
+    pub fn segments(&self, cuts: &[f32]) -> usize {
+        cuts.len() + 1 + usize::from(self.storm_cut.is_some())
     }
 
     /// Its shadow on a lower flat layer (design §2.3's Shade below, `LitEntry::plane_cover`): at a point `xz_m` (metres
@@ -1689,11 +1803,11 @@ impl CloudVolume {
         if !(xz_m.x.abs() < reach && xz_m.y.abs() < reach) {
             // --- Nimbostratus --- (look lane ns): its deck carries on past the grids
             return match &self.shape.ns {
-                Some(ns) => nimbostratus::far_cover(self.shape.cover, (ns.top_m - ns.base_m) / self.sun.light_dir().y.max(0.05) / self.shape.cell_m),
+                Some(ns) => nimbostratus::far_cover(self.shape.cover, (ns.top_m - ns.base_m) / self.light_dir().y.max(0.05) / self.shape.cell_m),
                 None => 0.0,
             };
         }
-        1.0 - (-self.sun.grid_tau(vec3f(xz_m.x, self.shape.base_m - 1.0, xz_m.y), 0.0)).exp()
+        1.0 - (-self.lit().sun.grid_tau(vec3f(xz_m.x, self.shape.base_m - 1.0, xz_m.y), 0.0)).exp()
     }
 
     /// The lit march along `d` at a bake `width` texels wide, cut at the heights `cuts` (ascending, inside the shell:
@@ -1713,27 +1827,41 @@ impl CloudVolume {
             return WalkCounts::default();
         }
         let cuts = &cuts[..cuts.len().min(out.len() - 1)];
-        let l = self.sun.light_dir();
+        // a storm's cut, where `out` has room for it past the heights' (`storm_cut`): taken before a height at the same
+        // distance
+        let mut storm_t = match &self.storm_cut {
+            Some(span) if out.len() > cuts.len() + 1 => span.cut(d),
+            _ => f32::INFINITY,
+        };
+        let height_cut = |k: usize| cuts.get(k).map_or(f32::INFINITY, |&h| shell_distance(d.y, h));
+        let sun = &self.lit().sun;
+        let l = sun.light_dir();
         // A deck's light is the slab family's (its base lit by the sun that diffuses through it, design §2.3), through the
         // column over each point (a broken deck: `RayLight::diffuse_through_column`); a heap's the heap family's.
         // (a Cumulus is a heap however its density is drawn: its sunlit faces bright, its far faces dark)
+        // (a storm base and a Stratus drawn by the slab law over it, `slab_law`, as the GPU draws them by that law:
+        // `RayLight::by_slab_law`)
         let light = match self.shape.deck {
+            Some(_) if self.shape.genus == CloudGenus::StormBase => RayLight::new(d.dot(l), l.y, self.lining, LightFamily::Slab).by_slab_law(),
+            // (a Stratus' and a Nimbostratus' droplets put half their forward light in a narrow peak round the sun)
+            Some(_) if crate::cloud_light::family_of(self.shape.genus) == LightFamily::Slab => RayLight { diffuse_through_column: true, ..RayLight::droplets(d.dot(l), l.y, self.lining) },
             Some(_) if self.shape.genus != CloudGenus::Cumulus => RayLight { diffuse_through_column: true, ..RayLight::new(d.dot(l), l.y, self.lining, LightFamily::Slab) },
+            _ if self.slab_law => RayLight::new(d.dot(l), l.y, self.lining, LightFamily::Slab).by_slab_law().spreading(d.dot(l)),
             _ => RayLight::new(d.dot(l), l.y, self.lining, LightFamily::Heap),
         }
         .seen_from(d.y);
         let shape = &self.shape;
         let extinction = |p: Vec3f| shape.extinction(p);
-        let (mut seg, mut front) = (0usize, 1.0f32);
-        let mut next_cut = cuts.first().map_or(f32::INFINITY, |&h| shell_distance(d.y, h));
+        let (mut seg, mut front, mut height) = (0usize, 1.0f32, 0usize);
+        let mut next_cut = height_cut(0).min(storm_t);
         // The sun's depth at a sample (design §12.6 item 4): the hybrid until the ray is 90 % opaque, the grid alone
         // past it.
         let sun_at = |s: &Sample, live: bool| {
             if live {
-                let got = self.sun.sun_tau(s.p, s.here, &extinction);
+                let got = sun.sun_tau(s.p, s.here, &extinction);
                 (got.total(), got.local)
             } else {
-                (self.sun.grid_tau(s.p, s.here), s.here * POWDER_REACH_M)
+                (sun.grid_tau(s.p, s.here), s.here * POWDER_REACH_M)
             }
         };
         // A sample's step from it to the next (the sample is the step's start), its extinction `sigma` through the
@@ -1790,7 +1918,12 @@ impl CloudVolume {
             while s.t >= next_cut {
                 front *= out[seg].transmittance;
                 seg += 1;
-                next_cut = cuts.get(seg).map_or(f32::INFINITY, |&h| shell_distance(d.y, h));
+                if storm_t <= height_cut(height) {
+                    storm_t = f32::INFINITY;
+                } else {
+                    height += 1;
+                }
+                next_cut = height_cut(height).min(storm_t);
             }
             waiting = Some(Waiting { s: *s, tau, local, live, back });
             true
@@ -1859,9 +1992,10 @@ impl CloudVolume {
         &self.shape
     }
 
-    /// Its sun-depth grid (its light direction is the march's: `SunDepthGrid::light_dir`).
+    /// Its sun-depth grid (its light direction is the march's: `SunDepthGrid::light_dir`), filled first where its bake
+    /// left it unfilled.
     pub fn sun_grid(&self) -> &SunDepthGrid {
-        &self.sun
+        &self.lit().sun
     }
 
     /// Its tau_up grid.
@@ -1877,13 +2011,20 @@ impl CloudVolume {
     /// width and the cuts.
     pub fn light_record(&self, width: usize, cuts: &[f32]) -> Arc<LightRecord> {
         let (shape, cover, stream) = self.shape.light_key();
-        let l = self.sun.light_dir();
+        let l = self.light_dir();
         let bits = f32::from_bits;
-        let mut fields = vec![bits(shape as u32), bits((shape >> 32) as u32), cover, self.shape.erosion, l.x, l.y, l.z, bits(self.sun.has_fine() as u32), bits(self.shape.steps)];
+        let mut fields = vec![bits(shape as u32), bits((shape >> 32) as u32), cover, self.shape.erosion, l.x, l.y, l.z, bits(self.has_fine() as u32), bits(self.shape.steps)];
         fields.extend_from_slice(cuts);
+        if self.slab_law {
+            fields.push(bits(stratus::SLAB_LAW_KEY));
+        }
+        if let Some(span) = &self.storm_cut {
+            fields.extend_from_slice(&span.fields());
+        }
         let key = footprint_grid_key(&fields, stream, width, RECORD_KEY_PART);
-        let built = shared_by_key(&RECORDS, key, &|| Ok(LightRecord::new(width, cuts)), "light record", &|record, _| format!("{} x {} kept ({} segments)", record.width, record.rows.len(), record.segments));
-        built.unwrap_or_else(|_| Arc::new(LightRecord::new(width, cuts)))
+        let segments = self.segments(cuts);
+        let built = shared_by_key(&RECORDS, key, &|| Ok(LightRecord::new(width, cuts, segments)), "light record", &|record, _| format!("{} x {} kept ({} segments)", record.width, record.rows.len(), record.segments));
+        built.unwrap_or_else(|_| Arc::new(LightRecord::new(width, cuts, segments)))
     }
 
     /// The key of its GPU record for bakes `width` texels wide, its march cut at `cuts`, its lobes mixed at `lining`, in
@@ -1891,10 +2032,16 @@ impl CloudVolume {
     /// 10; 0 for the texel centres) (design §12.3, §12.11 item 4; task-13 study §3.7): the light record's key with those.
     pub fn gpu_key(&self, width: usize, cuts: &[f32], lining: f32, mode: crate::cloud_volume_gpu::GpuMode, jitter: [f32; 2]) -> u64 {
         let (shape, cover, stream) = self.shape.light_key();
-        let l = self.sun.light_dir();
+        let l = self.light_dir();
         let bits = f32::from_bits;
-        let mut fields = vec![bits(shape as u32), bits((shape >> 32) as u32), cover, self.shape.erosion, l.x, l.y, l.z, bits(self.sun.has_fine() as u32), bits(self.shape.steps), lining, bits(mode as u32), jitter[0], jitter[1]];
+        let mut fields = vec![bits(shape as u32), bits((shape >> 32) as u32), cover, self.shape.erosion, l.x, l.y, l.z, bits(self.has_fine() as u32), bits(self.shape.steps), lining, bits(mode as u32), jitter[0], jitter[1]];
         fields.extend_from_slice(cuts);
+        if self.slab_law {
+            fields.push(bits(stratus::SLAB_LAW_KEY));
+        }
+        if let Some(span) = &self.storm_cut {
+            fields.extend_from_slice(&span.fields());
+        }
         footprint_grid_key(&fields, stream, width, GPU_KEY_PART)
     }
 
@@ -1964,7 +2111,15 @@ impl CloudVolume {
         });
         // (the export mode's Nimbostratus reads tau_up too: the dome through its deck)
         let up = (cpu || s.ns.is_some()).then(|| part(PartKind::TauUp, self.up.gpu_key(), &|b| self.up.gpu_layout(b)));
-        let sun = part(PartKind::Sun, self.sun.gpu_key(), &|b| self.sun.gpu_layout(b));
+        // A grid its bake left unfilled goes as its frame alone (`SunPlan::gpu_layout`: the export shaders of the types
+        // whose bakes leave it, the decks', read nothing else of it); the CPU mode's march reads the levels, filled first.
+        let sun = match (&self.plan, self.lit.get()) {
+            (Some(plan), None) if !cpu => part(PartKind::Sun, plan.gpu_key(), &|b| plan.gpu_layout(b)),
+            _ => {
+                let sun = &self.lit().sun;
+                part(PartKind::Sun, sun.gpu_key(), &|b| sun.gpu_layout(b))
+            }
+        };
         let mut out = UploadBuilder::default();
         s.remap.gpu_layout(&mut out);
         crate::volumetric::gpu_layout(&mut out);
@@ -1989,18 +2144,32 @@ impl CloudVolume {
         out.uniform("k_walk2", [SUN_GRID_PAST, SKIP_LEVELS as f32, LAW_WIDTH_LEAST as f32, 0.0]);
         // A missing cut is never reached (its distance is infinite).
         let cut = |k: usize| cuts.get(k).copied().unwrap_or(f32::INFINITY).min(1.0e30);
-        debug_assert!(cuts.len() < PASS_SEGMENTS);
+        debug_assert!(self.segments(cuts) <= PASS_SEGMENTS);
         out.uniform("cuts", [cut(0), cut(1), cut(2), cuts.len().min(PASS_SEGMENTS - 1) as f32]);
         out.uniform("light", [lining, mode as u32 as f32, width as f32, 0.0]);
         // The type's own numbers (the upload names the type, whose export shader reads them: design §12.13).
         if let Some(st) = &s.stratus {
             st.gpu_layout(&mut out, s.threshold);
+            if self.slab_law {
+                for (name, value) in stratus::SLAB_LAW {
+                    out.uniform(name, value);
+                }
+                // its diffused sun's spread (cloud_light::SPREAD_G): its lobe's g, where and how fast the lobe's share
+                // falls with the depth toward the sun, and what brings the lobe's flux to the even light's at this sun
+                out.uniform("st_h", [crate::cloud_light::SPREAD_G, crate::cloud_light::SPREAD_FROM, crate::cloud_light::SPREAD_FALL, crate::cloud_light::spread_norm(self.light_dir().y)]);
+            }
         }
         if let VolumeRecipe::Altocumulus(recipe) = &s.recipe {
             crate::cloud_volume_altocumulus::gpu_layout(&mut out, recipe, &s.streams, s.share);
         }
         if let Some(deck) = &s.deck {
-            deck.gpu_layout(s, self.sun.light_dir().y, &mut out);
+            deck.gpu_layout(s, self.light_dir().y, &mut out);
+        }
+        // a storm base's cut at a placed storm (`storm_cut`; export/stormbase.rs `sbcut`): its bounds, a ceiling of 0 none
+        if s.genus == CloudGenus::StormBase {
+            let f = self.storm_cut.map_or([0.0; 8], |span| span.fields());
+            out.uniform("sb_k", [f[0], f[1], f[2], f[3]]);
+            out.uniform("sb_l", [f[4], f[5], f[6], f[7]]);
         }
         if let Some(ns) = &s.ns {
             ns.gpu_layout(&mut out, s.cover, s.threshold);
@@ -2008,7 +2177,7 @@ impl CloudVolume {
         // (the texel's direction, moved off its centre for an antialiasing bake)
         out.uniform("jitter", [jitter[0], jitter[1], 0.0, 0.0]);
         let key = self.gpu_key(width, cuts, lining, mode, jitter);
-        let segments = cuts.len() + 1;
+        let segments = self.segments(cuts);
         let uniforms = out.into_uniforms()?;
         let parts = [Some(grid), Some(tiles), Some(tables), near, up, Some(sun)].into_iter().flatten().collect();
         Ok(crate::cloud_volume_gpu::VolumeUpload { genus: s.genus, key, width, segments, parts, uniforms, record: None })
@@ -2029,8 +2198,9 @@ impl CloudVolume {
         let here = s.extinction(p);
         let full = |detail: f32| if c.view > 0.0 { s.full(c.view, c.skin, c.q, p.y, c.h01, detail) } else { 0.0 };
         let fade = 1.0 - smoothstep(0.5 * s.detail_texel_m, s.detail_texel_m, footprint_m);
-        let far = self.sun.far_read(p);
-        let hybrid = self.sun.sun_tau(p, here, &|q| s.extinction(q));
+        let sun = &self.lit().sun;
+        let far = sun.far_read(p);
+        let hybrid = sun.sun_tau(p, here, &|q| s.extinction(q));
         let tile = |t: &Tile3| t.sample(p.x * 1.0e-3, p.y * 1.0e-3, p.z * 1.0e-3);
         let jitter = blue_jitter(p.x.abs() as u32, p.z.abs() as u32);
         [
@@ -2053,7 +2223,7 @@ impl CloudVolume {
             far[3],
             hybrid.total(),
             hybrid.local,
-            self.sun.grid_tau(p, here),
+            sun.grid_tau(p, here),
             tile(&s.billow),
             tile(&s.noise.detail),
             jitter,
@@ -2084,12 +2254,12 @@ pub struct LightRecord {
 }
 
 impl LightRecord {
-    fn new(width: usize, cuts: &[f32]) -> LightRecord {
+    fn new(width: usize, cuts: &[f32], segments: usize) -> LightRecord {
         let width = width.max(2);
         let height = (width / 2).max(1);
         // The rows over the horizon (v < 0.5); none lower holds a volume.
         let rows = height.div_ceil(2);
-        LightRecord { width, height, segments: cuts.len() + 1, cuts: cuts.to_vec(), rows: (0..rows).map(|_| OnceLock::new()).collect() }
+        LightRecord { width, height, segments, cuts: cuts.to_vec(), rows: (0..rows).map(|_| OnceLock::new()).collect() }
     }
 
     /// The records of the texel holding the unit direction `d` (map frame) into `out` (its first segments, up to its
@@ -2156,7 +2326,7 @@ mod tests {
 
     /// Its spec on map seed 1, the wind from 30 degrees, the sun `elevation` up at azimuth 200, 48 steps.
     fn spec(layer: &CloudLayerParams, cover: f32, elevation: f32) -> VolumeSpec<'_> {
-        VolumeSpec { layer, genus: CloudGenus::Cumulus, cover, map_seed: 1, downwind: downwind(30.0), sun_dir: dir_from_az_el(200.0, elevation), march_steps: 48 }
+        VolumeSpec { layer, genus: CloudGenus::Cumulus, cover, map_seed: 1, downwind: downwind(30.0), sun_dir: dir_from_az_el(200.0, elevation), march_steps: 48, bright_layer: false }
     }
 
     /// `n` directions spread evenly over the solid angle above `from_deg`, jittered.

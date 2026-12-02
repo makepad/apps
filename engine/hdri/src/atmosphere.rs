@@ -23,6 +23,11 @@
 //! real ones do, a sunset's zenith stays blue, and the stratosphere's haze
 //! keeps the glow over the sunrise point bright in civil twilight.
 //!
+//! The blue hour (the city night lane's N3, 2026-11-19), judged against linear maps (Poly Haven's
+//! rosendal_park_sunset, qwantani_dusk_1 and _2) and not a processed photograph: with the sun about 6 deg down the
+//! hue away from the sun matches them, and the zenith is about 20 % short of their green (its g/r 1.37 against
+//! 1.67), the deficit left as it is.
+//!
 //! A clear sky mirrors about the sun's vertical plane, so everything that
 //! depends on the view is computed once into a sky-view table indexed by the
 //! view elevation and the azimuth away from the sun. The table keeps the air's,
@@ -103,6 +108,9 @@ const MESOSPHERE_SCALE_HEIGHT: f64 = 7_000.0;
 /// The viewer stands 200 m up, so a level view ray clears the ground.
 const VIEWER_HEIGHT: f64 = 200.0;
 const RAYLEIGH_SCALE_HEIGHT: f64 = 8_000.0;
+/// The air's (Rayleigh) extinction at the ground per metre at a wavelength of 1 um, falling as lambda^-4 (Bruneton's
+/// air), at Air 1.
+const RAYLEIGH_AT_1_UM: f64 = 1.24062e-6;
 const MIE_SCALE_HEIGHT: f64 = 1_200.0;
 /// The light is carried in BANDS spectral bands, 40 nm wide and centred on
 /// BAND_NM, and taken to RGB at the end (`Medium::rgb`). Three channels at
@@ -330,6 +338,19 @@ pub struct Atmosphere {
     horizon: f32,
     /// What every light this sky gives is lifted by ([`Self::lifted`]): 1 unless it was lifted.
     lift: f32,
+    /// The sun's light against the Sun's own, per channel ([`Self::with_star`]): 1 for the Sun.
+    tint: Vec3f,
+    /// A star's own disc in place of the Sun's ([`Self::with_star`]): None draws the Sun's.
+    star: Option<DiscStar>,
+}
+
+/// A star's disc ([`Atmosphere::with_star`]): its limb darkening per channel (`SunDiscLook::limb`'s polynomial) and
+/// what its rows are scaled by past the sun's light, per channel (its spots' mean dimming taken back, so the disc as
+/// drawn with them still carries the key's light).
+#[derive(Clone, Copy, Debug)]
+struct DiscStar {
+    limb: [Vec3f; DISC_LIMB_TERMS],
+    gain: Vec3f,
 }
 
 impl Atmosphere {
@@ -377,7 +398,7 @@ impl Atmosphere {
         let disc_radius = (0.5 * disc.size_deg).to_radians();
         let disc_softness = disc.softness;
         let outer = disc_radius * (1.0 + 0.5 * disc_softness);
-        let disc_look = sun_disc_look(&medium, sun, disc_radius, disc_softness, sun_irradiance, horizon, viewer);
+        let disc_look = sun_disc_look(&medium, sun, disc_radius, disc_softness, sun_irradiance, horizon, viewer, None);
         Atmosphere {
             sun_dir: sun,
             sun_horizontal,
@@ -399,7 +420,74 @@ impl Atmosphere {
             below,
             horizon,
             lift: 1.0,
+            tint: Vec3f::all(1.0),
+            star: None,
         }
+    }
+
+    /// This sky lit by a star in place of the Sun (plan hdri-space, the first star in the sky's bodies): every light it
+    /// gives times `light` per channel (the star's colour and level against the Sun's: the sky, the ground, the
+    /// irradiances and the sun's light at every height), and its disc drawn with the star's own limb darkening
+    /// `limb` (`SunDiscLook::limb`'s polynomial, 1 at the centre), its rows times `gain` past the light (a spotted
+    /// disc's mean dimming taken back). Call it before [`Self::lifted`] and [`Self::with_level_horizon`], which keep it.
+    pub fn with_star(mut self, limb: [Vec3f; DISC_LIMB_TERMS], light: Vec3f, gain: Vec3f) -> Atmosphere {
+        self.tint = self.tint * light;
+        self.lut.scale(light);
+        if let Some(below) = self.below.as_mut() {
+            below.scale(light);
+        }
+        self.ground = self.ground * light;
+        self.ground_light = self.ground_light * light;
+        self.ambient = self.ambient * light;
+        self.sky_irradiance = self.sky_irradiance * light;
+        self.sun_irradiance = self.sun_irradiance * light;
+        self.star = Some(DiscStar { limb, gain });
+        let viewer = self.below.as_ref().map(|_| self.viewer_m);
+        self.disc = sun_disc_look(&self.medium, self.sun_dir, self.disc_radius, self.disc_softness, self.sun_irradiance * gain, self.horizon, viewer, Some(&limb));
+        self
+    }
+
+    /// This sky with nothing cut at the horizon (open space with no floor, plan hdri-space): its disc is drawn, and is
+    /// the key, wherever it stands, under level too.
+    pub fn without_horizon(mut self) -> Atmosphere {
+        self.horizon = -std::f32::consts::FRAC_PI_2;
+        let viewer = self.below.as_ref().map(|_| self.viewer_m);
+        let (irradiance, limb) = match &self.star {
+            Some(star) => (self.sun_irradiance * star.gain, Some(star.limb)),
+            None => (self.sun_irradiance, None),
+        };
+        self.disc = sun_disc_look(&self.medium, self.sun_dir, self.disc_radius, self.disc_softness, irradiance, self.horizon, viewer, limb.as_ref());
+        self
+    }
+
+    /// The sun's light above the air, per channel: SUN_IRRADIANCE in its colour ([`Self::with_star`]) and lifted as
+    /// the sky is.
+    pub fn sun_above_air(&self) -> Vec3f {
+        Vec3f::all(SUN_IRRADIANCE) * self.tint * self.lift
+    }
+
+    /// The factor every light of this sky is lifted by ([`Self::lifted`]; 1 by day).
+    pub(crate) fn lift(&self) -> f32 {
+        self.lift
+    }
+
+    /// The share of the disc's light a surface facing its centre receives: its light weighted by the cosine from the
+    /// centre over its light (`EnvSun::facing`). 1 for a disc under a degree across, where the share is within 1e-4
+    /// of 1; a 20 degree disc's is about 0.99.
+    pub fn sun_facing(&self) -> f32 {
+        const RINGS: usize = 256;
+        let outer = self.disc.outer();
+        if !(outer > 0.5f32.to_radians()) {
+            return 1.0;
+        }
+        let (mut light, mut facing) = (0.0f64, 0.0f64);
+        for i in 0..RINGS {
+            let theta = (i as f32 + 0.5) * outer / RINGS as f32;
+            let l = crate::sky::luminance(self.disc.profile(theta, 0.0)) as f64 * theta.sin() as f64;
+            light += l;
+            facing += l * theta.cos() as f64;
+        }
+        if light > 0.0 { (facing / light).clamp(0.0, 1.0) as f32 } else { 1.0 }
     }
 
     /// This sky under a floor, whose ground runs to level and stands in front of the sky below it: the disc is cut at
@@ -409,7 +497,11 @@ impl Atmosphere {
         if self.horizon < 0.0 {
             self.horizon = 0.0;
             let viewer = self.below.as_ref().map(|_| self.viewer_m);
-            self.disc = sun_disc_look(&self.medium, self.sun_dir, self.disc_radius, self.disc_softness, self.sun_irradiance, 0.0, viewer);
+            let (irradiance, limb) = match &self.star {
+                Some(star) => (self.sun_irradiance * star.gain, Some(star.limb)),
+                None => (self.sun_irradiance, None),
+            };
+            self.disc = sun_disc_look(&self.medium, self.sun_dir, self.disc_radius, self.disc_softness, irradiance, 0.0, viewer, limb.as_ref());
         }
         self
     }
@@ -425,9 +517,9 @@ impl Atmosphere {
             return self;
         }
         self.lift *= k;
-        self.lut.scale(k);
+        self.lut.scale(Vec3f::all(k));
         if let Some(below) = self.below.as_mut() {
-            below.scale(k);
+            below.scale(Vec3f::all(k));
         }
         self.ground *= k;
         self.ground_light *= k;
@@ -519,6 +611,67 @@ impl Atmosphere {
         below.through(phi, elevation, dist_m, self.sun_sin, self.sun_cos, ground)
     }
 
+    /// A ground of radiance `ground` at or over level along `dir`, `dist_m` metres away (a floor's relief standing over
+    /// the horizon: ranges over the eye), seen through the air between when a viewer height is set. Over level it is
+    /// read along the level look (the aerial table holds looks at and below level) over the distance at which the level
+    /// look crosses as much air as the rising look does over `dist_m` (`rising_share`): a look a few degrees up passes
+    /// thinner air, the haze's most of all. Below level it is [`Self::sky_over_at`]'s air. Without a viewer height the
+    /// ground as it is.
+    pub fn ground_over_at(&self, dir: Vec3f, ground: Vec3f, dist_m: f32) -> Vec3f {
+        let Some(below) = &self.below else {
+            return ground;
+        };
+        let horizontal = (dir.x * dir.x + dir.z * dir.z).sqrt();
+        let elevation = dir.y.atan2(horizontal);
+        let dist = if elevation > 0.0 { dist_m * self.rising_share(elevation, dist_m) } else { dist_m };
+        below.through(self.relative_azimuth(dir), elevation.min(0.0), dist, self.sun_sin, self.sun_cos, ground)
+    }
+
+    /// The air (its extinction at 560 nm, the air's, the haze's and the ozone's) a look `elevation` radians over level
+    /// crosses over `dist_m` metres from the viewer, over what the level look crosses over the same distance (0..1;
+    /// RISING_STEPS midpoints along each, on the curved planet).
+    fn rising_share(&self, elevation: f32, dist_m: f32) -> f32 {
+        const RISING_STEPS: usize = 16;
+        const BAND: usize = 4;
+        let r0 = PLANET_RADIUS + self.viewer_m;
+        let ds = (dist_m as f64).max(0.0) / RISING_STEPS as f64;
+        let depth = |mu: f64| {
+            (0..RISING_STEPS)
+                .map(|i| {
+                    let t = (i as f64 + 0.5) * ds;
+                    let r = radius_at(r0, mu, t);
+                    let d = self.medium.densities_over(r, (r0 * mu + t) / r, ds, true);
+                    self.medium.extinction(d)[BAND]
+                })
+                .sum::<f64>()
+        };
+        let level = depth(0.0);
+        if !(level > 0.0) {
+            return 1.0;
+        }
+        (depth((elevation as f64).sin()) / level).clamp(0.0, 1.0) as f32
+    }
+
+    /// [`Self::sky_over_at`] over a ground of which a share `near` (0..1) lies close by, closed in from the plain
+    /// beyond (a stadium's pitch inside its stands). Without a viewer height the older blend into the horizon's haze
+    /// over GROUND_BLEND_DEG stands in for the air over a plain running on to the horizon, which a ground 100 m off
+    /// does not have, so that share keeps its own light (`keep` of it, as `sky_over`'s blend does). At `near` 0 it is
+    /// `sky_over_at`, bit for bit; with a viewer height the ground's own distance gives it its air already.
+    pub fn sky_over_near(&self, dir: Vec3f, ground: Vec3f, keep: f32, dist_m: f32, near: f32) -> Vec3f {
+        if !(near > 0.0) || self.below.is_some() {
+            return self.sky_over_at(dir, ground, keep, dist_m);
+        }
+        let horizontal = (dir.x * dir.x + dir.z * dir.z).sqrt();
+        let elevation = dir.y.atan2(horizontal);
+        if elevation >= 0.0 {
+            return self.sky_over(dir, ground, keep);
+        }
+        let phi = self.relative_azimuth(dir);
+        let haze = self.lut.at(phi, 0.0, self.sun_sin, self.sun_cos);
+        let t = smoothstep(0.0, GROUND_BLEND_DEG.to_radians(), -elevation);
+        haze.mix(ground, (t + (1.0 - t) * near.min(1.0)) * keep)
+    }
+
     /// How far below level the horizon the sky is drawn down to lies, radians: the ray that grazes the planet's ground
     /// from the viewer's height (0.45 deg from 200 m, 1.4 deg from 2000 m). The disc is cut there and the key goes
     /// there; the night's stars, moon and glow end there. 0 without a viewer height set, whose ground meets the sky at
@@ -572,6 +725,22 @@ impl Atmosphere {
             return Vec3f::default();
         }
         self.disc.at(d)
+    }
+
+    /// [`Self::sun_disc`] with its edge box-filtered over `w` more radians (a lookup's texel, `SunDiscLook::profile`):
+    /// a star's sharp-edged disc wider than the bake refines (plan hdri-space), whose limb would otherwise step from
+    /// texel to texel.
+    pub fn sun_disc_over(&self, dir: Vec3f, w: f32) -> Vec3f {
+        let cut = if self.horizon < 0.0 { self.horizon.sin() * dir.length() } else { 0.0 };
+        if !self.disc_visible || dir.y < cut {
+            return Vec3f::default();
+        }
+        let d = dir.normalize();
+        if !((d - self.disc.dir).length() < self.disc_chord + w) {
+            return Vec3f::default();
+        }
+        let theta = self.disc.theta(d);
+        self.disc.row(d.y.clamp(-1.0, 1.0).asin()) * self.disc.profile(theta, w)
     }
 
     /// The disc's centre as seen: the sun's direction lifted by the air's refraction ([`refraction`]), 34' on the
@@ -638,7 +807,7 @@ impl Atmosphere {
     /// viewer's own height), lifted as the sky is ([`Self::lifted`]).
     pub fn sun_irradiance_at(&self, height_m: f32) -> Vec3f {
         let seen = apparent_elevation(self.sun_dir.y.clamp(-1.0, 1.0).asin()) as f64;
-        self.medium.rgb(&refracted_transmittance_from(&self.medium, seen, (height_m as f64).max(self.viewer_m))) * self.lift
+        self.medium.rgb(&refracted_transmittance_from(&self.medium, seen, (height_m as f64).max(self.viewer_m))) * self.lift * self.tint
     }
 
     /// Radiance at the centre of the disc (limb darkening makes it the peak).
@@ -675,6 +844,21 @@ impl Atmosphere {
     /// Mean radiance of the upper hemisphere (the disc excluded).
     pub fn ambient(&self) -> Vec3f {
         self.ambient
+    }
+
+    /// Mean radiance of the upper hemisphere (the disc excluded) seen from `height_m` over the ground (the viewer's own
+    /// height or more), lifted as the sky is ([`Self::lifted`]): the sky over a cloud layer, above the haze that sits
+    /// low, whose in-scattered sunlight whitens the sky seen from the ground (Haze 1.5, sun 27 degrees: B/R 1.57 at the
+    /// ground, 3.0 over 4 km, at about half the light). It builds the sky-view table from that height, as
+    /// [`Self::new`] does for a viewer height, so a caller takes it once per map.
+    pub fn ambient_at(&self, height_m: f32) -> Vec3f {
+        let r0 = PLANET_RADIUS + (height_m as f64).max(self.viewer_m);
+        let table = DepthTable::new(&self.medium);
+        let sun_sin = self.sun_dir.y.clamp(-1.0, 1.0) as f64;
+        let multi = MultiScatter::new(&self.medium, &table, sun_sin);
+        let lut = aerial::sky_lut(&self.medium, &table, sun_sin, &multi, r0);
+        let (ambient, _) = hemisphere_integrals(&|phi, el| lut.at(phi, el, self.sun_sin, self.sun_cos));
+        ambient * self.lift
     }
 
     /// The irradiance the sky (the disc excluded) puts on a level surface:
@@ -731,6 +915,138 @@ impl SunBands {
     }
 }
 
+/// The air's column at 550 nm as `Medium::new` lays it out from an `AtmosphereParams` (`air_column`), on a flat ground:
+/// what weighs the sunlit air's light along a look by where it comes from (`cloud_placed::PlacedVolume::shadowed_look`).
+/// A level look's light comes mostly from its first few kilometres (1 / extinction), a rising one's from higher too,
+/// and away from the sun from the air's blue more than the haze's glow.
+#[derive(Clone, Debug)]
+pub(crate) struct AirColumn {
+    /// [extinction at the ground per metre, scale height in metres] of the low haze (its depth over its column, the
+    /// column as its height) and of the air (Rayleigh).
+    parts: [[f32; 2]; 2],
+    /// The haze's phase times its albedo over the view-sun cosine from -1 to 1 in AIR_ROWS - 1 even steps.
+    haze_phase: Vec<f32>,
+    /// What each part sends toward the eye (per unit of its phase) from the eye out to each of AIR_COLUMNS distances,
+    /// AIR_COLUMNS to a row, over the look's rise (the sine of its elevation, its square root even in AIR_ROWS - 1 steps,
+    /// so finer near level). Row i's distances run out to `far[i]`, their square roots even, so finer near the eye.
+    upto: Vec<[f32; 2]>,
+    /// Each row's last distance, where both parts are spent.
+    far: Vec<f32>,
+}
+
+/// The rows of `AirColumn`'s tables.
+const AIR_ROWS: usize = 129;
+/// The distances `AirColumn`'s table holds along each look, and the even steps each stretch between two is summed over.
+const AIR_COLUMNS: usize = 129;
+const AIR_COLUMN_STEPS: usize = 4;
+
+impl AirColumn {
+    /// The light each part sends toward a look at view-sun cosine `nu` per unit of its extinction: [the haze's, the
+    /// air's].
+    fn phases(&self, nu: f32) -> [f32; 2] {
+        let f = (nu.clamp(-1.0, 1.0) + 1.0) * 0.5 * (AIR_ROWS - 1) as f32;
+        let i = (f as usize).min(AIR_ROWS - 2);
+        let t = f - i as f32;
+        let haze = self.haze_phase[i] + (self.haze_phase[i + 1] - self.haze_phase[i]) * t;
+        [haze, rayleigh_phase(nu as f64) as f32]
+    }
+
+    /// The sunlit light a look rising `mu` (> 0) at view-sun cosine `nu` gets from its stretch [s0, s1] (metres), each
+    /// point's share `lit(s)` of it counted, summed from s0 out to each of `out`'s points (out.len() - 1 even steps, each
+    /// its ends' mean; out[0] is 0): each part's scattering at the point's height, through the air in front.
+    pub(crate) fn sent_steps(&self, mu: f32, nu: f32, s0: f32, s1: f32, lit: &dyn Fn(f32) -> f32, out: &mut [f32]) {
+        self.sent_by(self.phases(nu), mu, s0, s1, lit, out)
+    }
+
+    /// `sent_steps` with the parts' phases `ph`.
+    fn sent_by(&self, ph: [f32; 2], mu: f32, s0: f32, s1: f32, lit: &dyn Fn(f32) -> f32, out: &mut [f32]) {
+        let Some((first, rest)) = out.split_first_mut() else {
+            return;
+        };
+        *first = 0.0;
+        let ds = (s1 - s0) / rest.len().max(1) as f32;
+        // each part's density at the point falls by a fixed ratio a step (a straight look rises evenly), its depth
+        // from the eye beta h / mu (1 - that density): one exponential a step
+        let at = |k: usize, s: f32| (-s * mu / self.parts[k][1]).exp();
+        let step = [at(0, ds), at(1, ds)];
+        let mut fall = [at(0, s0), at(1, s0)];
+        let point = |fall: &[f32; 2], s: f32, lit: f32| {
+            if !(lit > 0.0) {
+                return 0.0;
+            }
+            let mut scatter = 0.0;
+            let mut depth = 0.0;
+            for k in 0..2 {
+                let [beta, h] = self.parts[k];
+                scatter += ph[k] * beta * fall[k];
+                // (a level look: beta s)
+                depth += if s * mu < 1.0e-4 * h { beta * s } else { beta * h / mu * (1.0 - fall[k]) };
+            }
+            scatter * (-depth).exp() * lit
+        };
+        let (mut sum, mut f0) = (0.0f32, point(&fall, s0, lit(s0)));
+        for (i, o) in rest.iter_mut().enumerate() {
+            let s = s0 + ds * (i + 1) as f32;
+            fall = [fall[0] * step[0], fall[1] * step[1]];
+            let f1 = point(&fall, s, lit(s));
+            sum += 0.5 * (f0 + f1) * ds;
+            f0 = f1;
+            *o = sum;
+        }
+    }
+
+    /// All the light a look rising `mu` (> 0) at view-sun cosine `nu` gets from the sunlit air from the eye out to `s`
+    /// metres (INFINITY: out to where it is spent), from the table.
+    pub(crate) fn sent_upto(&self, mu: f32, nu: f32, s: f32) -> f32 {
+        let f = mu.clamp(0.0, 1.0).sqrt() * (AIR_ROWS - 1) as f32;
+        let i = (f as usize).min(AIR_ROWS - 2);
+        let t = f - i as f32;
+        let ph = self.phases(nu);
+        let row = |i: usize| {
+            let g = (s.max(0.0) / self.far[i]).sqrt().min(1.0) * (AIR_COLUMNS - 1) as f32;
+            let j = (g as usize).min(AIR_COLUMNS - 2);
+            let at = |j: usize| {
+                let r = &self.upto[i * AIR_COLUMNS + j];
+                ph[0] * r[0] + ph[1] * r[1]
+            };
+            at(j) + (at(j + 1) - at(j)) * (g - j as f32)
+        };
+        row(i) + (row(i + 1) - row(i)) * t
+    }
+}
+
+/// The air's column of `p` (`AirColumn`).
+pub(crate) fn air_column(p: &AtmosphereParams) -> AirColumn {
+    let column = p.haze_top_m.map_or(MIE_SCALE_HEIGHT, |top| top.max(0.0) as f64 + FREE_HAZE_SHARE * FREE_HAZE_SCALE_HEIGHT);
+    let haze = p.haze.max(0.0) as f64 * AEROSOL_DEPTH / column;
+    // (Rayleigh at 550 nm, `Medium::new`'s)
+    let air = p.air.max(0.0) as f64 * 1.24062e-6 / 0.55f64.powi(4);
+    let aerosol = Aerosol::of(p);
+    let albedo = aerosol.albedo.iter().sum::<f64>() / BANDS as f64;
+    let haze_phase = (0..AIR_ROWS).map(|i| (albedo * aerosol.phase(-1.0 + 2.0 * i as f64 / (AIR_ROWS - 1) as f64)) as f32).collect();
+    let parts = [[haze as f32, column as f32], [air as f32, RAYLEIGH_SCALE_HEIGHT as f32]];
+    let mut c = AirColumn { parts, haze_phase, upto: Vec::with_capacity(AIR_ROWS * AIR_COLUMNS), far: Vec::with_capacity(AIR_ROWS) };
+    // each part alone (its phase 1, the other's 0, through both), out to eight of the air's scale heights up or, a level
+    // look, 400 km (the flat ground's level look never rises; the air's light is spent long before)
+    let mut stretch = [0.0f32; AIR_COLUMN_STEPS + 1];
+    for i in 0..AIR_ROWS {
+        let mu = ((i as f32 / (AIR_ROWS - 1) as f32).powi(2)).max(1.0e-3);
+        let far = (8.0 * RAYLEIGH_SCALE_HEIGHT as f32 / mu).min(400_000.0);
+        let at = |j: usize| far * (j as f32 / (AIR_COLUMNS - 1) as f32).powi(2);
+        let mut sum = [0.0f32; 2];
+        c.upto.push(sum);
+        for j in 1..AIR_COLUMNS {
+            for k in 0..2 {
+                c.sent_by(if k == 0 { [1.0, 0.0] } else { [0.0, 1.0] }, mu, at(j - 1), at(j), &|_| 1.0, &mut stretch);
+                sum[k] += stretch[AIR_COLUMN_STEPS];
+            }
+            c.upto.push(sum);
+        }
+        c.far.push(far);
+    }
+    c
+}
+
 /// Sun direction (map frame) for the sun parameters: the NOAA position in
 /// time mode through `crate::sky::noaa_solar_position`, the manual angles
 /// otherwise. NOAA's azimuth is clockwise from north, `dir_from_az_el`'s
@@ -747,6 +1063,43 @@ pub fn sun_direction(sun: &SunParams) -> Vec3f {
             dir_from_az_el(azimuth, elevation)
         }
         SunMode::Manual => dir_from_az_el(sun.azimuth_deg, sun.elevation_deg),
+    }
+}
+
+/// The air's extinction at 550 nm along a look, as this atmosphere's own profiles hold it (`Medium::new`,
+/// `Medium::densities_over`): the low haze (its optical depth AEROSOL_DEPTH x Haze over its column, falling with
+/// MIE_SCALE_HEIGHT, or even up to Haze top and the free troposphere's thin share over it) and the air (Rayleigh x Air,
+/// falling with RAYLEIGH_SCALE_HEIGHT). The cloud stack hazes a Cumulus' far heaps by it (`CloudStack::air_visibility`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Air550 {
+    /// The haze's extinction per metre at the ground.
+    haze: f32,
+    /// The boundary layer's top, metres; None: the exponential profile.
+    haze_top: Option<f32>,
+    /// The air's extinction per metre at the ground.
+    rayleigh: f32,
+}
+
+impl Air550 {
+    pub(crate) fn new(p: &AtmosphereParams) -> Air550 {
+        let haze_top = p.haze_top_m;
+        let column = haze_top.map_or(MIE_SCALE_HEIGHT as f32, |top| top + (FREE_HAZE_SHARE * FREE_HAZE_SCALE_HEIGHT) as f32);
+        Air550 {
+            haze: p.haze.max(0.0) * AEROSOL_DEPTH as f32 / column,
+            haze_top,
+            rayleigh: p.air.max(0.0) * (RAYLEIGH_AT_1_UM / 0.55f64.powi(4)) as f32,
+        }
+    }
+
+    /// The extinction per metre `h` metres over the ground.
+    pub(crate) fn at(&self, h: f32) -> f32 {
+        let h = h.max(0.0);
+        let haze = match self.haze_top {
+            Some(top) if h > top => FREE_HAZE_SHARE as f32 * (-(h - top) / FREE_HAZE_SCALE_HEIGHT as f32).exp(),
+            Some(_) => 1.0,
+            None => (-h / MIE_SCALE_HEIGHT as f32).exp(),
+        };
+        self.haze * haze + self.rayleigh * (-h / RAYLEIGH_SCALE_HEIGHT as f32).exp()
     }
 }
 
@@ -771,6 +1124,8 @@ struct Medium {
     /// The farthest any light the bands carry lies outside Rec.709 in blue, a mix of two bands (`blue_limit`):
     /// `compress_blue` draws it onto the gamut's edge and every light nearer than it inside.
     blue_limit: f32,
+    /// The multiple scattering's light times this (`AtmosphereParams::multiple_scattering`; 1 the calibrated air).
+    ms_gain: f64,
 }
 
 impl Medium {
@@ -778,7 +1133,7 @@ impl Medium {
     fn new(p: &AtmosphereParams) -> Medium {
         let (air, haze, ozone) = (p.air as f64, p.haze as f64, p.ozone as f64);
         let strat = p.stratosphere.unwrap_or(1.0) as f64;
-        let aerosol = Aerosol::named(p.aerosol.as_deref().unwrap_or("continental"));
+        let aerosol = Aerosol::of(p);
         let haze_top = p.haze_top_m.map(|top| top as f64);
         // The haze's column per unit of its density at the ground, so its optical depth is the Haze control's for any
         // profile: the exponential's scale height, or the layer plus the free troposphere over it.
@@ -808,7 +1163,7 @@ impl Medium {
         Medium {
             aerosol,
             // Rayleigh: 1.24062e-6 / lambda^4 per metre, lambda in um (Bruneton's air).
-            rayleigh: BAND_NM.map(|nm| air * 1.24062e-6 / (nm / 1000.0).powi(4)),
+            rayleigh: BAND_NM.map(|nm| air * RAYLEIGH_AT_1_UM / (nm / 1000.0).powi(4)),
             mie_scattering: std::array::from_fn(|k| mie_extinction[k] * aerosol.albedo[k]),
             mie_extinction,
             strat_scattering: strat_extinction.map(|e| e * AEROSOL_ALBEDO),
@@ -816,6 +1171,7 @@ impl Medium {
             ozone: cross.map(|c| c * OZONE_PEAK_DENSITY * ozone),
             ground,
             to_rgb,
+            ms_gain: p.multiple_scattering.unwrap_or(1.0) as f64,
             haze_top,
             blue_limit: blue_limit(&to_rgb),
         }
@@ -1418,14 +1774,16 @@ struct Aerosol {
     peak_share: f64,
     g_back: f64,
     back_share: f64,
+    /// The isotropic share its phase gains (`AtmosphereParams::haze_multiple_scattering` over 4 pi; 0 none).
+    iso: f64,
 }
 
 impl Aerosol {
     fn named(name: &str) -> Aerosol {
         let flat = |a: f64| [a; BANDS];
         match name {
-            "maritime" => Aerosol { angstrom: 0.5, albedo: flat(0.985), g_broad: 0.72, g_peak: 0.96, peak_share: 0.3, g_back: -0.4, back_share: 0.04 },
-            "urban" => Aerosol { angstrom: 1.6, albedo: flat(0.86), g_broad: 0.62, g_peak: 0.95, peak_share: 0.2, g_back: -0.3, back_share: 0.03 },
+            "maritime" => Aerosol { angstrom: 0.5, albedo: flat(0.985), g_broad: 0.72, g_peak: 0.96, peak_share: 0.3, g_back: -0.4, back_share: 0.04, iso: 0.0 },
+            "urban" => Aerosol { angstrom: 1.6, albedo: flat(0.86), g_broad: 0.62, g_peak: 0.95, peak_share: 0.2, g_back: -0.3, back_share: 0.03, iso: 0.0 },
             // (400..680 nm in 40 nm bands: the dust's iron oxides take the blue)
             "desert" => Aerosol {
                 angstrom: 0.3,
@@ -1435,6 +1793,7 @@ impl Aerosol {
                 peak_share: 0.3,
                 g_back: -0.4,
                 back_share: 0.05,
+                iso: 0.0,
             },
             // continental: the haze the sky was calibrated with, unchanged
             _ => Aerosol {
@@ -1445,18 +1804,31 @@ impl Aerosol {
                 peak_share: MIE_PEAK_SHARE,
                 g_back: 0.0,
                 back_share: 0.0,
+                iso: 0.0,
             },
         }
     }
 
-    /// The haze's phase at view-sun cosine `nu`: the broad lobe, the narrow peak and the backward lobe.
+    /// The low haze of `p`: its kind (`AtmosphereParams::aerosol`) with its multiple scattering's isotropic share
+    /// (`AtmosphereParams::haze_multiple_scattering`; None none, the kind as named, bit for bit).
+    fn of(p: &AtmosphereParams) -> Aerosol {
+        let kind = Aerosol::named(p.aerosol.as_deref().unwrap_or("continental"));
+        match p.haze_multiple_scattering {
+            Some(gain) if gain > 0.0 => Aerosol { iso: gain as f64 / (4.0 * std::f64::consts::PI), ..kind },
+            _ => kind,
+        }
+    }
+
+    /// The haze's phase at view-sun cosine `nu`: the broad lobe, the narrow peak, the backward lobe and the isotropic share.
     fn phase(&self, nu: f64) -> f64 {
         let front = (1.0 - self.peak_share - self.back_share) * cornette_shanks(nu, self.g_broad)
             + self.peak_share * cornette_shanks(nu, self.g_peak);
-        if self.back_share > 0.0 {
-            front + self.back_share * cornette_shanks(nu, self.g_back)
+        let lobes = if self.back_share > 0.0 { front + self.back_share * cornette_shanks(nu, self.g_back) } else { front };
+        // (its multiple scattering's isotropic share, the same from every side; none: the lobes, bit for bit)
+        if self.iso > 0.0 {
+            lobes + self.iso
         } else {
-            front
+            lobes
         }
     }
 }
@@ -1605,6 +1977,10 @@ impl MultiScatter {
                     std::array::from_fn(|k| l[k] / n / (1.0 - f[k]))
                 };
             }
+        }
+        // (times the air's own gain, 1 for the calibrated air: bit for bit)
+        if medium.ms_gain != 1.0 {
+            psi.iter_mut().flatten().for_each(|l| *l *= medium.ms_gain);
         }
         MultiScatter { psi: read_columns(&psi), mu0, mu1 }
     }
@@ -1877,11 +2253,11 @@ impl SkyLut {
         gamut_floor(read(&self.air) * rayleigh_phase(nu) as f32 + read(&self.haze) * haze_phase + read(&self.strat) * strat_phase + read(&self.multi))
     }
 
-    /// Every plane times `k` (`Atmosphere::lifted`): the sky `at` reads is k times as bright, the phases and the gamut
-    /// floor being linear in it.
-    fn scale(&mut self, k: f32) {
+    /// Every plane times `k` per channel (`Atmosphere::lifted`, `Atmosphere::with_star`): the sky `at` reads is k
+    /// times as bright, the phases and the gamut floor being linear in it.
+    fn scale(&mut self, k: Vec3f) {
         for plane in [&mut self.air, &mut self.haze, &mut self.strat, &mut self.multi] {
-            plane.iter_mut().for_each(|texel| *texel *= k);
+            plane.iter_mut().for_each(|texel| *texel = *texel * k);
         }
     }
 }
@@ -2073,7 +2449,8 @@ impl SunDiscLook {
 /// the bent path the disc is seen along, so there the scale dims the disc to the key. `horizon` is the elevation the
 /// disc is cut at (`Atmosphere::horizon_dip`, 0 or below) and `height` the viewer's height its light is seen from
 /// (None: the calibrated VIEWER_HEIGHT), so a sun under level seen from a height has rows lit through its own air.
-fn sun_disc_look(medium: &Medium, sun: Vec3f, radius: f32, softness: f32, irradiance: Vec3f, horizon: f32, height: Option<f64>) -> SunDiscLook {
+/// `limb`, when given, is the disc's limb darkening per channel in place of the Sun's (a star's, `Atmosphere::with_star`).
+fn sun_disc_look(medium: &Medium, sun: Vec3f, radius: f32, softness: f32, irradiance: Vec3f, horizon: f32, height: Option<f64>, limb: Option<&[Vec3f; DISC_LIMB_TERMS]>) -> SunDiscLook {
     let through = |e: f64| match height {
         Some(h) => refracted_transmittance_from(medium, e, h),
         None => refracted_transmittance(medium, e),
@@ -2089,7 +2466,11 @@ fn sun_disc_look(medium: &Medium, sun: Vec3f, radius: f32, softness: f32, irradi
     // in the light of the disc's centre.
     let centre = through(seen.max(bottom).min(top) as f64);
     let lit = centre.iter().any(|t| *t > 0.0);
+    let star = limb;
     let limb: [Vec3f; DISC_LIMB_TERMS] = std::array::from_fn(|i| {
+        if let Some(star) = star {
+            return star[i];
+        }
         let c: [f32; 3] = std::array::from_fn(|c| {
             let (mut sum, mut weight) = (0.0f64, 0.0f64);
             for k in 0..BANDS {

@@ -8,7 +8,7 @@
 //!   its foot than under its domed cap, bulging with PUFFS puffs, joined smoothly; a base, flat as a whole and ragged at
 //!   its edge; an anvil at the top, a plate thick at the tower and thinning downwind to a frayed edge that curls down,
 //!   flaring into the tower; an overshooting dome over the updraft; a rain shaft under the base, slanting downwind as it
-//!   falls, to the ground. Cover erodes all of it from its edges in, the thin anvil first, down to nothing
+//!   falls, to the ground; thin ragged scud hanging under the base inside its footprint. Cover erodes all of it from its edges in, the thin anvil first, down to nothing
 //!   (design §4.3).
 //! - **The density**: the envelope's distance pushed out (never in) by the cauliflower, big domes of many sizes carrying
 //!   small ones on their crowns (lumps in metres after lane b's, their tile scaled to the turret: the updraft's on the
@@ -31,7 +31,7 @@ use crate::cloud_volume::{blue_jitter, footprint_grid_key};
 use crate::cloud_volume_cumulus::CUMULUS_SIGMA;
 use crate::cloud_volume_gpu::{GpuMode, VolumeUpload};
 use crate::cloud_volume_light::{step, RayLight, VolumeMarch, POWDER_REACH_M};
-use crate::atmosphere::SunBands;
+use crate::atmosphere::{AirColumn, SunBands};
 use crate::rainbow::{Bow, Drops, BOW_PASS};
 use crate::noise::hash_u32;
 use crate::volumetric::{height_at, noise_for, shell_distance, Cancelled, NoiseVolume, Tile3, MIN_TRANSMITTANCE};
@@ -201,23 +201,30 @@ const BASE_RAG_M: f32 = 200.0;
 const BASE_RAG_TILE_M: f32 = 4000.0;
 const BASE_RAG2: f32 = 0.45;
 const BASE_RAG_TILE2_M: f32 = 1100.0;
-/// The rain: its cores are the detail tile at RAIN_TILE_M metres a tile (along, up, across: kilometre cores, nearly
-/// upright, so a ray across the shaft meets a few and the shaft shows streaks; at 500 m they averaged out into a box),
-/// streaked by the tile RAIN_STREAK times finer; its density a RAIN_SHARE of the cloud's at Rain shaft 1 (with straight
+/// The rain: its cores are the detail tile at RAIN_TILE_M metres a tile (along, up, across: kilometre cores, so a ray
+/// across the shaft meets a few and the shaft shows streaks; at 500 m they averaged out into a box), streaked by the tile
+/// RAIN_STREAK times finer across and twice upright (read 20 km upright, every streak was an even upright bar from the
+/// base to the ground), trailing downwind as they fall by RAIN_TRAIL metres a metre over the shaft's own slant (the
+/// least, and how much more by the shaft ends' read); its density a RAIN_SHARE of the cloud's at Rain shaft 1 (with straight
 /// sides and a hard foot that drew an opaque box), soft across its whole radius, which the cores make ragged by up to a
 /// quarter more, RAIN_GROUND of it at the ground, falling RAIN_SLANT metres downwind a metre down. Rain reaches the ground
 /// at the rate it leaves the base (a 1 mm drop loses a few per cent of itself a kilometre to evaporation): at 0.1 the
 /// shaft held a fifth of its rain 300 m up, and a rainbow in it faded out toward its feet, where the look runs longest
 /// through sunlit rain and photos show it brightest (the rainbow lane, round 3: the bow over Alexander's band beside it
-/// 0.8-1.0 within 8 degrees of the horizon at 0.1, 1.4-2.2 at 1).
-const RAIN_TILE_M: [f32; 3] = [2500.0, 20_000.0, 2500.0];
+/// 0.8-1.0 within 8 degrees of the horizon at 0.1, 1.4-2.2 at 1). The GPU's section writes RAIN_TILE_M, RAIN_TRAIL and
+/// RAIN_STREAK as numbers (cumulonimbus.rs, the rain): change them there too, or the drawn rain parts from the rain
+/// that lights the bow (`rain_column`).
+const RAIN_TILE_M: [f32; 3] = [2500.0, 4000.0, 2500.0];
+const RAIN_TRAIL: [f32; 2] = [0.1, 0.3];
 const RAIN_STREAK: f32 = 4.0;
 const RAIN_SHARE: f32 = 0.12;
 const RAIN_GROUND: f32 = 1.0;
 const RAIN_SLANT: f32 = 0.25;
 /// The rain is uneven and partly see-through (round 8; the owner: the shaft read as a wide brick of concrete, an even
 /// grey column from the base to the ground): it parts into separate shafts (the soft shape tile RAIN_SHAFT_M across,
-/// stretched four times upright, cut at RAIN_SHAFT_CUT over 0.2), some of them end above the ground (up to RAIN_END of
+/// stretched four times upright) of uneven width and strength (cut softly from RAIN_SHAFT_CUT - 0.1 to + 0.45, their
+/// strength 0.35 to 1 by the tile's own value: cut hard over 0.2, even shafts stood as a comb), some of them end above
+/// the ground (up to RAIN_END of
 /// the base's height, by a second read RAIN_END_TILE times coarser, faded in over RAIN_END_FADE_M), the cores make its
 /// sides ragged by up to 0.3 of its radius either way, and it holds RAIN_THIN of round 3's density.
 const RAIN_SHAFT_M: f32 = 1500.0;
@@ -233,16 +240,20 @@ const RAIN_END_FADE_M: f32 = 400.0;
 /// heavier rain than real downpours (heavy rain lets one see 1-3 km, about 0.001-0.003 a metre), so a look inside the bow
 /// met nothing but sunlit drops and the bow's inside stood 4.6 times Alexander's band, where photos of showers show
 /// 1.2-1.9 times (the background and the light scattered between drops fill the band). At RAIN_THIN 0.15 (about 0.0014 a
-/// metre) a near shower measures 1.1 and the curtain still reads grey.
+/// metre) a near shower measures 1.1 and the curtain still reads grey, with its curtains' gaps empty; the gaps keep
+/// RAIN_VEIL and the shafts are cut softly with their own strength, and After the shower's bow (its inside 33-40
+/// degrees from the antisolar point over 43-50) measures 1.82: still within the photos' range.
 const RAIN_THIN: f32 = 0.15;
-/// Right under the base the rain is denser, up to 1 + VIRGA times, fading over VIRGA_M down (the base's dark underside
-/// ended in a hard line over the paler shaft).
-const VIRGA: f32 = 2.0;
-const VIRGA_M: f32 = 500.0;
-/// The Darkness row darkens the lower tower on the GPU: its sun and open-side light fall by DARK_BASE x Darkness at the
-/// base, back to full by DARK_TO of its height (the cloud skill's base darkening: a storm's base is darker than its
-/// tower, front-lit too).
-const DARK_BASE: f32 = 1.4;
+/// Each shaft's top fades in under the ragged base over RAIN_TOP_M plus up to RAIN_TOP_SPREAD_M more by the ends' read,
+/// so it dissolves into the base (from the nominal base all at once, and three times denser right under it, every shaft
+/// stood under the base as a block with a flat top).
+const RAIN_TOP_M: f32 = 200.0;
+const RAIN_TOP_SPREAD_M: f32 = 900.0;
+/// The Darkness row darkens the lower tower on the GPU: its sun and open-side light fall to 1 / (1 + DARK_K x Darkness) at
+/// the base (0.3 at Darkness 0.5, 0.18 at 1), back to full by DARK_TO of its height (the cloud skill's base darkening: a
+/// storm's base is darker than its tower, front-lit too). It never reaches 0: 1 - 1.4 x Darkness went negative past
+/// Darkness 0.7 and drew black blobs on the sunlit base.
+const DARK_K: f32 = 4.67;
 const DARK_TO: f32 = 0.5;
 /// On the GPU a storm keeps STORM_DIFFUSION of the law's diffusion (front-lit, the law's diffusion filled the shade under
 /// every dome: a plaster wall), and toward the sun a backlit rim: the sun's light scattered forward through the first
@@ -254,6 +265,65 @@ const RIM: f32 = 0.6;
 const RIM_SHADOW: f32 = 0.004;
 const RIM_FROM: f32 = 0.2;
 const RIM_TO: f32 = 0.9;
+/// The ground under the storm lights its base (the bounce, in the sunlit ground's colour) only where the sun reaches that
+/// ground: in the storm's shadow it is lit by the sky beside the storm and sends GROUND_SHADE_SKY of the dome's light
+/// (the ambient's colour; a quarter of the bounce, a ground's albedo near 0.17, half the sky seen beside the storm and
+/// half of that, the rest of the sky's light under the storm being the lower body's glow, GLOW). Lit as if in the open,
+/// the whole base was a flat beige by day; keeping a quarter of the sunlit ground's light, a muddy brown.
+const GROUND_SHADE_SKY: f32 = 0.02;
+/// The underside band: over its lowest UNDER_BAND_M metres (0.7 to 1.3 of it by the shape tile BAND_TILE_M across: thin
+/// and thick places) the storm frays and thins as its sides do (round 8's fluffy outside), so its base is soft masses
+/// with thin gaps between them; faded in over CELL_BASE_M alone it was opaque within tens of metres, a flat slab with a
+/// cut-out edge from below. Soft masses hang under it (`Envelope::hang`), sized by BASE_LUMP_M and half the updraft's
+/// lump tile, HANG_MOST_M deep at most, growing in from HANG_IN_M to HANG_WHOLE_M inside the outline.
+const UNDER_BAND_M: f32 = 500.0;
+const BAND_TILE_M: f32 = 3000.0;
+const BASE_LUMP_M: f32 = 250.0;
+const HANG_MOST_M: f32 = 2.15 * BASE_LUMP_M;
+const HANG_IN_M: f32 = 500.0;
+const HANG_WHOLE_M: f32 = 3000.0;
+/// The lower body's glow: the sky's light fed into the storm's lower body through its sides, GLOW of the dome's light,
+/// half at GLOW_FADE_M inside the outline, growing in over GLOW_EDGE_M from it, through the underside band over the
+/// sample by the diffusion law (`Envelope::band_through`): thin places glow, thick hanging masses stay dark. Under a
+/// storm the dome and the open side are near black, and with one even ambient alone no light showed the base's form.
+/// GLOW_SUN of that share comes in the sun's light from the sun's side (the GPU only, in its record's sun channel, so it
+/// scales as the sun's light does). Under a sun lower than about 15 degrees none (a low sun reaches the base from the
+/// side). Its fall inside the outline is a length, not the sides' optical depth: it stands for the light the storm
+/// scatters inward many times over, which the march does not follow (by the side march's depth it is gone within a
+/// kilometre, and the base is one even dark slate again). On the GPU the Darkness row darkens it as it does the open
+/// side (the CPU march has no Darkness). The GPU writes the band's 1.3 UNDER_BAND_M lid, the 150 m footprint and the
+/// sun's 0.26 to 0.5 as numbers.
+const GLOW: f32 = 1.2;
+const GLOW_FADE_M: f32 = 12_000.0;
+const GLOW_EDGE_M: f32 = 1500.0;
+const GLOW_SUN: f32 = 0.08;
+const GLOW_FOOT_M: f32 = 150.0;
+/// Mammatus: round pouches MAMMA_DEPTH_M deep at Mammatus 1 over a MAMMA_TILE_M tile (the billow tile's balls, the
+/// largest a quarter of it across), under the anvil's dense outflow (from 0.05 to 0.45 of its reach, not under its thin
+/// ice) and under the base's outer ring (more of them downwind). Their skin is as soft as they are deep under the anvil
+/// and MAMMA_SKIN_M under the base (inside the underside band's fray they hung as thin pointed drips).
+const MAMMA_TILE_M: f32 = 3000.0;
+const MAMMA_DEPTH_M: f32 = 300.0;
+const MAMMA_SKIN_M: f32 = 120.0;
+/// The scud: thin ragged cloud, SCUD_DENSITY of the body's density (the soft tile in two octaves, 0.6 of it 3 SCUD_TILE_M
+/// across and 2 upright, 0.4 SCUD_TILE_M across and 0.77 of that upright, cut at 0.35 to 0.75: one octave squashed to a
+/// third upright made flat lenses, rows of small lit scallops under the base seen from beside the storm), over SCUD_DEPTH_M under the ragged base (at most SCUD_BASE_SHARE of the base's
+/// height, so a low storm's scud stays off the ground), inside the footprint and fraying over its outer SCUD_FRAY_M,
+/// where up to SCUD_FRAY_CUT comes off the tile. With nothing under the base a grazing ray met the opaque underside within a texel: the base's edge stood against the
+/// bright horizon as a hard cut-out.
+const SCUD_DENSITY: f32 = 0.03;
+const SCUD_DEPTH_M: f32 = 600.0;
+const SCUD_BASE_SHARE: f32 = 0.4;
+const SCUD_TILE_M: f32 = 900.0;
+const SCUD_FRAY_M: f32 = 1500.0;
+const SCUD_FRAY_CUT: f32 = 0.4;
+/// The rain's curtains streak a veil: its density keeps RAIN_VEIL in their gaps (cut to curtains and gaps, a grazing
+/// ray across ten kilometres of shaft saw the bright horizon through the gaps as hard upright bars, a bead curtain).
+const RAIN_VEIL: f32 = 0.45;
+/// The GPU lights the base by the open horizon through the storm beside each sample (a march out from its middle,
+/// SIDE_DIP down, a sine): one flat share lit every lump of the base alike, a slab at sunset. The CPU fallback keeps the
+/// shared law.
+const SIDE_DIP: f32 = 0.15;
 /// Under the ragged base's lowest point the rain stands in the storm's shadow: the GPU lights it by the sky beside it at
 /// RAIN_OPEN of the open side's share, faded in over 300 m (lit as an open face, the shaft took the horizon's colour;
 /// from the nominal base down, the ragged base's own cloud went dark with a hard edge). The CPU fallback keeps the
@@ -265,6 +335,9 @@ const LINE_FROM: f32 = 1.25;
 const LINE_STEP: f32 = 0.55;
 const LINE_RADIUS: f32 = 0.6;
 const LINE_SHRINK: f32 = 0.08;
+/// A line that would stand on the viewer shortens to this share of its reach at most: its towers then stand 0.5 to 0.94
+/// of the tower's radius from the updraft, among its flank masses, and the storm reads as one body with no line.
+const LINE_SHORTEST: f32 = 0.4;
 /// The turrets join over this share of the tower's radius, the updraft's mass and the flanking line over LINE_JOIN of
 /// it (at the turrets' join the line stood apart); the tower and the anvil over ANVIL_JOIN of it (the tower's
 /// top flares into the anvil's underside; over 0.3 of it the anvil sat on the tower as a cap); the overshoot over
@@ -312,6 +385,45 @@ const RAIN_SHADOW_TAU: f32 = 40.0;
 /// The storm's shadow on its rain is tabled for the rain's sunlight in cells this wide (`ShadeGrid`): a quarter of the
 /// shadow's soft edge, so the table's bilinear reads hold it within a few per cent of the light.
 const SHADE_CELL_M: f32 = 0.25 * RAIN_SHADE_EDGE_M;
+/// The air in the storm's shadow along a look (`PlacedVolume::shadowed_look`) is summed over this many even stretches
+/// of the look's way through the shadow's table, each its two ends' mean.
+const SHADOWED_AIR_STEPS: usize = 32;
+/// Under a sun lower than this (its height's sine; about 1.7 degrees) the air under the base is not relit: the sun's ray
+/// from a look's point meets the base plane some fifty kilometres or more off, past the shadow's table.
+const SHADOWED_AIR_SUN_LEAST: f32 = 0.03;
+
+/// One look's way through a placed storm's shadow under its base (`PlacedVolume::shadowed_look`): the sunlit air's
+/// light its shadowed stretch [s0, s1] sends, summed from s0 out to each of SHADOWED_AIR_STEPS + 1 even points, so the
+/// sky behind the clouds and every record along the look read their shares at their own depths from one sum (`share`),
+/// where a sum a record cost two 32-step integrals each.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShadowedLook {
+    mu: f32,
+    nu: f32,
+    s: [f32; 2],
+    sent: [f32; SHADOWED_AIR_STEPS + 1],
+}
+
+impl ShadowedLook {
+    /// A look no shadow lies along.
+    pub(crate) const NONE: ShadowedLook = ShadowedLook { mu: 0.0, nu: 0.0, s: [0.0; 2], sent: [0.0; SHADOWED_AIR_STEPS + 1] };
+
+    /// The share of the sunlit air's light along the look out to `upto` metres (INFINITY: the whole look) that comes
+    /// from its stretch in the storm's shadow under the base, the whole look's light from `air`'s table.
+    pub(crate) fn share(&self, upto: f32, air: &AirColumn) -> f32 {
+        let [s0, s1] = self.s;
+        if !(self.sent[SHADOWED_AIR_STEPS] > 0.0) || !(upto > s0) {
+            return 0.0;
+        }
+        let f = ((upto.min(s1) - s0) / (s1 - s0)).clamp(0.0, 1.0) * SHADOWED_AIR_STEPS as f32;
+        let i = (f as usize).min(SHADOWED_AIR_STEPS - 1);
+        let shadowed = self.sent[i] + (self.sent[i + 1] - self.sent[i]) * (f - i as f32);
+        if !(shadowed > 0.0) {
+            return 0.0;
+        }
+        (shadowed / air.sent_upto(self.mu, self.nu, upto).max(1.0e-12)).min(1.0)
+    }
+}
 /// The CPU march: its sun march's steps and growth, its up march's steps from UP_FIRST_M doubling, the longest step in
 /// thin cloud (rain), and its steps a mean free path of the body it is in long times this.
 const CPU_SUN_STEPS: usize = 6;
@@ -411,8 +523,10 @@ struct Envelope {
     anvil_join: f32,
     /// How bald its top is (1 with no anvil: calvus).
     smooth_top: f32,
-    /// How much darker its base is (DARK_BASE x Darkness).
+    /// How much darker its base is (DARK_K x Darkness).
     dark: f32,
+    /// Mammatus, 0..1.
+    mammatus: f32,
     /// The overshooting dome: radius and height (0: none).
     over: [f32; 2],
     /// The rain shaft: radius, strength (0: none), slant, its foot downwind of the middle.
@@ -434,7 +548,8 @@ struct Envelope {
 /// envelope's (safe), not the cauliflower's (which overstates the way to the next lump), and in cloud the density deep
 /// in the body it is in (the tower's 1, the anvil's ice, the rain's: the march's step rule); and the rain's density where
 /// the rain is the body drawn (under the ragged base, at least as dense as the cloud there; else 0): the sun lights it
-/// by the drops' phase (`PlacedVolume::rain_light`), not by the light law's lobes.
+/// by the drops' phase (`PlacedVolume::rain_light`), not by the light law's lobes; whether the body drawn is the scud
+/// under the base, which the sun does not light (it hangs in the storm's shadow).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Read {
     pub(crate) density: f32,
@@ -443,6 +558,7 @@ pub(crate) struct Read {
     pub(crate) safe: bool,
     pub(crate) full: f32,
     pub(crate) rain: f32,
+    pub(crate) scud: bool,
 }
 
 /// The noise tiles the density reads.
@@ -474,10 +590,45 @@ impl Envelope {
             let rho = radius * (0.5 + 0.12 * unit(20 + k as u32));
             turrets[k] = [rho * angle.cos(), rho * angle.sin(), radius * (0.5 + 0.1 * unit(30 + k as u32)), base + depth * (0.4 + 0.3 * unit(40 + k as u32))];
         }
-        // The flanking line upwind: three towers stepping down away from it.
-        for j in 0..TURRETS - MAIN_TURRETS {
+        // The flanking line upwind: three towers stepping down away from it. Where the viewer stands upwind of the storm
+        // the line runs toward it, and a big storm's line (some 2.8 tower radii long) reached the viewer: its last tower a
+        // few km off and a radius aside, a dark mass far to one side of where the storm was asked. The line's steps
+        // shorten together to the longest reach (of its full one) at which every tower stands a tower's radius clear of
+        // the viewer beyond its own, solved per tower so the line moves smoothly as the storm or the viewer moves; never
+        // under LINE_SHORTEST (a viewer that near stands at the storm itself).
+        let centre = vec2f(d * a.sin(), -d * a.cos());
+        let across = vec2f(-wind.y, wind.x);
+        let line = |j: usize, reach: f32| {
             let (k, jf) = (MAIN_TURRETS + j, j as f32);
-            turrets[k] = [-radius * (LINE_FROM + LINE_STEP * jf), radius * 0.4 * (unit(50 + k as u32) - 0.5), radius * (LINE_RADIUS - LINE_SHRINK * jf), base + depth * (0.5 - 0.1 * jf) * (0.9 + 0.2 * unit(60 + k as u32))];
+            [-radius * (LINE_FROM + LINE_STEP * jf) * reach, radius * 0.4 * (unit(50 + k as u32) - 0.5), radius * (LINE_RADIUS - LINE_SHRINK * jf), base + depth * (0.5 - 0.1 * jf) * (0.9 + 0.2 * unit(60 + k as u32))]
+        };
+        // tower j's foot at a reach r stands at u - wind s r (u: the centre and its offset across, s: its full step
+        // upwind), within `need` of the viewer between the two roots of |u - wind s r| = need; a reach inside them moves
+        // to the nearer root (the line shortened until the tower clears), which may bring another tower onto the viewer
+        let mut reach = 1.0f32;
+        loop {
+            let mut moved = false;
+            for j in 0..TURRETS - MAIN_TURRETS {
+                let t = line(j, 1.0);
+                let u = centre + across * t[1];
+                let (s, need) = (-t[0], t[2] + radius);
+                let b = u.x * wind.x + u.y * wind.y;
+                let disc = b * b - (u.x * u.x + u.y * u.y - need * need);
+                if disc > 0.0 {
+                    let (near, far) = ((b - disc.sqrt()) / s, (b + disc.sqrt()) / s);
+                    if reach > near && reach < far {
+                        reach = near;
+                        moved = true;
+                    }
+                }
+            }
+            if !moved || !(reach > LINE_SHORTEST) {
+                break;
+            }
+        }
+        let reach = reach.max(LINE_SHORTEST);
+        for j in 0..TURRETS - MAIN_TURRETS {
+            turrets[MAIN_TURRETS + j] = line(j, reach);
         }
         // Each turret's puffs, turned their own ways.
         let mut puffs = [[0.0f32; 4]; PUFFS];
@@ -528,7 +679,7 @@ impl Envelope {
             shapes.puff_join[j] = PUFF_JOIN * s[3];
         }
         Envelope {
-            centre: vec2f(d * a.sin(), -d * a.cos()),
+            centre,
             wind,
             base,
             top,
@@ -541,7 +692,8 @@ impl Envelope {
             anvil_near: ANVIL_NEAR * radius,
             anvil_join: ANVIL_JOIN * radius * anvil_on,
             smooth_top: 1.0 - smoothstep(ANVIL_LEAST, SMOOTH_TO, b.anvil),
-            dark: DARK_BASE * b.darkness,
+            dark: DARK_K * b.darkness,
+            mammatus: b.mammatus,
             over: [OVERSHOOT_WIDE * turrets[0][2], OVERSHOOT_M * b.overshoot * scale],
             rain: [0.75 * radius * (0.6 + 0.4 * b.rain_shaft), b.rain_shaft, RAIN_SLANT, 0.15 * radius],
             sigma: CUMULUS_SIGMA * SIGMA_SHARE * b.density * (0.75 + 0.5 * b.darkness),
@@ -559,7 +711,7 @@ impl Envelope {
 
     /// How far the noise can push the surface out, metres (and the cells' fluffy band past it).
     fn reach(&self) -> f32 {
-        self.lump_most + CELL_OUT_M + FIBRE_M * (1.0 + FIBRE_FRAY) + (UNDER_SAG + ANVIL_TOP_WAVE) * self.anvil[2] + 0.25 * self.anvil_join + STRIATION_M
+        self.lump_most + CELL_OUT_M + FIBRE_M * (1.0 + FIBRE_FRAY) + (UNDER_SAG + ANVIL_TOP_WAVE) * self.anvil[2] + 0.25 * self.anvil_join + STRIATION_M + MAMMA_DEPTH_M * self.mammatus
     }
 
     /// The two upright cylinders that hold it (x, z, radius): the tower with its rain, from the ground to the ceiling;
@@ -711,7 +863,7 @@ impl Envelope {
             near = near.min((rr - 1.25 * self.rain[0]).max(y - base - BASE_RAG_M * (1.0 + BASE_RAG2)));
         }
         if near > 0.0 {
-            return Read { density: 0.0, h01, free_m: near, safe: true, full: 0.0, rain: 0.0 };
+            return Read { density: 0.0, h01, free_m: near, safe: true, ..Read::default() };
         }
         let wa = ((dt - da) / 600.0 + 0.5).clamp(0.0, 1.0);
         // The anvil is the tower's outflow near it (dense, crisp and lumpy as the tower) and ice downwind.
@@ -753,11 +905,20 @@ impl Envelope {
             fibre = f1 + (f2 - f1) * FIBRE_FINE;
             surf -= FIBRE_M * (1.0 + FIBRE_FRAY * fray) * (2.0 * fibre - 1.0) * ice;
         }
-        // The anvil's underside sags in slow lobes from the tower on (read only under the plate's middle).
+        // The anvil's underside sags in slow lobes from the tower on (read only under the plate's middle); mammatus hang
+        // under its dense outflow.
         let low = wa * smoothstep(anvil_top - 0.35 * anvil_th, anvil_top - 0.75 * anvil_th, y);
+        let mut pouch = 0.0;
         if low > 0.001 {
             let pu = self.place[0];
             let vu = v * self.anvil_near / (self.anvil_near + (self.anvil[1] - self.anvil_near) * downwind).max(1.0);
+            if self.mammatus > 0.0 {
+                let reach = smoothstep(0.02, 0.08, downwind) * (1.0 - smoothstep(0.35, 0.55, downwind));
+                if reach > 0.001 {
+                    pouch = self.under(tiles, ut, vu, footprint_m, MAMMA_TILE_M, MAMMA_DEPTH_M * self.mammatus, 0.23) * reach * low;
+                    surf -= pouch;
+                }
+            }
             let sag = tiles.noise.shape.sample(ut / UNDER_TILE_M[0] + pu.x, 0.29 + pu.y, vu / UNDER_TILE_M[1] + pu.z);
             surf -= UNDER_SAG * anvil_th * (2.0 * sag - 1.0).max(0.0) * low;
         }
@@ -769,7 +930,29 @@ impl Envelope {
             let wave = tiles.noise.shape.sample(ut / ANVIL_TOP_TILE_M[0] + pu.y, 0.71 + pu.z, vt / ANVIL_TOP_TILE_M[1] + pu.x);
             surf -= ANVIL_TOP_WAVE * anvil_th * (2.0 * wave - 1.0) * high;
         }
-        let base_y = self.base_at(tiles, u, y, v);
+        let mut base_y = self.base_at(tiles, u, y, v);
+        // soft masses hang under it, read where the view or the light's near steps resolve them, over the rag's whole reach
+        // (as high as the underside band reaches: read lower, the band jumped by their depth across a flat plane), growing
+        // in from the outline (HANG_IN_M to HANG_WHOLE_M); `hang` is the deepest they and the pouches can hang here (for
+        // the free distance under the base)
+        let base_rag = base_y;
+        let mut hang = 0.0;
+        if lod >= Lod::Near && y < base + 4.0 * BASE_RAG_M {
+            hang = HANG_MOST_M;
+            base_y -= self.hang(tiles, u, v, footprint_m) * smoothstep(HANG_IN_M, HANG_WHOLE_M, -dt);
+        }
+        // mammatus under the base's outer ring, more of them downwind, dense with their own skin
+        let mut mpush = 0.0;
+        if self.mammatus > 0.0 && lod >= Lod::Near && y < base + 4.0 * BASE_RAG_M {
+            let ring = smoothstep(-5000.0, -1500.0, dt) * (1.0 - smoothstep(-200.0, 300.0, dt)) * (0.4 + 0.6 * smoothstep(-2000.0, 2000.0, u));
+            if ring > 0.001 && footprint_m < 0.06 * MAMMA_TILE_M {
+                mpush = self.under(tiles, u, v, footprint_m, MAMMA_TILE_M, MAMMA_DEPTH_M * self.mammatus, 0.61) * ring;
+                hang += MAMMA_DEPTH_M * self.mammatus * ring;
+            }
+        }
+        // the underside band frays and thins as the sides do
+        let band = smoothstep(0.0, self.band_m(tiles, u, v), y - base_y).max(smoothstep(0.0, MAMMA_SKIN_M, y - base_y + mpush) * smoothstep(0.0, 0.5 * MAMMA_SKIN_M, mpush));
+        base_y -= mpush;
         let surface = surf.max((base_y - y) * BASE_SOFT);
         // The tower as cumulus cells over the domed surface (the GPU's den_t), a soft skin on the anvil. The light
         // marches' far reads see the profile squared alone, smooth across the band (one read a long step of the cells'
@@ -777,9 +960,9 @@ impl Envelope {
         // 2026-11-11).
         let pc = self.place[1];
         let cs = CELL_SOFT_TILE * self.lump_tile;
-        let prof = smoothstep(CELL_OUT_M, -CELL_IN_M, surf);
+        let prof = smoothstep(CELL_OUT_M, -CELL_IN_M, surf).min(band);
         let tower = if lod == Lod::Soft {
-            prof * prof * smoothstep(0.0, CELL_BASE_M, y - base_y)
+            prof * prof
         } else {
             let wb = tiles.billow.sample(u / self.lump_tile + pc.z, y / self.lump_tile + pc.x, v / self.lump_tile + pc.y);
             let ws = tiles.noise.shape.sample(u / cs + pc.y + 0.31, y / cs + pc.z + 0.17, v / cs + pc.x + 0.53);
@@ -796,10 +979,10 @@ impl Envelope {
             }
             cells *= (CELL_THIN + (1.0 - CELL_THIN) * prof * prof) * smoothstep(CELL_OUT_M, 0.3 * CELL_OUT_M, surf);
             // (deeper than the cells the core is solid: their gaps showed a grey haze inside the tower)
-            let core = smoothstep(-CELL_IN_M, -2.0 * CELL_IN_M, surf);
+            let core = smoothstep(-CELL_IN_M, -2.0 * CELL_IN_M, surf) * band * band;
             cells.max(core) * smoothstep(0.0, CELL_BASE_M, y - base_y)
         };
-        let anvil = (0.25 - surface / ANVIL_SKIN_M.max(1.5 * footprint_m)).clamp(0.0, 1.0);
+        let anvil = (0.25 - surface / (ANVIL_SKIN_M + pouch).max(1.5 * footprint_m)).clamp(0.0, 1.0);
         let mut density = tower + (anvil - tower) * ice;
         // The anvil's far end frays into the fibres' strands; its ice thins downwind and at its rims.
         let mut strands = 1.0;
@@ -813,7 +996,9 @@ impl Envelope {
         let body = ANVIL_DENSITY * (-ANVIL_DECAY * (downwind - ANVIL_DENSE).max(0.0)).exp() * (ANVIL_THIN + (1.0 - ANVIL_THIN) * smoothstep(0.0, 0.6 * self.anvil[2], -da));
         let mix = 1.0 + (body * strands - 1.0) * ice;
         density *= mix;
-        let mut full = if y < base_y { 0.0 } else { mix };
+        // (in the underside band the body is as thin as its fray there: the step rule's half mean free path is its own, at
+        // most twenty times the tower's)
+        let mut full = if y < base_y { 0.0 } else { mix * (band * band).max(0.05) };
         // The rain: soft streaks under the base, its sides ragged, down to the ground.
         let mut rain_drawn = 0.0;
         if self.rain[1] > 0.0 && y < base + 200.0 {
@@ -826,14 +1011,144 @@ impl Envelope {
             }
             density = density.max(drawn);
         }
-        if density > 0.0 {
-            return Read { density, h01, free_m: 0.0, safe: false, full: full.max(density), rain: rain_drawn };
+        // the scud: thin ragged cloud under the ragged base, inside the footprint, fraying at its edge; its step the
+        // underside band's (by its own thin density a step jumped deep into the band)
+        let scud_m = self.scud_depth();
+        let scud = y < base_y && y > base_y - scud_m && dt < 200.0;
+        let mut scud_drawn = false;
+        if scud && lod >= Lod::Near {
+            let big = tiles.noise.shape.sample(u / (3.0 * SCUD_TILE_M) + pc.z + 0.53, y / (2.0 * SCUD_TILE_M) + pc.x + 0.11, v / (3.0 * SCUD_TILE_M) + pc.y + 0.83);
+            let small = tiles.noise.shape.sample(u / SCUD_TILE_M + pc.y + 0.19, 1.3 * y / SCUD_TILE_M + pc.z + 0.67, v / SCUD_TILE_M + pc.x + 0.41);
+            let sc = 0.6 * big + 0.4 * small;
+            let thin = SCUD_DENSITY * (1.0 - smoothstep(0.0, scud_m, base_y - y)) * smoothstep(0.35, 0.75, sc - SCUD_FRAY_CUT * smoothstep(-SCUD_FRAY_M, 200.0, dt));
+            if thin > density {
+                density = thin;
+                full = full.max(0.05);
+                rain_drawn = 0.0;
+                scud_drawn = true;
+            }
         }
-        let mut free_m = 0.5 * (surf - 0.25 * skin_t).max(base_y - y).max(0.0);
+        if density > 0.0 {
+            return Read { density, h01, free_m: 0.0, safe: false, full: full.max(density), rain: rain_drawn, scud: scud_drawn };
+        }
+        // (within the lumps' and pouches' reach a move is at most half their skin: the height over the lumped base
+        // overstates the way into the rims beside the sample; in the scud half the rain's step, or of the texel; under it
+        // or beside it at most half the way to it, never under half the rain's step: a move by the height under the base
+        // landed inside the scud by a depth that changed from ray to ray)
+        let mut under = if scud { RAIN_STEP_M.max(footprint_m) } else { (base_y - y).min((base_y - scud_m - y).max(dt - 200.0).max(RAIN_STEP_M)) };
+        if hang > 0.0 {
+            under = under.min((base_rag - hang - y).max(MAMMA_SKIN_M));
+        }
+        let mut free_m = 0.5 * (surf - 0.25 * skin_t).max(under).max(0.0);
         if self.rain[1] > 0.0 && rr < 1.25 * self.rain[0] && y < base + BASE_RAG_M * (1.0 + BASE_RAG2) {
             free_m = free_m.min(RAIN_STEP_M);
         }
-        Read { density, h01, free_m, safe: false, full: 0.0, rain: 0.0 }
+        Read { density, h01, free_m, ..Read::default() }
+    }
+
+    /// Pouches hanging under a surface at (`u`, `v`) for a texel `footprint_m` wide (the GPU's cb_under): the billow
+    /// tile's balls read flat in tiles of `c` metres (the cauliflower's rounded domes, turned over), each pushing down `h`
+    /// in a round pouch's profile (not a shelf), fading where a texel no longer resolves the tile (no read where it has
+    /// faded out); `ph` places the read.
+    #[inline]
+    fn under(&self, tiles: &Tiles, u: f32, v: f32, footprint_m: f32, c: f32, h: f32, ph: f32) -> f32 {
+        if footprint_m >= 0.06 * c {
+            return 0.0;
+        }
+        let pl = self.place[0];
+        let b = tiles.billow.sample(u / c + pl.x + ph, 0.37 + ph, v / c + pl.z + 0.5 * ph);
+        // (a ball's value falls linearly from its middle: its share s over the cut is 1 - r / R, and a round pouch's depth
+        // is sqrt(1 - (r / R)^2); the square root of the cap alone hung pointed drips)
+        let s = ((b - 0.3) / 0.7).clamp(0.0, 1.0);
+        h * (s * (2.0 - s)).sqrt() * (1.0 - smoothstep(0.02 * c, 0.06 * c, footprint_m))
+    }
+
+    /// The masses hanging under the base at (`u`, `v`) for a texel `footprint_m` wide (the GPU's cb_hang): four sizes,
+    /// 3, 1, 0.4 and 0.17 of the lumps' tile (half the updraft's) across the wind and 1.6, 1.6, 1.3 and 1 times that along
+    /// it, 0.6, 1, 0.4 and 0.15 of BASE_LUMP_M deep, each where the shape tile's soft billows rise from 0.35 to 0.85 (no
+    /// ball, so no rim: the billow tile's round pouches, each with a steep foot, drew a fish-scale field with a bright
+    /// crescent on every pouch where the glow came through its thin foot), each smaller one riding on the larger ones, all
+    /// read through a warp 0.8 tile either way by a four-tile read, so the masses flow in long uneven streams and rolls
+    /// with the wind and curl. Each size fades as a texel nears a 33rd to a tenth of it, the two smaller a 50th to a 17th
+    /// (seen from beside the storm they stood as crumbs).
+    fn hang(&self, tiles: &Tiles, u: f32, v: f32, footprint_m: f32) -> f32 {
+        let cl = 0.5 * self.lump_tile;
+        let pl = self.place[0];
+        let shape = |x: f32, y: f32, z: f32| tiles.noise.shape.sample(x, y, z);
+        let part = |n: f32, h: f32, c: f32, f0: f32, f1: f32| h * smoothstep(0.35, 0.85, n) * (1.0 - smoothstep(f0 * c, f1 * c, footprint_m));
+        let wq = shape(u / (4.0 * cl) + pl.y + 0.31, 0.13, v / (4.0 * cl) + pl.x + 0.57);
+        let wr = shape(u / (4.0 * cl) + pl.z + 0.77, 0.41, v / (4.0 * cl) + pl.y + 0.09);
+        let v2 = v + 0.8 * cl * (2.0 * wq - 1.0);
+        let u2 = u + 0.8 * cl * (2.0 * wr - 1.0);
+        let (c0, c1, c2, c3) = (3.0 * cl, cl, 0.4 * cl, 0.17 * cl);
+        let (d0, d1, d2, d3) = (0.6 * BASE_LUMP_M, BASE_LUMP_M, 0.4 * BASE_LUMP_M, 0.15 * BASE_LUMP_M);
+        let h0 = part(shape(u2 / (1.6 * c0) + pl.z + 0.11, 0.53, v2 / c0 + pl.y + 0.23), d0, c0, 0.03, 0.1);
+        let h1 = if footprint_m < 0.1 * c1 { part(shape(u2 / (1.6 * c1) + pl.x + 0.37, 0.29, v2 / c1 + pl.z + 0.61), d1, c1, 0.03, 0.1) } else { 0.0 };
+        let s1 = (h0 / d0.max(1.0)).max(h1 / d1.max(1.0));
+        let h2 = if footprint_m < 0.06 * c2 { part(shape(u2 / (1.3 * c2) + pl.y + 0.71, 0.83, v2 / c2 + pl.x + 0.19), d2, c2, 0.02, 0.06) * smoothstep(0.05, 0.5, s1) } else { 0.0 };
+        let h3 = if footprint_m < 0.06 * c3 { part(shape(u2 / c3 + pl.z + 0.47, 0.07, v2 / c3 + pl.y + 0.89), d3, c3, 0.02, 0.06) * smoothstep(0.05, 0.5, s1.max(h2 / d2.max(1.0))) } else { 0.0 };
+        h0 + h1 + h2 + h3
+    }
+
+    /// The underside band's depth at (`u`, `v`): 0.7 to 1.3 of UNDER_BAND_M by the shape tile BAND_TILE_M across.
+    fn band_m(&self, tiles: &Tiles, u: f32, v: f32) -> f32 {
+        let pb = self.place[2];
+        UNDER_BAND_M * (0.7 + 0.6 * tiles.noise.shape.sample(u / BAND_TILE_M + pb.y + 0.23, 0.61, v / BAND_TILE_M + pb.x + 0.37))
+    }
+
+    /// The underside band's lid: the highest ragged base and the deepest band (m).
+    fn band_lid(&self) -> f32 {
+        self.base + BASE_RAG_M * (1.0 + BASE_RAG2) + 1.3 * UNDER_BAND_M
+    }
+
+    /// The optical depth of the storm's column at (u, v) of `p` (world) from its base to the band's lid, from the column
+    /// alone (the GPU's cb_band_up): the ragged base there, its hanging masses grown in by `inside`, the band's profile
+    /// squared over it in four steps, at the GPU's extinction (twice `sigma`, its xa.x); the whole column whatever p's
+    /// height (only the torn rag's read takes it).
+    fn band_depth(&self, tiles: &Tiles, p: Vec3f, footprint_m: f32, inside: f32) -> f32 {
+        let lid = self.band_lid();
+        if !(p.y < lid) {
+            return 0.0;
+        }
+        let (u, y, v) = self.local(p);
+        let pb = self.place[2];
+        let rag = tiles.noise.shape.sample(u / BASE_RAG_TILE_M + pb.x, pb.y, v / BASE_RAG_TILE_M + pb.z);
+        let torn = tiles.noise.shape.sample(u / BASE_RAG_TILE2_M + pb.z, y / BASE_RAG_TILE2_M + pb.x, v / BASE_RAG_TILE2_M + pb.y);
+        let base_y = self.base + BASE_RAG_M * ((2.0 * rag - 1.0) + BASE_RAG2 * (2.0 * torn - 1.0)) - self.hang(tiles, u, v, footprint_m) * inside;
+        let bm = self.band_m(tiles, u, v);
+        let st = (lid - base_y) / 4.0;
+        (0..4).map(|i| smoothstep(0.0, bm, (i as f32 + 0.5) * st).powi(2) * 2.0 * self.sigma * st).sum()
+    }
+
+    /// What of the light fed into the lower body passes the underside band at `p`: the diffusion law (T_d) through its
+    /// column, averaged over four columns GLOW_FOOT_M round (the GPU's cb_band_t); the masses' growth in from the outline
+    /// read once at `p` (it ramps over kilometres).
+    fn band_through(&self, tiles: &Tiles, p: Vec3f, footprint_m: f32) -> f32 {
+        let f = GLOW_FOOT_M;
+        let inside = smoothstep(HANG_IN_M, HANG_WHOLE_M, -self.envelope_distance(vec3f(p.x, self.base, p.z)));
+        [vec3f(f, 0.0, 0.0), vec3f(-f, 0.0, 0.0), vec3f(0.0, 0.0, f), vec3f(0.0, 0.0, -f)]
+            .iter()
+            .map(|&o| crate::cloud_light::diffuse_transmittance(self.band_depth(tiles, p + o, footprint_m, inside)))
+            .sum::<f32>()
+            * 0.25
+    }
+
+    /// The lower body's glow at `p` (world) under a sun along `l`, a share of the dome's light (the GPU march's `glow`):
+    /// GLOW falling to half GLOW_FADE_M inside the outline, through the band over `p`, growing in over GLOW_EDGE_M from the
+    /// outline, fading out over the band's top 1.3 UNDER_BAND_M under its lid, none under a sun lower than about 15
+    /// degrees (whole from 30); the band's column read only inside the outline.
+    fn glow(&self, tiles: &Tiles, p: Vec3f, footprint_m: f32, l: Vec3f) -> f32 {
+        let lid = self.band_lid();
+        let high = smoothstep(0.26, 0.5, l.y);
+        if !(p.y < lid) || !(high > 0.0) {
+            return 0.0;
+        }
+        let ed = (-self.envelope_distance(vec3f(p.x, lid, p.z))).max(0.0);
+        let edge = smoothstep(0.0, GLOW_EDGE_M, ed);
+        if !(edge > 0.0) {
+            return 0.0;
+        }
+        GLOW / (1.0 + ed / GLOW_FADE_M) * self.band_through(tiles, p, footprint_m) * high * edge * (1.0 - smoothstep(lid - 1.3 * UNDER_BAND_M, lid, p.y))
     }
 
     /// The ragged base's height over (u, v), in the storm's frame, for a point `y` high: flat as a whole and ragged at its
@@ -855,35 +1170,57 @@ impl Envelope {
     /// its sides ragged, down to the ground.
     #[inline]
     fn rain_at(&self, tiles: &Tiles, ur: f32, rr: f32, y: f32, v: f32, base_y: f32) -> (f32, f32) {
+        // (each tile is read only where the reads before it leave any rain: none at or over the ragged base, under a
+        // shaft's end, or in the gaps between the shafts; the GPU reads in the same order)
+        if !(y < base_y) {
+            return (0.0, 0.0);
+        }
         let o = self.place[4];
-        let cores = tiles.noise.detail.sample(ur / RAIN_TILE_M[0] + o.x, y / RAIN_TILE_M[1] + o.y, v / RAIN_TILE_M[2] + o.z);
-        let streaks = tiles.noise.detail.sample(RAIN_STREAK * ur / RAIN_TILE_M[0] + o.y, y / RAIN_TILE_M[1] + o.z, RAIN_STREAK * v / RAIN_TILE_M[2] + o.x);
-        let curtain = 0.6 * cores + 0.4 * streaks;
-        // separate shafts, some ending above the ground (the GPU's cb_an, cb_ao)
-        let sh = tiles.noise.shape.sample(ur / RAIN_SHAFT_M + o.y + 0.53, y / (4.0 * RAIN_SHAFT_M) + o.x, v / RAIN_SHAFT_M + o.z + 0.29);
-        let shafts = smoothstep(RAIN_SHAFT_CUT, RAIN_SHAFT_CUT + 0.2, sh);
+        // where each shaft ends and how far down its top fades in (the GPU's cb_ao, cb_af)
         let ce = RAIN_END_TILE * RAIN_SHAFT_M;
         let en = tiles.noise.shape.sample(ur / ce + o.z + 0.83, 0.47, v / ce + o.y + 0.11);
         let end_y = RAIN_END * self.base * smoothstep(RAIN_END_FROM, RAIN_END_FROM + 0.15, en);
         // (faded in under its end, so a shaft that reaches the ground is full there: fading in over the lowest 400 m, every
         // shaft thinned to nothing at the ground and the horizon shone through under the curtain as a white band)
         let ends = smoothstep(end_y - RAIN_END_FADE_M, end_y, y);
+        let fall = smoothstep(0.0, RAIN_TOP_M + RAIN_TOP_SPREAD_M * en, base_y - y) * (RAIN_GROUND + (1.0 - RAIN_GROUND) * smoothstep(0.0, self.base, y));
+        if !(ends * fall > 0.0) {
+            return (0.0, 0.0);
+        }
+        // separate shafts of uneven strength, some ending above the ground (the GPU's cb_an)
+        let sh = tiles.noise.shape.sample(ur / RAIN_SHAFT_M + o.y + 0.53, y / (4.0 * RAIN_SHAFT_M) + o.x, v / RAIN_SHAFT_M + o.z + 0.29);
+        let shafts = smoothstep(RAIN_SHAFT_CUT - 0.1, RAIN_SHAFT_CUT + 0.45, sh) * (0.35 + 0.65 * smoothstep(0.3, 0.85, sh));
+        if !(shafts > 0.0) {
+            return (0.0, 0.0);
+        }
+        // the streaks, trailing downwind as the shaft falls, by the ends' read (the same all the way down and coarser
+        // than the shafts': by the shafts' own read, which changes along the way, the trail's shear folded the streaks
+        // back on themselves under a high base)
+        let us = ur - (RAIN_TRAIL[0] + RAIN_TRAIL[1] * en) * (self.base - y).max(0.0);
+        let cores = tiles.noise.detail.sample(us / RAIN_TILE_M[0] + o.x, y / RAIN_TILE_M[1] + o.y, v / RAIN_TILE_M[2] + o.z);
+        let streaks = tiles.noise.detail.sample(RAIN_STREAK * us / RAIN_TILE_M[0] + o.y, 2.0 * y / RAIN_TILE_M[1] + o.z, RAIN_STREAK * v / RAIN_TILE_M[2] + o.x);
+        let curtain = 0.6 * cores + 0.4 * streaks;
         let across = 1.0 - smoothstep(0.1 * self.rain[0], self.rain[0], rr * (0.7 + 0.6 * cores));
-        let fall = smoothstep(-150.0, 100.0, self.base - y) * (RAIN_GROUND + (1.0 - RAIN_GROUND) * smoothstep(0.0, self.base, y));
-        let virga = 1.0 + VIRGA * (1.0 - smoothstep(0.0, VIRGA_M, base_y - y));
-        let rain = RAIN_THIN * RAIN_SHARE * self.rain[1] * across * fall * virga * shafts * ends;
-        (rain, rain * smoothstep(0.25, 0.75, curtain))
+        let rain = RAIN_THIN * RAIN_SHARE * self.rain[1] * across * fall * shafts * ends;
+        (rain, rain * (RAIN_VEIL + (1.0 - RAIN_VEIL) * smoothstep(0.0, 1.0, curtain)))
     }
 
-    /// `read`'s density and rain at `p` (a texel `footprint_m` wide) where no cloud can be: under the ragged base's
-    /// lowest point by more than the skins (its distance's base term then holds the tower's and the anvil's density at 0,
-    /// and the rain is the body), the rain alone, without the tower's, the anvil's and the base's reads; deeper than
-    /// VIRGA_M under that point, without the base's either (the virga is gone there whatever its height). None
-    /// elsewhere: read it there.
+    /// How deep the scud hangs under the ragged base (m): SCUD_DEPTH_M, at most SCUD_BASE_SHARE of the base's height.
+    #[inline]
+    fn scud_depth(&self) -> f32 {
+        SCUD_DEPTH_M.min(SCUD_BASE_SHARE * self.base)
+    }
+
+    /// A `Lod::Far` read's density and rain at `p` (a texel `footprint_m` wide) where no cloud can be: under the ragged
+    /// base's lowest point by more than the skins (its distance's base term then holds the tower's and the anvil's
+    /// density at 0, and the rain is the body), the rain alone, without the tower's, the anvil's and the base's reads;
+    /// deeper than the shafts' top fade (RAIN_TOP_M + RAIN_TOP_SPREAD_M) under that point, without the base's either (the
+    /// fade is whole there whatever its height).
+    /// The scud is not drawn at that detail, so it reserves no room here. None elsewhere: read it there.
     fn rain_only(&self, tiles: &Tiles, p: Vec3f, footprint_m: f32) -> Option<f32> {
         let (u, y, v) = self.local(p);
         let lowest = self.base - BASE_RAG_M * (1.0 + BASE_RAG2);
-        if !(y < lowest - TOWER_SKIN_M.max(ANVIL_SKIN_M).max(1.5 * footprint_m)) {
+        if !(y < lowest - HANG_MOST_M - MAMMA_DEPTH_M * self.mammatus - TOWER_SKIN_M.max(ANVIL_SKIN_M).max(1.5 * footprint_m)) {
             return None;
         }
         let ur = u - self.rain[3] - self.rain[2] * (self.base - y).max(0.0);
@@ -892,8 +1229,15 @@ impl Envelope {
         if !(self.rain[1] > 0.0) || !(rr < 1.25 * self.rain[0]) {
             return Some(0.0);
         }
-        let base_y = if y < lowest - VIRGA_M { lowest } else { self.base_at(tiles, u, y, v) };
+        let base_y = if y < lowest - RAIN_TOP_M - RAIN_TOP_SPREAD_M { lowest } else { self.base_at(tiles, u, y, v) };
         Some(self.rain_at(tiles, ur, rr, y, v, base_y).1)
+    }
+
+    /// How much of the sun along `l` reaches `p` under the base: the storm's shadow read once where the sun's ray meets the
+    /// base (the GPU's cb_lit_under: 0 in its shadow, 1 in the open).
+    fn lit_under(&self, p: Vec3f, l: Vec3f) -> f32 {
+        let at = p + l * ((self.base + RAIN_SHADE_M - p.y) / l.y.max(0.03));
+        smoothstep(-RAIN_SHADE_EDGE_M, RAIN_SHADE_EDGE_M, self.envelope_distance(at))
     }
 
     /// The tower's distance at `p` without the noise (the rain's shade reads it where its sun ray meets the base).
@@ -924,7 +1268,7 @@ impl Envelope {
         out.uniform("cb_c", self.anvil);
         out.uniform("cb_d", [self.anvil_near, self.over[0], self.over[1], self.anvil_join]);
         out.uniform("cb_e", self.rain);
-        out.uniform("cb_f", [self.sigma, 0.0, self.lump_tile, self.lump_most]);
+        out.uniform("cb_f", [self.sigma, GROUND_SHADE_SKY, self.lump_tile, self.lump_most]);
         let p = |k: usize| [self.place[k].x, self.place[k].y, self.place[k].z, 0.0];
         out.uniform("cb_g", p(0));
         out.uniform("cb_h", p(1));
@@ -934,11 +1278,11 @@ impl Envelope {
         out.uniform("cb_o", [CB_POWDER, RAIN_SHADE_M, RAIN_STEP_M, CB_SUN_SHARE]);
         out.uniform("cb_p", [TAPER, FRAY_FROM, CURL_SHARE, THIN_END]);
         out.uniform("cb_q", [PUFF_JOIN, BASE_RAG_M, BASE_RAG_TILE_M, RAIN_SHADE_EDGE_M]);
-        out.uniform("cb_r", [0.0, FIBRE_FRAY, ANVIL_DENSITY, ANVIL_THIN]);
+        out.uniform("cb_r", [UNDER_BAND_M, FIBRE_FRAY, ANVIL_DENSITY, ANVIL_THIN]);
         out.uniform("cb_ac", [ANVIL_DENSE, STORM_DIFFUSION, RIM, self.dark]);
         out.uniform("cb_ai", [RIM_SHADOW, RIM_FROM, RIM_TO, if drops { 1.0 } else { 0.0 }]);
         out.uniform("cb_ad", [ANVIL_DECAY, ANVIL_DROOP, ANVIL_TOP_WAVE, ANVIL_FALL]);
-        out.uniform("cb_af", [BASE_RAG2, BASE_RAG_TILE2_M, VIRGA, VIRGA_M]);
+        out.uniform("cb_af", [BASE_RAG2, BASE_RAG_TILE2_M, RAIN_TOP_M, RAIN_TOP_SPREAD_M]);
         out.uniform("cb_ag", [STRIATION_M, STRIATION_TILE_M[0], STRIATION_TILE_M[1], self.smooth_top]);
         out.uniform("cb_ah", [UNDER_TILE_M[0], UNDER_TILE_M[1], ANVIL_TOP_TILE_M[0], ANVIL_TOP_TILE_M[1]]);
         out.uniform("cb_y", [CAULI_CAP1, CAULI_CAP2, CAULI_RIDE, self.dome_height]);
@@ -948,9 +1292,13 @@ impl Envelope {
         out.uniform("cb_al", [CELL_MIX, CELL_CUT, CELL_RAMP, CELL_BASE_M]);
         out.uniform("cb_am", [CELL_FALL, CELL_THIN, FRAY, FRAY_TILE]);
         out.uniform("cb_an", [RAIN_SHAFT_M, RAIN_SHAFT_CUT, RAIN_END, RAIN_THIN]);
-        out.uniform("cb_ao", [RAIN_END_TILE, RAIN_END_FADE_M, RAIN_END_FROM, 0.0]);
-        out.uniform("cb_aj", [HEAD_TILE, 0.0, GAP_TILE_M[0], GAP_TILE_M[1]]);
-        out.uniform("cb_ak", [GAPS, UP_AGAIN_M, PAIRS_TO, 0.0]);
+        out.uniform("cb_ao", [RAIN_END_TILE, RAIN_END_FADE_M, RAIN_END_FROM, RAIN_VEIL]);
+        out.uniform("cb_ap", [MAMMA_TILE_M, MAMMA_DEPTH_M * self.mammatus, MAMMA_SKIN_M, 0.5 * MAMMA_SKIN_M]);
+        out.uniform("cb_aq", [SCUD_DENSITY, self.scud_depth(), SCUD_TILE_M, SCUD_FRAY_M]);
+        out.uniform("cb_aj", [HEAD_TILE, BASE_LUMP_M, GAP_TILE_M[0], GAP_TILE_M[1]]);
+        out.uniform("cb_ar", [HANG_MOST_M, HANG_IN_M, HANG_WHOLE_M, BAND_TILE_M]);
+        out.uniform("cb_as", [GLOW, GLOW_FADE_M, GLOW_EDGE_M, GLOW_SUN]);
+        out.uniform("cb_ak", [GAPS, UP_AGAIN_M, PAIRS_TO, SIDE_DIP]);
         out.uniform("cb_aa", [UP_SOFT_M, TWO_MARCHES, UP_DEPTH, UP_TILT]);
         out.uniform("cb_ab", [BASE_DOMES_M, DARK_TO, SMOOTH_FROM, SMOOTH_TOP]);
         out.uniform("cb_v", [RAIN_SHARE, RAIN_GROUND, FIBRE_M, ANVIL_SKIN_M]);
@@ -972,7 +1320,7 @@ impl Envelope {
 
     /// Every number it draws from, for keys.
     fn fields(&self) -> Vec<f32> {
-        let mut f = vec![self.centre.x, self.centre.y, self.wind.x, self.wind.y, self.base, self.top, self.radius, self.lean, self.anvil_near, self.over[0], self.over[1], self.anvil_join, self.smooth_top, self.dark, self.sigma, self.lump_tile, self.dome_height, self.lump_most];
+        let mut f = vec![self.centre.x, self.centre.y, self.wind.x, self.wind.y, self.base, self.top, self.radius, self.lean, self.anvil_near, self.over[0], self.over[1], self.anvil_join, self.smooth_top, self.dark, self.mammatus, self.sigma, self.lump_tile, self.dome_height, self.lump_most];
         f.extend_from_slice(&self.anvil);
         f.extend_from_slice(&self.rain);
         for t in &self.turrets {
@@ -1010,6 +1358,45 @@ fn upright_span(d: Vec3f, c: [f32; 3], floor: f32, ceiling: f32) -> Option<(f32,
     let hi = shell_distance(d.y, ceiling);
     let (near, far) = (t0.max(lo).max(0.0), t1.min(hi));
     (far > near).then_some((near, far))
+}
+
+/// A placed storm's bounds as they cut another volume's march along a ray (`CloudVolume::cut_at_storm`): its two
+/// upright cylinders (x, z, radius; the tower from the ground, the anvil from its floor) to its ceiling. A storm base's
+/// record along a low look held its masses in front of the storm and its far masses behind it; drawn at its one mean
+/// depth it stood all in front of the storm or all behind it, texel by texel (round 9's proof). Cut where the look
+/// passes the storm's axis, each part stands where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StormSpan {
+    pub tower: [f32; 3],
+    pub anvil: [f32; 3],
+    pub anvil_floor: f32,
+    pub ceiling: f32,
+}
+
+impl StormSpan {
+    /// Where along the unit direction `d` the cut stands, metres: where the look passes nearest the tower's axis (its
+    /// chord's middle) inside the bounds (as the walk's `PlacedVolume::near_m` meets them); infinite where it misses
+    /// them. The bounds' own near reached the viewer for a wide storm (its rain and flanking line), and every mass in
+    /// front of the storm's body went behind it.
+    pub fn cut(&self, d: Vec3f) -> f32 {
+        if !(d.y > 0.0) {
+            return f32::INFINITY;
+        }
+        let (near, far) = match (upright_span(d, self.tower, 0.0, self.ceiling), upright_span(d, self.anvil, self.anvil_floor, self.ceiling)) {
+            (Some(a), Some(b)) => (a.0.min(b.0), a.1.max(b.1)),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return f32::INFINITY,
+        };
+        let a = d.x * d.x + d.z * d.z;
+        let middle = if a > 1.0e-9 { (d.x * self.tower[0] + d.z * self.tower[1]) / a } else { near };
+        middle.max(near).min(far)
+    }
+
+    /// Its numbers: a key's fields and the GPU's two uniforms (export/stormbase.rs sb_k, sb_l).
+    pub fn fields(&self) -> [f32; 8] {
+        let ([tx, tz, tr], [ax, az, ar]) = (self.tower, self.anvil);
+        [tx, tz, tr, self.ceiling, ax, az, ar, self.anvil_floor]
+    }
 }
 
 /// A placed volume's shape: a storm's envelope.
@@ -1092,10 +1479,12 @@ pub struct PlacedVolume {
     key: u64,
     /// Its rain's phase under the map's sun (`add_bow`): None sends no sunlight from the rain.
     bow: Option<Box<Bow>>,
-    /// The storm's shadow on its rain over the base plane, for the rain's sunlight (`add_bow`).
+    /// The storm's shadow over the base plane, for the rain's sunlight and the air under the base (`add_bow`).
     shade: Option<ShadeGrid>,
-    /// The map's Rotation (its rotation_deg, `add_bow`): a bake's look along its texel centre reaches the layers turned
-    /// back by it (lib.rs `radiance_with`), so the rain's tables are laid out at the texel centres turned so.
+    /// The Rotation of the map whose looks reach it: its own Env's (its rotation_deg, `add_bow`), or for a storm in a
+    /// studio's window sky the studio's (`turn_rain`, lib.rs `window_sky_at`). A bake's look along its texel centre
+    /// reaches the layers turned back by it (lib.rs `radiance_with`), so the rain's tables are laid out at the texel
+    /// centres turned so.
     turn_deg: f32,
     /// The rain's sunlight marched at the texels of the bake widths and segments looked up so far (`rain_seen`).
     rain: [OnceLock<RainTable>; RAIN_TABLES],
@@ -1142,8 +1531,8 @@ fn rain_texel(f: f32) -> (i64, f32) {
 /// The storm's shadow on its rain as `sun_depth` reads it under the lowest base (the envelope's distance where the sun's
 /// ray meets the base, lit across RAIN_SHADE_EDGE_M), tabled over the base plane in SHADE_CELL_M cells across the
 /// tower's bounds and read bilinearly: the rain's sunlight reads it at every step of every look into the rain
-/// (`rain_column`), where reading the envelope (its turrets and their puffs) each time doubled a map's bake. Lit outside
-/// the bounds, where the distance is past the edge.
+/// (`rain_column`), where reading the envelope (its turrets and their puffs) each time doubled a map's bake, and so does
+/// the air under the base along every look (`shadowed_look`). Lit outside the bounds, where the distance is past the edge.
 struct ShadeGrid {
     x0: f32,
     z0: f32,
@@ -1164,6 +1553,12 @@ impl ShadeGrid {
             })
             .collect();
         ShadeGrid { x0, z0, n, lit }
+    }
+
+    /// The base plane's square the table holds: (x, z) of its first and its last cell.
+    fn extent(&self) -> ([f32; 2], [f32; 2]) {
+        let side = (self.n - 1) as f32 * SHADE_CELL_M;
+        ([self.x0, self.z0], [self.x0 + side, self.z0 + side])
     }
 
     /// How lit the base plane is at (x, z).
@@ -1241,6 +1636,54 @@ impl PlacedVolume {
         self.shape.base_top()
     }
 
+    /// Its shadow at a point (metres east, south) of its base plane: the share of the sun it takes there, from the
+    /// shadow's table (`ShadeGrid`, the one its rain and the air under it read); 0 without the table (no sun).
+    pub(crate) fn shadow_cover(&self, xz_m: Vec2f) -> f32 {
+        self.shade.as_ref().map_or(0.0, |shade| 1.0 - shade.lit_at(xz_m.x, xz_m.y))
+    }
+
+    /// Whether `p` lies under its base inside its outline there: the air its scud, its hanging masses and its rain fill.
+    /// The outline is the shadow's table's (the envelope's distance over the point at the same height, read bilinearly):
+    /// the walk asks it of every record of a volume under the base. Without the table (the sun down) the envelope's own.
+    pub(crate) fn holds_under(&self, p: Vec3f) -> bool {
+        let Shape::Storm(e) = &self.shape;
+        if !(p.y < e.base) {
+            return false;
+        }
+        if let Some(shade) = &self.shade {
+            return shade.lit_at(p.x, p.z) < 0.5;
+        }
+        let ([x, z, r], _, _) = e.bounds();
+        let (dx, dz) = (p.x - x, p.z - z);
+        dx * dx + dz * dz < r * r && e.envelope_distance(vec3f(p.x, e.base + RAIN_SHADE_M, p.z)) < 0.0
+    }
+
+    /// How much of a record whose mean point is `p` lies inside its envelope (the tower's turrets and puffs, without
+    /// their noise): its body, which a storm base's mass there stands in. 1 TOWER_SKIN_M inside the envelope, 0 as far
+    /// outside, smooth between: the envelope bounds the noisy cloud only to its skin, and a yes or no at the surface
+    /// flipped a mixed record (the near roll's skin with the fringe in the flank) in front of the storm and behind it
+    /// texel by texel, a staircase with white specks over the Cb's top (storm round 10).
+    pub(crate) fn body_share(&self, p: Vec3f) -> f32 {
+        let Shape::Storm(e) = &self.shape;
+        1.0 - smoothstep(-TOWER_SKIN_M, TOWER_SKIN_M, e.envelope_distance(p))
+    }
+
+    /// Its bounds as a cut of another volume's march (`StormSpan`).
+    pub(crate) fn storm_span(&self) -> StormSpan {
+        let Shape::Storm(e) = &self.shape;
+        let (tower, anvil, anvil_floor) = e.bounds();
+        StormSpan { tower, anvil, anvil_floor, ceiling: e.ceiling() }
+    }
+
+    /// How far along the unit direction `d` the eye's ray meets its bounds, metres: the nearest any of its records can
+    /// stand (the walk by depth marches it there); infinite where the ray misses them.
+    pub(crate) fn near_m(&self, d: Vec3f) -> f32 {
+        if !(d.y > 0.0) {
+            return f32::INFINITY;
+        }
+        self.shape.span(d).map_or(f32::INFINITY, |(near, _)| near.max(0.0))
+    }
+
     /// Its Silver lining.
     pub fn lining(&self) -> f32 {
         self.lining
@@ -1274,7 +1717,9 @@ impl PlacedVolume {
     /// The lit march along `d` at a bake `width` wide, cut at the heights `cuts` into `out`'s records (as
     /// `CloudVolume::march`): rough, the fallback's and the preview's. In air it moves by the envelope's free distance;
     /// in cloud about CPU_STEP_PATHS of a mean free path of the body it is in a step; each lit step takes a sun march of
-    /// CPU_SUN_STEPS and an up march of CPU_UP_STEPS through the light density.
+    /// CPU_SUN_STEPS and an up march of CPU_UP_STEPS through the light density. Every cloud sample marches the sun afresh,
+    /// the base's lowest band behind the scud too, where the GPU's thin base reuses the scud's march (its shadow): from
+    /// below the base this march finds lighter patches near the storm's edges than the GPU's.
     pub fn march(&self, d: Vec3f, width: usize, cuts: &[f32], out: &mut [VolumeMarch]) {
         for m in out.iter_mut() {
             *m = VolumeMarch::CLEAR;
@@ -1327,10 +1772,27 @@ impl PlacedVolume {
             // skin stepped deep into the dark core), at most RAIN_STEP_M in the rain
             let most = if p.y < rain_under { RAIN_STEP_M } else { CPU_STEP_MOST_M };
             let ds = (CPU_STEP_PATHS / (r.full * sigma)).clamp((0.5 * footprint).max(4.0), most.max((0.5 * footprint).max(4.0))).min(far - t).max(0.5);
-            let rain = drops && r.rain > 0.0;
+            // (the scud hangs in the storm's shadow, lit as the rain is by the dome, the open side and the ground: lit by
+            // a low sun as an open face, it veiled the dark base overhead in a light beige mottle)
+            let rain = (drops && r.rain > 0.0) || r.scud;
             let (tau_sun, local) = if rain { (0.0, 0.0) } else { self.sun_depth(p, footprint) };
             let tau_up = self.up_depth(p, footprint);
+            // the ground under the sample bounces the sun's light only where the sun reaches it; in the storm's shadow
+            // it sends GROUND_SHADE_SKY of the dome's light (the ambient)
+            let Shape::Storm(e) = &self.shape;
+            let ground = e.lit_under(vec3f(p.x, 0.0, p.z), self.sun);
+            // (the bounce carries 1 - h01: from the tower's top up none, and no marches toward the ground)
+            let below = if r.h01 < 1.0 { self.ground_through(p, footprint) } else { 1.0 };
+            let bounce = out[seg].bounce;
             step(&mut out[seg], if rain { &rain_lit } else { &light }, sig, ds, tau_sun, 0.0, tau_up, local, r.h01, t, front);
+            let added = out[seg].bounce - bounce;
+            out[seg].bounce = bounce + added * ground * below;
+            out[seg].ambient += added * GROUND_SHADE_SKY * (1.0 - ground) * below;
+            // the lower body's glow on cloud (not on the rain or the scud), in the dome's light as the GPU's (its sunward
+            // share is the GPU's alone); by the bounce's weight, which carries the GPU's 1 - h01, near 1 under the band's lid
+            if r.rain <= 0.0 && !r.scud {
+                out[seg].ambient += added * e.glow(&self.tiles, p, footprint, self.sun);
+            }
             if out[seg].stops(front) {
                 out[seg].close();
                 return;
@@ -1349,8 +1811,88 @@ impl PlacedVolume {
         let Shape::Storm(e) = &self.shape;
         if e.rain[1] > 0.0 && self.sun.y > 0.0 {
             self.bow = Some(Box::new(Bow::new(Drops::rain(crate::rain_water::rate_mm_h(e.rain[1])), sun)));
+        }
+        // (the air under the base reads the storm's shadow too, `shadowed_look`, rain or none, under a sun it relights; the
+        // volumes under the base read it under any sun, `shadow_cover`, which fades it in over the sun's first degrees: a
+        // table from 1.7 degrees only lit the heaps under a lower sun and shaded them all at once over it)
+        if self.sun.y > 0.0 {
             self.shade = Some(ShadeGrid::of(e));
         }
+    }
+
+    /// Lays its rain's tables out from now on at the texel centres of a map turned by `turn_deg`, for looks that reach
+    /// it turned back by another map's Rotation than the one `add_bow` gave (a studio's window sky, lib.rs): the cells
+    /// marched so far, at the old turn, are let go, so every look reads the marches of its own map's texels. The same
+    /// turn keeps everything.
+    pub(crate) fn turn_rain(&mut self, turn_deg: f32) {
+        if turn_deg == self.turn_deg {
+            return;
+        }
+        self.turn_deg = turn_deg;
+        self.rain = std::array::from_fn(|_| OnceLock::new());
+        *self.rain_full.get_mut() = false;
+    }
+
+    /// The look along `d` through the storm's shadow under its base (`ShadowedLook`): the stretch of the look under the
+    /// base that its shadow covers (the base over the point, and the sun's ray from it meeting the base inside the storm:
+    /// `ShadeGrid` both), each metre weighed by the light its haze and air send toward the eye at the look's angle from
+    /// the sun, through the air in front (`AirColumn::sent_steps`). A level look's light comes mostly from its first few
+    /// kilometres, a rising one's from higher too, and away from the sun from the air's blue far over the base. The look
+    /// under the base meets no cloud, so the sky drew its clear horizon's air, sunlit all along, behind it: a flat white
+    /// band under a storm toward the sun. `ShadowedLook::NONE` without the shadow's table (no sun), under a sun lower
+    /// than SHADOWED_AIR_SUN_LEAST, at and under the horizon, and where the look under the base stays out of the table.
+    pub(crate) fn shadowed_look(&self, d: Vec3f, air: &AirColumn) -> ShadowedLook {
+        let Some(shade) = &self.shade else { return ShadowedLook::NONE };
+        let Shape::Storm(e) = &self.shape;
+        let l = self.sun;
+        let length = d.length();
+        if !(d.y > 0.0) || !(length > 0.0) || !(l.y >= SHADOWED_AIR_SUN_LEAST) {
+            return ShadowedLook::NONE;
+        }
+        let d = d / length;
+        let end = shell_distance(d.y, e.base);
+        if !(end > 0.0) {
+            return ShadowedLook::NONE;
+        }
+        // the part of [0, end] whose point lies over the table (outside it the point is not under the base); its track
+        // over the plane is a straight line from the eye
+        let (lo, hi) = shade.extent();
+        let (mut u0, mut u1) = (0.0f32, 1.0f32);
+        for (span, lo, hi) in [(d.x * end, lo[0], hi[0]), (d.z * end, lo[1], hi[1])] {
+            if span.abs() < 1.0e-6 {
+                if 0.0 < lo || 0.0 > hi {
+                    return ShadowedLook::NONE;
+                }
+                continue;
+            }
+            let (ua, ub) = (lo / span, hi / span);
+            u0 = u0.max(ua.min(ub));
+            u1 = u1.min(ua.max(ub));
+        }
+        if !(u1 > u0) {
+            return ShadowedLook::NONE;
+        }
+        let s = [u0 * end, u1 * end];
+        let nu = d.dot(l);
+        // (in the shadow and under the base: the stretch the storm hangs over, between the eye and the storm's far side;
+        // the shadow it casts past its footprint, which a look away from the storm runs through from under its edge,
+        // left lit: there the sky beyond the storm stays as bright as the clear sky's)
+        let dark = |s: f32| {
+            let over = 1.0 - shade.lit_at(d.x * s, d.z * s);
+            if !(over > 0.0) {
+                return 0.0;
+            }
+            // where the sun's ray from the look's point meets the base plane
+            let p = vec3f(d.x * s, height_at(s, d.y), d.z * s);
+            let q = p + l * ((e.base + RAIN_SHADE_M - p.y) / l.y);
+            (1.0 - shade.lit_at(q.x, q.z)) * over
+        };
+        let mut look = ShadowedLook { mu: d.y, nu, s, sent: [0.0; SHADOWED_AIR_STEPS + 1] };
+        air.sent_steps(d.y, nu, s[0], s[1], &dark, &mut look.sent);
+        if !(look.sent[SHADOWED_AIR_STEPS] > 0.0) {
+            return ShadowedLook::NONE;
+        }
+        look
     }
 
     /// The sunlight its rain shaft sends along the unit `d` in segment `k` of a march cut at the heights `cuts`, for a
@@ -1528,10 +2070,8 @@ impl PlacedVolume {
     fn sun_depth(&self, p: Vec3f, footprint_m: f32) -> (f32, f32) {
         let l = self.sun;
         let Shape::Storm(e) = &self.shape;
-        if p.y < e.base - BASE_RAG_M * (1.0 + BASE_RAG2) - 100.0 {
-            let at = p + l * ((e.base + RAIN_SHADE_M - p.y) / l.y.max(0.03));
-            let lit = smoothstep(-RAIN_SHADE_EDGE_M, RAIN_SHADE_EDGE_M, e.envelope_distance(at));
-            return (RAIN_SHADOW_TAU * (1.0 - lit), 0.0);
+        if p.y < e.base - BASE_RAG_M * (1.0 + BASE_RAG2) - HANG_MOST_M - MAMMA_DEPTH_M * e.mammatus - 100.0 {
+            return (RAIN_SHADOW_TAU * (1.0 - e.lit_under(p, l)), 0.0);
         }
         let exit = ((self.shape.floor_ceiling().1 - p.y) / l.y.max(0.03)).clamp(200.0, 40_000.0);
         let total = (CPU_SUN_GROWTH.powi(CPU_SUN_STEPS as i32) - 1.0) / (CPU_SUN_GROWTH - 1.0);
@@ -1565,6 +2105,38 @@ impl PlacedVolume {
                 0.25 * (east + west + south + north) * UP_DEPTH
             }
         }
+    }
+
+    /// The depth under `p` the ground's light comes through (the GPU's down_last): two marches, straight down and 30
+    /// degrees off it outward from the storm's middle, their diffuse transmittances averaged. With the dome's light shaded
+    /// by the storm over a sample and the ground's not by the storm under it, the ground's colour lit the whole lower
+    /// storm (beige over the plain ground, green patches over grass). At the CPU up march's extinction (`sigma`), steps
+    /// and reach, as the dome's light over the sample is here; the GPU's marches take twice the extinction (its xa.x) out
+    /// to the ground, as its up marches do.
+    fn ground_through(&self, p: Vec3f, footprint_m: f32) -> f32 {
+        let Shape::Storm(e) = &self.shape;
+        let (hx, hz) = (p.x - e.centre.x, p.z - e.centre.y);
+        let hl = (hx * hx + hz * hz).sqrt().max(1.0);
+        let f = footprint_m.max(UP_SOFT_M);
+        let straight = self.down_march(p, vec3f(0.0, -1.0, 0.0), f);
+        let out = self.down_march(p, vec3f(0.5 * hx / hl, -0.866, 0.5 * hz / hl), f);
+        0.5 * (crate::cloud_light::diffuse_transmittance(straight * UP_DEPTH) + crate::cloud_light::diffuse_transmittance(out * UP_DEPTH))
+    }
+
+    /// The depth from `p` down along the unit `dir` as far as the ground: `up_march`'s steps.
+    fn down_march(&self, p: Vec3f, dir: Vec3f, footprint_m: f32) -> f32 {
+        let (mut tau, mut b0, mut length) = (0.0f32, 0.0f32, UP_FIRST_M);
+        for _ in 0..CPU_UP_STEPS {
+            let b1 = b0 + length;
+            let x = p + dir * (0.5 * (b0 + b1));
+            if x.y < 0.0 {
+                break;
+            }
+            tau += self.shape.read(&self.tiles, x, footprint_m.max(0.5 * length), Lod::Soft).density * self.shape.sigma() * length;
+            b0 = b1;
+            length *= 2.0;
+        }
+        tau
     }
 
     /// The depth from `p` along the unit `dir`: CPU_UP_STEPS steps doubling from UP_FIRST_M, each read at its middle no
@@ -1606,7 +2178,8 @@ impl PlacedVolume {
                 continue;
             }
             let sig = r.density * self.shape.sigma();
-            let ds = (CPU_STEP_PATHS / (r.full * self.shape.sigma())).clamp(footprint.max(8.0), CPU_STEP_MOST_M);
+            // (the most never under the least: past about 49 km the footprint at the march's least width is over CPU_STEP_MOST_M)
+            let ds = (CPU_STEP_PATHS / (r.full * self.shape.sigma())).clamp(footprint.max(8.0), CPU_STEP_MOST_M.max(footprint));
             tau += sig * ds;
             if (-tau).exp() <= MIN_TRANSMITTANCE {
                 return 1.0;

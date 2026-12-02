@@ -3490,3 +3490,75 @@ fn the_persons_numbers_hold_the_ai_to_them() {
     let r = f.as_author(Author::Person).call(strengthen::TOOL, &person, None);
     assert!(r.ok && built(&r.text).contains("fail: 1"), "the person's own fix commits, the failure shown: {}", r.text);
 }
+
+/// fab.sketch_check reads each constrained sketch the built plate takes: a plate whose height
+/// nothing holds says it has one degree of freedom, which points still move and along what, and
+/// what its driven dimension measures; fab.inspect lists the sketch in short with its script.
+#[test]
+fn fab_ai_sketch_check_reports_under_constrained_axes() {
+    use makepad_script::syntax::{parse_value, Node};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let outline = ConstrainedSketch{{\n    points: {{o: [0mm 0mm] a: [38mm 1mm] b: [41mm 19mm] c: [1mm 21mm]}}\n    lines: [{{id: \"bottom\" a: \"o\" b: \"a\"}} {{id: \"right\" a: \"a\" b: \"b\"}} {{id: \"top\" a: \"b\" b: \"c\"}} {{id: \"left\" a: \"c\" b: \"o\"}}]\n    constraints: [[@fixed @o] [@horizontal @bottom] [@vertical @right] [@horizontal @top] [@vertical @left] [@length @bottom 40mm] [@driven [@distance_x @o @b]]]\n}}\nlet plate = m.extrude({{sketch: outline height: 4mm}})\nobject(plate)\n");
+    tool_ok(&mut s, "script", &[("request_id", "sk"), ("expected", &h), ("script", "bracket.cad.splash"), ("source", &source)]);
+    let reply = tool_ok(&mut s, "sketch_check", &[]);
+    let value = parse_value(&reply.text).unwrap_or_else(|e| panic!("{e:?}: {}", reply.text));
+    let field = |node: &Node, key: &str| node.field(key).unwrap_or_else(|| panic!("no {key}: {}", reply.text)).value.clone();
+    let number = |node: &Node| node.number().unwrap_or_else(|| panic!("not a number: {node:?}"));
+    let list = |node: &Node| node.items().unwrap_or_else(|| panic!("not a list: {node:?}")).to_vec();
+    let sketches = list(&field(&value, "sketches"));
+    let [sketch] = sketches.as_slice() else { panic!("one sketch: {}", reply.text) };
+    assert_eq!((field(sketch, "name").string(), field(sketch, "script").string()), (Some("outline"), Some("bracket.cad.splash")), "{}", reply.text);
+    assert!(reply.text.contains("status: @under_constrained"), "{}", reply.text);
+    assert_eq!((number(&field(sketch, "dof")), number(&field(sketch, "constraints")), number(&field(sketch, "redundant"))), (1.0, 7.0, 0.0), "{}", reply.text);
+    assert!(number(&field(sketch, "residual")) < 1e-7 && list(&field(sketch, "conflicts")).is_empty(), "{}", reply.text);
+    let free = list(&field(sketch, "free_points"));
+    assert_eq!(free.iter().map(|p| field(p, "name").string().map(str::to_string)).collect::<Vec<_>>(), [Some("b".to_string()), Some("c".to_string())], "the top's ends are free: {}", reply.text);
+    for point in &free {
+        let axes = list(&field(point, "axes"));
+        let [axis] = axes.as_slice() else { panic!("a point with one degree of freedom has one axis: {}", reply.text) };
+        let axis: Vec<f64> = list(axis).iter().map(number).collect();
+        assert!(number(&field(point, "dof")) == 1.0 && axis[0].abs() < 1e-9 && (axis[1].abs() - 1.0).abs() < 1e-9, "it moves up and down only: {}", reply.text);
+    }
+    let at: Vec<f64> = list(&field(&free[0], "at")).iter().map(number).collect();
+    assert!((at[0] - 40.0).abs() < 1e-3, "b sits at the bottom's solved end, in mm: {}", reply.text);
+    let driven = list(&field(sketch, "driven"));
+    let [across] = driven.as_slice() else { panic!("one driven dimension: {}", reply.text) };
+    assert_eq!((field(across, "label").string(), number(&field(across, "value"))), (Some("c6:distance_x(o,b)"), 40.0), "{}", reply.text);
+    // By name and by script; a name no sketch has is refused with the names there are.
+    let named = tool_ok(&mut s, "sketch_check", &[("name", "outline"), ("script", "bracket.cad.splash")]);
+    assert_eq!(named.text, reply.text);
+    let missing = call(&mut s, "sketch_check", &[("name", "lid")]);
+    assert!(!missing.ok && missing.text.contains("no constrained sketch named 'lid' (sketches: outline)"), "{}", missing.text);
+    let inspect = tool_ok(&mut s, "inspect", &[]);
+    assert!(inspect.text.contains("{name: \"outline\", status: @under_constrained, dof: 1, constraints: 7, free_points: [\"b\", \"c\"]}"), "fab.inspect lists the sketch with its script: {}", inspect.text);
+    // Contradicting constraints are refused by the apply with their labels; the plate stays.
+    let h = head(&s);
+    let clash = call(&mut s, "script", &[("request_id", "clash"), ("expected", &h), ("script", "bracket.cad.splash"), ("source", &source.replace("[@driven [@distance_x @o @b]]", "[@distance_x @o @a 42mm]"))]);
+    assert!(!clash.ok && clash.text.contains("c5:length(bottom)=40mm") && clash.text.contains("c6:distance_x(o,a)=42mm") && head(&s) == h, "{}", clash.text);
+}
+
+/// A constrained slot extruded by the exact engine keeps its two caps as arcs: the body has two
+/// cylinder faces of the slot's radius and the slot's exact volume, which no chorded outline has.
+#[test]
+fn fab_ai_constrained_sketch_brep_keeps_analytic_arcs() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let s = m.constrained_sketch({{\n    points: {{c1: [0mm 0mm] c2: [28mm 1mm] p1: [0mm, -5.5mm] p2: [29mm, -4mm] p3: [27mm 6mm] p4: [1mm 5mm]}}\n    arcs: [{{id: \"right\" center: \"c2\" start: \"p2\" end: \"p3\"}} {{id: \"left\" center: \"c1\" start: \"p4\" end: \"p1\"}}]\n    lines: [{{id: \"bottom\" a: \"p1\" b: \"p2\"}} {{id: \"top\" a: \"p3\" b: \"p4\"}}]\n    constraints: [[@fixed @c1] [@horizontal @c1 @c2] [@distance @c1 @c2 30mm] [@equal @right @left] [@radius @right 5mm] [@tangent @bottom @left] [@tangent @bottom @right] [@tangent @top @right] [@tangent @top @left]]\n}})\nlet body = m.brep.extrude({{sketch: s height: 12mm}})\nobject(body)\n");
+    tool_ok(&mut s, "script", &[("request_id", "slot"), ("expected", &h), ("script", "slot.cad.splash"), ("source", &source)]);
+    let check = tool_ok(&mut s, "sketch_check", &[]);
+    assert!(check.text.contains("status: @well_constrained") && check.text.contains("dof: 0") && check.text.contains("arcs: 2"), "{}", check.text);
+    let exact = tool_ok(&mut s, "exact", &[("object", "slot/body")]);
+    let body = s.eval.object_exact("slot/body").unwrap().expect("the slot is an exact body");
+    // The exact kernel reads a cylinder's wall as a cone of no taper.
+    let round: Vec<_> = body.faces.iter().filter(|f| matches!(f.kind, "cylinder" | "cone")).collect();
+    let flat = body.faces.iter().filter(|f| f.kind == "plane").count();
+    assert_eq!((body.faces.len(), round.len(), flat), (6, 2, 4), "two caps, two sides, top and bottom, and no strip of facets: {}", exact.text);
+    assert!(round.iter().all(|f| (f.size - std::f64::consts::PI * 5.0 * 12.0).abs() < 1e-6), "each cap is half a 5 mm cylinder 12 mm tall: {}", exact.text);
+    let circles: Vec<_> = body.edges.iter().filter(|e| e.kind == "circle").collect();
+    assert!(circles.len() == 4 && body.edges.iter().all(|e| matches!(e.kind, "circle" | "line")) && exact.text.matches("radius: 5mm").count() == 4, "its rims are four half circles of 5 mm, none a run of chords: {}", exact.text);
+    let want = (30.0 * 10.0 + std::f64::consts::PI * 25.0) * 12.0;
+    assert!((body.measure.volume - want).abs() < 1e-6, "the exact slot holds {} mm3 of {want}", body.measure.volume);
+}

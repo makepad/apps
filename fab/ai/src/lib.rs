@@ -20,6 +20,7 @@ use fab_plate::{stl, threemf};
 use fab_elec_design::action::{self, ActionDef, FieldKind, Risk as ActionRisk};
 use makepad_ai_services::wire::{Risk, ServiceManifest, ToolDef};
 use makepad_model::json::Value;
+use makepad_model_script::lang::SketchDiag;
 use out::{arr, flag, int, mm, mm2, mm3, n, name, obj, opt, s, S};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -249,6 +250,12 @@ pub fn manifest() -> ServiceManifest {
             "Remove an instance (object accepts an instance, part or emitted object id). scope instance, the default, removes only that placement; removing the base promotes its lowest linked clone. scope script removes its ScriptRef and every linked placement, dropping the source only when no ScriptRef uses it.",
             schema(&format!(r#"{REQ_PROP},{HEAD_PROP},"object":{{"type":"string"}},"scope":{{"type":"string","enum":["instance","script"]}},"dry_run":{{"type":"boolean"}}"#), &["request_id", "expected", "object"]),
             Risk::Act,
+        ))
+        .with_tool(ToolDef::new(
+            "sketch_check",
+            "Each constrained sketch (ConstrainedSketch{..}, m.constrained_sketch({..})) a solid of the built plate takes, as its constraints solved: `status` (@well_constrained, @under_constrained, @over_constrained_redundant, @over_constrained_conflicting), `dof` (degrees of freedom left), `residual` (mm), what it holds, `conflicts` (each dependent set by the constraints' labels, c3:length(bottom)=40mm being the fourth written, with how far they disagree in mm), `free_points` (each point that can still move: where it is in mm, its dof and the unit `axes` it moves along) and `driven` (each driven dimension's measured mm or degrees). Add constraints or dimensions until dof is 0. Contradicting constraints fail fab.apply and fab.script with the same labels.",
+            schema(r#""name":{"type":"string","description":"One sketch by its name (its `name`, else the let it is the value of)."},"script":{"type":"string","description":"One script file (fab.inspect lists them), placed or not; left out: every placed script."}"#, &[]),
+            Risk::Read,
         ))
         .with_tool(ToolDef::new(
             "exact",
@@ -1716,6 +1723,48 @@ fn steps_value(c: &Compiled, ev: &Evaluated) -> S {
     }))
 }
 
+fn sketch_status(d: &SketchDiag) -> S {
+    use makepad_csg_cad::constrain::ConstraintStatus::*;
+    name(match d.status {
+        UnderConstrained { .. } => "under_constrained",
+        WellConstrained => "well_constrained",
+        OverConstrainedRedundant { .. } => "over_constrained_redundant",
+        OverConstrainedConflicting { .. } => "over_constrained_conflicting",
+    })
+}
+
+/// One constrained sketch's report for fab.sketch_check: lengths in mm, angles in degrees.
+fn sketch_value(file: &str, d: &SketchDiag) -> S {
+    use makepad_csg_cad::constrain::ConflictKind;
+    let exact = |x: f64| if x.is_finite() { S::Num(x) } else { S::Nil };
+    obj(vec![
+        ("name", s(&d.name)),
+        ("script", s(file)),
+        ("status", sketch_status(d)),
+        ("dof", int(d.dof)),
+        ("residual", exact(d.residual)),
+        ("entities", out::line(obj(vec![("points", int(d.entities.points)), ("lines", int(d.entities.lines)), ("circles", int(d.entities.circles)), ("arcs", int(d.entities.arcs)), ("construction", int(d.entities.construction))]))),
+        ("constraints", int(d.constraints)),
+        ("redundant", int(d.redundant_count)),
+        ("conflicts", arr(d.conflicts.iter().map(|g| obj(vec![
+            ("kind", name(match g.kind {
+                ConflictKind::Redundant => "redundant",
+                ConflictKind::Conflicting => "conflicting",
+                ConflictKind::GeometricallyImpossible => "impossible",
+            })),
+            ("labels", arr(g.labels.iter().map(s))),
+            ("inconsistency", n(g.inconsistency)),
+        ])))),
+        ("free_points", arr(d.under_constrained_points.iter().map(|p| out::line(obj(vec![
+            ("name", s(&p.name)),
+            ("at", arr(p.at_mm.iter().map(|x| n(*x)))),
+            ("dof", int(p.dof)),
+            ("axes", arr(p.axes.iter().take(p.dof as usize).map(|a| arr(a.iter().map(|x| n(*x)))))),
+        ]))))),
+        ("driven", arr(d.driven.iter().map(|(label, value)| out::line(obj(vec![("label", s(label)), ("value", n(*value))]))))),
+    ])
+}
+
 /// The scripts as the AI reads them: file, the objects each emits, its base instances,
 /// their linked clone ids and (`source`) its text and solids.
 pub fn scripts_value(model: &FabModel, source: bool) -> S {
@@ -1728,6 +1777,16 @@ pub fn scripts_value(model: &FabModel, source: bool) -> S {
         match model.compile_script(file) {
             Ok(sc) => {
                 f.push(("objects", arr(sc.objects.iter().map(|o| s(&o.name)))));
+                // Its constrained sketches in short; fab.sketch_check says the rest.
+                if !sc.program.sketches.is_empty() {
+                    f.push(("sketches", arr(sc.program.sketches.iter().map(|d| {
+                        let mut row = vec![("name", s(&d.name)), ("status", sketch_status(d)), ("dof", int(d.dof)), ("constraints", int(d.constraints))];
+                        if !d.under_constrained_points.is_empty() {
+                            row.push(("free_points", arr(d.under_constrained_points.iter().map(|p| s(&p.name)))));
+                        }
+                        out::line(obj(row))
+                    }))));
+                }
                 if source {
                     f.push(("source", s(text)));
                     f.push(("solids", script_solids(&sc)));
@@ -4135,6 +4194,28 @@ impl Session {
                 }
                 Err(e) => Reply::err(e),
             },
+            "sketch_check" => {
+                // One script compiled on its own, or each placed script once.
+                let scripts: Vec<Arc<Script>> = match str_arg(args, "script") {
+                    Some(file) => match self.model.compile_script(file) {
+                        Ok(script) => vec![script],
+                        Err(e) => return Reply::err(e.to_string()),
+                    },
+                    None => {
+                        let Some(c) = self.compiled.clone() else { return Reply::err("nothing is built yet") };
+                        let mut seen = BTreeSet::new();
+                        c.instances.iter().filter(|i| seen.insert(i.script.file.clone())).map(|i| i.script.clone()).collect()
+                    }
+                };
+                let all: Vec<(&str, &SketchDiag)> = scripts.iter().flat_map(|sc| sc.program.sketches.iter().map(|d| (sc.file.as_str(), d))).collect();
+                let wanted = str_arg(args, "name");
+                let rows: Vec<S> = all.iter().filter(|(_, d)| wanted.is_none_or(|w| d.name == w)).map(|(file, d)| sketch_value(file, d)).collect();
+                match wanted {
+                    Some(w) if rows.is_empty() => Reply::err(format!("no constrained sketch named '{w}' (sketches: {})", if all.is_empty() { "none".to_string() } else { all.iter().map(|(_, d)| d.name.as_str()).collect::<Vec<_>>().join(", ") })),
+                    _ if all.is_empty() => Reply::ok(obj(vec![("sketches", arr(rows)), ("note", s("no solid takes a constrained sketch: a ConstrainedSketch{..} is solved when m.extrude, m.brep.extrude, m.revolve or another sketch solid uses it"))])),
+                    _ => Reply::ok(obj(vec![("sketches", arr(rows))])),
+                }
+            }
             "exact" => {
                 let Some(object) = str_arg(args, "object") else { return Reply::err("missing 'object'") };
                 let not_exact = || Reply::err(format!("'{object}' is not an exact body: only m.brep parts have exact answers; fab.measure measures its mesh"));

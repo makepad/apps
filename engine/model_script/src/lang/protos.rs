@@ -295,9 +295,9 @@ const WEAVE_CLEARANCE_Z: Field = f("clearance_z", "Layer gap", Kind::Length, fal
 const WEAVE_LEG: Field = f("leg", "Leg angle", Kind::Angle, false, 40.0 * DEG, 80.0 * DEG, DEG, "how steeply the legs rise to the bridges (default 45deg)");
 const WEAVE_SIDES: Field = f("sides", "Sides", Kind::Count, false, 6.0, 32.0, 1.0, "facets round each bar (display mesh); default 12");
 
-/// The module's calls that build no part: they answer values (`m.metric`, `m.heat_set`, `m.screw`) or the
+/// The module's calls that build no part: they answer values (`m.metric`, `m.heat_set`, `m.screw`, `m.constrained_sketch`) or the
 /// part they were given, tagged (`m.link`, `m.optics`, `m.keepouts`).
-pub const VALUE_CALLS: &[&str] = &["metric", "heat_set", "screw", "link", "optics", "keepouts", "host_call", "edge"];
+pub const VALUE_CALLS: &[&str] = &["metric", "heat_set", "screw", "link", "optics", "keepouts", "host_call", "edge", "constrained_sketch"];
 
 // The two drill operations take the same dimensions. An exact hole also accepts a face.
 macro_rules! hole_fields {
@@ -810,6 +810,17 @@ pub const PROTOS: &[Proto] = &[
     Proto { name: "Sketch", call: "", args: &[], group: Group::Sketch, help: "A 2D drawing: shapes nested into outlines with holes (a shape inside another is a hole).", fields: &[
         o("shapes", "Shapes", Kind::Sketch, true, "[Rect{..} Circle{..} ...]"),
     ], example: "Sketch{shapes: [Rect{size: [80mm 60mm] corner: 6mm} Circle{radius: 1.7mm at: [-32mm, -22mm]}]}" },
+    Proto { name: "ConstrainedSketch", call: "", args: &[], group: Group::Sketch, help: "A 2D drawing solved from constraints: named points, lines, circles and arcs, and the constraints and dimensions that place them. Its closed outlines are a sketch (arcs stay exact arcs), on its own or as one of a Sketch's shapes; m.constrained_sketch({..}) makes the same from a record. A constraint is [@kind names.. value] or {kind: names value: v}: fixed, fix_x, fix_y, coincident, horizontal, vertical, distance, distance_x, distance_y, length, parallel, perpendicular, equal, tangent, tangent_circles, tangent_arcs, concentric, collinear, midpoint, symmetric, angle, radius, diameter, point_on_line, point_on_circle, point_on_arc, arc_angle; [@driven [..]] or driven: true measures a dimension without enforcing it. Contradicting constraints are an error that names them.", fields: &[
+        o("name", "Name", Kind::Text, false, "the sketch's name in reports"),
+        o("points", "Points", Kind::Points2, true, "{o: [0mm 0mm] a: [40mm 0mm]}: each point by name, where it is drawn"),
+        o("lines", "Lines", Kind::Text, false, "[{id: \"bottom\" a: \"o\" b: \"a\"} ...]; construction: true keeps a line out of the outline"),
+        o("circles", "Circles", Kind::Text, false, "[{id: \"hole\" center: \"o\" radius: 4mm} ...]"),
+        o("arcs", "Arcs", Kind::Text, false, "[{id: \"cap\" center: \"c\" start: \"p\" end: \"q\"} ...], counter-clockwise from start to end"),
+        o("constraints", "Constraints", Kind::Text, false, "[[@fixed @o] [@horizontal @bottom] [@length @bottom 40mm], {diameter: \"hole\" value: 8mm} ...]; a record after a [..] needs the comma before it"),
+        o("allow_underconstrained", "Allow freedom", Kind::Bool, false, "false: geometry the constraints leave free to move is an error (default true: it stays as drawn and is reported)"),
+        f("weld_tol", "Weld tolerance", Kind::Length, false, 0.0, 1.0 * MM, 0.0001 * MM, "ends this close are one corner (default 0.0001mm)"),
+        o("require_closed", "Require closed", Kind::Bool, false, "false: lines and arcs that close no outline are left out instead of an error"),
+    ], example: "ConstrainedSketch{points: {o: [0mm 0mm] a: [38mm 1mm] b: [41mm 19mm] c: [1mm 21mm]} lines: [{id: \"bottom\" a: \"o\" b: \"a\"} {id: \"right\" a: \"a\" b: \"b\"} {id: \"top\" a: \"b\" b: \"c\"} {id: \"left\" a: \"c\" b: \"o\"}] constraints: [[@fixed @o] [@horizontal @bottom] [@vertical @right] [@horizontal @top] [@vertical @left] [@length @bottom 40mm] [@length @right 20mm]]}" },
     Proto { name: "Rect", call: "", args: &[], group: Group::Shape, help: "A rectangle; corner rounds, chamfer cuts its corners.", fields: &[
         o("size", "Size", Kind::Point2, true, "[w h]"), AT2,
         f("corner", "Corner radius", Kind::Radius, false, 0.0, 500.0 * MM, 0.1 * MM, ""),

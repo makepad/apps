@@ -1959,3 +1959,159 @@ fn a_module_isolate_calls_a_library_fn_by_name_with_copied_values() {
     let errors = ModuleIsolate::load(&broken).err().expect("a library that does not parse is refused");
     assert!(errors.iter().any(|e| e.message.contains("bad.splash")), "a load error names the library: {errors:?}");
 }
+
+const SKETCH_HEAD: &str = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n";
+
+/// The sketch a mesh extrude (`m.extrude`) was lowered with.
+fn extruded_sketch(p: &Program, name: &str) -> Sketch {
+    match &p.graph.node(p.solid(name).unwrap_or_else(|| panic!("no {name}: {:?}", ids(p))).node).op {
+        Op::Extrude { sketch, .. } => sketch.clone(),
+        other => panic!("{name} is not an extrude: {other:?}"),
+    }
+}
+
+/// A 40 x 20 mm plate with an 8 mm hole, drawn loosely and placed by its constraints, extrudes
+/// to its exact outline: as `ConstrainedSketch{..}` with the constraints as tuples, and as
+/// `m.constrained_sketch({..})` with them as records. Lengths reach the solver in mm and come
+/// back in the host's unit, so a host that counts in metres gets the same plate in metres.
+#[test]
+fn script_constrained_sketch_extrude_exact_volume() {
+    use makepad_csg_cad::constrain::ConstraintStatus;
+    const GEOMETRY: &str = "points: {o: [0mm 0mm] a: [38mm 1mm] b: [41mm 19mm] c: [1mm 21mm] h: [18mm 9mm]}\n    lines: [{id: \"bottom\" a: \"o\" b: \"a\"} {id: \"right\" a: \"a\" b: \"b\"} {id: \"top\" a: \"b\" b: \"c\"} {id: \"left\" a: \"c\" b: \"o\"}]\n    circles: [{id: \"hole\" center: \"h\" radius: 5mm}]\n";
+    const TUPLES: &str = "constraints: [[@fixed @o] [@horizontal @bottom] [@vertical @right] [@horizontal @top] [@vertical @left] [@length @bottom 40mm] [@length @right 20mm] [@diameter @hole 8mm] [@distance_x @o @h 20mm] [@distance_y @o @h 10mm]]";
+    const RECORDS: &str = "constraints: [{fix: \"o\" at: [0mm 0mm]} {horizontal: \"bottom\"} {vertical: \"right\"} {parallel: [\"top\" \"bottom\"]} {perpendicular: [\"left\" \"bottom\"]} {length: \"bottom\" value: 40mm} {length: \"right\" value: 20mm} {diameter: \"hole\" value: 8mm driven: false} {kind: @distance_x a: @o b: @h value: 20mm} {kind: @distance_y a: @o b: @h value: 10mm driven: false}]";
+    let exact = (40.0 * 20.0 - std::f64::consts::PI * 16.0) * 12.0;
+    let check = |what: &str, sketch: &Sketch, k: f64| {
+        let [Shape::Path { start, segs }, Shape::Circle { center, r }] = sketch.shapes.as_slice() else { panic!("{what}: an outline and its hole, not {:?}", sketch.shapes) };
+        let mut corners = vec![*start];
+        corners.extend(segs.iter().map(|s| match s {
+            Seg::Line(to) => *to,
+            other => panic!("{what}: a rectangle's sides are lines, not {other:?}"),
+        }));
+        corners.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9 * k);
+        if corners.len() == 5 {
+            corners.pop();
+        }
+        let area: f64 = (0..corners.len()).map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+            0.5 * (a[0] * b[1] - a[1] * b[0])
+        }).sum();
+        near(area / (k * k), 800.0, 1e-6, &format!("{what}: the outline's area, counter-clockwise"));
+        for want in [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]] {
+            assert!(corners.iter().any(|c| (c[0] / k - want[0]).hypot(c[1] / k - want[1]) < 1e-6), "{what}: a corner at {want:?} mm: {corners:?}");
+        }
+        near(*r / k, 4.0, 1e-6, &format!("{what}: the hole's radius"));
+        assert!((center[0] / k - 20.0).hypot(center[1] / k - 10.0) < 1e-6, "{what}: the hole's centre {center:?}");
+        near((area - std::f64::consts::PI * r * r) / (k * k) * 12.0, exact, 1e-4, &format!("{what}: the plate's exact volume"));
+    };
+    for (what, sketch) in [("ConstrainedSketch{..} with tuples", format!("ConstrainedSketch{{\n    {GEOMETRY}    {TUPLES}\n}}")), ("m.constrained_sketch({..}) with records", format!("m.constrained_sketch({{\n    {GEOMETRY}    {RECORDS}\n}})"))] {
+        let src = format!("{SKETCH_HEAD}let s = {sketch}\nlet part = m.extrude({{sketch: s height: 12mm}})\nplace(part)\n");
+        let p = eval(&src).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let [d] = p.sketches.as_slice() else { panic!("{what}: one sketch is reported, not {:?}", p.sketches) };
+        assert_eq!((d.status, d.dof, d.redundant_count, d.constraints), (ConstraintStatus::WellConstrained, 0, 0, 10), "{what}: {d:?}");
+        assert!(d.residual < 1e-7 && d.conflicts.is_empty() && d.under_constrained_points.is_empty() && d.driven.is_empty(), "{what}: {d:?}");
+        assert_eq!((d.name.as_str(), d.entities.points, d.entities.lines, d.entities.circles, d.entities.arcs, d.entities.construction), ("s", 5, 4, 1, 0, 0), "{what}: named by its let, with what it holds");
+        check(what, &extruded_sketch(&p, "part"), 1.0);
+        // The mesh rounds the hole with chords inside it, so it holds a little more than the plate.
+        let (volume, lo, hi) = measured(&p, "part");
+        assert!(volume >= exact - 1e-6 && volume <= exact * 1.001, "{what}: the meshed plate holds {volume} mm3 against {exact}");
+        near(hi[0] - lo[0], 40.0, 1e-6, &format!("{what}: the plate's length"));
+        // A host whose unit is the metre: no thousandfold shrink or growth on the way.
+        let metres = evaluate(&src, &Options { generated: &Default::default(), assets: &Assets::new(), images: &Default::default(), extension: "fab", libraries: &[], inputs: &NO_INPUTS, unit: 1.0, roots: ROOTS, overrides: HashMap::new(), weave: None, solved: HashMap::new() }).unwrap_or_else(|e| panic!("{what} in metres: {e:?}"));
+        check(&format!("{what}, in metres"), &extruded_sketch(&metres, "part"), 0.001);
+        assert!(metres.sketches[0].residual < 1e-7, "the solver works in mm whatever the host's unit: {:?}", metres.sketches[0]);
+    }
+}
+
+/// Constraints that contradict fail the lowering, and both the error and the sketch's report
+/// name them as they were written. An arc brings two constraints of its own into the solver,
+/// before the written ones: the labels follow the written order all the same.
+#[test]
+fn script_constrained_sketch_conflict_reports_labels() {
+    use makepad_csg_cad::constrain::{ConflictKind, ConstraintStatus};
+    let src = format!("{SKETCH_HEAD}let s = ConstrainedSketch{{\n    name: \"clash\"\n    points: {{k: [0mm 0mm] p: [10mm 0mm] q: [0mm 10mm] o: [0mm 20mm] a: [39mm 21mm]}}\n    arcs: [{{id: \"cap\" center: \"k\" start: \"p\" end: \"q\"}}]\n    lines: [{{id: \"bottom\" a: \"o\" b: \"a\"}}]\n    constraints: [[@fixed @k] [@fixed @o] [@horizontal @bottom] [@length @bottom 40mm] [@distance_x @o @a 42mm]]\n}}\nlet part = m.extrude({{sketch: s height: 5mm}})\n");
+    let options = Options { generated: &Default::default(), assets: &Assets::new(), images: &Default::default(), extension: "fab", libraries: &[], inputs: &NO_INPUTS, unit: 1000.0, roots: ROOTS, overrides: HashMap::new(), weave: None, solved: HashMap::new() };
+    let (error, sketches) = options.evaluate_reporting_sketches(&src, &[]).err().expect("contradicting constraints do not lower");
+    let errors = error.diagnostics();
+    let (length, across, level) = ("c3:length(bottom)=40mm", "c4:distance_x(o,a)=42mm", "c2:horizontal(bottom)");
+    assert!(errors.len() == 1 && errors[0].line == 4 && errors[0].message.starts_with("ConstrainedSketch: sketch 'clash' is over-constrained"), "one error at the sketch: {errors:?}");
+    assert!(errors[0].message.contains(length) && errors[0].message.contains(across), "the error names the pair: {errors:?}");
+    assert_eq!(eval(&src).err().expect("the plain entry fails alike"), errors);
+    let [d] = sketches.as_slice() else { panic!("the failed sketch is still reported, once: {sketches:?}") };
+    assert!(matches!(d.status, ConstraintStatus::OverConstrainedConflicting { conflicting_groups: 1 }), "{d:?}");
+    assert_eq!((d.name.as_str(), d.constraints, d.entities.arcs), ("clash", 5, 1));
+    let [group] = d.conflicts.as_slice() else { panic!("one conflicting set: {:?}", d.conflicts) };
+    assert_eq!(group.kind, ConflictKind::Conflicting);
+    assert!(group.inconsistency > 1.0, "40 against 42 mm: {group:?}");
+    assert!(group.labels.iter().any(|l| l == length) && group.labels.iter().any(|l| l == across), "the pair by its labels: {group:?}");
+    assert!(group.labels.iter().all(|l| [length, across, level].contains(&l.as_str())), "nothing else, and no label two places off for the arc's own constraints: {group:?}");
+    // What is written wrong is refused before any solve, by the constraint's place and names.
+    for (constraint, why) in [("[@length @nope 4mm]", "nothing is named 'nope'"), ("[@length @o 4mm]", "'o' is a point, where `length` takes a line"), ("[@length @bottom]", "needs its value"), ("[@wobble @bottom]", "`wobble` is not a constraint"), ("[@driven [@horizontal @bottom]]", "only a dimension can be driven")] {
+        let bad = src.replace("[@distance_x @o @a 42mm]", constraint);
+        let options = Options { generated: &Default::default(), assets: &Assets::new(), images: &Default::default(), extension: "fab", libraries: &[], inputs: &NO_INPUTS, unit: 1000.0, roots: ROOTS, overrides: HashMap::new(), weave: None, solved: HashMap::new() };
+        let (error, sketches) = options.evaluate_reporting_sketches(&bad, &[]).err().unwrap_or_else(|| panic!("{constraint} is refused"));
+        let errors = error.diagnostics();
+        assert!(errors[0].message.contains("constraint c4") || errors[0].message.contains("constraint 4"), "{constraint}: {errors:?}");
+        assert!(errors[0].message.contains(why) && sketches.is_empty(), "{constraint}: {errors:?}");
+    }
+}
+
+/// A slot of two half circles and two tangent lines keeps its arcs as arcs through the mesh and
+/// the exact extrude, a driven dimension reads its length off the solved sketch without holding
+/// it, and a sketch two solids take is solved and reported once.
+#[test]
+fn script_constrained_sketch_arcs_preserve_arc_radius_and_driven_value() {
+    use makepad_csg_cad::constrain::ConstraintStatus;
+    let src = format!("{SKETCH_HEAD}let s = ConstrainedSketch{{\n    points: {{c1: [0mm 0mm] c2: [28mm 1mm] p1: [0mm, -5.5mm] p2: [29mm, -4mm] p3: [27mm 6mm] p4: [1mm 5mm]}}\n    arcs: [{{id: \"right\" center: \"c2\" start: \"p2\" end: \"p3\"}} {{id: \"left\" center: \"c1\" start: \"p4\" end: \"p1\"}}]\n    lines: [{{id: \"bottom\" a: \"p1\" b: \"p2\"}} {{id: \"top\" a: \"p3\" b: \"p4\"}} {{id: \"axis\" a: \"c1\" b: \"c2\" construction: true}}]\n    constraints: [[@fixed @c1] [@horizontal @axis] [@length @axis 30mm] [@equal @right @left] [@radius @right 5mm] [@tangent @bottom @left] [@tangent @bottom @right] [@tangent @top @right] [@tangent @top @left] [@driven [@distance @p1 @p3]], {{kind: @arc_angle arc: @left driven: true}}]\n}}\nlet plate = m.extrude({{sketch: s height: 12mm}})\nlet body = m.brep.extrude({{sketch: s height: 12mm}})\nlet both = m.extrude({{sketch: Sketch{{shapes: [s]}} height: 2mm}})\n");
+    let p = eval(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let [d] = p.sketches.as_slice() else { panic!("three solids take the sketch, and it is reported once: {:?}", p.sketches) };
+    assert_eq!((d.status, d.dof, d.constraints, d.entities.arcs, d.entities.lines, d.entities.construction), (ConstraintStatus::WellConstrained, 0, 11, 2, 3, 1), "{d:?}");
+    let [(across, length), (sweep, angle)] = d.driven.as_slice() else { panic!("two driven dimensions: {:?}", d.driven) };
+    assert_eq!((across.as_str(), sweep.as_str()), ("c9:distance(p1,p3)", "c10:arc_angle(left)"), "a driven dimension keeps its written place, past the arcs' own constraints");
+    near(*length, 1000f64.sqrt(), 1e-6, "from [0 -5] to [30 5] mm");
+    near(*angle, 180.0, 1e-6, "the left cap is a half circle, in degrees");
+    let exact = csg_graph::eval::brep_steps(&p.graph, p.solid("body").unwrap().node);
+    let BrepOp::Extrude { sketch: exact, .. } = &exact[0].op else { panic!("body extrudes the sketch") };
+    for (what, sketch) in [("the mesh extrude", extruded_sketch(&p, "plate")), ("the exact extrude", exact.clone()), ("as a Sketch's shape", extruded_sketch(&p, "both"))] {
+        let [Shape::Path { segs, .. }] = sketch.shapes.as_slice() else { panic!("{what}: one outline, the axis left out: {:?}", sketch.shapes) };
+        let arcs: Vec<f64> = segs.iter().filter_map(|s| match s {
+            Seg::ArcRadius { r, .. } => Some(*r),
+            _ => None,
+        }).collect();
+        assert_eq!((segs.len(), segs.iter().filter(|s| matches!(s, Seg::Line(_))).count(), arcs.len()), (4, 2, 2), "{what}: two lines and two arcs, no chords: {segs:?}");
+        assert!(arcs.iter().all(|r| (r - 5.0).abs() < 1e-6), "{what}: both caps turn counter-clockwise at 5 mm: {arcs:?}");
+    }
+    let (volume, lo, hi) = measured(&p, "plate");
+    let want = (30.0 * 10.0 + std::f64::consts::PI * 25.0) * 12.0;
+    assert!(volume <= want + 1e-6 && volume >= want * 0.998, "the meshed slot holds {volume} mm3 of {want}");
+    near(hi[0] - lo[0], 40.0, 1e-3, "the slot's length");
+}
+
+/// A sketch with freedom left still lowers as drawn, and says which points can move and along
+/// what; `allow_underconstrained: false` makes that an error. A constraint that only repeats the
+/// others is counted, not refused.
+#[test]
+fn script_constrained_sketch_under_constrained_and_redundant() {
+    use makepad_csg_cad::constrain::{ConflictKind, ConstraintStatus};
+    let rect = |name: &str, more: &str| format!("ConstrainedSketch{{\n    name: \"{name}\"\n    points: {{o: [0mm 0mm] a: [38mm 1mm] b: [41mm 19mm] c: [1mm 21mm]}}\n    lines: [{{id: \"bottom\" a: \"o\" b: \"a\"}} {{id: \"right\" a: \"a\" b: \"b\"}} {{id: \"top\" a: \"b\" b: \"c\"}} {{id: \"left\" a: \"c\" b: \"o\"}}]\n    constraints: [[@fixed @o] [@horizontal @bottom] [@vertical @right] [@horizontal @top] [@vertical @left] [@length @bottom 40mm]{more}]\n}}");
+    let src = format!("{SKETCH_HEAD}let loose = m.extrude({{sketch: {} height: 5mm}})\nlet doubled = m.extrude({{sketch: {} height: 5mm}})\n", rect("loose", ""), rect("doubled", " [@length @right 20mm] [@length @top 40mm]"));
+    let p = eval(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let [loose, doubled] = p.sketches.as_slice() else { panic!("one report per sketch, in order: {:?}", p.sketches) };
+    assert_eq!((loose.name.as_str(), loose.status, loose.dof, loose.redundant_count), ("loose", ConstraintStatus::UnderConstrained { dof: 1 }, 1, 0), "{loose:?}");
+    let free: Vec<&str> = loose.under_constrained_points.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(free, ["b", "c"], "the top's two ends slide; the bottom's are held: {loose:?}");
+    for point in &loose.under_constrained_points {
+        assert!(point.dof == 1 && point.axes[0][0].abs() < 1e-9 && (point.axes[0][1].abs() - 1.0).abs() < 1e-9 && point.axes[1] == [0.0, 0.0], "{} moves up and down only: {point:?}", point.name);
+    }
+    let (b, c) = (&loose.under_constrained_points[0], &loose.under_constrained_points[1]);
+    assert!((b.at_mm[0] - 40.0).abs() < 1e-6 && c.at_mm[0].abs() < 1e-6 && (b.at_mm[1] - c.at_mm[1]).abs() < 1e-6 && b.at_mm[1] > 15.0, "they stay near where they were drawn, in mm: {loose:?}");
+    let (_, lo, hi) = measured(&p, "loose");
+    near(hi[0] - lo[0], 40.0, 1e-6, "the loose sketch still extrudes, its held length exact");
+    assert_eq!((doubled.name.as_str(), doubled.status, doubled.dof, doubled.redundant_count), ("doubled", ConstraintStatus::OverConstrainedRedundant { dof: 0, redundant: 1 }, 0, 1), "{doubled:?}");
+    assert!(doubled.conflicts.iter().all(|g| g.kind == ConflictKind::Redundant && g.inconsistency < 1e-6) && doubled.conflicts.iter().any(|g| g.labels.iter().any(|l| l == "c7:length(top)=40mm")), "the repeat is named as redundant: {:?}", doubled.conflicts);
+    let (volume, ..) = measured(&p, "doubled");
+    near(volume, 40.0 * 20.0 * 5.0, 1e-6, "the doubled sketch extrudes to its plate");
+    let strict = src.replace("name: \"loose\"", "name: \"loose\" allow_underconstrained: false");
+    let errors = eval(&strict).err().expect("freedom left is an error when asked");
+    assert!(errors[0].message.contains("sketch 'loose' is under-constrained, 1 degree of freedom left: point b, point c can still move"), "{errors:?}");
+}

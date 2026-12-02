@@ -61,6 +61,7 @@ mod casters;
 mod dsl;
 pub mod elements;
 pub mod force;
+pub mod clay;
 pub mod pack;
 pub mod paint;
 mod picture;
@@ -153,6 +154,7 @@ pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
     fab_sdf_tiles::script_mod(vm);
     print::script_mod(vm);
     force::script_mod(vm);
+    clay::script_mod(vm);
     fab_elec_view::live::script_mod(vm);
     fab_elec_view::live::strip::script_mod(vm);
     // The firmware's steps, before the transport and the Firmware pane that hold them.
@@ -1056,6 +1058,8 @@ pub struct FabViewport {
     draw_force: force::DrawFabForce,
     #[live]
     draw_force_aux: force::DrawFabForceAux,
+    #[live] draw_clay: clay::DrawFabClay,
+    #[live] draw_clay_aux: clay::DrawFabClayAux,
     #[live]
     draw_board: board::DrawFabBoard,
     #[live]
@@ -2068,7 +2072,7 @@ impl FabViewport {
     fn handle_tracer(&mut self, cx: &mut Cx, event: &Event) {
         let scene = self.scene().clone();
         let mut scene = scene.borrow_mut();
-        if matches!(event, Event::Signal) && scene.sdf.borrow_mut().take_woke() {
+        if matches!(event, Event::Signal) && (scene.sdf.borrow_mut().take_woke() | scene.clay_layer.take_woke()) {
             scene.sdf_look = true;
             if !makepad_xr_stream::XrDesktopFreeze::active(cx) {
                 self.redraw(cx);
@@ -3027,6 +3031,11 @@ impl FabViewport {
                 if let Some(previous) = previous { let _ = cx3d.set_scene_world_transform_3d(previous); }
                 cx3d.end_scene_3d();
             }
+            if scene.clay_layer.has_chunks() {
+                cx3d.begin_scene_3d(fab_state);
+                self.draw_calls += scene.clay_layer.draw(cx3d, state, self.pane, None, &mut self.draw_clay_aux, &mut self.draw_clay);
+                cx3d.end_scene_3d();
+            }
             if let Some(frame) = force_frame {
                 cx3d.begin_scene_3d(fab_state);
                 let previous = cx3d.set_scene_world_transform_3d(Mat4f::identity());
@@ -3044,7 +3053,7 @@ impl FabViewport {
             }
         }
         let scene = scene_handle.borrow();
-        self.draw_calls += scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::Aux(&mut self.sdf_tile), &fab_state.view, &fab_state.projection, rect.size, Mat4f::identity(), &planes, state);
+        self.draw_calls += scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::Aux(&mut self.sdf_tile), &fab_state.view, &fab_state.projection, rect.size, Mat4f::identity(), &planes, state, &scene.clay_layer);
         cx.end_pass_sized_turtle();
         self.aux_list.end(cx);
         cx.end_pass(&self.aux_pass);
@@ -3089,7 +3098,7 @@ impl FabViewport {
             }
             let scene = scene_handle.borrow();
             if scene_ghosts {
-                self.draw_calls += scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::GhostAux(&mut self.sdf_tile), &fab_state.view, &fab_state.projection, rect.size, Mat4f::identity(), ghost_planes, state);
+                self.draw_calls += scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::GhostAux(&mut self.sdf_tile), &fab_state.view, &fab_state.projection, rect.size, Mat4f::identity(), ghost_planes, state, &scene.clay_layer);
             }
             cx.end_pass_sized_turtle();
             self.ghost_list.end(cx);
@@ -3190,6 +3199,11 @@ impl FabViewport {
             let cx3d = &mut Cx3d::new(cx.cx);
             self.draw_lit_pass(cx3d, render_state, state, world);
             let mut scene = scene_handle.borrow_mut();
+            if scene.clay_layer.has_chunks() {
+                cx3d.begin_scene_3d(render_state);
+                self.draw_calls += scene.clay_layer.draw(cx3d, state, self.pane, Some(&light), &mut self.draw_clay_aux, &mut self.draw_clay);
+                cx3d.end_scene_3d();
+            }
             if let Some(frame) = force_frame {
                 cx3d.begin_scene_3d(render_state);
                 let previous = cx3d.set_scene_world_transform_3d(Mat4f::identity());
@@ -3223,7 +3237,7 @@ impl FabViewport {
             renderer.bind_ibl(cx.cx, &mut self.sdf_tile_lit.draw_vars);
         }
         let scene = scene_handle.borrow();
-        let calls = scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::TileLit { draw: &mut self.sdf_tile_lit, light: &light, accent: self.color_pick }, &render_state.view, &fab_state.projection, rect.size, render_from_fab(), &planes, state);
+        let calls = scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::TileLit { draw: &mut self.sdf_tile_lit, light: &light, accent: self.color_pick }, &render_state.view, &fab_state.projection, rect.size, render_from_fab(), &planes, state, &scene.clay_layer);
         self.draw_calls += calls;
         self.parts_drawn = calls as usize + scene.glass_layer.shown_under(state, poses) + state.plate.parts.iter().filter_map(|p| p.element).filter(|e| !sdf_drawn.contains(e) && state.is_drawn_in(*e, self.pane)).count();
         self.sdf_gpu_prof(cx);
@@ -3323,8 +3337,7 @@ impl FabViewport {
                     if opacity > 0.0 {
                         cx3d.begin_scene_3d(fab_state);
                         let vars = &mut self.draw_issue_spot.draw_vars;
-                        vars.set_uniform(cx3d.cx, live_id!(u_opacity), &[opacity]);
-                        let calls = print::draw_markers(cx3d, &spot.instances, &mut self.print_palette, None, vars);
+                        let calls = print::draw_issue_spot(cx3d, spot, &mut self.print_palette, opacity, vars);
                         self.draw_calls += calls;
                         if calls > 0 { self.issue_spot_drawn = Some((spot.clone(), opacity)); }
                         cx3d.end_scene_3d();

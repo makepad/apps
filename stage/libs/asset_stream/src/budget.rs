@@ -22,7 +22,7 @@ use crate::{ConsumerLoad, FrameGroup, MediaIdentity, TimelineSnapshot, UploadFra
 use std::sync::atomic::AtomicBool;
 
 /// Decoders open at once, across every session.
-pub const MAX_VIDEO_SOURCES: usize = 8;
+pub const MAX_VIDEO_SOURCES: usize = 12;
 /// The longer side of a picture, landscape or portrait (UHD 4K). A file
 /// larger is refused at open.
 pub const MAX_VIDEO_LONG_SIDE: u32 = 3840;

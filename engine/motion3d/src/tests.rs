@@ -965,3 +965,55 @@ fn a_scene_imports_its_documents_modules() {
     let m = &f.meshes[0].instances[0].transform.v;
     assert!((m[12] - 3.5).abs() < 1e-5 && (m[13] - 2.5).abs() < 1e-5, "{:?}", &m[12..15]);
 }
+
+#[test]
+fn hero_stage_bento_stage_and_exploded_layers_kits_evaluate_cleanly() {
+    fn frames(kit: &str) -> Vec<SceneFrame> {
+        let mut doc = load(&format!("use mod.scene.*; Scene3D{{children: [{kit}]}}"));
+        assert!(doc.warnings.is_empty(), "{kit}: {:?}", doc.warnings);
+        [0.0, 0.5, 1.0, 2.4].into_iter().map(|t| {
+            let frame = eval(&mut doc, t);
+            assert!(frame.errors.is_empty(), "{kit} at {t}: {:?}", frame.errors);
+            assert_eq!(frame.lights.len(), 2);
+            assert!(frame.lights.iter().all(|l| l.position[1] > 0.0));
+            assert!(frame.camera.position.into_iter().all(f32::is_finite));
+            assert!(frame.camera.position[2] > 0.0);
+            assert!(!frame.meshes.is_empty() && frame.meshes.iter().all(|m| !m.mesh.indices.is_empty()));
+            frame
+        }).collect()
+    }
+    fn picture(frame: &SceneFrame, name: &str) -> [f32; 3] {
+        let mesh = frame.meshes.iter().find(|m| m.material.external.as_deref() == Some(name)).unwrap();
+        transform_point(&mesh.instances[0].transform, [0.0; 3])
+    }
+    let hero = frames("HeroStage{}");
+    assert_eq!(hero[0].points.iter().map(PointsDraw::count).sum::<usize>(), 40);
+    assert!(hero[0].reflector.is_some() && hero[0].contact.is_some());
+    assert!(hero[0].points.iter().flat_map(|draw| &draw.points).all(|p| p.pos[0].abs() > 2.2));
+    assert_ne!(hero[0].points[0].points[0].pos, hero[1].points[0].points[0].pos);
+    for movement in ["keynote_push", "hero_arc", "whip_reveal", "crane_settle", "none"] {
+        let shots = frames(&format!(r#"HeroStage{{screen: "run" fit: @contain crop: [8, 4, 640, 360] camera_move: @{movement} dust_count: 0 elevation: -1}}"#));
+        assert_eq!(shots[0].camera.position == shots[3].camera.position, movement == "none", "{movement}");
+        for f in shots {
+            assert!(f.points.is_empty() && f.camera.position[1] > picture(&f, "run")[1]);
+            let screen = f.meshes.iter().find(|m| m.material.external.is_some()).unwrap();
+            assert_eq!(screen.material.crop, Some([8.0, 4.0, 640.0, 360.0]));
+            assert_eq!(screen.material.fit, crate::scene::MapFit::Contain);
+        }
+    }
+
+    frames("BentoStage3D{}");
+    for n in [2, 4, 6, 9] {
+        let names = (0..n).map(|i| format!(r#""tile{i}""#)).collect::<Vec<_>>().join(", ");
+        let grid = frames(&format!("BentoStage3D{{screens: [{names}] focus: keys([0, -1], [1, 0], [2, -1]) focus_zoom: 1.1}}"));
+        assert_eq!(grid[0].meshes.iter().filter(|m| m.material.external.is_some()).count(), n);
+        assert!(grid[0].reflector.is_some());
+        let xs: Vec<f32> = grid.iter().map(|f| picture(f, "tile0")[0].abs()).collect();
+        assert!(xs[0] > xs[1] && xs[1] > xs[2] && xs[3] == xs[0], "{n}: {xs:?}");
+    }
+    frames("ExplodedLayers3D{}");
+    let layers = frames(r#"ExplodedLayers3D{layers: ["base", "ui", "code", "glass"] tilt_y: -25 spread: keys([0, 0], [1, 1.5], [2, 0])}"#);
+    let separation: Vec<f32> = layers.iter().map(|f| picture(f, "glass")[2] - picture(f, "base")[2]).collect();
+    assert!(separation[0] < 0.02 && separation[1] > 1.0 && separation[2] > separation[1]);
+    assert_eq!(separation[3], separation[0]);
+}

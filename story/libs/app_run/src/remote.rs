@@ -11,6 +11,10 @@ pub struct Remote {
     /// The `activity` counter pinned at launch; mutations carry it, and an answer whose
     /// end line reports another counter means a person touched the window.
     pub user_seq: Option<u64>,
+    /// True when talking to a JIT-hosted (`makepad run`) endpoint whose host
+    /// owns the `end` line and omits `remote_core::end_fields`'s `user_seq`
+    /// (`if_user_seq` on mutations is still enforced by the app itself).
+    pub jit: bool,
 }
 
 /// The `user_seq` of an answer's end line.
@@ -20,7 +24,7 @@ fn end_seq(end: &str) -> Option<u64> {
 
 impl Remote {
     pub fn new() -> Remote {
-        Remote { client: None, user_seq: None }
+        Remote { client: None, user_seq: None, jit: false }
     }
 
     /// Connects to the socket of the startup line.
@@ -57,8 +61,8 @@ impl Remote {
             match end.as_deref().and_then(end_seq) {
                 Some(now) if now != seq => return Err(format!("{shown}: a person used the window (user_seq {now}); the run is void")),
                 Some(_) => {}
-                // the app is gone after a quit
-                None if matches!(argv.first().map(String::as_str), Some("quit" | "gq")) => {}
+                // the app is gone after a quit, or the JIT host owns the end line without `user_seq`
+                None if self.jit || matches!(argv.first().map(String::as_str), Some("quit" | "gq")) => {}
                 None => return Err(format!("{shown}: the answer carries no ownership reading")),
             }
         }

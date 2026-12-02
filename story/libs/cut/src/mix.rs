@@ -2,13 +2,17 @@
 //! decoded PCM, at its gain and pan per sample (keys, fades and ducking
 //! included), band-limited resampled into 48 kHz stereo, in pieces of any
 //! size (the export pushes one video frame's worth at a time); and the
-//! loudness normalization of the whole mix. Pure: no clock, no device, no
+//! loudness normalization of the whole mix; the `Foley` nodes' synthesized
+//! cues ([`crate::foley`]) and, when the output names one, the studio
+//! mastering chain ([`crate::mastering`]). Pure: no clock, no device, no
 //! renderer, so the desktop's export and preview and the web film all mix
 //! with this one code.
 
 use relax_attr::relax;
 use crate::audio::{db_to_gain, loudness_gain};
-use crate::{AssetRef, CutDoc, CutEval, CutTree, MediaRef, RunRef, TakeInfo};
+use crate::foley::{render as render_foley, FOLEY_RATE};
+use crate::mastering::{MasterChain, MasteringSpec};
+use crate::{AssetRef, CutDoc, CutEval, CutNodeKind, CutTree, MediaRef, RunRef, TakeInfo};
 use makepad_audio_dsp::loudness::LoudnessMeter;
 use makepad_stage_audio_media::pcm::TrackPcm;
 use std::collections::HashMap;
@@ -38,12 +42,87 @@ pub struct AudioMix {
     pub gain: f64,
     /// Resampling kernels by (source rate, speed).
     pub kernels: Mutex<HashMap<(u32, u64), Arc<Kernel>>>,
+    /// Rendered foley cues by [`crate::foley::FoleyCue::sound_key`].
+    foley: Mutex<HashMap<u64, Arc<Vec<[f32; 2]>>>>,
+    /// The mastering chain's running state for [`AudioMix::output_f32`].
+    master: Mutex<Option<MasterRun>>,
 }
+
+/// The mastering chain as [`AudioMix::output_f32`] runs it: where it is in
+/// the mix, and the gain it was made with.
+struct MasterRun {
+    chain: MasterChain,
+    gain: u64,
+    /// The next output sample it gives, and the next input it takes.
+    next: u64,
+    fed: u64,
+    /// Outputs still to drop after a (re)start: the chain's latency.
+    discard: usize,
+}
+
+/// Seconds of mix a mastering chain runs before a sample it was asked for
+/// out of order (a seek), so its filters, compressor and limiter have
+/// settled there.
+const MASTER_PRE_ROLL: u64 = SAMPLE_RATE as u64 / 2;
 
 #[relax(O3, always)]
 impl AudioMix {
     pub fn new(doc: Arc<CutDoc>, sources: HashMap<MediaRef, Arc<TrackPcm>>) -> Self {
-        Self { doc, tree: None, marks: HashMap::new(), takes: HashMap::new(), sources, gain: 1.0, kernels: Mutex::new(HashMap::new()) }
+        Self {
+            doc, tree: None, marks: HashMap::new(), takes: HashMap::new(), sources, gain: 1.0, kernels: Mutex::new(HashMap::new()),
+            foley: Mutex::new(HashMap::new()), master: Mutex::new(None),
+        }
+    }
+
+    /// The mastering chain the cut's output names, if any.
+    pub fn mastering(&self) -> Option<MasteringSpec> {
+        self.doc.output.mastering
+    }
+
+    /// The loudness the mix is normalized to: the output's `loudness`, else
+    /// its mastering's target.
+    pub fn loudness_target(&self) -> Option<f64> {
+        self.doc.output.loudness.or(self.doc.output.mastering.map(|spec| spec.lufs))
+    }
+
+    /// `count` stereo frames of the finished mix from output sample
+    /// `first`, interleaved, full scale 1: the mix at its gain, through the
+    /// mastering chain when the output names one, within full scale. In
+    /// order, block after block, the chain runs on; a block out of order
+    /// (a seek) restarts it [`MASTER_PRE_ROLL`] before it.
+    pub fn output_f32(&self, first: u64, count: usize) -> Vec<f32> {
+        let gain = self.gain as f32;
+        let Some(spec) = self.mastering() else {
+            return self.mix_f32(first, count).into_iter().map(|v| (v * gain).clamp(-1.0, 1.0)).collect();
+        };
+        let mut guard = self.master.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh = !matches!(guard.as_ref(), Some(run) if run.next == first && run.gain == self.gain.to_bits());
+        if fresh {
+            let start = first.saturating_sub(MASTER_PRE_ROLL);
+            *guard = Some(MasterRun { chain: MasterChain::new(&spec, self.gain), gain: self.gain.to_bits(), next: start, fed: start, discard: MasterChain::LATENCY });
+        }
+        let run = guard.as_mut().expect("started");
+        let mut out = Vec::with_capacity(count * 2);
+        let end = first + count as u64;
+        while run.next < end {
+            // Enough input for the outputs still wanted, latency included.
+            let want = (end - run.next) as usize + run.discard;
+            let block = self.mix_f32(run.fed, want);
+            run.fed += want as u64;
+            for frame in block.chunks_exact(2) {
+                let [l, r] = run.chain.process(frame[0] as f64, frame[1] as f64);
+                if run.discard > 0 {
+                    run.discard -= 1;
+                    continue;
+                }
+                if run.next >= first && run.next < end {
+                    out.push(l as f32);
+                    out.push(r as f32);
+                }
+                run.next += 1;
+            }
+        }
+        out
     }
 
     fn eval(&self) -> CutEval<'_> {
@@ -64,8 +143,7 @@ impl AudioMix {
     /// interleaved i16, at the mix's gain. Normalization keeps its peaks
     /// under [`PEAK_CEILING_DB`]; an authored mix past full scale clips.
     pub fn mix(&self, first: u64, count: usize) -> Vec<i16> {
-        let gain = self.gain as f32;
-        self.mix_f32(first, count).into_iter().map(|v| ((v * gain).clamp(-1.0, 1.0) * 32767.0).round() as i16).collect()
+        self.output_f32(first, count).into_iter().map(|v| (v * 32767.0).round() as i16).collect()
     }
 
     /// Measure the whole mix of `samples` stereo frames (BS.1770-4) in
@@ -73,6 +151,8 @@ impl AudioMix {
     /// `output.loudness`, capped so the sample peak stays under
     /// [`PEAK_CEILING_DB`]. A silent mix, or no target, keeps gain 1.
     /// Returns the measured loudness and whether the peak capped the gain.
+    /// A mastered mix is measured through its chain instead, until the
+    /// master's own loudness is on target (its limiter keeps the peaks).
     pub fn normalize(&mut self, samples: u64) -> Option<(f64, bool)> {
         let mut normalizer = Normalizer::new(samples);
         while normalizer.step(self, MEASURE_BLOCK) {}
@@ -106,7 +186,9 @@ impl AudioMix {
             // Source samples per output sample.
             let step = source_rate / rate * segment.speed.abs();
             let exact = pcm.sample_rate == SAMPLE_RATE && segment.speed == 1.0;
-            let kernel = (!exact).then(|| self.kernel(pcm.sample_rate, step));
+            // A speed ramp's pieces share kernels ([`ramp_kernel_step`]).
+            let kernel_step = if segment.ramped { ramp_kernel_step(step) } else { step };
+            let kernel = (!exact).then(|| self.kernel(pcm.sample_rate, kernel_step));
             for i in start..end {
                 let t = (first + i as u64) as f64 / rate;
                 // Along the segment's path: a nested sound carries every
@@ -128,8 +210,54 @@ impl AudioMix {
                 acc[i * 2 + 1] += r * (gain * gr) as f32;
             }
         }
+        self.mix_foley(&eval, first, &mut acc);
         acc
     }
+
+    /// The `Foley` nodes' cues into `acc` (from output sample `first`), at
+    /// each node's gain, fades, ducking and pan per sample. A cue renders
+    /// once and is kept.
+    fn mix_foley(&self, eval: &CutEval<'_>, first: u64, acc: &mut [f32]) {
+        debug_assert_eq!(FOLEY_RATE, SAMPLE_RATE);
+        let count = (acc.len() / 2) as i64;
+        let rate = SAMPLE_RATE as f64;
+        for node in &self.doc.nodes {
+            let CutNodeKind::Foley { cues, .. } = &node.kind else { continue };
+            for cue in cues {
+                let start = cue.first_frame();
+                let len = cue.frames() as i64;
+                // The part of the cue inside this window, in window samples.
+                let (from, to) = ((start - first as i64).max(0), (start + len - first as i64).min(count));
+                if from >= to {
+                    continue;
+                }
+                let samples = {
+                    let mut cache = self.foley.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cache.entry(cue.sound_key()).or_insert_with(|| Arc::new(render_foley(cue))).clone()
+                };
+                for i in from..to {
+                    let t = (first as i64 + i) as f64 / rate;
+                    let gain = eval.gain(node, t);
+                    if gain <= 0.0 {
+                        continue;
+                    }
+                    let [gl, gr] = balance(eval.pan(node, t));
+                    let [l, r] = samples[(first as i64 + i - start) as usize];
+                    acc[i as usize * 2] += l * (gain * gl) as f32;
+                    acc[i as usize * 2 + 1] += r * (gain * gr) as f32;
+                }
+            }
+        }
+    }
+}
+
+/// The kernel step a speed ramp's piece resamples with: at or under 1 the
+/// one kernel; above it the next step up on a grid of twelve per octave.
+fn ramp_kernel_step(step: f64) -> f64 {
+    if !(step > 1.0) {
+        return 1.0;
+    }
+    2f64.powf((step.log2() * 12.0).ceil() / 12.0)
 }
 
 /// [`AudioMix::normalize`] in steps, for a host that must not spend a long
@@ -139,31 +267,131 @@ pub struct Normalizer {
     peak: f32,
     first: u64,
     samples: u64,
+    /// A mastered mix's passes through its chain.
+    master: Option<MasterPasses>,
 }
+
+/// Normalizing a mastered mix: one pass measures the plain mix for a first
+/// gain, then passes through the mastering chain measure the master itself
+/// and correct the gain (secant steps on loudness against gain in dB)
+/// until it is within [`MASTER_TOLERANCE_LU`] of the target, at most
+/// [`MASTER_PASSES`] of them; the closest one wins.
+struct MasterPasses {
+    spec: MasteringSpec,
+    target: f64,
+    /// The plain mix's loudness (the first pass).
+    raw: Option<f64>,
+    /// The pass running: its gain in dB and its chain (None: the plain pass).
+    gain_db: f64,
+    chain: Option<MasterChain>,
+    /// Every chain pass so far: (gain dB, measured LUFS).
+    tries: Vec<(f64, f64)>,
+    done: bool,
+}
+
+/// How close a master's loudness must come to its target, LU.
+const MASTER_TOLERANCE_LU: f64 = 0.05;
+/// Chain passes a normalization runs at most; the closest is kept.
+const MASTER_PASSES: usize = 6;
 
 impl Normalizer {
     pub fn new(samples: u64) -> Self {
-        Self { meter: LoudnessMeter::new(SAMPLE_RATE), peak: 0.0, first: 0, samples }
+        Self { meter: LoudnessMeter::new(SAMPLE_RATE), peak: 0.0, first: 0, samples, master: None }
     }
 
     /// Measure the next `frames` of the mix; false once all is measured
     /// (or the cut asks for no loudness).
     pub fn step(&mut self, mix: &AudioMix, frames: usize) -> bool {
-        if mix.doc.output.loudness.is_none() || self.first >= self.samples {
-            return false;
+        let Some(target) = mix.loudness_target() else { return false };
+        if let Some(spec) = mix.mastering() {
+            let passes = self.master.get_or_insert_with(|| MasterPasses { spec, target, raw: None, gain_db: 0.0, chain: None, tries: Vec::new(), done: false });
+            if passes.done || self.samples == 0 {
+                return false;
+            }
+            let count = (self.samples - self.first).min(frames.max(1) as u64) as usize;
+            let block = mix.mix_f32(self.first, count);
+            self.first += count as u64;
+            match &mut passes.chain {
+                None => self.meter.push(&block),
+                Some(chain) => {
+                    let mut out = Vec::with_capacity(block.len());
+                    for frame in block.chunks_exact(2) {
+                        let [l, r] = chain.process(frame[0] as f64, frame[1] as f64);
+                        out.extend([l as f32, r as f32]);
+                    }
+                    // At the end, the chain's last samples out.
+                    if self.first >= self.samples {
+                        for _ in 0..MasterChain::LATENCY {
+                            let [l, r] = chain.process(0.0, 0.0);
+                            out.extend([l as f32, r as f32]);
+                        }
+                    }
+                    self.meter.push(&out);
+                }
+            }
+            if self.first < self.samples {
+                return true;
+            }
+            // A pass is complete: the next gain, or done.
+            let measured = self.meter.finish();
+            self.meter = LoudnessMeter::new(SAMPLE_RATE);
+            self.first = 0;
+            match (passes.chain.is_some(), measured) {
+                (false, None) => passes.done = true,
+                (false, Some(raw)) => {
+                    passes.raw = Some(raw);
+                    passes.gain_db = passes.target - raw;
+                }
+                (true, None) => {
+                    passes.tries.push((passes.gain_db, f64::NEG_INFINITY));
+                    passes.done = true;
+                }
+                (true, Some(lufs)) => {
+                    passes.tries.push((passes.gain_db, lufs));
+                    let error = passes.target - lufs;
+                    if error.abs() <= MASTER_TOLERANCE_LU || passes.tries.len() >= MASTER_PASSES {
+                        passes.done = true;
+                    } else {
+                        // The master's loudness rises by at most as much as
+                        // its input (compression, limiting): a secant
+                        // slope, kept between 0.2 and 1.
+                        let slope = match passes.tries.as_slice() {
+                            [.., (g0, l0), (g1, l1)] if (g1 - g0).abs() > 1e-6 => ((l1 - l0) / (g1 - g0)).clamp(0.2, 1.0),
+                            _ => 1.0,
+                        };
+                        passes.gain_db += error / slope;
+                    }
+                }
+            }
+            if passes.done {
+                return false;
+            }
+            passes.chain = Some(MasterChain::new(&passes.spec, 10f64.powf(passes.gain_db / 20.0)));
+            true
+        } else {
+            if self.first >= self.samples {
+                return false;
+            }
+            let count = (self.samples - self.first).min(frames.max(1) as u64) as usize;
+            let block = mix.mix_f32(self.first, count);
+            self.peak = block.iter().fold(self.peak, |peak, v| peak.max(v.abs()));
+            self.meter.push(&block);
+            self.first += count as u64;
+            self.first < self.samples
         }
-        let count = (self.samples - self.first).min(frames.max(1) as u64) as usize;
-        let block = mix.mix_f32(self.first, count);
-        self.peak = block.iter().fold(self.peak, |peak, v| peak.max(v.abs()));
-        self.meter.push(&block);
-        self.first += count as u64;
-        self.first < self.samples
     }
 
     /// Set the mix's gain from what was measured; the measured loudness and
-    /// whether the peak capped the gain.
+    /// whether the peak capped the gain (never for a master: its limiter
+    /// keeps the peaks).
     pub fn finish(self, mix: &mut AudioMix) -> Option<(f64, bool)> {
-        let target = mix.doc.output.loudness?;
+        let target = mix.loudness_target()?;
+        if let Some(passes) = self.master {
+            let raw = passes.raw?;
+            let best = passes.tries.iter().min_by(|a, b| (a.1 - passes.target).abs().total_cmp(&(b.1 - passes.target).abs()));
+            mix.gain = 10f64.powf(best.map_or(passes.gain_db, |(gain_db, _)| *gain_db) / 20.0);
+            return Some((raw, false));
+        }
         let measured = self.meter.finish()?;
         let mut gain = loudness_gain(measured, target);
         let ceiling = db_to_gain(PEAK_CEILING_DB);

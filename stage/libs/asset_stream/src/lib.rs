@@ -69,7 +69,7 @@ pub mod limits {
     pub const PCM_POOL: usize = 16;
     /// Loads a reader holds at once, in every state (being described,
     /// opening, open, closing), on either worker.
-    pub const MAX_READER_CONSUMERS: usize = 8;
+    pub const MAX_READER_CONSUMERS: usize = 12;
     /// Command and result queue slots of a reader, split between its workers.
     pub const READER_COMMANDS: usize = 64;
     pub const READER_RESULTS: usize = 64;

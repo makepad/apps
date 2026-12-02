@@ -195,6 +195,17 @@ impl Header {
                         _ => err("output", "`output.loudness` is the target LUFS, from -70 to 0 (e.g. -14)"),
                     },
                 }
+                match value("hdr") {
+                    None | Some(Literal::Null) => {}
+                    Some(Literal::Bool(hdr)) => output.hdr = *hdr,
+                    Some(Literal::Num(on)) if *on == 0.0 || *on == 1.0 => output.hdr = *on == 1.0,
+                    Some(_) => err("output", "`output.hdr` is true (linear half-float composition) or false"),
+                }
+                match value("mastering").map(mastering_spec) {
+                    None | Some(Ok(None)) => {}
+                    Some(Ok(Some(spec))) => output.mastering = Some(spec),
+                    Some(Err(message)) => err("output", &message),
+                }
             }
             _ => err("output", "a cut declares `output: {width height fps}`"),
         }
@@ -217,6 +228,40 @@ impl Header {
         };
         Header { output, duration, bpm }
     }
+}
+
+/// `output.mastering`: `@cinema`, `@none`/nil, or `{eq comp tape width
+/// sub_mono_hz true_peak_db lufs}` over the cinema preset (`preset:
+/// @cinema` names the base explicitly).
+fn mastering_spec(value: &Literal) -> Result<Option<crate::mastering::MasteringSpec>, String> {
+    use crate::mastering::MasteringSpec;
+    const SHAPE: &str = "`output.mastering` is @cinema, @none or `{eq: [low_db, mid_db, high_db] comp: 0..1 tape: 0..1 width: 0..2 sub_mono_hz: 0..300 true_peak_db: -20..0 lufs: -70..0}`";
+    let fields = match value {
+        Literal::Null => return Ok(None),
+        Literal::Id(id) if id == "none" => return Ok(None),
+        Literal::Id(id) => return MasteringSpec::preset(id).map(Some).ok_or_else(|| format!("{SHAPE}; there is no preset @{id}")),
+        Literal::Obj(fields) => fields,
+        _ => return Err(SHAPE.into()),
+    };
+    let mut spec = MasteringSpec::CINEMA;
+    for (key, value) in fields {
+        let ranged = |lo: f64, hi: f64| num(value).filter(|v| (lo..=hi).contains(v)).ok_or_else(|| format!("{SHAPE}: `{key}` is out of range"));
+        match key.as_str() {
+            "preset" => match name_of(Some(value)).and_then(|name| MasteringSpec::preset(&name)) {
+                Some(_) => {}
+                None => return Err(format!("{SHAPE}: `preset` is @cinema")),
+            },
+            "eq" => spec.eq = nums::<3>(value).filter(|eq| eq.iter().all(|db| (-12.0..=12.0).contains(db))).ok_or_else(|| format!("{SHAPE}: `eq` is three gains in dB, -12..12"))?,
+            "comp" => spec.comp = ranged(0.0, 1.0)?,
+            "tape" => spec.tape = ranged(0.0, 1.0)?,
+            "width" => spec.width = ranged(0.0, 2.0)?,
+            "sub_mono_hz" => spec.sub_mono_hz = ranged(0.0, 300.0)?,
+            "true_peak_db" => spec.true_peak_db = ranged(-20.0, 0.0)?,
+            "lufs" => spec.lufs = ranged(-70.0, 0.0)?,
+            other => return Err(format!("{SHAPE}: `{other}` is not one of its fields")),
+        }
+    }
+    Ok(Some(spec))
 }
 
 struct Loader<'a> {
@@ -270,10 +315,12 @@ impl<'a> Loader<'a> {
                         false
                     }
                 };
+                let (speed, speed_curve) = self.clip_speed(&at, span);
                 CutNodeKind::Clip {
                     source_in: self.source_in(&at, &src),
                     src,
-                    speed: self.positive(&at, "speed"),
+                    speed,
+                    speed_curve,
                     fit: self.id_enum(&at, "fit", Fit::from_id, "@fill, @fit or @none"),
                     opacity: self.animated1(&at, "opacity"),
                     audio,
@@ -333,6 +380,7 @@ impl<'a> Loader<'a> {
                 effect: self.effect(&at),
                 params: std::array::from_fn(|i| self.animated1(&at, &format!("p{}", i + 1))),
                 speed: self.positive(&at, "speed"),
+                named_params: self.named_params(&at),
             },
             "Transition" => {
                 let (a, b) = (wire("a"), wire("b"));
@@ -381,7 +429,10 @@ impl<'a> Loader<'a> {
                     Some(_) => vec![None],
                 };
                 if blends.iter().any(Option::is_none) {
-                    self.push(DiagnosticKind::InvalidParam, &at, Some("blend"), format!("`{id}.blend` lists @normal, @add, @screen or @multiply per layer"));
+                    self.push(
+                        DiagnosticKind::InvalidParam, &at, Some("blend"),
+                        format!("`{id}.blend` lists a blend per layer: @normal, @multiply, @screen, @overlay, @darken, @lighten, @color_dodge, @color_burn, @hard_light, @soft_light, @difference, @exclusion, @hue, @saturation, @color, @luminosity, @add, @subtract or @divide"),
+                    );
                 }
                 let layers = input_wires(node, "layers");
                 if blends.len() > layers.len() {
@@ -456,6 +507,12 @@ impl<'a> Loader<'a> {
                     shape: self.shape(&at),
                 }
             }
+            "Foley" => CutNodeKind::Foley {
+                cues: self.cues(&at),
+                gain: self.animated1(&at, "gain"),
+                pan: self.animated1(&at, "pan"),
+                shape: self.shape(&at),
+            },
             "VoiceOver" => CutNodeKind::VoiceOver {
                 voice: self.voice(&at),
                 lines: self.lines(&at),
@@ -1149,15 +1206,144 @@ impl<'a> Loader<'a> {
         lines
     }
 
+    /// A Clip's `speed`: a positive number, or a ramp, `keys(...)` of
+    /// positive speeds or `tween(from, to, ease, start, end)`. A ramp's
+    /// `speed` is its mean over the span (its first key's without one).
+    fn clip_speed(&mut self, at: &At, span: Option<Span>) -> (f64, Option<Animated<1>>) {
+        let id = &at.node.id;
+        let curve = match param(at.node, "speed") {
+            Some(Literal::Arr(_)) => match self.animated1(at, "speed") {
+                Animated::Const([value]) if value > 0.0 => return (value, None),
+                Animated::Const(_) => return (1.0, None),
+                Animated::Keys(keys) => keys,
+            },
+            Some(Literal::Obj(fields)) => {
+                let field = |name: &str| fields.iter().find(|(key, _)| key == name).map(|(_, value)| value);
+                let ends = field("tween").and_then(nums::<2>);
+                let ease = match field("ease") {
+                    None | Some(Literal::Null) => Some(Ease::EaseInOut),
+                    value => name_of(value).and_then(|name| Ease::from_id(&name)),
+                };
+                let start = field("start").and_then(num).unwrap_or(0.0);
+                let end = match field("end") {
+                    None | Some(Literal::Null) => span.map(|span| span.length).or((self.duration > 0.0).then_some(self.duration)),
+                    value => value.and_then(num),
+                };
+                match (ends, ease, end) {
+                    (Some([from, to]), Some(ease), Some(end)) if end > start && start.is_finite() && end.is_finite() => {
+                        Keys { points: vec![KeyPoint::new(start, [from], Ease::Linear), KeyPoint::new(end, [to], ease)] }
+                    }
+                    _ => {
+                        self.push(DiagnosticKind::InvalidParam, at, Some("speed"), format!("`{id}.speed` is `tween(from, to, @ease, start, end)` with `end` after `start`"));
+                        return (1.0, None);
+                    }
+                }
+            }
+            _ => return (self.positive(at, "speed"), None),
+        };
+        if !curve.points.iter().all(|point| point.v[0] > 0.0 && point.v[0].is_finite()) {
+            self.push(DiagnosticKind::InvalidParam, at, Some("speed"), format!("`{id}.speed` ramps through positive speeds only (source time always moves forward)"));
+            return (1.0, None);
+        }
+        let mean = match span {
+            Some(span) if span.length > 0.0 => crate::eval::keys_integral(&curve, 0.0, span.length) / span.length,
+            _ => curve.points[0].v[0],
+        };
+        (mean, Some(Animated::Keys(curve)))
+    }
+
+    /// An Fx node's `params: {name: value}`: a render-kit effect's
+    /// parameters by name, each a number or `keys(...)`, in source order.
+    fn named_params(&mut self, at: &At) -> Vec<(String, Animated<1>)> {
+        let id = &at.node.id;
+        match param(at.node, "params") {
+            None | Some(Literal::Null) => Vec::new(),
+            Some(Literal::Obj(fields)) => fields.iter().map(|(name, value)| {
+                let label = format!("params.{name}");
+                (name.clone(), self.animated_value::<1>(at, "params", &label, value, true))
+            }).collect(),
+            Some(_) => {
+                self.push(DiagnosticKind::InvalidParam, at, Some("params"), format!("`{id}.params` is `{{name: value}}` of the effect's parameters (numbers or `keys(...)`)"));
+                Vec::new()
+            }
+        }
+    }
+
+    /// A Foley node's `cues: [cue(@kind, at: …), …]`.
+    fn cues(&mut self, at: &At) -> Vec<crate::foley::FoleyCue> {
+        use crate::foley::{FoleyCue, FoleyKind};
+        let id = &at.node.id;
+        let items = match param(at.node, "cues") {
+            None | Some(Literal::Null) => return Vec::new(),
+            Some(Literal::Arr(items)) => items,
+            Some(_) => {
+                self.push(DiagnosticKind::InvalidParam, at, Some("cues"), format!("`{id}.cues` is `[cue(@whoosh, at: 1.0), …]`"));
+                return Vec::new();
+            }
+        };
+        let kinds = FoleyKind::ALL.iter().map(|kind| format!("@{}", kind.id())).collect::<Vec<_>>().join(", ");
+        let mut cues = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let Literal::Obj(fields) = item else {
+                self.push(DiagnosticKind::InvalidParam, at, Some("cues"), format!("`{id}.cues[{index}]` is `cue(@kind, at: seconds)`"));
+                continue;
+            };
+            let field = |name: &str| fields.iter().find(|(key, _)| key == name).map(|(_, value)| value).filter(|value| !matches!(value, Literal::Null));
+            let Some(kind) = name_of(field("cue")).and_then(|name| FoleyKind::from_id(&name)) else {
+                self.push(DiagnosticKind::InvalidParam, at, Some("cues"), format!("`{id}.cues[{index}]` names its sound: {kinds}"));
+                continue;
+            };
+            let mut cue = FoleyCue::new(kind, 0.0);
+            let mut bad = Vec::new();
+            let mut number = |name: &str, ok: &dyn Fn(f64) -> bool, slot: &mut f64| {
+                if let Some(value) = field(name) {
+                    match num(value).filter(|v| v.is_finite() && ok(*v)) {
+                        Some(v) => *slot = v,
+                        None => bad.push(name.to_string()),
+                    }
+                }
+            };
+            number("at", &|v| v >= 0.0, &mut cue.at);
+            number("dur", &|v| v > 0.0 && v <= 60.0, &mut cue.dur);
+            number("pan", &|v| (-1.0..=1.0).contains(&v), &mut cue.pan);
+            cue.pan_to = cue.pan;
+            number("pan_to", &|v| (-1.0..=1.0).contains(&v), &mut cue.pan_to);
+            number("gain_db", &|v| (-96.0..=24.0).contains(&v), &mut cue.gain_db);
+            number("pitch", &|v| (0.125..=8.0).contains(&v), &mut cue.pitch);
+            number("weight", &|v| (0.05..=4.0).contains(&v), &mut cue.weight);
+            let mut seed = 0.0;
+            number("seed", &|v| v >= 0.0 && v.fract() == 0.0 && v < 9.0e15, &mut seed);
+            cue.seed = seed as u64;
+            if !bad.is_empty() {
+                self.push(
+                    DiagnosticKind::InvalidParam, at, Some("cues"),
+                    format!("`{id}.cues[{index}]`: {} out of range (at ≥ 0, dur 0..60 s, pan and pan_to -1..1, gain_db -96..24, pitch 0.125..8, weight 0.05..4, seed a whole number)", bad.join(", ")),
+                );
+            }
+            if self.duration > 0.0 && cue.at >= self.duration {
+                self.push(DiagnosticKind::SpanOutOfRange, at, Some("cues"), format!("`{id}.cues[{index}]` starts at {} s, after the cut's {} seconds", cue.at, self.duration));
+            }
+            cues.push(cue);
+        }
+        cues
+    }
+
     fn animated1(&mut self, at: &At, field: &str) -> Animated<1> {
         self.animated::<1>(at, field)
     }
 
     /// A constant (a number, or `[a, b, …]` of `N` numbers) or `keys(...)`.
     fn animated<const N: usize>(&mut self, at: &At, field: &str) -> Animated<N> {
+        let Some(value) = param(at.node, field) else { return Animated::Const([0.0; N]) };
+        let animatable = nodes::animatable(&at.node.type_name, field);
+        self.animated_value(at, field, field, value, animatable)
+    }
+
+    /// [`Self::animated`] of a value written inside field `field` (named
+    /// `label` in messages): keys only where `animatable`.
+    fn animated_value<const N: usize>(&mut self, at: &At, field: &str, label: &str, value: &Literal, animatable: bool) -> Animated<N> {
         let id = &at.node.id;
         let default = || Animated::Const([0.0; N]);
-        let Some(value) = param(at.node, field) else { return default() };
         let constant = |value: &Literal| if N == 1 { num(value).map(|value| [value; N]) } else { nums::<N>(value) };
         if let Some(value) = constant(value) {
             if value.iter().all(|value| value.is_finite()) {
@@ -1165,24 +1351,24 @@ impl<'a> Loader<'a> {
             }
         }
         let Literal::Arr(points) = value else {
-            self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{field}` is a number or `keys(...)`"));
+            self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{label}` is a number or `keys(...)`"));
             return default();
         };
-        if !nodes::animatable(&at.node.type_name, field) {
-            self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{field}` is not animatable"));
+        if !animatable {
+            self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{label}` is not animatable"));
             return default();
         }
         let shape = if N == 1 { "a number".to_string() } else { format!("[{} numbers]", N) };
         let mut keys = Vec::with_capacity(points.len());
         for point in points {
             let Literal::Arr(parts) = point else {
-                self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{field}` keys are `[t, value]` or `[t, value, @ease]`"));
+                self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{label}` keys are `[t, value]` or `[t, value, @ease]`"));
                 return default();
             };
             let (t, value) = match (parts.first().and_then(num), parts.get(1).and_then(constant)) {
                 (Some(t), Some(value)) if t.is_finite() && value.iter().all(|value| value.is_finite()) => (t, value),
                 _ => {
-                    self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{field}` keys are `[t, value]` with a time and {shape}"));
+                    self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{label}` keys are `[t, value]` with a time and {shape}"));
                     return default();
                 }
             };
@@ -1196,7 +1382,7 @@ impl<'a> Loader<'a> {
                 _ => {
                     self.push(
                         DiagnosticKind::UnknownEase, at, Some(field),
-                        format!("`{id}.{field}` key at {t} is `[t, value, @ease, @pin]`; eases are @linear, @ease_in, @ease_out, @ease_in_out or @hold"),
+                        format!("`{id}.{label}` key at {t} is `[t, value, @ease, @pin]`; eases are @linear, @ease_in, @ease_out, @ease_in_out or @hold"),
                     );
                     Ease::Linear
                 }
@@ -1204,13 +1390,13 @@ impl<'a> Loader<'a> {
             keys.push(KeyPoint { t, v: value, ease, pinned });
         }
         if keys.is_empty() {
-            self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{field}` has no keys"));
+            self.push(DiagnosticKind::InvalidParam, at, Some(field), format!("`{id}.{label}` has no keys"));
             return default();
         }
         if let Some(pair) = keys.windows(2).find(|pair| pair[1].t <= pair[0].t) {
             self.push(
                 DiagnosticKind::KeysNotSorted, at, Some(field),
-                format!("`{id}.{field}` key times must increase: {} comes after {}", pair[1].t, pair[0].t),
+                format!("`{id}.{label}` key times must increase: {} comes after {}", pair[1].t, pair[0].t),
             );
             return default();
         }
@@ -1223,7 +1409,7 @@ impl<'a> Loader<'a> {
     /// source.
     fn check_audio(&mut self, nodes: &mut [CutNode]) {
         let audio_ids = nodes.iter()
-            .filter(|node| matches!(node.kind, CutNodeKind::Clip { .. } | CutNodeKind::AudioClip { .. } | CutNodeKind::VoiceOver { .. }))
+            .filter(|node| matches!(node.kind, CutNodeKind::Clip { .. } | CutNodeKind::AudioClip { .. } | CutNodeKind::VoiceOver { .. } | CutNodeKind::Foley { .. }))
             .map(|node| node.id.clone())
             .collect::<HashSet<_>>();
         let mut clip_runs = Vec::new();
@@ -1239,7 +1425,7 @@ impl<'a> Loader<'a> {
             let Some(graph_node) = graph_node else { continue };
             let at = At { node: graph_node };
             match &mut node.kind {
-                CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. } => {
+                CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. } | CutNodeKind::Foley { shape, .. } => {
                     if let Some(duck) = &shape.duck {
                         for under in &duck.under {
                             if under == &node.id || !audio_ids.contains(under) {

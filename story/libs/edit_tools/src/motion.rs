@@ -153,7 +153,7 @@ struct LayerSeen {
     hold_run: Option<(f64, motion::Item)>,
 }
 
-fn register_inspect_fonts() {
+pub(crate) fn register_inspect_fonts() {
     // The CLI does not start the widget VM. The in-app host may already
     // have registered a packaged resource directory; keep that one.
     if makepad_doc_fonts::root_of("makepad_widgets").is_none() {

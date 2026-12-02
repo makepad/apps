@@ -93,6 +93,12 @@ pub fn template(r: &mut Reader, o: ScriptObject, kind: &str) -> Result<(String, 
             (format!("kit_device_{k}"), &["kind", "screen", "body", "bezel", "open", "fit", "crop", "aspect"])
         }
         "turntable" => ("kit_turntable".into(), &["speed", "plinth", "plinth_radius", "plinth_height", "plinth_material"]),
+        "hero_stage" => {
+            pick(r, "camera_move", "keynote_push", &["keynote_push", "hero_arc", "whip_reveal", "crane_settle", "none"], "camera move")?;
+            ("kit_hero_stage".into(), &["screen", "fit", "crop", "aspect", "tilt_x", "tilt_y", "elevation", "width", "accent", "floor_reflect", "dust_count", "camera_move", "speed", "start"])
+        }
+        "bento_stage" => ("kit_bento_stage".into(), &["screens", "cols", "rows", "gap", "focus", "focus_zoom", "tilt", "accent", "floor_reflect", "start"]),
+        "exploded_layers" => ("kit_exploded_layers".into(), &["layers", "spread", "tilt_y", "tilt_x", "aspect", "accent", "start"]),
         "crowd" => ("kit_crowd".into(), &["count", "shape", "variants", "seed", "radius", "spacing", "tier", "arc", "color", "color2", "eyes", "eyes2", "react", "hop", "bob", "arms", "cheer", "signs", "sign_color", "stagger", "start"]),
         "callout" => ("kit_callout".into(), &["target", "offset", "text", "font", "size", "color", "color2", "start"]),
         "spotlights" => ("kit_spotlights".into(), &["count", "spread", "height", "angle", "color", "color2", "intensity", "react", "sweep", "start"]),

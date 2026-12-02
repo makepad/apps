@@ -923,3 +923,129 @@ mod.scene.kit_fx_shatter_burst = fn(p) {
 // plain value so the last definition above is kept.
 mod.scene.kits_loaded = true
 true
+
+// Studio screens share the same bevel, picture fit and lighting. The picture
+// sits just ahead of the bevel; the clearcoat reflects the two high keys.
+let studio_screen = fn(src, w, h, accent, fit, crop) {
+    let edge = min(w, h) * 0.012
+    let glass = MeshPhysicalMaterial{color: #ffffff roughness: 0.2 clearcoat: 0.45 clearcoat_roughness: 0.12}
+    return Group3D{children: [
+        Mesh{geometry: BoxGeometry{width: w + 2 * edge height: h + 2 * edge depth: 4 * edge radius: 2 * edge radius_segments: 5}
+            material: MeshPhysicalMaterial{color: #12151b metalness: 0.64 roughness: 0.22 clearcoat: 1 rim_color: accent rim_power: 3}}
+        Mesh{position: vec3(0, 0, 2.1 * edge) geometry: PlaneGeometry{width: w height: h}
+            material: mod.scene.screen_material(src, glass, fit, crop, w / h)}
+    ]}
+}
+let studio_lights = fn() {
+    return Group3D{children: [
+        HemisphereLight{sky_color: #edf3ff ground_color: #25232a intensity: 1.0}
+        DirectionalLight{position: vec3(-3, 5, 6) color: #ffefe2 intensity: 1.6 cast_shadow: true shadow_softness: 5}
+        DirectionalLight{position: vec3(4, 3, 2) color: #a7ceff intensity: 0.9}
+    ]}
+}
+let studio_floor = fn(y, reflect) {
+    return Ground{y: y color: #181b22 roughness: 0.22 metalness: 0.42 reflectivity: reflect reflection_blur: 0.24}
+}
+
+mod.scene.HeroStage = mod.scene.HeroStage{
+    screen: @demo fit: @cover crop: @none aspect: 16 / 9 width: 4.4
+    tilt_x: -3 tilt_y: -7 elevation: 0.34 accent: #8bdcff floor_reflect: 0.34
+    dust_count: 40 camera_move: @keynote_push speed: 1 start: 0
+}
+mod.scene.kit_hero_stage = fn(p) {
+    let w = max(0.01, p.width)
+    let h = w / max(0.01, p.aspect)
+    let y = h * 0.52 + max(0.02, p.elevation)
+    let z = max(w * 1.16, h * 2.02)
+    let end = p.start + 2.4 / max(0.01, p.speed)
+    let settle = vec3(z * 0.06, y + z * 0.13, z)
+    let eye = if p.camera_move == @none { settle } else if p.camera_move == @hero_arc {
+        fn(t) {
+            let u = smoothstep(p.start, end, t)
+            let a = 0.37 - 0.58 * u
+            return vec3(sin(a) * z, y + z * (0.18 - 0.05 * u), cos(a) * z)
+        }
+    } else if p.camera_move == @crane_settle {
+        tween(vec3(-0.2 * z, y + 0.6 * z, 1.22 * z), settle, p.start, end, @ease_in_out_sine)
+    } else if p.camera_move == @whip_reveal {
+        tween(vec3(0.8 * z, y + 0.21 * z, 1.1 * z), settle, p.start, p.start + (end - p.start) * 0.35, @ease_out_cubic)
+    } else {
+        tween(vec3(0.16 * z, y + 0.23 * z, 1.38 * z), settle, p.start, end, @ease_in_out_sine)
+    }
+    let display = studio_screen(p.screen, w, h, p.accent, p.fit, mod.scene.screen_crop(p))
+    let kids = [studio_lights(), studio_floor(0, p.floor_reflect),
+        Group3D{position: vec3(0, y, 0) rotation: vec3(clamp(p.tilt_x, -30, 15), clamp(p.tilt_y, -50, 50), 0) children: [display]}]
+    // Two sprite draws. Positions are seeded once, behind the glass and
+    // beyond its sides; only each cloud's slow drift is evaluated per frame.
+    for band in 0..2 {
+        let pts = []
+        for i in 0..floor(max(0, p.dust_count)) {
+            if i % 2 == band {
+                let side = if i % 4 < 2 { -1 } else { 1 }
+                pts.push(vec3(side * w * (0.59 + abs(hash01(i, 1)) * 0.45),
+                    y + h * (abs(hash01(i, 2)) - 0.4) * 1.4, -w * (0.05 + abs(hash01(i, 3)) * 0.25)))
+            }
+        }
+        if pts.len() > 0 {
+            let tint = if band == 0 { #f4cba3 } else { #a5cdfe }
+            kids.push(Points{layout: PointsLayout{points: pts} shape: @soft size: w * (0.006 + band * 0.004)
+                color: tint opacity: 0.22 blending: @additive
+                position: fn(t) { return vec3(0, h * 0.05 * sin((t - p.start) * 0.48 + band), 0) }})
+        }
+    }
+    return Scene3D{camera: Camera{position: eye target: vec3(0, y, 0) fov: 36}
+        post: [ContactShadows{opacity: 0.55 blur: 0.16}] children: kids}
+}
+
+mod.scene.BentoStage3D = mod.scene.BentoStage3D{
+    screens: [@demo, @demo, @demo, @demo] cols: 0 rows: 0 gap: 0.09
+    focus: -1 focus_zoom: @auto tilt: -7 accent: #91d6f5 floor_reflect: 0.27 start: 0
+}
+mod.scene.kit_bento_stage = fn(p) {
+    let n = min(p.screens.len(), 9)
+    let cols = clamp(if p.cols > 0 { floor(p.cols) } else if p.rows > 0 { ceil(n / p.rows) } else { ceil(sqrt(n)) }, 1, max(n, 1))
+    let rows = max(1, max(ceil(n / cols), floor(p.rows)))
+    let w = 4.6 / cols
+    let h = w * 9 / 16
+    let gap = max(0, p.gap)
+    let full_h = rows * h + (rows - 1) * gap
+    let full_w = cols * w + (cols - 1) * gap
+    let zoom = if p.focus_zoom == @auto { max(1, 0.94 * full_w / w) } else { max(1, p.focus_zoom) }
+    let z = max(full_h * 2.03, full_w * 1.12)
+    let tiles = []
+    for i in 0..n {
+        let row = floor(i / cols)
+        let used = min(cols, n - row * cols)
+        let x = (i % cols - (used - 1) * 0.5) * (w + gap)
+        let y = ((rows - 1) * 0.5 - row) * (h + gap)
+        let weight = mul(stage_weight(p.focus, i), tween(0, 1, p.start, p.start + 0.75, spring(220, 24)))
+        let advance = mul(weight, vec3(-x, -y, 0.42))
+        let card = studio_screen(p.screens[i], w, h, p.accent, @cover, nil)
+        tiles.push(Group3D{position: add(vec3(x, y, -0.035 * (i % 3)), advance)
+            scale: add(1, mul(weight, zoom - 1)) children: [card]})
+    }
+    return Scene3D{camera: Camera{position: vec3(0.04 * z, 0.14 * z, z) target: vec3(0, 0, 0) fov: 36}
+        post: [ContactShadows{opacity: 0.45 blur: 0.18}]
+        children: [studio_lights(), studio_floor(-max(full_h, h * zoom) * 0.5 - 0.23, p.floor_reflect),
+            Group3D{rotation: vec3(-2, p.tilt, 0) children: tiles}]}
+}
+
+mod.scene.ExplodedLayers3D = mod.scene.ExplodedLayers3D{
+    layers: [@demo, @demo, @demo] spread: @auto tilt_y: -30 tilt_x: -10 aspect: 16 / 9 accent: #8bdcff start: 0
+}
+mod.scene.kit_exploded_layers = fn(p) {
+    let n = min(p.layers.len(), 4)
+    let s = if p.spread == @auto {
+        keys([p.start, 0], [p.start + 0.85, 1, spring(220, 24)], [p.start + 1.6, 1], [p.start + 2.1, 0, @ease_out_cubic])
+    } else { p.spread }
+    let h = 3.8 / max(0.01, p.aspect)
+    let planes = []
+    for i in 0..n {
+        let depth = i - (n - 1) * 0.5
+        let card = studio_screen(p.layers[i], 3.8, h, p.accent, @cover, nil)
+        planes.push(Group3D{position: add(vec3(0, 0, depth * 0.004), mul(s, vec3(0, 0, depth * 0.85))) children: [card]})
+    }
+    let z = max(5.8, h * 2.2)
+    return Scene3D{camera: Camera{position: vec3(0, 0, z) target: vec3(0, 0, 0) fov: 36}
+        children: [studio_lights(), Group3D{rotation: mul(s, vec3(p.tilt_x, p.tilt_y, 0)) children: planes}]}
+}

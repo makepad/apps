@@ -78,7 +78,7 @@ fn kernels<'a>(n: &'a SdfNode, out: &mut Vec<&'a SdfKernel>) {
             }
             kernels(of, out);
         }
-        SdfNode::Shell { of, .. } | SdfNode::Round { of, .. } | SdfNode::Transform { of, .. } | SdfNode::Instance { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Deform { of, .. } | SdfNode::Id { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Texture { of, .. } => kernels(of, out),
+        SdfNode::Shell { of, .. } | SdfNode::Round { of, .. } | SdfNode::Transform { of, .. } | SdfNode::Instance { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Deform { of, .. } | SdfNode::Id { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Clay { of, .. } | SdfNode::Texture { of, .. } => kernels(of, out),
         _ => {}
     }
 }
@@ -648,7 +648,7 @@ fn walk(n: &SdfNode, frames: &mut Vec<Frame>, body: &mut Body, place: &mut dyn F
             }
             tags
         }
-        SdfNode::Material { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Round { of, .. } | SdfNode::Shell { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Texture { of, .. } => walk(of, frames, body, place),
+        SdfNode::Material { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Round { of, .. } | SdfNode::Shell { of, .. } | SdfNode::Sculpt { of, .. } | SdfNode::Clay { of, .. } | SdfNode::Texture { of, .. } => walk(of, frames, body, place),
         SdfNode::Transform { at, rotate, scale, of } => under(Frame::Transform { at: *at, rotate: *rotate, scale: *scale }, of, body, place),
         SdfNode::Deform { deform, of, .. } => under(Frame::Deform(*deform), of, body, place),
         SdfNode::Instance { places, of } => under(Frame::Instance(places.clone()), of, body, place),

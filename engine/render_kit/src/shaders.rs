@@ -1255,6 +1255,631 @@ script_mod! {
                 return self.grade_out(src, mix(c, self.lut_at(c), self.strength), self.amount)
             }
         }
+
+        // ── The cinema set ──────────────────────────────────────────────
+        // Every pass here carries linear light above 1 through unclamped
+        // (an HDR frame); only film_finish's tone map brings it into the
+        // display range.
+
+        // Anamorphic bright pass into a half-resolution target: four taps
+        // over the 2×2 input texels, each above the threshold with a soft
+        // knee, averaged with Karis weights (1 / (1 + luma)) so a single
+        // hot texel cannot flicker the streaks. threshold, knee.
+        bright_pass +: {
+            threshold: instance(0.0)
+            knee: instance(0.0)
+            bright: fn(c: vec4) -> vec4 {
+                let l = self.luma(c.xyz)
+                let k = max(self.knee, 0.00001)
+                let soft = clamp(l - self.threshold + k, 0.0, 2.0 * k)
+                let gate = max(soft * soft / (4.0 * k), l - self.threshold) / max(l, 0.00001)
+                return c * max(gate, 0.0)
+            }
+            pixel: fn() {
+                let size = self.t0.size()
+                let o = vec2(0.5 / max(size.x, 1.0), 0.5 / max(size.y, 1.0))
+                let a = self.in0(self.pos + vec2(0.0 - o.x, 0.0 - o.y), 0.0)
+                let b = self.in0(self.pos + vec2(o.x, 0.0 - o.y), 0.0)
+                let c = self.in0(self.pos + vec2(0.0 - o.x, o.y), 0.0)
+                let d = self.in0(self.pos + o, 0.0)
+                let wa = 1.0 / (1.0 + self.luma(a.xyz))
+                let wb = 1.0 / (1.0 + self.luma(b.xyz))
+                let wc = 1.0 / (1.0 + self.luma(c.xyz))
+                let wd = 1.0 / (1.0 + self.luma(d.xyz))
+                let sum = self.bright(a) * wa + self.bright(b) * wb + self.bright(c) * wc + self.bright(d) * wd
+                return sum / (wa + wb + wc + wd)
+            }
+        }
+
+        // One level of the horizontal streak pyramid: the target is half
+        // as wide as t0 and as tall; 16 taps either side over `reach`
+        // texels of t0 with an exponential fall-off, normalised (the
+        // composite sets the strength).
+        anamorphic_streak_h +: {
+            reach: instance(0.0)
+            pixel: fn() {
+                let size = self.t0.size()
+                let tx = 1.0 / max(size.x, 1.0)
+                let stride = max(self.reach, 0.5) / 16.0
+                let mut sum = self.in0(self.pos, 0.0)
+                let mut norm = 1.0
+                for i in 0..16 {
+                    let k = f32(i) + 1.0
+                    let w = exp(-3.0 * k / 16.0)
+                    let o = vec2(k * stride * tx, 0.0)
+                    sum = sum + (self.in0(self.pos + o, 0.0) + self.in0(self.pos - o, 0.0)) * w
+                    norm = norm + 2.0 * w
+                }
+                return sum / norm
+            }
+        }
+
+        // The flare over the input: t0 the input, t1..t3 the streak levels
+        // (narrow to wide), t4 the bright pass. intensity, tint (straight),
+        // ghosts, starburst, spike (spike length in t4 texels).
+        anamorphic_composite +: {
+            intensity: instance(0.0)
+            tint: instance(vec4(0.0, 0.0, 0.0, 0.0))
+            ghosts: instance(0.0)
+            starburst: instance(0.0)
+            spike: instance(0.0)
+            // A ghost: the bright pass mirrored through the centre at
+            // `scale`, red and blue at slightly different scales (a lens's
+            // lateral colour), faded toward its own edge.
+            ghost: fn(scale: float) -> vec3 {
+                let m = vec2(0.5, 0.5) - self.pos
+                let g = vec2(0.5, 0.5) + m * scale
+                let split = m * (0.035 * abs(scale))
+                let r = self.t4.sample(clamp(g + split, vec2(0.0, 0.0), vec2(1.0, 1.0))).x
+                let gg = self.t4.sample(clamp(g, vec2(0.0, 0.0), vec2(1.0, 1.0))).y
+                let b = self.t4.sample(clamp(g - split, vec2(0.0, 0.0), vec2(1.0, 1.0))).z
+                let fade = 1.0 - smoothstep(0.2, 0.7, length(g - vec2(0.5, 0.5)))
+                return vec3(r, gg, b) * fade
+            }
+            pixel: fn() {
+                let base = self.t0.sample(self.pos)
+                let streak = self.t1.sample(self.pos) * 0.3 + self.t2.sample(self.pos) * 0.35 + self.t3.sample(self.pos) * 0.35
+                let mut light = streak.xyz * self.tint.xyz * 3.0
+                if self.ghosts > 0.0 {
+                    let gl = self.ghost(1.0) * vec3(1.0, 0.72, 0.42) + self.ghost(0.55) * vec3(0.42, 0.82, 1.0) + self.ghost(-0.35) * vec3(0.78, 0.5, 1.0)
+                    light = light + gl * (self.ghosts * 0.45)
+                }
+                if self.starburst > 0.0 {
+                    let size = self.t4.size()
+                    let tx = vec2(1.0 / max(size.x, 1.0), 1.0 / max(size.y, 1.0))
+                    let mut star = vec3(0.0, 0.0, 0.0)
+                    // Three lines through the pixel (90°, 30°, 150°): six spikes.
+                    for k in 0..24 {
+                        let spoke = floor(f32(k) / 8.0)
+                        let j = modf(f32(k), 8.0) + 1.0
+                        let a = 1.5707963 + spoke * 2.0943951
+                        let dir = vec2(cos(a), sin(a)) * tx * (self.spike * j / 8.0)
+                        let w = (1.0 - j / 9.0) * (1.0 - j / 9.0)
+                        star = star + (self.t4.sample(self.pos + dir).xyz + self.t4.sample(self.pos - dir).xyz) * w
+                    }
+                    light = light + star * mix(vec3(1.0, 1.0, 1.0), self.tint.xyz, 0.5) * (self.starburst * 0.12)
+                }
+                light = light * self.intensity
+                let a = max(base.w, min(max(max(light.x, light.y), light.z), 1.0))
+                return vec4(base.xyz + light, a)
+            }
+        }
+
+        // Bokeh gather. The circle of confusion is analytic: 0 inside the
+        // focus zone, `radius` px past its feathered edge (`full` 1 blurs
+        // everything). 28 taps on a Vogel spiral, pushed out to the
+        // aperture polygon of `blades` sides; a tap counts where its own
+        // CoC reaches this pixel (no sharp pixels smeared into bokeh),
+        // weighted up by its brightness (highlights open into discs);
+        // catseye clips the aperture by a disc shifted toward the frame
+        // centre; fringe gives red and blue slightly different radii.
+        // radius, blades, focus (px), focus_r (px), feather (px), full,
+        // highlight, catseye, fringe.
+        bokeh_gather +: {
+            radius: instance(0.0)
+            blades: instance(0.0)
+            focus: instance(vec2(0.0, 0.0))
+            focus_r: instance(0.0)
+            feather: instance(0.0)
+            full: instance(0.0)
+            highlight: instance(0.0)
+            catseye: instance(0.0)
+            fringe: instance(0.0)
+            coc: fn(p: vec2) -> float {
+                if self.full > 0.5 {
+                    return self.radius
+                }
+                return self.radius * smoothstep(self.focus_r, self.focus_r + max(self.feather, 0.001), length(p - self.focus))
+            }
+            pixel: fn() {
+                let size = self.rect_size
+                let p = self.pos * size
+                let center = self.in0(self.pos, 1.0)
+                let coc = self.coc(p)
+                if coc < 0.5 {
+                    return center
+                }
+                let seg = 6.2831853 / max(self.blades, 3.0)
+                let circular = smoothstep(10.5, 12.0, self.blades)
+                let rel = (p - size * 0.5) / max(length(size) * 0.5, 1.0)
+                let lc = min(self.luma(center.xyz), 16.0)
+                let mut sum = center * (1.0 + self.highlight * lc * lc * lc)
+                let mut norm = 1.0 + self.highlight * lc * lc * lc
+                let f = self.fringe * 0.08
+                for i in 0..28 {
+                    let r = sqrt((f32(i) + 0.5) / 28.0)
+                    let th = f32(i) * 2.3999632 + 0.3
+                    let local = th - floor(th / seg) * seg - seg * 0.5
+                    let poly = mix(cos(seg * 0.5) / cos(local), 1.0, circular)
+                    let o = vec2(cos(th), sin(th)) * (r * poly)
+                    let clip = clamp((1.0 - length(o + rel * (self.catseye * 1.2))) * 6.0 + 0.5, 0.0, 1.0)
+                    let q = p + o * coc
+                    let dist = length(o) * coc
+                    let reach = clamp(self.coc(q) - dist + 1.0, 0.0, 1.0)
+                    let cg = self.in0(q / size, 1.0)
+                    let mut c = cg
+                    if f > 0.0 {
+                        let cr = self.in0((p + o * (coc * (1.0 + f))) / size, 1.0)
+                        let cb = self.in0((p + o * (coc * (1.0 - f))) / size, 1.0)
+                        c = vec4(cr.x, cg.y, cb.z, cg.w)
+                    }
+                    let l = min(self.luma(cg.xyz), 16.0)
+                    let w = (1.0 + self.highlight * l * l * l) * clip * reach
+                    sum = sum + c * w
+                    norm = norm + w
+                }
+                return sum / norm
+            }
+        }
+
+        // Bokeh resolve: t0 the sharp input, t1 the gather, softened by a
+        // nine-tap tent scaled with the CoC (hides the spiral's lattice),
+        // blended in by the
+        // CoC so the focus zone stays exactly the input. Same CoC fields as
+        // bokeh_gather.
+        bokeh_resolve +: {
+            radius: instance(0.0)
+            focus: instance(vec2(0.0, 0.0))
+            focus_r: instance(0.0)
+            feather: instance(0.0)
+            full: instance(0.0)
+            pixel: fn() {
+                let size = self.rect_size
+                let p = self.pos * size
+                let mut coc = self.radius
+                if self.full < 0.5 {
+                    coc = self.radius * smoothstep(self.focus_r, self.focus_r + max(self.feather, 0.001), length(p - self.focus))
+                }
+                let sharp = self.t0.sample(self.pos)
+                if coc < 0.5 {
+                    return sharp
+                }
+                // The spiral's taps sit about a third of the CoC apart: a
+                // tent of that reach hides their lattice.
+                let tx = vec2(1.0 / max(size.x, 1.0), 1.0 / max(size.y, 1.0))
+                let o = tx * (coc * 0.2)
+                let a = tx * (coc * 0.28)
+                let diag = self.t1.sample(self.pos + o) + self.t1.sample(self.pos - o) + self.t1.sample(self.pos + vec2(o.x, 0.0 - o.y)) + self.t1.sample(self.pos + vec2(0.0 - o.x, o.y))
+                let axial = self.t1.sample(self.pos + vec2(a.x, 0.0)) + self.t1.sample(self.pos - vec2(a.x, 0.0)) + self.t1.sample(self.pos + vec2(0.0, a.y)) + self.t1.sample(self.pos - vec2(0.0, a.y))
+                let soft = self.t1.sample(self.pos) * 0.2 + diag * 0.1 + axial * 0.1
+                return mix(sharp, soft, smoothstep(0.5, 1.5, coc))
+            }
+        }
+
+        // Dual-Kawase down: the target is half of t0; the centre four times
+        // and four diagonal taps `offset` texels of t0 out.
+        kawase_down +: {
+            offset: instance(0.0)
+            pixel: fn() {
+                let size = self.t0.size()
+                let o = vec2(1.0 / max(size.x, 1.0), 1.0 / max(size.y, 1.0)) * self.offset
+                let sum = self.in0(self.pos, 1.0) * 4.0 + self.in0(self.pos + o, 1.0) + self.in0(self.pos - o, 1.0)
+                    + self.in0(self.pos + vec2(o.x, 0.0 - o.y), 1.0) + self.in0(self.pos + vec2(0.0 - o.x, o.y), 1.0)
+                return sum / 8.0
+            }
+        }
+
+        // Dual-Kawase up: the target is twice t0; four edge taps and four
+        // diagonal taps (weight 2) `offset` texels of t0 out.
+        kawase_up +: {
+            offset: instance(0.0)
+            pixel: fn() {
+                let size = self.t0.size()
+                let o = vec2(1.0 / max(size.x, 1.0), 1.0 / max(size.y, 1.0)) * self.offset
+                let mut sum = self.in0(self.pos + vec2(o.x * 2.0, 0.0), 1.0) + self.in0(self.pos - vec2(o.x * 2.0, 0.0), 1.0)
+                    + self.in0(self.pos + vec2(0.0, o.y * 2.0), 1.0) + self.in0(self.pos - vec2(0.0, o.y * 2.0), 1.0)
+                sum = sum + (self.in0(self.pos + o, 1.0) + self.in0(self.pos - o, 1.0) + self.in0(self.pos + vec2(o.x, 0.0 - o.y), 1.0) + self.in0(self.pos + vec2(0.0 - o.x, o.y), 1.0)) * 2.0
+                return sum / 12.0
+            }
+        }
+
+        // The glass panel: t0 the input, t1 the frosted copy. panel (x, y,
+        // w, h px), radius (px), refract (px), dispersion, rim, sheen (the
+        // light's direction, y down), tint (straight; alpha = strength).
+        liquid_glass_composite +: {
+            panel: instance(vec4(0.0, 0.0, 0.0, 0.0))
+            radius: instance(0.0)
+            refract: instance(0.0)
+            dispersion: instance(0.0)
+            rim: instance(0.0)
+            sheen: instance(vec2(0.0, 0.0))
+            tint: instance(vec4(0.0, 0.0, 0.0, 0.0))
+            sd_box: fn(p: vec2, half: vec2, r: float) -> float {
+                let q = abs(p) - half + vec2(r, r)
+                return length(max(q, vec2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r
+            }
+            frosted: fn(uv: vec2) -> vec4 {
+                return self.t1.sample(clamp(uv, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            }
+            pixel: fn() {
+                let size = self.rect_size
+                let p = self.pos * size
+                let half = max(self.panel.zw * 0.5, vec2(0.5, 0.5))
+                let c = self.panel.xy + half
+                let r = clamp(self.radius, 0.0, min(half.x, half.y))
+                let d = self.sd_box(p - c, half, r)
+                let base = self.t0.sample(self.pos)
+                // A soft shadow under the panel, a little below it.
+                let ds = self.sd_box(p - c - vec2(0.0, 6.0), half, r)
+                let sh = 0.3 * (1.0 - smoothstep(-6.0, 26.0, ds))
+                let under = vec4(base.xyz * (1.0 - sh), sh + base.w * (1.0 - sh))
+                if d > 1.0 {
+                    return under
+                }
+                // The outward normal from the distance field's gradient.
+                let gx = self.sd_box(p - c + vec2(1.0, 0.0), half, r) - self.sd_box(p - c - vec2(1.0, 0.0), half, r)
+                let gy = self.sd_box(p - c + vec2(0.0, 1.0), half, r) - self.sd_box(p - c - vec2(0.0, 1.0), half, r)
+                let n = vec2(gx, gy) / max(length(vec2(gx, gy)), 0.00001)
+                // The bezel: a curved band along the edge bends the picture
+                // inward, most at the edge.
+                let bezel = max(min(min(half.x, half.y) * 0.6, max(r, 12.0)), 1.0)
+                let depth = clamp((0.0 - d) / bezel, 0.0, 1.0)
+                let bend = (1.0 - depth) * (1.0 - depth)
+                let off = n * (0.0 - self.refract * bend)
+                let k = self.dispersion * 0.5
+                let gr = self.frosted((p + off * (1.0 + k) + n * (0.0 - k * 1.5)) / size)
+                let gg = self.frosted((p + off) / size)
+                let gb = self.frosted((p + off * (1.0 - k) + n * (k * 1.5)) / size)
+                let mut glass = vec4(gr.x, gg.y, gb.z, gg.w)
+                // A touch richer in colour inside the glass, then the tint.
+                let un = glass.xyz / max(glass.w, 0.00001)
+                let l = self.luma(un)
+                let rich = max(vec3(l, l, l) + (un - vec3(l, l, l)) * 1.18, vec3(0.0, 0.0, 0.0))
+                glass = vec4(rich * glass.w, glass.w)
+                glass = glass * (1.0 - self.tint.w) + vec4(self.tint.xyz * self.tint.w, self.tint.w)
+                // Rim light: a thin edge band, brightest where the edge
+                // faces the light, a fainter kick opposite, and a soft
+                // inner glow on the lit side.
+                let edge = exp(-max(0.0 - d, 0.0) / 1.6)
+                let facing = max(dot(n, self.sheen), 0.0)
+                let back = max(dot(n, vec2(0.0, 0.0) - self.sheen), 0.0)
+                let inner = (1.0 - smoothstep(0.0, bezel, 0.0 - d)) * facing * 0.12
+                let spec = self.rim * (edge * (0.25 + 1.5 * facing * facing + 0.45 * back * back * back) + inner)
+                let cov = clamp(0.5 - d, 0.0, 1.0)
+                let o = under * (1.0 - cov) + glass * cov
+                let light = spec * cov
+                return vec4(o.xyz + vec3(light, light, light), max(o.w, min(light, 1.0)))
+            }
+        }
+
+        // The laser scan wipe in one pass: t0 the input, t1 the second
+        // layer. has_second, dir (the sweep direction, y down), beam (the
+        // beam's position along dir from the frame centre, px),
+        // beam_width (px), beam_color (straight), glow, scanlines, chromatic
+        // (px). Behind the beam the input, ahead the second layer or the
+        // X-ray of the input (Sobel edges on a blueprint).
+        laser_wipe_pass +: {
+            has_second: instance(0.0)
+            dir: instance(vec2(0.0, 0.0))
+            beam: instance(0.0)
+            beam_width: instance(0.0)
+            beam_color: instance(vec4(0.0, 0.0, 0.0, 0.0))
+            glow: instance(0.0)
+            scanlines: instance(0.0)
+            chromatic: instance(0.0)
+            split0: fn(uv: vec2, off: vec2) -> vec4 {
+                let g = self.in0(uv, 1.0)
+                return vec4(self.in0(uv + off, 1.0).x, g.y, self.in0(uv - off, 1.0).z, g.w)
+            }
+            split1: fn(uv: vec2, off: vec2) -> vec4 {
+                let c = clamp(uv, vec2(0.0, 0.0), vec2(1.0, 1.0))
+                let g = self.t1.sample(c)
+                return vec4(self.t1.sample(clamp(uv + off, vec2(0.0, 0.0), vec2(1.0, 1.0))).x, g.y, self.t1.sample(clamp(uv - off, vec2(0.0, 0.0), vec2(1.0, 1.0))).z, g.w)
+            }
+            lum0: fn(uv: vec2) -> float {
+                let c = self.in0(uv, 1.0)
+                return self.luma(c.xyz) + c.w * 0.25
+            }
+            xray: fn(uv: vec2, off: vec2) -> vec4 {
+                let size = self.rect_size
+                let t = vec2(1.0 / max(size.x, 1.0), 1.0 / max(size.y, 1.0))
+                let tl = self.lum0(uv + vec2(0.0 - t.x, 0.0 - t.y))
+                let tc = self.lum0(uv + vec2(0.0, 0.0 - t.y))
+                let tr = self.lum0(uv + vec2(t.x, 0.0 - t.y))
+                let ml = self.lum0(uv + vec2(0.0 - t.x, 0.0))
+                let mr = self.lum0(uv + vec2(t.x, 0.0))
+                let bl = self.lum0(uv + vec2(0.0 - t.x, t.y))
+                let bc = self.lum0(uv + vec2(0.0, t.y))
+                let br = self.lum0(uv + t)
+                let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)
+                let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)
+                let edge = min(length(vec2(gx, gy)), 2.0)
+                let src = self.split0(uv, off)
+                let l = self.luma(self.unpremul(src))
+                let p = uv * size
+                let grid = max(1.0 - abs(fract(p.x / 32.0) - 0.5) * 32.0, 1.0 - abs(fract(p.y / 32.0) - 0.5) * 32.0)
+                let ink = mix(self.beam_color.xyz, vec3(1.0, 1.0, 1.0), 0.35)
+                let blue = vec3(0.015, 0.05, 0.11) + self.beam_color.xyz * (l * 0.22 + max(grid, 0.0) * 0.05) + ink * (edge * 1.2)
+                let a = max(src.w, min(edge * 2.0, 1.0))
+                return vec4(blue * a, a)
+            }
+            pixel: fn() {
+                let size = self.rect_size
+                let p = self.pos * size
+                let s = dot(p - size * 0.5, self.dir) - self.beam
+                let ad = abs(s)
+                let bw = max(self.beam_width, 1.0)
+                let off = self.dir * (self.chromatic * exp(0.0 - ad / (bw * 3.0))) / size
+                let behind = self.split0(self.pos, off)
+                let mut ahead = vec4(0.0, 0.0, 0.0, 0.0)
+                if self.has_second > 0.5 {
+                    ahead = self.split1(self.pos, off)
+                } else {
+                    ahead = self.xray(self.pos, off)
+                }
+                let lines = 1.0 - self.scanlines * 0.35 * (0.5 + 0.5 * cos(p.y * 2.0943951))
+                ahead = vec4(ahead.xyz * lines, ahead.w)
+                let col = mix(behind, ahead, smoothstep(-0.5, 0.5, s))
+                let core = exp(0.0 - ad * ad / (bw * bw * 0.25))
+                let halo = self.glow * (exp(0.0 - ad / (bw * 1.5)) * 0.6 + exp(0.0 - ad / (bw * 8.0)) * 0.25)
+                let light = self.beam_color.xyz * (self.beam_color.w * (core * 1.6 + halo)) + vec3(1.0, 1.0, 1.0) * (self.beam_color.w * core * 0.9)
+                let a = max(col.w, min(max(max(light.x, light.y), light.z), 1.0))
+                return vec4(col.xyz + light, a)
+            }
+        }
+
+        // Warps. mode 0 perspective / 1 barrel / 2 wave / 3 pinch /
+        // 4 whip_stretch; amount, center (px), axis (whip), wave_freq,
+        // clock (wave phase), focal (px), ex, ey, nrm (the tilted plane's
+        // axes and normal, perspective). Each output pixel maps to a
+        // source point; where the map shrinks (a footprint over 1.25 px)
+        // four rotated-grid taps average it, else one exact tap keeps
+        // 1 px detail sharp. Edges are anti-aliased by the footprint.
+        mesh_warp_pass +: {
+            mode: instance(0.0)
+            amount: instance(0.0)
+            center: instance(vec2(0.0, 0.0))
+            axis: instance(vec2(0.0, 0.0))
+            wave_freq: instance(vec2(0.0, 0.0))
+            clock: instance(0.0)
+            focal: instance(0.0)
+            ex: instance(vec3(0.0, 0.0, 0.0))
+            ey: instance(vec3(0.0, 0.0, 0.0))
+            nrm: instance(vec3(0.0, 0.0, 0.0))
+            warp: fn(p: vec2) -> vec2 {
+                let size = self.rect_size
+                let c = self.center
+                let d = p - c
+                if self.mode < 0.5 {
+                    let ray = vec3(d.x, d.y, self.focal)
+                    let den = dot(ray, self.nrm)
+                    if abs(den) < 0.000001 {
+                        return vec2(-100000.0, -100000.0)
+                    }
+                    let t = self.focal * self.nrm.z / den
+                    if t <= 0.0 {
+                        return vec2(-100000.0, -100000.0)
+                    }
+                    let hit = ray * t - vec3(0.0, 0.0, self.focal)
+                    return c + vec2(dot(hit, self.ex), dot(hit, self.ey))
+                }
+                if self.mode < 1.5 {
+                    let r2 = dot(d, d) / max(dot(size, size) * 0.25, 1.0)
+                    return c + d * max(1.0 + self.amount * 0.5 * (r2 - 1.0), 0.05)
+                }
+                if self.mode < 2.5 {
+                    let amp = self.amount * 0.03 * size.y
+                    let wx = sin(p.y / max(size.y, 1.0) * self.wave_freq.y * 6.2831853 + self.clock)
+                    let wy = sin(p.x / max(size.x, 1.0) * self.wave_freq.x * 6.2831853 + self.clock * 1.3) * 0.6
+                    return p + vec2(wx, wy) * amp
+                }
+                if self.mode < 3.5 {
+                    let rr = max(min(size.x, size.y) * 0.5, 1.0)
+                    let rn = length(d) / rr
+                    if rn >= 1.0 {
+                        return p
+                    }
+                    let k = clamp(self.amount * 0.5, -0.95, 0.95)
+                    let f = mix(pow(max(rn, 0.0001), 0.0 - k), 1.0, smoothstep(0.7, 1.0, rn))
+                    return c + d * f
+                }
+                let ext = max(0.5 * (abs(self.axis.x) * size.x + abs(self.axis.y) * size.y), 1.0)
+                let along = dot(d, self.axis)
+                let across = d - self.axis * along
+                let u = clamp(along / ext, -1.0, 1.0)
+                let un = sign(u) * pow(abs(u), max(1.0 + self.amount, 0.05))
+                return c + across + self.axis * (un * ext + (along - u * ext))
+            }
+            tap: fn(q: vec2, foot: float) -> vec4 {
+                let size = self.rect_size
+                let edge = min(min(q.x, size.x - q.x), min(q.y, size.y - q.y))
+                let cov = clamp(edge / max(foot, 0.0001) + 0.5, 0.0, 1.0)
+                return self.t0.sample(clamp(q / size, vec2(0.0, 0.0), vec2(1.0, 1.0))) * cov
+            }
+            pixel: fn() {
+                let p = self.pos * self.rect_size
+                let q = self.warp(p)
+                let fx = self.warp(p + vec2(1.0, 0.0)) - q
+                let fy = self.warp(p + vec2(0.0, 1.0)) - q
+                let foot = max(length(fx), length(fy))
+                if foot < 1.25 {
+                    return self.tap(q, max(foot, 1.0))
+                }
+                let a = self.tap(self.warp(p + vec2(0.125, 0.375)), foot)
+                let b = self.tap(self.warp(p + vec2(-0.375, 0.125)), foot)
+                let c = self.tap(self.warp(p + vec2(0.375, -0.125)), foot)
+                let d = self.tap(self.warp(p + vec2(-0.125, -0.375)), foot)
+                return (a + b + c + d) * 0.25
+            }
+        }
+
+        // Film halation highlights into a half-resolution target: four
+        // taps over the 2×2 input texels, the part above a soft knee.
+        // threshold.
+        film_halation +: {
+            threshold: instance(0.0)
+            pick: fn(c: vec4) -> vec4 {
+                let l = self.luma(c.xyz)
+                let gate = smoothstep(self.threshold, self.threshold + 0.35, l)
+                return c * gate
+            }
+            pixel: fn() {
+                let size = self.t0.size()
+                let o = vec2(0.5 / max(size.x, 1.0), 0.5 / max(size.y, 1.0))
+                let sum = self.pick(self.in0(self.pos + vec2(0.0 - o.x, 0.0 - o.y), 1.0)) + self.pick(self.in0(self.pos + vec2(o.x, 0.0 - o.y), 1.0))
+                    + self.pick(self.in0(self.pos + vec2(0.0 - o.x, o.y), 1.0)) + self.pick(self.in0(self.pos + o, 1.0))
+                return sum * 0.25
+            }
+        }
+
+        // The film finish: t0 the input, t1 the tight halation, t2 the wide
+        // one. amount (mix), tonemap (0 agx / 1 aces / 2 filmic / 3 none),
+        // preset (0 kodak2383 / 1 studio_dark / 2 neon_noir / 3 clean),
+        // halation, grain, distortion, contrast, saturation, vignette,
+        // seed (the frame's), linear (1: the frame is linear light, an HDR
+        // frame; 0: display-encoded 8 bits).
+        film_finish +: {
+            amount: instance(0.0)
+            tonemap: instance(0.0)
+            preset: instance(0.0)
+            halation: instance(0.0)
+            grain: instance(0.0)
+            distortion: instance(0.0)
+            contrast: instance(0.0)
+            saturation: instance(0.0)
+            vignette: instance(0.0)
+            seed: instance(0.0)
+            linear: instance(0.0)
+            // AgX (minimal fit): inset, log2 encode, the sigmoid, outset;
+            // the result is display-encoded, returned as display light.
+            agx: fn(c: vec3) -> vec3 {
+                let v0 = vec3(0.842479 * c.x + 0.078434 * c.y + 0.079224 * c.z, 0.042328 * c.x + 0.878469 * c.y + 0.079166 * c.z, 0.042376 * c.x + 0.078434 * c.y + 0.879143 * c.z)
+                let lo = -12.47393
+                let hi = 4.026069
+                let v = (clamp(log2(max(v0, vec3(0.0000000001, 0.0000000001, 0.0000000001))), vec3(lo, lo, lo), vec3(hi, hi, hi)) - lo) / (hi - lo)
+                let v2 = v * v
+                let v4 = v2 * v2
+                let s = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232
+                let o = vec3(1.196879 * s.x - 0.098021 * s.y - 0.099030 * s.z, -0.052897 * s.x + 1.151903 * s.y - 0.098961 * s.z, -0.052972 * s.x - 0.098043 * s.y + 1.151074 * s.z)
+                return pow(clamp(o, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), vec3(2.2, 2.2, 2.2))
+            }
+            // ACES, Narkowicz's fit.
+            aces: fn(x: vec3) -> vec3 {
+                return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            }
+            hable: fn(x: vec3) -> vec3 {
+                return (x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.5) + 0.06) - 0.02 / 0.3
+            }
+            // Hable filmic (Uncharted 2), white at 11.2.
+            filmic: fn(x: vec3) -> vec3 {
+                let w = self.hable(vec3(11.2, 11.2, 11.2))
+                return clamp(self.hable(x * 2.0) / w, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            }
+            tone: fn(x: vec3) -> vec3 {
+                if self.tonemap < 0.5 {
+                    return self.agx(x)
+                }
+                if self.tonemap < 1.5 {
+                    return self.aces(x)
+                }
+                return self.filmic(x)
+            }
+            // A smooth S-curve on 0..1 (values outside are left alone).
+            s_curve: fn(e: vec3, k: float) -> vec3 {
+                let x = clamp(e, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+                return e + (x * x * (3.0 - 2.0 * x) - x) * k
+            }
+            // The preset's split tone and print curve, on display values.
+            grade: fn(e: vec3) -> vec3 {
+                let l = self.luma(e)
+                let sh = 1.0 - smoothstep(0.0, 0.55, l)
+                let hi = smoothstep(0.45, 1.0, l)
+                if self.preset < 0.5 {
+                    let o = self.s_curve(e + vec3(-0.035, 0.012, 0.03) * sh + vec3(0.04, 0.012, -0.03) * hi, 0.35)
+                    let lo = self.luma(o)
+                    return mix(vec3(lo, lo, lo), o, 1.0 - 0.18 * hi)
+                }
+                if self.preset < 1.5 {
+                    let deep = max(e - vec3(0.025, 0.025, 0.025), vec3(0.0, 0.0, 0.0)) / 0.975
+                    let o = self.s_curve(deep + vec3(-0.006, 0.0, 0.01) * sh, 0.25)
+                    return o + vec3(0.03, 0.03, 0.03) * hi
+                }
+                if self.preset < 2.5 {
+                    let o = self.s_curve(e + vec3(0.03, -0.02, 0.06) * sh + vec3(-0.03, 0.025, 0.04) * hi, 0.45)
+                    let lo = self.luma(o)
+                    return vec3(lo, lo, lo) + (o - vec3(lo, lo, lo)) * 1.2
+                }
+                return e
+            }
+            pixel: fn() {
+                let size = self.rect_size
+                let aspect = size.x / max(size.y, 1.0)
+                let src = self.t0.sample(self.pos)
+                // Lens distortion with the corners held in place.
+                let dd = vec2((self.pos.x - 0.5) * aspect, self.pos.y - 0.5)
+                let r2 = dot(dd, dd) / ((aspect * aspect + 1.0) * 0.25)
+                let f = (1.0 + self.distortion * r2) / (1.0 + max(self.distortion, 0.0))
+                let uv = vec2(0.5, 0.5) + (self.pos - vec2(0.5, 0.5)) * f
+                let s = self.in0(uv, 1.0)
+                let mut c = self.unpremul(s)
+                if self.linear < 0.5 {
+                    c = pow(max(c, vec3(0.0, 0.0, 0.0)), vec3(2.2, 2.2, 2.2))
+                }
+                // Halation: light added before the tone map, red-orange
+                // close in, deeper red further out.
+                let h = self.t1.sample(uv).xyz * vec3(1.0, 0.42, 0.18) + self.t2.sample(uv).xyz * vec3(0.85, 0.16, 0.05)
+                c = max(c + h * self.halation, vec3(0.0, 0.0, 0.0))
+                let mut e = c
+                if self.tonemap < 2.5 {
+                    let mut white = vec3(1.0, 1.0, 1.0)
+                    if self.linear < 0.5 {
+                        // A display picture: white stays white.
+                        white = self.tone(vec3(1.0, 1.0, 1.0))
+                    }
+                    e = self.tone(c) / max(white, vec3(0.0001, 0.0001, 0.0001))
+                }
+                // Grade on display-encoded values.
+                e = pow(max(e, vec3(0.0, 0.0, 0.0)), vec3(0.4545454, 0.4545454, 0.4545454))
+                e = self.grade(e)
+                e = (e - vec3(0.45, 0.45, 0.45)) * self.contrast + vec3(0.45, 0.45, 0.45)
+                let lg = self.luma(e)
+                e = vec3(lg, lg, lg) + (e - vec3(lg, lg, lg)) * self.saturation
+                // Grain: fine per-pixel grain plus soft dye clouds, renewed
+                // per frame, mostly luminance, strongest in the midtones.
+                let p = self.pos * size
+                let fine = self.hash31(vec3(floor(p.x), floor(p.y), self.seed)) + self.hash31(vec3(floor(p.x) + 11.0, floor(p.y) + 7.0, self.seed)) - 1.0
+                let q = vec3(p.x / 3.2, p.y / 3.2, self.seed * 1.7)
+                let cloud = vec3(self.value3(q), self.value3(q + vec3(17.1, 3.3, 0.0)), self.value3(q + vec3(5.7, 23.9, 0.0))) - vec3(0.5, 0.5, 0.5)
+                let mono = cloud.x * 0.75 + (cloud.y + cloud.z) * 0.125
+                let n = vec3(fine * 0.5 + mono, fine * 0.5 + mono, fine * 0.5 + mono) + (cloud - vec3(mono, mono, mono)) * 0.35
+                let lm = clamp(lg, 0.0, 1.0)
+                e = e + n * (self.grain * 0.2 * (0.2 + 3.2 * lm * (1.0 - lm)))
+                // Optical vignette.
+                let vr2 = dot(dd, dd) / ((aspect * aspect + 1.0) * 0.25)
+                let fall = 1.0 / ((1.0 + vr2 * 1.21) * (1.0 + vr2 * 1.21))
+                e = e * mix(1.0, fall, self.vignette)
+                // Back to the frame's encoding. A tone-mapped picture is
+                // display range; without one, light above 1 stays.
+                let mut o = max(e, vec3(0.0, 0.0, 0.0))
+                if self.tonemap < 2.5 {
+                    o = min(o, vec3(1.0, 1.0, 1.0))
+                }
+                if self.linear > 0.5 {
+                    o = pow(o, vec3(2.2, 2.2, 2.2))
+                }
+                return mix(src, vec4(o * s.w, s.w), self.amount)
+            }
+        }
     }
 }
 
@@ -1426,4 +2051,28 @@ pub struct KitDraws {
     pub curves: DrawKit,
     #[live]
     pub lut: DrawKit,
+    #[live]
+    pub bright_pass: DrawKit,
+    #[live]
+    pub anamorphic_streak_h: DrawKit,
+    #[live]
+    pub anamorphic_composite: DrawKit,
+    #[live]
+    pub bokeh_gather: DrawKit,
+    #[live]
+    pub bokeh_resolve: DrawKit,
+    #[live]
+    pub kawase_down: DrawKit,
+    #[live]
+    pub kawase_up: DrawKit,
+    #[live]
+    pub liquid_glass_composite: DrawKit,
+    #[live]
+    pub laser_wipe_pass: DrawKit,
+    #[live]
+    pub mesh_warp_pass: DrawKit,
+    #[live]
+    pub film_halation: DrawKit,
+    #[live]
+    pub film_finish: DrawKit,
 }

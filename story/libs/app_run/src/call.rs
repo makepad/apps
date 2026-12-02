@@ -69,10 +69,11 @@ const FAST_CPS: f64 = 1.0e9;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
     Click { target: Target, button: u8, count: u64, move_time: f64 },
-    Drag { from: Target, to: Target, time: f64, move_time: f64 },
+    Drag { from: Target, to: Target, button: u8, time: f64, move_time: f64 },
+    Stroke { points: Vec<Target>, button: u8, time: f64, move_time: f64 },
     Scroll { target: Target, dx: f64, dy: f64, time: f64, move_time: f64 },
     Type { target: Target, text: String, cps: f64, move_time: f64 },
-    Key { code: String, mods: Mods },
+    Key { code: String, mods: Mods, hold: f64 },
     Drop { target: Target, path: String, move_time: f64 },
     Resize { width: f64, height: f64 },
     Hold { seconds: f64 },
@@ -93,6 +94,7 @@ fn shape(name: &str) -> Option<(&'static [&'static str], bool)> {
     Some(match name {
         "click" => (&["target"], true),
         "drag" => (&["from", "to"], true),
+        "stroke" => (&["points"], true),
         "scroll" => (&["target", "dx", "dy"], true),
         "type" => (&["target", "text"], true),
         "key" => (&["code"], true),
@@ -202,7 +204,7 @@ impl Call {
         let mut call = self.clone();
         match &mut call {
             Call::Click { move_time, .. } | Call::Drop { move_time, .. } => *move_time = time(*move_time),
-            Call::Drag { time: t, move_time, .. } | Call::Scroll { time: t, move_time, .. } => {
+            Call::Drag { time: t, move_time, .. } | Call::Stroke { time: t, move_time, .. } | Call::Scroll { time: t, move_time, .. } => {
                 *t = time(*t);
                 *move_time = time(*move_time);
             }
@@ -211,6 +213,7 @@ impl Call {
                 *move_time = time(*move_time);
             }
             Call::Hold { seconds } => *seconds = time(*seconds),
+            Call::Key { hold, .. } if *hold > 0.0 => *hold = time(*hold),
             Call::Focus { hold, .. } | Call::FocusRect { hold, .. } | Call::Wide { hold } => *hold = time(*hold),
             _ => {}
         }
@@ -222,6 +225,7 @@ impl Call {
         match self {
             Call::Click { .. } => "click",
             Call::Drag { .. } => "drag",
+            Call::Stroke { .. } => "stroke",
             Call::Scroll { .. } => "scroll",
             Call::Type { .. } => "type",
             Call::Key { .. } => "key",
@@ -249,6 +253,7 @@ impl Call {
                 vec![target.clone()]
             }
             Call::Drag { from, to, .. } => vec![from.clone(), to.clone()],
+            Call::Stroke { points, .. } => points.clone(),
             Call::WaitText { path, .. } | Call::WaitVisible { path, .. } | Call::WaitState { path, .. } => vec![Target::Path(path.clone())],
             _ => Vec::new(),
         }
@@ -271,27 +276,46 @@ impl Call {
         let mut a: Vec<Sv> = args.to_vec();
         a.resize(arity, Sv::Nil);
         let move_time = |o: &Opts| o.num("move_time", MOVE_TIME, 0.0, 10.0);
+        let parse_button = |opts_val: &Sv, call_name: &str| -> Result<u8, String> {
+            match opts_val.field("button") {
+                None | Some(Sv::Nil) => Ok(0),
+                Some(Sv::Id(b)) | Some(Sv::Str(b)) => match b.as_str() {
+                    "left" => Ok(0),
+                    "right" => Ok(1),
+                    "middle" => Ok(2),
+                    _ => Err(format!("{call_name}: button is @left, @right or @middle")),
+                },
+                Some(v) => Ok(number(v, &format!("{call_name}: button"), 0.0, 2.0)? as u8),
+            }
+        };
         Ok(match name {
             "click" => {
                 let target = Target::from_sv(&a[0], "click target")?;
                 let o = Opts::new(&a[1], &["button", "count", "move_time"], "click")?;
-                let button = match a[1].field("button") {
-                    None | Some(Sv::Nil) => 0,
-                    Some(Sv::Id(b)) | Some(Sv::Str(b)) => match b.as_str() {
-                        "left" => 0,
-                        "right" => 1,
-                        "middle" => 2,
-                        _ => return Err("click: button is @left, @right or @middle".into()),
-                    },
-                    Some(v) => number(v, "click: button", 0.0, 2.0)? as u8,
-                };
+                let button = parse_button(&a[1], "click")?;
                 Call::Click { target, button, count: o.num("count", 1.0, 1.0, 3.0)? as u64, move_time: move_time(&o)? }
             }
             "drag" => {
                 let from = Target::from_sv(&a[0], "drag from")?;
                 let to = Target::from_sv(&a[1], "drag to")?;
-                let o = Opts::new(&a[2], &["time", "move_time"], "drag")?;
-                Call::Drag { from, to, time: o.num("time", DRAG_TIME, 0.0, 60.0)?, move_time: move_time(&o)? }
+                let o = Opts::new(&a[2], &["button", "time", "move_time"], "drag")?;
+                let button = parse_button(&a[2], "drag")?;
+                Call::Drag { from, to, button, time: o.num("time", DRAG_TIME, 0.0, 60.0)?, move_time: move_time(&o)? }
+            }
+            "stroke" => {
+                let Sv::Arr(raw_pts) = &a[0] else {
+                    return Err(format!("stroke: points is a list of targets ([vec2(...), ...]), not {}", a[0].kind()));
+                };
+                if raw_pts.len() < 2 {
+                    return Err("stroke: points needs at least 2 waypoints".into());
+                }
+                let mut points = Vec::with_capacity(raw_pts.len());
+                for (i, item) in raw_pts.iter().enumerate() {
+                    points.push(Target::from_sv(item, &format!("stroke point {i}"))?);
+                }
+                let o = Opts::new(&a[1], &["button", "time", "move_time"], "stroke")?;
+                let button = parse_button(&a[1], "stroke")?;
+                Call::Stroke { points, button, time: o.num("time", DRAG_TIME, 0.0, 60.0)?, move_time: move_time(&o)? }
             }
             "scroll" => {
                 let target = Target::from_sv(&a[0], "scroll target")?;
@@ -308,8 +332,12 @@ impl Call {
             }
             "key" => {
                 let code = name_of(&a[0], "key code")?;
-                let o = Opts::new(&a[1], &["cmd", "shift", "alt", "ctrl"], "key")?;
-                Call::Key { code, mods: Mods { cmd: o.flag("cmd")?, shift: o.flag("shift")?, alt: o.flag("alt")?, ctrl: o.flag("ctrl")? } }
+                let o = Opts::new(&a[1], &["cmd", "shift", "alt", "ctrl", "hold"], "key")?;
+                Call::Key {
+                    code,
+                    mods: Mods { cmd: o.flag("cmd")?, shift: o.flag("shift")?, alt: o.flag("alt")?, ctrl: o.flag("ctrl")? },
+                    hold: o.num("hold", 0.0, 0.0, 60.0)?,
+                }
             }
             "drop" => {
                 let target = Target::from_sv(&a[0], "drop target")?;
@@ -477,7 +505,7 @@ mod tests {
         let wait = Call::WaitText { path: "a".into(), text: "4".into(), max: 7.0 };
         assert_eq!(wait.at_speed(2.0), wait);
         assert_eq!(wait.at_speed(f64::INFINITY), wait);
-        let drag = Call::Drag { from: Target::Point(0.0, 0.0), to: Target::Point(1.0, 1.0), time: 0.8, move_time: 0.4 };
-        assert_eq!(drag.at_speed(f64::INFINITY), Call::Drag { from: Target::Point(0.0, 0.0), to: Target::Point(1.0, 1.0), time: 0.0, move_time: 0.0 });
+        let drag = Call::Drag { from: Target::Point(0.0, 0.0), to: Target::Point(1.0, 1.0), button: 1, time: 0.8, move_time: 0.4 };
+        assert_eq!(drag.at_speed(f64::INFINITY), Call::Drag { from: Target::Point(0.0, 0.0), to: Target::Point(1.0, 1.0), button: 1, time: 0.0, move_time: 0.0 });
     }
 }

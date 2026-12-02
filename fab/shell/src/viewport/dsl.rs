@@ -75,6 +75,47 @@ script_mod! {
     // =====================================================================
     // AUX — the G-buffer
     // =====================================================================
+    mod.draw.FabClayClip = {
+        clay_mask: texture_2d(float)
+        clay_mask_info: uniform(vec4(0.0, 1.0, 1.0, 0.0))
+        clay_mask_scale: uniform(vec4(1.0, 1.0, 1.0, 0.0))
+        mask_word: fn(offset: float) -> vec4f {
+            let w = self.clay_mask_info.y
+            let row = floor(offset / w)
+            return self.clay_mask.sample_nearest(vec2((offset-row*w+0.5)/w, (row+0.5)/self.clay_mask_info.z))
+        }
+        clay_inside: fn(p: vec3f) -> bool {
+            if self.clay_mask_info.x < 0.5 { return false }
+            let brick = floor(p * self.clay_mask_scale.xyz * self.clay_mask_info.w)
+            let chunk = floor(brick / 8.0)
+            var lo = 0.0
+            var hi = self.clay_mask_info.x
+            while lo < hi {
+                let mid = floor((lo + hi) * 0.5)
+                let c = self.mask_word(mid * 16.0).xyz
+                if c.x < chunk.x || (c.x == chunk.x && (c.y < chunk.y || (c.y == chunk.y && c.z < chunk.z))) {
+                    lo = mid + 1.0
+                } else { hi = mid }
+            }
+            if lo >= self.clay_mask_info.x { return false }
+            let c = self.mask_word(lo * 16.0).xyz
+            if c.x != chunk.x || c.y != chunk.y || c.z != chunk.z { return false }
+            let b = brick - chunk * 8.0
+            let bit = b.x + 8.0 * b.y + 64.0 * b.z
+            let word = floor(bit / 16.0)
+            let texel = floor(word * 0.25)
+            let words = self.mask_word(lo*16.0 + 1.0 + texel)
+            let channel = word - 4.0 * texel
+            var bits = words.x
+            if channel > 2.5 { bits = words.w } else if channel > 1.5 { bits = words.z } else if channel > 0.5 { bits = words.y }
+            return fract(floor(bits / exp2(bit - 16.0 * word)) * 0.5) > 0.0
+        }
+        clipped: fn(p: vec3f) -> bool {
+            if self.clay_inside(p) { return true }
+            return self.tile_clipped(p)
+        }
+    }
+
     mod.draw.FabPartSurface = {
         alpha_blend: false
         depth_write: true
@@ -1770,8 +1811,14 @@ script_mod! {
         draw_bg: mod.draw.DrawFabSceneTexture{}
         draw_aux: mod.draw.DrawFabAux{}
         // Field tiles write depth and normals into aux, then material into lit.
-        sdf_tile: mod.draw.SdfTile{ color_format: @Rgba32F alpha_blend: false }
-        sdf_tile_lit: mod.draw.SdfTileLit{ alpha_blend: false }
+        sdf_tile: mod.draw.SdfTile{
+            ..mod.draw.FabClayClip
+            tile_clipped: mod.draw.SdfTile.clipped
+            color_format: @Rgba32F alpha_blend: false }
+        sdf_tile_lit: mod.draw.SdfTileLit{
+            ..mod.draw.FabClayClip
+            tile_clipped: mod.draw.SdfTileLit.clipped
+            alpha_blend: false }
         color_pick: fab.color_accent
         draw_comp: mod.draw.DrawFabComposite{
             u_bg_top: fab.color_vp_bg_top
@@ -1807,6 +1854,8 @@ script_mod! {
         draw_far_aux: mod.draw.DrawFabFarAux{}
         draw_issue_spot: mod.draw.DrawFabIssueSpot{}
         draw_head_aux: mod.draw.DrawFabHeadAux{}
+        draw_clay: mod.draw.DrawFabClay{}
+        draw_clay_aux: mod.draw.DrawFabClayAux{}
         draw_force: mod.draw.DrawFabForce{}
         draw_force_aux: mod.draw.DrawFabForceAux{}
         draw_board: mod.draw.DrawFabBoard{}

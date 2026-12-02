@@ -203,6 +203,8 @@ pub struct SdfLayer {
     /// Sculpt strokes being drawn or not in the plate yet (`tools::sculpt`), per script
     /// instance: its field parts drawn with them, ahead of the plate's fields.
     sculpts: Vec<SculptLive>,
+    pub(super) clay_fields: Vec<LiveSdf>,
+    pub(super) clay_bases: std::collections::HashSet<String>,
     /// Parts a placement preview scales by axis ([`StretchLive`]).
     stretches: Vec<StretchLive>,
 }
@@ -277,7 +279,7 @@ pub(crate) fn instance_of(object: &str) -> &str {
 
 impl Default for SdfLayer {
     fn default() -> Self {
-        Self { parts: Vec::new(), casters: Vec::new(), caster_planes: Vec::new(), casters_rev: 0, tile_shadow: None, scan: ScanQueue::default(), as_mesh: false, unavailable: None, xr_tiled: None, xr_found: false, paint: Default::default(), sculpts: Vec::new(), stretches: Vec::new() }
+        Self { parts: Vec::new(), casters: Vec::new(), caster_planes: Vec::new(), casters_rev: 0, tile_shadow: None, scan: ScanQueue::default(), as_mesh: false, unavailable: None, xr_tiled: None, xr_found: false, paint: Default::default(), sculpts: Vec::new(), clay_fields: Vec::new(), clay_bases: Default::default(), stretches: Vec::new() }
     }
 }
 
@@ -483,7 +485,7 @@ impl SdfLayer {
                     continue;
                 }
                 let group: Vec<_> = strokes.iter().filter(|g| !g.model.is_empty() && instance_of(g.object()) == instance).collect();
-                let parts: Vec<&PlatePart> = state.plate.parts.iter().filter(|p| p.sdf.is_some() && instance_of(&p.object) == instance).collect();
+                let parts: Vec<&PlatePart> = state.plate.parts.iter().filter(|p| p.sdf.is_some() && instance_of(&p.object) == instance && !super::clay::routed(p, &group)).collect();
                 if parts.is_empty() {
                     continue;
                 }
@@ -499,7 +501,7 @@ impl SdfLayer {
                     Some(k) => SculptLive { instance: instance.to_string(), bases, added: old[k].added.clone(), strokes: old[k].strokes.clone(), fields: old[k].fields.clone() },
                     None => {
                         // the plate's log (every field part of the instance reads the same file)
-                        let log = parts.iter().find_map(|p| match &p.sdf.as_ref().unwrap().shape.root {
+                        let log = parts.iter().find_map(|p| match p.sdf.as_ref().unwrap().shape.sculpt_root() {
                             fab_sdf_engine::makepad_csg_sdf::SdfNode::Sculpt { strokes, .. } => Some(strokes.clone()),
                             _ => None,
                         });
@@ -516,7 +518,9 @@ impl SdfLayer {
                         }
                         Some(_) => {}
                         None => {
-                            Arc::make_mut(&mut live.strokes).push(g.op, g.radius, g.strength, &g.model);
+                            let log = Arc::make_mut(&mut live.strokes);
+                            log.begin_anchored(g.op, g.radius, g.strength, g.plane, 0);
+                            log.extend(&g.model);
                             live.added.push((g.id, g.model.len()));
                             moved = true;
                         }
@@ -528,7 +532,8 @@ impl SdfLayer {
                         .iter()
                         .map(|p| {
                             let sdf = p.sdf.as_ref().unwrap();
-                            let shape = Arc::new((*sdf.shape).clone().sculpted(live.strokes.clone()));
+                            let first_draft = live.strokes.len() - live.added.len();
+                            let shape = Arc::new((*sdf.shape).clone().sculpt_preview(live.strokes.clone(), first_draft));
                             let key = shape.key();
                             LiveSdf { object: p.object.clone(), sdf: PartSdf { shape, to_printer: sdf.to_printer, key }, asked, compile_ms: 0.0 }
                         })
@@ -590,7 +595,7 @@ impl SdfLayer {
 
     /// The fields the sculpt strokes draw live, in place of their parts' committed ones.
     pub fn sculpt_fields(&self) -> impl Iterator<Item = &LiveSdf> {
-        self.sculpts.iter().flat_map(|l| &l.fields)
+        self.sculpts.iter().flat_map(|l| &l.fields).chain(&self.clay_fields)
     }
 
     /// Follows the plate: new parts, edited shapes, moves, removals; takes
@@ -607,7 +612,7 @@ impl SdfLayer {
         let stretch_ended = self.sync_stretches(state);
         // a sculpt's fields ahead of a parameter drag's, then a scale by axis's (one part is not
         // two at once)
-        let live: Vec<LiveSdf> = self.sculpt_fields().cloned().chain(state.params.sdf_live.iter().cloned()).chain(self.stretches.iter().map(|s| s.live.clone())).collect();
+        let live: Vec<LiveSdf> = self.sculpts.iter().flat_map(|l| l.fields.iter().cloned()).chain(state.params.sdf_live.iter().cloned()).chain(self.stretches.iter().map(|s| s.live.clone())).collect();
         let live = &live[..];
         // what the engine draws: the plate's field parts, and the pieces of field parts a Mechanics
         // sim moves (in its own scene) as (object, field, element, colour)
@@ -710,7 +715,7 @@ impl SdfLayer {
                 v.ready = ready;
                 changed = true;
             }
-            if stretch_ended.contains(&v.object) {
+            if stretch_ended.contains(&v.object) || (self.clay_bases.contains(&v.object) && v.tile_shape != Some(sdf.key)) {
                 for t in v.panes.iter_mut().filter_map(|p| p.tiles.as_mut()) {
                     t.hold_until_whole(sdf.key);
                 }
@@ -729,6 +734,7 @@ impl SdfLayer {
             if let Some(t) = v.panes.get_mut(state.view.lead_plate().0 as usize).and_then(|p| p.tiles.as_mut()) {
                 if !v.tiles_shown && t.drawn_key() == Some(sdf.key) && t.count() > 0 {
                     v.tiles_shown = true;
+                    changed |= self.as_mesh && self.clay_bases.contains(&v.object);
                     let n = t.count();
                     log!("fab vp sdf: {} drawn by the engine: {n} tiles, {} materials", v.object, sdf.shape.materials.len());
                 }
@@ -825,9 +831,14 @@ impl SdfLayer {
         self.unavailable.take()
     }
 
+    pub(super) fn draws_committed(&self, object: &str, key: [u8;32]) -> bool {
+        self.parts.iter().find(|p| p.object == object && p.sdf.key == key).is_some_and(|p|
+            (self.as_mesh && !self.clay_bases.contains(object)) || !p.ready || p.panes.iter().filter_map(|v| v.tiles.as_ref()).all(|t| t.drawn_key() == Some(key)))
+    }
+
     /// The elements whose meshes the engine replaces.
     pub fn drawn_elements(&self) -> impl Iterator<Item = ElementId> + '_ {
-        self.parts.iter().filter(|v| v.ready && !self.as_mesh).filter_map(|v| v.element)
+        self.parts.iter().filter(|v| v.ready && (!self.as_mesh || (v.tiles_shown && self.clay_bases.contains(&v.object)))).filter_map(|v| v.element)
     }
 
     /// The nearest field part under a ray (plate mm, unit `dir`) among the parts the engine
@@ -903,7 +914,7 @@ impl SdfLayer {
     /// Fab's scene frame to the pane's pass camera world; `planes` are the
     /// section planes in Fab's frame. Aux writes the G-buffer and depth; lit shades the tiles.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, cx: &mut Cx2d, pane: PaneId, pass: SdfPass, view: &Mat4f, proj: &Mat4f, size: DVec2, world_from_fab: Mat4f, planes: &[[f32; 4]], state: &AppState) -> u32 {
+    pub fn draw(&mut self, cx: &mut Cx2d, pane: PaneId, pass: SdfPass, view: &Mat4f, proj: &Mat4f, size: DVec2, world_from_fab: Mat4f, planes: &[[f32; 4]], state: &AppState, clay: &super::clay::ClayLayer) -> u32 {
         let mut calls = 0;
         let mut pass = pass;
         let as_mesh = self.as_mesh;
@@ -926,7 +937,7 @@ impl SdfLayer {
         let poses = state.pane_poses(pane);
         for v in &mut self.parts {
             let Some(element) = v.element else { continue };
-            if !v.ready || as_mesh || !(if ghosts { state.is_ghost_drawn_under(poses, element) } else { state.is_drawn_in(element, pane) }) {
+            if !v.ready || (as_mesh && !self.clay_bases.contains(&v.object)) || !(if ghosts { state.is_ghost_drawn_under(poses, element) } else { state.is_drawn_in(element, pane) }) {
                 continue;
             }
             let fab_from = fab_from_part(v, element, state);
@@ -951,6 +962,7 @@ impl SdfLayer {
                     let inst = if headset { tiles.latest() } else { tiles.frame(&pool, cam, newest.key, &newest.shape) };
                     // paint is a material through the volume: a cut through a painted part shows it
                     let cut_painted = self.paint.binding().and_then(|b| b.sdf_header(&v.object)).is_some();
+                    clay.bind_mask(cx.cx, if ghosts { "" } else { &v.object }, &mut tile.draw_vars);
                     draw_tiles(cx, tile, inst, (!headset).then_some(&cam), one_sided, proj, size.y as f32, &world_from_obj, world_planes, id, cut_painted);
                     // in this frame, as the primary pane's tiles draw it
                     if pane == state.view.lead_plate() {
@@ -975,6 +987,7 @@ impl SdfLayer {
                     let cam = Cam::new(view, proj, &world_from_obj, size.x, size.y);
                     let paint = self.paint.binding().and_then(|b| b.sdf_header(&v.object).map(|h| (&b.texture, b.ctl, h)));
                     let look = TileLook { highlight: p.highlight(*accent), ..v.tile_look() };
+                    clay.bind_mask(cx.cx, &v.object, &mut draw.draw_vars);
                     draw_tiles_lit(cx, draw, inst, (!headset).then_some(&cam), one_sided, proj, size.y as f32, &world_from_obj, world_planes, look, paint, light);
                 }
             }

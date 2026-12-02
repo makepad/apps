@@ -496,6 +496,29 @@ fn blank() -> String {
     makepad_score_live::templates::template("blank").unwrap_or_default().to_string()
 }
 
+/// Optional `--open <file>` / `--open=<file>` CLI score to load at startup.
+fn cli_open_score() -> Option<(Document, String)> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut path = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--open" {
+            if let Some(p) = args.get(i + 1) {
+                path = Some(std::path::PathBuf::from(p));
+                i += 2;
+                continue;
+            }
+        } else if let Some(p) = args[i].strip_prefix("--open=") {
+            path = Some(std::path::PathBuf::from(p));
+        }
+        i += 1;
+    }
+    let path = path?;
+    let source = std::fs::read_to_string(&path).ok()?;
+    let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Score").trim_end_matches(".score");
+    Some((Document::new(label), source))
+}
+
 impl Desk {
     /// The first start: the document open at the last stop, else a blank one.
     pub fn start(&mut self, cx: &mut Cx, ui: &WidgetRef) {
@@ -505,7 +528,10 @@ impl Desk {
         self.started = true;
         self.load_pool = Some(cx.task_pool());
         self.ensure_live();
-        let (document, source) = Document::last().filter(|(_, s)| !s.trim().is_empty()).unwrap_or_else(|| (Document::new("Untitled"), blank()));
+        let from_cli = cli_open_score();
+        let (document, source) = from_cli
+            .or_else(|| Document::last().filter(|(_, s)| !s.trim().is_empty()))
+            .unwrap_or_else(|| (Document::new("Untitled"), blank()));
         self.open_document(cx, ui, document, source);
         self.show_side(cx, ui, true, self.side);
         self.show_folds(cx, ui);

@@ -11,6 +11,53 @@ fn mode_test_box() -> FabModel {
 }
 
 #[test]
+fn brep_box_sculpted_with_all_seven_brushes_evaluates_clay_island() {
+    use makepad_csg_math::Vec3d;
+    use makepad_csg_sdf::{distance, strokes::{StrokeOp, Strokes}, SdfNode};
+    let file = "t.strokes";
+    let source = src("let block = m.brep.box({size: [4mm 4mm 4mm]})\nobject(block)\nm.strokes(\"t.strokes\")");
+    let mut model = FabModel::with_script_files("test", F, &source, BTreeMap::new(), BTreeMap::from([(file.into(), Arc::new(Strokes::new()))]));
+    let mut eval = Evaluator::new(Machine::dual_nozzle_350(), Modelling::Exact);
+    let (_, before) = model.evaluate(&mut eval, None).unwrap();
+    assert!(before.fields[0].is_none());
+    let (lo, hi) = before.objects.iter().find_map(|o| o.bounds).unwrap();
+    let mid: [f64; 3] = std::array::from_fn(|i| (lo[i] + hi[i]) * 0.5);
+    let added = [hi[0], mid[1], mid[2]];
+    let other = [lo[0], mid[1], mid[2]];
+    let plane = (other.map(|x| x as f32), [-1., 0., 0.]);
+    let ops = [StrokeOp::ClayAdd, StrokeOp::ClayCarve, StrokeOp::Raise, StrokeOp::Lower, StrokeOp::Crease, StrokeOp::Smooth, StrokeOp::Flatten];
+    let changes: Vec<_> = ops.into_iter().map(|op| Change::Stroke {
+        file: file.into(), op, rgb: None, radius: 0.5, strength: 1.0,
+        points: vec![if op == StrokeOp::ClayAdd { added } else { other }],
+        plane: (op == StrokeOp::Flatten).then_some(plane),
+    }).collect();
+    let head = model.head();
+    for bad_plane in [([f32::NAN, 0., 0.], plane.1), (plane.0, [0., f32::INFINITY, 0.])] {
+        let invalid = Change::Stroke { file: file.into(), op: StrokeOp::Flatten, rgb: None, radius: 0.5, strength: 1.,
+            points: vec![other], plane: Some(bad_plane) };
+        assert!(model.apply(&mut eval, "invalid flatten", head, &[invalid], None).is_err());
+        assert_eq!(model.head(), head);
+        assert!(model.state().strokes[file].is_empty());
+    }
+    let (_, after) = model.apply(&mut eval, "sculpt", model.head(), &changes, None).unwrap().1.unwrap();
+    let field = after.fields[0].as_ref().expect("sculpted B-Rep exposes its field");
+    let SdfNode::Clay { island, of } = &field.shape.root else { panic!("no clay island") };
+    assert!(matches!(of.as_ref(), SdfNode::Mesh(_)) && !island.bricks.is_empty());
+    assert!(after.plate.parts[0].mesh.triangles.is_empty() && after.plate.parts[0].print_mesh.is_none());
+    let protrusion = Vec3d::new(added[0] + 0.2, added[1], added[2]);
+    assert!(distance(of, protrusion) > 0.0 && distance(&field.shape.root, protrusion) < 0.0, "Clay Add moves the face out");
+    let corner = Vec3d::new(lo[0], hi[1] + 0.25, hi[2]);
+    assert!((distance(&field.shape.root, corner) - 0.25).abs() < 1e-6, "untouched corner keeps the box distance");
+    let bytes = model.state().strokes[file].to_bytes();
+    assert_eq!(&bytes[..8], b"FABSTRK2");
+    assert_eq!(Strokes::from_bytes(&bytes).unwrap().stroke(6).gesture_plane, Some(plane));
+    let (_, _, undone) = model.history(&mut eval, model.head(), HistoryAction::Undo, None).unwrap();
+    assert!(undone.fields[0].is_none() && !undone.plate.parts[0].mesh.triangles.is_empty());
+    let (_, _, redone) = model.history(&mut eval, model.head(), HistoryAction::Redo, None).unwrap();
+    assert_eq!(redone.fields[0].as_ref().unwrap().key, field.key);
+}
+
+#[test]
 fn a_mode_change_builds_in_the_new_mode() {
     use makepad_csg_brep_model::{engine, engine_for, guarded, new_kernel, ops, stack_size, Body, CancelToken};
     use std::hash::{DefaultHasher, Hash, Hasher};

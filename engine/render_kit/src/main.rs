@@ -849,6 +849,143 @@ fn cases() -> Vec<Case> {
         }
         Ok("red and blue swapped".into())
     }));
+    // ── The cinema set ──────────────────────────────────────────────────
+    out.push(case("anamorphic_flare streaks sideways only", on("spot", 0.0, vec![fx(AnamorphicFlare).with("threshold", num(0.5)).with("intensity", num(2.0)).with("ghosts", num(0.0)).with("starburst", num(0.0))]), |img, _, _| {
+        close("spot", img.at(256, 128)[2], 1.0, 0.01)?;
+        let side = img.at(316, 128);
+        let below = img.at(256, 168);
+        if !(side[2] > 0.01 && side[2] > side[0] && below[2] < 0.004) {
+            return Err(format!("side {side:?} (want a blue streak), below {below:?} (want none)"));
+        }
+        Ok(format!("streak at +60 px {:.3}, below {:.4}", side[2], below[2]))
+    }));
+    out.push(case("anamorphic_flare ghosts mirror highlights through the centre", on("half", 0.0, vec![fx(AnamorphicFlare).with("threshold", num(0.5)).with("intensity", num(2.0)).with("ghosts", num(2.0)).with("streak", num(4.0)).with("starburst", num(0.0))]), |img, _, _| {
+        // The input is clear on the right; the white left half shows there
+        // only as its mirrored ghosts.
+        let ghost = img.at(400, 128);
+        if !(ghost[0] > 0.1 && ghost[3] > 0.1) {
+            return Err(format!("mirrored ghost {ghost:?} is missing"));
+        }
+        Ok(format!("ghost {:.3} {:.3} {:.3}", ghost[0], ghost[1], ghost[2]))
+    }));
+    out.push(case("optical_bokeh keeps the focus zone and blurs outside", on("checker", 0.0, vec![fx(OpticalBokeh).with("radius", num(12.0)).with("focus_radius", num(0.15)).with("feather", num(0.1))]), |img, inputs, _| {
+        close4("in focus", img.at(260, 132), inputs.i("checker").at(260, 132), 1.0 / 255.0)?;
+        let corner = img.at(20, 20)[0];
+        if !(0.15..=0.85).contains(&corner) {
+            return Err(format!("corner {corner:.3} is not blurred toward grey"));
+        }
+        Ok(format!("corner {corner:.3}"))
+    }));
+    out.push(colour("optical_bokeh full frame keeps flat grey", "grey50", fx(OpticalBokeh).with("focus_radius", num(0.0)).with("radius", num(20.0)), 256, [0.5, 0.5, 0.5, 1.0], 0.012));
+    let neutral_film = || {
+        fx(FilmStock)
+            .with("tonemap", ch("none"))
+            .with("preset", ch("clean"))
+            .with("halation", num(0.0))
+            .with("grain", num(0.0))
+            .with("distortion", num(0.0))
+            .with("contrast", num(1.0))
+            .with("saturation", num(1.0))
+            .with("vignette", num(0.0))
+    };
+    out.push(case("film_stock at neutral settings is the input", on("ramp", 0.0, vec![neutral_film()]), |img, inputs, _| {
+        close("max difference", max_diff(img, inputs.i("ramp")), 0.0, 2.0 / 255.0)?;
+        Ok("identity".into())
+    }));
+    out.push(case("film_stock keeps white and vignettes the corners", on("white", 0.0, vec![fx(FilmStock).with("grain", num(0.0)).with("halation", num(0.0))]), |img, _, _| {
+        let centre = img.at(256, 128)[0];
+        let corner = img.at(0, 0)[0];
+        if !(centre > 0.95 && corner < centre - 0.05) {
+            return Err(format!("centre {centre:.3}, corner {corner:.3}"));
+        }
+        Ok(format!("centre {centre:.3}, corner {corner:.3}"))
+    }));
+    let mut c = case("film_stock grain keeps the mean", on("grey50", 0.4, vec![neutral_film().with("grain", num(0.6))]), |img, _, _| {
+        let n = img.px.len() as f32;
+        let mean = img.px.iter().map(|p| p[1]).sum::<f32>() / n;
+        let std = (img.px.iter().map(|p| (p[1] - mean).powi(2)).sum::<f32>() / n).sqrt();
+        close("mean", mean, 0.5, 0.015)?;
+        if std < 0.01 {
+            return Err(format!("std {std:.4}"));
+        }
+        Ok(format!("mean {mean:.4}, std {std:.4}"))
+    });
+    c.twice = true;
+    out.push(c);
+    out.push(case("film_stock halation glows red around highlights", on("spot", 0.0, vec![neutral_film().with("halation", num(2.0))]), |img, _, _| {
+        let p = img.at(274, 128);
+        if !(p[0] > 0.03 && p[0] > p[1] * 1.2 && p[0] > p[2] * 1.5) {
+            return Err(format!("halo {p:?} is not red"));
+        }
+        Ok(format!("halo {:.3} {:.3} {:.3}", p[0], p[1], p[2]))
+    }));
+    let glass = || {
+        fx(LiquidGlass)
+            .with("rect_x", num(0.25))
+            .with("rect_y", num(0.25))
+            .with("rect_w", num(0.5))
+            .with("rect_h", num(0.5))
+            .with("blur", num(16.0))
+            .with("refract", num(0.0))
+            .with("rim", num(0.0))
+            .with("tint", Value::Color([0.0, 0.0, 0.0, 0.0]))
+    };
+    out.push(case("liquid_glass frosts inside and leaves the rest", on("checker", 0.0, vec![glass()]), |img, inputs, _| {
+        close4("outside", img.at(10, 10), inputs.i("checker").at(10, 10), 1.0 / 255.0)?;
+        let inside = img.at(256, 128);
+        if !((0.3..=0.7).contains(&inside[0]) && inside[3] > 0.99) {
+            return Err(format!("inside {inside:?} is not frosted grey"));
+        }
+        Ok(format!("inside {:.3}", inside[0]))
+    }));
+    out.push(case("liquid_glass rim lights the edge facing the light", on("grey25", 0.0, vec![glass().with("rim", num(0.5)).with("sheen_angle", num(90.0)).with("blur", num(0.0))]), |img, _, _| {
+        let top = img.at(256, 65)[0];
+        let bottom = img.at(256, 190)[0];
+        if !(top > bottom + 0.1) {
+            return Err(format!("top edge {top:.3}, bottom edge {bottom:.3}"));
+        }
+        Ok(format!("top {top:.3}, bottom {bottom:.3}"))
+    }));
+    out.push(case("laser_wipe shows the input behind the beam and the second layer ahead", on("red", 0.0, vec![fx(LaserWipe).with("second", Value::Layer("white".into())).with("glow", num(0.0)).with("chromatic", num(0.0)).with("scanlines", num(0.0))]), |img, _, _| {
+        close4("behind", img.at(100, 128), [1.0, 0.0, 0.0, 1.0], 2.0 / 255.0)?;
+        close4("ahead", img.at(400, 128), [1.0, 1.0, 1.0, 1.0], 2.0 / 255.0)?;
+        let beam = img.at(256, 128);
+        if !(beam[1] > 0.9 && beam[2] > 0.9) {
+            return Err(format!("beam core {beam:?} is not bright"));
+        }
+        Ok("red | beam | white".into())
+    }));
+    out.push(case("laser_wipe without a second layer x-rays the edges", on("square", 0.0, vec![fx(LaserWipe).with("progress", num(0.0))]), |img, _, _| {
+        let edge = img.at(160, 128)[2];
+        let inside = img.at(256, 128)[2];
+        if !(edge > 0.9 && inside < 0.6) {
+            return Err(format!("edge {edge:.3}, inside {inside:.3}"));
+        }
+        Ok(format!("edge {edge:.3}, inside {inside:.3}"))
+    }));
+    for mode in ["perspective", "barrel"] {
+        out.push(case(&format!("mesh_warp {mode} at zero is exact"), on("checker", 0.0, vec![fx(MeshWarp).with("mode", ch(mode)).with("amount", num(0.0))]), |img, inputs, _| {
+            close("max difference", max_diff(img, inputs.i("checker")), 0.0, 1.0 / 255.0)?;
+            Ok("identity".into())
+        }));
+    }
+    out.push(case("mesh_warp perspective keeps a 1 px line sharp", on("line", 0.0, vec![fx(MeshWarp)]), |img, _, _| {
+        close("line", img.at(256, 128)[3], 1.0, 0.1)?;
+        close("left of it", img.at(255, 128)[3], 0.0, 0.1)?;
+        close("right of it", img.at(257, 128)[3], 0.0, 0.1)?;
+        Ok("one pixel wide".into())
+    }));
+    out.push(case("mesh_warp perspective leans the top away", on("white", 0.0, vec![fx(MeshWarp).with("amount", num(1.0))]), |img, _, _| {
+        close("top corner", img.at(1, 1)[3], 0.0, 0.05)?;
+        close("bottom corner", img.at(1, 254)[3], 1.0, 0.05)?;
+        Ok("narrower at the top".into())
+    }));
+    for mode in ["barrel", "wave", "pinch", "whip_stretch"] {
+        out.push(case(&format!("mesh_warp {mode} keeps the centre"), on("white", 0.3, vec![fx(MeshWarp).with("mode", ch(mode)).with("amount", num(0.5))]), |img, _, _| {
+            close("centre", img.at(256, 128)[3], 1.0, 0.01)?;
+            Ok("covered".into())
+        }));
+    }
     out.push(case("mix 0 is the input", on("spot", 0.0, vec![fx(Glow).with("mix", num(0.0))]), |img, inputs, _| {
         close("max difference", max_diff(img, inputs.i("spot")), 0.0, 1.0 / 255.0)?;
         Ok("unchanged".into())

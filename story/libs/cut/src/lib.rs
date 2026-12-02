@@ -8,11 +8,15 @@ pub mod audio;
 /// Where an app-run clip shows, for overlays bound to it (lane M4).
 pub mod bind;
 mod eval;
+/// Procedural cinema foley: the `Foley` node's synthesized cues.
+pub mod foley;
 pub mod generate;
 pub mod mix;
 /// Motion graphics in a cut: `Graphic` nodes (lane M1).
 pub mod graphic;
 mod load;
+/// The studio mastering bus (`output.mastering`).
+pub mod mastering;
 pub mod migrate;
 mod model;
 mod nest;
@@ -28,6 +32,8 @@ pub mod subtitle;
 pub mod timing;
 
 pub use eval::*;
+pub use foley::{FoleyCue, FoleyKind};
+pub use mastering::MasteringSpec;
 pub use generate::{GenState, GenTake, GenerateNode};
 pub use graphic::{GraphicNode, GraphicSrc};
 pub use load::{with_cut_vm, MAX_ACTIVE_CLIPS};

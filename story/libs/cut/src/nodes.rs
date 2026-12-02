@@ -30,11 +30,12 @@ pub const PRELUDE: &str = include_str!("prelude.splash");
 pub fn animatable(node: &str, param: &str) -> bool {
     matches!((node, param),
         ("Clip" | "Still", "opacity")
+        | ("Clip", "speed")
         | ("Title", "font_size")
         | ("Fx", "p1" | "p2" | "p3" | "p4")
         | ("Transition", "p1" | "p2" | "p3" | "mix")
         | ("Reframe", "crop")
-        | ("Clip" | "AudioClip" | "VoiceOver", "gain" | "pan")
+        | ("Clip" | "AudioClip" | "VoiceOver" | "Foley", "gain" | "pan")
         | ("Subtitles", "font_size")
         | ("Graphic", "opacity"))
 }
@@ -118,7 +119,7 @@ pub fn register_document(registry: &mut Registry) -> Result<(), String> {
     let descriptors = vec![
         node("Clip", "A video or app-run render on the timeline. Source time is `in + (t - start) * speed`.",
             with(vec![src("The exact source: `asset(id, rev)` of a Video, `run(id, rev, render_id, render_rev)` of an app run, or `cut(id, rev)` of another cut (a compound clip)."), source_in(), span(),
-                num("speed", 1.0, "Source seconds per edit second."), fit(), opacity(),
+                num("speed", 1.0, "Source seconds per edit second; `keys(...)` or `tween(from, to)` ramps it (source time is then its integral). Animatable."), fit(), opacity(),
                 param("audio", Literal::Null, "Mix the video's own sound: true or false. Nil: on for library videos, off for app runs."),
                 param("subtitles", Literal::Bool(false), "A nested cut's own captions: 1 shows them, placed in this cut's safe zone; off by default.")], audio_params()),
             vec![], vec![output("frame", FRAME), output("audio", AUDIO)]),
@@ -134,6 +135,7 @@ pub fn register_document(registry: &mut Registry) -> Result<(), String> {
         node("Fx", "An effect over a picture, rendered with its time set: local_time = (t - start) * speed, beat = t * bpm / 60.",
             vec![param("effect", Literal::Str(String::new()), "A render-kit effect (`kit/<name>`), an installed effect pack's preset by name, or `asset(id, rev)` of a library effect."),
                 effect_param(1), effect_param(2), effect_param(3), effect_param(4),
+                param("params", Literal::Null, "A render-kit effect's parameters by name, in their own units: `{threshold: 0.6 intensity: keys([0, 0.2], [1, 1.4])}`; over p1..p4."),
                 num("speed", 1.0, "How fast the effect's own clock runs."), span()],
             vec![input("input", FRAME, false)], vec![output("frame", FRAME)]),
         node("Transition", "A transition from `a` to `b`; `mix` ramps 0→1 over the span unless keyed, and drives the preset's fourth dial.",
@@ -143,7 +145,7 @@ pub fn register_document(registry: &mut Registry) -> Result<(), String> {
                 param("mix", Literal::Null, "Nil ramps 0→1 over the span; `keys(...)` shapes it. Animatable.")],
             vec![input("a", FRAME, false), input("b", FRAME, false)], vec![output("frame", FRAME)]),
         node("Stack", "Composes ordered layers over transparent, the first at the bottom.",
-            vec![param("blend", Literal::Arr(Vec::new()), "Per-layer blend, in layer order: @normal, @add, @screen or @multiply. Missing entries are @normal."), span()],
+            vec![param("blend", Literal::Arr(Vec::new()), "Per-layer blend, in layer order: one of the 19 W3C modes (@normal, @multiply, @screen, @overlay, @darken, @lighten, @color_dodge, @color_burn, @hard_light, @soft_light, @difference, @exclusion, @hue, @saturation, @color, @luminosity, @add, @subtract, @divide). Missing entries are @normal."), span()],
             vec![input("layers", FRAME, true)], vec![output("frame", FRAME)]),
         node("Reframe", "Crops a moving window out of a large picture for another aspect ratio.",
             vec![param("aspect", Literal::Null, "`[w, h]`; nil is the output's aspect."),
@@ -154,6 +156,9 @@ pub fn register_document(registry: &mut Registry) -> Result<(), String> {
             vec![input("input", FRAME, false)], vec![output("frame", FRAME)]),
         node("AudioClip", "Audio on the timeline, mixed offline for renders.",
             with(vec![src("The exact source: `asset(id, rev)` of Audio or Video, or `run(id, rev, render_id, render_rev)`."), source_in(), span()], audio_params()),
+            vec![], vec![output("audio", AUDIO)]),
+        node("Foley", "Procedural cinema foley: synthesized sound cues (whoosh, impact, sub drop, riser, downlifter, shatter, UI click, key tap, detent, shimmer, laser hum) at cut times, 48 kHz stereo, mixed like any sound.",
+            with(vec![param("cues", Literal::Arr(Vec::new()), "`[cue(@whoosh, at: 4.2, dur: 0.45, pan: -0.7, pan_to: 0.7, gain_db: -4), cue(@impact, at: 4.65, weight: 1.0), …]`: `at` in cut seconds; `dur`, `pitch`, `weight`, `seed` shape the sound."), span()], audio_params()),
             vec![], vec![output("audio", AUDIO)]),
         node("VoiceOver", "Spoken lines: the text is the truth, each line's take is a pinned Audio asset placed at the line's start.",
             with(vec![param("voice", Literal::Null, "`{engine: @kokoro id: \"bm_daniel\" speed: 1.0}`; @indextts takes `reference: asset(id, rev)`."),

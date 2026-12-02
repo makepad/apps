@@ -105,7 +105,7 @@ impl Census {
             }
             SdfNode::Shell { of, .. } | SdfNode::Round { of, .. } | SdfNode::Transform { of, .. }
             | SdfNode::Instance { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Deform { of, .. }
-            | SdfNode::Id { of, .. } | SdfNode::Texture { of, .. } => self.walk(doc, part, &format!("{path}/of"), of, native_type),
+            | SdfNode::Id { of, .. } | SdfNode::Clay { of, .. } | SdfNode::Texture { of, .. } => self.walk(doc, part, &format!("{path}/of"), of, native_type),
             SdfNode::Sphere { .. } | SdfNode::Box { .. } | SdfNode::Cylinder { .. } | SdfNode::Torus { .. }
             | SdfNode::Capsule { .. } | SdfNode::Ellipsoid { .. } | SdfNode::Gyroid { .. } => {}
         }

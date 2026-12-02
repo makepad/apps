@@ -66,26 +66,35 @@ AppRun{
 /// settle, and return the registry entry, the widget-path dump and the API
 /// as one text. `work_dir` receives the app's log.
 pub fn app_dump(app: &str, output: RunOutput, build: bool, work_dir: &Path) -> Result<String, String> {
-    dump(app, output, Vec::new(), Vec::new(), None, build, work_dir)
+    dump(app, output, Vec::new(), Vec::new(), None, build, false, work_dir)
 }
 
 /// `app_dump` for a run file: its app at its output, with its `args`,
 /// `theme` and `env`, so the dump shows the layout the run will see.
 pub fn app_dump_doc(doc: &AppRunDoc, build: bool, work_dir: &Path) -> Result<String, String> {
-    dump(&doc.app, doc.output, doc.args.clone(), doc.env.clone(), doc.theme.clone(), build, work_dir)
+    dump(&doc.app, doc.output, doc.args.clone(), doc.env.clone(), doc.theme.clone(), build, false, work_dir)
 }
 
-fn dump(app: &str, output: RunOutput, run_args: Vec<String>, env: Vec<(String, String)>, theme: Option<String>, build: bool, work_dir: &Path) -> Result<String, String> {
-    let (entry, root, binary) = locate(app)?;
+pub fn app_dump_jit(app: &str, output: RunOutput, work_dir: &Path) -> Result<String, String> {
+    dump(app, output, Vec::new(), Vec::new(), None, false, true, work_dir)
+}
+
+pub fn app_dump_doc_jit(doc: &AppRunDoc, work_dir: &Path) -> Result<String, String> {
+    dump(&doc.app, doc.output, doc.args.clone(), doc.env.clone(), doc.theme.clone(), false, true, work_dir)
+}
+
+fn dump(app: &str, output: RunOutput, run_args: Vec<String>, env: Vec<(String, String)>, theme: Option<String>, build: bool, jit: bool, work_dir: &Path) -> Result<String, String> {
+    let (entry, root, binary) = if jit { crate::identity::locate_jit(app)? } else { locate(app)? };
     std::fs::create_dir_all(work_dir).map_err(|e| format!("{}: {e}", work_dir.display()))?;
     let work_dir = work_dir.canonicalize().map_err(|e| e.to_string())?;
-    if build {
+    if build && !jit {
         build_app(app, &work_dir.join("build.log"))?;
     }
     let mut args: Vec<String> = entry.args.iter().map(|a| a.to_string()).collect();
     args.extend(run_args);
     let spec = LaunchSpec {
         binary,
+        jit_package: jit.then(|| entry.package.to_string()),
         cwd: root,
         args,
         env: crate::exec::isolated_env(&env, &work_dir)?,

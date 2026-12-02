@@ -22,7 +22,7 @@
 use crate::call::{Call, SelWant, StateWant, Target};
 use crate::doc::RunOutput;
 use crate::driver::{Driver, Mods, Mouse, Row};
-use crate::plan::{control_key, frame_at, frames_for, move_path, same_aspect, spread};
+use crate::plan::{control_key, frame_at, frames_for, move_path, same_aspect, spread, stroke_path};
 use crate::track::{layout_change, CallRecord, Failure, FocusSource, Input, Press, Rect, SnapWidget, Track};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,12 +155,38 @@ enum DragAt {
 struct DragM {
     a: Target,
     b: Target,
+    button: u8,
     time: f64,
     move_time: f64,
     from: u64,
     at: DragAt,
     start: Option<Resolved>,
     end: Option<Resolved>,
+    mv: Option<Move>,
+    path: Vec<(f64, f64)>,
+    gap: Gap,
+    until: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StrokeAt {
+    ResolveStart,
+    MovingStart,
+    Gap,
+    Pressed,
+    ResolveRest,
+    Stroking,
+    Released,
+}
+
+struct StrokeM {
+    points: Vec<Target>,
+    button: u8,
+    time: f64,
+    move_time: f64,
+    from: u64,
+    at: StrokeAt,
+    resolved: Vec<Resolved>,
     mv: Option<Move>,
     path: Vec<(f64, f64)>,
     gap: Gap,
@@ -240,6 +266,7 @@ struct DropM {
 struct KeyM {
     code: String,
     mods: Mods,
+    hold: f64,
     held: bool,
     frames: u64,
     until: u64,
@@ -255,6 +282,7 @@ enum Stage {
     Fresh,
     Click(ClickM),
     Drag(DragM),
+    Stroke(StrokeM),
     Scroll(ScrollM),
     Type(TypeM),
     Key(KeyM),
@@ -871,7 +899,7 @@ impl Runner {
                     if !self.gap_poll(d, &mut m.gap, at)? {
                         return Ok(false);
                     }
-                    self.press(d, at, 0)?;
+                    self.press(d, at, m.button)?;
                     m.until = self.advance_target(PRESS_TIME, 1);
                     m.at = DragAt::Pressed;
                 }
@@ -894,7 +922,7 @@ impl Runner {
                     let px = m.mv.take().unwrap().px;
                     m.path.extend(px);
                     let at = self.cursor;
-                    self.release(d, at, 0)?;
+                    self.release(d, at, m.button)?;
                     m.until = self.advance_target(SETTLE_TIME, 0);
                     m.at = DragAt::Released;
                 }
@@ -903,6 +931,83 @@ impl Runner {
                         return Ok(false);
                     }
                     let rect = Rect::around(&m.path).unwrap().union(m.start.as_ref().unwrap().rect).union(m.end.as_ref().unwrap().rect);
+                    let to = self.after(0.5);
+                    self.track.focus(FocusSource::Drag, rect, 1.0, m.from, to);
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    fn stroke_poll(&mut self, d: &mut dyn Driver, m: &mut StrokeM) -> Result<bool, String> {
+        loop {
+            match m.at {
+                StrokeAt::ResolveStart => {
+                    let Some(start) = self.resolve(d, &m.points[0], true)? else { return Ok(false) };
+                    m.mv = Some(self.move_begin(start.point, m.move_time));
+                    m.resolved.push(start);
+                    m.at = StrokeAt::MovingStart;
+                }
+                StrokeAt::MovingStart => {
+                    if !self.move_poll(d, m.mv.as_mut().unwrap())? {
+                        return Ok(false);
+                    }
+                    m.path = m.mv.take().unwrap().px;
+                    m.at = StrokeAt::Gap;
+                }
+                StrokeAt::Gap => {
+                    let at = self.cursor;
+                    if !self.gap_poll(d, &mut m.gap, at)? {
+                        return Ok(false);
+                    }
+                    self.press(d, at, m.button)?;
+                    m.until = self.advance_target(PRESS_TIME, 1);
+                    m.at = StrokeAt::Pressed;
+                }
+                StrokeAt::Pressed => {
+                    if !self.reach(d, m.until)? {
+                        return Ok(false);
+                    }
+                    m.at = StrokeAt::ResolveRest;
+                }
+                StrokeAt::ResolveRest => {
+                    let mut pts = Vec::with_capacity(m.points.len());
+                    pts.push(self.cursor);
+                    for target in &m.points[1..] {
+                        let r = self.resolve(d, target, false)?.unwrap();
+                        pts.push(r.point);
+                        m.resolved.push(r);
+                    }
+                    self.time += m.time;
+                    let frames = frame_at(self.time, self.output.fps).saturating_sub(self.track.clock);
+                    m.mv = Some(Move {
+                        path: stroke_path(&pts, frames),
+                        i: 0,
+                        start: self.track.clock,
+                        frames,
+                        px: vec![self.px_point(self.cursor)],
+                    });
+                    m.at = StrokeAt::Stroking;
+                }
+                StrokeAt::Stroking => {
+                    if !self.move_poll(d, m.mv.as_mut().unwrap())? {
+                        return Ok(false);
+                    }
+                    let px = m.mv.take().unwrap().px;
+                    m.path.extend(px);
+                    let at = self.cursor;
+                    self.release(d, at, m.button)?;
+                    m.until = self.advance_target(SETTLE_TIME, 0);
+                    m.at = StrokeAt::Released;
+                }
+                StrokeAt::Released => {
+                    if !self.reach(d, m.until)? {
+                        return Ok(false);
+                    }
+                    let mut rect = Rect::around(&m.path).unwrap();
+                    for r in &m.resolved {
+                        rect = rect.union(r.rect);
+                    }
                     let to = self.after(0.5);
                     self.track.focus(FocusSource::Drag, rect, 1.0, m.from, to);
                     return Ok(true);
@@ -1031,7 +1136,11 @@ impl Runner {
     fn key_poll(&mut self, d: &mut dyn Driver, m: &mut KeyM) -> Result<bool, String> {
         if !m.held {
             d.key(true, &m.code, m.mods)?;
-            m.frames = self.key_frames();
+            m.frames = if m.hold > 0.0 {
+                (m.hold * self.fps()).round().max(1.0) as u64
+            } else {
+                self.key_frames()
+            };
             let down = self.track.clock;
             self.track.inputs.push((down, Input::Key { code: m.code.clone(), mods: m.mods.names(), up: down + m.frames }));
             m.until = down + m.frames;
@@ -1238,15 +1347,29 @@ impl Runner {
         let from = self.track.clock;
         Ok(match call {
             Call::Click { target, button, count, move_time } => Stage::Click(ClickM::new(target.clone(), *button, *count, *move_time, from)),
-            Call::Drag { from: a, to: b, time, move_time } => Stage::Drag(DragM {
+            Call::Drag { from: a, to: b, button, time, move_time } => Stage::Drag(DragM {
                 a: a.clone(),
                 b: b.clone(),
+                button: *button,
                 time: *time,
                 move_time: *move_time,
                 from,
                 at: DragAt::ResolveA,
                 start: None,
                 end: None,
+                mv: None,
+                path: Vec::new(),
+                gap: Gap::default(),
+                until: 0,
+            }),
+            Call::Stroke { points, button, time, move_time } => Stage::Stroke(StrokeM {
+                points: points.clone(),
+                button: *button,
+                time: *time,
+                move_time: *move_time,
+                from,
+                at: StrokeAt::ResolveStart,
+                resolved: Vec::new(),
                 mv: None,
                 path: Vec::new(),
                 gap: Gap::default(),
@@ -1278,7 +1401,7 @@ impl Runner {
                 until: 0,
                 key: "",
             }),
-            Call::Key { code, mods } => Stage::Key(KeyM { code: code.clone(), mods: *mods, held: false, frames: 0, until: 0 }),
+            Call::Key { code, mods, hold } => Stage::Key(KeyM { code: code.clone(), mods: *mods, hold: *hold, held: false, frames: 0, until: 0 }),
             Call::Drop { target, path, move_time } => {
                 let file = self.drop_path(path)?;
                 self.pending_file = Some(crate::identity::file_sha256(&file)?);
@@ -1313,6 +1436,7 @@ impl Runner {
             Stage::Finished => Ok(true),
             Stage::Click(m) => self.click_poll(d, m),
             Stage::Drag(m) => self.drag_poll(d, m),
+            Stage::Stroke(m) => self.stroke_poll(d, m),
             Stage::Scroll(m) => self.scroll_poll(d, m),
             Stage::Type(m) => self.type_poll(d, m),
             Stage::Key(m) => self.key_poll(d, m),

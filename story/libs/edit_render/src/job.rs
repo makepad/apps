@@ -189,6 +189,68 @@ impl Job {
         Self::parse(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
     }
 
+    /// Load a cut project directly from a local folder containing a cut Splash file
+    /// (`cut.splash` or the named `cut_file`) alongside its `plates/`, `modules/`,
+    /// and `media/` subdirectories. Every media file is read directly from disk.
+    pub fn from_folder(dir: &Path, cut_file: Option<&str>) -> Result<Job, String> {
+        let dir = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+        let raw_files = makepad_motion::tree::folder_files(&dir)?;
+        let open = match cut_file {
+            Some(name) => name.trim_start_matches("./").to_string(),
+            None => {
+                if raw_files.contains_key("cut.splash") {
+                    "cut.splash".to_string()
+                } else {
+                    raw_files
+                        .keys()
+                        .find(|k| !k.contains('/') && k.ends_with(".cut.splash"))
+                        .cloned()
+                        .ok_or_else(|| format!("{}: no cut.splash or *.cut.splash found (pass --cut <file>)", dir.display()))?
+                }
+            }
+        };
+        if !raw_files.contains_key(&open) {
+            return Err(format!("{}: cut `{open}` not found in folder", dir.display()));
+        }
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("project").to_string();
+        let mut files = Vec::with_capacity(raw_files.len());
+        for (rel, bytes) in raw_files {
+            let loc = dir.join(&rel);
+            let kind = if rel == open || (!rel.contains('/') && (rel == "cut.splash" || rel.ends_with(".cut.splash"))) {
+                AssetKind::Cut
+            } else {
+                match makepad_motion::tree::file_kind(&rel) {
+                    AssetKind::Deck => AssetKind::Motion,
+                    k => k,
+                }
+            };
+            let is_media = matches!(kind, AssetKind::Texture | AssetKind::Video | AssetKind::Audio);
+            let (reference, content) = if is_media {
+                let handle = crate::media::folder::register(&loc, &bytes);
+                (Some(handle), Some(BlobId::from_bytes(*handle.revision.as_bytes())))
+            } else {
+                (None, None)
+            };
+            files.push(JobFile { kind, path: rel, reference, content, location: loc });
+        }
+        Ok(Job {
+            cut: None,
+            tree: Some(JobTree {
+                name,
+                role: TreeRole::Cut,
+                root: open.clone(),
+                open,
+                optional: BTreeSet::new(),
+                files,
+            }),
+            media: Vec::new(),
+            edits: Vec::new(),
+            effects: Vec::new(),
+            lyrics: Vec::new(),
+            runs: Vec::new(),
+        })
+    }
+
     /// The cut's source file and the media table reading every file where
     /// it lies (a tree's documents load from their locations; its media
     /// play from theirs).
@@ -471,5 +533,22 @@ mod tests {
         assert_eq!(Job::parse(&job.text().unwrap()).unwrap(), job);
         assert!(Job { cut: Some("/a\tb".into()), ..Job::default() }.text().is_err());
         assert!(Job::parse("media\tx\n").is_err());
+    }
+
+    #[test]
+    fn from_folder_loads_tree_cut_and_plates() {
+        let dir = std::env::temp_dir().join(format!("makepad-job-folder-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plates")).unwrap();
+        std::fs::write(dir.join("plates/title.splash"), "use mod.motion.*\nMotion{duration: 1.0 layers: [Rect{size: vec2(1920, 1080) fill: #112233}]}\n").unwrap();
+        std::fs::write(
+            dir.join("cut.splash"),
+            "use mod.flow.*\nuse mod.cut.*\nlet g = Graphic{src: graphic(\"plates/title.splash\") span: [0.0, 1.0]}\nlet out = CutOutput{frame: g.out(@frame)}\nFlow{kind: @cut output: {width: 1920 height: 1080 fps: 60} duration: 1.0 g, out}\n",
+        ).unwrap();
+        let job = Job::from_folder(&dir, None).unwrap();
+        let (cut_path, media) = job.load().unwrap();
+        assert!(cut_path.ends_with("cut.splash"));
+        assert!(media.tree.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

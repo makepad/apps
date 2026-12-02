@@ -189,7 +189,7 @@ fn a_belly_raise_keeps_every_layer_and_the_place() {
         let a = (k as f64 - 3.0) * 2.0 / 21.0;
         [21.0 * a.cos(), 23.8, 21.0 * a.sin()]
     }).collect();
-    let raise = Change::Stroke { file: "vase.strokes".into(), op: StrokeOp::Raise, rgb: None, radius: 12.0, strength: 0.5, points };
+    let raise = Change::Stroke { file: "vase.strokes".into(), op: StrokeOp::Raise, rgb: None, radius: 12.0, strength: 0.5, points, plane: None };
     // the app's sculpt pins a free part at its origin's place (paint_edit)
     let pin = Change::place(&c, &object, PlaceArg::At(Some([pf.to_printer[0][3], pf.to_printer[1][3]]))).expect("the vase's object");
     let after = model.apply(&mut e, "belly", model.head(), &[raise, pin], None).unwrap_or_else(|f| panic!("{f:?}")).1.expect("it rebuilds").1;

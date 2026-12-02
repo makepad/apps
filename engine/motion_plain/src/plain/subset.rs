@@ -13,7 +13,8 @@ pub fn layer(name: &str) -> Option<Class> {
         "Rect" | "Ellipse" | "Path" | "Text" | "Group" | "Repeat" => Some(Admitted),
         "Svg" | "Vector" | "Image" | "Video" | "Bones" | "Pattern" | "Chart" | "Shader"
         | "KineticText" | "Text3D" | "Seq3D" | "Scene3D" | "Widget" | "Crowd" | "Freeze" | "Comic"
-        | "Polaroid" | "Character" | "Hud" | "Words" | "FlyThrough" | "Shorts" | "TokenStream" | "Form"
+        | "Polaroid" | "Character" | "Hud" | "LiquidGlassCard" | "SmartLoupe" | "BentoGrid" | "LaserSplit"
+        | "CinemaHud" | "Words" | "FlyThrough" | "Shorts" | "TokenStream" | "Form"
         | "CodeDraw" | "UiWindow" | "UiButton" | "EaseGraph" | "ParticleText" | "Bounce" | "GridFloor"
         | "Metaballs" | "Rays" | "GridWarp" | "Branches" | "Math" | "Shape" | "MatchMorph" | "Plot"
         | "Graph" | "Parametric" | "Implicit" | "VectorField" | "Riemann" | "Area" | "Tangent" | "Dot"
@@ -92,6 +93,15 @@ pub fn field(owner: &str, name: &str) -> Option<Class> {
         | "seed") => Some(Refused),
         ("Polaroid", "time" | "size" | "caption" | "caption_time" | "tilt" | "flash" | "mono" | "burst" | "ink"
         | "card") => Some(Refused),
+        ("LiquidGlassCard", "title" | "subtitle" | "metric" | "badge" | "dot" | "accent" | "size" | "radius"
+        | "start" | "duration") => Some(Refused),
+        ("SmartLoupe", "src" | "kind" | "crop" | "size" | "radius" | "zoom" | "target_x" | "target_y"
+        | "lens_x" | "lens_y" | "accent" | "start") => Some(Refused),
+        ("BentoGrid", "items" | "count" | "cols" | "gap" | "pad" | "radius" | "focus" | "focus_progress"
+        | "size") => Some(Refused),
+        ("LaserSplit", "left" | "right" | "progress" | "angle" | "color" | "label_left" | "label_right"
+        | "size") => Some(Refused),
+        ("CinemaHud", "keys" | "metrics" | "bars" | "music" | "beat_phase" | "accent") => Some(Refused),
         ("Character", "model" | "look" | "svg" | "src" | "height" | "facing" | "pose" | "expression" | "costume"
         | "mouth" | "walk" | "float" | "emote" | "nod" | "bob" | "blink" | "seed" | "sway" | "vary"
         | "lip_sync" | "lead" | "parts" | "reach") => Some(Refused),

@@ -42,7 +42,7 @@ pub mod values;
 
 pub use doc::{AppRunDoc, CursorMode, Diagnostic, RunOutput};
 #[cfg(feature = "host")]
-pub use dump::{app_dump, app_dump_doc, API_TABLE};
+pub use dump::{app_dump, app_dump_doc, app_dump_doc_jit, app_dump_jit, API_TABLE};
 #[cfg(feature = "host")]
 pub use exec::{compare_marks, execute, unpublished_revision, RunOptions, RunResult, VALIDATE_FPS};
 pub use identity::{cache_key, BuildIdentity};

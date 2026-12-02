@@ -111,7 +111,8 @@ pub fn music_from_json(text: &str) -> Result<MusicFeatures, String> {
             bands[i][band] = *value;
         }
     }
-    Ok(MusicFeatures {
+    // The envelopes are a function of the bands: derived, not stored.
+    let mut music = MusicFeatures {
         duration: field(&v, "duration")?,
         bpm: field(&v, "bpm")?,
         grid_confidence: field(&v, "grid_confidence")? as f32,
@@ -122,7 +123,10 @@ pub fn music_from_json(text: &str) -> Result<MusicFeatures, String> {
         energy,
         bands,
         sections,
-    })
+        ..MusicFeatures::default()
+    };
+    music.set_envelopes();
+    Ok(music)
 }
 
 /// What a model needs to cut to the music: tempo, bars, sections, the
@@ -246,7 +250,10 @@ mod tests {
             energy: vec![0.25, 0.5],
             bands: vec![[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], [0.0; 6]],
             sections: vec![Section { kind: SectionKind::Drop, start: 0.0, end: 4.0, energy: 0.5, nth: 1 }],
+            ..MusicFeatures::default()
         };
+        let mut music = music;
+        music.set_envelopes();
         let back = music_from_json(&music_to_json(&music).to_json()).unwrap();
         assert_eq!(back, music);
         assert_eq!(music_summary(&music).get("sections").and_then(Value::as_arr).map(|s| s.len()), Some(1));

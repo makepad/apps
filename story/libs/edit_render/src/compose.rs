@@ -11,7 +11,7 @@
 
 use makepad_story_cut::reframe::Rect as CutRect;
 use makepad_story_cut::{Blend, DrawKind, FramePlan};
-use makepad_stage_render_kit::{Anim, Effect, FxContext, ParamKind, RenderKit, Value};
+use makepad_stage_render_kit::{Anim, Effect, FxContext, KitBlend, ParamKind, RenderKit, Value};
 use makepad_story_cut::EffectRef;
 use makepad_content_packs::effects::EffectView;
 use makepad_motion_draw::{blend_mode, DrawMotionBlend};
@@ -35,6 +35,45 @@ script_mod! {
         pixel: fn() {
             let uv = self.src.xy + self.pos * self.src.zw
             return self.tex.sample(clamp(uv, vec2(0.0, 0.0), vec2(1.0, 1.0))) * self.opacity
+        }
+    }
+
+    // An HDR edit's light (`output: {hdr: true}`): `mode` 0 decodes a
+    // picture drawn sRGB-encoded (a decoded video frame, a still, a title,
+    // a graphic) into linear light, so blends, dissolves and the render
+    // kit's glows work in light and keep values over 1; `mode` 1 is the
+    // display transform at the output: AgX (`mod.draw.ToneCurves`, the
+    // curve Scene3D and Motion's HDR frames use) and the sRGB encoding.
+    // Targets hold premultiplied colour, so both work on the colour over
+    // its alpha.
+    set_type_default() do #(DrawEditLight::script_shader(vm)){
+        ..mod.draw.DrawQuad,
+        ..mod.draw.ToneCurves,
+        tex: texture_2d(float)
+
+        to_linear: fn(c: vec3) -> vec3 {
+            let lo = c / 12.92
+            let hi = pow((max(c, vec3(0.0, 0.0, 0.0)) + vec3(0.055, 0.055, 0.055)) / 1.055, vec3(2.4, 2.4, 2.4))
+            return mix(lo, hi, step(vec3(0.04045, 0.04045, 0.04045), c))
+        }
+
+        to_srgb: fn(c: vec3) -> vec3 {
+            let x = clamp(c, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            let lo = x * 12.92
+            let hi = pow(x, vec3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4)) * 1.055 - vec3(0.055, 0.055, 0.055)
+            return mix(lo, hi, step(vec3(0.0031308, 0.0031308, 0.0031308), x))
+        }
+
+        pixel: fn() {
+            let c = self.tex.sample(self.pos)
+            if c.w <= 0.000001 {
+                return vec4(0.0, 0.0, 0.0, 0.0)
+            }
+            let straight = c.xyz / c.w
+            if self.mode > 0.5 {
+                return vec4(self.to_srgb(self.agx(straight)) * c.w, c.w)
+            }
+            return vec4(self.to_linear(straight) * c.w, c.w)
         }
     }
 
@@ -140,14 +179,28 @@ script_mod! {
     }
 }
 
-/// A video_cut blend as `DrawMotionBlend`'s mode.
-fn blend_mode_of(blend: Blend) -> f32 {
+/// A Stack blend `DrawMotionBlend` draws: the four it always drew, as
+/// they always drew. The other W3C modes are the render kit's composite
+/// (see [`Compositor::stack`]).
+fn motion_blend_mode(blend: Blend) -> Option<f32> {
     match blend {
-        Blend::Normal => blend_mode::NORMAL,
-        Blend::Add => blend_mode::ADD,
-        Blend::Screen => blend_mode::SCREEN,
-        Blend::Multiply => blend_mode::MULTIPLY,
+        Blend::Normal => Some(blend_mode::NORMAL),
+        Blend::Add => Some(blend_mode::ADD),
+        Blend::Screen => Some(blend_mode::SCREEN),
+        Blend::Multiply => Some(blend_mode::MULTIPLY),
+        _ => None,
     }
+}
+
+/// An HDR edit's light conversion (see the shader): `mode` 0 decodes
+/// sRGB into linear light, 1 is the display transform (AgX, sRGB).
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawEditLight {
+    #[deref]
+    pub draw_super: DrawQuad,
+    #[live]
+    pub mode: f32,
 }
 
 #[derive(Script, ScriptHook)]
@@ -226,6 +279,8 @@ pub struct CutDraws {
     blend: DrawMotionBlend,
     #[live]
     picture: DrawEditPicture,
+    #[live]
+    light: DrawEditLight,
     #[live]
     title: DrawText,
 }
@@ -367,8 +422,13 @@ pub struct Compositor {
     /// whose Scene3D records a later sample (temporal AA, motion blur)
     /// repaints only when the op reading it is its parent again.
     recorded_spans: Vec<(DrawPassId, DrawPassId)>,
-    /// R2's render kit, for `kit/<name>` effects.
+    /// R2's render kit, for `kit/<name>` effects and transitions and the
+    /// Stack blends past the four `DrawMotionBlend` draws.
     kit: RenderKit,
+    /// The edit composites in linear half-float light (`output: {hdr:
+    /// true}`): op targets are RGBA16F, drawn pictures are decoded into
+    /// light, and the output is the AgX display transform of the result.
+    hdr: bool,
     /// Motion graphics and titles (lane M1, `crate::graphic`).
     pub graphics: crate::graphic::Graphics,
     /// For the next record: per graphic node, the videos its document shows
@@ -428,6 +488,7 @@ impl Compositor {
             draws, black, pool: RenderTargetPool::new(OP_IDLE_FRAMES), outputs: [None, None], current: 0, strip_rows: None, strips: Vec::new(),
             picture: None, pictures: Vec::new(), picture_slot: None, transparent: false, recorded: None, recorded_spans: Vec::new(),
             kit: RenderKit::new(cx),
+            hdr: false,
             graphics: crate::graphic::Graphics::new(),
             graphic_videos: HashMap::new(),
             graphic_edit_frames: HashMap::new(),
@@ -438,7 +499,9 @@ impl Compositor {
     }
 
     /// `layers` (slots, bottom first) blended in order at `size`: one
-    /// layer is itself, no pass.
+    /// layer is itself, no pass. Normal, add, screen and multiply draw with
+    /// `DrawMotionBlend`; the other W3C modes with the render kit's
+    /// composite (premultiplied, exact), its pass ordered like an op's.
     fn stack(&mut self, cx: &mut Cx2d, slots: &[Option<Texture>], layers: &[(usize, Blend)], size: (u32, u32), spans: &mut Vec<(DrawPassId, DrawPassId)>, passes: &mut Vec<DrawPassId>) -> Option<Texture> {
         let mut below: Option<Texture> = None;
         for (at, mode) in layers {
@@ -447,14 +510,24 @@ impl Compositor {
                 below = Some(layer);
                 continue;
             };
-            let index = self.pool.take(cx, size, RenderTargetFormat::Bgra8, "edit_stack");
+            let Some(motion_mode) = motion_blend_mode(*mode) else {
+                let first = self.kit.passes().len();
+                let texture = self.kit.composite(cx, &under, &layer, KitBlend::from_name(mode.id()), 1.0, false, size);
+                if let (Some(&first), Some(&last)) = (self.kit.passes().get(first), self.kit.passes().last()) {
+                    spans.push((first, last));
+                }
+                below = Some(texture);
+                continue;
+            };
+            let index = self.pool.take(cx, size, self.light_format(), "edit_stack");
             let pass = &mut self.pool[index];
             pass.begin(cx, vec4(0.0, 0.0, 0.0, 0.0));
             let draw = &mut self.draws.blend;
             draw.draw_vars.set_texture(0, &under);
             draw.draw_vars.set_texture(1, &layer);
-            draw.mode = blend_mode_of(*mode);
+            draw.mode = motion_mode;
             draw.amount = 1.0;
+            draw.hdr = if self.hdr { 1.0 } else { 0.0 };
             draw.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2(size.0 as f64, size.1 as f64) });
             pass.end(cx);
             let id = pass.pass.draw_pass_id();
@@ -465,6 +538,38 @@ impl Compositor {
         below
     }
 
+    /// Composite in linear half-float light (`output: {hdr: true}`), or
+    /// back in 8-bit sRGB pictures. The render kit follows.
+    pub fn set_hdr(&mut self, on: bool) {
+        self.hdr = on;
+        self.kit.set_hdr(on);
+    }
+
+    /// The format of the targets the compositing ops draw into: half float
+    /// in an HDR edit.
+    fn light_format(&self) -> RenderTargetFormat {
+        if self.hdr { RenderTargetFormat::Rgba16f } else { RenderTargetFormat::Bgra8 }
+    }
+
+    /// `picture` through a light conversion of [`DrawEditLight`] at `size`:
+    /// `mode` 0 decodes into linear light (a half-float target), 1 is the
+    /// display transform and 2 the plain sRGB encoding (8-bit targets).
+    fn light(&mut self, cx: &mut Cx2d, picture: &Texture, size: (u32, u32), mode: f32, spans: &mut Vec<(DrawPassId, DrawPassId)>, passes: &mut Vec<DrawPassId>) -> Texture {
+        let format = if mode < 0.5 { RenderTargetFormat::Rgba16f } else { RenderTargetFormat::Bgra8 };
+        let index = self.pool.take(cx, size, format, "edit_light");
+        let pass = &mut self.pool[index];
+        pass.begin(cx, vec4(0.0, 0.0, 0.0, 0.0));
+        let draw = &mut self.draws.light;
+        draw.draw_vars.set_texture(0, picture);
+        draw.mode = mode;
+        draw.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2(size.0 as f64, size.1 as f64) });
+        pass.end(cx);
+        let id = pass.pass.draw_pass_id();
+        spans.push((id, id));
+        passes.push(id);
+        pass.texture.clone()
+    }
+
     /// `picture` as the output shows it: over the output's opaque black,
     /// as [`Self::finish`] lays the result (an alpha export keeps its
     /// transparency, and the picture is returned as it is). A Freeze's
@@ -472,6 +577,14 @@ impl Compositor {
     /// not show through the frozen frame's transparent parts (a dissolve
     /// into a fitted clip leaves its bars part transparent).
     fn as_shown(&mut self, cx: &mut Cx2d, picture: &Texture, size: (u32, u32), spans: &mut Vec<(DrawPassId, DrawPassId)>, passes: &mut Vec<DrawPassId>) -> Texture {
+        // The graphic reads it as a video frame: sRGB, as it reads videos.
+        let encoded;
+        let picture = if self.hdr {
+            encoded = self.light(cx, picture, size, 2.0, spans, passes);
+            &encoded
+        } else {
+            picture
+        };
         if self.transparent {
             return picture.clone();
         }
@@ -715,11 +828,12 @@ impl Compositor {
                     passes.push(id);
                     Some(pass.texture.clone())
                 }
-                DrawKind::Effect { effect: EffectRef::Preset(name), input, local_time, params, .. } if is_kit_effect(name) => {
+                DrawKind::Effect { effect: EffectRef::Preset(name), input, local_time, params, named, .. } if is_kit_effect(name) => {
                     // A render-kit effect (`kit/<name>`): p1..p4 are its
-                    // first four number parameters, the rest their defaults.
+                    // first four number parameters, named params set
+                    // theirs, the rest are their defaults.
                     let input = slot(&slots, *input).unwrap_or_else(|| black.clone());
-                    match kit_effect(name, params) {
+                    match kit_effect(name, params, named) {
                         Ok(effect) => {
                             let fps = 1.0 / dt.max(1e-6);
                             let layers = HashMap::new();
@@ -745,6 +859,34 @@ impl Compositor {
                     }
                     None => slot(&slots, *input),
                 },
+                DrawKind::Transition { effect, a, b, mix, local_time, params, effect_asset: None, .. } if is_kit_effect(effect) => {
+                    // A render-kit transition: the effect on `a` with `b`
+                    // as its second layer, the mix driving it. Effects whose
+                    // `progress` scans `input` in over `second` (`laser_wipe`)
+                    // take `b` as `input` and `a` as `second` so mix 0→1 wipes
+                    // cleanly from `a` to `b` instead of flashing `a` at the end.
+                    let (ta, tb) = (slot(&slots, *a).unwrap_or_else(|| black.clone()), slot(&slots, *b).unwrap_or_else(|| black.clone()));
+                    if *mix <= 0.0 {
+                        Some(ta)
+                    } else if *mix >= 1.0 {
+                        Some(tb)
+                    } else {
+                        match kit_transition(effect, *mix, params) {
+                            Ok(transition) => {
+                                let fps = 1.0 / dt.max(1e-6);
+                                let (input, second) = if kit_transition_scans_input_in(effect) { (&tb, ta) } else { (&ta, tb) };
+                                let layers = HashMap::from([(KIT_SECOND_LAYER.to_string(), second)]);
+                                let applied = self.kit.apply(cx, &[transition.at(*local_time)], input, op.size, &FxContext::new(*local_time, fps, &layers));
+                                if let (Some(first), Some(last)) = (applied.first, applied.last) {
+                                    spans.push((first, last));
+                                }
+                                Some(applied.texture)
+                            }
+                            // Refused at load; a cut at the middle.
+                            Err(_) => Some(if *mix < 0.5 { ta } else { tb }),
+                        }
+                    }
+                }
                 DrawKind::Transition { a, b, mix, local_time, beat, params, .. } => {
                     let (ta, tb) = (slot(&slots, *a).unwrap_or_else(|| black.clone()), slot(&slots, *b).unwrap_or_else(|| black.clone()));
                     let drive = EffectDrive { local_time: *local_time, beat: *beat, dt };
@@ -895,7 +1037,7 @@ impl Compositor {
                 DrawKind::Reframe { input, crop, dst_rect } => match slots[*input].clone() {
                     Some(input_texture) => {
                         let (iw, ih) = plan.ops[*input].size;
-                        let index = self.pool.take(cx, op.size, RenderTargetFormat::Bgra8, "edit_reframe");
+                        let index = self.pool.take(cx, op.size, self.light_format(), "edit_reframe");
                         let pass = &mut self.pool[index];
                         pass.begin(cx, transparent);
                         let draw = &mut self.draws.texture;
@@ -914,6 +1056,13 @@ impl Compositor {
                     }
                     None => None,
                 },
+            };
+            // An HDR edit composites light: what these ops drew (8-bit,
+            // sRGB as decoded or authored) is decoded into it.
+            let drawn = matches!(op.kind, DrawKind::Source { .. } | DrawKind::Text { .. } | DrawKind::Graphic { .. } | DrawKind::App { .. } | DrawKind::Code { .. } | DrawKind::Camera { .. });
+            let texture = match texture {
+                Some(picture) if self.hdr && drawn => Some(self.light(cx, &picture, op.size, 0.0, &mut spans, &mut passes)),
+                texture => texture,
             };
             let inputs_settled = crate::engine::slot_inputs(&op.kind).into_iter().all(|slot| settled[slot]);
             settled.push(inputs_settled && (!matches!(op.kind, DrawKind::Graphic { .. }) || self.graphics.drew_final(&op.node)));
@@ -937,12 +1086,22 @@ impl Compositor {
         let out = self.outputs[self.current].get_or_insert_with(|| RenderTarget::new(cx, "edit_output"));
         out.ensure(cx, size, RenderTargetFormat::Bgra8);
         out.begin(cx, if self.transparent { vec4(0.0, 0.0, 0.0, 0.0) } else { vec4(0.0, 0.0, 0.0, 1.0) });
-        if let Some(result) = &result {
-            let draw = &mut self.draws.texture;
-            draw.draw_vars.set_texture(0, result);
-            draw.src = vec4(0.0, 0.0, 1.0, 1.0);
-            draw.opacity = 1.0;
-            draw.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2(size.0 as f64, size.1 as f64) });
+        match &result {
+            // An HDR edit's light through the display transform.
+            Some(result) if self.hdr => {
+                let draw = &mut self.draws.light;
+                draw.draw_vars.set_texture(0, result);
+                draw.mode = 1.0;
+                draw.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2(size.0 as f64, size.1 as f64) });
+            }
+            Some(result) => {
+                let draw = &mut self.draws.texture;
+                draw.draw_vars.set_texture(0, result);
+                draw.src = vec4(0.0, 0.0, 1.0, 1.0);
+                draw.opacity = 1.0;
+                draw.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2(size.0 as f64, size.1 as f64) });
+            }
+            None => {}
         }
         out.end(cx);
         let id = out.pass.draw_pass_id();
@@ -1073,7 +1232,7 @@ impl Compositor {
         // The dissolve: what a transition without a preset is, and what a
         // single-input preset transforms.
         let premix = (!decks).then(|| {
-            let index = self.pool.take(cx, size, RenderTargetFormat::Bgra8, "edit_premix");
+            let index = self.pool.take(cx, size, self.light_format(), "edit_premix");
             let pass = &mut self.pool[index];
             pass.begin(cx, vec4(0.0, 0.0, 0.0, 0.0));
             let full = Rect { pos: dvec2(0.0, 0.0), size: dvec2(size.0 as f64, size.1 as f64) };
@@ -1151,7 +1310,7 @@ impl Compositor {
     ) -> Texture {
         view.set_speed_scale(1.0);
         view.set_time(cx, drive.local_time, drive.beat, drive.dt);
-        let index = self.pool.take(cx, size, RenderTargetFormat::Bgra8, "edit_effect");
+        let index = self.pool.take(cx, size, self.light_format(), "edit_effect");
         let pass = &mut self.pool[index];
         pass.begin(cx, vec4(0.0, 0.0, 0.0, 0.0));
         let pixels = dvec2(size.0 as f64, size.1 as f64);
@@ -1270,27 +1429,77 @@ pub fn is_kit_effect(name: &str) -> bool {
     name.starts_with("kit/")
 }
 
-/// The render-kit effect an Fx node names, with its dials: p1..p4 (0..1,
-/// below 0 leaves the default) set the effect's first four number
-/// parameters across their ranges. `Err` names what is wrong with it; a
-/// temporal effect (motion blur, echo) renders the layer at other times,
-/// which a cut's clip cannot be yet.
-pub fn kit_effect(name: &str, dials: &[f64; 4]) -> Result<Effect, String> {
+/// The layer a `kit/<name>` transition hands its incoming picture (`b`)
+/// in as.
+pub const KIT_SECOND_LAYER: &str = "second";
+
+fn kit_info(name: &str) -> Result<&'static makepad_stage_render_kit::EffectInfo, String> {
     let info = makepad_stage_render_kit::catalog::by_name(name).ok_or_else(|| format!("`{name}` is not a render-kit effect"))?;
     if info.temporal {
         return Err(format!("`{name}` draws the layer at other times (motion blur, echo); edit clips do not support it yet"));
     }
-    let mut values: Vec<(&str, Anim)> = Vec::new();
-    let numbers = info.params.iter().filter_map(|p| match p.kind {
+    Ok(info)
+}
+
+/// Dials (0..1, below 0 leaves the default) on an effect's number
+/// parameters in catalog order, across their ranges, `skip` left out.
+fn dial_values(info: &'static makepad_stage_render_kit::EffectInfo, dials: &[f64], skip: Option<&str>) -> Vec<(&'static str, Anim)> {
+    let numbers = info.params.iter().filter(|p| Some(p.name) != skip).filter_map(|p| match p.kind {
         ParamKind::Num { min, max, .. } => Some((p.name, min, max)),
         _ => None,
     });
-    for ((param, min, max), dial) in numbers.zip(dials.iter()) {
-        if *dial >= 0.0 {
-            values.push((param, Anim::Const(Value::Num(min + (max - min) * dial.clamp(0.0, 1.0)))));
-        }
-    }
+    numbers.zip(dials.iter()).filter(|(_, dial)| **dial >= 0.0).map(|((param, min, max), dial)| (param, Anim::Const(Value::Num(min + (max - min) * dial.clamp(0.0, 1.0))))).collect()
+}
+
+fn build_kit(name: &str, values: Vec<(&str, Anim)>) -> Result<Effect, String> {
     Effect::build(name, values).map(|(effect, _)| effect).map_err(|diagnostics| format!("`{name}`: {diagnostics:?}"))
+}
+
+/// The render-kit effect an Fx node names, with its dials: p1..p4 (0..1,
+/// below 0 leaves the default) set the effect's first four number
+/// parameters across their ranges, and `named` (the node's `params`) set
+/// parameters by name in their own units, over the dials. `Err` names what
+/// is wrong with it; a temporal effect (motion blur, echo) renders the
+/// layer at other times, which a cut's clip cannot be yet.
+pub fn kit_effect(name: &str, dials: &[f64; 4], named: &[(String, f64)]) -> Result<Effect, String> {
+    let info = kit_info(name)?;
+    let mut values = dial_values(info, dials, None);
+    values.extend(named.iter().map(|(param, value)| (param.as_str(), Anim::Const(Value::Num(*value)))));
+    build_kit(name, values)
+}
+
+/// Whether a `kit/<name>` transition's `progress` scans its `input` in over
+/// its `second` layer (rather than blending `second` over `input`).
+pub fn kit_transition_scans_input_in(name: &str) -> bool {
+    makepad_stage_render_kit::catalog::by_name(name)
+        .is_some_and(|info| info.kind == makepad_stage_render_kit::EffectKind::LaserWipe)
+}
+
+/// The render-kit transition a `Transition` node names (`kit/<name>`):
+/// the effect on the outgoing picture with the incoming one as its layer
+/// [`KIT_SECOND_LAYER`] (on every layer parameter it has), the mix on its
+/// `progress` parameter (an effect without one: its `mix`, else its
+/// `opacity`) across its range, and p1..p3 (0..1, below 0 the default) on
+/// its first three other number parameters. An effect with no layer
+/// parameter never shows the incoming picture, and one with none of
+/// those levers would not move with the mix: both are refused.
+pub fn kit_transition(name: &str, mix: f64, dials: &[f64; 4]) -> Result<Effect, String> {
+    let info = kit_info(name)?;
+    let layers: Vec<&str> = info.params.iter().filter(|p| matches!(p.kind, ParamKind::Layer)).map(|p| p.name).collect();
+    if layers.is_empty() {
+        return Err(format!("`{name}` reads no second layer, so it cannot show a transition's incoming picture"));
+    }
+    let lever = ["progress", "mix", "opacity"].into_iter().find_map(|lever| info.params.iter().find_map(|p| match p.kind {
+        ParamKind::Num { min, max, .. } if p.name == lever => Some((p.name, min, max)),
+        _ => None,
+    }));
+    let Some((lever, min, max)) = lever else {
+        return Err(format!("`{name}` has no `progress`, `mix` or `opacity` parameter for a transition's mix to drive"));
+    };
+    let mut values = dial_values(info, &dials[..3], Some(lever));
+    values.push((lever, Anim::Const(Value::Num(min + (max - min) * mix.clamp(0.0, 1.0)))));
+    values.extend(layers.into_iter().map(|layer| (layer, Anim::Const(Value::Layer(KIT_SECOND_LAYER.to_string())))));
+    build_kit(name, values)
 }
 
 #[cfg(test)]

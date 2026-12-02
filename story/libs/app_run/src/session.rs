@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub struct LaunchSpec {
     pub binary: PathBuf,
+    /// When set, `binary` is the `makepad` JIT launcher and this is the Cargo package
+    /// launched via `makepad run <package> -- ...` (no native rebuild needed).
+    pub jit_package: Option<String>,
     pub cwd: PathBuf,
     /// The app's own arguments (the run's `args`).
     pub args: Vec<String>,
@@ -32,14 +35,20 @@ pub struct LaunchSpec {
 impl LaunchSpec {
     /// The command line after the binary: ours first, then the app's.
     pub fn argv(&self) -> Vec<String> {
-        let mut argv = vec![
+        let mut argv = Vec::new();
+        if let Some(pkg) = &self.jit_package {
+            argv.push("run".to_string());
+            argv.push(pkg.clone());
+            argv.push("--".to_string());
+        }
+        argv.extend([
             "--remote".to_string(),
             "--virtual-clock".to_string(),
             format!("--window={}", self.output.window_arg()),
             format!("--seed={}", self.seed),
             // No "[remote]" in the window title the frames show.
             "--remote-title-tag=off".to_string(),
-        ];
+        ]);
         argv.extend(self.args.iter().cloned());
         argv
     }
@@ -121,6 +130,13 @@ impl Session {
                 command.env(key, value);
             }
         }
+        if spec.jit_package.is_some() {
+            for key in ["RELAX_HOME", "MAKEPAD_CACHE_DIR", "CARGO_TARGET_DIR", "MAKEPAD_CPU_CORES", "RELAX_JOBS", "RUSTUP_HOME", "CARGO_HOME"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
         command
             .envs(PINNED_ENV.iter().copied())
             .env("MAKEPAD_HIDE_WINDOWS", "1")
@@ -144,6 +160,7 @@ impl Session {
         let stderr = child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>);
         let pid = child.id();
         let (started, socket) = std::sync::mpsc::channel();
+        let is_jit = spec.jit_package.is_some();
         for (pipe, mut started) in [(stdout, None), (stderr, Some(started))] {
             let Some(pipe) = pipe else { continue };
             let (log, file) = (log.clone(), file.clone());
@@ -152,7 +169,14 @@ impl Session {
                 for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                     let _ = writeln!(file.lock().unwrap(), "{line}");
                     if let Some(tx) = &started {
-                        if let Some(path) = parse_startup(&line, pid) {
+                        let sock = parse_startup(&line, pid).or_else(|| {
+                            if is_jit {
+                                makepad_remote::parse_startup_line(&line).and_then(|(_, _, s)| s.into_os_string().into_string().ok())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(path) = sock {
                             let _ = tx.send(path);
                             started = None;
                         }
@@ -171,8 +195,11 @@ impl Session {
             });
         }
         let watchdog = spawn_watchdog(child.id());
-        let mut session = Session { child, watchdog, remote: Remote::new(), log, output: spec.output, closed: false };
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut remote = Remote::new();
+        remote.jit = is_jit;
+        let mut session = Session { child, watchdog, remote, log, output: spec.output, closed: false };
+        let wait_secs = if is_jit { 240 } else { 90 };
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
         loop {
             if let Ok(path) = socket.try_recv() {
                 session.remote.connect(&path)?;
@@ -440,6 +467,7 @@ mod tests {
         assert_eq!(rows[1].rect, [284.0, 25.0, 76.0, 22.0]);
         let spec = LaunchSpec {
             binary: "x".into(),
+            jit_package: None,
             cwd: ".".into(),
             args: vec!["--demo".into()],
             env: vec![],
@@ -450,5 +478,7 @@ mod tests {
             log_path: "l".into(),
         };
         assert_eq!(spec.argv(), vec!["--remote", "--virtual-clock", "--window=360x640@3", "--seed=7", "--remote-title-tag=off", "--demo"]);
+        let jit_spec = LaunchSpec { jit_package: Some("makepad-fab".into()), ..spec };
+        assert_eq!(jit_spec.argv(), vec!["run", "makepad-fab", "--", "--remote", "--virtual-clock", "--window=360x640@3", "--seed=7", "--remote-title-tag=off", "--demo"]);
     }
 }

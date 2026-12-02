@@ -8,6 +8,8 @@
 //!   detector, `makepad-beat`), onsets with strength, loudness and
 //!   energy per frame, six band energies per frame (sub … high), and
 //!   sections labelled intro / build / drop / break / verse / outro.
+//!   [`envelope`] follows the kick, bass, snare, hats and flux into smooth
+//!   0..1 curves for audio-reactive graphics.
 //! - [`voice::analyze_voice`]: amplitude envelope, pitch (YIN), pauses,
 //!   syllable nuclei, and per word (from the take's word timings) its
 //!   loudness, pitch and emphasis; phonemes pass through when the TTS gave
@@ -23,6 +25,7 @@
 //! Cost: linear in the samples (six biquad pairs per sample, YIN at 16 kHz
 //! for voice); run on a worker, once per asset revision.
 
+pub mod envelope;
 pub mod frames;
 pub mod json;
 pub mod music;

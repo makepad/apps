@@ -28,6 +28,47 @@ pub fn move_path(from: (f64, f64), to: (f64, f64), frames: u64) -> Vec<(f64, f64
         .collect()
 }
 
+/// A smooth eased path through two or more waypoints, sampled once per frame
+/// by arc length with smoothstep ease-in and ease-out, ending exactly on the
+/// final waypoint.
+pub fn stroke_path(points: &[(f64, f64)], frames: u64) -> Vec<(f64, f64)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    if points.len() == 1 {
+        return vec![points[0]];
+    }
+    let frames = frames.max(1);
+    let mut cum = Vec::with_capacity(points.len());
+    cum.push(0.0f64);
+    let mut total = 0.0f64;
+    for w in points.windows(2) {
+        total += ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        cum.push(total);
+    }
+    let last = *points.last().unwrap();
+    if total <= 1e-9 {
+        return vec![last; frames as usize];
+    }
+    (1..=frames)
+        .map(|i| {
+            if i == frames {
+                return last;
+            }
+            let t = i as f64 / frames as f64;
+            let e = t * t * (3.0 - 2.0 * t);
+            let target = e * total;
+            let seg = cum.partition_point(|&d| d < target).saturating_sub(1).min(points.len() - 2);
+            let d0 = cum[seg];
+            let d1 = cum[seg + 1];
+            let frac = if d1 > d0 { ((target - d0) / (d1 - d0)).clamp(0.0, 1.0) } else { 0.0 };
+            let a = points[seg];
+            let b = points[seg + 1];
+            (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac)
+        })
+        .collect()
+}
+
 /// The frame a time in seconds falls on: the nearest whole frame.
 pub fn frame_at(seconds: f64, fps: u32) -> u64 {
     frames_for(seconds, fps)
@@ -119,5 +160,14 @@ mod tests {
         assert!(path_matches("main.new_note", "main.new_note"));
         assert!(!path_matches("note", "main.new_note"));
         assert!(!path_matches("main", "main.new_note"));
+    }
+
+    #[test]
+    fn a_stroke_follows_waypoints_and_ends_at_target() {
+        let pts = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)];
+        let path = stroke_path(&pts, 10);
+        assert_eq!(path.len(), 10);
+        assert_eq!(path[9], (100.0, 100.0));
+        assert!((path[4].0 - 100.0).abs() < 1e-6 && path[4].1.abs() < 1e-6);
     }
 }

@@ -405,3 +405,107 @@ fn a_songs_lyrics_lock_a_graphics_words() {
         "--at", "@52,@10,@64,@90", "--hashes", &s("l.txt")]);
     assert_eq!(preview.matches("= render frame").count(), 8, "{preview}");
 }
+
+/// The cinema path of an edit: the fixture as an HDR edit (`hdr: true`:
+/// linear half-float compositing, the AgX display transform at the
+/// output), its dissolve a render-kit transition (`kit/blend`: the
+/// incoming clip as its second layer, the mix on its opacity), its tint
+/// with a named render-kit parameter, and its titles over the picture in
+/// two of the render kit's W3C blends (overlay, soft light). It renders
+/// whole frames, not the plain edit's (the display transform is on every
+/// frame), the transition moves across its span, and preview seeks show
+/// the render's frames.
+#[test]
+fn an_hdr_edit_with_kit_blends_and_a_kit_transition_renders() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("edit_render_hdr_kit_{}", std::process::id()));
+    let s = |p: &str| dir.join(p).to_string_lossy().to_string();
+    run(&["fixture", &s("fixture")]);
+    run(&["render", "--edit", &s("fixture/fixture.splash"), "--media-file", &s("fixture/media.txt"), "--out", &s("plain.mp4"), "--hashes", &s("plain.txt")]);
+    let plain = hashes(&dir.join("plain.txt"));
+    let fixture = std::fs::read_to_string(dir.join("fixture/fixture.splash")).unwrap();
+    let edit = [
+        ("effect: \"\" span: [1.5, 1.0]", "effect: \"kit/blend\" span: [1.5, 1.0]"),
+        ("effect: \"kit/hue_saturation\" span: [0.0, 4.0]", "effect: \"kit/hue_saturation\" span: [0.0, 4.0] params: {hue: 30.0}"),
+        ("subs.out(@frame)]}", "subs.out(@frame)] blend: [@normal, @overlay, @soft_light, @normal]}"),
+        ("output: {width: 640 height: 360 fps: 30}", "output: {width: 640 height: 360 fps: 30 hdr: true}"),
+    ]
+    .iter()
+    .fold(fixture.clone(), |edit, (from, to)| {
+        assert!(edit.contains(from), "the fixture has `{from}`");
+        edit.replace(from, to)
+    });
+    std::fs::write(dir.join("fixture/cinema.splash"), edit).unwrap();
+    let out = run(&["render", "--edit", &s("fixture/cinema.splash"), "--media-file", &s("fixture/media.txt"), "--out", &s("hdr.mp4"), "--hashes", &s("hdr.txt")]);
+    assert!(out.contains("done 120 frames 640x360"), "{out}");
+    let hdr = hashes(&dir.join("hdr.txt"));
+    assert_eq!(hdr.len(), 120);
+    // Whole frames (an all-black frame is a paint with its draws left out).
+    let black: Vec<usize> = (0..hdr.len()).filter(|&n| hdr[n] == "a9df1d5340c2c325").collect();
+    assert!(black.is_empty(), "black frames in the HDR render: {black:?}\n{out}");
+    // The display transform and the kit's passes are on every frame.
+    assert!(hdr.iter().zip(&plain).all(|(a, b)| a != b), "an HDR frame is the plain edit's");
+    // The kit transition mixes across its span (1.5..2.5 s: frames 45..75).
+    let mixing: std::collections::HashSet<_> = hdr[46..74].iter().collect();
+    assert!(mixing.len() > 20, "the transition moves: {} distinct frames", mixing.len());
+    let preview = run(&["preview", "--edit", &s("fixture/cinema.splash"), "--media-file", &s("fixture/media.txt"), "--at", "@0,@60,@100", "--hashes", &s("hdr.txt")]);
+    assert_eq!(preview.matches("= render frame").count(), 6, "{preview}");
+}
+
+/// A `kit/laser_wipe` transition sweeps cleanly from outgoing `a` (red) to
+/// incoming `b` (blue): near `mix = 0` almost the whole frame is still `a`,
+/// at `mix = 0.5` the left (behind the beam) is `b` and the right (ahead) is
+/// `a`, and near `mix = 1` almost the whole frame is already `b` (never
+/// flashing full `a` right before the cut ends).
+#[test]
+fn kit_laser_wipe_transition_wipes_from_a_to_b_without_flashing_outgoing() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("edit_render_laser_wipe_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let red = "use mod.motion.*\nMotion{size: vec2(320, 180) duration: 1.0 layers: [Rect{size: vec2(320, 180) fill: #e02020}]}\n";
+    let blue = "use mod.motion.*\nMotion{size: vec2(320, 180) duration: 1.0 layers: [Rect{size: vec2(320, 180) fill: #2040e0}]}\n";
+    std::fs::write(dir.join("red.splash"), red).unwrap();
+    std::fs::write(dir.join("blue.splash"), blue).unwrap();
+    let cut = r#"use mod.flow.*
+use mod.cut.*
+let a = Graphic{src: graphic("red.splash") span: [0.0, 1.0]}
+let b = Graphic{src: graphic("blue.splash") span: [0.0, 1.0]}
+let tr = Transition{a: a.out(@frame) b: b.out(@frame) effect: "kit/laser_wipe" span: [0.0, 1.0]}
+let out = CutOutput{frame: tr.out(@frame)}
+Flow{kind: @cut output: {width: 320 height: 180 fps: 10 hdr: false} duration: 1.0 a, b, tr, out}
+"#;
+    std::fs::write(dir.join("wipe.cut.splash"), cut).unwrap();
+    let dump = dir.join("dump");
+    let out = run(&[
+        "render",
+        "--folder",
+        &dir.to_string_lossy(),
+        "--cut",
+        "wipe.cut.splash",
+        "--out",
+        &dir.join("wipe.mp4").to_string_lossy(),
+        "--dump",
+        &dump.to_string_lossy(),
+        "--every",
+        "1",
+        "--raw",
+    ]);
+    assert!(out.contains("done 10 frames 320x180"), "{out}");
+    let px = |frame: usize, x: usize, y: usize| -> [u8; 4] {
+        let bytes = std::fs::read(dump.join(format!("frame_{frame:05}.rgba"))).unwrap();
+        let i = (y * 320 + x) * 4;
+        [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+    };
+    // Frame 1 (mix = 0.1, progress = -0.06): beam off left edge -> right side is still red (a).
+    let f1_right = px(1, 280, 90);
+    assert!(f1_right[0] > 150 && f1_right[2] < 80, "frame 1 right should still be outgoing red (a), got {f1_right:?}");
+    // Frame 5 (mix = 0.5, progress = 0.5): left half behind beam is incoming blue (b), right half ahead is outgoing red (a).
+    let f5_left = px(5, 40, 90);
+    let f5_right = px(5, 280, 90);
+    assert!(f5_left[2] > 150 && f5_left[0] < 80, "frame 5 left should be incoming blue (b), got {f5_left:?}");
+    assert!(f5_right[0] > 150 && f5_right[2] < 80, "frame 5 right should be outgoing red (a), got {f5_right:?}");
+    // Frame 9 (mix = 0.9, progress = 1.06): beam past right edge -> both sides are incoming blue (b), NOT outgoing red (a).
+    let f9_left = px(9, 40, 90);
+    let f9_right = px(9, 280, 90);
+    assert!(f9_left[2] > 150 && f9_left[0] < 80, "frame 9 left should be incoming blue (b), got {f9_left:?}");
+    assert!(f9_right[2] > 150 && f9_right[0] < 80, "frame 9 right should be incoming blue (b), got {f9_right:?}");
+}

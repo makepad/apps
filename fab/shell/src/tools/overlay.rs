@@ -316,7 +316,7 @@ impl FabToolOverlay {
         // A dark halo keeps the physical-size disc legible on light filaments.
         self.polyline(cx, &circle, true, vec4(0.0, 0.0, 0.0, 0.8), 3.5, false);
         // Erase and cutting brushes have a dashed, red-tinted ring.
-        let erase = if sculpt { matches!(crate::tools::sculpt::operation(state), fab_paint_field::StrokeOp::Lower | fab_paint_field::StrokeOp::Crease) } else { crate::tools::paint::erasing(state) };
+        let erase = if sculpt { matches!(crate::tools::sculpt::operation(state), fab_paint_field::StrokeOp::Lower | fab_paint_field::StrokeOp::Crease | fab_paint_field::StrokeOp::ClayCarve) } else { crate::tools::paint::erasing(state) };
         let [r, g, b] = if erase { [1.0, 0.35, 0.3] } else if sculpt { [0.8, 0.8, 0.85] } else { state.ui.paint_color };
         self.polyline(cx, &circle, true, vec4(r, g, b, 1.0), 1.8, erase);
         if let Some(p) = proj.project(hit.point) { self.marker(cx, p, 2.5, vec4(r, g, b, 1.0), DISC, erase); }

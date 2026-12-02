@@ -125,6 +125,12 @@ fn example(name: &str) -> String {
         "brightness_contrast" => "brightness: 0.05 contrast: 0.2",
         "tint" => "black: #1a0b2e white: #ffd9a0",
         "invert" => "mix: tween(0, 1, 0.0, 0.5)",
+        "anamorphic_flare" => "threshold: 0.7 streak: tween(60, 220, 0.0, 1.5, @ease_out) tint: #61b8ff ghosts: 0.4 starburst: 0.3",
+        "optical_bokeh" => "radius: tween(0, 18, 0.0, 1.0, @ease_in_out) blades: 7 focus_radius: 0.2 highlight: 2",
+        "film_stock" => "tonemap: @agx preset: @kodak2383 halation: 0.35 grain: 0.12 vignette: 0.25",
+        "liquid_glass" => "rect_x: 0.1 rect_y: 0.7 rect_w: 0.8 rect_h: 0.2 radius: 28 blur: 24 refract: tween(0, 12, 0.0, 0.6, @ease_out)",
+        "laser_wipe" => "progress: tween(-0.1, 1.1, 0.0, 2.0, @ease_in_out) angle: 15 color: #40e0ff glow: 1.6",
+        "mesh_warp" => "mode: @perspective amount: tween(0.6, 0, 0.0, 1.2, @ease_out_cubic) tilt_x: 0.2",
         _ => "",
     };
     format!("Effect{{name: @{name} {body}}}").replace("  ", " ").replace(" }", "}")
@@ -190,6 +196,12 @@ pub fn strip_preset(name: &str) -> StripPreset {
         "brightness_contrast" => p("ramp", T4, &[("contrast", "-0.5..0.5")]),
         "tint" => p("ramp", T4, &[("black", "#1a0b2e"), ("white", "#ffd9a0"), ("amount", "0..1")]),
         "invert" => p("ramp", T4, &[("mix", "0..1")]),
+        "anamorphic_flare" => p("spot", T4, &[("threshold", "0.5"), ("streak", "40..200"), ("intensity", "1.5")]),
+        "optical_bokeh" => p("checker", T4, &[("radius", "0..16"), ("focus_radius", "0.15")]),
+        "film_stock" => p("colors", T4, &[("preset", "@kodak2383"), ("grain", "0..0.4"), ("vignette", "0.5")]),
+        "liquid_glass" => p("checker", T4, &[("rect_y", "0.3"), ("rect_h", "0.4"), ("refract", "0..20")]),
+        "laser_wipe" => p("moving", T4, &[("progress", "0..1"), ("angle", "20")]),
+        "mesh_warp" => p("checker", T4, &[("mode", "@barrel"), ("amount", "0..0.8")]),
         _ => p("moving", T4, &[]),
     }
 }

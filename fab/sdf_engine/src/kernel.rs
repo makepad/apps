@@ -133,6 +133,10 @@ impl KernelSlot {
 /// a slot keeps its index while the program is held).
 pub fn collect(n: &SdfNode, slots: &mut Vec<KernelSlot>) -> Result<(), crate::program::LowerError> {
     match n {
+        SdfNode::Clay { island, of } => {
+            if !island.bricks.is_empty() { return Err(crate::program::LowerError::Unsupported("clay islands require host evaluation")); }
+            collect(of, slots)?;
+        }
         SdfNode::Kernel(k) => {
             if !slots.iter().any(|s| s.matches(k)) {
                 slots.push(KernelSlot::new(k)?);
@@ -177,6 +181,7 @@ pub fn collect_cpu(n: &SdfNode, slots: &mut Vec<KernelSlot>) {
             collect_cpu(of, slots);
         }
         SdfNode::Combine { of, .. } => of.iter().for_each(|c| collect_cpu(c, slots)),
+        SdfNode::Clay { island, of } if island.bricks.is_empty() => collect_cpu(of, slots),
         SdfNode::Sculpt { strokes, of } => {
             if strokes.is_empty() {
                 collect_cpu(of, slots);

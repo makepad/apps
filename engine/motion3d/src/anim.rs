@@ -167,6 +167,8 @@ pub enum Anim<const N: usize> {
     /// `add(a, b)` and `mul(a, b)` combinations (per component).
     Add(Box<Anim<N>>, Box<Anim<N>>),
     Mul(Box<Anim<N>>, Box<Anim<N>>),
+    /// Smooth unit response at one index of a continuous selection.
+    IndexWeight { index: f32, selection: Box<Anim<1>> },
     /// A Splash closure `fn(t) {...}` returning a number, vec or colour,
     /// by index into the scene's closure table.
     Script(u32),
@@ -215,6 +217,7 @@ impl<const N: usize> Anim<N> {
             Anim::Keys(keys) => keys.windows(2).all(|w| w[0].v == w[1].v),
             Anim::Loop { inner, .. } | Anim::Delay { inner, .. } => inner.is_static(),
             Anim::Add(a, b) | Anim::Mul(a, b) => a.is_static() && b.is_static(),
+            Anim::IndexWeight { selection, .. } => selection.is_static(),
             _ => false,
         }
     }
@@ -282,6 +285,10 @@ impl<const N: usize> Anim<N> {
                 let (x, y) = (a.eval(t, cx), b.eval(t, cx));
                 std::array::from_fn(|k| x[k] * y[k])
             }
+            Anim::IndexWeight { index, selection } => {
+                let u = (1.0 - (selection.eval(t, cx)[0] - index).abs()).clamp(0.0, 1.0);
+                [u * u * (3.0 - 2.0 * u); N]
+            }
             Anim::Script(index) => {
                 let mut out = [0.0; N];
                 if let Some(script) = cx.script.as_deref_mut() {
@@ -296,6 +303,7 @@ impl<const N: usize> Anim<N> {
     pub fn end_time(&self) -> Option<f32> {
         match self {
             Anim::Keys(keys) => keys.last().map(|k| k.t),
+            Anim::IndexWeight { selection, .. } => selection.end_time(),
             Anim::Delay { inner, seconds } => inner.end_time().map(|e| e + seconds),
             Anim::Add(a, b) | Anim::Mul(a, b) => match (a.end_time(), b.end_time()) {
                 (Some(x), Some(y)) => Some(x.max(y)),

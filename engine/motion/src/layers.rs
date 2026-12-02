@@ -768,6 +768,86 @@ pub struct Freeze {
     #[live] pub size: Field<kind::Vec2>,
 }
 
+/// A frosted, spring-mounted callout with title and metric.
+#[derive(Script, ScriptHook)]
+pub struct LiquidGlassCard {
+    #[script_splat]
+    pub common: Common,
+    #[live] pub title: Field<kind::Prose>,
+    #[live] pub subtitle: Field<kind::Prose>,
+    #[live] pub metric: Field<kind::Prose>,
+    #[live] pub badge: Field<kind::Words>,
+    #[live] pub dot: Field<kind::Bool>,
+    #[live] pub accent: Field<kind::Color>,
+    #[live] pub size: Field<kind::Vec2>,
+    #[live] pub radius: Field<kind::Num>,
+    #[live] pub start: Field<kind::Time>,
+    #[live] pub duration: Field<kind::Length>,
+}
+
+/// A live magnifier with a trimmed leader and target reticle.
+#[derive(Script, ScriptHook)]
+pub struct SmartLoupe {
+    #[script_splat]
+    pub common: Common,
+    #[live] pub src: Field<kind::Media>,
+    #[live] pub kind: Field<kind::Words>,
+    #[live] pub crop: Field<kind::Any>,
+    #[live] pub size: Field<kind::Vec2>,
+    #[live] pub radius: Field<kind::Num>,
+    #[live] pub zoom: Field<kind::Num>,
+    #[live] pub target_x: Field<kind::Num>,
+    #[live] pub target_y: Field<kind::Num>,
+    #[live] pub lens_x: Field<kind::Num>,
+    #[live] pub lens_y: Field<kind::Num>,
+    #[live] pub accent: Field<kind::Color>,
+    #[live] pub start: Field<kind::Time>,
+}
+
+/// A reflowing mosaic of live clips with a focusable tile.
+#[derive(Script, ScriptHook)]
+pub struct BentoGrid {
+    #[script_splat]
+    pub common: Common,
+    #[live] pub items: Field<kind::Data>,
+    #[live] pub count: Field<kind::Num>,
+    #[live] pub cols: Field<kind::Num>,
+    #[live] pub gap: Field<kind::Num>,
+    #[live] pub pad: Field<kind::Num>,
+    #[live] pub radius: Field<kind::Num>,
+    #[live] pub focus: Field<kind::Num>,
+    #[live] pub focus_progress: Field<kind::Num>,
+    #[live] pub size: Field<kind::Vec2>,
+}
+
+/// Two live clips sharing a feathered, illuminated wipe edge.
+#[derive(Script, ScriptHook)]
+pub struct LaserSplit {
+    #[script_splat]
+    pub common: Common,
+    #[live] pub left: Field<kind::Media>,
+    #[live] pub right: Field<kind::Media>,
+    #[live] pub progress: Field<kind::Num>,
+    #[live] pub angle: Field<kind::Num>,
+    #[live] pub color: Field<kind::Color>,
+    #[live] pub label_left: Field<kind::Words>,
+    #[live] pub label_right: Field<kind::Words>,
+    #[live] pub size: Field<kind::Vec2>,
+}
+
+/// A telemetry pill with keycaps and optional beat-reactive bars.
+#[derive(Script, ScriptHook)]
+pub struct CinemaHud {
+    #[script_splat]
+    pub common: Common,
+    #[live] pub keys: Field<kind::Data>,
+    #[live] pub metrics: Field<kind::Data>,
+    #[live] pub bars: Field<kind::Bool>,
+    #[live] pub music: Field<kind::Words>,
+    #[live] pub beat_phase: Field<kind::Num>,
+    #[live] pub accent: Field<kind::Color>,
+}
+
 /// Comic panels with captions, bursts and halftone.
 #[derive(Script, ScriptHook)]
 pub struct Comic {
@@ -1724,6 +1804,11 @@ pub const LAYERS: &[LayerType] = &[
     layer_type!(Freeze),
     layer_type!(Comic),
     layer_type!(Polaroid),
+    layer_type!(LiquidGlassCard),
+    layer_type!(SmartLoupe),
+    layer_type!(BentoGrid),
+    layer_type!(LaserSplit),
+    layer_type!(CinemaHud),
     layer_type!(Character),
     layer_type!(Hud),
     layer_type!(Words),

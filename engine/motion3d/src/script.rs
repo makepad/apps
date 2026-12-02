@@ -401,6 +401,9 @@ pub const TYPES: &[(&str, &str)] = &[
     // Scene kits (built by Splash templates in `kits.rs`).
     ("Device", "device"),
     ("Turntable", "turntable"),
+    ("HeroStage", "hero_stage"),
+    ("BentoStage3D", "bento_stage"),
+    ("ExplodedLayers3D", "exploded_layers"),
     ("Field", "field"),
     ("ShapeSet", "shape_set"),
     ("Fx", "fx"),
@@ -673,6 +676,7 @@ fn register_vocabulary(vm: &mut ScriptVm, m: ScriptObject, document: Option<Scri
     native!(spin, [base, rate]);
     native!(add, [a, b]);
     native!(mul, [a, b]);
+    native!(stage_weight, [selection, index]);
     native!(file, [path]);
     // Effect physics: a group's bodies (an Instances or Points source), its
     // contacts and events (kernel inputs, Points sources).
@@ -1828,6 +1832,11 @@ impl<'a, 'v> Reader<'a, 'v> {
                 };
                 let rate = self.plain::<N>(rate, Semantic::Plain).ok_or("spin(rate) / spin(base, rate): the rate is units per second (degrees for rotations)")?;
                 Ok(Anim::Spin { base: Box::new(base), rate })
+            }
+            "stage_weight" => {
+                let selection = self.anim_of::<1>(field(self, "selection"), path, Semantic::Plain)?;
+                let index = self.number(field(self, "index")).ok_or("stage_weight needs a tile index")? as f32;
+                Ok(Anim::IndexWeight { selection: Box::new(selection), index })
             }
             "add" | "mul" => {
                 let a = self.anim_of::<N>(field(self, "a"), path, semantic)?;

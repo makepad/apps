@@ -462,7 +462,7 @@ impl Scene3dDoc {
     /// Read `object` (a `Scene3D{..}`) in `vm`; the shared half of the loads.
     fn read_from(mut vm: SceneVm, object: Option<ScriptObject>, o: ReadOptions) -> Result<Scene3dDoc, Vec<Diagnostic>> {
         let ReadOptions { source, resolver, bpm, origin_file, host_fields, line_offset, col_shift, shift, read_at_load } = o;
-        let mut cx = LoadCx { resolver, source, glbs: HashMap::new(), node_names: Vec::new(), models: Vec::new(), budget: Default::default(), hdri_site: None };
+        let mut cx = LoadCx { resolver, source, glbs: HashMap::new(), node_names: Vec::new(), models: Vec::new(), budget: Default::default(), hdri_site: None, stage_camera: None, stage_contact: None };
         // Reading runs document code too (builders, parametric functions):
         // bounded like the evaluation.
         let (result, report) = vm.with(None, |vm| vm.eval_bounded(&EvalLimits::DOC_LOAD, |vm| {
@@ -702,6 +702,9 @@ pub(crate) struct LoadCx<'a> {
     budget: makepad_platform::resource_resolver::DecodeBudget,
     /// Source of a file environment's diagnostic after the VM has been released.
     hdri_site: Option<(Loc, String)>,
+    // Stage kits supply defaults. The document's own camera and post win.
+    stage_camera: Option<CameraDef>,
+    stage_contact: Option<ContactDef>,
 }
 
 /// Number `node` and the nodes below it depth first, from `next`.
@@ -848,7 +851,12 @@ fn parse_scene(r: &mut Reader, cx: &mut LoadCx, obj: ScriptObject) -> SceneDef {
         }
     }
     let has_light = contains_light(&root);
-    let camera = { let v = r.get(obj, "camera"); if v.is_nil() { CameraDef::default() } else { parse_camera(r, v, "Scene3D.camera") } };
+    if cx.stage_camera.is_some() && environment.is_none() {
+        let softboxes = pending_environment(EnvSource::Preset(EnvPreset::Softbox));
+        environment = Some(EnvironmentDef { intensity: Anim::Const([0.45]), ..softboxes });
+    }
+    let camera = { let v = r.get(obj, "camera"); if v.is_nil() { cx.stage_camera.take().unwrap_or_default() } else { parse_camera(r, v, "Scene3D.camera") } };
+    post.contact = post.contact.or_else(|| cx.stage_contact.take());
     let doc_hash = cx.source.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     let physics = { let v = r.get(obj, "physics"); crate::physics::parse_physics(r, cx, v, doc_hash, &root).map(Arc::new) };
     number_nodes(&mut root, &mut 0);
@@ -1535,7 +1543,7 @@ fn parse_node(r: &mut Reader, cx: &mut LoadCx, v: ScriptValue, path: &str) -> Op
         "particles" => return parse_points(r, cx, o, path, true),
         "line" => return parse_line(r, cx, o, path),
         "light_rig" => return parse_light_rig(r, cx, o, path),
-        "device" | "turntable" | "field" | "shape_set" | "fx" | "crowd" | "spotlights" | "callout" => return parse_kit(r, cx, o, path, &kind),
+        "device" | "turntable" | "field" | "shape_set" | "fx" | "crowd" | "spotlights" | "callout" | "hero_stage" | "bento_stage" | "exploded_layers" => return parse_kit(r, cx, o, path, &kind),
         "ground" => return parse_ground(r, cx, o, path),
         k if k.ends_with("_light") || k == "light3d" => return parse_light(r, cx, o, path, k),
         _ => {
@@ -3747,7 +3755,18 @@ fn parse_kit(r: &mut Reader, cx: &mut LoadCx, o: ScriptObject, path: &str, kind:
         r.error(loc, path, format!("the {} kit did not build: {}", crate::script::type_name_of(kind), errors.join("; ")), Some("check the kit's parameters (numbers where numbers go)".into()));
         return None;
     }
-    let inner = parse_node(r, cx, built, &format!("{path}.kit"))?;
+    let inner = if r.kind(built).as_deref() == Some("scene") {
+        let stage = built.as_object()?;
+        if cx.stage_camera.is_none() {
+            cx.stage_camera = Some(parse_camera(r, r.get(stage, "camera"), &format!("{path}.camera")));
+        }
+        if cx.stage_contact.is_none() && r.has(stage, "post") {
+            cx.stage_contact = parse_post(r, r.get(stage, "post"), &format!("{path}.post")).contact;
+        }
+        base_node(r, cx, stage, &format!("{path}.kit"), NodeKind::Group)
+    } else {
+        parse_node(r, cx, built, &format!("{path}.kit"))?
+    };
     // The author's placement and timing, without re-reading `children`
     // (the kit already placed them).
     let mut node = base_node(r, cx, o, path, NodeKind::Group);

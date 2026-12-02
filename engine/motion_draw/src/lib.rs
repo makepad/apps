@@ -741,8 +741,8 @@ pub struct MotionDraw {
     kinds_seen: std::collections::HashSet<u64>,
     /// R2's render kit: blur and `effects: [...]`.
     kit: RenderKit,
-    /// What an `@backdrop` Image magnifies: the frame under the layer (or
-    /// under the group that holds it), else what the host set.
+    /// What an `@backdrop` Image samples while drawing a layer and its
+    /// isolated children: earlier Motion layers over the host picture.
     backdrop: Option<Texture>,
     host_backdrop: Option<Texture>,
     /// The frame being drawn: its time, rate and comp camera.
@@ -942,6 +942,8 @@ impl MotionDraw {
         self.inputs_pending = why;
     }
 
+    /// The host picture beneath this Motion overlay. Only layers sampling
+    /// `@backdrop` include it in the returned texture.
     pub fn set_backdrop(&mut self, texture: Option<Texture>) {
         self.host_backdrop = texture;
     }
@@ -1643,7 +1645,6 @@ impl MotionDraw {
         if !exact && self.inexact.is_empty() {
             self.inexact = format!("fresh glyphs {}, redraw asked {}, shaders pending {}, glyph loads {}, waiting for models {}", self.fresh_glyphs, cx.new_draw_event.redraw_all, cx.draw_shaders_pending(), cx.pending_async_loads().iter().any(|(kind, n)| *kind == "glyph" && *n > 0), self.locked && self.scenes3d.waiting_for_models());
         }
-        let _ = &self.host_backdrop;
         cx.new_draw_event.redraw_all |= asked;
         if !exact {
             // What was kept may be incomplete too: draw it again next time.
@@ -1852,8 +1853,7 @@ impl MotionDraw {
 
     fn canvas_into(&mut self, cx: &mut Cx2d, items: &[impl CanvasItem], clear: Vec4f, base: Option<Texture>, kept: Option<&mut RenderTarget>) -> Texture {
         for item in items {
-            // A backdrop needs the canvas under it: prepared when it is drawn.
-            if !item.rich().is_some_and(shows_backdrop) {
+            if !self.needs_backdrop_capture(item) {
                 self.prepare(cx, item);
             }
         }
@@ -2004,6 +2004,21 @@ impl MotionDraw {
         }
     }
 
+    /// An isolated child samples its enclosing layer's capture. Preparing
+    /// it normally also lets a blur or mask use that picture.
+    fn needs_backdrop_capture(&self, item: &impl CanvasItem) -> bool {
+        self.backdrop.is_none() && item.rich().is_some_and(shows_backdrop)
+    }
+
+    fn capture_backdrop(&mut self, cx: &mut Cx2d, under: &Texture) -> Texture {
+        let Some(host) = self.host_backdrop.clone() else { return under.clone() };
+        // Composite into a sampling texture so the overlay itself keeps its alpha.
+        let sample = self.open_canvas(cx, vec4(0.0, 0.0, 0.0, 0.0), Some(host), None);
+        let full = [self.pixels.0 as f64, self.pixels.1 as f64];
+        self.draws.quad.quad(cx, under, None, &Affine::IDENTITY, full, [0.0, 0.0, 1.0, 1.0], 1.0);
+        self.close_canvas(cx, sample, None)
+    }
+
     /// Items that read the canvas under them: end the canvas, run them,
     /// and open a new canvas holding the result. `None` for every other item.
     fn below_item(&mut self, cx: &mut Cx2d, item: &impl CanvasItem, current: &mut Canvas, kept: &mut Option<&mut RenderTarget>) -> Option<Canvas> {
@@ -2012,9 +2027,10 @@ impl MotionDraw {
             // The caller draws its tile directly over the open canvas.
             return None;
         }
+        let capture = self.needs_backdrop_capture(item);
         let reads_below = match item.rich().map(|r| &r.kind) {
             Some(ItemKind::Shader { below: true, .. }) => true,
-            _ => item.blend() != Blend::Normal || item.rich().is_some_and(shows_backdrop),
+            _ => item.blend() != Blend::Normal || capture,
         };
         if !reads_below || item.opacity() <= 0.0 {
             return None;
@@ -2033,9 +2049,8 @@ impl MotionDraw {
             }
             _ => {
                 // What shows the frame under it is prepared now that it exists.
-                let outer = self.backdrop.clone();
-                if item.rich().is_some_and(shows_backdrop) {
-                    self.backdrop = Some(under.clone());
+                if capture {
+                    self.backdrop = Some(self.capture_backdrop(cx, &under));
                     self.prepare(cx, item);
                 }
                 // Inline shaders, blended layers, backdrops: drawn alone.
@@ -2047,7 +2062,9 @@ impl MotionDraw {
                 self.pool[index].end(cx);
                 let id = self.pool[index].pass.draw_pass_id();
                 self.record(id);
-                self.backdrop = outer;
+                if capture {
+                    self.backdrop = None;
+                }
                 Some(self.pool[index].texture.clone())
             }
         };
@@ -2679,7 +2696,7 @@ fn group_isolated(item: &impl CanvasItem) -> bool {
 fn shows_backdrop(item: &Item) -> bool {
     match &item.kind {
         ItemKind::Image { src: Media::Backdrop, .. } => true,
-        ItemKind::Group { children, .. } => children.iter().any(shows_backdrop),
+        ItemKind::Group { children, mask, .. } => children.iter().any(shows_backdrop) || mask.as_deref().is_some_and(shows_backdrop),
         ItemKind::Fly { inner, .. } | ItemKind::Anchored { inner, .. } => shows_backdrop(inner),
         _ => false,
     }
@@ -2688,6 +2705,111 @@ fn shows_backdrop(item: &Item) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn masked_cinema_kits_sample_motion_layers_and_the_host_on_gpu() {
+        use makepad_platform::makepad_hal::{backend_id, open_flags, Hal, OpenReq};
+        use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+
+        // The red and white plate comes first from the document, then from the
+        // host. The narrow green stripe always comes from a Motion sibling.
+        let doc = makepad_motion::MotionDoc::load(r#"use mod.motion.*
+            Motion{size: vec2(256, 144) duration: 3 layers: [
+                Group{span: [0, 1] layers: [
+                    Rect{size: vec2(128, 144) fill: #ff2020}
+                    Rect{x: 128 size: vec2(128, 144) fill: #ffffff}]}
+                Rect{at: vec2(40, 8) size: vec2(8, 52) fill: #20f080}
+                SmartLoupe{target_x: 40 target_y: 32 lens_x: 191 lens_y: 37 size: vec2(64, 64) zoom: 2}
+                LiquidGlassCard{at: vec2(44, 80) size: vec2(168, 48) radius: 12 dot: false}
+            ]}"#).unwrap();
+        let frames = [doc.eval(0.75), doc.eval(1.5)];
+        let case = Rc::new(Cell::new(0));
+        let ticket = Rc::new(Cell::new(None));
+        let (drawing_case, readback) = (case.clone(), ticket.clone());
+        let mut state = None;
+        let mut recorded = None;
+        let mut cx = Cx::new(Box::new(move |cx, event| match event {
+            Event::Startup => {
+                cx.with_vm(makepad_widgets::script_mod);
+                cx.with_vm(script_mod);
+                let window = WindowHandle::new(cx);
+                let pass = DrawPass::new(cx);
+                window.set_pass(cx, &pass);
+                let host = Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 {
+                    width: 256, height: 1, updated: TextureUpdated::Full,
+                    data: Some((0..256).map(|x| if x < 128 { 0xffff2020 } else { 0xffffffff }).collect()),
+                });
+                state = Some((window, pass, DrawList2d::new(cx), MotionDraw::new(cx), host));
+                cx.redraw_all();
+            }
+            Event::Draw(event) => {
+                let (_, pass, list, motion, host) = state.as_mut().unwrap();
+                let mut draw = CxDraw::new(cx, event);
+                let mut cx = Cx2d::new(&mut draw);
+                cx.begin_pass(pass, None);
+                list.begin_always(&mut cx);
+                cx.begin_root_turtle(dvec2(256.0, 144.0), Layout::flow_overlay());
+                let i = drawing_case.get();
+                if recorded == Some(i) && !motion.painted(&cx) {
+                    motion.reattach(&mut cx);
+                } else if recorded != Some(i) || !motion.exact(&cx) {
+                    motion.set_backdrop((i == 1).then(|| host.clone()));
+                    motion.draw(&mut cx, &frames[i], (256, 144));
+                    recorded = Some(i);
+                } else if readback.get().is_none() {
+                    readback.set(Some(motion.output().unwrap().read_back(&mut cx, ReadbackRequest::default()).unwrap()));
+                }
+                cx.end_pass_sized_turtle();
+                list.end(&mut cx);
+                cx.end_pass(pass);
+            }
+            _ => {}
+        }));
+        cx.init_cx_os();
+        let hal = Hal::global();
+        let info = hal.open(&OpenReq::from_env(0, open_flags::OFFSCREEN_WINDOWS, 1.0));
+        assert_ne!(info.backend, backend_id::HEADLESS, "cinema pixel checks require a GPU");
+        cx.hal_attach_session(info);
+        let mut pictures = Vec::new();
+        for i in 0..2 {
+            case.set(i);
+            ticket.set(None);
+            let start = Instant::now();
+            loop {
+                cx.redraw_all();
+                assert!(cx.hal_session_turn(1_000_000, true), "GPU session closed");
+                if let Some(id) = ticket.get() {
+                    if let Some(result) = cx.try_take_texture_readbacks_for(&[id]).pop() {
+                        assert_eq!((result.width, result.height), (256, 144));
+                        pictures.push(result.data.unwrap().to_vec());
+                        break;
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(30), "backdrop case {i} did not paint");
+            }
+        }
+        hal.close(info.session);
+        for (i, rgba) in pictures.iter().enumerate() {
+            let at = |x: usize, y: usize| &rgba[(y * 256 + x) * 4..(y * 256 + x + 1) * 4];
+            // An 8 px stripe at the target occupies 16 px inside the lens.
+            let green = |p: &[u8]| p[1] > 120 && p[1] > p[0];
+            let source = (32..56).filter(|&x| green(at(x, 19))).count();
+            let magnified = (175..215).filter(|&x| green(at(x, 37))).count();
+            assert_eq!(source, 8, "case {i}: source stripe");
+            assert!(magnified.abs_diff(2 * source) <= 1, "case {i}: {source} px stripe magnified to {magnified} px");
+            for x in [185, 212] {
+                let red = at(x, 37);
+                assert!(red[0] > 220 && red[1] < 70 && red[3] == 255, "case {i}: lens surround {red:?}");
+            }
+            // Either side of the sharp edge at x=128, the frosted glass
+            // already contains light from the other side. A tint alone
+            // would leave two flat bands with a single step.
+            let green = [105, 121, 127, 134, 151].map(|x| at(x, 104)[1]);
+            assert!(green.windows(2).all(|p| p[1] >= p[0] + 3), "case {i}: frost profile {green:?}");
+            assert_eq!(at(244, 12)[3], if i == 0 { 255 } else { 0 }, "host only appears inside the overlay");
+        }
+    }
 
     #[test]
     fn fits_place_pictures_in_their_box() {

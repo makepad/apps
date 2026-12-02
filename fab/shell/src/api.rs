@@ -1613,6 +1613,12 @@ pub struct UiState {
     pub sculpt_op: fab_paint_field::StrokeOp,
     pub sculpt_radius: f64,
     pub sculpt_strength: f64,
+    /// The finish new clay and spraypaint take, `[roughness, metallic]` over 0..1 (`None`: the
+    /// part's own).
+    pub sculpt_finish: Option<[f32; 2]>,
+    /// The clay pitch (mm) picked in the sculpt bar: what the selected part's clay is baked at
+    /// once it has any.
+    pub sculpt_pitch: f32,
     /// The Part panel's Scale keeps its proportions: an edit of one axis scales all three by the same factor.
     pub scale_locked: bool,
     /// What a click of the Force tool adds.
@@ -1798,6 +1804,8 @@ impl Default for UiState {
             sculpt_op: fab_paint_field::StrokeOp::Raise,
             sculpt_radius: 3.0,
             sculpt_strength: 0.5,
+            sculpt_finish: None,
+            sculpt_pitch: makepad_csg_sdf::clay::DEFAULT_PITCH_MM,
             scale_locked: true,
             force_kind: ForceKind::Fixed,
             force_size: [0.0, 10.0, 0.1, 1000.0],
@@ -2355,6 +2363,7 @@ pub enum PartAction {
     PaintStroke { object: String, rgb: [f32; 3], color: Option<String>, erase: bool, radius: f64, points: Vec<[f64; 3]>, target: PaintTarget },
     /// One sculpt or spray press, recorded in the part's model frame (mm) as one undo step.
     /// `rgb` is the linear clay colour, required for spray. `color` names its print colour.
+    /// `finish` is the finish its clay takes, `[roughness, metallic]` as bytes.
     SculptStroke {
         object: String,
         op: fab_paint_field::StrokeOp,
@@ -2364,7 +2373,10 @@ pub enum PartAction {
         plane: Option<([f32; 3], [f32; 3])>,
         rgb: Option<[f32; 3]>,
         color: Option<String>,
+        finish: Option<[u8; 2]>,
     },
+    /// Bake a part's clay at another pitch (mm), one undo step: its strokes replay at it.
+    SetClayPitch { object: String, pitch_mm: f32 },
     /// Fill features of a part (`None`: the whole part) in a colour, one undo step.
     PaintFill { object: String, features: Vec<Option<String>>, rgb: [f32; 3], color: Option<String>, target: PaintTarget },
     /// Fill a part with `pattern`: its own colour (`own`, `own_color`) and `rgb` (`color`) mixed

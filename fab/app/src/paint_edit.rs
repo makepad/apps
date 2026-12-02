@@ -157,7 +157,7 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction, frame: Option<&[
             let file = inst.script.file.clone();
             // A support channel's strokes are a file of their own, read by its support statement.
             let strokes_file = strokes_file_of(&file, *target);
-            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: fab_paint_field::StrokeOp::Erase, rgb: (!erase).then_some(*rgb), radius: radius / scale, strength: 1.0, points, plane: None }];
+            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: fab_paint_field::StrokeOp::Erase, rgb: (!erase).then_some(*rgb), radius: radius / scale, strength: 1.0, points, plane: None, finish: None }];
             if let (false, Some(name), PaintTarget::Color) = (*erase, color, target) {
                 edits.extend(paint_as(c, ev, object, std::slice::from_ref(rgb), name, None)?);
             }
@@ -170,7 +170,14 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction, frame: Option<&[
             }
             Ok(edits)
         }
-        PartAction::SculptStroke { object, op, radius, strength, points, plane, rgb, color } => {
+        PartAction::SetClayPitch { object, pitch_mm } => {
+            if !pitch_mm.is_finite() || *pitch_mm <= 0.0 {
+                return Err("The clay pitch is no length".into());
+            }
+            let (inst, _) = c.part(object).ok_or("The sculpted solid no longer exists")?;
+            Ok(vec![Change::ClayPitch { file: strokes_file_of(&inst.script.file, PaintTarget::Color), pitch_mm: *pitch_mm }])
+        }
+        PartAction::SculptStroke { object, op, radius, strength, points, plane, rgb, color, finish } => {
             // Brush points, radius and the press plane are already in the model frame.
             let i = ev.plate.placed_parts().position(|p| p.object == *object).ok_or("The sculpted part is no longer placed")?;
             if op.is_paint() {
@@ -184,13 +191,15 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction, frame: Option<&[
                 return Err("Spraypaint requires a colour".into());
             }
             let stroke_rgb = if spray || op.takes_color() { *rgb } else { None };
+            // A finish goes with the clay a stroke colours: a brush that takes none drops it.
+            let stroke_finish = finish.filter(|_| op.takes_finish());
             if points.is_empty() || !radius.is_finite() || *radius <= 0.0 || !strength.is_finite() || !points.iter().flatten().all(|v| v.is_finite()) {
                 return Err("The sculpt stroke has no valid brush points".into());
             }
             let (inst, solid) = c.part(object).ok_or("The sculpted solid no longer exists")?;
             let file = inst.script.file.clone();
             let strokes_file = strokes_file_of(&file, PaintTarget::Color);
-            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: *op, rgb: stroke_rgb, radius: *radius, strength: *strength, points: points.clone(), plane: *plane }];
+            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: *op, rgb: stroke_rgb, radius: *radius, strength: *strength, points: points.clone(), plane: *plane, finish: stroke_finish }];
             if let (Some(rgb), Some(name)) = (stroke_rgb, color) {
                 edits.extend(paint_as(c, ev, object, std::slice::from_ref(&rgb), name, None)?);
             }
@@ -302,7 +311,7 @@ mod tests {
         let plane = matches!(op, StrokeOp::Flatten | StrokeOp::Spraypaint { .. }).then(|| (point.map(|v| v as f32), [1., 0., 0.]));
         let action = PartAction::SculptStroke {
             object: ev.plate.parts[0].object.clone(), op, radius: 1., strength: 1., points: vec![point],
-            plane, rgb, color: color.map(str::to_owned),
+            plane, rgb, color: color.map(str::to_owned), finish: None,
         };
         edits(session.compiled.as_ref().unwrap(), ev, &action, ev.placed_frame(0))
     }
@@ -324,6 +333,43 @@ mod tests {
         let slot = paint.slot_at(crown);
         assert_ne!(slot, 0, "the new clay must print in its own colour");
         assert_eq!(paint.colors[slot as usize].color.as_deref(), Some("Red"));
+    }
+
+    #[test]
+    fn sculpt_finish_is_forwarded_and_clay_pitch_rebakes_the_part() {
+        use fab::fab_sdf_engine::makepad_csg_sdf::SdfNode;
+        let mut session = sculpt_session();
+        let object = session.last.as_ref().unwrap().plate.parts[0].object.clone();
+        let stroke = |op, finish| PartAction::SculptStroke {
+            object: object.clone(), op, radius: 1., strength: 1., points: vec![[2., 0., 0.], [2., 0.5, 0.]], plane: None, rgb: None, color: None, finish,
+        };
+        let edits_of = |session: &fab_ai::Session, action: &PartAction| {
+            let ev = session.last.as_ref().unwrap();
+            edits(session.compiled.as_ref().unwrap(), ev, action, ev.placed_frame(0))
+        };
+        // A finish goes with a brush that styles clay; a smooth and a grab drop it.
+        let batch = edits_of(&session, &stroke(StrokeOp::SurfaceFollow, Some([30, 220]))).unwrap();
+        assert!(batch.iter().any(|e| matches!(e, Change::Stroke { op: StrokeOp::SurfaceFollow, finish: Some([30, 220]), .. })));
+        for op in [StrokeOp::Smooth, StrokeOp::Grab] {
+            let dropped = edits_of(&session, &stroke(op, Some([30, 220]))).unwrap();
+            assert!(dropped.iter().any(|e| matches!(e, Change::Stroke { op: kept, finish: None, .. } if *kept == op)), "{op:?}");
+        }
+        let reply = session.commit("surface follow", batch);
+        assert!(reply.ok, "{}", reply.text);
+        let clay = |session: &fab_ai::Session| match session.last.as_ref().unwrap().placed_field(0).unwrap().shape.sculpt_root() {
+            SdfNode::Clay { island, .. } => (island.pitch, island.bricks.len(), island.finishes.is_empty()),
+            _ => panic!("the part has no clay"),
+        };
+        let (pitch, bricks, unfinished) = clay(&session);
+        assert!(pitch == 0.2 && bricks > 0 && !unfinished, "{pitch} {bricks} {unfinished}");
+        // Another pitch is one edit of the part's strokes file: the same strokes at that pitch.
+        assert_eq!(edits_of(&session, &PartAction::SetClayPitch { object: object.clone(), pitch_mm: f32::NAN }).unwrap_err(), "The clay pitch is no length");
+        let batch = edits_of(&session, &PartAction::SetClayPitch { object: object.clone(), pitch_mm: 0.4 }).unwrap();
+        assert!(matches!(&batch[..], [Change::ClayPitch { file, pitch_mm }] if file == "t.strokes" && *pitch_mm == 0.4));
+        let reply = session.commit("clay pitch", batch);
+        assert!(reply.ok, "{}", reply.text);
+        let (coarse, coarse_bricks, unfinished) = clay(&session);
+        assert!(coarse == 0.4 && coarse_bricks > 0 && coarse_bricks < bricks && !unfinished, "{coarse} {coarse_bricks} of {bricks} {unfinished}");
     }
 
     #[test]
@@ -376,7 +422,7 @@ mod tests {
         let at = [frame[0][3], frame[1][3]];
         let plane = ([2., 0., 0.], [1., 0., 0.]);
         let action = PartAction::SculptStroke { object: ev.plate.parts[0].object.clone(), op: fab_paint_field::StrokeOp::Flatten,
-            radius: 0.5, strength: 1., points: vec![[2., 0., 0.]], plane: Some(plane), rgb: None, color: None };
+            radius: 0.5, strength: 1., points: vec![[2., 0., 0.]], plane: Some(plane), rgb: None, color: None, finish: None };
         let batch = edits(session.compiled.as_ref().unwrap(), &ev, &action, Some(frame)).unwrap();
         assert!(batch.iter().any(|e| matches!(e, Change::Stroke { file, plane: Some(p), .. } if file == "t.strokes" && *p == plane)));
         assert!(batch.iter().any(|e| matches!(e, Change::Place { arg: PlaceArg::At(Some(p)), .. } if *p == at)));
@@ -386,7 +432,7 @@ mod tests {
         // A second gesture on the newly hosted solid reaches the slicer.
         let ev = session.last.as_ref().unwrap();
         let add = PartAction::SculptStroke { object: ev.plate.parts[0].object.clone(), op: fab_paint_field::StrokeOp::ClayAdd,
-            radius: 0.6, strength: 1., points: vec![[2., 0., 0.]], plane: None, rgb: None, color: None };
+            radius: 0.6, strength: 1., points: vec![[2., 0., 0.]], plane: None, rgb: None, color: None, finish: None };
         let batch = edits(session.compiled.as_ref().unwrap(), ev, &add, ev.placed_frame(0)).unwrap();
         assert_eq!(batch.len(), 1, "the pinned part already reads its log");
         let reply = session.commit("add clay", batch);

@@ -2859,7 +2859,7 @@ impl Evaluator {
                             .and_then(|body| {
                                 let (mut min, mut max) = mesh_bounds(&body.mesh)?;
                                 let part_object = part_id(&inst.name, &p.solids[placed.solid].id);
-                                let (island, tier3, notice) = crate::clay_regen::evaluate_brep_clay(&mut self.clay_regen, &part_object, &body, strokes, makepad_csg_sdf::clay::DEFAULT_PITCH_MM);
+                                let (island, tier3, notice) = crate::clay_regen::evaluate_brep_clay(&mut self.clay_regen, &part_object, &body, strokes, strokes.clay_pitch());
                                 warnings.extend(notice);
                                 let of = makepad_csg_graph::SdfNode::Mesh(self.clay_regen.base_field(&part_object, &body.mesh));
                                 if let Some((lo, hi)) = island.bounds {
@@ -2868,7 +2868,7 @@ impl Evaluator {
                                         max[k] = max[k].max(hi[k]);
                                     }
                                 }
-                                let root = if island.bricks.is_empty() && island.colors.is_empty() { of } else { makepad_csg_graph::SdfNode::Clay { island, of: Box::new(of) } };
+                                let root = if island.bricks.is_empty() && island.colors.is_empty() && island.finishes.is_empty() { of } else { makepad_csg_graph::SdfNode::Clay { island, of: Box::new(of) } };
                                 Some((makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() }, tier3))
                             })
                     }
@@ -2880,13 +2880,13 @@ impl Evaluator {
                         tier3 = job;
                         Some((node, shape))
                     }
-                    (Some((node, shape)), Some(strokes), None) if !strokes.has_shape() => Some((node, crate::clay_regen::spray_field(shape, strokes, makepad_csg_sdf::clay::DEFAULT_PITCH_MM))),
+                    (Some((node, shape)), Some(strokes), None) if !strokes.has_shape() => Some((node, crate::clay_regen::spray_field(shape, strokes, strokes.clay_pitch()))),
                     (Some((node, shape)), Some(strokes), None) => Some((node, shape.sculpted(strokes.clone()))),
                     (None, Some(strokes), None) => mesh.as_deref().filter(|m| !m.triangles.is_empty()).and_then(|m| {
                         let (min, max) = mesh_bounds(m)?;
                         let root = makepad_csg_graph::SdfNode::Mesh(Arc::new(crate::mech::mesh_field(m)));
                         let base = makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() };
-                        Some((node, if strokes.has_shape() { base.clay_sculpted(strokes.clone(), makepad_csg_sdf::clay::DEFAULT_PITCH_MM) } else { crate::clay_regen::spray_field(base, strokes, makepad_csg_sdf::clay::DEFAULT_PITCH_MM) }))
+                        Some((node, if strokes.has_shape() { base.clay_sculpted(strokes.clone(), strokes.clay_pitch()) } else { crate::clay_regen::spray_field(base, strokes, strokes.clay_pitch()) }))
                     }),
                     (field, None, None) => field,
                 }.map(|(node, shape)| {
@@ -3865,7 +3865,7 @@ pub fn part_fields(inst: &crate::program::Instance, live: &crate::program::Scrip
             let s = p.solid(id)?;
             let (_, shape) = field_of(&p.graph, s.node, &s.id)?;
             let shape = Arc::new(match &sculpt {
-                Some(strokes) if !strokes.has_shape() => crate::clay_regen::spray_field(shape, strokes, makepad_csg_sdf::clay::DEFAULT_PITCH_MM),
+                Some(strokes) if !strokes.has_shape() => crate::clay_regen::spray_field(shape, strokes, strokes.clay_pitch()),
                 Some(strokes) => shape.sculpted(strokes.clone()),
                 None => shape,
             });

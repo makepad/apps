@@ -1716,6 +1716,8 @@ impl App {
                 KeyCode::KeyS => Some(StageAction::SculptOp(StrokeOp::Smooth)),
                 KeyCode::KeyF => Some(StageAction::SculptOp(StrokeOp::Flatten)),
                 KeyCode::KeyP => Some(StageAction::SculptOp(StrokeOp::Spraypaint { slot: 0 })),
+                KeyCode::KeyG => Some(StageAction::SculptOp(StrokeOp::Grab)),
+                KeyCode::KeyE => Some(StageAction::SculptOp(StrokeOp::SurfaceFollow)),
                 KeyCode::LBracket => Some(StageAction::SculptRadius(st.sculpt_radius / 1.25)),
                 KeyCode::RBracket => Some(StageAction::SculptRadius(st.sculpt_radius * 1.25)),
                 _ => None,
@@ -5421,7 +5423,7 @@ impl App {
             _ => {
                 let Some(ev) = self.plate.clone() else { return };
                 let paints_tray = matches!(a, PartAction::AssignTray { paint, .. } if !paint.is_empty());
-                if paints_tray || matches!(a, PartAction::SetPaintColor { .. } | PartAction::PaintStroke { .. } | PartAction::SculptStroke { .. } | PartAction::PaintFill { .. } | PartAction::PaintFlood { .. } | PartAction::PaintPattern { .. } | PartAction::Study { .. } | PartAction::ResetAreaSetting { .. }) {
+                if paints_tray || matches!(a, PartAction::SetPaintColor { .. } | PartAction::PaintStroke { .. } | PartAction::SculptStroke { .. } | PartAction::SetClayPitch { .. } | PartAction::PaintFill { .. } | PartAction::PaintFlood { .. } | PartAction::PaintPattern { .. } | PartAction::Study { .. } | PartAction::ResetAreaSetting { .. }) {
                     let frame = match a {
                         PartAction::PaintStroke { object, .. } | PartAction::SculptStroke { object, .. } | PartAction::PaintFlood { object, .. } | PartAction::PaintPattern { object, .. } | PartAction::Study { object, .. } => ev.plate.placed_parts().position(|p| p.object == *object).and_then(|i| ev.placed_frame(i)).copied(),
                         _ => None,
@@ -5926,6 +5928,13 @@ impl MatchEvent for App {
             }
             if let Some(a) = action.downcast_ref::<StageAction>() {
                 fab::ui::stage::apply(&mut self.state, a);
+                if let StageAction::SculptPitch(_) = a {
+                    // A part that has clay is baked again at the pitch picked: one undo step.
+                    let pitch_mm = self.state.ui.sculpt_pitch;
+                    if let Some((object, _)) = fab::tools::sculpt::selected_clay(&self.state).filter(|(_, now)| *now != pitch_mm) {
+                        cx.action(PartAction::SetClayPitch { object, pitch_mm });
+                    }
+                }
                 if let StageAction::Zones(on) = a {
                     // The overlay is part of the plate's scene: rebuild it.
                     plate_scene::SHOW_ZONES.store(*on, std::sync::atomic::Ordering::Relaxed);

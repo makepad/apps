@@ -29,12 +29,12 @@ fn brep_box_sculpted_with_all_seven_brushes_evaluates_clay_island() {
     let changes: Vec<_> = ops.into_iter().map(|op| Change::Stroke {
         file: file.into(), op, rgb: None, radius: 0.5, strength: 1.0,
         points: vec![if op == StrokeOp::ClayAdd { added } else { other }],
-        plane: (op == StrokeOp::Flatten).then_some(plane),
+        plane: (op == StrokeOp::Flatten).then_some(plane), finish: None,
     }).collect();
     let head = model.head();
     for bad_plane in [([f32::NAN, 0., 0.], plane.1), (plane.0, [0., f32::INFINITY, 0.])] {
         let invalid = Change::Stroke { file: file.into(), op: StrokeOp::Flatten, rgb: None, radius: 0.5, strength: 1.,
-            points: vec![other], plane: Some(bad_plane) };
+            points: vec![other], plane: Some(bad_plane), finish: None };
         assert!(model.apply(&mut eval, "invalid flatten", head, &[invalid], None).is_err());
         assert_eq!(model.head(), head);
         assert!(model.state().strokes[file].is_empty());

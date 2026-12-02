@@ -41,6 +41,11 @@ script_mod! {
         v_normal: varying(vec3f)
         v_vnormal: varying(vec3f)
         v_color: varying(vec4f)
+        // roughness, metallic
+        v_finish: varying(vec2f)
+        // The sun's direction and the world's up, in view space.
+        v_light: varying(vec3f)
+        v_up: varying(vec3f)
         u_sun_dir: uniform(vec4(0.35, -0.45, 0.8, 1.0))
         u_sun_color: uniform(vec4(0.72, 0.72, 0.72, 1.0))
         u_sun_sky: uniform(vec4(0.28, 0.28, 0.28, 0.0))
@@ -52,24 +57,60 @@ script_mod! {
             var wn = normalize(self.n0.xyz * n.x + self.n1.xyz * n.y + self.n2.xyz * n.z)
             self.v_normal = wn
             self.v_color = self.geom.color
+            self.v_finish = vec2(self.geom.roughness, self.geom.metallic)
+            var sun = normalize(self.u_sun_dir.xyz)
+            var up = vec3(0.0, 0.0, 1.0)
             if self.space.x > 0.5 {
                 wp = vec3(wp.x, wp.z, 0.0 - wp.y)
                 wn = vec3(wn.x, wn.z, 0.0 - wn.y)
+                sun = vec3(sun.x, sun.z, 0.0 - sun.y)
+                up = vec3(0.0, 1.0, 0.0)
             }
             let view4 = self.draw_pass.camera_view * vec4(wp, 1.0)
             self.v_view = view4.xyz
             self.v_vnormal = (self.draw_pass.camera_view * vec4(wn, 0.0)).xyz
+            self.v_light = (self.draw_pass.camera_view * vec4(sun, 0.0)).xyz
+            self.v_up = (self.draw_pass.camera_view * vec4(up, 0.0)).xyz
             let clip = self.draw_pass.camera_projection * view4
             self.vertex_pos = vec4(clip.xyz - vec3(0.0, 0.0, 0.0000001 * clip.w), clip.w)
         }
         pixel: fn() -> vec4f {
             var n = normalize(self.v_normal)
-            if dot(normalize(self.v_vnormal), self.v_view) > 0.0 { n = 0.0 - n }
+            var nv = normalize(self.v_vnormal)
+            if dot(nv, self.v_view) > 0.0 {
+                n = 0.0 - n
+                nv = 0.0 - nv
+            }
+            // Toward the eye: along the pixel's ray, or up the view's axis orthographic.
+            let persp = clamp((self.draw_pass.camera_projection * vec4(0.0, 0.0, -1.0, 0.0)).w, 0.0, 1.0)
+            let v = normalize(vec3(0.0, 0.0, 1.0 - persp) - self.v_view * persp)
+            let rough = clamp(self.v_finish.x, 0.06, 1.0)
+            let metal = clamp(self.v_finish.y, 0.0, 1.0)
             let base = self.v_color.xyz
             let albedo = pow(max(base, vec3(0.0, 0.0, 0.0)), vec3(2.2, 2.2, 2.2))
             let l = normalize(self.u_sun_dir.xyz)
+            let ndl = max(dot(n, l), 0.0)
+            let ndv = max(dot(nv, v), 0.0001)
+            let h = normalize(normalize(self.v_light) + v)
+            let ndh = max(dot(nv, h), 0.0)
+            let vdh = max(dot(v, h), 0.0)
+            // Cook-Torrance: the GGX lobe, Smith-Schlick visibility, Schlick's Fresnel.
+            let a = rough * rough
+            let a2 = a * a
+            let lobe = ndh * ndh * (a2 - 1.0) + 1.0
+            let k = a * 0.5
+            let spec = a2 / (3.14159265 * lobe * lobe * 4.0 * (ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k))
+            let f0 = mix(vec3(0.04, 0.04, 0.04), albedo, metal)
+            let fresnel = f0 + (vec3(1.0, 1.0, 1.0) - f0) * pow(1.0 - vdh, 5.0)
             let hemi = mix(self.u_sun_ground.xyz, self.u_sun_sky.xyz, clamp(n.z * 0.5 + 0.5, 0.0, 1.0))
-            let lit = albedo * (hemi + self.u_sun_color.xyz * max(dot(n, l), 0.0)) * self.u_sun_dir.w
+            // The mirrored ray reads the same two-colour hemisphere; a rough face reflects less
+            // of it at a grazing angle.
+            let up = clamp(2.0 * ndv * n.z - dot(v, normalize(self.v_up)), -1.0, 1.0)
+            let env = mix(self.u_sun_ground.xyz, self.u_sun_sky.xyz, up * 0.5 + 0.5)
+            let gloss = 1.0 - rough
+            let fresnel_env = f0 + (max(vec3(gloss, gloss, gloss), f0) - f0) * pow(1.0 - ndv, 5.0)
+            let diffuse = albedo * (1.0 - metal) * (hemi + self.u_sun_color.xyz * ndl)
+            let lit = (diffuse + fresnel * spec * ndl * self.u_sun_color.xyz + fresnel_env * env) * self.u_sun_dir.w
             if self.u_sun_color.w < 0.5 {
                 return vec4(lit, 1.0)
             }
@@ -192,13 +233,13 @@ clay_draw!(DrawFabClay);
 clay_draw!(DrawFabClayAux);
 
 fn grid(op: StrokeOp) -> bool {
-    matches!(op, StrokeOp::ClayAdd | StrokeOp::ClayCarve | StrokeOp::Smooth | StrokeOp::Flatten | StrokeOp::Spraypaint { .. })
+    matches!(op, StrokeOp::ClayAdd | StrokeOp::ClayCarve | StrokeOp::Smooth | StrokeOp::Flatten | StrokeOp::Spraypaint { .. } | StrokeOp::Grab | StrokeOp::SurfaceFollow)
 }
 
 pub(super) fn routed(part: &PlatePart, drafts: &[&sculpt::Stroke]) -> bool {
     part.sdf
         .as_ref()
-        .is_some_and(|s| matches!(s.shape.sculpt_root(), SdfNode::Clay { .. }) || drafts.iter().any(|d| grid(d.op) || d.color.is_some()))
+        .is_some_and(|s| matches!(s.shape.sculpt_root(), SdfNode::Clay { .. }) || drafts.iter().any(|d| grid(d.op) || d.color.is_some() || d.finish.is_some()))
 }
 
 #[derive(Clone)]
@@ -422,8 +463,13 @@ fn shown_color(rgba: [u8; 4], own: [u8; 4], albedo: [f32; 3]) -> [f32; 4] {
     [r, g, b, alpha]
 }
 
+/// A baked vertex finish as the shader reads it: roughness and metallic over 0..1.
+fn shown_finish(uv: [u16; 2]) -> [f32; 2] {
+    uv.map(|c| f32::from(c) / 65535.)
+}
+
 /// One brick's packed vertices, and its extracted mesh: a colour-only dab bakes the mesh's
-/// colours anew and repacks them, with no extraction.
+/// colours and finish anew and repacks them, with no extraction.
 struct CachedBrickMesh {
     vertices: Vec<f32>,
     mesh: ClayBrickMesh,
@@ -437,20 +483,22 @@ impl CachedBrickMesh {
             let [x, y, z] = v.pos;
             let [nx, ny, nz] = decode_oct_normal(v.oct_normal);
             let [r, g, b, a] = shown_color(v.rgba, own, albedo);
-            vertices.extend_from_slice(&[x, y, z, crate::api::FILAMENT_ROUGHNESS, nx, ny, nz, 0., r, g, b, a]);
+            let [roughness, metallic] = shown_finish(v.uv);
+            vertices.extend_from_slice(&[x, y, z, roughness, nx, ny, nz, metallic, r, g, b, a]);
         }
         Self { vertices, mesh }
     }
 
-    /// Bake the colours anew from `island`. Returns whether any vertex changed.
+    /// Bake the colours and the finish anew from `island`. Returns whether any vertex changed.
     fn recolor(&mut self, island: &ClayIsland, albedo: [f32; 3]) -> bool {
-        let before: Vec<[u8; 4]> = self.mesh.vertices.iter().map(|v| v.rgba).collect();
+        let before: Vec<([u8; 4], [u16; 2])> = self.mesh.vertices.iter().map(|v| (v.rgba, v.uv)).collect();
         let own = base_rgba(albedo);
         island.recolor_brick_mesh(own, &mut self.mesh);
         let mut changed = false;
         for ((v, was), packed) in self.mesh.vertices.iter().zip(before).zip(self.vertices.chunks_exact_mut(12)) {
-            if v.rgba != was {
+            if (v.rgba, v.uv) != was {
                 packed[8..].copy_from_slice(&shown_color(v.rgba, own, albedo));
+                [packed[3], packed[7]] = shown_finish(v.uv);
                 changed = true;
             }
         }
@@ -470,6 +518,9 @@ struct Working {
     // Press starts with a sphere. When the second point comes, cold replay uses
     // only the first segment. Roll the provisional sphere back before extending.
     singleton: Option<ClayIsland>,
+    // The island as the open surface follow gesture found it: every dab of the gesture lifts
+    // that surface, as the cold replay's does.
+    stroke_start: Option<ClayIsland>,
     dirty: BTreeSet<Coord>,
     // The bricks the open gesture has recoloured: rolled back with the provisional sphere.
     color_dirty: BTreeSet<Coord>,
@@ -515,6 +566,7 @@ impl Working {
             base,
             island,
             singleton: None,
+            stroke_start: None,
             dirty: BTreeSet::new(),
             color_dirty: BTreeSet::new(),
             extractions: 0,
@@ -601,6 +653,7 @@ impl Working {
             let first = self.active != Some(draft);
             if first {
                 self.singleton = Some(self.island.clone());
+                self.stroke_start = (dab.op == ClayBrushOp::SurfaceFollow).then(|| self.island.clone());
                 self.active = Some(draft);
                 self.color_dirty.clear();
                 self.points = Strokes::default();
@@ -614,6 +667,8 @@ impl Working {
                     ClayBrushOp::Smooth => StrokeOp::Smooth,
                     ClayBrushOp::Flatten => StrokeOp::Flatten,
                     ClayBrushOp::Spraypaint => StrokeOp::Spraypaint { slot: 0 },
+                    ClayBrushOp::Grab => StrokeOp::Grab,
+                    ClayBrushOp::SurfaceFollow => StrokeOp::SurfaceFollow,
                 };
                 self.points.begin(op, dab.radius, dab.strength);
             } else if let Some(before) = self.singleton.take() {
@@ -634,7 +689,7 @@ impl Working {
                     plane: dab.plane.map(|(o, n)| if moved { (apply_rigid(&to, o), apply_rigid_dir(&to, n)) } else { (o, n) }),
                     ..dab
                 };
-                let dirty = self.island.apply_dab_full(&canonical, &sample, Some(&self.warm.bricks));
+                let dirty = self.island.apply_dab_with_start(&canonical, &sample, Some(&self.warm.bricks), self.stroke_start.as_ref());
                 touched.extend(dirty.sdf.iter().copied());
                 self.dirty.extend(dirty.sdf);
                 recolored.extend(dirty.color.iter().copied());
@@ -658,6 +713,7 @@ impl Working {
                 }
             }
             self.singleton = None;
+            self.stroke_start = None;
             self.color_dirty.clear();
             self.active = None;
             self.finished = Some(draft);
@@ -1412,6 +1468,7 @@ impl ClayLayer {
                             strength: s.strength,
                             plane,
                             color,
+                            finish: s.finish,
                         })
                         .collect();
                     worker.send(ClayCmd::ApplyDabs {
@@ -1646,7 +1703,7 @@ mod tests {
                         radius: r,
                         strength: 0.7,
                         plane: plane.map(|(o, n)| (o.map(f64::from), n.map(f64::from))),
-                        color: None,
+                        color: None, finish: None,
                     },
                     k == 9,
                 );
@@ -1704,7 +1761,7 @@ mod tests {
                     radius,
                     strength: 0.67,
                     plane: None,
-                    color: None,
+                    color: None, finish: None,
                 },
                 i == 499,
             );
@@ -1739,6 +1796,68 @@ mod tests {
     }
 
     #[test]
+    fn clay_worker_grab_and_surface_follow_match_cold_replay_and_pack_pbr_vertex() {
+        use makepad_csg_sdf::clay::{composite_clay_finish, DEFAULT_METALLIC_U8, DEFAULT_ROUGHNESS_U8};
+        let base = base();
+        let (w, run) = ClayWorker::channel();
+        let thread = std::thread::spawn(run);
+        w.send(ClayCmd::SyncBase(base.clone()));
+        let mut log = Strokes::default();
+        let mut chunks: HashMap<Coord, ChunkUpdate> = HashMap::new();
+        let mut live = None;
+        let mut stream = |draft: u64, op: ClayBrushOp, radius: f64, finish: Option<[u8; 2]>, points: &[[f64; 3]]| {
+            let mut last = points[0];
+            for (k, &p) in points.iter().enumerate() {
+                let dab = ClayDab { op, a: last, b: p, radius, strength: 1., plane: None, color: None, finish };
+                let d = send(&w, draft, dab, k + 1 == points.len());
+                last = p;
+                for c in d.updated_chunks {
+                    chunks.insert(c.coord, c);
+                }
+                live = Some(d.live);
+            }
+        };
+        // A grab pulls the box's top up past one brush radius, dab by dab.
+        let grab: Vec<[f64; 3]> = (0..=10).map(|k| [0., 0., 10. + 0.25 * f64::from(k)]).collect();
+        log.begin(StrokeOp::Grab, 2., 1.);
+        log.extend(&grab);
+        stream(1, ClayBrushOp::Grab, 2., None, &grab);
+        // A glossy metal layer traced back and forth three times over one arc of the flat top.
+        let finish = [30, 220];
+        let ks = (0..=12).chain((0..12).rev()).chain(1..=12);
+        let follow: Vec<[f64; 3]> = ks.map(|k| [-3. + 0.5 * f64::from(k), 6., 10.]).collect();
+        log.begin_styled(StrokeOp::SurfaceFollow, 1.5, 1., None, 0, None, Some(finish));
+        log.extend(&follow);
+        stream(2, ClayBrushOp::SurfaceFollow, 1.5, Some(finish), &follow);
+        drop(stream);
+        drop(w);
+        thread.join().unwrap();
+        let live = live.unwrap();
+        let cold = (*base.shape).clone().clay_sculpted(Arc::new(log), base.pitch);
+        assert_eq!(live.sdf.key, cold.key(), "the worker's grab and surface follow differ from the cold replay");
+        let SdfNode::Clay { island, .. } = live.sdf.shape.sculpt_root() else { panic!("missing clay field") };
+        let SdfNode::Clay { island: cold_island, .. } = cold.sculpt_root() else { panic!("missing cold clay field") };
+        assert_eq!((island.finishes.signature(), island.bricks.signature()), (cold_island.finishes.signature(), cold_island.bricks.signature()));
+        // Every packed vertex carries the finish the island bakes there, in slots 3 and 7.
+        let (mut glossy, mut plain) = (0, 0);
+        for c in chunks.values() {
+            for v in c.vertices.chunks_exact(12) {
+                let uv = composite_clay_finish(island.sample_finish([v[0], v[1], v[2]].map(f64::from)), [DEFAULT_ROUGHNESS_U8, DEFAULT_METALLIC_U8]);
+                assert_eq!([v[3], v[7]].map(f32::to_bits), shown_finish(uv).map(f32::to_bits));
+                let on_layer = (v[0].abs() < 2.5) && ((v[1] - 6.).abs() < 0.25) && v[2] > 10.35;
+                if on_layer {
+                    assert!(v[3] < 0.35 && v[7] > 0.6, "the layer's crown is glossy metal: {} {}", v[3], v[7]);
+                    glossy += 1;
+                } else if (v[0].abs() > 6. || v[1] < 3.) && v[2] > 9.9 && v[2] < 10.1 {
+                    assert_eq!([v[3], v[7]], shown_finish([u16::from(DEFAULT_ROUGHNESS_U8) * 257, u16::from(DEFAULT_METALLIC_U8) * 257]));
+                    plain += 1;
+                }
+            }
+        }
+        assert!(glossy > 10 && plain > 10, "{glossy} glossy and {plain} plain vertices");
+    }
+
+    #[test]
     fn clay_brick_cache_preserves_committed_surface_in_a_partially_edited_chunk() {
         let mut b = base();
         let mut log = Strokes::default();
@@ -1754,7 +1873,7 @@ mod tests {
             radius: 0.7,
             strength: 1.,
             plane: None,
-            color: None,
+            color: None, finish: None,
         };
         for finish in [false, true] {
             let mut dirty = BTreeSet::new();
@@ -1824,7 +1943,7 @@ mod tests {
         let geometry = |c: &ChunkUpdate| c.vertices.chunks_exact(12).map(|v| [v[0], v[1], v[2], v[4], v[5], v[6]].map(f32::to_bits)).collect::<Vec<_>>();
         let own = albedo.map(f32::to_bits);
         // Red clay on the committed blob: remeshed, its new surface baked red, the rest the part's own.
-        let add = ClayDab { op: ClayBrushOp::ClayAdd, a: [2., 2., 10.4], b: [2., 2., 10.4], radius: 0.6, strength: 1., plane: None, color: Some([255, 0, 0, 255]) };
+        let add = ClayDab { op: ClayBrushOp::ClayAdd, a: [2., 2., 10.4], b: [2., 2., 10.4], radius: 0.6, strength: 1., plane: None, color: Some([255, 0, 0, 255]), finish: None };
         let (sdf, added, added_key) = publish(&mut work, 1, add);
         let extracted = work.extractions;
         assert!(sdf > 0 && extracted > 0);
@@ -1834,7 +1953,7 @@ mod tests {
         // A green spray from above: no brick's field moves, no surface is extracted, and the
         // one chunk is packed again with the same vertices in new colours.
         let top = [2., 2., 11.];
-        let spray = ClayDab { op: ClayBrushOp::Spraypaint, a: top, b: top, radius: 2., strength: 1., plane: Some((top, [0., 0., 1.])), color: Some([0, 255, 0, 255]) };
+        let spray = ClayDab { op: ClayBrushOp::Spraypaint, a: top, b: top, radius: 2., strength: 1., plane: Some((top, [0., 0., 1.])), color: Some([0, 255, 0, 255]), finish: None };
         let hash = work.island.content_hash;
         let (sdf, sprayed, sprayed_key) = publish(&mut work, 2, spray);
         assert_eq!((sdf, work.extractions, work.island.content_hash), (0, extracted, hash));
@@ -1881,7 +2000,7 @@ mod tests {
             radius: 0.8,
             strength: 1.,
             plane: None,
-            color: None,
+            color: None, finish: None,
         };
         let added = send(&w, 1, press, true);
         let mut cache = HashMap::from([([1, 0, 0], 9)]);
@@ -2032,7 +2151,7 @@ mod tests {
         assert!((0..3).all(|k| (back[k] - [0., 0., 10.][k]).abs() < 1e-12));
         // A dab in the part's frame lands on the moved island, in its canonical bricks.
         let at = apply_rigid(&moved.from_canonical, [6., -5., 10.]);
-        let dab = ClayDab { op: ClayBrushOp::ClayAdd, a: at, b: at, radius: 1., strength: 1., plane: None, color: None };
+        let dab = ClayDab { op: ClayBrushOp::ClayAdd, a: at, b: at, radius: 1., strength: 1., plane: None, color: None, finish: None };
         let (mut touched, mut recolored) = (BTreeSet::new(), BTreeSet::new());
         work.apply(1, &[dab], true, &mut touched, &mut recolored);
         let root = underlying(&next_base.shape);
@@ -2111,7 +2230,7 @@ mod tests {
         // is cancelled at its first poll and nothing of it is published.
         let (second, third) = (tier2_base(2), tier2_base(3));
         w.send_all([ClayCmd::SyncBase(second.clone()), job(2, second.key), ClayCmd::SyncBase(third.clone())]);
-        let dab = ClayDab { op: ClayBrushOp::ClayAdd, a: [8., 8., 10.4], b: [8., 8., 10.4], radius: 0.8, strength: 1., plane: None, color: None };
+        let dab = ClayDab { op: ClayBrushOp::ClayAdd, a: [8., 8., 10.4], b: [8., 8., 10.4], radius: 0.8, strength: 1., plane: None, color: None, finish: None };
         w.send(ClayCmd::ApplyDabs { object: "box".into(), epoch: 3, draft: 1, dabs: vec![dab], finish: true });
         let next = w.output.recv().unwrap();
         assert_eq!((next.epoch, next.revision, next.base_key), (3, 1, third.key), "the first delta after is the new epoch's own");

@@ -1,13 +1,17 @@
 //! Clay brick materialization on Metal (`clay_gpu`): `ClayMaterialize` + `ClayPack` against
 //! their f32 CPU twin, bit for bit, and against the f64 `ClayIsland::materialize_region` within
 //! one quantized unit; the same bytes whatever the job split; and the runner that owns these
-//! items in the job runtime.
+//! items in the job runtime. Then the bulk replay: every brush's dabs and each gesture's
+//! redistance against their twin, bit for bit, and against `ClayIsland::from_strokes` in f64
+//! within two units.
 #[path = "support/gpu_rig.rs"]
 mod gpu_rig;
-use fab_sdf_engine::clay_gpu::{self, decode_materialized, materialize_steps, materialize_twin, ClayGpuKernels, ClayGpuRunner, ClayMaterializeDone, ClayMaterializeRequest, ClayPreparedBase};
+use fab_sdf_engine::clay_gpu::{self, decode_materialized, decode_replay, materialize_raw_twin, materialize_steps, materialize_twin, replay_steps, replay_twin_words, ClayGpuKernels, ClayGpuReplayResult, ClayGpuRunner, ClayMaterializeDone,
+    ClayMaterializeRequest, ClayPreparedBase, ClayReplayKernels, ClayReplayPlan, ClayReplayRequest};
 use fab_sdf_engine::gpu_jobs::{self, BufRef, Finished, ItemStats, JobClass, JobError, Jobs, Output, Pool};
 use fab_sdf_engine::makepad_csg_sdf::clay::{region_brick_coords, AbsentBrick, ClayBrickEntry, ClayIsland, DEFAULT_PITCH_MM, IDENTITY_RIGID};
 use fab_sdf_engine::makepad_csg_sdf::mesh_field::{MeshData, MeshField};
+use fab_sdf_engine::makepad_csg_sdf::strokes::{StrokeOp, Strokes, Swatch};
 use fab_sdf_engine::makepad_csg_sdf::{distance, SdfNode, SdfOp};
 use fab_sdf_engine::makepad_draw::*;
 use fab_sdf_engine::{mesh, plane::slot_costs};
@@ -269,5 +273,187 @@ fn clay_gpu_runner_completes_supersedes_and_recovers_on_reset() {
         assert_eq!(done.len(), 1, "the request after the reset is answered");
         expect("the request after the reset", &done[0], 6, second);
         assert!(!runner.has_work());
+    });
+}
+
+// ---- bulk replay (slice 5A-2) ---------------------------------------------------------------
+
+/// All ten brushes in 13 gestures of 32 dabs over a rounded box: an add with a colour and a
+/// finish, carves, the surface brushes, both flattens (a given plane and a derived one), a
+/// grab in its steps, a surface follow that doubles back, and sprays (one on bricks no dab
+/// makes).
+fn all_brushes() -> (SdfNode, Strokes) {
+    let node = SdfNode::Box { size: [8., 8., 5.], radius: 0.3 };
+    let mut log = Strokes::new();
+    let red = log.slot_for(Swatch { rgb: [0.8, 0.1, 0.1], filament: None });
+    let blue = log.slot_for(Swatch { rgb: [0.1, 0.2, 0.9], filament: None });
+    let mut stroke = |op: StrokeOp, r: f64, s: f64, plane: Option<([f32; 3], [f32; 3])>, color: Option<u8>, finish: Option<[u8; 2]>, points: &[[f64; 3]]| {
+        log.begin_styled(op, r, s, plane, 0, color, finish);
+        log.extend(points);
+    };
+    stroke(StrokeOp::ClayAdd, 0.9, 0.8, None, Some(red), Some([30, 220]), &[[-2., -2., 2.5], [-1., -2., 2.6], [0., -2., 2.5]]);
+    stroke(StrokeOp::ClayCarve, 0.7, 0.6, None, None, None, &[[2., -2., 2.5], [2.6, -1.4, 2.5]]);
+    stroke(StrokeOp::ClayCarve, 0.5, 0.7, None, None, None, &[[-1.5, -2., 3.0]]);
+    stroke(StrokeOp::Raise, 0.8, 0.7, None, Some(blue), None, &[[-2., 0., 2.5], [-1.6, 0.1, 2.5], [-1.2, 0., 2.5], [-0.8, 0.1, 2.5], [-0.4, 0., 2.5], [0., 0., 2.5]]);
+    stroke(StrokeOp::Lower, 0.8, 0.5, None, None, None, &[[1., 0., 2.5], [1.5, 0.2, 2.5], [2., 0.3, 2.5], [2.4, 0.2, 2.5]]);
+    stroke(StrokeOp::Crease, 0.6, 0.9, None, None, Some([200, 10]), &[[-2., 1.5, 2.5], [-1.4, 1.6, 2.5], [-0.8, 1.5, 2.5], [0., 1.5, 2.5]]);
+    stroke(StrokeOp::Smooth, 1.0, 1.0, None, None, None, &[[-2., -2., 2.9], [-1., -2., 3.0], [0., -2., 2.8], [0.5, -1.5, 2.6]]);
+    stroke(StrokeOp::Flatten, 0.9, 0.8, Some(([1.5, 1.5, 2.6], [0., 0.1, 1.])), None, None, &[[1.5, 1.5, 2.5], [2., 1.8, 2.5], [2.5, 1.6, 2.5]]);
+    stroke(StrokeOp::Flatten, 0.8, 0.9, None, None, None, &[[-1., 0., 2.6], [-0.6, 0.3, 2.6], [-0.2, 0.1, 2.6]]);
+    stroke(StrokeOp::Grab, 1.0, 1.0, None, None, None, &[[2., -2., 2.5], [2., -2., 3.3], [2.4, -2., 3.6]]);
+    stroke(StrokeOp::SurfaceFollow, 0.8, 0.8, None, Some(blue), Some([60, 180]), &[[-2., 3., 2.5], [-1., 3., 2.5], [0., 3., 2.5], [-1., 3., 2.5], [-2., 3., 2.5]]);
+    stroke(StrokeOp::Spraypaint { slot: red }, 0.7, 0.9, Some(([1., -3., 2.5], [0., 0., 1.])), None, Some([90, 40]), &[[1., -3., 2.5], [1.5, -3., 2.5], [2., -3., 2.5], [2.5, -3.2, 2.5]]);
+    stroke(StrokeOp::Spraypaint { slot: blue }, 0.6, 1.0, None, None, None, &[[0., 0., -2.5], [0.5, 0., -2.5]]);
+    (node, log)
+}
+
+/// 20 gestures of 25 dabs each, row by row over the top of a wide slab: the sculpting brushes
+/// in turn, every fifth gesture coloured. The first is gentle, on the untouched slab: its
+/// redistance converges early.
+fn five_hundred_dabs() -> (SdfNode, Strokes) {
+    let node = SdfNode::Box { size: [20., 20., 5.], radius: 0.2 };
+    let mut log = Strokes::new();
+    let green = log.slot_for(Swatch { rgb: [0.2, 0.7, 0.3], filament: None });
+    let ops = [StrokeOp::Raise, StrokeOp::ClayAdd, StrokeOp::Smooth, StrokeOp::Crease, StrokeOp::ClayCarve, StrokeOp::Lower, StrokeOp::Flatten, StrokeOp::SurfaceFollow];
+    for row in 0..20 {
+        let y = -1.9 + 0.2 * row as f64;
+        let points: Vec<[f64; 3]> = (0..26).map(|i| [-3.125 + 0.25 * i as f64, y + 0.05 * (i % 3) as f64, 2.5]).collect();
+        log.begin_styled(ops[row % ops.len()], 0.45, if row == 0 { 0.1 } else { 0.7 }, None, 0, (row % 5 == 0).then_some(green), None);
+        log.extend(&points);
+    }
+    (node, log)
+}
+
+fn f64_base(node: &SdfNode) -> impl Fn([f64; 3]) -> f64 + '_ {
+    move |p| distance(node, makepad_csg_math::Vec3d::new(p[0], p[1], p[2]))
+}
+
+/// The first word a replay's readback and its twin's differ in, by where it is.
+fn assert_replay_bit_exact(what: &str, plan: &ClayReplayPlan, gpu: &[u8], twin: &[u32]) {
+    assert_eq!(gpu.len(), twin.len() * 4, "{what}: the readback's length");
+    let n = plan.coords.len();
+    let word = |i: usize| u32::from_le_bytes(gpu[i * 4..i * 4 + 4].try_into().unwrap());
+    let Some(at) = (0..twin.len()).find(|&i| word(i) != twin[i]) else { return };
+    let packed = n * clay_gpu::PACKED_BRICK_WORDS;
+    let (region, brick, inner) = if at < 2 * packed {
+        (if at < packed { "base" } else { "field" }, at % packed / clay_gpu::PACKED_BRICK_WORDS, at % clay_gpu::PACKED_BRICK_WORDS)
+    } else {
+        let t = at - 2 * packed;
+        (if t < n * 512 { "colour" } else { "finish" }, t % (n * 512) / 512, t % 512)
+    };
+    let off = (0..twin.len()).filter(|&i| word(i) != twin[i]).count();
+    panic!("{what}: {off} words differ, the first in the {region} of brick {:?} (born by dab {}), word {inner}: {:#x} on the GPU, {:#x} in the twin",
+        plan.coords[brick], plan.born_dab[brick] as i32, word(at), twin[at]);
+}
+
+/// The replay's bricks against the f64 island: the same bricks made, each voxel within
+/// `units`. Returns (bricks made, voxels apart, the furthest apart).
+fn against_island(what: &str, result: &ClayGpuReplayResult, cold: &ClayIsland, units: i32) -> (usize, usize, i32) {
+    let (mut made, mut off, mut worst) = (0, 0, 0);
+    for (b, entry) in result.coords.iter().zip(&result.sdf_entries) {
+        let exact = cold.bricks.get(*b);
+        assert_eq!(entry.is_some(), exact.is_some(), "{what}: brick {b:?} is made by both or by neither");
+        let (Some(entry), Some(exact)) = (entry, exact) else { continue };
+        made += 1;
+        assert_eq!(kind(entry) == "data", kind(exact) == "data", "{what}: brick {b:?} holds data in both or in neither");
+        for i in 0..512 {
+            let (q, e) = (entry.voxel(i).unwrap() as i32, exact.voxel(i).unwrap() as i32);
+            assert!((q - e).abs() <= units, "{what}: brick {b:?} voxel {i}: {q} on the GPU, {e} in f64");
+            off += (q != e) as usize;
+            worst = worst.max((q - e).abs());
+        }
+    }
+    assert_eq!(made, cold.bricks.len(), "{what}: every brick of the island");
+    (made, off, worst)
+}
+
+#[test]
+fn clay_gpu_replay_all_brushes_including_grab_and_surface_follow_matches_twin_bit_for_bit() {
+    gpu_rig::with_gpu(|cx| {
+        register(cx);
+        let (node, log) = all_brushes();
+        let plan = ClayReplayPlan::from_strokes(PITCH, &log, &f64_base(&node));
+        assert_eq!(plan.batches.len(), 32, "32 dabs");
+        let ops: std::collections::HashSet<_> = plan.batches.iter().map(|b| std::mem::discriminant(&b.op)).collect();
+        assert_eq!(ops.len(), 10, "all ten brushes");
+        assert!(plan.dabs() > 32 && plan.batches.iter().any(|b| b.needs_surface_follow_snapshot) && plan.styled, "a grab in its steps, a surface follow, texels");
+        let base = ClayPreparedBase::compile(&node).expect("the base lowers");
+        let kernels = ClayGpuKernels::new(cx, &base).unwrap_or_else(|e| panic!("clay kernels: {e}"));
+        let replay = ClayReplayKernels::new(cx).unwrap_or_else(|e| panic!("clay replay kernels: {e}"));
+        let rows = f32_rows(IDENTITY_RIGID);
+
+        let mut pool = Pool::new(0);
+        let program = pool.buffer("program", base.program.texels.len() as u64 * 16);
+        pool.upload(program, 0, gpu_rig::bytes(&base.program.texels.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>()));
+        let (mut steps, out) = replay_steps(&kernels, &replay, &mut pool, program, &slot_costs(&base.slots), &[], &plan, rows).unwrap_or_else(|e| panic!("clay replay steps: {e}"));
+        steps.push(Output::fixed(out.packed, out.readback_bytes));
+        let started = Instant::now();
+        let (bytes, stats) = match gpu_rig::run_steps(cx, pool, steps, JobClass::Visible) {
+            Finished::Done { output, stats, .. } => (output.expect("the replay's output").to_vec(), stats),
+            Finished::Failed { error, .. } => panic!("clay replay failed: {error}"),
+        };
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        // 0 LSB against the twin: the base, the field, the colour and the finish, and the
+        // same redistance passes a gesture
+        let raw = materialize_raw_twin(&base.program, &base.slots, &plan.coords, PITCH, rows);
+        let (twin, twin_passes) = replay_twin_words(&plan, &raw);
+        assert_replay_bit_exact("all brushes", &plan, &bytes, &twin);
+        assert_eq!(*out.passes.borrow(), twin_passes, "the redistance passes each gesture took");
+        // at most two units against f64
+        let result = decode_replay(&plan.coords, plan.styled, &bytes).unwrap();
+        let cold = ClayIsland::from_strokes(PITCH, &log, &f64_base(&node));
+        let (made, off, worst) = against_island("all brushes", &result, &cold, 2);
+        let painted = result.color_entries.iter().filter(|e| e.is_some()).count();
+        assert!(painted > 0 && result.sdf_entries.iter().zip(&result.color_entries).any(|(s, c)| s.is_none() && c.is_some()), "painted bricks, some no dab made");
+        assert!(stats.max_job_ms <= gpu_jobs::DISPATCH_LIMIT_MS, "a job of {} ms ({})", stats.max_job_ms, stats.max_job);
+        println!("CLAY GPU replay, all brushes: {} dabs ({} records) over {} bricks ({made} made, {painted} painted), 0 LSB vs the twin, {off} of {} voxels apart from f64 by at most {worst}; passes {twin_passes:?}; gpu {:.3} ms in {} jobs / {} submissions, max job {:.3} ms ({}), wall {wall_ms:.1} ms",
+            plan.batches.len(), plan.dabs(), plan.coords.len(), made * 512, stats.gpu_ms, stats.jobs, stats.submissions, stats.max_job_ms, stats.max_job);
+    });
+}
+
+#[test]
+fn clay_gpu_bulk_pitch_switch_500_dabs_performance_gate() {
+    gpu_rig::with_gpu(|cx| {
+        register(cx);
+        // a pitch switch: the whole log again at 0.20 mm, materialized and replayed in one item
+        let pitch = 0.20;
+        let (node, log) = five_hundred_dabs();
+        let plan = ClayReplayPlan::from_strokes(pitch, &log, &f64_base(&node));
+        assert_eq!(plan.dabs(), 500, "500 dabs");
+        let made = plan.born_dab.iter().filter(|b| **b != u32::MAX).count();
+        assert!((200..=320).contains(&made), "about 256 bricks made: {made} of {}", plan.coords.len());
+        let rows = f32_rows(IDENTITY_RIGID);
+        let mut runner = ClayGpuRunner::new();
+        let started = Instant::now();
+        runner.enqueue_replay(cx, &node, ClayReplayRequest { object: "part".into(), base_key: [9; 32], epoch: 4, from_canonical: rows, plan: plan.clone(), class: JobClass::Interactive }).unwrap();
+        while runner.has_work() { assert!(drive(cx, &mut runner).is_empty(), "a replay is no materialize answer"); }
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mut done = runner.take_replays();
+        assert_eq!(done.len(), 1, "one replay, one answer");
+        let done = done.pop().unwrap();
+        assert_eq!((done.object.as_str(), done.base_key, done.epoch, done.pitch, done.dabs), ("part", [9; 32], 4, pitch, 500), "the request it answers");
+        let result = done.result.unwrap_or_else(|e| panic!("clay replay: {e}"));
+        let stats = result.stats.clone();
+        // every dispatch inside the limit
+        assert!(stats.max_job_ms <= gpu_jobs::DISPATCH_LIMIT_MS, "a job of {} ms ({})", stats.max_job_ms, stats.max_job);
+
+        // the same as the twin, and as the f64 cold replay within two units
+        let base = ClayPreparedBase::compile(&node).unwrap();
+        let twin_started = Instant::now();
+        let raw = materialize_raw_twin(&base.program, &base.slots, &plan.coords, pitch, rows);
+        let (twin_words, twin_passes) = replay_twin_words(&plan, &raw);
+        let twin_ms = twin_started.elapsed().as_secs_f64() * 1000.0;
+        let twin = decode_replay(&plan.coords, plan.styled, &gpu_rig::bytes(&twin_words)).unwrap();
+        assert!(result.sdf_entries == twin.sdf_entries && result.base_entries == twin.base_entries && result.color_entries == twin.color_entries && result.finish_entries == twin.finish_entries, "0 LSB against the twin");
+        assert_eq!(done.passes, twin_passes, "the redistance passes each gesture took");
+        assert!(twin_passes.len() == 20 && twin_passes.iter().all(|p| (3..=12).contains(p)), "20 gestures of 3 to 12 passes: {twin_passes:?}");
+        assert!(twin_passes[0] < 12 && twin_passes.contains(&12), "a host step ends the gentle gesture's redistance early, and runs others to the end: {twin_passes:?}");
+        let cold_started = Instant::now();
+        let cold = ClayIsland::from_strokes(pitch, &log, &f64_base(&node));
+        let cold_ms = cold_started.elapsed().as_secs_f64() * 1000.0;
+        let (made, off, worst) = against_island("500 dabs", &result, &cold, 2);
+        println!("CLAY GPU pitch switch: 500 dabs at {pitch} mm over {} bricks ({made} made): gpu {:.1} ms in {} jobs / {} submissions (max job {:.3} ms, {}), wall {wall_ms:.1} ms; CPU cold replay (f64 from_strokes) {cold_ms:.1} ms, f32 twin {twin_ms:.1} ms; 0 LSB vs the twin, {off} of {} voxels apart from f64 by at most {worst}; passes {twin_passes:?}",
+            plan.coords.len(), stats.gpu_ms, stats.jobs, stats.submissions, stats.max_job_ms, stats.max_job, made * 512);
     });
 }

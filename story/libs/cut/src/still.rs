@@ -26,7 +26,7 @@ impl CutDoc {
             CutNodeKind::Title { font_size, .. } => !font_size.is_keyed(),
             CutNodeKind::Reframe { crop, focus, .. } => focus.is_none() && crop.as_ref().is_none_or(|crop| !crop.is_keyed()),
             CutNodeKind::Stack { .. } | CutNodeKind::AppView { .. } | CutNodeKind::Code(_) | CutNodeKind::Output { .. }
-            | CutNodeKind::AudioClip { .. } | CutNodeKind::VoiceOver { .. } => true,
+            | CutNodeKind::AudioClip { .. } | CutNodeKind::VoiceOver { .. } | CutNodeKind::Foley { .. } => true,
             CutNodeKind::Clip { .. } | CutNodeKind::Fx { .. } | CutNodeKind::Transition { .. } | CutNodeKind::Subtitles { .. } | CutNodeKind::Camera(_) => false,
         });
         nodes && self.graphics.iter().all(|graphic| whole(&graphic.span) && !graphic.opacity.is_keyed() && graphic.bind.is_none())

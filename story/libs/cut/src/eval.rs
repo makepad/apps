@@ -63,12 +63,19 @@ pub enum DrawKind {
         src_rect: Option<Rect>,
         dst_rect: Option<Rect>,
         opacity: f64,
+        /// Source seconds per edit second at this instant: 1 for a plain
+        /// clip, a speed ramp's own speed, 0 for a still. A renderer blends
+        /// neighbouring source frames where it is not 1 (slow motion between
+        /// frames, a speed-up's shutter).
+        speed: f64,
     },
     /// A `Title`, or the caption a `Subtitles` shows (then `karaoke` says
     /// which words are spoken); `position` is its anchor in texture pixels.
     Text { text: String, position: [f64; 2], font_size: f64, style: String, local_time: f64, karaoke: Option<Karaoke> },
     /// `params` are p1..p4; below 0 leaves the effect document's value.
-    Effect { effect: EffectRef, input: Option<Slot>, local_time: f64, beat: f64, params: [f64; 4] },
+    /// `named`: a render-kit effect's parameters by name at this time, in
+    /// their own units (the Fx node's `params: {…}`), over p1..p4.
+    Effect { effect: EffectRef, input: Option<Slot>, local_time: f64, beat: f64, params: [f64; 4], named: Vec<(String, f64)> },
     /// `params[3]` is `mix`, as the live renderer maps it. `effect` is a
     /// preset name (empty: a dissolve) unless `effect_asset` names a library
     /// VjEffect revision, which then wins.
@@ -211,6 +218,10 @@ pub struct AudioSegment {
     pub source_ticks: Option<i64>,
     /// Source seconds per edit second.
     pub speed: f64,
+    /// Part of a speed ramp: `speed` is the ramp's mean over this piece of
+    /// it (a mixer picks its resampling kernel from a coarse grid of rates
+    /// rather than one kernel per piece).
+    pub ramped: bool,
     /// Gain and pan at `t0` and `t1`; keyed ones (keys, fades, ducking)
     /// are exact per sample through `CutEval::gain` and `CutEval::pan`.
     pub gain: (f64, f64),
@@ -385,7 +396,7 @@ impl<'a> CutEval<'a> {
         };
         let mut ducks = HashMap::new();
         for node in &doc.nodes {
-            let (CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. }) = &node.kind else { continue };
+            let (CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. } | CutNodeKind::Foley { shape, .. }) = &node.kind else { continue };
             let Some(duck) = &shape.duck else { continue };
             let intervals = duck.under.iter().filter_map(|under| self.node(under)).flat_map(speech).collect();
             ducks.insert(node.id.clone(), merge_intervals(intervals));
@@ -443,12 +454,12 @@ impl<'a> CutEval<'a> {
     fn run_time_to_edit(&self, run: &RunRef, at: f64) -> Option<f64> {
         let mut first = None;
         for node in &self.doc.nodes {
-            let CutNodeKind::Clip { src: MediaRef::Run(clip_run), speed, .. } = &node.kind else { continue };
+            let CutNodeKind::Clip { src: MediaRef::Run(clip_run), .. } = &node.kind else { continue };
             if clip_run != run {
                 continue;
             }
             let Some(source_in) = self.source_in(node) else { continue };
-            let t = node.span.map_or(0.0, |span| span.start) + (at - source_in) / speed;
+            let t = node.span.map_or(0.0, |span| span.start) + self.clip_local(node, at - source_in);
             if node.span.map_or(true, |span| span.contains(t)) {
                 return Some(t);
             }
@@ -537,7 +548,7 @@ impl<'a> CutEval<'a> {
     /// Fades and ducking at `t`, the part of the gain that is not
     /// the authored `gain`.
     pub fn shape_gain(&self, node: &CutNode, t: f64) -> f64 {
-        let (CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. }) = &node.kind else { return 1.0 };
+        let (CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. } | CutNodeKind::Foley { shape, .. }) = &node.kind else { return 1.0 };
         let mut gain = 1.0;
         if shape.fade_in > 0.0 || shape.fade_out > 0.0 {
             let bounds = match &node.kind {
@@ -568,7 +579,7 @@ impl<'a> CutEval<'a> {
     /// ducked there or has no `duck`): the part of [`Self::shape_gain`] the
     /// voices it ducks under take.
     pub fn duck_db(&self, node: &CutNode, t: f64) -> f64 {
-        let (CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. }) = &node.kind else { return 0.0 };
+        let (CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. } | CutNodeKind::Foley { shape, .. }) = &node.kind else { return 0.0 };
         match (&shape.duck, self.ducks.get(&node.id)) {
             (Some(duck), Some(speech)) => duck.depth_db * duck_amount(t, speech, duck.attack, duck.release).clamp(0.0, 1.0),
             _ => 0.0,
@@ -588,13 +599,9 @@ impl<'a> CutEval<'a> {
                 .collect(),
             CutNodeKind::AudioClip { .. } | CutNodeKind::Clip { .. } => {
                 let (Some(lines), Some(source_in)) = (transcript.as_ref().and_then(|t| self.transcripts.get(t)), self.source_in(source)) else { return Vec::new() };
-                let speed = match &source.kind {
-                    CutNodeKind::Clip { speed, .. } => *speed,
-                    _ => 1.0,
-                };
                 let start = source.span.map_or(0.0, |span| span.start);
                 let (from, to) = self.bounds(source);
-                let map = |at: f64| start + (at - source_in) / speed;
+                let map = |at: f64| start + self.clip_local(source, at - source_in);
                 // Words that overlap the source's span, clamped into it: a
                 // word cut by the span shows for its audible part.
                 lines.iter().filter_map(|line| {
@@ -774,14 +781,75 @@ impl<'a> CutEval<'a> {
         }
     }
 
-    /// `in + (t - start) * speed`.
+    /// `in + (t - start) * speed`; with a speed ramp, `in + ∫ speed(τ) dτ`
+    /// over `[0, t - start]` ([`speed_offset`]).
     pub fn source_time(&self, node: &CutNode, t: f64) -> Option<f64> {
-        let speed = match &node.kind {
+        if !matches!(node.kind, CutNodeKind::Clip { .. } | CutNodeKind::AudioClip { .. }) {
+            return None;
+        }
+        Some(self.source_in(node)? + self.clip_offset(node, node.local(t)))
+    }
+
+    /// A clip's source seconds since its `in` at `local` seconds into its
+    /// span: `local * speed`, or the integral of its speed ramp. An
+    /// AudioClip plays at speed 1.
+    pub fn clip_offset(&self, node: &CutNode, local: f64) -> f64 {
+        match &node.kind {
+            CutNodeKind::Clip { speed, speed_curve, .. } => speed_offset(*speed, speed_curve.as_ref(), local),
+            _ => local,
+        }
+    }
+
+    /// The inverse of [`Self::clip_offset`]: the seconds into the span at
+    /// which the clip reaches `offset` source seconds past its `in`.
+    pub fn clip_local(&self, node: &CutNode, offset: f64) -> f64 {
+        match &node.kind {
+            CutNodeKind::Clip { speed, speed_curve, .. } => speed_local(*speed, speed_curve.as_ref(), offset),
+            _ => offset,
+        }
+    }
+
+    /// A clip's speed at `t`: source seconds per edit second.
+    pub fn clip_speed(&self, node: &CutNode, t: f64) -> f64 {
+        match &node.kind {
+            CutNodeKind::Clip { speed_curve: Some(curve), .. } => curve.at1(node.local(t)),
             CutNodeKind::Clip { speed, .. } => *speed,
-            CutNodeKind::AudioClip { .. } => 1.0,
-            _ => return None,
-        };
-        Some(self.source_in(node)? + node.local(t) * speed)
+            _ => 1.0,
+        }
+    }
+
+    /// A clip's playback over `[start, end)` of edit time as pieces
+    /// `(t0, t1, source offset at t0, speed)`, each mapping linearly: the
+    /// whole interval for a constant speed, and for a ramp the pieces of a
+    /// fixed grid of edit time ([`RAMP_STEP`]) each at its mean speed, so
+    /// the source position is exact at every piece's ends and a window of
+    /// the mix cuts the same pieces wherever it starts.
+    fn clip_pieces(&self, node: &CutNode, start: f64, end: f64) -> (Vec<(f64, f64, f64, f64)>, bool) {
+        let clip_start = node.span.map_or(0.0, |span| span.start);
+        match &node.kind {
+            CutNodeKind::Clip { speed_curve: Some(Animated::Keys(_)), .. } => {
+                // Grid cells by integer index: the same edges whatever the
+                // window.
+                let mut pieces = Vec::new();
+                let mut k = (start / RAMP_STEP).floor() as i64;
+                loop {
+                    let (a, b) = ((k as f64 * RAMP_STEP).max(start), ((k + 1) as f64 * RAMP_STEP).min(end));
+                    if a >= end {
+                        break;
+                    }
+                    if b > a {
+                        let (oa, ob) = (self.clip_offset(node, a - clip_start), self.clip_offset(node, b - clip_start));
+                        pieces.push((a, b, oa, (ob - oa) / (b - a)));
+                    }
+                    k += 1;
+                }
+                (pieces, true)
+            }
+            _ => {
+                let speed = self.clip_speed(node, start);
+                (vec![(start, end, self.clip_offset(node, start - clip_start), speed)], false)
+            }
+        }
     }
 
     /// `source_time` in 10 MHz ticks, rounded: at a frame time `n / fps`
@@ -828,7 +896,7 @@ impl<'a> CutEval<'a> {
         let gain = match &node.kind {
             CutNodeKind::AudioClip { src: MediaRef::MissingOptional(_), .. }
             | CutNodeKind::Clip { src: MediaRef::MissingOptional(_), .. } => return 0.0,
-            CutNodeKind::AudioClip { gain, .. } | CutNodeKind::VoiceOver { gain, .. } | CutNodeKind::Clip { audio: true, gain, .. } => gain.at1(node.local(t)).max(0.0),
+            CutNodeKind::AudioClip { gain, .. } | CutNodeKind::VoiceOver { gain, .. } | CutNodeKind::Foley { gain, .. } | CutNodeKind::Clip { audio: true, gain, .. } => gain.at1(node.local(t)).max(0.0),
             _ => return 0.0,
         };
         gain * self.shape_gain(node, t)
@@ -836,7 +904,7 @@ impl<'a> CutEval<'a> {
 
     pub fn pan(&self, node: &CutNode, t: f64) -> f64 {
         match &node.kind {
-            CutNodeKind::AudioClip { pan, .. } | CutNodeKind::VoiceOver { pan, .. } | CutNodeKind::Clip { pan, .. } => pan.at1(node.local(t)).clamp(-1.0, 1.0),
+            CutNodeKind::AudioClip { pan, .. } | CutNodeKind::VoiceOver { pan, .. } | CutNodeKind::Foley { pan, .. } | CutNodeKind::Clip { pan, .. } => pan.at1(node.local(t)).clamp(-1.0, 1.0),
             _ => 0.0,
         }
     }
@@ -899,46 +967,58 @@ impl<'a> CutEval<'a> {
         for (entry, node) in sources.into_iter().enumerate() {
             // A compound clip mixes its cut's sound, mapped to this cut's
             // time; its own gain, fades and duck multiply in (segment_gain).
-            if let (Some(edit), CutNodeKind::Clip { speed, audio: true, gain, pan, shape, .. }) = (node.kind.nested_edit(), &node.kind) {
+            if let (Some(edit), CutNodeKind::Clip { audio: true, gain, pan, shape, .. }) = (node.kind.nested_edit(), &node.kind) {
                 let (Some(child), Some(source_in)) = (self.nested.get(edit), self.source_in(node)) else { continue };
                 let (start, end) = node.span.map_or((t0, t1), |span| (t0.max(span.start), t1.min(span.end())));
                 if start >= end {
                     continue;
                 }
-                let clip_start = node.span.map_or(0.0, |span| span.start);
-                let back = |tc: f64| clip_start + (tc - source_in) / speed;
                 let own_keyed = gain.is_keyed() || pan.is_keyed() || shape.fade_in > 0.0 || shape.fade_out > 0.0 || shape.duck.is_some();
-                let (c0, c1) = (source_in + (start - clip_start) * speed, source_in + (end - clip_start) * speed);
-                for inner in child.audio_plan(c0, c1).segments {
-                    let (p0, p1) = (back(inner.t0).max(start), back(inner.t1).min(end));
-                    if p0 >= p1 {
-                        continue;
+                // Each piece maps the nested cut's time linearly.
+                let (pieces, ramped) = self.clip_pieces(node, start, end);
+                let clip_start = node.span.map_or(0.0, |span| span.start);
+                for (a, b, offset, speed) in pieces {
+                    // A constant speed maps from the clip's start (as it
+                    // always has); a ramp's piece from its own start.
+                    let (base_t, base_c, c0, c1) = if ramped {
+                        let c0 = source_in + offset;
+                        (a, c0, c0, c0 + (b - a) * speed)
+                    } else {
+                        (clip_start, source_in, source_in + (a - clip_start) * speed, source_in + (b - clip_start) * speed)
+                    };
+                    let back = |tc: f64| base_t + (tc - base_c) / speed;
+                    for inner in child.audio_plan(c0, c1).segments {
+                        let (p0, p1) = (back(inner.t0).max(a), back(inner.t1).min(b));
+                        if p0 >= p1 {
+                            continue;
+                        }
+                        let path = format!("{}/{}", node.id, inner.node);
+                        let last = p1 - (p1 - p0) * 1e-9;
+                        segments.push(AudioSegment {
+                            gain: (self.path_gain(&path, p0), self.path_gain(&path, last)),
+                            pan: (self.path_pan(&path, p0).clamp(-1.0, 1.0), self.path_pan(&path, last).clamp(-1.0, 1.0)),
+                            node: path,
+                            entry,
+                            t0: p0,
+                            t1: p1,
+                            speed: inner.speed * speed,
+                            ramped: inner.ramped || ramped,
+                            keyed: inner.keyed || own_keyed,
+                            ..inner
+                        });
                     }
-                    let path = format!("{}/{}", node.id, inner.node);
-                    let last = p1 - (p1 - p0) * 1e-9;
-                    segments.push(AudioSegment {
-                        gain: (self.path_gain(&path, p0), self.path_gain(&path, last)),
-                        pan: (self.path_pan(&path, p0).clamp(-1.0, 1.0), self.path_pan(&path, last).clamp(-1.0, 1.0)),
-                        node: path,
-                        entry,
-                        t0: p0,
-                        t1: p1,
-                        speed: inner.speed * speed,
-                        keyed: inner.keyed || own_keyed,
-                        ..inner
-                    });
                 }
                 continue;
             }
-            let (media, speed, gain, pan, shape) = match &node.kind {
-                CutNodeKind::AudioClip { src, gain, pan, shape, .. } => (Some(src), 1.0, gain, pan, shape),
-                CutNodeKind::Clip { src, speed, audio: true, gain, pan, shape, .. } => (Some(src), *speed, gain, pan, shape),
-                CutNodeKind::VoiceOver { gain, pan, shape, .. } => (None, 1.0, gain, pan, shape),
+            let (media, gain, pan, shape) = match &node.kind {
+                CutNodeKind::AudioClip { src, gain, pan, shape, .. } => (Some(src), gain, pan, shape),
+                CutNodeKind::Clip { src, audio: true, gain, pan, shape, .. } => (Some(src), gain, pan, shape),
+                CutNodeKind::VoiceOver { gain, pan, shape, .. } => (None, gain, pan, shape),
                 _ => continue,
             };
             if matches!(media, Some(MediaRef::MissingOptional(_))) { continue; }
             let keyed = gain.is_keyed() || pan.is_keyed() || shape.fade_in > 0.0 || shape.fade_out > 0.0 || shape.duck.is_some();
-            let mut push = |media: MediaRef, start: f64, end: f64, source_t0: Option<f64>, line: Option<usize>| {
+            let mut push = |media: MediaRef, start: f64, end: f64, source_t0: Option<f64>, line: Option<usize>, speed: f64, ramped: bool| {
                 if start >= end {
                     return;
                 }
@@ -953,6 +1033,7 @@ impl<'a> CutEval<'a> {
                     source_t0,
                     source_ticks: source_t0.filter(|time| time.is_finite()).map(|time| (time * TICKS_PER_SECOND).round() as i64),
                     speed,
+                    ramped,
                     gain: (self.gain(node, start), self.gain(node, last)),
                     pan: (self.pan(node, start), self.pan(node, last)),
                     keyed,
@@ -962,14 +1043,21 @@ impl<'a> CutEval<'a> {
             match media {
                 Some(media) => {
                     let (start, end) = node.span.map_or((t0, t1), |span| (t0.max(span.start), t1.min(span.end())));
-                    push(media.clone(), start, end, self.source_time(node, start), None);
+                    if start >= end {
+                        continue;
+                    }
+                    let source_in = self.source_in(node);
+                    let (pieces, ramped) = self.clip_pieces(node, start, end);
+                    for (a, b, offset, speed) in pieces {
+                        push(media.clone(), a, b, source_in.map(|source_in| source_in + offset), None, speed, ramped);
+                    }
                 }
                 // Each line's take plays from its start.
                 None => {
                     for line in self.voice_lines(&node.id) {
                         let Some(take) = &line.take else { continue };
                         let (start, end) = (t0.max(line.start), t1.min(line.sound_end));
-                        push(MediaRef::Asset(take.clone()), start, end, Some(start - line.start), Some(line.index));
+                        push(MediaRef::Asset(take.clone()), start, end, Some(start - line.start), Some(line.index), 1.0, false);
                     }
                 }
             }
@@ -983,9 +1071,9 @@ impl<'a> CutEval<'a> {
     /// resolved through the marks, so a marker clip needs `set_marks` first.
     /// Keys before the Reframe's start keep only the last one.
     pub fn reframe_keys(&self, reframe: &str, keys: &[CropKey]) -> Result<Keys<4>, String> {
-        let (_, clip_start, source_in, speed, local_start) = self.reframe_clip(reframe)?;
+        let (clip, clip_start, source_in, local_start) = self.reframe_clip(reframe)?;
         let mapped = keys.iter().map(|key| KeyPoint {
-            t: clip_start + (key.t - source_in) / speed - local_start,
+            t: clip_start + self.clip_local(clip, key.t - source_in) - local_start,
             v: key.crop.to_array(),
             ease: key.ease,
             pinned: key.pinned,
@@ -998,12 +1086,12 @@ impl<'a> CutEval<'a> {
     /// authored `crop`: the source frames (at the clip's `fps`) they pin,
     /// for `reframe::solve`'s `pinned`.
     pub fn pinned_keys(&self, reframe: &str, fps: f64) -> Result<Vec<crate::reframe::PinnedKey>, String> {
-        let (_, clip_start, source_in, speed, local_start) = self.reframe_clip(reframe)?;
+        let (clip, clip_start, source_in, local_start) = self.reframe_clip(reframe)?;
         let Some(CutNodeKind::Reframe { crop: Some(Animated::Keys(keys)), .. }) = self.node(reframe).map(|node| &node.kind) else {
             return Ok(Vec::new());
         };
         keys.points.iter().enumerate().filter(|(_, point)| point.pinned).map(|(index, point)| {
-            let source = source_in + (point.t + local_start - clip_start) * speed;
+            let source = source_in + self.clip_offset(clip, point.t + local_start - clip_start);
             let frame = (source * fps).round();
             if !(frame >= 0.0 && frame.is_finite()) {
                 return Err(format!("crop key {index} lies before the clip's source"));
@@ -1012,15 +1100,17 @@ impl<'a> CutEval<'a> {
         }).collect()
     }
 
-    /// (clip, clip span start, clip in, clip speed, reframe span start).
-    fn reframe_clip(&self, reframe: &str) -> Result<(&'a CutNode, f64, f64, f64, f64), String> {
+    /// (clip, clip span start, clip in, reframe span start).
+    fn reframe_clip(&self, reframe: &str) -> Result<(&'a CutNode, f64, f64, f64), String> {
         let node = self.node(reframe).ok_or_else(|| format!("no node `{reframe}`"))?;
         let CutNodeKind::Reframe { input: Some(input), .. } = &node.kind else { return Err(format!("`{reframe}` is not a wired Reframe")) };
         let clip = self.node(&input.node).ok_or_else(|| format!("no node `{}`", input.node))?;
-        let CutNodeKind::Clip { speed, .. } = &clip.kind else { return Err(format!("`{reframe}` does not reframe a Clip")) };
+        if !matches!(clip.kind, CutNodeKind::Clip { .. }) {
+            return Err(format!("`{reframe}` does not reframe a Clip"));
+        }
         let source_in = self.source_in(clip).ok_or_else(|| format!("the marker of `{}` is not resolved", clip.id))?;
         let clip_start = clip.span.map_or(0.0, |span| span.start);
-        Ok((clip, clip_start, source_in, *speed, node.span.map_or(0.0, |span| span.start)))
+        Ok((clip, clip_start, source_in, node.span.map_or(0.0, |span| span.start)))
     }
 
     pub(crate) fn source_size(&self, media: &MediaRef) -> Option<(u32, u32)> {
@@ -1084,7 +1174,7 @@ impl PlanBuilder<'_, '_> {
             CutNodeKind::Transition { a, b, .. } => wired(a).or_else(|| wired(b)),
             CutNodeKind::Stack { layers } => layers.iter().find_map(|(wire, _)| self.native_size(&wire.node, depth + 1)),
             CutNodeKind::Reframe { .. } => Some((eval.doc.output.width, eval.doc.output.height)),
-            CutNodeKind::Title { .. } | CutNodeKind::AudioClip { .. } | CutNodeKind::VoiceOver { .. } | CutNodeKind::Subtitles { .. } | CutNodeKind::AppView { .. } | CutNodeKind::Camera(_) | CutNodeKind::Code(_) | CutNodeKind::Output { .. } => None,
+            CutNodeKind::Title { .. } | CutNodeKind::AudioClip { .. } | CutNodeKind::VoiceOver { .. } | CutNodeKind::Subtitles { .. } | CutNodeKind::AppView { .. } | CutNodeKind::Camera(_) | CutNodeKind::Code(_) | CutNodeKind::Foley { .. } | CutNodeKind::Output { .. } => None,
         }
     }
 
@@ -1111,6 +1201,7 @@ impl PlanBuilder<'_, '_> {
             src_rect: rects.map(|rects| rects.0),
             dst_rect: rects.map(|rects| rects.1),
             opacity: 1.0,
+            speed: 1.0,
         };
         self.ops.push(DrawOp { node: gen.id.clone(), size, kind });
         Some(self.ops.len() - 1)
@@ -1217,6 +1308,7 @@ impl PlanBuilder<'_, '_> {
                     src_rect: rects.map(|rects| rects.0),
                     dst_rect: rects.map(|rects| rects.1),
                     opacity: eval.opacity(node, t),
+                    speed: if still { 0.0 } else { eval.clip_speed(node, t) },
                 };
                 self.push(node, size, kind)
             }
@@ -1235,7 +1327,7 @@ impl PlanBuilder<'_, '_> {
                 };
                 self.push(node, size, kind)
             }
-            CutNodeKind::Fx { input, effect, params, .. } => {
+            CutNodeKind::Fx { input, effect, params, named_params, .. } => {
                 let input = input.as_ref().and_then(|wire| self.build(&wire.node, size));
                 let local = node.local(t);
                 let kind = DrawKind::Effect {
@@ -1244,6 +1336,7 @@ impl PlanBuilder<'_, '_> {
                     local_time: eval.local_time(node, t),
                     beat: eval.beat(t),
                     params: std::array::from_fn(|i| params[i].at1(local)),
+                    named: named_params.iter().map(|(name, value)| (name.clone(), value.at1(local))).collect(),
                 };
                 self.push(node, size, kind)
             }
@@ -1308,7 +1401,7 @@ impl PlanBuilder<'_, '_> {
             CutNodeKind::AppView { app, fit, rect } => self.push(node, size, DrawKind::App { app: app.clone(), fit: *fit, rect: *rect }),
             CutNodeKind::Camera(spec) => self.push(node, size, DrawKind::Camera { spec: spec.clone() }),
             CutNodeKind::Code(spec) => self.push(node, size, DrawKind::Code { label: spec.file.clone(), fit: spec.fit, rect: spec.rect }),
-            CutNodeKind::AudioClip { .. } | CutNodeKind::VoiceOver { .. } | CutNodeKind::Output { .. } => None,
+            CutNodeKind::AudioClip { .. } | CutNodeKind::VoiceOver { .. } | CutNodeKind::Foley { .. } | CutNodeKind::Output { .. } => None,
         }
     }
 }
@@ -1316,7 +1409,7 @@ impl PlanBuilder<'_, '_> {
 /// `kind` with every slot it reads moved by `by`.
 fn shift_slots(kind: DrawKind, by: usize) -> DrawKind {
     match kind {
-        DrawKind::Effect { effect, input, local_time, beat, params } => DrawKind::Effect { effect, input: input.map(|slot| slot + by), local_time, beat, params },
+        DrawKind::Effect { effect, input, local_time, beat, params, named } => DrawKind::Effect { effect, input: input.map(|slot| slot + by), local_time, beat, params, named },
         DrawKind::Transition { effect, a, b, mix, local_time, beat, params, effect_asset } => {
             DrawKind::Transition { effect, a: a.map(|slot| slot + by), b: b.map(|slot| slot + by), mix, local_time, beat, params, effect_asset }
         }
@@ -1362,5 +1455,233 @@ pub fn fit_rects(source: (u32, u32), target: (u32, u32), fit: Fit) -> (Rect, Rec
             let (w, h) = (sw.min(tw), sh.min(th));
             (Rect::new((sw - w) * 0.5, (sh - h) * 0.5, w, h), Rect::new((tw - w) * 0.5, (th - h) * 0.5, w, h))
         }
+    }
+}
+
+/// Edit seconds per piece a speed ramp's sound is mixed in
+/// ([`CutEval::audio_plan`]): each piece plays at its mean speed and lands
+/// exactly where the ramp's integral puts its ends. 5 ms: the speed
+/// changes by at most a few hundredths within one at any sane ramp.
+pub const RAMP_STEP: f64 = 0.005;
+
+/// `∫ ease(s) ds` over `[0, u]` for `u` in `0..=1`: each ease is a
+/// polynomial of at most second degree on its pieces (ease in-out on each
+/// half), so this is the exact antiderivative. Hold stays at its first
+/// value until the key (its jump has no area).
+fn ease_integral(ease: Ease, u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    match ease {
+        Ease::Linear => u * u * 0.5,
+        Ease::EaseIn => u * u * u / 3.0,
+        Ease::EaseOut => u + ((1.0 - u).powi(3) - 1.0) / 3.0,
+        Ease::EaseInOut => {
+            if u <= 0.5 {
+                2.0 * u * u * u / 3.0
+            } else {
+                1.0 / 12.0 + (u - 0.5) + 2.0 / 3.0 * ((1.0 - u).powi(3) - 0.125)
+            }
+        }
+        Ease::Hold => 0.0,
+    }
+}
+
+/// `∫ keys(τ) dτ` over `[a, b]` (any order): the constant first value
+/// before the first key, the last after the last, and each segment's eased
+/// interpolation integrated exactly ([`ease_integral`]).
+pub fn keys_integral(keys: &Keys<1>, a: f64, b: f64) -> f64 {
+    if b < a {
+        return -keys_integral(keys, b, a);
+    }
+    let points = &keys.points;
+    let Some(first) = points.first() else { return 0.0 };
+    let last = &points[points.len() - 1];
+    let mut sum = 0.0;
+    // Before the first key and after the last: constants.
+    if a < first.t {
+        sum += (b.min(first.t) - a) * first.v[0];
+    }
+    if b > last.t {
+        sum += (b - a.max(last.t)) * last.v[0];
+    }
+    for pair in points.windows(2) {
+        let (p, q) = (&pair[0], &pair[1]);
+        let (lo, hi) = (a.max(p.t), b.min(q.t));
+        if hi <= lo {
+            continue;
+        }
+        let len = q.t - p.t;
+        let (u0, u1) = ((lo - p.t) / len, (hi - p.t) / len);
+        let delta = q.v[0] - p.v[0];
+        sum += len * (p.v[0] * (u1 - u0) + delta * (ease_integral(q.ease, u1) - ease_integral(q.ease, u0)));
+    }
+    sum
+}
+
+/// Source seconds a clip plays in its first `local` seconds: `local *
+/// speed`, or the exact integral of its speed ramp over `[0, local]`.
+/// Strictly increasing in `local` for a ramp of positive speeds (the loader
+/// refuses others), and C1 wherever the ramp is continuous (any ease but
+/// `@hold`).
+pub fn speed_offset(speed: f64, curve: Option<&Animated<1>>, local: f64) -> f64 {
+    match curve {
+        None => local * speed,
+        Some(Animated::Const([value])) => local * value,
+        Some(Animated::Keys(keys)) => keys_integral(keys, 0.0, local),
+    }
+}
+
+/// The inverse of [`speed_offset`]: the local time at which the clip has
+/// played `offset` source seconds. A ramp is solved segment by segment by
+/// bisection on its (monotone) integral, to a few ulps.
+pub fn speed_local(speed: f64, curve: Option<&Animated<1>>, offset: f64) -> f64 {
+    let keys = match curve {
+        None => return offset / speed,
+        Some(Animated::Const([value])) => return offset / value,
+        Some(Animated::Keys(keys)) => keys,
+    };
+    let points = &keys.points;
+    let (Some(first), Some(last)) = (points.first(), points.last()) else { return offset / speed };
+    if !offset.is_finite() || !(first.v[0] > 0.0) || !(last.v[0] > 0.0) {
+        return offset / speed;
+    }
+    // Where the offset lies: before the first key, in a segment, or after
+    // the last, all measured from local 0.
+    let at_first = keys_integral(keys, 0.0, first.t);
+    if offset <= at_first {
+        return first.t + (offset - at_first) / first.v[0];
+    }
+    let mut below = at_first;
+    for pair in points.windows(2) {
+        let above = below + keys_integral(keys, pair[0].t, pair[1].t);
+        if offset <= above {
+            let (mut lo, mut hi) = (pair[0].t, pair[1].t);
+            for _ in 0..200 {
+                let mid = 0.5 * (lo + hi);
+                if mid <= lo || mid >= hi {
+                    break;
+                }
+                if below + keys_integral(keys, pair[0].t, mid) < offset {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return 0.5 * (lo + hi);
+        }
+        below = above;
+    }
+    last.t + (offset - below) / last.v[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "ast_yqzlg4xa4mbgpzs6e2qsuqwhsu";
+    const A_REV: &str = "arev_5ab3f998fd4a7b6860a9337b9924be40ad341d12276e341079ce2093539c715f";
+
+    fn cut(nodes: &str, list: &str, output: &str) -> Result<CutDoc, Vec<Diagnostic>> {
+        CutDoc::load(&format!(
+            "use mod.flow.*\nuse mod.cut.*\n{nodes}\nFlow{{\n kind: @cut\n output: {{width: 64 height: 36 fps: 30 {output}}}\n duration: 4.0\n {list}\n}}\n"
+        ))
+    }
+
+    #[test]
+    fn blend_parses_all_19_w3c_modes() {
+        assert_eq!(Blend::ALL.len(), 19);
+        for blend in Blend::ALL {
+            assert_eq!(Blend::from_id(blend.id()), Some(blend), "{blend:?} round-trips `@{}`", blend.id());
+        }
+        // The four modes cuts always had keep their spellings.
+        assert_eq!(["normal", "add", "screen", "multiply"].map(|id| Blend::from_id(id)), [Some(Blend::Normal), Some(Blend::Add), Some(Blend::Screen), Some(Blend::Multiply)]);
+        // A Stack of 19 layers, one per mode, in W3C order.
+        let clips: String = (0..19).map(|i| format!("let c{i} = Clip{{src: asset(\"{A}\", \"{A_REV}\")}}\n")).collect();
+        let layers = (0..19).map(|i| format!("c{i}.out(@frame)")).collect::<Vec<_>>().join(", ");
+        let blends = Blend::ALL.iter().map(|blend| format!("@{}", blend.id())).collect::<Vec<_>>().join(", ");
+        let nodes = format!("{clips}let s = Stack{{layers: [{layers}] blend: [{blends}]}}\nlet out = CutOutput{{frame: s.out(@frame)}}");
+        let list = (0..19).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+        // 19 clips at once is over the decoder limit; the blends still load.
+        let diags = cut(&nodes, &format!("{list}, s, out"), "").err().unwrap_or_default();
+        assert!(diags.iter().all(|diag| diag.kind == DiagnosticKind::TooManyClips), "{diags:#?}");
+        let stills: String = (0..19).map(|i| format!("let c{i} = Still{{src: asset(\"{A}\", \"{A_REV}\")}}\n")).collect();
+        let doc = cut(&nodes.replace(&clips, &stills), &format!("{list}, s, out"), "").unwrap_or_else(|diags| panic!("{diags:#?}"));
+        let Some(CutNodeKind::Stack { layers }) = doc.node("s").map(|node| &node.kind) else { panic!("no stack") };
+        assert_eq!(layers.iter().map(|(_, blend)| *blend).collect::<Vec<_>>(), Blend::ALL.to_vec(), "every mode parses, in order");
+        // The plan carries each layer's mode to the compositor.
+        let mut eval = CutEval::new(&doc);
+        eval.set_source_size(MediaRef::Asset(AssetRef { id: A.into(), rev: A_REV.into() }), 64, 36);
+        let plan = eval.frame_plan(1.0);
+        let Some(DrawKind::Stack { layers }) = plan.result.map(|slot| &plan.ops[slot].kind) else { panic!("{plan:#?}") };
+        assert_eq!(layers.iter().map(|(_, blend)| *blend).collect::<Vec<_>>(), Blend::ALL.to_vec());
+        // An unknown mode is a diagnostic that names the modes.
+        let bad = format!("{stills}let s = Stack{{layers: [c0.out(@frame)] blend: [@vivid_light]}}\nlet out = CutOutput{{frame: s.out(@frame)}}");
+        let diags = cut(&bad, &format!("{list}, s, out"), "").expect_err("refused");
+        assert!(diags.iter().any(|diag| diag.kind == DiagnosticKind::InvalidParam && diag.message.contains("@color_dodge")), "{diags:#?}");
+    }
+
+    #[test]
+    fn clip_speed_curve_integrates_monotonically_for_speed_ramp() {
+        let ramp = "keys([0.0, 1.0], [1.0, 0.25, @ease_in_out], [2.0, 4.0, @ease_in], [2.5, 4.0], [3.0, 1.0, @ease_out])";
+        let nodes = format!("let a = Clip{{src: asset(\"{A}\", \"{A_REV}\") in: 2.0 span: [0.5, 3.0] speed: {ramp} audio: true}}\nlet out = CutOutput{{frame: a.out(@frame) audio: [conn(1, a.out(@audio))]}}");
+        let doc = cut(&nodes, "a, out", "").unwrap_or_else(|diags| panic!("{diags:#?}"));
+        let node = doc.node("a").unwrap();
+        let CutNodeKind::Clip { speed, speed_curve: Some(curve), .. } = &node.kind else { panic!("{:?}", node.kind) };
+        let eval = CutEval::new(&doc);
+        // Simpson's rule on a fine grid against the exact integral.
+        let simpson = |b: f64| {
+            let n = 20_000;
+            let h = b / n as f64;
+            let f = |x: f64| curve.at1(x);
+            (0..=n).map(|i| f(i as f64 * h) * if i == 0 || i == n { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 }).sum::<f64>() * h / 3.0
+        };
+        for local in [0.25, 0.8, 1.0, 1.6, 2.2, 2.75, 3.0] {
+            let exact = eval.source_time(node, 0.5 + local).unwrap() - 2.0;
+            assert!((exact - simpson(local)).abs() < 1e-6, "∫ to {local}: {exact} vs {}", simpson(local));
+        }
+        assert!((speed - simpson(3.0) / 3.0).abs() < 1e-6, "`speed` is the ramp's mean: {speed}");
+        // Strictly increasing, its slope the speed (C1: no kinks).
+        let mut last = f64::NEG_INFINITY;
+        for i in 0..=3000 {
+            let t = 0.5 + i as f64 * 0.001;
+            let s = eval.source_time(node, t).unwrap();
+            assert!(s > last, "source time moves forward at {t}");
+            last = s;
+            let h = 1e-6;
+            let slope = (eval.source_time(node, t + h).unwrap() - eval.source_time(node, t - h).unwrap()) / (2.0 * h);
+            assert!((slope - eval.clip_speed(node, t)).abs() < 1e-4, "slope {slope} at {t}");
+            // The inverse lands back on the time.
+            let back = 0.5 + eval.clip_local(node, s - 2.0);
+            assert!((back - t).abs() < 1e-9, "inverse at {t}: {back}");
+        }
+        // The plan's frame time and speed follow the ramp.
+        let plan = eval.frame_plan(1.5);
+        let Some(DrawKind::Source { source_time: Some(time), speed: at_speed, .. }) = plan.result.map(|slot| &plan.ops[slot].kind) else { panic!("{plan:#?}") };
+        assert!((time - eval.source_time(node, 1.5).unwrap()).abs() < 1e-12 && (*at_speed - 0.25).abs() < 1e-12, "{time} {at_speed}");
+        // The sound plays in pieces that meet exactly: each piece's end is
+        // the next one's start, in edit and in source time.
+        let audio = eval.audio_plan(0.4, 3.6);
+        assert!(audio.segments.len() > 100, "{} pieces: {:?}", audio.segments.len(), audio.segments.first());
+        assert!(audio.segments.iter().all(|segment| segment.ramped), "every piece is part of the ramp");
+        for pair in audio.segments.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            assert_eq!(a.t1, b.t0);
+            let end = a.source_t0.unwrap() + (a.t1 - a.t0) * a.speed;
+            assert!((end - b.source_t0.unwrap()).abs() < 1e-9, "{end} vs {:?}", b.source_t0);
+        }
+        // tween(from, to) over the span loads as two keys.
+        let tween = format!("let a = Clip{{src: asset(\"{A}\", \"{A_REV}\") span: [0.0, 2.0] speed: tween(0.5, 2.0)}}\nlet out = CutOutput{{frame: a.out(@frame)}}");
+        let doc = cut(&tween, "a, out", "").unwrap_or_else(|diags| panic!("{diags:#?}"));
+        let Some(CutNodeKind::Clip { speed, speed_curve: Some(Animated::Keys(keys)), .. }) = doc.node("a").map(|node| &node.kind) else { panic!() };
+        assert_eq!((keys.points[1].t, keys.points[1].v, keys.points[1].ease), (2.0, [2.0], Ease::EaseInOut));
+        assert!((speed - 1.25).abs() < 1e-12, "a symmetric ease's mean is the middle: {speed}");
+        // A ramp through zero or below is refused; a plain speed is as it was.
+        let stop = format!("let a = Clip{{src: asset(\"{A}\", \"{A_REV}\") span: [0.0, 2.0] speed: keys([0.0, 1.0], [1.0, 0.0])}}\nlet out = CutOutput{{frame: a.out(@frame)}}");
+        assert!(cut(&stop, "a, out", "").unwrap_err().iter().any(|diag| diag.message.contains("positive speeds")));
+        let plain = format!("let a = Clip{{src: asset(\"{A}\", \"{A_REV}\") in: 1.0 span: [1.0, 2.0] speed: 2.0}}\nlet out = CutOutput{{frame: a.out(@frame)}}");
+        let doc = cut(&plain, "a, out", "").unwrap();
+        let eval = CutEval::new(&doc);
+        let node = doc.node("a").unwrap();
+        assert_eq!(eval.source_time(node, 1.7), Some(1.0 + (1.7 - 1.0) * 2.0));
+        assert!(matches!(node.kind, CutNodeKind::Clip { speed_curve: None, .. }));
     }
 }

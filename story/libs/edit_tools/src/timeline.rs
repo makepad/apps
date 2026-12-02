@@ -159,16 +159,27 @@ pub fn timeline(doc: &CutDoc, eval: &CutEval<'_>) -> Timeline {
                     vec![("text", s(text.clone())), ("anchor", Value::Arr(vec![num(anchor[0]), num(anchor[1])])), ("font_size", animated(font_size).1), ("style", s(style.clone()))],
                 ));
             }
-            CutNodeKind::Fx { input, effect, params, speed } => {
+            CutNodeKind::Fx { input, effect, params, speed, named_params } => {
                 let name = match effect {
                     EffectRef::Preset(name) => name.clone(),
                     EffectRef::Asset(asset) => format!("asset {}@{}", short(&asset.id), short(&asset.rev)),
                 };
                 let keyed: Vec<String> = ["p1", "p2", "p3", "p4"].iter().zip(params).filter(|(_, p)| p.is_keyed() || p.at1(0.0) >= 0.0).map(|(n, p)| format!("{n} {}", animated(p).0)).collect();
+                // A render-kit effect's parameters by name (`params:
+                // {name: value}`), as the cut wrote them.
+                let named = if named_params.is_empty() {
+                    String::new()
+                } else {
+                    format!(" params {{{}}}", named_params.iter().map(|(param, value)| format!("{param}: {}", animated(value).0)).collect::<Vec<_>>().join(" "))
+                };
+                let mut fields = vec![("effect", s(name.clone())), ("input", s(wire_text(input))), ("params", Value::Arr(params.iter().map(|p| animated(p).1).collect())), ("speed", num(*speed))];
+                if !named_params.is_empty() {
+                    fields.push(("named_params", obj(named_params.iter().map(|(param, value)| (param.as_str(), animated(value).1)).collect())));
+                }
                 blocks.push(block(
                     "effects",
-                    format!("{name} on {}{}{}", wire_text(input), if keyed.is_empty() { String::new() } else { format!(" {}", keyed.join(" ")) }, if *speed != 1.0 { format!(" speed {speed}") } else { String::new() }),
-                    vec![("effect", s(name)), ("input", s(wire_text(input))), ("params", Value::Arr(params.iter().map(|p| animated(p).1).collect())), ("speed", num(*speed))],
+                    format!("{name} on {}{}{named}{}", wire_text(input), if keyed.is_empty() { String::new() } else { format!(" {}", keyed.join(" ")) }, if *speed != 1.0 { format!(" speed {speed}") } else { String::new() }),
+                    fields,
                 ));
                 wiring.push((node.id.clone(), input.iter().map(|w| w.node.clone()).collect()));
             }
@@ -208,6 +219,24 @@ pub fn timeline(doc: &CutDoc, eval: &CutEval<'_>) -> Timeline {
                     "audio",
                     format!("{} in {in_text} gain {} pan {}{}", media_text(src, false), animated(gain).0, animated(pan).0, shape_text(shape)),
                     vec![("src", media_json(src, false)), ("in", in_json), ("gain", animated(gain).1), ("pan", animated(pan).1), ("fade_in", num(shape.fade_in)), ("fade_out", num(shape.fade_out))],
+                ));
+            }
+            CutNodeKind::Foley { cues, gain, pan, shape } => {
+                let rows: Vec<String> = cues.iter().map(|cue| format!("{} at {:.2} for {:.2}", cue.kind.id(), cue.at, cue.dur)).collect();
+                let json = cues.iter().map(|cue| obj(vec![
+                    ("kind", s(cue.kind.id())),
+                    ("at", num(cue.at)),
+                    ("dur", num(cue.dur)),
+                    ("pan", num(cue.pan)),
+                    ("pan_to", num(cue.pan_to)),
+                    ("gain_db", num(cue.gain_db)),
+                    ("pitch", num(cue.pitch)),
+                    ("weight", num(cue.weight)),
+                ])).collect();
+                blocks.push(block(
+                    "audio",
+                    format!("foley {} gain {} pan {}{}", if rows.is_empty() { "(no cues)".to_string() } else { rows.join(", ") }, animated(gain).0, animated(pan).0, shape_text(shape)),
+                    vec![("cues", Value::Arr(json)), ("gain", animated(gain).1), ("pan", animated(pan).1), ("fade_in", num(shape.fade_in)), ("fade_out", num(shape.fade_out))],
                 ));
             }
             CutNodeKind::VoiceOver { voice, lines, gain, shape, .. } => {
@@ -371,12 +400,7 @@ fn fit_id(fit: Fit) -> &'static str {
 }
 
 fn blend_id(blend: Blend) -> &'static str {
-    match blend {
-        Blend::Normal => "normal",
-        Blend::Add => "add",
-        Blend::Screen => "screen",
-        Blend::Multiply => "multiply",
-    }
+    blend.id()
 }
 
 fn shape_text(shape: &AudioShape) -> String {

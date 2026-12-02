@@ -191,8 +191,9 @@ fn params_are_checked() {
         &format!("let a = Clip{{src: asset(\"{ASSET}\", \"{REV}\") span: [0.0, 1.0] {extra}}}\nlet out = CutOutput{{frame: a.out(@frame)}}"),
         "a, out", 2.0,
     );
-    let diags = errors(&with("speed: keys([0.0, 1.0], [1.0, 2.0])"));
-    assert_eq!((diags[0].kind, diags[0].message.contains("not animatable")), (DiagnosticKind::InvalidParam, true));
+    // A speed ramp moves source time forward only: a key at or below 0 is refused.
+    let diags = errors(&with("speed: keys([0.0, 1.0], [1.0, 0.0])"));
+    assert_eq!((diags[0].kind, diags[0].message.contains("positive speeds only")), (DiagnosticKind::InvalidParam, true), "{diags:#?}");
     assert_eq!(errors(&with("fit: @stretch"))[0].kind, DiagnosticKind::InvalidParam);
     assert_eq!(errors(&with("in: marker(@x, 0.0)"))[0].kind, DiagnosticKind::InvalidRef, "an asset has no markers");
     assert_eq!(errors(&with("opacity: keys()"))[0].kind, DiagnosticKind::InvalidParam);
@@ -231,7 +232,7 @@ fn registration_is_idempotent_and_marks_animatable_params() {
         assert!(animatable(node, param));
         assert!(registry.descriptor(node).unwrap().params.iter().any(|p| p.name == param), "{node}.{param}");
     }
-    assert!(!animatable("Clip", "speed"));
+    assert!(animatable("Clip", "speed"), "a clip's speed ramps with keys or a tween");
     assert!(PRELUDE.contains("mod.cut.keys"));
 }
 

@@ -298,8 +298,12 @@ fn canonical_plan(plan: &FramePlan, out: &mut String) {
                     let _ = write!(out, ",{:?},{:?},{:?}", karaoke.words, karaoke.active, karaoke.highlight);
                 }
             }
-            DrawKind::Effect { effect, input, local_time, beat, params } => {
+            DrawKind::Effect { effect, input, local_time, beat, params, named } => {
                 let _ = write!(out, "E{},{input:?},{local_time:?},{beat:?},{params:?}", effect_text(effect));
+                // Named parameters only where there are any: older keys stay.
+                if !named.is_empty() {
+                    let _ = write!(out, ",{named:?}");
+                }
             }
             DrawKind::Transition { effect, a, b, mix, local_time, beat, params, effect_asset } => {
                 let _ = write!(out, "X{effect:?},{a:?},{b:?},{mix:?},{local_time:?},{beat:?},{params:?}");

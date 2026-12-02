@@ -405,3 +405,48 @@ fn a_songs_lyrics_lock_a_graphics_words() {
         "--at", "@52,@10,@64,@90", "--hashes", &s("l.txt")]);
     assert_eq!(preview.matches("= render frame").count(), 8, "{preview}");
 }
+
+/// The cinema path of an edit: the fixture as an HDR edit (`hdr: true`:
+/// linear half-float compositing, the AgX display transform at the
+/// output), its dissolve a render-kit transition (`kit/blend`: the
+/// incoming clip as its second layer, the mix on its opacity), its tint
+/// with a named render-kit parameter, and its titles over the picture in
+/// two of the render kit's W3C blends (overlay, soft light). It renders
+/// whole frames, not the plain edit's (the display transform is on every
+/// frame), the transition moves across its span, and preview seeks show
+/// the render's frames.
+#[test]
+fn an_hdr_edit_with_kit_blends_and_a_kit_transition_renders() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("edit_render_hdr_kit_{}", std::process::id()));
+    let s = |p: &str| dir.join(p).to_string_lossy().to_string();
+    run(&["fixture", &s("fixture")]);
+    run(&["render", "--edit", &s("fixture/fixture.splash"), "--media-file", &s("fixture/media.txt"), "--out", &s("plain.mp4"), "--hashes", &s("plain.txt")]);
+    let plain = hashes(&dir.join("plain.txt"));
+    let fixture = std::fs::read_to_string(dir.join("fixture/fixture.splash")).unwrap();
+    let edit = [
+        ("effect: \"\" span: [1.5, 1.0]", "effect: \"kit/blend\" span: [1.5, 1.0]"),
+        ("effect: \"kit/hue_saturation\" span: [0.0, 4.0]", "effect: \"kit/hue_saturation\" span: [0.0, 4.0] params: {hue: 30.0}"),
+        ("subs.out(@frame)]}", "subs.out(@frame)] blend: [@normal, @overlay, @soft_light, @normal]}"),
+        ("output: {width: 640 height: 360 fps: 30}", "output: {width: 640 height: 360 fps: 30 hdr: true}"),
+    ]
+    .iter()
+    .fold(fixture.clone(), |edit, (from, to)| {
+        assert!(edit.contains(from), "the fixture has `{from}`");
+        edit.replace(from, to)
+    });
+    std::fs::write(dir.join("fixture/cinema.splash"), edit).unwrap();
+    let out = run(&["render", "--edit", &s("fixture/cinema.splash"), "--media-file", &s("fixture/media.txt"), "--out", &s("hdr.mp4"), "--hashes", &s("hdr.txt")]);
+    assert!(out.contains("done 120 frames 640x360"), "{out}");
+    let hdr = hashes(&dir.join("hdr.txt"));
+    assert_eq!(hdr.len(), 120);
+    // Whole frames (an all-black frame is a paint with its draws left out).
+    let black: Vec<usize> = (0..hdr.len()).filter(|&n| hdr[n] == "a9df1d5340c2c325").collect();
+    assert!(black.is_empty(), "black frames in the HDR render: {black:?}\n{out}");
+    // The display transform and the kit's passes are on every frame.
+    assert!(hdr.iter().zip(&plain).all(|(a, b)| a != b), "an HDR frame is the plain edit's");
+    // The kit transition mixes across its span (1.5..2.5 s: frames 45..75).
+    let mixing: std::collections::HashSet<_> = hdr[46..74].iter().collect();
+    assert!(mixing.len() > 20, "the transition moves: {} distinct frames", mixing.len());
+    let preview = run(&["preview", "--edit", &s("fixture/cinema.splash"), "--media-file", &s("fixture/media.txt"), "--at", "@0,@60,@100", "--hashes", &s("hdr.txt")]);
+    assert_eq!(preview.matches("= render frame").count(), 6, "{preview}");
+}

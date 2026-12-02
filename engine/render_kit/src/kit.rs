@@ -967,6 +967,13 @@ impl RenderKit {
                 None => input.clone(),
             },
             Transform3d => self.transform_3d(cx, e, input, size, ctx),
+            AnamorphicFlare => self.anamorphic_flare(cx, e, input, size),
+            OpticalBokeh => self.optical_bokeh(cx, e, input, size),
+            LiquidGlass => self.liquid_glass(cx, e, input, size),
+            LaserWipe => self.laser_wipe(cx, e, input, size, ctx),
+            MeshWarp => self.mesh_warp(cx, e, input, size, ctx),
+            // Mixes in its finish pass.
+            FilmStock => return self.film_stock(cx, e, input, size, ctx),
             MotionBlur | Echo => input.clone(),
             Curves | Levels | HueSaturation | WhiteBalance | Lut | ChromaticAberration | Grain | Vignette | Exposure | BrightnessContrast | Tint | Invert => {
                 return self.color_op(cx, e, input, size, ctx);
@@ -1129,6 +1136,220 @@ impl RenderKit {
         })
     }
 
+    /// Anamorphic flare: a half-resolution Karis bright pass, a three-level
+    /// horizontal streak pyramid (each level half as wide as the one it
+    /// reads and as tall as the bright pass, so streaks stay one line thin,
+    /// each smearing its share of `streak`), then the composite with ghosts
+    /// and the starburst read from the bright pass.
+    fn anamorphic_flare(&mut self, cx: &mut Cx2d, e: &ResolvedEffect, input: &Texture, size: (u32, u32)) -> Texture {
+        if e.num("intensity") <= 0.0 {
+            return input.clone();
+        }
+        let half = halved(size);
+        let threshold = e.num("threshold");
+        let bright = self.one(cx, half, "kit_bright_pass", |d| &mut d.bright_pass, &[input], |cx, d| {
+            d.set_f32(cx, live_id!(threshold), threshold as f32);
+            d.set_f32(cx, live_id!(knee), (threshold * 0.5).max(0.05) as f32);
+        });
+        let streak = e.num("streak");
+        let mut levels: Vec<Texture> = Vec::with_capacity(3);
+        let mut src = bright.clone();
+        let mut width = half.0;
+        // Frame pixels per texel of the level being read.
+        let mut texel = 2.0;
+        for share in [0.15, 0.3, 0.55] {
+            let reach = streak * share / texel;
+            width = width.div_ceil(2).max(1);
+            let from = src.clone();
+            src = self.one(cx, (width, half.1), "kit_anamorphic_streak", |d| &mut d.anamorphic_streak_h, &[&from], |cx, d| {
+                d.set_f32(cx, live_id!(reach), reach as f32);
+            });
+            levels.push(src.clone());
+            texel *= 2.0;
+        }
+        self.one(cx, size, "kit_anamorphic_composite", |d| &mut d.anamorphic_composite, &[input, &levels[0], &levels[1], &levels[2], &bright], |cx, d| {
+            d.set_f32(cx, live_id!(intensity), e.f("intensity"));
+            d.set_vec4(cx, live_id!(tint), premul(e.color("tint"), 1.0));
+            d.set_f32(cx, live_id!(ghosts), e.f("ghosts"));
+            d.set_f32(cx, live_id!(starburst), e.f("starburst"));
+            // Spikes a third of the streak long, in bright-pass texels.
+            d.set_f32(cx, live_id!(spike), (streak * 0.35 / 2.0) as f32);
+        })
+    }
+
+    /// Optical bokeh: the gather (an analytic CoC from the focus zone, a
+    /// 28-tap aperture-shaped spiral) and the resolve that keeps the focus
+    /// zone exactly the input.
+    fn optical_bokeh(&mut self, cx: &mut Cx2d, e: &ResolvedEffect, input: &Texture, size: (u32, u32)) -> Texture {
+        let radius = e.num("radius");
+        if radius <= 0.0 {
+            return input.clone();
+        }
+        let (w, h) = (size.0 as f64, size.1 as f64);
+        let focus = [(e.num("focus_x") * w) as f32, (e.num("focus_y") * h) as f32];
+        let focus_r = (e.num("focus_radius") * h) as f32;
+        let feather = (e.num("feather") * h) as f32;
+        let full = if e.num("focus_radius") <= 0.0 { 1.0 } else { 0.0 };
+        let zone = move |cx: &Cx, d: &mut DrawKit| {
+            d.set_f32(cx, live_id!(radius), radius as f32);
+            d.set_vec2(cx, live_id!(focus), focus);
+            d.set_f32(cx, live_id!(focus_r), focus_r);
+            d.set_f32(cx, live_id!(feather), feather);
+            d.set_f32(cx, live_id!(full), full);
+        };
+        let gather = self.one(cx, size, "kit_bokeh_gather", |d| &mut d.bokeh_gather, &[input], |cx, d| {
+            zone(cx, d);
+            d.set_f32(cx, live_id!(blades), e.num("blades").round() as f32);
+            d.set_f32(cx, live_id!(highlight), e.f("highlight"));
+            d.set_f32(cx, live_id!(catseye), e.f("catseye"));
+            d.set_f32(cx, live_id!(fringe), e.f("fringe"));
+        });
+        self.one(cx, size, "kit_bokeh_resolve", |d| &mut d.bokeh_resolve, &[input, &gather], |cx, d| zone(cx, d))
+    }
+
+    /// Liquid glass: a dual-Kawase pyramid down `kawase_levels` and back up
+    /// to half resolution (the composite samples it bilinearly), then the
+    /// glass composite.
+    fn liquid_glass(&mut self, cx: &mut Cx2d, e: &ResolvedEffect, input: &Texture, size: (u32, u32)) -> Texture {
+        let (w, h) = (size.0 as f64, size.1 as f64);
+        let blur = e.num("blur");
+        let frosted = if blur > 0.5 {
+            let levels = budget::kawase_levels(blur) as usize;
+            let offset = (blur / ((1u64 << levels) as f64 * 1.25)) as f32;
+            let mut chain = vec![(input.clone(), size)];
+            for k in 0..levels {
+                let (src, at) = chain[k].clone();
+                let next = halved(at);
+                let down = self.one(cx, next, "kit_kawase_down", |d| &mut d.kawase_down, &[&src], |cx, d| d.set_f32(cx, live_id!(offset), offset));
+                chain.push((down, next));
+            }
+            let mut current = chain[levels].0.clone();
+            for k in (1..levels).rev() {
+                let src = current.clone();
+                current = self.one(cx, chain[k].1, "kit_kawase_up", |d| &mut d.kawase_up, &[&src], |cx, d| d.set_f32(cx, live_id!(offset), offset));
+            }
+            current
+        } else {
+            input.clone()
+        };
+        let panel = vec4((e.num("rect_x") * w) as f32, (e.num("rect_y") * h) as f32, (e.num("rect_w") * w) as f32, (e.num("rect_h") * h) as f32);
+        let a = e.num("sheen_angle").to_radians();
+        self.one(cx, size, "kit_liquid_glass", |d| &mut d.liquid_glass_composite, &[input, &frosted], |cx, d| {
+            d.set_vec4(cx, live_id!(panel), panel);
+            d.set_f32(cx, live_id!(radius), e.f("radius"));
+            d.set_f32(cx, live_id!(refract), e.f("refract"));
+            d.set_f32(cx, live_id!(dispersion), e.f("dispersion"));
+            d.set_f32(cx, live_id!(rim), e.f("rim"));
+            // Toward the light, y down.
+            d.set_vec2(cx, live_id!(sheen), [a.cos() as f32, -a.sin() as f32]);
+            d.set_vec4(cx, live_id!(tint), v4(e.color("tint")));
+        })
+    }
+
+    /// Laser wipe: one pass; without a `second` layer the side ahead of the
+    /// beam is the input's X-ray.
+    fn laser_wipe(&mut self, cx: &mut Cx2d, e: &ResolvedEffect, input: &Texture, size: (u32, u32), ctx: &FxContext) -> Texture {
+        let (w, h) = (size.0 as f64, size.1 as f64);
+        let second = self.layer_ref(ctx, e.choice("second"), "laser_wipe");
+        let has_second = if second.is_some() { 1.0 } else { 0.0 };
+        let second = second.unwrap_or_else(|| self.transparent.clone());
+        let a = e.num("angle").to_radians();
+        let dir = [a.cos(), -a.sin()];
+        // Progress 0..1 spans the frame's extent along the sweep.
+        let extent = 0.5 * (dir[0].abs() * w + dir[1].abs() * h);
+        let beam = -extent + e.num("progress") * 2.0 * extent;
+        self.one(cx, size, "kit_laser_wipe", |d| &mut d.laser_wipe_pass, &[input, &second], |cx, d| {
+            d.set_f32(cx, live_id!(has_second), has_second);
+            d.set_vec2(cx, live_id!(dir), [dir[0] as f32, dir[1] as f32]);
+            d.set_f32(cx, live_id!(beam), beam as f32);
+            d.set_f32(cx, live_id!(beam_width), e.f("beam_width"));
+            d.set_vec4(cx, live_id!(beam_color), v4(e.color("color")));
+            d.set_f32(cx, live_id!(glow), e.f("glow"));
+            d.set_f32(cx, live_id!(scanlines), e.f("scanlines"));
+            d.set_f32(cx, live_id!(chromatic), e.f("chromatic"));
+        })
+    }
+
+    /// Mesh warp: one pass. Perspective puts the frame on a plane through
+    /// `center` that leans back by `amount` · 30° plus `tilt_y` · 60° and
+    /// turns by `tilt_x` · 60°, seen through a 39.6° lens (no tilt is the
+    /// identity, pixel for pixel).
+    fn mesh_warp(&mut self, cx: &mut Cx2d, e: &ResolvedEffect, input: &Texture, size: (u32, u32), ctx: &FxContext) -> Texture {
+        let (w, h) = (size.0 as f64, size.1 as f64);
+        let c = e.vec2("center");
+        let amount = e.num("amount");
+        let (tx, ty) = (e.num("tilt_x"), e.num("tilt_y"));
+        let pitch = (amount * 30.0 + ty * 60.0).clamp(-85.0, 85.0).to_radians();
+        let yaw = (tx * 60.0).to_radians();
+        let (sp, cp, sy, cy) = (pitch.sin(), pitch.cos(), yaw.sin(), yaw.cos());
+        let ex = [cy, 0.0, -sy];
+        let ey = [-sp * sy, cp, -sp * cy];
+        let nrm = [sy * cp, sp, cy * cp];
+        let focal = h * 0.5 / (39.6f64.to_radians() * 0.5).tan();
+        let len = tx.hypot(ty);
+        let axis = if len > 1e-3 { [tx / len, ty / len] } else { [1.0, 0.0] };
+        let f3 = |v: [f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
+        self.one(cx, size, "kit_mesh_warp", |d| &mut d.mesh_warp_pass, &[input], |cx, d| {
+            d.set_f32(cx, live_id!(mode), e.choice_index("mode") as f32);
+            d.set_f32(cx, live_id!(amount), amount as f32);
+            d.set_vec2(cx, live_id!(center), [(c[0] * w) as f32, (c[1] * h) as f32]);
+            d.set_vec2(cx, live_id!(axis), [axis[0] as f32, axis[1] as f32]);
+            d.set_vec2(cx, live_id!(wave_freq), [(3.0 + 6.0 * tx.abs()) as f32, (3.0 + 6.0 * ty.abs()) as f32]);
+            d.set_f32(cx, live_id!(clock), (ctx.t * 3.0) as f32);
+            d.set_f32(cx, live_id!(focal), focal as f32);
+            d.set_vec3(cx, live_id!(ex), f3(ex));
+            d.set_vec3(cx, live_id!(ey), f3(ey));
+            d.set_vec3(cx, live_id!(nrm), f3(nrm));
+        })
+    }
+
+    /// Film stock: the halation (a half-resolution highlight pass, blurred
+    /// by a short and a longer Kawase chain), then the finish, which also
+    /// mixes with the input.
+    fn film_stock(&mut self, cx: &mut Cx2d, e: &ResolvedEffect, input: &Texture, size: (u32, u32), ctx: &FxContext) -> Texture {
+        let t = self.transparent.clone();
+        let linear = if self.hdr { 1.0 } else { 0.0 };
+        let (tight, wide) = if e.num("halation") > 0.0 {
+            let half = halved(size);
+            let quarter = halved(half);
+            let eighth = halved(quarter);
+            // Highlights: display-encoded values, or linear light in HDR.
+            let threshold = if self.hdr { 0.9 } else { 0.62 };
+            let hal = self.one(cx, half, "kit_film_halation", |d| &mut d.film_halation, &[input], |cx, d| d.set_f32(cx, live_id!(threshold), threshold));
+            let kawase = |kit: &mut Self, cx: &mut Cx2d, at: (u32, u32), src: &Texture, up: bool, offset: f32| {
+                if up {
+                    kit.one(cx, at, "kit_kawase_up", |d| &mut d.kawase_up, &[src], |cx, d| d.set_f32(cx, live_id!(offset), offset))
+                } else {
+                    kit.one(cx, at, "kit_kawase_down", |d| &mut d.kawase_down, &[src], |cx, d| d.set_f32(cx, live_id!(offset), offset))
+                }
+            };
+            let d1 = kawase(self, cx, quarter, &hal, false, 1.0);
+            let d2 = kawase(self, cx, eighth, &d1, false, 1.5);
+            let tight = kawase(self, cx, half, &d1, true, 1.0);
+            let w1 = kawase(self, cx, quarter, &d2, true, 1.5);
+            let wide = kawase(self, cx, half, &w1, true, 1.0);
+            (tight, wide)
+        } else {
+            (t.clone(), t)
+        };
+        // Grain renews every frame of the host's rate.
+        let fps = if ctx.fps > 0.0 { ctx.fps } else { 24.0 };
+        let seed = (ctx.t * fps + 1e-6).floor().rem_euclid(4096.0);
+        self.one(cx, size, "kit_film_finish", |d| &mut d.film_finish, &[input, &tight, &wide], |cx, d| {
+            d.set_f32(cx, live_id!(amount), e.f("mix"));
+            d.set_f32(cx, live_id!(tonemap), e.choice_index("tonemap") as f32);
+            d.set_f32(cx, live_id!(preset), e.choice_index("preset") as f32);
+            d.set_f32(cx, live_id!(halation), e.f("halation"));
+            d.set_f32(cx, live_id!(grain), e.f("grain"));
+            d.set_f32(cx, live_id!(distortion), e.f("distortion"));
+            d.set_f32(cx, live_id!(contrast), e.f("contrast"));
+            d.set_f32(cx, live_id!(saturation), e.f("saturation"));
+            d.set_f32(cx, live_id!(vignette), e.f("vignette"));
+            d.set_f32(cx, live_id!(seed), seed as f32);
+            d.set_f32(cx, live_id!(linear), linear);
+        })
+    }
+
     fn color_op(&mut self, cx: &mut Cx2d, e: &ResolvedEffect, input: &Texture, size: (u32, u32), ctx: &FxContext) -> Texture {
         use EffectKind::*;
         let (w, h) = (size.0 as f64, size.1 as f64);
@@ -1244,6 +1465,11 @@ impl RenderKit {
             _ => input.clone(),
         }
     }
+}
+
+/// Half of `size` (rounded up), at least one pixel.
+fn halved(size: (u32, u32)) -> (u32, u32) {
+    (size.0.div_ceil(2).max(1), size.1.div_ceil(2).max(1))
 }
 
 fn reset(d: &mut DrawKit) {

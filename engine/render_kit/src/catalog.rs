@@ -56,6 +56,13 @@ pub enum EffectKind {
     BrightnessContrast,
     Tint,
     Invert,
+    // The studio-cinema set (lens optics, film, glass, scans, warps).
+    AnamorphicFlare,
+    OpticalBokeh,
+    FilmStock,
+    LiquidGlass,
+    LaserWipe,
+    MeshWarp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +275,22 @@ pub static EFFECTS: &[EffectInfo] = &[
             MIX,
         ],
     },
+    EffectInfo {
+        kind: EffectKind::OpticalBokeh, name: "optical_bokeh", category: Category::Blur, temporal: false,
+        doc: "A lens's out-of-focus blur: a sharp zone around a focus point falling off into bokeh discs shaped by the aperture's blades, highlights blooming into bright discs, cat's-eye discs toward the corners and a faint colour fringe on their rims.",
+        params: &[
+            n("radius", 0.0, 64.0, 14.0, "Largest blur radius in pixels (the disc size outside the focus zone)."),
+            n("blades", 5.0, 12.0, 7.0, "Aperture blades: the bokeh disc is a polygon with this many sides; 11 and up is nearly round."),
+            n("focus_x", 0.0, 1.0, 0.5, "Focus point x, 0..1 of the frame."),
+            n("focus_y", 0.0, 1.0, 0.5, "Focus point y, 0..1 of the frame."),
+            n("focus_radius", 0.0, 1.0, 0.28, "Radius of the sharp zone around the focus point, as a fraction of the frame height; 0 blurs the whole frame."),
+            n("feather", 0.01, 1.0, 0.25, "Width of the fall-off from sharp to fully blurred, as a fraction of the frame height."),
+            n("highlight", 0.0, 4.0, 1.4, "How strongly bright pixels dominate the blur, so highlights open into bright bokeh discs."),
+            n("catseye", 0.0, 1.0, 0.35, "Optical vignetting: discs toward the corners are clipped into cat's-eye shapes."),
+            n("fringe", 0.0, 1.0, 0.2, "Longitudinal chromatic fringe: red and blue discs of slightly different sizes."),
+            MIX,
+        ],
+    },
     // ── Light ───────────────────────────────────────────────────────────
     EffectInfo {
         kind: EffectKind::Glow, name: "glow", category: Category::Light, temporal: false,
@@ -301,6 +324,19 @@ pub static EFFECTS: &[EffectInfo] = &[
             n("radius", 0.0, 2000.0, 10.0, "Halo spread in pixels."),
             c("color", [1.0, 0.23, 0.12, 1.0], "Halo colour."),
             n("amount", 0.0, 4.0, 0.6, "Halo strength."),
+            MIX,
+        ],
+    },
+    EffectInfo {
+        kind: EffectKind::AnamorphicFlare, name: "anamorphic_flare", category: Category::Light, temporal: false,
+        doc: "An anamorphic lens flare: the bright parts stretched into long horizontal streaks (a three-level streak pyramid), tinted, with mirrored chromatic ghosts of the highlights and an optional six-point diffraction starburst. Linear light above 1 is carried through.",
+        params: &[
+            n("threshold", 0.0, 4.0, 0.78, "Luma above which pixels flare (above 1 only in an HDR frame)."),
+            n("intensity", 0.0, 4.0, 0.85, "Strength of the whole flare (streaks, ghosts and starburst)."),
+            n("streak", 4.0, 512.0, 140.0, "Horizontal streak spread in pixels."),
+            c("tint", [0.38, 0.72, 1.0, 1.0], "Streak colour (the anamorphic cyan-blue)."),
+            n("ghosts", 0.0, 2.0, 0.35, "Chromatic aperture ghosts: highlights mirrored through the frame centre."),
+            n("starburst", 0.0, 2.0, 0.2, "Six-point diffraction spikes around highlights."),
             MIX,
         ],
     },
@@ -363,6 +399,24 @@ pub static EFFECTS: &[EffectInfo] = &[
         kind: EffectKind::Fill, name: "fill", category: Category::Style, temporal: false,
         doc: "A solid colour: over the layer's alpha (clip, a colour overlay) or over the whole frame.",
         params: &[c("color", WHITE, "Fill colour."), BLEND, OPACITY, ParamInfo { name: "clip", kind: ParamKind::Bool { default: true }, doc: "Keep the fill inside the input's alpha." }],
+    },
+    EffectInfo {
+        kind: EffectKind::LiquidGlass, name: "liquid_glass", category: Category::Style, temporal: false,
+        doc: "A liquid-glass panel over the picture: a rounded rectangle of frosted glass (a dual-Kawase blur of what is behind it), refracting and splitting colours at its curved bezel, slightly richer in colour inside, tinted, with a specular rim lit from one side and a soft shadow around it.",
+        params: &[
+            n("rect_x", -0.5, 1.5, 0.1, "Left edge of the panel, 0..1 of the frame width."),
+            n("rect_y", -0.5, 1.5, 0.72, "Top edge of the panel, 0..1 of the frame height."),
+            n("rect_w", 0.02, 1.5, 0.8, "Panel width, 0..1 of the frame width."),
+            n("rect_h", 0.02, 1.5, 0.18, "Panel height, 0..1 of the frame height."),
+            n("radius", 0.0, 120.0, 24.0, "Corner radius in pixels."),
+            n("blur", 0.0, 64.0, 22.0, "Frosting: blur radius in pixels of what is seen through the glass."),
+            n("refract", 0.0, 40.0, 10.0, "Refraction at the curved bezel: how far, in pixels, the picture bends near the edge."),
+            n("dispersion", 0.0, 1.0, 0.35, "Colour dispersion at the bezel: red and blue bend by different amounts."),
+            n("rim", 0.0, 2.0, 0.85, "Specular rim light (Fresnel) along the edge."),
+            n("sheen_angle", -360.0, 360.0, 35.0, "Direction the rim light comes from, degrees counter-clockwise from the right."),
+            c("tint", [0.08, 0.11, 0.16, 0.42], "Glass tint over the frosted picture (its alpha is the tint's strength)."),
+            MIX,
+        ],
     },
     // ── Generators ──────────────────────────────────────────────────────
     EffectInfo {
@@ -508,6 +562,18 @@ pub static EFFECTS: &[EffectInfo] = &[
             MIX,
         ],
     },
+    EffectInfo {
+        kind: EffectKind::MeshWarp, name: "mesh_warp", category: Category::Distort, temporal: false,
+        doc: "Warps the picture through a perspective tilt, a barrel lens, a travelling wave, a pinch or a whip stretch. Where the warp shrinks the picture it is supersampled on a rotated grid; where it does not, each pixel is one exact tap, so 1 px text stays sharp.",
+        params: &[
+            ch("mode", &["perspective", "barrel", "wave", "pinch", "whip_stretch"], "perspective", "The warp."),
+            n("amount", -2.0, 2.0, 0.35, "Strength. Perspective: lean (positive tips the top away); barrel: positive bulges the centre out, negative pulls it in; wave: height; pinch: positive pinches the centre in, negative bulges it; whip_stretch: positive stretches the centre along the axis."),
+            n("tilt_x", -1.0, 1.0, 0.0, "Perspective: turn about the vertical axis; wave: horizontal wave frequency; whip_stretch: x of the stretch axis."),
+            n("tilt_y", -1.0, 1.0, 0.0, "Perspective: extra tilt about the horizontal axis; wave: vertical wave frequency; whip_stretch: y of the stretch axis."),
+            v2("center", CENTER, "Centre of the warp (perspective pivot, lens centre), 0..1 of the frame."),
+            MIX,
+        ],
+    },
     // ── Composite ───────────────────────────────────────────────────────
     EffectInfo {
         kind: EffectKind::Blend, name: "blend", category: Category::Composite, temporal: false,
@@ -542,6 +608,21 @@ pub static EFFECTS: &[EffectInfo] = &[
             ch("mode", &["alpha", "luma"], "alpha", "Use the matte's alpha or its luminance."),
             b("invert", false, "Show where the matte is empty instead."),
             n("feather", 0.0, 4000.0, 0.0, "Softens the matte's edges in pixels (gaussian)."),
+        ],
+    },
+    EffectInfo {
+        kind: EffectKind::LaserWipe, name: "laser_wipe", category: Category::Composite, temporal: false,
+        doc: "A laser scan wipe: a glowing plasma beam sweeps across the frame. Behind it (left of it at angle 0) the input; ahead of it the `second` layer, or, when `second` is unset, an X-ray blueprint of the input (its edges, Sobel-detected, glowing in the beam colour). Colours split right at the beam and the scanned side carries faint scanlines. Key progress from 0 to 1 to scan the input in.",
+        params: &[
+            n("progress", -0.2, 1.2, 0.5, "Beam position along the sweep: 0 at the start edge, 1 at the far edge."),
+            n("angle", -180.0, 180.0, 0.0, "Sweep direction in degrees counter-clockwise from the right (0: a vertical beam moving left to right)."),
+            n("beam_width", 1.0, 80.0, 12.0, "Width of the beam's hot core in pixels."),
+            c("color", [0.25, 0.88, 1.0, 1.0], "Plasma colour."),
+            n("glow", 0.0, 4.0, 1.6, "Strength of the wide plasma glow around the core."),
+            n("scanlines", 0.0, 1.0, 0.25, "Scanline texture on the scanned side."),
+            n("chromatic", 0.0, 20.0, 5.0, "Red/blue split in pixels next to the beam."),
+            layer("second", "The layer ahead of the beam; unset shows the X-ray blueprint of the input."),
+            MIX,
         ],
     },
     // ── 2.5D ────────────────────────────────────────────────────────────
@@ -676,6 +757,21 @@ pub static EFFECTS: &[EffectInfo] = &[
         kind: EffectKind::Invert, name: "invert", category: Category::Color, temporal: false,
         doc: "Inverts the colours (alpha kept).",
         params: &[MIX],
+    },
+    EffectInfo {
+        kind: EffectKind::FilmStock, name: "film_stock", category: Category::Color, temporal: false,
+        doc: "A cinema finish in one effect: a touch of lens distortion, red-orange film halation around highlights, a filmic tone map (AgX, ACES or Hable) to the display, a print-film grade, organic two-scale grain renewed every frame, and a smooth optical vignette. The tone map is where light above 1 is brought into the display range; @none keeps it.",
+        params: &[
+            ch("tonemap", &["agx", "aces", "filmic", "none"], "agx", "Tone map from light to the display: AgX, ACES (fitted), Hable filmic, or none (light above 1 kept)."),
+            ch("preset", &["kodak2383", "studio_dark", "neon_noir", "clean"], "studio_dark", "The grade: kodak2383 (teal shadows, warm highlights, print S-curve), studio_dark (deep blacks, clean luminous whites), neon_noir (magenta-blue shadows, cyan highlights), clean (none)."),
+            n("halation", 0.0, 2.0, 0.28, "Red-orange glow scattered around bright highlights, as in film emulsion."),
+            n("grain", 0.0, 1.0, 0.14, "Organic film grain (fine grain plus dye clouds), strongest in the midtones."),
+            n("distortion", -0.25, 0.25, 0.015, "Lens distortion: positive barrel, negative pincushion (the frame's corners stay in place)."),
+            n("contrast", 0.5, 2.0, 1.06, "Contrast after the tone map."),
+            n("saturation", 0.0, 2.0, 1.05, "Saturation after the tone map."),
+            n("vignette", 0.0, 1.0, 0.22, "Optical vignette (natural cos⁴-like fall-off toward the corners)."),
+            MIX,
+        ],
     },
 ];
 
@@ -837,5 +933,132 @@ mod tests {
         assert_eq!(closest("gausian_blur", EFFECTS.iter().map(|e| e.name)), Some("gaussian_blur"));
         assert_eq!(closest("glw", EFFECTS.iter().map(|e| e.name)), Some("glow"));
         assert!(by_name("@kit/bloom").is_some());
+    }
+
+    /// The cinema set as the plan specifies it: (effect, category, every
+    /// parameter with its range and default; colours and choices by
+    /// default).
+    const CINEMA: &[(&str, EffectKind, Category, &[(&str, f64, f64, f64)])] = &[
+        ("anamorphic_flare", EffectKind::AnamorphicFlare, Category::Light, &[
+            ("threshold", 0.0, 4.0, 0.78), ("intensity", 0.0, 4.0, 0.85), ("streak", 4.0, 512.0, 140.0),
+            ("ghosts", 0.0, 2.0, 0.35), ("starburst", 0.0, 2.0, 0.2), ("mix", 0.0, 1.0, 1.0),
+        ]),
+        ("optical_bokeh", EffectKind::OpticalBokeh, Category::Blur, &[
+            ("radius", 0.0, 64.0, 14.0), ("blades", 5.0, 12.0, 7.0), ("focus_x", 0.0, 1.0, 0.5), ("focus_y", 0.0, 1.0, 0.5),
+            ("focus_radius", 0.0, 1.0, 0.28), ("feather", 0.01, 1.0, 0.25), ("highlight", 0.0, 4.0, 1.4), ("catseye", 0.0, 1.0, 0.35),
+            ("fringe", 0.0, 1.0, 0.2), ("mix", 0.0, 1.0, 1.0),
+        ]),
+        ("film_stock", EffectKind::FilmStock, Category::Color, &[
+            ("halation", 0.0, 2.0, 0.28), ("grain", 0.0, 1.0, 0.14), ("distortion", -0.25, 0.25, 0.015), ("contrast", 0.5, 2.0, 1.06),
+            ("saturation", 0.0, 2.0, 1.05), ("vignette", 0.0, 1.0, 0.22), ("mix", 0.0, 1.0, 1.0),
+        ]),
+        ("liquid_glass", EffectKind::LiquidGlass, Category::Style, &[
+            ("rect_x", -0.5, 1.5, 0.1), ("rect_y", -0.5, 1.5, 0.72), ("rect_w", 0.02, 1.5, 0.8), ("rect_h", 0.02, 1.5, 0.18),
+            ("radius", 0.0, 120.0, 24.0), ("blur", 0.0, 64.0, 22.0), ("refract", 0.0, 40.0, 10.0), ("dispersion", 0.0, 1.0, 0.35),
+            ("rim", 0.0, 2.0, 0.85), ("sheen_angle", -360.0, 360.0, 35.0), ("mix", 0.0, 1.0, 1.0),
+        ]),
+        ("laser_wipe", EffectKind::LaserWipe, Category::Composite, &[
+            ("progress", -0.2, 1.2, 0.5), ("angle", -180.0, 180.0, 0.0), ("beam_width", 1.0, 80.0, 12.0), ("glow", 0.0, 4.0, 1.6),
+            ("scanlines", 0.0, 1.0, 0.25), ("chromatic", 0.0, 20.0, 5.0), ("mix", 0.0, 1.0, 1.0),
+        ]),
+        ("mesh_warp", EffectKind::MeshWarp, Category::Distort, &[
+            ("amount", -2.0, 2.0, 0.35), ("tilt_x", -1.0, 1.0, 0.0), ("tilt_y", -1.0, 1.0, 0.0), ("mix", 0.0, 1.0, 1.0),
+        ]),
+    ];
+
+    #[test]
+    fn cinema_catalog_contains_all_six_new_effects_with_valid_defaults() {
+        for (name, kind, category, nums) in CINEMA {
+            let effect = by_name(name).unwrap_or_else(|| panic!("{name} is not in the catalog"));
+            assert_eq!((effect.kind, effect.category, effect.temporal), (*kind, *category, false), "{name}");
+            assert_eq!(info(*kind).name, *name);
+            assert!(!effect.doc.is_empty(), "{name}");
+            for (param, min, max, default) in *nums {
+                let (_, p) = effect.param(param).unwrap_or_else(|| panic!("{name} has no `{param}`"));
+                match p.kind {
+                    ParamKind::Num { min: lo, max: hi, default: d } => assert_eq!((lo, hi, d), (*min, *max, *default), "{name}.{param}"),
+                    other => panic!("{name}.{param} is {other:?}, not a number"),
+                }
+            }
+            // Numbers, plus the non-numeric parameters below: nothing else.
+            let others = effect.params.iter().filter(|p| !matches!(p.kind, ParamKind::Num { .. })).count();
+            assert_eq!(effect.params.len(), nums.len() + others, "{name}");
+            // Every category heading appears once in the guide: the six
+            // sit in their category's run of the table.
+            let at = EFFECTS.iter().position(|e| e.name == *name).unwrap();
+            let run = |i: usize| EFFECTS[i].category == *category;
+            assert!((at > 0 && run(at - 1)) || (at + 1 < EFFECTS.len() && run(at + 1)), "{name} is outside its category's run");
+        }
+        let colour = |effect: &str, param: &str| match by_name(effect).unwrap().param(param).unwrap().1.kind {
+            ParamKind::Color { default } => default,
+            other => panic!("{effect}.{param} is {other:?}"),
+        };
+        assert_eq!(colour("anamorphic_flare", "tint"), [0.38, 0.72, 1.0, 1.0]);
+        assert_eq!(colour("liquid_glass", "tint"), [0.08, 0.11, 0.16, 0.42]);
+        assert_eq!(colour("laser_wipe", "color"), [0.25, 0.88, 1.0, 1.0]);
+        let choice = |effect: &str, param: &str| match by_name(effect).unwrap().param(param).unwrap().1.kind {
+            ParamKind::Choice { choices, default } => (choices.to_vec(), default),
+            other => panic!("{effect}.{param} is {other:?}"),
+        };
+        assert_eq!(choice("film_stock", "tonemap"), (vec!["agx", "aces", "filmic", "none"], "agx"));
+        assert_eq!(choice("film_stock", "preset"), (vec!["kodak2383", "studio_dark", "neon_noir", "clean"], "studio_dark"));
+        assert_eq!(choice("mesh_warp", "mode"), (vec!["perspective", "barrel", "wave", "pinch", "whip_stretch"], "perspective"));
+        assert!(matches!(by_name("mesh_warp").unwrap().param("center").unwrap().1.kind, ParamKind::Vec2 { default: [0.5, 0.5] }));
+        assert!(matches!(by_name("laser_wipe").unwrap().param("second").unwrap().1.kind, ParamKind::Layer));
+        // Every default builds without a diagnostic.
+        for (name, ..) in CINEMA {
+            let (effect, warnings) = crate::Effect::build(name, Vec::<(&str, Anim)>::new()).unwrap();
+            assert!(warnings.is_empty(), "{name}: {warnings:?}");
+            assert_eq!(effect.at(0.0).layer_refs(), Vec::<&str>::new(), "{name}");
+        }
+    }
+
+    #[test]
+    fn cinema_effects_resolve_params_and_validate_choices() {
+        use crate::anim::{Ease, Key};
+        use crate::Effect;
+        let choice = |v: &str| Anim::Const(Value::Choice(v.into()));
+        // Choices resolve to the index the shaders branch on.
+        for (i, tonemap) in ["agx", "aces", "filmic", "none"].iter().enumerate() {
+            let (e, _) = Effect::build("film_stock", [("tonemap", choice(tonemap))]).unwrap();
+            assert_eq!(e.at(0.0).choice_index("tonemap"), i, "{tonemap}");
+        }
+        for (i, preset) in ["kodak2383", "studio_dark", "neon_noir", "clean"].iter().enumerate() {
+            let (e, _) = Effect::build("film_stock", [("preset", choice(preset))]).unwrap();
+            assert_eq!(e.at(0.0).choice_index("preset"), i, "{preset}");
+        }
+        for (i, mode) in ["perspective", "barrel", "wave", "pinch", "whip_stretch"].iter().enumerate() {
+            let (e, _) = Effect::build("mesh_warp", [("mode", choice(mode))]).unwrap();
+            assert_eq!(e.at(0.0).choice_index("mode"), i, "{mode}");
+        }
+        // Misspelt choices and parameters are refused with the fix.
+        let err = Effect::build("film_stock", [("tonemap", choice("acse"))]).unwrap_err();
+        assert!(err.errors[0].contains("Did you mean @aces?"), "{err:?}");
+        let err = Effect::build("mesh_warp", [("mode", choice("whip_strech"))]).unwrap_err();
+        assert!(err.errors[0].contains("Did you mean @whip_stretch?"), "{err:?}");
+        let err = Effect::build("liquid_glass", [("refraction", Anim::from(4.0))]).unwrap_err();
+        assert!(err.errors[0].contains("Did you mean `refract`"), "{err:?}");
+        let err = Effect::build("anamorphic_flare", [("tint", Anim::from(0.5))]).unwrap_err();
+        assert!(err.errors[0].contains("a colour like"), "{err:?}");
+        // Out of range: clamped, with a warning.
+        let (e, warnings) = Effect::build("optical_bokeh", [("blades", Anim::from(20.0)), ("radius", Anim::from(-3.0))]).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().all(|w| w.contains("clamped")));
+        assert_eq!((e.at(0.0).num("blades"), e.at(0.0).num("radius")), (12.0, 0.0));
+        // Colours from hex, layers by name, vectors, and keys resolved at t.
+        let (e, _) = Effect::build("liquid_glass", [("tint", Anim::Const(Value::Text("#ff000080".into())))]).unwrap();
+        let tint = e.at(0.0).color("tint");
+        assert!(tint[0] == 1.0 && tint[1] == 0.0 && (tint[3] - 128.0 / 255.0).abs() < 1e-9, "{tint:?}");
+        let (e, _) = Effect::build("laser_wipe", [("second", Anim::Const(Value::Choice("hero".into())))]).unwrap();
+        assert_eq!(e.at(0.0).layer_refs(), vec!["hero"]);
+        assert_eq!(e.at(0.0).choice("second"), "hero");
+        let (e, _) = Effect::build("mesh_warp", [("center", Anim::from(0.25))]).unwrap();
+        assert_eq!(e.at(0.0).vec2("center"), [0.25, 0.25]);
+        let sweep = Anim::keys(vec![Key { t: 0.0, v: Value::Num(-0.1), ease: Ease::Linear }, Key { t: 2.0, v: Value::Num(1.1), ease: Ease::Linear }]).unwrap();
+        let (e, warnings) = Effect::build("laser_wipe", [("progress", sweep)]).unwrap();
+        assert!(warnings.is_empty());
+        assert!(!e.is_static());
+        assert!((e.at(1.0).num("progress") - 0.5).abs() < 1e-12);
+        assert_eq!(e.at(5.0).num("progress"), 1.1);
     }
 }

@@ -62,7 +62,81 @@ pub fn cost_per_mpx(effect: &ResolvedEffect) -> f64 {
         Transform3d => PASS * 2.0,
         // Temporal effects multiply what comes before them; see `plan`.
         MotionBlur | Echo => PASS,
+        // The cinema set: the full-frame passes they record (low-resolution
+        // pyramid levels count by their area) plus their taps.
+        AnamorphicFlare => {
+            let star = if effect.num("starburst") > 0.0 { 48.0 * 0.25 } else { 0.0 };
+            PASS * (1.0 + 0.25 + 0.25) + PER_TAP * (4.0 * 0.25 + 33.0 * 0.4 + 4.0 + 9.0 + star)
+        }
+        OpticalBokeh => {
+            if effect.num("radius") <= 0.0 {
+                0.0
+            } else {
+                let per_tap = if effect.num("fringe") > 0.0 { 3.0 } else { 1.0 };
+                PASS * 2.0 + PER_TAP * (BOKEH_TAPS as f64 * per_tap + 9.0)
+            }
+        }
+        FilmStock => {
+            let halation = if effect.num("halation") > 0.0 { PASS * 0.6 + PER_TAP * (4.0 * 0.25 + 5.0 * 0.12 + 8.0 * 0.25) } else { 0.0 };
+            PASS + PER_TAP * 3.0 + halation
+        }
+        LiquidGlass => {
+            let blur = if effect.num("blur") > 0.5 { PASS * 0.45 + PER_TAP * 13.0 * 0.33 } else { 0.0 };
+            PASS + PER_TAP * 8.0 + blur
+        }
+        LaserWipe => PASS + PER_TAP * 12.0,
+        MeshWarp => PASS + PER_TAP * 4.0,
         _ => PASS,
+    }
+}
+
+/// Taps of the bokeh gather (a Vogel spiral fitted to the aperture).
+pub const BOKEH_TAPS: usize = 28;
+
+/// Dual-Kawase levels for a frosted blur of `radius` pixels: three, and one
+/// more per doubling beyond that so the taps stay at most about two texels
+/// apart (no ringing at large radii).
+pub fn kawase_levels(radius: f64) -> u32 {
+    if radius <= 20.0 {
+        3
+    } else {
+        ((radius / 2.5).log2().ceil() as u32).clamp(3, 6)
+    }
+}
+
+/// The offscreen passes an effect records at full quality, where that
+/// count is fixed by its parameters (the cinema effects); `None` where it
+/// also depends on the frame size. Includes the `mix` pass.
+pub fn pass_count(effect: &ResolvedEffect) -> Option<usize> {
+    use EffectKind::*;
+    let mixed = |n: usize| {
+        let mix = effect.num("mix");
+        if n > 0 && mix > 0.0 && mix < 1.0 { n + 1 } else { n }
+    };
+    Some(match effect.kind {
+        // Bright pass, three streak levels, composite.
+        AnamorphicFlare => mixed(if effect.num("intensity") > 0.0 { 5 } else { 0 }),
+        // Gather and resolve.
+        OpticalBokeh => mixed(if effect.num("radius") > 0.0 { 2 } else { 0 }),
+        // Halation: extract, two Kawase levels down, three up (two widths);
+        // then the finish, which mixes itself.
+        FilmStock => if effect.num("halation") > 0.0 { 7 } else { 1 },
+        // Kawase down to `levels`, up to half resolution, the composite.
+        LiquidGlass => mixed(if effect.num("blur") > 0.5 { 2 * kawase_levels(effect.num("blur")) as usize } else { 1 }),
+        LaserWipe | MeshWarp => mixed(1),
+        _ => return None,
+    })
+}
+
+/// Light above 1 in an HDR frame comes through the effect unclamped. True
+/// for the cinema effects (film stock only without a tone map, which is
+/// where it is brought to the display range); `false` makes no promise.
+pub fn keeps_hdr(effect: &ResolvedEffect) -> bool {
+    use EffectKind::*;
+    match effect.kind {
+        AnamorphicFlare | OpticalBokeh | LiquidGlass | LaserWipe | MeshWarp => true,
+        FilmStock => effect.choice("tonemap") == "none",
+        _ => false,
     }
 }
 
@@ -190,5 +264,56 @@ mod tests {
         assert!(p.estimate_ms <= 4.0 || p.scale[0] < 1.0, "{p:?}");
         let p = plan(&Budget::preview(4.0), &stack, (1920, 1080), &[None, Some(32)], false);
         assert!(p.samples[1].unwrap() < 32, "{p:?}");
+    }
+
+    #[test]
+    fn cinema_effects_budget_estimates_passes_and_supports_hdr() {
+        use EffectKind::*;
+        let six = [AnamorphicFlare, OpticalBokeh, FilmStock, LiquidGlass, LaserWipe, MeshWarp];
+        for kind in six {
+            let e = ResolvedEffect::new(kind);
+            let name = crate::catalog::info(kind).name;
+            // Every one costs at least a full-frame pass at its defaults,
+            // and less than a wide gaussian blur's worst case.
+            let cost = cost_per_mpx(&e);
+            assert!(cost >= PASS && cost < 2.0, "{name}: {cost}");
+            // The plan's estimate grows with the frame.
+            let hd = plan(&Budget::default(), &[e.clone()], (1920, 1080), &[None], false).estimate_ms;
+            let uhd = plan(&Budget::default(), &[e.clone()], (3840, 2160), &[None], false).estimate_ms;
+            assert!(uhd > hd * 3.5 && hd > 0.0, "{name}: {hd} {uhd}");
+            assert!(pass_count(&e).is_some_and(|n| n >= 1), "{name}");
+        }
+        // Pass counts follow the parameters.
+        let n = |e: ResolvedEffect| pass_count(&e).unwrap();
+        assert_eq!(n(ResolvedEffect::new(AnamorphicFlare)), 5);
+        assert_eq!(n(ResolvedEffect::new(AnamorphicFlare).with("intensity", Value::Num(0.0))), 0);
+        assert_eq!(n(ResolvedEffect::new(AnamorphicFlare).with("mix", Value::Num(0.5))), 6);
+        assert_eq!(n(ResolvedEffect::new(OpticalBokeh)), 2);
+        assert_eq!(n(ResolvedEffect::new(OpticalBokeh).with("radius", Value::Num(0.0))), 0);
+        assert_eq!(n(ResolvedEffect::new(FilmStock)), 7);
+        assert_eq!(n(ResolvedEffect::new(FilmStock).with("halation", Value::Num(0.0)).with("mix", Value::Num(0.5))), 1, "the finish mixes itself");
+        assert_eq!(n(ResolvedEffect::new(LiquidGlass)), 2 * kawase_levels(22.0) as usize);
+        assert_eq!(n(ResolvedEffect::new(LiquidGlass).with("blur", Value::Num(0.0))), 1);
+        assert_eq!((n(ResolvedEffect::new(LaserWipe)), n(ResolvedEffect::new(MeshWarp))), (1, 1));
+        assert_eq!(pass_count(&ResolvedEffect::new(EffectKind::GaussianBlur)), None);
+        // Kawase: three levels, more for wide frosting, taps at most about
+        // two texels apart at every radius.
+        assert_eq!((kawase_levels(0.0), kawase_levels(20.0), kawase_levels(64.0)), (3, 3, 5));
+        for radius in [1.0, 10.0, 22.0, 40.0, 64.0] {
+            let offset = radius / ((1u64 << kawase_levels(radius)) as f64 * 1.25);
+            assert!(offset <= 2.0, "radius {radius}: offset {offset}");
+        }
+        // Off effects cost nothing extra; dearer settings cost more.
+        assert_eq!(cost_per_mpx(&ResolvedEffect::new(OpticalBokeh).with("radius", Value::Num(0.0))), 0.0);
+        assert!(cost_per_mpx(&ResolvedEffect::new(OpticalBokeh).with("fringe", Value::Num(0.0))) < cost_per_mpx(&ResolvedEffect::new(OpticalBokeh)));
+        assert!(cost_per_mpx(&ResolvedEffect::new(LiquidGlass).with("blur", Value::Num(0.0))) < cost_per_mpx(&ResolvedEffect::new(LiquidGlass)));
+        // HDR: light above 1 comes through every cinema effect, except
+        // through film stock's tone map (that is its job).
+        for kind in [AnamorphicFlare, OpticalBokeh, LiquidGlass, LaserWipe, MeshWarp] {
+            assert!(keeps_hdr(&ResolvedEffect::new(kind)), "{kind:?}");
+        }
+        assert!(!keeps_hdr(&ResolvedEffect::new(FilmStock)));
+        assert!(keeps_hdr(&ResolvedEffect::new(FilmStock).with("tonemap", Value::Choice("none".into()))));
+        assert!(!keeps_hdr(&ResolvedEffect::new(EffectKind::Glow)));
     }
 }

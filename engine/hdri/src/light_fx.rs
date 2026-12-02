@@ -182,6 +182,12 @@ impl LightFx {
         self.aim.is_some() || (casts && self.gobo.is_some() && !self.fill_sky) || self.space_beam.is_some_and(|k| k > 0.0)
     }
 
+    /// The exponent of a 3D light's own beam (`space::beam_exponent`): 0 for a face that throws its light as a
+    /// Lambertian face does (`RoomLight::cone`).
+    pub fn cone(&self) -> f32 {
+        self.space_beam.unwrap_or(0.0)
+    }
+
     /// What of the light leaves its face toward `w`, the unit direction from
     /// a point of the room back to the light (room.rs): past its barn doors
     /// and through its grid from the face's middle, and (`casts`) through its
@@ -243,6 +249,13 @@ impl LightFx {
     /// wall the window is set in, as it was.
     pub fn against_sky(mut self, on: bool) -> LightFx {
         self.frame_hides = on;
+        self
+    }
+
+    /// Its light's level times `gain` (`Studio::new_with`'s lamps, lifted with the night's sky past what clamp() holds
+    /// of their EV): the frame its light paints.
+    pub fn lifted(mut self, gain: f32) -> LightFx {
+        self.gain *= gain;
         self
     }
 

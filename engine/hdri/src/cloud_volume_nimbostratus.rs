@@ -305,7 +305,8 @@ impl NsShape {
     /// `ns_k3` (the dome at its Cover, NS_LUMP, NS_LUMP_TILE_M, NS_UNEVEN_TOP_M), `ns_k4` (NS_STREAK_TILE_M,
     /// NS_STREAK_STRETCH, NS_STREAK_SHARE, NS_RAG2_TILE_M), `ns_k5` (NS_STREAK_FROM, NS_STREAK_TO, the strength's unit at
     /// the footprint's `threshold`, -), `ns_k6` (NS_WARP_M, NS_WARP_TILE_M, NS_RAG_STRETCH, NS_LUMP_STRETCH), `ns_k7` (the
-    /// billow tile's mean and spread, NS_LUMPS_TILE_M, NS_LUMPS_M), `ns_k8` (NS_SAG_M, NS_WEAK, -, -).
+    /// billow tile's mean and spread, NS_LUMPS_TILE_M, NS_LUMPS_M), `ns_k8` (NS_SAG_M, NS_WEAK, the droplets' diffraction
+    /// peak's share and HG, `cloud_light::droplet_phase`).
     pub(crate) fn gpu_layout(&self, out: &mut UploadBuilder, cover: f32, threshold: f32) {
         out.uniform("ns_a", [self.base_m, self.top_m, self.ragged, self.unevenness]);
         out.uniform("ns_b", [self.scud_m, self.scud, self.rain, self.darkness]);
@@ -318,7 +319,7 @@ impl NsShape {
         out.uniform("ns_k5", [NS_STREAK_FROM, NS_STREAK_TO, self.span(threshold), 0.0]);
         out.uniform("ns_k6", [NS_WARP_M, NS_WARP_TILE_M, NS_RAG_STRETCH, NS_LUMP_STRETCH]);
         out.uniform("ns_k7", [self.billow_mean, self.billow_std, NS_LUMPS_TILE_M, NS_LUMPS_M]);
-        out.uniform("ns_k8", [NS_SAG_M, NS_WEAK, 0.0, 0.0]);
+        out.uniform("ns_k8", [NS_SAG_M, NS_WEAK, crate::cloud_light::SLAB_PEAK_SHARE, crate::cloud_light::SLAB_PEAK_G]);
     }
 }
 

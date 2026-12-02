@@ -270,8 +270,10 @@ pub enum CandleLight {
     /// Irradiance on faces turned along +x, -x, +y, -y, +z, -z of the map's frame (a room's light, a studio's
     /// backdrop).
     Cube([Vec3f; 6]),
-    /// Outdoors: the floor's light (`FloorLighting`) with its key's direction (map frame), the ground's albedo.
-    Sky { lit: FloorLighting, key: Option<Vec3f>, ground: Vec3f },
+    /// Outdoors: the floor's light (`FloorLighting`) with its key's direction (map frame), the ground's albedo, and
+    /// whether a floor candle's pool is drawn round it (not where it stands on a mesh scene's face, a yacht's table,
+    /// which the mesh pass lights with the flames itself).
+    Sky { lit: FloorLighting, key: Option<Vec3f>, ground: Vec3f, pool: bool },
 }
 
 impl CandleLight {
@@ -283,7 +285,7 @@ impl CandleLight {
                 let pick = |v: f32, pos: Vec3f, neg: Vec3f| if v >= 0.0 { pos * (v * v) } else { neg * (v * v) };
                 pick(n.x, c[0], c[1]) + pick(n.y, c[2], c[3]) + pick(n.z, c[4], c[5])
             }
-            CandleLight::Sky { lit, key, ground } => {
+            CandleLight::Sky { lit, key, ground, .. } => {
                 let a = [n.x, n.y, n.z];
                 let k = key.map_or(0.0, |k| n.dot(k).max(0.0));
                 let (bd, bn) = lit.bounce(a, *ground);
@@ -1246,7 +1248,7 @@ impl CandleModel {
         }
         let _ = walked;
         // a floor candle's pool on the floor round it (outdoors)
-        if self.pool && !solid && d.y < -1.0e-6 {
+        if self.pool && !matches!(light, CandleLight::Sky { pool: false, .. }) && !solid && d.y < -1.0e-6 {
             let t = -o.y / d.y;
             let q = o + d * t;
             if t > 0.0 && q.x.hypot(q.z) < POOL_REACH {

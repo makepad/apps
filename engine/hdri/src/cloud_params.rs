@@ -14,8 +14,8 @@
 use super::*;
 use crate::noise::{hash01, hash_u32};
 
-/// `CloudLayerParams::genus`: the twelve types in the cloud chart's order, as files store them.
-pub const CLOUD_GENUS_NAMES: [&str; 12] = [
+/// `CloudLayerParams::genus`: the twelve types in the cloud chart's order, then the storm base, as files store them.
+pub const CLOUD_GENUS_NAMES: [&str; 13] = [
     "cirrus",
     "cirrocumulus",
     "cirrostratus",
@@ -28,6 +28,7 @@ pub const CLOUD_GENUS_NAMES: [&str; 12] = [
     "cumulonimbus",
     "lenticular",
     "mammatus",
+    "stormbase",
 ];
 
 /// Typed view of `CloudLayerParams::genus`, in CLOUD_GENUS_NAMES' (the chart's) order.
@@ -45,12 +46,15 @@ pub enum CloudGenus {
     Cumulonimbus,
     Lenticular,
     Mammatus,
+    /// The storm base: a low layer of thick, dark rolling masses under a bright layer (not a chart genus: the dark
+    /// bands of a stormy broken overcast, cloud_volume_stormbase.rs).
+    StormBase,
 }
 
 /// Phase 1's types, in chart order: the ones drawn, the Type dropdown's rows and the ones set_clouds accepts. The
 /// Lenticular was built and taken out (the owner, 2026-11-07): a saved one loads as a type this build does not draw,
 /// kept and not drawn, its block skipped by the lenient load.
-pub const CLOUD_GENUS_BUILT: [CloudGenus; 8] = [
+pub const CLOUD_GENUS_BUILT: [CloudGenus; 9] = [
     CloudGenus::Cirrus,
     CloudGenus::Cirrostratus,
     CloudGenus::Altocumulus,
@@ -59,14 +63,15 @@ pub const CLOUD_GENUS_BUILT: [CloudGenus; 8] = [
     CloudGenus::Stratocumulus,
     CloudGenus::Cumulus,
     CloudGenus::Cumulonimbus,
+    CloudGenus::StormBase,
 ];
 
 /// Each type's salt in a layer's streams (`fresh_cloud_seed`, `cloud_layer_seed`): [g] = 0x85EB_CA6B * (g + 1),
 /// wrapping. Never changed: every file's look rests on it.
-pub const CLOUD_GENUS_SALT: [u32; 12] = {
-    let mut salt = [0u32; 12];
+pub const CLOUD_GENUS_SALT: [u32; 13] = {
+    let mut salt = [0u32; 13];
     let mut g = 0;
-    while g < 12 {
+    while g < 13 {
         salt[g] = 0x85EB_CA6Bu32.wrapping_mul(g as u32 + 1);
         g += 1;
     }
@@ -74,8 +79,9 @@ pub const CLOUD_GENUS_SALT: [u32; 12] = {
 };
 
 impl CloudGenus {
-    /// Every type, in chart order: `genus as usize` indexes it, CLOUD_GENUS_NAMES and CLOUD_GENUS_SALT.
-    pub const ALL: [CloudGenus; 12] = [
+    /// Every type, in chart order and the storm base last: `genus as usize` indexes it, CLOUD_GENUS_NAMES and
+    /// CLOUD_GENUS_SALT.
+    pub const ALL: [CloudGenus; 13] = [
         CloudGenus::Cirrus,
         CloudGenus::Cirrocumulus,
         CloudGenus::Cirrostratus,
@@ -88,6 +94,7 @@ impl CloudGenus {
         CloudGenus::Cumulonimbus,
         CloudGenus::Lenticular,
         CloudGenus::Mammatus,
+        CloudGenus::StormBase,
     ];
 
     /// The string stored in `CloudLayerParams::genus` ("cirrus").
@@ -110,12 +117,14 @@ impl CloudGenus {
             CloudGenus::Cumulonimbus => "Cumulonimbus",
             CloudGenus::Lenticular => "Lenticular",
             CloudGenus::Mammatus => "Mammatus",
+            CloudGenus::StormBase => "Storm base",
         }
     }
 
-    /// The type a stored genus names, trimmed and in any case; None for a name this build does not know.
+    /// The type a stored genus names, trimmed and in any case, or its label (the storm base's "Storm base"); None for
+    /// a name this build does not know.
     pub fn of(name: &str) -> Option<CloudGenus> {
-        CloudGenus::ALL.into_iter().find(|genus| is_choice(name, genus.as_str()))
+        CloudGenus::ALL.into_iter().find(|genus| is_choice(name, genus.as_str()) || is_choice(name, genus.label()))
     }
 
     /// Drawn by this build, offered by the Type dropdown and accepted by set_clouds (CLOUD_GENUS_BUILT).
@@ -132,6 +141,7 @@ impl CloudGenus {
             CloudGenus::Cirrostratus => 0.9,
             CloudGenus::Altostratus => 0.55,
             CloudGenus::Altocumulus | CloudGenus::Stratus | CloudGenus::Stratocumulus | CloudGenus::Mammatus => 0.6,
+            CloudGenus::StormBase => 0.75,
             CloudGenus::Nimbostratus | CloudGenus::Cumulonimbus | CloudGenus::Lenticular => 1.0,
         }
     }
@@ -154,7 +164,7 @@ impl CloudGenus {
             CloudGenus::Cirrus | CloudGenus::Cirrocumulus => 0.5,
             CloudGenus::Stratus => 0.6,
             CloudGenus::Cirrostratus | CloudGenus::Altostratus | CloudGenus::Nimbostratus => 1.0,
-            CloudGenus::Altocumulus | CloudGenus::Stratocumulus | CloudGenus::Cumulus | CloudGenus::Mammatus | CloudGenus::Cumulonimbus | CloudGenus::Lenticular => 0.75,
+            CloudGenus::Altocumulus | CloudGenus::Stratocumulus | CloudGenus::Cumulus | CloudGenus::Mammatus | CloudGenus::Cumulonimbus | CloudGenus::Lenticular | CloudGenus::StormBase => 0.75,
         }
     }
 
@@ -257,6 +267,8 @@ pub const CLOUD_STRATUS_BASE_RANGE: (f32, f32) = (50.0, 12_000.0);
 pub const CLOUD_STRATUS_SIZE_RANGE: (f32, f32) = (0.3, 30.0);
 /// Stratus: the slab's own `density`, not a Volume's.
 pub const CLOUD_STRATUS_DENSITY_RANGE: (f32, f32) = (0.0, 1.0);
+/// `StratusParams::depth_m`: the slab's depth at Density 0 and its metres per unit of Density.
+pub const CLOUD_STRATUS_DEPTH_M: (f32, f32) = (150.0, 350.0);
 /// Stratus: `mottling`.
 pub const CLOUD_STRATUS_MOTTLING_RANGE: (f32, f32) = (0.0, 1.0);
 /// Stratus: `streaks`.
@@ -277,6 +289,16 @@ pub const CLOUD_STRATOCUMULUS_SHADING_RANGE: (f32, f32) = (0.0, 1.0);
 pub const CLOUD_STRATOCUMULUS_BILLOWS_RANGE: (f32, f32) = (0.0, 1.0);
 /// Stratocumulus: `rolls`.
 pub const CLOUD_STRATOCUMULUS_ROLLS_RANGE: (f32, f32) = (0.0, 1.0);
+/// Storm base: `base_m`, metres.
+pub const CLOUD_STORMBASE_BASE_RANGE: (f32, f32) = (100.0, 6000.0);
+/// Storm base: `tops_m`, metres, from its base plus CLOUD_MIN_THICKNESS_M.
+pub const CLOUD_STORMBASE_TOPS_RANGE: (f32, f32) = (300.0, 9000.0);
+/// Storm base: `size_km` (a logarithmic slider).
+pub const CLOUD_STORMBASE_SIZE_RANGE: (f32, f32) = (1.0, 40.0);
+/// Storm base: `rolls`.
+pub const CLOUD_STORMBASE_ROLLS_RANGE: (f32, f32) = (0.0, 1.0);
+/// Storm base: `mottling`.
+pub const CLOUD_STORMBASE_MOTTLING_RANGE: (f32, f32) = (0.0, 1.0);
 /// Cumulus: `base_m`, metres.
 pub const CLOUD_CUMULUS_BASE_RANGE: (f32, f32) = (200.0, 8000.0);
 /// Cumulus: `tops_m`, metres, from its lowest base plus CLOUD_MIN_THICKNESS_M.
@@ -333,11 +355,17 @@ pub struct CloudStackParams {
     pub march_steps: u32,
     /// Any number of layers, never truncated. Their order means nothing to the drawing: height does.
     pub layers: Vec<CloudLayerParams>,
+    /// The skyline's towers stand into the lowest sheet under 6 km (a Stratus, Stratocumulus or Nimbostratus that draws;
+    /// the rooftop lane, plan hdri-rooftop d): what of them stands over its base fades into it by the cloud a look
+    /// passes through up to it, at most the sheet's depth, softly and raggedly (`skyline::CityDeck`). For an eye under
+    /// the deck, as the clouds' eye is. None or false (files before it), or no such sheet: the strip stands in front of
+    /// every layer.
+    pub city_into_deck: Option<bool>,
 }
 
 impl Default for CloudStackParams {
     fn default() -> Self {
-        CloudStackParams { cover: 1.0, wind_deg: None, march_steps: 64, layers: Vec::new() }
+        CloudStackParams { cover: 1.0, wind_deg: None, march_steps: 64, layers: Vec::new(), city_into_deck: None }
     }
 }
 
@@ -381,6 +409,7 @@ pub struct CloudLayerParams {
     pub stratocumulus: Option<StratocumulusParams>,
     pub cumulus: Option<CumulusParams>,
     pub cumulonimbus: Option<CumulonimbusParams>,
+    pub stormbase: Option<StormBaseParams>,
     /// Set by the lift only and never shown (design §1.2): the layer is drawn as the older code drew it until a row
     /// that code cannot draw changes (`CloudLayerParams::edited`). Always the last field.
     pub classic: Option<ClassicLook>,
@@ -410,6 +439,7 @@ impl Default for CloudLayerParams {
             stratocumulus: None,
             cumulus: None,
             cumulonimbus: None,
+            stormbase: None,
             classic: None,
         }
     }
@@ -698,6 +728,30 @@ impl Default for CumulonimbusParams {
     }
 }
 
+/// Storm base (a marched deck, cloud_volume_stormbase.rs): a low layer of thick rolling masses, dark in their cores and
+/// light where they thin, with gaps; lit through the bright layers over it. Always marched.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct StormBaseParams {
+    /// CLOUD_STORMBASE_BASE_RANGE (900), metres.
+    pub base_m: f32,
+    /// CLOUD_STORMBASE_TOPS_RANGE (3600), metres: at least CLOUD_MIN_THICKNESS_M over the base.
+    pub tops_m: f32,
+    /// CLOUD_STORMBASE_SIZE_RANGE (9), km: the masses' size.
+    pub size_km: f32,
+    /// 0..=1 (0.3): rolls along the wind among the masses.
+    pub rolls: f32,
+    /// 0..=1 (0.5): the masses' thick and thin patches, from below a mottle of darker and lighter cloud.
+    pub mottling: f32,
+    /// CLOUD_DENSITY_RANGE (1): the march's.
+    pub density: f32,
+}
+
+impl Default for StormBaseParams {
+    fn default() -> Self {
+        StormBaseParams { base_m: 900.0, tops_m: 3600.0, size_km: 9.0, rolls: 0.3, mottling: 0.5, density: 1.0 }
+    }
+}
+
 /// What the lift keeps of an older layer (design §1.2): its amounts after the kind's floor and the height whose sun
 /// lit it. A classic layer is drawn by today's code from its parts until a row that code cannot draw changes.
 #[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
@@ -825,6 +879,9 @@ impl CloudLayerParams {
         if let Some(block) = self.cumulonimbus.as_mut() {
             block.clamp_fields(&join_path(prefix, "cumulonimbus"), f);
         }
+        if let Some(block) = self.stormbase.as_mut() {
+            block.clamp_fields(&join_path(prefix, "stormbase"), f);
+        }
         if let Some(block) = self.classic.as_mut() {
             block.clamp_fields(&join_path(prefix, "classic"), f);
         }
@@ -862,8 +919,31 @@ impl CloudLayerParams {
             Some(CloudGenus::Stratocumulus) => self.stratocumulus_params().base_m,
             Some(CloudGenus::Cumulus) => self.cumulus_params().base_m,
             Some(CloudGenus::Cumulonimbus) => self.cumulonimbus_params().base_m,
+            Some(CloudGenus::StormBase) => self.stormbase_params().base_m,
             _ => 0.0,
         }
+    }
+
+    /// A sheet layer's base and top over the ground (m): a Stratus', a Stratocumulus' or a Nimbostratus' that draws
+    /// something (Density over 0, as their builders ask). None for any other type, which lies in heaps or high veils
+    /// and is no deck (`skyline::CityDeck`).
+    pub fn sheet_deck(&self) -> Option<(f32, f32)> {
+        let (base, top, density) = match self.genus()? {
+            CloudGenus::Stratus => {
+                let b = self.stratus_params();
+                (b.base_m, b.base_m + b.depth_m(), b.density)
+            }
+            CloudGenus::Stratocumulus => {
+                let b = self.stratocumulus_params();
+                (b.base_m, b.tops_m, b.density)
+            }
+            CloudGenus::Nimbostratus => {
+                let b = self.nimbostratus_params();
+                (b.base_m, b.tops_m, b.density)
+            }
+            _ => return None,
+        };
+        (density > 0.0 && top > base).then_some((base, top))
     }
 
     /// The Cirrus block as clamp() holds it, or its defaults when there is none (`lightning_params`' rule).
@@ -906,6 +986,11 @@ impl CloudLayerParams {
         self.cumulonimbus.as_ref().map(CumulonimbusParams::clamped).unwrap_or_default()
     }
 
+    /// The storm base's block as clamp() holds it, or its defaults.
+    pub fn stormbase_params(&self) -> StormBaseParams {
+        self.stormbase.as_ref().map(StormBaseParams::clamped).unwrap_or_default()
+    }
+
     /// A Type change (design §5.4): every block is kept and the new type's is made if missing, `classic` is dropped,
     /// the species name picked goes (it named a form of the old type; several types share a species' name), a Cover
     /// that is None, the old type's default or the old type's new-layer Cover becomes the new type's new-layer Cover
@@ -946,6 +1031,7 @@ impl CloudLayerParams {
             CloudGenus::Stratocumulus if self.stratocumulus.is_none() => self.stratocumulus = Some(StratocumulusParams::default()),
             CloudGenus::Cumulus if self.cumulus.is_none() => self.cumulus = Some(CumulusParams::default()),
             CloudGenus::Cumulonimbus if self.cumulonimbus.is_none() => self.cumulonimbus = Some(CumulonimbusParams::default()),
+            CloudGenus::StormBase if self.stormbase.is_none() => self.stormbase = Some(StormBaseParams::default()),
             _ => {}
         }
     }
@@ -974,6 +1060,7 @@ impl CloudLayerParams {
                 CloudGenus::Stratocumulus => self.stratocumulus_params().row(key),
                 CloudGenus::Cumulus => self.cumulus_params().row(key),
                 CloudGenus::Cumulonimbus => self.cumulonimbus_params().row(key),
+                CloudGenus::StormBase => self.stormbase_params().row(key),
                 _ => None,
             },
         }
@@ -1019,6 +1106,7 @@ impl CloudLayerParams {
             CloudGenus::Stratocumulus => self.stratocumulus.as_mut().and_then(|block| block.row_mut(key)),
             CloudGenus::Cumulus => self.cumulus.as_mut().and_then(|block| block.row_mut(key)),
             CloudGenus::Cumulonimbus => self.cumulonimbus.as_mut().and_then(|block| block.row_mut(key)),
+            CloudGenus::StormBase => self.stormbase.as_mut().and_then(|block| block.row_mut(key)),
             _ => None,
         };
         match field {
@@ -1065,6 +1153,7 @@ block_rows! {
     StratocumulusParams { base_m, tops_m, size_km, softness, shading, billows, rolls, density }
     CumulusParams { base_m, tops_m, size_km, puffiness, flat_base, towers, clustering, streets, lean, softness, density }
     CumulonimbusParams { base_m, tops_m, azimuth_deg, distance_km, tower_km, anvil, anvil_m, overshoot, lean_deg, puffiness, darkness, rain_shaft, mammatus, density }
+    StormBaseParams { base_m, tops_m, size_km, rolls, mottling, density }
 }
 
 impl CirrusParams {
@@ -1138,6 +1227,12 @@ impl StratusParams {
         f.range(prefix, "streaks", &mut self.streaks, CLOUD_STRATUS_STREAKS_RANGE.0, CLOUD_STRATUS_STREAKS_RANGE.1, d.streaks);
         f.range(prefix, "ragged_edges", &mut self.ragged_edges, CLOUD_STRATUS_RAGGED_EDGES_RANGE.0, CLOUD_STRATUS_RAGGED_EDGES_RANGE.1, d.ragged_edges);
     }
+
+    /// The slab's depth over its base (m), as its volume is built: CLOUD_STRATUS_DEPTH_M's least depth and its metres per
+    /// unit of Density (design §2.2: 150 to 500).
+    pub fn depth_m(&self) -> f32 {
+        CLOUD_STRATUS_DEPTH_M.0 + CLOUD_STRATUS_DEPTH_M.1 * self.density.clamp(0.0, 1.0)
+    }
 }
 
 impl StratocumulusParams {
@@ -1191,6 +1286,18 @@ impl CumulonimbusParams {
     }
 }
 
+impl StormBaseParams {
+    pub(super) fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = StormBaseParams::default();
+        f.range(prefix, "base_m", &mut self.base_m, CLOUD_STORMBASE_BASE_RANGE.0, CLOUD_STORMBASE_BASE_RANGE.1, d.base_m);
+        hold_tops(f, prefix, &mut self.tops_m, self.base_m, CLOUD_STORMBASE_TOPS_RANGE, d.tops_m - d.base_m);
+        f.range(prefix, "size_km", &mut self.size_km, CLOUD_STORMBASE_SIZE_RANGE.0, CLOUD_STORMBASE_SIZE_RANGE.1, d.size_km);
+        f.range(prefix, "rolls", &mut self.rolls, CLOUD_STORMBASE_ROLLS_RANGE.0, CLOUD_STORMBASE_ROLLS_RANGE.1, d.rolls);
+        f.range(prefix, "mottling", &mut self.mottling, CLOUD_STORMBASE_MOTTLING_RANGE.0, CLOUD_STORMBASE_MOTTLING_RANGE.1, d.mottling);
+        f.range(prefix, "density", &mut self.density, CLOUD_DENSITY_RANGE.0, CLOUD_DENSITY_RANGE.1, d.density);
+    }
+}
+
 impl ClassicLook {
     pub(super) fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
         let d = ClassicLook::default();
@@ -1201,7 +1308,7 @@ impl ClassicLook {
     }
 }
 
-clamped_copy!(CloudStackParams, CloudLayerParams, CirrusParams, CirrostratusParams, AltocumulusParams, NimbostratusParams, StratusParams, StratocumulusParams, CumulusParams, CumulonimbusParams, ClassicLook);
+clamped_copy!(CloudStackParams, CloudLayerParams, CirrusParams, CirrostratusParams, AltocumulusParams, NimbostratusParams, StratusParams, StratocumulusParams, CumulusParams, CumulonimbusParams, StormBaseParams, ClassicLook);
 
 /// The name "+ Cloud" gives a new layer of `genus`: "<Label> N" with the lowest N >= 1 that no layer of `layers`
 /// shows (`cloud_display_name`, so an unnamed layer's shown name counts too), in any case, as a name addresses a
@@ -1369,7 +1476,7 @@ mod tests {
         assert_eq!(StratocumulusParams::default(), StratocumulusParams { base_m: 1200.0, tops_m: 1700.0, size_km: 2.5, softness: 0.5, shading: 0.5, billows: 0.5, rolls: 0.3, volume: false, density: 1.0 });
         assert_eq!(CumulusParams::default(), CumulusParams { base_m: 1200.0, tops_m: 2800.0, size_km: 1.5, puffiness: 0.7, flat_base: 0.7, towers: 0.3, clustering: 0.3, streets: 0.0, lean: 0.2, softness: 0.4, volume: true, density: 1.0 });
         assert_eq!(ClassicLook::default(), ClassicLook { coverage: 0.0, sharpness: 0.5, light_m: 2000.0 });
-        assert_eq!(CloudStackParams::default(), CloudStackParams { cover: 1.0, wind_deg: None, march_steps: 64, layers: Vec::new() });
+        assert_eq!(CloudStackParams::default(), CloudStackParams { cover: 1.0, wind_deg: None, march_steps: 64, layers: Vec::new(), city_into_deck: None });
         let genera = ["cumulus", "cirrus", "nimbostratus", "stratus", "stratocumulus", "noctilucent"];
         for genus in genera {
             assert!(held(&every_block(genus)).1.is_empty(), "{genus}: the defaults pass clamp unchanged");
@@ -1479,7 +1586,7 @@ mod tests {
         assert_eq!(report, ["sky.cloud_stack.layers[0].name", "sky.cloud_stack.layers[0].seed"]);
         // The stack's own fields, and the list is never truncated.
         let mut p = HdriParams::default();
-        p.sky.cloud_stack = Some(CloudStackParams { cover: 1.0e9, wind_deg: Some(-90.0), march_steps: 5, layers: vec![CloudLayerParams::default(); 40] });
+        p.sky.cloud_stack = Some(CloudStackParams { cover: 1.0e9, wind_deg: Some(-90.0), march_steps: 5, layers: vec![CloudLayerParams::default(); 40], city_into_deck: None });
         assert_eq!(p.clamp(), ["sky.cloud_stack.cover", "sky.cloud_stack.wind_deg", "sky.cloud_stack.march_steps"]);
         let stack = p.sky.cloud_stack.as_ref().unwrap();
         assert_eq!((stack.cover, stack.wind_deg, stack.march_steps, stack.layers.len()), (1.0, Some(270.0), 16, 40));
@@ -1548,14 +1655,15 @@ mod tests {
             assert_eq!(CloudGenus::of(genus.label()), Some(genus));
             assert_eq!(CLOUD_GENUS_SALT[i], 0x85EB_CA6Bu32.wrapping_mul(i as u32 + 1));
         }
-        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::label), ["Cirrus", "Cirrostratus", "Altocumulus", "Nimbostratus", "Stratus", "Stratocumulus", "Cumulus", "Cumulonimbus"]);
-        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::default_cover), [0.35, 0.9, 0.6, 1.0, 0.6, 0.6, 0.35, 1.0]);
+        // (the storm base, built for the Thunderstorm's dark bands, is the last)
+        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::label), ["Cirrus", "Cirrostratus", "Altocumulus", "Nimbostratus", "Stratus", "Stratocumulus", "Cumulus", "Cumulonimbus", "Storm base"]);
+        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::default_cover), [0.35, 0.9, 0.6, 1.0, 0.6, 0.6, 0.35, 1.0, 0.75]);
         // A new Stratus is made closed, its first species nebulosus (the owner, 2026-11-01); a saved one with no Cover
         // keeps its 0.6. Every other type is made at its default.
-        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::new_cover), [None, None, None, None, Some(1.0), None, None, None]);
+        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::new_cover), [None, None, None, None, Some(1.0), None, None, None, None]);
         // (a Stratus volume 0.6: the volumes design §2.4, a layer's lower forward share)
-        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::default_lining), [0.5, 1.0, 0.75, 1.0, 0.6, 0.75, 0.75, 0.75]);
-        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::default_shade_below), [0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::default_lining), [0.5, 1.0, 0.75, 1.0, 0.6, 0.75, 0.75, 0.75, 0.75]);
+        assert_eq!(CLOUD_GENUS_BUILT.map(CloudGenus::default_shade_below), [0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
     }
 
     /// Design §1.1, §5.5: "<Type> N" with the lowest free N (an unnamed layer's shown name counts), fresh seeds in
@@ -1602,6 +1710,7 @@ mod tests {
                 layer.stratocumulus.is_some(),
                 layer.cumulus.is_some(),
                 layer.cumulonimbus.is_some(),
+                layer.stormbase.is_some(),
             ];
             assert_eq!(blocks.iter().filter(|&&b| b).count(), 1, "{genus:?}: its own block alone");
             assert_eq!(layer.genus(), Some(genus));
@@ -1612,6 +1721,7 @@ mod tests {
                 CloudGenus::Nimbostratus => 1000.0,
                 CloudGenus::Stratus => 400.0,
                 CloudGenus::Cumulonimbus => 1000.0,
+                CloudGenus::StormBase => 900.0,
                 _ => 1200.0,
             };
             assert_eq!(layer.base_m(), base, "{genus:?}");
@@ -1773,6 +1883,8 @@ mod tests {
             volumetric: older.volumetric.clone(),
             weather: older.weather.clone(),
             cloud_stack: None,
+            bodies: None,
+            open_space: None,
         };
         let folded = crate::weather::weathered_sky(&as_older);
         assert_eq!(folded.clouds.coverage, 1.0, "the Rain kind still closes the older build's deck");

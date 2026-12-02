@@ -24,13 +24,75 @@ use crate::{dome_look, CloudGenus, DOME_COLUMNS, DOME_ROWS};
 
 /// T_d(tau) = 1 / (1 + TD_K tau) (design §2.3): a slab of optical depth 50 passes 0.154 of the light diffusely.
 pub(crate) const TD_K: f32 = 0.11;
+/// How the sun diffused through a layer drawn by the slab law spreads (the bright layer over a storm base): light that
+/// has crossed little cloud toward the sun still travels near the sun's way, and only past a few transport depths does
+/// it leave the cloud evenly. A Monte Carlo of the sun through a plane slab of droplets (HG g 0.85, albedo 1, sun at 27
+/// degrees; storm round 10) gives the transmitted light, per unit of its own flux, as one HG lobe of g
+/// 0.83 to 0.75 for slabs of optical depth 0.5 to 1.5 (rms log error 0.10-0.13): within 20 degrees of the sun 2 to 10
+/// times the even 1 / pi the law drew, toward the far sky a tenth to a twentieth of it; from a depth toward the sun of
+/// about 13 on it leaves evenly. So the drawn diffused sun is (1 - w) / pi + w x 4 HG(cos, SPREAD_G) x n: its lobe's
+/// share w = min(1, exp(-SPREAD_FALL (tau_sun - SPREAD_FROM))), fitted to the Monte Carlo's sunward excess at depths
+/// toward the sun of 4.4, 6.6, 8.8 and 13.2 (0.53, 0.21, 0.10, 0.016), and n (`spread_norm`) making its flux down
+/// through a level face the even light's, so what the layer sends down, and the dome it passes, stay the slab law's.
+pub(crate) const SPREAD_G: f32 = 0.78;
+pub(crate) const SPREAD_FROM: f32 = 2.8;
+pub(crate) const SPREAD_FALL: f32 = 0.4;
+/// The rows of `spread_norm`'s table over the sun's height (sin of its elevation, 0 to 1), and the steps of the
+/// hemisphere each row is summed over (rise, turn).
+const SPREAD_ROWS: usize = 65;
+const SPREAD_STEPS: [usize; 2] = [64, 128];
+
+/// The share of the diffused sun a layer drawn by the slab law sends along its lobe at depth `tau_sun` toward the sun
+/// (SPREAD_FROM, SPREAD_FALL).
+#[inline]
+pub(crate) fn spread_share(tau_sun: f32) -> f32 {
+    (-SPREAD_FALL * (tau_sun - SPREAD_FROM)).exp().min(1.0)
+}
+
+/// What makes the diffused sun's lobe, 4 HG(cos, SPREAD_G) over the looks up, send the even light's flux down through a
+/// level face under a sun `sun_up` (sin of its elevation) high: 1 / the sum over the upper hemisphere of the lobe times
+/// the look's height. One table for the whole program (built once, SPREAD_ROWS rows), read linearly.
+pub(crate) fn spread_norm(sun_up: f32) -> f32 {
+    static TABLE: std::sync::OnceLock<[f32; SPREAD_ROWS]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let [nr, nt] = SPREAD_STEPS;
+        let (dr, dt) = (std::f32::consts::FRAC_PI_2 / nr as f32, std::f32::consts::TAU / nt as f32);
+        let mut out = [1.0f32; SPREAD_ROWS];
+        for (row, value) in out.iter_mut().enumerate() {
+            let up = row as f32 / (SPREAD_ROWS - 1) as f32;
+            let level = (1.0 - up * up).max(0.0).sqrt();
+            let mut sum = 0.0f32;
+            for i in 0..nr {
+                // a look `rise` above the horizon, turned `turn` from the sun's azimuth
+                let (sin_r, cos_r) = ((i as f32 + 0.5) * dr).sin_cos();
+                for j in 0..nt {
+                    let cos = cos_r * ((j as f32 + 0.5) * dt).cos() * level + sin_r * up;
+                    sum += 4.0 * hg_phase(cos, SPREAD_G) * sin_r * cos_r;
+                }
+            }
+            *value = 1.0 / (sum * dr * dt);
+        }
+        out
+    });
+    let f = sun_up.clamp(0.0, 1.0) * (SPREAD_ROWS - 1) as f32;
+    let i = (f as usize).min(SPREAD_ROWS - 2);
+    table[i] + (table[i + 1] - table[i]) * (f - i as f32)
+}
 /// The ice family's lobes (design §2.3): ICE_GAIN x ((1 - lining) HG(ICE_G_BROAD) + lining HG(ICE_G_FORWARD)), the
 /// Silver lining 0.5 by default.
 const ICE_G_BROAD: f32 = 0.3;
 const ICE_G_FORWARD: f32 = 0.85;
 const ICE_GAIN: f32 = 1.5;
-/// A slab's forward lobe (design §2.3): lining x SLAB_GAIN x HG(SLAB_G) through half its depth.
+/// A slab's forward lobe (design §2.3): lining x SLAB_GAIN x the droplets' forward phase through half its depth, in
+/// the sun's own colour as it reaches the slab. A water droplet of a stratus or a fog (radius 5 to 10 um, near ten times
+/// the light's wavelength) scatters about half of what it takes out of the beam by diffraction, into a narrow strong
+/// peak round the sun (its first dark ring at 0.61 lambda / r, about 2 degrees: SLAB_PEAK_G, SLAB_PEAK_SHARE), and the
+/// rest by refraction and reflection into a broad weak lobe, which the slab's many scatterings spread further
+/// (SLAB_G). One lobe of HG 0.6 for all of it drew a warm glow 10 to 40 degrees wide where a photograph of the sun
+/// through fog or stratus clips within about 2 degrees and is one hue past that.
 const SLAB_G: f32 = 0.6;
+pub(crate) const SLAB_PEAK_G: f32 = 0.97;
+pub(crate) const SLAB_PEAK_SHARE: f32 = 0.5;
 const SLAB_GAIN: f32 = 1.5;
 /// A sheet's cover stands for the optical depth -ln(1 - cover) in its diffuse transmittance. The cover is held below
 /// this, where its opacity rounds to 1.
@@ -63,11 +125,18 @@ pub enum LightFamily {
 }
 
 /// The family a modern layer of `genus` is lit by. A lifted layer is Classic whatever its type.
+/// Whether a slab of `genus` is of water droplets, whose diffraction peak round the sun is half its forward light
+/// (`droplet_phase`): a Stratus', an Altostratus', a Nimbostratus'; an ice Cirrostratus' sheet keeps its one broad lobe
+/// (its crystals' optics, the halo among them, are not the droplets').
+pub fn has_droplet_peak(genus: CloudGenus) -> bool {
+    family_of(genus) == LightFamily::Slab && genus != CloudGenus::Cirrostratus
+}
+
 pub fn family_of(genus: CloudGenus) -> LightFamily {
     match genus {
         CloudGenus::Cirrus | CloudGenus::Cirrocumulus => LightFamily::Ice,
         CloudGenus::Cirrostratus | CloudGenus::Altostratus | CloudGenus::Nimbostratus | CloudGenus::Stratus => LightFamily::Slab,
-        CloudGenus::Altocumulus | CloudGenus::Stratocumulus | CloudGenus::Cumulus | CloudGenus::Cumulonimbus | CloudGenus::Lenticular | CloudGenus::Mammatus => LightFamily::Heap,
+        CloudGenus::Altocumulus | CloudGenus::Stratocumulus | CloudGenus::Cumulus | CloudGenus::Cumulonimbus | CloudGenus::Lenticular | CloudGenus::Mammatus | CloudGenus::StormBase => LightFamily::Heap,
     }
 }
 
@@ -147,6 +216,11 @@ pub trait LitEntry {
     fn sun_share(&self) -> Option<f32> {
         None
     }
+    /// A placed storm: its shadow (`plane_cover` at its base) falls on the cloud volumes under it, the one pairing of
+    /// two marched entries; on flat entries it casts none.
+    fn casts_on_volumes(&self) -> bool {
+        false
+    }
 }
 
 /// What the light pass reads of the map.
@@ -163,6 +237,15 @@ pub struct LightInputs<'a> {
     /// The clear sky's radiance along a direction (map frame, the discs apart), which colours the open sky beside a
     /// heap's face (`EntryLight::side`); None leaves the side the dome's colour.
     pub sky_at: Option<&'a dyn Fn(Vec3f) -> Vec3f>,
+    /// A town's lamps' light on a cloud base at a height, by where a view meets it (`NightSky::town_below`, a white
+    /// base's radiance), which the stack adds per view through the entries under it (`passed_below`), each entry sending
+    /// back its share (`below_reflectance`); None without a town's glow, and every entry is lit as without it. The light
+    /// pass itself does not read it.
+    pub town_below: Option<&'a dyn Fn(f32) -> Option<crate::night::TownBelow>>,
+    /// The clear sky's mean radiance (`a_top`'s) seen from a height over the ground (`Atmosphere::ambient_at`, plus
+    /// the night's): the dome the layers over a storm base pass to it is the sky over the highest of them, not the sky
+    /// seen from the ground through the low haze ([`sky_over_layers`]). None leaves it `a_top`.
+    pub sky_over: Option<&'a dyn Fn(f32) -> Vec3f>,
 }
 
 /// The open sky beside a heap's face is kept for this many azimuths of the face (`EntryLight::side`).
@@ -235,6 +318,9 @@ pub struct EntryLight {
     pub dome_share: f32,
     /// tau_i where it covers, weighted by its cover; the depth T_d reads.
     pub mean_tau: f32,
+    /// A slab's droplets' diffraction peak's share of its forward lobe (`slab_phase`): SLAB_PEAK_SHARE for a water
+    /// slab ([`has_droplet_peak`]), 0 for an ice Cirrostratus and every other family.
+    pub peak_share: f32,
 }
 
 impl EntryLight {
@@ -290,6 +376,15 @@ fn look_tau(family: LightFamily, cover: f32, tau: f32) -> f32 {
     }
 }
 
+/// What a deck's base sends back down of the light that reaches it from below (a town's lamps, `NightSky::town_below`),
+/// per unit of a white base's radiance under that light: one law for every deck (the older 2D layer, the older volume, a
+/// stack's flat and marched entries), its diffuse reflectance 1 - T_d(tau) at the optical depth its look stands for
+/// (`look_tau`: a slab's own, a sheet's or a volume's whose Beer-Lambert opacity its cover is). The caller weights it by
+/// the deck's opacity there, as it weights its other light.
+pub fn below_reflectance(family: LightFamily, cover: f32, tau: f32) -> f32 {
+    1.0 - diffuse_transmittance(look_tau(family, cover, tau))
+}
+
 /// The light pass (design §2.1 steps 3-5, §2.3; the lifted layers, design §1.2), once per map, over the built entries
 /// in ascending height.
 /// - Each entry gets its sun at its light height.
@@ -302,18 +397,27 @@ fn look_tau(family: LightFamily, cover: f32, tau: f32) -> f32 {
 /// - On a classic-only stack every cascade is exactly 1.
 pub fn light_pass<E: LitEntry>(entries: &[E], inputs: &LightInputs) -> Vec<EntryLight> {
     let looks = (DOME_ROWS * DOME_COLUMNS) as f32;
-    // Each entry's sun at its height, its share of the dome and its depth where it covers, through its stand-in.
-    let mut lights: Vec<EntryLight> = entries
+    // Each entry's sun at its height, its share of the dome and its depth where it covers, through its stand-in; and
+    // what it passes a storm base under it, look by look (`through_above`): the mean over the dome's looks of the sun's
+    // straight share through it, exp(-tau / sun_up), and of T_d, each at the look's depth taken back to vertical (tau x
+    // the look's sine), the depth over the place where the look meets it, as the slab law draws it there.
+    let up = inputs.sun_dir.y.max(0.0);
+    let (mut lights, passed): (Vec<EntryLight>, Vec<(f32, f32)>) = entries
         .iter()
         .map(|entry| {
             let family = if entry.is_classic() { LightFamily::Classic } else { family_of(entry.genus()) };
             let (mut covered, mut depth) = (0.0f32, 0.0f32);
+            let (mut direct, mut diffuse) = (0.0f32, 0.0f32);
             for j in 0..DOME_ROWS {
                 for k in 0..DOME_COLUMNS {
-                    let s = entry.stand_in(dome_look(j, k).0);
+                    let (look, sine) = dome_look(j, k);
+                    let s = entry.stand_in(look);
                     let cover = if s.cover > 0.0 { s.cover.min(1.0) } else { 0.0 };
                     covered += cover;
                     depth += cover * look_tau(family, cover, s.tau);
+                    let vertical = if cover > 0.0 { look_tau(family, cover, s.tau).max(0.0) * sine } else { 0.0 };
+                    direct += if up > 0.0 { (-vertical / up.max(0.01)).exp() } else { 0.0 };
+                    diffuse += diffuse_transmittance(vertical);
                 }
             }
             // A cloud volume is lit at its base and at its top (two calls), every other entry at its light height (one).
@@ -324,7 +428,7 @@ pub fn light_pass<E: LitEntry>(entries: &[E], inputs: &LightInputs) -> Vec<Entry
                     (sun, sun)
                 }
             };
-            EntryLight {
+            let light = EntryLight {
                 family,
                 sun,
                 sun_top,
@@ -335,9 +439,11 @@ pub fn light_pass<E: LitEntry>(entries: &[E], inputs: &LightInputs) -> Vec<Entry
                 rows: entry.rows(),
                 dome_share: covered / looks,
                 mean_tau: if covered > 0.0 { depth / covered } else { 0.0 },
-            }
+                peak_share: if !entry.is_classic() && has_droplet_peak(entry.genus()) { SLAB_PEAK_SHARE } else { 0.0 },
+            };
+            (light, (direct / looks, diffuse / looks))
         })
-        .collect();
+        .unzip();
     // What each entry passes of the dome's light below it (its factor in the cascade), from its share and its depth.
     let passes: Vec<f32> = lights.iter().map(|light| 1.0 - light.dome_share * (1.0 - diffuse_transmittance(light.mean_tau))).collect();
     // Today's greying of the lifted layers (design §1.2): 1 - prod (1 - amount) over the built classic decks and
@@ -390,6 +496,18 @@ pub fn light_pass<E: LitEntry>(entries: &[E], inputs: &LightInputs) -> Vec<Entry
             let g = if entry.classic_amount().is_some() { 1.0 - classic_open } else { 1.0 - deck_open };
             let ambient = greyed(g) * cascade;
             (ambient, inputs.ground_albedo * ambient, Vec3f::default())
+        } else if entry.marched() && entry.genus() == CloudGenus::StormBase {
+            // The storm base is lit through the layers over it (the bright layer whose shade makes its darkness): its
+            // dome is the open sky they leave and the light they pass diffusely, the sun's included; its sun what they
+            // pass straight (`through_above`, applied to its sun below). Its ground is lit by what reaches it under
+            // them, itself and the entries below (`bounce` keeps the dome undimmed by marched entries: under a closed
+            // bright layer the ground's olive was lit by about three times the dome that reached the base's top).
+            let over = sky_over_layers(&entries[i + 1..], inputs);
+            let (straight, dome) = through_above(&entries[i + 1..], &passed[i + 1..], inputs.a_top, over, lights[i].sun_top, inputs.sun_dir);
+            let (dome_down, lit_down) = entries[..=i].iter().zip(&passes[..=i]).fold((1.0f32, 1.0f32), |(d, l), (below, &pass)| (d * pass, l * below.sun_share().unwrap_or(pass)));
+            let placed: f32 = entries[i + 1..].iter().zip(&passes[i + 1..]).filter(|(above, _)| above.casts_on_volumes()).map(|(above, &pass)| above.sun_share().unwrap_or(pass)).product();
+            let sun_down = (inputs.sun_at)(0.0) * (inputs.sun_dir.y.max(0.0) / std::f32::consts::PI * straight * placed * lit_down);
+            (dome, inputs.ground_albedo * (dome * dome_down), inputs.ground_albedo * sun_down)
         } else if entry.marched() {
             // A volume's dome is greyed once (design §12.9 item 5): what its own cover hides of the dome is in its
             // tau_up's T_d already, so it greys only by the entries above it, without the classic half. Greyed by its
@@ -403,12 +521,126 @@ pub fn light_pass<E: LitEntry>(entries: &[E], inputs: &LightInputs) -> Vec<Entry
             let open_above = lights[i..].iter().fold(1.0f32, |open, light| open * (1.0 - light.dome_share));
             (greyed(1.0 - open_above) * cascade, bounce, sun_bounce)
         };
+        // A bright layer drawn by the slab law over a storm base (`draws_by_slab_law`) is lit from below by what lies
+        // under it: where the base covers (its share of the dome), the base's top, which sends up what the slab law
+        // does not pass of the light on it (1 - T_d of its depth: the dome over it and the sun it gets straight, both as
+        // its own light takes them); through its gaps, the base's ground, the ground under them both lit by what passes
+        // them (`bounce` keeps the dome undimmed by the marched layers). Given the ground alone, grass in the base's
+        // shade, the light between the layers was missing (storm round 8 review: about 0.75 of the view down is the
+        // base's top, a cloud's albedo against the grass's).
+        let (ground, ground_sun) = match storm_base_under(entries, i).filter(|_| draws_by_slab_law(entries, i)) {
+            Some(j) => {
+                let (share, base) = (lights[j].dome_share.clamp(0.0, 1.0), &lights[j]);
+                let reflects = 1.0 - diffuse_transmittance(base.mean_tau);
+                let top = base.ambient * reflects;
+                let top_sun = base.sun_top * (inputs.sun_dir.y.max(0.0) / std::f32::consts::PI * reflects);
+                (top * share + base.ground * (1.0 - share), top_sun * share + base.ground_sun * (1.0 - share))
+            }
+            None => (ground, ground_sun),
+        };
+        if entry.marched() && entry.genus() == CloudGenus::StormBase {
+            let (straight, _) = through_above(&entries[i + 1..], &passed[i + 1..], inputs.a_top, inputs.a_top, lights[i].sun_top, inputs.sun_dir);
+            lights[i].sun = lights[i].sun * straight;
+            lights[i].sun_top = lights[i].sun_top * straight;
+        }
         lights[i].ambient = ambient;
         lights[i].ground = ground;
         lights[i].ground_sun = ground_sun;
         lights[i].side = ring.map(|r| ambient * r);
     }
     lights
+}
+
+/// What the entries under each of `entries` pass of light rising from the ground to its base, as the light pass's
+/// cascade passes the dome's: the product of their passes (their share of the dome and their depth there), the
+/// marched entries dimming nothing yet. A town's light under the clouds (`LightInputs::town_below`) reaches each base
+/// through it.
+pub fn passed_below<E: LitEntry>(entries: &[E], lights: &[EntryLight]) -> Vec<f32> {
+    let mut under = 1.0f32;
+    entries
+        .iter()
+        .zip(lights)
+        .map(|(entry, light)| {
+            let here = under;
+            if !entry.marched() {
+                under *= 1.0 - light.dome_share * (1.0 - diffuse_transmittance(light.mean_tau));
+            }
+            here
+        })
+        .collect()
+}
+
+/// Whether entry `i` is drawn by the slab law (cloud_volume_stratus.rs SLAB_LAW): a marched Stratus over a marched storm
+/// base. The storm base is lit by what the layers over it pass by the slab law (`through_above`); its bright layer drawn
+/// by the heap's light law sent down about twice that law's diffused sun (storm round 8, E2), so the sky the viewer saw
+/// over the base was not the sky that lit it. Drawn by the same law, the light is counted once.
+/// A modern entry only: a Stratus lifted from an older map (a classic volume) keeps its own law, as the stack draws it.
+pub fn draws_by_slab_law<E: LitEntry>(entries: &[E], i: usize) -> bool {
+    entries.get(i).is_some_and(|entry| entry.marched() && !entry.is_classic() && entry.genus() == CloudGenus::Stratus) && storm_base_under(entries, i).is_some()
+}
+
+/// The nearest marched modern storm base under entry `i` (entries stand in ascending height).
+fn storm_base_under<E: LitEntry>(entries: &[E], i: usize) -> Option<usize> {
+    entries.get(..i)?.iter().rposition(|below| below.marched() && !below.is_classic() && below.genus() == CloudGenus::StormBase)
+}
+
+/// The dome over the entries over a storm base (`entries`): the clear sky seen from the top of the highest one it looks
+/// through (`LightInputs::sky_over`), a_top without one. The sky seen from the ground is whitened by the low haze's
+/// sunlit in-scatter, which lies under those layers: under a storm it is their shade, not their light (storm round 11:
+/// Haze 1.5, the sun at 27 degrees, a bright layer at 4 km: B/R 1.57 from the ground, 3.0 over the layer, at about half
+/// the light; the base's dome B/R 1.01 -> 1.08 and 18 % less light, its darks' 0.87-0.99 -> 0.91-1.02, cedar_bridge's
+/// light from above 1.29). A placed storm is not a layer over it (`through_above`, which gives the haze under them
+/// back its glow where the sun passes them straight).
+fn sky_over_layers<E: LitEntry>(entries: &[E], inputs: &LightInputs) -> Vec3f {
+    let top = entries
+        .iter()
+        .filter(|entry| !entry.casts_on_volumes())
+        .map(|entry| entry.volume_shell_m().map_or(entry.light_height_m(), |(_, top_m)| top_m))
+        .fold(None, |top: Option<f32>, h| Some(top.map_or(h, |top| top.max(h))));
+    match (top, inputs.sky_over) {
+        (Some(top_m), Some(sky_over)) => sky_over(top_m),
+        _ => inputs.a_top,
+    }
+}
+
+/// The light the entries over a storm base pass to its top (`entries`, and `passed`: each one's mean over the dome's
+/// looks of the sun's straight share and of T_d, at the depth over the place each look meets it, `light_pass`): (the
+/// share of the sun that reaches it straight, prod(straight share); the dome over it, a radiance: the open dome they
+/// pass, a_top x prod(T_d), and the sun they pass diffusely, spread evenly over the sky above, sun x sun_up / pi x
+/// (prod(T_d) - straight)). Energy: what reaches the top straight and diffusely is what the slab law passes where each
+/// look meets the layers, never more than the sun and the dome over them. Taken look by look, not from a layer's mean
+/// share and depth: a bright layer with soft holes has many looks at a partial depth, and exp and T_d of the mean
+/// depth gave the base too much straight sun and too little diffused light (storm round 9 review: half the looks at
+/// tau 20 and half at 1, 2.7 times the sun and 14 % less diffused). A
+/// placed storm is not a layer over it: its own shadow falls on the volumes under it where it stands
+/// (`t_above_volume`). The open dome is the sky over the layers (`over`, [`sky_over_layers`]) plus the glow of the
+/// haze under them (`a_top` - `over`), which is lit as far as the sun passes them straight: as they thin to nothing
+/// the dome is a_top again, where the sky over them alone halved it at the first trace of cover.
+fn through_above<E: LitEntry>(entries: &[E], passed: &[(f32, f32)], a_top: Vec3f, over: Vec3f, sun: Vec3f, sun_dir: Vec3f) -> (f32, Vec3f) {
+    let up = sun_dir.y.max(0.0);
+    let (mut straight, mut diffuse) = (1.0f32, 1.0f32);
+    for (entry, &(direct, td)) in entries.iter().zip(passed) {
+        if entry.casts_on_volumes() {
+            continue;
+        }
+        straight *= direct;
+        diffuse *= td;
+    }
+    let scattered = (diffuse - straight).max(0.0);
+    let haze = Vec3f::max_componentwise(a_top - over, Vec3f::default());
+    (straight, over * diffuse + haze * straight + sun * (up / std::f32::consts::PI * scattered))
+}
+
+/// The forward phase of a slab's water droplets at `cos_sun` (SLAB_PEAK_SHARE of it in the diffraction peak HG
+/// SLAB_PEAK_G, the rest in the broad lobe HG `g`): a flat slab's lobe ([`radiance`], g SLAB_G) and each octave of a
+/// slab volume's (`RayLight::droplets`, g the octave's). Normalised as each HG is, so it moves the light, never adds.
+pub(crate) fn droplet_phase(cos_sun: f32, g: f32) -> f32 {
+    slab_phase(cos_sun, g, SLAB_PEAK_SHARE)
+}
+
+/// [`droplet_phase`] with the peak's share `peak` (0: the broad lobe alone, an ice sheet's).
+fn slab_phase(cos_sun: f32, g: f32, peak: f32) -> f32 {
+    if peak > 0.0 { peak * hg_phase(cos_sun, SLAB_PEAK_G) + (1.0 - peak) * hg_phase(cos_sun, g) } else { hg_phase(cos_sun, g) }
 }
 
 /// A modern sheet's or slab's radiance along `d`, premultiplied by `shape.alpha`, by its family's law (design §2.3).
@@ -428,7 +660,7 @@ pub fn radiance(light: &EntryLight, shape: &Shape, d: Vec3f, sun_dir: Vec3f, t_a
         LightFamily::Slab => {
             let tau = shape.tau.max(0.0);
             let through = diffuse_transmittance(tau);
-            let forward = rows.lining * SLAB_GAIN * hg_phase(cos_sun, SLAB_G) * (-0.5 * tau).exp();
+            let forward = rows.lining * SLAB_GAIN * slab_phase(cos_sun, SLAB_G, light.peak_share) * (-0.5 * tau).exp();
             let diffuse = sun_dir.y.max(0.0) * through / std::f32::consts::PI;
             sun * (forward + diffuse) + light.ambient * (rows.sky_light * (0.5 + 0.5 * through))
         }
@@ -442,8 +674,8 @@ pub fn radiance(light: &EntryLight, shape: &Shape, d: Vec3f, sun_dir: Vec3f, t_a
 /// and 2 held.
 /// - A modern cloud volume above casts too, where the ray crosses its base: its plane cover there is what it takes of
 ///   the sun (`CloudVolume::shadow_cover`). The classic volume casts nothing, as today.
-/// - It is 1 with the sun at or below the horizon, where the hit shows no cloud, and for a marched entry (marched
-///   entries receive none of these shadows yet).
+/// - It is 1 with the sun at or below the horizon, where the hit shows no cloud, and for a marched entry (a marched
+///   entry's sun is taken at a point of it, [`t_above_volume`]). A placed storm casts nothing on a flat entry.
 /// - Two classic entries never pair: classic layers never shade each other, as today.
 /// - It fades in over the sun's first two degrees.
 /// - It never allocates.
@@ -454,35 +686,55 @@ pub fn t_above<E: LitEntry>(entries: &[E], i: usize, shape: &Shape, sun_dir: Vec
     if entry.marched() || !(shape.alpha > 0.0) || !(sun_dir.y > 0.0) {
         return 1.0;
     }
-    passed_from(&entries[i + 1..], entry.is_classic(), false, shape.hit_m, shape.height_m, sun_dir, held, false)
+    passed_from(&entries[i + 1..], entry.is_classic(), Receiver::Flat, shape.hit_m, shape.height_m, sun_dir, held, false)
 }
 
 /// T_above at a point of the marched cloud volume `i` (design §2.3: a higher flat entry shades a lower volume): the
 /// point is `hit_m` (metres east and south) at `height_m`, where the light of one record of its march came from (its
 /// mean depth), and every flat entry standing higher than the point takes Shade below times its plane cover where
-/// the sun's ray from the point crosses its plane, as [`t_above`] for a flat hit. Marched entries cast nothing yet.
-/// 1 with the sun at or below the horizon; it fades in over the sun's first two degrees. It never allocates.
+/// the sun's ray from the point crosses its plane, as [`t_above`] for a flat hit. Of the marched entries only a placed
+/// storm casts, and only on a cloud volume (`LitEntry::casts_on_volumes`: heaps under its base), never on another
+/// storm. 1 with the sun at or below the horizon; it fades in over the sun's first two degrees. It never allocates.
 pub fn t_above_volume<E: LitEntry>(entries: &[E], i: usize, hit_m: Vec2f, height_m: f32, sun_dir: Vec3f, held: bool) -> f32 {
     if i >= entries.len() || !(sun_dir.y > 0.0) {
         return 1.0;
     }
     let classic = entries[i].is_classic();
+    let receiver = if entries[i].casts_on_volumes() { Receiver::Storm } else { Receiver::Volume };
     let (below, above) = entries.split_at(i);
-    let passed = passed_from(below, classic, true, hit_m, height_m, sun_dir, held, true);
-    passed * passed_from(&above[1..], classic, true, hit_m, height_m, sun_dir, held, true)
+    let passed = passed_from(below, classic, receiver, hit_m, height_m, sun_dir, held, true);
+    passed * passed_from(&above[1..], classic, receiver, hit_m, height_m, sun_dir, held, true)
+}
+
+/// What a shadow falls on ([`passed_from`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Receiver {
+    /// A flat entry's hit.
+    Flat,
+    /// A point of a marched cloud volume.
+    Volume,
+    /// A point of a placed storm.
+    Storm,
 }
 
 /// What the entries of `above` leave of the sun at a hit `hit_m` at `height_m` (the loop of [`t_above`]), faded in over
-/// the sun's first degrees: every flat entry, and every modern cloud volume where the hit is no marched one's (`marched`:
-/// two marched entries never pair yet). `over_only` skips an entry standing no higher than the hit (a volume's point
-/// can stand above a flat entry inside its shell).
-fn passed_from<E: LitEntry>(above: &[E], classic: bool, marched: bool, hit_m: Vec2f, height_m: f32, sun_dir: Vec3f, held: bool, over_only: bool) -> f32 {
+/// the sun's first degrees: every flat entry, and every modern cloud volume where the hit is no marched one's
+/// (`receiver`: two marched entries never pair, but for a placed storm over a cloud volume's point). `over_only` skips
+/// an entry standing no higher than the hit (a volume's point can stand above a flat entry inside its shell).
+#[allow(clippy::too_many_arguments)]
+fn passed_from<E: LitEntry>(above: &[E], classic: bool, receiver: Receiver, hit_m: Vec2f, height_m: f32, sun_dir: Vec3f, held: bool, over_only: bool) -> f32 {
+    let marched = receiver != Receiver::Flat;
     let octaves = if held { HELD_SHADOW_OCTAVES } else { SHADOW_OCTAVES };
     // Along the sun's ray from the hit: metres east and south per metre of height.
     let slope = vec2f(sun_dir.x, sun_dir.z) * (1.0 / sun_dir.y);
     let mut passed = 1.0f32;
     for above in above {
-        if (above.marched() && (marched || above.is_classic())) || (classic && above.is_classic()) {
+        // (a placed storm over a volume's point: the one marched pair; over a flat entry or another storm, none)
+        if above.casts_on_volumes() {
+            if receiver != Receiver::Volume {
+                continue;
+            }
+        } else if (above.marched() && (marched || above.is_classic())) || (classic && above.is_classic()) {
             continue;
         }
         if over_only && !(above.height_m() > height_m) {
@@ -598,7 +850,7 @@ mod tests {
     }
 
     fn inputs(sun_at: &dyn Fn(f32) -> Vec3f) -> LightInputs<'_> {
-        LightInputs { sun_dir: dir_from_az_el(180.0, 40.0), a_top: A_TOP, ground_albedo: GROUND, sun_at, sky_at: None }
+        LightInputs { sun_dir: dir_from_az_el(180.0, 40.0), a_top: A_TOP, ground_albedo: GROUND, sun_at, sky_at: None, town_below: None, sky_over: None }
     }
 
     /// The dome greyed toward its own luminance by `g`, as clouds.rs:212-214 greys it by its coverage.
@@ -627,7 +879,7 @@ mod tests {
         // Its radiance: that law on the sun at its height through T_above, its ambient and the dome's bounce by Sky
         // light, the sun's bounce as it is (design §12.8 item 6), all times Brightness and alpha.
         let rows = LightRows { brightness: 0.8, sky_light: 1.3, lining: 0.75, shade_below: 1.0 };
-        let light = EntryLight { family: LightFamily::Heap, sun: vec3f(3.0, 2.5, 2.0), sun_top: vec3f(3.0, 2.5, 2.0), ambient: vec3f(0.1, 0.2, 0.4), ground: vec3f(0.02, 0.03, 0.01), ground_sun: vec3f(0.05, 0.04, 0.03), side: [Vec3f::default(); SIDE_AZIMUTHS], rows, dome_share: 0.4, mean_tau: 2.0 };
+        let light = EntryLight { family: LightFamily::Heap, sun: vec3f(3.0, 2.5, 2.0), sun_top: vec3f(3.0, 2.5, 2.0), ambient: vec3f(0.1, 0.2, 0.4), ground: vec3f(0.02, 0.03, 0.01), ground_sun: vec3f(0.05, 0.04, 0.03), side: [Vec3f::default(); SIDE_AZIMUTHS], rows, dome_share: 0.4, mean_tau: 2.0, peak_share: 0.0 };
         let (d, sun_dir) = (dir_from_az_el(170.0, 35.0), dir_from_az_el(180.0, 40.0));
         let shape = Shape { cover: 1.0, alpha: 0.7, tau: 0.0, tau_sun: 1.3, hit_m: Vec2f::default(), height_m: 1500.0 };
         let want = (light.sun * 0.6 * heap_sun(1.3, d.dot(sun_dir), 0.75) + (light.ambient + light.ground * volumetric::BOUNCE_SHARE) * 1.3 + light.ground_sun * volumetric::BOUNCE_SHARE) * (0.8 * 0.7);
@@ -647,7 +899,7 @@ mod tests {
         let lining = CloudGenus::Cirrus.default_lining();
         assert_eq!(lining, 0.5);
         let rows = LightRows { brightness: 1.0, sky_light: 1.0, lining, shade_below: CloudGenus::Cirrus.default_shade_below() };
-        let light = EntryLight { family: LightFamily::Ice, sun: vec3f(4.0, 3.5, 3.0), sun_top: vec3f(4.0, 3.5, 3.0), ambient: Vec3f::default(), ground: Vec3f::default(), ground_sun: Vec3f::default(), side: [Vec3f::default(); SIDE_AZIMUTHS], rows, dome_share: 0.3, mean_tau: 0.4 };
+        let light = EntryLight { family: LightFamily::Ice, sun: vec3f(4.0, 3.5, 3.0), sun_top: vec3f(4.0, 3.5, 3.0), ambient: Vec3f::default(), ground: Vec3f::default(), ground_sun: Vec3f::default(), side: [Vec3f::default(); SIDE_AZIMUTHS], rows, dome_share: 0.3, mean_tau: 0.4, peak_share: 0.0 };
         let sun_dir = dir_from_az_el(200.0, 25.0);
         let open = Shape { cover: 0.4, alpha: 0.4, tau: 0.0, tau_sun: 0.0, hit_m: Vec2f::default(), height_m: 9000.0 };
         let shaded = Shape { tau_sun: 8.0, ..open };
@@ -673,7 +925,7 @@ mod tests {
         assert_eq!(diffuse_transmittance(0.0), 1.0);
         let sun_dir = dir_from_az_el(180.0, 40.0);
         let rows = LightRows { brightness: 1.0, sky_light: 1.0, lining: CloudGenus::Nimbostratus.default_lining(), shade_below: 1.0 };
-        let light = EntryLight { family: LightFamily::Slab, sun: vec3f(5.0, 4.5, 4.0), sun_top: vec3f(5.0, 4.5, 4.0), ambient: vec3f(0.1, 0.12, 0.15), ground: Vec3f::default(), ground_sun: Vec3f::default(), side: [Vec3f::default(); SIDE_AZIMUTHS], rows, dome_share: 1.0, mean_tau: 50.0 };
+        let light = EntryLight { family: LightFamily::Slab, sun: vec3f(5.0, 4.5, 4.0), sun_top: vec3f(5.0, 4.5, 4.0), ambient: vec3f(0.1, 0.12, 0.15), ground: Vec3f::default(), ground_sun: Vec3f::default(), side: [Vec3f::default(); SIDE_AZIMUTHS], rows, dome_share: 1.0, mean_tau: 50.0, peak_share: 0.0 };
         let closed = Shape { cover: 1.0, alpha: 1.0, tau: 50.0, tau_sun: 0.0, hit_m: Vec2f::default(), height_m: 1000.0 };
         // Closed: no forward lobe left (e^-25), its diffuse share of the sun, the dome greyed through it.
         let through = diffuse_transmittance(50.0);
@@ -886,7 +1138,8 @@ mod stack_tests {
     /// Design §2.3: a higher layer takes Shade below times its cover off a lower flat layer's sun, where the sun's ray
     /// from the lower hit crosses it. It never does so the other way, and casts nothing at Shade below 0. In the map, a
     /// Stratus under a shading deck has lost its sun term. The Stratus and the Nimbostratus are marched volumes (the
-    /// volumes design §2.2, lane ns), and two marched entries never pair yet: here the Stratus is a classic deck at its
+    /// volumes design §2.2, lane ns), and two marched entries never pair (but a placed storm over a cloud volume, which
+    /// this does not draw): here the Stratus is a classic deck at its
     /// base, and the Nimbostratus over it casts its volume's shadow (`CloudVolume::shadow_cover`) as a flat layer does.
     /// (A marched entry's sun is taken at a point of it as the compositor takes a record's, `t_above_volume`.)
     #[test]

@@ -149,6 +149,27 @@ impl ShapedLight {
     /// outside, one smoothstep, so the light's reach and its cull stay. A
     /// polygon's distance then reaches as deep as its ramp starts
     /// (`FillLight::widened`); at 0 it is the bare shape, untouched.
+    /// The light with its level times `gain` (`Studio::new_with`'s lamps, lifted with the night's sky past what clamp()
+    /// holds of their EV): the colours it keeps of its own, a stroke's ramp and a paint layer's strokes and pixels; the
+    /// rest take the light's colour from its caller.
+    pub fn lifted(mut self, gain: f32) -> ShapedLight {
+        let lift = |ramp: &mut Option<Vec<Vec3f>>| ramp.iter_mut().flatten().for_each(|c| *c = *c * gain);
+        match &mut self.kind {
+            ShapedKind::Stroke(stroke) => lift(&mut stroke.ramp),
+            ShapedKind::Paint(paint) => {
+                for piece in &mut paint.pieces {
+                    piece.color = piece.color * gain;
+                    lift(&mut piece.stroke.ramp);
+                }
+                if let Some(pixels) = paint.pixels.as_mut() {
+                    pixels.scale *= gain;
+                }
+            }
+            ShapedKind::Fill(_) | ShapedKind::Scrim(_) | ShapedKind::Pattern(_) => {}
+        }
+        self
+    }
+
     pub fn with_inset(self, inset: f32) -> ShapedLight {
         let kind = match self.kind {
             ShapedKind::Fill(fill) if inset > 0.0 => ShapedKind::Fill(fill.widened(inset)),
@@ -464,7 +485,7 @@ struct StrokeLight {
 
 /// How far out a glow reaches, in its own reach: e^-6 (a quarter percent)
 /// there, and faded to nothing over the last third.
-const GLOW_CUT: f32 = 6.0;
+pub(crate) const GLOW_CUT: f32 = 6.0;
 
 /// What places a stroke and how far from its centre line it draws: shared by
 /// its drawing (`StrokeLight`) and the box its extras are laid in

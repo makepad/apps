@@ -49,13 +49,30 @@ pub struct CloudFacts {
     ///   based below 6 km.
     /// - 0 when nothing is built.
     pub virga_share: f32,
+    /// The rain falls from a placed storm alone: a shown Cumulonimbus with a rain shaft and no shown Nimbostratus (each
+    /// with Density over 0). The storm draws its own shafts under its base, so a Storm or Rain kind draws no rain or fog
+    /// of a closed deck round the eye and no virga (`weather::drawn_effects`).
+    pub storm_rain: bool,
 }
 
 impl CloudFacts {
     /// `params` is the map's own (clamped) stack, its listed layers; `built` is what the Env built of it.
     pub fn of(params: &CloudStackParams, built: Option<&CloudStack>) -> CloudFacts {
-        CloudFacts { rain_height_m: rain_height(params), grey_share: built.map_or(0.0, grey_share), virga_share: built.map_or(0.0, virga_share) }
+        CloudFacts {
+            rain_height_m: rain_height(params),
+            grey_share: built.map_or(0.0, grey_share),
+            virga_share: built.map_or(0.0, virga_share),
+            storm_rain: storm_rain(params),
+        }
     }
+}
+
+/// [`CloudFacts::storm_rain`]: of the layers that draw (shown, Density over 0; a hidden storm draws no shafts, a hidden
+/// deck no rain).
+fn storm_rain(params: &CloudStackParams) -> bool {
+    let shown = |genus: CloudGenus| params.layers.iter().filter(move |layer| layer.enabled && layer.genus() == Some(genus) && genus.is_built());
+    let deck = shown(CloudGenus::Nimbostratus).any(|layer| layer.nimbostratus_params().density > 0.0);
+    !deck && shown(CloudGenus::Cumulonimbus).any(|layer| layer.cumulonimbus_params().rain_shaft > 0.0 && layer.cumulonimbus_params().density > 0.0)
 }
 
 /// [`CloudFacts::rain_height_m`].
@@ -298,7 +315,7 @@ pub(crate) mod tests {
         assert_eq!(height(vec![newer]), 2000.0, "a type this build does not draw gives no rain");
         // Nothing built: no grey, no virga, and the rain still from the listed layer.
         let stack = CloudStackParams { cover: 0.0, layers: vec![layer(CloudGenus::Nimbostratus, 1000.0, 1.0, true)], ..CloudStackParams::default() };
-        assert_eq!(CloudFacts::of(&stack, None), CloudFacts { rain_height_m: 1000.0, grey_share: 0.0, virga_share: 0.0 });
+        assert_eq!(CloudFacts::of(&stack, None), CloudFacts { rain_height_m: 1000.0, grey_share: 0.0, virga_share: 0.0, storm_rain: false });
         // A lifted Rain or Overcast sky: the fog greyed by its closed deck's amount (the kind's floor, Weather::new's
         // coverage), the virga whole, the rain from the deck's base (today's altitude).
         for (kind, floor) in [("rain", 1.0f32), ("overcast", 0.95)] {
@@ -743,5 +760,93 @@ pub(crate) mod tests {
             vy += (y - my) * (y - my);
         }
         cov / (vx * vy).sqrt()
+    }
+
+    /// The cloud light's own costs on the busy stack (release, run by hand; volumetric.rs' timing test is the
+    /// pattern).
+    /// - The light pass per entry.
+    /// - The facts and the disc covers, per build.
+    /// - The shadows between layers, per call: a texel where an entry has cloud pays one call, of one plane cover per
+    ///   flat entry above it.
+    ///
+    /// The bounds catch only a tenfold regression.
+    #[test]
+    #[ignore = "timing: run with --release -- --ignored --nocapture"]
+    fn the_light_pass_the_facts_and_the_shadows_are_timed() {
+        use crate::cloud_light::{light_pass, t_above, LightInputs, Shape};
+        use std::hint::black_box;
+        use std::time::Instant;
+        let p = busy_stack();
+        let env = Env::new(&p);
+        let stack = env.cloud_stack.as_ref().expect("the busy stack is built");
+        let atmo = env.atmo.as_ref().expect("Sky mode");
+        let sun_dir = atmo.sun_dir();
+        let a_top = atmo.ambient() + env.night.as_ref().map_or(Vec3f::default(), |night| night.ambient());
+        let ground = env.params.sky.atmosphere.ground_color;
+        let sun_at = |height_m: f32| atmo.sun_irradiance_at(height_m);
+        let inputs = LightInputs { sun_dir, a_top, ground_albedo: env.cloud_floor(vec3f(ground[0], ground[1], ground[2])), sun_at: &sun_at, sky_at: None, town_below: None, sky_over: None };
+        let median_ms = |run: &dyn Fn()| {
+            let mut times: Vec<f64> = (0..21)
+                .map(|_| {
+                    let start = Instant::now();
+                    run();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        };
+        let entries = stack.entries();
+        let pass_ms = median_ms(&|| {
+            black_box(light_pass(entries, &inputs));
+        });
+        let layers = p.sky.cloud_stack.as_ref().unwrap();
+        let facts_ms = median_ms(&|| {
+            black_box(CloudFacts::of(layers, Some(stack)));
+        });
+        let (radius, softness) = (atmo.sun_outer_radius(), p.sky.sun_disc.softness);
+        let disc_ms = median_ms(&|| {
+            black_box(stack.disc_transmittance(sun_dir, radius, softness));
+            black_box(stack.disc_transmittance(dir_from_az_el(20.0, 30.0), radius, softness));
+        }) / 2.0;
+        // Every upper texel of a 512 x 256 bake on each entry's plane (a flat hit), for the entries with a flat entry
+        // above them.
+        let (w, h) = (512usize, 256usize);
+        let mut shapes: Vec<(usize, Shape)> = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            if entry.marched() || entries[i + 1..].iter().all(|above| above.marched()) {
+                continue;
+            }
+            let height_m = entry.height_m();
+            for y in 0..h / 2 {
+                for x in 0..w {
+                    let d = crate::vec(makepad_render_material::ibl::equirect_uv_to_dir([(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32]));
+                    if d.y > 0.05 {
+                        let reach = height_m / d.y;
+                        shapes.push((i, Shape { cover: 1.0, alpha: 1.0, tau: 1.0, tau_sun: 0.0, hit_m: vec2f(d.x * reach, d.z * reach), height_m }));
+                    }
+                }
+            }
+        }
+        let per_call_ns = |held: bool| {
+            let start = Instant::now();
+            let mut sum = 0.0f32;
+            for (i, shape) in &shapes {
+                sum += t_above(entries, *i, shape, sun_dir, held);
+            }
+            black_box(sum);
+            start.elapsed().as_secs_f64() * 1.0e9 / shapes.len() as f64
+        };
+        let _ = per_call_ns(false);
+        let (released_ns, held_ns) = (per_call_ns(false), per_call_ns(true));
+        println!(
+            "cloud light, busy stack: light pass {pass_ms:.3} ms for {} entries ({:.3} ms each); facts {facts_ms:.3} ms; a disc cover {disc_ms:.3} ms; shadows {released_ns:.0} ns a call released, {held_ns:.0} ns held ({} calls)",
+            entries.len(),
+            pass_ms / entries.len() as f64,
+            shapes.len()
+        );
+        assert!(pass_ms / (entries.len() as f64) < 1.0, "the light pass took {pass_ms:.2} ms");
+        assert!(facts_ms < 2.0 && disc_ms < 0.5, "facts {facts_ms:.2} ms, a disc cover {disc_ms:.2} ms");
+        assert!(released_ns < 2000.0 && held_ns < 2000.0, "shadows {released_ns:.0} ns released, {held_ns:.0} ns held a call");
     }
 }

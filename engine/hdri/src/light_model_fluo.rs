@@ -72,6 +72,7 @@ pub(super) fn build(_params: &ModifierParams, modifier: &Modifier) -> Built {
     let (x0, x1) = (ax + YOKE_GAP, ax + YOKE_GAP + YOKE_BAR);
     let (z0, z1) = (z - 0.5 * YOKE_WIDTH, z + 0.5 * YOKE_WIDTH);
     let low = -ay - YOKE_DROP;
+    let yoke_from = s.corners.len();
     for side in [-1.0f32, 1.0] {
         s.cuboid(vec3f((side * x0).min(side * x1), low, z0), vec3f((side * x0).max(side * x1), 0.12, z1), stand);
         // The pivot's bolt through the cap and its lock knob outside the arm.
@@ -85,7 +86,9 @@ pub(super) fn build(_params: &ModifierParams, modifier: &Modifier) -> Built {
     s.cuboid(vec3f(-0.07, top - 0.18, z - 0.07), vec3f(0.07, top, z + 0.07), stand);
     let clamp = top - 0.18;
     s.cuboid(vec3f(-0.11, clamp - 0.24, z - 0.11), vec3f(0.11, clamp, z + 0.11), stand);
+    let from = s.corners.len();
     s.rod(vec3f(0.0, clamp - 0.24, z), vec3f(0.0, clamp - STAND_REACH, z), STAND_R, true, stand);
+    let drop = (from, vec3f(0.0, clamp - 0.24, z));
     // Into box units: lengths divided by each axis's unit, normals by the inverse transpose.
     let mut mesh = Mesh::new();
     mesh.bowl_lit = false;
@@ -97,6 +100,9 @@ pub(super) fn build(_params: &ModifierParams, modifier: &Modifier) -> Built {
     for ((c, n), part) in s.corners.iter().zip(&s.normals).zip(&s.parts) {
         mesh.tri(c.map(to_box), n.map(normal), *part);
     }
+    mesh.drop_from(drop.0, to_box(drop.1));
+    let pivot = to_box(vec3f(ax, 0.0, z));
+    mesh.yoke_from(yoke_from, pivot, to_box(vec3f(0.0, top, z)).y);
     (mesh, false, None)
 }
 

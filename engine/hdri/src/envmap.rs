@@ -84,8 +84,20 @@ pub fn bake_generated_env_map_cancellable(
     cancelled: &dyn Fn() -> bool,
 ) -> Option<GeneratedEnvMap> {
     let env = Env::new_for_width_par(params, images, width, cancelled, &run)?;
-    let map = env.bake_par(width, &run);
-    let keyless = env.bake_keyless_par(&map, &run);
+    let mut map = env.bake_par(width, &run);
+    // the things standing on the ground as meshes, over both (their shadows are in the bake already); the pass is
+    // not stopped part way (`cancelled` is not for its workers), only before and after it
+    let layer = if env.has_meshes() && !cancelled() { env.mesh_layer(&map, mesh_pass::MeshQuality::CLEAN, &run, &|| false).map(|(layer, _)| layer) } else { None };
+    if cancelled() {
+        return None;
+    }
+    let mut keyless = env.bake_keyless_par(&map, &run);
+    if let Some(layer) = &layer {
+        layer.lay(&mut map.data);
+        if let Some(keyless) = keyless.as_mut() {
+            layer.lay(&mut keyless.data);
+        }
+    }
     Some(GeneratedEnvMap { map, keyless, sun: env.sun(), daylight: env.sun_dir() })
 }
 

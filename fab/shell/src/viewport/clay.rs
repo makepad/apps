@@ -306,15 +306,19 @@ enum ClayCmd {
         coords: Vec<Coord>,
         entries: Vec<ClayBrickEntry>,
     },
-    /// A legacy stroke log replayed elsewhere (the GPU's bulk replay): the part's island,
-    /// unless the worker replayed the log itself meanwhile. Publishes its meshes.
+    /// A legacy stroke log replayed elsewhere (the GPU's bulk replay) for the field keyed
+    /// `key`: kept for the part's first dab, which takes it in place of replaying the log
+    /// here. It publishes nothing (a hover alone never changes what is drawn), and it outlives
+    /// the part's preview, so a cursor that comes back asks for no second replay.
     InstallGpuReplay {
         object: String,
-        epoch: u64,
+        key: ShapeKey,
         pitch: f32,
         bricks: Vec<ClayReplayBrick>,
         sprayed: Vec<SprayedBrick>,
     },
+    /// The part's field moved on, or the part left the plate: its kept replay goes.
+    ForgetReplay(String),
     ApplyDabs {
         object: String,
         epoch: u64,
@@ -551,6 +555,9 @@ struct Working {
     active: Option<u64>,
     finished: Option<u64>,
     replay_legacy: bool,
+    /// The legacy log replayed in bulk before any dab ([`ClayCmd::InstallGpuReplay`]): the
+    /// first dab's island, in place of the replay it would run here.
+    preplayed_legacy: Option<ClayIsland>,
     revision: u64,
     points: Strokes,
     /// Set by a partial replay, until a dab writes the island ([`ClayChunkDelta::tier3_sig`]).
@@ -593,6 +600,7 @@ impl Working {
             seeded_chunks: matches!(base.shape.sculpt_root(), SdfNode::Clay { .. }).then(BTreeSet::new),
             warm: ClayIsland::new(island.pitch),
             replay_legacy: matches!(base.shape.sculpt_root(), SdfNode::Sculpt { .. }),
+            preplayed_legacy: None,
             finished: None,
             base,
             island,
@@ -632,20 +640,19 @@ impl Working {
         self.warm.install_warm_bricks(coords.into_iter().zip(entries));
     }
 
-    /// The stroke log of a legacy sculpt replayed in bulk becomes the island, in place of the
-    /// replay the first dab would run here. Refused (`None`) once that replay ran or a gesture
-    /// is open, and for another pitch. Returns the bricks to mesh: all of them.
-    fn install_gpu_replay(&mut self, pitch: f32, bricks: Vec<ClayReplayBrick>, sprayed: Vec<SprayedBrick>) -> Option<Vec<Coord>> {
-        if !self.replay_legacy || self.active.is_some() || self.base.pitch != pitch {
-            return None;
+    /// The part's state for `base`, with the bulk replay kept for that very field (`replays`,
+    /// by part) as its first dab's island. A replay kept for another field of the part goes.
+    fn synced(base: Base, replays: &mut HashMap<String, (ShapeKey, ClayIsland)>) -> Self {
+        let mut working = Self::new(base);
+        match replays.get(&working.base.object) {
+            // A clone shares every brick.
+            Some((key, island)) if *key == working.base.key && island.pitch == working.base.pitch => working.preplayed_legacy = working.replay_legacy.then(|| island.clone()),
+            Some(_) => {
+                replays.remove(&working.base.object);
+            }
+            None => {}
         }
-        self.replay_legacy = false;
-        let mut island = ClayIsland::new(pitch);
-        island.install_replay_bricks(bricks);
-        island.install_replay_colors(sprayed);
-        self.island = island;
-        self.tier3_sig = None;
-        Some(self.island.bricks.iter().map(|(coord, _)| coord).collect())
+        working
     }
 
     /// The part's anchor face moved (a Tier 1 regeneration): take the new base and pose. The
@@ -702,7 +709,11 @@ impl Working {
         }
         if std::mem::take(&mut self.replay_legacy) {
             if let SdfNode::Sculpt { strokes, .. } = self.base.shape.sculpt_root() {
-                self.island = ClayIsland::from_strokes(self.base.pitch, strokes, &sample);
+                // The log replayed in bulk while the cursor hovered, else replayed here.
+                self.island = match self.preplayed_legacy.take() {
+                    Some(island) => island,
+                    None => ClayIsland::from_strokes(self.base.pitch, strokes, &sample),
+                };
                 // Changing from analytic tubes to ordered grid replay also changes
                 // the surface of any earlier strokes, including distant ones.
                 touched.extend(self.island.bricks.iter().map(|(coord, _)| coord));
@@ -968,6 +979,8 @@ impl ClayWorker {
         };
         (worker, move || {
             let mut parts = HashMap::<String, Working>::new();
+            // Legacy logs replayed in bulk, by part, each for the field it was asked for.
+            let mut replays = HashMap::<String, (ShapeKey, ClayIsland)>::new();
             while rx.recv().is_ok() {
                 // This wake's commands, taken one at a time: those still waiting stay in the
                 // inbox, where a running replay sees what supersedes it.
@@ -985,7 +998,7 @@ impl ClayWorker {
                         }
                         ClayCmd::SyncBase(base) => {
                             edits.remove(&base.object);
-                            parts.insert(base.object.clone(), Working::new(base));
+                            parts.insert(base.object.clone(), Working::synced(base, &mut replays));
                         }
                         ClayCmd::Transport(base) => {
                             let object = base.object.clone();
@@ -994,7 +1007,7 @@ impl ClayWorker {
                                 edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
                             } else {
                                 edits.remove(&object);
-                                parts.insert(object, Working::new(base));
+                                parts.insert(object, Working::synced(base, &mut replays));
                             }
                         }
                         ClayCmd::RegenTier3 { object, epoch, tier2_key, mesh, strokes, plan } => {
@@ -1027,10 +1040,20 @@ impl ClayWorker {
                                 p.install_warm(pitch, coords, entries);
                             }
                         }
-                        ClayCmd::InstallGpuReplay { object, epoch, pitch, bricks, sprayed } => {
-                            if let Some(made) = parts.get_mut(&object).filter(|p| p.base.epoch == epoch).and_then(|p| p.install_gpu_replay(pitch, bricks, sprayed)) {
-                                let (_, touched, _) = edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
-                                touched.extend(made);
+                        ClayCmd::InstallGpuReplay { object, key, pitch, bricks, sprayed } => {
+                            let mut island = ClayIsland::new(pitch);
+                            island.install_replay_bricks(bricks);
+                            island.install_replay_colors(sprayed);
+                            // No delta: the part is drawn as it was until a dab lands on it.
+                            if let Some(p) = parts.get_mut(&object).filter(|p| p.replay_legacy && p.base.key == key && p.base.pitch == pitch) {
+                                p.preplayed_legacy = Some(island.clone());
+                            }
+                            replays.insert(object, (key, island));
+                        }
+                        ClayCmd::ForgetReplay(object) => {
+                            replays.remove(&object);
+                            if let Some(p) = parts.get_mut(&object) {
+                                p.preplayed_legacy = None;
                             }
                         }
                         ClayCmd::ApplyDabs {
@@ -1197,7 +1220,8 @@ impl PartClayChunks {
     /// log past the threshold its plan (each dab's brick boxes; one base sample per brick a
     /// spray reaches) and the item's buffers. Nothing waits: the answer comes through
     /// [`ClayLayer::install_gpu_replay`], and a dab that arrives first makes the worker
-    /// replay the log itself.
+    /// replay the log itself. Asked once for a field: [`ClayLayer`] keeps what it asked for
+    /// across the part's previews.
     fn gpu_replay(&mut self, cx: &mut Cx, clay_gpu: &mut Option<ClayGpuRunner>, object: &str, field: &PartSdf) -> bool {
         let SdfNode::Sculpt { strokes, of } = field.shape.sculpt_root() else { return false };
         if !ClayGpuRunner::is_supported(cx, of) {
@@ -1392,6 +1416,10 @@ pub struct ClayLayer {
     /// Partial replays offered before their part's chunks showed the transferred field: sent
     /// by the sync that shows it, dropped by one that shows another.
     tier3_waiting: HashMap<String, Tier3Job>,
+    /// The legacy logs asked of the GPU in bulk, by part: the field and pitch each was asked
+    /// for, and whether its answer went to the worker (else it still runs). A field is asked
+    /// once, however often the cursor leaves the part and comes back.
+    legacy_replays: HashMap<String, (ShapeKey, f32, bool)>,
 }
 
 /// Offer `job` to the views' clay layer ([`ClayLayer::enqueue_tier3`]): taken when the job's
@@ -1399,6 +1427,83 @@ pub struct ClayLayer {
 /// the model. Returns whether it was. One bounded send at most; nothing here waits.
 pub fn enqueue_tier3(state: &AppState, cx: &mut Cx, job: Tier3Job) -> bool {
     state.scene_gpu.try_borrow_mut().is_ok_and(|mut scene| scene.clay_layer.enqueue_tier3(cx, job))
+}
+
+/// A part's clay to replay on the GPU at another pitch (a pitch switch), planned off the UI
+/// thread from the part's log: what [`enqueue_pitch_replay`] takes.
+pub struct ClayPitchReplay {
+    pub object: String,
+    pub pitch_mm: f32,
+    /// The part's field the plan was made of, and its key: the clay at its root gives the
+    /// base the replay samples and the anchor the new island keeps.
+    pub field_key: ShapeKey,
+    pub shape: Arc<SdfShape>,
+    /// The log at the new pitch, as the model names it (`fab_model::clay_regen::pitch_log_key`).
+    pub strokes_key: u64,
+    /// `ClayReplayPlan::from_anchored` of the log at `pitch_mm` for that anchor, and the map
+    /// from the island's canonical frame it gave.
+    pub plan: ClayReplayPlan,
+    pub from_canonical: Frame,
+}
+
+impl std::fmt::Debug for ClayPitchReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClayPitchReplay").field("part", &self.object).field("pitch_mm", &self.pitch_mm).field("bricks", &self.plan.coords.len()).field("dabs", &self.plan.dabs()).finish()
+    }
+}
+
+/// A part's clay as the GPU replayed its log at `pitch_mm`, for the model to take with the
+/// pitch switch (in place of baking the log itself).
+#[derive(Clone)]
+pub struct ClayPitchReady {
+    pub object: String,
+    pub pitch_mm: f32,
+    pub field_key: ShapeKey,
+    pub strokes_key: u64,
+    pub island: Arc<ClayIsland>,
+}
+
+impl std::fmt::Debug for ClayPitchReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClayPitchReady").field("part", &self.object).field("pitch_mm", &self.pitch_mm).field("bricks", &self.island.bricks.len()).finish()
+    }
+}
+
+/// How a pitch switch sent to the GPU ended ([`enqueue_pitch_replay`]), posted to the app.
+#[derive(Clone, Debug)]
+pub enum ClayPitchAction {
+    Ready(ClayPitchReady),
+    /// The GPU did not replay it (refused, failed or lost): the model bakes the log itself.
+    Cpu { object: String, pitch_mm: f32 },
+}
+
+/// A pitch switch replaying on the GPU: what its answer is made into.
+pub(super) struct ClayPitchReplaying {
+    pub(super) seq: u64,
+    pub(super) object: String,
+    pub(super) pitch_mm: f32,
+    pub(super) field_key: ShapeKey,
+    pub(super) strokes_key: u64,
+    pub(super) anchor: ClayAnchor,
+    pub(super) anchor_status: AnchorStatus,
+}
+
+/// Whether `object`'s clay can be replayed at another pitch on the GPU: the part has clay
+/// bound to its anchor, over a base the device has a compute route for. A lookup of the part;
+/// whether its log is long enough is the plan's to say.
+pub fn pitch_replay_supported(state: &AppState, cx: &Cx, object: &str) -> bool {
+    state.plate.parts.iter().find(|p| p.object == object).and_then(|p| p.sdf.as_ref()).is_some_and(|field| match field.shape.sculpt_root() {
+        SdfNode::Clay { island, of } => island.anchor_status == AnchorStatus::Bound && ClayGpuRunner::is_supported(cx, of),
+        _ => false,
+    })
+}
+
+/// Start `job` on the GPU ([`SceneGpu::enqueue_clay_pitch`]): its answer is posted as a
+/// [`ClayPitchAction`]. Returns whether it started (else the model bakes the log). On the UI
+/// thread this uploads the plan's lists and the dabs; a base's first request also lowers it
+/// and compiles its kernels. Nothing waits.
+pub fn enqueue_pitch_replay(state: &AppState, cx: &mut Cx, job: ClayPitchReplay) -> bool {
+    state.scene_gpu.try_borrow_mut().is_ok_and(|mut scene| scene.enqueue_clay_pitch(cx, job))
 }
 
 impl ClayLayer {
@@ -1454,22 +1559,29 @@ impl ClayLayer {
         }
     }
 
-    /// A stroke log the GPU replayed for `object` goes to the worker as its island, if the
-    /// part still shows the field, epoch and pitch it was asked for. One bounded send; the
-    /// worker's delta redraws it.
-    pub(super) fn install_gpu_replay(&mut self, object: String, base_key: ShapeKey, epoch: u64, pitch: f32, result: ClayGpuReplayResult) {
-        let (Some(worker), Some(p)) = (&self.worker, self.parts.get_mut(&object)) else { return };
-        if p.key == base_key && p.epoch == epoch && p.pitch == pitch {
-            p.gpu_replaying = false;
-            let (bricks, sprayed) = result.into_install();
-            worker.send(ClayCmd::InstallGpuReplay { object, epoch, pitch, bricks, sprayed });
+    /// A stroke log the GPU replayed for `object` goes to the worker, if it is the one still
+    /// asked for: kept there for the part's first dab. One bounded send; nothing is redrawn
+    /// for it, and the part need not be under the cursor any more.
+    pub(super) fn install_gpu_replay(&mut self, object: String, base_key: ShapeKey, pitch: f32, result: ClayGpuReplayResult) {
+        let (Some(worker), Some(asked)) = (&self.worker, self.legacy_replays.get_mut(&object)) else { return };
+        if (asked.0, asked.1) != (base_key, pitch) {
+            return;
         }
+        asked.2 = true;
+        if let Some(p) = self.parts.get_mut(&object).filter(|p| p.key == base_key) {
+            p.gpu_replaying = false;
+        }
+        let (bricks, sprayed) = result.into_install();
+        worker.send(ClayCmd::InstallGpuReplay { object, key: base_key, pitch, bricks, sprayed });
     }
 
-    /// The GPU could not replay `object`'s stroke log: the worker replays it on the part's
-    /// first dab, as it does without a GPU.
-    pub(super) fn replay_failed(&mut self, object: &str, epoch: u64) {
-        if let Some(p) = self.parts.get_mut(object).filter(|p| p.epoch == epoch) {
+    /// The GPU could not replay the stroke log asked for `object`'s field `base_key`: the
+    /// worker replays it on the part's first dab, as it does without a GPU.
+    pub(super) fn replay_failed(&mut self, object: &str, base_key: ShapeKey) {
+        if self.legacy_replays.get(object).is_some_and(|asked| asked.0 == base_key) {
+            self.legacy_replays.remove(object);
+        }
+        if let Some(p) = self.parts.get_mut(object).filter(|p| p.key == base_key) {
             p.gpu_replaying = false;
         }
     }
@@ -1486,6 +1598,29 @@ impl ClayLayer {
     pub(super) fn sync(&mut self, cx: &mut Cx, state: &AppState, sdf: &mut sdf::SdfLayer, clay_gpu: &mut Option<ClayGpuRunner>) -> bool {
         let hover = sculpt::hover_model(state);
         let mut changed = false;
+        // A bulk replay is of one field: when its part shows another, or left the plate, the
+        // replay goes (running or kept). A scan of the plate's parts per replay asked, none
+        // while no legacy sculpt was hovered.
+        if !self.legacy_replays.is_empty() {
+            let (worker, parts) = (&self.worker, &mut self.parts);
+            self.legacy_replays.retain(|object, (key, _, done)| {
+                if state.plate.parts.iter().any(|part| part.object == *object && part.sdf.as_ref().is_some_and(|f| f.key == *key)) {
+                    return true;
+                }
+                if !*done {
+                    if let Some(runner) = clay_gpu.as_mut() {
+                        runner.cancel_object(cx, object);
+                    }
+                    if let Some(p) = parts.get_mut(object) {
+                        p.gpu_replaying = false;
+                    }
+                }
+                if let Some(w) = worker {
+                    w.send(ClayCmd::ForgetReplay(object.clone()));
+                }
+                false
+            });
+        }
         sculpt::with_drafts(|strokes, drawing| {
             if strokes.is_empty() && hover.is_none() && self.parts.is_empty() {
                 return;
@@ -1580,9 +1715,12 @@ impl ClayLayer {
                     }));
                     changed = true;
                 }
+                // This field's legacy log is asked of the GPU already (and its answer kept, or
+                // still to come): nothing of it is asked again.
+                let asked = self.legacy_replays.get(&part.object).filter(|asked| asked.0 == field.key).map(|asked| asked.2);
                 if reset {
                     // Bricks asked for the field shown before are no longer wanted.
-                    if let Some(runner) = clay_gpu.as_mut() {
+                    if let Some(runner) = clay_gpu.as_mut().filter(|_| asked != Some(false)) {
                         runner.cancel_object(cx, &part.object);
                     }
                     self.epoch += 1;
@@ -1628,8 +1766,16 @@ impl ClayLayer {
                     worker.send(ClayCmd::RegenTier3 { object: job.object, epoch: p.epoch, tier2_key: job.tier2_key, mesh: job.mesh, strokes: job.strokes, plan: job.plan });
                 }
                 if reset {
-                    // A legacy sculpt's log: replayed in bulk on the GPU when it is long enough.
-                    p.gpu_replay(cx, clay_gpu, &part.object, field);
+                    // A legacy sculpt's log: replayed in bulk on the GPU when it is long enough,
+                    // once for the field.
+                    match asked {
+                        Some(done) => (p.gpu_warmed, p.gpu_replaying) = (true, !done),
+                        None => {
+                            if p.gpu_replay(cx, clay_gpu, &part.object, field) {
+                                self.legacy_replays.insert(part.object.clone(), (p.key, p.pitch, false));
+                            }
+                        }
+                    }
                 }
                 p.finishing = false;
                 p.to_printer = field.to_printer;
@@ -1688,6 +1834,13 @@ impl ClayLayer {
                             finish: s.finish,
                         })
                         .collect();
+                    if std::mem::take(&mut p.gpu_replaying) {
+                        // The worker replays the log for this dab: the GPU's answer is obsolete.
+                        if let Some(runner) = clay_gpu.as_mut() {
+                            runner.cancel_object(cx, &part.object);
+                        }
+                        self.legacy_replays.remove(&part.object);
+                    }
                     worker.send(ClayCmd::ApplyDabs {
                         object: part.object.clone(),
                         epoch: p.epoch,
@@ -1711,7 +1864,8 @@ impl ClayLayer {
                 if let Some(w) = &self.worker {
                     w.send(ClayCmd::ClearPreview(object.clone()));
                 }
-                if let Some(runner) = clay_gpu.as_mut() {
+                // A bulk replay of the part's log runs on: its answer is kept for the next hover.
+                if let Some(runner) = clay_gpu.as_mut().filter(|_| !p.gpu_replaying) {
                     runner.cancel_object(cx, object);
                 }
                 changed |= p.live.is_some();
@@ -1924,8 +2078,10 @@ mod tests {
         thread.join().unwrap();
     }
 
+    /// The hover-pop regression: a legacy sculpt's log replayed in bulk while the cursor hovers
+    /// changes nothing drawn, and is the island the first dab builds on.
     #[test]
-    fn clay_worker_install_gpu_replay_updates_live_island_and_meshes() {
+    fn clay_worker_keeps_a_legacy_gpu_replay_unpublished_until_the_first_dab_takes_it() {
         use fab_sdf_engine::clay_gpu::{materialize_raw_twin, replay_twin, ClayPreparedBase};
         // A legacy sculpt: 4 gestures of 24 dabs on the box's top, one coloured.
         let of = SdfNode::Box { size: [40., 40., 20.], radius: 0. };
@@ -1936,38 +2092,63 @@ mod tests {
         }
         let shape = Arc::new(SdfShape { root: SdfNode::Sculpt { strokes: Arc::new(log.clone()), of: Box::new(of.clone()) }, min: [-20., -20., -10.], max: [20., 20., 10.], materials: vec![] });
         let base = Base { key: shape.key(), shape, ..base() };
-        let pitch = base.pitch;
+        let (key, pitch) = (base.key, base.pitch);
         // The log replayed in bulk, as the GPU's twin replays it.
         let sample = |p: [f64; 3]| value(&of, p);
         let plan = ClayReplayPlan::from_strokes(pitch, &log, &sample);
         assert!(plan.dabs() >= GPU_REPLAY_DAB_THRESHOLD && plan.born_dab.iter().filter(|b| **b != u32::MAX).count() >= GPU_MATERIALIZE_THRESHOLD, "a log the viewport sends to the GPU");
         let prepared = ClayPreparedBase::compile(&of).unwrap();
         let raw = materialize_raw_twin(&prepared.program, &prepared.slots, &plan.coords, pitch, IDENTITY_RIGID.map(|r| r.map(|v| v as f32)));
-        let install = |epoch: u64, pitch: f32| {
-            let (bricks, sprayed) = replay_twin(&plan, &raw).into_install();
-            ClayCmd::InstallGpuReplay { object: "box".into(), epoch, pitch, bricks, sprayed }
+        let replayed = replay_twin(&plan, &raw);
+        // The replay's own base allocations: the island that holds them was not replayed here.
+        let replay_bases: HashMap<Coord, Arc<makepad_csg_sdf::clay::ClayBrick>> = replayed.clone().into_install().0.into_iter().filter_map(|b| match b.base {
+            ClayBrickEntry::Data(data) => Some((b.coord, data)),
+            _ => None,
+        }).collect();
+        assert!(!replay_bases.is_empty());
+        let install = |key: ShapeKey, pitch: f32| {
+            let (bricks, sprayed) = replayed.clone().into_install();
+            ClayCmd::InstallGpuReplay { object: "box".into(), key, pitch, bricks, sprayed }
         };
         let (w, run) = ClayWorker::channel();
         let thread = std::thread::spawn(run);
-        w.send(ClayCmd::SyncBase(base.clone()));
         let settled = || {
             let (tx, rx) = mpsc::channel();
             w.send(ClayCmd::InspectWarm(tx));
             rx.recv().unwrap();
         };
-        w.send(install(2, pitch));
-        w.send(install(1, 0.4));
-        settled();
-        assert!(w.output.try_recv().is_err(), "a replay of another epoch or pitch is ignored");
+        let far = [12., 12., 10.];
+        let dab = ClayDab { op: ClayBrushOp::ClayAdd, a: far, b: far, radius: 0.75, strength: 0.7, plane: None, color: None, finish: None };
+        // Whether the island a dab left holds the replay's base allocations (all, or none: the
+        // worker's own replay of the log allocates its own).
+        let from_replay = |d: &ClayChunkDelta| {
+            let SdfNode::Clay { island, .. } = d.live.sdf.shape.sculpt_root() else { panic!("the live field is clay") };
+            let shared = replay_bases.iter().filter(|(b, data)| matches!(island.base_at_bake.get(**b), Some(ClayBrickEntry::Data(got)) if Arc::ptr_eq(got, data))).count();
+            assert!(shared == 0 || shared == replay_bases.len(), "{shared} of {} replay bricks", replay_bases.len());
+            (shared != 0, island.clone())
+        };
 
-        w.send(install(1, pitch));
+        // The cursor hovers: the base is synced and the replay comes in. Nothing is published.
+        w.send(ClayCmd::SyncBase(base.clone()));
+        w.send(install(key, pitch));
+        settled();
+        assert!(w.output.try_recv().is_err(), "a replay installed on hover alone must not publish a delta");
+        // The cursor leaves and comes back (a new epoch): still nothing drawn, no second replay
+        // needed, and the first dab builds on the kept replay without replaying the log here.
+        w.send(ClayCmd::ClearPreview("box".into()));
+        w.send(ClayCmd::SyncBase(Base { epoch: 2, ..base.clone() }));
+        settled();
+        assert!(w.output.try_recv().is_err(), "coming back to the part publishes nothing either");
+        w.send(ClayCmd::ApplyDabs { object: "box".into(), epoch: 2, draft: 0, dabs: vec![dab], finish: true });
         let d = w.output.recv().unwrap();
-        assert!(d.updated_chunks.iter().any(|c| !c.indices.is_empty()), "the installed island publishes its meshes: {} chunks", d.updated_chunks.len());
-        let SdfNode::Clay { island, .. } = d.live.sdf.shape.sculpt_root() else { panic!("the live field is clay") };
-        // The live island is the cold f64 replay's, within the two units of the GPU's f32.
+        assert!(d.updated_chunks.iter().any(|c| !c.indices.is_empty()), "the first dab publishes the clay: {} chunks", d.updated_chunks.len());
+        let (taken, island) = from_replay(&d);
+        assert!(taken, "the first dab's island is the kept replay, not a replay of the log on the worker");
+        // Under the dab (far from the log's strokes) that island is the cold f64 replay's,
+        // within the GPU's f32 units.
         let cold = ClayIsland::from_strokes(pitch, &log, &sample);
-        assert_eq!((island.bricks.len(), island.base_at_bake.len(), island.local_bounds), (cold.bricks.len(), cold.base_at_bake.len(), cold.local_bounds), "the cold replay's bricks");
-        assert_eq!((island.colors.len(), island.finishes.len()), (cold.colors.len(), cold.finishes.len()), "and its painted bricks");
+        assert!(island.bricks.len() > cold.bricks.len(), "the dab adds its bricks to the log's");
+        assert_eq!((island.colors.len(), island.finishes.len()), (cold.colors.len(), cold.finishes.len()), "the log's painted bricks");
         assert!(island.finishes.len() > 0, "the coloured gesture's finish");
         let mut worst = 0;
         for (b, exact) in cold.bricks.iter() {
@@ -1976,23 +2157,23 @@ mod tests {
                 worst = worst.max((i32::from(got.voxel(i).unwrap()) - i32::from(exact.voxel(i).unwrap())).abs());
             }
         }
-        assert!(worst <= 2, "the installed field is {worst} units from the cold replay");
-        let installed = island.clone();
+        assert!(worst <= 2, "the field is {worst} units from the cold replay");
 
-        // The log is replayed once: a second install is ignored, and a dab far from the
-        // strokes builds on the installed bricks without the worker replaying the log.
-        w.send(install(1, pitch));
-        settled();
-        assert!(w.output.try_recv().is_err(), "a second replay is ignored");
-        let far = [12., 12., 10.];
-        let d = send(&w, 0, ClayDab { op: ClayBrushOp::ClayAdd, a: far, b: far, radius: 0.75, strength: 0.7, plane: None, color: None, finish: None }, true);
-        let SdfNode::Clay { island, .. } = d.live.sdf.shape.sculpt_root() else { panic!("the live field is clay") };
-        assert!(island.bricks.len() > installed.bricks.len(), "the dab adds its bricks");
-        let kept = installed.bricks.iter().filter(|(b, entry)| match (entry, island.bricks.get(*b)) {
-            (ClayBrickEntry::Data(a), Some(ClayBrickEntry::Data(b))) => Arc::ptr_eq(a, b),
-            _ => false,
-        }).count();
-        assert!(kept > 0 && kept == installed.bricks.iter().filter(|(_, e)| matches!(e, ClayBrickEntry::Data(_))).count(), "every installed data brick is still the installed allocation ({kept})");
+        // A replay of another field or pitch is never taken, nor one that was forgotten: the
+        // first dab then replays the log here, as it does without a GPU.
+        for (case, cmd) in [("another field", install([7; 32], pitch)), ("another pitch", install(key, 0.4)), ("forgotten", ClayCmd::ForgetReplay("box".into()))] {
+            w.send(ClayCmd::ClearPreview("box".into()));
+            w.send(ClayCmd::ForgetReplay("box".into()));
+            w.send(ClayCmd::SyncBase(Base { epoch: 3, ..base.clone() }));
+            if case == "forgotten" {
+                w.send(install(key, pitch));
+            }
+            w.send(cmd);
+            settled();
+            assert!(w.output.try_recv().is_err(), "{case}: nothing is published before a dab");
+            w.send(ClayCmd::ApplyDabs { object: "box".into(), epoch: 3, draft: 0, dabs: vec![dab], finish: true });
+            assert!(!from_replay(&w.output.recv().unwrap()).0, "{case}: the worker replays the log itself");
+        }
         drop(w);
         thread.join().unwrap();
     }

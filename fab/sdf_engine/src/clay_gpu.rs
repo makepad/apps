@@ -20,7 +20,8 @@ use crate::kernel::{self, ComputeBake, KernelSlot};
 use crate::mesh::{self, MeshGpu};
 use crate::plane::{bounded, program_cost, sample_ceiling, slot_costs, RESUME_SLOTS, ROUND_BUDGET};
 use crate::program::{lower_unscaled, LowerError, Program};
-use makepad_csg_sdf::clay::{clay_color_tables, stroke_op_to_clay, AbsentBrick, ClayBrick, ClayBrickEntry, ClayBrushOp, ClayDab, ClayReplayBrick, BAND_HALF_CELLS, MAX_REDISTANCE_PASSES, QUANT_MAX, UNITS};
+use makepad_csg_sdf::clay::{apply_rigid, clay_color_tables, stroke_op_to_clay, AbsentBrick, AnchorStatus, ClayAnchor, ClayBrick, ClayIsland, ClayBrickEntry, ClayBrushOp, ClayDab, ClayReplayBrick, BAND_HALF_CELLS, MAX_REDISTANCE_PASSES, QUANT_MAX, UNITS};
+use makepad_csg_sdf::clay_regen::stroke_in_canonical;
 use makepad_csg_sdf::strokes::{Stroke, Strokes};
 use makepad_csg_sdf::SdfNode;
 use makepad_draw::*;
@@ -1766,7 +1767,11 @@ impl ClayGpuRunner {
         SignalToUI::set_ui_signal();
     }
 
-    pub fn has_work(&self) -> bool { !self.running.is_empty() }
+    /// Whether a finished replay's answer waits for [`ClayGpuRunner::take_replays`].
+    pub fn has_replays(&self) -> bool { !self.replays.is_empty() }
+
+    /// Whether an item runs, or a replay's answer waits for [`ClayGpuRunner::take_replays`].
+    pub fn has_work(&self) -> bool { !self.running.is_empty() || !self.replays.is_empty() }
 
     fn answer(&mut self, id: ItemId, read: Result<(Option<OutputBytes>, ItemStats), JobError>, done: &mut Vec<ClayMaterializeDone>) {
         let Some(r) = self.running.remove(&id) else { return };
@@ -2098,6 +2103,25 @@ impl ClayReplayPlan {
         Self::build(pitch, &list, base)
     }
 
+    /// The plan of `clay_regen::bake_island(pitch, strokes, anchor, base)`: the log's strokes in
+    /// the canonical frame of an island anchored as `anchor` is, over part-local `base` (asked
+    /// where the island's map from its canonical frame puts the point). A part-local anchor
+    /// gives [`Self::from_strokes`]'s plan. With it, the island's map from its canonical frame:
+    /// what the kernels sample the base through ([`ClayReplayRequest::from_canonical`]).
+    ///
+    /// Cost: [`Self::build`]'s, O(bricks a dab) and a base sample per brick a spray reaches
+    /// unmade. Off the UI thread for a long log or a mesh base.
+    pub fn from_anchored(pitch: f32, strokes: &Strokes, anchor: &ClayAnchor, status: &AnchorStatus, base: &dyn Fn(P3) -> f64) -> (Self, [[f64; 4]; 3]) {
+        let mut frame = ClayIsland::new(pitch);
+        frame.set_anchor(anchor.clone(), status.clone());
+        let (from, moved) = (frame.from_canonical, !frame.is_identity_transport);
+        let list: Vec<ClayReplayStroke> = strokes.applied().filter_map(|(i, stroke)| {
+            let (points, plane) = stroke_in_canonical(&frame, strokes, i);
+            ClayReplayStroke::of(stroke, &points, plane)
+        }).collect();
+        (Self::build(pitch, &list, &|p| base(if moved { apply_rigid(&from, p) } else { p })), from)
+    }
+
     /// The number of dabs (grab steps counted apart).
     pub fn dabs(&self) -> usize { self.batches.iter().map(|b| b.dabs.len()).sum() }
 
@@ -2106,12 +2130,14 @@ impl ClayReplayPlan {
     /// `base` (canonical mm) is asked once per brick a spray would paint before any dab made
     /// it, as `ClayIsland::apply_spraypaint_dab` asks.
     pub fn build(pitch: f32, strokes: &[ClayReplayStroke], base: &dyn Fn(P3) -> f64) -> Self {
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::HashSet;
+        // Scratch sets by hash: what leaves here is sorted (`coords`, and each list by index).
+        type Set = HashSet<[i32; 3]>;
         let h = pitch as f64;
         let band = BAND_HALF_CELLS as f64 * h;
-        struct Draft { stroke: u32, op: ClayBrushOp, recs: Vec<GpuClayDab>, born: Vec<[i32; 3]>, write: BTreeSet<[i32; 3]>, end: bool, snapshot: bool }
-        let mut born: BTreeMap<[i32; 3], u32> = BTreeMap::new();
-        let mut extra: BTreeSet<[i32; 3]> = BTreeSet::new();
+        struct Draft { stroke: u32, op: ClayBrushOp, recs: Vec<GpuClayDab>, born: Vec<[i32; 3]>, write: Set, end: bool, snapshot: bool }
+        let mut born: HashMap<[i32; 3], u32> = HashMap::new();
+        let mut extra: Set = Set::new();
         let mut drafts: Vec<Draft> = Vec::new();
         let mut styled = false;
         let f = |p: P3| p.map(|x| x as f32);
@@ -2125,13 +2151,13 @@ impl ClayReplayPlan {
                 let r = dab.radius;
                 if !(r > 0. && r.is_finite()) { continue; }
                 let k = drafts.len() as u32;
-                let mut draft = Draft { stroke: s as u32 + 1, op: dab.op, recs: Vec::new(), born: Vec::new(), write: BTreeSet::new(), end: false, snapshot: false };
+                let mut draft = Draft { stroke: s as u32 + 1, op: dab.op, recs: Vec::new(), born: Vec::new(), write: Set::new(), end: false, snapshot: false };
                 // the bricks ClayIsland::materialize makes round a box, this dab their first
                 let mut materialize = |draft: &mut Draft, lo: P3, hi: P3| {
                     let lower = lo.map(|x| (x / (8. * h)).floor() as i32 - 1);
                     let upper = hi.map(|x| (x / (8. * h)).floor() as i32 + 1);
                     for b in bricks(lower, upper) {
-                        if let std::collections::btree_map::Entry::Vacant(e) = born.entry(b) { e.insert(k); draft.born.push(b); }
+                        if let std::collections::hash_map::Entry::Vacant(e) = born.entry(b) { e.insert(k); draft.born.push(b); }
                     }
                 };
                 let voxels = |lo: P3, hi: P3, reach: f64| -> ([i32; 3], [i32; 3]) {
@@ -2207,25 +2233,32 @@ impl ClayReplayPlan {
             }
             if drafts.len() > first {
                 drafts.last_mut().unwrap().end = true;
-                drafts[first].snapshot = stroke.dabs.first().is_some_and(|d| d.op == ClayBrushOp::SurfaceFollow);
+                // the gesture's first dab that runs (one before it may have been skipped)
+                drafts[first].snapshot = drafts[first].op == ClayBrushOp::SurfaceFollow;
             }
         }
         // every brick a dab makes, their face neighbours (a smooth or a redistance reads them),
         // and what the sprays paint and read
-        let mut all: BTreeSet<[i32; 3]> = extra;
+        let mut all: Set = extra;
         for b in born.keys() { all.insert(*b); all.extend(faces(*b)); }
-        let coords: Vec<[i32; 3]> = all.into_iter().filter(|b| b.iter().all(|c| (-COORD_BIAS..COORD_BIAS).contains(c))).collect();
+        let mut coords: Vec<[i32; 3]> = all.into_iter().filter(|b| b.iter().all(|c| (-COORD_BIAS..COORD_BIAS).contains(c))).collect();
+        coords.sort_unstable();
         let index: HashMap<[i32; 3], u32> = coords.iter().enumerate().map(|(i, b)| (*b, i as u32)).collect();
-        let listed = |set: &BTreeSet<[i32; 3]>| -> Vec<u32> { set.iter().filter_map(|b| index.get(b).copied()).collect() };
+        // `coords` is sorted, so a list sorted by index is the set in brick order.
+        let listed = |set: &Set| -> Vec<u32> {
+            let mut list: Vec<u32> = set.iter().filter_map(|b| index.get(b).copied()).collect();
+            list.sort_unstable();
+            list
+        };
         let mut batches = Vec::with_capacity(drafts.len());
-        let mut gesture: BTreeSet<[i32; 3]> = BTreeSet::new();
+        let mut gesture: Set = Set::new();
         for d in drafts {
-            let mut refresh = BTreeSet::new();
+            let mut refresh = Set::new();
             if d.op != ClayBrushOp::Spraypaint {
                 for b in d.born.iter().chain(&d.write) { refresh.insert(*b); refresh.extend(faces(*b)); }
             }
             gesture.extend(refresh.iter().copied());
-            let mut redistance = BTreeSet::new();
+            let mut redistance = Set::new();
             if d.end {
                 // a redistance writes the bricks beside a dirty one and regrades their neighbours
                 for b in &gesture { redistance.extend(bricks(b.map(|c| c - 1), b.map(|c| c + 1))); }
@@ -2917,6 +2950,18 @@ impl ClayGpuReplayResult {
         }
         (made, sprayed)
     }
+
+    /// The island of a replay planned by [`ClayReplayPlan::from_anchored`] at `pitch` for
+    /// `anchor`: what `clay_regen::bake_island` bakes of the log, within the GPU's f32 unit.
+    /// Cost: [`ClayIsland::install_replay_bricks`]'s, a map write a brick and one gradient pass.
+    pub fn into_island(self, pitch: f32, anchor: ClayAnchor, status: AnchorStatus) -> ClayIsland {
+        let mut island = ClayIsland::new(pitch);
+        island.set_anchor(anchor, status);
+        let (bricks, sprayed) = self.into_install();
+        island.install_replay_bricks(bricks);
+        island.install_replay_colors(sprayed);
+        island
+    }
 }
 
 /// Decode a replay's readback ([`replay_words`] words as bytes).
@@ -2939,7 +2984,8 @@ pub fn decode_replay(coords: &[[i32; 3]], styled: bool, bytes: &[u8]) -> Result<
     let texels = |region: usize| -> Vec<Option<Texels>> {
         if !styled { return vec![None; n]; }
         bytes[2 * packed + region * n * BRICK_VOXELS * 4..][..n * BRICK_VOXELS * 4].chunks_exact(BRICK_VOXELS * 4).map(|brick| {
-            brick.iter().any(|b| *b != 0).then(|| {
+            // a brick whose every texel is clear (alpha 0) holds nothing a reader takes
+            brick.chunks_exact(4).any(|c| c[3] != 0).then(|| {
                 let mut t = Box::new([[0u8; 4]; 512]);
                 for (texel, b) in t.iter_mut().zip(brick.chunks_exact(4)) { *texel = [b[0], b[1], b[2], b[3]]; }
                 t

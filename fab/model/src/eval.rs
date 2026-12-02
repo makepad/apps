@@ -2318,6 +2318,22 @@ impl Evaluator {
         self.complete = false;
     }
 
+    /// `island` is `part_object`'s clay at the pitch the next build switches its log to
+    /// (`strokes_key`: [`crate::clay_regen::pitch_log_key`]), baked off this evaluator over the
+    /// part's body as it stands (the GPU's bulk replay): that build takes it in place of
+    /// baking the log cold, and the slicer, the views, the mechanics and an export read it
+    /// from the plate like any clay. A build that bakes the part for another log, pitch or
+    /// anchor pose drops it and bakes. Clear what no build took with
+    /// [`Self::clear_clay_pitch_seeds`]. O(1).
+    pub fn seed_clay_pitch(&mut self, part_object: &str, strokes_key: u64, island: Arc<makepad_csg_sdf::clay::ClayIsland>) {
+        self.clay_regen.seed_pitch(part_object, strokes_key, island);
+    }
+
+    /// Drop the islands [`Self::seed_clay_pitch`] gave that no build took.
+    pub fn clear_clay_pitch_seeds(&mut self) {
+        self.clay_regen.clear_pitch_seeds();
+    }
+
     /// `prev` with `part_object`'s clay replaced by `refined`: the partial replay of the transfer
     /// whose field is keyed `tier2_shape_key` ([`crate::clay_regen::PendingTier3`]), run off
     /// this evaluator. The part's field (its shape, box and key), its paint's clay and its
@@ -2881,12 +2897,27 @@ impl Evaluator {
                         Some((node, shape))
                     }
                     (Some((node, shape)), Some(strokes), None) if !strokes.has_shape() => Some((node, crate::clay_regen::spray_field(shape, strokes, strokes.clay_pitch()))),
-                    (Some((node, shape)), Some(strokes), None) => Some((node, shape.sculpted(strokes.clone()))),
+                    // A log with shape: its clay as a pitch switch replayed it in bulk
+                    // (`Evaluator::seed_clay_pitch`), else baked here.
+                    (Some((node, shape)), Some(strokes), None) => {
+                        let seeded = self.clay_regen.take_pitch_seed(&part_id(&inst.name, &p.solids[placed.solid].id), strokes).filter(|island| island.anchor == makepad_csg_sdf::clay::ClayAnchor::PartLocal);
+                        Some((node, match seeded {
+                            Some(island) => shape.with_clay(island),
+                            None => shape.sculpted(strokes.clone()),
+                        }))
+                    }
                     (None, Some(strokes), None) => mesh.as_deref().filter(|m| !m.triangles.is_empty()).and_then(|m| {
                         let (min, max) = mesh_bounds(m)?;
                         let root = makepad_csg_graph::SdfNode::Mesh(Arc::new(crate::mech::mesh_field(m)));
                         let base = makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() };
-                        Some((node, if strokes.has_shape() { base.clay_sculpted(strokes.clone(), strokes.clay_pitch()) } else { crate::clay_regen::spray_field(base, strokes, strokes.clay_pitch()) }))
+                        if !strokes.has_shape() {
+                            return Some((node, crate::clay_regen::spray_field(base, strokes, strokes.clay_pitch())));
+                        }
+                        let seeded = self.clay_regen.take_pitch_seed(&part_id(&inst.name, &p.solids[placed.solid].id), strokes).filter(|island| island.anchor == makepad_csg_sdf::clay::ClayAnchor::PartLocal);
+                        Some((node, match seeded {
+                            Some(island) => base.with_clay(island),
+                            None => base.clay_sculpted(strokes.clone(), strokes.clay_pitch()),
+                        }))
                     }),
                     (field, None, None) => field,
                 }.map(|(node, shape)| {

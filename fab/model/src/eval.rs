@@ -1588,6 +1588,16 @@ impl Evaluated {
         self.printability.overhang.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
     }
 
+    /// Plate part `i`'s wall thickness degree per triangle of its display mesh: its plate mesh's
+    /// (the printability report's), or those of the mesh the view made, measured at the report's
+    /// limits (a ray cast per facet: for a worker).
+    pub fn shown_thickness(&self, i: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if self.viewed.get(i) == Some(&true) {
+            return self.render.get(i).map(|rm| std::borrow::Cow::Owned(fab_printability::render_thickness(rm, self.printability.thickness_config)));
+        }
+        self.printability.thickness.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
+    }
+
     pub fn placed_frame(&self, i: usize) -> Option<&[[f64; 4]; 3]> {
         if i < self.plate.parts.len() { self.model_to_plate.get(i) }
         else { self.plate.excluded.get(i - self.plate.parts.len()).map(|p| &p.model_to_plate) }

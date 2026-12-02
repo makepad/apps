@@ -63,6 +63,7 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("drop to plate", "Drop to Plate", None),
     ("arrange plate", "Arrange Plate", None),
     ("toggle overhangs", "Overhangs", None),
+    ("toggle thin walls", "Thin Walls", None),
     ("export print", "Export the Print (G-code)", None),
     ("toggle chat", "Ask the AI", Some(Key::Chat)),
     ("keymap", "Keymap Help", Some(Key::Help)),

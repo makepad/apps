@@ -932,12 +932,31 @@ pub fn legend_has_materials(s: &AppState) -> bool {
 fn all_legend_rows(s: &AppState) -> Vec<Row> {
     let p = &s.print;
     let mut out = Vec::new();
-    if p.overhangs && !p.play.active {
-        out.push(Row::Head("OVERHANG".into(), String::new()));
-        for (d, c) in fab_printability::OVERHANG_COLORS.iter().enumerate() {
-            out.push(Row::Swatch { color: Some(*c), name: if d == 0 { "Supported".into() } else { format!("Degree {d}") }, cols: Default::default() });
+    match p.overlay {
+        _ if p.play.active => {}
+        fab_printability::SurfaceOverlay::None => {}
+        fab_printability::SurfaceOverlay::Overhangs => {
+            out.push(Row::Head("OVERHANG".into(), String::new()));
+            for (d, c) in fab_printability::OVERHANG_COLORS.iter().enumerate() {
+                out.push(Row::Swatch { color: Some(*c), name: if d == 0 { "Supported".into() } else { format!("Degree {d}") }, cols: Default::default() });
+            }
+            return out;
         }
-        return out;
+        fab_printability::SurfaceOverlay::ThinWalls => {
+            // each degree by the wall it is of, at the limits the report measured with
+            let cfg = p.printability.thickness_config;
+            let under = [1.0, 0.85, 0.70, 0.55].map(|share| share * cfg.warn_mm);
+            out.push(Row::Head("THIN WALLS".into(), String::new()));
+            for (d, c) in fab_printability::THICKNESS_COLORS.iter().enumerate() {
+                let name = match d {
+                    0 => format!("{:.2} mm or more", cfg.warn_mm),
+                    5 => format!("Under {:.2} mm (one line)", cfg.critical_mm),
+                    _ => format!("Under {:.2} mm", under[d - 1]),
+                };
+                out.push(Row::Swatch { color: Some(*c), name, cols: Default::default() });
+            }
+            return out;
+        }
     }
     let Some(pv) = p.showing() else { return out };
     // The held job has its own tool order and can predate the model palette.

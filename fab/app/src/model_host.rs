@@ -11,6 +11,7 @@ use crate::elec_host::{merge_files, DocsWrite};
 use crate::plate_scene;
 use crate::review::{self, PreparedReview};
 use fab::api::{FitGap, FitPick, PlateFit, PlateView};
+use fab::fab_sdf_engine::makepad_csg_sdf::clay::ClayIsland;
 use fab::model::Scene;
 use fab_ai::{Author, RenderRequest, Session};
 use fab_model::eval::Evaluated;
@@ -44,6 +45,10 @@ pub enum Job {
     ColourMode(fab_plate::ColourMode, bool),
     /// The plate's grown patterns reached the steps they print at (`fab_paint_field::pattern::live`).
     PatternsGrown,
+    /// A part's transferred clay was replayed off this strand ([`HostState::ask_clay_tier3`]):
+    /// the plate takes the refined island when it still holds the field keyed
+    /// `tier2_shape_key` for the part.
+    ClayTier3Ready { part_object: String, tier2_shape_key: [u8; 32], refined: Arc<ClayIsland> },
     /// The bends of the plate (by content) were measured after its build: a bond that could not
     /// be is an error on its report.
     BendsMeasured([u8; 32]),
@@ -447,6 +452,23 @@ pub enum HostAction {
     Grown(Box<crate::grow_live::Shown>),
     /// A grown part settled: queue what to keep for the model ([`ModelHost::grown_settled`]).
     GrownSettled(Box<crate::grow_live::Settled>),
+    /// A part's transferred clay was replayed: queue it for the model
+    /// ([`ModelHost::clay_tier3_ready`]).
+    ClayTier3Ready(ClayTier3),
+}
+
+/// A part's clay as its partial replay left it, for the field (`tier2_shape_key`) it refines.
+#[derive(Clone)]
+pub struct ClayTier3 {
+    pub part_object: String,
+    pub tier2_shape_key: [u8; 32],
+    pub refined: Arc<ClayIsland>,
+}
+
+impl std::fmt::Debug for ClayTier3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClayTier3").field("part", &self.part_object).field("bricks", &self.refined.bricks.len()).finish()
+    }
 }
 
 impl std::fmt::Debug for PreviewDone {
@@ -1033,6 +1055,7 @@ fn job_words(job: &Job) -> String {
         Job::Docs { .. } => "the electronics documents".to_string(),
         Job::Memory { .. } => "the chips' EEPROMs".to_string(),
         Job::Grown(_) | Job::GrownSettled(_) => "a grown part".to_string(),
+        Job::ClayTier3Ready { .. } => "a part's sculpted clay".to_string(),
         job => {
             let title = job_title(job).unwrap_or_default();
             let mut c = title.chars();
@@ -1086,7 +1109,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Modelling(mode) => format!("Rebuilding in {mode:?} mode"),
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::RoundPlan { .. } => return None,
     })
 }
 
@@ -1302,7 +1325,7 @@ fn shapes_model(job: &Job) -> bool {
 /// pattern sends back when it is ready has nobody waiting on it: it goes behind all of that.
 fn class_of(job: &Job) -> Class {
     match job {
-        Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::PatternsGrown => Class::Visible,
+        Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::PatternsGrown | Job::ClayTier3Ready { .. } => Class::Visible,
         Job::MeshFields(false) | Job::ExactDetail(_) | Job::Thumbnail(_) | Job::Painted(_)
         | Job::EncodeSheets { .. } | Job::MakeCalibration { .. } | Job::PrintSetup { .. }
         | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } => Class::Background,
@@ -1315,7 +1338,7 @@ fn class_of(job: &Job) -> Class {
 /// plate at the next start.
 fn left_at_quit(job: &Job) -> bool {
     matches!(job, Job::Thumbnail(_) | Job::Painted(_) | Job::MeshFields(false) | Job::ExactDetail(_)
-        | Job::ColourMode(..) | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_))
+        | Job::ColourMode(..) | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::ClayTier3Ready { .. })
 }
 
 /// Work a quit makes stale by its ticket ([`ModelHost::quit`]): queued, it never starts; it reads
@@ -1896,6 +1919,11 @@ struct HostState {
     grow_seen: usize,
     grow_next: u64,
     hub: crate::grow_live::SharedHub,
+    /// The partial replays of the plate's transferred clay ([`HostState::ask_clay_tier3`]):
+    /// counts each time what the plate asks for changes (a replay started under an earlier
+    /// count stops), and the (part, field key) pairs the running ones were started for.
+    clay_tier3_gen: Arc<AtomicU64>,
+    clay_tier3_asked: Vec<(String, [u8; 32])>,
     /// The job [`HostState::init`] builds what an earlier run left on the bed under (no strip or
     /// card of its own): a plate opened from the list meanwhile cancels it ([`ModelHost::recovery`]).
     recovery: Option<JobHandle>,
@@ -2168,6 +2196,7 @@ impl HostState {
         self.ask_stress();
         self.ask_grow(commit);
         self.ask_veins();
+        self.ask_clay_tier3();
         self.ask_volumes();
         // Working-copy I/O belongs to the owner job, never a sleeping worker.
         if self.persist && std::time::Instant::now() >= self.retry_after {
@@ -2320,6 +2349,62 @@ impl HostState {
         }
     }
 
+    /// The clay of the latest build that was transferred across an edit of its body
+    /// (`Evaluated::pending_clay_tier3`): each such part's strokes are replayed on the new body
+    /// off this strand, in the bricks the edit reached, and the refined island comes back as
+    /// [`Job::ClayTier3Ready`]. The transfer is on the plate already (its `Done` went first);
+    /// the slicer, the views, the mechanics and an export then all take the replay from the
+    /// model, whether a view has the part's clay live or not.
+    ///
+    /// Asked once for a (part, field) pair. When what the plate asks for changes any other
+    /// way than by a replay being taken, the replays still running stop at their next stroke
+    /// and the ones still wanted start again. With nothing pending and nothing running this is
+    /// one comparison of two empty lists.
+    fn ask_clay_tier3(&mut self) {
+        use fab::fab_sdf_engine::makepad_csg_sdf::clay::BAND_HALF_CELLS;
+        use fab::fab_sdf_engine::makepad_csg_sdf::clay_regen::{execute_tier3_partial_replay, LocalBaseField};
+        use fab::fab_sdf_engine::makepad_csg_sdf::SdfNode;
+        let Self { session, pool, clay_tier3_gen, clay_tier3_asked, .. } = self;
+        let Some(ev) = session.as_ref().and_then(|s| s.last.clone()) else { return };
+        let wanted: Vec<(String, [u8; 32])> = ev.pending_clay_tier3.iter().map(|p| (p.part_object.clone(), p.tier2_shape_key)).collect();
+        if wanted == *clay_tier3_asked {
+            return;
+        }
+        let gen = clay_tier3_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        *clay_tier3_asked = wanted;
+        for job in &ev.pending_clay_tier3 {
+            // The transferred island: the clay of the part's field, as the plate holds it.
+            let island = ev.plate.placed_parts().position(|p| p.object == job.part_object).and_then(|i| ev.placed_field(i)).filter(|f| f.key == job.tier2_shape_key).and_then(|f| match f.shape.sculpt_root() {
+                SdfNode::Clay { island, .. } => Some(island.clone()),
+                _ => None,
+            });
+            let Some(island) = island else { continue };
+            let (job, gens) = (job.clone(), clay_tier3_gen.clone());
+            let replay = move || {
+                let started = std::time::Instant::now();
+                let cancelled = || gens.load(Ordering::Acquire) != gen;
+                // The body round the replayed bricks: a brick, the band and two cells past them.
+                let h = f64::from(island.pitch);
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for b in &job.plan.replay_bricks {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(f64::from(b[k] * 8) * h);
+                        hi[k] = hi[k].max(f64::from(b[k] * 8 + 8) * h);
+                    }
+                }
+                let margin = (10.0 + f64::from(BAND_HALF_CELLS)) * h;
+                let local = LocalBaseField::build(&job.mesh, &island.to_canonical, (lo.map(|v| v - margin), hi.map(|v| v + margin)));
+                let Some((refined, sdf, color)) = execute_tier3_partial_replay(&island, &local, &job.strokes, &job.plan, &cancelled) else { return };
+                log!("fab: the clay of {} replayed on its new body in {:.1} ms ({} bricks, {} strokes; {} changed, {} recoloured)", job.part_object, started.elapsed().as_secs_f64() * 1e3, job.plan.replay_bricks.len(), job.plan.stroke_indices.len(), sdf.len(), color.len());
+                Cx::post_action(HostAction::ClayTier3Ready(ClayTier3 { part_object: job.part_object, tier2_shape_key: job.tier2_shape_key, refined: Arc::new(refined) }));
+            };
+            match pool.submit_named(Class::Visible, "fab clay replay", replay) {
+                Ok(h) => h.detach(),
+                Err(e) => log!("fab: a clay replay could not start: {e:?}"),
+            }
+        }
+    }
+
     /// The veined parts of the latest build (`m.veins`): a placed field part whose script asks has
     /// its mould grown and its tubes raised off this strand when what they depend on changed (its
     /// source, its mould, the printer's up where it stands, the overhang angle), its first
@@ -2445,7 +2530,7 @@ impl HostState {
     }
 
     fn process(&mut self, (job, mut running, author): Queued, ticket: Ticket) {
-        let Self { session, xr, overhangs, scenes, grows, pool, plates_seen, list_reads, painting, paint_dirty, docs_newest, .. } = self;
+        let Self { session, xr, overhangs, scenes, grows, pool, plates_seen, list_reads, painting, paint_dirty, docs_newest, clay_tier3_asked, .. } = self;
         let mut authored = session.as_mut().expect("model initialized before jobs").as_author(author);
         let mut session = &mut *authored;
         Cx::post_action(HostAction::Ready);
@@ -2672,6 +2757,23 @@ impl HostState {
                 let current = grows.runs.lock().unwrap().get(&(shown.file.clone(), shown.part.clone())).is_some_and(|run| run.id == shown.run);
                 if let (Some(newest), true) = (newest, current) {
                     show_grown(session, scenes, *overhangs, &shown.file, &shown.part, Some(newest.grid), newest.settled, newest.faded);
+                }
+                return;
+            }
+            Job::ClayTier3Ready { part_object, tier2_shape_key, refined } => {
+                // Taken or refused, this replay is no longer awaited.
+                clay_tier3_asked.retain(|(part, key)| !(*part == part_object && *key == tier2_shape_key));
+                let Some(prev) = session.last.clone() else { return };
+                if let Some(ev) = session.eval.install_tier3_clay(&prev, &part_object, tier2_shape_key, refined) {
+                    let ev = Arc::new(ev);
+                    session.last = Some(ev.clone());
+                    let scene = scenes.of(session, &ev, *overhangs);
+                    if *xr {
+                        post_xr_plate(&ev, 0);
+                    }
+                    log!("fab: {part_object} takes its replayed clay");
+                    // The part's shape is the replay's now: the slice of the transfer is out of date.
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
             }
@@ -3404,7 +3506,7 @@ impl ModelHost {
         let state = HostState { app_data: dirs.app_data.clone(), documents: dirs.documents.clone(),
             setup_failed: false, journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overhangs: false, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
             painting: Default::default(), paint_dirty: Default::default(), painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
-            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), recovery };
+            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), clay_tier3_gen: Default::default(), clay_tier3_asked: Vec::new(), recovery };
         let strand = Strand::with_state(&cx.task_pool(), "fab model", state);
         strand.submit(Class::Visible, Ticket::none(), |state| {
             state.init();
@@ -3926,6 +4028,12 @@ impl ModelHost {
     /// What a grown part settled at (from `HostAction::GrownSettled`).
     pub fn grown_settled(&mut self, settled: Box<crate::grow_live::Settled>) {
         self.queue(Job::GrownSettled(settled));
+    }
+
+    /// A part's transferred clay, replayed (from `HostAction::ClayTier3Ready`).
+    pub fn clay_tier3_ready(&mut self, ready: ClayTier3) {
+        let ClayTier3 { part_object, tier2_shape_key, refined } = ready;
+        self.queue(Job::ClayTier3Ready { part_object, tier2_shape_key, refined });
     }
 
     /// The plate's grown patterns reached the steps they print at.
@@ -4833,6 +4941,7 @@ mod person_first {
             Job::Solved(Box::new(Solved { file: file.clone(), part: part.clone(), study: "a study", doing: String::new(), asked: None, grid: None })),
             Job::Grown(Box::new(crate::grow_live::Shown { file: file.clone(), part: part.clone(), run: 0, slot: Default::default() })),
             Job::GrownSettled(Box::new(crate::grow_live::Settled { file, part, run: 0, stored: Arc::new(stored) })),
+            Job::ClayTier3Ready { part_object: String::new(), tier2_shape_key: [0; 32], refined: Arc::new(ClayIsland::new(0.2)) },
         ] {
             assert_eq!(class_of(&job), Class::Visible);
         }

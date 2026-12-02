@@ -2878,6 +2878,17 @@ impl App {
             self.framed = true;
             let blocking = ev.blocking_issues();
             self.plate = Some(ev.clone());
+            // Clay transferred across an edit of its body: a view with that part's clay live (a
+            // sculpt in progress) replays it itself, to show it before the model's replay comes
+            // (`HostAction::ClayTier3Ready`). Its chunks are keyed as the view's field is: by
+            // the part's distance, a stretched part's own.
+            for job in &ev.pending_clay_tier3 {
+                let field = ev.plate.placed_parts().position(|p| p.object == job.part_object).and_then(|i| ev.placed_field(i)).filter(|f| f.key == job.tier2_shape_key);
+                if let Some(field) = field {
+                    let tier3 = fab::viewport::clay::Tier3Job { object: job.part_object.clone(), tier2_key: *field.distance().1, mesh: job.mesh.clone(), strokes: job.strokes.clone(), plan: job.plan.clone() };
+                    fab::viewport::clay::enqueue_tier3(&self.state, cx, tier3);
+                }
+            }
             if self.place_boards() {
                 fab::ui::redraw_now(cx, &self.ui, &[ids!(viewport)]);
             }
@@ -6222,6 +6233,11 @@ impl MatchEvent for App {
                     HostAction::GrownSettled(settled) => {
                         if let Some(host) = self.host.as_mut() {
                             host.grown_settled(settled.clone());
+                        }
+                    }
+                    HostAction::ClayTier3Ready(ready) => {
+                        if let Some(host) = self.host.as_mut() {
+                            host.clay_tier3_ready(ready.clone());
                         }
                     }
                     HostAction::DocsLanded { bed, docs, all } => {

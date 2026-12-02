@@ -6,7 +6,7 @@ use makepad_csg_brep_model::engine::EvaluatedBody;
 use makepad_csg_graph::edges::{DurableFaceRef, Face, FaceName, FaceResolve, FeatureRef, RigidFaceFrame, Role};
 use makepad_csg_mesh::mesh::TriMesh;
 use makepad_csg_sdf::clay::{AnchorFace, AnchorFeature, AnchorRole, AnchorStatus, ClayAnchor, ClayIsland, ReanchorReason, RigidPose, BAND_HALF_CELLS};
-use makepad_csg_sdf::clay_regen::{bake_island, closest_point_on_triangle, regenerate_tiers_1_2, CellTriHash, RegenTier, Tier3ReplayPlan};
+use makepad_csg_sdf::clay_regen::{bake_island, closest_point_on_triangle, regen_bounds, regenerate_tiers_1_2, CellTriHash, RegenTier, Tier3ReplayPlan};
 use makepad_csg_sdf::mesh_field::MeshField;
 use makepad_csg_sdf::strokes::{StrokeAnchorRecord, Strokes};
 use std::collections::HashMap;
@@ -153,8 +153,9 @@ pub struct PartClayCache {
     pub pending_tier3: Option<PendingTier3>,
 }
 
-/// A partial replay a part's clay still wants: what the views' clay worker runs in the
-/// background after a transfer ([`makepad_csg_sdf::clay_regen::execute_tier3_partial_replay`]).
+/// A partial replay a part's clay still wants after a transfer
+/// ([`makepad_csg_sdf::clay_regen::execute_tier3_partial_replay`]): run in the background, its
+/// island then taken by [`ClayRegenCache::install_tier3`].
 #[derive(Clone, Debug)]
 pub struct PendingTier3 {
     pub part_object: String,
@@ -184,6 +185,29 @@ impl ClayRegenCache {
         field
     }
 
+    /// The key of the field that holds `part_object`'s transferred island, on the replay it
+    /// still wants: what [`Self::install_tier3`] is asked by.
+    pub fn set_tier3_key(&mut self, part_object: &str, tier2_shape_key: [u8; 32]) {
+        if let Some(pending) = self.parts.get_mut(part_object).and_then(|c| c.pending_tier3.as_mut()) {
+            pending.tier2_shape_key = tier2_shape_key;
+        }
+    }
+
+    /// Take `refined`, the partial replay of `part_object`'s transferred island, as the part's
+    /// clay: the next build starts from it and asks for no replay. Refused (false, nothing
+    /// changed) unless the part still waits for the replay of the field keyed
+    /// `tier2_shape_key`: its body or its log moved on, or the replay was taken already.
+    /// O(1), and O(triangles) hashes again when the replay moved the island's box.
+    pub fn install_tier3(&mut self, part_object: &str, tier2_shape_key: [u8; 32], refined: Arc<ClayIsland>) -> bool {
+        let Some(entry) = self.parts.get_mut(part_object).filter(|c| c.pending_tier3.as_ref().is_some_and(|p| p.tier2_shape_key == tier2_shape_key)) else { return false };
+        if regen_bounds(&refined) != regen_bounds(&entry.island) {
+            entry.cell_hashes = cell_hashes(&entry.body_mesh, &refined);
+        }
+        entry.island = refined;
+        entry.pending_tier3 = None;
+        true
+    }
+
     /// Drop the parts `keep` does not name (parts no longer on the plate).
     pub fn retain(&mut self, keep: &dyn Fn(&str) -> bool) {
         self.parts.retain(|part, _| keep(part));
@@ -202,6 +226,16 @@ fn log_key(strokes: &Strokes) -> u64 {
         mix(a.bake_pose.hash_u64());
     }
     h
+}
+
+/// `mesh`'s triangles by cell round `island`, as a regeneration compares them: over the box of
+/// its bricks and its colour, grown by the band.
+fn cell_hashes(mesh: &TriMesh, island: &ClayIsland) -> CellTriHash {
+    let band = f64::from(BAND_HALF_CELLS * island.pitch);
+    match regen_bounds(island) {
+        Some((lo, hi)) => CellTriHash::build(mesh, &island.to_canonical, Some((lo.map(|c| c - band), hi.map(|c| c + band)))),
+        None => CellTriHash::default(),
+    }
 }
 
 fn reanchor_notice(part_object: &str, status: &AnchorStatus) -> Option<String> {
@@ -308,9 +342,7 @@ pub fn evaluate_brep_clay(
     let field = cache.base_field(part_object, &new_body.mesh);
     let base = |p: P3| field.signed64(makepad_csg_math::Vec3d::new(p[0], p[1], p[2]));
     let island = bake_island(pitch, strokes, anchor.as_ref().map(|(record, pose, status)| (record, *pose, status.clone())), &base);
-    let band = f64::from(BAND_HALF_CELLS * pitch);
-    let roi = island.local_bounds.map(|(lo, hi)| (lo.map(|c| c - band), hi.map(|c| c + band)));
-    let cell_hashes = if roi.is_some() { CellTriHash::build(&new_body.mesh, &island.to_canonical, roi) } else { CellTriHash::default() };
+    let cell_hashes = cell_hashes(&new_body.mesh, &island);
     let island = Arc::new(island);
     let notice = reanchor_notice(part_object, &island.anchor_status);
     cache.parts.insert(part_object.to_string(), PartClayCache { strokes_key: key, body_mesh_ptr: mesh_ptr, body_mesh: new_body.mesh.clone(), island: island.clone(), cell_hashes, pending_tier3: None });
@@ -497,5 +529,81 @@ mod tests {
             // The field is the body's own: a spray moves no surface.
             assert!(field_at(&sprayed, on_face).abs() < 1e-3 && field_at(&sprayed, [on_face[0] - 1.0, on_face[1], on_face[2]]) < -0.5, "{body}");
         }
+    }
+
+    #[test]
+    fn tier3_install_updates_evaluator_field_and_paint_and_rejects_stale_key() {
+        use makepad_csg_sdf::clay::QUANT_MAX;
+        use makepad_csg_sdf::clay_regen::{execute_tier3_partial_replay, LocalBaseField};
+        // A block with a pocket in its +x face, 9 mm along it from a red bump and a groove.
+        let (mut model, mut eval, before) = setup(
+            "let block = m.brep.box({size: [40mm 30mm 20mm]})\nlet slot = m.brep.box({size: [10mm 4mm 4mm] at: [18mm 9mm 0mm]})\nlet part = m.brep.subtract(block, slot)\nobject(part)",
+        );
+        let (_, _, on_face) = right_face(&before);
+        apply(&mut model, &mut eval, &[stroke(StrokeOp::ClayAdd, Some([1.0, 0.0, 0.0]), 1.5, on_face, None)]);
+        let sculpted = apply(&mut model, &mut eval, &[stroke(StrokeOp::ClayCarve, None, 0.8, [on_face[0], on_face[1] - 2.5, on_face[2]], None)]);
+        assert!(sculpted.pending_clay_tier3.is_empty() && sculpted.clay_anchors == vec![Some(AnchorStatus::Bound)]);
+
+        // The pocket moves under the bump: the clay is transferred, and a replay is asked for.
+        let tier2_ev = apply(&mut model, &mut eval, &[set("slot.at.1", "1.5mm")]);
+        let job = match &tier2_ev.pending_clay_tier3[..] {
+            [job] => job.clone(),
+            other => panic!("{} replays asked for", other.len()),
+        };
+        let tier2_key = tier2_ev.fields[0].as_ref().unwrap().key;
+        assert_eq!((job.part_object.as_str(), job.tier2_shape_key), (tier2_ev.plate.parts[0].object.as_str(), tier2_key));
+        let tier2 = island(&tier2_ev).clone();
+        let local = LocalBaseField::build(&job.mesh, &tier2.to_canonical, ([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]));
+        let (refined, dirty_sdf, _) = execute_tier3_partial_replay(&tier2, &local, &job.strokes, &job.plan, &|| false).expect("not cancelled");
+        assert!(!dirty_sdf.is_empty(), "the replay moves the transferred field");
+        let refined = Arc::new(refined);
+
+        // A replay of another field is refused, and nothing changes.
+        let mut wrong = tier2_key;
+        wrong[0] ^= 1;
+        assert!(eval.install_tier3_clay(&tier2_ev, &job.part_object, wrong, refined.clone()).is_none());
+        assert!(eval.install_tier3_clay(&tier2_ev, "no such part", tier2_key, refined.clone()).is_none());
+        let (_, same) = model.evaluate(&mut eval, None).unwrap();
+        assert!(Arc::ptr_eq(island(&same), &tier2) && same.pending_clay_tier3.len() == 1, "the transferred island still waits");
+
+        // The right one is taken: the field, its key and the paint read the refined island.
+        let refined_ev = eval.install_tier3_clay(&tier2_ev, &job.part_object, tier2_key, refined.clone()).expect("the replay of the field it holds");
+        assert!(refined_ev.pending_clay_tier3.is_empty());
+        assert_ne!(refined_ev.fields[0].as_ref().unwrap().key, tier2_key);
+        assert!(Arc::ptr_eq(island(&refined_ev), &refined));
+        assert!(Arc::ptr_eq(&refined_ev.paint[0].as_ref().unwrap().clay.as_ref().expect("the bump is red").island, &refined));
+        assert_ne!(slot_at(&refined_ev, [on_face[0] + 1.2, on_face[1] - 0.8, on_face[2]]), 0, "the bump's top prints red");
+        assert_eq!(refined_ev.clay_anchors, vec![Some(AnchorStatus::Bound)]);
+        assert!(refined_ev.changes[0] != crate::eval::PartChange::Same, "the slicer recuts the part");
+        // The rest of the plate is the transfer's own.
+        assert!(Arc::ptr_eq(&refined_ev.frames[0].local, &tier2_ev.frames[0].local) && refined_ev.content == tier2_ev.content);
+        // Taken once: the same replay again is refused, and the next build starts from it.
+        assert!(eval.install_tier3_clay(&refined_ev, &job.part_object, tier2_key, refined.clone()).is_none());
+        let (_, next) = model.evaluate(&mut eval, None).unwrap();
+        assert!(Arc::ptr_eq(island(&next), &refined) && next.pending_clay_tier3.is_empty());
+        assert_eq!(next.fields[0].as_ref().unwrap().key, refined_ev.fields[0].as_ref().unwrap().key);
+
+        // It is the log baked cold on the edited body, in the replayed bricks.
+        let mut cold_eval = Evaluator::new(Machine::dual_nozzle_350(), Modelling::Exact);
+        let (_, cold_ev) = model.evaluate(&mut cold_eval, None).unwrap();
+        let cold = island(&cold_ev);
+        assert!(cold_ev.pending_clay_tier3.is_empty() && !Arc::ptr_eq(cold, &refined));
+        let voxel = |entry: &ClayBrickEntry, i: usize| match entry {
+            ClayBrickEntry::Data(d) => i32::from(d.sdf[i]),
+            ClayBrickEntry::Absent(makepad_csg_sdf::clay::AbsentBrick::SolidInterior) => -i32::from(QUANT_MAX),
+            ClayBrickEntry::Absent(_) => i32::from(QUANT_MAX),
+        };
+        let (mut worst, mut worst_tier2) = (0, 0);
+        for &b in &job.plan.replay_bricks {
+            let (got, was, want) = (refined.bricks.get(b).unwrap(), tier2.bricks.get(b).unwrap(), cold.bricks.get(b).expect("the cold bake has the brick"));
+            for i in 0..512 {
+                worst = worst.max((voxel(got, i) - voxel(want, i)).abs());
+                worst_tier2 = worst_tier2.max((voxel(was, i) - voxel(want, i)).abs());
+            }
+        }
+        assert!(worst <= 2, "the installed field is {worst} units from the cold bake (the transfer was {worst_tier2})");
+        assert!(worst_tier2 > 2, "the transfer alone was already the cold bake");
+        let over_pocket = [on_face[0] + 0.7, on_face[1] + 0.5, on_face[2]];
+        assert!(field_at(&refined_ev, over_pocket) < 0.0 && (field_at(&refined_ev, over_pocket) - field_at(&cold_ev, over_pocket)).abs() < 1e-3);
     }
 }

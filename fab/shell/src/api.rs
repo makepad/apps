@@ -2146,6 +2146,20 @@ pub struct PlatePart {
     /// (`object([head, hair], name: "bust")`): the object's id and name. The parts list shows
     /// the object with its bodies under it.
     pub body_of: Option<(String, String)>,
+    /// Where its sculpted clay's anchor stands, for clay that follows a face of an exact body
+    /// (`fab_model::eval::Evaluated::clay_anchors`): `NeedsReanchor` when that face was split
+    /// or is gone, and the clay holds the pose it last had. None for a part without such clay.
+    pub clay_anchor: Option<makepad_csg_sdf::clay::AnchorStatus>,
+}
+
+impl PlatePart {
+    /// What the parts list says of a part whose clay lost its face.
+    pub const REANCHOR_NOTICE: &'static str = "Sculpt anchor needs reattachment";
+
+    /// Its sculpted clay holds its last pose: the face it was on was split or is gone.
+    pub fn needs_reanchor(&self) -> bool {
+        matches!(self.clay_anchor, Some(makepad_csg_sdf::clay::AnchorStatus::NeedsReanchor { .. }))
+    }
 }
 
 /// Where a layer of the view draws its own geometry for a linked plate part.

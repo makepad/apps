@@ -548,8 +548,9 @@ pub struct Evaluated {
     /// One per plate part: where its clay's anchor stands, for a part whose clay follows a
     /// B-rep face (`NeedsReanchor`: the face was split or is gone and the clay holds its pose).
     pub clay_anchors: Vec<Option<makepad_csg_sdf::clay::AnchorStatus>>,
-    /// The partial replays the parts' clay still wants after a transfer: the views' clay
-    /// worker runs them in the background.
+    /// The partial replays the parts' clay still wants after a transfer: the model's host
+    /// runs them in the background and installs each ([`Evaluator::install_tier3_clay`]); a
+    /// view with the part's clay live also runs its own, to show it sooner.
     pub pending_clay_tier3: Vec<crate::clay_regen::PendingTier3>,
     /// One per plate part: its paint (`crate::paint`), for a part its script paints.
     pub paint: Vec<Option<Arc<PartPaint>>>,
@@ -2317,6 +2318,78 @@ impl Evaluator {
         self.complete = false;
     }
 
+    /// `prev` with `part_object`'s clay replaced by `refined`: the partial replay of the transfer
+    /// whose field is keyed `tier2_shape_key` ([`crate::clay_regen::PendingTier3`]), run off
+    /// this evaluator. The part's field (its shape, box and key), its paint's clay and its
+    /// change read the refined island, the replay is no longer pending, and the next build
+    /// starts from it; everything else is `prev`'s own, shared. `None`, with nothing changed,
+    /// when the part's clay moved on since: `prev` holds another field for it, or the
+    /// evaluator built again, or took this replay already.
+    ///
+    /// A part whose transfer left it no colour and whose replay brings some back keeps no
+    /// paint here when it had none: its next build gives it one.
+    /// O(parts) to copy the plate's lists; no geometry is built.
+    pub fn install_tier3_clay(&mut self, prev: &Evaluated, part_object: &str, tier2_shape_key: [u8; 32], refined: Arc<makepad_csg_sdf::clay::ClayIsland>) -> Option<Evaluated> {
+        use makepad_csg_graph::SdfNode;
+        use makepad_csg_sdf::SdfDeform;
+        // Printed parts first, then the excluded ones: the lists' own order.
+        let printed = prev.plate.parts.iter().position(|p| p.object == part_object);
+        let at = match printed {
+            Some(i) => i,
+            None => prev.plate.excluded.iter().position(|p| p.part.object == part_object)?,
+        };
+        let field = if printed.is_some() { prev.fields.get(at) } else { prev.excluded_fields.get(at) }?.as_ref()?;
+        if field.key != tier2_shape_key || !matches!(field.shape.sculpt_root(), SdfNode::Clay { .. }) {
+            return None;
+        }
+        if !self.clay_regen.install_tier3(part_object, tier2_shape_key, refined.clone()) {
+            return None;
+        }
+        let mut shape = (*field.shape).clone();
+        let scale = match &shape.root {
+            SdfNode::Deform { deform: SdfDeform::Stretch { scale }, .. } => *scale,
+            _ => [1.0; 3],
+        };
+        if let Some((lo, hi)) = refined.bounds {
+            for k in 0..3 {
+                let (a, z) = (lo[k] * scale[k], hi[k] * scale[k]);
+                shape.min[k] = shape.min[k].min(a.min(z));
+                shape.max[k] = shape.max[k].max(a.max(z));
+            }
+        }
+        let root = match &mut shape.root {
+            SdfNode::Deform { deform: SdfDeform::Stretch { .. }, of, .. } => of.as_mut(),
+            root => root,
+        };
+        let SdfNode::Clay { island, .. } = root else { unreachable!("checked above") };
+        *island = refined;
+        let key = shape.key();
+        let shape = Arc::new(shape);
+        let next = PartField { key, stretched: Stretched::of(&shape, &field.to_printer, &field.to_part), shape, ..field.clone() };
+        let mut ev = prev.clone();
+        let paints = if printed.is_some() { &mut ev.paint } else { &mut ev.excluded_paint };
+        if let Some(paint) = paints.get_mut(at).and_then(|p| p.as_mut()) {
+            let clay = ClayPaint::of(&next.shape, &paint.colors);
+            *paint = Arc::new(PartPaint { clay, ..(**paint).clone() });
+        }
+        if printed.is_some() {
+            ev.plate.parts[at].paint = ev.paint.get(at).and_then(|p| p.as_ref()).map(spatial_paint);
+            if let (Some(change), Some(frame)) = (ev.changes.get_mut(at), ev.frames.get(at)) {
+                *change = PartChange::Reshaped(whole(&ev.plate.parts[at].bounds(), frame.offset));
+            }
+            ev.fields[at] = Some(next);
+            ev.clay_anchors = clay_anchors(&ev.fields);
+            // The next build is told apart from this field, not the transfer's.
+            if let Some(last) = self.last_parts.iter_mut().find(|(o, ..)| o == part_object) {
+                last.2 = Some(key);
+            }
+        } else {
+            ev.excluded_fields[at] = Some(next);
+        }
+        ev.pending_clay_tier3.retain(|p| p.part_object != part_object);
+        Some(ev)
+    }
+
     /// A solid of the last evaluated project (`instance/solid`) as a model-frame mesh.
     pub fn object_mesh(&mut self, name: &str) -> Result<TriMesh, String> {
         let last = self.last.as_ref().ok_or("nothing is built yet")?;
@@ -2822,6 +2895,7 @@ impl Evaluator {
                 });
                 if let (Some(mut job), Some((_, _, key))) = (tier3, &field) {
                     job.tier2_shape_key = *key;
+                    self.clay_regen.set_tier3_key(&job.part_object, *key);
                     pending_clay_tier3.push(job);
                 }
                 if field.is_some() && !needs_mesh {

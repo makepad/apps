@@ -288,6 +288,9 @@ struct ClayChunkDelta {
     active_bounds_mm: Option<([f32; 3], [f32; 3])>,
     dab_ms: f64,
     mesh_ms: f64,
+    /// The island is its transfer's partial replay with nothing drawn on it since: its
+    /// bricks' and colours' signatures, as the committed field of that replay will have them.
+    tier3_sig: Option<(u64, u64)>,
 }
 
 /// Occupied bricks, in eight x bits per row. Matches island.bricks membership,
@@ -477,6 +480,8 @@ struct Working {
     replay_legacy: bool,
     revision: u64,
     points: Strokes,
+    /// Set by a partial replay, until a dab writes the island ([`ClayChunkDelta::tier3_sig`]).
+    tier3_sig: Option<(u64, u64)>,
 }
 fn underlying(shape: &SdfShape) -> &SdfNode {
     match shape.sculpt_root() {
@@ -516,6 +521,7 @@ impl Working {
             active: None,
             revision: 0,
             points: Strokes::default(),
+            tier3_sig: None,
         }
     }
 
@@ -567,6 +573,7 @@ impl Working {
         let local = LocalBaseField::build(mesh, &self.island.to_canonical, (lo.map(|v| v - margin), hi.map(|v| v + margin)));
         let (island, sdf, color) = execute_tier3_partial_replay(&self.island, &local, strokes, plan, cancelled)?;
         self.island = island;
+        self.tier3_sig = Some((self.island.bricks.signature(), self.island.colors.signature()));
         Some((sdf, color))
     }
 
@@ -578,6 +585,10 @@ impl Working {
         let (from, to, moved) = (self.island.from_canonical, self.island.to_canonical, !self.island.is_identity_transport);
         let sample = |p: [f64; 3]| value(node, if moved { apply_rigid(&from, p) } else { p });
         let place = |p: [f64; 3]| if moved { apply_rigid(&to, p) } else { p };
+        if !dabs.is_empty() {
+            // A stroke on it: no longer the replay's own island.
+            self.tier3_sig = None;
+        }
         if std::mem::take(&mut self.replay_legacy) {
             if let SdfNode::Sculpt { strokes, .. } = self.base.shape.sculpt_root() {
                 self.island = ClayIsland::from_strokes(self.base.pitch, strokes, &sample);
@@ -748,6 +759,7 @@ impl Working {
             active_bounds_mm: self.island.bounds.map(|(a, b)| (a.map(|x| x as f32), b.map(|x| x as f32))),
             dab_ms: started.elapsed().as_secs_f64() * 1000.,
             mesh_ms,
+            tier3_sig: self.tier3_sig,
         }
     }
 
@@ -1002,6 +1014,8 @@ struct PartClayChunks {
     mask_dirty: bool,
     /// The transferred field a partial replay was asked for.
     tier3_sent: Option<ShapeKey>,
+    /// That replay's delta came: the chunks show the refined island.
+    tier3_landed: bool,
 }
 
 impl Default for PartClayChunks {
@@ -1035,6 +1049,7 @@ impl Default for PartClayChunks {
             next_part_masks: None,
             mask_dirty: false,
             tier3_sent: None,
+            tier3_landed: false,
         }
     }
 }
@@ -1049,13 +1064,15 @@ impl PartClayChunks {
         self.clay_sig = Some((island.bricks.signature(), island.colors.signature()));
     }
 
-    /// Whether `island` (the field keyed `key`) is the one these chunks show, moved with its
-    /// face: anchored and bound, with the very bricks and colours.
+    /// Whether `island` (the field keyed `key`) is the one these chunks show under another
+    /// key, with the very bricks and colours: moved with its face (anchored and bound), or
+    /// where it was, as the committed field of the partial replay these chunks show already
+    /// (the model's own replay of the same transfer). Nothing of it is uploaded again.
     fn is_transport_of(&self, key: ShapeKey, island: &ClayIsland) -> bool {
+        let replayed_here = self.tier3_landed && self.tier3_sent == Some(self.key) && self.from_canonical == island.from_canonical && self.anchor_status == island.anchor_status;
         self.key != key
-            && island.anchor != ClayAnchor::PartLocal
-            && island.anchor_status == AnchorStatus::Bound
             && self.clay_sig == Some((island.bricks.signature(), island.colors.signature()))
+            && ((island.anchor != ClayAnchor::PartLocal && island.anchor_status == AnchorStatus::Bound) || replayed_here)
     }
 
     /// A Tier 1 move: the new key and pose. Every resident chunk stays (nothing is uploaded);
@@ -1149,6 +1166,16 @@ pub struct ClayLayer {
     worker: Option<ClayWorker>,
     parts: HashMap<String, PartClayChunks>,
     epoch: u64,
+    /// Partial replays offered before their part's chunks showed the transferred field: sent
+    /// by the sync that shows it, dropped by one that shows another.
+    tier3_waiting: HashMap<String, Tier3Job>,
+}
+
+/// Offer `job` to the views' clay layer ([`ClayLayer::enqueue_tier3`]): taken when the job's
+/// part has live clay there (a sculpt in progress), so the view refines without waiting for
+/// the model. Returns whether it was. One bounded send at most; nothing here waits.
+pub fn enqueue_tier3(state: &AppState, cx: &mut Cx, job: Tier3Job) -> bool {
+    state.scene_gpu.try_borrow_mut().is_ok_and(|mut scene| scene.clay_layer.enqueue_tier3(cx, job))
 }
 
 impl ClayLayer {
@@ -1166,15 +1193,30 @@ impl ClayLayer {
     }
 
     /// Ask the worker to refine a part's transferred clay in the background. Taken only for a
-    /// part whose live clay shows that very field (`job.tier2_key`), once; a newer base for
-    /// the part (a new epoch) ends a replay still running, and its result is never shown.
-    /// Returns whether it was queued. One bounded send: nothing here waits.
+    /// part with live clay, once for a field: sent at once when its chunks show that very
+    /// field (`job.tier2_key`), else kept for the sync that shows it (the plate that brings
+    /// the job is synced after it is offered). A newer base for the part (a new epoch) ends a
+    /// replay still running, and its result is never shown. Returns whether it was taken.
+    /// One bounded send at most: nothing here waits.
     pub fn enqueue_tier3(&mut self, _cx: &mut Cx, job: Tier3Job) -> bool {
+        let Some(p) = self.parts.get(&job.object) else { return false };
+        if p.tier3_sent == Some(job.tier2_key) {
+            return false;
+        }
+        if p.key != job.tier2_key {
+            self.tier3_waiting.insert(job.object.clone(), job);
+            return true;
+        }
+        self.send_tier3(job)
+    }
+
+    fn send_tier3(&mut self, job: Tier3Job) -> bool {
         let (Some(worker), Some(p)) = (&self.worker, self.parts.get_mut(&job.object)) else { return false };
         if p.key != job.tier2_key || p.tier3_sent == Some(job.tier2_key) {
             return false;
         }
         p.tier3_sent = Some(job.tier2_key);
+        p.tier3_landed = false;
         worker.send(ClayCmd::RegenTier3 { object: job.object, epoch: p.epoch, tier2_key: job.tier2_key, mesh: job.mesh, strokes: job.strokes, plan: job.plan });
         true
     }
@@ -1229,6 +1271,11 @@ impl ClayLayer {
                     }
                 }
                 if drafts.is_empty() && cursor.is_none() {
+                    // A replay asked of the field still shown: its chunks stay until its
+                    // delta lands, so the refined clay is not dropped half way.
+                    if old.is_some_and(|p| p.key == field.key && p.tier3_sent == Some(p.key) && !p.tier3_landed) {
+                        keep.insert(part.object.clone());
+                    }
                     continue;
                 }
                 if self.worker.is_none() {
@@ -1305,7 +1352,14 @@ impl ClayLayer {
                         pitch,
                     }));
                 }
+                // A replay offered for the field now shown goes to the worker, behind its base.
+                let waiting = self.tier3_waiting.remove(&part.object);
                 let p = self.parts.get_mut(&part.object).unwrap();
+                if let Some(job) = waiting.filter(|job| job.tier2_key == p.key && p.tier3_sent != Some(job.tier2_key)) {
+                    p.tier3_sent = Some(job.tier2_key);
+                    p.tier3_landed = false;
+                    worker.send(ClayCmd::RegenTier3 { object: job.object, epoch: p.epoch, tier2_key: job.tier2_key, mesh: job.mesh, strokes: job.strokes, plan: job.plan });
+                }
                 p.finishing = false;
                 p.to_printer = field.to_printer;
                 for r in &mut p.to_printer {
@@ -1375,6 +1429,7 @@ impl ClayLayer {
                     }
                 }
             }
+            self.tier3_waiting.retain(|object, _| keep.contains(object));
             self.parts.retain(|object, p| {
                 if keep.contains(object) {
                     return true;
@@ -1413,6 +1468,11 @@ impl ClayLayer {
                     );
                 }
                 p.finished = delta.finished;
+                if let Some(sig) = delta.tier3_sig.filter(|_| p.tier3_sent == Some(p.key)) {
+                    // The committed field of this replay is these very chunks under a new key.
+                    p.clay_sig = Some(sig);
+                    p.tier3_landed = true;
+                }
                 p.live = Some(delta.live);
                 debug_assert_eq!(delta.to_printer, p.live.as_ref().unwrap().sdf.to_printer);
                 changed = true;
@@ -2025,6 +2085,7 @@ mod tests {
         let SdfNode::Clay { island: live, .. } = d.live.sdf.shape.sculpt_root() else { panic!("no clay") };
         assert_eq!((live.content_hash, live.colors.signature()), (expected.content_hash, expected.colors.signature()));
         assert!(!d.updated_chunks.is_empty() && d.part_masks.is_none());
+        assert_eq!(d.tier3_sig, Some((expected.bricks.signature(), expected.colors.signature())), "the delta says it is the replay's island");
         for c in &d.updated_chunks {
             assert!(c.indices.iter().all(|&j| (j as usize) < c.vertices.len() / 12));
         }
@@ -2034,6 +2095,16 @@ mod tests {
         assert!(takes(&part, &d));
         part.revision = d.revision;
         assert!(!takes(&part, &d), "a revision is installed once");
+        // The committed field of that replay (another key, the same island where it was) is
+        // then these chunks: taken as a move, nothing uploaded again. The transfer is not.
+        part.pose(&tier2.island);
+        assert!(!part.is_transport_of([7; 32], &expected), "before the delta the chunks show the transfer");
+        (part.clay_sig, part.tier3_sent) = (d.tier3_sig, Some(first.key));
+        assert!(!part.is_transport_of([7; 32], &expected), "nor before its replay landed");
+        part.tier3_landed = true;
+        assert!(part.is_transport_of([7; 32], &expected) && !part.is_transport_of(first.key, &expected) && !part.is_transport_of([7; 32], &tier2.island));
+        assert!(part.transport([7; 32], &expected) && part.key == [7; 32] && part.chunks.is_empty() && part.pending.is_empty());
+        part.key = first.key;
         // A replay for another field, or for an epoch the worker does not hold, does nothing.
         w.send_all([job(1, [9; 32]), job(5, first.key)]);
         // An epoch 2 replay with the epoch 3 base already waiting behind it: superseded, it
@@ -2044,6 +2115,7 @@ mod tests {
         w.send(ClayCmd::ApplyDabs { object: "box".into(), epoch: 3, draft: 1, dabs: vec![dab], finish: true });
         let next = w.output.recv().unwrap();
         assert_eq!((next.epoch, next.revision, next.base_key), (3, 1, third.key), "the first delta after is the new epoch's own");
+        assert_eq!(next.tier3_sig, None, "a drawn stroke's island is no replay's");
         assert!(!takes(&part, &next), "and the layer's part of the old epoch never takes it");
         let SdfNode::Clay { island: live, .. } = next.live.sdf.shape.sculpt_root() else { panic!("no clay") };
         // The superseded replay left the epoch 3 island the transfer's own, with the dab on it.

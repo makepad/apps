@@ -15,6 +15,7 @@ use fab::fab_sdf_engine::makepad_csg_sdf::clay::ClayIsland;
 use fab::model::Scene;
 use fab_ai::{Author, RenderRequest, Session};
 use fab_model::eval::Evaluated;
+use fab_printability::SurfaceOverlay;
 use fab_model::params::PValue;
 use fab_model::program::ScriptEnv;
 use fab_model::Head;
@@ -60,7 +61,7 @@ pub enum Job {
     /// The bends of the plate (by content) were measured after its build: a bond that could not
     /// be is an error on its report.
     BendsMeasured([u8; 32]),
-    Overhangs(bool),
+    Overlay(SurfaceOverlay),
     /// The Slicer's choice: the ticked test prints (true) or the whole plate.
     TestMode(bool),
     OverhangList { key: (u64, u64) },
@@ -681,7 +682,7 @@ fn undo_steps(model: &fab_model::FabModel) -> crate::since::Steps {
 
 /// A grown part's shape, or none: built, and the plate told. Only a level done (`settled`) asks for
 /// a slice, though it brought no new shape.
-fn show_grown(session: &mut Session, scenes: &mut Scenes, overhangs: bool, file: &str, part: &str, grid: Option<Arc<makepad_model_script::lang::csg_sdf::SdfGrid>>, settled: bool, faded: bool) {
+fn show_grown(session: &mut Session, scenes: &mut Scenes, overlay: SurfaceOverlay, file: &str, part: &str, grid: Option<Arc<makepad_model_script::lang::csg_sdf::SdfGrid>>, settled: bool, faded: bool) {
     let changed = session.model.set_grown(file, part, grid);
     if (!changed && !settled) || session.last.is_none() {
         return;
@@ -694,7 +695,7 @@ fn show_grown(session: &mut Session, scenes: &mut Scenes, overhangs: bool, file:
         }
     }
     if let Some(ev) = session.last.clone() {
-        let scene = scenes.of(session, &ev, overhangs);
+        let scene = scenes.of(session, &ev, overlay);
         // said before the view can have it: what the view says next is of this shape
         if faded {
             log!("fab: {part} faded in");
@@ -705,7 +706,8 @@ fn show_grown(session: &mut Session, scenes: &mut Scenes, overhangs: bool, file:
     log!("fab: {part} shape built in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
 }
 
-/// What the analysis scene reads of a build, in order: display meshes and overhang colours are
+/// What the analysis scene reads of a build, in order: display meshes and overhang and wall
+/// thickness colours are
 /// in it, as the evaluated content stamp alone does not identify a view mesh. Its bytes, floats
 /// as their bits, make the content key ([`scene_content`]).
 enum SceneInput<'a> {
@@ -723,9 +725,11 @@ fn scene_inputs(ev: &Evaluated) -> Vec<SceneInput<'_>> {
     for (i, (part, mesh)) in ev.plate.parts.iter().zip(&ev.render).enumerate() {
         inputs.push(text(format!("{:?}", (&part.name, &part.object, part.color, part.field_bounds, ev.part_color(i), ev.reports.get(i).is_some_and(|r| r.blocking())))));
         mesh_inputs(&mut inputs, mesh);
-        match ev.shown_overhang(i) {
-            Some(degrees) => inputs.extend([Bytes(Cow::Borrowed(&[1])), count(degrees.len()), Bytes(degrees)]),
-            None => inputs.push(Bytes(Cow::Borrowed(&[0]))),
+        for degrees in [ev.shown_overhang(i), ev.shown_thickness(i)] {
+            match degrees {
+                Some(degrees) => inputs.extend([Bytes(Cow::Borrowed(&[1])), count(degrees.len()), Bytes(degrees)]),
+                None => inputs.push(Bytes(Cow::Borrowed(&[0]))),
+            }
         }
     }
     inputs.push(count(ev.plate.excluded.len()));
@@ -791,13 +795,13 @@ struct KeptScene {
     /// The content key of `build` ([`scene_content`]).
     content: [u8; 32],
     name: String,
-    overhangs: bool,
+    overlay: SurfaceOverlay,
     zones: bool,
     scene: Arc<Scene>,
 }
 
 /// Scenes live with the session's retained builds. A new allocation with identical scene
-/// inputs adopts the existing scene; both overhang variants stay with that build.
+/// inputs adopts the existing scene; every shading's variant stays with that build.
 #[derive(Default)]
 struct Scenes {
     kept: Vec<KeptScene>,
@@ -811,12 +815,12 @@ impl Scenes {
         Self { kept: Vec::new(), pool: Some(pool) }
     }
 
-    fn of(&mut self, session: &Session, ev: &Arc<Evaluated>, overhangs: bool) -> Arc<Scene> {
-        self.of_with(session, ev, overhangs, &mut |_, _| {})
+    fn of(&mut self, session: &Session, ev: &Arc<Evaluated>, overlay: SurfaceOverlay) -> Arc<Scene> {
+        self.of_with(session, ev, overlay, &mut |_, _| {})
     }
 
     /// [`Self::of`], saying how a scene it builds goes ([`plate_scene::build_analysis_reusing`]).
-    fn of_with(&mut self, session: &Session, ev: &Arc<Evaluated>, overhangs: bool, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
+    fn of_with(&mut self, session: &Session, ev: &Arc<Evaluated>, overlay: SurfaceOverlay, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
         let name = &session.model.name;
         let zones = plate_scene::SHOW_ZONES.load(Ordering::Relaxed);
         let is = |w: &std::sync::Weak<Evaluated>, ev: &Arc<Evaluated>| std::ptr::eq(w.as_ptr(), Arc::as_ptr(ev));
@@ -827,10 +831,10 @@ impl Scenes {
         if content.is_none() && self.kept.iter().any(|k| k.name == *name) {
             content = Some(scene_content(ev));
         }
-        let kept = content.and_then(|content| self.kept.iter().find(|k| k.content == content && k.name == *name && k.overhangs == overhangs && k.zones == zones)).map(|k| k.scene.clone());
-        let previous = self.kept.iter().rev().find(|k| k.name == *name && k.overhangs == overhangs && k.zones == zones).map(|k| k.scene.as_ref());
+        let kept = content.and_then(|content| self.kept.iter().find(|k| k.content == content && k.name == *name && k.overlay == overlay && k.zones == zones)).map(|k| k.scene.clone());
+        let previous = self.kept.iter().rev().find(|k| k.name == *name && k.overlay == overlay && k.zones == zones).map(|k| k.scene.as_ref());
         let pool = self.pool.as_ref();
-        let build = |progress: &mut dyn FnMut(&'static str, f32)| plate_scene::build_analysis_reusing(ev, name, overhangs, previous, pool, progress);
+        let build = |progress: &mut dyn FnMut(&'static str, f32)| plate_scene::build_analysis_reusing(ev, name, overlay, previous, pool, progress);
         let (scene, content) = match (kept, content) {
             (Some(scene), Some(content)) => (scene, content),
             (None, Some(content)) => (build(progress), content),
@@ -854,8 +858,8 @@ impl Scenes {
             }
         }
         self.kept.retain(|k| (!is(&k.build, ev) || k.name == *name) && session.builds().any(|b| is(&k.build, b)));
-        if held && !self.kept.iter().any(|k| is(&k.build, ev) && k.name == *name && k.overhangs == overhangs && k.zones == zones) {
-            self.kept.push(KeptScene { build: Arc::downgrade(ev), content, name: name.clone(), overhangs, zones, scene: scene.clone() });
+        if held && !self.kept.iter().any(|k| is(&k.build, ev) && k.name == *name && k.overlay == overlay && k.zones == zones) {
+            self.kept.push(KeptScene { build: Arc::downgrade(ev), content, name: name.clone(), overlay, zones, scene: scene.clone() });
         }
         scene
     }
@@ -1058,7 +1062,7 @@ fn job_words(job: &Job) -> String {
         Job::ColourMode(mode, _) => mode.label().to_string(),
         Job::PatternsGrown => "the grown patterns".to_string(),
         Job::BendsMeasured(_) => "the bonds' bends".to_string(),
-        Job::Overhangs(_) => "the overhang view".to_string(),
+        Job::Overlay(_) => "the surface shading".to_string(),
         Job::TestMode(_) => "the test prints' choice".to_string(),
         Job::OverhangList { .. } => "the overhang list".to_string(),
         Job::EncodeSheets { .. } => "the review sheets".to_string(),
@@ -1123,7 +1127,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Modelling(mode) => format!("Rebuilding in {mode:?} mode"),
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } | Job::RoundPlan { .. } => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } | Job::RoundPlan { .. } => return None,
     })
 }
 
@@ -1448,7 +1452,7 @@ fn class_of(job: &Job) -> Class {
         Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::PatternsGrown | Job::ClayTier3Ready { .. } => Class::Visible,
         Job::MeshFields(false) | Job::ExactDetail(_) | Job::Thumbnail(_) | Job::Painted(_)
         | Job::EncodeSheets { .. } | Job::MakeCalibration { .. } | Job::PrintSetup { .. }
-        | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } => Class::Background,
+        | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::OverhangList { .. } => Class::Background,
         _ => Class::Interactive,
     }
 }
@@ -1458,7 +1462,7 @@ fn class_of(job: &Job) -> Class {
 /// plate at the next start.
 fn left_at_quit(job: &Job) -> bool {
     matches!(job, Job::Thumbnail(_) | Job::Painted(_) | Job::MeshFields(false) | Job::ExactDetail(_)
-        | Job::ColourMode(..) | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::ClayTier3Ready { .. })
+        | Job::ColourMode(..) | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::ClayTier3Ready { .. })
 }
 
 /// Work a quit makes stale by its ticket ([`ModelHost::quit`]): queued, it never starts; it reads
@@ -2001,7 +2005,7 @@ struct HostState {
     switched_now: Arc<AtomicU64>,
     session: Option<Session>,
     xr: bool,
-    overhangs: bool,
+    overlay: SurfaceOverlay,
     scenes: Scenes,
     /// The plate list as last sent ([`Session::plates_rev`]) and the files read for it.
     plates_seen: Option<u64>,
@@ -2118,7 +2122,7 @@ impl HostState {
         Cx::post_action(HostAction::Plates(Mutex::new(Some(plate_list(&session, &mut self.list_reads, &self.painting)))));
         // The empty model: the bed alone, so the view has something from the start.
         if let Ok(ev) = recovered {
-            let scene = self.scenes.of(&session, &ev, self.overhangs);
+            let scene = self.scenes.of(&session, &ev, self.overlay);
             let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status_after_job(previous_switch, &mut session), model_changed: true, check_slice: None, source_files: Some(Arc::new(session.source_files())), source_problem: None, capped: None };
             Cx::post_action(HostAction::Done(Box::new(done)));
         }
@@ -2241,7 +2245,7 @@ impl HostState {
             let Some(session) = &mut self.session else { return };
             let started = std::time::Instant::now();
             if let Some(ev) = session.set_colour_view(mode, linked) {
-                let scene = self.scenes.of(session, &ev, self.overhangs);
+                let scene = self.scenes.of(session, &ev, self.overlay);
                 if self.xr {
                     post_xr_plate(&ev, 0);
                 }
@@ -2586,7 +2590,7 @@ impl HostState {
     /// `commit`: the job just done set a parameter, the build a release waits for.
     fn ask_grow(&mut self, commit: bool) {
         use makepad_model_script::lang::csg_sdf::part_id;
-        let Self { session, grows, grow_seen, grow_next, hub, overhangs, scenes, .. } = self;
+        let Self { session, grows, grow_seen, grow_next, hub, overlay, scenes, .. } = self;
         // A release asks the runs again when its commit's build is in (the value let go, or the one
         // kept when the commit is refused). Taken by an earlier job, the ask used a build from before
         // the commit, the value the drag began at, and sent the part back there before the commit's
@@ -2645,12 +2649,12 @@ impl HostState {
             if let Some(run) = grows.remove(&key).filter(|_| !told.contains(&key)) {
                 Cx::post_action(HostAction::GrowLine(fab::params::GrowLine { object: run.object.clone(), part: key.1.clone(), text: String::new() }));
             }
-            show_grown(session, scenes, *overhangs, &key.0, &key.1, None, true, false);
+            show_grown(session, scenes, *overlay, &key.0, &key.1, None, true, false);
         }
     }
 
     fn process(&mut self, (job, mut running, author): Queued, ticket: Ticket) {
-        let Self { session, xr, overhangs, scenes, grows, pool, plates_seen, list_reads, painting, paint_dirty, docs_newest, clay_tier3_asked, .. } = self;
+        let Self { session, xr, overlay, scenes, grows, pool, plates_seen, list_reads, painting, paint_dirty, docs_newest, clay_tier3_asked, .. } = self;
         let mut authored = session.as_mut().expect("model initialized before jobs").as_author(author);
         let mut session = &mut *authored;
         Cx::post_action(HostAction::Ready);
@@ -2770,7 +2774,7 @@ impl HostState {
                     };
                     let ev = Arc::new(ev);
                     session.last = Some(ev.clone());
-                    let scene = scenes.of(session, &ev, *overhangs);
+                    let scene = scenes.of(session, &ev, *overlay);
                     if *xr && rebuild {
                         post_xr_plate(&ev, 0);
                     }
@@ -2791,7 +2795,7 @@ impl HostState {
                     return;
                 }
                 if let Some(ev) = session.last.clone() {
-                    let scene = scenes.of(session, &ev, *overhangs);
+                    let scene = scenes.of(session, &ev, *overlay);
                     Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
@@ -2860,7 +2864,7 @@ impl HostState {
                 };
                 match built {
                     Ok(ev) => {
-                        let scene = scenes.of(session, &ev, *overhangs);
+                        let scene = scenes.of(session, &ev, *overlay);
                         let status = Status { case_generation: Some(generation), ..status(&mut session) };
                         Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                     }
@@ -2876,7 +2880,7 @@ impl HostState {
                 // a run that has been stopped speaks for nothing
                 let current = grows.runs.lock().unwrap().get(&(shown.file.clone(), shown.part.clone())).is_some_and(|run| run.id == shown.run);
                 if let (Some(newest), true) = (newest, current) {
-                    show_grown(session, scenes, *overhangs, &shown.file, &shown.part, Some(newest.grid), newest.settled, newest.faded);
+                    show_grown(session, scenes, *overlay, &shown.file, &shown.part, Some(newest.grid), newest.settled, newest.faded);
                 }
                 return;
             }
@@ -2891,7 +2895,7 @@ impl HostState {
                 if let Some(ev) = session.eval.install_tier3_clay(&prev, &part_object, tier2_shape_key, refined) {
                     let ev = Arc::new(ev);
                     session.last = Some(ev.clone());
-                    let scene = scenes.of(session, &ev, *overhangs);
+                    let scene = scenes.of(session, &ev, *overlay);
                     if *xr {
                         post_xr_plate(&ev, 0);
                     }
@@ -2916,7 +2920,7 @@ impl HostState {
             }
             Job::Mapped(mapped) => {
                 if let Some(ev) = session.map_colours(mapped) {
-                    let scene = scenes.of(session, &ev, *overhangs);
+                    let scene = scenes.of(session, &ev, *overlay);
                     if *xr {
                         post_xr_plate(&ev, 0);
                     }
@@ -2932,7 +2936,7 @@ impl HostState {
                     }
                 }
                 if let Some(ev) = session.patterns_grown() {
-                    let scene = scenes.of(session, &ev, *overhangs);
+                    let scene = scenes.of(session, &ev, *overlay);
                     if *xr {
                         post_xr_plate(&ev, 0);
                     }
@@ -2943,7 +2947,7 @@ impl HostState {
             }
             Job::BendsMeasured(content) => {
                 if let Some(ev) = session.bends_measured(content) {
-                    let scene = scenes.of(session, &ev, *overhangs);
+                    let scene = scenes.of(session, &ev, *overlay);
                     Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
@@ -2968,10 +2972,10 @@ impl HostState {
                 session.test_mode = on;
                 return;
             }
-            Job::Overhangs(on) => {
-                *overhangs = on;
+            Job::Overlay(shown) => {
+                *overlay = shown;
                 if let Some(ev) = session.last.clone() {
-                    let scene = scenes.of(session, &ev, *overhangs);
+                    let scene = scenes.of(session, &ev, *overlay);
                     Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
@@ -2989,7 +2993,7 @@ impl HostState {
                         if *xr {
                             post_xr_plate(&ev, 0);
                         }
-                        let scene = scenes.of(session, &ev, *overhangs);
+                        let scene = scenes.of(session, &ev, *overlay);
                         let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None };
                         log!("fab: rebuilt the plate in {mode:?} modelling mode");
                         Cx::post_action(HostAction::Shown(Shown::Rebuilt(Box::new(done))));
@@ -3012,7 +3016,7 @@ impl HostState {
                         if *xr {
                             post_xr_plate(&ev, 0);
                         }
-                        let scene = scenes.of(session, &ev, *overhangs);
+                        let scene = scenes.of(session, &ev, *overlay);
                         Cx::post_action(HostAction::Shown(Shown::View(ev, scene)));
                     }
                     Some(Err(e)) => log!("fab: meshing the field parts: {e}"),
@@ -3033,7 +3037,7 @@ impl HostState {
                         if *xr {
                             post_xr_plate(&ev, 0);
                         }
-                        let scene = scenes.of(session, &ev, *overhangs);
+                        let scene = scenes.of(session, &ev, *overlay);
                         Cx::post_action(HostAction::Shown(Shown::View(ev, scene)));
                     }
                     Some(Err(e)) => log!("fab: refining the exact parts: {e}"),
@@ -3193,7 +3197,7 @@ impl HostState {
                     }
                     stages[1] = ms(t);
                     let t = std::time::Instant::now();
-                    let scene = scenes.of(session, &ev, *overhangs);
+                    let scene = scenes.of(session, &ev, *overlay);
                     stages[2] = ms(t);
                     let t = std::time::Instant::now();
                     let markers = fab::print::issue_markers(&ev.printability);
@@ -3517,7 +3521,7 @@ impl HostState {
         let update = reply.update.map(|(_, ev)| {
             // the scene, most of it, in the scene build's own words
             let scene_part = view.as_ref().map(|v| v.part(0.0, 0.9, "the plate's scene"));
-            let scene = scenes.of_with(session, &ev, *overhangs, &mut |stage, f| {
+            let scene = scenes.of_with(session, &ev, *overlay, &mut |stage, f| {
                 if let Some(p) = &scene_part {
                     p.stage(scene_words(stage), None, Some(f));
                 }
@@ -3629,7 +3633,7 @@ impl ModelHost {
         let replacing = Arc::new(AtomicUsize::new(0));
         let switched_now = Arc::new(AtomicU64::new(0));
         let state = HostState { app_data: dirs.app_data.clone(), documents: dirs.documents.clone(),
-            setup_failed: false, journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overhangs: false, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
+            setup_failed: false, journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overlay: SurfaceOverlay::None, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
             painting: Default::default(), paint_dirty: Default::default(), painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
             pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), clay_tier3_gen: Default::default(), clay_tier3_asked: Vec::new(), recovery };
         let strand = Strand::with_state(&cx.task_pool(), "fab model", state);
@@ -4194,8 +4198,8 @@ impl ModelHost {
         self.queue(Job::TestMode(on));
     }
 
-    pub fn overhangs(&mut self, on: bool) {
-        self.queue(Job::Overhangs(on));
+    pub fn overlay(&mut self, overlay: SurfaceOverlay) {
+        self.queue(Job::Overlay(overlay));
     }
 
     /// The chord exact parts are shown at (mm): their display meshes, no build.
@@ -4811,56 +4815,59 @@ mod scene_tests {
         let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
         s.store = Some(fab_ai::plates::PlateStore::under(&root.join("fab"), &home));
         let mut scenes = Scenes::default();
-        let on_bed = |s: &mut Session, scenes: &mut Scenes, overhangs: bool| {
+        let on_bed = |s: &mut Session, scenes: &mut Scenes, overlay: SurfaceOverlay| {
             let ev = s.last.clone().expect("a build on the bed");
-            scenes.of(s, &ev, overhangs)
+            scenes.of(s, &ev, overlay)
         };
         s.replace_model(block("a"), None).unwrap();
         let a = s.plate.clone().unwrap();
-        let a_scene = on_bed(&mut s, &mut scenes, false);
+        let a_scene = on_bed(&mut s, &mut scenes, SurfaceOverlay::None);
         s.replace_model(block("b"), None).unwrap();
         let b = s.plate.clone().unwrap();
-        let b_scene = on_bed(&mut s, &mut scenes, false);
+        let b_scene = on_bed(&mut s, &mut scenes, SurfaceOverlay::None);
         s.switch(&a).unwrap();
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, false), &a_scene), "a back on the bed installs the scene it had");
+        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, SurfaceOverlay::None), &a_scene), "a back on the bed installs the scene it had");
         s.switch(&b).unwrap();
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, false), &b_scene), "and b");
+        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, SurfaceOverlay::None), &b_scene), "and b");
         // the overhang colours are another scene of the same build, kept in its place
-        let b_overhangs = on_bed(&mut s, &mut scenes, true);
+        let b_overhangs = on_bed(&mut s, &mut scenes, SurfaceOverlay::Overhangs);
         assert!(!Arc::ptr_eq(&b_overhangs, &b_scene), "overhangs shown: a scene of their own");
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, false), &b_scene), "toggling back retains the ordinary scene");
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, true), &b_overhangs), "both colour variants survive");
+        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, SurfaceOverlay::None), &b_scene), "toggling back retains the ordinary scene");
+        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, SurfaceOverlay::Overhangs), &b_overhangs), "both colour variants survive");
+        let b_thin = on_bed(&mut s, &mut scenes, SurfaceOverlay::ThinWalls);
+        assert!(!Arc::ptr_eq(&b_thin, &b_scene) && !Arc::ptr_eq(&b_thin, &b_overhangs), "thin walls shown: a third scene of the build");
+        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, SurfaceOverlay::ThinWalls), &b_thin) && Arc::ptr_eq(&on_bed(&mut s, &mut scenes, SurfaceOverlay::Overhangs), &b_overhangs), "every shading's scene survives");
         let ev = s.rebuild().unwrap();
-        assert!(Arc::ptr_eq(&scenes.of(&s, &ev, true), &b_overhangs), "identical rebuild adopts the scene despite a new allocation");
+        assert!(Arc::ptr_eq(&scenes.of(&s, &ev, SurfaceOverlay::Overhangs), &b_overhangs), "identical rebuild adopts the scene despite a new allocation");
         let transient = Arc::new((*ev).clone());
         assert!(scenes.held_content(&s.model.name, &transient).is_some(), "a copy of a held build takes its key, compared with it, not hashed");
-        assert!(Arc::ptr_eq(&scenes.of(&s, &transient, true), &b_overhangs), "an unretained equivalent evaluation can borrow the scene");
-        assert!(Arc::ptr_eq(&scenes.of(&s, &ev, true), &b_overhangs), "borrowing must not evict the retained build's scene");
+        assert!(Arc::ptr_eq(&scenes.of(&s, &transient, SurfaceOverlay::Overhangs), &b_overhangs), "an unretained equivalent evaluation can borrow the scene");
+        assert!(Arc::ptr_eq(&scenes.of(&s, &ev, SurfaceOverlay::Overhangs), &b_overhangs), "borrowing must not evict the retained build's scene");
         let mut changed = (*ev).clone();
         changed.render[0].positions[0][0] += 1.0;
         let changed = Arc::new(changed);
         assert!(scenes.held_content(&s.model.name, &changed).is_none(), "changed display geometry is not the held build's");
         s.last = Some(changed.clone());
-        assert!(!Arc::ptr_eq(&scenes.of(&s, &changed, true), &b_overhangs), "same source stamp with changed display geometry must miss");
+        assert!(!Arc::ptr_eq(&scenes.of(&s, &changed, SurfaceOverlay::Overhangs), &b_overhangs), "same source stamp with changed display geometry must miss");
         s.last = Some(ev);
-        let b_overhangs = on_bed(&mut s, &mut scenes, true);
+        let b_overhangs = on_bed(&mut s, &mut scenes, SurfaceOverlay::Overhangs);
         s.switch(&a).unwrap();
-        on_bed(&mut s, &mut scenes, true);
+        on_bed(&mut s, &mut scenes, SurfaceOverlay::Overhangs);
         s.switch(&b).unwrap();
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, true), &b_overhangs), "b back with its overhangs scene");
+        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, SurfaceOverlay::Overhangs), &b_overhangs), "b back with its overhangs scene");
         // Print-only settings make a new build, but its display inputs still match.
         let r = s.commit("infill", vec![fab_model::Change::PlateSettings { set: vec![("sparse_infill_density".into(), "12%".into())], reset: Vec::new() }]);
         assert!(r.ok, "{}", r.text);
-        let edited = on_bed(&mut s, &mut scenes, true);
+        let edited = on_bed(&mut s, &mut scenes, SurfaceOverlay::Overhangs);
         assert!(Arc::ptr_eq(&edited, &b_overhangs), "print-only settings keep the identical display scene");
         // the scenes are those of the builds the session holds; b, three plates back, has none
         for name in ["c", "d", "e"] {
             s.replace_model(block(name), None).unwrap();
-            on_bed(&mut s, &mut scenes, true);
+            on_bed(&mut s, &mut scenes, SurfaceOverlay::Overhangs);
         }
         assert_eq!(scenes.kept.len(), s.builds().count(), "one scene for each build held, no more");
         s.switch(&b).unwrap();
-        assert!(!Arc::ptr_eq(&on_bed(&mut s, &mut scenes, true), &edited), "b, built again, has a new scene");
+        assert!(!Arc::ptr_eq(&on_bed(&mut s, &mut scenes, SurfaceOverlay::Overhangs), &edited), "b, built again, has a new scene");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

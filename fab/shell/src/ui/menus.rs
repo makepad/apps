@@ -166,9 +166,11 @@ pub(crate) fn view_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::sep(),
         MenuItem::new(live_id!(ov_gizmo), "Navigation Gizmo").checked(o.nav_gizmo),
         MenuItem::sep(),
-        // The plate's own: where each nozzle reaches, and the parts shaded by overhang.
+        // The plate's own: where each nozzle reaches, and the parts shaded by overhang or by
+        // wall thickness (one shading at a time).
         MenuItem::new(live_id!(ov_zones), "Nozzle Zones").checked(state.ui.show_zones),
-        MenuItem::new(live_id!(ov_overhangs), "Overhangs").checked(state.print.overhangs).enabled_if(!state.print.play.active),
+        MenuItem::new(live_id!(ov_overhangs), "Overhangs").checked(state.print.overlay == fab_printability::SurfaceOverlay::Overhangs).enabled_if(!state.print.play.active),
+        MenuItem::new(live_id!(ov_thin_walls), "Thin Walls").checked(state.print.overlay == fab_printability::SurfaceOverlay::ThinWalls).enabled_if(!state.print.play.active),
     ];
 
     // the caption's row, the first nine on Cmd/Ctrl+1..9
@@ -429,6 +431,7 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             _ if id == live_id!(edit_arrange) => Some(ShellAction::Command("arrange plate".into())),
             _ if id == live_id!(ov_zones) => Some(ShellAction::Command("toggle zones".into())),
             _ if id == live_id!(ov_overhangs) => Some(ShellAction::Command("toggle overhangs".into())),
+            _ if id == live_id!(ov_thin_walls) => Some(ShellAction::Command("toggle thin walls".into())),
             _ if id == live_id!(look_field) => Some(ShellAction::SetPartLook(PartLook::Field)),
             _ if id == live_id!(look_mesh) => Some(ShellAction::SetPartLook(PartLook::Mesh)),
             _ if id == live_id!(look_surface) => Some(ShellAction::Command("printed surface".into())),

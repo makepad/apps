@@ -1543,8 +1543,10 @@ impl App {
                 cx.action(StageAction::Zones(!self.state.ui.show_zones));
                 Handled
             }
-            "toggle overhangs" => {
-                cx.action(fab::print::PrintAction::Overhangs(!self.state.print.overhangs));
+            toggled @ ("toggle overhangs" | "toggle thin walls") => {
+                use fab_printability::SurfaceOverlay;
+                let overlay = if toggled == "toggle overhangs" { SurfaceOverlay::Overhangs } else { SurfaceOverlay::ThinWalls };
+                cx.action(fab::print::PrintAction::SurfaceOverlay(if self.state.print.overlay == overlay { SurfaceOverlay::None } else { overlay }));
                 Handled
             }
             "export print" | "export gcode" => {
@@ -4876,8 +4878,8 @@ impl App {
             cx.redraw_all();
             return changed;
         }
-        if let fab::print::PrintAction::Overhangs(on) = a {
-            if let Some(host) = &mut self.host { host.overhangs(*on); }
+        if let fab::print::PrintAction::SurfaceOverlay(overlay) = a {
+            if let Some(host) = &mut self.host { host.overlay(*overlay); }
         }
         if let fab::print::PrintAction::SelectIssue(index) = a {
             if let Some(issue) = self.state.print.report().issues.get(*index) {
@@ -5968,7 +5970,7 @@ impl MatchEvent for App {
                     plate_scene::SHOW_ZONES.store(*on, std::sync::atomic::Ordering::Relaxed);
                     self.bed_scene = None;
                     if let Some(host) = &mut self.host {
-                        host.overhangs(self.state.print.overhangs);
+                        host.overlay(self.state.print.overlay);
                     }
                 }
                 if matches!(a, StageAction::PaintRadius(_) | StageAction::PaintAngle(_) | StageAction::SculptRadius(_) | StageAction::SculptStrength(_)) {

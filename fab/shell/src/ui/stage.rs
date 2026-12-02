@@ -1212,7 +1212,7 @@ pub struct FabStage {
     #[rust]
     draw_keys: StageDrawKeys,
     #[rust]
-    synced: Option<(Tool, GizmoMode, bool, bool, bool, bool, bool, RenderMode, bool, bool, bool)>,
+    synced: Option<(Tool, GizmoMode, bool, fab_printability::SurfaceOverlay, bool, bool, bool, RenderMode, bool, bool, bool)>,
     #[rust]
     workspace_shown: Option<(Option<PlateMode>, bool)>,
     #[rust]
@@ -2816,7 +2816,7 @@ impl Widget for FabStage {
                     has_part
                 }
             };
-            let key = (state.tool, state.ui.gizmo, state.ui.show_zones, p.overhangs, p.play.travel, p.play.show_model, design, mode, !state.scene_state.selection.set.is_empty(), state.plate.parts.len() > 1, has_part);
+            let key = (state.tool, state.ui.gizmo, state.ui.show_zones, p.overlay, p.play.travel, p.play.show_model, design, mode, !state.scene_state.selection.set.is_empty(), state.plate.parts.len() > 1, has_part);
             if self.synced != Some(key) {
                 self.synced = Some(key);
                 let tv = v.view(cx, ids!(model_ui.left.tools));

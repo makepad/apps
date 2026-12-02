@@ -5152,7 +5152,7 @@ impl AppState {
                 self.print.play.active = slice;
                 self.print.play.playing &= slice;
                 if slice {
-                    self.print.overhangs = false;
+                    self.print.overlay = fab_printability::SurfaceOverlay::None;
                 }
                 true
             }

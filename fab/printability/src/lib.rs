@@ -12,6 +12,7 @@ mod overlap;
 mod overhang_list;
 mod sliced;
 mod strength;
+mod thickness;
 pub use strength::*;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ pub use mesh::{above_its_group, analyse_part, analyse_part_with, analyse_plate, 
 pub use overhang_list::{OverhangLine, OverhangList, Unheld};
 pub use overlap::{overlaps, Judged, Overlaps};
 pub use sliced::{analyse_slice, analyse_slice_memo, analyse_slice_with, KeptOut, SliceMemo};
+pub use thickness::{analyze_part_thickness, render_thickness, ThicknessConfig, ThicknessMap, ThinPatch};
 use makepad_fab_toolpath::skeleton::GivenUp;
 use makepad_fab_settings::machine::{filament_suits_plate, Job};
 
@@ -341,7 +343,7 @@ impl Issue {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ObjectStats {
     pub object: String,
     pub overhang_area_mm2: [f64; 6],
@@ -349,6 +351,38 @@ pub struct ObjectStats {
     pub reaching_nozzles: Vec<usize>,
     pub mass_g: f64,
     pub first_layer_area_mm2: f64,
+    /// Its mesh's topology, over vertices welded where they coincide: edges only one facet
+    /// uses, and edges more than two use.
+    pub open_edges: usize,
+    pub nonmanifold_edges: usize,
+    /// The signed volume of its shells (a cavity takes away) and its surface's area.
+    pub volume_mm3: f64,
+    pub surface_area_mm2: f64,
+    pub bounds: fab_plate::Bounds,
+    /// V - E + F, and the genus of its closed, consistently wound shells together.
+    pub euler: i64,
+    pub genus: Option<i64>,
+    /// Vertices where surfaces meet in a single point.
+    pub non_manifold_vertices: usize,
+    /// Edges whose two facets are wound against each other.
+    pub flipped_edges: usize,
+    pub is_watertight: bool,
+    pub is_outward: bool,
+    /// Its thinnest measured wall (mm) and where, when a wall is within reach of the search.
+    pub min_wall_mm: Option<f64>,
+    pub min_wall_at: Option<[f64; 3]>,
+    /// The area (mm²) of its thin patches.
+    pub thin_area_mm2: f64,
+}
+
+impl Default for ObjectStats {
+    fn default() -> Self {
+        Self {
+            object: String::new(), overhang_area_mm2: [0.0; 6], max_height_per_nozzle: Vec::new(), reaching_nozzles: Vec::new(), mass_g: 0.0, first_layer_area_mm2: 0.0,
+            open_edges: 0, nonmanifold_edges: 0, volume_mm3: 0.0, surface_area_mm2: 0.0, bounds: fab_plate::Bounds::EMPTY, euler: 0, genus: None,
+            non_manifold_vertices: 0, flipped_edges: 0, is_watertight: false, is_outward: false, min_wall_mm: None, min_wall_at: None, thin_area_mm2: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -387,6 +421,13 @@ pub struct Report {
     pub overhang: Vec<Vec<u8>>,
     /// The overhang angle (degrees from vertical) the degrees are of.
     pub overhang_limit: f64,
+    /// One wall thickness degree (0..5) per triangle, in plate part order; all 0 for a part
+    /// whose mesh is not closed.
+    pub thickness: Vec<Vec<u8>>,
+    /// The plate's thin patches, thinnest first.
+    pub thin_patches: Vec<ThinPatch>,
+    /// The limits the thickness degrees are of.
+    pub thickness_config: ThicknessConfig,
 }
 
 impl Report {
@@ -523,6 +564,25 @@ impl Materials {
 
 /// How far (°C) a filament's own bed temperature may sit below the plate's.
 pub const BED_SPREAD: f64 = 15.0;
+
+/// Per-degree heat map colours for the Thin Walls overlay (0 = neutral grey, 1..5 = yellow to magenta).
+pub const THICKNESS_COLORS: [[f32; 4]; 6] = [
+    [0.72, 0.72, 0.74, 1.0], // 0: safe (>= warn_mm)
+    [0.95, 0.90, 0.35, 1.0], // 1: marginal (0.85..1.0 * warn_mm)
+    [0.98, 0.72, 0.20, 1.0], // 2: thin (0.70..0.85 * warn_mm)
+    [0.96, 0.45, 0.15, 1.0], // 3: very thin (0.55..0.70 * warn_mm)
+    [0.90, 0.20, 0.18, 1.0], // 4: near-single-wall (critical..0.55 * warn_mm)
+    [0.82, 0.08, 0.48, 1.0], // 5: critical (< critical_mm, will drop out in slicer)
+];
+
+/// What the plate view shades its parts by: one at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SurfaceOverlay {
+    #[default]
+    None,
+    Overhangs,
+    ThinWalls,
+}
 
 pub const OVERHANG_COLORS: [[f32; 4]; 6] = [
     [0.42, 0.62, 0.48, 1.0], [0.68, 0.80, 0.20, 1.0],

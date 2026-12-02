@@ -545,6 +545,12 @@ pub struct Evaluated {
     /// turned or uniformly scaled, no mesh boolean after it). The slicer and the renderer
     /// use the field; the part's mesh is then for display and export.
     pub fields: Vec<Option<PartField>>,
+    /// One per plate part: where its clay's anchor stands, for a part whose clay follows a
+    /// B-rep face (`NeedsReanchor`: the face was split or is gone and the clay holds its pose).
+    pub clay_anchors: Vec<Option<makepad_csg_sdf::clay::AnchorStatus>>,
+    /// The partial replays the parts' clay still wants after a transfer: the views' clay
+    /// worker runs them in the background.
+    pub pending_clay_tier3: Vec<crate::clay_regen::PendingTier3>,
     /// One per plate part: its paint (`crate::paint`), for a part its script paints.
     pub paint: Vec<Option<Arc<PartPaint>>>,
     /// One per plate part: its named features (model frame), what the fill tool picks.
@@ -749,6 +755,17 @@ pub struct PartPaint {
     pub clay: Option<ClayPaint>,
 }
 
+/// Each part's clay anchor status: none for a part without clay, or with clay in its own frame.
+fn clay_anchors(fields: &[Option<PartField>]) -> Vec<Option<makepad_csg_sdf::clay::AnchorStatus>> {
+    fields
+        .iter()
+        .map(|f| match f.as_ref()?.shape.sculpt_root() {
+            makepad_csg_graph::SdfNode::Clay { island, .. } if island.anchor != makepad_csg_sdf::clay::ClayAnchor::PartLocal => Some(island.anchor_status.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A clay island's colour as a part's paint reads it.
 #[derive(Clone)]
 pub struct ClayPaint {
@@ -771,6 +788,19 @@ impl std::fmt::Debug for ClayPaint {
 }
 
 impl ClayPaint {
+    /// What the clay paints and where: its colours, the island's move from where it was baked
+    /// and the placement's stretch. A transported or transferred island keys anew.
+    fn signature(&self) -> (u64, u64, [u64; 3]) {
+        (self.island.colors.signature(), self.island.transport_hash(), self.scale.map(f64::to_bits))
+    }
+
+    /// The model box its colour lies in; none for an island with no coloured brick.
+    fn model_box(&self) -> Option<([f64; 3], [f64; 3])> {
+        let (lo, hi) = crate::clay_regen::color_bounds(&self.island)?;
+        let corners = [0, 1, 2].map(|k| (lo[k] * self.scale[k], hi[k] * self.scale[k]));
+        Some((corners.map(|(a, b)| a.min(b)), corners.map(|(a, b)| a.max(b))))
+    }
+
     /// The clay of a part's field, when any of it is coloured.
     pub fn of(shape: &makepad_csg_graph::SdfShape, colors: &[fab_plate::paint::PaintColor]) -> Option<ClayPaint> {
         let makepad_csg_graph::SdfNode::Clay { island, .. } = shape.sculpt_root() else { return None };
@@ -876,11 +906,15 @@ impl PartPaint {
     /// paint of nothing else, as for none.
     pub fn key(&self) -> u64 {
         let cut: Vec<&fab_paint_field::Layer> = self.program.layers.iter().filter(|l| l.op.channel() != fab_paint_field::Channel::NoTrees).collect();
-        if cut.is_empty() {
+        if cut.is_empty() && self.clay.is_none() {
             return 0;
         }
         let colors: Vec<_> = self.colors.iter().map(|c| &c.color).collect();
-        let text = format!("{:?}|{:?}|{:?}|{:?}", cut, colors, self.settings, self.to_printer);
+        let mut text = format!("{:?}|{:?}|{:?}|{:?}", cut, colors, self.settings, self.to_printer);
+        // The clay's colour, where it stands: a part without clay keys as it always did.
+        if let Some(clay) = &self.clay {
+            text.push_str(&format!("|clay{:?}", clay.signature()));
+        }
         text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1
     }
     /// What its support channels and regions' print settings are where they stand on the printer
@@ -900,10 +934,15 @@ impl PartPaint {
     /// 0 for none.
     pub fn shown_key(&self) -> u64 {
         let layers: Vec<&fab_paint_field::Layer> = self.shown().layers.iter().filter(|l| l.op.channel() != fab_paint_field::Channel::NoTrees).collect();
-        if layers.is_empty() {
+        if layers.is_empty() && self.clay.is_none() {
             return 0;
         }
-        format!("{layers:?}").bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1
+        let mut text = format!("{layers:?}");
+        if let Some(clay) = &self.clay {
+            let (colors, transport, _) = clay.signature();
+            text.push_str(&format!("|clay{:?}", (colors, transport)));
+        }
+        text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1
     }
     /// What its no-trees areas (`m.no_trees`) are as the part's supports meet them: equal keys
     /// keep the trees out of the same places of the part however far it moved over the bed; 0
@@ -955,6 +994,13 @@ impl PartPaint {
             (head, tail)
         };
         let mut heights = Heights { to_printer: self.to_printer, grow: 2.0 * BRICK, spans: Vec::new() };
+        // Clay colour that came, went, moved with its face or was transferred: the heights of
+        // where it was and where it is (anywhere, for clay whose colour has no box).
+        if self.clay.as_ref().map(ClayPaint::signature) != old.clay.as_ref().map(ClayPaint::signature) {
+            for clay in [&old.clay, &self.clay].into_iter().flatten() {
+                heights.add(clay.model_box()?);
+            }
+        }
         for (li, oi) in (0..head).map(|k| (k, k)).chain((0..tail).map(|k| (a.len() - 1 - k, b.len() - 1 - k))) {
             match (&a[li].region, &b[oi].region) {
                 (fab_paint_field::Region::Strokes { file: fa, strokes: sa, slots: la }, fab_paint_field::Region::Strokes { file: fb, strokes: sb, slots: lb })
@@ -1816,6 +1862,9 @@ pub struct Evaluator {
     evaluated: Option<Compiled>,
     /// The previous evaluation's parts, by solid id: their frames and, a field part, its key.
     last_parts: Vec<(String, PartFrame, Option<[u8; 32]>, u64)>,
+    /// The B-rep parts' clay as last built: an edit of the body moves it with its face
+    /// instead of baking the strokes anew ([`crate::clay_regen::evaluate_brep_clay`]).
+    clay_regen: crate::clay_regen::ClayRegenCache,
 }
 
 /// The draft a still picture's build meshes at ([`Evaluator::picture`]): twice the fields' and
@@ -2242,7 +2291,7 @@ impl Evaluator {
 
     pub(super) fn with_brep(machine: Machine, modelling: crate::Modelling, engine: Arc<dyn makepad_csg_graph::BrepEngine>) -> Evaluator {
         let graph = makepad_csg_graph::Evaluator::with_brep(engine);
-        Evaluator { modelling, committed: Vec::new(), memory_guard: None, machine, profile: Default::default(), materials: Default::default(), mapped: Default::default(), colour_mode: Default::default(), printer_linked: true, calibrated: Default::default(), draft: None, mesh_fields: false, picture: false, patterns_wait: true, evaluations: 0, gate: None, print_chord: default_print_chord(), rim: Rim::default(), view: View { chord: graph.brep_chord, meshes: false }, graph, last: None, last_parts: Vec::new(), generated: Default::default(), complete: false, evaluated: None }
+        Evaluator { modelling, committed: Vec::new(), memory_guard: None, machine, profile: Default::default(), materials: Default::default(), mapped: Default::default(), colour_mode: Default::default(), printer_linked: true, calibrated: Default::default(), draft: None, mesh_fields: false, picture: false, patterns_wait: true, evaluations: 0, gate: None, print_chord: default_print_chord(), rim: Rim::default(), view: View { chord: graph.brep_chord, meshes: false }, graph, last: None, last_parts: Vec::new(), generated: Default::default(), complete: false, evaluated: None, clay_regen: Default::default() }
     }
 
     pub fn modelling(&self) -> crate::Modelling {
@@ -2643,6 +2692,7 @@ impl Evaluator {
         let mut part_rests = Vec::new();
         let mut part_solids = Vec::new();
         let mut warnings = Vec::new();
+        let mut pending_clay_tier3: Vec<crate::clay_regen::PendingTier3> = Vec::new();
         let mut built: Vec<Last> = Vec::with_capacity(c.instances.len());
         let mut mechs: Vec<Mech> = Vec::new();
         let mut expects: Vec<crate::expect::Judged> = Vec::new();
@@ -2712,7 +2762,7 @@ impl Evaluator {
             // or off: its field is its geometry for the layout, the checks, the slicer and the views.
             let mut meshes: Vec<(Option<Arc<TriMesh>>, Option<(NodeId, Arc<makepad_csg_graph::SdfShape>, [u8; 32])>)> = Vec::with_capacity(inst.placed.len());
             // Each placed solid reads shape strokes in the script's model frame.
-            let sculpt = crate::program::strokes_files(inst.script.source()).into_iter().find_map(|f| c.strokes.get(&f).filter(|l| l.has_shape()).cloned());
+            let sculpt = crate::program::strokes_files(inst.script.source()).into_iter().find_map(|f| c.strokes.get(&f).filter(|l| l.has_clay()).cloned());
             for (k, placed) in inst.placed.iter().enumerate() {
                 let of = if inst.placed.len() > 1 { format!(" {}/{}", k + 1, inst.placed.len()) } else { String::new() };
                 let _step = steps.enter(format!("building {}{of}", shown(&p.solids[placed.solid].id)), 1)?;
@@ -2724,19 +2774,56 @@ impl Evaluator {
                 } else {
                     None
                 };
-                let field = match (analytic, &sculpt) {
-                    (Some((node, shape)), Some(strokes)) => Some((node, shape.sculpted(strokes.clone()))),
-                    (None, Some(strokes)) => mesh.as_deref().filter(|m| !m.triangles.is_empty()).and_then(|m| {
+                // An exact body's clay follows its faces: the island is moved or transferred
+                // across an edit of the body, never baked anew for one.
+                let brep_clay = match (&analytic, &sculpt) {
+                    (None, Some(strokes)) if matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. }) => {
+                        let chord = self.graph.brep_chord * if self.graph.draft.is_finite() && self.graph.draft > 0.0 { self.graph.draft } else { 1.0 };
+                        // The mesh the graph just made of it (the same allocation), with its faces.
+                        makepad_csg_brep_model::engine::evaluated_body(makepad_csg_graph::eval::brep_steps(&graph, node), chord, self.modelling, cancelled)
+                            .ok()
+                            .filter(|body| !body.mesh.triangles.is_empty())
+                            .and_then(|body| {
+                                let (mut min, mut max) = mesh_bounds(&body.mesh)?;
+                                let part_object = part_id(&inst.name, &p.solids[placed.solid].id);
+                                let (island, tier3, notice) = crate::clay_regen::evaluate_brep_clay(&mut self.clay_regen, &part_object, &body, strokes, makepad_csg_sdf::clay::DEFAULT_PITCH_MM);
+                                warnings.extend(notice);
+                                let of = makepad_csg_graph::SdfNode::Mesh(self.clay_regen.base_field(&part_object, &body.mesh));
+                                if let Some((lo, hi)) = island.bounds {
+                                    for k in 0..3 {
+                                        min[k] = min[k].min(lo[k]);
+                                        max[k] = max[k].max(hi[k]);
+                                    }
+                                }
+                                let root = if island.bricks.is_empty() && island.colors.is_empty() { of } else { makepad_csg_graph::SdfNode::Clay { island, of: Box::new(of) } };
+                                Some((makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() }, tier3))
+                            })
+                    }
+                    _ => None,
+                };
+                let mut tier3 = None;
+                let field = match (analytic, &sculpt, brep_clay) {
+                    (_, _, Some((shape, job))) => {
+                        tier3 = job;
+                        Some((node, shape))
+                    }
+                    (Some((node, shape)), Some(strokes), None) if !strokes.has_shape() => Some((node, crate::clay_regen::spray_field(shape, strokes, makepad_csg_sdf::clay::DEFAULT_PITCH_MM))),
+                    (Some((node, shape)), Some(strokes), None) => Some((node, shape.sculpted(strokes.clone()))),
+                    (None, Some(strokes), None) => mesh.as_deref().filter(|m| !m.triangles.is_empty()).and_then(|m| {
                         let (min, max) = mesh_bounds(m)?;
                         let root = makepad_csg_graph::SdfNode::Mesh(Arc::new(crate::mech::mesh_field(m)));
                         let base = makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() };
-                        Some((node, base.clay_sculpted(strokes.clone(), makepad_csg_sdf::clay::DEFAULT_PITCH_MM)))
+                        Some((node, if strokes.has_shape() { base.clay_sculpted(strokes.clone(), makepad_csg_sdf::clay::DEFAULT_PITCH_MM) } else { crate::clay_regen::spray_field(base, strokes, makepad_csg_sdf::clay::DEFAULT_PITCH_MM) }))
                     }),
-                    (field, None) => field,
+                    (field, None, None) => field,
                 }.map(|(node, shape)| {
                     let key = shape.key();
                     (node, Arc::new(shape), key)
                 });
+                if let (Some(mut job), Some((_, _, key))) = (tier3, &field) {
+                    job.tier2_shape_key = *key;
+                    pending_clay_tier3.push(job);
+                }
                 if field.is_some() && !needs_mesh {
                     mesh = None;
                 }
@@ -3378,6 +3465,8 @@ impl Evaluator {
         // past its last stop, this build is what the next one is told apart from
         self.last_parts = last_parts;
         self.last = Some(built);
+        // Clay of the parts this build made (shown or not) is kept; the rest has no part.
+        self.clay_regen.retain(&|part| objects.iter().any(|o| o.name == part));
         let mut ev = Evaluated {
             modelling: self.modelling,
             arrange_gap,
@@ -3401,6 +3490,8 @@ impl Evaluator {
             frames,
             changes,
             phases: vec![("solids", meshed_ms), ("plate", started.elapsed().as_secs_f64() * 1000.0 - meshed_ms)],
+            clay_anchors: clay_anchors(&fields),
+            pending_clay_tier3,
             fields,
             paint,
             features,
@@ -3692,7 +3783,7 @@ fn part_change(old: &PartFrame, new: &PartFrame) -> PartChange {
 /// (instance/solid id, shape, key). A live drag shows them before the plate is rebuilt.
 pub fn part_fields(inst: &crate::program::Instance, live: &crate::program::Script, strokes: &crate::StrokeFiles) -> Vec<(String, Arc<makepad_csg_graph::SdfShape>, [u8; 32])> {
     let p = &live.program;
-    let sculpt = crate::program::strokes_files(live.source()).into_iter().find_map(|f| strokes.get(&f).filter(|l| l.has_shape()).cloned());
+    let sculpt = crate::program::strokes_files(live.source()).into_iter().find_map(|f| strokes.get(&f).filter(|l| l.has_clay()).cloned());
     inst.placed
         .iter()
         .filter_map(|pl| {
@@ -3700,6 +3791,7 @@ pub fn part_fields(inst: &crate::program::Instance, live: &crate::program::Scrip
             let s = p.solid(id)?;
             let (_, shape) = field_of(&p.graph, s.node, &s.id)?;
             let shape = Arc::new(match &sculpt {
+                Some(strokes) if !strokes.has_shape() => crate::clay_regen::spray_field(shape, strokes, makepad_csg_sdf::clay::DEFAULT_PITCH_MM),
                 Some(strokes) => shape.sculpted(strokes.clone()),
                 None => shape,
             });
@@ -5033,6 +5125,8 @@ impl Evaluated {
             frames,
             changes: vec![PartChange::New; n],
             phases: Vec::new(),
+            clay_anchors: clay_anchors(&fields),
+            pending_clay_tier3: Vec::new(),
             fields,
             paint,
             features: vec![Arc::new(Vec::new()); n],

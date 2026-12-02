@@ -3,9 +3,10 @@
 use super::*;
 use crate::tools::sculpt;
 use makepad_csg_sdf::clay::{
-    affected_mesh_bricks, chunk_of_brick, decode_oct_normal, dirty_chunks, stroke_op_to_clay, ClayBrickMesh, ClayBrushOp, ClayDab,
-    ClayIsland, BAND_HALF_CELLS, DEFAULT_PITCH_MM,
+    affected_mesh_bricks, apply_rigid, apply_rigid_dir, chunk_of_brick, decode_oct_normal, dirty_chunks, stroke_op_to_clay, AnchorStatus,
+    ClayAnchor, ClayBrickMesh, ClayBrushOp, ClayDab, ClayIsland, BAND_HALF_CELLS, DEFAULT_PITCH_MM, IDENTITY_RIGID,
 };
+use makepad_csg_sdf::clay_regen::{execute_tier3_partial_replay, LocalBaseField, Tier3ReplayPlan, TriMesh};
 use makepad_csg_sdf::strokes::{StrokeOp, Strokes};
 use makepad_csg_sdf::{distance, SdfNode, SdfShape};
 use makepad_widgets_core::makepad_platform::thread::ThreadOptions;
@@ -197,7 +198,7 @@ fn grid(op: StrokeOp) -> bool {
 pub(super) fn routed(part: &PlatePart, drafts: &[&sculpt::Stroke]) -> bool {
     part.sdf
         .as_ref()
-        .is_some_and(|s| matches!(s.shape.sculpt_root(), SdfNode::Clay { .. }) || drafts.iter().any(|d| grid(d.op)))
+        .is_some_and(|s| matches!(s.shape.sculpt_root(), SdfNode::Clay { .. }) || drafts.iter().any(|d| grid(d.op) || d.color.is_some()))
 }
 
 #[derive(Clone)]
@@ -211,8 +212,40 @@ struct Base {
     epoch: u64,
 }
 
+/// A partial replay for a part's clay after its body changed under it: the strokes of `plan`
+/// replayed on `mesh` in the plan's bricks, in the background.
+pub struct Tier3Job {
+    pub object: String,
+    /// The key of the part's field holding the transferred island the plan was made for.
+    pub tier2_key: ShapeKey,
+    pub mesh: Arc<TriMesh>,
+    pub strokes: Arc<Strokes>,
+    pub plan: Tier3ReplayPlan,
+}
+
+/// `a * b`: `b`, then `a`.
+fn mul_affine(a: Frame, b: Frame) -> Frame {
+    std::array::from_fn(|r| std::array::from_fn(|c| a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + if c == 3 { a[r][3] } else { 0. }))
+}
+
+/// The inverse of `printer_from_model * from_canonical`, from the two inverses.
+fn mul_linear_inv(model_from_printer: Frame, to_canonical: Frame) -> Frame {
+    mul_affine(to_canonical, model_from_printer)
+}
+
 enum ClayCmd {
     SyncBase(Base),
+    /// The part's anchor face moved and nothing else did: the same bricks and meshes under a
+    /// new base and pose.
+    Transport(Base),
+    RegenTier3 {
+        object: String,
+        epoch: u64,
+        tier2_key: ShapeKey,
+        mesh: Arc<TriMesh>,
+        strokes: Arc<Strokes>,
+        plan: Tier3ReplayPlan,
+    },
     HoverPrewarm {
         object: String,
         epoch: u64,
@@ -247,6 +280,9 @@ struct ClayChunkDelta {
     revision: u64,
     to_printer: Frame,
     updated_chunks: Vec<ChunkUpdate>,
+    /// For a transported island, every mask in the part's frame ([`BrickOccupancy::transformed_part_masks`]):
+    /// they replace the chunks' own, which are canonical.
+    part_masks: Option<BTreeMap<Coord, Mask>>,
     live: LiveSdf,
     finished: Option<u64>,
     active_bounds_mm: Option<([f32; 3], [f32; 3])>,
@@ -307,6 +343,61 @@ impl BrickOccupancy {
             }
         }
         mask
+    }
+
+    /// The masks of a transported island, by chunk and brick of the part's frame (what the base
+    /// surface's shader indexes): a part brick is masked only when all eight of its corners
+    /// map, by `to_canonical`, into canonical bricks that [`Self::brick_mask`] masks (occupied
+    /// with all their neighbours). A cube is no wider than a brick, so it then lies wholly in
+    /// occupied bricks: the base is hidden nowhere the clay does not cover it, and no shader
+    /// changes. Cost: the part bricks of the moved box, eight lookups each.
+    fn transformed_part_masks(&self, from_canonical: &Frame, to_canonical: &Frame, pitch: f32) -> BTreeMap<Coord, Mask> {
+        let edge = 8. * f64::from(pitch);
+        let mut eroded: HashMap<Coord, Mask> = HashMap::new();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for (&chunk, rows) in &self.0 {
+            if rows.iter().all(|&r| r == 0) {
+                continue;
+            }
+            let mask = self.brick_mask(chunk);
+            if mask.iter().all(|&bits| bits == 0) {
+                continue;
+            }
+            eroded.insert(chunk, mask);
+            for corner in 0..8 {
+                let c: [f64; 3] = std::array::from_fn(|k| f64::from((chunk[k] + ((corner >> k) & 1)) * 8) * edge);
+                let q = apply_rigid(from_canonical, c);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
+                }
+            }
+        }
+        let mut out: BTreeMap<Coord, Mask> = BTreeMap::new();
+        if eroded.is_empty() {
+            return out;
+        }
+        let masked = |b: Coord| {
+            let [x, y, z] = b.map(|v| v.rem_euclid(8) as usize);
+            eroded.get(&chunk_of_brick(b)).is_some_and(|m| (m[z * 4 + y / 2] >> (8 * (y % 2) + x)) & 1 != 0)
+        };
+        let (first, last) = (lo.map(|v| (v / edge).floor() as i32), hi.map(|v| (v / edge).ceil() as i32));
+        for z in first[2]..last[2] {
+            for y in first[1]..last[1] {
+                for x in first[0]..last[0] {
+                    let b = [x, y, z];
+                    let inside = (0..8).all(|corner| {
+                        let c: [f64; 3] = std::array::from_fn(|k| f64::from(b[k] + ((corner >> k) & 1)) * edge);
+                        masked(apply_rigid(to_canonical, c).map(|v| (v / edge).floor() as i32))
+                    });
+                    if inside {
+                        let [bx, by, bz] = b.map(|v| v.rem_euclid(8) as usize);
+                        out.entry(chunk_of_brick(b)).or_insert([0; 32])[bz * 4 + by / 2] |= 1 << (8 * (by % 2) + bx);
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -433,14 +524,60 @@ impl Working {
         // Keep only the latest cursor neighbourhood. Seed it from the previous
         // one through apply_dab_cached's same pristine-brick store.
         let root = underlying(&self.base.shape);
+        // The island's lattice is canonical: a moved island warms round the cursor's canonical place.
+        let (from, moved) = (self.island.from_canonical, !self.island.is_identity_transport);
+        let p = if moved { apply_rigid(&self.island.to_canonical, p) } else { p };
         self.warm
-            .prewarm_region(p.map(|x| x - reach), p.map(|x| x + reach), &|p| value(root, p));
+            .prewarm_region(p.map(|x| x - reach), p.map(|x| x + reach), &|p| value(root, if moved { apply_rigid(&from, p) } else { p }));
+    }
+
+    /// The part's anchor face moved (a Tier 1 regeneration): take the new base and pose. The
+    /// bricks, their extracted meshes and the resident chunks are canonical and stay as they
+    /// are. Returns whether `base` is this island moved (else it needs a full sync).
+    fn transport(&mut self, base: Base) -> bool {
+        let SdfNode::Clay { island, .. } = base.shape.sculpt_root() else { return false };
+        if base.epoch != self.base.epoch || island.pitch != self.island.pitch {
+            return false;
+        }
+        let (anchor, status) = (island.anchor.clone(), island.anchor_status.clone());
+        self.island.set_anchor(anchor.clone(), status.clone());
+        if let Some(before) = &mut self.singleton {
+            before.set_anchor(anchor, status);
+        }
+        // The cursor's warm bricks were sampled round the old pose.
+        self.warm = ClayIsland::new(self.island.pitch);
+        self.base = base;
+        true
+    }
+
+    /// Replay `plan` on `mesh` ([`execute_tier3_partial_replay`]) and take the refined island.
+    /// Returns the bricks whose field and whose colour changed; `None` when cancelled, the
+    /// island then as it was.
+    fn regen_tier3(&mut self, mesh: &TriMesh, strokes: &Strokes, plan: &Tier3ReplayPlan, cancelled: &dyn Fn() -> bool) -> Option<(Vec<Coord>, Vec<Coord>)> {
+        let h = f64::from(self.island.pitch);
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for b in &plan.replay_bricks {
+            for k in 0..3 {
+                lo[k] = lo[k].min(f64::from(b[k] * 8) * h);
+                hi[k] = hi[k].max(f64::from(b[k] * 8 + 8) * h);
+            }
+        }
+        // A brick, the band and two cells past the bricks: all a replay reads of the base.
+        let margin = (10. + f64::from(BAND_HALF_CELLS)) * h;
+        let local = LocalBaseField::build(mesh, &self.island.to_canonical, (lo.map(|v| v - margin), hi.map(|v| v + margin)));
+        let (island, sdf, color) = execute_tier3_partial_replay(&self.island, &local, strokes, plan, cancelled)?;
+        self.island = island;
+        Some((sdf, color))
     }
 
     /// `touched`: the bricks whose field changed; `recolored`: those whose colour did.
     fn apply(&mut self, draft: u64, dabs: &[ClayDab], finish: bool, touched: &mut BTreeSet<Coord>, recolored: &mut BTreeSet<Coord>) {
         let node = underlying(&self.base.shape);
-        let sample = |p| value(node, p);
+        // Dabs come in the part's frame; a transported island takes them, and reads the base,
+        // in its canonical one.
+        let (from, to, moved) = (self.island.from_canonical, self.island.to_canonical, !self.island.is_identity_transport);
+        let sample = |p: [f64; 3]| value(node, if moved { apply_rigid(&from, p) } else { p });
+        let place = |p: [f64; 3]| if moved { apply_rigid(&to, p) } else { p };
         if std::mem::take(&mut self.replay_legacy) {
             if let SdfNode::Sculpt { strokes, .. } = self.base.shape.sculpt_root() {
                 self.island = ClayIsland::from_strokes(self.base.pitch, strokes, &sample);
@@ -479,10 +616,11 @@ impl Working {
             let points = self.points.stroke_points(0);
             for k in n..points.len() {
                 let canonical = ClayDab {
-                    a: points[k.saturating_sub(1)],
-                    b: points[k],
+                    a: place(points[k.saturating_sub(1)]),
+                    b: place(points[k]),
                     radius: dab.radius as f32 as f64,
                     strength: dab.strength as f32 as f64,
+                    plane: dab.plane.map(|(o, n)| if moved { (apply_rigid(&to, o), apply_rigid_dir(&to, n)) } else { (o, n) }),
                     ..dab
                 };
                 let dirty = self.island.apply_dab_full(&canonical, &sample, Some(&self.warm.bricks));
@@ -563,8 +701,9 @@ impl Working {
         }
         let root = underlying(&self.base.shape);
         let own = base_rgba(self.base.albedo);
+        let (from, moved) = (self.island.from_canonical, !self.island.is_identity_transport);
         for &brick in &affected {
-            let mesh = self.island.mesh_brick_colored(brick, &|p| value(root, p), own);
+            let mesh = self.island.mesh_brick_colored(brick, &|p| value(root, if moved { apply_rigid(&from, p) } else { p }), own);
             self.extractions += 1;
             let chunk = chunk_of_brick(brick);
             if mesh.indices.is_empty() {
@@ -592,6 +731,7 @@ impl Working {
             }
         }
         let updated_chunks = chunks.into_iter().map(|c| self.chunk(c)).collect();
+        let part_masks = moved.then(|| self.occupancy.transformed_part_masks(&from, &self.island.to_canonical, self.island.pitch));
         let mesh_ms = before_mesh.elapsed().as_secs_f64() * 1000.;
         self.revision += 1;
         let live = self.live_shape(started);
@@ -602,6 +742,7 @@ impl Working {
             revision: self.revision,
             to_printer: self.base.to_printer,
             updated_chunks,
+            part_masks,
             live,
             finished: self.finished,
             active_bounds_mm: self.island.bounds.map(|(a, b)| (a.map(|x| x as f32), b.map(|x| x as f32))),
@@ -701,12 +842,15 @@ impl ClayWorker {
         (worker, move || {
             let mut parts = HashMap::<String, Working>::new();
             while rx.recv().is_ok() {
-                let commands = std::mem::take(&mut *inbox.lock().unwrap());
+                // This wake's commands, taken one at a time: those still waiting stay in the
+                // inbox, where a running replay sees what supersedes it.
+                let batch = inbox.lock().unwrap().len();
                 let mut edits = BTreeMap::<String, (Instant, BTreeSet<Coord>, BTreeSet<Coord>)>::new();
-                for cmd in commands {
+                for _ in 0..batch {
                     if stopped.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
+                    let Some(cmd) = inbox.lock().unwrap().pop_front() else { break };
                     match cmd {
                         #[cfg(test)]
                         ClayCmd::InspectWarm(reply) => {
@@ -715,6 +859,27 @@ impl ClayWorker {
                         ClayCmd::SyncBase(base) => {
                             edits.remove(&base.object);
                             parts.insert(base.object.clone(), Working::new(base));
+                        }
+                        ClayCmd::Transport(base) => {
+                            let object = base.object.clone();
+                            if parts.get_mut(&object).is_some_and(|p| p.transport(base.clone())) {
+                                // One delta with no chunk: the live field and the masks at the new pose.
+                                edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
+                            } else {
+                                edits.remove(&object);
+                                parts.insert(object, Working::new(base));
+                            }
+                        }
+                        ClayCmd::RegenTier3 { object, epoch, tier2_key, mesh, strokes, plan } => {
+                            // A drawn stroke is on the island already: its replay waits for the next build.
+                            if let Some(p) = parts.get_mut(&object).filter(|p| p.base.epoch == epoch && p.base.key == tier2_key && p.active.is_none()) {
+                                let cancelled = || stopped.load(std::sync::atomic::Ordering::Acquire) || has_newer_epoch(&inbox, &object, epoch);
+                                if let Some((sdf, color)) = p.regen_tier3(&mesh, &strokes, &plan, &cancelled) {
+                                    let (_, touched, recolored) = edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
+                                    touched.extend(sdf);
+                                    recolored.extend(color);
+                                }
+                            }
                         }
                         ClayCmd::ClearPreview(object) => {
                             parts.remove(&object);
@@ -759,14 +924,36 @@ impl ClayWorker {
     }
 
     fn send(&self, cmd: ClayCmd) {
+        self.send_all([cmd]);
+    }
+
+    /// Several commands the worker sees together.
+    fn send_all(&self, cmds: impl IntoIterator<Item = ClayCmd>) {
         let mut inbox = self.inbox.lock().unwrap();
+        for cmd in cmds {
+            Self::push(&mut inbox, cmd);
+        }
+        drop(inbox);
+        let _ = self.wake.try_send(());
+    }
+
+    fn push(inbox: &mut VecDeque<ClayCmd>, cmd: ClayCmd) {
         if matches!(cmd, ClayCmd::HoverPrewarm { .. }) && matches!(inbox.back(), Some(ClayCmd::HoverPrewarm { .. })) {
             inbox.pop_back();
         }
         inbox.push_back(cmd);
-        drop(inbox);
-        let _ = self.wake.try_send(());
     }
+}
+
+/// Whether a command waiting in the inbox supersedes `object`'s work of `epoch`: a newer base
+/// or replay for it, or its preview cleared. A lock held for a scan of the waiting commands.
+fn has_newer_epoch(inbox: &Mutex<VecDeque<ClayCmd>>, object: &str, epoch: u64) -> bool {
+    inbox.lock().unwrap().iter().any(|cmd| match cmd {
+        ClayCmd::SyncBase(base) | ClayCmd::Transport(base) => base.object == object && base.epoch > epoch,
+        ClayCmd::RegenTier3 { object: o, epoch: e, .. } => o == object && *e > epoch,
+        ClayCmd::ClearPreview(o) => o == object,
+        _ => false,
+    })
 }
 
 // Disconnecting the wake channel ends an idle worker. An active worker stops
@@ -779,7 +966,6 @@ impl Drop for ClayWorker {
 
 /// Geometry and its base-surface exclusion mask are installed together, including
 /// the mask of a chunk whose last triangle was carved away.
-#[derive(Default)]
 struct PartClayChunks {
     key: ShapeKey,
     epoch: u64,
@@ -800,9 +986,98 @@ struct PartClayChunks {
     code: f32,
     finishing: bool,
     finished: Option<u64>,
+    /// The island's rigid map from its canonical frame (the chunks' own) to the part's, its
+    /// inverse, and whether it moves anything.
+    from_canonical: Frame,
+    to_canonical: Frame,
+    is_identity_transport: bool,
+    anchor_status: AnchorStatus,
+    /// What the base's island holds (its bricks' and colours' signatures): a new base with the
+    /// same is this island moved.
+    clay_sig: Option<(u64, u64)>,
+    /// A transported island's masks, in the part's frame: shown in place of `masks`.
+    part_masks: Option<BTreeMap<Coord, Mask>>,
+    /// The masks of the newest delta, installed once its chunks are uploaded.
+    next_part_masks: Option<Option<BTreeMap<Coord, Mask>>>,
+    mask_dirty: bool,
+    /// The transferred field a partial replay was asked for.
+    tier3_sent: Option<ShapeKey>,
+}
+
+impl Default for PartClayChunks {
+    fn default() -> Self {
+        Self {
+            key: [0; 32],
+            epoch: 0,
+            sent: Vec::new(),
+            hover: None,
+            revision: 0,
+            chunks: HashMap::new(),
+            masks: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            live: None,
+            mask_texture: None,
+            mask_size: [0.; 2],
+            to_printer: [[0.; 4]; 3],
+            model_from_printer: [[0.; 4]; 3],
+            pitch: 0.,
+            scale: [0.; 3],
+            element: None,
+            code: 0.,
+            finishing: false,
+            finished: None,
+            from_canonical: IDENTITY_RIGID,
+            to_canonical: IDENTITY_RIGID,
+            is_identity_transport: true,
+            anchor_status: AnchorStatus::Bound,
+            clay_sig: None,
+            part_masks: None,
+            next_part_masks: None,
+            mask_dirty: false,
+            tier3_sent: None,
+        }
+    }
 }
 
 impl PartClayChunks {
+    /// The island's pose, as the chunks are drawn with it.
+    fn pose(&mut self, island: &ClayIsland) {
+        self.from_canonical = island.from_canonical;
+        self.to_canonical = island.to_canonical;
+        self.is_identity_transport = island.is_identity_transport;
+        self.anchor_status = island.anchor_status.clone();
+        self.clay_sig = Some((island.bricks.signature(), island.colors.signature()));
+    }
+
+    /// Whether `island` (the field keyed `key`) is the one these chunks show, moved with its
+    /// face: anchored and bound, with the very bricks and colours.
+    fn is_transport_of(&self, key: ShapeKey, island: &ClayIsland) -> bool {
+        self.key != key
+            && island.anchor != ClayAnchor::PartLocal
+            && island.anchor_status == AnchorStatus::Bound
+            && self.clay_sig == Some((island.bricks.signature(), island.colors.signature()))
+    }
+
+    /// A Tier 1 move: the new key and pose. Every resident chunk stays (nothing is uploaded);
+    /// the masks, canonical, are held back until the worker sends them for the new pose, so
+    /// the base is hidden nowhere the moved clay may not cover it.
+    fn transport(&mut self, key: ShapeKey, island: &ClayIsland) -> bool {
+        if !self.is_transport_of(key, island) {
+            return false;
+        }
+        self.key = key;
+        self.pose(island);
+        self.part_masks = (!island.is_identity_transport).then(BTreeMap::new);
+        self.next_part_masks = None;
+        self.mask_dirty = true;
+        true
+    }
+
+    /// The masks the base's shader reads: the part-frame ones of a moved island, else the chunks' own.
+    fn shown_masks(&self) -> &BTreeMap<Coord, Mask> {
+        self.part_masks.as_ref().unwrap_or(&self.masks)
+    }
+
     fn install<G>(chunks: &mut HashMap<Coord, G>, coord: Coord, empty: bool, allocate: impl FnOnce() -> G) -> Option<&G> {
         if empty {
             chunks.remove(&coord);
@@ -829,14 +1104,22 @@ impl PartClayChunks {
             *remaining -= 1;
             changed = true;
         }
-        if masks_changed {
+        if self.pending.is_empty() {
+            if let Some(next) = self.next_part_masks.take() {
+                self.part_masks = next;
+                self.mask_dirty = true;
+            }
+        }
+        if masks_changed || std::mem::take(&mut self.mask_dirty) {
+            changed = true;
             // Ordered headers for binary search, followed by 512 packed bits per chunk.
             // Sixteen RGBA texels per entry keep rows and blocks aligned.
-            let blocks = self.masks.len().clamp(1, 64);
+            let masks = self.part_masks.as_ref().unwrap_or(&self.masks);
+            let blocks = masks.len().clamp(1, 64);
             let width = blocks * 16;
-            let height = self.masks.len().max(1).div_ceil(blocks);
+            let height = masks.len().max(1).div_ceil(blocks);
             let mut data = vec![0.; width * height * 4];
-            for (record, (coord, bits)) in data.chunks_exact_mut(64).zip(&self.masks) {
+            for (record, (coord, bits)) in data.chunks_exact_mut(64).zip(masks) {
                 for k in 0..3 {
                     record[k] = coord[k] as f32;
                 }
@@ -845,7 +1128,7 @@ impl PartClayChunks {
                 }
             }
             self.mask_size = [width as f32, height as f32];
-            self.mask_texture = (!self.masks.is_empty()).then(|| {
+            self.mask_texture = (!masks.is_empty()).then(|| {
                 Texture::new_with_format(
                     cx,
                     TextureFormat::VecRGBAf32 {
@@ -874,6 +1157,26 @@ impl ClayLayer {
     }
     pub(super) fn take_woke(&self) -> bool {
         self.worker.as_ref().is_some_and(|w| w.signal.check_and_clear())
+    }
+
+    /// A part whose clay holds its last pose because its face was split or is gone: the status
+    /// and its candidate faces, for a badge. `None` for a part with no live clay, or bound.
+    pub fn anchor_warning(&self, object: &str) -> Option<&AnchorStatus> {
+        self.parts.get(object).map(|p| &p.anchor_status).filter(|s| matches!(s, AnchorStatus::NeedsReanchor { .. }))
+    }
+
+    /// Ask the worker to refine a part's transferred clay in the background. Taken only for a
+    /// part whose live clay shows that very field (`job.tier2_key`), once; a newer base for
+    /// the part (a new epoch) ends a replay still running, and its result is never shown.
+    /// Returns whether it was queued. One bounded send: nothing here waits.
+    pub fn enqueue_tier3(&mut self, _cx: &mut Cx, job: Tier3Job) -> bool {
+        let (Some(worker), Some(p)) = (&self.worker, self.parts.get_mut(&job.object)) else { return false };
+        if p.key != job.tier2_key || p.tier3_sent == Some(job.tier2_key) {
+            return false;
+        }
+        p.tier3_sent = Some(job.tier2_key);
+        worker.send(ClayCmd::RegenTier3 { object: job.object, epoch: p.epoch, tier2_key: job.tier2_key, mesh: job.mesh, strokes: job.strokes, plan: job.plan });
+        true
     }
 
     pub(super) fn sync(&mut self, cx: &mut Cx, state: &AppState, sdf: &mut sdf::SdfLayer) -> bool {
@@ -939,17 +1242,37 @@ impl ClayLayer {
                 }
                 keep.insert(part.object.clone());
                 let worker = self.worker.as_ref().unwrap();
-                let reset = old.is_none_or(|p| {
-                    p.key != field.key
-                        || p.sent.len() > drafts.len()
-                        || p.sent.iter().zip(drafts).any(|(&(id, n, _), s)| id != s.id || n > s.model.len())
-                });
+                let island = match field.shape.sculpt_root() {
+                    SdfNode::Clay { island, .. } => Some(island),
+                    _ => None,
+                };
+                let rewound = old.is_some_and(|p| p.sent.len() > drafts.len() || p.sent.iter().zip(drafts).any(|(&(id, n, _), s)| id != s.id || n > s.model.len()));
+                // Tier 1: the island moved with its face and nothing else changed. The resident
+                // chunks stay as they are (no upload, no extraction); only the pose is new.
+                let transported = !rewound && old.zip(island).is_some_and(|(p, island)| p.is_transport_of(field.key, island));
+                let reset = !transported && (rewound || old.is_none_or(|p| p.key != field.key));
+                let albedo = || {
+                    sdf::tile_look(&field.shape.materials, part.color, state.view.colours, None)
+                        .albedo
+                        .map(|c| c.max(0.).powf(1. / 2.2))
+                };
+                if transported {
+                    let p = self.parts.get_mut(&part.object).unwrap();
+                    p.transport(field.key, island.unwrap());
+                    worker.send(ClayCmd::Transport(Base {
+                        object: part.object.clone(),
+                        key: field.key,
+                        shape: field.shape.clone(),
+                        to_printer: field.to_printer,
+                        epoch: p.epoch,
+                        albedo: albedo(),
+                        pitch: p.pitch,
+                    }));
+                    changed = true;
+                }
                 if reset {
                     self.epoch += 1;
-                    let pitch = match field.shape.sculpt_root() {
-                        SdfNode::Clay { island, .. } => island.pitch,
-                        _ => DEFAULT_PITCH_MM,
-                    };
+                    let pitch = island.map_or(DEFAULT_PITCH_MM, |island| island.pitch);
                     let scale = match &field.shape.root {
                         SdfNode::Deform {
                             deform: makepad_csg_sdf::SdfDeform::Stretch { scale },
@@ -957,20 +1280,21 @@ impl ClayLayer {
                         } => scale.map(|x| x as f32),
                         _ => [1.; 3],
                     };
-                    let part_chunks = PartClayChunks {
+                    let mut part_chunks = PartClayChunks {
                         epoch: self.epoch,
                         key: field.key,
                         pitch,
                         scale,
                         ..Default::default()
                     };
+                    if let Some(island) = island {
+                        part_chunks.pose(island);
+                    }
                     changed |= self
                         .parts
                         .insert(part.object.clone(), part_chunks)
                         .is_some_and(|p| p.live.is_some());
-                    let albedo = sdf::tile_look(&field.shape.materials, part.color, state.view.colours, None)
-                        .albedo
-                        .map(|c| c.max(0.).powf(1. / 2.2));
+                    let albedo = albedo();
                     worker.send(ClayCmd::SyncBase(Base {
                         object: part.object.clone(),
                         key: field.key,
@@ -1071,10 +1395,12 @@ impl ClayLayer {
                 else {
                     continue;
                 };
+                // One revision is one coherent set: its chunks, its masks and its live field.
                 p.revision = delta.revision;
                 for chunk in delta.updated_chunks {
                     p.pending.insert(chunk.coord, chunk);
                 }
+                p.next_part_masks = Some(delta.part_masks);
                 if p.live.is_none() || delta.finished != p.finished {
                     log!(
                         "fab clay: {} revision {}, {} chunks, {:.2} ms worker ({:.2} ms meshing and packing), bounds {:?}",
@@ -1134,7 +1460,7 @@ impl ClayLayer {
             dv.set_uniform(
                 cx,
                 id!(clay_mask_info),
-                &[p.masks.len() as f32, p.mask_size[0], p.mask_size[1], 1. / (8. * p.pitch)],
+                &[p.shown_masks().len() as f32, p.mask_size[0], p.mask_size[1], 1. / (8. * p.pitch)],
             );
             dv.set_uniform(cx, id!(clay_mask_scale), &[1. / p.scale[0], 1. / p.scale[1], 1. / p.scale[2], 0.]);
         }
@@ -1155,14 +1481,20 @@ impl ClayLayer {
             .values()
             .filter(|p| p.element.is_some_and(|e| state.is_drawn_in(e, pane)) && !p.chunks.is_empty())
         {
+            // The chunks are canonical: a moved island draws them through its pose, as they are.
+            let (frame, inverse) = if p.is_identity_transport {
+                (p.to_printer, p.model_from_printer)
+            } else {
+                (mul_affine(p.to_printer, p.from_canonical), mul_linear_inv(p.model_from_printer, p.to_canonical))
+            };
             if let Some(light) = lit {
-                shade.place(p.to_printer, p.model_from_printer, p.code, true);
+                shade.place(frame, inverse, p.code, true);
                 super::print::bind_light(&mut shade.draw_vars, cx.cx, light);
                 for g in p.chunks.values() {
                     shade.draw(cx.cx, g);
                 }
             } else {
-                aux.place(p.to_printer, p.model_from_printer, p.code, false);
+                aux.place(frame, inverse, p.code, false);
                 for g in p.chunks.values() {
                     aux.draw(cx.cx, g);
                 }
@@ -1517,6 +1849,216 @@ mod tests {
             PartClayChunks::install(&mut cache, c.coord, c.indices.is_empty(), || 8);
         }
         assert_eq!(cache, HashMap::from([([1, 0, 0], 9)]));
+        drop(w);
+        thread.join().unwrap();
+    }
+    fn box_mesh(half: [f64; 3]) -> TriMesh {
+        let mut m = TriMesh::new();
+        m.vertices = (0..8).map(|c| makepad_csg_math::Vec3d::new(if c & 1 == 0 { -half[0] } else { half[0] }, if c & 2 == 0 { -half[1] } else { half[1] }, if c & 4 == 0 { -half[2] } else { half[2] })).collect();
+        // Each face's four corners, counter-clockwise seen from outside.
+        for [a, b, c, d] in [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]] {
+            m.triangles.extend([[a, b, c], [a, c, d]]);
+        }
+        m
+    }
+
+    /// `island` over the test box, its box grown to hold the island as a build's field is.
+    fn clay_shape(island: ClayIsland, of: SdfNode) -> Arc<SdfShape> {
+        let (mut min, mut max) = ([-20., -20., -10.], [20., 20., 10.]);
+        if let Some((lo, hi)) = island.bounds {
+            for k in 0..3 {
+                min[k] = f64::min(min[k], lo[k]);
+                max[k] = f64::max(max[k], hi[k]);
+            }
+        }
+        Arc::new(SdfShape { root: SdfNode::Clay { island: Arc::new(island), of: Box::new(of) }, min, max, materials: vec![] })
+    }
+
+    /// The base with a red bump on its top face, the island anchored to that face.
+    fn anchored_base() -> (Base, Strokes) {
+        use makepad_csg_sdf::clay::{AnchorFace, AnchorFeature, AnchorRole, RigidPose};
+        use makepad_csg_sdf::strokes::{StrokeAnchorRecord, Swatch};
+        let mut b = base();
+        let top = RigidPose { origin: [0., 0., 10.], ..RigidPose::IDENTITY };
+        let record = StrokeAnchorRecord { feature: AnchorFeature { id: "box".into(), instance: 0 }, role: AnchorRole::Named(AnchorFace::Top), bake_pose: top };
+        let mut log = Strokes::default();
+        let red = log.slot_for(Swatch { rgb: [1., 0., 0.], filament: None });
+        let anchor = log.register_anchor(record.clone());
+        log.begin_colored(StrokeOp::ClayAdd, 2., 1., None, anchor, Some(red));
+        log.extend(&[[0., 0., 10.], [1., 0.5, 10.]]);
+        let root = b.shape.root.clone();
+        let island = makepad_csg_sdf::clay_regen::bake_island(b.pitch, &log, Some((&record, top, AnchorStatus::Bound)), &|p| value(&root, p));
+        b.shape = clay_shape(island, root);
+        b.key = b.shape.key();
+        (b, log)
+    }
+
+    #[test]
+    fn clay_layer_tier1_transport_keeps_resident_chunks_and_conservative_mask() {
+        use makepad_csg_sdf::clay::RigidPose;
+        let (b, _) = anchored_base();
+        let SdfNode::Clay { island, of } = b.shape.sculpt_root() else { panic!("no clay") };
+        let (island, of) = (island.clone(), of.clone());
+        let mut work = Working::new(b.clone());
+        // The committed surface, resident: every chunk of the island extracted and installed.
+        let all: BTreeSet<Coord> = island.bricks.iter().map(|(c, _)| c).collect();
+        let seeded = work.publish(all, BTreeSet::new(), Instant::now());
+        assert!(seeded.part_masks.is_none(), "an unmoved island's masks are its chunks' own");
+        let mut part = PartClayChunks { key: b.key, epoch: b.epoch, pitch: b.pitch, scale: [1.; 3], ..Default::default() };
+        part.pose(&island);
+        let mut resident: HashMap<Coord, usize> = HashMap::new();
+        for (n, c) in seeded.updated_chunks.into_iter().enumerate() {
+            PartClayChunks::install(&mut resident, c.coord, c.indices.is_empty(), || n);
+            if c.mask.iter().any(|&bits| bits != 0) {
+                part.masks.insert(c.coord, c.mask);
+            }
+        }
+        assert!(!resident.is_empty() && !part.masks.is_empty() && part.is_identity_transport);
+        let (before, extracted) = (resident.clone(), work.extractions);
+
+        // Tier 1: the face rose 3.3 mm, slid, and turned 30 degrees about its normal.
+        let (sin, cos) = 30f64.to_radians().sin_cos();
+        let next = RigidPose { origin: [2.9, -1.3, 13.3], u: [cos, sin, 0.], v: [-sin, cos, 0.], normal: [0., 0., 1.] };
+        let mut moved = (*island).clone();
+        moved.set_anchor_pose(next, AnchorStatus::Bound);
+        let shape = clay_shape(moved.clone(), *of);
+        let next_base = Base { key: shape.key(), shape, ..b.clone() };
+        assert_ne!(next_base.key, b.key, "a moved island keys anew");
+        // The layer's part: the new key and pose, every resident chunk as it was, nothing queued.
+        assert!(part.is_transport_of(next_base.key, &moved) && part.transport(next_base.key, &moved));
+        assert_eq!((part.key, part.from_canonical, part.to_canonical, part.is_identity_transport), (next_base.key, moved.from_canonical, moved.to_canonical, false));
+        assert!(part.pending.is_empty() && part.shown_masks().is_empty() && part.mask_dirty, "the canonical masks are held back at the new pose");
+        assert_eq!(resident, before);
+        assert!(!part.transport(next_base.key, &moved), "the same field again is no move");
+        let mut edited = moved.clone();
+        edited.materialize_region([9.; 3], [9.5; 3], &|_| 1.);
+        assert!(!part.is_transport_of([7; 32], &edited), "other bricks are no transport");
+        // The worker's island: the same bricks and meshes, no extraction, one delta with the
+        // part-frame masks and no chunk.
+        assert!(work.transport(next_base.clone()));
+        let delta = work.publish(BTreeSet::new(), BTreeSet::new(), Instant::now());
+        assert_eq!((work.extractions, delta.updated_chunks.len(), delta.base_key, delta.live.sdf.key), (extracted, 0, next_base.key, next_base.key));
+        assert_eq!(delta.active_bounds_mm.map(|(lo, hi)| (lo, hi)), moved.bounds.map(|(lo, hi)| (lo.map(|x| x as f32), hi.map(|x| x as f32))));
+        let masks = delta.part_masks.expect("a moved island sends part-frame masks");
+        // Conservative: each masked part brick's eight corners lie in canonical bricks that
+        // are occupied with all their neighbours.
+        let edge = 8. * f64::from(b.pitch);
+        let interior = |p: [f64; 3]| {
+            let c = apply_rigid(&moved.to_canonical, p).map(|v| (v / edge).floor() as i32);
+            (0..27).all(|i| work.island.bricks.get([c[0] + i % 3 - 1, c[1] + i / 3 % 3 - 1, c[2] + i / 9 - 1]).is_some())
+        };
+        let mut masked = 0;
+        for (chunk, bits) in &masks {
+            for bit in 0..512i32 {
+                if (bits[bit as usize / 16] >> (bit % 16)) & 1 == 0 {
+                    continue;
+                }
+                masked += 1;
+                let brick = [chunk[0] * 8 + bit % 8, chunk[1] * 8 + bit / 8 % 8, chunk[2] * 8 + bit / 64];
+                for corner in 0..8 {
+                    let p: [f64; 3] = std::array::from_fn(|k| f64::from(brick[k] + ((corner >> k) & 1)) * edge);
+                    assert!(interior(p), "part brick {brick:?} is masked with a corner outside the clay's interior");
+                }
+            }
+        }
+        let canonical: u32 = part.masks.values().flatten().map(|bits| bits.count_ones()).sum();
+        assert!(masked > 0 && masked <= canonical as i32, "{masked} part bricks masked of {canonical} canonical");
+        // The moved clay draws through its pose: a canonical vertex lands on the moved face.
+        let frame = mul_affine(ID, part.from_canonical);
+        let inverse = mul_linear_inv(ID, part.to_canonical);
+        let top = apply_rigid(&frame, [0., 0., 10.]);
+        assert!((0..3).all(|k| (top[k] - next.origin[k]).abs() < 1e-12));
+        let back = apply_rigid(&inverse, top);
+        assert!((0..3).all(|k| (back[k] - [0., 0., 10.][k]).abs() < 1e-12));
+        // A dab in the part's frame lands on the moved island, in its canonical bricks.
+        let at = apply_rigid(&moved.from_canonical, [6., -5., 10.]);
+        let dab = ClayDab { op: ClayBrushOp::ClayAdd, a: at, b: at, radius: 1., strength: 1., plane: None, color: None };
+        let (mut touched, mut recolored) = (BTreeSet::new(), BTreeSet::new());
+        work.apply(1, &[dab], true, &mut touched, &mut recolored);
+        let root = underlying(&next_base.shape);
+        let part_field = |p: [f64; 3]| work.island.sample(p, &|q| value(root, q));
+        let above = |p: [f64; 3]| [p[0], p[1], p[2] + 0.5];
+        assert!(!touched.is_empty() && part_field(above(at)) < 0., "the dab raised the moved face where the brush was");
+        assert!(work.island.sample_canonical([6., -5., 10.5], &|p| value(root, apply_rigid(&moved.from_canonical, p))) < 0., "in the canonical frame it is where the face was baked");
+        let after = work.publish(touched, recolored, Instant::now());
+        assert!(!after.updated_chunks.is_empty() && after.part_masks.is_some() && work.extractions > extracted);
+    }
+
+    #[test]
+    fn clay_worker_tier3_atomic_revision_swap_and_epoch_cancel() {
+        use makepad_csg_sdf::clay_regen::{bake_island, regenerate_tiers_1_2, RegenTier};
+        // A bump on the top of a 20 mm high box; the box then grows 0.4 mm taller under it.
+        let mut log = Strokes::default();
+        log.begin(StrokeOp::ClayAdd, 1.5, 1.);
+        log.extend(&[[0., 0., 10.], [1., 0., 10.]]);
+        log.begin(StrokeOp::Smooth, 1.5, 1.);
+        log.extend(&[[0.5, 0., 10.8]]);
+        let low = box_mesh([20., 20., 10.]);
+        let low_field = LocalBaseField::whole(&low);
+        let baked = bake_island(DEFAULT_PITCH_MM, &log, None, &|p| low_field.signed_distance(p));
+        let tall = Arc::new(box_mesh([20., 20., 10.4]));
+        let tier2 = regenerate_tiers_1_2(&baked, None, &tall, None, AnchorStatus::Bound, &log);
+        assert_eq!(tier2.tier, RegenTier::Tier2Transfer);
+        let plan = tier2.tier3_plan.clone().expect("the strokes reach the raised top");
+        let log = Arc::new(log);
+        let of = SdfNode::Box { size: [40., 40., 20.8], radius: 0. };
+        let tier2_base = |epoch: u64| {
+            let shape = Arc::new(SdfShape { root: SdfNode::Clay { island: Arc::new(tier2.island.clone()), of: Box::new(of.clone()) }, min: [-20., -20., -10.4], max: [20., 20., 12.5], materials: vec![] });
+            Base { object: "box".into(), key: shape.key(), shape, to_printer: ID, pitch: DEFAULT_PITCH_MM, albedo: [0.8, 0.6, 0.4], epoch }
+        };
+        let job = |epoch: u64, key: ShapeKey| ClayCmd::RegenTier3 { object: "box".into(), epoch, tier2_key: key, mesh: tall.clone(), strokes: log.clone(), plan: plan.clone() };
+        // What the replay makes of it, computed here.
+        let expected = {
+            let mut work = Working::new(tier2_base(1));
+            work.regen_tier3(&tall, &log, &plan, &|| false).expect("not cancelled");
+            work.island
+        };
+        assert_ne!(expected.content_hash, tier2.island.content_hash, "the replay refines the transfer");
+
+        let (w, run) = ClayWorker::channel();
+        let thread = std::thread::spawn(run);
+        let first = tier2_base(1);
+        w.send_all([ClayCmd::SyncBase(first.clone()), job(1, first.key)]);
+        // One coherent delta: the refined island, its chunks, the next revision.
+        let d = w.output.recv().unwrap();
+        assert_eq!((d.epoch, d.revision, d.base_key), (1, 1, first.key));
+        let SdfNode::Clay { island: live, .. } = d.live.sdf.shape.sculpt_root() else { panic!("no clay") };
+        assert_eq!((live.content_hash, live.colors.signature()), (expected.content_hash, expected.colors.signature()));
+        assert!(!d.updated_chunks.is_empty() && d.part_masks.is_none());
+        for c in &d.updated_chunks {
+            assert!(c.indices.iter().all(|&j| (j as usize) < c.vertices.len() / 12));
+        }
+        // The layer's rule for it: the same base and epoch, a newer revision.
+        let mut part = PartClayChunks { key: first.key, epoch: 1, ..Default::default() };
+        let takes = |p: &PartClayChunks, d: &ClayChunkDelta| p.key == d.base_key && p.epoch == d.epoch && p.revision < d.revision;
+        assert!(takes(&part, &d));
+        part.revision = d.revision;
+        assert!(!takes(&part, &d), "a revision is installed once");
+        // A replay for another field, or for an epoch the worker does not hold, does nothing.
+        w.send_all([job(1, [9; 32]), job(5, first.key)]);
+        // An epoch 2 replay with the epoch 3 base already waiting behind it: superseded, it
+        // is cancelled at its first poll and nothing of it is published.
+        let (second, third) = (tier2_base(2), tier2_base(3));
+        w.send_all([ClayCmd::SyncBase(second.clone()), job(2, second.key), ClayCmd::SyncBase(third.clone())]);
+        let dab = ClayDab { op: ClayBrushOp::ClayAdd, a: [8., 8., 10.4], b: [8., 8., 10.4], radius: 0.8, strength: 1., plane: None, color: None };
+        w.send(ClayCmd::ApplyDabs { object: "box".into(), epoch: 3, draft: 1, dabs: vec![dab], finish: true });
+        let next = w.output.recv().unwrap();
+        assert_eq!((next.epoch, next.revision, next.base_key), (3, 1, third.key), "the first delta after is the new epoch's own");
+        assert!(!takes(&part, &next), "and the layer's part of the old epoch never takes it");
+        let SdfNode::Clay { island: live, .. } = next.live.sdf.shape.sculpt_root() else { panic!("no clay") };
+        // The superseded replay left the epoch 3 island the transfer's own, with the dab on it.
+        let far = makepad_csg_sdf::clay_regen::brick_of_point([0., 0., 10.4], DEFAULT_PITCH_MM);
+        assert_eq!(live.bricks.get(far), tier2.island.bricks.get(far));
+        assert!(w.output.try_recv().is_err(), "nothing else was published");
+        // A replay does not run over a stroke being drawn.
+        w.send(ClayCmd::ApplyDabs { object: "box".into(), epoch: 3, draft: 2, dabs: vec![ClayDab { a: [9., 8., 10.4], b: [9., 8., 10.4], ..dab }], finish: false });
+        let drawing = w.output.recv().unwrap();
+        w.send(job(3, third.key));
+        w.send(ClayCmd::ApplyDabs { object: "box".into(), epoch: 3, draft: 2, dabs: vec![ClayDab { a: [9., 8., 10.4], b: [9.5, 8., 10.4], ..dab }], finish: true });
+        let finished = w.output.recv().unwrap();
+        assert_eq!((drawing.revision, finished.revision), (2, 3));
+        let SdfNode::Clay { island: live, .. } = finished.live.sdf.shape.sculpt_root() else { panic!("no clay") };
+        assert_eq!(live.bricks.get(far), tier2.island.bricks.get(far), "the open stroke kept the replay out");
         drop(w);
         thread.join().unwrap();
     }

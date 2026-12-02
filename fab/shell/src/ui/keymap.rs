@@ -120,6 +120,8 @@ keymap! {
     SculptSmooth => ("S", "Smooth", "Sculpt tool", Global),
     SculptFlatten => ("F", "Flatten", "Sculpt tool", Global),
     SculptSpraypaint => ("P", "Spraypaint", "Sculpt tool", Global),
+    SculptGrab => ("G", "Grab", "Sculpt tool", Global),
+    SculptSurfaceFollow => ("E", "Surface Follow", "Sculpt tool", Global),
     SculptSmaller => ("[", "Smaller brush diameter", "Sculpt tool", Global),
     SculptLarger => ("]", "Larger brush diameter", "Sculpt tool", Global),
     SculptInvert => ("Alt", "Flip raise/lower or add/carve while held", "Sculpt tool", Viewport),

@@ -34,6 +34,13 @@ pub struct Stroke {
     pub color: Option<[f32; 3]>,
     /// The print colour paired with the brush RGB at press time.
     pub color_name: Option<String>,
+    /// The finish its clay takes, `[roughness, metallic]` as bytes, as the press began; `None`:
+    /// the part's own.
+    pub finish: Option<[u8; 2]>,
+    /// A grab's drag plane through the press point, in printer metres (a point of it and its
+    /// normal: the camera's forward, or with Alt the surface's): the pointer drags the brush
+    /// in it, on the part and past its edge.
+    grab_plane: Option<(Vec3f, Vec3f)>,
     /// Printer mm: the sampling's spacing.
     points: Vec<[f64; 3]>,
     /// The same points in the part's model frame: what the views draw and release records.
@@ -137,6 +144,21 @@ pub(crate) fn with_drafts<R>(f: impl FnOnce(&[Stroke], Option<u64>) -> R) -> R {
 /// The live slicer also follows completed worker revisions.
 pub(crate) fn preview_changed() { changed(); }
 
+/// The selected part's clay, when it has any: its object and the pitch (mm) it is baked at.
+pub fn selected_clay(state: &AppState) -> Option<(String, f32)> {
+    let part = &state.plate.parts[state.plate.part_of(state.scene_state.selection.active?)?];
+    match part.sdf.as_ref()?.shape.sculpt_root() {
+        makepad_csg_sdf::SdfNode::Clay { island, .. } => Some((part.object.clone(), island.pitch)),
+        _ => None,
+    }
+}
+
+/// The clay pitch (mm) the sculpt bar shows: the selected part's clay's, or the one picked for
+/// clay still to come.
+pub fn shown_pitch(state: &AppState) -> f32 {
+    selected_clay(state).map_or(state.ui.sculpt_pitch, |(_, pitch)| pitch)
+}
+
 pub(crate) fn hover_model(state: &AppState) -> Option<(usize, [f64; 3], f64)> {
     if !active(state) { return None; }
     let h = session::with(|s| s.sculpt.hover)?;
@@ -203,7 +225,47 @@ fn new_stroke(state: &AppState, i: usize, alt: bool) -> Stroke {
     let radius = state.ui.sculpt_radius / scale_of(&part);
     let op = with_alt(state.ui.sculpt_op, alt);
     let (color, color_name) = swatch(state, op);
-    Stroke { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), part, op, radius, strength: state.ui.sculpt_strength.clamp(0.0, 1.0), plane: None, color, color_name, points: Vec::new(), model: Vec::new() }
+    let finish = state.ui.sculpt_finish.filter(|_| op.takes_finish()).map(|f| f.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+    Stroke { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), part, op, radius, strength: state.ui.sculpt_strength.clamp(0.0, 1.0), plane: None, color, color_name, finish, grab_plane: None, points: Vec::new(), model: Vec::new() }
+}
+
+/// The view's projector for the pane under the pointer.
+fn projector(state: &AppState, input: &ViewportInput) -> ViewProjector {
+    let pane = state.scene_gpu.borrow().hovered_pane.unwrap_or(state.view.active_plate());
+    ViewProjector::new(*state.view.camera(pane), input.rect)
+}
+
+fn pointer_pos(input: &ViewportInput) -> Option<DVec2> {
+    match input.kind {
+        ViewportInputKind::PointerDown { pos, .. } | ViewportInputKind::PointerMove { pos, .. } | ViewportInputKind::PointerUp { pos, .. } => Some(pos),
+        _ => None,
+    }
+}
+
+/// A grab's next point: where the pointer's ray meets the stroke's drag plane, whether or not
+/// it is over the part. Kept once it is 0.15 of the brush from the last.
+fn sample_grab(stroke: &mut Stroke, state: &AppState, input: &ViewportInput) -> bool {
+    let (Some((origin, normal)), Some(pos)) = (stroke.grab_plane, pointer_pos(input)) else { return false };
+    let ray = projector(state, input).ray(pos);
+    let denom = ray.dir.dot(normal);
+    if denom.abs() < 1e-5 {
+        return false;
+    }
+    let t = (origin - ray.origin).dot(normal) / denom;
+    if !(t > 0.0 && t.is_finite()) {
+        return false;
+    }
+    let at = ray.origin + ray.dir * t;
+    let p = [at.x, at.y, at.z].map(|v| f64::from(v) * 1000.0);
+    // The stroke's radius is the model's: the spacing is the brush's on the plate.
+    let step = 0.15 * stroke.radius * scale_of(&stroke.part);
+    if stroke.points.last().is_some_and(|last| (0..3).map(|k| (last[k] - p[k]).powi(2)).sum::<f64>() <= step * step) {
+        return false;
+    }
+    stroke.points.push(p);
+    stroke.model.push(to_model(&stroke.part, p));
+    changed();
+    true
 }
 
 fn sample(stroke: &mut Stroke, state: &AppState, i: usize, hit: RayHit) -> bool {
@@ -239,11 +301,22 @@ fn start(s: &mut session::ToolSession, state: &AppState, i: usize, hit: RayHit) 
     changed();
 }
 
+/// [`start`] from the view's input: a grab also takes its drag plane, through the press point
+/// and facing the camera (with Alt: the surface's own tangent plane).
+fn start_at(s: &mut session::ToolSession, state: &AppState, input: &ViewportInput, i: usize, hit: RayHit) {
+    start(s, state, i, hit);
+    let alt = s.sculpt.alt;
+    if let Some(stroke) = s.sculpt.drawn().filter(|d| d.op == StrokeOp::Grab) {
+        stroke.grab_plane = Some((hit.point, if alt { hit.normal } else { projector(state, input).camera.forward() }));
+    }
+}
+
 /// Releases the stroke being drawn: to the model, and on the list until its edit lands.
 fn commit(cx: &mut Cx) {
     let stroke = session::with(|s| {
         let stroke = s.sculpt.take_drawn()?;
-        if stroke.model.is_empty() {
+        // A grab that never moved drags nothing.
+        if stroke.model.is_empty() || (stroke.op == StrokeOp::Grab && stroke.model.len() < 2) {
             return None;
         }
         s.sculpt.strokes.push(stroke.clone());
@@ -253,7 +326,7 @@ fn commit(cx: &mut Cx) {
     log!("fab sculpt: {:?} of {} points on {}", stroke.op, stroke.model.len(), stroke.part.object);
     cx.action(PartAction::SculptStroke {
         object: stroke.part.object, op: stroke.op, radius: stroke.radius, strength: stroke.strength,
-        points: stroke.model, plane: stroke.plane, rgb: stroke.color, color: stroke.color_name,
+        points: stroke.model, plane: stroke.plane, rgb: stroke.color, color: stroke.color_name, finish: stroke.finish,
     });
 }
 
@@ -296,7 +369,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> Optio
                 s.sculpt.pressed = true;
                 s.sculpt.take_drawn();
                 if let Some((i, h)) = hit {
-                    start(s, state, i, h);
+                    start_at(s, state, input, i, h);
                 }
             });
             if let Some((i, _)) = hit { cx.action(PartAction::Select { index: i, toggle: false }); }
@@ -305,6 +378,13 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> Optio
         ViewportInputKind::PointerMove { .. } if owns_input(state, input) => {
             let hit = hover(input, state);
             let started = session::with(|s| {
+                // A grab follows the pointer in its drag plane, on the part and off it.
+                if let Some(stroke) = s.sculpt.drawn().filter(|d| d.op == StrokeOp::Grab) {
+                    if sample_grab(stroke, state, input) {
+                        s.sculpt.sampled = Some(Instant::now());
+                    }
+                    return None;
+                }
                 let Some((i, h)) = hit else { return None };
                 if let Some(stroke) = s.sculpt.drawn() {
                     if sample(stroke, state, i, h) {
@@ -316,7 +396,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> Optio
                 if !s.sculpt.pressed {
                     return None;
                 }
-                start(s, state, i, h);
+                start_at(s, state, input, i, h);
                 Some(i)
             });
             if let Some(i) = started { cx.action(PartAction::Select { index: i, toggle: false }); }
@@ -326,7 +406,11 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> Optio
             let hit = hover(input, state);
             session::with(|s| {
                 s.sculpt.pressed = false;
-                if let (Some(stroke), Some((i, h))) = (s.sculpt.drawn(), hit) {
+                if let Some(stroke) = s.sculpt.drawn().filter(|d| d.op == StrokeOp::Grab) {
+                    if sample_grab(stroke, state, input) {
+                        s.sculpt.sampled = Some(Instant::now());
+                    }
+                } else if let (Some(stroke), Some((i, h))) = (s.sculpt.drawn(), hit) {
                     if sample(stroke, state, i, h) {
                         s.sculpt.sampled = Some(Instant::now());
                     }
@@ -345,5 +429,91 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> Optio
             Some(response)
         }
         _ => flipped.then(|| InputResponse { redraw: true, ..Default::default() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A grab pressed on a part keeps sampling where the pointer's ray meets its camera-facing
+    /// drag plane once the pointer leaves the part; any other brush samples only on a part.
+    #[test]
+    fn sculpt_grab_tracks_camera_plane_past_part_silhouette() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.ui.gizmo = GizmoMode::Sculpt;
+        state.ui.sculpt_op = StrokeOp::Grab;
+        state.ui.sculpt_radius = 2.0;
+        state.ui.sculpt_finish = Some([0.2, 0.8]);
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        state.plate.parts.push(PlatePart { element: Some(ElementId(0)), object: "vase/vase".into(), model_from_printer: identity, min_mm: [70.0, 155.0, 0.0], max_mm: [90.0, 175.0, 20.0], ..Default::default() });
+        assert!(active(&state));
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) };
+        let pane = state.view.active_plate();
+        let camera = *state.view.camera(pane);
+        let proj = ViewProjector::new(camera, rect);
+        // The press lands on the part where the centre ray meets it, 60% of the way to the target.
+        let centre = dvec2(400.0, 300.0);
+        let ray = proj.ray(centre);
+        let on_part = ray.origin + ray.dir * (0.6 * (camera.target - camera.eye).length());
+        let hit = RayHit { element: ElementId(0), batch: u32::MAX, triangle: 0, t: 0.0, point: on_part, normal: vec3(0.0, 0.0, 1.0), bary: [0.0; 2] };
+        let mods = KeyModifiers::default();
+        let drag = |x: f64| ViewportInputKind::PointerMove { pos: dvec2(400.0 + x, 300.0), delta: dvec2(20.0, 0.0), mods, buttons: 1 };
+        let run = |cx: &mut Cx, state: &mut AppState, op: StrokeOp| {
+            session::with(|s| s.sculpt = SculptDraft::default());
+            state.ui.sculpt_op = op;
+            let actions = cx.capture_actions(|cx| {
+                assert!(handle(cx, &ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: centre, mods, tap_count: 1 }, hit: Some(hit) }, state).is_some());
+                // Past the part's edge: the view's pick finds nothing under the pointer.
+                for step in 1..=6 {
+                    handle(cx, &ViewportInput { rect, kind: drag(20.0 * f64::from(step)), hit: None }, state);
+                }
+            });
+            assert!(actions.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::Select { index: 0, .. }))));
+            let drawn = with_drafts(|strokes, open| (strokes.to_vec(), open));
+            let released = cx.capture_actions(|cx| {
+                handle(cx, &ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: dvec2(540.0, 300.0), mods }, hit: None }, state);
+            });
+            let committed: Vec<PartAction> = released.iter().filter_map(|a| a.downcast_ref::<PartAction>().cloned()).collect();
+            (drawn, committed)
+        };
+        let ((strokes, open), committed) = run(&mut cx, &mut state, StrokeOp::Grab);
+        let [stroke] = &strokes[..] else { panic!("one stroke, not {}", strokes.len()) };
+        assert_eq!((open, stroke.op, stroke.finish), (Some(stroke.id), StrokeOp::Grab, None), "a grab moves the finish there is; it takes none");
+        assert!(stroke.model.len() >= 5, "the drag kept sampling off the part: {} points", stroke.model.len());
+        let forward = camera.forward();
+        let origin = [on_part.x, on_part.y, on_part.z].map(|v| f64::from(v) * 1000.0);
+        for (k, p) in stroke.model.iter().enumerate() {
+            let off = (0..3).map(|j| (p[j] - origin[j]) * f64::from([forward.x, forward.y, forward.z][j])).sum::<f64>();
+            assert!(off.abs() < 1e-2, "point {k} is {off} mm off the drag plane");
+        }
+        // Each point is under the pointer: it projects back to where the pointer was, and the
+        // points go the way the drag went, a fraction of the brush apart.
+        let at = |p: &[f64; 3]| proj.project(vec3(p[0] as f32, p[1] as f32, p[2] as f32) * 0.001).unwrap();
+        let screen: Vec<DVec2> = stroke.model.iter().map(at).collect();
+        assert!((screen[0] - centre).length() < 0.5 && screen.iter().all(|s| (s.y - 300.0).abs() < 0.5), "{screen:?}");
+        assert!(screen.windows(2).all(|w| w[1].x > w[0].x) && screen.last().unwrap().x > 500.0, "{screen:?}");
+        let gap = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|j| (a[j] - b[j]).powi(2)).sum::<f64>().sqrt();
+        assert!(stroke.model.windows(2).all(|w| gap(&w[0], &w[1]) > 0.15 * stroke.radius));
+        // The release samples the plane once more and hands the whole drag to the model.
+        let [PartAction::SculptStroke { object, op: StrokeOp::Grab, points, plane: None, rgb: None, finish: None, .. }] = &committed[..] else { panic!("{committed:?}") };
+        assert_eq!((object.as_str(), &points[..stroke.model.len()]), ("vase/vase", &stroke.model[..]));
+        assert!((at(points.last().unwrap()).x - 540.0).abs() < 0.5);
+        // A raise on the same drag has only its press: off the part it samples nothing, and
+        // it takes the bar's finish.
+        let ((strokes, _), committed) = run(&mut cx, &mut state, StrokeOp::Raise);
+        assert_eq!((strokes[0].model.len(), strokes[0].finish), (1, Some([51, 204])));
+        assert!(matches!(&committed[..], [PartAction::SculptStroke { op: StrokeOp::Raise, points, finish: Some([51, 204]), .. }] if points.len() == 1));
+        // A grab that never moved is no stroke.
+        session::with(|s| s.sculpt = SculptDraft::default());
+        state.ui.sculpt_op = StrokeOp::Grab;
+        let still = cx.capture_actions(|cx| {
+            handle(cx, &ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: centre, mods, tap_count: 1 }, hit: Some(hit) }, &mut state);
+            handle(cx, &ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: centre, mods }, hit: Some(hit) }, &mut state);
+        });
+        assert!(!still.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::SculptStroke { .. }))));
+        session::with(|s| s.sculpt = SculptDraft::default());
     }
 }

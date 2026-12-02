@@ -241,8 +241,12 @@ pub enum Change {
     /// frame (mm); a paint stroke's colour is `rgb` (linear; none: erase). The print colour it
     /// prints as is its placement's paint pair for that colour. With a spray, or a sculpt op
     /// that deposits or tints clay (add, carve, raise, lower, crease), `rgb` is the colour of
-    /// its clay instead: the op stays what it is.
-    Stroke { file: String, op: fab_paint_field::StrokeOp, rgb: Option<[f32; 3]>, radius: f64, strength: f64, points: Vec<[f64; 3]>, plane: Option<([f32; 3], [f32; 3])> },
+    /// its clay instead: the op stays what it is. `finish` (`[roughness, metallic]` bytes) is
+    /// the finish that clay takes (`None`: the part's own), kept on the same ops.
+    Stroke { file: String, op: fab_paint_field::StrokeOp, rgb: Option<[f32; 3]>, radius: f64, strength: f64, points: Vec<[f64; 3]>, plane: Option<([f32; 3], [f32; 3])>, finish: Option<[u8; 2]> },
+    /// The pitch (mm) the clay of a strokes file (made when new) is baked at: the nearest of
+    /// the clay's pitches. Its strokes replay at the new pitch.
+    ClayPitch { file: String, pitch_mm: f32 },
 }
 
 impl Change {
@@ -429,6 +433,7 @@ fn label_of(changes: &[Change]) -> String {
         Change::TestPrint { name, set: Some(_) } => format!("test print {name}"),
         Change::TestPrint { name, set: None } => format!("remove test print {name}"),
         Change::Stroke { file, op, .. } => format!("{}: {}", project::stem(file), if op.is_paint() { "paint stroke" } else { "sculpt stroke" }),
+        Change::ClayPitch { file, pitch_mm } => format!("{}: clay pitch {pitch_mm} mm", project::stem(file)),
     };
     match changes {
         [c] => one(c),
@@ -1459,7 +1464,7 @@ impl FabModel {
                         }
                     }
                 }
-                Change::Stroke { file, op, rgb, radius, strength, points, plane } => {
+                Change::Stroke { file, op, rgb, radius, strength, points, plane, finish } => {
                     project::script_file_name(file).map_err(invalid)?;
                     if !program::is_strokes_file(file) {
                         return Err(invalid(format!("'{file}' is no strokes file (.{})", program::STROKES_EXTENSION)));
@@ -1484,8 +1489,19 @@ impl FabModel {
                         (Some(slot), _) => (fab_paint_field::StrokeOp::Paint { slot }, None),
                         (None, op) => (op, None),
                     };
-                    log.begin_colored(op, *radius, *strength, *plane, anchor_id, clay);
+                    log.begin_styled(op, *radius, *strength, *plane, anchor_id, clay, *finish);
                     log.extend(points);
+                }
+                Change::ClayPitch { file, pitch_mm } => {
+                    project::script_file_name(file).map_err(invalid)?;
+                    if !program::is_strokes_file(file) {
+                        return Err(invalid(format!("'{file}' is no strokes file (.{})", program::STROKES_EXTENSION)));
+                    }
+                    if !pitch_mm.is_finite() || *pitch_mm <= 0.0 {
+                        return Err(invalid("a clay pitch is a length over 0".into()));
+                    }
+                    let files = Arc::make_mut(&mut state.strokes);
+                    Arc::make_mut(files.entry(file.clone()).or_default()).set_clay_pitch(*pitch_mm);
                 }
                 Change::MeasureRemove { index: measure_index } => {
                     if *measure_index >= state.project.measures.len() {
@@ -1714,7 +1730,7 @@ impl FabModel {
                 Change::MeasureAdd { .. } => note("measures".into()),
                 Change::MeasureSet { index, .. } | Change::MeasureRemove { index } => note(format!("measure/{index}")),
                 Change::TestPrint { name, .. } => note(format!("test_print/{name}")),
-                Change::Stroke { file, .. } => {
+                Change::Stroke { file, .. } | Change::ClayPitch { file, .. } => {
                     for i in c.instances.iter().filter(|i| program::strokes_files(i.script.source()).contains(file)) {
                         note(i.name.clone());
                     }

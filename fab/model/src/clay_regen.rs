@@ -382,7 +382,7 @@ mod tests {
     }
 
     fn stroke(op: StrokeOp, rgb: Option<[f32; 3]>, radius: f64, at: P3, plane: Option<([f32; 3], [f32; 3])>) -> Change {
-        Change::Stroke { file: STROKES.into(), op, rgb, radius, strength: 1.0, points: vec![at], plane }
+        Change::Stroke { file: STROKES.into(), op, rgb, radius, strength: 1.0, points: vec![at], plane, finish: None }
     }
 
     fn island(ev: &Evaluated) -> &Arc<ClayIsland> {

@@ -49,7 +49,28 @@ const SCULPT_BRUSHES: &[(&[LiveId], StrokeOp)] = &[
     (ids!(s_smooth), StrokeOp::Smooth),
     (ids!(s_flatten), StrokeOp::Flatten),
     (ids!(s_spraypaint), StrokeOp::Spraypaint { slot: 0 }),
+    (ids!(s_grab), StrokeOp::Grab),
+    (ids!(s_surface_follow), StrokeOp::SurfaceFollow),
 ];
+/// The sculpt bar's clay pitches (mm): `makepad_csg_sdf::clay::CLAY_PITCHES_MM`.
+const SCULPT_PITCHES: &[(&[LiveId], f32)] = &[(ids!(s_pitch_01), 0.10), (ids!(s_pitch_02), 0.20), (ids!(s_pitch_04), 0.40), (ids!(s_pitch_08), 0.80)];
+/// The sculpt bar's finishes, `[roughness, metallic]` (`None`: the part's own).
+const SCULPT_FINISHES: &[(&[LiveId], Option<[f32; 2]>)] = &[
+    (ids!(s_finish_default), None),
+    (ids!(s_finish_matte), Some([0.85, 0.0])),
+    (ids!(s_finish_gloss), Some([0.12, 0.0])),
+    (ids!(s_finish_metallic), Some([0.22, 0.85])),
+];
+
+/// Light the sculpt bar's pitch and finish as picked.
+fn select_sculpt_style(cx: &mut Cx, bar: &WidgetRef, pitch: f32, finish: Option<[f32; 2]>) {
+    for &(id, p) in SCULPT_PITCHES {
+        bar.radio_button(cx, id).set_active(cx, p == pitch, Animate::No);
+    }
+    for &(id, f) in SCULPT_FINISHES {
+        bar.radio_button(cx, id).set_active(cx, f == finish, Animate::No);
+    }
+}
 
 fn select_sculpt_brush(cx: &mut Cx, bar: &WidgetRef, op: StrokeOp) {
     for &(id, brush) in SCULPT_BRUSHES {
@@ -134,6 +155,8 @@ script_mod! {
         label := mod.widgets.FabLabelSmall{ text: "" }
     }
     let Tool = mod.widgets.FabTool{}
+    // A choice of the sculpt bar's pitch and finish rows.
+    let SculptSeg = mod.widgets.FabSegmentTab{ height: 22 padding: Inset{left: 7 right: 7 top: 0 bottom: 0} }
     // A toggle of the view bar, as tall as the render switch's segments.
     // A tile of View options' grid: its icon over its name, lit (the accent, black ink) while on.
     let OptionTile = mod.widgets.FabIconCheck{
@@ -496,12 +519,40 @@ script_mod! {
                         FabTip{ text: #(format!("{}: spray colour onto the facing clay surface", keymap::tooltip(Key::SculptSpraypaint)))
                             s_spraypaint := Tool{ a11y: {label: "Spraypaint"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_spraypaint.svg") } }
                         }
+                        FabTip{ text: #(format!("{}: drag the clay under the brush, its colour and finish with it; the drag goes on past the part's edge. Hold {} at the press to slide it along the surface", keymap::tooltip(Key::SculptGrab), keymap::shortcut(Key::SculptInvert)))
+                            s_grab := Tool{ a11y: {label: "Grab"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_grab.svg") } }
+                        }
+                        FabTip{ text: #(format!("{}: lay one even layer that follows the surface; going over it again in the same stroke adds nothing", keymap::tooltip(Key::SculptSurfaceFollow)))
+                            s_surface_follow := Tool{ a11y: {label: "Surface Follow"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_surface_follow.svg") } }
+                        }
                         VSep{}
                         FabTip{ text: #(format!("Brush diameter in mm ({} in the view, {} and {}): drag up or down, or scroll", keymap::shortcut(Key::SculptSizeScroll), keymap::shortcut(Key::SculptSmaller), keymap::shortcut(Key::SculptLarger)))
                             diameter := mod.widgets.FabBrushDial{ width: 38 sculpt: true }
                         }
                         FabTip{ text: "Sculpt strength (0.1 to 1.0): drag up or down, or scroll"
                             strength := mod.widgets.FabBrushDial{ width: 38 sculpt: true strength: true }
+                        }
+                        VSep{}
+                        FabTip{ text: "Clay pitch in mm: the size of a clay cell. A finer pitch holds finer detail and takes longer; the part's strokes replay at the new pitch"
+                            View{
+                                width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 1
+                                a11y: {role: "radio_group" label: "Clay pitch"}
+                                s_pitch_01 := SculptSeg{ text: "0.1" a11y: {label: "Clay pitch 0.1 mm"} }
+                                s_pitch_02 := SculptSeg{ text: "0.2" a11y: {label: "Clay pitch 0.2 mm"} }
+                                s_pitch_04 := SculptSeg{ text: "0.4" a11y: {label: "Clay pitch 0.4 mm"} }
+                                s_pitch_08 := SculptSeg{ text: "0.8" a11y: {label: "Clay pitch 0.8 mm"} }
+                            }
+                        }
+                        VSep{}
+                        FabTip{ text: "Finish of new clay and spraypaint: the part's own, matte, gloss or metallic"
+                            View{
+                                width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 1
+                                a11y: {role: "radio_group" label: "Clay finish"}
+                                s_finish_default := SculptSeg{ text: "Default" }
+                                s_finish_matte := SculptSeg{ text: "Matte" }
+                                s_finish_gloss := SculptSeg{ text: "Gloss" }
+                                s_finish_metallic := SculptSeg{ text: "Metallic" }
+                            }
                         }
                         sculpt_palette_sep := VSep{}
                         sculpt_palette_tip := FabTip{ text: "Click a swatch to colour new clay or spraypaint"
@@ -1127,6 +1178,8 @@ struct ToolBarsKey {
     /// Edit shape: Lay flat's toggle and the pick kind filter.
     lay_flat: Option<(bool, crate::tools::picks::PickKind)>,
     sculpt: Option<StrokeOp>,
+    /// The sculpt bar's pitch (mm) and finish as shown.
+    sculpt_style: Option<(f32, Option<[f32; 2]>)>,
     force: Option<ForceKind>,
 }
 
@@ -1798,6 +1851,10 @@ pub enum StageAction {
     SculptOp(StrokeOp),
     SculptRadius(f64),
     SculptStrength(f64),
+    /// The clay pitch (mm) picked in the sculpt bar.
+    SculptPitch(f32),
+    /// The finish new clay and spraypaint take, `[roughness, metallic]` (`None`: the part's own).
+    SculptFinish(Option<[f32; 2]>),
     /// What a click of the Force tool adds.
     ForceKind(ForceKind),
     /// The size a new load of this kind takes.
@@ -1891,6 +1948,8 @@ pub fn apply(state: &mut AppState, action: &StageAction) {
         }
         StageAction::SculptRadius(r) => state.ui.sculpt_radius = r.clamp(crate::tools::paint::MIN_RADIUS, crate::tools::paint::MAX_RADIUS),
         StageAction::SculptStrength(s) => state.ui.sculpt_strength = s.clamp(0.1, 1.0),
+        StageAction::SculptPitch(p) => state.ui.sculpt_pitch = makepad_csg_sdf::clay::valid_clay_pitch(*p),
+        StageAction::SculptFinish(f) => state.ui.sculpt_finish = f.map(|f| f.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })),
         StageAction::ForceKind(k) => state.ui.force_kind = *k,
         StageAction::ForceSize(k, v) => {
             if let Some((lo, hi)) = k.sizes() {
@@ -2252,6 +2311,18 @@ impl Widget for FabStage {
             if sb.radio_button(cx, id).clicked(actions) {
                 self.draw_keys.tools = None;
                 cx.action(StageAction::SculptOp(op));
+            }
+        }
+        for &(id, pitch) in SCULPT_PITCHES {
+            if sb.radio_button(cx, id).clicked(actions) {
+                self.draw_keys.tools = None;
+                cx.action(StageAction::SculptPitch(pitch));
+            }
+        }
+        for &(id, finish) in SCULPT_FINISHES {
+            if sb.radio_button(cx, id).clicked(actions) {
+                self.draw_keys.tools = None;
+                cx.action(StageAction::SculptFinish(finish));
             }
         }
         let fb = v.widget(cx, ids!(model_ui.context.force_bar));
@@ -2653,6 +2724,7 @@ impl Widget for FabStage {
                 fit: state.tool == Tool::MeasureFit,
                 lay_flat: (gizmo == Some(GizmoMode::Shape)).then_some((state.ui.lay_flat, state.picks.filter)),
                 sculpt: sculpt_on.then(|| crate::tools::sculpt::operation(state)),
+                sculpt_style: sculpt_on.then(|| (crate::tools::sculpt::shown_pitch(state), state.ui.sculpt_finish)),
                 force: (gizmo == Some(GizmoMode::Force) && mode == RenderMode::Force).then_some(state.ui.force_kind),
             };
             if self.draw_keys.tools != Some(tools) {
@@ -2707,6 +2779,9 @@ impl Widget for FabStage {
                 sb.set_visible(cx, sculpt_on);
                 if let Some(op) = tools.sculpt {
                     select_sculpt_brush(cx, &sb, op);
+                }
+                if let Some((pitch, finish)) = tools.sculpt_style {
+                    select_sculpt_style(cx, &sb, pitch, finish);
                 }
                 let fb = v.widget(cx, ids!(model_ui.context.force_bar));
                 fb.set_visible(cx, tools.force.is_some());
@@ -2924,6 +2999,67 @@ mod tests {
             assert!(button.borrow().is_some(), "missing brush button {id:?}");
             assert_eq!(button.active(&cx), id == ids!(s_spraypaint), "selection of {id:?}");
         }
+    }
+
+    #[test]
+    fn sculpt_bar_selects_grab_surface_follow_and_pitch() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let stage = cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+                makepad_widgets_fab::fab_mod, makepad_widgets_pickers::pickers_mod,
+                makepad_widgets_data::dock_mod, makepad_widgets_data::data_mod,
+                makepad_widgets_extras::glass_mod, makepad_widgets_extras::color_mod,
+                makepad_widgets_extras::charts_mod, makepad_widgets_rich_text::rich_text_mod,
+            ]);
+            crate::script_mod(vm);
+            FabStage::script_new_with_default(vm)
+        });
+        let bar = stage.view.widget(&cx, ids!(model_ui.context.sculpt_bar));
+        let mut state = AppState::default();
+        let lit = |cx: &Cx, ids: &[&[LiveId]]| -> Vec<bool> {
+            ids.iter().map(|id| {
+                let button = bar.radio_button(cx, id);
+                assert!(button.borrow().is_some(), "missing sculpt bar button {id:?}");
+                button.active(cx)
+            }).collect()
+        };
+        let brushes: Vec<&[LiveId]> = SCULPT_BRUSHES.iter().map(|b| b.0).collect();
+        let pitches: Vec<&[LiveId]> = SCULPT_PITCHES.iter().map(|p| p.0).collect();
+        let finishes: Vec<&[LiveId]> = SCULPT_FINISHES.iter().map(|f| f.0).collect();
+        // The two brushes: the action sets the brush, and the bar lights that button alone.
+        for (op, id) in [(StrokeOp::Grab, ids!(s_grab)), (StrokeOp::SurfaceFollow, ids!(s_surface_follow))] {
+            apply(&mut state, &StageAction::SculptOp(op));
+            assert_eq!((state.ui.sculpt_op, crate::tools::sculpt::operation(&state)), (op, op));
+            select_sculpt_brush(&mut cx, &bar, crate::tools::sculpt::operation(&state));
+            assert_eq!(lit(&cx, &brushes), brushes.iter().map(|b| *b == id).collect::<Vec<_>>(), "{op:?}");
+        }
+        // The pitch and the finish: the bar opens on the defaults.
+        assert_eq!((state.ui.sculpt_pitch, state.ui.sculpt_finish, crate::tools::sculpt::shown_pitch(&state)), (0.20, None, 0.20));
+        select_sculpt_style(&mut cx, &bar, crate::tools::sculpt::shown_pitch(&state), state.ui.sculpt_finish);
+        assert_eq!((lit(&cx, &pitches), lit(&cx, &finishes)), (vec![false, true, false, false], vec![true, false, false, false]));
+        apply(&mut state, &StageAction::SculptPitch(0.10));
+        apply(&mut state, &StageAction::SculptFinish(Some([0.22, 0.85])));
+        assert_eq!((state.ui.sculpt_pitch, state.ui.sculpt_finish), (0.10, Some([0.22, 0.85])));
+        select_sculpt_style(&mut cx, &bar, crate::tools::sculpt::shown_pitch(&state), state.ui.sculpt_finish);
+        assert_eq!((lit(&cx, &pitches), lit(&cx, &finishes)), (vec![true, false, false, false], vec![false, false, false, true]));
+        // A pitch that is none of the four takes the nearest; a finish stays within 0..1.
+        apply(&mut state, &StageAction::SculptPitch(0.7));
+        apply(&mut state, &StageAction::SculptFinish(Some([1.5, f32::NAN])));
+        assert_eq!((state.ui.sculpt_pitch, state.ui.sculpt_finish), (0.80, Some([1.0, 0.0])));
+        // A selected part with clay shows the pitch its clay is baked at, whatever was picked.
+        let mut island = makepad_csg_sdf::clay::ClayIsland::new(0.40);
+        island.materialize_region([0.0; 3], [1.0; 3], &|p| p[2]);
+        let of = Box::new(makepad_csg_sdf::SdfNode::Box { size: [4.0; 3], radius: 0.0 });
+        let shape = makepad_csg_sdf::SdfShape { root: makepad_csg_sdf::SdfNode::Clay { island: std::sync::Arc::new(island), of }, min: [-2.0; 3], max: [2.0; 3], materials: vec![] };
+        let sdf = PartSdf { key: shape.key(), shape: std::sync::Arc::new(shape), to_printer: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] };
+        state.plate.parts.push(PlatePart { element: Some(ElementId(0)), object: "vase/vase".into(), sdf: Some(sdf), ..Default::default() });
+        assert_eq!(crate::tools::sculpt::selected_clay(&state), None, "nothing is selected");
+        state.scene_state.select_only(ElementId(0));
+        assert_eq!(crate::tools::sculpt::selected_clay(&state), Some(("vase/vase".into(), 0.40)));
+        assert_eq!((crate::tools::sculpt::shown_pitch(&state), state.ui.sculpt_pitch), (0.40, 0.80));
+        select_sculpt_style(&mut cx, &bar, crate::tools::sculpt::shown_pitch(&state), state.ui.sculpt_finish);
+        assert_eq!(lit(&cx, &pitches), vec![false, false, true, false]);
     }
 
     #[test]

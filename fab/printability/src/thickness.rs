@@ -101,11 +101,11 @@ pub(crate) fn welded_mesh(positions: impl Iterator<Item = [f64; 3]>, ids: &[usiz
 /// The local wall thickness of `mesh` (closed, outward, its vertices welded) per triangle, `bvh`
 /// built of it. Its patches say `part_index`.
 pub fn analyze_part_thickness(part_index: usize, mesh: &TriMesh, bvh: &Bvh, cfg: ThicknessConfig) -> ThicknessMap {
-    analyze_stoppable(part_index, mesh, bvh, cfg, &|| false).expect("nothing stops it")
+    analyze_stoppable(part_index, mesh, bvh, cfg, true, &|| false).expect("nothing stops it")
 }
 
 /// [`analyze_part_thickness`], None once `stop` is true (asked as the plate's checks ask it).
-pub(crate) fn analyze_stoppable(part_index: usize, mesh: &TriMesh, bvh: &Bvh, cfg: ThicknessConfig, stop: &dyn Fn() -> bool) -> Option<ThicknessMap> {
+pub(crate) fn analyze_stoppable(part_index: usize, mesh: &TriMesh, bvh: &Bvh, cfg: ThicknessConfig, build_patches: bool, stop: &dyn Fn() -> bool) -> Option<ThicknessMap> {
     let n = mesh.triangles.len();
     // per facet: its centre, unit outward normal and area
     let faces: Vec<(Vec3d, Vec3d, f64)> = (0..n).map(|f| {
@@ -143,7 +143,7 @@ pub(crate) fn analyze_stoppable(part_index: usize, mesh: &TriMesh, bvh: &Bvh, cf
             return None;
         }
         let (centre, _, area) = faces[f];
-        if area < MIN_AREA {
+        if !(area >= MIN_AREA) {
             continue;
         }
         let mut measure = |p: Vec3d| {
@@ -165,10 +165,14 @@ pub(crate) fn analyze_stoppable(part_index: usize, mesh: &TriMesh, bvh: &Bvh, cf
         }
     }
     let degrees: Vec<u8> = mm.iter().map(|&t| cfg.degree(t)).collect();
-    let patches = patches(part_index, mesh, &faces, &mm, &degrees, cfg, stop)?;
+    let (patches, mm) = if build_patches {
+        (patches(part_index, mesh, &faces, &mm, &degrees, cfg, stop)?, mm.into_iter().map(|t| t as f32).collect())
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Some(ThicknessMap {
         degrees,
-        mm: mm.iter().map(|&t| t as f32).collect(),
+        mm,
         min_mm: least.map(|l| l.0),
         min_at: least.map(|(_, p)| [p.x, p.y, p.z]),
         patches,
@@ -244,7 +248,7 @@ pub fn render_thickness(rm: &fab_plate::RenderMesh, cfg: ThicknessConfig) -> Vec
     if mesh.triangles.is_empty() {
         return Vec::new();
     }
-    analyze_part_thickness(0, &mesh, &Bvh::build(&mesh), cfg).degrees
+    analyze_stoppable(0, &mesh, &Bvh::build(&mesh), cfg, false, &|| false).expect("nothing stops it").degrees
 }
 
 #[cfg(test)]
@@ -416,7 +420,9 @@ mod tests {
         bow_tie.triangles.extend(other.triangles.iter().map(|t| t.map(|v| v + 8)));
         bow_tie.positions.extend(other.positions);
         let sound = box_mesh([180.0, 100.0, 0.0], [10.0, 10.0, 10.0]);
-        let plate = Plate { excluded: Vec::new(), settings: Vec::new(), parts: vec![part("inside_out", inside_out), part("bow_tie", bow_tie), part("sound", sound)] };
+        let bounds = fab_plate::Bounds { min: [200., 100., 0.], max: [210., 110., 10.] };
+        let field = Part { field_bounds: Some(bounds), ..part("field", PartMesh::default()) };
+        let plate = Plate { excluded: Vec::new(), settings: Vec::new(), parts: vec![part("inside_out", inside_out), part("bow_tie", bow_tie), part("sound", sound), field] };
         let report = analyse_plate(&Machine::dual_nozzle_350(), &plate, &Materials::default());
         let errors = |object: &str| -> Vec<&'static str> {
             report.issues.iter().filter(|i| i.object.as_deref() == Some(object) && i.severity == Severity::Error && i.fix == Some("make_printable")).map(|i| i.kind).collect()
@@ -430,6 +436,7 @@ mod tests {
         assert!(!pinched.is_watertight && pinched.non_manifold_vertices == 1 && pinched.open_edges == 0, "{pinched:?}");
         assert!(sound.is_watertight && sound.is_outward && sound.euler == 2 && sound.genus == Some(0), "{sound:?}");
         assert!((sound.volume_mm3 - 1000.0).abs() < 1e-6 && (sound.surface_area_mm2 - 600.0).abs() < 1e-6 && sound.bounds.max == [190.0, 110.0, 10.0], "{sound:?}");
-        assert_eq!((report.thickness.len(), report.thickness[2].len(), sound.min_wall_mm), (3, 12, None), "a 10 mm cube has no thin wall");
+        assert_eq!(stats("field").bounds, bounds, "a field-only part retains its bounds");
+        assert_eq!((report.thickness.len(), report.thickness[2].len(), sound.min_wall_mm), (4, 12, None), "a 10 mm cube has no thin wall");
     }
 }

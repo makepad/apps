@@ -1578,11 +1578,16 @@ impl Evaluated {
         }
     }
 
+    /// Whether this part's display mesh was made for the view.
+    pub fn is_viewed(&self, part: usize) -> bool {
+        self.viewed.get(part) == Some(&true)
+    }
+
     /// Plate part `i`'s overhang degree per triangle of its display mesh: its plate mesh's
     /// (the printability report's), or those of the mesh the view made (at `limit`, the report's
     /// overhang angle).
     pub fn shown_overhang(&self, i: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
-        if self.viewed.get(i) == Some(&true) {
+        if self.is_viewed(i) {
             return self.render.get(i).map(|rm| std::borrow::Cow::Owned(fab_printability::render_overhang(rm, self.printability.overhang_limit)));
         }
         self.printability.overhang.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
@@ -1592,7 +1597,7 @@ impl Evaluated {
     /// (the printability report's), or those of the mesh the view made, measured at the report's
     /// limits (a ray cast per facet: for a worker).
     pub fn shown_thickness(&self, i: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
-        if self.viewed.get(i) == Some(&true) {
+        if self.is_viewed(i) {
             return self.render.get(i).map(|rm| std::borrow::Cow::Owned(fab_printability::render_thickness(rm, self.printability.thickness_config)));
         }
         self.printability.thickness.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
@@ -2906,28 +2911,16 @@ impl Evaluator {
                         tier3 = job;
                         Some((node, shape))
                     }
-                    (Some((node, shape)), Some(strokes), None) if !strokes.has_shape() => Some((node, crate::clay_regen::spray_field(shape, strokes, strokes.clay_pitch()))),
-                    // A log with shape: its clay as a pitch switch replayed it in bulk
-                    // (`Evaluator::seed_clay_pitch`), else baked here.
-                    (Some((node, shape)), Some(strokes), None) => {
-                        let seeded = self.clay_regen.take_pitch_seed(&part_id(&inst.name, &p.solids[placed.solid].id), strokes).filter(|island| island.anchor == makepad_csg_sdf::clay::ClayAnchor::PartLocal);
-                        Some((node, match seeded {
-                            Some(island) => shape.with_clay(island),
-                            None => shape.sculpted(strokes.clone()),
-                        }))
+                    (Some((node, base)), Some(strokes), None) => {
+                        let part = part_id(&inst.name, &p.solids[placed.solid].id);
+                        Some((node, self.clay_regen.local_clay(&part, base, strokes, true)))
                     }
-                    (None, Some(strokes), None) => mesh.as_deref().filter(|m| !m.triangles.is_empty()).and_then(|m| {
+                    (None, Some(strokes), None) => mesh.as_ref().and_then(|m| {
                         let (min, max) = mesh_bounds(m)?;
-                        let root = makepad_csg_graph::SdfNode::Mesh(Arc::new(crate::mech::mesh_field(m)));
+                        let part = part_id(&inst.name, &p.solids[placed.solid].id);
+                        let root = makepad_csg_graph::SdfNode::Mesh(self.clay_regen.base_field(&part, m));
                         let base = makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() };
-                        if !strokes.has_shape() {
-                            return Some((node, crate::clay_regen::spray_field(base, strokes, strokes.clay_pitch())));
-                        }
-                        let seeded = self.clay_regen.take_pitch_seed(&part_id(&inst.name, &p.solids[placed.solid].id), strokes).filter(|island| island.anchor == makepad_csg_sdf::clay::ClayAnchor::PartLocal);
-                        Some((node, match seeded {
-                            Some(island) => base.with_clay(island),
-                            None => base.clay_sculpted(strokes.clone(), strokes.clay_pitch()),
-                        }))
+                        Some((node, self.clay_regen.local_clay(&part, base, strokes, false)))
                     }),
                     (field, None, None) => field,
                 }.map(|(node, shape)| {

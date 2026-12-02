@@ -627,17 +627,21 @@ script_mod! {
             if (gx >> 3u) == c.x && (gy >> 3u) == c.y && (gz >> 3u) == c.z { return own }
             return self.find(gx >> 3u, gy >> 3u, gz >> 3u)
         }
-        clamp_band: fn(d: f32) -> f32 {
-            let band = 4.0 * self.params_f.x
-            return min(max(d, 0.0 - band), band)
+        // Signed lattice units, including a halo brick that has yet to be materialized.
+        lattice_q: fn(bi: u32, li: u32) -> f32 {
+            if bi == 4294967295u { return 32000.0 }
+            let k = bi * 512u + li
+            if self.brick_meta[bi].x == 0u { return f32(self.quant(self.base_raw_sdf[k], self.params_f.x)) - 32768.0 }
+            return f32(self.sdf_state[k]) - 32768.0
         }
         lattice: fn(bi: u32, li: u32) -> f32 {
-            if bi == 4294967295u { return 4.0 * self.params_f.x }
-            if self.brick_meta[bi].x == 0u { return self.clamp_band(self.base_raw_sdf[bi * 512u + li]) }
-            return (f32(self.sdf_state[bi * 512u + li]) - 32768.0) * (self.params_f.x / 8000.0)
+            return self.lattice_q(bi, li) * (self.params_f.x / 8000.0)
+        }
+        lattice_g_q: fn(gx: u32, gy: u32, gz: u32, own: u32) -> f32 {
+            return self.lattice_q(self.brick_ref(gx, gy, gz, own), (gx & 7u) + ((gy & 7u) << 3u) + ((gz & 7u) << 6u))
         }
         lattice_g: fn(gx: u32, gy: u32, gz: u32, own: u32) -> f32 {
-            return self.lattice(self.brick_ref(gx, gy, gz, own), (gx & 7u) + ((gy & 7u) << 3u) + ((gz & 7u) << 6u))
+            return self.lattice_g_q(gx, gy, gz, own) * (self.params_f.x / 8000.0)
         }
         // The field at p, trilinear over the lattice.
         sample: fn(p: vec3, own: u32) -> f32 {
@@ -688,7 +692,6 @@ script_mod! {
         axis_pair: fn(bi: u32, i: u32, gx: u32, gy: u32, gz: u32, axis: u32) -> vec2 {
             let step = 1u << (3u * axis)
             let local = (i >> (3u * axis)) & 7u
-            let h = self.params_f.x
             var dx = 0u
             var dy = 0u
             var dz = 0u
@@ -696,9 +699,9 @@ script_mod! {
             var a = 0.0
             var z = 0.0
             if local > 0u { a = (f32(self.sdf_state[bi * 512u + i - step]) - 32768.0) / 8000.0 }
-            else { a = self.lattice_g(gx - dx, gy - dy, gz - dz, bi) / h }
+            else { a = self.lattice_g_q(gx - dx, gy - dy, gz - dz, bi) / 8000.0 }
             if local < 7u { z = (f32(self.sdf_state[bi * 512u + i + step]) - 32768.0) / 8000.0 }
-            else { z = self.lattice_g(gx + dx, gy + dy, gz + dz, bi) / h }
+            else { z = self.lattice_g_q(gx + dx, gy + dy, gz + dz, bi) / 8000.0 }
             return vec2(a, z)
         }
     }
@@ -958,8 +961,9 @@ script_mod! {
                         next = d + (((ftarget - d) * s01) * 0.5) * w
                     } else if op == 9u {
                         let lift = ((s01 * rad) * 0.35) * w
-                        var d0 = self.clamp_band(self.base_raw_sdf[k])
-                        if self.start_meta[bi].x != 0u { d0 = (f32(self.start_sdf[k]) - 32768.0) * (h / 8000.0) }
+                        var q = self.start_sdf[k]
+                        if self.start_meta[bi].x == 0u { q = self.quant(self.base_raw_sdf[k], h) }
+                        var d0 = (f32(q) - 32768.0) * (h / 8000.0)
                         // a voxel at the band's end only knows it is far: the base's own distance
                         if lift >= band - h && d0 >= band - self.params_f.z { d0 = max(d0, self.base_raw_sdf[k]) }
                         let starget = d0 - lift
@@ -1723,6 +1727,7 @@ impl ClayGpuRunner {
     /// materialized and its dabs run over them in one item (`object`'s earlier item ends
     /// unanswered). Its answer comes from [`ClayGpuRunner::take_replays`] after a pump.
     pub fn enqueue_replay(&mut self, cx: &mut Cx, base: &SdfNode, req: ClayReplayRequest) -> Result<(), String> {
+        self.cancel_object(cx, &req.object);
         if !Self::is_supported(cx, base) { return Err("clay base has no GPU route on this device".into()); }
         self.prepare(cx, base, req.base_key)?;
         if self.replay_kernels.is_none() { self.replay_kernels = Some(ClayReplayKernels::new(cx)?); }
@@ -1736,7 +1741,6 @@ impl ClayGpuRunner {
         self.seq += 1;
         let item = WorkItem { owner: self.owner, label: format!("clay replay {}", req.object), class: req.class, order: u64::MAX - self.seq, pool, steps };
         let id = Jobs::start(cx, item).map_err(|r| format!("clay replay refused: {} ({} bytes wanted, {} available)", r.reason, r.wanted, r.available))?;
-        self.cancel_object(cx, &req.object);
         self.by_object.insert(req.object.clone(), id);
         let replay = Some((req.plan.styled, req.plan.dabs(), out.passes));
         self.running.insert(id, InFlightMaterialize { object: req.object, base_key: req.base_key, epoch: req.epoch, pitch: req.plan.pitch, coords: req.plan.coords, replay });
@@ -2426,17 +2430,20 @@ impl<'a> Sim<'a> {
         let b = [g[0] >> 3, g[1] >> 3, g[2] >> 3];
         if b == self.bcoords[own as usize] { own } else { self.find(b) }
     }
-    fn clamp_band(&self, d: f32) -> f32 { d.max(0.0 - self.band()).min(self.band()) }
-    /// The field at a lattice point (mm): a made brick's word, else the base in the band; far
-    /// outside past every brick the replay holds.
-    fn lattice(&self, bi: u32, li: u32) -> f32 {
-        if bi == NONE { return self.band(); }
+    fn lattice_q(&self, bi: u32, li: u32) -> f32 {
+        if bi == NONE { return f32::from(QUANT_MAX); }
         let k = bi as usize * BRICK_VOXELS + li as usize;
-        if self.meta[bi as usize][0] == KIND_UNBORN { return self.clamp_band(self.base[k]); }
-        fq(self.sdf[k]) * (self.h / 8000.0)
+        if self.meta[bi as usize][0] == KIND_UNBORN { return fq(quant(self.base[k], self.h)); }
+        fq(self.sdf[k])
+    }
+    fn lattice(&self, bi: u32, li: u32) -> f32 {
+        self.lattice_q(bi, li) * (self.h / 8000.0)
+    }
+    fn lattice_g_q(&self, g: [u32; 3], own: u32) -> f32 {
+        self.lattice_q(self.brick_ref(g, own), (g[0] & 7) + ((g[1] & 7) << 3) + ((g[2] & 7) << 6))
     }
     fn lattice_g(&self, g: [u32; 3], own: u32) -> f32 {
-        self.lattice(self.brick_ref(g, own), (g[0] & 7) + ((g[1] & 7) << 3) + ((g[2] & 7) << 6))
+        self.lattice_g_q(g, own) * (self.h / 8000.0)
     }
     fn cell(&self, p: [f32; 3]) -> ([u32; 3], [f32; 3]) {
         let g = [p[0] / self.h, p[1] / self.h, p[2] / self.h];
@@ -2665,8 +2672,8 @@ impl<'a> Sim<'a> {
                     next = d + (((ftarget - d) * s01) * 0.5) * w;
                 } else if op == OP_FOLLOW {
                     let lift = ((s01 * rad) * 0.35) * w;
-                    let mut d0 = self.clamp_band(self.base[k]);
-                    if self.start_meta[bi as usize][0] != KIND_UNBORN { d0 = fq(self.start_sdf[k]) * (h / 8000.0); }
+                    let q = if self.start_meta[bi as usize][0] == KIND_UNBORN { quant(self.base[k], h) } else { self.start_sdf[k] };
+                    let mut d0 = fq(q) * (h / 8000.0);
                     // a voxel at the band's end only knows it is far: the base's own distance
                     if lift >= band - h && d0 >= band - EPS_FOLLOW { d0 = d0.max(self.base[k]); }
                     let starget = d0 - lift;
@@ -2778,8 +2785,8 @@ impl<'a> Sim<'a> {
         let d: [u32; 3] = std::array::from_fn(|k| (k as u32 == axis) as u32);
         let at = bi as usize * BRICK_VOXELS;
         [
-            if local > 0 { fq(self.sdf[at + (i - step) as usize]) / 8000.0 } else { self.lattice_g([g[0] - d[0], g[1] - d[1], g[2] - d[2]], bi) / self.h },
-            if local < 7 { fq(self.sdf[at + (i + step) as usize]) / 8000.0 } else { self.lattice_g([g[0] + d[0], g[1] + d[1], g[2] + d[2]], bi) / self.h },
+            if local > 0 { fq(self.sdf[at + (i - step) as usize]) / 8000.0 } else { self.lattice_g_q([g[0] - d[0], g[1] - d[1], g[2] - d[2]], bi) / 8000.0 },
+            if local < 7 { fq(self.sdf[at + (i + step) as usize]) / 8000.0 } else { self.lattice_g_q([g[0] + d[0], g[1] + d[1], g[2] + d[2]], bi) / 8000.0 },
         ]
     }
     /// `ClayRedistanceInit`: the data bricks of `list` beside a brick the gesture dirtied are

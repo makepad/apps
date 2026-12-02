@@ -52,15 +52,27 @@ fn turned() -> Frame {
     [[c, -s, 0., 0.4], [s, c, 0., -0.3], [0., 0., 1., 0.2]]
 }
 
-/// A B-Rep box as a mesh, 8 mm a side: `op::MESH`, which resumes.
-fn mesh_box() -> SdfNode {
-    let positions = (0..8).map(|i| [if i & 1 == 0 { -4.0 } else { 4.0 }, if i & 2 == 0 { -4.0 } else { 4.0 }, if i & 4 == 0 { -4.0 } else { 4.0 }]).collect();
+/// A centred mesh box: `op::MESH`, which resumes.
+fn mesh_box(half: [f32; 3]) -> SdfNode {
+    let positions = (0..8).map(|i| std::array::from_fn(|axis| if i & (1 << axis) == 0 { -half[axis] } else { half[axis] })).collect();
     let triangles = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]].iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
     SdfNode::Mesh(Arc::new(MeshField::new(MeshData { positions, triangles })))
 }
 
 fn f32_rows(frame: Frame) -> [[f32; 4]; 3] {
     frame.map(|r| r.map(|v| v as f32))
+}
+
+fn upload_base(pool: &mut Pool, base: &ClayPreparedBase) -> (BufRef, Vec<(LiveId, BufRef)>) {
+    let upload = |pool: &mut Pool, name: &'static str, words: Vec<u32>| -> BufRef {
+        let b = pool.buffer(name, words.len() as u64 * 4);
+        pool.upload(b, 0, gpu_rig::bytes(&words));
+        b
+    };
+    let program = upload(pool, "program", base.program.texels.iter().flatten().map(|f| f.to_bits()).collect());
+    let meshes: Vec<(LiveId, BufRef)> = base.slots.iter().enumerate().filter_map(|(i, s)| s.mesh_asset().map(|a| (i, a)))
+        .map(|(i, a)| (mesh::binding(i), upload(pool, "mesh", a.words.iter().flatten().copied().collect()))).collect();
+    (program, meshes)
 }
 
 struct Case {
@@ -83,14 +95,7 @@ impl Case {
     /// `coords` materialized on the GPU: the packed readback and the item's numbers.
     fn run(&self, cx: &mut Cx, coords: &[[i32; 3]]) -> (Vec<u8>, ItemStats, f64) {
         let mut pool = Pool::new(0);
-        let upload = |pool: &mut Pool, name: &'static str, words: Vec<u32>| -> BufRef {
-            let b = pool.buffer(name, words.len() as u64 * 4);
-            pool.upload(b, 0, gpu_rig::bytes(&words));
-            b
-        };
-        let program = upload(&mut pool, "program", self.base.program.texels.iter().flatten().map(|f| f.to_bits()).collect());
-        let meshes: Vec<(LiveId, BufRef)> = self.base.slots.iter().enumerate().filter_map(|(i, s)| s.mesh_asset().map(|a| (i, a)))
-            .map(|(i, a)| (mesh::binding(i), upload(&mut pool, "mesh", a.words.iter().flatten().copied().collect()))).collect();
+        let (program, meshes) = upload_base(&mut pool, &self.base);
         let (mut steps, out) = materialize_steps(&self.kernels, &mut pool, program, &slot_costs(&self.base.slots), &meshes, coords, PITCH, f32_rows(self.frame))
             .unwrap_or_else(|e| panic!("clay steps: {e}"));
         assert_eq!((out.brick_count as usize, out.readback_bytes as usize), (coords.len(), coords.len() * clay_gpu::PACKED_BRICK_WORDS * 4));
@@ -135,7 +140,7 @@ fn kind(entry: &ClayBrickEntry) -> &'static str {
 fn clay_gpu_materialize_analytic_and_mesh_matches_cpu_twin_bit_for_bit() {
     gpu_rig::with_gpu(|cx| {
         register(cx);
-        for (name, node, frame, bounded) in [("analytic CSG + gyroid", analytic(), turned(), true), ("mesh box", mesh_box(), IDENTITY_RIGID, false)] {
+        for (name, node, frame, bounded) in [("analytic CSG + gyroid", analytic(), turned(), true), ("mesh box", mesh_box([4.; 3]), IDENTITY_RIGID, false)] {
             let case = Case::new(cx, node, frame);
             assert_eq!(case.kernels.bounded, bounded, "{name}: plain passes or a resume");
             let (bytes, stats, wall_ms) = case.run(cx, &case.coords);
@@ -172,7 +177,7 @@ fn clay_gpu_materialize_invariant_to_job_splits_and_within_budget() {
     gpu_rig::with_gpu(|cx| {
         register(cx);
         let analytic = Case::new(cx, analytic(), turned());
-        let meshed = Case::new(cx, mesh_box(), IDENTITY_RIGID);
+        let meshed = Case::new(cx, mesh_box([4.; 3]), IDENTITY_RIGID);
         // a mesh's rounds of 256 slots are many: a quarter of its bricks, through all three kinds
         let some: Vec<[i32; 3]> = meshed.coords.iter().copied().step_by(4).collect();
         for (name, case, coords, sizes) in [("analytic CSG + gyroid", &analytic, &analytic.coords, [256, 48]), ("mesh box", &meshed, &some, [256, 192])] {
@@ -259,6 +264,13 @@ fn clay_gpu_runner_completes_supersedes_and_recovers_on_reset() {
         runner.enqueue_materialize(cx, &node, request("part", 4, first)).unwrap();
         runner.cancel_object(cx, "part");
         assert!(!runner.has_work() && drive(cx, &mut runner).is_empty(), "a cancelled request is never answered");
+
+        // A replay refused before submission still supersedes this object's running item.
+        runner.enqueue_materialize(cx, &node, request("part", 5, first)).unwrap();
+        let empty = ClayReplayPlan::from_strokes(PITCH, &Strokes::new(), &f64_base(&node));
+        let replay = ClayReplayRequest { object: "part".into(), base_key: [7; 32], epoch: 6, from_canonical: rows, plan: empty, class: JobClass::Interactive };
+        assert!(runner.enqueue_replay(cx, &node, replay).is_err());
+        assert!(!runner.has_work() && drive(cx, &mut runner).is_empty(), "a refused replay left the older item running");
 
         // the device goes with a request in flight: it answers DeviceLost, and after the reset
         // the next request uploads the base again and completes
@@ -410,6 +422,50 @@ fn clay_gpu_replay_all_brushes_including_grab_and_surface_follow_matches_twin_bi
         assert!(stats.max_job_ms <= gpu_jobs::DISPATCH_LIMIT_MS, "a job of {} ms ({})", stats.max_job_ms, stats.max_job);
         println!("CLAY GPU replay, all brushes: {} dabs ({} records) over {} bricks ({made} made, {painted} painted), 0 LSB vs the twin, {off} of {} voxels apart from f64 by at most {worst}; passes {twin_passes:?}; gpu {:.3} ms in {} jobs / {} submissions, max job {:.3} ms ({}), wall {wall_ms:.1} ms",
             plan.batches.len(), plan.dabs(), plan.coords.len(), made * 512, stats.gpu_ms, stats.jobs, stats.submissions, stats.max_job_ms, stats.max_job);
+    });
+}
+
+#[test]
+fn exact_lattice_mesh_box_replay_matches_twin_and_f64_at_every_pitch() {
+    gpu_rig::with_gpu(|cx| {
+        register(cx);
+        let node = mesh_box([20., 15., 10.]);
+        let base = ClayPreparedBase::compile(&node).unwrap();
+        let kernels = ClayGpuKernels::new(cx, &base).unwrap();
+        let replay = ClayReplayKernels::new(cx).unwrap();
+        let rows = f32_rows(IDENTITY_RIGID);
+        for pitch in [0.4f32, 0.2, 0.1] {
+            let h = f64::from(pitch);
+            let mut log = Strokes::new();
+            log.begin(StrokeOp::Raise, 1.5 * h, 0.75);
+            log.extend(&[[20., 0., -10. + 15. * h]]);
+            let plan = ClayReplayPlan::from_strokes(pitch, &log, &f64_base(&node));
+            if pitch == 0.4 {
+                // At the +x/-z edge, voxel (49, 0, -24) reads the face through an unborn halo.
+                let born = |brick| plan.coords.iter().position(|&b| b == brick).map(|i| plan.born_dab[i]);
+                assert_eq!(born([6, 0, -3]), Some(0));
+                assert_eq!(born([6, 0, -4]), Some(u32::MAX));
+            }
+            let mut pool = Pool::new(0);
+            let (program, meshes) = upload_base(&mut pool, &base);
+            let (mut steps, out) = replay_steps(&kernels, &replay, &mut pool, program, &slot_costs(&base.slots), &meshes, &plan, rows).unwrap();
+            steps.push(Output::fixed(out.packed, out.readback_bytes));
+            let bytes = match gpu_rig::run_steps(cx, pool, steps, JobClass::Visible) {
+                Finished::Done { output, .. } => output.unwrap(),
+                Finished::Failed { error, .. } => panic!("{pitch} mm replay: {error}"),
+            };
+            let name = format!("40×30×20 mesh at {pitch} mm");
+            let raw = materialize_raw_twin(&base.program, &base.slots, &plan.coords, pitch, rows);
+            let (twin, _) = replay_twin_words(&plan, &raw);
+            assert_replay_bit_exact(&name, &plan, &bytes, &twin);
+            let gpu = decode_replay(&plan.coords, plan.styled, &bytes).unwrap();
+            let cold = ClayIsland::from_strokes(pitch, &log, &f64_base(&node));
+            against_island(&name, &gpu, &cold, 1);
+            if pitch == 0.4 {
+                let edge = cold.bricks.get([6, 0, -3]).unwrap().voxel(1);
+                assert_eq!(edge, Some(-5657), "both face crossings pin the edge one cell inside");
+            }
+        }
     });
 }
 

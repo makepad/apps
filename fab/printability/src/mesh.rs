@@ -758,7 +758,7 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
     {
         let mesh = &p.mesh;
         let bounds = p.bounds();
-        let mut stats = ObjectStats { object: p.object.clone(), reaching_nozzles: if bounds.is_empty() { Vec::new() } else { machine.nozzles_reaching(&bounds) }, max_height_per_nozzle: vec![0.0; machine.nozzles.len()], ..Default::default() };
+        let mut stats = ObjectStats { object: p.object.clone(), bounds, reaching_nozzles: if bounds.is_empty() { Vec::new() } else { machine.nozzles_reaching(&bounds) }, max_height_per_nozzle: vec![0.0; machine.nozzles.len()], ..Default::default() };
         if let Some(n) = p.nozzle.or(materials.filament(p.filament).nozzle) {
             if let Some(z) = stats.max_height_per_nozzle.get_mut(n) { *z = if bounds.is_empty() { 0.0 } else { bounds.max[2] }; }
         }
@@ -817,7 +817,6 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
             stats.nonmanifold_edges = nonmanifold_edges;
             stats.volume_mm3 = topology.volume;
             stats.surface_area_mm2 = topology.surface_area;
-            stats.bounds = bounds;
             stats.euler = topology.euler;
             stats.genus = topology.shells.iter().map(|s| s.genus).sum::<Option<i64>>().filter(|_| !topology.shells.is_empty());
             stats.non_manifold_vertices = topology.non_manifold_vertices;
@@ -840,17 +839,20 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
                     issues.push(issue);
                 }
             }
-            // Wall thickness is of a closed surface: a ray from each facet to the wall across.
-            if open_edges == 0 && nonmanifold_edges == 0 {
+            // Each ray must start on a valid face and point into the solid.
+            if open_edges == 0 && nonmanifold_edges == 0 && topology.flipped_edges == 0 && !inverted
+                && topology.non_finite_vertices == 0 && topology.invalid_index_triangles == 0
+            {
                 let bvh = makepad_csg_mesh::bvh::Bvh::build(&tri);
                 if stop() {
                     return None;
                 }
-                let map = thickness::analyze_stoppable(0, &tri, &bvh, cfg, stop)?;
+                let map = thickness::analyze_stoppable(0, &tri, &bvh, cfg, true, stop)?;
                 stats.min_wall_mm = map.min_mm;
                 stats.min_wall_at = map.min_at;
                 stats.thin_area_mm2 = map.patches.iter().map(|patch| patch.area_mm2).sum();
-                if let (Some(thinnest), Some(at)) = (map.patches.first(), map.min_at) {
+                if let Some(thinnest) = map.patches.first() {
+                    let at = map.min_at.filter(|_| map.min_mm == Some(thinnest.min_mm)).unwrap_or(thinnest.center);
                     let mut issue = Issue::new("thin_feature", Severity::Warning, Some(&p.object), at, Footprint::square(at, 10.0 * cfg.warn_mm), thinnest.min_mm,
                         format!("Wall {:.2} mm thick, under {:.2} mm ({:.1} mm² in {} place{})", thinnest.min_mm, cfg.warn_mm, stats.thin_area_mm2, map.patches.len(), if map.patches.len() == 1 { "" } else { "s" }),
                         "Make printable strengthens thin mesh features.");

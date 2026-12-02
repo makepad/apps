@@ -393,3 +393,123 @@ impl ContourSource for PaintedSource {
         self.inner.cavity(z)
     }
 }
+
+/// Subtract post-sculpt CAD sections on the same planes as the object's contours.
+/// The cutter sources determine their own planar tolerance independently of the clay pitch.
+pub struct ExactCutterSource {
+    pub inner: std::sync::Arc<dyn ContourSource + Send + Sync>,
+    pub cutters: Vec<std::sync::Arc<dyn ContourSource + Send + Sync>>,
+}
+
+impl ContourSource for ExactCutterSource {
+    fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        self.inner.bounds()
+    }
+    fn pivot_box(&self) -> ([f64; 2], [f64; 2]) {
+        self.inner.pivot_box()
+    }
+    fn contours(&self, zs: &[f64]) -> Vec<Vec<ExPolygon>> {
+        let mut layers = self.inner.contours(zs);
+        assert_eq!(layers.len(), zs.len(), "a source must return one section per plane");
+        for cutter in &self.cutters {
+            let sections = cutter.contours(zs);
+            assert_eq!(sections.len(), layers.len(), "a cutter must return one section per plane");
+            for (layer, section) in layers.iter_mut().zip(sections) {
+                if !section.is_empty() && !layer.is_empty() {
+                    *layer = crate::clip::difference_ex(layer, &section);
+                }
+            }
+        }
+        layers
+    }
+    fn painted(&self) -> bool {
+        self.inner.painted()
+    }
+    fn paint_regions(&self, zs: &[f64], slices: &[Vec<ExPolygon>], p: &PaintParams) -> Vec<LayerPaint> {
+        self.inner.paint_regions(zs, slices, p)
+    }
+    fn paint_at(&self) -> Option<PaintAt> {
+        self.inner.paint_at()
+    }
+    fn support_paint(&self) -> Option<SupportPaint> {
+        self.inner.support_paint()
+    }
+    fn settings_zones(&self) -> Vec<SettingsZone> {
+        self.inner.settings_zones()
+    }
+    fn np_plan(&self) -> Option<std::sync::Arc<crate::nonplanar::NpPlan>> {
+        self.inner.np_plan()
+    }
+    fn layer_stack(&self) -> Option<std::sync::Arc<[(f64, f64)]>> {
+        self.inner.layer_stack()
+    }
+    fn slope_profile(&self, step: f64) -> Option<SlopeProfile> {
+        self.inner.slope_profile(step)
+    }
+    fn embeds(&self) -> Vec<crate::embed::Embed> {
+        self.inner.embeds()
+    }
+    fn cavity(&self, z: f64) -> Vec<ExPolygon> {
+        self.inner.cavity(z)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn exact_cutter_source_preserves_cad_hole_diameter_in_sculpted_layer() {
+        struct Cylinder {
+            radius: f64,
+            bottom: f64,
+        }
+        impl ContourSource for Cylinder {
+            fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+                ([-self.radius, -self.radius, self.bottom], [self.radius, self.radius, 2.4])
+            }
+            fn contours(&self, zs: &[f64]) -> Vec<Vec<ExPolygon>> {
+                let circle = Polygon::new(
+                    (0..64)
+                        .map(|i| {
+                            let (y, x) = (std::f64::consts::TAU * i as f64 / 64.).sin_cos();
+                            Pt::from_mm(self.radius * x, self.radius * y)
+                        })
+                        .collect(),
+                );
+                zs.iter().map(|&z| if z > self.bottom && z <= 2.4 { vec![ExPolygon::new(circle.clone())] } else { vec![] }).collect()
+            }
+        }
+
+        let mut clay = crate::sdf::SdfSource::new(
+            Arc::new(|x, y, z| (x.hypot(y) - 5.0 - 0.1 * z).max(-z).max(z - 3.)),
+            ([-6., -6., 0.], [6., 6., 3.]),
+        );
+        clay.params.fine = 0.20;
+        let mut source = ExactCutterSource { inner: Arc::new(clay), cutters: vec![Arc::new(Cylinder { radius: 2., bottom: 0.3 })] };
+        let zs = [2.4, 0.3, 0.31, 2.41];
+        for (z, layer) in zs.into_iter().zip(source.contours(&zs)) {
+            assert_eq!(layer.len(), 1);
+            let holes = &layer[0].holes;
+            assert_eq!(holes.len(), usize::from(z > 0.3 && z <= 2.4), "plane {z}");
+            for hole in holes {
+                let bb = BBox::of(&hole.pts);
+                for span in [bb.max.x - bb.min.x, bb.max.y - bb.min.y] {
+                    assert!((unscaled(span) - 4.0).abs() < 0.01, "bore diameter at {z}");
+                }
+                for (i, a) in hole.pts.iter().enumerate() {
+                    let b = hole.pts[(i + 1) % hole.len()];
+                    assert!((a.x_mm().hypot(a.y_mm()) - 2.).abs() < 0.01);
+                    assert!(((a.x_mm() + b.x_mm()).hypot(a.y_mm() + b.y_mm()) / 2. - 2.).abs() < 0.01);
+                }
+            }
+        }
+        source.cutters.push(Arc::new(Cylinder { radius: 2.75, bottom: 1.7 }));
+        for (layer, diameter) in source.contours(&[1.701, 1.7]).iter().zip([5.5, 4.0]) {
+            assert_eq!(layer[0].holes.len(), 1);
+            let bb = BBox::of(&layer[0].holes[0].pts);
+            assert!((unscaled(bb.max.x - bb.min.x) - diameter).abs() < 0.01, "counterbore step");
+        }
+    }
+}

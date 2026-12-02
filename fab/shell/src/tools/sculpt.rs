@@ -27,8 +27,11 @@ pub struct Stroke {
     /// The brush in the model frame (mm) and its strength, as the press began.
     pub radius: f64,
     pub strength: f64,
-    /// Flatten's contact point and unit normal at press, in the model frame.
+    /// Flatten's contact point and unit normal at press, in the model frame; a spray's too
+    /// (the side of the surface it paints).
     pub plane: Option<([f32; 3], [f32; 3])>,
+    /// The colour its clay takes (linear), as the press began; `None`: the part's own.
+    pub color: Option<[f32; 3]>,
     /// Printer mm: the sampling's spacing.
     points: Vec<[f64; 3]>,
     /// The same points in the part's model frame: what the views draw and release records.
@@ -180,11 +183,20 @@ fn scale_of(part: &PlatePart) -> f64 {
     1.0 / det.abs().cbrt().max(1e-12)
 }
 
+/// The colour a stroke's clay takes: a spray always paints the brush colour; a sculpt brush
+/// that deposits or tints clay takes it once a print colour is picked for the brush (and Erase
+/// is off), else the clay is the part's own.
+fn swatch(state: &AppState, op: StrokeOp) -> Option<[f32; 3]> {
+    let picked = state.ui.paint_name.is_some() && state.ui.paint_target == PaintTarget::Color && !state.ui.paint_erase;
+    (matches!(op, StrokeOp::Spraypaint { .. }) || (op.takes_color() && picked)).then_some(state.ui.paint_color)
+}
+
 fn new_stroke(state: &AppState, i: usize, alt: bool) -> Stroke {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let part = state.plate.parts[i].clone();
     let radius = state.ui.sculpt_radius / scale_of(&part);
-    Stroke { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), part, op: with_alt(state.ui.sculpt_op, alt), radius, strength: state.ui.sculpt_strength.clamp(0.0, 1.0), plane: None, points: Vec::new(), model: Vec::new() }
+    let op = with_alt(state.ui.sculpt_op, alt);
+    Stroke { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), part, op, radius, strength: state.ui.sculpt_strength.clamp(0.0, 1.0), plane: None, color: swatch(state, op), points: Vec::new(), model: Vec::new() }
 }
 
 fn sample(stroke: &mut Stroke, state: &AppState, i: usize, hit: RayHit) -> bool {
@@ -206,7 +218,7 @@ fn sample(stroke: &mut Stroke, state: &AppState, i: usize, hit: RayHit) -> bool 
 fn start(s: &mut session::ToolSession, state: &AppState, i: usize, hit: RayHit) {
     let mut stroke = new_stroke(state, i, s.sculpt.alt);
     if sample(&mut stroke, state, i, hit) {
-        if stroke.op == StrokeOp::Flatten {
+        if matches!(stroke.op, StrokeOp::Flatten | StrokeOp::Spraypaint { .. }) {
             let n = hit.normal;
             let normal = stroke.part.model_from_printer.map(|r| r[0] * n.x as f64 + r[1] * n.y as f64 + r[2] * n.z as f64);
             let length = normal.iter().map(|x| x * x).sum::<f64>().sqrt();

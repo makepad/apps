@@ -745,6 +745,81 @@ pub struct PartPaint {
     /// What the views show where it differs from what prints: a picture's face in the colours
     /// its stacks show, not its filaments' (the program, and the colour of each of its slots).
     pub seen: Option<(Arc<fab_paint_field::Program>, Vec<[f32; 3]>)>,
+    /// The part's sculpted clay where it holds colour: over the program wherever it covers.
+    pub clay: Option<ClayPaint>,
+}
+
+/// A clay island's colour as a part's paint reads it.
+#[derive(Clone)]
+pub struct ClayPaint {
+    pub island: Arc<makepad_csg_sdf::clay::ClayIsland>,
+    /// The placement's stretch of the model frame: the island lies before it.
+    pub scale: [f64; 3],
+    /// Each slot's colour in OKLab, as [`PartPaint::colors`] lists them.
+    labs: Vec<[f32; 3]>,
+}
+
+fn srgb_to_linear(c: u8) -> f32 {
+    let s = f32::from(c) / 255.0;
+    if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+}
+
+impl std::fmt::Debug for ClayPaint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClayPaint({:016x}, {:?})", self.island.colors.signature(), self.scale)
+    }
+}
+
+impl ClayPaint {
+    /// The clay of a part's field, when any of it is coloured.
+    pub fn of(shape: &makepad_csg_graph::SdfShape, colors: &[fab_plate::paint::PaintColor]) -> Option<ClayPaint> {
+        let makepad_csg_graph::SdfNode::Clay { island, .. } = shape.sculpt_root() else { return None };
+        if island.colors.is_empty() {
+            return None;
+        }
+        let scale = match &shape.root {
+            makepad_csg_graph::SdfNode::Deform { deform: makepad_csg_sdf::SdfDeform::Stretch { scale }, .. } => *scale,
+            _ => [1.0; 3],
+        };
+        Some(ClayPaint { island: island.clone(), scale, labs: colors.iter().map(|c| fab_colour::oklab::oklab(c.rgb)).collect() })
+    }
+
+    /// The colour (linear) the views show at model point `q`: the clay's own over `under` by
+    /// its coverage.
+    fn shown(&self, q: [f64; 3], under: [f32; 3]) -> [f32; 3] {
+        let [r, g, b, a] = self.island.sample_color(std::array::from_fn(|k| q[k] / self.scale[k]));
+        if a == 0 {
+            return under;
+        }
+        let (clay, cover) = ([r, g, b].map(srgb_to_linear), f32::from(a) / 255.0);
+        std::array::from_fn(|k| under[k] + (clay[k] - under[k]) * cover)
+    }
+
+    /// The clay's colour at model point `q` as a paint sample over the program's `under`, the
+    /// distances in model mm: the slot whose colour is nearest in OKLab where the clay covers
+    /// fully, a blend with what lies under where it covers in part, and always at distance 0
+    /// (a thin painted stripe is never passed over). Off the clay's colour it is `under`, its
+    /// distance held to the clay's nearest.
+    fn over(&self, q: [f64; 3], under: fab_paint_field::program::Sample) -> fab_paint_field::program::Sample {
+        let at = std::array::from_fn(|k| q[k] / self.scale[k]);
+        let reach = self.scale.iter().fold(f64::MAX, |a, s| a.min(s.abs()));
+        let [r, g, b, a] = self.island.sample_color(at);
+        if a == 0 {
+            return fab_paint_field::program::Sample { dist: under.dist.min(self.island.color_clearance(at) * reach), ..under };
+        }
+        let lab = fab_colour::oklab::oklab([r, g, b].map(srgb_to_linear));
+        let nearest = (0..self.labs.len()).min_by(|&i, &j| fab_colour::oklab::delta_e(self.labs[i], lab).total_cmp(&fab_colour::oklab::delta_e(self.labs[j], lab))).unwrap_or(0) as u8;
+        let cover = f32::from(a) / 255.0;
+        if nearest == under.slot || (cover < 0.5 && under.mix.is_some()) || cover < 0.02 {
+            fab_paint_field::program::Sample { dist: 0.0, ..under }
+        } else if cover >= 0.98 {
+            fab_paint_field::program::Sample { slot: nearest, dist: 0.0, mix: None }
+        } else if cover >= 0.5 {
+            fab_paint_field::program::Sample { slot: nearest, dist: 0.0, mix: Some((under.slot, 1.0 - cover)) }
+        } else {
+            fab_paint_field::program::Sample { slot: under.slot, dist: 0.0, mix: Some((nearest, cover)) }
+        }
+    }
 }
 
 impl PartPaint {
@@ -762,9 +837,7 @@ impl PartPaint {
 
     /// The colour slot at a printer point (mm).
     pub fn slot_at(&self, p: [f64; 3]) -> u8 {
-        let m = &self.from_printer;
-        let q = std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]);
-        self.program.sample(fab_paint_field::Channel::Color, q).slot
+        self.sample_at(p).slot
     }
     /// The colours the views show at printer points (mm): a picture's stack colours where it has
     /// them ([`PartPaint::seen`]), else each slot's print colour as it shows. Read a few
@@ -778,7 +851,11 @@ impl PartPaint {
         ps.chunks(4096)
             .flat_map(|chunk| {
                 let qs: Vec<[f64; 3]> = chunk.iter().map(|p| std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])).collect();
-                program.sample_near_many(fab_paint_field::Channel::Color, &qs, 0.0).into_iter().map(|s| colors.get(s.slot as usize).copied().unwrap_or(own)).collect::<Vec<_>>()
+                let shown = program.sample_near_many(fab_paint_field::Channel::Color, &qs, 0.0).into_iter().map(|s| colors.get(s.slot as usize).copied().unwrap_or(own));
+                match &self.clay {
+                    Some(clay) => shown.zip(&qs).map(|(under, q)| clay.shown(*q, under)).collect::<Vec<_>>(),
+                    None => shown.collect::<Vec<_>>(),
+                }
             })
             .collect()
     }
@@ -789,6 +866,7 @@ impl PartPaint {
         let m = &self.from_printer;
         let q = std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]);
         let s = self.program.sample(fab_paint_field::Channel::Color, q);
+        let s = self.clay.as_ref().map_or(s, |clay| clay.over(q, s));
         fab_plate::PaintSample { slot: s.slot, dist: s.dist / self.stretch, mix: s.mix }
     }
     /// What the paint is to the slice: equal keys paint the same (the slicer recuts a part whose
@@ -3089,7 +3167,8 @@ impl Evaluator {
                     });
                     (Arc::new(program), shown)
                 });
-                Some(Arc::new(PartPaint { program, colors, settings: op.settings.clone(), to_printer: *m, stretch: fab_plate::stretch(&from_printer), from_printer, seen }))
+                let clay = field.as_ref().and_then(|f| ClayPaint::of(&f.shape, &colors));
+                Some(Arc::new(PartPaint { program, colors, settings: op.settings.clone(), to_printer: *m, stretch: fab_plate::stretch(&from_printer), from_printer, seen, clay }))
             })
             .collect();
         for (part, p) in parts.iter_mut().zip(&paint) {
@@ -4666,7 +4745,37 @@ mod paint_change_tests {
             fab_plate::paint::PaintColor { rgb: [1.0; 3], color: None, filament: None, nozzle: None },
             fab_plate::paint::PaintColor { rgb: [red, 0.0, 0.0], color: Some("red".into()), filament: None, nozzle: None },
         ];
-        PartPaint { program, colors, settings: Default::default(), to_printer: IDENTITY3, from_printer: IDENTITY3, stretch: 1.0, seen: None }
+        PartPaint { program, colors, settings: Default::default(), to_printer: IDENTITY3, from_printer: IDENTITY3, stretch: 1.0, seen: None, clay: None }
+    }
+
+    /// Coloured clay paints over the program: its swatch's slot where it covers, a blend with
+    /// what lies under across the fillet, and never a distance that lets a slicer pass it by.
+    #[test]
+    fn coloured_clay_paints_its_nearest_slot_at_distance_zero() {
+        use makepad_csg_graph::{SdfNode, SdfShape};
+        let mut log = Strokes::new();
+        let slot = log.slot_for(StrokeSwatch { rgb: [0.9, 0.02, 0.02], filament: None });
+        log.push_colored(StrokeOp::ClayAdd, 1.0, 1.0, Some(slot), &[[0.0, 0.0, 2.0]]);
+        let shape = SdfShape { root: SdfNode::Box { size: [4.0; 3], radius: 0.0 }, min: [-2.0; 3], max: [2.0; 3], materials: vec![] };
+        let plain = paint(&Strokes::new(), 1.0);
+        assert!(ClayPaint::of(&shape, &plain.colors).is_none(), "a part with no clay has none to read");
+        let shape = shape.sculpted(Arc::new(log));
+        let clay = ClayPaint::of(&shape, &plain.colors).expect("the clay holds colour");
+        let painted = PartPaint { clay: Some(clay), ..plain.clone() };
+        // The ball's top is the red slot, whole; far off the clay the program answers.
+        let top = painted.sample_at([0.0, 0.0, 3.0]);
+        assert_eq!((top.slot, top.dist, top.mix), (1, 0.0, None));
+        assert_eq!(painted.slot_at([0.0, 0.0, 3.0]), 1);
+        let (far, under) = (painted.sample_at([0.0, 0.0, 30.0]), plain.sample_at([0.0, 0.0, 30.0]));
+        assert!(far.slot == under.slot && far.mix == under.mix && far.dist > 0.0 && far.dist <= under.dist, "{far:?} against {under:?}");
+        // Along the box's top the fillet blends the two, the larger share the slot.
+        let along: Vec<_> = (0..40).map(|i| painted.sample_at([0.5 + 0.05 * i as f64, 0.0, 2.0])).collect();
+        assert!(along.iter().any(|s| s.slot == 1 && s.mix.is_some_and(|(other, share)| other == 0 && share > 0.0 && share <= 0.5)), "{along:?}");
+        assert!(along.iter().any(|s| s.slot == 0 && s.mix.is_some_and(|(other, share)| other == 1 && share > 0.0 && share < 0.5)), "{along:?}");
+        assert!(along.iter().all(|s| s.dist == 0.0 || s.slot == 0), "a painted point is at distance 0: {along:?}");
+        // The views show the clay's own colour there, and the part's elsewhere.
+        let shown = painted.shown_at(&[[0.0, 0.0, 3.0], [0.0, 0.0, 30.0]]);
+        assert!(shown[0][0] > 0.85 && shown[0][1] < 0.05 && shown[1] == [1.0; 3], "{shown:?}");
     }
 
     /// A paint stroke drawn on a strokes layer changes the paint only near it: outside the
@@ -4734,7 +4843,7 @@ mod paint_change_tests {
                 fab_plate::paint::PaintColor { rgb: [0.1, 0.6, 0.6], color: Some("teal".into()), filament: None, nozzle: None },
                 fab_plate::paint::PaintColor { rgb: [0.1, 0.1, 0.1], color: Some("dark".into()), filament: None, nozzle: None },
             ];
-            PartPaint { program, colors, settings: Default::default(), to_printer: IDENTITY3, from_printer: IDENTITY3, stretch: 1.0, seen: None }
+            PartPaint { program, colors, settings: Default::default(), to_printer: IDENTITY3, from_printer: IDENTITY3, stretch: 1.0, seen: None, clay: None }
         };
         let field = || Region::Field { node: corner.clone(), grow: 0.0 };
         let (old, new) = (paint(field(), 1.0), paint(field(), 2.0));
@@ -4781,7 +4890,7 @@ mod paint_change_tests {
         let program = Arc::new(fab_paint_field::Program::new(fills.iter().map(fill).collect()));
         let colour = |rgb: [f32; 3], name: &str| fab_plate::paint::PaintColor { rgb, color: Some(name.into()), filament: None, nozzle: None };
         let colors = vec![fab_plate::paint::PaintColor { rgb: [1.0; 3], color: None, filament: None, nozzle: None }, colour([0.9, 0.7, 0.1], "amber"), colour([0.1, 0.3, 0.8], "blue")];
-        PartPaint { program, colors, settings: Default::default(), to_printer: IDENTITY3, from_printer: IDENTITY3, stretch: 1.0, seen: None }
+        PartPaint { program, colors, settings: Default::default(), to_printer: IDENTITY3, from_printer: IDENTITY3, stretch: 1.0, seen: None, clay: None }
     }
 
     /// The heights `new` gives against `old` ([`PartPaint::changed_since`]), after checking they

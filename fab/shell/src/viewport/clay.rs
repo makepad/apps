@@ -191,7 +191,7 @@ clay_draw!(DrawFabClay);
 clay_draw!(DrawFabClayAux);
 
 fn grid(op: StrokeOp) -> bool {
-    matches!(op, StrokeOp::ClayAdd | StrokeOp::ClayCarve | StrokeOp::Smooth | StrokeOp::Flatten)
+    matches!(op, StrokeOp::ClayAdd | StrokeOp::ClayCarve | StrokeOp::Smooth | StrokeOp::Flatten | StrokeOp::Spraypaint { .. })
 }
 
 pub(super) fn routed(part: &PlatePart, drafts: &[&sculpt::Stroke]) -> bool {
@@ -310,37 +310,57 @@ impl BrickOccupancy {
     }
 }
 
+/// The part's own colour as the clay mesh bakes it under the painted clay.
+fn base_rgba(albedo: [f32; 3]) -> [u8; 4] {
+    let [r, g, b] = albedo.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
+    [r, g, b, 255]
+}
+
+/// A baked vertex colour as the shader reads it: the part's own albedo exactly where no clay
+/// is painted, so an unpainted part draws as it did.
+fn shown_color(rgba: [u8; 4], own: [u8; 4], albedo: [f32; 3]) -> [f32; 4] {
+    let alpha = f32::from(rgba[3]) / 255.;
+    if rgba[..3] == own[..3] {
+        let [r, g, b] = albedo;
+        return [r, g, b, alpha];
+    }
+    let [r, g, b] = [rgba[0], rgba[1], rgba[2]].map(|c| f32::from(c) / 255.);
+    [r, g, b, alpha]
+}
+
+/// One brick's packed vertices, and its extracted mesh: a colour-only dab bakes the mesh's
+/// colours anew and repacks them, with no extraction.
 struct CachedBrickMesh {
     vertices: Vec<f32>,
-    indices: Vec<u32>,
+    mesh: ClayBrickMesh,
 }
 
 impl CachedBrickMesh {
     fn new(mesh: ClayBrickMesh, albedo: [f32; 3]) -> Self {
         let mut vertices = Vec::with_capacity(mesh.vertices.len() * 12);
-        let [r, g, b] = albedo;
-        for v in mesh.vertices {
+        let own = base_rgba(albedo);
+        for v in &mesh.vertices {
             let [x, y, z] = v.pos;
             let [nx, ny, nz] = decode_oct_normal(v.oct_normal);
-            vertices.extend_from_slice(&[
-                x,
-                y,
-                z,
-                crate::api::FILAMENT_ROUGHNESS,
-                nx,
-                ny,
-                nz,
-                0.,
-                r,
-                g,
-                b,
-                f32::from(v.rgba[3]) / 255.,
-            ]);
+            let [r, g, b, a] = shown_color(v.rgba, own, albedo);
+            vertices.extend_from_slice(&[x, y, z, crate::api::FILAMENT_ROUGHNESS, nx, ny, nz, 0., r, g, b, a]);
         }
-        Self {
-            vertices,
-            indices: mesh.indices,
+        Self { vertices, mesh }
+    }
+
+    /// Bake the colours anew from `island`. Returns whether any vertex changed.
+    fn recolor(&mut self, island: &ClayIsland, albedo: [f32; 3]) -> bool {
+        let before: Vec<[u8; 4]> = self.mesh.vertices.iter().map(|v| v.rgba).collect();
+        let own = base_rgba(albedo);
+        island.recolor_brick_mesh(own, &mut self.mesh);
+        let mut changed = false;
+        for ((v, was), packed) in self.mesh.vertices.iter().zip(before).zip(self.vertices.chunks_exact_mut(12)) {
+            if v.rgba != was {
+                packed[8..].copy_from_slice(&shown_color(v.rgba, own, albedo));
+                changed = true;
+            }
         }
+        changed
     }
 }
 
@@ -357,6 +377,10 @@ struct Working {
     // only the first segment. Roll the provisional sphere back before extending.
     singleton: Option<ClayIsland>,
     dirty: BTreeSet<Coord>,
+    // The bricks the open gesture has recoloured: rolled back with the provisional sphere.
+    color_dirty: BTreeSet<Coord>,
+    // Surface extractions so far: a colour-only dab adds none.
+    extractions: usize,
     active: Option<u64>,
     finished: Option<u64>,
     replay_legacy: bool,
@@ -396,6 +420,8 @@ impl Working {
             island,
             singleton: None,
             dirty: BTreeSet::new(),
+            color_dirty: BTreeSet::new(),
+            extractions: 0,
             active: None,
             revision: 0,
             points: Strokes::default(),
@@ -411,7 +437,8 @@ impl Working {
             .prewarm_region(p.map(|x| x - reach), p.map(|x| x + reach), &|p| value(root, p));
     }
 
-    fn apply(&mut self, draft: u64, dabs: &[ClayDab], finish: bool, touched: &mut BTreeSet<Coord>) {
+    /// `touched`: the bricks whose field changed; `recolored`: those whose colour did.
+    fn apply(&mut self, draft: u64, dabs: &[ClayDab], finish: bool, touched: &mut BTreeSet<Coord>, recolored: &mut BTreeSet<Coord>) {
         let node = underlying(&self.base.shape);
         let sample = |p| value(node, p);
         if std::mem::take(&mut self.replay_legacy) {
@@ -427,6 +454,7 @@ impl Working {
             if first {
                 self.singleton = Some(self.island.clone());
                 self.active = Some(draft);
+                self.color_dirty.clear();
                 self.points = Strokes::default();
                 // Strokes owns FABSTRK2 point quantization and long-segment splitting.
                 let op = match dab.op {
@@ -437,12 +465,14 @@ impl Working {
                     ClayBrushOp::ClayCarve => StrokeOp::ClayCarve,
                     ClayBrushOp::Smooth => StrokeOp::Smooth,
                     ClayBrushOp::Flatten => StrokeOp::Flatten,
+                    ClayBrushOp::Spraypaint => StrokeOp::Spraypaint { slot: 0 },
                 };
                 self.points.begin(op, dab.radius, dab.strength);
             } else if let Some(before) = self.singleton.take() {
                 self.island = before;
                 touched.extend(self.dirty.iter().copied());
                 self.dirty.clear();
+                recolored.extend(std::mem::take(&mut self.color_dirty));
             }
             let n = self.points.stroke_points(0).len();
             self.points.extend(&[dab.b]);
@@ -455,9 +485,11 @@ impl Working {
                     strength: dab.strength as f32 as f64,
                     ..dab
                 };
-                let dirty = self.island.apply_dab_cached(&canonical, &sample, Some(&self.warm.bricks));
-                touched.extend(dirty.iter().copied());
-                self.dirty.extend(dirty);
+                let dirty = self.island.apply_dab_full(&canonical, &sample, Some(&self.warm.bricks));
+                touched.extend(dirty.sdf.iter().copied());
+                self.dirty.extend(dirty.sdf);
+                recolored.extend(dirty.color.iter().copied());
+                self.color_dirty.extend(dirty.color);
             }
         }
         if finish && self.active == Some(draft) {
@@ -477,6 +509,7 @@ impl Working {
                 }
             }
             self.singleton = None;
+            self.color_dirty.clear();
             self.active = None;
             self.finished = Some(draft);
         }
@@ -486,13 +519,13 @@ impl Working {
         let bricks = self.chunk_bricks.get(&coord).into_iter().flatten().map(|b| &self.brick_cache[b]);
         let (nv, ni) = bricks
             .clone()
-            .fold((0, 0), |(nv, ni), b| (nv + b.vertices.len(), ni + b.indices.len()));
+            .fold((0, 0), |(nv, ni), b| (nv + b.vertices.len(), ni + b.mesh.indices.len()));
         let mut vertices = Vec::with_capacity(nv);
         let mut indices = Vec::with_capacity(ni);
         for b in bricks {
             let offset = (vertices.len() / 12) as u32;
             vertices.extend_from_slice(&b.vertices);
-            indices.extend(b.indices.iter().map(|&i| i + offset));
+            indices.extend(b.mesh.indices.iter().map(|&i| i + offset));
         }
         ChunkUpdate {
             coord,
@@ -502,7 +535,9 @@ impl Working {
         }
     }
 
-    fn publish(&mut self, touched: BTreeSet<Coord>, started: Instant) -> ClayChunkDelta {
+    /// Remesh the bricks round `touched`; of those round `recolored` that keep their mesh, only
+    /// bake the colours anew. Each chunk that changed is packed again.
+    fn publish(&mut self, touched: BTreeSet<Coord>, recolored: BTreeSet<Coord>, started: Instant) -> ClayChunkDelta {
         let before_mesh = Instant::now();
         let touched: Vec<_> = touched.into_iter().collect();
         for &b in &touched {
@@ -510,8 +545,12 @@ impl Working {
         }
         let mut chunks: BTreeSet<_> = dirty_chunks(&touched).into_iter().collect();
         let mut affected = affected_mesh_bricks(&touched);
+        // A vertex reads the colour of its brick and the next one up each axis.
+        let repaint = affected_mesh_bricks(&recolored.into_iter().collect::<Vec<_>>());
         if let Some(seeded) = &mut self.seeded_chunks {
-            for &chunk in &chunks {
+            // A recoloured chunk of the committed surface is extracted once, like an edited one.
+            let resident: BTreeSet<_> = chunks.iter().copied().chain(repaint.iter().map(|&b| chunk_of_brick(b))).collect();
+            for &chunk in &resident {
                 if seeded.insert(chunk) {
                     let origin = chunk.map(|v| v * 8);
                     for i in 0..512 {
@@ -523,8 +562,10 @@ impl Working {
             affected.dedup();
         }
         let root = underlying(&self.base.shape);
-        for brick in affected {
-            let mesh = self.island.mesh_brick(brick, &|p| value(root, p));
+        let own = base_rgba(self.base.albedo);
+        for &brick in &affected {
+            let mesh = self.island.mesh_brick_colored(brick, &|p| value(root, p), own);
+            self.extractions += 1;
             let chunk = chunk_of_brick(brick);
             if mesh.indices.is_empty() {
                 if self.brick_cache.remove(&brick).is_some() {
@@ -539,6 +580,15 @@ impl Working {
                 self.brick_cache.insert(brick, CachedBrickMesh::new(mesh, self.base.albedo));
                 self.chunk_bricks.entry(chunk).or_default().insert(brick);
                 chunks.insert(chunk);
+            }
+        }
+        for brick in repaint {
+            // Both lists are in coordinate order; a remeshed brick has its colours already.
+            if affected.binary_search(&brick).is_ok() {
+                continue;
+            }
+            if self.brick_cache.get_mut(&brick).is_some_and(|cached| cached.recolor(&self.island, self.base.albedo)) {
+                chunks.insert(chunk_of_brick(brick));
             }
         }
         let updated_chunks = chunks.into_iter().map(|c| self.chunk(c)).collect();
@@ -652,7 +702,7 @@ impl ClayWorker {
             let mut parts = HashMap::<String, Working>::new();
             while rx.recv().is_ok() {
                 let commands = std::mem::take(&mut *inbox.lock().unwrap());
-                let mut edits = BTreeMap::new();
+                let mut edits = BTreeMap::<String, (Instant, BTreeSet<Coord>, BTreeSet<Coord>)>::new();
                 for cmd in commands {
                     if stopped.load(std::sync::atomic::Ordering::Acquire) {
                         return;
@@ -688,17 +738,17 @@ impl ClayWorker {
                             finish,
                         } => {
                             if let Some(p) = parts.get_mut(&object).filter(|p| p.base.epoch == epoch) {
-                                let (_, touched) = edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new()));
-                                p.apply(draft, &dabs, finish, touched);
+                                let (_, touched, recolored) = edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
+                                p.apply(draft, &dabs, finish, touched, recolored);
                             }
                         }
                     }
                 }
-                for (object, (started, touched)) in edits {
+                for (object, (started, touched, recolored)) in edits {
                     if stopped.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
-                    let delta = parts.get_mut(&object).unwrap().publish(touched, started);
+                    let delta = parts.get_mut(&object).unwrap().publish(touched, recolored, started);
                     if tx.send(delta).is_err() {
                         return;
                     }
@@ -971,6 +1021,10 @@ impl ClayLayer {
                     }
                     let op = stroke_op_to_clay(s.op).unwrap();
                     let plane = s.plane.map(|(o, n)| (o.map(f64::from), n.map(f64::from)));
+                    let color = s.color.map(|rgb| {
+                        let [r, g, b] = rgb.map(makepad_csg_sdf::strokes::srgb_u8);
+                        [r, g, b, 255]
+                    });
                     let dabs = (n..s.model.len())
                         .map(|k| ClayDab {
                             op,
@@ -979,6 +1033,7 @@ impl ClayLayer {
                             radius: s.radius,
                             strength: s.strength,
                             plane,
+                            color,
                         })
                         .collect();
                     worker.send(ClayCmd::ApplyDabs {
@@ -1199,6 +1254,7 @@ mod tests {
                         radius: r,
                         strength: 0.7,
                         plane: plane.map(|(o, n)| (o.map(f64::from), n.map(f64::from))),
+                        color: None,
                     },
                     k == 9,
                 );
@@ -1256,6 +1312,7 @@ mod tests {
                     radius,
                     strength: 0.67,
                     plane: None,
+                    color: None,
                 },
                 i == 499,
             );
@@ -1305,14 +1362,15 @@ mod tests {
             radius: 0.7,
             strength: 1.,
             plane: None,
+            color: None,
         };
         for finish in [false, true] {
             let mut dirty = BTreeSet::new();
             if finish {
                 dab.b[0] += 0.75;
             }
-            work.apply(1, &[dab], finish, &mut dirty);
-            let d = work.publish(dirty, Instant::now());
+            work.apply(1, &[dab], finish, &mut dirty, &mut BTreeSet::new());
+            let d = work.publish(dirty, BTreeSet::new(), Instant::now());
             let chunk = d.updated_chunks.iter().find(|c| c.coord == [0; 3]).unwrap();
             for update in &d.updated_chunks {
                 for bit in 0..512 {
@@ -1354,6 +1412,58 @@ mod tests {
     }
 
     #[test]
+    fn clay_spraypaint_recolors_cached_bricks_with_no_extraction() {
+        let mut b = base();
+        let mut log = Strokes::default();
+        log.begin(StrokeOp::ClayAdd, 0.6, 1.);
+        log.extend(&[[2., 2., 10.]]);
+        b.shape = Arc::new((*b.shape).clone().clay_sculpted(Arc::new(log), b.pitch));
+        b.key = b.shape.key();
+        let albedo = b.albedo;
+        let mut work = Working::new(b);
+        let publish = |work: &mut Working, draft: u64, dab: ClayDab| {
+            let (mut touched, mut recolored) = (BTreeSet::new(), BTreeSet::new());
+            work.apply(draft, &[dab], true, &mut touched, &mut recolored);
+            let sdf = touched.len();
+            let d = work.publish(touched, recolored, Instant::now());
+            (sdf, d.updated_chunks.into_iter().find(|c| c.coord == [0; 3]).expect("the blob's chunk"), d.live.sdf.key)
+        };
+        let colors = |c: &ChunkUpdate| c.vertices.chunks_exact(12).map(|v| [v[8], v[9], v[10]].map(f32::to_bits)).collect::<Vec<_>>();
+        let geometry = |c: &ChunkUpdate| c.vertices.chunks_exact(12).map(|v| [v[0], v[1], v[2], v[4], v[5], v[6]].map(f32::to_bits)).collect::<Vec<_>>();
+        let own = albedo.map(f32::to_bits);
+        // Red clay on the committed blob: remeshed, its new surface baked red, the rest the part's own.
+        let add = ClayDab { op: ClayBrushOp::ClayAdd, a: [2., 2., 10.4], b: [2., 2., 10.4], radius: 0.6, strength: 1., plane: None, color: Some([255, 0, 0, 255]) };
+        let (sdf, added, added_key) = publish(&mut work, 1, add);
+        let extracted = work.extractions;
+        assert!(sdf > 0 && extracted > 0);
+        let red = colors(&added).iter().filter(|c| **c == [1f32, 0., 0.].map(f32::to_bits)).count();
+        let plain = colors(&added).iter().filter(|c| **c == own).count();
+        assert!(red > 20 && plain > 20, "{red} red and {plain} unpainted vertices");
+        // A green spray from above: no brick's field moves, no surface is extracted, and the
+        // one chunk is packed again with the same vertices in new colours.
+        let top = [2., 2., 11.];
+        let spray = ClayDab { op: ClayBrushOp::Spraypaint, a: top, b: top, radius: 2., strength: 1., plane: Some((top, [0., 0., 1.])), color: Some([0, 255, 0, 255]) };
+        let hash = work.island.content_hash;
+        let (sdf, sprayed, sprayed_key) = publish(&mut work, 2, spray);
+        assert_eq!((sdf, work.extractions, work.island.content_hash), (0, extracted, hash));
+        assert_eq!(sprayed_key, added_key, "a colour-only dab keeps the live field's key");
+        assert_eq!((geometry(&sprayed), &sprayed.indices, sprayed.mask), (geometry(&added), &added.indices, added.mask));
+        let changed: Vec<_> = colors(&sprayed).into_iter().zip(colors(&added)).zip(geometry(&sprayed)).filter(|((now, was), _)| now != was).collect();
+        assert!(changed.len() > 10, "{} vertices recoloured", changed.len());
+        for (_, at) in &changed {
+            assert!(f32::from_bits(at[2]) > 9.9, "the spray stayed on the surfaces that face it");
+        }
+        assert!(changed.iter().any(|((now, _), _)| f32::from_bits(now[1]) > 0.8 && f32::from_bits(now[0]) < 0.5), "the brush's centre is green");
+        // Every packed colour is what the painted island bakes at that vertex now.
+        let own_rgba = base_rgba(albedo);
+        for (at, packed) in geometry(&sprayed).into_iter().zip(colors(&sprayed)) {
+            let clay = work.island.sample_color([at[0], at[1], at[2]].map(|c| f64::from(f32::from_bits(c))));
+            let rgba = makepad_csg_sdf::clay::composite_clay_color(clay, own_rgba);
+            assert_eq!(packed, [0, 1, 2].map(|k| shown_color(rgba, own_rgba, albedo)[k].to_bits()));
+        }
+    }
+
+    #[test]
     fn clay_layer_removes_emptied_chunks_and_preserves_untouched_chunks() {
         let mut b = base();
         let center = [6., 6., 6.];
@@ -1379,6 +1489,7 @@ mod tests {
             radius: 0.8,
             strength: 1.,
             plane: None,
+            color: None,
         };
         let added = send(&w, 1, press, true);
         let mut cache = HashMap::from([([1, 0, 0], 9)]);

@@ -86,7 +86,7 @@ Checks answer `check: @pass`, `@fail` or `@not_checked` with `why`; tell the per
 
 Write each number the person states as `m.expect("8 mm hole", hole, {x: 8mm})`; an edit that breaks one is refused. Change one only when they ask, and say so.
 
-`fab.render`, `fab.section`, `fab.measure`, `fab.check_mesh` after each big step; `fab.interference` after editing a jointed object; `fab.exact` for an exact body's true volume, area, edges and faces; `fab.check` before you finish. Tune with `set(...)` rather than rebuild; `dry_run: true` builds without committing.
+`fab.summary` first: the plate, bounded. `fab.apply {verify: true}` says what an edit fixed and broke; `fab.verify` checks alone; `fab.sketch_check` explains a sketch. `fab.render`, `fab.section`, `fab.measure` after big steps; `fab.interference` after a jointed edit; `fab.exact` for exact volume; `fab.check` last. Tune with `set(...)`; `dry_run: true` commits nothing.
 
 ## Sections
 
@@ -470,7 +470,8 @@ makes the person's own copy.
 <!-- section: workflow -->
 ## workflow
 
-1. `fab.inspect` for the head, the project and the scripts.
+1. `fab.summary` for the head and the plate as built (section checks);
+   `fab.inspect` when you need the project and the script texts.
 2. Declare the parameters, block out the silhouette in one `fab.script` or
    one batch, then refine in small batches. One script per object (or per
    set of parts that belong together); place it with `fab.place`. Prefer the vocabulary below
@@ -499,7 +500,8 @@ makes the person's own copy.
    What a picture shows at a pixel: `fab.pick {camera: <one of the render's cameras> x: 310 y: 205}`
    (the pixel in that view's picture) answers the solid and node there and its point and normal
    in model mm: a tip or a crease you see, as a point to build from.
-4. Tune with `set(...)` instead of rebuilding; `dry_run: true` builds a batch
+4. Tune with `set(...)` instead of rebuilding, with `verify: true` on
+   `fab.apply` to read what each edit fixed and broke; `dry_run: true` builds a batch
    without committing it, and `fab.variants` draws several such batches side
    by side to choose from (section compare).
 5. `fab.check` before you finish (slice=true for the sliced checks);
@@ -783,6 +785,40 @@ built: {parts: 3 joints: 1
 - `volume_mm3: pending` is a field body's volume, read from its field in the background once the build is in. It is not a failure: `fab.inspect` has it then.
 
 Read it first and hold it against what was asked: a missing or extra part, a size off by a factor (radius for diameter, cm for mm), a joint that did not take. Say what differs before you go on.
+
+### One answer: fab.summary, fab.verify
+
+`fab.summary` is the plate in one answer that never passes its size limit (`budget_bytes`, default 4096): read it first, and again after a batch of edits.
+
+```
+fab.summary {}
+{head: "7:1c0f..", "ok": false, parts_n: 2, expects: {passed: 1, failed: 0}, errors: 1, warnings: 0, truncation: {},
+ blockers: [{severity: "error", code: "thin_wall", part: "clip/arm", detail: "clip/arm: wall 0.35mm thick, under 0.80mm", at_mm: [12, 8.5, -4], fix: "widen wall from 0.35mm to >=0.80mm at [12.0, 8.5, -4.0]mm"}],
+ parts: [{name: "clip/arm", engine: "mesh", min_mm: [0, 0, -5], max_mm: [24, 9, 5], size_mm: [24, 9, 10], volume_mm3: 1840.5, area_mm2: 1422.1, min_wall_mm: 0.35, min_wall_at_mm: [12, 8.5, -4], bed_contact_mm2: 240}, ..],
+ sketches: [], clearances: [{a: "clip/arm", b: "clip/base", state: "clear", gap_mm: 0.4, at_mm: [0, 4, 0], a_is: "above"}],
+ tree: [{id: "clip/arm", op: "Subtract", children: 2}, ..]}
+```
+
+- Every point and box is the model frame's (Y up, mm, as the script writes them), wherever the bed has the part. `at_mm` between two parts is in the frame that holds them as placed.
+- `"ok"` (quoted: `ok` is a Splash word) is `fab.verify`'s pass at its default thresholds. `blockers` list errors first, each with a `fix`.
+- A part's fields at their default are left out: `watertight` (true), `euler` (2), `shells` (1), `fits_bed` (true), no overhang, no thin wall. `overhang_max_deg` is degrees from vertical (90: a ceiling). `volume_mm3` missing: a field part's, still being read.
+- What does not fit is left out whole, never cut. Each section has a share of the budget and keeps its first items: errors before warnings, overlaps before gaps, the tree's top before its depths. `truncation` counts what was left out (`omitted_parts: 12`); ask again with a larger `budget_bytes` (to 32768), or with `object: "clip/arm"` for one part and the parts near it.
+- `format: "json"` answers the same as compact JSON with every field; `include_tree`, `include_dfm`, `include_sketches: false` leave a section out; `clearance_mm` (default 5) is the widest gap listed.
+- `fab.inspect {compact: true}` answers the head, the undo state and this summary instead of the script texts. Ask `fab.inspect` in full only for the source.
+
+`fab.verify` checks the build without slicing it, and an edit can answer the same as a difference:
+
+```
+fab.apply {request_id: "r7", expected: "7:1c0f..", edits: "set(arm.size, [24mm 9mm 1.2mm])", verify: true}
+verify: {pass: true, resolved: [{severity: @error, code: @thin_wall, part: "clip/arm", ..}], introduced: [], remaining_errors: 0, remaining_warnings: 0, remaining_top: []}
+```
+
+- `resolved`: issues the edit fixed. `introduced`: issues it made; fix those before going on. `remaining_top`: the first five still there. With `dry_run: true` it answers what the edit would do.
+- Errors (`pass: false`): `expect_failed`, `sketch_conflict`, `open_mesh`, `non_manifold`, `flipped_normals`, `self_intersection`, `overlap`, a `thin_wall` under one line width, and the plate's own (`outside_bed`, ..).
+- Warnings: a `thin_wall` under `min_wall_mm` (0.8), `steep_overhang` past `max_overhang_deg` (55), `tight_clearance` under `min_clearance_mm` (0.25), `sketch_under_constrained`, `expect_not_checked`. `fab.verify {min_clearance_mm: 0.4}` sets a threshold for one call; an edit's `verify` uses the defaults.
+- Parts that touch (within 0.05 mm), the bodies of one object and parts fused or jointed by design are no overlap. A wall is measured only up to three times the two-line width (2.4 mm at a 0.4 mm nozzle).
+- It reads the mesh, not the slice: `fab.check {slice: true}` is still the last word on bridges, supports and layers.
+- `fab.sketch_check` explains a `sketch_conflict` or `sketch_under_constrained`: each conflicting group's labels, each free point with the axes it can still move on.
 
 ### Pass, fail or not checked
 

@@ -32,6 +32,8 @@ pub struct Stroke {
     pub plane: Option<([f32; 3], [f32; 3])>,
     /// The colour its clay takes (linear), as the press began; `None`: the part's own.
     pub color: Option<[f32; 3]>,
+    /// The print colour paired with the brush RGB at press time.
+    pub color_name: Option<String>,
     /// Printer mm: the sampling's spacing.
     points: Vec<[f64; 3]>,
     /// The same points in the part's model frame: what the views draw and release records.
@@ -186,9 +188,13 @@ fn scale_of(part: &PlatePart) -> f64 {
 /// The colour a stroke's clay takes: a spray always paints the brush colour; a sculpt brush
 /// that deposits or tints clay takes it once a print colour is picked for the brush (and Erase
 /// is off), else the clay is the part's own.
-fn swatch(state: &AppState, op: StrokeOp) -> Option<[f32; 3]> {
-    let picked = state.ui.paint_name.is_some() && state.ui.paint_target == PaintTarget::Color && !state.ui.paint_erase;
-    (matches!(op, StrokeOp::Spraypaint { .. }) || (op.takes_color() && picked)).then_some(state.ui.paint_color)
+fn swatch(state: &AppState, op: StrokeOp) -> (Option<[f32; 3]>, Option<String>) {
+    let name = state.ui.paint_name.as_ref().filter(|_| state.ui.paint_target == PaintTarget::Color && !state.ui.paint_erase);
+    if !matches!(op, StrokeOp::Spraypaint { .. }) && !(op.takes_color() && name.is_some()) {
+        return (None, None);
+    }
+    let shown = state.ui.paint_name.as_deref().and_then(|n| state.print.colors.row(n)).map(|r| [r.shown[0], r.shown[1], r.shown[2]]);
+    (Some(shown.unwrap_or(state.ui.paint_color)), name.cloned())
 }
 
 fn new_stroke(state: &AppState, i: usize, alt: bool) -> Stroke {
@@ -196,7 +202,8 @@ fn new_stroke(state: &AppState, i: usize, alt: bool) -> Stroke {
     let part = state.plate.parts[i].clone();
     let radius = state.ui.sculpt_radius / scale_of(&part);
     let op = with_alt(state.ui.sculpt_op, alt);
-    Stroke { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), part, op, radius, strength: state.ui.sculpt_strength.clamp(0.0, 1.0), plane: None, color: swatch(state, op), points: Vec::new(), model: Vec::new() }
+    let (color, color_name) = swatch(state, op);
+    Stroke { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), part, op, radius, strength: state.ui.sculpt_strength.clamp(0.0, 1.0), plane: None, color, color_name, points: Vec::new(), model: Vec::new() }
 }
 
 fn sample(stroke: &mut Stroke, state: &AppState, i: usize, hit: RayHit) -> bool {
@@ -244,7 +251,10 @@ fn commit(cx: &mut Cx) {
     });
     let Some(stroke) = stroke else { return };
     log!("fab sculpt: {:?} of {} points on {}", stroke.op, stroke.model.len(), stroke.part.object);
-    cx.action(PartAction::SculptStroke { object: stroke.part.object, op: stroke.op, radius: stroke.radius, strength: stroke.strength, points: stroke.model, plane: stroke.plane });
+    cx.action(PartAction::SculptStroke {
+        object: stroke.part.object, op: stroke.op, radius: stroke.radius, strength: stroke.strength,
+        points: stroke.model, plane: stroke.plane, rgb: stroke.color, color: stroke.color_name,
+    });
 }
 
 pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> Option<InputResponse> {

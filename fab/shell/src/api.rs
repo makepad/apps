@@ -2339,10 +2339,18 @@ pub enum PartAction {
     /// made of `rgb`); `erase`: back to the part's own colour.
     /// `target`: a support channel's stroke is one record of the part's file for it instead.
     PaintStroke { object: String, rgb: [f32; 3], color: Option<String>, erase: bool, radius: f64, points: Vec<[f64; 3]>, target: PaintTarget },
-    /// One sculpt press, one undo step: a shape record (raise, lower, crease..) of the part's
-    /// strokes file, which sculpts its distance field. Points and radius in the part's model
-    /// frame (mm), as the view drew the stroke live: the record is what was shown.
-    SculptStroke { object: String, op: fab_paint_field::StrokeOp, radius: f64, strength: f64, points: Vec<[f64; 3]>, plane: Option<([f32; 3], [f32; 3])> },
+    /// One sculpt or spray press, recorded in the part's model frame (mm) as one undo step.
+    /// `rgb` is the linear clay colour, required for spray. `color` names its print colour.
+    SculptStroke {
+        object: String,
+        op: fab_paint_field::StrokeOp,
+        radius: f64,
+        strength: f64,
+        points: Vec<[f64; 3]>,
+        plane: Option<([f32; 3], [f32; 3])>,
+        rgb: Option<[f32; 3]>,
+        color: Option<String>,
+    },
     /// Fill features of a part (`None`: the whole part) in a colour, one undo step.
     PaintFill { object: String, features: Vec<Option<String>>, rgb: [f32; 3], color: Option<String>, target: PaintTarget },
     /// Fill a part with `pattern`: its own colour (`own`, `own_color`) and `rgb` (`color`) mixed

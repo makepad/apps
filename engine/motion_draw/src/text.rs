@@ -411,7 +411,7 @@ pub(super) fn layout(md: &mut MotionDraw, cx: &mut Cx, item: &dyn PaintItem) -> 
     };
     let starts = glyphs.iter().map(|g| (g.0, g.1, g.3)).collect();
     let row_tops = row_boxes.iter().map(|(top, _)| top - top0).collect();
-    let box_width = wrap.map_or(width, |w| w.max(width));
+    let box_width = if af > 0.0 { wrap.map_or(width, |w| w.max(width)) } else { width };
     Some(TextLayout { starts, row_tops, size: [box_width, height], font_size, shift: [-box_width * af, -height * vf], units: boxes, rows, ends, tracked: tracking.abs() > 1e-9 })
 }
 

@@ -225,7 +225,8 @@ fn text_ink(item: &Item, opacity: f64, canvas: Box2, out: &mut Ink) -> Result<()
                 });
             }
         }
-        break (glyphs, [natural_width.max(width), height + (ranges.len().saturating_sub(1)) as f64 * line_step]);
+        let box_width = if af > 0.0 { natural_width.max(width) } else { width };
+        break (glyphs, [box_width, height + (ranges.len().saturating_sub(1)) as f64 * line_step]);
     };
     let base = item.world.then(&Affine::translate(-box_size[0] * af, -box_size[1] * vf)).then(&item.local.affine(box_size));
     let end = reveal.and_then(|n| text.char_indices().nth(n).map(|(b, _)| b)).unwrap_or(text.len());

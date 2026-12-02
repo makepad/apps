@@ -37,6 +37,7 @@ pub use import::NewPart;
 pub mod fit;
 pub mod inspect;
 pub mod interference;
+pub mod spatial;
 pub mod layer_overhangs;
 pub mod mass;
 pub mod mech;
@@ -299,8 +300,8 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             interference::TOOL,
-            "Whether a jointed object's parts collide anywhere in their travel: every pair of its parts at rest, then with each joint at each end of its travel (its limits, else where fab.joints finds its parts touch; a free turn at quarter turns), the others at rest. Each overlap: the two parts, depth (mm), at (where they overlap deepest, model frame with the pose applied) and pose (\"rest\", \"lid at 90°\"). A joint's own two parts, a part and what it is bonded to are left out (skipped, with why): fab.joints checks a joint's own parts. Leads with check: @pass, @fail on any overlap, @not_checked (with why) when nothing moves. Run it after an edit to an object with joints.",
-            schema(r#""object":{"type":"string","description":"The jointed object (its instance); default: every one."}"#, &[]),
+            "Check a jointed object's parts at rest and at each joint's travel limits (a free turn at quarter turns). Reports each collision's depth, model-frame position and pose. Skips bonds and the joint's own pair, which fab.joints checks. With static:true, or on an unjointed multi-part plate, measure placed pairs within max_gap_mm. Reports signed gaps, estimated penetration, closest points and relative direction in the Y-up model frame. Leads with @fail for overlaps, @pass for clear or touching pairs, or @not_checked when there is no assembly to check.",
+            schema(r#""object":{"type":"string","description":"Instance or placed part id. Static mode includes pairs involving the selection."},"static":{"type":"boolean","description":"Check the placed assembly even if it has joints."},"max_gap_mm":{"type":"number","minimum":0,"default":5,"description":"Farthest static clearance to report, in mm."},"touch_tol_mm":{"type":"number","minimum":0,"default":0.05,"description":"Static contact tolerance, in mm."},"include_same_object":{"type":"boolean","description":"Include fused pairs and bodies of the same object in static mode."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(

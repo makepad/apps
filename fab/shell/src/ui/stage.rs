@@ -48,7 +48,15 @@ const SCULPT_BRUSHES: &[(&[LiveId], StrokeOp)] = &[
     (ids!(s_crease), StrokeOp::Crease),
     (ids!(s_smooth), StrokeOp::Smooth),
     (ids!(s_flatten), StrokeOp::Flatten),
+    (ids!(s_spraypaint), StrokeOp::Spraypaint { slot: 0 }),
 ];
+
+fn select_sculpt_brush(cx: &mut Cx, bar: &WidgetRef, op: StrokeOp) {
+    for &(id, brush) in SCULPT_BRUSHES {
+        bar.radio_button(cx, id).set_active(cx, std::mem::discriminant(&op) == std::mem::discriminant(&brush), Animate::No);
+    }
+}
+
 const CONTEXT_MENU: LiveId = live_id!(fab_stage_context);
 /// The navigation gizmo's row's top inset; Mechanics adds its header strip's height, the other
 /// modes the top toolbar's.
@@ -485,12 +493,19 @@ script_mod! {
                         FabTip{ text: #(keymap::tooltip(Key::SculptFlatten))
                             s_flatten := Tool{ a11y: {label: "Flatten"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_flatten.svg") } }
                         }
+                        FabTip{ text: #(format!("{}: spray colour onto the facing clay surface", keymap::tooltip(Key::SculptSpraypaint)))
+                            s_spraypaint := Tool{ a11y: {label: "Spraypaint"} draw_icon +: { svg: crate_resource("self://resources/icons/sculpt_spraypaint.svg") } }
+                        }
                         VSep{}
                         FabTip{ text: #(format!("Brush diameter in mm ({} in the view, {} and {}): drag up or down, or scroll", keymap::shortcut(Key::SculptSizeScroll), keymap::shortcut(Key::SculptSmaller), keymap::shortcut(Key::SculptLarger)))
                             diameter := mod.widgets.FabBrushDial{ width: 38 sculpt: true }
                         }
                         FabTip{ text: "Sculpt strength (0.1 to 1.0): drag up or down, or scroll"
                             strength := mod.widgets.FabBrushDial{ width: 38 sculpt: true strength: true }
+                        }
+                        sculpt_palette_sep := VSep{}
+                        sculpt_palette_tip := FabTip{ text: "Click a swatch to colour new clay or spraypaint"
+                            sculpt_palette := mod.widgets.FabPaintPalette{ width: Fit }
                         }
                     }
                     // Arrange: the room it keeps between parts, and the button that arranges them all.
@@ -2691,9 +2706,7 @@ impl Widget for FabStage {
                 let sb = v.widget(cx, ids!(model_ui.context.sculpt_bar));
                 sb.set_visible(cx, sculpt_on);
                 if let Some(op) = tools.sculpt {
-                    for &(id, brush) in SCULPT_BRUSHES {
-                        sb.radio_button(cx, id).set_active(cx, op == brush, Animate::No);
-                    }
+                    select_sculpt_brush(cx, &sb, op);
                 }
                 let fb = v.widget(cx, ids!(model_ui.context.force_bar));
                 fb.set_visible(cx, tools.force.is_some());
@@ -2885,6 +2898,33 @@ impl Widget for FabStage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sculpt_bar_selects_spraypaint_by_discriminant() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let stage = cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+                makepad_widgets_fab::fab_mod, makepad_widgets_pickers::pickers_mod,
+                makepad_widgets_data::dock_mod, makepad_widgets_data::data_mod,
+                makepad_widgets_extras::glass_mod, makepad_widgets_extras::color_mod,
+                makepad_widgets_extras::charts_mod, makepad_widgets_rich_text::rich_text_mod,
+            ]);
+            crate::script_mod(vm);
+            FabStage::script_new_with_default(vm)
+        });
+        let bar = stage.view.widget(&cx, ids!(model_ui.context.sculpt_bar));
+        let mut state = AppState::default();
+        select_sculpt_brush(&mut cx, &bar, StrokeOp::ClayAdd);
+        assert!(bar.radio_button(&cx, ids!(s_clay_add)).active(&cx));
+        apply(&mut state, &StageAction::SculptOp(StrokeOp::Spraypaint { slot: 7 }));
+        select_sculpt_brush(&mut cx, &bar, crate::tools::sculpt::operation(&state));
+        for &(id, _) in SCULPT_BRUSHES {
+            let button = bar.radio_button(&cx, id);
+            assert!(button.borrow().is_some(), "missing brush button {id:?}");
+            assert_eq!(button.active(&cx), id == ids!(s_spraypaint), "selection of {id:?}");
+        }
+    }
 
     #[test]
     fn mechanics_hides_design_handles_and_releases_their_hit_targets() {

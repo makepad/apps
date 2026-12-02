@@ -1715,6 +1715,7 @@ impl App {
                 KeyCode::KeyC => Some(StageAction::SculptOp(StrokeOp::Crease)),
                 KeyCode::KeyS => Some(StageAction::SculptOp(StrokeOp::Smooth)),
                 KeyCode::KeyF => Some(StageAction::SculptOp(StrokeOp::Flatten)),
+                KeyCode::KeyP => Some(StageAction::SculptOp(StrokeOp::Spraypaint { slot: 0 })),
                 KeyCode::LBracket => Some(StageAction::SculptRadius(st.sculpt_radius / 1.25)),
                 KeyCode::RBracket => Some(StageAction::SculptRadius(st.sculpt_radius * 1.25)),
                 _ => None,

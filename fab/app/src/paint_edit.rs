@@ -170,19 +170,30 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction, frame: Option<&[
             }
             Ok(edits)
         }
-        PartAction::SculptStroke { object, op, radius, strength, points, plane } => {
+        PartAction::SculptStroke { object, op, radius, strength, points, plane, rgb, color } => {
             // Brush points, radius and the press plane are already in the model frame.
             let i = ev.plate.placed_parts().position(|p| p.object == *object).ok_or("The sculpted part is no longer placed")?;
             if op.is_paint() {
                 return Err("Not a sculpt brush".into());
             }
+            if rgb.is_some_and(|c| !c.iter().all(|v| v.is_finite())) {
+                return Err("The sculpt stroke has no valid colour".into());
+            }
+            let spray = matches!(op, fab_paint_field::StrokeOp::Spraypaint { .. });
+            if spray && rgb.is_none() {
+                return Err("Spraypaint requires a colour".into());
+            }
+            let stroke_rgb = if spray || op.takes_color() { *rgb } else { None };
             if points.is_empty() || !radius.is_finite() || *radius <= 0.0 || !strength.is_finite() || !points.iter().flatten().all(|v| v.is_finite()) {
                 return Err("The sculpt stroke has no valid brush points".into());
             }
             let (inst, solid) = c.part(object).ok_or("The sculpted solid no longer exists")?;
             let file = inst.script.file.clone();
             let strokes_file = strokes_file_of(&file, PaintTarget::Color);
-            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: *op, rgb: None, radius: *radius, strength: *strength, points: points.clone(), plane: *plane }];
+            let mut edits = vec![Change::Stroke { file: strokes_file.clone(), op: *op, rgb: stroke_rgb, radius: *radius, strength: *strength, points: points.clone(), plane: *plane }];
+            if let (Some(rgb), Some(name)) = (stroke_rgb, color) {
+                edits.extend(paint_as(c, ev, object, std::slice::from_ref(&rgb), name, None)?);
+            }
             // A sculpt never moves its part: the plate arranges a free object by its box, which
             // a stroke can grow, so a free object is pinned where it is (its model origin's place
             // on the bed) in the same step.
@@ -274,19 +285,98 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction, frame: Option<&[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fab_paint_field::StrokeOp;
+
+    fn sculpt_session() -> fab_ai::Session {
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+        let source = format!("{}let body = m.box({{size: [4mm 4mm 4mm]}})\nobject(body)\n", fab_model::program::EMPTY);
+        // The first project colour is the part's own. The brush swatches must be distinct from it.
+        let project = "use mod.fab.*\ncolor(\"White\", rgb: #xffffff)\nscript(\"t.cad.splash\")\n";
+        session.model = fab_model::FabModel::load("t", project, [("t.cad.splash".into(), source)].into()).unwrap();
+        session.rebuild().unwrap();
+        session
+    }
+
+    fn sculpt_batch(session: &fab_ai::Session, op: StrokeOp, point: [f64; 3], rgb: Option<[f32; 3]>, color: Option<&str>) -> Result<Vec<Change>, String> {
+        let ev = session.last.as_ref().unwrap();
+        let plane = matches!(op, StrokeOp::Flatten | StrokeOp::Spraypaint { .. }).then(|| (point.map(|v| v as f32), [1., 0., 0.]));
+        let action = PartAction::SculptStroke {
+            object: ev.plate.parts[0].object.clone(), op, radius: 1., strength: 1., points: vec![point],
+            plane, rgb, color: color.map(str::to_owned),
+        };
+        edits(session.compiled.as_ref().unwrap(), ev, &action, ev.placed_frame(0))
+    }
+
+    #[test]
+    fn sculpt_stroke_forwards_rgb_and_pairs_named_color() {
+        let mut session = sculpt_session();
+        let rgb = [0.9, 0.1, 0.1];
+        let batch = sculpt_batch(&session, StrokeOp::ClayAdd, [2., 0., 0.], Some(rgb), Some("Red")).unwrap();
+        assert!(batch.iter().any(|e| matches!(e, Change::Stroke { op: StrokeOp::ClayAdd, rgb: Some(c), .. } if *c == rgb)));
+        assert!(batch.iter().any(|e| matches!(e, Change::Place { arg: PlaceArg::Paint(pairs), .. } if pairs.contains(&(srgb(rgb), "Red".into())))));
+        let reply = session.commit("add red clay", batch);
+        assert!(reply.ok, "{}", reply.text);
+        let ev = session.last.as_ref().unwrap();
+        let field = ev.placed_field(0).unwrap();
+        let paint = ev.paint[0].as_ref().unwrap();
+        assert!(fab_model::eval::ClayPaint::of(&field.shape, &paint.colors).is_some());
+        let crown = fab_model::weave::affine(&field.to_printer, [3., 0., 0.]);
+        let slot = paint.slot_at(crown);
+        assert_ne!(slot, 0, "the new clay must print in its own colour");
+        assert_eq!(paint.colors[slot as usize].color.as_deref(), Some("Red"));
+    }
+
+    #[test]
+    fn sculpt_stroke_rejects_uncolored_spraypaint_and_strips_rgb_from_smooth_flatten() {
+        let session = sculpt_session();
+        let top = [2., 0., 0.];
+        let spray = StrokeOp::Spraypaint { slot: 0 };
+        assert_eq!(sculpt_batch(&session, spray, top, None, Some("Red")).unwrap_err(), "Spraypaint requires a colour");
+        assert_eq!(sculpt_batch(&session, StrokeOp::Raise, top, Some([0., f32::NAN, 1.]), None).unwrap_err(), "The sculpt stroke has no valid colour");
+        for op in [StrokeOp::Smooth, StrokeOp::Flatten] {
+            let batch = sculpt_batch(&session, op, top, Some([1., 0., 0.]), Some("Red")).unwrap();
+            assert!(batch.iter().any(|e| matches!(e, Change::Stroke { op: kept, rgb: None, .. } if *kept == op)));
+            assert!(!batch.iter().any(|e| matches!(e, Change::Place { arg: PlaceArg::Paint(_), .. } | Change::Color { .. })));
+        }
+    }
+
+    #[test]
+    fn spraypaint_on_sculpted_part_commits_and_recolors_slice_sample() {
+        let mut session = sculpt_session();
+        let add = sculpt_batch(&session, StrokeOp::ClayAdd, [2., 0., 0.], None, None).unwrap();
+        let reply = session.commit("add clay", add);
+        assert!(reply.ok, "{}", reply.text);
+        let before = session.last.as_ref().unwrap();
+        let field = before.placed_field(0).unwrap();
+        let key = field.key;
+        let crown = [3., 0., 0.];
+        let point = fab_model::weave::affine(&field.to_printer, crown);
+        assert_eq!(before.paint[0].as_ref().map_or(0, |p| p.slot_at(point)), 0);
+
+        let spray = sculpt_batch(&session, StrokeOp::Spraypaint { slot: 0 }, crown, Some([0.1, 0.2, 0.9]), Some("Blue")).unwrap();
+        let reply = session.commit("spray blue", spray);
+        assert!(reply.ok, "{}", reply.text);
+        let after = session.last.as_ref().unwrap();
+        let field = after.placed_field(0).unwrap();
+        assert_eq!(field.key, key);
+        assert_eq!(fab_model::weave::affine(&field.to_printer, crown), point, "the part stayed on the bed");
+        let paint = after.paint[0].as_ref().unwrap();
+        let slot = paint.sample_at(point).slot;
+        assert_ne!(slot, 0, "the spray must reach the slice sample");
+        assert_eq!(paint.colors[slot as usize].color.as_deref(), Some("Blue"));
+        assert_eq!(paint.slot_at(fab_model::weave::affine(&field.to_printer, [-2., 0., 0.])), 0);
+    }
 
     #[test]
     fn flatten_pins_a_free_mesh_and_keeps_its_press_plane() {
-        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
-        let source = format!("{}let body = m.box({{size: [4mm 4mm 4mm]}})\nobject(body)\n", fab_model::program::EMPTY);
-        session.model = fab_model::FabModel::with_script("t", "t.cad.splash", &source);
-        let ev = session.rebuild().unwrap();
+        let mut session = sculpt_session();
+        let ev = session.last.clone().unwrap();
         assert!(ev.placed_field(0).is_none());
         let frame = ev.placed_frame(0).unwrap();
         let at = [frame[0][3], frame[1][3]];
         let plane = ([2., 0., 0.], [1., 0., 0.]);
         let action = PartAction::SculptStroke { object: ev.plate.parts[0].object.clone(), op: fab_paint_field::StrokeOp::Flatten,
-            radius: 0.5, strength: 1., points: vec![[2., 0., 0.]], plane: Some(plane) };
+            radius: 0.5, strength: 1., points: vec![[2., 0., 0.]], plane: Some(plane), rgb: None, color: None };
         let batch = edits(session.compiled.as_ref().unwrap(), &ev, &action, Some(frame)).unwrap();
         assert!(batch.iter().any(|e| matches!(e, Change::Stroke { file, plane: Some(p), .. } if file == "t.strokes" && *p == plane)));
         assert!(batch.iter().any(|e| matches!(e, Change::Place { arg: PlaceArg::At(Some(p)), .. } if *p == at)));
@@ -296,7 +386,7 @@ mod tests {
         // A second gesture on the newly hosted solid reaches the slicer.
         let ev = session.last.as_ref().unwrap();
         let add = PartAction::SculptStroke { object: ev.plate.parts[0].object.clone(), op: fab_paint_field::StrokeOp::ClayAdd,
-            radius: 0.6, strength: 1., points: vec![[2., 0., 0.]], plane: None };
+            radius: 0.6, strength: 1., points: vec![[2., 0., 0.]], plane: None, rgb: None, color: None };
         let batch = edits(session.compiled.as_ref().unwrap(), ev, &add, ev.placed_frame(0)).unwrap();
         assert_eq!(batch.len(), 1, "the pinned part already reads its log");
         let reply = session.commit("add clay", batch);

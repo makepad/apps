@@ -1,0 +1,248 @@
+// These templates lower once into the same masked media, paths, text and
+// animated properties an author can place separately in a Motion document.
+use mod.std.*
+use mod.motion.*
+use mod.math.*
+use mod.pod.*
+
+let mono = Font{family: "JetBrains Mono"}
+let glass_label = fn(text, x, y, accent) {
+    return Text{text: text at: vec2(x, y) size: 12 font: mono valign: @center color: accent
+        plate: #121720e8 plate_radius: 8 plate_pad: vec2(8, 4) plate_stroke: #d3e2ff40 plate_width: 1}
+}
+let offset_time = fn(t, dt) {
+    if t.is_number() { return t + dt }
+    return t{offset: (t.offset ?? 0) + dt}
+}
+let liquid = fn(p, w, h, dw, dh, duration) {
+    let size = vec2(w, h)
+    let radius = clamp(p.radius ?? 22, 0, min(w, h) * 0.5)
+    let accent = p.accent ?? #9adfff
+    let start = p.start ?? 0
+    let span = p.span ?? nil
+    let available = if span != nil && span[1].is_number() { span[1] } else { duration }
+    let len = max(0.001, p.duration ?? (available - if start.is_number() { start } else { 0 }))
+    let ramp = min(0.5, len * 0.32)
+    let arrive = offset_time(start, ramp)
+    let leave = offset_time(start, len - ramp)
+    let end = offset_time(start, len)
+    let ease = spring(220, 24)
+    let outline = Rect{size: size radius: radius fill: #ffffff}
+    let layers = [
+        Rect{size: size y: 5 radius: radius fill: #05070a65 blur: 8}
+        Group{size: size mask: outline layers: [Image{src: @backdrop size: size blur: 9}]}
+        Rect{size: size radius: radius fill: #17212cd1 stroke: #c9e6ff73 width: 1}
+        Rect{at: vec2(radius, 1) size: vec2(max(1, w - 2 * radius), 1) fill: #f3fbff8a}
+    ]
+    let dot = p.dot ?? true
+    let x = if dot { 38 } else { 20 }
+    if dot { layers.push(Ellipse{at: vec2(18, h / 2 - 3.5) size: vec2(7, 7) fill: accent}) }
+    let title = p.title ?? ""
+    let sub = p.subtitle ?? ""
+    let metric = p.metric ?? ""
+    let badge = p.badge ?? ""
+    var right = w - 18
+    if badge != "" {
+        let bw = text_layout(badge, mono, 12).width
+        right = right - bw - 10
+        layers.push(glass_label(badge, right, h / 2, accent))
+        right = right - 18
+    }
+    if metric != "" {
+        layers.push(Text{text: metric at: vec2(right, h / 2) align: @right valign: @center font: mono size: 18 color: accent})
+        right = right - text_layout(metric, mono, 18).width - 14
+    }
+    if title != "" {
+        layers.push(Text{text: title at: vec2(x, if sub == "" { h / 2 } else { h / 2 - 10 }) valign: @center
+            size: 21 fit: max(1, right - x) color: #f5f8ff})
+    }
+    if sub != "" {
+        layers.push(Text{text: sub at: vec2(x, if title == "" { h / 2 } else { h / 2 + 14 }) valign: @center
+            size: 13 fit: max(1, right - x) color: #bdc9d6})
+    }
+    return Group{size: size layers: [Group{size: size layers: layers
+        y: keys([start, 16], [arrive, 0, ease], [leave, 0], [end, 12, ease])
+        opacity: keys([start, 0], [arrive, 1, ease], [leave, 1], [end, 0, ease])}]}
+}
+
+let loupe = fn(p, w, h, dw, dh, duration) {
+    let tx = p.target_x ?? dw * 0.42
+    let ty = p.target_y ?? dh * 0.52
+    let lx = p.lens_x ?? dw * 0.72
+    let ly = p.lens_y ?? dh * 0.36
+    let size = vec2(w, h)
+    let radius = clamp(p.radius ?? min(w, h) / 2, 0, min(w, h) / 2)
+    let src = p.src ?? @backdrop
+    let accent = p.accent ?? #bfe9ff
+    let crop = p.crop ?? nil
+    let fx = if crop == nil { tx } else { crop[0] + crop[2] * 0.5 }
+    let fy = if crop == nil { ty } else { crop[1] + crop[3] * 0.5 }
+    let zoom = max(0.01, p.zoom ?? if crop == nil { 2 } else { 1 })
+    let scale = if crop == nil { zoom } else { zoom * max(w / max(1, crop[2]), h / max(1, crop[3])) }
+    let image = if src == @backdrop {
+        Image{src: @backdrop size: size zoom: scale focus: vec2(fx, fy)}
+    } else {
+        let pos = vec2(w / 2 - fx * scale, h / 2 - fy * scale)
+        let full = vec2(dw * scale, dh * scale)
+        if (p.kind ?? @image) == @video { Video{src: src at: pos size: full fit: @fill} }
+        else { Image{src: src at: pos size: full fit: @fill} }
+    }
+    let start = p.start ?? 0
+    let ring = Rect{size: size radius: radius fill: #00000000}
+    let rim = vec2(lx - w / 2, ly - h / 2)
+    let target = vec2(tx, ty)
+    return Group{layers: [
+        Path{points: [target, vec2(tx + (lx - tx) * 0.35, ty), vec2(lx, ly)] fill: #00000000
+            stroke: accent width: 1.5 trim_end: tween(0, 1, start, offset_time(start, 0.55), @ease_out_cubic)}
+        Ellipse{at: vec2(tx - 8, ty - 8) anchor: vec2(0.5, 0.5) size: vec2(16, 16)
+            fill: #00000000 stroke: accent width: 1.5 scale: repeat(tween(0.85, 1.2, 0, 0.6, @ease_in_out_sine), 0.6, @pingpong)}
+        Ellipse{at: vec2(tx - 2, ty - 2) size: vec2(4, 4) fill: accent}
+        Group{at: rim size: size layers: [
+            Rect{size: size y: 5 radius: radius fill: #080c1699 blur: 7}
+            Group{size: size mask: Rect{size: size radius: radius fill: #ffffff} layers: [image]}
+            ring{stroke: #1d2735 width: 5}
+            ring{stroke: accent width: 1.5}
+            Rect{at: vec2(3, 3) size: vec2(max(1, w - 6), max(1, h - 6)) radius: max(0, radius - 3)
+                stroke: #ffffff96 width: 1 fill: #00000000}
+        ]}
+    ]}
+}
+
+let clip = fn(src, size, kind) {
+    if src == @backdrop { return Image{src: src size: size} }
+    if kind == @image { return Image{src: src size: size fit: @fill} }
+    return Video{src: src size: size fit: @fill}
+}
+let tile_box = fn(i, count, cols, w, h, pad, gap) {
+    let c = min(count, max(1, if cols > 0 { floor(cols) } else { ceil(sqrt(count * min(1.0, w / h))) }))
+    let rows = ceil(count / c)
+    let gx = min(gap, max(0, (w - 2 * pad - c) / max(1, c - 1)))
+    let gy = min(gap, max(0, (h - 2 * pad - rows) / max(1, rows - 1)))
+    let tw = max(1, (w - 2 * pad - (c - 1) * gx) / c)
+    let th = max(1, (h - 2 * pad - (rows - 1) * gy) / rows)
+    let row = floor(i / c)
+    let used = min(c, max(1, count - row * c))
+    return {x: pad + ((c - used) / 2 + i % c) * (tw + gx) y: pad + row * (th + gy) w: tw h: th}
+}
+let grid = fn(p, w, h, dw, dh, duration) {
+    let items = p.items ?? [{src: @backdrop}]
+    let n = items.len()
+    if n > 9 { return "BentoGrid takes up to nine items" }
+    let tiles = []
+    let pad = clamp(p.pad ?? 0, 0, min(w, h) * 0.49)
+    let gap = max(0, p.gap ?? 10)
+    let cols = p.cols ?? 0
+    let radius = max(0, p.radius ?? 14)
+    let count = p.count ?? n
+    let focus = p.focus ?? -1
+    let progress = p.focus_progress ?? tween(0, 1, 0, 0.65, spring(220, 24))
+    for i in 0..n {
+        let item = items[i]
+        let counts = []
+        let locs = []
+        let sizes = []
+        let alphas = []
+        // Each stop is a layout, including the entry position of the next
+        // live tile. A seek samples the same two adjacent layouts.
+        for k in 1..(n + 1) {
+            if !count.is_number() || k == clamp(round(count), 1, n) {
+                let box = tile_box(i, k, cols, w, h, pad, gap)
+                let at = vec2(box.x, box.y)
+                let sz = vec2(box.w, box.h)
+                counts.push(k)
+                alphas.push(if i < k { 1 } else { 0 })
+                if focus >= 0 && focus < k {
+                    let f = tile_box(focus, k, cols, w, h, pad, gap)
+                    let sx = (w - 2 * pad) / f.w
+                    let sy = (h - 2 * pad) / f.h
+                    locs.push(blend(progress, [at, vec2(pad + (box.x - f.x) * sx, pad + (box.y - f.y) * sy)]))
+                    sizes.push(blend(progress, [sz, vec2(box.w * sx, box.h * sy)]))
+                } else {
+                    locs.push(at)
+                    sizes.push(sz)
+                }
+            }
+        }
+        let pick = fn(values) {
+            if counts.len() == 1 { return values[0] }
+            return blend(count, {at: counts values: values}, spring(220, 24))
+        }
+        let size = pick(sizes)
+        let kids = [clip(item.src, size, item.kind ?? @video),
+            Rect{size: size radius: radius fill: #00000000 stroke: item.accent ?? #d0e0ed70 width: 1.5}]
+        let label = item.label ?? ""
+        if label != "" { kids.push(glass_label(label, 14, 19, item.accent ?? #eaf5ff)) }
+        tiles.push(Group{at: pick(locs) size: size opacity: pick(alphas)
+            mask: Rect{size: size radius: radius fill: #ffffff} layers: kids})
+    }
+    return Group{size: vec2(w, h) mask: Rect{size: vec2(w, h) fill: #ffffff} layers: tiles}
+}
+
+let laser = fn(p, w, h, dw, dh, duration) {
+    let size = vec2(w, h)
+    let theta = p.angle ?? 0
+    let rad = theta * 0.01745329252
+    let nx = cos(rad)
+    let ny = sin(rad)
+    let distance = 0.5 * (abs(nx) * w + abs(ny) * h) + 10
+    let pos = blend(p.progress ?? tween(0, 1, 0, duration), [
+        vec2(w / 2 - nx * distance, h / 2 - ny * distance), vec2(w / 2 + nx * distance, h / 2 + ny * distance)])
+    let reach = sqrt(w * w + h * h) + 20
+    let beam = p.color ?? #5de3ff
+    let kids = [clip(p.right ?? @backdrop, size, @video),
+        Group{size: size mask_feather: 3 mask: Group{at: pos rotate: theta anchor: vec2(0, 0) layers: [
+            Rect{x: -2 * reach y: -reach size: vec2(2 * reach, 2 * reach) fill: #ffffff}]}
+            layers: [clip(p.left ?? @backdrop, size, @video)]}
+        Group{at: pos rotate: theta anchor: vec2(0, 0) layers: [
+            Rect{x: -5 y: -reach size: vec2(10, 2 * reach) fill: beam blur: 7 opacity: 0.6}
+            Rect{x: -1.6 y: -reach size: vec2(3.2, 2 * reach) fill: beam}
+            Rect{x: -0.5 y: -reach size: vec2(1, 2 * reach) fill: #efffff}
+        ]}]
+    if (p.label_left ?? "") != "" { kids.push(glass_label(p.label_left, 20, h - 24, #eff9ff)) }
+    if (p.label_right ?? "") != "" {
+        let width = text_layout(p.label_right, mono, 12).width
+        kids.push(glass_label(p.label_right, w - 20 - width, h - 24, #eff9ff))
+    }
+    return Group{size: size mask: Rect{size: size fill: #ffffff} layers: kids}
+}
+
+let hud = fn(p, w, h, dw, dh, duration) {
+    let accent = p.accent ?? #9deccd
+    let keys = p.keys ?? ["⌘", "S"]
+    let metrics = p.metrics ?? []
+    let row = []
+    var x = 14
+    for key in keys {
+        let width = max(26, text_layout(key, mono, 13).width + 12)
+        row.push(Rect{at: vec2(x, 9) size: vec2(width, 26) radius: 5 fill: #313842 stroke: #77828c width: 1})
+        row.push(Text{text: key font: mono size: 13 at: vec2(x + width / 2, 22) align: @center valign: @center color: #f2f6fa})
+        x = x + width + 5
+    }
+    for m in metrics {
+        if m.len() != 2 { return "each CinemaHud metric is [value, label]" }
+        x = x + 7
+        row.push(Rect{at: vec2(x, 10) size: vec2(1, 24) fill: #66717e82})
+        x = x + 10
+        row.push(Text{text: m[0] font: mono size: 13 at: vec2(x, 15) valign: @center color: #e9f1fb})
+        row.push(Text{text: m[1] font: mono size: 10 at: vec2(x, 31) valign: @center color: #a7b3bd})
+        x = x + max(text_layout(m[0], mono, 13).width, text_layout(m[1], mono, 10).width) + 4
+    }
+    if p.bars ?? false {
+        let track = music(p.music ?? @m)
+        let phase = p.beat_phase ?? fn(t, edit) { return track.beat_phase(edit) }
+        x = x + 6
+        for i in 0..7 {
+            let peak = 9 + 12 * sin((i + 1) * 0.43)
+            let height = blend(phase, {at: [0, 0.25, 1] values: [vec2(2, peak), vec2(2, peak * 0.7), vec2(2, 3)]})
+            row.push(Rect{at: vec2(x, 0) y: blend(phase, {at: [0, 0.25, 1] values: [30 - peak, 30 - peak * 0.7, 27]})
+                size: height radius: 1 fill: accent})
+            x = x + 4
+        }
+    }
+    let size = vec2(x + 10, 44)
+    return Group{size: size layers: [
+        Rect{size: size radius: 15 fill: #151a22ec stroke: #93a2b258 width: 1}
+        Group{layers: row}]}
+}
+
+{LiquidGlassCard: liquid SmartLoupe: loupe BentoGrid: grid LaserSplit: laser CinemaHud: hud}

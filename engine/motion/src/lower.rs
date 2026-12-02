@@ -58,7 +58,8 @@ pub(crate) struct Pass<'m> {
 }
 
 /// The layout templates' types.
-pub(crate) const TEMPLATES: &[&str] = &["Comic", "Polaroid", "Hud", "Words", "Shorts", "TokenStream", "Form", "CodeDraw", "UiWindow", "UiButton"];
+pub(crate) const TEMPLATES: &[&str] = &["Comic", "Polaroid", "Hud", "Words", "Shorts", "TokenStream", "Form", "CodeDraw", "UiWindow", "UiButton",
+    "LiquidGlassCard", "SmartLoupe", "BentoGrid", "LaserSplit", "CinemaHud"];
 
 /// Lower the document `root` in its VM. The diagnostics are where each
 /// problem is written.
@@ -877,6 +878,7 @@ impl Pass<'_> {
         let built = match ty {
             "Comic" => crate::templates::comic(&mut cx, o),
             "Polaroid" => crate::templates::polaroid(&mut cx, o),
+            "LiquidGlassCard" | "SmartLoupe" | "BentoGrid" | "LaserSplit" | "CinemaHud" => crate::templates::cinema(&mut cx, o, ty),
             "Hud" => crate::templates::hud(&mut cx, o),
             "Shorts" => crate::templates::shorts(&mut cx, o),
             "TokenStream" => crate::templates::token_stream(&mut cx, o, voice_times),

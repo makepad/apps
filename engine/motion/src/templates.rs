@@ -1361,3 +1361,123 @@ pub(crate) fn ui_button(cx: &mut Cx, o: ScriptObject) -> Made {
     let layers = array(cx, layers);
     out_group(cx, o, BOX_KEEP, vec![("size", page), ("layers", layers)])
 }
+
+/// Cinema templates build ordinary layers in the document VM. Pass the
+/// composition size explicitly so one kit works in landscape and portrait.
+pub(crate) fn cinema(cx: &mut Cx, o: ScriptObject, kind: &str) -> Made {
+    let module = cx.vm.module(id!(motion));
+    let exports = match obj::get(cx.vm, module, "__cinema_templates").as_object() {
+        Some(exports) => exports,
+        None => {
+            cx.vm.capture_errors();
+            let exports = cx.vm.eval(ScriptMod::new("", "", "motion://cinema", 0, 0, include_str!("cinema.splash"), &[]));
+            let errors = cx.vm.take_errors();
+            let exports = exports.as_object().filter(|_| errors.is_empty())
+                .ok_or_else(|| (String::new(), format!("cinema templates: {}", errors.join("; "))))?;
+            obj::set(cx.vm, module, "__cinema_templates", exports.into());
+            exports
+        }
+    };
+    let template = obj::get(cx.vm, exports, kind);
+    let default_size = match kind {
+        "LiquidGlassCard" => [cx.doc[0].min(424.0), 96.0],
+        "SmartLoupe" => [cx.doc[0].min(cx.doc[1]) * 0.32; 2],
+        _ => cx.doc,
+    };
+    let [w, h] = get_vec2(cx, o, "size", default_size)?;
+    if w <= 0.0 || h <= 0.0 {
+        return Err(("size".into(), "the kit needs a positive width and height".into()));
+    }
+    cx.vm.capture_errors();
+    let made = cx.vm.call(template, &[o.into(), w.into(), h.into(), cx.doc[0].into(), cx.doc[1].into(), cx.duration.into()]);
+    let errors = cx.vm.take_errors();
+    if made.is_err() || !errors.is_empty() {
+        return Err((String::new(), format!("{kind}: {}", errors.join("; "))));
+    }
+    if let Some(message) = obj::string(cx.vm, made) {
+        return Err((String::new(), message));
+    }
+    Ok(with_common(cx, o, made, &[]))
+}
+
+#[cfg(test)]
+mod cinema_tests {
+    use crate::plain::PrimitiveFrame;
+    use crate::{Item, ItemKind, Media, MotionDoc};
+
+    fn walk<'a>(item: &'a Item, out: &mut Vec<&'a Item>) {
+        out.push(item);
+        if let ItemKind::Group { children, .. } = &item.kind {
+            for child in children {
+                walk(child, out);
+            }
+        }
+    }
+
+    #[test]
+    fn cinema_motion_kits_evaluate_liquid_glass_loupe_bento_laser_and_hud() {
+        let doc = MotionDoc::load(r#"use mod.motion.*
+            let a = asset("ast_screen_a", "arev_1")
+            let b = asset("ast_screen_b", "arev_2")
+            Motion{size: vec2(640, 360) duration: 2 layers: [
+                LiquidGlassCard{title: "Latency" subtitle: "Frame time" metric: "1.98 ms" badge: "GPU" duration: 1}
+                SmartLoupe{target_x: 96 target_y: 120 zoom: 2.5}
+                BentoGrid{items: [{src: a label: "Stage"} {src: b label: "Story"}]
+                    focus: 1 focus_progress: tween(0, 1, 0, 1) gap: 8}
+                LaserSplit{left: a right: b angle: 18 progress: tween(0, 1, 0, 1) label_left: "A" label_right: "B"}
+                CinemaHud{keys: ["⌘", "S"] metrics: [["60 fps", "live"]] bars: true}
+            ]}"#).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+        for t in [0.0, 0.5, 1.0] {
+            let frame = doc.eval(t);
+            assert!(frame.errors.is_empty(), "at {t}: {:?}", frame.errors);
+            assert_eq!(frame.items.len(), 5);
+            let mut card = Vec::new();
+            walk(&frame.items[0], &mut card);
+            let frost = card.iter().find(|i| matches!(i.kind, ItemKind::Image { src: Media::Backdrop, .. })).unwrap();
+            assert!(frost.blur > 0.0);
+            let ItemKind::Group { children, .. } = &frame.items[0].kind else { panic!("card group") };
+            assert_eq!(children[0].opacity, if t == 0.5 { 1.0 } else { 0.0 }, "card enter/exit at {t}");
+            let mut lens = Vec::new();
+            walk(&frame.items[1], &mut lens);
+            assert!(lens.iter().any(|i| matches!(i.kind, ItemKind::Image { src: Media::Backdrop, zoom: 2.5, focus: Some([96.0, 120.0]), .. })));
+            let leader_end = lens.iter().find_map(|i| match &i.kind {
+                ItemKind::Primitive(PrimitiveFrame::Path { trim, .. }) => Some(trim[1]),
+                _ => None,
+            }).unwrap();
+            assert_eq!(leader_end == 0.0, t == 0.0);
+            assert_eq!(leader_end == 1.0, t == 1.0);
+            let mut tiles = Vec::new();
+            walk(&frame.items[2], &mut tiles);
+            let clips: Vec<_> = tiles.iter().filter_map(|item| match &item.kind {
+                ItemKind::Video { size: Some(size), source_time, .. } => Some((*source_time, size[0])),
+                _ => None,
+            }).collect();
+            assert_eq!(clips.len(), 2);
+            assert!(clips.iter().all(|(playhead, _)| *playhead == t));
+            assert!((clips[1].1 - (316.0 + 324.0 * t)).abs() < 0.01, "focused width at {t}: {clips:?}");
+            let mut split = Vec::new();
+            walk(&frame.items[3], &mut split);
+            assert_eq!(split.iter().filter(|i| matches!(i.kind, ItemKind::Video { .. })).count(), 2);
+            assert!(split.iter().any(|i| matches!(&i.kind, ItemKind::Group { mask: Some(m), .. } if m.blur > 0.0)));
+            let mut hud = Vec::new();
+            walk(&frame.items[4], &mut hud);
+            let labels: Vec<_> = hud.iter().filter_map(|i| match &i.kind {
+                ItemKind::Primitive(PrimitiveFrame::Text { text, .. }) => Some(text.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(labels, ["⌘", "S", "60 fps", "live"]);
+        }
+        let doc = MotionDoc::load(r#"use mod.motion.*
+            Motion{size: [360, 640] duration: 2 layers: [
+                LiquidGlassCard{} SmartLoupe{src: asset("ast_a", "arev_1") crop: [10, 20, 90, 90] radius: 12}
+                BentoGrid{count: tween(1, 4, 0, 1) items: [{src: @backdrop}, {src: @backdrop}, {src: @backdrop}, {src: @backdrop}]}
+                LaserSplit{} CinemaHud{}
+            ]}"#).unwrap_or_else(|e| panic!("{e:#?}"));
+        for t in [0.0, 0.5, 1.0] {
+            let frame = doc.eval(t);
+            assert!(frame.errors.is_empty(), "at {t}: {:?}", frame.errors);
+            assert_eq!(frame.items.len(), 5);
+        }
+    }
+}

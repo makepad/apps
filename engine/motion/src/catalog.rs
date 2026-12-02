@@ -67,6 +67,30 @@ Motion{size: vec2(1280, 720) duration: 3.0 layers: [
     Ellipse{at: vec2(100, 260) x: tween(0, 900, 0, 3) size: vec2(200, 200) fill: #ffc23a}
     Polaroid{time: 1.0 span: [1.0, 2.0] caption: "that moment"}
 ]}"#,
+        "LiquidGlassCard" => r#"use mod.motion.*
+Motion{size: vec2(640, 360) duration: 3 background: #162434 layers: [
+    Ellipse{at: vec2(160, 36) size: vec2(270, 270) fill: #428aa6}
+    LiquidGlassCard{at: vec2(140, 136) size: vec2(360, 88) title: "Playback" subtitle: "Frame time" metric: "8 ms"}
+]}"#,
+        "SmartLoupe" => r#"use mod.motion.*
+Motion{size: vec2(640, 360) duration: 2 background: #142134 layers: [
+    Text{at: vec2(50, 180) text: "Frame 042" size: 32 color: #d3ecff}
+    SmartLoupe{target_x: 125 target_y: 195 lens_x: 420 lens_y: 135 size: vec2(160, 160) zoom: 2.5}
+]}"#,
+        "BentoGrid" => r#"use mod.motion.*
+Motion{size: vec2(640, 360) duration: 3 layers: [
+    BentoGrid{cols: 2 gap: 8 pad: 12 focus: 1 focus_progress: tween(0, 1, 1, 2)
+        items: [{src: asset("ast_editor", "arev_1") label: "Editor"} {src: asset("ast_preview", "arev_1") label: "Preview"}]}
+]}"#,
+        "LaserSplit" => r#"use mod.motion.*
+Motion{size: vec2(640, 360) duration: 3 layers: [
+    LaserSplit{left: asset("ast_grade", "arev_1") right: asset("ast_camera", "arev_1")
+        label_left: "Grade" label_right: "Camera" angle: 12 progress: tween(0, 1, 0, 3)}
+]}"#,
+        "CinemaHud" => r#"use mod.motion.*
+Motion{size: vec2(640, 360) duration: 2 layers: [
+    CinemaHud{at: vec2(24, 288) keys: ["Shift", "P"] metrics: [["60", "FPS"]] bars: true beat_phase: repeat(tween(0, 1, 0, 0.5), 0.5)}
+]}"#,
         "FlyThrough" => r#"use mod.motion.*
 Motion{size: vec2(1280, 720) duration: 3.0 layers: [
     FlyThrough{into: "title" letter: 1 time: 1.2 duration: 0.8 zoom: 40 layers: [

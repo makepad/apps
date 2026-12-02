@@ -71,6 +71,7 @@ pub use makepad_csg_graph as csg_graph;
 use makepad_csg_graph::edges::{EdgeFilter, EdgeKind, EdgeName, EdgeSel, Face as FaceRole, FaceName, Role};
 use makepad_csg_graph::{Align, BoolMode, BrepOp, SplitPiece, SplitPins, Font, SdfKernel, SdfNode, SdfShape, GearSpec, Graph, HoleKind, LoftSection, MirrorPlane, NodeId, Op, Open, Path3, Plane, Ring, Seg, Shape, Sketch, P3};
 use makepad_csg_mech::weave::{self, Frame, SquareLink, Weave, WeaveProfile};
+use makepad_csg_cad::constrain as solve;
 use names::Names;
 use protos::{Kind, Proto};
 use std::collections::{HashMap, HashSet};
@@ -636,6 +637,9 @@ pub struct Program {
     pub instructions: u64,
     /// The calls the script left for its host (`m.host_call`), in the order they were made.
     pub host_calls: Vec<HostCall>,
+    /// Each constrained sketch a solid took, in the order they were solved: one entry per
+    /// sketch, however many solids use it.
+    pub sketches: Vec<SketchDiag>,
 }
 
 /// The keepout records in `list` (the list a solid's `keepouts` field takes, read from a
@@ -722,17 +726,29 @@ pub fn evaluate_skipping(source: &str, opts: &Options, prior: Option<Arc<Names>>
 impl Options<'_> {
     /// Evaluate with the enclosing document's ordered `use` statements in a parent scope.
     pub fn evaluate_with_imports(&self, source: &str, imports: &[String], prior: Option<Arc<Names>>, skip: &[String]) -> Result<Program, EvalError> {
+        self.evaluate_into(source, imports, prior, skip, &Default::default())
+    }
+
+    /// [`Options::evaluate_with_imports`], with the report of each constrained sketch it solved
+    /// also when it fails: a sketch whose constraints contradict is an error, and its report
+    /// says which.
+    pub fn evaluate_reporting_sketches(&self, source: &str, imports: &[String]) -> Result<Program, (EvalError, Vec<SketchDiag>)> {
+        let sketches = Default::default();
+        self.evaluate_into(source, imports, None, &[], &sketches).map_err(|e| (e, sketches.into_inner()))
+    }
+
+    fn evaluate_into(&self, source: &str, imports: &[String], prior: Option<Arc<Names>>, skip: &[String], sketches: &std::cell::RefCell<Vec<SketchDiag>>) -> Result<Program, EvalError> {
         let names = match prior.filter(|names| names.syntax.source() == source) {
             Some(names) => names,
             None => names_of(source)?,
         };
         count_work(1, 0);
         let ev = vm::evaluate(source, self, imports)?;
-        lower_program(ev, self, names, skip).map_err(EvalError::Document)
+        lower_program(ev, self, names, skip, sketches).map_err(EvalError::Document)
     }
 }
 
-fn lower_program(mut ev: vm::Evaluated, opts: &Options, names: Arc<Names>, skip: &[String]) -> Result<Program, Vec<Diag>> {
+fn lower_program(mut ev: vm::Evaluated, opts: &Options, names: Arc<Names>, skip: &[String], sketches: &std::cell::RefCell<Vec<SketchDiag>>) -> Result<Program, Vec<Diag>> {
     let ctx = ev.ctx.clone();
     let instructions = ev.instructions;
     let mut part_names = part_names(&names, &ctx.borrow().parts);
@@ -753,7 +769,7 @@ fn lower_program(mut ev: vm::Evaluated, opts: &Options, names: Arc<Names>, skip:
         }
         let named_lines = part_names.iter().filter(|n| n.contains('@')).cloned().collect();
         let fn_calls = fn_calls(&names, &ctx.parts, &part_names);
-        let mut l = Lower { reader, graph: Graph::new(), solids: Vec::new(), notes: Vec::new(), memo: HashMap::new(), path_segments: HashMap::new(), profile_paths: HashMap::new(), scaled_holes: HashMap::new(), bodies: HashMap::new(), lowering: Vec::new(), roots: std::collections::HashSet::new(), names: &names, part_names: &part_names, pieces: ctx.parts.iter().map(|p| p.piece).collect(), fn_calls: &fn_calls, named_lines, unit: opts.unit, assets: opts.assets, images: opts.images, materials: Vec::new(), material_filaments: HashMap::new(), weave: opts.weave, texture_lib: ctx.texture.as_ref().map(|r| r.as_object()), solved: &opts.solved, stress_requests: Vec::new(), grow_requests: Vec::new(), veins_requests: Vec::new(), generated: opts.generated, panels: Vec::new(), gen_requests: Vec::new(), gen_ids: HashMap::new(), skip };
+        let mut l = Lower { reader, graph: Graph::new(), solids: Vec::new(), notes: Vec::new(), memo: HashMap::new(), path_segments: HashMap::new(), profile_paths: HashMap::new(), scaled_holes: HashMap::new(), bodies: HashMap::new(), lowering: Vec::new(), roots: std::collections::HashSet::new(), names: &names, part_names: &part_names, pieces: ctx.parts.iter().map(|p| p.piece).collect(), fn_calls: &fn_calls, named_lines, unit: opts.unit, assets: opts.assets, images: opts.images, materials: Vec::new(), material_filaments: HashMap::new(), weave: opts.weave, texture_lib: ctx.texture.as_ref().map(|r| r.as_object()), solved: &opts.solved, stress_requests: Vec::new(), grow_requests: Vec::new(), veins_requests: Vec::new(), generated: opts.generated, panels: Vec::new(), gen_requests: Vec::new(), gen_ids: HashMap::new(), skip, sketches, constrained: HashMap::new() };
         for call in &ctx.roots {
             for (_, value) in &call.args {
                 let v = l.reader.read(*value);
@@ -865,7 +881,7 @@ fn lower_program(mut ev: vm::Evaluated, opts: &Options, names: Arc<Names>, skip:
         Param { name: site.and_then(|s| s.name.clone()), call: call.clone(), value_span }
     }).collect();
     let inputs_read = ctx.borrow().inputs_read.clone();
-    Ok(Program { graph, material_filaments, solids, joints, params, roots, names, notes, stress_requests, grow_requests, veins_requests, panels, gen_requests, instructions, inputs_read, host_calls })
+    Ok(Program { graph, material_filaments, solids, joints, params, roots, names, notes, stress_requests, grow_requests, veins_requests, panels, gen_requests, instructions, inputs_read, host_calls, sketches: sketches.borrow().clone() })
 }
 
 /// Each part made inside a script fn: the call at the top level it came from, and whether the
@@ -944,6 +960,523 @@ fn flat(v: &V) -> Vec<&V> {
     }
 }
 
+/// What one constrained sketch (`ConstrainedSketch{..}`, `m.constrained_sketch({..})`) solved to:
+/// its health, the freedom it has left and its measured dimensions. Lengths are in mm whatever
+/// the host's unit, angles in degrees.
+#[derive(Clone, Debug)]
+pub struct SketchDiag {
+    /// Its `name`, else the `let` it is the value of, else `sketch<n>`.
+    pub name: String,
+    pub status: makepad_csg_cad::constrain::ConstraintStatus,
+    /// Degrees of freedom left.
+    pub dof: usize,
+    /// The largest remaining constraint residual (mm).
+    pub residual: f64,
+    pub entities: SketchEntityCounts,
+    /// The constraints as written, driven dimensions included (an arc's own two are not).
+    pub constraints: usize,
+    pub redundant_count: usize,
+    /// The dependent sets among the constraints, redundant and conflicting.
+    pub conflicts: Vec<SketchConflictSummary>,
+    /// The points that can still move, in the order they were written.
+    pub under_constrained_points: Vec<FreePointSummary>,
+    /// Each driven dimension by its label, with what it measures.
+    pub driven: Vec<(String, f64)>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SketchEntityCounts {
+    pub points: usize,
+    pub lines: usize,
+    pub circles: usize,
+    pub arcs: usize,
+    /// How many of the lines, circles and arcs are construction geometry.
+    pub construction: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SketchConflictSummary {
+    pub kind: makepad_csg_cad::constrain::ConflictKind,
+    /// The constraints that take part, as [`SketchDiag`] labels them: `c5:length(bottom)=40mm`
+    /// (the sixth written), or `arc(cap):start_on_circle` for one an arc brings.
+    pub labels: Vec<String>,
+    /// How far their targets disagree (mm).
+    pub inconsistency: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FreePointSummary {
+    pub name: String,
+    pub at_mm: [f64; 2],
+    /// 1: it moves along `axes[0]`; 2: free in the plane.
+    pub dof: u8,
+    /// Unit directions of motion; zero where `dof` does not reach.
+    pub axes: [[f64; 2]; 2],
+}
+
+#[derive(Clone, Copy)]
+enum SketchEnt {
+    Point(solve::PointId),
+    Line(solve::LineId),
+    Circle(solve::CircleId),
+    Arc(solve::ArcId),
+}
+
+/// A point, line, circle or arc's name: `"o"` or `@o`.
+fn sketch_name(v: &V) -> Option<&str> {
+    match v {
+        V::Str(s) | V::Id(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+/// A number as a label writes it: six decimals at most, no trailing zeros.
+fn sketch_number(v: f64) -> String {
+    let r = (v * 1e6).round() / 1e6;
+    format!("{}", if r == 0.0 { 0.0 } else { r })
+}
+
+/// A constraint as written, before its names are looked up.
+struct SketchWritten<'o> {
+    kind: &'o str,
+    operands: Vec<&'o str>,
+    /// As the script gave it: metres or radians.
+    value: Option<f64>,
+    at: Option<[f64; 2]>,
+    driven: bool,
+}
+
+/// A constrained sketch being read: the solver's system in mm, and the names its ids go by.
+#[derive(Default)]
+struct SketchBuild {
+    sys: solve::System,
+    ents: std::collections::BTreeMap<String, SketchEnt>,
+    points: Vec<String>,
+    lines: Vec<String>,
+    /// By circle id: a circle's name, or the name of the arc it backs.
+    circles: Vec<String>,
+    arcs: Vec<String>,
+    counts: SketchEntityCounts,
+    /// By the id the solver gave: an arc shifts every later id by two.
+    labels: std::collections::BTreeMap<solve::ConstraintId, String>,
+    /// The driven dimensions that measure an angle (reported in degrees).
+    angles: HashSet<solve::ConstraintId>,
+    written: usize,
+}
+
+impl SketchBuild {
+    const MM: f64 = 1000.0;
+
+    fn add(&mut self, f: &Fields, name: &str, ent: SketchEnt) -> Res<()> {
+        if self.ents.insert(name.to_string(), ent).is_some() {
+            return f.err(format!("two things are named '{name}': points, lines, circles and arcs share one set of names"));
+        }
+        Ok(())
+    }
+
+    /// The `[{id ..} ...]` (or `{name: {..} ...}`) records of `key`, each with only `keys`.
+    fn records<'o>(f: &Fields<'o>, key: &str, keys: &[&str]) -> Res<Vec<(&'o str, &'o Obj)>> {
+        let bad = || f.err(format!("'{key}' is a list of records: [{{id: \"name\" {}: ..}} ...]", keys.join(": .. ")));
+        let mut out = Vec::new();
+        match f.get(key) {
+            None => {}
+            Some(V::Arr(list)) => {
+                for v in list {
+                    let Some(o) = v.obj().filter(|o| o.proto.is_none()) else { return bad() };
+                    let Some(id) = o.get("id").and_then(sketch_name) else { return f.err(format!("each of '{key}' needs its name: {{id: \"name\" ..}}")) };
+                    out.push((id, &**o));
+                }
+            }
+            Some(V::Obj(map)) if map.proto.is_none() => {
+                for (id, v) in &map.fields {
+                    let Some(o) = v.obj().filter(|o| o.proto.is_none()) else { return bad() };
+                    out.push((id.as_str(), &**o));
+                }
+            }
+            Some(_) => return bad(),
+        }
+        for (id, o) in &out {
+            if let Some((k, _)) = o.fields.iter().find(|(k, _)| k != "id" && k != "construction" && !keys.contains(&k.as_str())) {
+                return f.err(format!("{key} '{id}' has no field '{k}' (fields: id, {}, construction)", keys.join(", ")));
+            }
+        }
+        Ok(out)
+    }
+
+    fn point_of(&self, f: &Fields, key: &str, id: &str, rec: &Obj, field: &str) -> Res<solve::PointId> {
+        match rec.get(field).and_then(sketch_name).map(|n| (n, self.ents.get(n))) {
+            Some((_, Some(SketchEnt::Point(p)))) => Ok(*p),
+            Some((n, _)) => f.err(format!("{key} '{id}': '{field}' names '{n}', which is not one of the points")),
+            None => f.err(format!("{key} '{id}' needs '{field}': a point's name")),
+        }
+    }
+
+    fn construction(&mut self, f: &Fields, key: &str, id: &str, rec: &Obj) -> Res<bool> {
+        let on = match rec.get("construction") {
+            None | Some(V::Nil) => false,
+            Some(V::Bool(b)) => *b,
+            Some(other) => return f.err(format!("{key} '{id}': 'construction' must be true or false, not {}", other.describe())),
+        };
+        self.counts.construction += on as usize;
+        Ok(on)
+    }
+
+    /// The points, lines, circles and arcs, in mm.
+    fn geometry(&mut self, f: &Fields) -> Res<()> {
+        let points = match f.need("points")? {
+            V::Obj(o) if o.proto.is_none() && !o.fields.is_empty() => &o.fields,
+            other => return f.err(format!("'points' names each point where it is drawn: {{o: [0mm 0mm] a: [40mm 0mm]}}, not {}", other.describe())),
+        };
+        for (name, at) in points {
+            let at = f.nums(&format!("points.{name}"), at, 2)?;
+            let id = self.sys.point([at[0] * Self::MM, at[1] * Self::MM]);
+            self.add(f, name, SketchEnt::Point(id))?;
+            self.points.push(name.clone());
+        }
+        for (id, rec) in Self::records(f, "lines", &["a", "b"])? {
+            let line = self.sys.line(self.point_of(f, "lines", id, rec, "a")?, self.point_of(f, "lines", id, rec, "b")?);
+            let construction = self.construction(f, "lines", id, rec)?;
+            self.sys.set_line_construction(line, construction);
+            self.add(f, id, SketchEnt::Line(line))?;
+            self.lines.push(id.to_string());
+        }
+        for (id, rec) in Self::records(f, "circles", &["center", "radius"])? {
+            let radius = match rec.get("radius") {
+                Some(v) => f.number(&format!("circles.{id}.radius"), v)? * Self::MM,
+                None => return f.err(format!("circles '{id}' needs 'radius': the radius it is drawn with")),
+            };
+            if !(radius > 0.0) {
+                return f.err(format!("circles '{id}': 'radius' must be more than 0"));
+            }
+            let circle = self.sys.circle(self.point_of(f, "circles", id, rec, "center")?, radius);
+            let construction = self.construction(f, "circles", id, rec)?;
+            self.sys.set_circle_construction(circle, construction);
+            self.add(f, id, SketchEnt::Circle(circle))?;
+            self.circles.push(id.to_string());
+        }
+        for (id, rec) in Self::records(f, "arcs", &["center", "start", "end"])? {
+            let [center, start, end] = [self.point_of(f, "arcs", id, rec, "center")?, self.point_of(f, "arcs", id, rec, "start")?, self.point_of(f, "arcs", id, rec, "end")?];
+            let arc = self.sys.arc(center, start, end);
+            // The arc brought its two on-circle constraints: they are the last two ids.
+            let n = self.sys.constraints.len();
+            self.labels.insert(n - 2, format!("arc({id}):start_on_circle"));
+            self.labels.insert(n - 1, format!("arc({id}):end_on_circle"));
+            let construction = self.construction(f, "arcs", id, rec)?;
+            self.sys.set_arc_construction(arc, construction);
+            self.add(f, id, SketchEnt::Arc(arc))?;
+            self.circles.push(id.to_string());
+            self.arcs.push(id.to_string());
+        }
+        self.counts.points = self.points.len();
+        self.counts.lines = self.lines.len();
+        self.counts.arcs = self.arcs.len();
+        self.counts.circles = self.circles.len() - self.arcs.len();
+        Ok(())
+    }
+
+    /// Constraint `i` as written: `[@kind names.. value]`, `[@driven [..]]`,
+    /// `{kind: @kind a: name .. value: v driven: false}` or `{kind: names value: v}`.
+    fn written<'o>(f: &Fields<'o>, i: usize, v: &'o V, driven: bool) -> Res<SketchWritten<'o>> {
+        macro_rules! bad {
+            ($why:expr) => {
+                f.err(format!("constraint {i} {}", $why))
+            };
+        }
+        let pair = |v: &V| match v {
+            V::Arr(a) if a.len() == 2 => match (&a[0], &a[1]) {
+                (V::Num(x), V::Num(y)) if x.is_finite() && y.is_finite() => Some([*x, *y]),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut w = SketchWritten { kind: "", operands: Vec::new(), value: None, at: None, driven };
+        match v {
+            V::Arr(items) => {
+                let Some(kind) = items.first().and_then(sketch_name) else { return bad!("starts with its kind: [@horizontal @bottom], [@length @bottom 40mm]") };
+                if kind == "driven" {
+                    return match &items[1..] {
+                        [inner @ (V::Arr(_) | V::Obj(_))] if !driven => Self::written(f, i, inner, true),
+                        _ => bad!("is [@driven [@distance @a @b]]: one dimension to measure"),
+                    };
+                }
+                w.kind = kind;
+                for item in &items[1..] {
+                    match item {
+                        V::Num(n) if n.is_finite() && w.value.is_none() => w.value = Some(*n),
+                        V::Arr(_) if w.at.is_none() && pair(item).is_some() => w.at = pair(item),
+                        other => match sketch_name(other) {
+                            Some(name) if w.value.is_none() && w.at.is_none() => w.operands.push(name),
+                            _ => return bad!(format!("(`{kind}`) takes names, then its value: {} is out of place", other.describe())),
+                        },
+                    }
+                }
+            }
+            V::Obj(rec) if rec.proto.is_none() && !rec.fields.is_empty() => {
+                let names = |w: &mut SketchWritten<'o>, key: &str, v: &'o V| match v {
+                    V::Arr(list) if list.iter().all(|x| sketch_name(x).is_some()) => Ok(w.operands.extend(list.iter().filter_map(sketch_name))),
+                    one => match sketch_name(one) {
+                        Some(name) => Ok(w.operands.push(name)),
+                        None => bad!(format!("'{key}' takes a name or a list of names, not {}", one.describe())),
+                    },
+                };
+                let kinded = rec.get("kind").is_some();
+                for (key, value) in &rec.fields {
+                    match (key.as_str(), value) {
+                        ("kind", v) => match sketch_name(v) {
+                            Some(kind) => w.kind = kind,
+                            None => return bad!(format!("'kind' is a name like @distance, not {}", v.describe())),
+                        },
+                        ("value", V::Num(n)) if n.is_finite() => w.value = Some(*n),
+                        ("driven", V::Bool(b)) => w.driven |= *b,
+                        ("at", v) if pair(v).is_some() => w.at = pair(v),
+                        ("value" | "driven" | "at", v) => return bad!(format!("'{key}' can't be {}: value is a number, driven true or false, at [x y]", v.describe())),
+                        // `{length: "bottom" value: 40mm}`: the first other field names the kind.
+                        (kind, v) if !kinded && w.kind.is_empty() => {
+                            w.kind = kind;
+                            names(&mut w, key, v)?;
+                        }
+                        (_, v) if kinded => names(&mut w, key, v)?,
+                        _ => return bad!(format!("(`{}`) has no field '{key}' (fields: value, driven, at)", w.kind)),
+                    }
+                }
+                if w.kind.is_empty() {
+                    return bad!("has no kind: {kind: @distance a: @o b: @a value: 40mm} or {length: \"bottom\" value: 40mm}");
+                }
+            }
+            other => return bad!(format!("is [@kind names.. value] or {{kind: names value: v}}, not {}", other.describe())),
+        }
+        Ok(w)
+    }
+
+    /// Adds constraint `i`, labelled by the id the solver gives it.
+    fn constrain(&mut self, f: &Fields, i: usize, w: SketchWritten) -> Res<()> {
+        use solve::Constraint as C;
+        let kind = match w.kind {
+            "fix" => "fixed",
+            "equal_length" | "equal_radius" => "equal",
+            "tangent_at" => "tangent",
+            "point_line_distance" => "distance",
+            other => other,
+        };
+        let shown = format!("c{i}:{kind}({})", w.operands.join(","));
+        macro_rules! bad {
+            ($why:expr) => {
+                f.err(format!("constraint {shown}: {}", $why))
+            };
+        }
+        let mut ents = Vec::with_capacity(w.operands.len());
+        for name in &w.operands {
+            match self.ents.get(*name) {
+                Some(e) => ents.push(*e),
+                None => return bad!(format!("nothing is named '{name}' (points: {}; lines: {}; circles and arcs: {})", self.points.join(", "), self.lines.join(", "), self.circles.join(", "))),
+            }
+        }
+        let what = |e: &SketchEnt| match e {
+            SketchEnt::Point(_) => "a point",
+            SketchEnt::Line(_) => "a line",
+            SketchEnt::Circle(_) => "a circle",
+            SketchEnt::Arc(_) => "an arc",
+        };
+        macro_rules! wrong {
+            ($k:expr, $want:expr) => {
+                bad!(format!("'{}' is {}, where `{kind}` takes {}", w.operands[$k], what(&ents[$k]), $want))
+            };
+        }
+        let p = |k: usize| match ents[k] {
+            SketchEnt::Point(p) => Ok(p),
+            _ => wrong!(k, "a point"),
+        };
+        let l = |k: usize| match ents[k] {
+            SketchEnt::Line(l) => Ok(l),
+            _ => wrong!(k, "a line"),
+        };
+        let a = |k: usize| match ents[k] {
+            SketchEnt::Arc(a) => Ok(a),
+            _ => wrong!(k, "an arc"),
+        };
+        // A circle, or the circle an arc lies on.
+        let c = |k: usize| match ents[k] {
+            SketchEnt::Circle(c) => Ok(c),
+            SketchEnt::Arc(a) => Ok(self.sys.arcs[a.0].circle),
+            _ => wrong!(k, "a circle or an arc"),
+        };
+        let is_line = |k: usize| matches!(ents[k], SketchEnt::Line(_));
+        // Lengths reach the solver in mm; a driven dimension's value is only measured.
+        let value = |unit: &str| match w.value {
+            Some(v) => Ok(v),
+            None if w.driven => Ok(0.0),
+            None => bad!(format!("needs its value: [@{kind} {} 10{unit}]", w.operands.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "))),
+        };
+        let len = || value("mm").map(|v| v * Self::MM);
+        let angle = || value("deg");
+        let mut measures_angle = false;
+        let constraint = match (kind, ents.len()) {
+            ("fixed", 1) => {
+                let p = p(0)?;
+                C::Fix(p, w.at.map_or(self.sys.at(p), |at| [at[0] * Self::MM, at[1] * Self::MM]))
+            }
+            ("fix_x", 1) => C::FixX(p(0)?, len()?),
+            ("fix_y", 1) => C::FixY(p(0)?, len()?),
+            ("coincident", 2) => C::Coincident(p(0)?, p(1)?),
+            ("horizontal", 1) => C::Horizontal(l(0)?),
+            ("horizontal", 2) => C::HorizontalPoints(p(0)?, p(1)?),
+            ("vertical", 1) => C::Vertical(l(0)?),
+            ("vertical", 2) => C::VerticalPoints(p(0)?, p(1)?),
+            ("distance", 2) if is_line(1) => C::PointLineDistance(p(0)?, l(1)?, len()?),
+            ("distance", 2) => C::Distance(p(0)?, p(1)?, len()?),
+            ("distance_x", 2) => C::DistanceX(p(0)?, p(1)?, len()?),
+            ("distance_y", 2) => C::DistanceY(p(0)?, p(1)?, len()?),
+            ("length", 1) => C::Length(l(0)?, len()?),
+            ("parallel", 2) => C::Parallel(l(0)?, l(1)?),
+            ("perpendicular", 2) => C::Perpendicular(l(0)?, l(1)?),
+            ("collinear", 2) => C::Collinear(l(0)?, l(1)?),
+            ("equal", 2) if is_line(0) => C::EqualLength(l(0)?, l(1)?),
+            ("equal", 2) => C::EqualRadius(c(0)?, c(1)?),
+            ("tangent", 2) if is_line(0) => {
+                let (line, circle) = (l(0)?, c(1)?);
+                // A line that ends where the arc ends meets it there: the well-conditioned join.
+                let ends = [self.sys.lines[line.0].a, self.sys.lines[line.0].b];
+                let shared = match ents[1] {
+                    SketchEnt::Arc(arc) => [self.sys.arcs[arc.0].start, self.sys.arcs[arc.0].end].into_iter().find(|q| ends.contains(q)),
+                    _ => None,
+                };
+                shared.map_or(C::Tangent(line, circle), |at| C::TangentAt(line, circle, at))
+            }
+            ("tangent", 3) => C::TangentAt(l(0)?, c(1)?, p(2)?),
+            ("tangent" | "tangent_circles", 2) => C::TangentCircles(c(0)?, c(1)?),
+            ("tangent_arcs", 2) => {
+                let (a1, a2) = (self.sys.arcs[a(0)?.0], self.sys.arcs[a(1)?.0]);
+                match [a1.start, a1.end].into_iter().find(|q| *q == a2.start || *q == a2.end) {
+                    Some(at) => C::TangentArcs(a(0)?, a(1)?, at),
+                    None => return bad!("the two arcs share no end point: name the point they meet at, [@tangent_arcs @a1 @a2 @p]"),
+                }
+            }
+            ("tangent_arcs", 3) => C::TangentArcs(a(0)?, a(1)?, p(2)?),
+            ("concentric", 2) => C::Concentric(c(0)?, c(1)?),
+            ("midpoint", 2) => C::Midpoint(p(0)?, l(1)?),
+            ("symmetric", 3) => C::Symmetric(p(0)?, p(1)?, l(2)?),
+            ("angle", 2) => {
+                measures_angle = true;
+                C::Angle(l(0)?, l(1)?, angle()?)
+            }
+            ("radius", 1) => C::Radius(c(0)?, len()?),
+            ("diameter", 1) => C::Diameter(c(0)?, len()?),
+            ("point_on_line", 2) => C::PointOnLine(p(0)?, l(1)?),
+            ("point_on_circle", 2) => C::PointOnCircle(p(0)?, c(1)?),
+            ("point_on_arc", 2) => C::PointOnCircle(p(0)?, self.sys.arcs[a(1)?.0].circle),
+            ("arc_angle", 1) => {
+                measures_angle = true;
+                C::ArcAngle(a(0)?, angle()?)
+            }
+            ("fixed" | "fix_x" | "fix_y" | "coincident" | "horizontal" | "vertical" | "distance" | "distance_x" | "distance_y" | "length" | "parallel" | "perpendicular" | "collinear" | "equal" | "tangent" | "tangent_circles" | "tangent_arcs" | "concentric" | "midpoint" | "symmetric" | "angle" | "radius" | "diameter" | "point_on_line" | "point_on_circle" | "point_on_arc" | "arc_angle", n) => {
+                return bad!(format!("`{kind}` does not take {n} name{}", if n == 1 { "" } else { "s" }));
+            }
+            _ => return bad!(format!("`{kind}` is not a constraint (fixed, fix_x, fix_y, coincident, horizontal, vertical, distance, distance_x, distance_y, length, parallel, perpendicular, equal, tangent, tangent_circles, tangent_arcs, concentric, collinear, midpoint, symmetric, angle, radius, diameter, point_on_line, point_on_circle, point_on_arc, arc_angle)")),
+        };
+        let id = if w.driven {
+            if constraint.value().is_none() {
+                return bad!(format!("only a dimension can be driven: `{kind}` has no value to measure"));
+            }
+            self.sys.constrain_driven(constraint)
+        } else {
+            self.sys.constrain(constraint)
+        };
+        let label = match (w.driven, w.value, constraint.value()) {
+            (false, Some(v), Some(_)) if measures_angle => format!("{shown}={}deg", sketch_number(v.to_degrees())),
+            (false, Some(v), Some(_)) => format!("{shown}={}mm", sketch_number(v * Self::MM)),
+            _ => shown,
+        };
+        if measures_angle {
+            self.angles.insert(id);
+        }
+        self.labels.insert(id, label);
+        self.written += 1;
+        Ok(())
+    }
+
+    fn label(&self, id: solve::ConstraintId) -> String {
+        self.labels.get(&id).cloned().unwrap_or_else(|| format!("c#{id}"))
+    }
+
+    fn diag(&self, name: &str, report: &solve::Report) -> SketchDiag {
+        SketchDiag {
+            name: name.to_string(),
+            status: report.status,
+            dof: report.dof,
+            residual: report.residual,
+            entities: self.counts,
+            constraints: self.written,
+            redundant_count: report.redundant.len(),
+            conflicts: report.conflicts.iter().map(|g| SketchConflictSummary { kind: g.kind, labels: g.constraints.iter().map(|id| self.label(*id)).collect(), inconsistency: g.inconsistency }).collect(),
+            under_constrained_points: report.point_freedoms.iter().filter(|p| p.dof > 0).map(|p| FreePointSummary { name: self.points[p.point.0].clone(), at_mm: self.sys.at(p.point), dof: p.dof, axes: p.axes }).collect(),
+            driven: report.driven_values.iter().map(|(id, v)| (self.label(*id), if self.angles.contains(id) { v.to_degrees() } else { *v })).collect(),
+        }
+    }
+}
+
+/// Reads, solves and traces one constrained sketch: its closed outlines in the kernel's unit.
+/// Its report goes on `diags` once it is solved, also when the solve is then refused.
+fn constrained_sketch(f: &Fields, name: &str, diags: &std::cell::RefCell<Vec<SketchDiag>>) -> Res<Vec<Shape>> {
+    use solve::{ConflictKind, ConstraintStatus, ProfileError};
+    let mut b = SketchBuild::default();
+    b.geometry(f)?;
+    match f.get("constraints") {
+        None => {}
+        Some(V::Arr(list)) => {
+            for (i, v) in list.iter().enumerate() {
+                let w = SketchBuild::written(f, i, v, false)?;
+                b.constrain(f, i, w)?;
+            }
+        }
+        Some(V::Obj(o)) if o.proto.is_none() && o.fields.is_empty() => {}
+        Some(other) => return f.err(format!("'constraints' is a list: [[@fixed @o] [@length @bottom 40mm] ...], not {}", other.describe())),
+    }
+    let mut opts = solve::ProfileOptions::default();
+    if let Some(tol) = f.opt_num("weld_tol")? {
+        opts.weld_tol = tol * SketchBuild::MM;
+    }
+    opts.require_closed = f.flag("require_closed", true)?;
+    let loose = f.flag("allow_underconstrained", true)?;
+    let report = b.sys.solve(&solve::Options::default());
+    let diag = b.diag(name, &report);
+    diags.borrow_mut().push(diag.clone());
+    if !report.converged || matches!(report.status, ConstraintStatus::OverConstrainedConflicting { .. }) {
+        let mut why: Vec<String> = diag.conflicts.iter().filter(|g| g.kind != ConflictKind::Redundant).map(|g| match g.kind {
+            ConflictKind::GeometricallyImpossible => format!("{} cannot all hold: no geometry satisfies them", g.labels.join(" + ")),
+            _ => format!("{} contradict each other (off by {}mm)", g.labels.join(" + "), sketch_number(g.inconsistency)),
+        }).collect();
+        if why.is_empty() {
+            why.push(format!("{} still fail (residual {}mm)", report.failing.iter().map(|id| b.label(*id)).collect::<Vec<_>>().join(" + "), sketch_number(report.residual)));
+        }
+        return f.err(format!("sketch '{name}' is over-constrained: {}; remove or change one of them", why.join("; ")));
+    }
+    if !loose && report.dof > 0 {
+        let mut free: Vec<String> = diag.under_constrained_points.iter().map(|p| format!("point {}", p.name)).collect();
+        free.extend(report.circle_freedoms.iter().filter(|c| c.radius_free).map(|c| format!("the radius of {}", b.circles[c.circle.0])));
+        return f.err(format!("sketch '{name}' is under-constrained, {} degree{} of freedom left: {} can still move; add constraints or dimensions, or leave out allow_underconstrained: false", report.dof, if report.dof == 1 { "" } else { "s" }, free.join(", ")));
+    }
+    let at = |p: [f64; 2]| format!("[{}mm {}mm]", sketch_number(p[0]), sketch_number(p[1]));
+    let sketch = b.sys.to_sketch(opts).map_err(|e| {
+        let why = match e {
+            ProfileError::Empty => "has no closed outline: its lines and arcs close a loop, or it has a circle that is not construction".to_string(),
+            ProfileError::OpenEdge { line_or_arc, endpoint } => {
+                // The solver names an edge by its index: "line 3", "arc 0".
+                let named = line_or_arc.split_once(' ').and_then(|(kind, index)| {
+                    let names = if kind == "arc" { &b.arcs } else { &b.lines };
+                    Some(format!("{kind} '{}'", names.get(index.parse::<usize>().ok()?)?))
+                }).unwrap_or(line_or_arc);
+                format!("is open: {named} ends at {} where nothing meets it; close the outline, or mark it construction: true", at(endpoint))
+            }
+            ProfileError::BranchVertex { at: p, degree } => format!("branches: {degree} lines or arcs meet at {}; mark the helper lines construction: true", at(p)),
+            ProfileError::DegenerateLoop { at: p } => format!("has an edge of no length or an outline of no area at {}", at(p)),
+        };
+        let (line, col) = f.obj.loc.unwrap_or((1, 1));
+        Diag { line, col, message: format!("{}: sketch '{name}' {why}", f.proto.name) }
+    })?;
+    // The solver works in mm whatever the host's unit: its tolerances are mm.
+    Ok(sketch.scaled(f.unit / SketchBuild::MM).shapes)
+}
+
 struct Lower<'a, 'v, 'b> {
     reader: Reader<'v, 'b>,
     graph: Graph,
@@ -991,6 +1524,11 @@ struct Lower<'a, 'v, 'b> {
     gen_ids: HashMap<usize, String>,
     /// The solids lowered as their input ([`evaluate_skipping`]).
     skip: &'a [String],
+    /// The constrained sketches' reports, in the order they were solved.
+    sketches: &'a std::cell::RefCell<Vec<SketchDiag>>,
+    /// Each constrained sketch's outlines (or its error) by heap identity: a sketch two solids
+    /// take is solved and reported once.
+    constrained: HashMap<usize, Res<Vec<Shape>>>,
 }
 
 /// The parts that lower to a distance field.
@@ -2886,6 +3424,9 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
 
     fn sketch(&mut self, f: &Fields, key: &str) -> Res<Sketch> {
         let v = f.need(key)?;
+        if let Some(o) = v.obj().filter(|o| o.proto.as_deref() == Some("ConstrainedSketch")) {
+            return Ok(Sketch::new(self.lower_constrained_sketch(o)?));
+        }
         let list: Vec<&V> = match v {
             V::Obj(o) if o.proto.as_deref() == Some("Sketch") => {
                 let sf = self.fields(o)?;
@@ -2913,9 +3454,11 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 self.profile_paths.entry(i).or_default().push((path.ident, offset));
             }
             // SVG path data is as many outlines as it has closed subpaths.
-            match s.obj().filter(|o| o.proto.as_deref() == Some("SvgPath")) {
-                Some(o) => shapes.extend(self.svg_path(&self.fields(o)?)?),
-                None => shapes.push(self.shape(s)?),
+            match s.obj().map(|o| (o, o.proto.as_deref())) {
+                Some((o, Some("SvgPath"))) => shapes.extend(self.svg_path(&self.fields(o)?)?),
+                // A constrained sketch is as many outlines as it closes.
+                Some((o, Some("ConstrainedSketch"))) => shapes.extend(self.lower_constrained_sketch(o)?),
+                _ => shapes.push(self.shape(s)?),
             }
         }
         if let (Some(i), Some(path), [Shape::Path { start, segs }]) = (owner, v.obj(), shapes.as_slice()) {
@@ -2934,6 +3477,27 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
         }
         Ok(Sketch::new(shapes))
+    }
+
+    /// A constrained sketch's closed outlines, solved once per object.
+    fn lower_constrained_sketch(&mut self, o: &Obj) -> Res<Vec<Shape>> {
+        if let Some(done) = self.constrained.get(&o.ident) {
+            return done.clone();
+        }
+        let f = self.fields(o)?;
+        let name = match f.get("name") {
+            Some(_) => f.text("name")?,
+            // The `let` it is the value of: its own, or that of the m.constrained_sketch(..) call
+            // its record is written in.
+            None => self.names.site(o.loc).and_then(|s| s.name.clone()).or_else(|| {
+                let call = self.names.call_site(o.loc?)?;
+                let made = self.names.syntax.source().get(call.span.clone())?.split('(').next()?.ends_with("constrained_sketch");
+                call.name.or_else(|| call.binds.last().filter(|_| call.owns).map(|b| b.name.clone())).filter(|_| made)
+            }).unwrap_or_else(|| format!("sketch{}", self.sketches.borrow().len() + 1)),
+        };
+        let done = constrained_sketch(&f, &name, self.sketches);
+        self.constrained.insert(o.ident, done.clone());
+        done
     }
 
     /// An SvgPath's closed subpaths as polygons, curves flattened within 0.01 mm, y up.

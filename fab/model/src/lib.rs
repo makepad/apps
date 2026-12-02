@@ -238,7 +238,9 @@ pub enum Change {
     TestPrint { name: String, set: Option<project::TestPrint> },
     /// One hand-drawn stroke appended to a strokes file (made when new), points in the model
     /// frame (mm); a paint stroke's colour is `rgb` (linear; none: erase). The print colour it
-    /// prints as is its placement's paint pair for that colour.
+    /// prints as is its placement's paint pair for that colour. With a spray, or a sculpt op
+    /// that deposits or tints clay (add, carve, raise, lower, crease), `rgb` is the colour of
+    /// its clay instead: the op stays what it is.
     Stroke { file: String, op: fab_paint_field::StrokeOp, rgb: Option<[f32; 3]>, radius: f64, strength: f64, points: Vec<[f64; 3]>, plane: Option<([f32; 3], [f32; 3])> },
 }
 
@@ -1434,16 +1436,15 @@ impl FabModel {
                     }
                     let files = Arc::make_mut(&mut state.strokes);
                     let log = Arc::make_mut(files.entry(file.clone()).or_default());
-                    let op = match rgb {
-                        Some(rgb) => fab_paint_field::StrokeOp::Paint { slot: log.slot_for(fab_paint_field::StrokeSwatch { rgb: *rgb, filament: None }) },
-                        None => *op,
+                    let slot = rgb.map(|rgb| log.slot_for(fab_paint_field::StrokeSwatch { rgb, filament: None }));
+                    let (op, clay) = match (slot, *op) {
+                        (Some(slot), fab_paint_field::StrokeOp::Spraypaint { .. }) => (fab_paint_field::StrokeOp::Spraypaint { slot }, None),
+                        (Some(slot), op) if op.takes_color() => (op, Some(slot)),
+                        (Some(slot), _) => (fab_paint_field::StrokeOp::Paint { slot }, None),
+                        (None, op) => (op, None),
                     };
-                    if plane.is_some() {
-                        log.begin_anchored(op, *radius, *strength, *plane, 0);
-                        log.extend(points);
-                    } else {
-                        log.push(op, *radius, *strength, points);
-                    }
+                    log.begin_colored(op, *radius, *strength, *plane, 0, clay);
+                    log.extend(points);
                 }
                 Change::MeasureRemove { index: measure_index } => {
                     if *measure_index >= state.project.measures.len() {

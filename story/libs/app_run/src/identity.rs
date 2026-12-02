@@ -206,6 +206,30 @@ pub fn locate(app: &str) -> Result<(&'static AppEntry, PathBuf, PathBuf), String
     Ok((entry, root, binary))
 }
 
+/// The registry entry, checkout root and `makepad` JIT launcher binary for an app id.
+pub fn locate_jit(app: &str) -> Result<(&'static AppEntry, PathBuf, PathBuf), String> {
+    let entry = makepad_app_registry::find(app).ok_or_else(|| format!("`{app}` is not a registry app id"))?;
+    let root = makepad_app_registry::repo_root().ok_or("no Makepad checkout found (JIT app runs need sources)")?;
+    let mut candidates = vec![
+        makepad_app_registry::checkout_binary(&makepad_app_registry::MAKEPAD_RUN, &root, std::env::var_os("CARGO_TARGET_DIR").as_deref()),
+        root.join("target/host/makepad"),
+        root.join("target/release/makepad"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if exe.file_stem().and_then(|s| s.to_str()) == Some("makepad") {
+            candidates.insert(0, exe);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(&home).join("makepad/target/host/makepad"));
+    }
+    let binary = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("no `makepad` JIT launcher binary found under {}", root.display()))?;
+    Ok((entry, root, binary))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

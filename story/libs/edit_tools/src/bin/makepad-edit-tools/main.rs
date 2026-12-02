@@ -121,13 +121,13 @@ impl Args {
             }
         }
         let file = match file {
-            Some(_) if flags.contains_key("job") => return Err(format!("give a file or a --job\n{}", usage())),
+            Some(_) if flags.contains_key("job") || flags.contains_key("folder") => return Err(format!("give a file, --job, or --folder\n{}", usage())),
             Some(file) => file,
-            None if flags.contains_key("job") => PathBuf::new(),
+            None if flags.contains_key("job") || flags.contains_key("folder") => PathBuf::new(),
             None => return Err(format!("`{command}` needs a file\n{}", usage())),
         };
-        if flags.contains_key("job") && (!media.is_empty() || flags.contains_key("media-file")) {
-            return Err("give a render job, or a standalone document and media files".into());
+        if (flags.contains_key("job") || flags.contains_key("folder")) && (!media.is_empty() || flags.contains_key("media-file")) {
+            return Err("give a render job/folder, or a standalone document and media files".into());
         }
         Ok(Args { command, json: switches.iter().any(|s| s == "--json"), file, flags, switches, media, marks, params })
     }
@@ -276,13 +276,19 @@ fn main() {
             Err(error) => fail(json, &error),
         }
     }
-    let (file, project) = match args.flags.get("job") {
-        Some(job) => {
+    let (file, project) = match (args.flags.get("job"), args.flags.get("folder")) {
+        (Some(job), _) => {
             let (file, media) = makepad_story_edit_render::job::Job::read(Path::new(job)).and_then(|job| job.load())
                 .unwrap_or_else(|error| fail(json, &error));
             (file, Some(media))
         }
-        None => (args.file.clone(), None),
+        (_, Some(folder)) => {
+            let (file, media) = makepad_story_edit_render::job::Job::from_folder(Path::new(folder), args.flags.get("cut").map(String::as_str))
+                .and_then(|job| job.load())
+                .unwrap_or_else(|error| fail(json, &error));
+            (file, Some(media))
+        }
+        (None, None) => (args.file.clone(), None),
     };
     let mut doc = Document::read(&file).unwrap_or_else(|error| fail(json, &error));
     if let Some((tree, path)) = project.as_ref().and_then(|media| media.tree.as_ref()) {

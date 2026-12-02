@@ -150,12 +150,14 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let value = |name: &str| rest.iter().position(|arg| *arg == name).and_then(|at| rest.get(at + 1)).map(|v| v.to_string());
     match mode.as_str() {
         "render" | "preview" | "thumbnail" | "scrub" | "export" => {
-            if value("--job").is_some() && ["--edit", "--media", "--media-file"].iter().any(|name| value(name).is_some()) {
-                return Err("give a render job, or standalone edit and media files".into());
+            if (value("--job").is_some() || value("--folder").is_some()) && ["--edit", "--media", "--media-file"].iter().any(|name| value(name).is_some()) {
+                return Err("give a render job/folder, or standalone edit and media files".into());
             }
             let settings = Settings::parse(&value, !rest.iter().any(|arg| *arg == "--no-burn"))?;
             let (edit, mut media) = if let Some(job) = value("--job") {
                 makepad_story_edit_render::job::Job::read(Path::new(&job))?.load()?
+            } else if let Some(folder) = value("--folder") {
+                makepad_story_edit_render::job::Job::from_folder(Path::new(&folder), value("--cut").as_deref())?.load()?
             } else {
                 (PathBuf::from(value("--edit").ok_or_else(usage)?), LocalMedia::new())
             };
@@ -192,9 +194,17 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             if mode == "export" {
                 let out = PathBuf::from(value("--out").ok_or_else(usage)?);
                 let jobs = value("--jobs").map(|j| j.parse::<usize>().map_err(|_| format!("--jobs: `{j}`"))).transpose()?.unwrap_or_else(default_jobs).max(1);
-                let mut forward = match value("--job") {
-                    Some(job) => vec!["--job".into(), job],
-                    None => vec!["--edit".to_string(), edit.to_string_lossy().to_string()],
+                let mut forward = match (value("--job"), value("--folder")) {
+                    (Some(job), _) => vec!["--job".into(), job],
+                    (_, Some(folder)) => {
+                        let mut f = vec!["--folder".into(), folder];
+                        if let Some(cut) = value("--cut") {
+                            f.push("--cut".into());
+                            f.push(cut);
+                        }
+                        f
+                    }
+                    _ => vec!["--edit".to_string(), edit.to_string_lossy().to_string()],
                 };
                 forward.extend(settings.iter().flat_map(Settings::args));
                 for pair in rest.windows(2).filter(|pair| pair[0] == "--media" || pair[0] == "--media-file") {
@@ -738,7 +748,10 @@ impl ExportRun {
         use std::io::BufRead;
         let (a, b) = self.segments[index];
         let exe = std::env::current_exe().unwrap_or_else(|error| finish(Err(format!("export: {error}"))));
-        let mut command = std::process::Command::new(exe);
+        let mut command = std::process::Command::new(&exe);
+        if exe.file_stem().and_then(|s| s.to_str()) == Some("makepad") {
+            command.args(["run", "--no-live", "makepad-story-edit-render", "--"]);
+        }
         command
             .arg("render")
             .args(&self.forward)

@@ -7,7 +7,7 @@ use crate::doc::{eval_run, AppRunDoc, CursorMode, RunOutput};
 use crate::call::Target;
 use crate::host::{app_object, Script};
 use crate::runner::RunLimits;
-use crate::identity::{cache_key, locate, BuildIdentity};
+use crate::identity::{cache_key, locate, locate_jit, BuildIdentity};
 use crate::plan::path_matches;
 use crate::session::{LaunchSpec, Session};
 use crate::track::num;
@@ -26,6 +26,8 @@ pub struct RunOptions {
     pub out_dir: PathBuf,
     /// Run the registry's build first (off: use the binary as it is).
     pub build: bool,
+    /// Launch via the checkout's `makepad run <pkg>` Relax JIT instead of a native binary.
+    pub jit: bool,
     /// Validate mode: resolve targets against the launch dump, run at
     /// `VALIDATE_FPS`.
     pub validate: bool,
@@ -48,6 +50,7 @@ impl RunOptions {
         RunOptions {
             out_dir: out_dir.into(),
             build: true,
+            jit: false,
             validate: false,
             thumbnail: false,
             progress: Box::new(|_| {}),
@@ -133,12 +136,12 @@ pub fn execute(source: &str, mut opts: RunOptions) -> Result<RunResult, String> 
     for name in OUTPUTS {
         let _ = std::fs::remove_file(out_dir.join(name));
     }
-    let (entry, root, binary) = locate(&doc.app)?;
-    if opts.build {
+    let (entry, root, binary) = if opts.jit { locate_jit(&doc.app)? } else { locate(&doc.app)? };
+    if opts.build && !opts.jit {
         (opts.progress)(&format!("building {} ({})", entry.package, entry.bin));
         build_app(&doc.app, &out_dir.join("build.log"))?;
     }
-    let build = BuildIdentity::current(entry, &root, &binary, opts.build)?;
+    let build = BuildIdentity::current(entry, &root, &binary, opts.build && !opts.jit)?;
     let mut output = doc.output;
     if opts.validate {
         output.fps = VALIDATE_FPS;
@@ -148,6 +151,7 @@ pub fn execute(source: &str, mut opts: RunOptions) -> Result<RunResult, String> 
     args.extend(doc.args.iter().cloned());
     let spec = LaunchSpec {
         binary,
+        jit_package: opts.jit.then(|| entry.package.to_string()),
         cwd: root.clone(),
         args,
         env: isolated_env(&doc.env, &out_dir)?,

@@ -411,7 +411,8 @@ pub(super) fn layout(md: &mut MotionDraw, cx: &mut Cx, item: &dyn PaintItem) -> 
     };
     let starts = glyphs.iter().map(|g| (g.0, g.1, g.3)).collect();
     let row_tops = row_boxes.iter().map(|(top, _)| top - top0).collect();
-    Some(TextLayout { starts, row_tops, size: [width, height], font_size, shift: [-width * af, -height * vf], units: boxes, rows, ends, tracked: tracking.abs() > 1e-9 })
+    let box_width = wrap.map_or(width, |w| w.max(width));
+    Some(TextLayout { starts, row_tops, size: [box_width, height], font_size, shift: [-box_width * af, -height * vf], units: boxes, rows, ends, tracked: tracking.abs() > 1e-9 })
 }
 
 /// Where the camera flies into letter `letter` (a character index) of a

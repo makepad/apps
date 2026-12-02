@@ -456,6 +456,12 @@ fn check_effects(nodes: &[(String, CutNode)], resolver: &mut Option<&mut dyn Med
             }
             _ => continue,
         };
+        if let Some(kit_name) = name.strip_prefix("kit/") {
+            if makepad_stage_render_kit::catalog::by_name(kit_name).is_none() {
+                issues.push(Issue::new(Severity::Error, "effect.unknown", format!("there is no render-kit effect `{name}`")).node(node, path));
+            }
+            continue;
+        }
         let bare = name.strip_prefix("vjfx/").unwrap_or(&name);
         let Some((_, _, source)) = packs::resolve(bare) else {
             let near = suggest(bare, transition);
@@ -805,6 +811,7 @@ fn check_graphics(edit: &CutDoc, resolver: &mut Option<&mut dyn MediaResolver>, 
             },
             ..Default::default()
         };
+        crate::motion::register_inspect_fonts();
         let diags = match makepad_motion::MotionDoc::load_with(&source, &makepad_story_cut::graphic::motion_inputs(&graphic.params), context) {
             Ok(doc) => doc.warnings,
             Err(diags) => diags,

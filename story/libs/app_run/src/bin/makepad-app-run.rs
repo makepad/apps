@@ -40,7 +40,7 @@ impl Args {
             } else if takes_value.contains(&arg.as_str()) {
                 let v = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
                 args.flags.push((arg, Some(v)));
-            } else if ["--validate", "--no-build", "--publish", "--thumbnail", "--help", "-h"].contains(&arg.as_str()) {
+            } else if ["--validate", "--no-build", "--jit", "--publish", "--thumbnail", "--help", "-h"].contains(&arg.as_str()) {
                 args.flags.push((arg, None));
             } else if arg.starts_with('-') {
                 return Err(format!("unknown option {arg}"));
@@ -105,19 +105,22 @@ fn run() -> Result<i32, String> {
     if let Some(what) = args.get("--dump") {
         let dir = PathBuf::from(args.get("--out").unwrap_or("."));
         let build = !args.has("--no-build");
+        let jit = args.has("--jit");
         // A run file: its app at its output, args, theme and env; else an
         // app id with --output.
         if what.ends_with(".splash") {
             let source = std::fs::read_to_string(what).map_err(|e| format!("{what}: {e}"))?;
             let doc = AppRunDoc::load(&source).map_err(|d| d.iter().map(|d| format!("{what}:{d}")).collect::<Vec<_>>().join("\n"))?;
-            print!("{}", app_dump_doc(&doc, build, &dir)?);
+            let out = if jit { app_dump_doc_jit(&doc, &dir)? } else { app_dump_doc(&doc, build, &dir)? };
+            print!("{out}");
         } else {
             let output = parse_output(args.need("--output")?)?;
             let problems = output.problems();
             if !problems.is_empty() {
                 return Err(format!("--output: {}", problems.join("; ")));
             }
-            print!("{}", app_dump(what, output, build, &dir)?);
+            let out = if jit { app_dump_jit(what, output, &dir)? } else { app_dump(what, output, build, &dir)? };
+            print!("{out}");
         }
         return Ok(0);
     }
@@ -148,6 +151,7 @@ fn run() -> Result<i32, String> {
     let source = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let mut opts = RunOptions::new(args.need("--out")?);
     opts.build = !args.has("--no-build");
+    opts.jit = args.has("--jit");
     opts.validate = args.has("--validate");
     opts.thumbnail = args.has("--publish") || args.has("--thumbnail");
     opts.progress = Box::new(|line| eprintln!("[app-run] {line}"));

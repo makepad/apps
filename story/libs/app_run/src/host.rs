@@ -82,6 +82,7 @@ pub fn app_object(vm: &mut ScriptVm) -> ScriptValue {
 
     call!(click, [target, opts]);
     call!(drag, [from, to, opts]);
+    call!(stroke, [points, opts]);
     call!(scroll, [target, dx, dy, opts]);
     call!(type, [target, text, opts]);
     call!(key, [code, opts]);

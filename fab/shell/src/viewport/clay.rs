@@ -2,9 +2,11 @@
 //! Both viewport passes share the resident geometry for each dirty chunk.
 use super::*;
 use crate::tools::sculpt;
+use fab_sdf_engine::clay_gpu::{ClayGpuRunner, ClayMaterializeRequest, GPU_MATERIALIZE_THRESHOLD};
+use fab_sdf_engine::gpu_jobs::JobClass;
 use makepad_csg_sdf::clay::{
-    affected_mesh_bricks, apply_rigid, apply_rigid_dir, chunk_of_brick, decode_oct_normal, dirty_chunks, stroke_op_to_clay, AnchorStatus,
-    ClayAnchor, ClayBrickMesh, ClayBrushOp, ClayDab, ClayIsland, BAND_HALF_CELLS, DEFAULT_PITCH_MM, IDENTITY_RIGID,
+    affected_mesh_bricks, apply_rigid, apply_rigid_dir, chunk_of_brick, decode_oct_normal, dirty_chunks, region_brick_coords, stroke_op_to_clay, AnchorStatus,
+    ClayAnchor, ClayBrickEntry, ClayBrickMesh, ClayBrushOp, ClayDab, ClayIsland, BAND_HALF_CELLS, DEFAULT_PITCH_MM, IDENTITY_RIGID,
 };
 use makepad_csg_sdf::clay_regen::{execute_tier3_partial_replay, LocalBaseField, Tier3ReplayPlan, TriMesh};
 use makepad_csg_sdf::strokes::{StrokeOp, Strokes};
@@ -293,6 +295,15 @@ enum ClayCmd {
         point: [f64; 3],
         radius: f64,
     },
+    /// Pristine base bricks sampled elsewhere (the GPU's bulk materialize) for the cursor's
+    /// neighbourhood: they join the hover cache a dab reads, and publish nothing.
+    InstallWarmBricks {
+        object: String,
+        epoch: u64,
+        pitch: f32,
+        coords: Vec<Coord>,
+        entries: Vec<ClayBrickEntry>,
+    },
     ApplyDabs {
         object: String,
         epoch: u64,
@@ -534,6 +545,15 @@ struct Working {
     /// Set by a partial replay, until a dab writes the island ([`ClayChunkDelta::tier3_sig`]).
     tier3_sig: Option<(u64, u64)>,
 }
+/// Bricks the hover cache holds before an install starts it afresh: installs add to it, and a
+/// cursor that wanders would otherwise keep every neighbourhood it passed.
+const WARM_BRICKS: usize = 4096;
+
+/// How far round the cursor a dab of `radius` reads the base (canonical mm).
+fn hover_reach(radius: f64, pitch: f32) -> f64 {
+    radius * 1.45 + f64::from(BAND_HALF_CELLS * pitch)
+}
+
 fn underlying(shape: &SdfShape) -> &SdfNode {
     match shape.sculpt_root() {
         SdfNode::Sculpt { of, .. } | SdfNode::Clay { of, .. } => of,
@@ -578,7 +598,7 @@ impl Working {
     }
 
     fn prewarm(&mut self, p: [f64; 3], radius: f64) {
-        let reach = radius * 1.45 + f64::from(BAND_HALF_CELLS * self.island.pitch);
+        let reach = hover_reach(radius, self.island.pitch);
         // Keep only the latest cursor neighbourhood. Seed it from the previous
         // one through apply_dab_cached's same pristine-brick store.
         let root = underlying(&self.base.shape);
@@ -587,6 +607,18 @@ impl Working {
         let p = if moved { apply_rigid(&self.island.to_canonical, p) } else { p };
         self.warm
             .prewarm_region(p.map(|x| x - reach), p.map(|x| x + reach), &|p| value(root, if moved { apply_rigid(&from, p) } else { p }));
+    }
+
+    /// Bricks of this base sampled for the cursor on the GPU join the hover cache. Ones from
+    /// another pitch are dropped (the worker's epoch check drops another base's).
+    fn install_warm(&mut self, pitch: f32, coords: Vec<Coord>, entries: Vec<ClayBrickEntry>) {
+        if self.island.pitch != pitch {
+            return;
+        }
+        if self.warm.bricks.len() + coords.len() > WARM_BRICKS {
+            self.warm = ClayIsland::new(self.island.pitch);
+        }
+        self.warm.install_warm_bricks(coords.into_iter().zip(entries));
     }
 
     /// The part's anchor face moved (a Tier 1 regeneration): take the new base and pose. The
@@ -963,6 +995,11 @@ impl ClayWorker {
                                 p.prewarm(point, radius);
                             }
                         }
+                        ClayCmd::InstallWarmBricks { object, epoch, pitch, coords, entries } => {
+                            if let Some(p) = parts.get_mut(&object).filter(|p| p.base.epoch == epoch) {
+                                p.install_warm(pitch, coords, entries);
+                            }
+                        }
                         ClayCmd::ApplyDabs {
                             object,
                             epoch,
@@ -1072,6 +1109,9 @@ struct PartClayChunks {
     tier3_sent: Option<ShapeKey>,
     /// That replay's delta came: the chunks show the refined island.
     tier3_landed: bool,
+    /// The GPU sampled bricks for this part's hover cache: its live island may be a quantized
+    /// unit from the committed field's f64 bricks, so its key need not match the commit's.
+    gpu_warmed: bool,
 }
 
 impl Default for PartClayChunks {
@@ -1106,11 +1146,57 @@ impl Default for PartClayChunks {
             mask_dirty: false,
             tier3_sent: None,
             tier3_landed: false,
+            gpu_warmed: false,
         }
     }
 }
 
 impl PartClayChunks {
+    /// Ask the GPU for the pristine bricks round the cursor that the committed island lacks,
+    /// when there are enough of them and the base has a GPU route. Returns whether it took the
+    /// request (else the worker samples them). Cost on the UI thread: the region's brick
+    /// coordinates, one lookup each, and a job's buffers; a base's first request also lowers it
+    /// and compiles its kernels.
+    fn gpu_prewarm(&mut self, cx: &mut Cx, clay_gpu: &mut Option<ClayGpuRunner>, object: &str, field: &PartSdf, point: [f64; 3], radius: f64) -> bool {
+        let base = underlying(&field.shape);
+        if !ClayGpuRunner::is_supported(cx, base) {
+            return false;
+        }
+        // The lattice is canonical: a moved island warms round the cursor's canonical place.
+        let at = if self.is_identity_transport { point } else { apply_rigid(&self.to_canonical, point) };
+        let reach = hover_reach(radius, self.pitch);
+        let island = match field.shape.sculpt_root() {
+            SdfNode::Clay { island, .. } => Some(island),
+            _ => None,
+        };
+        let coords: Vec<Coord> = region_brick_coords(self.pitch, at.map(|x| x - reach), at.map(|x| x + reach))
+            .into_iter()
+            .filter(|&b| island.is_none_or(|island| island.bricks.get(b).is_none()))
+            .collect();
+        if coords.len() < GPU_MATERIALIZE_THRESHOLD {
+            return false;
+        }
+        let request = ClayMaterializeRequest {
+            object: object.into(),
+            base_key: self.key,
+            epoch: self.epoch,
+            pitch: self.pitch,
+            from_canonical: self.from_canonical.map(|r| r.map(|v| v as f32)),
+            coords,
+            class: JobClass::Interactive,
+        };
+        match clay_gpu.get_or_insert_with(ClayGpuRunner::new).enqueue_materialize(cx, base, request) {
+            Ok(()) => {
+                self.gpu_warmed = true;
+                true
+            }
+            Err(e) => {
+                log!("fab clay: {object} hover bricks stay on the worker: {e}");
+                false
+            }
+        }
+    }
+
     /// The island's pose, as the chunks are drawn with it.
     fn pose(&mut self, island: &ClayIsland) {
         self.from_canonical = island.from_canonical;
@@ -1277,7 +1363,26 @@ impl ClayLayer {
         true
     }
 
-    pub(super) fn sync(&mut self, cx: &mut Cx, state: &AppState, sdf: &mut sdf::SdfLayer) -> bool {
+    /// Bricks the GPU sampled for `object`'s hover cache go to the worker, if the part still
+    /// shows the field, epoch and pitch they were asked for. One bounded send; nothing is
+    /// redrawn for it.
+    pub(super) fn install_warm_bricks(&mut self, object: String, base_key: ShapeKey, epoch: u64, pitch: f32, coords: Vec<Coord>, entries: Vec<ClayBrickEntry>) {
+        let (Some(worker), Some(p)) = (&self.worker, self.parts.get(&object)) else { return };
+        if p.key == base_key && p.epoch == epoch && p.pitch == pitch {
+            worker.send(ClayCmd::InstallWarmBricks { object, epoch, pitch, coords, entries });
+        }
+    }
+
+    /// The GPU could not sample `object`'s hover bricks: the worker samples them round the
+    /// cursor, if it is still there.
+    pub(super) fn warm_failed(&mut self, object: &str, epoch: u64) {
+        let (Some(worker), Some(p)) = (&self.worker, self.parts.get(object)) else { return };
+        if let Some((point, radius)) = p.hover.filter(|_| p.epoch == epoch) {
+            worker.send(ClayCmd::HoverPrewarm { object: object.into(), epoch, point, radius });
+        }
+    }
+
+    pub(super) fn sync(&mut self, cx: &mut Cx, state: &AppState, sdf: &mut sdf::SdfLayer, clay_gpu: &mut Option<ClayGpuRunner>) -> bool {
         let hover = sculpt::hover_model(state);
         let mut changed = false;
         sculpt::with_drafts(|strokes, drawing| {
@@ -1308,7 +1413,8 @@ impl ClayLayer {
                     let &(last, _, sent_finish) = p.sent.last().unwrap();
                     let waiting = p.finished != Some(last);
                     let matched = p.live.as_ref().is_some_and(|l| l.sdf.key == field.key);
-                    if (waiting || matched) && !sdf.draws_committed(&part.object, field.key) {
+                    // GPU-warmed bricks may be a unit from the commit's: its key is not waited for.
+                    if (waiting || matched || p.gpu_warmed) && !sdf.draws_committed(&part.object, field.key) {
                         if !sent_finish {
                             self.worker.as_ref().unwrap().send(ClayCmd::ApplyDabs {
                                 object: part.object.clone(),
@@ -1374,6 +1480,10 @@ impl ClayLayer {
                     changed = true;
                 }
                 if reset {
+                    // Bricks asked for the field shown before are no longer wanted.
+                    if let Some(runner) = clay_gpu.as_mut() {
+                        runner.cancel_object(cx, &part.object);
+                    }
                     self.epoch += 1;
                     let pitch = island.map_or(DEFAULT_PITCH_MM, |island| island.pitch);
                     let scale = match &field.shape.root {
@@ -1439,12 +1549,14 @@ impl ClayLayer {
                 if drawing.is_none() && cursor != p.hover {
                     p.hover = cursor;
                     if let Some((point, radius)) = cursor {
-                        worker.send(ClayCmd::HoverPrewarm {
-                            object: part.object.clone(),
-                            epoch: p.epoch,
-                            point,
-                            radius,
-                        });
+                        if !p.gpu_prewarm(cx, clay_gpu, &part.object, field, point, radius) {
+                            worker.send(ClayCmd::HoverPrewarm {
+                                object: part.object.clone(),
+                                epoch: p.epoch,
+                                point,
+                                radius,
+                            });
+                        }
                     }
                 }
                 for (i, s) in drafts.iter().enumerate() {
@@ -1493,6 +1605,9 @@ impl ClayLayer {
                 }
                 if let Some(w) = &self.worker {
                     w.send(ClayCmd::ClearPreview(object.clone()));
+                }
+                if let Some(runner) = clay_gpu.as_mut() {
+                    runner.cancel_object(cx, object);
                 }
                 changed |= p.live.is_some();
                 false
@@ -1657,6 +1772,51 @@ mod tests {
             finish,
         });
         w.output.recv().unwrap()
+    }
+
+    #[test]
+    fn clay_worker_install_warm_bricks_feeds_dab_without_recomputing_base() {
+        let base = base();
+        let (w, run) = ClayWorker::channel();
+        let thread = std::thread::spawn(run);
+        w.send(ClayCmd::SyncBase(base.clone()));
+        let (point, radius) = ([0., 0., 10.], 0.75);
+        let reach = hover_reach(radius, DEFAULT_PITCH_MM);
+        let (lo, hi) = (point.map(|x| x - reach), point.map(|x| x + reach));
+        // The cursor's bricks as a bulk sampler hands them over.
+        let root = underlying(&base.shape);
+        let mut sampled = ClayIsland::new(DEFAULT_PITCH_MM);
+        sampled.materialize_region(lo, hi, &|p| value(root, p));
+        let coords = region_brick_coords(DEFAULT_PITCH_MM, lo, hi);
+        let entries: Vec<ClayBrickEntry> = coords.iter().map(|&b| sampled.base_at_bake.get(b).unwrap().clone()).collect();
+        let warm_after = |epoch: u64, pitch: f32| {
+            w.send(ClayCmd::InstallWarmBricks { object: "box".into(), epoch, pitch, coords: coords.clone(), entries: entries.clone() });
+            let (tx, rx) = mpsc::channel();
+            w.send(ClayCmd::InspectWarm(tx));
+            rx.recv().unwrap()
+        };
+        assert_eq!(warm_after(2, DEFAULT_PITCH_MM), 0, "bricks of another epoch are ignored");
+        assert_eq!(warm_after(1, 0.4), 0, "bricks of another pitch are ignored");
+        assert_eq!(warm_after(1, DEFAULT_PITCH_MM), coords.len(), "the matching install fills the hover cache");
+        assert!(w.output.try_recv().is_err(), "an install must never publish a mesh");
+        let d = send(&w, 0, ClayDab { op: ClayBrushOp::ClayAdd, a: point, b: point, radius, strength: 0.7, plane: None, color: None, finish: None }, false);
+        assert!(!d.updated_chunks.is_empty(), "the dab over the warmed region publishes its chunks");
+        // Every base brick the dab created is the installed allocation itself: none was sampled again.
+        let SdfNode::Clay { island, .. } = d.live.sdf.shape.sculpt_root() else { panic!("the live field is clay") };
+        let mut taken = 0;
+        for (b, entry) in island.base_at_bake.iter() {
+            let at = coords.iter().position(|&c| c == b).unwrap_or_else(|| panic!("brick {b:?} lies outside the warmed region"));
+            match (entry, &entries[at]) {
+                (ClayBrickEntry::Data(got), ClayBrickEntry::Data(installed)) => {
+                    assert!(Arc::ptr_eq(got, installed), "brick {b:?} was sampled again");
+                    taken += 1;
+                }
+                (got, installed) => assert_eq!(got, installed, "brick {b:?}"),
+            }
+        }
+        assert!(taken > 0 && island.base_at_bake.len() > taken, "the dab took data and absent bricks from the cache ({taken} data of {})", island.base_at_bake.len());
+        drop(w);
+        thread.join().unwrap();
     }
 
     #[test]

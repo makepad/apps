@@ -11,6 +11,7 @@ description = "Field evaluation and GPU slicing with a bit-exact CPU twin"
 # word's high half wrong, and only a Mac failed them (the lib and regions_ref run on the CPU).
 [package.metadata.makepad.macos-tests]
 "test:chain" = "chaining on Metal against an f64 mirror"
+"test:clay_gpu_parity" = "clay brick materialization on Metal against its CPU twin, bit for bit"
 "test:feature_field" = "the feature field's steps on Metal against their f64 mirror, at every job size"
 "test:gpu_rig" = "the gpu_jobs runtime's scan and counted outputs on Metal against the CPU"
 "test:grid_parity" = "a gridded kernel's evaluation on Metal against its CPU twin"

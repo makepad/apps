@@ -49,6 +49,9 @@ pub struct SceneGpu {
     /// View › See-Through's grids, and the box each is drawn in.
     pub(super) see: see_through::SeeThroughLayer,
     pub(super) clay_layer: clay::ClayLayer,
+    /// The clay layer's bulk brick sampling on the GPU: made by the first hover that asks for
+    /// it, and only where the device runs compute.
+    pub(super) clay_gpu: Option<fab_sdf_engine::clay_gpu::ClayGpuRunner>,
     pub(super) force_layer: force::ForceLayer,
     pub(super) board_layer: board::BoardLayer,
     /// Bound light-pipe measurements and their lazy simulation-row texture, shared by panes.
@@ -81,7 +84,7 @@ impl Default for SceneGpu {
             renderer: Renderer::default(), host: None, hovered_pane: None, hover_tints: true, navigation_pane: Some(PaneId::PLATE_ZERO), camera_moving: false,
             synced_frame: None, fields_frame: None, batch_geometries: Vec::new(), uploaded_generation: 0,
             model_id: String::new(), model_revision: 0, sdf, casters, sdf_revision: 0, sdf_busy: false,
-            sdf_look: false, sdf_drawn: Vec::new(), see: Default::default(), force_layer: Default::default(), clay_layer: Default::default(),
+            sdf_look: false, sdf_drawn: Vec::new(), see: Default::default(), force_layer: Default::default(), clay_layer: Default::default(), clay_gpu: None,
             board_layer, part_glow: Default::default(), glass_layer: Default::default(), product_scene: None, plate_index: None,
             star_map_asked: false, star_map_task: None, studios: Default::default(),
             studio_lit: false, lighting_revision: 0, mixed_poses: false,
@@ -313,7 +316,7 @@ impl SceneGpu {
             }
         }
         // A sculpt stroke being drawn shows in its part's field (the bricks it reaches build).
-        let clay_changed = self.clay_layer.sync(cx, state, &mut self.sdf.borrow_mut());
+        let clay_changed = self.clay_layer.sync(cx, state, &mut self.sdf.borrow_mut(), &mut self.clay_gpu);
         self.sdf.borrow_mut().set_sculpt(state);
         let mut sdf_sync = self.sdf.borrow_mut().sync(cx, state);
         sdf_sync.record |= clay_changed;
@@ -334,6 +337,34 @@ impl SceneGpu {
         self.sdf_busy = sdf_sync.busy;
         self.fields_frame = Some((frame, sdf_sync.changed, sdf_sync.record, sdf_sync.busy));
         sdf_sync
+    }
+
+    /// The clay bricks the GPU finished sampling go to the clay worker's hover cache. Called on
+    /// signals (readbacks arriving); it does nothing while no request is out, and installing
+    /// bricks redraws nothing.
+    pub(super) fn pump_clay_gpu(&mut self, cx: &mut Cx) {
+        let Some(runner) = self.clay_gpu.as_mut().filter(|r| r.has_work()) else { return };
+        for done in runner.pump(cx) {
+            match done.result {
+                Ok(batch) => self.clay_layer.install_warm_bricks(done.object, done.base_key, done.epoch, done.pitch, batch.coords, batch.sdf_entries),
+                Err(error) => {
+                    log!("fab clay: {} hover bricks go to the worker: {error}", done.object);
+                    self.clay_layer.warm_failed(&done.object, done.epoch);
+                }
+            }
+        }
+    }
+
+    pub(super) fn clay_gpu_device_lost(&mut self, cx: &mut Cx) {
+        if let Some(runner) = &mut self.clay_gpu {
+            runner.device_lost(cx);
+        }
+    }
+
+    pub(super) fn clay_gpu_device_reset(&mut self, cx: &mut Cx) {
+        if let Some(runner) = &mut self.clay_gpu {
+            runner.device_reset(cx);
+        }
     }
 
     /// Shared uploads and layers, once per draw event, whichever pane records first.

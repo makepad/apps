@@ -42,6 +42,18 @@ script_mod! {
         draw_bg +: { color: fab.color_editor }
         // the toolbar: the area's editor selector (and this editor's tools, when it has any)
         editor_bar := mod.widgets.FabEditorBar{
+            // what the slice shows: its toolpaths, or the parts as they print (none for a resin
+            // printer's layers)
+            shows := View{
+                width: Fit height: Fit flow: Right align: Align{y: 0.5}
+                a11y: {role: "radio_group" label: "Sliced shows"}
+                mod.widgets.FabTip{ text: "The toolpaths, move by move"
+                    show_paths := mod.widgets.FabSegmentTab{ text: "Toolpaths" }
+                }
+                mod.widgets.FabTip{ text: "The parts as they print, layer by layer up to the layer slider"
+                    show_surface := mod.widgets.FabSegmentTab{ text: "Printed surface" }
+                }
+            }
             // filters the rows below by name (a section's title shows it whole)
             search := mod.widgets.FabSearch{width: Fill{min: 80} row +: {input +: {empty_text: "Filter"}}}
         }
@@ -63,16 +75,6 @@ script_mod! {
                 display := PropSection{
                     header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/eye.svg")}} title +: {text: "Display"}}}
                     body +: {
-                        shows := mod.widgets.FabFieldRow{
-                            a11y: {role: "radio_group" label: "Sliced shows"}
-                            name +: {text: "Show"}
-                            mod.widgets.FabTip{ text: "The toolpaths, move by move"
-                                show_paths := mod.widgets.FabSegmentTab{ text: "Toolpaths" }
-                            }
-                            mod.widgets.FabTip{ text: "The parts as they print, layer by layer up to the layer slider"
-                                show_surface := mod.widgets.FabSegmentTab{ text: "Printed surface" }
-                            }
-                        }
                         colors := mod.widgets.FabFieldRow{
                             name +: {text: "Colour by"}
                             color_by := mod.widgets.FabDropdownButton{ tag: @fab_slice_color owner: @fab_slice_color label +: { text: "Feature" } }
@@ -242,10 +244,11 @@ impl Widget for FabSlicePanel {
                 cx.action(PrintAction::SetColorBy(*c));
             }
         }
-        if b.radio_button(cx, ids!(shows.show_paths)).clicked(actions) {
+        let bar = self.view.view(cx, ids!(editor_bar.shows));
+        if bar.radio_button(cx, ids!(show_paths)).clicked(actions) {
             cx.action(PrintAction::PrintedSurface(false));
         }
-        if b.radio_button(cx, ids!(shows.show_surface)).clicked(actions) {
+        if bar.radio_button(cx, ids!(show_surface)).clicked(actions) {
             cx.action(PrintAction::PrintedSurface(true));
         }
         if b.button(cx, ids!(compare_controls.compare_box.compare_modes)).clicked(actions) {
@@ -297,11 +300,12 @@ impl Widget for FabSlicePanel {
                 b.widget(cx, ids!(compare)).set_visible(cx, p.compare.is_some() || has_planar || !p.mode_stats.is_empty());
             }
             b.view(cx, ids!(colors.color_by)).label(cx, ids!(label)).set_text(cx, p.play.color.label());
-            b.radio_button(cx, ids!(shows.show_paths)).set_active(cx, !p.finish, Animate::No);
-            b.radio_button(cx, ids!(shows.show_surface)).set_active(cx, p.finish, Animate::No);
+            let bar = self.view.view(cx, ids!(editor_bar.shows));
+            bar.radio_button(cx, ids!(show_paths)).set_active(cx, !p.finish, Animate::No);
+            bar.radio_button(cx, ids!(show_surface)).set_active(cx, p.finish, Animate::No);
             // a resin printer's slice is its layers: no toolpaths to colour, the stack hangs or stands
             let resin = p.resin_shown().is_some();
-            b.view(cx, ids!(shows)).set_visible(cx, !resin);
+            bar.set_visible(cx, !resin);
             b.view(cx, ids!(colors)).set_visible(cx, !p.finish && !resin);
             b.view(cx, ids!(resin)).set_visible(cx, resin);
             b.check_box(cx, ids!(resin.hang)).set_active(cx, !p.upright, Animate::No);

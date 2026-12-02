@@ -397,6 +397,55 @@ impl Shading {
     }
 }
 
+/// Solid's matcap (View › Shading): the parts lit by a picture of a lit ball, read by which way
+/// each surface faces the eye (Off: Solid's clay under its studio light).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Matcap {
+    #[default]
+    Off,
+    Clay,
+    Chrome,
+    Wax,
+    Jade,
+    Normals,
+}
+
+impl Matcap {
+    pub const ALL: [Matcap; 6] = [Matcap::Off, Matcap::Clay, Matcap::Chrome, Matcap::Wax, Matcap::Jade, Matcap::Normals];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Matcap::Off => "No Matcap",
+            Matcap::Clay => "Clay Matcap",
+            Matcap::Chrome => "Chrome Matcap",
+            Matcap::Wax => "Red Wax Matcap",
+            Matcap::Jade => "Jade Matcap",
+            Matcap::Normals => "Normals Matcap",
+        }
+    }
+
+    /// As the view's preferences write it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Matcap::Off => "off",
+            Matcap::Clay => "clay",
+            Matcap::Chrome => "chrome",
+            Matcap::Wax => "wax",
+            Matcap::Jade => "jade",
+            Matcap::Normals => "normals",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Matcap> {
+        Matcap::ALL.into_iter().find(|m| m.key() == key.trim())
+    }
+
+    /// Its number in the composite (0: none).
+    pub fn index(self) -> f32 {
+        Matcap::ALL.iter().position(|m| *m == self).unwrap_or(0) as f32
+    }
+}
+
 /// How parts with a distance field are drawn (View › Shading): by the SDF
 /// engine from the field (the default), or as their evaluated mesh (the
 /// mesh that export and the slicer use: a debug and export check).
@@ -568,6 +617,10 @@ pub enum Tool {
     /// settings of its own (a box as tall as its shorter side; with Alt a sphere), `m.settings`
     /// in the nearest object's script.
     SettingsHere,
+    /// Design's sketch tool (`tools::sketch`): clicks on a plane over the bed draw a section
+    /// (a spline through them, or a polygon); each closed section raises the plane, and Loft
+    /// makes a new part through the sections drawn.
+    Sketch,
 }
 
 impl Tool {
@@ -584,6 +637,7 @@ impl Tool {
             Tool::Section => "Section",
             Tool::NoTrees => "No trees here",
             Tool::SettingsHere => "Print settings here",
+            Tool::Sketch => "Sketch",
         }
     }
 }
@@ -603,6 +657,8 @@ pub struct ViewportState {
     pub orbit_style: OrbitStyle,
     /// How parts are lit and drawn: the person's choice, saved on this machine.
     pub shading: Shading,
+    /// Solid's matcap: the person's choice, saved on this machine.
+    pub matcap: Matcap,
     pub colours: fab_plate::ColourMode,
     /// Used rows missing a spool RGB, updated when the printer mapping changes.
     pub missing_spool_colours: usize,
@@ -657,6 +713,7 @@ impl Default for ViewportState {
             mirror_plane: [0.0, 0.0, 1.0, 0.0],
             orbit_style: OrbitStyle::Turntable,
             shading: Shading::Realtime,
+            matcap: Matcap::Off,
             colours: Default::default(),
             missing_spool_colours: 0,
             look: crate::view_prefs::default_look(),
@@ -1464,7 +1521,7 @@ impl NavScheme {
         match self {
             NavScheme::Fab => "Left or middle drag orbits · right drag pans",
             NavScheme::Slicer => "Left drag orbits · right or middle drag pans",
-            NavScheme::Blender => "Middle drag orbits · Shift+middle pans",
+            NavScheme::Blender => "Middle drag or two fingers orbit · with Shift pan · Ctrl+two fingers or a pinch zooms",
             NavScheme::Fusion => "Shift+middle orbits · middle drag pans",
             NavScheme::SolidWorks => "Middle drag orbits · Ctrl+middle pans",
             NavScheme::Onshape => "Right drag orbits · middle drag pans",
@@ -1515,6 +1572,9 @@ pub struct UiState {
     pub workspaces: crate::workspaces::Workspaces,
     /// The plate's mode, kept while no Plate editor shows ([`Self::mode`] is the one in force).
     pub plate_mode: PlateMode,
+    /// The 3D editor's Design (modelling: no plate shown, nothing sliced) rather than Print (the
+    /// plate: arranging, slicing, Mechanics, test prints, Monitor), while the plate is in Design.
+    pub modeling: bool,
     /// The editors the dock shows now, a bit per [`Editor`] (`1 << editor as u64`): the shell
     /// writes it when a layout loads or a tab comes forward. Every bit until it does, so a panel
     /// alone (in a test) is on screen.
@@ -1557,6 +1617,8 @@ pub struct UiState {
     pub command_palette_open: bool,
     pub keymap_help_open: bool,
     pub about_open: bool,
+    /// The About screen's tab: Fab and its credits, or the external resources and their licences.
+    pub about_licences: bool,
     /// The plates the Trash question is open for (`FabTrashAsk`); none: it is closed.
     pub trash_ask: Vec<String>,
     /// The page the Model sources editor shows.
@@ -1751,6 +1813,7 @@ impl Default for UiState {
             undo_turn: None,
             workspaces: crate::workspaces::Workspaces::default(),
             plate_mode: PlateMode::Design,
+            modeling: true,
             screen: u64::MAX,
             slice_after_mechanics: false,
             picked_override: None,
@@ -1769,6 +1832,7 @@ impl Default for UiState {
             command_palette_open: false,
             keymap_help_open: false,
             about_open: false,
+            about_licences: false,
             trash_ask: Vec::new(),
             sources_page: SourcesPage::Settings,
             page: None,
@@ -2217,6 +2281,11 @@ impl PlatePart {
 pub struct PlateInfo {
     /// Printed parts first (slicer indices), followed by excluded placements.
     pub parts: Vec<PlatePart>,
+    /// The sketch scripts' splines (drawn by the plate view; not parts).
+    pub sketches: Vec<SketchSpline>,
+    /// The sketch scripts' solids: the script instance, the solid's name (its part's), and how
+    /// it is made.
+    pub sketch_solids: Vec<(String, String, SketchMake)>,
     /// The project's requested shelf-pack gap in mm, before any sequential-print clearance.
     pub arrange_gap: Option<f64>,
     pub nozzles: Vec<String>,
@@ -2389,8 +2458,29 @@ pub enum PartAction {
     /// Keep placements on the plate but out of the views (`hidden: true`), or show them again, in
     /// one undoable plate edit: a board's eye, and View › Show Board.
     SetHidden { objects: Vec<String>, hidden: bool },
-    /// A new primitive part ("box", "cylinder", "sphere", "cone", "torus").
+    /// A new primitive part ("box", "cylinder", "sphere", "cone", "torus"), or a preset built
+    /// from sketches ("loft", "sweep", "revolve").
     Add { shape: String },
+    /// A spline drawn with the sketch tool, added to sketch `instance` (made when there is none
+    /// of that name), one undo step.
+    SketchAdd { instance: String, section: SketchSection },
+    /// Splines of sketch `instance` set (points dragged, splines moved, turned or scaled), one
+    /// undo step.
+    SketchSet { instance: String, splines: Vec<SketchSpline> },
+    /// A sketch's solid moved, turned or scaled by its gizmo: its splines set where they go and
+    /// the solid remade (its height and bevels scaled), one undo step. A sketch's solids stand
+    /// where their splines are: their placement stays none.
+    SketchMove { instance: String, splines: Vec<SketchSpline>, remake: Option<(String, SketchMake)> },
+    /// A solid made of splines of sketch `instance`, one undo step.
+    SketchMake { instance: String, make: SketchMake },
+    /// Solid `name` of sketch `instance` made anew (an extrusion's height and bevels), one undo
+    /// step.
+    SketchRemake { instance: String, name: String, make: SketchMake },
+    /// Splines of sketch `instance` as a drag leaves them, shown live with the solids made of
+    /// them (evaluated, not committed: only the newest); none, the preview ends.
+    SketchPreview(Option<SketchLive>),
+    /// Splines of sketch `instance` taken out, with the solids made of them, one undo step.
+    SketchDelete { instance: String, splines: Vec<String> },
     /// Live feedback while a gizmo drags (no edit yet): offset in mm and
     /// turn in degrees; `None` ends it.
     Preview(Option<(String, [f64; 3], f64)>),
@@ -2400,6 +2490,9 @@ pub enum PartAction {
     /// Turn the object so the surface whose outward `normal` (printer frame) was clicked faces
     /// the bed, and sit it there.
     LayFlat { object: String, normal: [f64; 3] },
+    /// Tilt the object `deg` degrees about the printer's X (`axis` 0) or Y (1) through its
+    /// middle, and sit it on the bed again (the part gizmo's upright rings).
+    Tilt { object: String, axis: u8, deg: f64 },
     /// A tree of the object's supports deleted in the Sliced view, by its tips (mm, the part's
     /// slice frame): a mark on its placement, one undo step; its trees plan without it.
     DeleteTree { object: String, tips: Vec<[f64; 3]> },
@@ -2515,6 +2608,139 @@ pub struct TestDrag {
 
 /// What the test print list, its fields and its gizmo ask of the app. Each edit is one undo step,
 /// on the path `fab.test_print` takes.
+/// A spline of a sketch script, as the app read it back: the script instance, its name there, its
+/// points on the bed (plate mm), its plane's height, whether it is smooth and whether it closes.
+/// Not a part: the plate view draws it (`tools::sketch`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchSpline {
+    pub instance: String,
+    pub name: String,
+    pub points: Vec<[f64; 2]>,
+    pub z: f64,
+    pub smooth: bool,
+    pub closed: bool,
+    /// A parametric shape's parameters (its outline is `points`); none for a free spline.
+    pub shape: Option<SketchShape>,
+}
+
+/// The kinds of parametric shape the sketch tool draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeKind {
+    Rect,
+    Circle,
+    Polygon,
+    Star,
+}
+
+/// A parametric shape on its plane (plate mm): its middle, its size (a rectangle's width and
+/// height; else its outer radius and, for a star, its inner one), a rectangle's corner rounding,
+/// a polygon's or a star's corners (points), and its turn about the upright (degrees).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SketchShape {
+    pub kind: ShapeKind,
+    pub center: [f64; 2],
+    pub size: [f64; 2],
+    pub corner: f64,
+    pub sides: u32,
+    pub turn: f64,
+}
+
+impl SketchShape {
+    /// Its outline as a spline's points, and whether a smooth curve runs through them (a circle)
+    /// or straight lines (the corners of the rest; a rounded corner in short steps).
+    pub fn outline(&self) -> (Vec<[f64; 2]>, bool) {
+        let (s, c) = self.turn.to_radians().sin_cos();
+        let place = |p: [f64; 2]| [self.center[0] + p[0] * c - p[1] * s, self.center[1] + p[0] * s + p[1] * c];
+        let tau = std::f64::consts::TAU;
+        match self.kind {
+            ShapeKind::Rect => {
+                let (hw, hh) = (self.size[0].abs() * 0.5, self.size[1].abs() * 0.5);
+                let r = self.corner.clamp(0.0, hw.min(hh));
+                if r < 1e-6 {
+                    return ([[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(place).to_vec(), false);
+                }
+                let mut out = Vec::new();
+                for (cx, cy, a0) in [(hw - r, -hh + r, -90.0f64), (hw - r, hh - r, 0.0), (-hw + r, hh - r, 90.0), (-hw + r, -hh + r, 180.0)] {
+                    for k in 0..=6 {
+                        let a = (a0 + 90.0 * k as f64 / 6.0).to_radians();
+                        out.push(place([cx + r * a.cos(), cy + r * a.sin()]));
+                    }
+                }
+                (out, false)
+            }
+            ShapeKind::Circle => ((0..12).map(|i| {
+                let a = i as f64 / 12.0 * tau;
+                place([self.size[0] * a.cos(), self.size[0] * a.sin()])
+            }).collect(), true),
+            ShapeKind::Polygon => {
+                let n = self.sides.max(3);
+                ((0..n).map(|i| {
+                    let a = i as f64 / n as f64 * tau + tau / 4.0;
+                    place([self.size[0] * a.cos(), self.size[0] * a.sin()])
+                }).collect(), false)
+            }
+            ShapeKind::Star => {
+                let n = self.sides.max(3);
+                ((0..n * 2).map(|i| {
+                    let a = i as f64 / (n * 2) as f64 * tau + tau / 4.0;
+                    let r = if i % 2 == 0 { self.size[0] } else { self.size[1] };
+                    place([r * a.cos(), r * a.sin()])
+                }).collect(), false)
+            }
+        }
+    }
+
+    /// Its parameters as the sketch script keeps them (`rect 120 80 40 20 3 4 0`: kind, middle,
+    /// size, corner, sides, turn), and back.
+    pub fn to_text(&self) -> String {
+        let kind = match self.kind { ShapeKind::Rect => "rect", ShapeKind::Circle => "circle", ShapeKind::Polygon => "polygon", ShapeKind::Star => "star" };
+        let r = |v: f64| (v * 1000.0).round() / 1000.0;
+        format!("{kind} {} {} {} {} {} {} {}", r(self.center[0]), r(self.center[1]), r(self.size[0]), r(self.size[1]), r(self.corner), self.sides, r(self.turn))
+    }
+
+    pub fn from_text(text: &str) -> Option<SketchShape> {
+        let mut w = text.split_whitespace();
+        let kind = match w.next()? { "rect" => ShapeKind::Rect, "circle" => ShapeKind::Circle, "polygon" => ShapeKind::Polygon, "star" => ShapeKind::Star, _ => return None };
+        let mut n = || -> Option<f64> { w.next()?.parse().ok() };
+        let (cx, cy, sx, sy, corner, sides, turn) = (n()?, n()?, n()?, n()?, n()?, n()?, n()?);
+        Some(SketchShape { kind, center: [cx, cy], size: [sx, sy], corner, sides: sides as u32, turn })
+    }
+}
+
+/// A sketch as a drag leaves it: its instance, the splines it moves, and a solid made anew (an
+/// extrusion's height dragged): shown live, not committed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchLive {
+    pub instance: String,
+    pub splines: Vec<SketchSpline>,
+    pub remake: Option<(String, SketchMake)>,
+}
+
+/// A solid the spline toolbar makes of selected splines (`fab_model::sketch::Make`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SketchMake {
+    Loft(Vec<String>),
+    /// A closed spline raised `height` mm, its top and bottom edges bevelled (mm), round or with
+    /// a chamfer.
+    Extrude { of: String, height: f64, top: f64, bottom: f64, chamfer: bool, taper: f64 },
+    Lathe(String),
+    Sweep { profile: String, path: String },
+    /// A wall on a closed spline's outline, its top rim spline `rim` (empty: a new one); a
+    /// `sheet` is a hair's wall that never prints, to be thickened.
+    Wall { of: String, rim: String, height: f64, thickness: f64, outward: bool, sheet: bool, taper: f64 },
+}
+
+/// A closed section the sketch tool drew: its points on the bed (plate mm), the height of its
+/// plane, and whether a spline runs through them (else they are a polygon's corners).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchSection {
+    pub z: f64,
+    pub points: Vec<[f64; 2]>,
+    pub smooth: bool,
+    pub closed: bool,
+    pub shape: Option<SketchShape>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TestPrintAction {
     /// A true cube in the middle of a part; it is then picked.
@@ -4219,6 +4445,9 @@ impl AppState {
         if let Some(shading) = prefs.shading {
             self.view.shading = shading;
         }
+        if let Some(matcap) = prefs.matcap {
+            self.view.matcap = matcap;
+        }
         if let Some(overlays) = prefs.overlays {
             self.view.overlays = overlays;
         }
@@ -4515,6 +4744,12 @@ impl AppState {
     }
 
     /// Whether the shared layers draw this element opaque, with the primary pane's Case and floor settings.
+    /// Whether the 3D editor models (its Design): the plate in Design, out of Test prints, with
+    /// Design chosen over Print. It shows no plate and slices nothing.
+    pub fn modeling(&self) -> bool {
+        self.ui.modeling && self.ui.in_mode(PlateMode::Design) && !self.print.test_mode
+    }
+
     pub fn is_drawn(&self, id: ElementId) -> bool {
         self.is_drawn_under(id, self.view.lead_plate(), self.shared_poses())
     }
@@ -4537,7 +4772,8 @@ impl AppState {
 
     fn is_drawn_under(&self, id: ElementId, pane: PaneId, poses: PanePoses) -> bool {
         !self.case_hidden_in(pane, id)
-            && self.is_visible(id) && !self.embed_waits(id) && (self.plate.is_context(id) || !self.parts_under_slice() || self.plate.is_insert(id)) && !self.is_ghost_under(poses, id) && !self.is_glass_under(poses, id) && !self.under_deformed(id) && (self.floor_shown_in(pane) || !self.plate.is_floor(id)) && !self.view.see.drawn.contains(&id) && !self.drawn_by_link.contains(&id) && (self.mech.posed_only.is_empty() || self.plate.part_of(id).is_none_or(|i| !self.part_unposed(i)))
+            && self.is_visible(id) && !self.embed_waits(id) && (self.plate.is_context(id) || !self.parts_under_slice() || self.plate.is_insert(id))
+            && !(self.plate.is_context(id) && self.modeling()) && !self.is_ghost_under(poses, id) && !self.is_glass_under(poses, id) && !self.under_deformed(id) && (self.floor_shown_in(pane) || !self.plate.is_floor(id)) && !self.view.see.drawn.contains(&id) && !self.drawn_by_link.contains(&id) && (self.mech.posed_only.is_empty() || self.plate.part_of(id).is_none_or(|i| !self.part_unposed(i)))
     }
 
     /// Whether this element draws as glass under `poses`.
@@ -4851,8 +5087,9 @@ impl AppState {
     }
 
     /// [`Self::floor_shown`] for one pane's camera.
+    /// (none in the 3D editor's Design: modelling shows no plate)
     pub fn floor_shown_in(&self, pane: PaneId) -> bool {
-        !self.view.camera(pane).under_bed()
+        !self.view.camera(pane).under_bed() && !self.modeling()
     }
 
     /// What Frame All looks at: the plate and anything off it, or the scene where no printer's
@@ -5036,6 +5273,16 @@ impl AppState {
                 crate::view_prefs::save_shading(*shading);
                 true
             }
+            // a matcap is Solid's: picking one shows Solid
+            SetMatcap(matcap) => {
+                self.view.matcap = *matcap;
+                crate::view_prefs::save_matcap(*matcap);
+                if *matcap != Matcap::Off && self.view.shading != Shading::Solid {
+                    self.view.shading = Shading::Solid;
+                    crate::view_prefs::save_shading(Shading::Solid);
+                }
+                true
+            }
             SetDragDetail(detail) => {
                 self.view.drag_detail = *detail;
                 crate::view_prefs::save_drag_detail(*detail);
@@ -5105,6 +5352,10 @@ impl AppState {
                     crate::view_prefs::save_look(look);
                 }
                 let slice = *mode == RenderMode::Slice;
+                // slicing is Print's: the 3D editor leaves Design (modelling) for it
+                if slice {
+                    self.ui.modeling = false;
+                }
                 self.force.active = *mode == RenderMode::Force;
                 // the Force tool works on the Force mode's study: another mode ends it
                 if !self.force.active && self.ui.gizmo == GizmoMode::Force {
@@ -5232,10 +5483,24 @@ impl AppState {
             }
             ShowAbout(open) => {
                 self.ui.about_open = *open;
+                // (it opens on Fab's own tab; the licences are their own action's)
+                if *open {
+                    self.ui.about_licences = false;
+                }
+                true
+            }
+            AboutTab(licences) => {
+                self.ui.about_licences = *licences;
                 true
             }
             AskTrashPlates(plates) => {
                 self.ui.trash_ask = plates.clone();
+                true
+            }
+            // the external resources and their licences are the About screen's second tab
+            ShowModelSources(Some(SourcesPage::Licences)) | ModelSourcesPage(SourcesPage::Licences) => {
+                self.ui.about_open = true;
+                self.ui.about_licences = true;
                 true
             }
             ShowModelSources(page) => {
@@ -5252,6 +5517,7 @@ impl AppState {
                 self.ui.sources_page = *page;
                 true
             }
+            SetModeling(on) => std::mem::replace(&mut self.ui.modeling, *on) != *on,
             SetPlateMode(mode) => {
                 if !self.ui.shows(Family::Plate) || self.ui.plate_mode == *mode {
                     return false;
@@ -5327,6 +5593,16 @@ pub enum ViewportInputKind {
         delta: DVec2,
         pos: DVec2,
         mods: KeyModifiers,
+        /// Two fingers on a trackpad (its scroll has a phase; a wheel's has none), whether they
+        /// just touched (a new gesture), and whether this is the coast after they lifted.
+        trackpad: bool,
+        began: bool,
+        momentum: bool,
+    },
+    /// A trackpad pinch: `scale` the change since the last (above 1: the fingers spread).
+    Pinch {
+        scale: f64,
+        pos: DVec2,
     },
     KeyDown {
         key: KeyCode,
@@ -5685,6 +5961,7 @@ pub enum ShellAction {
     SetPaneLink { pane: PaneId, link: PaneLink },
     SetPaneMode { pane: PaneId, mode: PaneMode },
     SetShading(Shading),
+    SetMatcap(Matcap),
     SetColourMode(fab_plate::ColourMode),
     SetPartLook(PartLook),
     SetDragDetail(fab_sdf_tiles::trace::DragDetail),
@@ -5771,6 +6048,8 @@ pub enum ShellAction {
     ViewportFrame(ViewportFrame),
     ShowKeymapHelp(bool),
     ShowAbout(bool),
+    /// The About screen's tab: the licences (true) or Fab's own.
+    AboutTab(bool),
     /// Show the Model sources editor at a page alone over the workspace, or go back to the
     /// workspace (None).
     ShowModelSources(Option<SourcesPage>),
@@ -5781,6 +6060,8 @@ pub enum ShellAction {
     SetModelSource(crate::model_sources::ModelSource, bool),
     /// The plate's mode, set in the workspace shown (the workspace tool's `mode`): the workspace stays.
     SetPlateMode(PlateMode),
+    /// The 3D editor's Design (true) or Print: [`UiState::modeling`].
+    SetModeling(bool),
     /// The person accepted EasyEDA's warning: EasyEDA's models are on, and the time is kept.
     AcceptEasyEda,
     /// Run a named command from the F3 palette (`"view.frame_all"` etc.).

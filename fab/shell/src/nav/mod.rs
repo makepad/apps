@@ -625,7 +625,7 @@ impl Navigator {
                     Some(hit) => Some(Press { point: hit.point, part: Some(hit.element) }),
                     None => state.plate.bed_point(&ViewProjector::new(*state.view.camera(self.pane), input.rect).ray(pos)).map(|point| Press { point, part: None }),
                 };
-                if crate::tools::annotate::owns_input(state, input) || crate::tools::paint::owns_input(state, input) || crate::tools::sculpt::owns_input(state, input) {
+                if crate::tools::annotate::owns_input(state, input) || crate::tools::paint::owns_input(state, input) || crate::tools::sculpt::owns_input(state, input) || crate::tools::sketch::owns_input(state, input, self.pane) {
                     // A brush press stops camera motion and leaves the drag to the tool.
                     self.anim = None;
                     return InputResponse::default();
@@ -780,20 +780,51 @@ impl Navigator {
                     ..Default::default()
                 }
             }
-            ViewportInputKind::Scroll { delta, pos, mods } => {
+            ViewportInputKind::Scroll { delta, pos, mods, trackpad, began, momentum } => {
                 // The brush takes Shift+scroll (its size) before the camera pans.
                 if crate::tools::paint::owns_scroll(state, &mods) || crate::tools::sculpt::owns_scroll(state, &mods) {
                     return InputResponse::default();
                 }
                 self.inertia = None;
-                self.pivot = None;
                 self.anim = None;
                 let preset = state.view.pane(self.pane).preset;
                 let rect_h = input.rect.size.y as f32;
                 let mut cam = *state.view.camera(self.pane);
-                if mods.shift {
+                // Blender's trackpad: two fingers orbit, with Shift pan, with Ctrl zoom (up and
+                // down), as their drag would (the content follows the fingers); the coast after
+                // they lift moves nothing. The orbit turns about what it starts on.
+                if trackpad && state.ui.nav == NavScheme::Blender && !mods.control {
+                    if began {
+                        self.pivot = None;
+                    }
+                    if momentum || delta == DVec2::default() {
+                        return InputResponse::consumed();
+                    }
+                    let (dx, dy) = (-delta.x as f32, -delta.y as f32);
+                    if mods.shift {
+                        self.pivot = None;
+                        orbit::pan(&mut cam, dx, dy, rect_h);
+                        self.commit(state, cam, preset);
+                    } else {
+                        if self.pivot.is_none() {
+                            let press = input.hit.map(|h| Press { point: h.point, part: Some(h.element) });
+                            self.pivot = Some(self.orbit_pivot(state, press));
+                        }
+                        self.break_auto_ortho(&mut cam, preset);
+                        self.orbit_cam(&mut cam, state.view.orbit_style, dx, dy);
+                        self.commit(state, cam, None);
+                    }
+                    return InputResponse::consumed();
+                }
+                self.pivot = None;
+                if trackpad && momentum && state.ui.nav == NavScheme::Blender {
+                    return InputResponse::consumed();
+                }
+                // (Blender's Ctrl+two fingers: the zoom below, up and down)
+                let blender_zoom = trackpad && mods.control && state.ui.nav == NavScheme::Blender;
+                if mods.shift && !blender_zoom {
                     orbit::pan(&mut cam, 0.0, -delta.y as f32, rect_h);
-                } else if mods.control {
+                } else if mods.control && !blender_zoom {
                     orbit::pan(&mut cam, -delta.y as f32, 0.0, rect_h);
                 } else {
                     // Positive scroll is away from the model, everywhere in
@@ -814,6 +845,24 @@ impl Navigator {
                     };
                     orbit::dolly(&mut cam, 1.25f32.powf(steps), Some(anchor));
                 }
+                self.commit(state, cam, preset);
+                InputResponse::consumed()
+            }
+            // A pinch zooms about the point under the fingers, in every scheme: spread, nearer.
+            ViewportInputKind::Pinch { scale, pos } => {
+                if !(scale.is_finite() && scale > 0.0) || (scale - 1.0).abs() < 1e-6 {
+                    return InputResponse::consumed();
+                }
+                self.inertia = None;
+                self.pivot = None;
+                self.anim = None;
+                let preset = state.view.pane(self.pane).preset;
+                let mut cam = *state.view.camera(self.pane);
+                let anchor = match input.hit {
+                    Some(hit) => hit.point,
+                    None => orbit::anchor_on_pivot_plane(&cam, &ViewProjector::new(cam, input.rect).ray(pos)),
+                };
+                orbit::dolly(&mut cam, (1.0 / scale) as f32, Some(anchor));
                 self.commit(state, cam, preset);
                 InputResponse::consumed()
             }
@@ -1471,6 +1520,44 @@ mod tests {
         assert_eq!(press_and_turn(&mut state, &mut cx, pos), target);
     }
 
+    /// Blender's trackpad: two fingers orbit (the eye moves round, its distance kept), with Shift
+    /// they pan (the target moves, the distance kept), with Ctrl up and down they zoom (the eye
+    /// nearer, the direction kept), and a pinch zooms in every scheme; the coast after the fingers
+    /// lift moves nothing.
+    #[test]
+    fn blender_trackpad_orbits_pans_and_zooms() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        let mut state = AppState::default();
+        state.ui.nav = NavScheme::Blender;
+        let start = *state.view.camera(pane);
+        let pos = dvec2(400.0, 300.0);
+        let mut nav = Navigator::default();
+        let mut scroll = |state: &mut AppState, delta: DVec2, mods: KeyModifiers, momentum: bool| {
+            let kind = ViewportInputKind::Scroll { delta, pos, mods, trackpad: true, began: false, momentum };
+            nav.handle(&mut cx, &ViewportInput { rect: TEST_RECT, kind, hit: None }, state);
+        };
+        let dist = |c: &Camera| (c.eye - c.target).length();
+        let none = KeyModifiers::default();
+        scroll(&mut state, dvec2(-30.0, 0.0), none, false);
+        let orbited = *state.view.camera(pane);
+        assert!((orbited.eye - start.eye).length() > 1e-4, "two fingers orbit");
+        assert!((dist(&orbited) - dist(&start)).abs() < 1e-4, "an orbit keeps the distance");
+        *state.view.camera_mut(pane) = start;
+        scroll(&mut state, dvec2(-30.0, -10.0), KeyModifiers { shift: true, ..none }, false);
+        let panned = *state.view.camera(pane);
+        assert!((panned.target - start.target).length() > 1e-5 && (dist(&panned) - dist(&start)).abs() < 1e-4, "Shift pans");
+        *state.view.camera_mut(pane) = start;
+        scroll(&mut state, dvec2(0.0, -60.0), KeyModifiers { control: true, ..none }, false);
+        assert!((dist(state.view.camera(pane)) - dist(&start)).abs() > 1e-4, "Ctrl zooms");
+        *state.view.camera_mut(pane) = start;
+        scroll(&mut state, dvec2(-30.0, -30.0), none, true);
+        assert!((state.view.camera(pane).eye - start.eye).length() < 1e-6, "the coast moves nothing");
+        state.ui.nav = NavScheme::Fab;
+        nav.handle(&mut cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::Pinch { scale: 1.2, pos }, hit: None }, &mut state);
+        assert!(dist(state.view.camera(pane)) < dist(&start) - 1e-4, "a spread pinch comes nearer");
+    }
+
     /// An orbit that starts on an object the view shows whole turns about the object's centre (of
     /// both solids of a two-solid object, not the other object beside it), and that centre keeps
     /// its pixel while the point pressed moves. Zoomed into the object with the wheel, or pressed
@@ -1534,7 +1621,7 @@ mod tests {
         *state.view.camera_mut(pane) = framed;
         let mut nav = Navigator::default();
         for _ in 0..3 {
-            nav.handle(&mut cx, &input(ViewportInputKind::Scroll { delta: dvec2(0.0, -120.0), pos, mods: KeyModifiers::default() }, Some(on_body)), &mut state);
+            nav.handle(&mut cx, &input(ViewportInputKind::Scroll { delta: dvec2(0.0, -120.0), pos, mods: KeyModifiers::default(), trackpad: false, began: false, momentum: false }, Some(on_body)), &mut state);
         }
         let bounds = state.scene.bounds;
         state.view.camera_mut(pane).fit_clip_planes(&bounds, (TEST_RECT.size.x / TEST_RECT.size.y) as f32);

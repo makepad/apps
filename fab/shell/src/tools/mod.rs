@@ -33,6 +33,7 @@ pub mod picks;
 pub mod sculpt;
 pub mod section;
 pub mod session;
+pub mod sketch;
 pub mod snap;
 pub mod test_cube;
 pub mod transform;
@@ -314,6 +315,10 @@ impl ToolController for ToolSet {
             self.down = None;
             return response;
         }
+        if let Some(response) = sketch::handle(cx, input, state, self.pane) {
+            self.down = None;
+            return response;
+        }
         match input.kind {
             ViewportInputKind::Frame { .. } => {
                 let redraw = self.poll_edges(cx, state);
@@ -548,7 +553,7 @@ impl ToolController for ToolSet {
                         InputResponse::consumed()
                     }
                     // Out of the Sliced view its tools draw nothing.
-                    Tool::NoTrees | Tool::SettingsHere => InputResponse::default(),
+                    Tool::NoTrees | Tool::SettingsHere | Tool::Sketch => InputResponse::default(),
                 }
             }
 

@@ -130,7 +130,7 @@ fn open(app: &TestApp, name: &str) {
 }
 
 fn open_with_part(app: &TestApp, name: &str, part: &str) {
-    tab(app, "Plates");
+    tab(app, "Project browser");
     let rows = || app.widget_snapshot().nodes().into_iter().filter(|w| w.visible() && w.node.role == Role::ListItem).map(|w| w.node.name.clone()).collect::<Vec<_>>();
     // a plate with edits its file lacks is listed with a *
     let edited = format!("{name} *");
@@ -422,7 +422,7 @@ fn the_plate_list_shows_before_the_plate_left_on_the_bed_is_built_and_a_plate_op
     let result = run_with_config(config, |app| {
         app.locator(Selector::role(Role::Window)).wait_visible();
         // all three listed while the slow plate is still being built: nothing on the bed yet
-        tab(&app, "Plates");
+        tab(&app, "Project browser");
         wait_for(&app, "the three plates are listed", || listed(&app, &["slow", "alpha", "beta"]).len() == 3);
         tab(&app, "Parts");
         assert!(!parts(&app).iter().any(|p| p == "slow part"), "the slow plate is still being built when the list shows: {:?}", parts(&app));

@@ -110,6 +110,8 @@ pub struct ToolSession {
     pub draft: String,
     /// The area being drawn in the Sliced view (no trees on the bed, print settings on a layer).
     pub area: Option<super::areas::Draft>,
+    /// The sketch tool's sections and the one being drawn.
+    pub sketch: super::sketch::SketchDraft,
     /// The marker's marks for the AI (not reset by a rebuild: a mark follows its part).
     pub marker: super::annotate::Marker,
 }

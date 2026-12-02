@@ -241,7 +241,7 @@ script_mod! {
                 tabs_parts := DockTabs{ tabs: [@tab_parts] selected: 0 closable: false }
                 tabs_part := DockTabs{ tabs: [@tab_part] selected: 0 closable: false }
 
-                tab_viewport := DockTab{ name: "Plate" template: @PermanentTab kind: @Viewport }
+                tab_viewport := DockTab{ name: "3D" template: @PermanentTab kind: @Viewport }
                 tab_parts := DockTab{ name: "Parts" template: @PermanentTab kind: @Parts }
                 tab_part := DockTab{ name: "Part" template: @PermanentTab kind: @Part }
 
@@ -262,7 +262,6 @@ script_mod! {
                 Printer := FabPrinterPanel{}
                 Mechanics := FabMechanicsPanel{}
                 Features := FabFeaturesPanel{}
-                Steps := FabStepsPanel{}
                 Code := FabCodePanel{}
                 Slice := FabSlicePanel{}
                 Arm := FabArmPanel{}
@@ -1923,7 +1922,8 @@ impl FabShell {
         footer.push(MenuItem::new(CLOSE_TAB, "Close tab").enabled_if((tabs.len() > 1 || areas > 1) && !self.is_transient_tab(tab)));
         footer.push(MenuItem::new(CLOSE_AREA, "Close area").enabled_if(areas > 1));
         self.area_menu = Some(area);
-        crate::ui::popover::open_menu_columns(cx, AREA_MENU, columns, footer, anchor, MenuPlace::Below);
+        // the editors' groups packed into a compact grid, the area's commands a column at its end
+        crate::ui::popover::open_menu_packed(cx, AREA_MENU, columns, Some(("Area".to_owned(), footer)), anchor, MenuPlace::Below);
     }
 
     /// A tab bar's new-tab menu: every editor the area menu offers, by its groups; those the
@@ -1945,7 +1945,7 @@ impl FabShell {
             (!rows.is_empty()).then(|| ((*heading).to_owned(), rows))
         }).collect();
         self.add_menu = Some(area);
-        crate::ui::popover::open_menu_columns(cx, ADD_MENU, columns, Vec::new(), anchor, MenuPlace::Below);
+        crate::ui::popover::open_menu_packed(cx, ADD_MENU, columns, None, anchor, MenuPlace::Below);
     }
 
     /// A row of an area menu picked.
@@ -2051,15 +2051,13 @@ impl FabShell {
                 cx.action(ShellAction::EditAreas(WorkspaceOp::AddTab { area, editor }));
             }
         }
-        // a plate view's toolbar Tools toggle: its tool rails on or off, as its area menu's Tools
+        // a plate view's Tool rails (its View options, in every mode): on or off, as its area
+        // menu's Tools
         if let Some(ws) = workspaces {
-            let dock = self.view.dock(cx, ids!(main.dock));
             let plates = self.areas.as_ref().map(|tree| tree.instances()).unwrap_or_default();
             for plate in plates.into_iter().map(|(_, i)| i).filter(|i| i.editor == Editor::Viewport) {
-                let body = dock.item(plate.tab());
-                // (the plate's View options, or Mechanics' bar's toggle)
                 let asked = actions.iter().any(|a| a.downcast_ref::<crate::ui::stage::ToolRailsAsked>().is_some_and(|t| t.0 == plate));
-                if asked || body.radio_button(cx, ids!(mechanics_ui.mech_tools)).clicked(actions) {
+                if asked {
                     cx.action(ShellAction::EditWorkspaces(ListOp::Region {
                         instance: plate, tools: Some(!ws.instance_state(plate).tools), left: None,
                     }));
@@ -4099,9 +4097,9 @@ pub(crate) mod tests {
         assert!(matches!(edits.as_slice(), [workspace_tool::WsEdit::List(ListOp::Region { instance, tools: Some(false), left: None })] if *instance == plate));
         assert_eq!(probe.instance_state(plate), state.ui.workspaces.instance_state(plate), "the statement and the menu change the same instance");
         let read = workspace_tool::describe(&probe, mode, &[], false, &|_| true);
-        assert!(read.contains(&format!("area: {plate_area} editors: [\"Plate\"] front: \"Plate\" tools: off")), "the read shows the Plate shelf: {read}");
+        assert!(read.contains(&format!("area: {plate_area} editors: [\"3D\"] front: \"3D\" tools: off")), "the read shows the 3D shelf: {read}");
         let error = edit(&mut probe, &mut mode, format!("region({plate_area}, side: left)")).expect_err("the Plate shelf stays in place");
-        assert!(error.contains("Plate has a fixed tool shelf"), "{error}");
+        assert!(error.contains("3D has a fixed tool shelf"), "{error}");
         let error = edit(&mut probe, &mut mode, format!("region({mechanics_area}, tools: off)")).expect_err("the Mechanics panel has no shelf");
         assert!(error.contains("Mechanics has no tool shelf") && error.contains("Plate and Schematic"), "{error}");
         let schematic = of_origin(&state, Origin::Schematic);

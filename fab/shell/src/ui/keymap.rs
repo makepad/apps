@@ -166,7 +166,7 @@ keymap! {
     Palette => ("Cmd/Ctrl+Shift+P", "Command palette", "App", Global),
     Open => ("Cmd/Ctrl+O", "Open", "App", Global),
     Import => ("Cmd/Ctrl+I", "Import meshes", "App", Global),
-    Plates => ("Cmd/Ctrl+Shift+M", "Browse plates", "App", Global),
+    Plates => ("Cmd/Ctrl+Shift+M", "Project browser", "App", Global),
     Demo => ("Cmd/Ctrl+Shift+O", "Open the demo plate example", "App", Global),
     Help => ("F1", "Keymap reference", "App", Global),
     Quit => ("Cmd/Ctrl+Q", "Quit", "App", Global),

@@ -30,6 +30,7 @@ pub mod paint;
 pub mod params;
 pub mod picture;
 pub mod program;
+pub mod sketch;
 pub mod project;
 pub mod steps;
 mod test_prints;

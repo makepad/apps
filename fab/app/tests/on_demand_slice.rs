@@ -358,7 +358,8 @@ object(tower)
 /// The exact-detail level (mm) the app refines exact parts to at camera `c` (`exact_detail_of`,
 /// the view's 40° field of view).
 fn exact_level(c: &Camera) -> f64 {
-    let height = if c.ortho { c.ortho_height } else { 2.0 * c.eye.iter().zip(c.target).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt() * 20f64.to_radians().tan() };
+    // (the camera is in metres, the levels in millimetres)
+    let height = 1000.0 * if c.ortho { c.ortho_height } else { 2.0 * c.eye.iter().zip(c.target).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt() * 20f64.to_radians().tan() };
     [0.0125, 0.025, 0.05, 0.1].into_iter().find(|level| 0.5 * height / 1000.0 <= *level).unwrap_or(0.1)
 }
 

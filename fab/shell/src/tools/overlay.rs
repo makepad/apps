@@ -582,6 +582,37 @@ impl FabToolOverlay {
         self.draw_text_small.draw_abs(cx, p, text);
     }
 
+    /// A closed polygon (screen points) filled with diagonal lines `gap` apart: a shape's fill.
+    /// O(edges x lines).
+    fn hatch(&mut self, cx: &mut Cx2d, poly: &[DVec2], gap: f64, color: Vec4f) {
+        if poly.len() < 3 {
+            return;
+        }
+        // along the diagonal u = x + y: each line u = k gap crosses the edges an even number of times
+        let u = |p: DVec2| p.x + p.y;
+        let (lo, hi) = poly.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(u(*p)), hi.max(u(*p))));
+        let mut k = (lo / gap).ceil() * gap;
+        let n = poly.len();
+        while k < hi {
+            let mut hits: Vec<DVec2> = Vec::new();
+            for i in 0..n {
+                let (a, b) = (poly[i], poly[(i + 1) % n]);
+                let (ua, ub) = (u(a), u(b));
+                if (ua > k) != (ub > k) {
+                    let t = (k - ua) / (ub - ua);
+                    hits.push(a + (b - a) * t);
+                }
+            }
+            hits.sort_by(|a, b| a.x.total_cmp(&b.x));
+            for pair in hits.chunks(2) {
+                if let [a, b] = pair {
+                    self.seg(cx, *a, *b, color, 1.0, false);
+                }
+            }
+            k += gap;
+        }
+    }
+
     fn polyline(&mut self, cx: &mut Cx2d, pts: &[DVec2], closed: bool, color: Vec4f, width: f64, dash: bool) {
         if pts.len() < 2 {
             return;
@@ -591,6 +622,186 @@ impl FabToolOverlay {
         }
         if closed && pts.len() > 2 {
             self.seg(cx, pts[pts.len() - 1], pts[0], color, width, dash);
+        }
+    }
+
+    // ---- splines (`sketch`) -------------------------------------------------
+
+    /// Every spline of the plate (they are not parts: this draws them), the selected ones lit
+    /// with their control points (the picked ones filled) and, while no point is picked, the
+    /// transform widget; a change under way drawn as it will be; the spline being drawn with the
+    /// way to the pointer, its first point ringed while a click there would close it.
+    /// O(points x curve steps).
+    fn draw_sketch(&mut self, cx: &mut Cx2d, state: &AppState, rect: Rect) {
+        use super::sketch::{changed, curve, screen, widget};
+        let d = super::sketch::draft();
+        let pane = self.pane;
+        let on = |p: [f64; 2], z: f64| screen(state, rect, pane, p, z);
+        let (ink, lit) = (self.color_measure, self.color_accent);
+        let idle = vec4(0.98, 0.62, 0.25, 0.95);
+        let moved = changed(state, &d);
+        for s in &state.plate.sketches {
+            let posed = crate::tools::transform::spline_shown(state, s);
+            let s = moved.iter().find(|m| m.instance == s.instance && m.name == s.name).or(posed.as_ref()).unwrap_or(s);
+            let key = (s.instance.clone(), s.name.clone());
+            let selected = d.selected.contains(&key);
+            // (its fill selected, its outline stays unlit: the fill is what is selected)
+            let outline = selected && !d.fills.contains(&key);
+            // a closed spline's fill: a faint hatch, lit while the fill is selected
+            if let Some(poly) = super::sketch::fill_polygon(state, rect, pane, s) {
+                let fill = selected && d.fills.contains(&key);
+                let col = if fill { vec4(lit.x, lit.y, lit.z, 0.55) } else { vec4(idle.x, idle.y, idle.z, 0.16) };
+                self.hatch(cx, &poly, if fill { 5.0 } else { 7.0 }, col);
+            }
+            let line: Vec<DVec2> = curve(&s.points, s.smooth, s.closed, 12).into_iter().filter_map(|p| on(p, s.z)).collect();
+            self.polyline(cx, &line, false, if outline { lit } else { idle }, if outline { 2.5 } else { 1.75 }, false);
+            if !selected {
+                continue;
+            }
+            // a shape shows its handles (corners, rounding, radii), a free spline its points
+            if let (Some(shape), true) = (s.shape, d.selected.len() == 1) {
+                for (_, p) in super::sketch::grips(&shape) {
+                    if let Some(at) = on(p, s.z) {
+                        self.marker(cx, at, 4.5, vec4(0.95, 0.80, 0.30, 1.0), DISC, false);
+                    }
+                }
+                continue;
+            }
+            if s.shape.is_some() {
+                continue;
+            }
+            let picked = d.picked.as_ref() == Some(&key);
+            for (i, p) in s.points.iter().enumerate() {
+                let Some(at) = on(*p, s.z) else { continue };
+                let hot = picked && d.picked_points.contains(&i);
+                self.marker(cx, at, if hot { 5.0 } else { 4.0 }, lit, DISC, !hot);
+            }
+        }
+        // the widget: X, Y and Z arms (red, green, blue), the ring that turns, the square that
+        // scales, the middle that moves over the plane
+        if let Some(w) = widget(state, rect, pane, &d) {
+            let axis = d.change.as_ref().and_then(|e| e.axis);
+            let colours = [vec4(0.94, 0.30, 0.33, 1.0), vec4(0.45, 0.80, 0.25, 1.0), vec4(0.25, 0.55, 0.98, 1.0)];
+            self.polyline(cx, &w.ring, false, vec4(0.95, 0.80, 0.30, 0.9), 1.5, false);
+            for (i, end) in w.arms.iter().enumerate() {
+                let Some(end) = end else { continue };
+                let on_axis = axis.is_some_and(|a| a as usize == i);
+                self.seg(cx, w.at, *end, colours[i], if on_axis { 3.0 } else { 2.0 }, false);
+                self.marker(cx, *end, 4.5, colours[i], DISC, false);
+            }
+            if let Some(sq) = w.square {
+                self.marker(cx, sq, 5.0, vec4(0.95, 0.80, 0.30, 1.0), DISC, false);
+            }
+            self.marker(cx, w.at, 6.0, lit, DISC, true);
+        }
+        // what the pointer snapped to: a ring there and its name
+        if let Some(sn) = d.snapped.as_ref() {
+            if let Some(at) = on(sn.at, sn.z) {
+                let snap_col = vec4(0.98, 0.62, 0.25, 1.0);
+                self.marker(cx, at, 7.0, snap_col, DISC, true);
+                self.small_text(cx, at + dvec2(10.0, -18.0), sn.what, snap_col);
+            }
+        }
+        // the selected spline's extrusion: its height arrow, from its middle up to its top
+        if let Some((foot, tip, h)) = super::sketch::lift_arrow(state, rect, pane, &d) {
+            let blue = vec4(0.25, 0.55, 0.98, 1.0);
+            self.seg(cx, foot, tip, blue, 2.0, true);
+            self.marker(cx, tip, 6.0, blue, DISC, false);
+            // a fill being pushed up: its solid's outline, its top and its sides, until let go
+            if let Some(l) = d.lift.as_ref().filter(|l| l.fresh && l.height > 0.0) {
+                if let Some(s) = state.plate.sketches.iter().find(|s| s.instance == l.instance && d.selected.first().is_some_and(|k| k.1 == s.name)) {
+                    let ring = curve(&s.points, s.smooth, true, 12);
+                    let top: Vec<DVec2> = ring.iter().filter_map(|p| on(*p, s.z + l.height)).collect();
+                    self.polyline(cx, &top, true, blue, 1.75, false);
+                    for p in s.points.iter().step_by((s.points.len() / 8).max(1)) {
+                        if let (Some(a), Some(b)) = (on(*p, s.z), on(*p, s.z + l.height)) {
+                            self.seg(cx, a, b, vec4(blue.x, blue.y, blue.z, 0.6), 1.25, false);
+                        }
+                    }
+                }
+            }
+            if d.lift.as_ref().is_some_and(|l| l.taper.is_none() && l.bevel.is_none()) {
+                self.halo_text(cx, tip + dvec2(12.0, -8.0), &format!("Height {h:.1} mm"), blue);
+            }
+        }
+        // a taper being dragged: the top as it will be, scaled about its middle, and its sides
+        if let (Some(l), Some(k)) = (d.lift.as_ref().filter(|l| l.taper.is_some()), d.selected.first()) {
+            if let Some(s) = state.plate.sketches.iter().find(|s| s.instance == l.instance && s.name == k.1) {
+                let blue = vec4(0.25, 0.55, 0.98, 1.0);
+                let (t, c, top_z) = (l.taper.unwrap_or(1.0), super::sketch::centre(&s.points), s.z + l.height);
+                let scaled = |p: [f64; 2]| [c[0] + (p[0] - c[0]) * t, c[1] + (p[1] - c[1]) * t];
+                let ring = curve(&s.points, s.smooth, true, 12);
+                let top: Vec<DVec2> = ring.iter().filter_map(|p| on(scaled(*p), top_z)).collect();
+                self.polyline(cx, &top, true, blue, 2.0, false);
+                for p in s.points.iter().step_by((s.points.len() / 8).max(1)) {
+                    if let (Some(a), Some(b)) = (on(*p, s.z), on(scaled(*p), top_z)) {
+                        self.seg(cx, a, b, vec4(blue.x, blue.y, blue.z, 0.6), 1.25, false);
+                    }
+                }
+            }
+        }
+        // the bevel knobs: squares on the side across from the taper knob, the top's down from the
+        // top edge as far as its bevel goes, the bottom's up from the foot
+        for (at, is_top, _, v) in super::sketch::bevel_knobs(state, rect, pane, &d) {
+            let blue = vec4(0.25, 0.55, 0.98, 1.0);
+            self.marker(cx, at, 4.5, blue, SQUARE, false);
+            if d.lift.as_ref().and_then(|l| l.bevel).is_some_and(|(t, _)| t == is_top) {
+                self.halo_text(cx, at + dvec2(-12.0, -10.0) - dvec2(110.0, 0.0), &format!("{} bevel {:.1} mm", if is_top { "Top" } else { "Bottom" }, v), blue);
+            }
+        }
+        // the taper knob: a ring on the top's rim, dragged across to narrow or widen the top
+        if let Some((at, _, _, _, t)) = super::sketch::taper_knob(state, rect, pane, &d) {
+            let blue = vec4(0.25, 0.55, 0.98, 1.0);
+            self.marker(cx, at, 5.5, blue, DISC, true);
+            if d.lift.as_ref().is_some_and(|l| l.taper.is_some()) {
+                self.halo_text(cx, at + dvec2(12.0, -8.0), &format!("Taper {:.0}%", t * 100.0), blue);
+            }
+        }
+        if let Some(e) = d.change.as_ref().filter(|e| e.started && !e.held) {
+            let what = match (e.kind, e.axis) {
+                (super::sketch::EditKind::Grab, None) => "Move".to_string(),
+                (super::sketch::EditKind::Grab, Some(a)) => format!("Move along {a:?}"),
+                (super::sketch::EditKind::Turn, _) => "Turn".to_string(),
+                (super::sketch::EditKind::Scale, None) => "Scale".to_string(),
+                (super::sketch::EditKind::Scale, Some(a)) => format!("Scale along {a:?}"),
+            };
+            self.halo_text(cx, e.to + dvec2(14.0, 10.0), &format!("{what} · X Y Z lock · click or Enter applies · Esc", ), lit);
+        }
+        if state.tool != Tool::Sketch {
+            return;
+        }
+        // a shape being dragged out
+        if let (Some(kind), Some(a), Some(b)) = (d.shape, d.anchor, d.hover) {
+            if let Some(shape) = super::sketch::drawn_shape(kind, d.sides, a, b) {
+                let (points, smooth) = shape.outline();
+                let pts: Vec<DVec2> = curve(&points, smooth, true, 12).into_iter().filter_map(|p| on(p, d.z)).collect();
+                self.polyline(cx, &pts, false, ink, 2.0, false);
+            }
+            return;
+        }
+        if d.shape.is_some() {
+            if let Some(h) = d.hover.and_then(|p| on(p, d.z)) {
+                self.small_text(cx, h + dvec2(12.0, 8.0), &format!("{:.0} mm · drag to draw", d.z), ink);
+            }
+            return;
+        }
+        let mut drawing = d.points.clone();
+        if let Some(h) = d.hover {
+            drawing.push(h);
+        }
+        if drawing.len() >= 2 {
+            let pts: Vec<DVec2> = curve(&drawing, d.smooth, false, 12).into_iter().filter_map(|p| on(p, d.z)).collect();
+            self.polyline(cx, &pts, false, ink, 2.0, false);
+        }
+        for p in d.points.iter().filter_map(|p| on(*p, d.z)) {
+            self.marker(cx, p, 3.5, ink, DISC, false);
+        }
+        if let (Some(first), true) = (d.points.first().and_then(|p| on(*p, d.z)), d.points.len() >= 3) {
+            self.marker(cx, first, 8.0, ink, DISC, true);
+        }
+        if let Some(h) = d.hover.and_then(|p| on(p, d.z)) {
+            let hint = if d.points.len() >= 2 { "  · middle click or Enter ends open · first point closes" } else { "" };
+            self.small_text(cx, h + dvec2(12.0, 8.0), &format!("{:.0} mm{hint}", d.z), ink);
         }
     }
 
@@ -1315,6 +1526,9 @@ impl Widget for FabToolOverlay {
                     }
                     if vs.overlays.section_planes {
                         self.draw_section(cx, state, &proj);
+                    }
+                    if state.ui.in_mode(PlateMode::Design) {
+                        self.draw_sketch(cx, state, rect);
                     }
                     // Measure Fit's reading, under the view's top edge and right of the rail (and of
                     // a tool's strip beside it); the tool's hint is the status bar's

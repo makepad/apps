@@ -50,7 +50,9 @@ script_mod! {
         // pointer; the names in the body's ink, the shown one lit
         well: #x00000000
         selected_face: #x00000000
-        hover_face: fab.color_button_hover
+        // under the pointer no face: the name and its glyphs turn white
+        hover_face: #x00000000
+        hover_ink: #xffffff
         accent: fab.color_accent
         ink: fab.color_text
         selected_ink: fab.color_text_active
@@ -130,6 +132,8 @@ pub struct FabWorkspaceTabs {
     selected_face: Vec4f,
     #[live]
     hover_face: Vec4f,
+    #[live]
+    hover_ink: Vec4f,
     #[live]
     accent: Vec4f,
     #[live]
@@ -333,7 +337,7 @@ impl FabWorkspaceTabs {
         if lit {
             self.face(cx, rect, self.hover_face);
         }
-        self.draw_text.color = self.ink;
+        self.draw_text.color = if lit { self.hover_ink } else { self.ink };
         let size = self.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), text).size_in_lpxs * self.draw_text.font_scale;
         self.draw_text.draw_abs(cx, rect.pos + (rect.size - dvec2(size.width.into(), size.height.into())) * 0.5, text);
     }
@@ -499,7 +503,8 @@ impl Widget for FabWorkspaceTabs {
                 self.draw_key.draw_abs(cx, dvec2(tx, r.pos.y + key_y), &format!("{}", i + 1));
                 tx += 10.0;
             }
-            self.draw_text.color = if selected { self.selected_ink } else { self.ink };
+            let lit = self.hover == Some(Part::Tab(i)) && !selected;
+            self.draw_text.color = if lit { self.hover_ink } else if selected { self.selected_ink } else { self.ink };
             self.draw_text.draw_abs(cx, dvec2(tx, r.pos.y + NAME_Y), &name);
         }
         cx.end_turtle();
@@ -509,13 +514,14 @@ impl Widget for FabWorkspaceTabs {
         if let Some(more) = more {
             cx.add_rect_area(&mut self.more_area, more);
             // the shown workspace's name in its well, then the list's chevron
-            self.face(cx, more, if self.hover == Some(Part::More) { self.hover_face } else { self.well });
-            self.draw_text.color = self.selected_ink;
+            let lit = self.hover == Some(Part::More);
+            self.face(cx, more, if lit { self.hover_face } else { self.well });
+            self.draw_text.color = if lit { self.hover_ink } else { self.selected_ink };
             self.draw_text.draw_abs(cx, dvec2(more.pos.x + 12.0, more.pos.y + NAME_Y), &shown_name);
             // a 10 pt chevron centred in the glyph's cell, on the row's middle as the `+`
             let size = 10.0;
             let cell = Rect { pos: dvec2(more.pos.x + more.size.x - GLYPH_W, more.pos.y), size: dvec2(GLYPH_W, TAB_H) };
-            self.draw_chevron.color = self.ink;
+            self.draw_chevron.color = if lit { self.hover_ink } else { self.ink };
             self.draw_chevron.draw_abs(cx, Rect { pos: cell.pos + (cell.size - dvec2(size, size)) * 0.5, size: dvec2(size, size) });
         } else {
             self.more_area = Area::Empty;

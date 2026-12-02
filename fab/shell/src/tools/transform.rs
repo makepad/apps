@@ -107,6 +107,62 @@ pub struct DrawGizmoPrim {
     pub color: Vec4f,
 }
 
+/// Which of the gizmo's handles show: move, turn, scale. Select (the gizmo off) shows them all
+/// at once, as the gizmo of the part a click picks; G, R and S show one each.
+fn groups(mode: GizmoMode) -> (bool, bool, bool) {
+    match mode {
+        GizmoMode::Off => (true, true, true),
+        GizmoMode::Move => (true, false, false),
+        GizmoMode::Rotate => (false, true, false),
+        GizmoMode::Scale => (false, false, true),
+        GizmoMode::Shape | GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force => (false, false, false),
+    }
+}
+
+fn is_move(h: Handle) -> bool {
+    matches!(h, Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree)
+}
+
+fn is_scale(h: Handle) -> bool {
+    matches!(h, Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_))
+}
+
+/// The pointer events a drag reads: a press's, a held pointer's or a modal change's (G, R, S:
+/// the pointer free, no button held).
+#[derive(Clone, Copy)]
+struct Ev {
+    abs: DVec2,
+    modifiers: KeyModifiers,
+    cancelled: bool,
+    /// The handle a key started the drag with (none: the one under the press).
+    forced: Option<Handle>,
+}
+
+enum Step {
+    Down(Ev),
+    Move(Ev),
+    Up(Ev),
+}
+
+/// What G, R and S do to the selected part, Blender's way: the change follows the pointer with
+/// no button held; X, Y, Z keep it to an axis (Shift: to the plane across it); a click, a middle
+/// click or Enter applies it; Escape or a right click puts it back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GizmoModal {
+    /// G (0), R (1), S (2).
+    Start(u8),
+    Axis { axis: u8, plane: bool },
+    Finish(bool),
+}
+
+static MODAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a part's change after the pointer is under way (the app's keys give it X, Y, Z,
+/// Enter and Escape).
+pub fn modal_active() -> bool {
+    MODAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Handle {
     MoveX,
@@ -115,10 +171,15 @@ enum Handle {
     MoveZ,
     MoveFree,
     Turn,
+    /// A part tilted about the printer's X (0) or Y (1) through its middle (it lands on the bed
+    /// again).
+    Tilt(u8),
     /// The whole part, evenly.
     Scale,
     /// Along the part's own axis 0 (X), 1 (Y) or 2 (Z) alone.
     ScaleAxis(u8),
+    /// Along the two of the part's own axes across axis 0, 1 or 2 (S then Shift and an axis).
+    ScalePlane(u8),
     /// A cutter's ghost: a free move on the plate.
     Ghost,
 }
@@ -171,6 +232,8 @@ struct Shapes {
     y_tip: Option<DVec2>,
     z_tip: Option<DVec2>,
     ring: Vec<DVec2>,
+    /// The rings that tilt a part about X and Y, upright through its middle (a part's only).
+    tilt: [Vec<DVec2>; 2],
     scale: Option<DVec2>,
     /// The scale handles along the part's own X, Y, Z (a part's only).
     scale_axes: [Option<DVec2>; 3],
@@ -220,6 +283,12 @@ pub struct FabPartGizmo {
     /// The mode the shapes were built for.
     #[rust]
     mode: GizmoMode,
+    /// The drag is a key's (G, R, S): it follows the pointer with no button held.
+    #[rust]
+    modal: bool,
+    /// Where the pointer last was over the view (a key's change starts there).
+    #[rust]
+    last_mouse: Option<DVec2>,
 }
 
 impl DrawGizmoPrim {
@@ -235,6 +304,151 @@ impl DrawGizmoPrim {
 /// part's bottom.
 fn pivot(part: &PlatePart) -> [f64; 3] {
     [part.origin[0], part.origin[1], part.min_mm[2]]
+}
+
+/// Where a part turns and scales about: a sketch's solid about the middle of its splines (where
+/// they are drawn, at the part's bottom), any other part about its origin.
+fn pivot_in(state: &AppState, part: &PlatePart) -> [f64; 3] {
+    let Some((instance, _, make)) = sketch_solid(state, part) else { return pivot(part) };
+    let placed = placement(part);
+    let pts: Vec<[f64; 2]> = state.plate.sketches.iter()
+        .filter(|s| s.instance == instance && inputs(&make).contains(&s.name.as_str()))
+        .flat_map(|s| s.points.iter().map(move |p| world_mm(pose_apply(&placed, mm_to_world([p[0], p[1], s.z])))))
+        .map(|p| [p[0], p[1]])
+        .collect();
+    if pts.is_empty() {
+        return pivot(part);
+    }
+    let lo = pts.iter().fold([f64::MAX; 2], |a, p| [a[0].min(p[0]), a[1].min(p[1])]);
+    let hi = pts.iter().fold([f64::MIN; 2], |a, p| [a[0].max(p[0]), a[1].max(p[1])]);
+    [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, part.min_mm[2]]
+}
+
+/// The sketch's solid `part` is, if it is one: its sketch, its name and how it is made.
+pub(crate) fn sketch_solid(state: &AppState, part: &PlatePart) -> Option<(String, String, SketchMake)> {
+    state.plate.sketch_solids.iter().find(|(i, n, _)| *i == part.script && *n == part.name).cloned()
+}
+
+/// The splines a sketch's solid is made from (a wall's rim follows its outline: not one).
+pub(crate) fn inputs(make: &SketchMake) -> Vec<&str> {
+    match make {
+        SketchMake::Loft(of) => of.iter().map(String::as_str).collect(),
+        SketchMake::Extrude { of, .. } | SketchMake::Wall { of, .. } | SketchMake::Lathe(of) => vec![of.as_str()],
+        SketchMake::Sweep { profile, path } => vec![profile.as_str(), path.as_str()],
+    }
+}
+
+/// A part's placement as a pose: its turn and scale, then its origin where it sits.
+fn placement(part: &PlatePart) -> Pose {
+    let r = crate::model::state::turn_matrix(part.turn);
+    let o = mm_to_world(part.origin);
+    let o = [o.x, o.y, o.z];
+    std::array::from_fn(|i| [(r[i][0] * part.scale[0]) as f32, (r[i][1] * part.scale[1]) as f32, (r[i][2] * part.scale[2]) as f32, o[i]])
+}
+
+fn world_mm(p: Vec3f) -> [f64; 3] {
+    let r = |v: f32| (v as f64 * 1e6).round() / 1000.0;
+    [r(p.x), r(p.y), r(p.z)]
+}
+
+/// Spline `s` through `pose` (plate metres): its points and level moved; a shape keeps its
+/// parameters while the pose keeps it one (its own axes still square), else it is a free
+/// spline of its points.
+pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
+    let at = |p: [f64; 2]| world_mm(pose_apply(pose, mm_to_world([p[0], p[1], s.z])));
+    let z = at(s.points.first().copied().unwrap_or([0.0; 2]))[2];
+    if let Some(shape) = s.shape {
+        let axes = part_axes([0.0, 0.0, shape.turn]);
+        let (by, heading) = pose_scale_turn(pose, &axes);
+        // its own X and Y still square and level: the pose keeps it the shape
+        let la = |j: usize| -> [f32; 3] { std::array::from_fn(|i| (0..3).map(|k| pose[i][k] * axes[k][j]).sum()) };
+        let (x, y) = (la(0), la(1));
+        let square = (x[0] * y[0] + x[1] * y[1] + x[2] * y[2]).abs() < 1e-4 * by[0] * by[1] && x[2].abs() < 1e-4 && y[2].abs() < 1e-4;
+        let round = shape.kind != ShapeKind::Rect;
+        if square && (!round || (by[0] - by[1]).abs() < 1e-4 * by[0]) {
+            let mut out = shape;
+            let c = at(shape.center);
+            out.center = [c[0], c[1]];
+            out.size = [shape.size[0] * by[0] as f64, shape.size[1] * by[1] as f64];
+            out.corner = shape.corner * by[0].min(by[1]) as f64;
+            out.turn = (heading as f64 * 1000.0).round() / 1000.0;
+            return SketchSpline { z, ..crate::tools::sketch::shaped(s, out) };
+        }
+    }
+    SketchSpline { points: s.points.iter().map(|p| { let q = at(*p); [q[0], q[1]] }).collect(), z, shape: None, ..s.clone() }
+}
+
+/// A sketch's solid moved by `drag` (on top of the placement it had): its splines where they go
+/// and, scaled, the solid remade (its height, thickness and bevels by the scale up and across).
+fn sketch_moved(state: &AppState, part: &PlatePart, instance: &str, name: &str, make: &SketchMake, drag: &Drag) -> PartAction {
+    let pose = pose_mul(&drag_pose(drag), &placement(part));
+    let names = inputs(make);
+    let splines = state.plate.sketches.iter()
+        .filter(|s| s.instance == instance && names.contains(&s.name.as_str()))
+        .map(|s| spline_posed(s, &pose))
+        .collect();
+    let (by, _) = pose_scale_turn(&pose, &part_axes([0.0; 3]));
+    let (up, across) = (by[2] as f64, ((by[0] + by[1]) * 0.5) as f64);
+    let remake = ((up - 1.0).abs() > 1e-4 || (across - 1.0).abs() > 1e-4).then(|| {
+        let mut m = make.clone();
+        match &mut m {
+            SketchMake::Extrude { height, top, bottom, .. } => {
+                *height *= up;
+                (*top, *bottom) = (*top * up.min(across), *bottom * up.min(across));
+            }
+            SketchMake::Wall { height, thickness, .. } => {
+                *height *= up;
+                *thickness *= across;
+            }
+            _ => {}
+        }
+        (name.to_string(), m)
+    }).filter(|(_, m)| m != make);
+    PartAction::SketchMove { instance: instance.to_string(), splines, remake }
+}
+
+/// A turn of `deg` about the printer's X (`axis` 0) or Y (1) through `about`.
+fn pose_tilt(about: Vec3f, axis: u8, deg: f64) -> Pose {
+    let (s, c) = (deg.to_radians().sin() as f32, deg.to_radians().cos() as f32);
+    let lin: [[f32; 3]; 3] = if axis == 0 { [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]] } else { [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]] };
+    let a = [about.x, about.y, about.z];
+    std::array::from_fn(|i| [lin[i][0], lin[i][1], lin[i][2], a[i] - (lin[i][0] * a[0] + lin[i][1] * a[1] + lin[i][2] * a[2])])
+}
+
+/// The angle (degrees) about the printer's X (`axis` 0) or Y (1) through `c` (mm) of where the
+/// ray through `screen` meets the upright plane across that axis; None seen edge on.
+fn tilt_angle(ray: &Ray, c: [f64; 3], axis: u8) -> Option<f64> {
+    let o = [ray.origin.x as f64 * 1000.0, ray.origin.y as f64 * 1000.0, ray.origin.z as f64 * 1000.0];
+    let d = [ray.dir.x as f64, ray.dir.y as f64, ray.dir.z as f64];
+    let k = axis as usize;
+    if d[k].abs() < 0.05 {
+        return None;
+    }
+    let t = (c[k] - o[k]) / d[k];
+    let v: [f64; 3] = std::array::from_fn(|i| o[i] + d[i] * t - c[i]);
+    Some(if axis == 0 { v[2].atan2(v[1]) } else { v[0].atan2(v[2]) }.to_degrees())
+}
+
+/// The pose a part drag ends at (on top of the placement it started from).
+fn drag_pose(drag: &Drag) -> Pose {
+    let about = mm_to_world(drag.pivot);
+    match drag.handle {
+        Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost => pose_turn_shift(about, 0.0, mm_to_world(drag.offset)),
+        Handle::Turn => pose_turn_shift(about, drag.turn as f32, vec3(0.0, 0.0, 0.0)),
+        Handle::Tilt(a) => pose_tilt(about, a, drag.turn),
+        Handle::Scale => pose_scale_about(about, drag.by[0] as f32),
+        Handle::ScaleAxis(_) | Handle::ScalePlane(_) => pose_stretch_about(about, &drag.axes, drag.by.map(|b| b as f32)),
+    }
+}
+
+/// The spline `s` where it shows while a part made from it is dragged: through the drag's
+/// placement preview (none: where it is).
+pub(crate) fn spline_shown(state: &AppState, s: &SketchSpline) -> Option<SketchSpline> {
+    state.plate.parts.iter().find_map(|p| {
+        let (instance, _, make) = sketch_solid(state, p)?;
+        let pose = state.scene_state.nudge_of(p.element);
+        (instance == s.instance && pose != POSE_IDENTITY && inputs(&make).contains(&s.name.as_str())).then(|| spline_posed(s, &pose))
+    })
 }
 
 pub(crate) fn mm_to_world(p: [f64; 3]) -> Vec3f {
@@ -369,7 +583,7 @@ impl FabPartGizmo {
             // nor has one that follows a feature a place: it is where the feature is
             (Some(b), _) if state.params.areas.iter().any(|a| a.follows && a.object == b.object) => None,
             (Some(b), _) => Some(Target { part, feature: Some(b.clone()) }),
-            (None, GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale) => Some(Target { part, feature: None }),
+            (None, GizmoMode::Off | GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale) => Some(Target { part, feature: None }),
             _ => None,
         }
     }
@@ -401,19 +615,28 @@ impl FabPartGizmo {
         if target.feature.as_ref().is_some_and(|f| in_flight(state, f)) {
             return None;
         }
-        let handle = self.shapes.as_ref().and_then(|s| match state.ui.gizmo {
-            GizmoMode::Move => {
+        // (all three groups together in Select: the scale's dots first, then the move's centre and
+        // arrows, then the ring)
+        let (mv, rt, sc) = groups(state.ui.gizmo);
+        let handle = self.shapes.as_ref().and_then(|s| {
+            if sc {
+                let axis = s.scale_axes.iter().enumerate().find_map(|(k, t)| t.filter(|t| (p - *t).length() < 9.0).map(|_| Handle::ScaleAxis(k as u8)));
+                if let Some(h) = axis.or_else(|| s.scale.filter(|h| (p - *h).length() < 10.0).map(|_| Handle::Scale)) {
+                    return Some(h);
+                }
+            }
+            if mv {
                 if (p - s.centre).length() < 11.0 {
                     return Some(Handle::MoveFree);
                 }
-                [(s.x_tip, Handle::MoveX), (s.y_tip, Handle::MoveY), (s.z_tip, Handle::MoveZ)].into_iter().find_map(|(tip, h)| tip.filter(|t| seg_dist(p, s.centre, *t) < 7.0).map(|_| h))
+                if let Some(h) = [(s.x_tip, Handle::MoveX), (s.y_tip, Handle::MoveY), (s.z_tip, Handle::MoveZ)].into_iter().find_map(|(tip, h)| tip.filter(|t| seg_dist(p, s.centre, *t) < 7.0).map(|_| h)) {
+                    return Some(h);
+                }
             }
-            GizmoMode::Rotate => s.ring.windows(2).any(|w| seg_dist(p, w[0], w[1]) < 7.0).then_some(Handle::Turn),
-            GizmoMode::Scale => {
-                let axis = s.scale_axes.iter().enumerate().find_map(|(k, t)| t.filter(|t| (p - *t).length() < 9.0).map(|_| Handle::ScaleAxis(k as u8)));
-                axis.or_else(|| s.scale.filter(|h| (p - *h).length() < 10.0).map(|_| Handle::Scale))
+            if rt && s.ring.windows(2).any(|w| seg_dist(p, w[0], w[1]) < 7.0) {
+                return Some(Handle::Turn);
             }
-            GizmoMode::Off | GizmoMode::Shape | GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force => None,
+            (0..2u8).find(|&a| rt && s.tilt[a as usize].windows(2).any(|w| seg_dist(p, w[0], w[1]) < 7.0)).map(Handle::Tilt)
         });
         handle.or_else(|| target.feature.as_ref().filter(|f| self.on_ghost(cx, state, f, p)).map(|_| Handle::Ghost))
     }
@@ -445,7 +668,17 @@ impl FabPartGizmo {
             let a = axes?;
             proj.project(mm_to_world(std::array::from_fn(|i| base[i] + a[i][k] as f64 * len_mm * 0.75)))
         });
-        Some(Shapes { centre, x_tip, y_tip, z_tip, ring, scale, scale_axes })
+        // a part's tilt rings: upright through its middle, across X and across Y
+        let mid = [base[0], base[1], base[2] + size[2] * 0.5];
+        let rv = (size[0].max(size[1]).max(size[2]) * 0.5 + 6.0).max(len_mm * 0.4);
+        let tilt = std::array::from_fn(|k| if axes.is_none() { Vec::new() } else {
+            (0..=64).filter_map(|i| {
+                let a = i as f64 / 64.0 * std::f64::consts::TAU;
+                let (u, w) = (rv * a.cos(), rv * a.sin());
+                proj.project(mm_to_world(if k == 0 { [mid[0], mid[1] + u, mid[2] + w] } else { [mid[0] + u, mid[1], mid[2] + w] }))
+            }).collect()
+        });
+        Some(Shapes { centre, x_tip, y_tip, z_tip, ring, tilt, scale, scale_axes })
     }
 
     /// Where along the vertical through `c` (mm) the pointer's ray passes closest: a height.
@@ -467,8 +700,8 @@ impl FabPartGizmo {
     fn gesture(drag: &Drag) -> PlaceGesture {
         match drag.handle {
             Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost => PlaceGesture::Move(drag.offset),
-            Handle::Turn => PlaceGesture::Turn(drag.turn),
-            Handle::Scale | Handle::ScaleAxis(_) => PlaceGesture::Scale(drag.by[0]),
+            Handle::Turn | Handle::Tilt(_) => PlaceGesture::Turn(drag.turn),
+            Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => PlaceGesture::Scale(drag.by[0]),
         }
     }
 
@@ -551,32 +784,30 @@ impl FabPartGizmo {
         }
         let c = shapes.centre;
         let drag = self.drag.clone().filter(|d| d.feature.is_some());
-        match state.ui.gizmo {
-            GizmoMode::Move => {
-                for (tip, h, base) in [(shapes.x_tip, Handle::MoveX, AXIS_X), (shapes.y_tip, Handle::MoveY, AXIS_Y), (shapes.z_tip, Handle::MoveZ, AXIS_Z)] {
-                    if let Some(t) = tip {
-                        let col = self.colour(h, base);
-                        self.arrow(cx, c, t, col);
-                    }
-                }
-                let col = self.colour(Handle::MoveFree, MOVE_FREE);
-                self.dot(cx, c, 7.0, col, true);
+        let (mv, rt, sc) = groups(state.ui.gizmo);
+        if rt {
+            let col = self.colour(Handle::Turn, RING);
+            for w in shapes.ring.windows(2) {
+                self.line(cx, w[0], w[1], 2.5, col);
             }
-            GizmoMode::Rotate => {
-                let col = self.colour(Handle::Turn, RING);
-                for w in shapes.ring.windows(2) {
-                    self.line(cx, w[0], w[1], 2.5, col);
-                }
-                self.dot(cx, c, 3.5, RING, false);
+            self.dot(cx, c, 3.5, RING, false);
+        }
+        if sc {
+            if let Some(h) = shapes.scale {
+                let col = self.colour(Handle::Scale, SCALE);
+                self.line(cx, c, h, 1.5, [col[0], col[1], col[2], 0.6]);
+                self.dot(cx, h, 7.0, col, true);
             }
-            GizmoMode::Scale => {
-                if let Some(h) = shapes.scale {
-                    let col = self.colour(Handle::Scale, SCALE);
-                    self.line(cx, c, h, 1.5, [col[0], col[1], col[2], 0.6]);
-                    self.dot(cx, h, 7.0, col, true);
+        }
+        if mv {
+            for (tip, h, base) in [(shapes.x_tip, Handle::MoveX, AXIS_X), (shapes.y_tip, Handle::MoveY, AXIS_Y), (shapes.z_tip, Handle::MoveZ, AXIS_Z)] {
+                if let Some(t) = tip {
+                    let col = self.colour(h, base);
+                    self.arrow(cx, c, t, col);
                 }
             }
-            GizmoMode::Off | GizmoMode::Shape | GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force => {}
+            let col = self.colour(Handle::MoveFree, MOVE_FREE);
+            self.dot(cx, c, 7.0, col, true);
         }
         if let Some(d) = drag {
             let text = match Self::gesture(&d) {
@@ -621,6 +852,10 @@ impl WidgetNode for FabPartGizmo {
         if self.visible == visible { return; }
         self.visible = visible;
         if !visible {
+            if self.modal {
+                self.modal = false;
+                MODAL.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(drag) = self.drag.take().filter(|d| d.sent.is_some()) {
                 cx.action(ParamAction::Cancel { object: drag.object });
             }
@@ -649,8 +884,9 @@ impl Widget for FabPartGizmo {
             makepad_platform::a11y::set_string(&mut node.name, name);
             out.push((key, None, node));
         };
-        match self.mode {
-            GizmoMode::Move => {
+        let (mv, rt, sc) = groups(self.mode);
+        {
+            if mv {
                 push(1, "Move freely", s.centre, 8.0);
                 if let Some(t) = s.x_tip {
                     push(2, "Move along X", s.centre + (t - s.centre) * 0.7, 6.0);
@@ -662,12 +898,12 @@ impl Widget for FabPartGizmo {
                     push(6, "Move along Z", s.centre + (t - s.centre) * 0.7, 6.0);
                 }
             }
-            GizmoMode::Rotate => {
+            if rt {
                 if let Some(p) = s.ring.first() {
                     push(4, "Turn", *p, 6.0);
                 }
             }
-            GizmoMode::Scale => {
+            if sc {
                 if let Some(h) = s.scale {
                     push(5, "Scale", h, 8.0);
                 }
@@ -677,16 +913,33 @@ impl Widget for FabPartGizmo {
                     }
                 }
             }
-            GizmoMode::Off | GizmoMode::Shape | GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force => {}
         }
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
         if !design_overlay_active(self.visible, state) { return; }
+        if let Event::MouseMove(e) = event {
+            if self.area.rect(cx).contains(e.abs) {
+                self.last_mouse = Some(e.abs);
+            }
+        }
         let target = Self::wanted(state);
+        // a key's change: started, kept to an axis or a plane, applied or put back
+        let mut keyed: Option<Step> = None;
+        if let Event::Actions(actions) = event {
+            for m in actions.iter().filter_map(|a| a.downcast_ref::<GizmoModal>()).copied().collect::<Vec<_>>() {
+                if let Some(step) = self.modal_key(cx, state, target.as_ref(), m) {
+                    keyed = Some(step);
+                }
+            }
+        }
         if target.is_none() && self.drag.is_none() {
             self.hover = None;
+            return;
+        }
+        if let Some(step) = keyed.or_else(|| self.modal_event(cx, event)) {
+            self.step(cx, state, target, step);
             return;
         }
         // Hover stays the view's; only a drag of ours follows the pointer.
@@ -703,9 +956,106 @@ impl Widget for FabPartGizmo {
         if let Event::TouchUpdate(e) = event {
             if self.drag.is_none() && !e.touches.iter().any(|t| self.handle_at(cx, state, t.abs).is_some()) { return; }
         }
-        match event.hits(cx, self.area) {
-            Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
-                let Some(handle) = self.handle_at(cx, state, fe.abs) else { return };
+        let ev = |abs: DVec2, modifiers: KeyModifiers, cancelled: bool| Ev { abs, modifiers, cancelled, forced: None };
+        let step = match event.hits(cx, self.area) {
+            Hit::FingerDown(fe) if fe.device.is_primary_hit() => Step::Down(ev(fe.abs, fe.modifiers, false)),
+            Hit::FingerMove(fe) => Step::Move(ev(fe.abs, fe.modifiers, false)),
+            Hit::FingerUp(fe) => Step::Up(ev(fe.abs, fe.modifiers, fe.cancelled)),
+            _ => return,
+        };
+        self.step(cx, state, target, step);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.draw_gizmo(cx, scope, walk)
+    }
+}
+
+impl FabPartGizmo {
+    /// A key's change: G, R or S starts it at the pointer (the selected part's, not a feature's);
+    /// an axis key starts it again kept to that axis or the plane across it; Enter or Escape
+    /// ends it.
+    fn modal_key(&mut self, cx: &mut Cx, state: &mut AppState, target: Option<&Target>, m: GizmoModal) -> Option<Step> {
+        let at = |s: &Self| s.last_mouse.or_else(|| s.shapes.as_ref().map(|sh| sh.centre + dvec2(60.0, -40.0)));
+        let ev = |abs: DVec2, forced: Option<Handle>, cancelled: bool| Ev { abs, modifiers: KeyModifiers::default(), cancelled, forced };
+        match m {
+            GizmoModal::Start(kind) => {
+                let t = target.filter(|t| t.feature.is_none())?;
+                if self.drag.is_some() {
+                    return None;
+                }
+                let h = [Handle::MoveFree, Handle::Turn, Handle::Scale][kind.min(2) as usize];
+                let _ = t;
+                self.modal = true;
+                MODAL.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(Step::Down(ev(at(self)?, Some(h), false)))
+            }
+            GizmoModal::Axis { axis, plane } => {
+                let d = self.drag.clone().filter(|_| self.modal)?;
+                let sketch = state.plate.parts.get(d.part).is_some_and(|p| sketch_solid(state, p).is_some());
+                let h = match (d.handle, axis, plane) {
+                    (h, ..) if is_move(h) => match (axis, plane) {
+                        (0, false) | (1, true) => Handle::MoveX,
+                        (1, false) | (0, true) => Handle::MoveY,
+                        _ => Handle::MoveFree,
+                    },
+                    (Handle::Turn | Handle::Tilt(_), 0 | 1, _) if !sketch => Handle::Tilt(axis),
+                    (Handle::Turn | Handle::Tilt(_), ..) => Handle::Turn,
+                    (h, ..) if is_scale(h) => if plane { Handle::ScalePlane(axis) } else { Handle::ScaleAxis(axis) },
+                    _ => return None,
+                };
+                // (pressed again: free again)
+                let h = if h == d.handle && h != Handle::Turn { match h { Handle::Tilt(_) => Handle::Turn, x if is_scale(x) => Handle::Scale, _ => Handle::MoveFree } } else { h };
+                // started again from where it began, with the new handle, then to the pointer
+                self.cancel_drag(cx, state);
+                self.step(cx, state, target.cloned(), Step::Down(ev(d.start_screen, Some(h), false)));
+                Some(Step::Move(ev(d.pointer, None, false)))
+            }
+            GizmoModal::Finish(apply) => {
+                self.drag.as_ref().filter(|_| self.modal)?;
+                Some(Step::Up(ev(self.last_mouse.unwrap_or_default(), None, !apply)))
+            }
+        }
+    }
+
+    /// The pointer's events while a key's change is under way: a move follows it; a press
+    /// applies it (a right press puts it back), and the view does not see the press.
+    fn modal_event(&mut self, cx: &mut Cx, event: &Event) -> Option<Step> {
+        if !self.modal || self.drag.is_none() {
+            return None;
+        }
+        let ev = |abs: DVec2, modifiers: KeyModifiers, cancelled: bool| Ev { abs, modifiers, cancelled, forced: None };
+        match event {
+            Event::MouseMove(e) => Some(Step::Move(ev(e.abs, e.modifiers, false))),
+            Event::MouseDown(e) => {
+                let back = e.button.contains(MouseButton::SECONDARY);
+                let _ = event.hits(cx, self.area);
+                e.handled.set(self.area);
+                Some(Step::Up(ev(e.abs, e.modifiers, back)))
+            }
+            _ => None,
+        }
+    }
+
+    /// A drag ended where it began: the part back where it was, nothing sent.
+    fn cancel_drag(&mut self, cx: &mut Cx, state: &mut AppState) {
+        let Some(drag) = self.drag.take() else { return };
+        if drag.feature.is_none() {
+            let element = state.plate.parts.get(drag.part).and_then(|p| p.element);
+            let base = (drag.base != POSE_IDENTITY).then_some(drag.base);
+            state.scene_state.set_nudge(element.zip(base));
+        }
+        crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(tool_overlay)]);
+    }
+
+    fn step(&mut self, cx: &mut Cx, state: &mut AppState, target: Option<Target>, step: Step) {
+        if matches!(step, Step::Up(_)) && self.modal {
+            self.modal = false;
+            MODAL.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        match step {
+            Step::Down(fe) => {
+                let Some(handle) = fe.forced.or_else(|| self.handle_at(cx, state, fe.abs)) else { return };
                 let Some(Target { part: i, feature }) = target else { return };
                 let Some(rest) = state.plate.parts.get(i) else { return };
                 let centre = self.shapes.as_ref().map_or(fe.abs, |s| s.centre);
@@ -741,8 +1091,8 @@ impl Widget for FabPartGizmo {
                         by: [1.0; 3],
                         // each value from where it is: the origin, no turn, a factor of 1
                         fine: match handle {
-                            Handle::Turn => [Fine::new(0.0); 3],
-                            Handle::Scale | Handle::ScaleAxis(_) => [Fine::new(1.0); 3],
+                            Handle::Turn | Handle::Tilt(_) => [Fine::new(0.0); 3],
+                            Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => [Fine::new(1.0); 3],
                             _ => [Fine::new(o[0]), Fine::new(o[1]), Fine::new(o[2])],
                         },
                         pointer: fe.abs,
@@ -752,13 +1102,21 @@ impl Widget for FabPartGizmo {
                 }
                 let base = state.scene_state.nudge_of(rest.element);
                 let part = shown_part(state, rest);
-                let o = pivot(&part);
+                let mut o = pivot_in(state, &part);
                 let start_plate = self.plate_at(cx, state, fe.abs, part.min_mm[2]).unwrap_or([o[0], o[1]]);
+                // a tilt: about the part's middle, from the angle the press is at (kept in start_z)
+                let mut start_z = 0.0;
+                if let Handle::Tilt(a) = handle {
+                    o[2] = (part.min_mm[2] + part.max_mm[2]) * 0.5;
+                    let Some(t) = tilt_angle(&self.projector(cx, state).ray(fe.abs), o, a) else { return };
+                    start_z = t;
+                }
                 // each value from where it is: the origin, the turn, the scale (by axis)
                 let fine = match handle {
                     Handle::Turn => [Fine::new(part.rotate); 3],
+                    Handle::Tilt(_) => [Fine::new(0.0); 3],
                     Handle::Scale => [Fine::new(part.scale[0]); 3],
-                    Handle::ScaleAxis(_) => part.scale.map(Fine::new),
+                    Handle::ScaleAxis(_) | Handle::ScalePlane(_) => part.scale.map(Fine::new),
                     _ => [Fine::new(part.origin[0]), Fine::new(part.origin[1]), Fine::new(0.0)],
                 };
                 self.drag = Some(Drag {
@@ -768,7 +1126,7 @@ impl Widget for FabPartGizmo {
                     feature: None,
                     start_plate,
                     start_screen: fe.abs,
-                    start_z: 0.0,
+                    start_z,
                     base,
                     pivot: o,
                     rotate: part.rotate,
@@ -784,7 +1142,7 @@ impl Widget for FabPartGizmo {
                     sent: None,
                 });
             }
-            Hit::FingerMove(fe) if self.drag.as_ref().is_some_and(|d| d.feature.is_some()) => {
+            Step::Move(fe) if self.drag.as_ref().is_some_and(|d| d.feature.is_some()) => {
                 let Some(mut drag) = self.drag.clone() else { return };
                 let Some(f) = drag.feature.clone() else { return };
                 let o = f.origin;
@@ -805,13 +1163,14 @@ impl Widget for FabPartGizmo {
                             drag.offset = [0.0, 0.0, drag.fine[2].value(o[2] + h - drag.start_z, mods, SNAP_MM) - o[2]];
                         }
                     }
+                    Handle::Tilt(_) => {}
                     Handle::Turn => {
                         if let Some(b) = self.plate_at(cx, state, fe.abs, o[2]) {
                             let t = swept_deg(drag.start_plate, b, [o[0], o[1]]);
                             drag.turn = drag.fine[0].value(t, mods, SNAP_DEG);
                         }
                     }
-                    Handle::Scale | Handle::ScaleAxis(_) => {
+                    Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => {
                         let d0 = (drag.start_screen - drag.centre).length().max(4.0);
                         let f = ((fe.abs - drag.centre).length() / d0).clamp(0.05, 20.0);
                         drag.by = [drag.fine[2].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0); 3];
@@ -826,7 +1185,7 @@ impl Widget for FabPartGizmo {
                 self.drag = Some(drag);
                 crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
             }
-            Hit::FingerUp(fe) if self.drag.as_ref().is_some_and(|d| d.feature.is_some()) => {
+            Step::Up(fe) if self.drag.as_ref().is_some_and(|d| d.feature.is_some()) => {
                 let Some(drag) = self.drag.take() else { return };
                 let Some(f) = drag.feature.clone() else { return };
                 let g = Self::gesture(&drag);
@@ -842,7 +1201,7 @@ impl Widget for FabPartGizmo {
                 }
                 crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
             }
-            Hit::FingerMove(fe) => {
+            Step::Move(fe) => {
                 let Some(mut drag) = self.drag.clone() else { return };
                 let z = state.plate.parts.get(drag.part).map(|p| shown_part(state, p).min_mm[2]).unwrap_or(0.0);
                 let element = state.plate.parts.get(drag.part).and_then(|p| p.element);
@@ -865,6 +1224,14 @@ impl Widget for FabPartGizmo {
                         drag.turn = drag.fine[0].value(drag.rotate + t, mods, SNAP_DEG) - drag.rotate;
                         pose_turn_shift(about, drag.turn as f32, vec3(0.0, 0.0, 0.0))
                     }),
+                    // a tilt: the angle swept about the axis through the middle, fine and snapped
+                    Handle::Tilt(a) => tilt_angle(&self.projector(cx, state).ray(fe.abs), drag.pivot, a).map(|t| {
+                        let mut d = t - drag.start_z;
+                        while d > 180.0 { d -= 360.0; }
+                        while d < -180.0 { d += 360.0; }
+                        drag.turn = drag.fine[0].value(d, mods, SNAP_DEG);
+                        pose_tilt(mm_to_world(drag.pivot), a, drag.turn)
+                    }),
                     Handle::Scale => {
                         let d0 = (drag.start_screen - drag.centre).length().max(4.0);
                         let f = ((fe.abs - drag.centre).length() / d0).clamp(0.05, 20.0);
@@ -874,12 +1241,27 @@ impl Widget for FabPartGizmo {
                         drag.by = [f; 3];
                         Some(pose_scale_about(about, f as f32))
                     }
+                    Handle::ScalePlane(a) => {
+                        // the pointer's distance from the middle against the start's, on the two
+                        // axes across `a`
+                        let d0 = (drag.start_screen - drag.centre).length().max(4.0);
+                        let f = ((fe.abs - drag.centre).length() / d0).clamp(0.05, 20.0);
+                        for k in (0..3).filter(|k| *k != a as usize) {
+                            let s0 = drag.scale[k].max(1e-6);
+                            drag.by[k] = (drag.fine[k].value(s0 * f, mods, SNAP_SCALE) / s0).clamp(0.05, 20.0);
+                        }
+                        Some(pose_stretch_about(about, &drag.axes, drag.by.map(|b| b as f32)))
+                    }
                     Handle::ScaleAxis(a) => {
                         let a = a as usize;
                         // along the handle's line on screen, against the press's distance along it
+                        // (a key's: the pointer's distance from the middle, as Blender reads it)
                         let along = |p: DVec2| (p.x - drag.centre.x) * drag.along.x + (p.y - drag.centre.y) * drag.along.y;
-                        let d0 = along(drag.start_screen).max(4.0);
-                        let f = (along(fe.abs) / d0).clamp(0.05, 20.0);
+                        let f = if self.modal {
+                            ((fe.abs - drag.centre).length() / (drag.start_screen - drag.centre).length().max(4.0)).clamp(0.05, 20.0)
+                        } else {
+                            (along(fe.abs) / along(drag.start_screen).max(4.0)).clamp(0.05, 20.0)
+                        };
                         let k = drag.scale[a].max(1e-6);
                         drag.by[a] = (drag.fine[a].value(k * f, mods, SNAP_SCALE) / k).clamp(0.05, 20.0);
                         Some(pose_stretch_about(about, &drag.axes, drag.by.map(|b| b as f32)))
@@ -892,7 +1274,7 @@ impl Widget for FabPartGizmo {
                 // Placement previews appear in the viewport and the part transform readouts.
                 crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
             }
-            Hit::FingerUp(fe) => {
+            Step::Up(fe) => {
                 let Some(drag) = self.drag.take() else { return };
                 // The part keeps showing where it was let go (the preview stays until the
                 // committed plate has it); a cancelled or empty drag goes back to where it was.
@@ -902,11 +1284,36 @@ impl Widget for FabPartGizmo {
                     crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
                     return;
                 }
+                // a sketch's solid: its splines go where it goes, the solid with them
+                if let Some(part) = state.plate.parts.get(drag.part) {
+                    if let Some((instance, name, make)) = sketch_solid(state, part) {
+                        let did = match drag.handle {
+                            Handle::Tilt(_) => false,
+                            Handle::Turn => drag.turn != 0.0,
+                            Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => drag.by.iter().any(|b| (b - 1.0).abs() > 1e-4),
+                            _ => drag.offset != [0.0; 3],
+                        };
+                        if did {
+                            cx.action(sketch_moved(state, part, &instance, &name, &make, &drag));
+                        } else {
+                            Self::restore_part(state, &drag);
+                        }
+                        crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
+                        return;
+                    }
+                }
                 let o = drag.pivot;
                 match drag.handle {
                     Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost => {
                         if drag.offset != [0.0; 3] {
                             cx.action(PartAction::Place { object: drag.object, at: [o[0] + drag.offset[0], o[1] + drag.offset[1]], rotate: drag.rotate });
+                        } else {
+                            Self::restore_part(state, &drag);
+                        }
+                    }
+                    Handle::Tilt(axis) => {
+                        if drag.turn != 0.0 {
+                            cx.action(PartAction::Tilt { object: drag.object, axis, deg: drag.turn });
                         } else {
                             Self::restore_part(state, &drag);
                         }
@@ -925,7 +1332,7 @@ impl Widget for FabPartGizmo {
                             Self::restore_part(state, &drag);
                         }
                     }
-                    Handle::Scale | Handle::ScaleAxis(_) => {
+                    Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => {
                         if drag.by.iter().any(|b| (b - 1.0).abs() > 1e-4) {
                             cx.action(PartAction::Scale { object: drag.object, scale: std::array::from_fn(|k| drag.scale[k] * drag.by[k]) });
                         } else {
@@ -936,11 +1343,10 @@ impl Widget for FabPartGizmo {
                 // Placement previews appear in the viewport and the part transform readouts.
                 crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
             }
-            _ => {}
         }
     }
 
-    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+    fn draw_gizmo(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.shapes = None;
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
         if !design_overlay_active(self.visible, state) { return DrawStep::done(); }
@@ -959,12 +1365,18 @@ impl Widget for FabPartGizmo {
         let part = shown_part(state, rest);
         // the scale handles go along the part's own axes as it rests (a drag's stretch keeps them)
         let axes = part_axes(part.turn);
-        let Some(shapes) = self.build_shapes(cx, state, pivot(&part), part.size(), part.max_mm, false, Some(&axes)) else { return DrawStep::done() };
+        let Some(mut shapes) = self.build_shapes(cx, state, pivot_in(state, &part), part.size(), part.max_mm, false, Some(&axes)) else { return DrawStep::done() };
+        if sketch_solid(state, rest).is_some() {
+            shapes.tilt = [Vec::new(), Vec::new()];
+        }
         self.shapes = Some(shapes.clone());
         self.mode = state.ui.gizmo;
         let c = shapes.centre;
-        match state.ui.gizmo {
-            GizmoMode::Move => {
+        // (Select shows all three groups; a drag's readout is its own group's)
+        let (mv, rt, sc) = groups(state.ui.gizmo);
+        let dragging = self.drag.as_ref().map(|d| d.handle);
+        {
+            if mv {
                 if let Some(t) = shapes.x_tip {
                     let col = self.colour(Handle::MoveX, AXIS_X);
                     self.arrow(cx, c, t, col);
@@ -975,19 +1387,19 @@ impl Widget for FabPartGizmo {
                 }
                 let col = self.colour(Handle::MoveFree, MOVE_FREE);
                 self.dot(cx, c, 7.0, col, true);
-                if let Some(d) = self.drag.clone() {
+                if let Some(d) = self.drag.clone().filter(|d| is_move(d.handle)) {
                     // Where it is, as the Part panel's Position reads it.
                     self.readout(cx, d.pointer, &format!("X {:.2}  Y {:.2} mm", part.origin[0], part.origin[1]));
                 }
             }
-            GizmoMode::Rotate => {
+            if rt && dragging.is_none_or(|h| h == Handle::Turn) {
                 let col = self.colour(Handle::Turn, RING);
                 let pts = shapes.ring.clone();
                 for w in pts.windows(2) {
                     self.line(cx, w[0], w[1], 2.5, col);
                 }
                 self.dot(cx, c, 3.5, RING, false);
-                if let Some(d) = self.drag.clone() {
+                if let Some(d) = self.drag.clone().filter(|d| d.handle == Handle::Turn) {
                     // The turn as a spoke from the centre, on the plate.
                     let pc = d.pivot;
                     let a0 = (d.start_plate[1] - pc[1]).atan2(d.start_plate[0] - pc[0]);
@@ -1000,7 +1412,20 @@ impl Widget for FabPartGizmo {
                     self.readout(cx, d.pointer, &format!("{:+.1}°  → {:.1}°", d.turn, d.rotate + d.turn));
                 }
             }
-            GizmoMode::Scale => {
+            for (k, base) in [AXIS_X, AXIS_Y].into_iter().enumerate() {
+                let h = Handle::Tilt(k as u8);
+                if rt && dragging.is_none_or(|d| d == h) && !shapes.tilt[k].is_empty() {
+                    let col = self.colour(h, [base[0], base[1], base[2], 0.85]);
+                    let pts = shapes.tilt[k].clone();
+                    for w in pts.windows(2) {
+                        self.line(cx, w[0], w[1], 2.0, col);
+                    }
+                    if let Some(d) = self.drag.clone().filter(|d| d.handle == h) {
+                        self.readout(cx, d.pointer, &format!("{} {:+.1}°", ["X", "Y"][k], d.turn));
+                    }
+                }
+            }
+            if sc && dragging.is_none_or(is_scale) {
                 for (k, base) in [AXIS_X, AXIS_Y, AXIS_Z].into_iter().enumerate() {
                     if let Some(t) = shapes.scale_axes[k] {
                         let col = self.colour(Handle::ScaleAxis(k as u8), base);
@@ -1013,18 +1438,22 @@ impl Widget for FabPartGizmo {
                     self.line(cx, c, h, 1.5, [col[0], col[1], col[2], 0.6]);
                     self.dot(cx, h, 7.0, col, true);
                 }
-                if let Some(d) = self.drag.clone() {
+                if let Some(d) = self.drag.clone().filter(|d| is_scale(d.handle)) {
                     let s = part.size();
                     let pct = |k: usize| d.scale[k] * d.by[k] * 100.0;
                     let text = match d.handle {
                         Handle::ScaleAxis(a) => format!("{} {:.1} %", ["X", "Y", "Z"][a as usize], pct(a as usize)),
+                        Handle::ScalePlane(a) => { let k = if a == 0 { 1 } else { 0 }; format!("{} {:.1} %", ["YZ", "XZ", "XY"][a as usize], pct(k)) }
                         _ if pct(1) == pct(0) && pct(2) == pct(0) => format!("{:.1} %  ·  {:.1} × {:.1} × {:.1} mm", pct(0), s[0], s[1], s[2]),
                         _ => format!("{:.1} × {:.1} × {:.1} %  ·  {:.1} × {:.1} × {:.1} mm", pct(0), pct(1), pct(2), s[0], s[1], s[2]),
                     };
                     self.readout(cx, d.pointer, &text);
                 }
             }
-            GizmoMode::Off | GizmoMode::Shape | GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force => {}
+        }
+        // a key's change: what keys steer it, under its readout
+        if let Some(d) = self.drag.clone().filter(|_| self.modal) {
+            self.readout(cx, d.pointer + dvec2(0.0, 22.0), "X Y Z axis · Shift+X Y Z plane · click or Enter applies · Esc");
         }
         DrawStep::done()
     }

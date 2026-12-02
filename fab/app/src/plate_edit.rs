@@ -83,6 +83,14 @@ pub fn moves(ev: &Evaluated, action: &PartAction) -> Option<Vec<PartMove>> {
             Some(vec![PartMove { object: object.clone(), delta: delta(o, rotate - now, 1.0, [at[0] - o[0], at[1] - o[1]]) }])
         }
         PartAction::LayFlat { object, normal } => Some(vec![fab_ai::lay_flat_move(ev, object, *normal)?]),
+        PartAction::Tilt { object, axis, deg } => {
+            let i = part(object)?;
+            let c = ev.plate.placed_part(i)?.bounds().center();
+            let (s, co) = deg.to_radians().sin_cos();
+            let r = if *axis == 0 { [[1.0, 0.0, 0.0], [0.0, co, -s], [0.0, s, co]] } else { [[co, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, co]] };
+            let row = |i: usize| [r[i][0], r[i][1], r[i][2], c[i] - (r[i][0] * c[0] + r[i][1] * c[1] + r[i][2] * c[2])];
+            Some(vec![PartMove { object: object.clone(), delta: [row(0), row(1), row(2)] }])
+        }
         PartAction::Drop { object } => {
             let i = part(object)?;
             let c = ev.plate.placed_part(i)?.bounds().center();
@@ -191,6 +199,9 @@ fn placements(c: &Compiled, objects: &[String], arg: PlaceArg) -> Vec<Change> {
 /// The changes of one direct edit (empty when there is nothing to do), or why it cannot be
 /// made (no free spot for a new object).
 pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Change>, String> {
+    if let Some(out) = sketch_edits(c, action) {
+        return out;
+    }
     let place = |object: &str, arg: PlaceArg| Change::place(c, object, arg).into_iter().collect::<Vec<_>>();
     Ok(match action {
         PartAction::SetPrint { objects, print } => placements(c, objects, PlaceArg::Print(*print)),
@@ -293,19 +304,140 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
         PartAction::Add { shape } => {
             let taken = |n: &str| c.instance(n).is_some() || c.instances.iter().any(|i| i.script.file == script_file(n));
             let name = (1..).map(|i| format!("{shape}{i}")).find(|n| !taken(n)).unwrap();
-            let code = match shape.as_str() {
-                "cylinder" => "m.cylinder({radius: 10mm height: 20mm segments: 64})",
-                "sphere" => "m.sphere({radius: 12mm segments: 64 rings: 32})",
-                "cone" => "m.cylinder({radius: 12mm top_radius: 0 height: 24mm segments: 64})",
-                "torus" => "m.torus({radius: 14mm tube: 4mm segments: 64 sides: 24})",
-                _ => "m.box({size: [20mm 20mm 20mm] radius: 1mm})",
-            };
+            let code = fab_model::program::add_preset(shape);
             let source = format!("{}let {name} = {code}\nobject({name})\n", fab_model::program::EMPTY);
             let at = new_object_at(ev, &name, [30.0, 30.0])?;
             vec![Change::AddInstance { file: script_file(&name), source: Some(source), name: Some(name), at: Some(at) }]
         }
         _ => Vec::new(),
     })
+}
+
+/// Sketch `instance`'s script file and what it holds, if it is a sketch, and whether it is one
+/// written while splines were parts (rewritten whole: `sketch::changes`' `renew`).
+fn sketch_of(c: &Compiled, instance: &str) -> Option<(String, fab_model::sketch::Sketch, bool)> {
+    let inst = c.instances.iter().find(|i| i.name == instance)?;
+    let source = inst.script.source();
+    Some((inst.script.file.clone(), fab_model::sketch::Sketch::parse(source)?, fab_model::sketch::has_rods(source)))
+}
+
+/// Sketch `instance`'s script file and its text with `splines` set as given (a drag's live
+/// preview), if it is a sketch the tool can write.
+pub fn sketch_preview(c: &Compiled, live: &fab::api::SketchLive) -> Option<(String, String)> {
+    let (file, mut sketch, renew) = sketch_of(c, &live.instance)?;
+    if renew {
+        return None;
+    }
+    for set in &live.splines {
+        let s = sketch.splines.iter_mut().find(|s| s.name == set.name)?;
+        (s.points, s.z, s.smooth, s.closed, s.shape) = (set.points.clone(), set.z.max(0.0), set.smooth, set.closed, set.shape.map(|s| s.to_text()));
+    }
+    if let Some((name, make)) = &live.remake {
+        sketch.solids.iter_mut().find(|s| s.name == *name)?.make = to_make(make);
+    }
+    Some((file, sketch.source()))
+}
+
+/// The edits of the sketch tool's actions (a spline added, splines set or taken out, a solid made
+/// of them), each one batch; None for any other action.
+fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>, String>> {
+    use fab::api::SketchMake;
+    use fab_model::sketch::{changes, Sketch, Solid, Spline};
+    let gone = || Err::<Vec<Change>, String>("That sketch is no longer in the plate.".into());
+    Some(match action {
+        PartAction::SketchAdd { instance, section } => {
+            let (file, mut sketch, new, renew) = match sketch_of(c, instance) {
+                Some((file, sketch, renew)) => (file, sketch, false, renew),
+                None if c.instance(instance).is_none() => (script_file(instance), Sketch::default(), true, false),
+                None => return Some(Err(format!("{instance} is not a sketch."))),
+            };
+            let name = sketch.free_name("spline");
+            sketch.splines.push(Spline { name, points: section.points.clone(), z: section.z, smooth: section.smooth, closed: section.closed, shape: section.shape.map(|s| s.to_text()) });
+            Ok(changes(instance, &file, new, renew, &sketch))
+        }
+        PartAction::SketchSet { instance, splines } | PartAction::SketchMove { instance, splines, .. } => {
+            let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            for set in splines {
+                let Some(s) = sketch.splines.iter_mut().find(|s| s.name == set.name) else { return Some(gone()) };
+                (s.points, s.z, s.smooth, s.closed, s.shape) = (set.points.clone(), set.z.max(0.0), set.smooth, set.closed, set.shape.map(|s| s.to_text()));
+            }
+            if let PartAction::SketchMove { remake: Some((name, make)), .. } = action {
+                if let Some(s) = sketch.solids.iter_mut().find(|s| s.name == *name) {
+                    s.make = to_make(make);
+                }
+            }
+            Ok(changes(instance, &file, false, renew, &sketch))
+        }
+        PartAction::SketchDelete { instance, splines } => {
+            let Some((file, sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            Ok(changes(instance, &file, false, renew, &sketch.without(splines)))
+        }
+        PartAction::SketchMake { instance, make } => {
+            let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            let stem = match make {
+                SketchMake::Loft(_) => "loft",
+                SketchMake::Extrude { .. } => "extrude",
+                SketchMake::Lathe(_) => "lathe",
+                SketchMake::Sweep { .. } => "sweep",
+                SketchMake::Wall { sheet: true, .. } => "sheet",
+                SketchMake::Wall { .. } => "wall",
+            };
+            let mut make = to_make(make);
+            // a new wall's top rim: a spline of its own (the outline at the top, `sync_rims`)
+            if let fab_model::sketch::Make::Wall { of, rim, .. } = &mut make {
+                if rim.is_empty() {
+                    let base = sketch.spline(of).cloned();
+                    *rim = sketch.free_name("rim");
+                    if let Some(b) = base {
+                        sketch.splines.push(Spline { name: rim.clone(), ..b });
+                    }
+                }
+            }
+            if let Err(why) = sketch.check(&make) {
+                return Some(Err(why));
+            }
+            let name = sketch.free_name(stem);
+            sketch.solids.push(Solid { name, make });
+            Ok(changes(instance, &file, false, renew, &sketch))
+        }
+        PartAction::SketchRemake { instance, name, make } => {
+            let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            let make = to_make(make);
+            if let Err(why) = sketch.check(&make) {
+                return Some(Err(why));
+            }
+            let Some(solid) = sketch.solids.iter_mut().find(|s| s.name == *name) else { return Some(gone()) };
+            solid.make = make;
+            Ok(changes(instance, &file, false, renew, &sketch))
+        }
+        _ => return None,
+    })
+}
+
+/// A solid's making as the model writes it, from the shell's.
+fn to_make(make: &fab::api::SketchMake) -> fab_model::sketch::Make {
+    use fab::api::SketchMake as S;
+    use fab_model::sketch::Make;
+    match make {
+        S::Loft(of) => Make::Loft(of.clone()),
+        S::Extrude { of, height, top, bottom, chamfer, taper } => Make::Extrude { of: of.clone(), height: *height, top: *top, bottom: *bottom, chamfer: *chamfer, taper: *taper },
+        S::Lathe(s) => Make::Lathe(s.clone()),
+        S::Sweep { profile, path } => Make::Sweep { profile: profile.clone(), path: path.clone() },
+        S::Wall { of, rim, height, thickness, outward, sheet, taper } => Make::Wall { of: of.clone(), rim: rim.clone(), height: *height, thickness: *thickness, outward: *outward, sheet: *sheet, taper: *taper },
+    }
+}
+
+/// The shell's view of a solid's making.
+fn from_make(make: &fab_model::sketch::Make) -> fab::api::SketchMake {
+    use fab::api::SketchMake as S;
+    use fab_model::sketch::Make;
+    match make {
+        Make::Loft(of) => S::Loft(of.clone()),
+        Make::Extrude { of, height, top, bottom, chamfer, taper } => S::Extrude { of: of.clone(), height: *height, top: *top, bottom: *bottom, chamfer: *chamfer, taper: *taper },
+        Make::Lathe(s) => S::Lathe(s.clone()),
+        Make::Sweep { profile, path } => S::Sweep { profile: profile.clone(), path: path.clone() },
+        Make::Wall { of, rim, height, thickness, outward, sheet, taper } => S::Wall { of: of.clone(), rim: rim.clone(), height: *height, thickness: *thickness, outward: *outward, sheet: *sheet, taper: *taper },
+    }
 }
 
 /// The name of object `id` (`instance/object`), which its bodies are named by: its placement's
@@ -392,8 +524,19 @@ pub fn plate_info(c: Option<&Compiled>, ev: &Evaluated, revision: u64) -> PlateI
         })
         .collect();
     let bed = &ev.machine.bed;
+    let sketches = c.into_iter().flat_map(|c| &c.instances).filter(|i| i.link == 0).flat_map(|i| {
+        fab_model::sketch::Sketch::parse(i.script.source()).into_iter().flat_map(|s| s.splines).map(|s| fab::api::SketchSpline {
+            instance: i.name.clone(), name: s.name, points: s.points, z: s.z, smooth: s.smooth, closed: s.closed,
+            shape: s.shape.as_deref().and_then(fab::api::SketchShape::from_text),
+        })
+    }).collect();
+    let sketch_solids = c.into_iter().flat_map(|c| &c.instances).filter(|i| i.link == 0).flat_map(|i| {
+        fab_model::sketch::Sketch::parse(i.script.source()).into_iter().flat_map(|s| s.solids).map(|s| (i.name.clone(), s.name, from_make(&s.make)))
+    }).collect();
     PlateInfo {
         parts,
+        sketches,
+        sketch_solids,
         arrange_gap: ev.arrange_gap,
         settings: ev.plate.settings.clone(),
         nozzles: ev.machine.nozzles.iter().map(|z| z.name.clone()).collect(),
@@ -455,6 +598,8 @@ mod tests {
     fn the_floor_is_the_bed_the_plate_and_its_face() {
         let (_, _, c, ev) = model("let body = m.box({size: [20mm 12mm 8mm]})\nobject(body)\n");
         let mut state = fab::AppState::default();
+        // (Print's view: Design models free of the bed and draws no floor)
+        state.ui.modeling = false;
         state.plate = plate_info(Some(&c), &ev, 1);
         state.scene = crate::plate_scene::build(&ev, "floor");
         state.sync_plate_elements();

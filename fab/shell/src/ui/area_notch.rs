@@ -150,9 +150,9 @@ script_mod! {
             }
         }
         // one nub per editor kind (`Editor::kind`), its glyph and its menu name
-        Viewport := Notch{tip +: {text: "Plate" chip +: {a11y: {label: "Plate: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/place_plate.svg")}}}}
+        Viewport := Notch{tip +: {text: "3D" chip +: {a11y: {label: "3D: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/place_plate.svg")}}}}
         Device := Notch{tip +: {text: "Product" chip +: {a11y: {label: "Product: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/area_3d.svg")}}}}
-        Plates := Notch{tip +: {text: "Plates" chip +: {a11y: {label: "Plates: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/grid.svg")}}}}
+        Plates := Notch{tip +: {text: "Project browser" chip +: {a11y: {label: "Project browser: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/grid.svg")}}}}
         Parts := Notch{tip +: {text: "Parts" chip +: {a11y: {label: "Parts: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/object.svg")}}}}
         Part := Notch{tip +: {text: "Part" chip +: {a11y: {label: "Part: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/cube.svg")}}}}
         Slicer := Notch{tip +: {text: "Slicer" chip +: {a11y: {label: "Slicer: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/layers.svg")}}}}

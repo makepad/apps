@@ -80,7 +80,7 @@ fn wait_for(app: &TestApp, what: &str, mut done: impl FnMut() -> bool) {
 
 /// The left column's tab bar owns the Plates tab, at either column width.
 fn left_bar(nodes: &[makepad_test::NodeMatch]) -> &makepad_test::NodeMatch {
-    let plates = nodes.iter().find(|w| w.visible() && w.role == Role::Tab && w.name == "Plates").expect("the Plates tab");
+    let plates = nodes.iter().find(|w| w.visible() && w.role == Role::Tab && w.name == "Project browser").expect("the Plates tab");
     nodes.iter().find(|w| w.visible() && w.role == Role::TabList && w.children.contains(&plates.id)).expect("the left column's tab bar")
 }
 
@@ -91,7 +91,7 @@ fn left_tabs_whole(app: &TestApp, when: &str) {
     let bar = owner.bounds;
     let tabs: Vec<_> = nodes.iter().filter(|w| w.visible() && w.role == Role::Tab && owner.children.contains(&w.id)).collect();
     // (no Parts: a new plate resets the workspace, whose default holds no Parts list)
-    for name in ["Plates", "Slice"] {
+    for name in ["Project browser", "Slice"] {
         assert!(tabs.iter().any(|w| w.name == name), "no {name} tab in the left bar {when}");
     }
     for w in tabs {
@@ -132,7 +132,7 @@ fn the_plates_panel_lists_opens_makes_finds_renames_removes_and_trashes_plates()
     let result = run_with_config(config, |app| {
         app.locator(Selector::role(Role::Window)).wait_visible();
         // Parts is forward at the start; Plates is the tab before it.
-        app.locator(Selector::role(Role::Tab).name("Plates")).click();
+        app.locator(Selector::role(Role::Tab).name("Project browser")).click();
         let y = |s: Selector| app.locator(s).wait_visible().snapshot().node.bounds.y;
         let plates = y(Selector::id("title").name("Plates"));
         let demos = y(Selector::id("title").name("Demos"));
@@ -294,7 +294,7 @@ fn the_plates_panel_lists_opens_makes_finds_renames_removes_and_trashes_plates()
         app.locator(plate("lattice")).click();
         parts_tab::open(&app);
         app.locator(Selector::role(Role::TreeItem).name("lattice part")).wait_visible();
-        app.locator(Selector::role(Role::Tab).name("Plates")).click();
+        app.locator(Selector::role(Role::Tab).name("Project browser")).click();
 
         // New plate: an empty one on the list, on the bed.
         app.locator(Selector::role(Role::Button).name("New plate")).click();

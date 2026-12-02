@@ -635,7 +635,9 @@ script_mod! {
             title := mod.widgets.FabLabel{ visible: false text: "Part" draw_text +: { text_style: theme.font_bold{font_size: fab.font_size_ui} } }
             // filters the rows below by name (a section's title shows it whole)
             search := mod.widgets.FabSearch{width: Fill{min: 80} row +: {input +: {empty_text: "Filter"}}}
-            side_close := ToolIcon{ visible: false a11y: {label: "Close part"} draw_icon +: { svg: crate_resource("self://resources/icons/close.svg") } }
+            // as the Plate view's sidebar: minimize it to its bar at the view's foot, or expand it
+            side_close := ToolIcon{ visible: false a11y: {label: "Minimize part"} draw_icon +: { svg: crate_resource("self://resources/icons/chevron_down.svg") } }
+            side_open := ToolIcon{ visible: false a11y: {label: "Expand part"} draw_icon +: { svg: crate_resource("self://resources/icons/chevron_up.svg") } }
         }
         none := PropSection{
             // (one section alone: nothing to move it among)
@@ -749,6 +751,12 @@ pub fn part_add_menu(cx: &mut Cx, actions: &Actions) {
             MenuItem::new(live_id!(add_cone), "Cone").svg("self://resources/icons/add_cylinder.svg"),
             MenuItem::new(live_id!(add_torus), "Torus").svg("self://resources/icons/radio_off.svg"),
             MenuItem::sep(),
+            // built from sketches: through sections, along a path, about an axis (each a preset to
+            // edit in its script, or with the spline tools)
+            MenuItem::new(live_id!(add_loft), "Loft").svg("self://resources/icons/add_loft.svg"),
+            MenuItem::new(live_id!(add_sweep), "Sweep").svg("self://resources/icons/add_sweep.svg"),
+            MenuItem::new(live_id!(add_revolve), "Revolve").svg("self://resources/icons/add_revolve.svg"),
+            MenuItem::sep(),
             // tiles: short labels (the import's formats and key are in its dialog and the keymap)
             MenuItem::new(live_id!(add_import), "Import…").svg("self://resources/icons/import.svg"),
             MenuItem::new(live_id!(add_picture), "Colour picture…").svg("self://resources/icons/palette.svg"),
@@ -757,7 +765,8 @@ pub fn part_add_menu(cx: &mut Cx, actions: &Actions) {
         open_menu(cx, ADD_MENU, items, anchor, MenuPlace::Below);
     }
     if let Some(pick) = menu_picked(actions, ADD_MENU) {
-        let shape = [(live_id!(add_box), "box"), (live_id!(add_cylinder), "cylinder"), (live_id!(add_sphere), "sphere"), (live_id!(add_cone), "cone"), (live_id!(add_torus), "torus")]
+        let shape = [(live_id!(add_box), "box"), (live_id!(add_cylinder), "cylinder"), (live_id!(add_sphere), "sphere"), (live_id!(add_cone), "cone"), (live_id!(add_torus), "torus"),
+                (live_id!(add_loft), "loft"), (live_id!(add_sweep), "sweep"), (live_id!(add_revolve), "revolve")]
             .iter()
             .find(|(id, _)| *id == pick)
             .map(|(_, s)| *s);
@@ -2230,7 +2239,31 @@ pub struct FabPartPanel {
     /// (the colour row and the trays read them as they draw).
     #[rust]
     rest_shown: Option<(String, u64, crate::print::colours::Mapping)>,
+    /// Each object's sections, open or folded, as it was last left (this run only: never
+    /// written), and the object they are shown for now; an object not seen yet starts folded.
+    #[rust]
+    folds: std::collections::HashMap<String, [bool; 4]>,
+    #[rust]
+    folds_of: Option<String>,
+    /// The sidebar minimizing or expanding: since when, and which; the body's height when it was
+    /// last open (what it grows back to), its own height to restore, and whether it was minimized
+    /// at the last draw.
+    #[rust]
+    fold: Option<(std::time::Instant, bool)>,
+    #[rust]
+    body_h: f64,
+    #[rust]
+    body_height: Option<Size>,
+    #[rust]
+    minimized: Option<bool>,
+    #[rust]
+    next_frame: NextFrame,
 }
+
+/// The Part sidebar's sections, in fold order.
+const SECTIONS: [&[LiveId]; 4] = [ids!(transform), ids!(params), ids!(colours), ids!(issues)];
+/// How long the sidebar takes to minimize or expand (s).
+const FOLD_TIME: f64 = 0.22;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum PositionAnchor {
@@ -2272,6 +2305,43 @@ fn scale_by_field(now: [f64; 3], axis: usize, percent: f64, locked: bool) -> [f6
     }
 }
 
+impl FabPartPanel {
+    /// Every section folded (the Plate view's sidebar expands so). O(sections).
+    pub fn fold_all(&mut self, cx: &mut Cx) {
+        self.set_folds(cx, [false; 4]);
+    }
+
+    /// Its sections open (true) or folded, as they are.
+    fn folds_now(&self, cx: &Cx) -> [bool; 4] {
+        SECTIONS.map(|path| self.view.widget(cx, path).as_prop_section().is_open(cx))
+    }
+
+    fn set_folds(&mut self, cx: &mut Cx, open: [bool; 4]) {
+        for (path, open) in SECTIONS.into_iter().zip(open) {
+            let section = self.view.widget(cx, path);
+            if section.as_prop_section().is_open(cx) != open {
+                section.as_prop_section().set_is_open(cx, open, Animate::No);
+            }
+        }
+    }
+
+    /// The sections as `object` left them (folded for one not seen yet), the last object's kept.
+    fn follow_folds(&mut self, cx: &mut Cx, object: Option<String>) {
+        if object == self.folds_of {
+            return;
+        }
+        if let Some(old) = self.folds_of.take() {
+            let now = self.folds_now(cx);
+            self.folds.insert(old, now);
+        }
+        if let Some(new) = &object {
+            let open = self.folds.get(new).copied().unwrap_or([false; 4]);
+            self.set_folds(cx, open);
+        }
+        self.folds_of = object;
+    }
+}
+
 impl Widget for FabPartPanel {
     fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
         node.role = a11y_tree::Role::Group;
@@ -2279,6 +2349,10 @@ impl Widget for FabPartPanel {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // the sidebar minimizing or expanding: each frame draws the next step
+        if self.next_frame.is_event(event).is_some() {
+            self.view.redraw(cx);
+        }
         let active = scope.data.get::<AppState>().is_none_or(|state| {
             if self.is_sidebar {
                 !held_events::in_hidden_subtree(cx) && state.ui.part_side_shown
@@ -2380,8 +2454,36 @@ impl Widget for FabPartPanel {
             if part.is_none() {
                 self.view.label(cx, ids!(none.plate_summary)).set_text(cx, &plate_summary(state));
             }
-            // (a widget, not a View: the body is a scroll box with a shadow, `FabScroll`)
-            self.view.widget(cx, ids!(body)).set_visible(cx, part.is_some());
+            // each object's sections as it left them
+            let object = part.as_ref().map(|(i, _)| state.plate.parts[*i].object.clone());
+            self.follow_folds(cx, object);
+            // (a widget, not a View: the body is a scroll box with a shadow, `FabScroll`); the
+            // Plate view's sidebar minimized shows its bar alone, the body easing shut and open
+            let minimized = self.is_sidebar && !state.ui.part_sidebar;
+            if self.minimized.is_some_and(|m| m != minimized) && part.is_some() {
+                self.fold = Some((std::time::Instant::now(), !minimized));
+            }
+            self.minimized = Some(minimized);
+            let body = self.view.widget(cx, ids!(body));
+            match self.fold {
+                Some((since, opening)) => {
+                    let f = (since.elapsed().as_secs_f64() / FOLD_TIME).clamp(0.0, 1.0);
+                    let eased = f * f * (3.0 - 2.0 * f);
+                    let k = if opening { eased } else { 1.0 - eased };
+                    if let Some(mut b) = body.borrow_mut::<ScrollShadowView>() {
+                        let own = *self.body_height.get_or_insert(b.walk.height);
+                        b.walk.height = if f >= 1.0 { own } else { Size::Fixed((self.body_h * k).max(0.0)) };
+                    }
+                    if f >= 1.0 {
+                        self.fold = None;
+                        body.set_visible(cx, part.is_some() && !minimized);
+                    } else {
+                        body.set_visible(cx, part.is_some());
+                        self.next_frame = cx.new_next_frame();
+                    }
+                }
+                None => body.set_visible(cx, part.is_some() && !minimized),
+            }
             if let Some((index, p)) = part {
                 let v = &self.view;
                 v.button(cx, ids!(body.transform.buttons.make_printable)).set_visible(cx, p.imported_mesh);
@@ -2432,7 +2534,15 @@ impl Widget for FabPartPanel {
         let query = self.view.text_input(cx, ids!(editor_bar.search.row.input)).text();
         let sections = [ids!(transform), ids!(params), ids!(colours), ids!(issues)].map(|path| self.view.widget(cx, path));
         crate::ui::widgets::filter_sections(cx, LiveId(self.view.widget_uid().0), &query, &sections);
-        self.view.draw_walk(cx, scope, walk)
+        let step = self.view.draw_walk(cx, scope, walk);
+        // the body's height while it shows whole: what an expand grows back to
+        if self.fold.is_none() {
+            let h = self.view.widget(cx, ids!(body)).area().rect(cx).size.y;
+            if h > 1.0 {
+                self.body_h = h;
+            }
+        }
+        step
     }
 }
 

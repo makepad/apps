@@ -27,7 +27,8 @@ pub enum Editor {
     /// Kept so a saved layout that names it still reads.
     Camera,
     Features,
-    /// The selected part's build as a row of steps, under the plate view.
+    /// Retired: the selected part's build as a row of steps, under the plate view (removed
+    /// 2026-11-29; the Plate view's step line stays). Kept so a saved layout that names it still reads.
     Steps,
     Code,
     Mechanics,
@@ -109,7 +110,7 @@ pub enum Family {
 /// Experimental's editors are offered only while View › Experimental has their family on.
 pub const MENU: [(&str, &[Editor]); 7] = [
     ("3D views", &[Editor::Viewport, Editor::Device]),
-    ("Plate data", &[Editor::Plates, Editor::Parts, Editor::Steps, Editor::Code]),
+    ("Plate data", &[Editor::Plates, Editor::Parts, Editor::Code]),
     ("Print", &[Editor::Slicer, Editor::Overrides, Editor::Printer]),
     ("Analysis", &[Editor::Slice, Editor::Strength, Editor::Force, Editor::Mechanics]),
     ("Electronics", &[Editor::Circuit, Editor::Board, Editor::Library, Editor::Checks, Editor::Requirements, Editor::Bom, Editor::Bench, Editor::BoardControls, Editor::Scope, Editor::Transport, Editor::Firmware]),
@@ -138,9 +139,9 @@ const fn def(editor: Editor, tab: LiveId, kind: LiveId, name: &'static str, titl
 
 /// Every editor, in [`Editor`]'s order.
 pub const EDITORS: [EditorDef; 41] = [
-    def(Editor::Viewport, live_id!(tab_viewport), live_id!(Viewport), "Plate", "Plate", true),
+    def(Editor::Viewport, live_id!(tab_viewport), live_id!(Viewport), "3D", "3D", true),
     def(Editor::Device, live_id!(tab_device), live_id!(Device), "Product", "Product", false),
-    def(Editor::Plates, live_id!(tab_plates), live_id!(Plates), "Plates", "Plates", false),
+    def(Editor::Plates, live_id!(tab_plates), live_id!(Plates), "Project browser", "Project browser", false),
     def(Editor::Parts, live_id!(tab_parts), live_id!(Parts), "Parts", "Parts", false),
     def(Editor::Part, live_id!(tab_part), live_id!(Part), "Part", "Part", false),
     def(Editor::Slicer, live_id!(tab_slicer), live_id!(Slicer), "Slicer", "Slicer", false),
@@ -255,7 +256,7 @@ impl Editor {
 
     /// An editor no area shows any more (it went into another), kept for the layouts that name it.
     pub fn retired(self) -> bool {
-        matches!(self, Editor::Part | Editor::Parameters | Editor::Paint | Editor::Camera | Editor::Calibrate | Editor::Jobs | Editor::Settings | Editor::TestPrints | Editor::Performance | Editor::Journal)
+        matches!(self, Editor::Part | Editor::Parameters | Editor::Paint | Editor::Camera | Editor::Calibrate | Editor::Jobs | Editor::Settings | Editor::TestPrints | Editor::Performance | Editor::Journal | Editor::Steps)
     }
 
     pub fn of_kind(kind: LiveId) -> Option<Editor> {

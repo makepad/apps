@@ -794,6 +794,11 @@ pub struct App {
     /// The chord exact parts are shown at (mm).
     #[rust]
     exact_detail: f64,
+    /// A sketch's taper or tapered height dragged shows in a scene made here, the part's mesh
+    /// bent to it ([`App::taper_preview`]): the plate's own scene comes back if the drag is
+    /// put back.
+    #[rust]
+    taper_shown: bool,
     /// Live distance fields of a drag (their own thread).
     #[rust]
     live: Option<sdf_live::LiveWorker>,
@@ -1830,6 +1835,80 @@ impl App {
             cx.action(fab::ui::stage::StageAction::ViewPie);
             return true;
         }
+        // a part's change after the pointer (G, R, S): X, Y, Z keep it to an axis, Shift and one
+        // to the plane across it; Enter applies it, Escape puts it back
+        let shifted = m.shift && !m.control && !m.alt && !m.logo;
+        if (plain || shifted) && fab::tools::transform::modal_active() {
+            use fab::tools::transform::GizmoModal;
+            let axis = match ke.key_code { KeyCode::KeyX => Some(0), KeyCode::KeyY => Some(1), KeyCode::KeyZ => Some(2), _ => None };
+            if let Some(axis) = axis {
+                cx.action(GizmoModal::Axis { axis, plane: shifted });
+                return true;
+            }
+            if plain && matches!(ke.key_code, KeyCode::ReturnKey | KeyCode::NumpadEnter | KeyCode::Escape) {
+                cx.action(GizmoModal::Finish(ke.key_code != KeyCode::Escape));
+                return true;
+            }
+            if plain && matches!(ke.key_code, KeyCode::KeyG | KeyCode::KeyR | KeyCode::KeyS) {
+                return true;
+            }
+        }
+        // G, R and S with a spline's control points picked: theirs (after the pointer), not the gizmo's
+        let point_edit = match ke.key_code {
+            KeyCode::KeyG => Some(fab::tools::sketch::EditKind::Grab),
+            KeyCode::KeyR => Some(fab::tools::sketch::EditKind::Turn),
+            KeyCode::KeyS => Some(fab::tools::sketch::EditKind::Scale),
+            _ => None,
+        };
+        if let Some(kind) = point_edit.filter(|_| plain && model_keys && !ke.is_repeat) {
+            if fab::tools::sketch::changing() {
+                return true;
+            }
+            if fab::tools::sketch::modal(cx, &self.state, kind) {
+                return true;
+            }
+        }
+        // a spline change after the pointer: X, Y, Z keep it to an axis; Enter applies, Escape
+        // puts it back. Delete takes selected splines out.
+        if (plain || shifted) && model_keys && fab::tools::sketch::changing() {
+            // (Shift and an axis: the plane across it; a spline lies on its level, so across X
+            // is along Y, across Y along X, across Z free)
+            let (x, y) = if shifted { (Some(fab::tools::sketch::Axis::Y), Some(fab::tools::sketch::Axis::X)) } else { (Some(fab::tools::sketch::Axis::X), Some(fab::tools::sketch::Axis::Y)) };
+            if shifted && ke.key_code == KeyCode::KeyZ {
+                fab::tools::sketch::free_axis(cx);
+                return true;
+            }
+            let axis = match ke.key_code {
+                KeyCode::KeyX => x,
+                KeyCode::KeyY => y,
+                KeyCode::KeyZ => Some(fab::tools::sketch::Axis::Z),
+                _ => None,
+            };
+            if let Some(axis) = axis {
+                return fab::tools::sketch::axis_key(cx, axis);
+            }
+            if matches!(ke.key_code, KeyCode::ReturnKey | KeyCode::Escape) {
+                fab::tools::sketch::finish(cx, &self.state, ke.key_code == KeyCode::ReturnKey);
+                return true;
+            }
+        }
+        // (whichever has the keys but a text field: the 3D view's focus is the parts', and the
+        // splines are selected there)
+        if plain && model_keys && matches!(ke.key_code, KeyCode::Delete | KeyCode::Backspace) && fab::tools::sketch::editing(&self.state)
+            && !cx.key_focus_takes_text() && fab::tools::sketch::delete_selected(cx, &self.state) {
+            return true;
+        }
+        // G, R, S with a part selected in Select: its change after the pointer, Blender's way
+        if plain && model_keys && !ke.is_repeat && self.state.tool == Tool::Select
+            && matches!(self.state.ui.gizmo, GizmoMode::Off | GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale)
+            && fab::ui::parts::active_part(&self.state).is_some() && !cx.key_focus_takes_text()
+        {
+            let kind = match ke.key_code { KeyCode::KeyG => Some(0), KeyCode::KeyR => Some(1), KeyCode::KeyS => Some(2), _ => None };
+            if let Some(kind) = kind {
+                cx.action(fab::tools::transform::GizmoModal::Start(kind));
+                return true;
+            }
+        }
         let gizmo = match ke.key_code {
             KeyCode::KeyB if plain && model_keys => Some(GizmoMode::Paint),
             KeyCode::KeyK if plain && self.state.ui.in_mode(PlateMode::Design) => Some(GizmoMode::Sculpt),
@@ -2836,7 +2915,9 @@ impl App {
                 }
             }
             self.plate_revision += 1;
-            let had_parts = !self.state.plate.parts.is_empty();
+            // (a sketch's splines are the plate's too: its first solid is no plate's first part,
+            // and the view the splines were drawn in stays)
+            let had_parts = !self.state.plate.parts.is_empty() || !self.state.plate.sketches.is_empty();
             let before = self.plate.clone();
             let machine_changed = before.as_ref().is_some_and(|old| !old.machine.same_volume(&ev.machine));
             switch_watch::mark("params");
@@ -3141,6 +3222,23 @@ impl App {
     /// part previews in draft. The gesture's end commits one undo step, evaluated off the UI
     /// thread (a newer edit supersedes it); a mesh part is marked as rebuilding until the
     /// result is in, a field part is current all along.
+    /// A param commit that is a sketch extrusion's height or bevel: the sketch's edit of it.
+    fn sketch_param(&self, object: &str, key: &str, value: &fab::params::ParamValue) -> Option<PartAction> {
+        use fab::api::SketchMake;
+        let v = value.num()?;
+        let part = self.state.plate.parts.iter().find(|p| p.object == object)?;
+        let (instance, name, make) = self.state.plate.sketch_solids.iter().find(|(i, n, _)| *i == part.script && *n == part.name)?;
+        let SketchMake::Extrude { of, height, top, bottom, chamfer, taper } = make.clone() else { return None };
+        let param = key.rsplit(['.', '/', ':']).next()?;
+        let make = match param.strip_prefix(name.as_str())? {
+            "_height" => SketchMake::Extrude { of, height: v.max(0.2), top, bottom, chamfer, taper },
+            "_top" => SketchMake::Extrude { of, height, top: v.max(0.0), bottom, chamfer, taper },
+            "_bottom" => SketchMake::Extrude { of, height, top, bottom: v.max(0.0), chamfer, taper },
+            _ => return None,
+        };
+        Some(PartAction::SketchRemake { instance: instance.clone(), name: name.clone(), make })
+    }
+
     fn param_action(&mut self, cx: &mut Cx, a: &fab::params::ParamAction) {
         use fab::params::ParamAction as P;
         if !matches!(a, P::Hover(_) | P::Focus(_)) {
@@ -3221,6 +3319,15 @@ impl App {
                     self.preview_asks.insert(gen, (key.clone(), value.clone()));
                     self.preview_latest = gen;
                 }
+            }
+            // a sketch extrusion's height or bevel from the part's own handles: the sketch's
+            // (its file keeps them; a value kept beside it would override every sketch edit)
+            P::Commit { object, key, value } if self.sketch_param(object, key, value).is_some() => {
+                let Some(action) = self.sketch_param(object, key, value) else { return };
+                self.drag_cap = None;
+                self.held = None;
+                self.preview_asks.clear();
+                self.part_action(cx, &action);
             }
             P::Commit { object, key, value } => {
                 let drag = self.drag_cap.take().filter(|c| c.key() == key.as_str());
@@ -5006,10 +5113,13 @@ impl App {
         let (_, width) = fab::view_prefs::load_code();
         fab::view_prefs::save_code(false, width);
         let list = &self.state.ui.workspaces;
-        let shown = list.after_dismiss();
+        // the new plate in the default workspace (3D modeling, at its own layout), whichever
+        // showed before (the Project browser's, say); none in the row: the shown one
+        let shown = list.of_origin(fab::workspaces::Origin::Design).unwrap_or_else(|| list.after_dismiss());
         if list.temp_shown() {
             cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Dismiss));
         }
+        cx.action(ShellAction::SwitchWorkspace(shown));
         cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Reset(shown)));
     }
 
@@ -5314,9 +5424,92 @@ impl App {
         cx.redraw_all();
     }
 
+    /// A sketch's taper dragged (or the height of a tapered one): the part's shown mesh bent to
+    /// it here, at once, with no build. A tapered extrusion or wall is its outline scaled about
+    /// the outline's middle by a factor that runs linearly up its height, so each vertex goes
+    /// from the old factor at its height to the new one (and up with the height): exact but for
+    /// bevels, which stretch until the real build, which the release asks for, replaces it.
+    /// False when the change is not that, or the plate's scene is not the one showing.
+    fn taper_preview(&mut self, cx: &mut Cx, live: &fab::api::SketchLive) -> bool {
+        use fab::api::SketchMake;
+        use fab::tools::sketch::{centre, height_of, taper_of, with_height, with_taper};
+        let Some((name, make)) = live.remake.as_ref().filter(|_| live.splines.is_empty()) else { return false };
+        let (SketchMake::Extrude { of, .. } | SketchMake::Wall { of, .. }) = make else { return false };
+        let Some((_, _, now)) = self.state.plate.sketch_solids.iter().find(|(i, n, _)| *i == live.instance && n == name) else { return false };
+        let (Some(t0), Some(t1), Some(h0), Some(h1)) = (taper_of(now), taper_of(make), height_of(now), height_of(make)) else { return false };
+        // only the taper and the height differ; a straight one's height builds fast enough
+        if with_height(&with_taper(now, t1), h1) != *make || (t0 == 1.0 && t1 == 1.0) || h0 <= 1e-6 {
+            return false;
+        }
+        if self.step_view.scene.is_some() || self.test_view.scene.is_some() {
+            return false;
+        }
+        let Some(s) = self.state.plate.sketches.iter().find(|s| s.instance == live.instance && s.name == *of) else { return false };
+        let Some(plate) = self.plate.clone() else { return false };
+        let prefix = format!("{}/", live.instance);
+        let Some(i) = plate.plate.parts.iter().position(|p| p.name == *name && p.object.starts_with(&prefix)) else { return false };
+        let started = std::time::Instant::now();
+        let (c, z0) = (centre(&s.points), s.z);
+        let mut ev = (*plate).clone();
+        let Some(rm) = ev.render.get_mut(i) else { return false };
+        for p in &mut rm.positions {
+            let k = (p[2] as f64 - z0) / h0;
+            let f = (1.0 + (t1 - 1.0) * k.clamp(0.0, 1.0)) / (1.0 + (t0 - 1.0) * k.clamp(0.0, 1.0)).max(1e-6);
+            p[0] = (c[0] + (p[0] as f64 - c[0]) * f) as f32;
+            p[1] = (c[1] + (p[1] as f64 - c[1]) * f) as f32;
+            p[2] = (z0 + (p[2] as f64 - z0) * h1 / h0) as f32;
+        }
+        // the normals again, each vertex's from the faces about it (a shared vertex is a smooth
+        // one: its sharp edges stay sharp)
+        let mut normals = vec![[0.0f32; 3]; rm.positions.len()];
+        for t in rm.indices.chunks_exact(3) {
+            let (a, b, d) = (rm.positions[t[0] as usize], rm.positions[t[1] as usize], rm.positions[t[2] as usize]);
+            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [d[0] - a[0], d[1] - a[1], d[2] - a[2]]);
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            for &k in t {
+                let m = &mut normals[k as usize];
+                (m[0], m[1], m[2]) = (m[0] + n[0], m[1] + n[1], m[2] + n[2]);
+            }
+        }
+        for n in &mut normals {
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if l > 0.0 {
+                *n = [n[0] / l, n[1] / l, n[2] / l];
+            }
+        }
+        rm.normals = normals;
+        let scene = plate_scene::build(&ev, &self.status.name);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if ms > 40.0 {
+            log!("fab: a taper's bent mesh shown in {ms:.0} ms");
+        }
+        self.taper_shown = true;
+        cx.action(ShellAction::SceneUpdated { scene, frame: false });
+        true
+    }
+
     fn part_action(&mut self, cx: &mut Cx, a: &PartAction) {
         self.startup_monitor_done = true;
-        if self.state.slice_blocks_edits() && matches!(a, PartAction::Place { .. } | PartAction::Scale { .. } | PartAction::Drop { .. } | PartAction::LayFlat { .. } | PartAction::SetVisible { .. } | PartAction::SetHidden { .. } | PartAction::SetPrint { .. } | PartAction::Preview(Some(_)) | PartAction::Arrange | PartAction::SetArrangeGap(_)) {
+        // a spline dragged: its sketch's script as the drag leaves it, evaluated live (the
+        // solids follow), committed on release by the drag's own edit
+        if let PartAction::SketchPreview(preview) = a {
+            if preview.as_ref().is_some_and(|live| self.taper_preview(cx, live)) {
+                return;
+            }
+            // a bent mesh shown, the drag put back: the plate's own scene again
+            if preview.is_none() && std::mem::take(&mut self.taper_shown) {
+                if let Some(scene) = self.model_scene.clone() {
+                    cx.action(ShellAction::SceneUpdated { scene, frame: false });
+                }
+            }
+            let Some(host) = &mut self.host else { return };
+            match preview.as_ref().and_then(|live| plate_edit::sketch_preview(&self.program.as_ref()?.0, live)) {
+                Some((file, text)) => { host.preview_source(file, text); }
+                None => { host.cancel_preview(); }
+            }
+            return;
+        }
+        if self.state.slice_blocks_edits() && matches!(a, PartAction::Place { .. } | PartAction::Scale { .. } | PartAction::Drop { .. } | PartAction::LayFlat { .. } | PartAction::Tilt { .. } | PartAction::SetVisible { .. } | PartAction::SetHidden { .. } | PartAction::SetPrint { .. } | PartAction::Preview(Some(_)) | PartAction::Arrange | PartAction::SetArrangeGap(_)) {
             return;
         }
         let deletion = match a {
@@ -6580,7 +6773,8 @@ fn shown_error(text: &str) -> String {
 /// zoom passes few levels. The slicer has its own, finer one.
 fn exact_detail_of(c: &fab::api::Camera) -> f64 {
     const VIEW_PIXELS: f64 = 1000.0;
-    let height = if c.ortho { c.ortho_height as f64 } else { 2.0 * c.distance() as f64 * (c.fov_y_deg as f64 * 0.5).to_radians().tan() };
+    // (the camera is in metres, the levels in millimetres)
+    let height = 1000.0 * if c.ortho { c.ortho_height as f64 } else { 2.0 * c.distance() as f64 * (c.fov_y_deg as f64 * 0.5).to_radians().tan() };
     let half_pixel = 0.5 * height / VIEW_PIXELS;
     [0.0125, 0.025, 0.05, 0.1].into_iter().find(|level| half_pixel <= *level).unwrap_or(0.1)
 }

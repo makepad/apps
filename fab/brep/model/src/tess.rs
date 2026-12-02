@@ -349,6 +349,22 @@ fn mid3(a: Point3, b: Point3) -> Point3 {
     Point3::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y), 0.5 * (a.z + b.z))
 }
 
+fn sub3(a: Point3, b: Point3) -> [f64; 3] {
+    [a.x - b.x, a.y - b.y, a.z - b.z]
+}
+
+/// How far `a` and `b` are apart across the plane the directions `d0` and `d1` span (a cell's
+/// diagonals): their whole distance when those span none.
+fn across(a: Point3, b: Point3, d0: [f64; 3], d1: [f64; 3]) -> f64 {
+    let n = [d0[1] * d1[2] - d0[2] * d1[1], d0[2] * d1[0] - d0[0] * d1[2], d0[0] * d1[1] - d0[1] * d1[0]];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    let d = sub3(a, b);
+    if len < 1e-12 * (1.0 + d[0].abs() + d[1].abs() + d[2].abs()) {
+        return dist3(a, b);
+    }
+    ((d[0] * n[0] + d[1] * n[1] + d[2] * n[2]) / len).abs()
+}
+
 /// Points inside the face: a cell splits along the directions in which the surface leaves
 /// its chord, so a cylinder grows strips, not a grid.
 fn interior_points(k: &Kernel, s: &Surface, lo: [f64; 2], hi: [f64; 2], chord: f64, out: &mut Vec<[f64; 2]>) -> Result<(), BrepError> {
@@ -367,8 +383,10 @@ fn interior_points(k: &Kernel, s: &Surface, lo: [f64; 2], hi: [f64; 2], chord: f
         let e3 = eval(k, s, [hi[0], mv])?;
         let along_u = dist3(e0, mid3(c00, c10)).max(dist3(e1, mid3(c01, c11)));
         let along_v = dist3(e2, mid3(c00, c01)).max(dist3(e3, mid3(c10, c11)));
-        // The mixed term: zero on a cylinder, whatever the cell's size.
-        let twist = dist3(mid3(c00, c11), mid3(c10, c01));
+        // The mixed term: zero on a cylinder, whatever the cell's size. Only its part across
+        // the cell counts: a flat trapezoid (a tapered side's cell) has its diagonals' middles
+        // apart in its own plane, which no triangle misses the surface by.
+        let twist = across(mid3(c00, c11), mid3(c10, c01), sub3(c11, c00), sub3(c01, c10));
         // The first levels always split: a full turn can look flat at its corners.
         let start = depth < 4;
         let split_u = depth < MAX_DEPTH && (start || along_u > chord || twist > chord);

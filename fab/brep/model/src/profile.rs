@@ -7,6 +7,7 @@ use makepad_csg_brep::kernel::Kernel;
 use makepad_csg_brep::math::{Point3, Vec3};
 use makepad_csg_brep::nurbs::b_spline_curve::p1::NurbCircleParam;
 use makepad_csg_brep::nurbs::b_spline_curve::BSplineCurve;
+use makepad_csg_brep::nurbs::crv_fit::p1::ParamMethod;
 use makepad_csg_brep::primitive::api_curves;
 use makepad_csg_cad::{Seg, Shape, Sketch};
 
@@ -108,9 +109,14 @@ impl Piece {
         match self {
             Piece::Line(a, b) => line(f, *a, *b),
             Piece::Arc(c, r, a0, a1) => arc(k, f, *c, *r, *a0, *a1),
+            // through every point (centripetal), as the field engine's spline: the kernel's
+            // `create_curve` takes them as control points, which the curve only nears
             Piece::Spline(p) => {
                 let points: Vec<Point3> = p.iter().map(|q| f.at(*q)).collect();
-                Ok(Curve::from(api_curves::create_curve(&points)?))
+                if points.len() == 2 {
+                    return Ok(Curve::from(BSplineCurve::create_line_segment(3, points[0], points[1])?));
+                }
+                Ok(Curve::from(BSplineCurve::interpolate_points(&points, None, 3.min(points.len() - 1), None, None, false, ParamMethod::Centripetal)?))
             }
         }
     }

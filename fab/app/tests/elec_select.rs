@@ -150,7 +150,7 @@ fn a_click_selects_a_part_in_place_and_its_value_is_typed_in_the_card() {
     config.env.insert("FAB_VIEW_PREFS".into(), prefs.display().to_string());
     let result = run_with_config(config, |app: TestApp| {
         app.locator(Selector::role(Role::Window)).wait_visible();
-        app.locator(Selector::role(Role::Tab).name("Plates")).wait_visible().click();
+        app.locator(Selector::role(Role::Tab).name("Project browser")).wait_visible().click();
         // The demo far down the list may be out of view: a semantic press needs no scroll.
         app.try_wait_until_within(HANG, || app.locator(Selector::role(Role::ListItem).name("Tone box")).try_click().err().map(|e| e.to_string()))
             .unwrap_or_else(|why| panic!("open the Tone box demo: {why}"));

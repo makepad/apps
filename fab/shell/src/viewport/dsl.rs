@@ -451,6 +451,11 @@ script_mod! {
         u_plate: uniform(vec4(-1.0, 0.0, 0.0, 0.0))
         // The plate's min xy and max xy in Fab world metres (Z up); its face is at z = 0.
         u_plate_rect: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // Design's ground (no plate): on (x), its origin in world metres (y, z) where the X and
+        // Y axes cross
+        u_ground: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // Solid's matcap: x its number (0 none; `Matcap::index`)
+        u_matcap: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // The aux pass's camera, inverted; the sun in the render frame.
         u_inv_proj: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
         u_inv_view: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
@@ -528,6 +533,46 @@ script_mod! {
 
         // A bead the aux pass shaded carries its lit colour where others keep their normal
         // (viewport/print.rs `DrawFabPathAux`), marked by a y no octahedral normal reaches.
+        // A matcap's colour (linear) for view normal `n` (x right, y up, z to the eye): clay, chrome,
+        // red wax, jade, or the normal itself.
+        matcap: fn(n: vec3f, kind: f32) -> vec3f {
+            let key = normalize(vec3(-0.45, 0.55, 0.70))
+            let d = max(dot(n, key), 0.0)
+            let wrap = clamp((dot(n, key) + 0.35) / 1.35, 0.0, 1.0)
+            let h = normalize(key + vec3(0.0, 0.0, 1.0))
+            let spec = pow(max(dot(n, h), 0.0), 40.0)
+            let rim = pow(1.0 - max(n.z, 0.0), 3.0)
+            if kind < 1.5 {
+                // clay: warm, soft key, a faint sheen and a cool rim
+                let base = vec3(0.62, 0.55, 0.48)
+                return base * (0.18 + 0.82 * wrap) + vec3(spec * 0.10, spec * 0.10, spec * 0.10) + vec3(0.10, 0.12, 0.16) * rim
+            }
+            if kind < 2.5 {
+                // chrome: a sky over a dark ground, a bright horizon band, hard highlights
+                let y = n.y
+                let sky = vec3(0.55, 0.65, 0.80).mix(vec3(0.95, 0.97, 1.0), smoothstep(0.0, 0.8, y))
+                let ground = vec3(0.05, 0.045, 0.04).mix(vec3(0.20, 0.18, 0.16), smoothstep(-0.9, -0.05, y))
+                var c = ground.mix(sky, smoothstep(-0.04, 0.04, y))
+                let band = 1.0 - smoothstep(0.0, 0.06, abs(y + 0.02))
+                c = c + vec3(band * 0.6, band * 0.6, band * 0.6)
+                return c * (0.6 + 0.4 * rim) + vec3(spec * 1.2, spec * 1.2, spec * 1.2)
+            }
+            if kind < 3.5 {
+                // red wax: deep red, light let through on the turned-away side, a wet highlight
+                let base = vec3(0.45, 0.04, 0.03)
+                let through = vec3(0.30, 0.03, 0.02) * (1.0 - d) * 0.5
+                return base * (0.12 + 0.88 * wrap) + through + vec3(spec * 0.7, spec * 0.6, spec * 0.6) + vec3(0.25, 0.04, 0.03) * rim
+            }
+            if kind < 4.5 {
+                // jade: green and milky, soft wrapped light, a pale rim
+                let base = vec3(0.10, 0.34, 0.20)
+                return base * (0.30 + 0.70 * wrap) + vec3(0.20, 0.30, 0.24) * rim * 0.8 + vec3(spec * 0.35, spec * 0.4, spec * 0.35)
+            }
+            // the normal: x red, y green, z blue (linear, so it reads as the familiar picture)
+            let c = n * 0.5 + vec3(0.5, 0.5, 0.5)
+            return c * c
+        }
+
         bead_lit: fn(g: vec4f) -> vec3f {
             let v = 0.0 - g.y - 2.0
             let r = floor(v / 4096.0)
@@ -829,6 +874,34 @@ script_mod! {
             } else if realtime && self.u_mode.w > 0.5 {
                 bg = self.studio_backdrop(uv)
             }
+            // Design's ground: the plane the parts stand on, a grid of 10 and 50 mm lines fading
+            // to the horizon, X in red and Y in green through the origin (where the ray meets it
+            // in front of the eye; the parts cover it)
+            if g.w == 0.0 && self.u_ground.x > 0.5 {
+                let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0)
+                let a4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 0.0, 1.0)
+                let b4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 1.0, 1.0)
+                let o4 = self.u_inv_view * vec4(a4.xyz / a4.w, 1.0)
+                let d = (self.u_inv_view * vec4(b4.xyz / b4.w - a4.xyz / a4.w, 0.0)).xyz
+                let o = o4.xyz / o4.w
+                let t = (0.0 - o.z) / ((step(0.0, d.z) * 2.0 - 1.0) * max(abs(d.z), 0.000001))
+                if t > 0.0 {
+                    let p = self.plate_at(uv)
+                    let px = self.plate_at(uv + vec2(self.u_texel.x, 0.0))
+                    let py = self.plate_at(uv + vec2(0.0, self.u_texel.y))
+                    let fx = abs(px.xy - p.xy) + abs(py.xy - p.xy)
+                    let q = p.xy - self.u_ground.yz
+                    let grid = self.plate_grid(q, fx)
+                    let far = 1.0 - smoothstep(0.004, 0.02, max(fx.x, fx.y))
+                    let ink = max(grid.x * 0.045, grid.y * 0.10) * far
+                    bg = bg.mix(vec3(1.0, 1.0, 1.0), ink)
+                    let w = max(fx, vec2(0.000001, 0.000001)) * 1.2
+                    let on_x = (1.0 - smoothstep(w.y * 0.5, w.y, abs(q.y))) * far
+                    let on_y = (1.0 - smoothstep(w.x * 0.5, w.x, abs(q.x))) * far
+                    bg = bg.mix(vec3(0.94, 0.30, 0.33), on_x * 0.45)
+                    bg = bg.mix(vec3(0.45, 0.80, 0.25), on_y * 0.45)
+                }
+            }
             if g.w == 0.0 {
                 // The selection's outer ring reaches onto the background too: a part's outline
                 // against the sky is the one that matters most.
@@ -914,6 +987,10 @@ script_mod! {
             if !realtime && !bead {
                 let luma = dot(col, vec3(0.2126, 0.7152, 0.0722))
                 col = col.mix(vec3(luma, luma, luma), 0.85)
+            }
+            // a matcap: Solid's picture of a lit ball, read where the surface faces (view normal)
+            if !realtime && !bead && !is_cap && front && self.u_matcap.x > 0.5 && !(self.u_plate.x >= 0.0 && abs(id - self.u_plate.x) < 0.5) {
+                col = self.matcap(normalize(n), self.u_matcap.x)
             }
             col = col * cavity
             if realtime && !bead {

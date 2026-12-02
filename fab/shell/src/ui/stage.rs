@@ -89,10 +89,41 @@ fn part_sidebar_width(preferred: f64, view_w: f64) -> f64 {
     preferred.clamp(PART_SIDE_MIN_W, max_w)
 }
 
+/// The picked part when it is a sketch's sheet or wall: its sketch, its name and how it is made.
+fn selected_wall(state: &AppState) -> Option<(String, String, SketchMake)> {
+    // the picked part, else the one selected spline's sheet or wall (its outline just extruded)
+    let part = active_part(state).and_then(|i| state.plate.parts.get(i)).and_then(|p| {
+        state.plate.sketch_solids.iter()
+            .find(|(instance, name, make)| *instance == p.script && *name == p.name && matches!(make, SketchMake::Wall { .. }))
+            .cloned()
+    });
+    part.or_else(|| match crate::tools::sketch::selected(state).as_slice() {
+        [s] => crate::tools::sketch::extrusion_of(state, s).filter(|(_, m)| matches!(m, SketchMake::Wall { .. })).map(|(name, make)| (s.instance.clone(), name, make)),
+        _ => None,
+    })
+}
+
+/// The picked part when it is a sketch's extrusion: its sketch, its name and how it is made.
+fn selected_extrusion(state: &AppState) -> Option<(String, String, SketchMake)> {
+    // the picked part, else the one selected spline's extrusion (just extruded: its depth at hand)
+    let part = active_part(state).and_then(|i| state.plate.parts.get(i)).and_then(|p| {
+        state.plate.sketch_solids.iter()
+            .find(|(instance, name, make)| *instance == p.script && *name == p.name && matches!(make, SketchMake::Extrude { .. }))
+            .cloned()
+    });
+    part.or_else(|| match crate::tools::sketch::selected(state).as_slice() {
+        [s] => crate::tools::sketch::extrusion_of(state, s).map(|(name, make)| (s.instance.clone(), name, make)),
+        _ => None,
+    })
+}
+
 /// The Part sidebar's gap to the view's right edge.
 const PART_SIDE_RIGHT: f64 = 10.0;
 /// The playback card's width (its pad as wide, less its padding).
 const PAD_CARD_W: f64 = 264.0;
+/// The slice pad's height in its card: the layer reads in its top left, what prints there in its
+/// bottom left.
+const PAD_H: f64 = 172.0;
 
 /// What a playhead step ([`PrintAction::moves_playhead`]) changes: the slice in the view, the
 /// layer slider, the transport with its time and layer readouts, a resin printer's layer and
@@ -240,6 +271,11 @@ script_mod! {
                         t_settings_here := Tool{ a11y: {label: "Print settings here"} draw_icon +: { svg: crate_resource("self://resources/icons/settings_here.svg") } }
                     }
                     Sep{}
+                    // Sketch: sections drawn on planes over the bed, then lofted (its row across the top)
+                    sketch_tip := FabTip{ text: "Sketch: click on the bed to draw a section (a spline, or a polyline), close it on its first point or with Enter; each section raises the plane. Loft makes a part through them"
+                        t_sketch := Tool{ a11y: {label: "Sketch"} draw_icon +: { svg: crate_resource("self://resources/icons/sketch.svg") } }
+                    }
+                    Sep{}
                     // Arrange: its row across the top (the gap, and the button that arranges)
                     FabTip{ text: "Arrange every part on the plate: set the gap, then Arrange"
                         arrange_all := Tool{ independent: true a11y: {label: "Arrange plate"} draw_icon +: { svg: crate_resource("self://resources/icons/arrange.svg") } }
@@ -329,9 +365,12 @@ script_mod! {
             }
             // The chosen tool's own tools (Paint, Edit shape, Sculpt, Force): a floating row across the
             // top of the view under its toolbar, centred in the room right of the rail.
+            // (rows stack, each at most the view's width and scrolling past it: none reaches
+            // into the next area)
             context := View{
                 width: Fill
                 height: Fit
+                flow: Down spacing: 6
                 align: Align{x: 0.5}
                 // clear of the rail on the left and the axis gizmo on the right
                 padding: Inset{left: 58 right: 96 top: #(crate::ui::area_notch::TOOLBAR_H + 10.0)}
@@ -491,6 +530,148 @@ script_mod! {
                         }
                         FabTip{ text: "Sculpt strength (0.1 to 1.0): drag up or down, or scroll"
                             strength := mod.widgets.FabBrushDial{ width: 38 sculpt: true strength: true }
+                        }
+                    }
+                    // Sketch: how the points join, the plane's height, the points and sections back,
+                    // and Loft through the sections drawn.
+                    sketch_bar := ToolRow{
+                        visible: false
+                        flow: Right
+                        align: Align{y: 0.5}
+                        padding: Inset{left: 8 right: 4 top: 3 bottom: 3}
+                        spacing: 1
+                        a11y: {label: "Sketch"}
+                        FabTip{ text: "Spline: a smooth curve through the points"
+                            sk_spline := Tool{ a11y: {label: "Spline"} draw_icon +: { svg: crate_resource("self://resources/icons/sketch.svg") } }
+                        }
+                        FabTip{ text: "Polyline: straight edges between the points"
+                            sk_poly := Tool{ a11y: {label: "Polyline"} draw_icon +: { svg: crate_resource("self://resources/icons/polyline.svg") } }
+                        }
+                        VSep{}
+                        // parametric shapes, drawn with a drag: a rectangle corner to corner, the
+                        // others from their middle out; their handles change them afterwards
+                        FabTip{ text: "Rectangle: drag corner to corner; its corner handle rounds it"
+                            sk_rect := Tool{ a11y: {label: "Rectangle"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_rect.svg") } }
+                        }
+                        FabTip{ text: "Circle: drag from its middle out"
+                            sk_circle := Tool{ a11y: {label: "Circle"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_circle.svg") } }
+                        }
+                        FabTip{ text: "Triangle: drag from its middle out"
+                            sk_triangle := Tool{ a11y: {label: "Triangle"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_triangle.svg") } }
+                        }
+                        FabTip{ text: "Polygon: drag from its middle out (Corners sets how many)"
+                            sk_polygon := Tool{ a11y: {label: "Polygon"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_polygon.svg") } }
+                        }
+                        FabTip{ text: "Star: drag from its middle out; its inner handle sets its points' depth (Corners sets how many)"
+                            sk_star := Tool{ a11y: {label: "Star"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_star.svg") } }
+                        }
+                        FabTip{ text: "Snap: points and moves catch the origin, the splines' points and middles, the axes, else whole millimetres"
+                            sk_snap := Tool{ independent: true a11y: {label: "Snap"} draw_icon +: { svg: crate_resource("self://resources/icons/frame_sel.svg") } }
+                        }
+                        FabTip{ text: "How many corners a polygon has, or points a star (and the selected one's)"
+                            sk_sides := mod.widgets.ValueInput{width: 100 height: 26 label: "Corners" a11y: {label: "Corners"} min: 3.0 max: 32.0 step: 1.0 precision: 0}
+                        }
+                        VSep{}
+                        FabTip{ text: "The height over the bed of the plane the next section is drawn on (each closed section raises it)"
+                            sk_height := mod.widgets.ValueInput{width: 120 height: 26 label: "Height" a11y: {label: "Sketch height"} min: 0.0 max: 400.0 step: 1.0 precision: 0 suffix: " mm"}
+                        }
+                        VSep{}
+                        FabTip{ text: "Take the last point back (Backspace)"
+                            sk_undo := Tool{ independent: true a11y: {label: "Undo point"} draw_icon +: { svg: crate_resource("self://resources/icons/undo.svg") } }
+                        }
+                        FabTip{ text: "New sketch: the next spline starts one, on the bed"
+                            sk_clear := Tool{ independent: true a11y: {label: "New sketch"} draw_icon +: { svg: crate_resource("self://resources/icons/plus.svg") } }
+                        }
+                        VSep{}
+                        FabTip{ text: "Done sketching (Escape)"
+                            sk_done := ViewButton{ a11y: {label: "Done sketching"} draw_icon +: { svg: crate_resource("self://resources/icons/close.svg") } }
+                        }
+                    }
+                    // The selected splines: the solids made of them, and taking them out.
+                    spline_bar := ToolRow{
+                        visible: false
+                        flow: Right
+                        align: Align{y: 0.5}
+                        padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
+                        spacing: 4
+                        a11y: {label: "Splines"}
+                        spline_count := mod.widgets.FabLabelSmall{ text: "" margin: Inset{right: 4} draw_text +: { color: fab.color_text_dim } }
+                        FabTip{ text: "Loft: a part through the selected closed splines, bottom to top (each at its own height)"
+                            sp_loft := mod.widgets.FabButton{ text: "Loft" height: 26 }
+                        }
+                        VSep{}
+                        FabTip{ text: "Extrude: each selected closed spline raised into a part, this high off its plane"
+                            sp_extrude := mod.widgets.FabButton{ text: "Extrude" height: 26 }
+                        }
+                        FabTip{ text: "How high Extrude raises a spline"
+                            sp_height := mod.widgets.ValueInput{width: 104 height: 26 label: "Height" a11y: {label: "Extrude height"} min: 0.1 max: 400.0 step: 1.0 precision: 1 suffix: " mm"}
+                        }
+                        VSep{}
+                        FabTip{ text: "Lathe: the spline read as a profile (across from its leftmost point the radius, along Y the height) turned about the upright through that point"
+                            sp_lathe := mod.widgets.FabButton{ text: "Lathe" height: 26 }
+                        }
+                        FabTip{ text: "Sweep: a closed spline (the profile) along an open one (the path); select one of each"
+                            sp_sweep := mod.widgets.FabButton{ text: "Sweep" height: 26 }
+                        }
+                    }
+                    // The selected extrusion: its height and bevels (its handles in the view set them
+                    // too), round or with a chamfer.
+                    bevel_bar := ToolRow{
+                        visible: false
+                        flow: Right
+                        align: Align{y: 0.5}
+                        padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
+                        spacing: 4
+                        a11y: {label: "Extrusion"}
+                        FabTip{ text: "How high the spline is raised (the arrow on the part sets it too)"
+                            ex_height := mod.widgets.ValueInput{width: 112 height: 26 label: "Height" a11y: {label: "Extrusion height"} min: 0.2 max: 400.0 step: 0.5 precision: 1 suffix: " mm"}
+                        }
+                        VSep{}
+                        FabTip{ text: "The bevel round the top edge (0: none)"
+                            ex_top := mod.widgets.ValueInput{width: 104 height: 26 label: "Top" a11y: {label: "Top bevel"} min: 0.0 max: 100.0 step: 0.2 precision: 1 suffix: " mm"}
+                        }
+                        FabTip{ text: "The bevel round the bottom edge (0: none)"
+                            ex_bottom := mod.widgets.ValueInput{width: 116 height: 26 label: "Bottom" a11y: {label: "Bottom bevel"} min: 0.0 max: 100.0 step: 0.2 precision: 1 suffix: " mm"}
+                        }
+                        View{
+                            width: Fit height: Fit flow: Right align: Align{y: 0.5}
+                            a11y: {role: "radio_group" label: "Bevel"}
+                            FabTip{ text: "Round bevels"
+                                ex_round := mod.widgets.FabSegmentTab{ text: "Round" a11y: {label: "Round bevels"} }
+                            }
+                            FabTip{ text: "Chamfered bevels"
+                                ex_chamfer := mod.widgets.FabSegmentTab{ text: "Chamfer" a11y: {label: "Chamfered bevels"} }
+                            }
+                        }
+                    }
+                    // The selected sheet or wall: its height, how thick it grows and to which side;
+                    // Thicken makes a sheet a wall (a circle's: a pipe).
+                    wall_bar := ToolRow{
+                        visible: false
+                        flow: Right
+                        align: Align{y: 0.5}
+                        padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
+                        spacing: 4
+                        a11y: {label: "Wall"}
+                        wall_kind := mod.widgets.FabLabelSmall{ text: "" margin: Inset{right: 4} draw_text +: { color: fab.color_text_dim } }
+                        FabTip{ text: "How high the wall stands on its outline"
+                            wl_height := mod.widgets.ValueInput{width: 112 height: 26 label: "Height" a11y: {label: "Wall height"} min: 0.2 max: 400.0 step: 0.5 precision: 1 suffix: " mm"}
+                        }
+                        FabTip{ text: "How thick the wall grows from its outline"
+                            wl_thickness := mod.widgets.ValueInput{width: 120 height: 26 label: "Thickness" a11y: {label: "Wall thickness"} min: 0.2 max: 100.0 step: 0.2 precision: 1 suffix: " mm"}
+                        }
+                        View{
+                            width: Fit height: Fit flow: Right align: Align{y: 0.5}
+                            a11y: {role: "radio_group" label: "Wall side"}
+                            FabTip{ text: "Grow inward from the outline (the outline is the outside)"
+                                wl_in := mod.widgets.FabSegmentTab{ text: "Inward" a11y: {label: "Inward"} }
+                            }
+                            FabTip{ text: "Grow outward from the outline (the outline is the inside)"
+                                wl_out := mod.widgets.FabSegmentTab{ text: "Outward" a11y: {label: "Outward"} }
+                            }
+                        }
+                        FabTip{ text: "Thicken the sheet into a wall of this thickness"
+                            wl_thicken := mod.widgets.FabButtonAccent{ text: "Thicken" height: 26 padding: Inset{left: 12 right: 12} margin: Inset{left: 4} }
                         }
                     }
                     // Arrange: the room it keeps between parts, and the button that arranges them all.
@@ -671,8 +852,20 @@ script_mod! {
                         }
                         row := View{
                             width: Fill height: Fit flow: Down spacing: 6
-                            FabTip{ text: "Drag on the pad: up it the layers, across it the moves within the layer"
-                                time_scrub := mod.widgets.FabSlicePad{}
+                            // the pad, the layer and its height dimmed in its top left and what
+                            // prints there in its bottom left (clear of the floor's rail)
+                            pad_box := View{
+                                width: Fill height: Fit flow: Overlay
+                                FabTip{ text: "Drag on the pad: up it the layers, across it the moves within the layer"
+                                    time_scrub := mod.widgets.FabSlicePad{ height: #(PAD_H) }
+                                }
+                                info := View{
+                                    width: Fill height: #(PAD_H) flow: Down spacing: 2
+                                    padding: Inset{left: 11 right: 28 top: 9 bottom: 9}
+                                    layer_label := mod.widgets.FabLabelSmall{ width: Fill text: "" draw_text +: { color: fab.color_text_dim } }
+                                    Filler{}
+                                    now := mod.widgets.FabLabelSmall{ width: Fill text: "" draw_text +: { color: fab.color_text_dim } }
+                                }
                             }
                             // to the start of the layer, play, to its end, the speed; the time at
                             // the right end
@@ -695,15 +888,6 @@ script_mod! {
                                 }
                                 Filler{}
                                 time_label := mod.widgets.FabLabelSmall{ width: Fit text: "" margin: Inset{right: 2} }
-                            }
-                            // the layer, then what prints there (it wraps)
-                            meta := View{
-                                width: Fill height: Fit flow: Down padding: Inset{left: 2 right: 2}
-                                info := View{
-                                    width: Fill height: Fit flow: Down spacing: 3
-                                    layer_label := mod.widgets.FabLabel{ width: Fill text: "" }
-                                    now := mod.widgets.FabLabelSmall{ width: Fill text: "" draw_text +: { color: fab.color_text_dim } }
-                                }
                             }
                         }
                     }
@@ -808,10 +992,6 @@ script_mod! {
                 // The view's options (what it shows, its framing, the filament colours) in their
                 // flyout, at the bar's right end before the area's close, a rule between
                 Filler{}
-                // Design's Part sidebar at the view's right, shown or put away
-                part_tip := FabTip{ text: "Part: the picked part's editor in a sidebar at the view's right"
-                    part_toggle := ViewToggle{ visible: false a11y: {label: "Part"} draw_icon +: { svg: crate_resource("self://resources/icons/sidebar.svg") } }
-                }
                 // why the colours shown are not what will print (a missing spool's colour, ...):
                 // a warning mark, the reason in its tooltip
                 colour_notice_tip := FabTip{
@@ -835,6 +1015,41 @@ script_mod! {
                         }
                     }
                 }
+                // Print's own: the plate, its test prints or the printer's job (Monitor), and Mechanics
+                // (the plate in a physics sim) on or off
+                print_modes := View{
+                    visible: false
+                    width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 1
+                    a11y: {role: "radio_group" label: "Print"}
+                    FabTip{ text: "Plate: arrange the parts on the plate and slice them"
+                        pm_plate := mod.widgets.FabSegmentTab{ text: "Plate" a11y: {label: "Plate"} }
+                    }
+                    FabTip{ text: "Test prints: small prints that try a setting before the whole plate"
+                        pm_tests := mod.widgets.FabSegmentTab{ text: "Test prints" a11y: {label: "Test prints"} }
+                    }
+                    FabTip{ text: "Monitor: the printer's own camera and job"
+                        pm_monitor := mod.widgets.FabSegmentTab{ text: "Monitor" a11y: {label: "Monitor"} }
+                    }
+                    FabTip{ text: "Mechanics: the plate in a physics sim, to put parts on it the way they stand"
+                        pm_mechanics := ViewToggle{
+                            width: Fit
+                            padding: Inset{left: 6 right: 8 top: 4 bottom: 4}
+                            margin: Inset{left: 6}
+                            text: "Mechanics"
+                            label_walk: Walk{width: Fit height: Fit margin: Inset{left: 5}}
+                            a11y: {label: "Mechanics"}
+                            draw_icon +: { svg: crate_resource("self://resources/icons/shake.svg") }
+                            draw_text +: {
+                                color: fab.color_toggle_ink
+                                color_hover: fab.color_toggle_label_hover
+                                color_down: fab.color_toggle_label_down
+                                color_focus: fab.color_toggle_ink
+                                color_active: fab.color_toggle_ink_active
+                                text_style: theme.font_regular{font_size: fab.font_size_ui}
+                            }
+                        }
+                    }
+                }
                 render_tip := FabTip{ text: #(format!("How the plate shows: Normal, Sliced (the print over the plate, reslicing live as you edit) or Force (the selected part's stress) ({})", keymap::shortcut(Key::SliceView)))
                     render_mode := mod.widgets.FabDropdownButton{
                         height: 24
@@ -853,7 +1068,8 @@ script_mod! {
                         label +: { text: "View options" }
                     }
                 }
-                view_rule := mod.widgets.FabVRule{}
+                // as far from the area's close button as from View options
+                view_rule := mod.widgets.FabVRule{ margin: Inset{right: 4} }
             }
             // View › See-Through's opacity and glow, while it is on
             see_row := Float{
@@ -987,7 +1203,7 @@ struct StageDrawKeys {
     /// The three slice tips and toggles and this pane's orthographic toggle.
     /// The plate's mode label, Test prints' toolbar group and its sidebar (the mode, the
     /// sidebar open in the lead pane, a part picked, the print's revision for the totals).
-    tests: Option<(Option<PlateMode>, bool, bool, bool, bool, u64)>,
+    tests: Option<(Option<PlateMode>, bool, bool, bool, bool, u64, bool)>,
     /// Design's Part sidebar: offered in this view, a part picked, opened, over a slice.
     part_side: Option<(bool, bool, bool, bool)>,
     /// The colours' warning mark beside View options (why they differ from the print's).
@@ -1113,6 +1329,15 @@ struct ToolBarsKey {
     lay_flat: Option<(bool, crate::tools::picks::PickKind)>,
     sculpt: Option<StrokeOp>,
     force: Option<ForceKind>,
+    /// The sketch's row: spline or polyline, the shape drawn, its corners, and the plane's
+    /// height (bits).
+    sketch: Option<(bool, Option<ShapeKind>, u32, u64)>,
+    /// The selected splines' row: how many are selected.
+    splines: Option<usize>,
+    /// The selected extrusion's row: its height and bevels (bits) and whether they are chamfers.
+    bevel: Option<(u64, u64, u64, bool)>,
+    /// The selected sheet's or wall's row: its height and thickness (bits), its side, a sheet.
+    wall: Option<(u64, u64, bool, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1152,6 +1377,9 @@ pub struct FabStage {
     /// Arrange's row shows (the rail's Arrange pressed): the gap, and the button that arranges.
     #[rust]
     arranging: bool,
+    /// How high the spline row's Extrude raises a spline (mm).
+    #[rust(10.0)]
+    extrude_h: f64,
     /// View options' flyout is open.
     #[rust]
     options_open: bool,
@@ -1229,6 +1457,8 @@ impl FabStage {
             overlay.set_visible(cx, !mechanics);
         }
         v.view(cx, ids!(mechanics_ui)).set_visible(cx, mechanics);
+        // (Mechanics' toggle on its bar: on while it shows)
+        v.radio_button(cx, ids!(mechanics_ui.actions.mech_off)).set_active(cx, mechanics, Animate::No);
     }
 
 
@@ -1407,10 +1637,6 @@ impl FabStage {
         self.view.view(cx, ids!(model_ui.left)).set_visible(cx, shown);
         self.view.view(cx, ids!(model_ui.context)).set_visible(cx, shown);
         self.view.view(cx, ids!(mechanics_ui.left)).set_visible(cx, shown);
-        let toggle = self.view.radio_button(cx, ids!(mechanics_ui.mech_tools));
-        if toggle.active(cx) != shown {
-            toggle.set_active(cx, shown, Animate::No);
-        }
     }
 
     /// Its Plate left the screen: its panes let go of the scene host, so the Plate on screen
@@ -1931,7 +2157,8 @@ impl Widget for FabStage {
                 Event::MouseDown(e) => {
                     let card = self.view.view(cx, ids!(view_flyout.options_card)).area().rect(cx);
                     let button = self.view.widget(cx, ids!(render_row.view_options)).area().rect(cx);
-                    !card.contains(e.abs) && !button.contains(e.abs)
+                    let mech_button = self.view.widget(cx, ids!(mechanics_ui.actions.view_options)).area().rect(cx);
+                    !card.contains(e.abs) && !button.contains(e.abs) && !mech_button.contains(e.abs)
                 }
                 Event::KeyDown(k) => k.key_code == KeyCode::Escape,
                 _ => false,
@@ -2139,8 +2366,15 @@ impl Widget for FabStage {
             cx.redraw_area(v.area());
         }
         // Arrange: the rail's button opens its row (and closes it); the row's Arrange arranges
+        // (one tool row at a time: opening it puts away the tool whose row shows; choosing
+        // another such tool closes it, `draw_walk`)
         if tv.radio_button(cx, ids!(arrange_all)).clicked(actions) {
             self.arranging = !self.arranging;
+            let row_tool = matches!(state.ui.gizmo, GizmoMode::Paint | GizmoMode::Shape | GizmoMode::Sculpt | GizmoMode::Force)
+                || matches!(state.tool, Tool::MeasureFit | Tool::Sketch);
+            if self.arranging && row_tool {
+                Self::set_mode(cx, state, GizmoMode::Off);
+            }
             self.draw_keys.tools = None;
             cx.redraw_area(v.area());
         }
@@ -2261,6 +2495,136 @@ impl Widget for FabStage {
         if tv.radio_button(cx, ids!(t_no_trees)).clicked(actions) {
             cx.action(ShellAction::SetTool(if state.tool == Tool::NoTrees { Tool::Select } else { Tool::NoTrees }));
         }
+        if tv.radio_button(cx, ids!(t_sketch)).clicked(actions) {
+            cx.action(ShellAction::SetTool(if state.tool == Tool::Sketch { Tool::Select } else { Tool::Sketch }));
+        }
+        // the sketch's row: how the points join, the plane, back a point or every section, Loft
+        let sk = v.widget(cx, ids!(model_ui.context.sketch_bar));
+        if sk.radio_button(cx, ids!(sk_spline)).clicked(actions) {
+            crate::tools::sketch::edit(cx, |d| { d.smooth = true; d.shape = None; });
+            self.draw_keys.tools = None;
+        }
+        if sk.radio_button(cx, ids!(sk_poly)).clicked(actions) {
+            crate::tools::sketch::edit(cx, |d| { d.smooth = false; d.shape = None; });
+            self.draw_keys.tools = None;
+        }
+        for (path, kind, sides) in [(ids!(sk_rect), ShapeKind::Rect, None), (ids!(sk_circle), ShapeKind::Circle, None),
+                                    (ids!(sk_triangle), ShapeKind::Polygon, Some(3)), (ids!(sk_polygon), ShapeKind::Polygon, Some(6)),
+                                    (ids!(sk_star), ShapeKind::Star, Some(5))] {
+            if sk.radio_button(cx, path).clicked(actions) {
+                crate::tools::sketch::edit(cx, |d| {
+                    d.shape = Some(kind);
+                    d.points.clear();
+                    if let Some(n) = sides { d.sides = n; }
+                });
+                self.draw_keys.tools = None;
+            }
+        }
+        if sk.radio_button(cx, ids!(sk_snap)).clicked(actions) {
+            crate::tools::sketch::edit(cx, |d| d.snap = !d.snap);
+            self.draw_keys.tools = None;
+        }
+        // the corners of the shapes to draw, and of the selected polygons and stars
+        if let Some(n) = sk.value_input(cx, ids!(sk_sides)).ended(actions).filter(|n| n.is_finite()) {
+            let n = n.round().clamp(3.0, 32.0) as u32;
+            crate::tools::sketch::edit(cx, |d| d.sides = n);
+            let mut by: Vec<(String, Vec<SketchSpline>)> = Vec::new();
+            for s in crate::tools::sketch::selected(state) {
+                let Some(shape) = s.shape.filter(|sh| matches!(sh.kind, ShapeKind::Polygon | ShapeKind::Star)) else { continue };
+                let after = crate::tools::sketch::shaped(s, SketchShape { sides: n, ..shape });
+                match by.iter_mut().find(|(i, _)| *i == s.instance) {
+                    Some((_, list)) => list.push(after),
+                    None => by.push((s.instance.clone(), vec![after])),
+                }
+            }
+            for (instance, splines) in by {
+                cx.action(PartAction::SketchSet { instance, splines });
+            }
+            self.draw_keys.tools = None;
+        }
+        if let Some(z) = sk.value_input(cx, ids!(sk_height)).ended(actions).filter(|z| z.is_finite()) {
+            crate::tools::sketch::edit(cx, |d| d.z = z.max(0.0));
+        }
+        if sk.radio_button(cx, ids!(sk_undo)).clicked(actions) {
+            crate::tools::sketch::edit(cx, |d| { d.points.pop(); });
+        }
+        // a new sketch: the next spline starts one, on the bed (a spline closed is the plate's:
+        // Undo takes it back)
+        if sk.radio_button(cx, ids!(sk_clear)).clicked(actions) {
+            crate::tools::sketch::edit(cx, |d| *d = crate::tools::sketch::SketchDraft { smooth: d.smooth, ..Default::default() });
+            cx.action(ShellAction::ClearSelection);
+        }
+        // the selected splines' row: the solids made of them (of one sketch: the first's)
+        let sp = v.widget(cx, ids!(model_ui.context.spline_bar));
+        if let Some(h) = sp.value_input(cx, ids!(sp_height)).ended(actions).filter(|h| h.is_finite() && *h > 0.0) {
+            self.extrude_h = h;
+        }
+        let sel = crate::tools::sketch::selected(state);
+        let instance = sel.first().map(|s| s.instance.clone());
+        let of: Vec<&SketchSpline> = sel.iter().copied().filter(|s| Some(&s.instance) == instance.as_ref()).collect();
+        let names = || of.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        let make = |cx: &mut Cx, make: SketchMake| if let Some(instance) = instance.clone() { cx.action(PartAction::SketchMake { instance, make }) };
+        let say = |cx: &mut Cx, why: &str| cx.action(ShellAction::Notice { view: NoticeView::Plate, text: why.into() });
+        if sp.button(cx, ids!(sp_loft)).clicked(actions) {
+            make(cx, SketchMake::Loft(names()));
+        }
+        // a fill extrudes into a solid; an outline into a sheet (to be thickened into a wall)
+        if sp.button(cx, ids!(sp_extrude)).clicked(actions) {
+            let fills = crate::tools::sketch::draft().fills;
+            for s in &of {
+                if fills.iter().any(|k| k.0 == s.instance && k.1 == s.name) {
+                    make(cx, SketchMake::Extrude { of: s.name.clone(), height: self.extrude_h, top: 0.0, bottom: 0.0, chamfer: false, taper: 1.0 });
+                } else if s.closed {
+                    make(cx, SketchMake::Wall { of: s.name.clone(), rim: String::new(), height: self.extrude_h, thickness: 2.0, outward: true, sheet: true, taper: 1.0 });
+                } else {
+                    say(cx, "Extrude: an open spline's outline makes no sheet yet; close it, or select a closed shape's fill");
+                }
+            }
+        }
+        if sp.button(cx, ids!(sp_lathe)).clicked(actions) {
+            for s in &of {
+                make(cx, SketchMake::Lathe(s.name.clone()));
+            }
+        }
+        if sp.button(cx, ids!(sp_sweep)).clicked(actions) {
+            let profile = of.iter().find(|s| s.closed);
+            let path = of.iter().find(|s| !s.closed);
+            match (profile, path, of.len()) {
+                (Some(p), Some(w), 2) => make(cx, SketchMake::Sweep { profile: p.name.clone(), path: w.name.clone() }),
+                _ => say(cx, "Sweep: select one closed spline (the profile) and one open spline (the path)"),
+            }
+        }
+        // the selected sheet or wall: its height, thickness and side; a sheet thickens into a wall
+        if let Some((instance, name, SketchMake::Wall { of, rim, height, thickness, outward, sheet, taper })) = selected_wall(state) {
+            let wb = v.widget(cx, ids!(model_ui.context.wall_bar));
+            let mut next = (height, thickness, outward, sheet);
+            if let Some(h) = wb.value_input(cx, ids!(wl_height)).ended(actions).filter(|h| h.is_finite() && *h > 0.0) { next.0 = h; }
+            if let Some(t) = wb.value_input(cx, ids!(wl_thickness)).ended(actions).filter(|t| t.is_finite() && *t > 0.0) { next.1 = t; }
+            if wb.radio_button(cx, ids!(wl_in)).clicked(actions) { next.2 = false; }
+            if wb.radio_button(cx, ids!(wl_out)).clicked(actions) { next.2 = true; }
+            if wb.button(cx, ids!(wl_thicken)).clicked(actions) { next.3 = false; }
+            if next != (height, thickness, outward, sheet) {
+                let (height, thickness, outward, sheet) = next;
+                cx.action(PartAction::SketchRemake { instance, name, make: SketchMake::Wall { of, rim, height, thickness, outward, sheet, taper } });
+            }
+        }
+        // the selected extrusion's height, bevels and their kind
+        if let Some((instance, name, SketchMake::Extrude { of, height, top, bottom, chamfer, taper })) = selected_extrusion(state) {
+            let ex = v.widget(cx, ids!(model_ui.context.bevel_bar));
+            let mut next = (height, top, bottom, chamfer);
+            if let Some(h) = ex.value_input(cx, ids!(ex_height)).ended(actions).filter(|h| h.is_finite() && *h > 0.0) { next.0 = h; }
+            if let Some(t) = ex.value_input(cx, ids!(ex_top)).ended(actions).filter(|t| t.is_finite()) { next.1 = t.max(0.0); }
+            if let Some(b) = ex.value_input(cx, ids!(ex_bottom)).ended(actions).filter(|b| b.is_finite()) { next.2 = b.max(0.0); }
+            if ex.radio_button(cx, ids!(ex_round)).clicked(actions) { next.3 = false; }
+            if ex.radio_button(cx, ids!(ex_chamfer)).clicked(actions) { next.3 = true; }
+            if next != (height, top, bottom, chamfer) {
+                let (height, top, bottom, chamfer) = next;
+                cx.action(PartAction::SketchRemake { instance, name, make: SketchMake::Extrude { of, height, top, bottom, chamfer, taper } });
+            }
+        }
+        if sk.button(cx, ids!(sk_done)).clicked(actions) {
+            cx.action(ShellAction::SetTool(Tool::Select));
+        }
         if tv.radio_button(cx, ids!(t_settings_here)).clicked(actions) {
             if state.tool == Tool::SettingsHere {
                 cx.action(ShellAction::SetTool(Tool::Select));
@@ -2277,18 +2641,31 @@ impl Widget for FabStage {
         // the plate's mode: a menu of the three, the one in force ticked
         if let Some(anchor) = dropdown_clicked(actions, live_id!(fab_plate_mode)) {
             // Design shows the whole plate; Test prints is Design with only the ticked tests
-            let tests = state.ui.in_mode(PlateMode::Design) && state.print.test_mode;
-            let row = |mode: PlateMode, label: &str| MenuItem::new(LiveId(live_id!(fab_plate_mode).0 ^ (mode as u64 + 1)), label).radio(state.ui.in_mode(mode) && !(tests && mode == PlateMode::Design));
+            // Design models (no plate); Print is the plate: arranging, slicing, and its own modes
+            // (Test prints, Monitor, Mechanics) in the toolbar
             let items = vec![
-                row(PlateMode::Design, "Design"),
-                MenuItem::new(live_id!(fab_plate_mode_tests), "Test prints").radio(tests),
-                row(PlateMode::Mechanics, "Mechanics"),
-                row(PlateMode::Monitor, "Monitor"),
+                MenuItem::new(live_id!(fab_mode_design), "Design").radio(state.modeling()),
+                MenuItem::new(live_id!(fab_mode_print), "Print").radio(!state.modeling()),
             ];
             open_menu(cx, live_id!(fab_plate_mode), items, anchor, MenuPlace::Below);
         }
         if let Some(pick) = menu_picked(actions, live_id!(fab_plate_mode)) {
-            if pick == live_id!(fab_plate_mode_tests) {
+            if pick == live_id!(fab_mode_design) || pick == live_id!(fab_mode_print) {
+                let design = pick == live_id!(fab_mode_design);
+                cx.action(ShellAction::SetModeling(design));
+                if design {
+                    if !state.ui.in_mode(PlateMode::Design) {
+                        cx.action(ShellAction::SetPlateMode(PlateMode::Design));
+                    }
+                    if state.print.test_mode {
+                        cx.action(PrintAction::TestMode(false));
+                    }
+                    // nothing is sliced while modelling
+                    if state.render_mode() == RenderMode::Slice {
+                        cx.action(ShellAction::SetRenderMode(state.normal_mode()));
+                    }
+                }
+            } else if pick == live_id!(fab_plate_mode_tests) {
                 if !state.ui.in_mode(PlateMode::Design) {
                     cx.action(ShellAction::SetPlateMode(PlateMode::Design));
                 }
@@ -2319,21 +2696,54 @@ impl Widget for FabStage {
         if v.button(cx, ids!(tests_side.tests_close)).clicked(actions) {
             cx.action(StageAction::TestsSidebar(false));
         }
-        // Design's Part sidebar: the toolbar's Part, and the sidebar's own close
-        if v.radio_button(cx, ids!(render_row.part_toggle)).clicked(actions) {
-            cx.action(StageAction::PartSidebar(!state.ui.part_sidebar));
-        }
-        if v.button(cx, ids!(part_side.part_col.part_room.part_card.part.editor_bar.side_close)).clicked(actions) {
+        // Design's Part sidebar: its own button minimizes it to its bar at the view's foot, and
+        // expands it again (its sections folded)
+        let bar = v.view(cx, ids!(part_side.part_col.part_room.part_card.part.editor_bar));
+        if bar.button(cx, ids!(side_close)).clicked(actions) {
             cx.action(StageAction::PartSidebar(false));
+        }
+        if bar.button(cx, ids!(side_open)).clicked(actions) {
+            cx.action(StageAction::PartSidebar(true));
+        }
+        // Print's modes: the plate, its test prints, Monitor; Mechanics on or off
+        let pm = v.view(cx, ids!(render_row.print_modes));
+        let print_mode = |cx: &mut Cx, mode: PlateMode, tests: bool| {
+            cx.action(ShellAction::SetModeling(false));
+            if !state.ui.in_mode(mode) {
+                cx.action(ShellAction::SetPlateMode(mode));
+            }
+            if state.print.test_mode != tests {
+                cx.action(PrintAction::TestMode(tests));
+            }
+            if tests && state.test_prints.is_empty() && !state.ui.tests_sidebar {
+                cx.action(StageAction::TestsSidebar(true));
+            }
+        };
+        if pm.radio_button(cx, ids!(pm_plate)).clicked(actions) {
+            print_mode(cx, PlateMode::Design, false);
+        }
+        if pm.radio_button(cx, ids!(pm_tests)).clicked(actions) {
+            print_mode(cx, PlateMode::Design, true);
+        }
+        if pm.radio_button(cx, ids!(pm_monitor)).clicked(actions) {
+            print_mode(cx, PlateMode::Monitor, false);
+        }
+        if v.radio_button(cx, ids!(mechanics_ui.actions.mech_off)).clicked(actions) {
+            print_mode(cx, PlateMode::Design, false);
+        }
+        if pm.radio_button(cx, ids!(pm_mechanics)).clicked(actions) {
+            let on = !state.ui.in_mode(PlateMode::Mechanics);
+            print_mode(cx, if on { PlateMode::Mechanics } else { PlateMode::Design }, false);
         }
         // the render mode's flyout: Normal, Sliced, and Force on Design's plate
         if let Some(anchor) = dropdown_clicked(actions, live_id!(fab_render_mode)) {
             let mode = state.render_mode();
             let normal = !matches!(mode, RenderMode::Slice | RenderMode::Force);
-            let mut items = vec![
-                MenuItem::new(live_id!(rm_normal), "Normal").radio(normal).key(&keymap::shortcut(Key::SliceView)),
-                MenuItem::new(live_id!(rm_slice), "Sliced").radio(mode == RenderMode::Slice).key(&keymap::shortcut(Key::SliceView)),
-            ];
+            let mut items = vec![MenuItem::new(live_id!(rm_normal), "Normal").radio(normal).key(&keymap::shortcut(Key::SliceView))];
+            // (Design models: nothing is sliced there)
+            if !state.modeling() {
+                items.push(MenuItem::new(live_id!(rm_slice), "Sliced").radio(mode == RenderMode::Slice).key(&keymap::shortcut(Key::SliceView)));
+            }
             if state.ui.in_mode(PlateMode::Design) {
                 items.push(MenuItem::new(live_id!(rm_force), "Force").radio(mode == RenderMode::Force));
             }
@@ -2523,16 +2933,17 @@ impl Widget for FabStage {
             let show_tests_ui = design && (p.test_mode || !state.test_prints.is_empty());
             let tests_shown = show_tests_ui && state.ui.tests_sidebar && lead;
             let has_part = show_tests_ui && state.steps.shown.is_none() && crate::ui::test_prints::target_part(state, None).is_some();
-            let tests_key = (plate_mode, tests_mode, show_tests_ui, tests_shown, has_part, p.revision);
+            let modeling = state.modeling();
+            let tests_key = (plate_mode, tests_mode, show_tests_ui, tests_shown, has_part, p.revision, modeling);
             if self.draw_keys.tests != Some(tests_key) {
                 self.draw_keys.tests = Some(tests_key);
-                let name = match plate_mode {
-                    Some(PlateMode::Mechanics) => "Mechanics",
-                    Some(PlateMode::Monitor) => "Monitor",
-                    _ if tests_mode => "Test prints",
-                    _ => "Design",
-                };
-                v.widget(cx, ids!(render_row.plate_mode.label)).set_text(cx, name);
+                v.widget(cx, ids!(render_row.plate_mode.label)).set_text(cx, if modeling { "Design" } else { "Print" });
+                let pm = v.view(cx, ids!(render_row.print_modes));
+                pm.set_visible(cx, !modeling);
+                for (path, on) in [(ids!(pm_plate), plate_mode == Some(PlateMode::Design) && !tests_mode), (ids!(pm_tests), tests_mode),
+                                   (ids!(pm_monitor), plate_mode == Some(PlateMode::Monitor)), (ids!(pm_mechanics), plate_mode == Some(PlateMode::Mechanics))] {
+                    pm.radio_button(cx, path).set_active(cx, on, Animate::No);
+                }
                 v.widget(cx, ids!(render_row.tests_rule)).set_visible(cx, show_tests_ui);
                 v.widget(cx, ids!(render_row.tests_group)).set_visible(cx, show_tests_ui);
                 v.radio_button(cx, ids!(render_row.tests_toggle)).set_active(cx, tests_shown, Animate::No);
@@ -2555,23 +2966,22 @@ impl Widget for FabStage {
             }
             // Design's Part sidebar: in the lead view of Design (not its test prints, whose tests
             // take that side) while a part is picked and the view is wide enough, left of a
-            // slice's layer slider; the toolbar's Part shows or puts it away
+            // slice's layer slider; minimized, only its bar at the view's foot (its button
+            // expands it again, every section folded)
             let offered = lead && state.ui.part_side_offered;
             let picked = offered && active_part(state).is_some();
             let part_key = (offered, picked, state.ui.part_sidebar, slice);
             if self.draw_keys.part_side != Some(part_key) {
                 self.draw_keys.part_side = Some(part_key);
-                let (offered, picked, on, _) = part_key;
-                v.widget(cx, ids!(render_row.part_toggle)).set_visible(cx, offered);
-                v.widget(cx, ids!(render_row.part_toggle)).set_disabled(cx, !picked);
-                v.radio_button(cx, ids!(render_row.part_toggle)).set_active(cx, on && picked, Animate::No);
-                if let Some(mut tip) = v.widget(cx, ids!(render_row.part_tip)).borrow_mut::<makepad_widgets_core::tip::Tip>() {
-                    tip.text = if picked { "Part: the picked part's editor in a sidebar at the view's right" } else { "Part: pick a part to edit it here" }.to_string();
-                }
-                v.view(cx, ids!(model_ui.part_side)).set_visible(cx, picked && on);
+                let (_, picked, on, _) = part_key;
+                v.view(cx, ids!(model_ui.part_side)).set_visible(cx, picked);
+                let bar = v.view(cx, ids!(part_side.part_col.part_room.part_card.part.editor_bar));
+                bar.widget(cx, ids!(side_close)).set_visible(cx, on);
+                bar.widget(cx, ids!(side_open)).set_visible(cx, !on);
+                v.view(cx, ids!(model_ui.part_side)).redraw(cx);
             }
             if lead {
-                state.ui.part_side_shown = part_key.1 && part_key.2;
+                state.ui.part_side_shown = part_key.1;
             }
             // its width, as dragged: the card's, and the room a slice's layer slider keeps beside it
             let part_w = part_sidebar_width(state.ui.part_side_w, cx.peek_walk_turtle(walk).size.x).round();
@@ -2586,8 +2996,9 @@ impl Widget for FabStage {
                     view.redraw(cx);
                 }
             }
-            // View options' flyout, while open: each tile as the view has it
-            let open = self.options_open && lead && !mechanics;
+            // View options' flyout, while open: each tile as the view has it (Mechanics' bar has
+            // its button too)
+            let open = self.options_open && lead;
             let flyout = v.view(cx, ids!(view_flyout));
             if flyout.visible() != open {
                 flyout.set_visible(cx, open);
@@ -2626,7 +3037,7 @@ impl Widget for FabStage {
             }
             let gizmo = (design && state.tool == Tool::Select).then_some(state.ui.gizmo);
             let sculpt_on = gizmo == Some(GizmoMode::Sculpt);
-            let tools = ToolBarsKey {
+            let mut tools = ToolBarsKey {
                 design,
                 paint: (gizmo == Some(GizmoMode::Paint)).then(|| PaintBarKey {
                     mode: state.ui.paint_mode,
@@ -2639,7 +3050,27 @@ impl Widget for FabStage {
                 lay_flat: (gizmo == Some(GizmoMode::Shape)).then_some((state.ui.lay_flat, state.picks.filter)),
                 sculpt: sculpt_on.then(|| crate::tools::sculpt::operation(state)),
                 force: (gizmo == Some(GizmoMode::Force) && mode == RenderMode::Force).then_some(state.ui.force_kind),
+                sketch: (design && state.tool == Tool::Sketch).then(|| {
+                    let d = crate::tools::sketch::draft();
+                    (d.smooth, d.shape, d.sides, d.z.to_bits())
+                }),
+                splines: Some(crate::tools::sketch::selected(state).len()).filter(|n| design && *n > 0 && crate::tools::sketch::editing(state)),
+                wall: selected_wall(state).filter(|_| design).and_then(|(_, _, m)| match m {
+                    SketchMake::Wall { height, thickness, outward, sheet, .. } => Some((height.to_bits(), thickness.to_bits(), outward, sheet)),
+                    _ => None,
+                }),
+                bevel: selected_extrusion(state).filter(|_| design).and_then(|(_, _, m)| match m {
+                    SketchMake::Extrude { height, top, bottom, chamfer, .. } => Some((height.to_bits(), top.to_bits(), bottom.to_bits(), chamfer)),
+                    _ => None,
+                }),
             };
+            // one tool row at a time: another tool's row coming up closes Arrange's
+            let rows = |k: &ToolBarsKey| (k.paint.is_some(), k.fit, k.lay_flat.is_some(), k.sculpt.is_some(), k.force.is_some(), k.sketch.is_some());
+            let other_row = { let r = rows(&tools); r.0 || r.1 || r.2 || r.3 || r.4 || r.5 };
+            if self.arranging && other_row && self.draw_keys.tools.is_some_and(|k| rows(&k) != rows(&tools)) {
+                self.arranging = false;
+                tools.arrange = None;
+            }
             if self.draw_keys.tools != Some(tools) {
                 self.draw_keys.tools = Some(tools);
                 v.widget(cx, ids!(model_ui.left.tools.t_paint)).set_visible(cx, design);
@@ -2668,6 +3099,62 @@ impl Widget for FabStage {
                     }
                 }
                 v.widget(cx, ids!(model_ui.context.fit_bar)).set_visible(cx, tools.fit);
+                let wb = v.widget(cx, ids!(model_ui.context.wall_bar));
+                wb.set_visible(cx, tools.wall.is_some());
+                if let Some((h, t, outward, sheet)) = tools.wall {
+                    wb.label(cx, ids!(wall_kind)).set_text(cx, if sheet { "Sheet" } else { "Wall" });
+                    for (path, value) in [(ids!(wl_height), h), (ids!(wl_thickness), t)] {
+                        let field = wb.value_input(cx, path);
+                        if !field.borrow().is_some_and(|f| f.is_interacting()) {
+                            field.set_value(cx, f64::from_bits(value));
+                        }
+                    }
+                    wb.radio_button(cx, ids!(wl_in)).set_active(cx, !outward, Animate::No);
+                    wb.radio_button(cx, ids!(wl_out)).set_active(cx, outward, Animate::No);
+                    wb.widget(cx, ids!(wl_thicken)).set_visible(cx, sheet);
+                }
+                let ex = v.widget(cx, ids!(model_ui.context.bevel_bar));
+                ex.set_visible(cx, tools.bevel.is_some());
+                if let Some((h, t, b, chamfer)) = tools.bevel {
+                    for (path, value) in [(ids!(ex_height), h), (ids!(ex_top), t), (ids!(ex_bottom), b)] {
+                        let field = ex.value_input(cx, path);
+                        if !field.borrow().is_some_and(|f| f.is_interacting()) {
+                            field.set_value(cx, f64::from_bits(value));
+                        }
+                    }
+                    ex.radio_button(cx, ids!(ex_round)).set_active(cx, !chamfer, Animate::No);
+                    ex.radio_button(cx, ids!(ex_chamfer)).set_active(cx, chamfer, Animate::No);
+                }
+                let sp = v.widget(cx, ids!(model_ui.context.spline_bar));
+                sp.set_visible(cx, tools.splines.is_some());
+                if let Some(n) = tools.splines {
+                    sp.label(cx, ids!(spline_count)).set_text(cx, &if n == 1 { "1 spline".to_string() } else { format!("{n} splines") });
+                    let field = sp.value_input(cx, ids!(sp_height));
+                    if !field.borrow().is_some_and(|f| f.is_interacting()) {
+                        field.set_value(cx, self.extrude_h);
+                    }
+                }
+                let sk = v.widget(cx, ids!(model_ui.context.sketch_bar));
+                sk.set_visible(cx, tools.sketch.is_some());
+                if let Some((smooth, shape, sides, z)) = tools.sketch {
+                    for (path, on) in [
+                        (ids!(sk_spline), shape.is_none() && smooth), (ids!(sk_poly), shape.is_none() && !smooth),
+                        (ids!(sk_rect), shape == Some(ShapeKind::Rect)), (ids!(sk_circle), shape == Some(ShapeKind::Circle)),
+                        (ids!(sk_triangle), shape == Some(ShapeKind::Polygon) && sides == 3),
+                        (ids!(sk_polygon), shape == Some(ShapeKind::Polygon) && sides != 3), (ids!(sk_star), shape == Some(ShapeKind::Star)),
+                    ] {
+                        sk.radio_button(cx, path).set_active(cx, on, Animate::No);
+                    }
+                    sk.radio_button(cx, ids!(sk_snap)).set_active(cx, crate::tools::sketch::draft().snap, Animate::No);
+                    let corners = sk.value_input(cx, ids!(sk_sides));
+                    if !corners.borrow().is_some_and(|f| f.is_interacting()) {
+                        corners.set_value(cx, sides as f64);
+                    }
+                    let field = sk.value_input(cx, ids!(sk_height));
+                    if !field.borrow().is_some_and(|f| f.is_interacting()) {
+                        field.set_value(cx, f64::from_bits(z));
+                    }
+                }
                 let arrange = v.widget(cx, ids!(model_ui.context.arrange_bar));
                 arrange.set_visible(cx, tools.arrange.is_some());
                 v.radio_button(cx, ids!(arrange_all)).set_active(cx, tools.arrange.is_some(), Animate::No);
@@ -2760,6 +3247,7 @@ impl Widget for FabStage {
                     (ids!(t_measure), matches!(state.tool, Tool::Measure(_) | Tool::MeasureFit)),
                     (ids!(t_no_trees), state.tool == Tool::NoTrees),
                     (ids!(t_settings_here), state.tool == Tool::SettingsHere),
+                    (ids!(t_sketch), state.tool == Tool::Sketch),
                 ] {
                     tv.radio_button(cx, id).set_active(cx, on, Animate::No);
                 }

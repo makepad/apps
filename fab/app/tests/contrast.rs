@@ -355,7 +355,7 @@ fn measure(app: TestApp, sheet: &str) {
     let frame_search_typed = Frame::decode(&shot_search_typed);
     failed.extend(check_inset(&frame_search_typed, dpi, "open search text", &search_typed, 26.0, 4.0, 4.0, WORDS));
     failed.extend(check(&frame_search_typed, dpi, "open search magnifier", &search_glyph, None, GRAPHIC));
-    app.locator(Selector::role(Role::Tab).name("Plates")).wait_visible().click();
+    app.locator(Selector::role(Role::Tab).name("Project browser")).wait_visible().click();
     wait_poll(&app, || {
         let t = app.locator(Selector::role(Role::Tab).name("Parts")).wait_visible().snapshot();
         if !t.node.states.contains(makepad_test::States::SELECTED) { Ok(()) } else { Err("Parts tab is still selected".to_string()) }

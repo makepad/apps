@@ -40,7 +40,7 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("new plate", "New Plate", Some(Key::New)),
     ("open", "Open…", Some(Key::Open)),
     ("import", "Import…", Some(Key::Import)),
-    ("browse plates", "Browse Plates…", Some(Key::Plates)),
+    ("browse plates", "Project Browser…", Some(Key::Plates)),
     ("save plate", "Save Plate", Some(Key::Save)),
     ("save as", "Save Plate As…", Some(Key::SaveAs)),
     ("export 3mf", "Export 3MF", Some(Key::Export3mf)),

@@ -570,10 +570,11 @@ struct Volume {
 }
 
 impl Volume {
-    /// None in Mechanics (the piece moves free of the printer) or without a printer height.
+    /// None in Mechanics (the piece moves free of the printer), in Design (modelling: no
+    /// printer shows) or without a printer height.
     fn of(state: &AppState) -> Option<Volume> {
         let p = &state.plate;
-        (!state.ui.in_mode(PlateMode::Mechanics) && p.max_height > 0.0).then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
+        (!state.ui.in_mode(PlateMode::Mechanics) && !state.modeling() && p.max_height > 0.0).then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
     }
 
     /// Its four uprights and its top's four sides, a quad each: two vertices at each end
@@ -2536,6 +2537,17 @@ impl FabViewport {
         comp.set_uniform(cx.cx, live_id!(u_sun_dir), &light.dir);
         comp.set_uniform(cx.cx, live_id!(u_key), &[luminance(light.color), (luminance(light.sky) + luminance(light.ground)) * 0.5, 0.0, 0.0]);
         comp.set_uniform(cx.cx, live_id!(u_plate), &[scene.plate_index.unwrap().1, PLATE_LINE_MINOR, PLATE_LINE_MAJOR, 0.0]);
+        // Solid's matcap (none in Realtime)
+        let matcap = if state.view.shading == Shading::Solid { state.view.matcap.index() } else { 0.0 };
+        comp.set_uniform(cx.cx, live_id!(u_matcap), &[matcap, 0.0, 0.0, 0.0]);
+        // Design's ground, crossing at the bed's middle
+        let modeling = state.modeling();
+        comp.set_uniform(cx.cx, live_id!(u_ground), &[
+            if modeling { 1.0 } else { 0.0 },
+            ((state.plate.bed_min[0] + state.plate.bed_max[0]) * 0.0005) as f32,
+            ((state.plate.bed_min[1] + state.plate.bed_max[1]) * 0.0005) as f32,
+            0.0,
+        ]);
         comp.set_uniform(cx.cx, live_id!(u_plate_rect), &[
             (state.plate.bed_min[0] * 0.001) as f32,
             (state.plate.bed_min[1] * 0.001) as f32,
@@ -4281,6 +4293,7 @@ impl Widget for FabViewport {
                     | ShellAction::FieldUnavailable { .. }
                     | ShellAction::SdfLive
                     | ShellAction::SetShading(_)
+                    | ShellAction::SetMatcap(_)
                     | ShellAction::SetOverlays(_)
                     | ShellAction::SetLighting(_)
                     | ShellAction::ToggleXray
@@ -4795,9 +4808,17 @@ impl Widget for FabViewport {
                         delta: fs.scroll,
                         pos,
                         mods: fs.modifiers,
+                        trackpad: fs.phase != studio::ScrollPhase::None,
+                        began: matches!(fs.phase, studio::ScrollPhase::Began | studio::ScrollPhase::Touched),
+                        momentum: matches!(fs.phase, studio::ScrollPhase::Momentum | studio::ScrollPhase::MomentumEnded),
                     },
                     Some(pos),
                 );
+            }
+            Hit::FingerPinch(fp) => {
+                let rect = self.area.rect(cx);
+                let pos = self.pane_point(fp.abs, rect);
+                self.deliver(cx, state, ViewportInputKind::Pinch { scale: fp.scale, pos }, Some(pos));
             }
             Hit::KeyDown(ke) => {
                 self.deliver(
@@ -4958,6 +4979,14 @@ impl Widget for FabViewport {
         let mut bounds = state.scene.bounds;
         if let Some(board) = scene.board_layer.bounds(&self.board_moves) {
             bounds = aabb_union(&bounds, &Aabb { min: board.min * 0.001, max: board.max * 0.001 });
+        }
+        // the sketch's splines too: the overlay draws them through this camera (a sketch of
+        // nothing but splines, seen square from above, else falls outside its planes)
+        for sp in &state.plate.sketches {
+            for p in &sp.points {
+                let q = vec3((p[0] * 1e-3) as f32, (p[1] * 1e-3) as f32, (sp.z * 1e-3) as f32);
+                bounds = if aabb_is_empty(&bounds) { Aabb { min: q, max: q } } else { aabb_union(&bounds, &Aabb { min: q, max: q }) };
+            }
         }
         state.view.camera_mut(self.pane).fit_clip_planes(&bounds, (rect.size.x / rect.size.y.max(1.0)) as f32);
         if self.cameras_frame != Some(cx.drawing_id()) && state.view.has_followers(self.pane) {

@@ -4544,3 +4544,176 @@ fn a_parts_named_frame_reaches_the_host_in_the_model_frame_and_follows_its_place
     let err = bad.evaluate(&mut e, None).expect_err("a frame that is not a Frame fails");
     assert!(err.message.contains("'frame' must be Frame{name at rotate}"), "{err}");
 }
+
+/// Each of the Add menu's presets builds its part: a single solid with a print mesh, standing on
+/// the bed about the size the preset's numbers say (the solids from sketches are exact).
+#[test]
+fn every_add_menu_preset_builds_its_part() {
+    for (shape, size) in [("box", [20.0, 20.0, 20.0]), ("cylinder", [20.0, 20.0, 20.0]), ("sphere", [24.0, 24.0, 24.0]),
+                          ("cone", [24.0, 24.0, 24.0]), ("torus", [36.0, 8.0, 36.0]), ("loft", [24.0, 24.0, 24.0]),
+                          ("sweep", [8.0, 22.5, 37.0]), ("revolve", [24.0, 24.0, 24.0])] {
+        let source = format!("{}let part = {}\nobject(part)\n", program::EMPTY, program::add_preset(shape));
+        let project = format!("use mod.fab.*\nscript(\"{F}\")\nplace(\"t\", object: \"part\", at: [175mm 160mm])\n");
+        let model = FabModel::load("preset", &project, [(F.to_string(), source)].into()).unwrap_or_else(|f| panic!("{shape}: {f}"));
+        let ev = model.evaluate(&mut Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact), None).unwrap_or_else(|f| panic!("{shape}: {f}")).1;
+        assert_eq!(ev.plate.parts.len(), 1, "{shape}: one part");
+        let part = &ev.plate.parts[0];
+        let b = part.bounds();
+        let got = [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
+        let mut want = size;
+        want.sort_by(f64::total_cmp);
+        let mut sorted = got.map(f64::from);
+        sorted.sort_by(f64::total_cmp);
+        for (g, w) in sorted.iter().zip(want) {
+            assert!((g - w).abs() < 2.0, "{shape}: extent {got:?}, wanted about {size:?} (in any order)");
+        }
+    }
+}
+
+
+/// A sketch's script reads back as written, and builds each solid where its splines are (placed
+/// at the origin, not dropped): a loft between two levels, an extrusion off a spline's plane, a
+/// lathe standing on its plane, a sweep of a closed profile along an open path; a loft moved up
+/// with one of its splines follows it.
+#[test]
+fn a_sketch_builds_its_solids_where_its_splines_are() {
+    use crate::sketch::{Make, Sketch, Solid, Spline};
+    let ring = |cx: f64, cy: f64, r: f64, n: usize| (0..n).map(|i| {
+        let a = i as f64 * std::f64::consts::TAU / n as f64;
+        [((cx + r * a.cos()) * 1000.0).round() / 1000.0, ((cy + r * a.sin()) * 1000.0).round() / 1000.0]
+    }).collect::<Vec<_>>();
+    let spline = |name: &str, points, z, smooth, closed| Spline { name: name.into(), points, z, smooth, closed, shape: None };
+    let mut sketch = Sketch {
+        splines: vec![
+            spline("spline1", ring(150.0, 120.0, 12.0, 5), 0.0, true, true),
+            spline("spline2", ring(150.0, 120.0, 7.0, 4), 18.0, true, true),
+            spline("spline3", vec![[50.0, 50.0], [60.0, 52.0], [58.0, 70.0]], 0.0, true, false),
+            spline("spline4", ring(250.0, 60.0, 3.0, 6), 0.0, false, true),
+            spline("spline5", vec![[220.0, 100.0], [250.0, 110.0], [280.0, 100.0]], 5.0, true, false),
+        ],
+        solids: Vec::new(),
+    };
+    assert_eq!(Sketch::parse(&sketch.source()), Some(sketch.clone()), "reads back");
+    for (name, make) in [
+        ("loft1", Make::Loft(vec!["spline1".into(), "spline2".into()])),
+        ("extrude1", Make::Extrude { of: "spline4".into(), height: 6.0, top: 1.0, bottom: 0.0, chamfer: false, taper: 1.0 }),
+        ("extrude2", Make::Extrude { of: "spline1".into(), height: 4.0, top: 0.0, bottom: 0.0, chamfer: false, taper: 1.0 }),
+        ("lathe1", Make::Lathe("spline3".into())),
+        ("sweep1", Make::Sweep { profile: "spline4".into(), path: "spline5".into() }),
+    ] {
+        assert_eq!(sketch.check(&make), Ok(()), "{name}");
+        sketch.solids.push(Solid { name: name.into(), make });
+    }
+    assert_eq!(Sketch::parse(&sketch.source()), Some(sketch.clone()), "reads back with its solids");
+    assert!(sketch.check(&Make::Loft(vec!["spline1".into(), "spline3".into()])).is_err(), "an open spline lofts nothing");
+    // a shape keeps its parameters; a straight one lofts with a smooth one
+    let mut shaped = sketch.clone();
+    shaped.splines[3].shape = Some("polygon 250 60 3 3 0 6 0".into());
+    assert_eq!(Sketch::parse(&shaped.source()), Some(shaped.clone()), "reads back its shape");
+    shaped.splines[3].z = 9.0;
+    assert_eq!(shaped.check(&Make::Loft(vec!["spline1".into(), "spline4".into()])), Ok(()), "a smooth and a straight spline loft together");
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "sketch", crate::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sketch));
+    let part = |ev: &Evaluated, object: &str| ev.plate.placed_parts().find(|p| p.object == format!("sketch1/{object}") || p.name == object).unwrap_or_else(|| panic!("{object} placed")).bounds();
+    let loft = part(&ev, "loft1");
+    assert!(loft.min[2].abs() < 0.05 && (loft.max[2] - 18.0).abs() < 0.1 && (loft.max[0] - 162.0).abs() < 0.5, "the loft between its levels: {loft:?}");
+    let ex = part(&ev, "extrude1");
+    assert!((ex.max[2] - 6.0).abs() < 0.05 && (ex.min[0] - 247.0).abs() < 0.1, "the extrusion off the bed, its top bevelled: {ex:?}");
+    // its height and bevels are params: the script's own value read back, a chamfer as well
+    let mut chamfered = sketch.clone();
+    chamfered.solids[1].make = Make::Extrude { of: "spline4".into(), height: 9.0, top: 0.5, bottom: 0.5, chamfer: true, taper: 1.0 };
+    assert_eq!(Sketch::parse(&chamfered.source()), Some(chamfered.clone()), "reads back its height, bevels and chamfer");
+    let (_, _, ev3) = apply(&mut m, &mut e, "chamfer", crate::sketch::changes("sketch1", "sketch1.cad.splash", false, false, &chamfered));
+    assert!((part(&ev3, "extrude1").max[2] - 9.0).abs() < 0.05, "taller, chamfered top and bottom");
+    // a circle's outline as a sheet, its rim a spline at its top, then thickened outward: a pipe
+    let mut piped = sketch.clone();
+    piped.splines.push(Spline { name: "rim1".into(), points: Vec::new(), z: 0.0, smooth: true, closed: true, shape: None });
+    piped.solids = vec![Solid { name: "wall1".into(), make: Make::Wall { of: "spline1".into(), rim: "rim1".into(), height: 8.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 } }];
+    piped.sync_rims();
+    assert_eq!((piped.spline("rim1").unwrap().z, piped.spline("rim1").unwrap().points.len()), (8.0, 5), "the rim is the outline at the top");
+    assert_eq!(Sketch::parse(&piped.source()), Some(piped.clone()), "reads back its wall");
+    let (_, _, ev4) = apply(&mut m, &mut e, "sheet", crate::sketch::changes("sketch1", "sketch1.cad.splash", false, false, &piped));
+    assert!(ev4.plate.excluded.iter().any(|x| x.part.name == "wall1" || x.part.object.ends_with("/wall1")), "a sheet never prints");
+    piped.solids[0].make = Make::Wall { of: "spline1".into(), rim: "rim1".into(), height: 8.0, thickness: 2.0, outward: true, sheet: false, taper: 1.0 };
+    let (_, _, ev5) = apply(&mut m, &mut e, "pipe", crate::sketch::changes("sketch1", "sketch1.cad.splash", false, false, &piped));
+    let pipe = part(&ev5, "wall1");
+    assert!((pipe.max[2] - 8.0).abs() < 0.05 && (pipe.max[0] - 164.0).abs() < 0.6, "a pipe 2 mm thick outside the 12 mm ring: {pipe:?}");
+    // tapered to half at its top: the pipe narrows, and an extrusion of a polygon tapers too
+    piped.solids[0].make = Make::Wall { of: "spline1".into(), rim: "rim1".into(), height: 8.0, thickness: 2.0, outward: true, sheet: false, taper: 0.5 };
+    piped.solids.push(Solid { name: "extrude9".into(), make: Make::Extrude { of: "spline4".into(), height: 6.0, top: 0.0, bottom: 0.0, chamfer: false, taper: 1.5 } });
+    piped.sync_rims();
+    assert_eq!(Sketch::parse(&piped.source()), Some(piped.clone()), "reads back its tapers");
+    let (_, _, ev6) = apply(&mut m, &mut e, "taper", crate::sketch::changes("sketch1", "sketch1.cad.splash", false, false, &piped));
+    let (tp, tx) = (part(&ev6, "wall1"), part(&ev6, "extrude9"));
+    assert!((tp.max[0] - 164.0).abs() < 0.6 && (tp.max[2] - 8.0).abs() < 0.05, "the tapered pipe's foot as wide, its height kept: {tp:?}");
+    assert!((tx.max[0] - tx.min[0] - 9.0).abs() < 0.3 && (tx.max[2] - 6.0).abs() < 0.05, "the polygon's top half again as wide: {tx:?}");
+    assert!((piped.spline("rim1").unwrap().points[0][0] - 156.573).abs() < 0.01, "the rim at half the outline's size about its middle");
+    let smooth = part(&ev, "extrude2");
+    assert!((smooth.max[2] - 4.0).abs() < 0.05, "a smooth spline extruded, unbevelled: {smooth:?}");
+    let lathe = part(&ev, "lathe1");
+    assert!((lathe.max[2] - 20.0).abs() < 1.0 && ((lathe.min[0] + lathe.max[0]) * 0.5 - 50.0).abs() < 0.5, "the lathe stands about its axis at x 50: {lathe:?}");
+    let sweep = part(&ev, "sweep1");
+    assert!(sweep.min[0] < 220.0 && sweep.max[0] > 280.0 && (sweep.min[2] - 2.0).abs() < 0.6, "the sweep along its path at 5 mm: {sweep:?}");
+    // the top spline raised 10 mm: the loft follows
+    let mut up = sketch.clone();
+    up.splines[1].z = 28.0;
+    let (_, _, ev2) = apply(&mut m, &mut e, "up", crate::sketch::changes("sketch1", "sketch1.cad.splash", false, false, &up));
+    assert!((part(&ev2, "loft1").max[2] - 28.0).abs() < 0.1, "the loft follows its spline up");
+}
+
+/// A sketch the tool wrote before splines stopped being parts (each with a rod placed) is
+/// rewritten whole: its instance taken off and put back with the new script, the rods' places
+/// gone with it.
+#[test]
+fn an_old_sketch_with_rods_is_rewritten_whole() {
+    use crate::sketch::{Sketch, Spline};
+    let old = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n\n// Fab sketch: splines on level planes over the bed (plate mm) and the lofts through them.\nlet ROD = 0.35mm\nfn closed(s) { return for i in 0..s.points.len() + 1 { if i == s.points.len() { s.points[0] } else { s.points[i] } } }\nfn rod(s, c) { return m.sweep({sketch: Circle{radius: ROD} path: for p in closed(s) { [p[0] - c[0], s.z, c[1] - p[1]] }}) }\nlet spline1 = {points: [[100mm, 100mm] [120mm, 100mm] [110mm, 120mm]] z: 0 smooth: true}\nlet spline1_rod = rod(spline1, [110mm, 110mm])\nobject(spline1_rod)\n";
+    let project = "use mod.fab.*\nscript(\"sketch1.cad.splash\")\nplace(\"sketch1\", object: \"spline1_rod\", at: [110mm, 110mm], drop: false, print: false)\n";
+    let mut m = FabModel::load("old", project, [("sketch1.cad.splash".to_string(), old.to_string())].into()).expect("the old sketch loads");
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
+    let sketch = Sketch::parse(old).expect("reads the old sketch");
+    assert_eq!(sketch.splines, vec![Spline { name: "spline1".into(), points: vec![[100.0, 100.0], [120.0, 100.0], [110.0, 120.0]], z: 0.0, smooth: true, closed: true, shape: None }]);
+    assert!(crate::sketch::has_rods(old) && !crate::sketch::has_rods(&sketch.source()));
+    let (_, _, ev) = apply(&mut m, &mut e, "rewrite", crate::sketch::changes("sketch1", "sketch1.cad.splash", false, true, &sketch));
+    assert_eq!(ev.plate.placed_parts().count(), 0, "no rods: the sketch emits nothing yet");
+}
+
+/// A round-cornered rectangle and a circle build from their exact outlines (straight sides and
+/// true arcs, not their points): bevelled, tapered and as a wall, each the size it is drawn.
+#[test]
+fn shapes_build_from_their_exact_outlines() {
+    use crate::sketch::{Make, Sketch, Solid, Spline};
+    let shape = |name: &str, text: &str, points: Vec<[f64; 2]>, smooth: bool| Spline { name: name.into(), points, z: 0.0, smooth, closed: true, shape: Some(text.into()) };
+    // (their points as the sketch tool writes them; the builds read the shapes)
+    let rect = shape("spline1", "rect 100 100 40 30 5 4 0", vec![[95.0, 85.0], [115.0, 85.0], [120.0, 90.0], [120.0, 110.0], [115.0, 115.0], [85.0, 115.0], [80.0, 110.0], [80.0, 90.0], [85.0, 85.0]], false);
+    let circle = shape("spline2", "circle 200 100 10 0 0 0 0", (0..12).map(|i| { let a = i as f64 * std::f64::consts::TAU / 12.0; [200.0 + 10.0 * a.cos(), 100.0 + 10.0 * a.sin()] }).collect(), true);
+    let mut sketch = Sketch { splines: vec![rect, circle], solids: Vec::new() };
+    let extrude = |of: &str, top: f64, taper: f64| Make::Extrude { of: of.into(), height: 10.0, top, bottom: 0.0, chamfer: false, taper };
+    for (name, make) in [
+        ("box", extrude("spline1", 2.0, 1.0)),
+        ("cup", extrude("spline2", 2.0, 1.0)),
+    ] {
+        sketch.solids.push(Solid { name: name.into(), make });
+    }
+    assert!(sketch.source().contains("fillet: 5mm"), "the rectangle's corners are arcs:\n{}", sketch.source());
+    assert!(sketch.source().contains("Circle{radius: 10mm at: [200mm, 100mm]}"), "the circle is a circle");
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "exact", crate::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sketch));
+    let part = |ev: &Evaluated, object: &str| ev.plate.placed_parts().find(|p| p.object == format!("sketch1/{object}") || p.name == object).unwrap_or_else(|| panic!("{object} placed")).bounds();
+    let b = part(&ev, "box");
+    assert!((b.min[0] - 80.0).abs() < 0.05 && (b.max[1] - 115.0).abs() < 0.05 && (b.max[2] - 10.0).abs() < 0.05, "the bevelled box: {b:?}");
+    let c = part(&ev, "cup");
+    assert!((c.max[0] - 210.0).abs() < 0.05 && (c.min[1] - 90.0).abs() < 0.05, "a true circle, 10 mm round: {c:?}");
+    // tapered and bevelled, and as a wall 2 mm outside its rim
+    sketch.solids = vec![
+        Solid { name: "box".into(), make: extrude("spline1", 1.0, 0.8) },
+        Solid { name: "cup".into(), make: extrude("spline2", 1.0, 0.5) },
+        Solid { name: "ring".into(), make: Make::Wall { of: "spline1".into(), rim: String::new(), height: 6.0, thickness: 2.0, outward: true, sheet: false, taper: 1.0 } },
+    ];
+    let (_, _, ev) = apply(&mut m, &mut e, "tapered", crate::sketch::changes("sketch1", "sketch1.cad.splash", false, false, &sketch));
+    let b = part(&ev, "box");
+    assert!((b.min[0] - 80.0).abs() < 0.05 && (b.max[2] - 10.0).abs() < 0.05, "the tapered box stands on its outline: {b:?}");
+    assert!((part(&ev, "cup").max[0] - 210.0).abs() < 0.05, "the tapered circle's foot is its circle");
+    let r = part(&ev, "ring");
+    assert!((r.min[0] - 78.0).abs() < 0.05 && (r.max[1] - 117.0).abs() < 0.05 && (r.max[2] - 6.0).abs() < 0.05, "the wall 2 mm outside: {r:?}");
+}

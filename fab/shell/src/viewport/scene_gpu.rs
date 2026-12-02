@@ -339,9 +339,10 @@ impl SceneGpu {
         sdf_sync
     }
 
-    /// The clay bricks the GPU finished sampling go to the clay worker's hover cache. Called on
-    /// signals (readbacks arriving); it does nothing while no request is out, and installing
-    /// bricks redraws nothing.
+    /// The clay bricks the GPU finished sampling go to the clay worker's hover cache, and a
+    /// stroke log it finished replaying becomes the worker's island. Called on signals
+    /// (readbacks arriving); it does nothing while no request is out. Installing bricks
+    /// redraws nothing; an installed replay is redrawn by the worker's delta.
     pub(super) fn pump_clay_gpu(&mut self, cx: &mut Cx) {
         let Some(runner) = self.clay_gpu.as_mut().filter(|r| r.has_work()) else { return };
         for done in runner.pump(cx) {
@@ -350,6 +351,15 @@ impl SceneGpu {
                 Err(error) => {
                     log!("fab clay: {} hover bricks go to the worker: {error}", done.object);
                     self.clay_layer.warm_failed(&done.object, done.epoch);
+                }
+            }
+        }
+        for done in runner.take_replays() {
+            match done.result {
+                Ok(result) => self.clay_layer.install_gpu_replay(done.object, done.base_key, done.epoch, done.pitch, result),
+                Err(error) => {
+                    log!("fab clay: {} stroke log ({} dabs) replays on the worker: {error}", done.object, done.dabs);
+                    self.clay_layer.replay_failed(&done.object, done.epoch);
                 }
             }
         }

@@ -287,7 +287,7 @@ fn bake_volume_after(pool: &TaskPool, program: &Program, bounds: ([f64; 3], [f64
             return Some((v, Some(n.len()), surface));
         }
     }
-    Some((Volume::bake(program, Channel::Color, bounds, pitch, surface.as_ref(), &fan)?, None, surface))
+    Some((Volume::bake_crisp4(program, Channel::Color, bounds, pitch, surface.as_ref(), &fan)?, None, surface))
 }
 
 /// One field part's paint in a still picture (a review's, a variant's), baked for the picture
@@ -396,6 +396,19 @@ struct AtlasEntries<'a> {
     entries: Vec<(usize, [[f32; 4]; 3], usize)>,
     /// per atlas entry: (element, object of a field entry)
     owners: Vec<(Option<usize>, Option<String>)>,
+}
+
+/// Absolute texel addresses and the volume generation installed in one element texture.
+#[derive(PartialEq)]
+pub(super) struct PackedEntry {
+    header: usize,
+    index: usize,
+    palette: usize,
+    pages: usize,
+    end: usize,
+    owner: (Option<usize>, Option<String>),
+    from: [[f32; 4]; 3],
+    snapshot: u64,
 }
 
 /// The paint atlas's entries: a part's mesh, and its field when it has one.
@@ -634,7 +647,7 @@ impl PaintLayer {
                 if let Some(p) = state.plate.parts.iter().find(|p| p.object == *object) {
                     let empty = Arc::new(Program::default());
                     let bounds = bounds_through(p.min_mm, p.max_mm, &p.model_from_printer);
-                    let vol = Volume::bake(&empty, Channel::Color, bounds, Volume::pitch(&empty), None, &live_fan).expect("the live fan skips nothing");
+                    let vol = Volume::bake_crisp4(&empty, Channel::Color, bounds, Volume::pitch(&empty), None, &live_fan).expect("the live fan skips nothing");
                     let view = PaintView { program: empty.clone(), colors: vec![[0.0; 3]], from_printer: p.model_from_printer, key: 0 };
                     self.parts.push(PaintPart { version: Version::new(), object: object.clone(), view, bounds, field: None, vol_bounds: bounds, vol_field: None, vol_surface: None, vol: Some((Arc::new(vol), empty)), job: None, live: None });
                 }
@@ -770,6 +783,106 @@ impl PaintLayer {
         texels
     }
 
+    pub(super) fn lut_layout(&self, state: &AppState, start: usize) -> Vec<PackedEntry> {
+        let atlas = atlas_entries(&self.parts, state);
+        let mut bases = vec![None; atlas.vols.len()];
+        let mut at = start;
+        atlas
+            .entries
+            .iter()
+            .zip(atlas.owners)
+            .map(|(&(i, from, k), owner)| {
+                let header = at;
+                at += 6;
+                let v = atlas.vols[i].0;
+                let (index, palette, pages, end) = *bases[i].get_or_insert_with(|| {
+                    let part = &self.parts[k];
+                    let colors = part.live.as_ref().map_or(&part.view.colors, |l| &l.palette);
+                    let index = at;
+                    let palette = index + v.index.len().div_ceil(4);
+                    let pages = palette + colors.len().max(1);
+                    at = pages + v.pool_texels();
+                    (index, palette, pages, at)
+                });
+                PackedEntry { header, index, palette, pages, end, owner, from, snapshot: v.snapshot }
+            })
+            .collect()
+    }
+
+    /// Update the installed pack in place. Validate the entire layout before the first write.
+    /// A skipped generation (another pane, a cancelled preview, or several dabs before a
+    /// redraw) copies that volume's current payload. A direct successor copies only its delta.
+    pub(super) fn patch_lut(
+        &self,
+        state: &AppState,
+        data: &mut [f32],
+        was: &[PackedEntry],
+        now: &[PackedEntry],
+    ) -> Option<std::ops::Range<usize>> {
+        let overlay = super::force::overlay_key(state).is_some();
+        if was.len() != now.len()
+            || !was.iter().zip(now).all(|(a, b)| {
+                if overlay && a.from != b.from {
+                    return false;
+                }
+                (a.header, a.index, a.palette, a.pages, a.end, &a.owner)
+                    == (b.header, b.index, b.palette, b.pages, b.end, &b.owner)
+            })
+        {
+            return None;
+        }
+        let atlas = atlas_entries(&self.parts, state);
+        let mut changed = data.len() / 4..0;
+        let mut write = |at: usize, src: &[f32]| {
+            let dst = &mut data[4 * at..4 * at + src.len()];
+            if dst != src {
+                dst.copy_from_slice(src);
+                changed.start = changed.start.min(at);
+                changed.end = changed.end.max(at + src.len().div_ceil(4));
+            }
+        };
+        for ((&(i, from, k), e), old) in atlas.entries.iter().zip(now).zip(was) {
+            let v = atlas.vols[i].0;
+            let part = &self.parts[k];
+            let colors = part.live.as_ref().map_or(&part.view.colors, |l| &l.palette);
+            let part = AtlasPart { volume: v, from, palette: colors, floor: self.floor };
+            write(e.header, part.header(e.index, e.pages, e.palette).as_flattened());
+            // The second frame shares the first frame's payload.
+            if e.index != e.header + 6 {
+                continue;
+            }
+            for (slot, c) in colors.iter().enumerate().skip(1) {
+                write(e.palette + slot, &[c[0], c[1], c[2], 1.0]);
+            }
+            if old.snapshot == e.snapshot {
+                continue;
+            }
+            if v.parent == old.snapshot {
+                let n = v.index.len().div_ceil(4);
+                for r in &v.dirty_ranges {
+                    if r.start < n {
+                        write(e.index + r.start, &v.index[r.start * 4..(r.end * 4).min(v.index.len())]);
+                    }
+                    if r.end > n {
+                        let j = r.start.saturating_sub(n);
+                        write(e.pages + j, &v.samples[j * 4..(r.end - n) * 4]);
+                    }
+                }
+            } else {
+                // A competing preview can descend from a different snapshot. Compare page
+                // by page so restoring it still uploads only the rows whose contents differ.
+                for (i, texel) in v.index.chunks(4).enumerate() {
+                    write(e.index + i, texel);
+                }
+                let stride = fab_paint_field::bake::CRISP4_TEXELS;
+                for (i, page) in v.samples.chunks(4 * stride).enumerate() {
+                    write(e.pages + i * stride, page);
+                }
+            }
+        }
+        Some(changed)
+    }
+
     /// Every volume packed from texel `base` of a texture `width` wide, for the element lookup.
     /// `room`: the texels the atlas may take there when the device's largest texture holds no
     /// more. Past it the largest of the paint volumes and the Force overlay is made coarser one
@@ -793,7 +906,7 @@ impl PaintLayer {
         let mut coarse: Vec<Vec<Volume>> = vec![Vec::new(); vols.len()];
         let mut overlay: Vec<(Option<fab_paint_field::bake::OverlayGrid>, Option<fab_paint_field::bake::OverlayGrid>)> = Vec::new();
         if let Some(room) = room {
-            let vol_texels = |v: &Volume, k: usize| v.index.len().div_ceil(4) + palettes[k].len().max(1) + v.samples.len() / 4;
+            let vol_texels = |v: &Volume, k: usize| v.index.len().div_ceil(4) + palettes[k].len().max(1) + v.pool_texels();
             let lattice_texels = |l: Option<&fab_paint_field::bake::OverlayLattice>| l.map_or(0, |l| l.data.len().div_ceil(4));
             // each part's header, and the pack's and the overlay's last rows a part full
             let fixed = 6 * entries.len() + 2 * width + study.as_ref().map_or(0, |s| 2 * 14 + s.overlay().palette.len());
@@ -909,9 +1022,13 @@ mod tests {
     /// A volume's every lattice sample, a whole brick's each its slot at the ramp's end: two
     /// volumes alike read alike, however their sample bricks are ordered.
     fn read_through(v: &Volume) -> (f64, [i32; 3], [i32; 3], Vec<f32>) {
-        let all = v.index.iter().flat_map(|&e| match e < 0.0 {
-            true => vec![fab_paint_field::bake::sample_value((-1.0 - e) as u8, 1.0); 512],
-            false => v.samples[e as usize * 512..e as usize * 512 + 512].to_vec(),
+        let stride = fab_paint_field::bake::CRISP4_TEXELS * 4;
+        let all = v.index.iter().flat_map(|&e| {
+            if e < 0.0 {
+                vec![e]
+            } else {
+                v.samples[e as usize * stride..(e as usize + 1) * stride].to_vec()
+            }
         });
         (v.cell, v.min, v.dim, all.collect())
     }
@@ -957,7 +1074,7 @@ mod tests {
         finish(&mut layer, &cx, &state);
         let program = state.plate.parts[0].paint_view.as_ref().unwrap().program.clone();
         let one_by_one = |len: usize, f: &(dyn Fn(usize) + Sync)| (0..len).for_each(f);
-        let fresh = Volume::bake(&program, Channel::Color, bounds_through([-8.0; 3], [8.0; 3], &SAME), Volume::pitch(&program), None, &one_by_one).unwrap();
+        let fresh = Volume::bake_crisp4(&program, Channel::Color, bounds_through([-8.0; 3], [8.0; 3], &SAME), Volume::pitch(&program), None, &one_by_one).unwrap();
         let (baked, _) = layer.parts[0].vol.as_ref().expect("the commit's volume");
         assert!(read_through(baked) == read_through(&fresh), "the commit's volume is not the committed paint's bake");
         assert!(layer.pack_into(&state, 0, 256, None).data != shown, "the committed stroke shows");
@@ -991,9 +1108,9 @@ mod tests {
         let mut lut = ElementLut::default();
         let read = |lut: &ElementLut, cx: &mut Cx| {
             let t = lut.texture().expect("the lookup's texture");
-            let data = t.take_vec_f32(cx);
-            t.put_back_vec_f32(cx, data.clone(), None);
-            data
+            let TextureFormat::VecRGBAf32 { data: Some(data), updated, .. } = t.get_format(cx) else { panic!("element texture format") };
+            *updated = TextureUpdated::Empty; // previous upload consumed
+            data.clone()
         };
         assert_eq!(lut.sync(&mut cx, &state, crate::api::PaneId::PRIMARY, &[], 0, &mut layer), LutSync::All, "the first sync packs the atlas");
         let table = state.scene.elements.len() * STRIDE;
@@ -1018,9 +1135,36 @@ mod tests {
         state.plate.parts[0].paint_view.as_mut().unwrap().colors[1] = [0.0, 0.2, 1.0];
         assert!(!layer.sync(&cx, &state), "a new palette baked");
         assert_eq!(lut.sync(&mut cx, &state, crate::api::PaneId::PRIMARY, &[], 0, &mut layer), LutSync::All, "a new colour kept the old atlas");
+        let dirty_rows = |lut: &ElementLut, cx: &mut Cx| {
+            let TextureFormat::VecRGBAf32 { updated: TextureUpdated::Partial(rect), .. } = lut.texture().unwrap().get_format(cx)
+                else { panic!("expected a partial upload") };
+            rect.origin.y..rect.origin.y + rect.size.height
+        };
+        let row = (texel_at(posed[texel_at(posed[header]).unwrap()*4+10]).unwrap() + 1) / LUT_WIDTH;
+        assert_eq!(dirty_rows(&lut,&mut cx),row..row+1,"recolour uploads the palette row");
         let repacked = read(&lut, &mut cx);
         assert!(repacked[table..] != packed[table..], "the atlas holds the new colour");
         assert_eq!(repacked[at + 1..at + 4], [0.0, 0.01, 0.0], "the pose stays");
+        let texture = lut.texture().unwrap().texture_id();
+        let stroke = [[-3.4, 0.0, 0.0], [-3.1, 0.0, 0.0]];
+        let mut previous = repacked;
+        for n in 1..=stroke.len() {
+            layer.set_live(&state, Some(LivePaint::Stroke {
+                object: "part", points: &stroke[..n], radius: 0.36, erase: true,
+                swatch: LiveSwatch { slot: Some(1), rgb: [0.0, 0.2, 1.0] },
+            }));
+            lut.sync(&mut cx, &state, crate::api::PaneId::PRIMARY, &[], 0, &mut layer);
+            assert_eq!(texture, lut.texture().unwrap().texture_id(), "dab {n} fits the installed page pool");
+            let uploaded = dirty_rows(&lut, &mut cx);
+            let patched = read(&lut, &mut cx);
+            let expected = layer.pack_onto(&state, previous[..table].to_vec(), 0, LUT_WIDTH, None);
+            assert!(patched == expected.data, "patching dab {n} must match a fresh pack");
+            let rows: Vec<_> = patched.chunks_exact(LUT_WIDTH * 4).zip(previous.chunks_exact(LUT_WIDTH * 4))
+                .enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+            assert!(!rows.is_empty() && uploaded.start > 0 && rows.iter().all(|i| uploaded.contains(i)),
+                "dirty upload {uploaded:?} must cover dab {n}'s changed rows and spare the element table");
+            previous = patched;
+        }
     }
 
     /// The paint's volume is baked of what it is made of alone: a new palette draws it in its
@@ -1172,8 +1316,12 @@ mod tests {
             if brick < 0.0 {
                 return (-1.0 - brick) as u8;
             }
-            let j = (g[0].rem_euclid(8) + 8 * g[1].rem_euclid(8) + 64 * g[2].rem_euclid(8)) as usize;
-            fab_paint_field::bake::sample_parts(d[texel_at(d[h + 9]).unwrap() * 4 + brick as usize * 512 + j]).0
+            assert!(d[h + 1] < 0.0, "Crisp4 header");
+            let page = (texel_at(d[h + 9]).unwrap() + brick as usize * fab_paint_field::bake::CRISP4_TEXELS) * 4;
+            let l = g.map(|v| v.rem_euclid(8) as usize);
+            let at = page + 4*(1 + l[0] + 9*l[1] + 81*l[2]);
+            let k = (0..4).filter(|k| d[page+k] >= 0.0).max_by(|a,b| d[at+a].total_cmp(&d[at+b])).unwrap();
+            d[page+k] as u8
         }
 
         let cx = Cx::new(Box::new(|_, _| {}));
@@ -1245,7 +1393,7 @@ mod tests {
                 newer.bump();
                 let program = Program::default();
                 let fan = |len: usize, f: &(dyn Fn(usize) + Sync)| job_fan(&worker_pool, len, f);
-                Volume::bake(&program, Channel::Color, ([0.0; 3], [16.0; 3]), Volume::pitch(&program), None, &fan).is_some()
+                Volume::bake_crisp4(&program, Channel::Color, ([0.0; 3], [16.0; 3]), Volume::pitch(&program), None, &fan).is_some()
             })
             .expect("the pool is open");
         let baked = loop {

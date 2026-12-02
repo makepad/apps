@@ -201,7 +201,8 @@ fn drive(cx: &mut Cx, runner: &mut ClayGpuRunner) -> Vec<ClayMaterializeDone> {
     let mut idle = 0;
     loop {
         let done = runner.pump(cx);
-        if !done.is_empty() || !runner.has_work() { return done; }
+        // A finished replay is the caller's to take: nothing more to drive for it.
+        if !done.is_empty() || !runner.has_work() || runner.has_replays() { return done; }
         let (_, _, in_flight) = Jobs::occupancy(cx);
         if in_flight == 0 {
             idle += 1;
@@ -427,7 +428,7 @@ fn clay_gpu_bulk_pitch_switch_500_dabs_performance_gate() {
         let mut runner = ClayGpuRunner::new();
         let started = Instant::now();
         runner.enqueue_replay(cx, &node, ClayReplayRequest { object: "part".into(), base_key: [9; 32], epoch: 4, from_canonical: rows, plan: plan.clone(), class: JobClass::Interactive }).unwrap();
-        while runner.has_work() { assert!(drive(cx, &mut runner).is_empty(), "a replay is no materialize answer"); }
+        while runner.has_work() && !runner.has_replays() { assert!(drive(cx, &mut runner).is_empty(), "a replay is no materialize answer"); }
         let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut done = runner.take_replays();
         assert_eq!(done.len(), 1, "one replay, one answer");

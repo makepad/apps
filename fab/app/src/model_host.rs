@@ -49,6 +49,14 @@ pub enum Job {
     /// the plate takes the refined island when it still holds the field keyed
     /// `tier2_shape_key` for the part.
     ClayTier3Ready { part_object: String, tier2_shape_key: [u8; 32], refined: Arc<ClayIsland> },
+    /// A part's clay is switched to another pitch, and the views' GPU may replay its log: plan
+    /// that replay off this strand ([`HostState::plan_clay_pitch`]). The plan, or word that
+    /// the model bakes the log itself, comes back as a [`HostAction`].
+    ClayPitchPlan { object: String, pitch_mm: f32 },
+    /// The pitch switch of [`Job::ClayPitchPlan`], with the part's log replayed at the new
+    /// pitch on the GPU: one undo step, like `PartAction::SetClayPitch`, whose build takes
+    /// that island in place of baking the log ([`commit_clay_pitch`]).
+    ClayPitchReady { id: u64, ready: fab::viewport::clay::ClayPitchReady },
     /// The bends of the plate (by content) were measured after its build: a bond that could not
     /// be is an error on its report.
     BendsMeasured([u8; 32]),
@@ -455,6 +463,12 @@ pub enum HostAction {
     /// A part's transferred clay was replayed: queue it for the model
     /// ([`ModelHost::clay_tier3_ready`]).
     ClayTier3Ready(ClayTier3),
+    /// A pitch switch's replay is planned ([`Job::ClayPitchPlan`]): the views' GPU runs it
+    /// (`fab::viewport::clay::enqueue_pitch_replay`).
+    ClayPitchPlanned(Mutex<Option<Box<fab::viewport::clay::ClayPitchReplay>>>),
+    /// That pitch switch has no GPU replay (a short log, clay that waits for its anchor, a
+    /// part that moved on): the model bakes the log itself (`PartAction::SetClayPitch`).
+    ClayPitchCpu { object: String, pitch_mm: f32 },
 }
 
 /// A part's clay as its partial replay left it, for the field (`tier2_shape_key`) it refines.
@@ -1055,7 +1069,7 @@ fn job_words(job: &Job) -> String {
         Job::Docs { .. } => "the electronics documents".to_string(),
         Job::Memory { .. } => "the chips' EEPROMs".to_string(),
         Job::Grown(_) | Job::GrownSettled(_) => "a grown part".to_string(),
-        Job::ClayTier3Ready { .. } => "a part's sculpted clay".to_string(),
+        Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } => "a part's sculpted clay".to_string(),
         job => {
             let title = job_title(job).unwrap_or_default();
             let mut c = title.chars();
@@ -1101,7 +1115,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Call { tool, .. } => tool_title(tool),
         Job::ImportMesh { made, .. } => format!("Placing {}", made.name),
         Job::MakePrintable { .. } => "Making it printable".to_string(),
-        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
+        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
         Job::TestPrints { .. } | Job::LayTest { .. } => "Updating the test prints".to_string(),
         Job::History { undo, .. } => if *undo { "Undoing" } else { "Redoing" }.to_string(),
         Job::Quit { .. } => "Saving the plate before quitting".to_string(),
@@ -1109,7 +1123,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Modelling(mode) => format!("Rebuilding in {mode:?} mode"),
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::RoundPlan { .. } => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } | Job::RoundPlan { .. } => return None,
     })
 }
 
@@ -1305,7 +1319,7 @@ mod load_hold {
 fn builds_model(job: &Job) -> bool {
     match job {
         Job::Modelling(_) | Job::SetEnv { .. } | Job::SnapshotOpen { .. } => true,
-        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
+        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } | Job::History { .. } => true,
         Job::Call { tool, .. } => matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new" | "plates"),
         _ => false,
     }
@@ -1316,6 +1330,112 @@ fn builds_model(job: &Job) -> bool {
 /// with its `Done`, and until then the old mapping's slice is not resumed).
 fn shapes_model(job: &Job) -> bool {
     builds_model(job) || matches!(job, Job::Preview { .. } | Job::Mapped(_))
+}
+
+/// The field of `object` on `ev`'s plate, when it is placed there.
+fn placed_field_of<'a>(ev: &'a Evaluated, object: &str) -> Option<&'a fab_model::eval::PartField> {
+    ev.plate.placed_parts().position(|p| p.object == object).and_then(|i| ev.placed_field(i))
+}
+
+/// What a pitch switch of `object` to `pitch_mm` would replay on the GPU: the part's field
+/// (its key and shape) and the log its clay is made of. `None` when there is nothing for the
+/// GPU in it: no plate, a part without clay bound to its anchor or at that pitch already, or
+/// a log that is not the one the pitch is set on. Lookups only.
+pub(crate) fn clay_pitch_source(session: &fab_ai::Session, object: &str, pitch_mm: f32) -> Option<([u8; 32], Arc<fab::fab_sdf_engine::makepad_csg_sdf::SdfShape>, Arc<fab::fab_sdf_engine::makepad_csg_sdf::strokes::Strokes>)> {
+    use fab::fab_sdf_engine::makepad_csg_sdf::clay::AnchorStatus;
+    use fab::fab_sdf_engine::makepad_csg_sdf::SdfNode;
+    let (c, ev) = (session.compiled.as_ref()?, session.last.as_ref()?);
+    let field = placed_field_of(ev, object)?;
+    matches!(field.shape.sculpt_root(), SdfNode::Clay { island, .. } if island.anchor_status == AnchorStatus::Bound && island.pitch != pitch_mm).then_some(())?;
+    // The log the part's clay is made of, as its build finds it; the pitch is set on the
+    // script's sculpt log, and only that one is planned.
+    let (inst, _) = c.part(object)?;
+    let file = fab_model::program::strokes_files(inst.script.source()).into_iter().find(|f| c.strokes.get(f).is_some_and(|l| l.has_clay()))?;
+    (file == crate::paint_edit::strokes_file_of(&inst.script.file, fab::api::PaintTarget::Color)).then_some(())?;
+    Some((field.key, field.shape.clone(), c.strokes.get(&file)?.clone()))
+}
+
+/// The GPU's replay of `strokes` at `pitch_mm` over the clay base of `shape` (the part's
+/// field, keyed `field_key`), in the frame of the anchor its island has. `None` for a log
+/// under the replay's thresholds (too few dabs, or too few bricks made), which the model
+/// bakes sooner than a GPU item starts.
+///
+/// Cost: each dab's brick boxes, and a sample of the base per brick a spray reaches unmade
+/// (milliseconds to seconds for a long log at a fine pitch over a mesh): never on the UI
+/// thread ([`plan_clay_pitch`] runs it on the pool).
+pub(crate) fn clay_pitch_replay(object: String, pitch_mm: f32, field_key: [u8; 32], shape: &Arc<fab::fab_sdf_engine::makepad_csg_sdf::SdfShape>, strokes: &fab::fab_sdf_engine::makepad_csg_sdf::strokes::Strokes) -> Option<fab::viewport::clay::ClayPitchReplay> {
+    use fab::fab_sdf_engine::clay_gpu::{ClayReplayPlan, GPU_MATERIALIZE_THRESHOLD, GPU_REPLAY_DAB_THRESHOLD};
+    use fab::fab_sdf_engine::makepad_csg_sdf::SdfNode;
+    let started = std::time::Instant::now();
+    let SdfNode::Clay { island, of } = shape.sculpt_root() else { return None };
+    let dabs: usize = strokes.applied().map(|(i, _)| strokes.stroke_points(i).len().saturating_sub(1).max(1)).sum();
+    if dabs < GPU_REPLAY_DAB_THRESHOLD {
+        return None;
+    }
+    // The base in the part's frame: the plan asks it where the island's canonical frame lies.
+    let base = |p: [f64; 3]| fab::fab_sdf_engine::makepad_csg_sdf::distance(of, makepad_csg_math::Vec3d::new(p[0], p[1], p[2]));
+    let (plan, from_canonical) = ClayReplayPlan::from_anchored(pitch_mm, strokes, &island.anchor, &island.anchor_status, &base);
+    let bricks = plan.born_dab.iter().filter(|b| **b != u32::MAX).count();
+    if plan.dabs() < GPU_REPLAY_DAB_THRESHOLD || bricks < GPU_MATERIALIZE_THRESHOLD {
+        return None;
+    }
+    let strokes_key = fab_model::clay_regen::pitch_log_key(strokes, pitch_mm);
+    log!("fab: the clay of {object} planned at {pitch_mm} mm for the GPU in {:.1} ms ({} dabs, {bricks} bricks made, {} in all)", started.elapsed().as_secs_f64() * 1e3, plan.dabs(), plan.coords.len());
+    Some(fab::viewport::clay::ClayPitchReplay { object, pitch_mm, field_key, shape: shape.clone(), strokes_key, plan, from_canonical })
+}
+
+/// Plan the GPU's replay of `object`'s log at `pitch_mm` ([`Job::ClayPitchPlan`]). On the
+/// model's strand: [`clay_pitch_source`]'s lookups. The plan ([`clay_pitch_replay`]) is built
+/// on the pool, off this strand and the UI thread, and posted as
+/// `HostAction::ClayPitchPlanned`; `HostAction::ClayPitchCpu` is posted instead when there is
+/// nothing for the GPU in it.
+fn plan_clay_pitch(session: &fab_ai::Session, pool: &TaskPool, object: String, pitch_mm: f32) {
+    let Some((field_key, shape, strokes)) = clay_pitch_source(session, &object, pitch_mm) else {
+        Cx::post_action(HostAction::ClayPitchCpu { object, pitch_mm });
+        return;
+    };
+    let named = object.clone();
+    let plan = move || match clay_pitch_replay(object.clone(), pitch_mm, field_key, &shape, &strokes) {
+        Some(replay) => Cx::post_action(HostAction::ClayPitchPlanned(Mutex::new(Some(Box::new(replay))))),
+        None => Cx::post_action(HostAction::ClayPitchCpu { object, pitch_mm }),
+    };
+    match pool.submit_named(Class::Interactive, "fab clay pitch plan", plan) {
+        Ok(h) => h.detach(),
+        Err(e) => {
+            log!("fab: a clay pitch plan could not start: {e:?}");
+            Cx::post_action(HostAction::ClayPitchCpu { object: named, pitch_mm });
+        }
+    }
+}
+
+/// Switch a part's clay to the pitch `ready` was replayed at ([`Job::ClayPitchReady`]): the
+/// edit `PartAction::SetClayPitch` makes, as one undo step, whose build takes `ready.island`
+/// for the part in place of baking its log (`Evaluator::seed_clay_pitch`), so the slicer, the
+/// views, the mechanics and an export read the GPU's island from the plate. The island is
+/// offered only while the part still holds the field it was planned of; a part that moved on
+/// (or a build that bakes it for another log or anchor pose) bakes the log as ever. No
+/// geometry is built here but the commit's own build.
+pub(crate) fn commit_clay_pitch(session: &mut fab_ai::Session, ready: fab::viewport::clay::ClayPitchReady) -> fab_ai::Reply {
+    let action = fab::api::PartAction::SetClayPitch { object: ready.object.clone(), pitch_mm: ready.pitch_mm };
+    let edits = match (&session.compiled, &session.last) {
+        (Some(c), Some(ev)) => crate::paint_edit::edits(c, ev, &action, None),
+        _ => Err("No plate is ready to paint".into()),
+    };
+    let edits = match edits {
+        Ok(edits) => edits,
+        Err(error) => return fab_ai::Reply { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&error)), images: Vec::new(), update: None, render: None },
+    };
+    let current = session.last.as_ref().and_then(|ev| placed_field_of(ev, &ready.object)).is_some_and(|field| field.key == ready.field_key);
+    if current {
+        session.eval.seed_clay_pitch(&ready.object, ready.strokes_key, ready.island);
+    } else {
+        log!("fab: {} moved on since its clay was replayed at {} mm: the model bakes it", ready.object, ready.pitch_mm);
+    }
+    let reply = session.commit("paint", edits);
+    // An island no build took (the build failed or was stopped before the part) is never
+    // taken by a later one.
+    session.eval.clear_clay_pitch_seeds();
+    reply
 }
 
 /// What the pool runs a job at. A job that is not one of the background's is what a person (or
@@ -1574,7 +1694,7 @@ pub fn tool_title(tool: &str) -> String {
 fn job_call_id(job: &Job) -> Option<u64> {
     match job {
         Job::SnapshotOpen { id, .. } => Some(*id),
-        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
+        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::ClayPitchReady { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -2760,6 +2880,10 @@ impl HostState {
                 }
                 return;
             }
+            Job::ClayPitchPlan { object, pitch_mm } => {
+                plan_clay_pitch(session, pool, object, pitch_mm);
+                return;
+            }
             Job::ClayTier3Ready { part_object, tier2_shape_key, refined } => {
                 // Taken or refused, this replay is no longer awaited.
                 clay_tier3_asked.retain(|(part, key)| !(*part == part_object && *key == tier2_shape_key));
@@ -3231,6 +3355,7 @@ impl HostState {
                 };
                 (id, reply)
             }
+            Job::ClayPitchReady { id, ready } => (id, commit_clay_pitch(session, ready)),
             Job::ImportMesh { id, made, render } => {
                 let made = *made;
                 let stages = fab_ai::out::arr(made.stages.iter().map(|(stage, s)| fab_ai::out::obj(vec![("stage", fab_ai::out::s(stage)), ("seconds", fab_ai::out::n(*s))])));
@@ -4034,6 +4159,21 @@ impl ModelHost {
     pub fn clay_tier3_ready(&mut self, ready: ClayTier3) {
         let ClayTier3 { part_object, tier2_shape_key, refined } = ready;
         self.queue(Job::ClayTier3Ready { part_object, tier2_shape_key, refined });
+    }
+
+    /// Switch `object`'s clay to `pitch_mm` with its log replayed on the views' GPU: the replay
+    /// is planned off the UI thread and comes back as `HostAction::ClayPitchPlanned`, or
+    /// `HostAction::ClayPitchCpu` when the model is to bake the log itself.
+    pub fn clay_pitch_plan(&mut self, object: String, pitch_mm: f32) {
+        self.queue(Job::ClayPitchPlan { object, pitch_mm });
+    }
+
+    /// The pitch switch whose replay the GPU finished (`fab::viewport::clay::ClayPitchAction::Ready`),
+    /// as one undo step; the answer comes back as `HostAction::Done`.
+    pub fn clay_pitch_ready(&mut self, ready: fab::viewport::clay::ClayPitchReady) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::ClayPitchReady { id, ready });
+        id
     }
 
     /// The plate's grown patterns reached the steps they print at.

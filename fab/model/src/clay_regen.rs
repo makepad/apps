@@ -172,6 +172,9 @@ pub struct ClayRegenCache {
     pub parts: HashMap<String, PartClayCache>,
     /// Each part's body as a distance field, by the mesh it was made from.
     fields: HashMap<String, (Arc<TriMesh>, Arc<MeshField>)>,
+    /// Clay baked elsewhere at the pitch the next build switches its log to
+    /// ([`Self::seed_pitch`]), by part: the log it is of ([`pitch_log_key`]) and its island.
+    pitch_seeds: HashMap<String, (u64, Arc<ClayIsland>)>,
 }
 
 impl ClayRegenCache {
@@ -208,11 +211,40 @@ impl ClayRegenCache {
         true
     }
 
+    /// `island` is `part_object`'s log baked at another pitch (`strokes_key`: that log at that
+    /// pitch, [`pitch_log_key`]) over the part's body as it is, off this evaluator (the GPU's
+    /// bulk replay): the next build that bakes the part cold for that very log takes it in
+    /// place of the bake ([`Self::take_pitch_seed`]). O(1).
+    pub fn seed_pitch(&mut self, part_object: &str, strokes_key: u64, island: Arc<ClayIsland>) {
+        self.pitch_seeds.insert(part_object.to_string(), (strokes_key, island));
+    }
+
+    /// Drop the seeds no build took (the build they were for did not reach their part).
+    pub fn clear_pitch_seeds(&mut self) {
+        self.pitch_seeds.clear();
+    }
+
+    /// The island seeded for `part_object`, when it is of `strokes` at its pitch; a seed of
+    /// another log is dropped. One map lookup when nothing is seeded (every build's case but
+    /// a pitch switch's).
+    pub fn take_pitch_seed(&mut self, part_object: &str, strokes: &Strokes) -> Option<Arc<ClayIsland>> {
+        let (key, island) = self.pitch_seeds.remove(part_object)?;
+        (island.pitch == strokes.clay_pitch() && key == log_key(strokes)).then_some(island)
+    }
+
     /// Drop the parts `keep` does not name (parts no longer on the plate).
     pub fn retain(&mut self, keep: &dyn Fn(&str) -> bool) {
         self.parts.retain(|part, _| keep(part));
         self.fields.retain(|part, _| keep(part));
     }
+}
+
+/// [`log_key`] of `strokes` once its clay pitch is set to `pitch_mm` (what
+/// [`ClayRegenCache::seed_pitch`] names a log by). A copy of the log: O(its strokes).
+pub fn pitch_log_key(strokes: &Strokes, pitch_mm: f32) -> u64 {
+    let mut after = strokes.clone();
+    after.set_clay_pitch(pitch_mm);
+    log_key(&after)
 }
 
 /// What a log's clay is made of: its applied strokes, its palette's colours and its anchors.
@@ -292,7 +324,8 @@ pub fn spray_field(shape: makepad_csg_graph::SdfShape, strokes: &Strokes, pitch:
 /// A B-rep part's clay over `new_body`: the cached island when neither the body nor the log
 /// changed (O(1)); the cached island moved with its face, and transferred where the body
 /// changed under it, when only the body did ([`regenerate_tiers_1_2`]); else a cold bake of
-/// the log, anchored to the face its first clay stroke names ([`Strokes::primary_anchor`]).
+/// the log, anchored to the face its first clay stroke names ([`Strokes::primary_anchor`]),
+/// or the island seeded for that bake ([`ClayRegenCache::seed_pitch`]).
 /// Returns the island, the partial replay it still wants, and a notice when its face was
 /// split or is gone (the island then holds its last pose; nothing waits on it).
 pub fn evaluate_brep_clay(
@@ -339,11 +372,23 @@ pub fn evaluate_brep_clay(
         let (pose, status) = resolve(new_body, &record.feature, &record.role, last);
         (record, pose.unwrap_or(last), status)
     });
-    let field = cache.base_field(part_object, &new_body.mesh);
-    let base = |p: P3| field.signed64(makepad_csg_math::Vec3d::new(p[0], p[1], p[2]));
-    let island = bake_island(pitch, strokes, anchor.as_ref().map(|(record, pose, status)| (record, *pose, status.clone())), &base);
+    // This log baked at this pitch elsewhere (a pitch switch replayed in bulk), for the anchor
+    // and pose this bake resolves: taken as it is. Else baked here.
+    let seeded = cache.take_pitch_seed(part_object, strokes).filter(|island| match &anchor {
+        Some((record, pose, status)) => {
+            island.anchor == ClayAnchor::RigidFaceFrame { feature: record.feature.clone(), role: record.role.clone(), bake_pose: record.bake_pose, current_pose: *pose } && island.anchor_status == *status
+        }
+        None => island.anchor == ClayAnchor::PartLocal,
+    });
+    let island = match seeded {
+        Some(island) => island,
+        None => {
+            let field = cache.base_field(part_object, &new_body.mesh);
+            let base = |p: P3| field.signed64(makepad_csg_math::Vec3d::new(p[0], p[1], p[2]));
+            Arc::new(bake_island(pitch, strokes, anchor.as_ref().map(|(record, pose, status)| (record, *pose, status.clone())), &base))
+        }
+    };
     let cell_hashes = cell_hashes(&new_body.mesh, &island);
-    let island = Arc::new(island);
     let notice = reanchor_notice(part_object, &island.anchor_status);
     cache.parts.insert(part_object.to_string(), PartClayCache { strokes_key: key, body_mesh_ptr: mesh_ptr, body_mesh: new_body.mesh.clone(), island: island.clone(), cell_hashes, pending_tier3: None });
     (island, None, notice)
@@ -406,6 +451,94 @@ mod tests {
     fn right_face(ev: &Evaluated) -> (P3, P3, P3) {
         let (lo, hi) = ev.objects.iter().find_map(|o| o.bounds).unwrap();
         (lo, hi, [hi[0], (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5])
+    }
+
+    /// A pitch switch whose log was replayed in bulk off the evaluator (the GPU's replay; here
+    /// its CPU twin, which the kernels match bit for bit): the build takes the seeded island
+    /// with its anchor and pose in place of a cold bake, and bakes as ever when the seed is
+    /// of another log.
+    #[test]
+    fn pitch_switch_takes_the_seeded_gpu_replay_with_its_anchor_and_pose_else_bakes() {
+        use fab_sdf_engine::clay_gpu::{materialize_raw_twin, replay_twin, ClayPreparedBase, ClayReplayPlan, GPU_MATERIALIZE_THRESHOLD, GPU_REPLAY_DAB_THRESHOLD};
+        // `log` replayed at `pitch` over the clay base of `ev`'s part, in its island's frame.
+        let replayed = |ev: &Evaluated, log: &Strokes, pitch: f32| -> Arc<ClayIsland> {
+            let SdfNode::Clay { island, of } = ev.fields[0].as_ref().unwrap().shape.sculpt_root() else { panic!("the part's field holds no clay") };
+            let (plan, from) = ClayReplayPlan::from_anchored(pitch, log, &island.anchor, &island.anchor_status, &|p| makepad_csg_sdf::distance(of, makepad_csg_math::Vec3d::new(p[0], p[1], p[2])));
+            assert!(plan.dabs() >= GPU_REPLAY_DAB_THRESHOLD && plan.born_dab.iter().filter(|b| **b != u32::MAX).count() >= GPU_MATERIALIZE_THRESHOLD, "a log the pitch switch sends to the GPU");
+            let prepared = ClayPreparedBase::compile(of).unwrap();
+            let raw = materialize_raw_twin(&prepared.program, &prepared.slots, &plan.coords, pitch, from.map(|r| r.map(|v| v as f32)));
+            Arc::new(replay_twin(&plan, &raw).into_island(pitch, island.anchor.clone(), island.anchor_status.clone()))
+        };
+        let pitch = |mm: f32| Change::ClayPitch { file: STROKES.into(), pitch_mm: mm };
+        for (case, body, brep) in [
+            ("an anchored island moved with its face", "let block = m.brep.box({size: [40mm 31mm 21mm]})\nobject(block)", true),
+            ("a part-local island on a meshed solid", "let block = m.box({size: [41mm 31mm 21mm]})\nobject(block)", false),
+        ] {
+            // Three gestures of six dabs on the +x face, the first one red; then (the B-rep)
+            // the box widens, so its island stands 5 mm from where it was baked. No face of
+            // either body lies on a plane of the 0.4 mm lattice: there the bulk replay and
+            // the f64 bake part ways by more than rounding (a face's exact zero is a tie).
+            let build = || {
+                let (mut model, mut eval, before) = setup(body);
+                let (_, _, on_face) = right_face(&before);
+                let gesture = |op, rgb, row: f64| Change::Stroke {
+                    file: STROKES.into(), op, rgb, radius: 1.0, strength: 0.8, plane: None, finish: None,
+                    points: (0..7).map(|i| [on_face[0], on_face[1] - 1.5 + 0.5 * f64::from(i), on_face[2] - 1.0 + row]).collect(),
+                };
+                let mut ev = apply(&mut model, &mut eval, &[gesture(StrokeOp::ClayAdd, Some([1.0, 0.0, 0.0]), 0.0), gesture(StrokeOp::Raise, None, 1.0), gesture(StrokeOp::ClayCarve, None, 2.0)]);
+                if brep {
+                    ev = apply(&mut model, &mut eval, &[set("block.size.0", "50mm")]);
+                }
+                (model, eval, ev, on_face)
+            };
+            // The model's own bake at 0.4 mm: what the replay must stand in for.
+            let (mut model, mut eval, _, _) = build();
+            let exact_ev = apply(&mut model, &mut eval, &[pitch(0.4)]);
+            let exact = island(&exact_ev).clone();
+
+            let (mut model, mut eval, ev, on_face) = build();
+            let part = ev.plate.parts[0].object.clone();
+            let log = model.state().strokes[STROKES].clone();
+            assert_eq!((island(&ev).pitch, island(&ev).is_identity_transport), (0.2, !brep), "{case}");
+            let seed = replayed(&ev, &log, 0.4);
+            // A seed of another log is never taken: the build bakes, exactly as without one.
+            eval.seed_clay_pitch(&part, pitch_log_key(&log, 0.4) ^ 1, seed.clone());
+            let baked = apply(&mut model, &mut eval, &[pitch(0.4)]);
+            assert!(!Arc::ptr_eq(island(&baked), &seed), "{case}: a seed of another log was taken");
+            assert_eq!((island(&baked).bricks.signature(), island(&baked).colors.signature()), (exact.bricks.signature(), exact.colors.signature()), "{case}: the fallback is the model's own bake");
+            // Back at 0.2 mm, the switch seeded with the replay of this very log takes it.
+            let ev = apply(&mut model, &mut eval, &[pitch(0.2)]);
+            let log = model.state().strokes[STROKES].clone();
+            let seed = replayed(&ev, &log, 0.4);
+            eval.seed_clay_pitch(&part, pitch_log_key(&log, 0.4), seed.clone());
+            let switched = apply(&mut model, &mut eval, &[pitch(0.4)]);
+            let got = island(&switched);
+            assert!(Arc::ptr_eq(got, &seed), "{case}: the build baked the log instead of taking the replay");
+            // Anchor and pose are the bake's own, and the field is within the GPU's f32 units.
+            assert_eq!((&got.anchor, &got.anchor_status, got.from_canonical, got.is_identity_transport), (&exact.anchor, &exact.anchor_status, exact.from_canonical, !brep), "{case}");
+            assert_eq!(switched.clay_anchors, exact_ev.clay_anchors, "{case}");
+            assert_eq!((got.pitch, got.bricks.len(), got.base_at_bake.len(), got.local_bounds, got.bounds), (0.4, exact.bricks.len(), exact.base_at_bake.len(), exact.local_bounds, exact.bounds), "{case}: the bake's bricks");
+            assert_eq!((got.colors.len(), got.finishes.len()), (exact.colors.len(), exact.finishes.len()), "{case}: and its painted bricks");
+            let mut worst = 0;
+            for (b, want) in exact.bricks.iter() {
+                let have = got.bricks.get(b).unwrap_or_else(|| panic!("{case}: brick {b:?} is missing"));
+                for i in 0..512 {
+                    worst = worst.max((i32::from(have.voxel(i).unwrap()) - i32::from(want.voxel(i).unwrap())).abs());
+                }
+            }
+            assert!(worst <= 2, "{case}: the field is {worst} units from the model's bake");
+            // What reads the plate reads the replay: the field, its box and the red clay's paint.
+            let moved = [on_face[0] + if brep { 5.0 } else { 0.0 }, on_face[1], on_face[2] - 1.0];
+            assert!(field_at(&switched, [moved[0] + 0.5, moved[1], moved[2]]) < 0.0, "{case}: the clay stands on the face");
+            assert_eq!(slot_at(&switched, moved), slot_at(&exact_ev, moved), "{case}: the clay's colour");
+            assert_ne!(slot_at(&switched, moved), 0, "{case}");
+            assert_eq!((switched.fields[0].as_ref().unwrap().shape.min, switched.fields[0].as_ref().unwrap().shape.max), (exact_ev.fields[0].as_ref().unwrap().shape.min, exact_ev.fields[0].as_ref().unwrap().shape.max), "{case}: the field's box");
+            if brep {
+                // The evaluator keeps it as the part's clay: the same build again bakes nothing.
+                let (_, again) = model.evaluate(&mut eval, None).unwrap();
+                assert!(Arc::ptr_eq(island(&again), &seed), "{case}: the next build baked the log");
+            }
+        }
     }
 
     #[test]

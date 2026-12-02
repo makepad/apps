@@ -683,6 +683,10 @@ pub struct App {
     place_job: Option<u64>,
     /// The colour or brush edit on the worker: its refusal appears in the plate view.
     paint_job: Option<u64>,
+    /// The pitch switch whose replay is out on the GPU route (planned by the model's host, run
+    /// by the views): the part and the pitch. What comes back for any other is dropped.
+    #[rust]
+    clay_pitch_asked: Option<(String, f32)>,
     /// A print settings box's setting taken out on the worker: its refusal appears in the plate view.
     #[rust]
     reset_job: Option<u64>,
@@ -5926,13 +5930,37 @@ impl MatchEvent for App {
                 }
                 cx.redraw_all();
             }
+            if let Some(a) = action.downcast_ref::<fab::viewport::clay::ClayPitchAction>() {
+                use fab::viewport::clay::ClayPitchAction;
+                let (object, pitch_mm) = match a {
+                    ClayPitchAction::Ready(ready) => (&ready.object, ready.pitch_mm),
+                    ClayPitchAction::Cpu { object, pitch_mm } => (object, *pitch_mm),
+                };
+                // The switch still asked for: the model takes the GPU's island, or bakes.
+                if self.clay_pitch_asked.as_ref().is_some_and(|(o, p)| o == object && *p == pitch_mm) {
+                    self.clay_pitch_asked = None;
+                    match (a, self.host.as_mut()) {
+                        (ClayPitchAction::Ready(ready), Some(host)) => self.paint_job = Some(host.clay_pitch_ready(ready.clone())),
+                        _ => cx.action(PartAction::SetClayPitch { object: object.clone(), pitch_mm }),
+                    }
+                }
+            }
             if let Some(a) = action.downcast_ref::<StageAction>() {
                 fab::ui::stage::apply(&mut self.state, a);
                 if let StageAction::SculptPitch(_) = a {
                     // A part that has clay is baked again at the pitch picked: one undo step.
                     let pitch_mm = self.state.ui.sculpt_pitch;
                     if let Some((object, _)) = fab::tools::sculpt::selected_clay(&self.state).filter(|(_, now)| *now != pitch_mm) {
-                        cx.action(PartAction::SetClayPitch { object, pitch_mm });
+                        // Its log is replayed on the GPU when the device and the base allow
+                        // (planned off this thread); else the model bakes it.
+                        self.clay_pitch_asked = None;
+                        match self.host.as_mut().filter(|_| fab::viewport::clay::pitch_replay_supported(&self.state, cx, &object)) {
+                            Some(host) => {
+                                host.clay_pitch_plan(object.clone(), pitch_mm);
+                                self.clay_pitch_asked = Some((object, pitch_mm));
+                            }
+                            None => cx.action(PartAction::SetClayPitch { object, pitch_mm }),
+                        }
                     }
                 }
                 if let StageAction::Zones(on) = a {
@@ -6247,6 +6275,23 @@ impl MatchEvent for App {
                     HostAction::ClayTier3Ready(ready) => {
                         if let Some(host) = self.host.as_mut() {
                             host.clay_tier3_ready(ready.clone());
+                        }
+                    }
+                    HostAction::ClayPitchPlanned(replay) => {
+                        // The plan of the switch still asked for goes to the views' GPU; one
+                        // it refuses is baked by the model.
+                        if let Some(replay) = replay.lock().unwrap().take().filter(|r| self.clay_pitch_asked.as_ref().is_some_and(|(o, p)| *o == r.object && *p == r.pitch_mm)) {
+                            let (object, pitch_mm) = (replay.object.clone(), replay.pitch_mm);
+                            if !fab::viewport::clay::enqueue_pitch_replay(&self.state, cx, *replay) {
+                                self.clay_pitch_asked = None;
+                                cx.action(PartAction::SetClayPitch { object, pitch_mm });
+                            }
+                        }
+                    }
+                    HostAction::ClayPitchCpu { object, pitch_mm } => {
+                        if self.clay_pitch_asked.as_ref().is_some_and(|(o, p)| o == object && p == pitch_mm) {
+                            self.clay_pitch_asked = None;
+                            cx.action(PartAction::SetClayPitch { object: object.clone(), pitch_mm: *pitch_mm });
                         }
                     }
                     HostAction::DocsLanded { bed, docs, all } => {

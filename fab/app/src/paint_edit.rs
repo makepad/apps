@@ -297,8 +297,13 @@ mod tests {
     use fab_paint_field::StrokeOp;
 
     fn sculpt_session() -> fab_ai::Session {
+        sculpt_session_of("4mm 4mm 4mm")
+    }
+
+    /// A plate with one box of `size` to sculpt.
+    fn sculpt_session_of(size: &str) -> fab_ai::Session {
         let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
-        let source = format!("{}let body = m.box({{size: [4mm 4mm 4mm]}})\nobject(body)\n", fab_model::program::EMPTY);
+        let source = format!("{}let body = m.box({{size: [{size}]}})\nobject(body)\n", fab_model::program::EMPTY);
         // The first project colour is the part's own. The brush swatches must be distinct from it.
         let project = "use mod.fab.*\ncolor(\"White\", rgb: #xffffff)\nscript(\"t.cad.splash\")\n";
         session.model = fab_model::FabModel::load("t", project, [("t.cad.splash".into(), source)].into()).unwrap();
@@ -370,6 +375,98 @@ mod tests {
         assert!(reply.ok, "{}", reply.text);
         let (coarse, coarse_bricks, unfinished) = clay(&session);
         assert!(coarse == 0.4 && coarse_bricks > 0 && coarse_bricks < bricks && !unfinished, "{coarse} {coarse_bricks} of {bricks} {unfinished}");
+    }
+
+    /// The pitch switch's GPU round trip, without a device: the host's plan, replayed as the
+    /// kernels replay it (their CPU twin), comes back as [`Job::ClayPitchReady`]'s commit and
+    /// is the clay on the plate; a replay that no longer fits, or a log with nothing for the
+    /// GPU, leaves the model's own bake.
+    #[test]
+    fn clay_pitch_ready_puts_the_gpu_replayed_island_on_the_plate_or_falls_back_to_the_bake() {
+        use crate::model_host::{clay_pitch_replay, clay_pitch_source, commit_clay_pitch};
+        use fab::fab_sdf_engine::clay_gpu::{materialize_raw_twin, replay_twin, ClayPreparedBase};
+        use fab::fab_sdf_engine::makepad_csg_sdf::SdfNode;
+        use fab::viewport::clay::ClayPitchReady;
+        use std::sync::Arc;
+        // Three gestures of six dabs on the box's +x face, the first with a finish. No face
+        // of the box lies on a plane of the 0.4 mm lattice: there the bulk replay and the f64
+        // bake part ways by more than rounding (a face's exact zero is a tie).
+        let sculpted = || {
+            let mut session = sculpt_session_of("4.3mm 4.3mm 4.3mm");
+            let object = session.last.as_ref().unwrap().plate.parts[0].object.clone();
+            for (row, op) in [StrokeOp::ClayAdd, StrokeOp::Raise, StrokeOp::ClayCarve].into_iter().enumerate() {
+                let points = (0..7).map(|i| [2.15, -0.9 + 0.3 * f64::from(i), -0.6 + 0.6 * row as f64]).collect();
+                let action = PartAction::SculptStroke { object: object.clone(), op, radius: 0.6, strength: 0.8, points, plane: None, rgb: None, color: None, finish: (row == 0).then_some([30, 220]) };
+                let ev = session.last.clone().unwrap();
+                let batch = edits(session.compiled.as_ref().unwrap(), &ev, &action, ev.placed_frame(0)).unwrap();
+                let reply = session.commit("sculpt", batch);
+                assert!(reply.ok, "{}", reply.text);
+            }
+            (session, object)
+        };
+        let island_of = |session: &fab_ai::Session| match session.last.as_ref().unwrap().placed_field(0).unwrap().shape.sculpt_root() {
+            SdfNode::Clay { island, .. } => island.clone(),
+            _ => panic!("the part has no clay"),
+        };
+        // The model's own switch to 0.4 mm (`PartAction::SetClayPitch`): the reference.
+        let (mut cpu, object) = sculpted();
+        let ev = cpu.last.clone().unwrap();
+        let batch = edits(cpu.compiled.as_ref().unwrap(), &ev, &PartAction::SetClayPitch { object: object.clone(), pitch_mm: 0.4 }, None).unwrap();
+        assert!(cpu.commit("paint", batch).ok);
+        let exact = island_of(&cpu);
+
+        // The GPU's: planned from the plate, replayed, and committed with its island.
+        let (mut gpu, _) = sculpted();
+        assert!(clay_pitch_source(&gpu, &object, 0.2).is_none(), "the pitch the clay has already is no switch");
+        assert!(clay_pitch_source(&gpu, "no such part", 0.4).is_none());
+        let ready_for = |session: &fab_ai::Session| {
+            let (field_key, shape, strokes) = clay_pitch_source(session, &object, 0.4).expect("the part's clay and its log");
+            let replay = clay_pitch_replay(object.clone(), 0.4, field_key, &shape, &strokes).expect("a log long enough for the GPU");
+            let SdfNode::Clay { island, of } = shape.sculpt_root() else { panic!("the part has no clay") };
+            let prepared = ClayPreparedBase::compile(of).unwrap();
+            let raw = materialize_raw_twin(&prepared.program, &prepared.slots, &replay.plan.coords, 0.4, replay.from_canonical.map(|r| r.map(|v| v as f32)));
+            let island = Arc::new(replay_twin(&replay.plan, &raw).into_island(0.4, island.anchor.clone(), island.anchor_status.clone()));
+            ClayPitchReady { object: object.clone(), pitch_mm: 0.4, field_key, strokes_key: replay.strokes_key, island }
+        };
+        let ready = ready_for(&gpu);
+        let head = gpu.model.head();
+        let reply = commit_clay_pitch(&mut gpu, ready.clone());
+        assert!(reply.ok, "{}", reply.text);
+        let got = island_of(&gpu);
+        assert!(Arc::ptr_eq(&got, &ready.island), "the plate's clay is the GPU's island: the model baked nothing");
+        assert_eq!((got.pitch, &got.anchor, &got.anchor_status, got.from_canonical), (0.4, &exact.anchor, &exact.anchor_status, exact.from_canonical), "the bake's anchor and pose");
+        assert_eq!((got.bricks.len(), got.base_at_bake.len(), got.local_bounds, got.finishes.len()), (exact.bricks.len(), exact.base_at_bake.len(), exact.local_bounds, exact.finishes.len()), "the bake's bricks");
+        let mut worst = 0;
+        for (b, want) in exact.bricks.iter() {
+            let have = got.bricks.get(b).unwrap_or_else(|| panic!("brick {b:?} is missing"));
+            for i in 0..512 {
+                worst = worst.max((i32::from(have.voxel(i).unwrap()) - i32::from(want.voxel(i).unwrap())).abs());
+            }
+        }
+        assert!(worst <= 2, "the field is {worst} units from the model's bake");
+        // One undo step, as the model's own switch is.
+        assert!(gpu.undo_redo(fab_model::HistoryAction::Undo).ok);
+        assert_eq!((gpu.model.head().content, island_of(&gpu).pitch), (head.content, 0.2), "one undo step back to the plate before the switch");
+
+        // A replay planned of a field the part no longer holds is not taken, nor one of
+        // another log: the pitch still switches, by the model's own bake.
+        for (case, stale) in [("another field", ClayPitchReady { field_key: [9; 32], ..ready_for(&gpu) }), ("another log", ClayPitchReady { strokes_key: ready.strokes_key ^ 1, ..ready_for(&gpu) })] {
+            let reply = commit_clay_pitch(&mut gpu, stale.clone());
+            assert!(reply.ok, "{case}: {}", reply.text);
+            let baked = island_of(&gpu);
+            assert!(!Arc::ptr_eq(&baked, &stale.island), "{case}: a replay that does not fit was taken");
+            assert_eq!((baked.pitch, baked.bricks.signature(), baked.finishes.signature()), (0.4, exact.bricks.signature(), exact.finishes.signature()), "{case}: the model's bake");
+            assert!(gpu.undo_redo(fab_model::HistoryAction::Undo).ok);
+        }
+        // A part that is gone refuses the edit, as the model's own switch does.
+        assert!(!commit_clay_pitch(&mut gpu, ClayPitchReady { object: "no such part".into(), ..ready.clone() }).ok);
+
+        // A log with a single dab has nothing for the GPU: the host says so, and the model bakes.
+        let mut short = sculpt_session();
+        let batch = sculpt_batch(&short, StrokeOp::ClayAdd, [2., 0., 0.], None, None).unwrap();
+        assert!(short.commit("sculpt", batch).ok);
+        let (field_key, shape, strokes) = clay_pitch_source(&short, &object, 0.4).expect("the part's clay and its log");
+        assert!(clay_pitch_replay(object.clone(), 0.4, field_key, &shape, &strokes).is_none());
     }
 
     #[test]

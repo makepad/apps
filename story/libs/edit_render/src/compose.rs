@@ -861,7 +861,10 @@ impl Compositor {
                 },
                 DrawKind::Transition { effect, a, b, mix, local_time, params, effect_asset: None, .. } if is_kit_effect(effect) => {
                     // A render-kit transition: the effect on `a` with `b`
-                    // as its second layer, the mix driving it.
+                    // as its second layer, the mix driving it. Effects whose
+                    // `progress` scans `input` in over `second` (`laser_wipe`)
+                    // take `b` as `input` and `a` as `second` so mix 0→1 wipes
+                    // cleanly from `a` to `b` instead of flashing `a` at the end.
                     let (ta, tb) = (slot(&slots, *a).unwrap_or_else(|| black.clone()), slot(&slots, *b).unwrap_or_else(|| black.clone()));
                     if *mix <= 0.0 {
                         Some(ta)
@@ -871,8 +874,9 @@ impl Compositor {
                         match kit_transition(effect, *mix, params) {
                             Ok(transition) => {
                                 let fps = 1.0 / dt.max(1e-6);
-                                let layers = HashMap::from([(KIT_SECOND_LAYER.to_string(), tb)]);
-                                let applied = self.kit.apply(cx, &[transition.at(*local_time)], &ta, op.size, &FxContext::new(*local_time, fps, &layers));
+                                let (input, second) = if kit_transition_scans_input_in(effect) { (&tb, ta) } else { (&ta, tb) };
+                                let layers = HashMap::from([(KIT_SECOND_LAYER.to_string(), second)]);
+                                let applied = self.kit.apply(cx, &[transition.at(*local_time)], input, op.size, &FxContext::new(*local_time, fps, &layers));
                                 if let (Some(first), Some(last)) = (applied.first, applied.last) {
                                     spans.push((first, last));
                                 }
@@ -1462,6 +1466,13 @@ pub fn kit_effect(name: &str, dials: &[f64; 4], named: &[(String, f64)]) -> Resu
     let mut values = dial_values(info, dials, None);
     values.extend(named.iter().map(|(param, value)| (param.as_str(), Anim::Const(Value::Num(*value)))));
     build_kit(name, values)
+}
+
+/// Whether a `kit/<name>` transition's `progress` scans its `input` in over
+/// its `second` layer (rather than blending `second` over `input`).
+pub fn kit_transition_scans_input_in(name: &str) -> bool {
+    makepad_stage_render_kit::catalog::by_name(name)
+        .is_some_and(|info| info.kind == makepad_stage_render_kit::EffectKind::LaserWipe)
 }
 
 /// The render-kit transition a `Transition` node names (`kit/<name>`):

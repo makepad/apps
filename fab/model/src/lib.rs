@@ -20,6 +20,7 @@
 //! A body's build history ([`steps`]) comes from its compiled solid inputs.
 
 pub mod align;
+pub mod clay_regen;
 pub mod colour_sets;
 pub mod eval;
 pub mod field_volume;
@@ -856,6 +857,41 @@ impl FabModel {
     }
 
     /// One script reference with its shared parameter overrides.
+    /// The B-rep face a clay stroke into `file` lands on, as the record its log keeps: of the
+    /// exact bodies of the scripts that read the file, the face nearest the stroke's first
+    /// point. A stroke on (or on clay raised from) the face the log's clay already follows
+    /// keeps that face, at its frame now. `None` off every exact body: the part's own frame.
+    ///
+    /// Cost: the scripts' compiles and bodies are the built part's own (kept by the compile
+    /// cache and the B-rep worker), then one pass over a body's triangles.
+    fn stroke_anchor(&self, modelling: Modelling, state: &State, file: &str, p0: [f64; 3], normal_hint: Option<[f32; 3]>, radius: f64) -> Option<fab_paint_field::strokes::StrokeAnchorRecord> {
+        let primary = state.strokes.get(file).and_then(|log| log.primary_anchor()).map(|(_, record)| record.clone());
+        let mut best: Option<(f64, fab_paint_field::strokes::StrokeAnchorRecord)> = None;
+        for sref in &state.project.scripts {
+            if !state.scripts.get(&sref.file).is_some_and(|source| program::strokes_files(source).iter().any(|f| f == file)) {
+                continue;
+            }
+            let Ok(script) = self.compile_ref(modelling, state, sref, &[]) else { continue };
+            let graph = &script.program.graph;
+            for solid in &script.program.solids {
+                if !matches!(graph.node(solid.node).op, makepad_csg_graph::Op::Brep { .. }) {
+                    continue;
+                }
+                let steps = makepad_csg_graph::eval::brep_steps(graph, solid.node);
+                let Ok(body) = makepad_csg_brep_model::engine::evaluated_body(steps, makepad_csg_graph::eval::PRINT_CHORD, modelling, None) else { continue };
+                if let Some(record) = primary.as_ref().and_then(|primary| clay_regen::reuse_anchor(&body, primary, p0, radius + 3.0)) {
+                    return Some(record);
+                }
+                if let Some((d, record)) = clay_regen::capture_anchor_near(&body, p0, normal_hint, radius.max(5.0)) {
+                    if best.as_ref().is_none_or(|(nearest, _)| d < *nearest) {
+                        best = Some((d, record));
+                    }
+                }
+            }
+        }
+        best.map(|(_, record)| record)
+    }
+
     fn compile_ref(&self, modelling: Modelling, state: &State, sref: &ScriptRef, skip: &[String]) -> Result<Arc<Script>, Failure> {
         let fail = |file: &str, message: String| Failure { lost: None, file: file.to_string(), line: 1, col: 1, id: String::new(), op: String::new(), message };
         let Some(source) = state.scripts.get(&sref.file) else { return Err(fail(&sref.file, format!("'{}' is not open in the project", sref.file))) };
@@ -1434,8 +1470,13 @@ impl FabModel {
                     if !strength.is_finite() || plane.is_some_and(|(p, n)| !p.into_iter().chain(n).all(f32::is_finite)) {
                         return Err(invalid("a stroke needs a finite strength and gesture plane".into()));
                     }
+                    // A sculpt or spray stroke on an exact body is anchored to the face it lands
+                    // on, so the clay follows that face through later edits of the body.
+                    let paints = op.is_paint() || (rgb.is_some() && !matches!(op, fab_paint_field::StrokeOp::Spraypaint { .. }) && !op.takes_color());
+                    let anchor = if paints { None } else { self.stroke_anchor(modelling, &state, file, points[0], plane.map(|(_, n)| n), *radius) };
                     let files = Arc::make_mut(&mut state.strokes);
                     let log = Arc::make_mut(files.entry(file.clone()).or_default());
+                    let anchor_id = anchor.map_or(0, |record| log.register_anchor(record));
                     let slot = rgb.map(|rgb| log.slot_for(fab_paint_field::StrokeSwatch { rgb, filament: None }));
                     let (op, clay) = match (slot, *op) {
                         (Some(slot), fab_paint_field::StrokeOp::Spraypaint { .. }) => (fab_paint_field::StrokeOp::Spraypaint { slot }, None),
@@ -1443,7 +1484,7 @@ impl FabModel {
                         (Some(slot), _) => (fab_paint_field::StrokeOp::Paint { slot }, None),
                         (None, op) => (op, None),
                     };
-                    log.begin_colored(op, *radius, *strength, *plane, 0, clay);
+                    log.begin_colored(op, *radius, *strength, *plane, anchor_id, clay);
                     log.extend(points);
                 }
                 Change::MeasureRemove { index: measure_index } => {

@@ -39,6 +39,8 @@ pub mod fit;
 pub mod inspect;
 pub mod interference;
 pub mod spatial;
+pub mod summary;
+pub mod verify;
 pub mod layer_overhangs;
 pub mod mass;
 pub mod mech;
@@ -109,7 +111,7 @@ pub fn manifest() -> ServiceManifest {
     let board_required: Vec<_> = board.fields.iter().filter(|field| field.required).map(|field| field.name).collect();
     const SCRIPT_PROP: &str = r#""script":{"type":"string","description":"The object script's file (name.cad.splash); default: the project's only script."}"#;
     let apply_props = format!(
-        r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"edits":{{"type":"string","description":"Splash statements, each one edit of the script: set(site, value) (a site as fab.params keys it, instance/ optional: a param, part.field, a literal vector whole or one element part.field.i), field(part, name, value), unset(part, name), replace(part, code) (or a top-level let of a plain value: replace(width, param(30mm, min: 20mm, max: 40mm)) makes it a slider), operand(part, cutter), remove(part), rename(part, new_name), rollback(part, to: step) to end the part at that step and keep its name, after(part) followed by let part = code(part, ..) (the code becomes part, right after part's statement, so the part keeps its name, placement and settings; what part was is renamed by its kind, part_union, and the code and later part.face names read that: a fillet or chamfer on a body), otherwise after(name) puts added statements in order after that name's let or fn until the next before or after, unobject(part); any other statement (let lid = m.box({{...}}), object(lid)) is added to the script. All or nothing."}},"dry_run":{{"type":"boolean","description":"Build the edits and report what they would do without committing them."}}"#
+        r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"edits":{{"type":"string","description":"Splash statements, each one edit of the script: set(site, value) (a site as fab.params keys it, instance/ optional: a param, part.field, a literal vector whole or one element part.field.i), field(part, name, value), unset(part, name), replace(part, code) (or a top-level let of a plain value: replace(width, param(30mm, min: 20mm, max: 40mm)) makes it a slider), operand(part, cutter), remove(part), rename(part, new_name), rollback(part, to: step) to end the part at that step and keep its name, after(part) followed by let part = code(part, ..) (the code becomes part, right after part's statement, so the part keeps its name, placement and settings; what part was is renamed by its kind, part_union, and the code and later part.face names read that: a fillet or chamfer on a body), otherwise after(name) puts added statements in order after that name's let or fn until the next before or after, unobject(part); any other statement (let lid = m.box({{...}}), object(lid)) is added to the script. All or nothing."}},"dry_run":{{"type":"boolean","description":"Build the edits and report what they would do without committing them."}},"verify":{{"type":"boolean","description":"Also answer `verify`: what this edit did to the build's blockers at fab.verify's default thresholds: pass, the issues it resolved, the ones it introduced, and what is left (remaining_errors, remaining_warnings, remaining_top)."}}"#
     );
     let program_props = format!(r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"source":{{"type":"string","description":"The whole object script, Splash (use mod.model.*, use mod.fab.*, let m = mod.model first; object(part) for each object it puts on the plate). A new file is placed on the plate."}}"#);
     let fill_props = format!(r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"region":{{"type":"string","description":"Splash: a feature's name (holes), the object's name, or a region solid (m.box({{size: [20mm 20mm 20mm] at: [0 30mm 0]}})). Leave it out with seed for a smooth-region flood."}},"seed":{{"type":"array","items":{{"type":"number"}},"description":"A smooth-region flood instead of a region: a point on the part's surface [x y z] in mm, model frame (fab.measure / fab.inspect give surfaces). The fill spreads over the surface from it while neighbouring normals stay within angle, so it stops at creases and edges; it is recomputed on the current shape after edits."}},"angle":{{"type":"number","description":"The flood's maximum angle between neighbouring normals, degrees (default 30)."}},"albedo":{{"type":"array","items":{{"type":"number"}},"description":"The design colour [r g b], 0..1 linear."}},"color":{{"type":"string","description":"The project print colour it prints as (color(\"Blue\")); default: a colour of its own named after the albedo."}},"dry_run":{{"type":"boolean"}}"#);
@@ -121,8 +123,20 @@ pub fn manifest() -> ServiceManifest {
         .with_tool(ToolDef::new("import", "Import a mesh file as editable parts on this plate, or on a new plate.", schema(r#""path":{"type":"string"},"new_plate":{"type":"boolean","default":false}"#, &["path"]), Risk::Act))
         .with_tool(ToolDef::new(
             "inspect",
-            "The current head (pass it as `expected`), the project (its text: scripts placed and how each object prints), each script (its Splash source, its solids' ids, the objects it emits and its instances), `volumes`: each print settings volume (name, shape, target, grow, box, values), the plate: each placement's print flag, size, bed position, volume, print colour, tool (filament number), nozzle and placement issues, and the palette: each print colour by name with the parts, paint and fill or stroke statements that use it.",
-            schema(r#""program":{"type":"boolean","description":"Include the scripts' sources (default true)."},"read_volumes":{"type":"boolean","description":"Also `volumes_read`: what the current slice actually prints inside each print settings volume: its layers, area, walls and infill, grams and seconds, what it added against the slice before it, what's inside it by feature, and `changed_nothing` when it did nothing. With no slice of this plate made, it waits for one."}"#, &[]),
+            "For the plate as built, call fab.summary first: it is bounded, this is not. The current head (pass it as `expected`), the project (its text: scripts placed and how each object prints), each script (its Splash source, its solids' ids, the objects it emits and its instances), `volumes`: each print settings volume (name, shape, target, grow, box, values), the plate: each placement's print flag, size, bed position, volume, print colour, tool (filament number), nozzle and placement issues, and the palette: each print colour by name with the parts, paint and fill or stroke statements that use it.",
+            schema(r#""program":{"type":"boolean","description":"Include the scripts' sources (default true)."},"read_volumes":{"type":"boolean","description":"Also `volumes_read`: what the current slice actually prints inside each print settings volume: its layers, area, walls and infill, grams and seconds, what it added against the slice before it, what's inside it by feature, and `changed_nothing` when it did nothing. With no slice of this plate made, it waits for one."},"compact":{"type":"boolean","description":"Answer only the head, name, undo state and fab.summary's briefing (about 3 KB) instead of the project and script texts."}"#, &[]),
+            Risk::Read,
+        ))
+        .with_tool(ToolDef::new(
+            "summary",
+            "Start here: the plate in one answer that never passes its byte budget. head, ok, the part count, the m.expect counts, then what blocks the build (errors first, each with code, part, where in model mm and a fix), each part's model box (min, max, size, Y up, mm), engine, volume, mesh soundness, thinnest wall, steepest overhang and bed contact, the constrained sketches, the gaps and overlaps between parts, and the feature tree by depth. What does not fit is left out whole, each section keeping its first items, and counted in `truncation`. Prefer it to fab.inspect unless you need the script text.",
+            schema(r#""budget_bytes":{"type":"integer","minimum":1024,"maximum":32768,"description":"The answer's hard size limit in bytes (default 4096)."},"format":{"type":"string","enum":["splash","json"],"description":"splash (default, fewest tokens: fields at their default are left out) or json (every field)."},"object":{"type":"string","description":"One part (instance/solid) or instance: the answer is of it and the parts near it."},"clearance_mm":{"type":"number","minimum":0,"description":"The widest gap between two parts to list (default 5)."},"include_tree":{"type":"boolean","description":"The feature tree (default true)."},"include_dfm":{"type":"boolean","description":"Walls, overhangs, bed contact and the printing blockers (default true)."},"include_sketches":{"type":"boolean","description":"The constrained sketches (default true)."}"#, &[]),
+            Risk::Read,
+        ))
+        .with_tool(ToolDef::new(
+            "verify",
+            "Check the build without slicing it: `check: @pass` with no errors, else `@fail`, the counts, and the issues, errors first, each with severity, code, part, detail, where (model mm) and a fix. Errors: a failing m.expect, a conflicting sketch, an open, non-manifold, inside-out or self-intersecting mesh, a wall under a line width, parts that overlap, a part off the bed. Warnings: a wall under min_wall_mm, an overhang past max_overhang_deg, a gap under min_clearance_mm, an under-constrained sketch. fab.apply {verify: true} answers the same as a difference, in the edit's own answer.",
+            schema(r#""min_wall_mm":{"type":"number","minimum":0,"description":"Walls thinner than this warn (default 0.8)."},"min_clearance_mm":{"type":"number","minimum":0,"description":"Separate parts nearer than this warn (default 0.25)."},"max_overhang_deg":{"type":"number","minimum":0,"maximum":90,"description":"Overhangs steeper than this many degrees from vertical warn (default 55)."},"require_watertight":{"type":"boolean","description":"An open or inside-out mesh is an error (default true)."},"require_well_constrained":{"type":"boolean","description":"An under-constrained sketch is an error (default false: a warning)."},"check_self_intersections":{"type":"boolean","description":"Search each mesh for faces that cut through each other (default true)."},"max_items":{"type":"integer","minimum":1,"description":"The issues listed (default 20); `more` counts the rest."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -1115,6 +1129,9 @@ pub struct Session {
     orient_was: Option<tubes::OrientWas>,
     /// The head `fab.strengthen` last left: undoing it takes back what the lists would say of it.
     strength_head: Option<Head>,
+    /// The last verify pass, with the head and the thresholds it is of: an edit that asks for
+    /// its verify takes its "before" from here.
+    last_verify: Option<(String, verify::VerifyThresholds, verify::VerifyReport)>,
     /// The joint checks of `last` (by content hash and instance).
     joint_checks: Option<([u8; 32], String, Arc<Vec<makepad_csg_mech::JointCheck>>)>,
     /// The current call's author. Outside a call, direct edits belong to the person.
@@ -1995,7 +2012,7 @@ impl Session {
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
         let mut model = FabModel::new("Untitled");
         model.set_modelling(modelling);
-        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model, eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, on_model_open: None, switched: 0, kept: Vec::new(), built_of: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
+        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model, eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, on_model_open: None, switched: 0, kept: Vec::new(), built_of: None, print_setup: None, support_memo: Default::default(), slices: None, last_verify: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
     }
 
     /// The accepted build's meshes stay in this session's evaluator; the bed's also tells the
@@ -3634,6 +3651,30 @@ impl Session {
         Reply { images: Vec::new(), ok: false, text: out::text(&obj(fields)), update: None, render: None }
     }
 
+    /// The verify pass of the build on the bed at `thresholds`: the kept one when it is of this
+    /// head and these thresholds, else one made now. The caller keeps it.
+    fn verified(&self, c: &Compiled, ev: &Evaluated, thresholds: &verify::VerifyThresholds) -> verify::VerifyReport {
+        let head = self.model.head().text();
+        match &self.last_verify {
+            Some((of, kept, report)) if *of == head && kept == thresholds => report.clone(),
+            _ => verify::run_verify(c, ev, thresholds),
+        }
+    }
+
+    /// fab.summary's text of the build on the bed, within `opts.budget_bytes`. Its verify pass (the
+    /// default thresholds) is kept for the next edit.
+    fn summary_text(&mut self, opts: &summary::SummaryOptions) -> Result<String, String> {
+        let (Some(c), Some(ev)) = (self.compiled.clone(), self.last.clone()) else { return Err("nothing is built yet".into()) };
+        if let Some(object) = opts.object.as_deref().filter(|o| !summary::names_part(&ev, o)) {
+            return Err(format!("no printed part or instance '{object}' (parts: {})", ev.plate.parts.iter().take(40).map(|p| p.object.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        let head = self.model.head().text();
+        let defaults = verify::VerifyThresholds::default();
+        let analysis = verify::analyse(&c, &ev, &defaults, opts.clearance_mm);
+        self.last_verify = Some((head.clone(), defaults, analysis.report.clone()));
+        Ok(summary::render_summary(&summary::summarize(&head, &c, &ev, opts, analysis), opts))
+    }
+
     fn commit_reply(&mut self, mut fields: Vec<(&str, S)>, built: Option<(Compiled, Evaluated)>) -> Reply {
         // the selector report: what written selections took since the build before
         let built = built.map(|(c, mut ev)| {
@@ -4267,6 +4308,22 @@ impl Session {
                 }
             }
             "lay_flat" => self.lay_flat_tool(args, cancelled),
+            "summary" => match summary::SummaryOptions::from_args(args).and_then(|opts| self.summary_text(&opts)) {
+                Ok(text) => Reply { images: Vec::new(), ok: true, text, update: None, render: None },
+                Err(e) => Reply::err(e),
+            },
+            "verify" => {
+                let thresholds = match verify::VerifyThresholds::from_args(args) {
+                    Ok(t) => t,
+                    Err(e) => return Reply::err(e),
+                };
+                let max_items = args.get("max_items").and_then(Value::as_u64).map_or(20, |n| n.max(1) as usize);
+                let (Some(c), Some(ev)) = (self.compiled.clone(), self.last.clone()) else { return Reply::err("nothing is built yet") };
+                let report = self.verified(&c, &ev, &thresholds);
+                let reply = Reply::ok(verify::verify_value(&report, max_items));
+                self.last_verify = Some((self.model.head().text(), thresholds, report));
+                reply
+            }
             "inspect" => {
                 let mut fields = vec![
                     ("name", s(&self.model.name)),
@@ -4274,6 +4331,14 @@ impl Session {
                     ("can_undo", flag(self.model.can_undo())),
                     ("can_redo", flag(self.model.can_redo())),
                 ];
+                if args.get("compact").and_then(Value::as_bool) == Some(true) {
+                    let opts = summary::SummaryOptions { budget_bytes: summary::INSPECT_BUDGET, ..Default::default() };
+                    match self.summary_text(&opts) {
+                        Ok(text) => fields.push(("summary", S::Verbatim(text))),
+                        Err(e) => fields.push(("summary_error", s(e))),
+                    }
+                    return Reply::ok(obj(fields));
+                }
                 if let Some(ev) = &self.last {
                     fields.push(("built", checks::built_value(None, ev, true)));
                 }
@@ -4461,10 +4526,25 @@ impl Session {
                     }
                 };
                 let before = self.last.clone();
+                // the build's blockers before the edit: the kept pass of this head, else one made now
+                let verify_before = (tool == "apply" && args.get("verify").and_then(Value::as_bool) == Some(true)).then(|| {
+                    let defaults = verify::VerifyThresholds::default();
+                    match (self.compiled.clone(), self.last.clone()) {
+                        (Some(c), Some(ev)) => self.verified(&c, &ev, &defaults),
+                        _ => verify::VerifyReport::empty(),
+                    }
+                });
+                let verify_delta = |was: &verify::VerifyReport, c: &Compiled, ev: &Evaluated| {
+                    let now = verify::run_verify(c, ev, &verify::VerifyThresholds::default());
+                    (verify::delta_value(&verify::diff_verify(was, &now, 5)), now)
+                };
                 if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
                     return match self.model.preview(&mut self.eval, &edits, cancelled) {
                         Ok((state, c, ev)) => {
                             let mut fields = vec![("dry_run", flag(true)), ("committed", flag(false)), ("built", checks::built_value(before.as_deref(), &ev, false))];
+                            if let Some(was) = &verify_before {
+                                fields.push(("verify", verify_delta(was, &c, &ev).0));
+                            }
                             add_notes(&mut fields, &state.project);
                             if !placements.is_empty() { fields.push(("placements", arr(placements))); }
                             let changed = self.compiled.as_deref().map(|was| checks::expects_changed(was, &c)).unwrap_or_default();
@@ -4492,6 +4572,12 @@ impl Session {
                         if !placements.is_empty() { fields.push(("placements", arr(placements))); }
                         if let (Some(b), Some((_, e))) = (&before, &built) {
                             fields.push(("diff", plate_diff(b, e)));
+                        }
+                        // a replayed request built nothing: it answers as it did, without a verify
+                        if let (Some(was), Some((c, ev))) = (&verify_before, &built) {
+                            let (delta, now) = verify_delta(was, c, ev);
+                            fields.push(("verify", delta));
+                            self.last_verify = Some((applied.head.text(), verify::VerifyThresholds::default(), now));
                         }
                         self.commit_reply(fields, built)
                     }

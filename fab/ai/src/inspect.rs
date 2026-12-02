@@ -284,13 +284,17 @@ pub fn measure_tool(args: &Value, c: &Compiled, ev: &Evaluated, eval: &mut Evalu
                     if matches!(a, Ok(_)) { (d, *p, q) } else { (d, q, *p) }
                 }
                 (Err(ma), Err(mb)) => {
-                    let (d, pa, pb) = measure::clearance(ma, mb).ok_or("an object is empty")?;
-                    // Overlapping solids report no clearance.
-                    let overlap = makepad_csg_cad::intersection(ma, mb);
-                    if !overlap.triangles.is_empty() && makepad_csg_cad::signed_volume(&overlap) > 1e-6 {
-                        return Ok(obj(vec![("clearance", r(0.0)), ("overlap_mm3", n(makepad_csg_cad::signed_volume(&overlap))), ("note", s("the solids overlap"))]));
+                    let (ba, bb) = (Bvh::build(ma), Bvh::build(mb));
+                    let d = makepad_csg_mesh::mesh_min_distance(&ba, &bb, f64::INFINITY).ok_or("an object is empty")?;
+                    if d.intersecting || (ma.bounding_box().intersects(mb.bounding_box())
+                        && (bb.inside(ma.vertices[0]) || ba.inside(mb.vertices[0]))) {
+                        let overlap = makepad_csg_cad::intersection(ma, mb);
+                        let volume = makepad_csg_cad::signed_volume(&overlap);
+                        if volume > 1e-6 {
+                            return Ok(obj(vec![("clearance", r(0.0)), ("overlap_mm3", n(volume)), ("note", s("the solids overlap"))]));
+                        }
                     }
-                    (d, pa, pb)
+                    (d.distance, d.point_a, d.point_b)
                 }
             };
             let key = if what == "clearance" { "clearance" } else { "distance" };

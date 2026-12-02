@@ -3,6 +3,7 @@
 //! an island along with its face instead of baking it anew ([`evaluate_brep_clay`]).
 
 use makepad_csg_brep_model::engine::EvaluatedBody;
+use makepad_csg_graph::{SdfNode, SdfShape};
 use makepad_csg_graph::edges::{DurableFaceRef, Face, FaceName, FaceResolve, FeatureRef, RigidFaceFrame, Role};
 use makepad_csg_mesh::mesh::TriMesh;
 use makepad_csg_sdf::clay::{AnchorFace, AnchorFeature, AnchorRole, AnchorStatus, ClayAnchor, ClayIsland, ReanchorReason, RigidPose, BAND_HALF_CELLS};
@@ -166,10 +167,12 @@ pub struct PendingTier3 {
     pub plan: Tier3ReplayPlan,
 }
 
-/// The clay of the evaluator's B-rep parts, by part.
+/// The evaluator's clay and its mesh distance fields, by part.
 #[derive(Default)]
 pub struct ClayRegenCache {
     pub parts: HashMap<String, PartClayCache>,
+    /// One part-local island per non-B-rep part, keyed by its unsculpted base and stroke log.
+    local_islands: HashMap<String, ([u8; 32], u64, Arc<ClayIsland>)>,
     /// Each part's body as a distance field, by the mesh it was made from.
     fields: HashMap<String, (Arc<TriMesh>, Arc<MeshField>)>,
     /// Clay baked elsewhere at the pitch the next build switches its log to
@@ -186,6 +189,30 @@ impl ClayRegenCache {
         let field = Arc::new(crate::mech::mesh_field(mesh));
         self.fields.insert(part_object.to_string(), (mesh.clone(), field.clone()));
         field
+    }
+
+    /// Apply a non-B-rep part's clay in its model frame. Keep the last baked or GPU-seeded
+    /// island across placement and print edits. Analytic bases keep their legacy stroke tubes.
+    pub(super) fn local_clay(&mut self, part: &str, base: SdfShape, strokes: &Arc<Strokes>, analytic: bool) -> SdfShape {
+        let base_key = base.key();
+        let strokes_key = log_key(strokes);
+        if let Some((_, _, island)) = self.local_islands.get(part).filter(|(b, s, _)| *b == base_key && *s == strokes_key) {
+            return base.with_clay(island.clone());
+        }
+        self.local_islands.remove(part);
+        let shape = if let Some(island) = self.take_pitch_seed(part, strokes).filter(|island| island.anchor == ClayAnchor::PartLocal) {
+            base.with_clay(island)
+        } else if !strokes.has_shape() {
+            spray_field(base, strokes, strokes.clay_pitch())
+        } else if analytic {
+            base.sculpted(strokes.clone())
+        } else {
+            base.clay_sculpted(strokes.clone(), strokes.clay_pitch())
+        };
+        if let SdfNode::Clay { island, .. } = shape.sculpt_root() {
+            self.local_islands.insert(part.to_string(), (base_key, strokes_key, island.clone()));
+        }
+        shape
     }
 
     /// The key of the field that holds `part_object`'s transferred island, on the replay it
@@ -235,6 +262,7 @@ impl ClayRegenCache {
     /// Drop the parts `keep` does not name (parts no longer on the plate).
     pub fn retain(&mut self, keep: &dyn Fn(&str) -> bool) {
         self.parts.retain(|part, _| keep(part));
+        self.local_islands.retain(|part, _| keep(part));
         self.fields.retain(|part, _| keep(part));
     }
 }
@@ -475,9 +503,7 @@ mod tests {
             ("a part-local island on a meshed solid", "let block = m.box({size: [41mm 31mm 21mm]})\nobject(block)", false),
         ] {
             // Three gestures of six dabs on the +x face, the first one red; then (the B-rep)
-            // the box widens, so its island stands 5 mm from where it was baked. No face of
-            // either body lies on a plane of the 0.4 mm lattice: there the bulk replay and
-            // the f64 bake part ways by more than rounding (a face's exact zero is a tie).
+            // the box widens, so its island stands 5 mm from where it was baked.
             let build = || {
                 let (mut model, mut eval, before) = setup(body);
                 let (_, _, on_face) = right_face(&before);
@@ -533,10 +559,15 @@ mod tests {
             assert_eq!(slot_at(&switched, moved), slot_at(&exact_ev, moved), "{case}: the clay's colour");
             assert_ne!(slot_at(&switched, moved), 0, "{case}");
             assert_eq!((switched.fields[0].as_ref().unwrap().shape.min, switched.fields[0].as_ref().unwrap().shape.max), (exact_ev.fields[0].as_ref().unwrap().shape.min, exact_ev.fields[0].as_ref().unwrap().shape.max), "{case}: the field's box");
-            if brep {
-                // The evaluator keeps it as the part's clay: the same build again bakes nothing.
-                let (_, again) = model.evaluate(&mut eval, None).unwrap();
-                assert!(Arc::ptr_eq(island(&again), &seed), "{case}: the next build baked the log");
+            let again = apply(&mut model, &mut eval, &[Change::ArrangeGap(Some(3.0))]);
+            assert!(Arc::ptr_eq(island(&again), &seed), "{case}: changing the plate gap rebaked the log");
+            if !brep {
+                let finer = apply(&mut model, &mut eval, &[pitch(0.2)]);
+                assert_eq!(island(&finer).pitch, 0.2);
+                assert!(!Arc::ptr_eq(island(&finer), &seed), "a pitch edit kept the old island");
+                let edited = apply(&mut model, &mut eval, &[stroke(StrokeOp::ClayAdd, None, 0.75, on_face, None)]);
+                assert_ne!(island(&edited).bricks.signature(), island(&finer).bricks.signature(), "a stroke edit kept the old clay");
+                assert!(!Arc::ptr_eq(island(&edited), island(&finer)));
             }
         }
     }

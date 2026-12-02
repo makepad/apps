@@ -56,6 +56,8 @@ pub struct SceneGpu {
     /// a newer one ends the older unanswered), and how many were started.
     clay_pitch: std::collections::HashMap<String, clay::ClayPitchReplaying>,
     clay_pitch_seq: u64,
+    /// The app and its visible raster panes can receive the same signal.
+    clay_pump_event: Option<u64>,
     pub(super) force_layer: force::ForceLayer,
     pub(super) board_layer: board::BoardLayer,
     /// Bound light-pipe measurements and their lazy simulation-row texture, shared by panes.
@@ -88,7 +90,7 @@ impl Default for SceneGpu {
             renderer: Renderer::default(), host: None, hovered_pane: None, hover_tints: true, navigation_pane: Some(PaneId::PLATE_ZERO), camera_moving: false,
             synced_frame: None, fields_frame: None, batch_geometries: Vec::new(), uploaded_generation: 0,
             model_id: String::new(), model_revision: 0, sdf, casters, sdf_revision: 0, sdf_busy: false,
-            sdf_look: false, sdf_drawn: Vec::new(), see: Default::default(), force_layer: Default::default(), clay_layer: Default::default(), clay_gpu: None, clay_pitch: Default::default(), clay_pitch_seq: 0,
+            sdf_look: false, sdf_drawn: Vec::new(), see: Default::default(), force_layer: Default::default(), clay_layer: Default::default(), clay_gpu: None, clay_pitch: Default::default(), clay_pitch_seq: 0, clay_pump_event: None,
             board_layer, part_glow: Default::default(), glass_layer: Default::default(), product_scene: None, plate_index: None,
             star_map_asked: false, star_map_task: None, studios: Default::default(),
             studio_lit: false, lighting_revision: 0, mixed_poses: false,
@@ -343,11 +345,19 @@ impl SceneGpu {
         sdf_sync
     }
 
+    pub(super) fn cancel_clay_pitch(&mut self, cx: &mut Cx, object: &str) {
+        let name = format!("{object} @pitch");
+        if let Some(runner) = &mut self.clay_gpu {
+            runner.cancel_object(cx, &name);
+        }
+        self.clay_pitch.remove(&name);
+    }
+
     /// Replay a part's log at another pitch on the GPU (a pitch switch). Returns whether the
     /// item started; its answer is posted as a [`clay::ClayPitchAction`] by
     /// [`Self::pump_clay_gpu`]. The item runs under a name of its own, so the part's hover
     /// bricks neither end it nor are ended by it.
-    pub(super) fn enqueue_clay_pitch(&mut self, cx: &mut Cx, job: clay::ClayPitchReplay) -> bool {
+    pub(super) fn enqueue_clay_pitch(&mut self, cx: &mut Cx, bed: u64, job: clay::ClayPitchReplay) -> bool {
         use fab_sdf_engine::clay_gpu::{ClayGpuRunner, ClayReplayRequest};
         let makepad_csg_sdf::SdfNode::Clay { island, of } = job.shape.sculpt_root() else { return false };
         let name = format!("{} @pitch", job.object);
@@ -362,11 +372,12 @@ impl SceneGpu {
         };
         match self.clay_gpu.get_or_insert_with(ClayGpuRunner::new).enqueue_replay(cx, of, request) {
             Ok(()) => {
-                let replaying = clay::ClayPitchReplaying { seq: self.clay_pitch_seq, object: job.object, pitch_mm: job.pitch_mm, field_key: job.field_key, strokes_key: job.strokes_key, anchor: island.anchor.clone(), anchor_status: island.anchor_status.clone() };
+                let replaying = clay::ClayPitchReplaying { bed, seq: self.clay_pitch_seq, object: job.object, pitch_mm: job.pitch_mm, field_key: job.field_key, strokes_key: job.strokes_key, anchor: island.anchor.clone(), anchor_status: island.anchor_status.clone() };
                 self.clay_pitch.insert(name, replaying);
                 true
             }
             Err(e) => {
+                self.clay_pitch.remove(&name);
                 log!("fab clay: {} is baked at {} mm by the model: {e}", job.object, job.pitch_mm);
                 false
             }
@@ -380,6 +391,7 @@ impl SceneGpu {
     /// does nothing while no request is out. None of it redraws anything.
     pub(super) fn pump_clay_gpu(&mut self, cx: &mut Cx) {
         let Some(runner) = self.clay_gpu.as_mut().filter(|r| r.has_work()) else { return };
+        if self.clay_pump_event.replace(cx.event_id()) == Some(cx.event_id()) { return; }
         for done in runner.pump(cx) {
             match done.result {
                 Ok(batch) => self.clay_layer.install_warm_bricks(done.object, done.base_key, done.epoch, done.pitch, batch.coords, batch.sdf_entries),
@@ -396,7 +408,7 @@ impl SceneGpu {
                     self.clay_pitch.insert(done.object, asked);
                     continue;
                 }
-                let cpu = clay::ClayPitchAction::Cpu { object: asked.object.clone(), pitch_mm: asked.pitch_mm };
+                let cpu = clay::ClayPitchAction::Cpu { bed: asked.bed, object: asked.object.clone(), pitch_mm: asked.pitch_mm };
                 match done.result {
                     Ok(result) => {
                         let (dabs, fallback) = (done.dabs, cpu.clone());
@@ -404,7 +416,7 @@ impl SceneGpu {
                             let started = std::time::Instant::now();
                             let island = Arc::new(result.into_island(asked.pitch_mm, asked.anchor, asked.anchor_status));
                             log!("fab clay: {} replayed at {} mm on the GPU ({dabs} dabs, {} bricks; {:.1} ms to install)", asked.object, asked.pitch_mm, island.bricks.len(), started.elapsed().as_secs_f64() * 1e3);
-                            Cx::post_action(clay::ClayPitchAction::Ready(clay::ClayPitchReady { object: asked.object, pitch_mm: asked.pitch_mm, field_key: asked.field_key, strokes_key: asked.strokes_key, island }));
+                            Cx::post_action(clay::ClayPitchAction::Ready { bed: asked.bed, ready: clay::ClayPitchReady { object: asked.object, pitch_mm: asked.pitch_mm, field_key: asked.field_key, strokes_key: asked.strokes_key, island } });
                         };
                         match cx.task_pool().submit_named(Class::Interactive, "fab clay pitch island", build) {
                             Ok(h) => h.detach(),

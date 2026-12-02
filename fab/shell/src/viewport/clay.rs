@@ -1472,13 +1472,14 @@ impl std::fmt::Debug for ClayPitchReady {
 /// How a pitch switch sent to the GPU ended ([`enqueue_pitch_replay`]), posted to the app.
 #[derive(Clone, Debug)]
 pub enum ClayPitchAction {
-    Ready(ClayPitchReady),
+    Ready { bed: u64, ready: ClayPitchReady },
     /// The GPU did not replay it (refused, failed or lost): the model bakes the log itself.
-    Cpu { object: String, pitch_mm: f32 },
+    Cpu { bed: u64, object: String, pitch_mm: f32 },
 }
 
 /// A pitch switch replaying on the GPU: what its answer is made into.
 pub(super) struct ClayPitchReplaying {
+    pub(super) bed: u64,
     pub(super) seq: u64,
     pub(super) object: String,
     pub(super) pitch_mm: f32,
@@ -1502,8 +1503,20 @@ pub fn pitch_replay_supported(state: &AppState, cx: &Cx, object: &str) -> bool {
 /// [`ClayPitchAction`]. Returns whether it started (else the model bakes the log). On the UI
 /// thread this uploads the plan's lists and the dabs; a base's first request also lowers it
 /// and compiles its kernels. Nothing waits.
-pub fn enqueue_pitch_replay(state: &AppState, cx: &mut Cx, job: ClayPitchReplay) -> bool {
-    state.scene_gpu.try_borrow_mut().is_ok_and(|mut scene| scene.enqueue_clay_pitch(cx, job))
+pub fn enqueue_pitch_replay(state: &AppState, cx: &mut Cx, bed: u64, job: ClayPitchReplay) -> bool {
+    state.scene_gpu.try_borrow_mut().is_ok_and(|mut scene| scene.enqueue_clay_pitch(cx, bed, job))
+}
+
+/// End the previous pitch switch when its target changes.
+pub fn cancel_pitch_replay(state: &AppState, cx: &mut Cx, object: &str) {
+    state.scene_gpu.borrow_mut().cancel_clay_pitch(cx, object);
+}
+
+/// Collect clay completions even while all raster panes are hidden.
+pub fn pump_gpu(state: &AppState, cx: &mut Cx) {
+    if let Ok(mut scene) = state.scene_gpu.try_borrow_mut() {
+        scene.pump_clay_gpu(cx);
+    }
 }
 
 impl ClayLayer {

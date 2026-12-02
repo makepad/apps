@@ -53,11 +53,11 @@ pub enum Job {
     /// A part's clay is switched to another pitch, and the views' GPU may replay its log: plan
     /// that replay off this strand ([`HostState::plan_clay_pitch`]). The plan, or word that
     /// the model bakes the log itself, comes back as a [`HostAction`].
-    ClayPitchPlan { object: String, pitch_mm: f32 },
+    ClayPitchPlan { bed: u64, object: String, pitch_mm: f32 },
     /// The pitch switch of [`Job::ClayPitchPlan`], with the part's log replayed at the new
     /// pitch on the GPU: one undo step, like `PartAction::SetClayPitch`, whose build takes
     /// that island in place of baking the log ([`commit_clay_pitch`]).
-    ClayPitchReady { id: u64, ready: fab::viewport::clay::ClayPitchReady },
+    ClayPitchReady { id: u64, bed: u64, ready: fab::viewport::clay::ClayPitchReady },
     /// The bends of the plate (by content) were measured after its build: a bond that could not
     /// be is an error on its report.
     BendsMeasured([u8; 32]),
@@ -134,7 +134,7 @@ pub enum Job {
     /// meets goes face down, on `name`'s piece in place or, with none, the ticked ones on the bed.
     LayTest { id: u64, name: Option<String>, from: [f64; 3], dir: [f64; 3] },
     /// Merge colours/strokes against the worker's current source, including queued edits.
-    PaintEdit { id: u64, action: fab::api::PartAction, frame: Option<[[f64; 4]; 3]> },
+    PaintEdit { id: u64, bed: u64, action: fab::api::PartAction, frame: Option<[[f64; 4]; 3]> },
     /// Undo (or redo) one step of the document's history at its head now.
     History { id: u64, undo: bool },
     /// A field a part asked the host for, solved (a graded part's stress,
@@ -466,10 +466,10 @@ pub enum HostAction {
     ClayTier3Ready(ClayTier3),
     /// A pitch switch's replay is planned ([`Job::ClayPitchPlan`]): the views' GPU runs it
     /// (`fab::viewport::clay::enqueue_pitch_replay`).
-    ClayPitchPlanned(Mutex<Option<Box<fab::viewport::clay::ClayPitchReplay>>>),
+    ClayPitchPlanned { bed: u64, replay: Mutex<Option<Box<fab::viewport::clay::ClayPitchReplay>>> },
     /// That pitch switch has no GPU replay (a short log, clay that waits for its anchor, a
     /// part that moved on): the model bakes the log itself (`PartAction::SetClayPitch`).
-    ClayPitchCpu { object: String, pitch_mm: f32 },
+    ClayPitchCpu { bed: u64, object: String, pitch_mm: f32 },
 }
 
 /// A part's clay as its partial replay left it, for the field (`tier2_shape_key`) it refines.
@@ -725,10 +725,19 @@ fn scene_inputs(ev: &Evaluated) -> Vec<SceneInput<'_>> {
     for (i, (part, mesh)) in ev.plate.parts.iter().zip(&ev.render).enumerate() {
         inputs.push(text(format!("{:?}", (&part.name, &part.object, part.color, part.field_bounds, ev.part_color(i), ev.reports.get(i).is_some_and(|r| r.blocking())))));
         mesh_inputs(&mut inputs, mesh);
-        for degrees in [ev.shown_overhang(i), ev.shown_thickness(i)] {
-            match degrees {
-                Some(degrees) => inputs.extend([Bytes(Cow::Borrowed(&[1])), count(degrees.len()), Bytes(degrees)]),
-                None => inputs.push(Bytes(Cow::Borrowed(&[0]))),
+        let report = &ev.printability;
+        if ev.is_viewed(i) {
+            // The display mesh above and these limits determine both overlays.
+            inputs.extend([Bytes(Cow::Borrowed(&[2])), Bytes(Cow::Owned(report.overhang_limit.to_bits().to_le_bytes().to_vec()))]);
+            let cfg = report.thickness_config;
+            let limits = [cfg.critical_mm, cfg.warn_mm, cfg.search_max_mm, cfg.opposing_cos];
+            inputs.extend([Bytes(Cow::Borrowed(&[2])), Bytes(Cow::Owned(limits.into_iter().flat_map(|x| x.to_bits().to_le_bytes()).collect()))]);
+        } else {
+            for degrees in [report.overhang.get(i), report.thickness.get(i)] {
+                match degrees {
+                    Some(d) => inputs.extend([Bytes(Cow::Borrowed(&[1])), count(d.len()), Bytes(Cow::Borrowed(d))]),
+                    None => inputs.push(Bytes(Cow::Borrowed(&[0]))),
+                }
             }
         }
     }
@@ -1393,21 +1402,21 @@ pub(crate) fn clay_pitch_replay(object: String, pitch_mm: f32, field_key: [u8; 3
 /// on the pool, off this strand and the UI thread, and posted as
 /// `HostAction::ClayPitchPlanned`; `HostAction::ClayPitchCpu` is posted instead when there is
 /// nothing for the GPU in it.
-fn plan_clay_pitch(session: &fab_ai::Session, pool: &TaskPool, object: String, pitch_mm: f32) {
+fn plan_clay_pitch(session: &fab_ai::Session, pool: &TaskPool, bed: u64, object: String, pitch_mm: f32) {
     let Some((field_key, shape, strokes)) = clay_pitch_source(session, &object, pitch_mm) else {
-        Cx::post_action(HostAction::ClayPitchCpu { object, pitch_mm });
+        Cx::post_action(HostAction::ClayPitchCpu { bed, object, pitch_mm });
         return;
     };
     let named = object.clone();
     let plan = move || match clay_pitch_replay(object.clone(), pitch_mm, field_key, &shape, &strokes) {
-        Some(replay) => Cx::post_action(HostAction::ClayPitchPlanned(Mutex::new(Some(Box::new(replay))))),
-        None => Cx::post_action(HostAction::ClayPitchCpu { object, pitch_mm }),
+        Some(replay) => Cx::post_action(HostAction::ClayPitchPlanned { bed, replay: Mutex::new(Some(Box::new(replay))) }),
+        None => Cx::post_action(HostAction::ClayPitchCpu { bed, object, pitch_mm }),
     };
     match pool.submit_named(Class::Interactive, "fab clay pitch plan", plan) {
         Ok(h) => h.detach(),
         Err(e) => {
             log!("fab: a clay pitch plan could not start: {e:?}");
-            Cx::post_action(HostAction::ClayPitchCpu { object: named, pitch_mm });
+            Cx::post_action(HostAction::ClayPitchCpu { bed, object: named, pitch_mm });
         }
     }
 }
@@ -2884,8 +2893,10 @@ impl HostState {
                 }
                 return;
             }
-            Job::ClayPitchPlan { object, pitch_mm } => {
-                plan_clay_pitch(session, pool, object, pitch_mm);
+            Job::ClayPitchPlan { bed, object, pitch_mm } => {
+                if bed == session.switched {
+                    plan_clay_pitch(session, pool, bed, object, pitch_mm);
+                }
                 return;
             }
             Job::ClayTier3Ready { part_object, tier2_shape_key, refined } => {
@@ -3348,7 +3359,10 @@ impl HostState {
                 };
                 (id, reply)
             }
-            Job::PaintEdit { id, action, frame } => {
+            Job::PaintEdit { id, bed, action: fab::api::PartAction::SetClayPitch { .. }, .. } if bed != session.switched => {
+                (id, failed("The plate changed before the clay pitch edit".into()))
+            }
+            Job::PaintEdit { id, action, frame, .. } => {
                 let edits = match (&session.compiled, &session.last) {
                     (Some(c), Some(ev)) => crate::paint_edit::edits(c, ev, &action, frame.as_ref()),
                     _ => Err("No plate is ready to paint".into()),
@@ -3359,7 +3373,11 @@ impl HostState {
                 };
                 (id, reply)
             }
-            Job::ClayPitchReady { id, ready } => (id, commit_clay_pitch(session, ready)),
+            Job::ClayPitchReady { id, bed, ready } => (id, if bed == session.switched {
+                commit_clay_pitch(session, ready)
+            } else {
+                failed("The plate changed before the clay pitch edit".into())
+            }),
             Job::ImportMesh { id, made, render } => {
                 let made = *made;
                 let stages = fab_ai::out::arr(made.stages.iter().map(|(stage, s)| fab_ai::out::obj(vec![("stage", fab_ai::out::s(stage)), ("seconds", fab_ai::out::n(*s))])));
@@ -3868,9 +3886,9 @@ impl ModelHost {
         id
     }
 
-    pub fn paint_edit(&mut self, action: fab::api::PartAction, frame: Option<[[f64; 4]; 3]>) -> u64 {
+    pub fn paint_edit(&mut self, bed: u64, action: fab::api::PartAction, frame: Option<[[f64; 4]; 3]>) -> u64 {
         let id = self.reserve_call_id();
-        self.queue(Job::PaintEdit { id, action, frame });
+        self.queue(Job::PaintEdit { id, bed, action, frame });
         id
     }
 
@@ -4168,15 +4186,15 @@ impl ModelHost {
     /// Switch `object`'s clay to `pitch_mm` with its log replayed on the views' GPU: the replay
     /// is planned off the UI thread and comes back as `HostAction::ClayPitchPlanned`, or
     /// `HostAction::ClayPitchCpu` when the model is to bake the log itself.
-    pub fn clay_pitch_plan(&mut self, object: String, pitch_mm: f32) {
-        self.queue(Job::ClayPitchPlan { object, pitch_mm });
+    pub fn clay_pitch_plan(&mut self, bed: u64, object: String, pitch_mm: f32) {
+        self.queue(Job::ClayPitchPlan { bed, object, pitch_mm });
     }
 
     /// The pitch switch whose replay the GPU finished (`fab::viewport::clay::ClayPitchAction::Ready`),
     /// as one undo step; the answer comes back as `HostAction::Done`.
-    pub fn clay_pitch_ready(&mut self, ready: fab::viewport::clay::ClayPitchReady) -> u64 {
+    pub fn clay_pitch_ready(&mut self, bed: u64, ready: fab::viewport::clay::ClayPitchReady) -> u64 {
         let id = self.reserve_call_id();
-        self.queue(Job::ClayPitchReady { id, ready });
+        self.queue(Job::ClayPitchReady { id, bed, ready });
         id
     }
 
@@ -4803,6 +4821,27 @@ mod scene_tests {
         let mut inputs = Vec::new();
         mesh_inputs(&mut inputs, &mesh);
         assert_eq!(hash_inputs(inputs), one.finish());
+    }
+
+    #[test]
+    fn scene_overlay_key_tracks_the_display_mesh_limits_or_the_plate_degrees() {
+        let source = format!("{}let body = m.brep.box({{size: [10mm 10mm 10mm]}})\nobject(body)\n", fab_model::program::EMPTY);
+        let model = fab_model::FabModel::with_script("box", "box.cad.splash", &source);
+        let mut eval = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
+        let (_, mut plate) = model.evaluate(&mut eval, None).unwrap();
+        assert!(!plate.is_viewed(0));
+        eval.set_view_chord(0.013);
+        let mut view = eval.shown_at_view(&plate).unwrap().expect("a new display tessellation");
+        assert!(view.is_viewed(0));
+
+        let (plate_key, view_key) = (scene_content(&plate), scene_content(&view));
+        for ev in [&mut plate, &mut view] {
+            Arc::make_mut(&mut ev.printability).thickness[0][0] = 5;
+        }
+        assert_ne!(scene_content(&plate), plate_key, "the print mesh uses its measured degrees");
+        assert_eq!(scene_content(&view), view_key, "re-tessellated meshes have their own colours");
+        Arc::make_mut(&mut view.printability).thickness_config = fab_printability::ThicknessConfig::for_line_width(0.6);
+        assert_ne!(scene_content(&view), view_key, "a line width edit invalidates retained overlay scenes");
     }
 
     /// A plate switched back to shows its kept build with the scene it had, not one built again;

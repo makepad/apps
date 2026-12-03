@@ -6,7 +6,7 @@ Why: Fab exports exact assemblies for CAD systems that read AP214 or AP203 editi
 Guard: makepad-csg-brep-step/lib::schema_variants_write_their_headers; makepad-csg-brep-model/lib::step_export_round_trip_ap242_ap214_ap203
 Upstreamable: yes: the header picks the application protocol; the default output is unchanged byte for byte.
 Files: src/write.rs base=106093f277c63360406220d8771c49229d9234f9da229f54906f7216ce513e6f result=5393a42e1d405f3b24a7e43a21cd1353ece0c110a41f6c826debacccde5d35fd
-Files: src/write/product.rs base=d422c4ae1507ff8263583d3aa5d809c29239650c91757eadf309ef04d14f64ca result=413b78551143c1069e5d0b0a7caaf2d6839819c2a7889b24d75998b39fed6474
+Files: src/write/product.rs base=d422c4ae1507ff8263583d3aa5d809c29239650c91757eadf309ef04d14f64ca result=0c81b33f4db8b0671e87dbc106558701c1c62ee61710f99d9776e3ec3d15c000
 ---
 diff --git a/src/write.rs b/src/write.rs
 index 15afe543..07034e72 100644
@@ -22,7 +22,7 @@ index 15afe543..07034e72 100644
  /// and three exponent digits (24 in all).
  const REAL_MAX: usize = 32;
 diff --git a/src/write/product.rs b/src/write/product.rs
-index 6fd29ca5..0943cd0a 100644
+index 6fd29ca5..dfb438d1 100644
 --- a/src/write/product.rs
 +++ b/src/write/product.rs
 @@ -75,9 +75,61 @@ pub struct Exported {
@@ -69,7 +69,7 @@ index 6fd29ca5..0943cd0a 100644
 +        match self {
 +            Self::Ap242 => ("ap242_managed_model_based_3d_engineering", 2014),
 +            Self::Ap214 => ("automotive_design", 2000),
-+            Self::Ap203Ed2 => ("configuration_controlled_3d_design_of_mechanical_parts_and_assemblies", 2011),
++            Self::Ap203Ed2 => ("ap203_configuration_controlled_3d_design_of_mechanical_parts_and_assemblies", 2011),
 +        }
 +    }
 +
@@ -179,7 +179,7 @@ index 6fd29ca5..0943cd0a 100644
 +                StepSchema::Ap203Ed2,
 +                "FILE_SCHEMA(('AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF { 1 0 10303 403 1 1 4 }'));",
 +                "APPLICATION_CONTEXT('configuration controlled 3d designs of mechanical parts and assemblies')",
-+                "'configuration_controlled_3d_design_of_mechanical_parts_and_assemblies',2011,",
++                "'ap203_configuration_controlled_3d_design_of_mechanical_parts_and_assemblies',2011,",
 +            ),
 +        ];
 +        for (schema, file_schema, context, protocol) in expected {

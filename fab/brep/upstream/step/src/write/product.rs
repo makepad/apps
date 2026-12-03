@@ -115,7 +115,7 @@ impl StepSchema {
         match self {
             Self::Ap242 => ("ap242_managed_model_based_3d_engineering", 2014),
             Self::Ap214 => ("automotive_design", 2000),
-            Self::Ap203Ed2 => ("configuration_controlled_3d_design_of_mechanical_parts_and_assemblies", 2011),
+            Self::Ap203Ed2 => ("ap203_configuration_controlled_3d_design_of_mechanical_parts_and_assemblies", 2011),
         }
     }
 
@@ -712,7 +712,7 @@ mod tests {
                 StepSchema::Ap203Ed2,
                 "FILE_SCHEMA(('AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF { 1 0 10303 403 1 1 4 }'));",
                 "APPLICATION_CONTEXT('configuration controlled 3d designs of mechanical parts and assemblies')",
-                "'configuration_controlled_3d_design_of_mechanical_parts_and_assemblies',2011,",
+                "'ap203_configuration_controlled_3d_design_of_mechanical_parts_and_assemblies',2011,",
             ),
         ];
         for (schema, file_schema, context, protocol) in expected {

@@ -27,6 +27,7 @@ pub mod handles;
 pub mod isolate;
 pub mod mech_grab;
 pub mod measure;
+pub mod merge;
 pub mod overlay;
 pub mod paint;
 pub mod picks;
@@ -34,6 +35,7 @@ pub mod sculpt;
 pub mod section;
 pub mod session;
 pub mod sketch;
+pub mod sketch_regions;
 pub mod snap;
 pub mod test_cube;
 pub mod transform;
@@ -315,6 +317,10 @@ impl ToolController for ToolSet {
             self.down = None;
             return response;
         }
+        if let Some(response) = merge::handle(cx, input, state, self.pane) {
+            self.down = None;
+            return response;
+        }
         if let Some(response) = sketch::handle(cx, input, state, self.pane) {
             self.down = None;
             return response;
@@ -365,6 +371,8 @@ impl ToolController for ToolSet {
                 let mut resp = InputResponse::default();
                 if state.ui.lay_flat && buttons == 0 {
                     resp.cursor = Some(if state.view.hover.is_some_and(|hit| state.plate.part_of(hit.element).is_some()) { MouseCursor::Crosshair } else { MouseCursor::Default });
+                } else if state.tool == Tool::Select && buttons == 0 && cx.mouse_cursor() != MouseCursor::Default {
+                    resp.cursor = Some(MouseCursor::Default);
                 }
                 // 1. a section handle drag
                 let drag = session::with(|s| s.section_drag);
@@ -415,6 +423,11 @@ impl ToolController for ToolSet {
                         }
                     }
                     _ => {
+                        if state.tool == Tool::Select && buttons == 0 && !state.ui.lay_flat && resp.cursor.is_none()
+                            && cx.mouse_cursor() != MouseCursor::Default
+                        {
+                            resp.cursor = Some(MouseCursor::Default);
+                        }
                         let had = session::with(|s| {
                             let had = s.snap_cursor.is_some() || s.measure.preview.is_some();
                             s.snap_cursor = None;
@@ -647,7 +660,15 @@ pub fn script_mod(vm: &mut ScriptVm) {
 pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
     match action {
         ShellAction::SelectOnly(_) | ShellAction::SelectToggle(_) | ShellAction::SelectAdd(_)
-        | ShellAction::SelectSet(_) | ShellAction::ClearSelection => {
+        | ShellAction::ClearSelection => {
+            session::with(|s| {
+                s.measure_drag = None;
+                s.snap_cursor = None;
+            });
+            sketch::clear_selection(cx);
+            true
+        }
+        ShellAction::SelectSet(_) => {
             session::with(|s| {
                 s.measure_drag = None;
                 s.snap_cursor = None;
@@ -691,11 +712,20 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
         ShellAction::SetTool(tool) => {
             if *tool != Tool::Select {
                 state.ui.lay_flat = false;
+            } else {
+                cx.set_cursor(MouseCursor::Default);
             }
             session::with(|s| {
                 s.measure.clear();
                 s.measure_drag = None;
                 s.section_drag = None;
+                if *tool == Tool::Select {
+                    s.sketch.hover = None;
+                    s.sketch.snapped = None;
+                    s.sketch.hover_close = false;
+                    s.sketch.anchor = None;
+                    s.sketch.points.clear();
+                }
                 if *tool != Tool::MeasureFit { s.fit.clear(); }
                 if let Tool::Measure(k) = tool {
                     s.measure.kind = *k;

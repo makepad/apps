@@ -166,7 +166,6 @@ fn a_kernel_part_levels_its_detail_and_its_handle_drags_it_live(app: TestApp) {
     // The default Select tool shows the selected part's handle: no Edit shape, tool switch or hover.
     parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("lattice")).wait_visible().click();
-    app.locator(Selector::id("t_select")).wait_checked(true);
     wait_until(&app, "handles in Select: a visible Size handle without hovering", || handles(&app).iter().any(|(name, _)| name == "Size handle"));
     let (_, h) = handles(&app).into_iter().find(|(name, _)| name == "Size handle").expect("the visible Size handle");
     let before = param(&app, "lattice/lattice_size");
@@ -183,12 +182,10 @@ fn a_kernel_part_levels_its_detail_and_its_handle_drags_it_live(app: TestApp) {
     let fails = lines(&app, from, "cannot draw its field");
     assert!(fails.is_empty(), "live drag: a field could not be drawn: {fails:?}");
 
-    // Sliced keeps the shape handles; Move replaces them with its own grips.
+    // Sliced keeps the shape handles; Move (G) replaces them with its own grips.
     render_mode::pick(&app, "Sliced");
-    app.locator(Selector::id("t_select")).wait_checked(true);
     wait_until(&app, "handles in Sliced: visible shape handles in Select", || !handles(&app).is_empty());
-    app.locator(Selector::id("t_move")).wait_visible().click();
-    app.locator(Selector::id("t_move")).wait_checked(true);
+    app.press_key(KeyCode::KeyG);
     wait_until(&app, "handles in Move: no shape handles", || handles(&app).is_empty());
 }
 

@@ -829,6 +829,8 @@ pub struct Placed {
     pub name: Option<String>,
     /// Where the object's model origin sits on the bed (mm).
     pub at: Option<[f64; 2]>,
+    /// Model origin Z (mm) when `drop` is false (may be negative in Design view).
+    pub z: f64,
     /// Degrees about the printer's X, Y, Z.
     pub rotate: [f64; 3],
     /// Factors along the printer's X, Y, Z of the unturned object, before its turn.
@@ -856,6 +858,8 @@ pub struct Instance {
     pub script_instance: String,
     /// Original (0), or a linked clone.
     pub link: u32,
+    /// Declared parameter overrides set on this script instance (`ScriptRef::params`).
+    pub params: Vec<(String, f64)>,
     pub script: Arc<Script>,
     /// One per body of every emitted object on the plate, in emission order.
     pub placed: Vec<Placed>,

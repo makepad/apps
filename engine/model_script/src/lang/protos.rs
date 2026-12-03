@@ -409,6 +409,9 @@ pub const PROTOS: &[Proto] = &[
         o("center", "Through", Kind::Point, false, "[x y z]"),
         o("keep", "Keep original", Kind::Bool, false, "join both (default true)"),
     ], example: "m.brep.mirror(m.brep.box({size: [10mm 10mm 10mm] at: [8mm 0 0]}), {plane: @yz})" },
+    Proto { name: "BrepPlace", call: "place", args: &["source"], group: Group::Brep, help: "Places an exact body with at, rotate and scale.", fields: &[
+        SOURCE,
+    ], example: "m.brep.place(body, {at: [10mm 0 0]})" },
     // ---- joints
     Proto { name: "Hinge", call: "hinge", args: &["a", "b"], group: Group::Joint, help: "A print-in-place hinge between two parts that overlap or touch at `at`: a gets the fork (two plates and a pin along `axis`), b the eye round the pin. Clearances, pin and plate sizes come from the printer; the cuts clear every angle, so it turns where the parts allow.", fields: &[
         o("a", "Fork part", Kind::Solid, true, "the part that gets the plates and the pin"),

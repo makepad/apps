@@ -624,7 +624,7 @@ pub fn model(c: &Compiled, ev: &Evaluated) -> Vec<PartParams> {
 pub fn model_with(c: &Compiled, ev: &Evaluated, old: &[PartParams], instance: &str, live: &Arc<Script>) -> Vec<PartParams> {
     let Some(ii) = c.instances.iter().position(|x| x.name == instance) else { return old.to_vec() };
     let base: usize = c.instances[..ii].iter().map(|x| x.script.program.solids.len()).sum();
-    let inst = Instance { name: instance.to_string(), script_instance: c.instances[ii].script_instance.clone(), link: c.instances[ii].link, script: live.clone(), placed: c.instances[ii].placed.clone() };
+    let inst = Instance { name: instance.to_string(), script_instance: c.instances[ii].script_instance.clone(), link: c.instances[ii].link, params: c.instances[ii].params.clone(), script: live.clone(), placed: c.instances[ii].placed.clone() };
     let all = instance_params(&inst, ev, base, Some(old));
     let p = &live.program;
     old.iter()

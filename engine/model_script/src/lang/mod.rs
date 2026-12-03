@@ -1351,7 +1351,7 @@ fn face_before_place(name: &mut FaceName, placed: &csg_graph::Key, input: &csg_g
             faces.dedup();
         }
         Role::Inner(Some(face)) => face_before_place(face, placed, input),
-        Role::Named(_) | Role::Side(_) | Role::Inner(None) => {}
+        Role::Named(_) | Role::Side(_) | Role::Inner(None) | Role::Operand(_) => {}
     }
 }
 
@@ -1747,6 +1747,10 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 let source = brep_child(self, "source", f.need("source")?)?;
                 let op = BrepOp::Mirror { plane: mirror_plane(f.choice("plane", "yz")?), center: f.opt_p3("center")?.unwrap_or([0.0; 3]), keep: f.flag("keep", true)? };
                 Op::Brep { op, inputs: vec![source] }
+            }
+            "BrepPlace" => {
+                let source = brep_child(self, "source", f.need("source")?)?;
+                return self.placed(&f, source);
             }
             "Box" => {
                 let size = f.p3("size")?;
@@ -3265,6 +3269,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                     "bottom" => e.bottom = b(x)?,
                     "convex" => e.convex = b(x)?,
                     "concave" => e.concave = b(x)?,
+                    "seam" => e.seam = b(x)?,
                     "y" => {
                         let a = f.nums("edges.y", x, 2)?;
                         e.y = Some((a[0] * unit, a[1] * unit));

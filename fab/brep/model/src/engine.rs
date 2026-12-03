@@ -1203,7 +1203,7 @@ impl Worker {
                 let mut moved = (**input).clone();
                 for (before, after) in input.iter().zip(&mut moved) {
                     for name in before {
-                        if name.origin == input_key {
+                        if name.origin == input_key && !matches!(name.role, Role::Operand(_)) {
                             after.insert(FaceName { origin: *key, role: name.role.clone() });
                         }
                     }
@@ -1218,7 +1218,13 @@ impl Worker {
                     lists.push((*in_names[n]).clone());
                 }
                 let picked: Vec<names::Picked>;
-                let mut rec = names::Step { key: *key, offset: 0.0, shell: 0.0, blend: None };
+                let mut rec = names::Step {
+                    key: *key,
+                    offset: 0.0,
+                    shell: 0.0,
+                    blend: None,
+                    boolean: matches!(op, BrepOp::Boolean { .. }) && step.inputs.len() >= 2,
+                };
                 match op {
                     // The image keeps the original's names: both sides answer them.
                     BrepOp::Mirror { plane, center, .. } => {
@@ -1620,7 +1626,7 @@ fn mirror_normal(plane: MirrorPlane) -> [f64; 3] {
 /// The step's selection names faces: its first input's names are built before it.
 fn names_by(op: &BrepOp) -> bool {
     match op {
-        BrepOp::Fillet { edges, .. } | BrepOp::Chamfer { edges, .. } => !edges.named.is_empty(),
+        BrepOp::Fillet { edges, .. } | BrepOp::Chamfer { edges, .. } => !edges.named.is_empty() || edges.any.iter().any(|f| f.seam),
         BrepOp::Shell { open: Open::Faces(_), .. } => true,
         BrepOp::Pull { .. } | BrepOp::Hole { on: Some(_), .. } => true,
         _ => false,
@@ -1808,8 +1814,16 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
     }
     let ys = edges.iter().flat_map(|e| e.points.iter().map(|p| p[1]));
     let (lo, hi) = ys.fold((f64::MAX, f64::MIN), |(l, h), y| (l.min(y), h.max(y)));
+    let mut seam_ids: Option<HashSet<makepad_csg_brep::EdgeId>> = None;
     for f in &sel.any {
-        let hits: Vec<&EdgeInfo> = edges.iter().filter(|e| matches_filter(e, f, lo, hi)).collect();
+        if f.seam && seam_ids.is_none() {
+            let names = names.ok_or_else(|| BrepError::Input("seam edges need the body's operand names".into()))?;
+            seam_ids = Some(names::seam_edges(b, names)?.into_iter().collect());
+        }
+        let hits: Vec<&EdgeInfo> = edges
+            .iter()
+            .filter(|e| (!f.seam || seam_ids.as_ref().is_some_and(|s| s.contains(&e.id))) && matches_filter(e, f, lo, hi))
+            .collect();
         let picked: Vec<&EdgeInfo> = match f.near {
             Some(q) => {
                 let d = |e: &EdgeInfo| e.points.iter().map(|p| (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>()).fold(f64::MAX, f64::min);

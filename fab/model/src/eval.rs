@@ -373,6 +373,21 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// Intersection seam curves of a merged B-rep solid (in the solid's model frame, mm).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvaluatedSeam {
+    /// Placed object id (`instance/solid`).
+    pub object: String,
+    /// Exact 3D intersection seam polylines (model frame, mm).
+    pub curves: Vec<Vec<[f64; 3]>>,
+    /// Handle anchor point on the intersection seam (model frame, mm).
+    pub anchor: [f64; 3],
+    /// Unit outward bisector normal at `anchor` (model frame).
+    pub normal: [f64; 3],
+    /// Conservative upper bound on bevel/chamfer size (mm) from the solid's span.
+    pub max: f64,
+}
+
 /// What the exact engine knows of a body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExactBody {
@@ -597,6 +612,8 @@ pub struct Evaluated {
     /// A draft's statements whose selector names nothing on its body any more: each built as
     /// its input ([`crate::FabModel::preview`]). Empty for a commit, which such a statement fails.
     pub lost: Vec<Lost>,
+    /// Exact intersection seam curves of merged B-rep solids (`// Fab merge:`), in model frame.
+    pub seams: Vec<EvaluatedSeam>,
 }
 
 /// A statement of a draft that lost its selector: built as if it were not there, and marked
@@ -1624,6 +1641,7 @@ pub const BAD_BOND: &str = "bad_bond";
 #[derive(Clone, Debug)]
 struct Placement {
     at: Option<[f64; 2]>,
+    z: f64,
     /// Degrees about the printer's X, Y and Z (applied X, then Y, then Z) about the part's
     /// model origin.
     rotate: [f64; 3],
@@ -2789,8 +2807,8 @@ impl Evaluator {
                     }
                 }));
                 part_fields.push(field);
-                handles.push(PartHandles { part: Some(id.clone()), place: Some(group.clone()), at: placed.at, rotate: placed.rotate, scale: placed.scale, drop: placed.drop, hidden: placed.hidden });
-                placements.insert(group.clone(), Placement { at: placed.at, rotate: placed.rotate, scale: placed.scale, drop: placed.drop });
+                handles.push(PartHandles { part: Some(id.clone()), place: Some(group.clone()), at: placed.at, z: placed.z, rotate: placed.rotate, scale: placed.scale, drop: placed.drop, hidden: placed.hidden });
+                placements.insert(group.clone(), Placement { at: placed.at, z: placed.z, rotate: placed.rotate, scale: placed.scale, drop: placed.drop });
                 part_group.push(group);
                 part_src.push((ii, placed.solid));
             }
@@ -3296,6 +3314,26 @@ impl Evaluator {
             printability.issues.extend(fab_printability::texture_issues(&part.object, at, fab_printability::Footprint::of_bounds(b), &found, &self.materials));
             printability.sort();
         }
+        // Extract exact model-frame intersection seam curves for merged B-rep solids (`// Fab merge:`).
+        let mut seams = Vec::new();
+        for (object, &(ii, s)) in plate.parts.iter().map(|p| p.object.as_str()).zip(&part_src)
+            .chain(plate.excluded.iter().map(|p| p.part.object.as_str()).zip(&excluded_src))
+        {
+            if !c.instances[ii].script.source().contains("// Fab merge:") {
+                continue;
+            }
+            let body_node = built[ii]
+                .ids
+                .iter()
+                .position(|id| id == "merged_body")
+                .map(|idx| built[ii].nodes[idx])
+                .unwrap_or(built[ii].nodes[s]);
+            if let Some(Ok((edges, faces))) = self.graph.brep_entities(&built[ii].graph, body_node) {
+                if let Some(seam) = extract_evaluated_seam(object, &edges, &faces) {
+                    seams.push(seam);
+                }
+            }
+        }
         // past its last stop, this build is what the next one is told apart from
         self.last_parts = last_parts;
         self.last = Some(built);
@@ -3344,6 +3382,7 @@ impl Evaluator {
             taken: self.taken(c),
             drifted: Vec::new(),
             lost: Vec::new(),
+            seams,
         };
         // Its parts shown as the view shows them: a display mesh that fails says so and shows
         // as the model made it.
@@ -4000,8 +4039,12 @@ fn layout(
             (None, None) => [0.0; 2],
         };
         // 0.0 - rest, never -rest: a rest of +0.0 would move by -0.0, which keeps a vertex's -0.0
-        // where +0.0 makes every zero +0.0.
-        let dz = if placements.get(g).map_or(true, |p| p.drop) { 0.0 - rest.get(g).copied().unwrap_or(0.0) } else { 0.0 };
+        // where +0.0 makes every zero +0.0. With `drop: false`, `p.z` sets the model origin Z
+        // directly (allowing negative Z in Design view).
+        let dz = match placements.get(g) {
+            Some(p) if !p.drop => p.z,
+            _ => 0.0 - rest.get(g).copied().unwrap_or(0.0),
+        };
         let by = [xy[0], xy[1], dz];
         let gap = part.field_floor.as_ref().and_then(|f| f.known().flatten()).zip(part.field_bounds).map(|(low, b)| low - b.min[2]);
         in_part.push((frames[i], part.field_bounds, gap));
@@ -4949,7 +4992,132 @@ impl Evaluated {
             taken: Vec::new(),
             drifted: Vec::new(),
             lost: Vec::new(),
+            seams: Vec::new(),
         }
     }
+}
+
+/// Extract the exact intersection seam curves, handle anchor, and outward bisector normal
+/// (model frame, mm, Y-up) from a merged B-rep union body's entities.
+fn extract_evaluated_seam(
+    object: &str,
+    edges: &[makepad_csg_graph::BrepEntity],
+    faces: &[makepad_csg_graph::BrepEntity],
+) -> Option<EvaluatedSeam> {
+    use makepad_csg_graph::edges::Role;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Outermost boolean origin: appears on the most faces via `Role::Operand(_)`.
+    let mut origin_counts: BTreeMap<makepad_csg_graph::Key, usize> = BTreeMap::new();
+    for f in faces {
+        let mut seen = BTreeSet::new();
+        for n in &f.names {
+            if matches!(n.role, Role::Operand(_)) && seen.insert(n.origin) {
+                *origin_counts.entry(n.origin).or_default() += 1;
+            }
+        }
+    }
+    let (&seam_origin, _) = origin_counts.iter().max_by_key(|(_, &c)| c)?;
+
+    let mut face_ops: HashMap<u32, Vec<u32>> = HashMap::with_capacity(faces.len());
+    let mut face_normals: HashMap<u32, Option<[f64; 3]>> = HashMap::with_capacity(faces.len());
+    for f in faces {
+        let ops: Vec<u32> = f
+            .names
+            .iter()
+            .filter_map(|n| match n.role {
+                Role::Operand(j) if n.origin == seam_origin => Some(j),
+                _ => None,
+            })
+            .collect();
+        face_ops.insert(f.id, ops);
+        face_normals.insert(f.id, f.normal);
+    }
+
+    // Overall body AABB from all edge vertices (for outward fallback & bevel max).
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for e in edges {
+        for p in &e.points {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+    let body_center = [
+        (lo[0] + hi[0]) * 0.5,
+        (lo[1] + hi[1]) * 0.5,
+        (lo[2] + hi[2]) * 0.5,
+    ];
+    let min_span = (hi[0] - lo[0]).min(hi[1] - lo[1]).min(hi[2] - lo[2]).max(1.0);
+    let max_bevel = (min_span * 0.35).clamp(1.0, 40.0);
+
+    let mut seam_edges: Vec<&makepad_csg_graph::BrepEntity> = Vec::new();
+    for e in edges {
+        if e.smooth || e.points.len() < 2 || e.faces.len() != 2 {
+            continue;
+        }
+        let Some(a) = face_ops.get(&e.faces[0]) else { continue };
+        let Some(b) = face_ops.get(&e.faces[1]) else { continue };
+        if !a.is_empty() && !b.is_empty() && a.iter().all(|x| !b.contains(x)) {
+            seam_edges.push(e);
+        }
+    }
+    if seam_edges.is_empty() {
+        return None;
+    }
+
+    let curves: Vec<Vec<[f64; 3]>> = seam_edges.iter().map(|e| e.points.clone()).collect();
+    let max_len = seam_edges.iter().map(|e| e.size).fold(0.0f64, f64::max);
+
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let norm = |v: [f64; 3]| -> Option<[f64; 3]> {
+        let l = dot(v, v).sqrt();
+        (l > 1e-9).then(|| [v[0] / l, v[1] / l, v[2] / l])
+    };
+
+    // Pick a prominent, easily reachable anchor on the highest-Y (topmost in plate Z) substantial seam edge.
+    let best = seam_edges
+        .iter()
+        .filter(|e| e.size >= max_len * 0.2)
+        .max_by(|a, b| {
+            let ay = a.points[a.points.len() / 2][1];
+            let by = b.points[b.points.len() / 2][1];
+            ay.total_cmp(&by).then_with(|| a.size.total_cmp(&b.size))
+        })
+        .copied()
+        .unwrap_or(seam_edges[0]);
+
+    let mid_i = best.points.len() / 2;
+    let anchor = best.points[mid_i];
+    let p_prev = best.points[mid_i.saturating_sub(1)];
+    let p_next = best.points[(mid_i + 1).min(best.points.len() - 1)];
+    let tang = norm(sub(p_next, p_prev)).unwrap_or([1.0, 0.0, 0.0]);
+
+    let proj_perp = |v: [f64; 3]| -> [f64; 3] {
+        let d = dot(v, tang);
+        [v[0] - d * tang[0], v[1] - d * tang[1], v[2] - d * tang[2]]
+    };
+
+    let n0 = face_normals.get(&best.faces[0]).copied().flatten();
+    let n1 = face_normals.get(&best.faces[1]).copied().flatten();
+    let radial = norm(proj_perp(sub(anchor, body_center))).unwrap_or([0.0, 1.0, 0.0]);
+    let raw_n = match (n0, n1) {
+        (Some(a), Some(b)) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+        (Some(a), None) | (None, Some(a)) => [a[0] + radial[0], a[1] + radial[1], a[2] + radial[2]],
+        (None, None) => radial,
+    };
+    let normal = norm(proj_perp(raw_n))
+        .or_else(|| norm(proj_perp([0.0, 1.0, 0.0])))
+        .unwrap_or([0.0, 1.0, 0.0]);
+
+    Some(EvaluatedSeam {
+        object: object.to_string(),
+        curves,
+        anchor,
+        normal,
+        max: max_bevel,
+    })
 }
 

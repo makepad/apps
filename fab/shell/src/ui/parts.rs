@@ -13,7 +13,7 @@ use crate::ui::keymap::{self, ShortcutId as Key};
 use crate::model::state::{part_axes, pose_stretch_about, pose_turn_shift, Pose};
 use crate::print::colour_map::{ColorLinkRows, FabColorLink, PartPick};
 use crate::print::trays::DrawFabChip;
-use crate::tools::transform::{mm_to_world, shown_part};
+use crate::tools::transform::{mm_to_world, pivot_in, shown_part, sketch_shifted, sketch_solid};
 use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, MenuItem, MenuPlace};
 use std::collections::{HashMap, HashSet};
 use makepad_widgets_core::*;
@@ -293,6 +293,9 @@ pub(crate) fn material_menu(state: &AppState, objects: &[String]) -> MenuItem {
 }
 
 pub(crate) fn part_menu(state: &AppState, objects: &[String], has: bool) -> Vec<MenuItem> {
+    let in_mechanics = state.ui.in_mode(PlateMode::Mechanics);
+    let has_any = has || !crate::tools::sketch::selected(state).is_empty();
+    let can_edit = !state.slice_blocks_edits() && !in_mechanics;
     let mut items = vec![material_menu(state, objects), MenuItem::sep()];
     // Inserts only: printed into their part, the print pausing to place them, or riding in it.
     // A heat-set insert melts in after the print: it has no such choice.
@@ -302,6 +305,12 @@ pub(crate) fn part_menu(state: &AppState, objects: &[String], has: bool) -> Vec<
         items.push(MenuItem::new(live_id!(part_embed), "Print into its part (pause to place)").checked(on).enabled_if(has && !state.slice_blocks_edits()));
         items.push(MenuItem::sep());
     }
+    items.extend([
+        MenuItem::new(live_id!(part_cut), "Cut").key(&keymap::shortcut(Key::Cut)).enabled_if(has_any && can_edit),
+        MenuItem::new(live_id!(part_copy), "Copy").key(&keymap::shortcut(Key::Copy)).enabled_if(has_any && !in_mechanics),
+        MenuItem::new(live_id!(part_paste), "Paste").key(&keymap::shortcut(Key::Paste)).enabled_if(state.ui.has_clipboard && can_edit),
+        MenuItem::sep(),
+    ]);
     items.extend(duplicate_menu(has));
     items.extend([
         MenuItem::new(live_id!(part_delete), "Delete").key(&keymap::shortcut(Key::Delete)).enabled_if(has),
@@ -342,6 +351,13 @@ pub(crate) fn part_menu_action(cx: &mut Cx, state: &AppState, objects: &[String]
         if !inserts.is_empty() && !state.slice_blocks_edits() {
             let embed = !inserts.iter().all(|p| p.embed);
             cx.action(PartAction::SetEmbed { objects: inserts.iter().map(|p| p.object.clone()).collect(), embed });
+        }
+        return true;
+    }
+    if pick == live_id!(part_cut) || pick == live_id!(part_copy) || pick == live_id!(part_paste) {
+        if !state.ui.in_mode(PlateMode::Mechanics) {
+            let cmd = if pick == live_id!(part_cut) { "cut" } else if pick == live_id!(part_copy) { "copy" } else { "paste" };
+            cx.action(ShellAction::Command(cmd.into()));
         }
         return true;
     }
@@ -666,7 +682,7 @@ script_mod! {
                                 label +: {text: "Anchor"}
                                 value +: {num +: {visible: false} anchor := PropDropDown{width: Fill labels: ["Origin" "Centre" "Corner"] a11y: {label: "Position anchor"}}}
                             }
-                            // X and Y side by side, each its axis inside its field
+                            // X, Y (and Z in Design view) side by side, each its axis inside its field
                             xy := TransformRow{
                                 margin: Inset{top: theme.prop_row_gap}
                                 label +: {text: "Position" visible: false width: 0} gap +: {width: 0}
@@ -674,6 +690,7 @@ script_mod! {
                                     flow: Right spacing: 4
                                     num +: {a11y: {label: "X"} label: "Position X" min: -50.0 max: #(ORIGIN_FIELD_MAX) step: 0.5 snap: 5.0 precision: 1 suffix: " mm"}
                                     num_y := ValueInput{width: Fill height: Fill min_height: 0 a11y: {label: "Y"} label: "Y" min: -50.0 max: #(ORIGIN_FIELD_MAX) step: 0.5 snap: 5.0 precision: 1 suffix: " mm"}
+                                    num_z := ValueInput{width: Fill height: Fill min_height: 0 a11y: {label: "Z"} label: "Z" min: -50.0 max: -50.0 step: 0.5 snap: 5.0 precision: 1 suffix: " mm"}
                                 }
                             }
                             rs := View{width: Fill height: Fit flow: Down spacing: theme.prop_row_gap margin: Inset{top: theme.prop_row_gap}
@@ -883,7 +900,7 @@ pub struct FabPartsPanel {
     #[rust]
     revision: Option<u64>,
     #[rust]
-    display_revision: Option<((u64, u64), u64)>,
+    display_revision: Option<((u64, u64, bool), u64)>,
     #[rust]
     measurement_labels: Vec<(Option<String>, String, MeasureKind)>,
     #[rust]
@@ -1392,7 +1409,8 @@ impl Widget for FabPartsPanel {
             if open || self.reveal.get(&key).is_some_and(|(now, _)| *now > 0.0) { self.items.push((i, true)); }
         }
         let parts = &state.plate.parts;
-        let revision = ((state.plate.revision, state.field_loop_marks), state.print.revision);
+        let show_issues = !state.modeling();
+        let revision = ((state.plate.revision, state.field_loop_marks, show_issues), state.print.revision);
         if self.display_revision.is_none_or(|r| r.0 != revision.0) {
             self.rows = self.tree.iter().map(|row| {
                 if !row.is_part() {
@@ -1408,7 +1426,7 @@ impl Widget for FabPartsPanel {
                 RowDisplay {
                     size: row.detail_text(&state.plate),
                     selected: false,
-                    issue: row.parts.iter().any(|i| parts[*i].blocking || !parts[*i].issues.is_empty()),
+                    issue: show_issues && row.parts.iter().any(|i| parts[*i].blocking || !parts[*i].issues.is_empty()),
                     excluded: row.excluded(&state.plate),
                     eye: row.eye_state(&state.plate),
                     color: [r, g, b, 1.0],
@@ -1421,7 +1439,7 @@ impl Widget for FabPartsPanel {
                 }
             }).collect();
             self.view.view(cx, ids!(empty)).set_visible(cx, self.tree.is_empty());
-            let issues = parts.iter().filter(|p| p.blocking || !p.issues.is_empty()).count();
+            let issues = if show_issues { parts.iter().filter(|p| p.blocking || !p.issues.is_empty()).count() } else { 0 };
             let mut totals = format!("{} part{}", parts.len(), if parts.len() == 1 { "" } else { "s" });
             if issues > 0 { totals.push_str(&format!(" · {issues} with issues")); }
             if !state.plate.machine.is_empty() { totals.push_str(&format!(" · {}", state.plate.machine)); }
@@ -2231,14 +2249,14 @@ pub struct FabPartPanel {
     #[live]
     is_sidebar: bool,
     #[rust]
-    position_shown: Option<(usize, u64, PositionAnchor, Pose)>,
+    position_shown: Option<(usize, u64, PositionAnchor, Pose, bool)>,
     #[rust]
-    shown_xy: [f64; 2],
+    shown_xyz: [f64; 3],
     /// What `rest` shows besides its setters' values, as it last recorded: the part and its
-    /// plate (which of its sections and rows show, its painted colours) and the print colours
-    /// (the colour row and the trays read them as they draw).
+    /// plate (which of its sections and rows show, its painted colours), the print colours
+    /// (the colour row and the trays read them as they draw), and whether Design view is active.
     #[rust]
-    rest_shown: Option<(String, u64, crate::print::colours::Mapping)>,
+    rest_shown: Option<(String, u64, crate::print::colours::Mapping, bool)>,
     /// Each object's sections, open or folded, as it was last left (this run only: never
     /// written), and the object they are shown for now; an object not seen yet starts folded.
     #[rust]
@@ -2274,20 +2292,38 @@ pub enum PositionAnchor {
 }
 
 impl PositionAnchor {
-    fn xy(self, part: &PlatePart) -> [f64; 2] {
-        let [x, y, _] = match self {
+    pub fn xyz(self, part: &PlatePart) -> [f64; 3] {
+        match self {
             Self::Origin => part.origin,
             Self::Centre => part.center(),
             Self::Corner => part.min_mm,
-        };
-        [x, y]
+        }
     }
 
-    /// The origin move for an edit to one of the panel's two position fields.
+    fn xyz_in(self, state: &AppState, part: &PlatePart) -> [f64; 3] {
+        match self {
+            Self::Origin if sketch_solid(state, part).is_some() => pivot_in(state, part),
+            _ => self.xyz(part),
+        }
+    }
+
+    /// The origin move for an edit to one of the panel's position fields (0 X, 1 Y, 2 Z).
     pub fn place_field(self, part: &PlatePart, axis: usize, value: f64) -> PartAction {
+        self.place_field_in(part, axis, value, axis == 2 || !part.dropped)
+    }
+
+    /// The origin move for an edit to one of the panel's position fields in Design (`modeling`)
+    /// or Print (`!modeling`) view.
+    pub fn place_field_in(self, part: &PlatePart, axis: usize, value: f64, modeling: bool) -> PartAction {
         let mut at = [part.origin[0], part.origin[1]];
-        at[axis] = value + (at[axis] - self.xy(part)[axis]);
-        PartAction::Place { object: part.object.clone(), at, rotate: part.rotate }
+        let mut z = if modeling && (axis == 2 || !part.dropped) { Some(part.origin[2]) } else { None };
+        let cur = self.xyz(part);
+        if axis < 2 {
+            at[axis] = value + (at[axis] - cur[axis]);
+        } else if axis == 2 {
+            z = Some(value + (part.origin[2] - cur[2]));
+        }
+        PartAction::Place { object: part.object.clone(), at, z, rotate: part.rotate }
     }
 }
 
@@ -2394,8 +2430,10 @@ impl Widget for FabPartPanel {
             cx.action(PartAction::MakePrintable { object: object.clone() });
         }
         let o = p.origin;
+        let anchor_xyz = state.ui.part_anchor.xyz_in(state, p);
         let x = v.value_input(cx, ids!(body.transform.xy.value.num));
         let y = v.value_input(cx, ids!(body.transform.xy.value.num_y));
+        let z = v.value_input(cx, ids!(body.transform.xy.value.num_z));
         let scales = [
             v.value_input(cx, ids!(body.transform.rs.scale.value.num)),
             v.value_input(cx, ids!(body.transform.rs.scale.value.num_y)),
@@ -2405,9 +2443,11 @@ impl Widget for FabPartPanel {
         let about = mm_to_world([o[0], o[1], p.min_mm[2]]);
         let zero = vec3(0.0, 0.0, 0.0);
         let pose = if let Some(nx) = x.changed(actions) {
-            Some(pose_turn_shift(zero, 0.0, mm_to_world([nx - state.ui.part_anchor.xy(p)[0], 0.0, 0.0])))
+            Some(pose_turn_shift(zero, 0.0, mm_to_world([nx - anchor_xyz[0], 0.0, 0.0])))
         } else if let Some(ny) = y.changed(actions) {
-            Some(pose_turn_shift(zero, 0.0, mm_to_world([0.0, ny - state.ui.part_anchor.xy(p)[1], 0.0])))
+            Some(pose_turn_shift(zero, 0.0, mm_to_world([0.0, ny - anchor_xyz[1], 0.0])))
+        } else if let Some(nz) = z.changed(actions) {
+            Some(pose_turn_shift(zero, 0.0, mm_to_world([0.0, 0.0, nz - anchor_xyz[2]])))
         } else if let Some(r) = v.value_input(cx, ids!(body.transform.rs.rot.value.num)).changed(actions) {
             Some(pose_turn_shift(about, (r - p.rotate) as f32, zero))
         } else {
@@ -2422,19 +2462,35 @@ impl Widget for FabPartPanel {
             // The nudge appears in the viewport and these placement controls.
             crate::ui::redraw(cx, &[ids!(tab_viewport), ids!(tab_part)]);
         }
+        let modeling = state.modeling();
         let p = &state.plate.parts[index];
+        let commit_axis = |cx: &mut Cx, axis: usize, value: f64| {
+            let mut shift = [0.0; 3];
+            shift[axis] = value - anchor_xyz[axis];
+            if let Some(action) = sketch_shifted(state, p, shift) {
+                cx.action(action);
+            } else {
+                cx.action(state.ui.part_anchor.place_field_in(p, axis, value, modeling));
+            }
+        };
         if let Some(nx) = x.ended(actions) {
-            cx.action(state.ui.part_anchor.place_field(p, 0, nx));
+            commit_axis(cx, 0, nx);
         }
         if let Some(ny) = y.ended(actions) {
-            cx.action(state.ui.part_anchor.place_field(p, 1, ny));
+            commit_axis(cx, 1, ny);
+        }
+        if modeling {
+            if let Some(nz) = z.ended(actions) {
+                commit_axis(cx, 2, nz);
+            }
         }
         if let Some(choice) = v.drop_down(cx, ids!(body.transform.anchor)).changed(actions) {
             state.ui.part_anchor = match choice { 1 => PositionAnchor::Centre, 2 => PositionAnchor::Corner, _ => PositionAnchor::Origin };
             crate::ui::redraw(cx, &[ids!(tab_part)]);
         }
         if let Some(r) = v.value_input(cx, ids!(body.transform.rs.rot.value.num)).ended(actions) {
-            cx.action(PartAction::Place { object: object.clone(), at: [o[0], o[1]], rotate: r });
+            let pz = (modeling && !p.dropped).then_some(p.origin[2]);
+            cx.action(PartAction::Place { object: object.clone(), at: [o[0], o[1]], z: pz, rotate: r });
         }
         for (axis, field) in scales.iter().enumerate() {
             if let Some(value) = field.ended(actions) {
@@ -2491,24 +2547,28 @@ impl Widget for FabPartPanel {
                 for id in [ids!(body.transform.xy), ids!(body.transform.rs), ids!(body.transform.anchor_row)] {
                     v.widget(cx, id).set_visible(cx, can_edit);
                 }
-                let position = (index, state.plate.revision, state.ui.part_anchor, state.scene_state.nudge_of(p.element));
-                if self.position_shown.is_none_or(|(_, _, anchor, _)| anchor != state.ui.part_anchor) {
+                let modeling = state.modeling();
+                v.widget(cx, ids!(body.transform.xy.value.num_z)).set_visible(cx, modeling);
+                let position = (index, state.plate.revision, state.ui.part_anchor, state.scene_state.nudge_of(p.element), modeling);
+                if self.position_shown.is_none_or(|(_, _, anchor, _, was_m)| anchor != state.ui.part_anchor || was_m != modeling) {
                     v.drop_down(cx, ids!(body.transform.anchor)).set_selected_item(cx, state.ui.part_anchor as usize);
-                    // A footprint may extend beyond the origin field's range. Equal limits give
-                    // ValueInput an unbounded coordinate with the same scrub step and snap.
+                    // A footprint may extend beyond the origin field's range; Design models free
+                    // of the bed too. Equal limits give ValueInput an unbounded coordinate with
+                    // the same scrub step and snap.
                     for field in [ids!(body.transform.xy.value.num), ids!(body.transform.xy.value.num_y)] {
                         if let Some(mut f) = v.value_input(cx, field).borrow_mut() {
-                            f.max = if state.ui.part_anchor == PositionAnchor::Origin { ORIGIN_FIELD_MAX } else { f.min };
+                            f.max = if state.ui.part_anchor == PositionAnchor::Origin && !modeling { ORIGIN_FIELD_MAX } else { f.min };
                         }
                     }
                 }
                 if self.position_shown != Some(position) {
-                    self.shown_xy = state.ui.part_anchor.xy(&p);
+                    self.shown_xyz = state.ui.part_anchor.xyz_in(state, &p);
                     self.position_shown = Some(position);
                 }
                 // Each setter leaves a field being edited alone and takes the value on release.
-                v.value_input(cx, ids!(body.transform.xy.value.num)).set_value(cx, self.shown_xy[0]);
-                v.value_input(cx, ids!(body.transform.xy.value.num_y)).set_value(cx, self.shown_xy[1]);
+                v.value_input(cx, ids!(body.transform.xy.value.num)).set_value(cx, self.shown_xyz[0]);
+                v.value_input(cx, ids!(body.transform.xy.value.num_y)).set_value(cx, self.shown_xyz[1]);
+                v.value_input(cx, ids!(body.transform.xy.value.num_z)).set_value(cx, self.shown_xyz[2]);
                 v.value_input(cx, ids!(body.transform.rs.rot.value.num)).set_value(cx, p.rotate);
                 v.value_input(cx, ids!(body.transform.rs.scale.value.num)).set_value(cx, p.scale[0] * 100.0);
                 v.value_input(cx, ids!(body.transform.rs.scale.value.num_y)).set_value(cx, p.scale[1] * 100.0);
@@ -2517,15 +2577,15 @@ impl Widget for FabPartPanel {
                 if lock.active(cx) != state.ui.scale_locked {
                     lock.set_active(cx, state.ui.scale_locked, Animate::No);
                 }
-                let mut issues = p.issues.clone();
-                if p.blocking && issues.is_empty() {
+                let mut issues = if modeling { Vec::new() } else { p.issues.clone() };
+                if !modeling && p.blocking && issues.is_empty() {
                     issues.push("Off the printable volume or out of a nozzle's reach.".into());
                 }
                 v.widget(cx, ids!(body.issues)).set_visible(cx, !issues.is_empty());
                 v.label(cx, ids!(body.issues.list)).set_text(cx, &issues.join("\n"));
-                let same = self.rest_shown.as_ref().is_some_and(|(object, revision, colors)| *object == p.object && *revision == state.plate.revision && *colors == state.print.colors);
+                let same = self.rest_shown.as_ref().is_some_and(|(object, revision, colors, was_m)| *object == p.object && *revision == state.plate.revision && *colors == state.print.colors && *was_m == modeling);
                 if !same {
-                    self.rest_shown = Some((p.object.clone(), state.plate.revision, state.print.colors.clone()));
+                    self.rest_shown = Some((p.object.clone(), state.plate.revision, state.print.colors.clone(), modeling));
                     v.view(cx, ids!(body.rest)).redraw(cx);
                 }
             }

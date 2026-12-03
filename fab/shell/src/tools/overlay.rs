@@ -582,6 +582,50 @@ impl FabToolOverlay {
         self.draw_text_small.draw_abs(cx, p, text);
     }
 
+    /// One or more closed polygon loops (outer + optional holes, screen points) filled with
+    /// diagonal lines `gap` apart using even-odd scanline pairing so holes stay clear.
+    fn hatch_loops(&mut self, cx: &mut Cx2d, loops: &[Vec<DVec2>], gap: f64, color: Vec4f) {
+        let mut lo = f64::MAX;
+        let mut hi = f64::MIN;
+        let u = |p: DVec2| p.x + p.y;
+        let mut any = false;
+        for poly in loops {
+            if poly.len() < 3 { continue; }
+            any = true;
+            for p in poly {
+                let up = u(*p);
+                lo = lo.min(up);
+                hi = hi.max(up);
+            }
+        }
+        if !any || !lo.is_finite() || !hi.is_finite() {
+            return;
+        }
+        let mut k = (lo / gap).ceil() * gap;
+        while k < hi {
+            let mut hits: Vec<DVec2> = Vec::new();
+            for poly in loops {
+                let n = poly.len();
+                if n < 3 { continue; }
+                for i in 0..n {
+                    let (a, b) = (poly[i], poly[(i + 1) % n]);
+                    let (ua, ub) = (u(a), u(b));
+                    if (ua > k) != (ub > k) {
+                        let t = (k - ua) / (ub - ua);
+                        hits.push(a + (b - a) * t);
+                    }
+                }
+            }
+            hits.sort_by(|a, b| a.x.total_cmp(&b.x));
+            for pair in hits.chunks(2) {
+                if let [a, b] = pair {
+                    self.seg(cx, *a, *b, color, 1.0, false);
+                }
+            }
+            k += gap;
+        }
+    }
+
     /// A closed polygon (screen points) filled with diagonal lines `gap` apart: a shape's fill.
     /// O(edges x lines).
     fn hatch(&mut self, cx: &mut Cx2d, poly: &[DVec2], gap: f64, color: Vec4f) {
@@ -625,60 +669,249 @@ impl FabToolOverlay {
         }
     }
 
+    /// A crisp chevron arrowhead at `tip`, pointing along unit vector `dir`, with a dark halo.
+    fn arrow_head(&mut self, cx: &mut Cx2d, tip: DVec2, dir: DVec2, len: f64, spread: f64, width: f64, color: Vec4f) {
+        let l = dir.length();
+        if l < 1e-6 {
+            return;
+        }
+        let u = dir / l;
+        let n = dvec2(-u.y, u.x);
+        let left = tip - u * len + n * spread;
+        let right = tip - u * len - n * spread;
+        let halo = vec4(0.04, 0.05, 0.07, 0.85);
+        self.seg(cx, tip, left, halo, width + 2.2, false);
+        self.seg(cx, tip, right, halo, width + 2.2, false);
+        self.seg(cx, tip, left, color, width, false);
+        self.seg(cx, tip, right, color, width, false);
+    }
+
+    /// A double-headed arrow centered at `at` along `dir` (`<===>`), with dark halo for contrast.
+    fn double_arrow(&mut self, cx: &mut Cx2d, at: DVec2, dir: DVec2, half_len: f64, width: f64, color: Vec4f) {
+        let l = dir.length();
+        let u = if l > 1e-6 { dir / l } else { dvec2(1.0, 0.0) };
+        let a = at - u * half_len;
+        let b = at + u * half_len;
+        let halo = vec4(0.04, 0.05, 0.07, 0.85);
+        self.seg(cx, a, b, halo, width + 2.2, false);
+        self.seg(cx, a, b, color, width, false);
+        self.arrow_head(cx, a, dvec2(-u.x, -u.y), 6.5, 4.2, width, color);
+        self.arrow_head(cx, b, u, 6.5, 4.2, width, color);
+    }
+
+    /// Hover tooltip bubble beside an on-canvas handle, clamped to `rect`, with a domain-coded
+    /// accent strip along its left edge (warm amber for 2D shapes, cool blue/cyan for 3D model,
+    /// violet for chamfer).
+    fn tooltip_box(&mut self, cx: &mut Cx2d, rect: Rect, at: DVec2, title: &str, hint: &str, accent: Vec4f) {
+        let title_w = self.draw_text.prepare_single_line_run(cx, title)
+            .map(|r| r.width_in_lpxs as f64)
+            .unwrap_or(title.chars().count() as f64 * 6.8);
+        let hint_w = if hint.is_empty() {
+            0.0
+        } else {
+            self.draw_text_small.prepare_single_line_run(cx, hint)
+                .map(|r| r.width_in_lpxs as f64)
+                .unwrap_or(hint.chars().count() as f64 * 6.2)
+        };
+        let pad_left = 12.0;
+        let pad_right = 10.0;
+        let w = title_w.max(hint_w) + pad_left + pad_right;
+        let h = if hint.is_empty() { 24.0 } else { 38.0 };
+        let mut x = at.x + 16.0;
+        let mut y = at.y - h - 10.0;
+        if x + w > rect.pos.x + rect.size.x - 8.0 {
+            x = (at.x - w - 16.0).max(rect.pos.x + 8.0);
+        }
+        if y < rect.pos.y + 8.0 {
+            y = (at.y + 16.0).min((rect.pos.y + rect.size.y - h - 8.0).max(rect.pos.y + 8.0));
+        }
+        let box_rect = Rect { pos: dvec2(x, y), size: dvec2(w, h) };
+        let prev = self.draw_panel.color;
+        self.draw_panel.color = vec4(0.06, 0.07, 0.09, 0.94);
+        self.draw_panel.draw_abs(cx, box_rect);
+        // Domain-coded accent bar along the left edge of the tooltip.
+        self.seg(cx, dvec2(x + 4.0, y + 5.0), dvec2(x + 4.0, y + h - 5.0), accent, 2.5, false);
+        self.draw_panel.color = prev;
+        self.draw_text.color = vec4(0.96, 0.97, 0.99, 1.0);
+        self.draw_text.draw_abs(cx, dvec2(x + pad_left, y + 5.0), title);
+        if !hint.is_empty() {
+            self.small_text(cx, dvec2(x + pad_left, y + 20.0), hint, vec4(0.68, 0.73, 0.80, 1.0));
+        }
+    }
+
     // ---- splines (`sketch`) -------------------------------------------------
 
     /// Every spline of the plate (they are not parts: this draws them), the selected ones lit
     /// with their control points (the picked ones filled) and, while no point is picked, the
     /// transform widget; a change under way drawn as it will be; the spline being drawn with the
     /// way to the pointer, its first point ringed while a click there would close it.
+    ///
+    /// Color coding:
+    /// * Warm amber/gold = 2D shape / sketch editing (outlines, fills, vertices, shape grips).
+    /// * Cool sky-blue/cyan = 3D model editing (height arrow, taper double-arrow, fillet bevels).
+    /// * Violet = chamfer (when dragging a bevel handle outward past the rim).
     /// O(points x curve steps).
     fn draw_sketch(&mut self, cx: &mut Cx2d, state: &AppState, rect: Rect) {
-        use super::sketch::{changed, curve, screen, widget};
+        use super::sketch::{changed, curve, screen, widget, EditKind, Grip, HoverWidget};
         let d = super::sketch::draft();
         let pane = self.pane;
         let on = |p: [f64; 2], z: f64| screen(state, rect, pane, p, z);
-        let (ink, lit) = (self.color_measure, self.color_accent);
-        let idle = vec4(0.98, 0.62, 0.25, 0.95);
+        let ink = self.color_measure;
+        // 2D shape editing palette (warm amber / gold)
+        let shape_idle = vec4(0.95, 0.56, 0.20, 0.90);
+        let shape_lit = vec4(1.00, 0.78, 0.24, 1.00);
+        let shape_hot = vec4(1.00, 0.95, 0.72, 1.00);
+        // 3D model editing palette (cool sky-blue / cyan; violet for chamfer)
+        let model_col = vec4(0.24, 0.74, 1.00, 1.00);
+        let model_hot = vec4(0.68, 0.92, 1.00, 1.00);
+        let fillet_col = vec4(0.16, 0.88, 0.96, 1.00);
+        let chamfer_col = vec4(0.76, 0.50, 1.00, 1.00);
+        let halo = vec4(0.04, 0.05, 0.07, 0.82);
+
         let moved = changed(state, &d);
+        let arr = super::sketch::arrangement(state);
+        let composed_sel = super::sketch::composed_selection(state, &d);
+        let active_part_key = d.selected.is_empty().then(|| {
+            super::sketch::selected_part_extrusion(state)
+                .filter(|(es, ..)| !es.name.is_empty())
+                .map(|(es, _, _)| (es.instance.clone(), es.name.clone()))
+        }).flatten();
+        let mut has_shape_grip = false;
         for s in &state.plate.sketches {
             let posed = crate::tools::transform::spline_shown(state, s);
             let s = moved.iter().find(|m| m.instance == s.instance && m.name == s.name).or(posed.as_ref()).unwrap_or(s);
             let key = (s.instance.clone(), s.name.clone());
             let selected = d.selected.contains(&key);
-            // (its fill selected, its outline stays unlit: the fill is what is selected)
-            let outline = selected && !d.fills.contains(&key);
-            // a closed spline's fill: a faint hatch, lit while the fill is selected
-            if let Some(poly) = super::sketch::fill_polygon(state, rect, pane, s) {
-                let fill = selected && d.fills.contains(&key);
-                let col = if fill { vec4(lit.x, lit.y, lit.z, 0.55) } else { vec4(idle.x, idle.y, idle.z, 0.16) };
-                self.hatch(cx, &poly, if fill { 5.0 } else { 7.0 }, col);
+            let part_base = active_part_key.as_ref() == Some(&key) || d.grip.as_ref().is_some_and(|(k, ..)| *k == key);
+            let in_overlap = arr.overlapping_splines.contains(&key);
+            // Overlapping clusters draw disjoint elementary fill regions and split segments below;
+            // isolated shapes (or a double-click whole-shape selection) draw their full fill & outline here.
+            if !in_overlap || selected {
+                if let Some(poly) = super::sketch::fill_polygon(state, rect, pane, s) {
+                    let col = if selected { vec4(shape_lit.x, shape_lit.y, shape_lit.z, 0.40) } else { vec4(shape_idle.x, shape_idle.y, shape_idle.z, 0.14) };
+                    self.hatch(cx, &poly, if selected { 5.0 } else { 7.0 }, col);
+                }
+                let line: Vec<DVec2> = curve(&s.points, s.smooth, s.closed, 12).into_iter().filter_map(|p| on(p, s.z)).collect();
+                if selected {
+                    self.polyline(cx, &line, false, halo, 4.2, false);
+                }
+                self.polyline(cx, &line, false, if selected || part_base { shape_lit } else { shape_idle }, if selected { 2.5 } else { 1.75 }, false);
             }
-            let line: Vec<DVec2> = curve(&s.points, s.smooth, s.closed, 12).into_iter().filter_map(|p| on(p, s.z)).collect();
-            self.polyline(cx, &line, false, if outline { lit } else { idle }, if outline { 2.5 } else { 1.75 }, false);
-            if !selected {
-                continue;
-            }
-            // a shape shows its handles (corners, rounding, radii), a free spline its points
-            if let (Some(shape), true) = (s.shape, d.selected.len() == 1) {
-                for (_, p) in super::sketch::grips(&shape) {
+            // a basic shape shows its 2D parametric handles (corners, rounding, radii) in warm
+            // amber both when selected directly and when its extruded 3D object is selected
+            let show_shape_grips = (selected && d.selected.len() == 1) || (d.selected.is_empty() && part_base);
+            if let (Some(shape), true) = (s.shape, show_shape_grips) {
+                has_shape_grip = true;
+                for (g, p) in super::sketch::grips(&shape) {
                     if let Some(at) = on(p, s.z) {
-                        self.marker(cx, at, 4.5, vec4(0.95, 0.80, 0.30, 1.0), DISC, false);
+                        let hov = matches!(d.hover_widget, Some(HoverWidget::ShapeGrip { grip, .. }) if grip == g);
+                        let dragging_g = d.grip.as_ref().is_some_and(|(k, dg, ..)| *k == key && *dg == g);
+                        let col = if hov || dragging_g { shape_hot } else { shape_lit };
+                        let r = if hov || dragging_g { 5.5 } else { 4.5 };
+                        self.marker(cx, at, r + 1.5, halo, DISC, false);
+                        self.marker(cx, at, r, col, DISC, false);
                     }
                 }
                 continue;
             }
-            if s.shape.is_some() {
+            if !selected || s.shape.is_some() {
                 continue;
             }
+            // Freeform 2D spline control vertices: warm amber/gold round dots (clearly distinct
+            // from the cool cyan/violet 3D bevel handles standing off the model edge).
             let picked = d.picked.as_ref() == Some(&key);
             for (i, p) in s.points.iter().enumerate() {
                 let Some(at) = on(*p, s.z) else { continue };
                 let hot = picked && d.picked_points.contains(&i);
-                self.marker(cx, at, if hot { 5.0 } else { 4.0 }, lit, DISC, !hot);
+                let hov = matches!(d.hover_widget, Some(HoverWidget::Vertex { index, .. }) if index == i);
+                let col = if hov || hot { shape_hot } else { shape_lit };
+                let r = if hov { 5.5 } else if hot { 5.0 } else { 4.2 };
+                self.marker(cx, at, r + 1.3, halo, DISC, !hot && !hov);
+                self.marker(cx, at, r, col, DISC, !hot && !hov);
             }
         }
-        // the widget: X, Y and Z arms (red, green, blue), the ring that turns, the square that
-        // scales, the middle that moves over the plane
+        // Overlapping clusters: draw individual elementary fill regions and split line/arc segments
+        // with hover highlights, additive selection composition, and open-endpoint markers.
+        if !arr.clusters.is_empty() {
+            let project_loops = |outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>], z: f64| -> Vec<Vec<DVec2>> {
+                let mut loops = Vec::with_capacity(1 + holes.len());
+                let out: Vec<DVec2> = outer.iter().filter_map(|p| on(*p, z)).collect();
+                if out.len() >= 3 {
+                    loops.push(out);
+                }
+                for h in holes {
+                    let hs: Vec<DVec2> = h.iter().filter_map(|p| on(*p, z)).collect();
+                    if hs.len() >= 3 {
+                        loops.push(hs);
+                    }
+                }
+                loops
+            };
+            for cl in &arr.clusters {
+                // 1. Disjoint elementary fills (idle or hovered).
+                for r in &cl.regions {
+                    let is_sel = d.selected_regions.contains(&r.id);
+                    if is_sel {
+                        continue; // Drawn cleanly below as composed union!
+                    }
+                    let is_hov = d.hover_region == Some(r.id);
+                    let loops = project_loops(&r.outer, &r.holes, r.z);
+                    if !loops.is_empty() {
+                        let col = if is_hov {
+                            vec4(shape_hot.x, shape_hot.y, shape_hot.z, 0.30)
+                        } else {
+                            vec4(shape_idle.x, shape_idle.y, shape_idle.z, 0.14)
+                        };
+                        self.hatch_loops(cx, &loops, if is_hov { 5.5 } else { 7.0 }, col);
+                    }
+                }
+                // 2. Individual line/arc segments (idle first, then hovered/selected on top).
+                for seg in &cl.segments {
+                    if d.selected_segments.contains(&seg.id) || d.hover_segment == Some(seg.id) {
+                        continue;
+                    }
+                    let line: Vec<DVec2> = seg.points.iter().filter_map(|p| on(*p, seg.z)).collect();
+                    self.polyline(cx, &line, false, shape_idle, 1.75, false);
+                }
+                for seg in &cl.segments {
+                    let is_sel = d.selected_segments.contains(&seg.id);
+                    let is_hov = d.hover_segment == Some(seg.id);
+                    if !is_sel && !is_hov {
+                        continue;
+                    }
+                    let line: Vec<DVec2> = seg.points.iter().filter_map(|p| on(*p, seg.z)).collect();
+                    self.polyline(cx, &line, false, halo, if is_sel { 4.8 } else { 4.2 }, false);
+                    self.polyline(cx, &line, false, if is_hov { shape_hot } else { shape_lit }, if is_hov { 3.2 } else { 2.8 }, false);
+                }
+            }
+            // 3. Composed active selection (union of selected fills, or closed shape from selected segments).
+            match &composed_sel {
+                super::sketch::ComposedSelection::Regions { regions, .. }
+                | super::sketch::ComposedSelection::SegmentsClosed { regions, .. } => {
+                    for r in regions {
+                        let loops = project_loops(&r.outer, &r.holes, r.z);
+                        if !loops.is_empty() {
+                            self.hatch_loops(cx, &loops, 4.8, vec4(shape_lit.x, shape_lit.y, shape_lit.z, 0.42));
+                            for ring in &loops {
+                                self.polyline(cx, ring, true, halo, 4.4, false);
+                                self.polyline(cx, ring, true, shape_lit, 2.6, false);
+                            }
+                        }
+                    }
+                }
+                super::sketch::ComposedSelection::SegmentsOpen { z, open_ends, .. } => {
+                    for p in open_ends {
+                        if let Some(at) = on(*p, *z) {
+                            self.marker(cx, at, 5.5, halo, DISC, false);
+                            self.marker(cx, at, 4.0, shape_hot, DISC, true);
+                        }
+                    }
+                }
+                super::sketch::ComposedSelection::None => {}
+            }
+        }
+        // the 2D shape transform widget: X, Y and Z arms (red, green, blue), amber ring & scale,
+        // warm amber center ring to signal 2D shape movement
         if let Some(w) = widget(state, rect, pane, &d) {
             let axis = d.change.as_ref().and_then(|e| e.axis);
             let colours = [vec4(0.94, 0.30, 0.33, 1.0), vec4(0.45, 0.80, 0.25, 1.0), vec4(0.25, 0.55, 0.98, 1.0)];
@@ -690,9 +923,10 @@ impl FabToolOverlay {
                 self.marker(cx, *end, 4.5, colours[i], DISC, false);
             }
             if let Some(sq) = w.square {
-                self.marker(cx, sq, 5.0, vec4(0.95, 0.80, 0.30, 1.0), DISC, false);
+                self.marker(cx, sq, 5.0, vec4(0.95, 0.80, 0.30, 1.0), SQUARE, false);
             }
-            self.marker(cx, w.at, 6.0, lit, DISC, true);
+            let center_hov = matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Grab, axis: None, .. }));
+            self.marker(cx, w.at, if center_hov { 7.0 } else { 6.0 }, if center_hov { shape_hot } else { shape_lit }, DISC, true);
         }
         // what the pointer snapped to: a ring there and its name
         if let Some(sn) = d.snapped.as_ref() {
@@ -702,60 +936,241 @@ impl FabToolOverlay {
                 self.small_text(cx, at + dvec2(10.0, -18.0), sn.what, snap_col);
             }
         }
-        // the selected spline's extrusion: its height arrow, from its middle up to its top
+        // 3D model editing: the extrusion/wall height arrow (cool sky-blue), unified across
+        // both 2D shape selection and 3D object selection.
+        let mut has_lift = false;
+        let mut has_bevel = false;
+        let mut has_taper = false;
+        let mut has_twist = false;
         if let Some((foot, tip, h)) = super::sketch::lift_arrow(state, rect, pane, &d) {
-            let blue = vec4(0.25, 0.55, 0.98, 1.0);
-            self.seg(cx, foot, tip, blue, 2.0, true);
-            self.marker(cx, tip, 6.0, blue, DISC, false);
-            // a fill being pushed up: its solid's outline, its top and its sides, until let go
+            has_lift = true;
+            let dragging_h = d.lift.as_ref().is_some_and(|l| l.taper.is_none() && l.twist.is_none() && l.bevel.is_none());
+            let hov_h = matches!(d.hover_widget, Some(HoverWidget::Height { .. }));
+            let col = if dragging_h || hov_h { model_hot } else { model_col };
+            let w = if dragging_h || hov_h { 2.8 } else { 2.2 };
+            self.seg(cx, foot, tip, halo, w + 2.0, false);
+            self.seg(cx, foot, tip, col, w, true);
+            let dir = tip - foot;
+            self.arrow_head(cx, tip, if dir.length() > 1e-4 { dir } else { dvec2(0.0, -1.0) }, 8.0, 5.0, w, col);
+            // a fill or composed region being pushed up: its solid's outline, its top and its sides, until let go
             if let Some(l) = d.lift.as_ref().filter(|l| l.fresh && l.height > 0.0) {
-                if let Some(s) = state.plate.sketches.iter().find(|s| s.instance == l.instance && d.selected.first().is_some_and(|k| k.1 == s.name)) {
-                    let ring = curve(&s.points, s.smooth, true, 12);
-                    let top: Vec<DVec2> = ring.iter().filter_map(|p| on(*p, s.z + l.height)).collect();
-                    self.polyline(cx, &top, true, blue, 1.75, false);
-                    for p in s.points.iter().step_by((s.points.len() / 8).max(1)) {
-                        if let (Some(a), Some(b)) = (on(*p, s.z), on(*p, s.z + l.height)) {
-                            self.seg(cx, a, b, vec4(blue.x, blue.y, blue.z, 0.6), 1.25, false);
+                if let Some(of) = super::sketch::spline_of(&l.make) {
+                    if let Some(s) = state.plate.sketches.iter().find(|s| s.instance == l.instance && s.name == of) {
+                        let ring = curve(&s.points, s.smooth, true, 12);
+                        let top: Vec<DVec2> = ring.iter().filter_map(|p| on(*p, s.z + l.height)).collect();
+                        self.polyline(cx, &top, true, model_col, 1.75, false);
+                        for p in s.points.iter().step_by((s.points.len() / 8).max(1)) {
+                            if let (Some(a), Some(b)) = (on(*p, s.z), on(*p, s.z + l.height)) {
+                                self.seg(cx, a, b, vec4(model_col.x, model_col.y, model_col.z, 0.6), 1.25, false);
+                            }
+                        }
+                    }
+                } else {
+                    for make in std::iter::once(&l.make).chain(l.extra_makes.iter()) {
+                        if let SketchMake::ExtrudeRegion { z, outer, holes, .. } = make {
+                            for ring in std::iter::once(outer).chain(holes.iter()) {
+                                let top: Vec<DVec2> = ring.iter().filter_map(|p| on(*p, *z + l.height)).collect();
+                                self.polyline(cx, &top, true, model_col, 1.75, false);
+                                for p in ring.iter().step_by((ring.len() / 8).max(1)) {
+                                    if let (Some(a), Some(b)) = (on(*p, *z), on(*p, *z + l.height)) {
+                                        self.seg(cx, a, b, vec4(model_col.x, model_col.y, model_col.z, 0.6), 1.25, false);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            if d.lift.as_ref().is_some_and(|l| l.taper.is_none() && l.bevel.is_none()) {
-                self.halo_text(cx, tip + dvec2(12.0, -8.0), &format!("Height {h:.1} mm"), blue);
+            if dragging_h {
+                self.halo_text(cx, tip + dvec2(12.0, -8.0), &format!("Height {h:.1} mm"), col);
             }
         }
-        // a taper being dragged: the top as it will be, scaled about its middle, and its sides
-        if let (Some(l), Some(k)) = (d.lift.as_ref().filter(|l| l.taper.is_some()), d.selected.first()) {
-            if let Some(s) = state.plate.sketches.iter().find(|s| s.instance == l.instance && s.name == k.1) {
-                let blue = vec4(0.25, 0.55, 0.98, 1.0);
-                let (t, c, top_z) = (l.taper.unwrap_or(1.0), super::sketch::centre(&s.points), s.z + l.height);
-                let scaled = |p: [f64; 2]| [c[0] + (p[0] - c[0]) * t, c[1] + (p[1] - c[1]) * t];
-                let ring = curve(&s.points, s.smooth, true, 12);
-                let top: Vec<DVec2> = ring.iter().filter_map(|p| on(scaled(*p), top_z)).collect();
-                self.polyline(cx, &top, true, blue, 2.0, false);
-                for p in s.points.iter().step_by((s.points.len() / 8).max(1)) {
-                    if let (Some(a), Some(b)) = (on(*p, s.z), on(scaled(*p), top_z)) {
-                        self.seg(cx, a, b, vec4(blue.x, blue.y, blue.z, 0.6), 1.25, false);
+        // Extruded end shape at `z + height`: always visible when an extrusion is selected so the
+        // user sees the top profile directly while scaling (taper), rotating (twist), or converting
+        // it into a freeform loft spline.
+        if let Some(end) = super::sketch::end_shape_overlay(state, rect, pane, &d) {
+            let active_end = d.lift.as_ref().is_some_and(|l| l.taper.is_some() || l.twist.is_some())
+                || matches!(d.hover_widget, Some(HoverWidget::Taper { .. } | HoverWidget::Twist { .. }));
+            let col = if active_end { model_hot } else { model_col };
+            let w = if active_end { 2.5 } else { 2.0 };
+            for &(a, b) in &end.guides {
+                self.seg(cx, a, b, vec4(model_col.x, model_col.y, model_col.z, 0.55), 1.25, false);
+            }
+            for ring in &end.loops {
+                self.polyline(cx, ring, true, halo, w + 1.8, false);
+                self.polyline(cx, ring, true, col, w, false);
+            }
+        }
+        // Top end-shape rotation (twist) ring & draggable handle on the top plane `z + height`.
+        if let Some(knob) = super::sketch::twist_knob(state, rect, pane, &d) {
+            has_twist = true;
+            let dragging_tw = d.lift.as_ref().is_some_and(|l| l.twist.is_some());
+            let hov_tw = matches!(d.hover_widget, Some(HoverWidget::Twist { .. }));
+            let hot = dragging_tw || hov_tw;
+            let ring_col = if hot {
+                vec4(1.00, 0.86, 0.36, 0.95)
+            } else {
+                vec4(0.95, 0.78, 0.28, 0.58)
+            };
+            let knob_col = if hot { shape_hot } else { shape_lit };
+            if hot {
+                self.polyline(cx, &knob.ring, false, halo, 3.6, false);
+            }
+            self.polyline(cx, &knob.ring, false, ring_col, if hot { 2.0 } else { 1.4 }, false);
+            if hot {
+                self.seg(cx, knob.center_screen, knob.at, vec4(ring_col.x, ring_col.y, ring_col.z, 0.55), 1.25, true);
+            }
+            // Tangent rotation chevrons on either side of the twist knob.
+            let rad = knob.at - knob.center_screen;
+            let rlen = rad.length();
+            if rlen > 4.0 {
+                let tang = dvec2(-rad.y / rlen, rad.x / rlen);
+                let cw = if hot { 1.8 } else { 1.4 };
+                let r = if hot { 5.8 } else { 4.8 };
+                self.arrow_head(cx, knob.at + tang * (r + 5.0), tang, 3.8, 3.0, cw, knob_col);
+                self.arrow_head(cx, knob.at - tang * (r + 5.0), dvec2(-tang.x, -tang.y), 3.8, 3.0, cw, knob_col);
+                self.marker(cx, knob.at, r + 1.5, halo, DISC, false);
+                self.marker(cx, knob.at, r, knob_col, DISC, false);
+            } else {
+                self.marker(cx, knob.at, 5.5, halo, DISC, false);
+                self.marker(cx, knob.at, 4.5, knob_col, DISC, false);
+            }
+            if dragging_tw {
+                let tw_disp = knob.twist.round();
+                let sign = if tw_disp > 0.0 { "+" } else { "" };
+                self.halo_text(cx, knob.at + dvec2(14.0, -8.0), &format!("Rotate {sign}{tw_disp:.0}°"), knob_col);
+            }
+        }
+        // 3D model bevel / chamfer handles: diamond + bidirectional vertical ticks standing off
+        // the model edge on a short leader so they never masquerade as 2D shape vertices when 0.
+        for knob in super::sketch::bevel_knobs(state, rect, pane, &d) {
+            has_bevel = true;
+            let dragging_b = d.lift.as_ref().and_then(|l| l.bevel).is_some_and(|(t, _, _)| t == knob.is_top);
+            let hov_b = matches!(d.hover_widget, Some(HoverWidget::Bevel { is_top, .. }) if is_top == knob.is_top);
+            let base_col = if knob.chamfer { chamfer_col } else { fillet_col };
+            let col = if dragging_b || hov_b {
+                vec4((base_col.x + 0.25).min(1.0), (base_col.y + 0.25).min(1.0), (base_col.z + 0.25).min(1.0), 1.0)
+            } else {
+                base_col
+            };
+            // Leader tick from the solid's side wall to the handle + small anchor tick on the rim.
+            self.seg(cx, knob.rim, knob.at, halo, 3.4, false);
+            self.seg(cx, knob.rim, knob.at, vec4(col.x, col.y, col.z, 0.9), 1.6, false);
+            self.marker(cx, knob.rim, 2.5, col, DISC, false);
+            // Small bidirectional drag chevrons above & below the diamond (fillet vs chamfer).
+            let r = if dragging_b || hov_b { 6.2 } else { 5.2 };
+            let up_tip = knob.at + knob.up * (r + 5.5);
+            let dn_tip = knob.at - knob.up * (r + 5.5);
+            let chev_w = if dragging_b || hov_b { 1.8 } else { 1.4 };
+            self.arrow_head(cx, up_tip, knob.up, 3.8, 3.0, chev_w, if knob.is_top { chamfer_col } else { fillet_col });
+            self.arrow_head(cx, dn_tip, dvec2(-knob.up.x, -knob.up.y), 3.8, 3.0, chev_w, if knob.is_top { fillet_col } else { chamfer_col });
+            // Diamond core with dark halo.
+            self.marker(cx, knob.at, r + 1.5, halo, DIAMOND, false);
+            self.marker(cx, knob.at, r, col, DIAMOND, false);
+            if dragging_b {
+                let edge = if knob.is_top { "Top" } else { "Bottom" };
+                let kind = if knob.value <= 0.0 { "bevel" } else if knob.chamfer { "chamfer" } else { "fillet" };
+                let text = format!("{edge} {kind} {:.1} mm", knob.value);
+                self.halo_text(cx, knob.at + dvec2(-132.0, -10.0), &text, col);
+            }
+        }
+        // 3D model taper handle: double-headed radial arrow (<===>) on the top rim.
+        if let Some(knob) = super::sketch::taper_knob(state, rect, pane, &d) {
+            has_taper = true;
+            let dragging_t = d.lift.as_ref().is_some_and(|l| l.taper.is_some());
+            let hov_t = matches!(d.hover_widget, Some(HoverWidget::Taper { .. }));
+            let col = if dragging_t || hov_t { model_hot } else { model_col };
+            let w = if dragging_t || hov_t { 2.8 } else { 2.2 };
+            self.double_arrow(cx, knob.at, knob.dir, if dragging_t || hov_t { 12.5 } else { 11.0 }, w, col);
+            self.marker(cx, knob.at, 2.8, halo, DISC, false);
+            self.marker(cx, knob.at, 2.0, col, DISC, false);
+            if dragging_t {
+                self.halo_text(cx, knob.at + dvec2(16.0, -8.0), &format!("Taper {:.0}%", knob.taper * 100.0), col);
+            }
+        }
+        // Hover tooltip for the active on-canvas widget (hidden while actively dragging).
+        if d.lift.is_none() && d.grip.is_none() && d.change.is_none() {
+            if let Some(hw) = d.hover_widget {
+                let valid = match hw {
+                    HoverWidget::Bevel { .. } => has_bevel,
+                    HoverWidget::Taper { .. } => has_taper,
+                    HoverWidget::Twist { .. } => has_twist,
+                    HoverWidget::Height { .. } => has_lift,
+                    HoverWidget::ShapeGrip { .. } => has_shape_grip,
+                    HoverWidget::Vertex { .. } | HoverWidget::Widget { .. } => !d.selected.is_empty(),
+                };
+                if valid {
+                    match hw {
+                        HoverWidget::Bevel { is_top, value, chamfer, at } => {
+                            let side = if is_top { "Top" } else { "Bottom" };
+                            let title = if value <= 0.0 {
+                                format!("{side} bevel · 0.0 mm")
+                            } else if chamfer {
+                                format!("{side} chamfer · {value:.1} mm")
+                            } else {
+                                format!("{side} fillet · {value:.1} mm")
+                            };
+                            let hint = if is_top {
+                                "Drag down for fillet · drag up for chamfer"
+                            } else {
+                                "Drag up for fillet · drag down for chamfer"
+                            };
+                            let accent = if chamfer && value > 0.0 { chamfer_col } else { fillet_col };
+                            self.tooltip_box(cx, rect, at, &title, hint, accent);
+                        }
+                        HoverWidget::Taper { taper, at } => {
+                            let title = format!("Taper · {:.0}%", taper * 100.0);
+                            self.tooltip_box(cx, rect, at, &title, "Drag in or out to scale extruded end", model_col);
+                        }
+                        HoverWidget::Twist { twist, at } => {
+                            let sign = if twist > 0.0 { "+" } else { "" };
+                            let title = format!("Rotate end · {sign}{twist:.0}°");
+                            self.tooltip_box(cx, rect, at, &title, "Drag ring or handle to twist top · Shift snaps 15°", shape_lit);
+                        }
+                        HoverWidget::Height { height, fresh, at } => {
+                            let (title, hint) = if fresh {
+                                ("Extrude shape".to_string(), "Drag up to extrude into a 3D solid")
+                            } else {
+                                (format!("Model height · {height:.1} mm"), "Drag up or down to change extrusion height")
+                            };
+                            self.tooltip_box(cx, rect, at, &title, hint, model_col);
+                        }
+                        HoverWidget::ShapeGrip { grip, at } => {
+                            let (title, hint) = match grip {
+                                Grip::Corner(_) => ("Shape corner", "Drag to resize 2D shape"),
+                                Grip::Rounding => ("Corner rounding", "Drag along edge to round corners"),
+                                Grip::Radius => ("Shape radius", "Drag to resize 2D radius"),
+                                Grip::Inner => ("Star inner radius", "Drag to adjust star points"),
+                            };
+                            self.tooltip_box(cx, rect, at, title, hint, shape_lit);
+                        }
+                        HoverWidget::Vertex { index, at } => {
+                            let title = format!("Shape vertex #{}", index + 1);
+                            self.tooltip_box(cx, rect, at, &title, "Drag to reshape 2D spline · Shift-click to add", shape_lit);
+                        }
+                        HoverWidget::Widget { kind, axis, at } => {
+                            let (title, hint) = match (kind, axis) {
+                                (EditKind::Grab, None) => ("Move 2D shape".to_string(), "Drag to move over sketch plane"),
+                                (EditKind::Grab, Some(a)) => (format!("Move shape along {a:?}"), "Drag along axis"),
+                                (EditKind::Turn, _) => ("Rotate 2D shape".to_string(), "Drag ring to turn on plane"),
+                                (EditKind::Scale, _) => ("Scale 2D shape".to_string(), "Drag square to scale shape"),
+                            };
+                            self.tooltip_box(cx, rect, at, &title, hint, shape_lit);
+                        }
                     }
                 }
             }
         }
-        // the bevel knobs: squares on the side across from the taper knob, the top's down from the
-        // top edge as far as its bevel goes, the bottom's up from the foot
-        for (at, is_top, _, v) in super::sketch::bevel_knobs(state, rect, pane, &d) {
-            let blue = vec4(0.25, 0.55, 0.98, 1.0);
-            self.marker(cx, at, 4.5, blue, SQUARE, false);
-            if d.lift.as_ref().and_then(|l| l.bevel).is_some_and(|(t, _)| t == is_top) {
-                self.halo_text(cx, at + dvec2(-12.0, -10.0) - dvec2(110.0, 0.0), &format!("{} bevel {:.1} mm", if is_top { "Top" } else { "Bottom" }, v), blue);
-            }
-        }
-        // the taper knob: a ring on the top's rim, dragged across to narrow or widen the top
-        if let Some((at, _, _, _, t)) = super::sketch::taper_knob(state, rect, pane, &d) {
-            let blue = vec4(0.25, 0.55, 0.98, 1.0);
-            self.marker(cx, at, 5.5, blue, DISC, true);
-            if d.lift.as_ref().is_some_and(|l| l.taper.is_some()) {
-                self.halo_text(cx, at + dvec2(12.0, -8.0), &format!("Taper {:.0}%", t * 100.0), blue);
-            }
+        if let Some((at, smooth)) = super::sketch::drag_close_target(state, rect, pane, &d) {
+            let glow = vec4(1.00, 0.90, 0.36, 0.36);
+            let ring = vec4(1.00, 0.92, 0.42, 1.00);
+            let core = vec4(1.00, 0.98, 0.84, 1.00);
+            self.marker(cx, at, 14.5, glow, DISC, false);
+            self.marker(cx, at, 10.8, halo, DISC, true);
+            self.marker(cx, at, 9.4, ring, DISC, true);
+            self.marker(cx, at, 5.2, core, DISC, false);
+            let title = if smooth { "Close spline" } else { "Close polyline" };
+            self.tooltip_box(cx, rect, at, title, "Release to close loop", ring);
         }
         if let Some(e) = d.change.as_ref().filter(|e| e.started && !e.held) {
             let what = match (e.kind, e.axis) {
@@ -765,7 +1180,7 @@ impl FabToolOverlay {
                 (super::sketch::EditKind::Scale, None) => "Scale".to_string(),
                 (super::sketch::EditKind::Scale, Some(a)) => format!("Scale along {a:?}"),
             };
-            self.halo_text(cx, e.to + dvec2(14.0, 10.0), &format!("{what} · X Y Z lock · click or Enter applies · Esc", ), lit);
+            self.halo_text(cx, e.to + dvec2(14.0, 10.0), &format!("{what} · X Y Z lock · click or Enter applies · Esc", ), shape_lit);
         }
         if state.tool != Tool::Sketch {
             return;
@@ -779,29 +1194,198 @@ impl FabToolOverlay {
             }
             return;
         }
+        let busy = d.hover_widget.is_some() || d.lift.is_some() || d.grip.is_some() || d.change.is_some();
         if d.shape.is_some() {
-            if let Some(h) = d.hover.and_then(|p| on(p, d.z)) {
-                self.small_text(cx, h + dvec2(12.0, 8.0), &format!("{:.0} mm · drag to draw", d.z), ink);
+            if !busy {
+                if let Some(h) = d.hover.and_then(|p| on(p, d.z)) {
+                    self.small_text(cx, h + dvec2(12.0, 8.0), &format!("{:.0} mm · drag to draw", d.z), ink);
+                }
             }
             return;
         }
-        let mut drawing = d.points.clone();
-        if let Some(h) = d.hover {
-            drawing.push(h);
+        let close_hov = d.hover_close && d.points.len() >= 3;
+        if close_hov {
+            let closed_pts: Vec<DVec2> = curve(&d.points, d.smooth, true, 12).into_iter().filter_map(|p| on(p, d.z)).collect();
+            if closed_pts.len() >= 3 {
+                self.hatch(cx, &closed_pts, 6.0, vec4(shape_lit.x, shape_lit.y, shape_lit.z, 0.24));
+            }
+            self.polyline(cx, &closed_pts, false, halo, 4.2, false);
+            self.polyline(cx, &closed_pts, false, shape_hot, 2.4, false);
+        } else {
+            let mut drawing = d.points.clone();
+            if let Some(h) = d.hover {
+                drawing.push(h);
+            }
+            if drawing.len() >= 2 {
+                let pts: Vec<DVec2> = curve(&drawing, d.smooth, false, 12).into_iter().filter_map(|p| on(p, d.z)).collect();
+                self.polyline(cx, &pts, false, ink, 2.0, false);
+            }
         }
-        if drawing.len() >= 2 {
-            let pts: Vec<DVec2> = curve(&drawing, d.smooth, false, 12).into_iter().filter_map(|p| on(p, d.z)).collect();
-            self.polyline(cx, &pts, false, ink, 2.0, false);
-        }
-        for p in d.points.iter().filter_map(|p| on(*p, d.z)) {
-            self.marker(cx, p, 3.5, ink, DISC, false);
+        for (i, p) in d.points.iter().enumerate() {
+            let Some(at) = on(*p, d.z) else { continue };
+            if i == 0 && close_hov {
+                continue;
+            }
+            self.marker(cx, at, 3.5, if close_hov { shape_lit } else { ink }, DISC, false);
         }
         if let (Some(first), true) = (d.points.first().and_then(|p| on(*p, d.z)), d.points.len() >= 3) {
-            self.marker(cx, first, 8.0, ink, DISC, true);
+            if close_hov {
+                // Illuminated start point: soft luminous halo + bright ring + hot core to signal closing.
+                let glow = vec4(1.00, 0.90, 0.36, 0.36);
+                let ring = vec4(1.00, 0.92, 0.42, 1.00);
+                let core = vec4(1.00, 0.98, 0.84, 1.00);
+                self.marker(cx, first, 15.0, glow, DISC, false);
+                self.marker(cx, first, 11.0, halo, DISC, true);
+                self.marker(cx, first, 9.6, ring, DISC, true);
+                self.marker(cx, first, 5.4, core, DISC, false);
+                let title = if d.smooth { "Close spline" } else { "Close polyline" };
+                self.tooltip_box(cx, rect, first, title, "Click start point to close loop", ring);
+            } else {
+                self.marker(cx, first, 8.0, shape_lit, DISC, true);
+            }
         }
-        if let Some(h) = d.hover.and_then(|p| on(p, d.z)) {
-            let hint = if d.points.len() >= 2 { "  · middle click or Enter ends open · first point closes" } else { "" };
-            self.small_text(cx, h + dvec2(12.0, 8.0), &format!("{:.0} mm{hint}", d.z), ink);
+        if !busy && !close_hov {
+            if let Some(h) = d.hover.and_then(|p| on(p, d.z)) {
+                let hint = if d.points.len() >= 3 {
+                    "  · click start point to close · Enter ends open"
+                } else if d.points.len() >= 2 {
+                    "  · middle click or Enter ends open"
+                } else {
+                    ""
+                };
+                self.small_text(cx, h + dvec2(12.0, 8.0), &format!("{:.0} mm{hint}", d.z), ink);
+            }
+        }
+    }
+
+    /// Draw exact intersection seam lines on merged B-rep objects and the interactive
+    /// fillet/chamfer diamond handle on the selected merged object's intersection seam.
+    fn draw_merged_seams(&mut self, cx: &mut Cx2d, state: &AppState, rect: Rect) {
+        if state.plate.merged_seams.is_empty() {
+            return;
+        }
+        let d = super::merge::draft();
+        let active_obj = super::merge::active_seam(state).map(|s| s.object.as_str());
+        let fillet_col = vec4(0.14, 0.84, 0.94, 1.0);
+        let chamfer_col = vec4(0.75, 0.50, 0.98, 1.0);
+        let halo = vec4(0.05, 0.07, 0.10, 0.85);
+        let brighten = |c: Vec4f| vec4((c.x + 0.22).min(1.0), (c.y + 0.22).min(1.0), (c.z + 0.22).min(1.0), 1.0);
+
+        // 1. Draw the intersection seam line(s) on every visible merged object.
+        for seam in &state.plate.merged_seams {
+            let visible = state
+                .plate
+                .parts
+                .iter()
+                .find(|p| p.object == seam.object)
+                .is_some_and(|p| !p.hidden);
+            if !visible {
+                continue;
+            }
+            let is_active = active_obj == Some(seam.object.as_str());
+            let is_dragging = d.drag.as_ref().is_some_and(|dr| dr.object == seam.object);
+            let is_hovered = match &d.hover {
+                Some(super::merge::SeamHover::Knob { object, .. })
+                | Some(super::merge::SeamHover::Line { object, .. }) => *object == seam.object,
+                None => false,
+            };
+            let (cur_val, cur_ch) = match &d.drag {
+                Some(dr) if dr.object == seam.object => (dr.value, dr.chamfer),
+                _ => (seam.value, seam.chamfer),
+            };
+            let base = if cur_ch && cur_val > 0.0 { chamfer_col } else { fillet_col };
+            let col = if is_dragging || is_hovered {
+                brighten(base)
+            } else if is_active {
+                base
+            } else {
+                vec4(base.x, base.y, base.z, 0.78)
+            };
+            let width = if is_dragging || is_hovered {
+                3.2
+            } else if is_active {
+                2.5
+            } else {
+                1.9
+            };
+            // Solid crisp line when sharp (0 mm) or active drag/hover; dashed subtle reference once beveled.
+            let dashed = cur_val > 0.0 && !is_dragging && !is_hovered;
+            for curve in &seam.curves {
+                let pts: Vec<DVec2> = curve
+                    .iter()
+                    .filter_map(|&p| super::merge::project_mm(state, rect, self.pane, p))
+                    .collect();
+                if pts.len() >= 2 {
+                    self.polyline(cx, &pts, false, halo, width + 2.2, dashed);
+                    self.polyline(cx, &pts, false, col, width, dashed);
+                }
+            }
+        }
+
+        // 2. Draw the unified bevel/chamfer diamond handle on the active merged object's seam.
+        if let Some(knob) = super::merge::seam_knob(state, rect, self.pane, &d) {
+            let dragging = d.drag.as_ref().is_some_and(|dr| dr.object == knob.object);
+            let hovered = matches!(&d.hover, Some(super::merge::SeamHover::Knob { object, .. }) if *object == knob.object);
+            let base_col = if knob.chamfer && knob.value > 0.0 { chamfer_col } else { fillet_col };
+            let col = if dragging || hovered { brighten(base_col) } else { base_col };
+
+            // Leader tick from intersection seam anchor to diamond handle.
+            self.seg(cx, knob.rim, knob.at, halo, 3.4, false);
+            self.seg(cx, knob.rim, knob.at, vec4(col.x, col.y, col.z, 0.92), 1.6, false);
+            self.marker(cx, knob.rim, 2.8, col, DISC, false);
+
+            // Bidirectional drag chevrons (+dir = Round fillet, -dir = Chamfer).
+            let r = if dragging || hovered { 6.2 } else { 5.2 };
+            let out_tip = knob.at + knob.dir * (r + 5.5);
+            let in_tip = knob.at - knob.dir * (r + 5.5);
+            let chev_w = if dragging || hovered { 1.8 } else { 1.4 };
+            self.arrow_head(cx, out_tip, knob.dir, 3.8, 3.0, chev_w, fillet_col);
+            self.arrow_head(cx, in_tip, dvec2(-knob.dir.x, -knob.dir.y), 3.8, 3.0, chev_w, chamfer_col);
+
+            // Diamond core with dark halo.
+            self.marker(cx, knob.at, r + 1.5, halo, DIAMOND, false);
+            self.marker(cx, knob.at, r, col, DIAMOND, false);
+
+            if dragging {
+                let kind = if knob.value <= 0.0 { "bevel" } else if knob.chamfer { "chamfer" } else { "fillet" };
+                let text = format!("Intersection {kind} {:.1} mm", knob.value);
+                self.halo_text(cx, knob.at + dvec2(14.0, -10.0), &text, col);
+            }
+        }
+
+        // 3. Hover tooltip matching the sketch bevel handle tooltip style.
+        if d.drag.is_none() {
+            if let Some(hover) = &d.hover {
+                match hover {
+                    super::merge::SeamHover::Knob { value, chamfer, at, .. } => {
+                        let title = if *value <= 0.0 {
+                            "Intersection bevel · 0.0 mm".to_string()
+                        } else if *chamfer {
+                            format!("Intersection chamfer · {value:.1} mm")
+                        } else {
+                            format!("Intersection fillet · {value:.1} mm")
+                        };
+                        let accent = if *chamfer && *value > 0.0 { chamfer_col } else { fillet_col };
+                        self.tooltip_box(cx, rect, *at, &title, "Drag outward for fillet · drag inward for chamfer", accent);
+                    }
+                    super::merge::SeamHover::Line { selected, value, chamfer, at, .. } => {
+                        let title = if *value <= 0.0 {
+                            "Intersection line".to_string()
+                        } else if *chamfer {
+                            format!("Intersection chamfer · {value:.1} mm")
+                        } else {
+                            format!("Intersection fillet · {value:.1} mm")
+                        };
+                        let hint = if *selected {
+                            "Drag to fillet or chamfer intersection"
+                        } else {
+                            "Click to select merged object & bevel intersection"
+                        };
+                        let accent = if *chamfer && *value > 0.0 { chamfer_col } else { fillet_col };
+                        self.tooltip_box(cx, rect, *at, &title, hint, accent);
+                    }
+                }
+            }
         }
     }
 
@@ -1508,12 +2092,6 @@ impl Widget for FabToolOverlay {
                 } else {
                     self.draw_marks(cx, state, &proj, rect);
                     self.draw_picks(cx, state, &proj, rect);
-                    // a marquee being dragged in this view
-                    if let Some((_, a, b)) = state.ui.marquee.filter(|(pane, _, _)| *pane == self.pane) {
-                        let lo = dvec2(a.x.min(b.x), a.y.min(b.y));
-                        let hi = dvec2(a.x.max(b.x), a.y.max(b.y));
-                        self.draw_marquee.draw_abs(cx, Rect { pos: lo, size: hi - lo });
-                    }
                     self.draw_mass(cx, state, &proj);
                     let readout = self.draw_brush(cx, state, &proj);
                     wants_frames = readout || session::with(|s| s.wants_frames());
@@ -1529,6 +2107,13 @@ impl Widget for FabToolOverlay {
                     }
                     if state.ui.in_mode(PlateMode::Design) {
                         self.draw_sketch(cx, state, rect);
+                        self.draw_merged_seams(cx, state, rect);
+                    }
+                    // a marquee being dragged in this view (drawn on top of 2D sketches & seams)
+                    if let Some((_, a, b)) = state.ui.marquee.filter(|(pane, _, _)| *pane == self.pane) {
+                        let lo = dvec2(a.x.min(b.x), a.y.min(b.y));
+                        let hi = dvec2(a.x.max(b.x), a.y.max(b.y));
+                        self.draw_marquee.draw_abs(cx, Rect { pos: lo, size: hi - lo });
                     }
                     // Measure Fit's reading, under the view's top edge and right of the rail (and of
                     // a tool's strip beside it); the tool's hint is the status bar's

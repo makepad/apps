@@ -3,11 +3,14 @@
 //! chat and outside agents build the model through the `fab.*` tools.
 
 mod arm;
+mod bevel_preview;
 mod buckling;
 mod force;
 mod grow_live;
 mod calibrate;
 mod chat;
+mod clipboard;
+mod merge;
 mod closed_box;
 mod device_assembly;
 mod motion_link;
@@ -352,6 +355,18 @@ pub struct App {
     menu_owner: Option<LiveId>,
     #[rust]
     delete_jobs: std::collections::HashSet<u64>,
+    /// Self-contained clipboard for 2D shapes, 2D splines, and 3D models.
+    #[rust]
+    clipboard: Option<clipboard::Clipboard>,
+    /// Set when a text widget answered `Event::TextCopy` or `Event::TextCut` just before `KeyDown`.
+    #[rust]
+    text_clipboard_handled: bool,
+    /// Pending post-paste selection waiting for its `host.edit` job (`(job_id, splines, objects)`).
+    #[rust]
+    paste_job: Option<(u64, Vec<(String, String)>, Vec<(String, String)>)>,
+    /// Newly pasted 3D part IDs waiting for the next `ShellAction::SceneUpdated` (`(part_ids, keep_sketch)`).
+    #[rust]
+    select_parts_after: Option<(Vec<String>, bool)>,
     #[rust]
     calibration_job: Option<u64>,
     /// The model worker (started on the first event).
@@ -989,7 +1004,9 @@ impl App {
         let previous_workspace = self.state.ui.workspaces.current;
         let sources_before = self.state.model_sources.bits();
         let old_colours = self.state.view.colours;
+        let old_modeling = self.state.modeling();
         let core_changed = self.state.apply_core(action);
+        self.sync_modeling_plate_state(cx, old_modeling);
         if self.state.view.colours != old_colours {
             if let Some(host) = &mut self.host { host.colour_mode(self.state.view.colours, self.state.print.target_printer().is_some()); }
             for widget in self.ui.widgets(cx, &[ids!(viewport)]).iter() {
@@ -1005,6 +1022,28 @@ impl App {
             self.state.steps.installed = ready.then_some(self.state.scene_revision);
             if self.step_view.target.is_some() || self.step_view.leaving.take().is_some() {
                 self.filter_view_picks();
+            }
+            if let Some((part_ids, keep_sketch)) = self.select_parts_after.take() {
+                let ids: Vec<ElementId> = self.state.plate.parts
+                    .iter()
+                    .filter(|p| part_ids.contains(&p.object))
+                    .filter_map(|p| p.element)
+                    .collect();
+                if !ids.is_empty() {
+                    cx.action(ShellAction::SelectSet(ids));
+                    if !keep_sketch {
+                        fab::tools::sketch::edit(cx, |d| {
+                            d.selected.clear();
+                            d.fills.clear();
+                            d.picked = None;
+                            d.picked_points.clear();
+                            d.change = None;
+                            d.grip = None;
+                            d.lift = None;
+                            d.hover_widget = None;
+                        });
+                    }
+                }
             }
         }
         if self.state.model_sources.bits() != sources_before {
@@ -1045,6 +1084,50 @@ impl App {
             _ => {}
         }
         changed
+    }
+
+    /// The standing plate notice for `ev`: bed/nozzle/below-plate blocking issues are only shown
+    /// in Print/Plate view (`!state.modeling()`); Design view models free of the printer plate.
+    fn committed_notice_for(&self, ev: &fab_model::eval::Evaluated) -> String {
+        let mut problems = Vec::new();
+        if !self.state.modeling() {
+            let blocking = ev.blocking_issues();
+            if blocking > 0 {
+                problems.push(format!("{blocking} part(s) off the printable volume or a nozzle's reach"));
+                for report in ev.reports.iter().filter(|r| r.blocking()) {
+                    if let Some(part) = ev.plate.parts.get(report.part) {
+                        let issues: Vec<String> = report.issues.iter().filter(|i| i.is_blocking()).map(|i| i.describe(&ev.machine)).collect();
+                        problems.push(format!("{}: {}", part.name, issues.join(", ")));
+                    }
+                }
+            }
+        }
+        if let Some(w) = ev.warnings.first() {
+            problems.push(w.to_string());
+        }
+        problems.join(" · ")
+    }
+
+    /// Sync Design vs Print plate-blocking display state (red tint and standing warning notice)
+    /// whenever `state.modeling()` flips.
+    fn sync_modeling_plate_state(&mut self, cx: &mut Cx, was_modeling: bool) {
+        let now_modeling = self.state.modeling();
+        if now_modeling == was_modeling {
+            return;
+        }
+        plate_scene::SHOW_BLOCKED.store(!now_modeling, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ev) = self.plate.clone() {
+            self.committed_notice = self.committed_notice_for(&ev);
+            if !self.notice_is_preview {
+                self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
+            }
+            if ev.blocking_issues() > 0 {
+                if let Some(host) = &mut self.host {
+                    host.overhangs(self.state.print.overhangs);
+                }
+            }
+        }
+        fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(tab_parts), ids!(tab_part)]);
     }
 
     fn check_elec_plate_action(has_docs: bool, action: &str) -> Result<(), &'static str> {
@@ -1532,6 +1615,18 @@ impl App {
                 }
                 Handled
             }
+            "cut" => {
+                self.copy_or_cut(cx, true);
+                Handled
+            }
+            "copy" => {
+                self.copy_or_cut(cx, false);
+                Handled
+            }
+            "paste" => {
+                self.paste_clipboard(cx);
+                Handled
+            }
             "arrange plate" => {
                 cx.action(PartAction::Arrange);
                 Handled
@@ -1624,10 +1719,40 @@ impl App {
         // Viewport-context keys that must work without viewport focus — but
         // never while the key focus takes typed text (a text field, the code editor):
         // these are bare letters and would swallow typing.
+        let text_clipboard_handled = std::mem::take(&mut self.text_clipboard_handled);
         let modal_open = self.state.ui.keymap_help_open
             || self.state.ui.about_open
             || !self.state.ui.trash_ask.is_empty()
             || self.state.ui.command_palette_open;
+        if !modal_open && !cx.key_focus_takes_text() && !ke.is_repeat
+            && m.is_primary() && !m.shift && !m.alt
+            && !self.state.ui.in_mode(PlateMode::Mechanics)
+            && !self.state.ui.shows(Family::Electronics)
+        {
+            match ke.key_code {
+                KeyCode::KeyC if !text_clipboard_handled => {
+                    let has_sel = !self.state.scene_state.selection.set.is_empty()
+                        || !fab::tools::sketch::selected(&self.state).is_empty();
+                    if has_sel {
+                        self.copy_or_cut(cx, false);
+                        return true;
+                    }
+                }
+                KeyCode::KeyX if !text_clipboard_handled => {
+                    let has_sel = !self.state.scene_state.selection.set.is_empty()
+                        || !fab::tools::sketch::selected(&self.state).is_empty();
+                    if has_sel {
+                        self.copy_or_cut(cx, true);
+                        return true;
+                    }
+                }
+                KeyCode::KeyV if self.clipboard.is_some() => {
+                    self.paste_clipboard(cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if !modal_open && !cx.key_focus_takes_text()
             && !ke.is_repeat && ke.key_code == KeyCode::KeyD && m.is_primary() && !m.alt
             && !self.state.ui.in_mode(PlateMode::Mechanics) && !self.state.slice_blocks_edits()
@@ -2863,7 +2988,20 @@ impl App {
                 self.slice_live_fields(cx);
             }
         }
+        if done.update.is_none() && !done.ok && self.taper_shown {
+            self.restore_committed(cx);
+        }
+        if (done.update.is_none() || !done.ok) && self.paste_job.as_ref().is_some_and(|(id, _, _)| *id == done.id) {
+            self.paste_job = None;
+            if !done.ok {
+                self.state.ui.notices.say(NoticeView::Plate, format!("Paste failed: {}", model_host::reason(&done.text)));
+            }
+        }
+        if switched {
+            self.select_parts_after = None;
+        }
         if let Some((ev, scene, markers, mut params, program, measurements, _, measures_structure)) = done.update.clone() {
+            self.taper_shown = false;
             if self.state.tool == Tool::MeasureFit && (switched || self.plate.as_ref().is_none_or(|plate| plate.content != ev.content)) {
                 tools::session::with(|s| s.fit.clear());
             }
@@ -2938,6 +3076,37 @@ impl App {
             // stays selected, and the code panel on its script (with the caret where it was).
             self.show_eyes();
             self.state.sync_plate_elements();
+            if let Some((_, splines, objects)) = self.paste_job.take_if(|(id, _, _)| *id == done.id) {
+                let valid_splines: Vec<(String, String)> = splines
+                    .into_iter()
+                    .filter(|(inst, name)| self.state.plate.sketches.iter().any(|s| s.instance == *inst && s.name == *name))
+                    .collect();
+                if !valid_splines.is_empty() {
+                    let fills: Vec<(String, String)> = valid_splines
+                        .iter()
+                        .filter(|(inst, name)| {
+                            self.state.plate.sketches.iter().any(|s| s.instance == *inst && s.name == *name && s.closed)
+                        })
+                        .cloned()
+                        .collect();
+                    fab::tools::sketch::edit(cx, |d| {
+                        d.selected = valid_splines.clone();
+                        d.fills = fills;
+                        d.picked = None;
+                        d.picked_points.clear();
+                        d.change = None;
+                        d.grip = None;
+                        d.lift = None;
+                        d.hover_widget = None;
+                    });
+                }
+                let part_ids = self.program.as_ref().map(|(c, _)| clipboard::resolve_part_ids(c, &objects)).unwrap_or_default();
+                if !part_ids.is_empty() {
+                    self.select_parts_after = Some((part_ids, !valid_splines.is_empty()));
+                } else if !valid_splines.is_empty() {
+                    cx.action(ShellAction::ClearSelection);
+                }
+            }
             // a committed plate: its fields are the truth once no drag is live
             if self.state.params.dragging.is_none() {
                 self.state.params.sdf_live.clear();
@@ -2956,7 +3125,6 @@ impl App {
             // Frame on the first plate, and again when parts first appear on it.
             let frame = (!self.framed || (!had_parts && !self.state.plate.parts.is_empty())) && !std::mem::take(&mut self.keep_view);
             self.framed = true;
-            let blocking = ev.blocking_issues();
             self.plate = Some(ev.clone());
             if self.place_boards() {
                 fab::ui::redraw_now(cx, &self.ui, &[ids!(viewport)]);
@@ -3047,20 +3215,7 @@ impl App {
                 cx.action(ShellAction::FrameFrom { bounds, look: vec3(0.0, 0.0, 1.0), up: vec3(0.0, 1.0, 0.0) });
             }
             switch_watch::mark("scene");
-            let mut problems = Vec::new();
-            if blocking > 0 {
-                problems.push(format!("{blocking} part(s) off the printable volume or a nozzle's reach"));
-                for report in ev.reports.iter().filter(|r| r.blocking()) {
-                    if let Some(part) = ev.plate.parts.get(report.part) {
-                        let issues: Vec<String> = report.issues.iter().filter(|i| i.is_blocking()).map(|i| i.describe(&ev.machine)).collect();
-                        problems.push(format!("{}: {}", part.name, issues.join(", ")));
-                    }
-                }
-            }
-            if let Some(w) = ev.warnings.first() {
-                problems.push(w.to_string());
-            }
-            self.committed_notice = problems.join(" · ");
+            self.committed_notice = self.committed_notice_for(&ev);
             self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
             self.notice_is_preview = false;
             self.ui.window(cx, ids!(main_window)).set_title(cx, &format!("{} · Fab", self.status.name));
@@ -3228,15 +3383,41 @@ impl App {
         let v = value.num()?;
         let part = self.state.plate.parts.iter().find(|p| p.object == object)?;
         let (instance, name, make) = self.state.plate.sketch_solids.iter().find(|(i, n, _)| *i == part.script && *n == part.name)?;
-        let SketchMake::Extrude { of, height, top, bottom, chamfer, taper } = make.clone() else { return None };
         let param = key.rsplit(['.', '/', ':']).next()?;
-        let make = match param.strip_prefix(name.as_str())? {
-            "_height" => SketchMake::Extrude { of, height: v.max(0.2), top, bottom, chamfer, taper },
-            "_top" => SketchMake::Extrude { of, height, top: v.max(0.0), bottom, chamfer, taper },
-            "_bottom" => SketchMake::Extrude { of, height, top, bottom: v.max(0.0), chamfer, taper },
+        let suffix = param.strip_prefix(name.as_str())?;
+        let mut next = make.clone();
+        match &mut next {
+            SketchMake::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, .. }
+            | SketchMake::ExtrudeRegion { height, top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                match suffix {
+                    "_height" => *height = v.max(0.2),
+                    "_top" => {
+                        *top = v.abs();
+                        if v.abs() > 1e-6 { *top_chamfer = v < 0.0; }
+                    }
+                    "_bottom" => {
+                        *bottom = v.abs();
+                        if v.abs() > 1e-6 { *bottom_chamfer = v < 0.0; }
+                    }
+                    _ => return None,
+                }
+            }
+            SketchMake::Loft { top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                match suffix {
+                    "_top" => {
+                        *top = v.abs();
+                        if v.abs() > 1e-6 { *top_chamfer = v < 0.0; }
+                    }
+                    "_bottom" => {
+                        *bottom = v.abs();
+                        if v.abs() > 1e-6 { *bottom_chamfer = v < 0.0; }
+                    }
+                    _ => return None,
+                }
+            }
             _ => return None,
-        };
-        Some(PartAction::SketchRemake { instance: instance.clone(), name: name.clone(), make })
+        }
+        Some(PartAction::SketchRemake { instance: instance.clone(), name: name.clone(), make: next })
     }
 
     fn param_action(&mut self, cx: &mut Cx, a: &fab::params::ParamAction) {
@@ -3301,6 +3482,12 @@ impl App {
                     cx.redraw_all();
                     return;
                 }
+                // Avoid cancelling an in-flight preview when a pointer move rounds to the same value.
+                // Check `pending` rather than `dragging`, since `FabShapeHandles` sets `dragging`
+                // before emitting `ParamAction::Preview`.
+                if self.state.params.pending.iter().any(|(k, v)| k == key && v == value) {
+                    return;
+                }
                 // A preview is a gesture in progress, wherever it comes from (a view handle,
                 // the panel, the headset): what waits for its end (the live slice) waits.
                 self.state.params.dragging = Some((key.clone(), value.clone()));
@@ -3314,6 +3501,15 @@ impl App {
                     self.request_step(i, Some((key.clone(), param_view::model_value(value))));
                 } else if self.field_drawn(object) {
                     self.request_live(key, value);
+                } else if let Some(PartAction::SketchRemake { instance, name, make }) = self.sketch_param(object, key, value) {
+                    let live = fab::api::SketchLive { instance, splines: Vec::new(), remake: Some((name, make)) };
+                    if !self.taper_preview(cx, &live) {
+                        if let Some(host) = &mut self.host {
+                            let gen = host.preview_param(key.clone(), param_view::model_value(value));
+                            self.preview_asks.insert(gen, (key.clone(), value.clone()));
+                            self.preview_latest = gen;
+                        }
+                    }
                 } else if let Some(host) = &mut self.host {
                     let gen = host.preview_param(key.clone(), param_view::model_value(value));
                     self.preview_asks.insert(gen, (key.clone(), value.clone()));
@@ -3326,8 +3522,28 @@ impl App {
                 let Some(action) = self.sketch_param(object, key, value) else { return };
                 self.drag_cap = None;
                 self.held = None;
+                self.taper_shown = false;
+                self.state.params.dragging = None;
+                live_slice::set_drag_live(false);
                 self.preview_asks.clear();
                 self.part_action(cx, &action);
+            }
+            P::Commit { key, value, .. } if key.ends_with("/merged_seam") && value.num().is_some() => {
+                if let (Some((inst, _)), Some(v)) = (key.split_once('/'), value.num()) {
+                    let chamfer = if v < 0.0 {
+                        true
+                    } else if v > 0.0 {
+                        false
+                    } else {
+                        self.state.plate.merged_seams.iter().find(|s| s.instance == inst).is_some_and(|s| s.chamfer)
+                    };
+                    self.drag_cap = None;
+                    self.held = None;
+                    self.state.params.dragging = None;
+                    live_slice::set_drag_live(false);
+                    self.preview_asks.clear();
+                    self.part_action(cx, &PartAction::SeamBevel { instance: inst.to_string(), value: v.abs(), chamfer });
+                }
             }
             P::Commit { object, key, value } => {
                 let drag = self.drag_cap.take().filter(|c| c.key() == key.as_str());
@@ -3440,6 +3656,11 @@ impl App {
 
     /// Back to the committed plate after a cancelled preview.
     fn restore_committed(&mut self, cx: &mut Cx) {
+        if std::mem::take(&mut self.taper_shown) {
+            if let Some(scene) = self.model_scene.clone() {
+                cx.action(ShellAction::SceneUpdated { scene, frame: false });
+            }
+        }
         if std::mem::take(&mut self.step_view.command_draft) {
             if let Some(i) = self.state.steps.marker {
                 self.request_step(i, None);
@@ -5370,6 +5591,90 @@ impl App {
         s.scene_state.selection.set.iter().filter_map(|e| s.plate.part_of(*e)).map(|i| s.plate.parts[i].object.clone()).collect()
     }
 
+    fn copy_or_cut(&mut self, cx: &mut Cx, cut: bool) {
+        if self.state.ui.in_mode(PlateMode::Mechanics) {
+            return;
+        }
+        if cut && self.state.slice_blocks_edits() {
+            self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to cut parts.".into());
+            cx.redraw_all();
+            return;
+        }
+        let (Some((program, _)), Some(ev)) = (&self.program, &self.plate) else {
+            self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+            cx.redraw_all();
+            return;
+        };
+        let selected_splines: Vec<fab::api::SketchSpline> = fab::tools::sketch::selected(&self.state).into_iter().cloned().collect();
+        let selected_parts = self.selected_objects();
+        match clipboard::capture(program, ev, &selected_splines, &selected_parts, cut) {
+            Ok((clip, cut_changes, summary)) => {
+                self.clipboard = Some(clip);
+                self.state.ui.has_clipboard = true;
+                if cut && !cut_changes.is_empty() {
+                    if !selected_splines.is_empty() {
+                        fab::tools::sketch::edit(cx, |d| {
+                            d.selected.clear();
+                            d.fills.clear();
+                            d.picked = None;
+                            d.picked_points.clear();
+                            d.change = None;
+                            d.grip = None;
+                            d.lift = None;
+                            d.hover_widget = None;
+                        });
+                    }
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                        host.edit(cut_changes);
+                    }
+                }
+                self.state.ui.notices.say(NoticeView::Plate, summary);
+            }
+            Err(why) => {
+                self.state.ui.notices.say(NoticeView::Plate, why);
+            }
+        }
+        cx.redraw_all();
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Cx) {
+        if self.state.ui.in_mode(PlateMode::Mechanics) {
+            return;
+        }
+        if self.state.slice_blocks_edits() {
+            self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to paste.".into());
+            cx.redraw_all();
+            return;
+        }
+        let Some(clip) = self.clipboard.as_mut() else {
+            self.state.ui.notices.say(NoticeView::Plate, "Clipboard is empty.".into());
+            cx.redraw_all();
+            return;
+        };
+        let (Some((program, _)), Some(ev)) = (&self.program, &self.plate) else {
+            self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+            cx.redraw_all();
+            return;
+        };
+        match clip.paste(program, ev, self.state.modeling()) {
+            Ok(plan) => {
+                if let Some(host) = &mut self.host {
+                    self.preview_floor = host.cancel_preview();
+                    let job = host.edit(plan.changes);
+                    self.paste_job = Some((job, plan.select_splines, plan.select_objects));
+                    self.state.ui.notices.say(NoticeView::Plate, plan.summary);
+                } else {
+                    self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready to paste yet.".into());
+                }
+            }
+            Err(why) => {
+                self.state.ui.notices.say(NoticeView::Plate, why);
+            }
+        }
+        cx.redraw_all();
+    }
+
     /// A direct plate edit from the panels, the gizmo or the keys.
     fn img2mesh_event(&mut self, cx: &mut Cx, e: &img2mesh::Img2MeshEvent) {
         use img2mesh::Img2MeshEvent as E;
@@ -5424,27 +5729,71 @@ impl App {
         cx.redraw_all();
     }
 
-    /// A sketch's taper dragged (or the height of a tapered one): the part's shown mesh bent to
-    /// it here, at once, with no build. A tapered extrusion or wall is its outline scaled about
-    /// the outline's middle by a factor that runs linearly up its height, so each vertex goes
-    /// from the old factor at its height to the new one (and up with the height): exact but for
-    /// bevels, which stretch until the real build, which the release asks for, replaces it.
-    /// False when the change is not that, or the plate's scene is not the one showing.
+    /// A sketch extrusion's height, taper, bevel or chamfer dragged: the part's shown mesh is
+    /// updated here at once with no B-rep build (exact vertex stretch for unbevelled prisms and
+    /// walls, or an instant watertight bevel/chamfer mesh for bevelled extrusions). The exact
+    /// B-rep solid is built once on release. False when the change is not that, or the plate's
+    /// scene is not the one showing.
     fn taper_preview(&mut self, cx: &mut Cx, live: &fab::api::SketchLive) -> bool {
         use fab::api::SketchMake;
-        use fab::tools::sketch::{centre, height_of, taper_of, with_height, with_taper};
+        use fab::tools::sketch::{centre, height_of, region_spline, taper_of, with_height, with_taper};
         let Some((name, make)) = live.remake.as_ref().filter(|_| live.splines.is_empty()) else { return false };
-        let (SketchMake::Extrude { of, .. } | SketchMake::Wall { of, .. }) = make else { return false };
+        if !matches!(make, SketchMake::Extrude { .. } | SketchMake::ExtrudeRegion { .. } | SketchMake::Wall { .. }) {
+            return false;
+        }
         let Some((_, _, now)) = self.state.plate.sketch_solids.iter().find(|(i, n, _)| *i == live.instance && n == name) else { return false };
         let (Some(t0), Some(t1), Some(h0), Some(h1)) = (taper_of(now), taper_of(make), height_of(now), height_of(make)) else { return false };
-        // only the taper and the height differ; a straight one's height builds fast enough
-        if with_height(&with_taper(now, t1), h1) != *make || (t0 == 1.0 && t1 == 1.0) || h0 <= 1e-6 {
+        if h0 <= 1e-6 || h1 <= 1e-6 {
+            return false;
+        }
+        let bevel_edit = match (now, make) {
+            (
+                SketchMake::Extrude { of: of0, top: top0, bottom: bot0, top_chamfer: tch0, bottom_chamfer: bch0, twist: tw0, .. },
+                SketchMake::Extrude { of: of1, top: top1, bottom: bot1, top_chamfer: tch1, bottom_chamfer: bch1, twist: tw1, .. },
+            ) if of0 == of1 => {
+                (top0 - top1).abs() > 1e-6
+                    || (bot0 - bot1).abs() > 1e-6
+                    || tch0 != tch1
+                    || bch0 != bch1
+                    || (tw0 - tw1).abs() > 1e-6
+                    || tw1.abs() > 1e-4
+                    || *top1 > 1e-4
+                    || *bot1 > 1e-4
+            }
+            (
+                SketchMake::ExtrudeRegion { top: top0, bottom: bot0, top_chamfer: tch0, bottom_chamfer: bch0, twist: tw0, .. },
+                SketchMake::ExtrudeRegion { holes, top: top1, bottom: bot1, top_chamfer: tch1, bottom_chamfer: bch1, twist: tw1, .. },
+            ) if holes.is_empty() => {
+                (top0 - top1).abs() > 1e-6
+                    || (bot0 - bot1).abs() > 1e-6
+                    || tch0 != tch1
+                    || bch0 != bch1
+                    || (tw0 - tw1).abs() > 1e-6
+                    || tw1.abs() > 1e-4
+                    || *top1 > 1e-4
+                    || *bot1 > 1e-4
+            }
+            _ => false,
+        };
+        let stretch_only = with_height(&with_taper(now, t1), h1) == *make;
+        if !bevel_edit && !stretch_only {
             return false;
         }
         if self.step_view.scene.is_some() || self.test_view.scene.is_some() {
             return false;
         }
-        let Some(s) = self.state.plate.sketches.iter().find(|s| s.instance == live.instance && s.name == *of) else { return false };
+        let synth_spline: fab::api::SketchSpline;
+        let s: &fab::api::SketchSpline = match make {
+            SketchMake::Extrude { of, .. } | SketchMake::Wall { of, .. } => {
+                let Some(found) = self.state.plate.sketches.iter().find(|s| s.instance == live.instance && s.name == *of) else { return false };
+                found
+            }
+            SketchMake::ExtrudeRegion { z, outer, .. } => {
+                synth_spline = region_spline(&live.instance, *z, outer);
+                &synth_spline
+            }
+            _ => return false,
+        };
         let Some(plate) = self.plate.clone() else { return false };
         let prefix = format!("{}/", live.instance);
         let Some(i) = plate.plate.parts.iter().position(|p| p.name == *name && p.object.starts_with(&prefix)) else { return false };
@@ -5452,37 +5801,180 @@ impl App {
         let (c, z0) = (centre(&s.points), s.z);
         let mut ev = (*plate).clone();
         let Some(rm) = ev.render.get_mut(i) else { return false };
-        for p in &mut rm.positions {
-            let k = (p[2] as f64 - z0) / h0;
-            let f = (1.0 + (t1 - 1.0) * k.clamp(0.0, 1.0)) / (1.0 + (t0 - 1.0) * k.clamp(0.0, 1.0)).max(1e-6);
-            p[0] = (c[0] + (p[0] as f64 - c[0]) * f) as f32;
-            p[1] = (c[1] + (p[1] as f64 - c[1]) * f) as f32;
-            p[2] = (z0 + (p[2] as f64 - z0) * h1 / h0) as f32;
-        }
-        // the normals again, each vertex's from the faces about it (a shared vertex is a smooth
-        // one: its sharp edges stay sharp)
-        let mut normals = vec![[0.0f32; 3]; rm.positions.len()];
-        for t in rm.indices.chunks_exact(3) {
-            let (a, b, d) = (rm.positions[t[0] as usize], rm.positions[t[1] as usize], rm.positions[t[2] as usize]);
-            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [d[0] - a[0], d[1] - a[1], d[2] - a[2]]);
-            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-            for &k in t {
-                let m = &mut normals[k as usize];
-                (m[0], m[1], m[2]) = (m[0] + n[0], m[1] + n[1], m[2] + n[2]);
+
+        let mut built_bevel = false;
+        if bevel_edit {
+            let extrude_vals = match make {
+                SketchMake::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, taper, twist, .. } => {
+                    Some((*height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist))
+                }
+                SketchMake::ExtrudeRegion { holes, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist, .. } if holes.is_empty() => {
+                    Some((*height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist))
+                }
+                _ => None,
+            };
+            if let Some((height, top, bottom, top_chamfer, bottom_chamfer, taper, twist)) = extrude_vals {
+                // Only replace with the sketch-space procedural preview when the part is still
+                // aligned with its sketch (i.e. not moved/rotated/scaled via `place(...)`).
+                let unplaced = self.state.plate.parts.iter()
+                    .find(|p| p.object == plate.plate.parts[i].object)
+                    .is_some_and(|p| {
+                        p.origin.iter().all(|v| v.abs() < 0.05)
+                            && p.turn.iter().all(|v| v.abs() < 0.05)
+                            && p.scale.iter().all(|v| (*v - 1.0).abs() < 1e-3)
+                    });
+                if unplaced {
+                    if let Some(mesh) = bevel_preview::extrude_mesh(s, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist) {
+                        *rm = mesh;
+                        built_bevel = true;
+                    }
+                }
+            }
+            if !built_bevel && !stretch_only {
+                return false;
             }
         }
-        for n in &mut normals {
-            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if l > 0.0 {
-                *n = [n[0] / l, n[1] / l, n[2] / l];
+
+        if !built_bevel {
+            let straight = (t0 - 1.0).abs() < 1e-6 && (t1 - 1.0).abs() < 1e-6;
+            let scale_z = h1 / h0;
+            if straight {
+                for p in &mut rm.positions {
+                    p[2] = (z0 + (p[2] as f64 - z0) * scale_z) as f32;
+                }
+                // Pure Z-scaling transforms analytical normals by inverse-transpose diag(1, 1, 1/scale_z):
+                // vertical walls and horizontal caps are unchanged; bevels keep exact smooth shading.
+                let bevelled = matches!(
+                    make,
+                    SketchMake::Extrude { top, bottom, .. } | SketchMake::ExtrudeRegion { top, bottom, .. }
+                        if *top > 0.0 || *bottom > 0.0
+                );
+                if bevelled {
+                    let inv_z = (1.0 / scale_z) as f32;
+                    for n in &mut rm.normals {
+                        let nz = n[2] * inv_z;
+                        let l = (n[0] * n[0] + n[1] * n[1] + nz * nz).sqrt();
+                        if l > 0.0 {
+                            *n = [n[0] / l, n[1] / l, nz / l];
+                        }
+                    }
+                }
+            } else {
+                for p in &mut rm.positions {
+                    let k = (p[2] as f64 - z0) / h0;
+                    let f = (1.0 + (t1 - 1.0) * k.clamp(0.0, 1.0)) / (1.0 + (t0 - 1.0) * k.clamp(0.0, 1.0)).max(1e-6);
+                    p[0] = (c[0] + (p[0] as f64 - c[0]) * f) as f32;
+                    p[1] = (c[1] + (p[1] as f64 - c[1]) * f) as f32;
+                    p[2] = (z0 + (p[2] as f64 - z0) * scale_z) as f32;
+                }
+                // the normals again, each vertex's from the faces about it (a shared vertex is a smooth
+                // one: its sharp edges stay sharp)
+                let mut normals = vec![[0.0f32; 3]; rm.positions.len()];
+                for t in rm.indices.chunks_exact(3) {
+                    let (a, b, d) = (rm.positions[t[0] as usize], rm.positions[t[1] as usize], rm.positions[t[2] as usize]);
+                    let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [d[0] - a[0], d[1] - a[1], d[2] - a[2]]);
+                    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                    for &k in t {
+                        let m = &mut normals[k as usize];
+                        (m[0], m[1], m[2]) = (m[0] + n[0], m[1] + n[1], m[2] + n[2]);
+                    }
+                }
+                for n in &mut normals {
+                    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    if l > 0.0 {
+                        *n = [n[0] / l, n[1] / l, n[2] / l];
+                    }
+                }
+                rm.normals = normals;
             }
         }
-        rm.normals = normals;
-        let scene = plate_scene::build(&ev, &self.status.name);
+        let scene = plate_scene::build_preview(&ev, &self.status.name, self.model_scene.as_deref());
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         if ms > 40.0 {
-            log!("fab: a taper's bent mesh shown in {ms:.0} ms");
+            log!("fab: live extrude preview mesh shown in {ms:.0} ms");
         }
+        self.taper_shown = true;
+        cx.action(ShellAction::SceneUpdated { scene, frame: false });
+        true
+    }
+
+    /// Instant procedural mesh preview when dragging 2D shape grips (circle radius, rectangle
+    /// corners/rounding, star radii) or moving/scaling splines whose solids are unplaced
+    /// `SketchMake::Extrude`s. Avoids B-rep worker stalls during live mouse drags; exact B-rep
+    /// builds once on release.
+    fn spline_extrude_preview(&mut self, cx: &mut Cx, live: &fab::api::SketchLive) -> bool {
+        use fab::api::SketchMake;
+        if live.splines.is_empty() || live.remake.is_some() {
+            return false;
+        }
+        if self.step_view.scene.is_some() || self.test_view.scene.is_some() {
+            return false;
+        }
+        let Some(plate) = self.plate.clone() else { return false };
+        let moved_names: Vec<&str> = live.splines.iter().map(|s| s.name.as_str()).collect();
+        let uses_moved = |make: &SketchMake| match make {
+            SketchMake::Loft { of, .. } => of.iter().any(|n| moved_names.contains(&n.as_str())),
+            SketchMake::Extrude { of, .. } | SketchMake::Wall { of, .. } | SketchMake::Lathe(of) => {
+                moved_names.contains(&of.as_str())
+            }
+            SketchMake::ExtrudeRegion { .. } => false,
+            SketchMake::Sweep { profile, path } => {
+                moved_names.contains(&profile.as_str()) || moved_names.contains(&path.as_str())
+            }
+        };
+        let affected: Vec<(&str, &SketchMake)> = self
+            .state
+            .plate
+            .sketch_solids
+            .iter()
+            .filter(|(i, _, make)| *i == live.instance && uses_moved(make))
+            .map(|(_, name, make)| (name.as_str(), make))
+            .collect();
+        if affected.is_empty() {
+            return false;
+        }
+        let prefix = format!("{}/", live.instance);
+        let mut updates: Vec<(usize, fab_plate::RenderMesh)> = Vec::with_capacity(affected.len());
+        for (name, make) in affected {
+            let SketchMake::Extrude { of, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist } = make else {
+                return false;
+            };
+            let Some(spline) = live.splines.iter().find(|s| s.name == *of) else {
+                return false;
+            };
+            let Some(i) = plate
+                .plate
+                .parts
+                .iter()
+                .position(|p| p.name == name && p.object.starts_with(&prefix))
+            else {
+                return false;
+            };
+            let unplaced = self
+                .state
+                .plate
+                .parts
+                .iter()
+                .find(|p| p.object == plate.plate.parts[i].object)
+                .is_some_and(|p| {
+                    p.origin.iter().all(|v| v.abs() < 0.05)
+                        && p.turn.iter().all(|v| v.abs() < 0.05)
+                        && p.scale.iter().all(|v| (*v - 1.0).abs() < 1e-3)
+                });
+            if !unplaced {
+                return false;
+            }
+            let Some(mesh) = bevel_preview::extrude_mesh(spline, *height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist) else {
+                return false;
+            };
+            updates.push((i, mesh));
+        }
+        let mut ev = (*plate).clone();
+        for (i, mesh) in updates {
+            let Some(rm) = ev.render.get_mut(i) else { return false };
+            *rm = mesh;
+        }
+        let scene = plate_scene::build_preview(&ev, &self.status.name, self.model_scene.as_deref());
         self.taper_shown = true;
         cx.action(ShellAction::SceneUpdated { scene, frame: false });
         true
@@ -5493,7 +5985,10 @@ impl App {
         // a spline dragged: its sketch's script as the drag leaves it, evaluated live (the
         // solids follow), committed on release by the drag's own edit
         if let PartAction::SketchPreview(preview) = a {
-            if preview.as_ref().is_some_and(|live| self.taper_preview(cx, live)) {
+            if preview
+                .as_ref()
+                .is_some_and(|live| self.taper_preview(cx, live) || self.spline_extrude_preview(cx, live))
+            {
                 return;
             }
             // a bent mesh shown, the drag put back: the plate's own scene again
@@ -5509,7 +6004,74 @@ impl App {
             }
             return;
         }
-        if self.state.slice_blocks_edits() && matches!(a, PartAction::Place { .. } | PartAction::Scale { .. } | PartAction::Drop { .. } | PartAction::LayFlat { .. } | PartAction::Tilt { .. } | PartAction::SetVisible { .. } | PartAction::SetHidden { .. } | PartAction::SetPrint { .. } | PartAction::Preview(Some(_)) | PartAction::Arrange | PartAction::SetArrangeGap(_)) {
+        if let PartAction::SeamBevelPreview(preview) = a {
+            let Some(host) = &mut self.host else { return };
+            match preview
+                .as_ref()
+                .and_then(|(instance, value, chamfer)| merge::seam_bevel_preview(&self.program.as_ref()?.0, instance, *value, *chamfer))
+            {
+                Some((file, text)) => { host.preview_source(file, text); }
+                None => { host.cancel_preview(); }
+            }
+            return;
+        }
+        if let PartAction::SketchExtrudeToLoft { instance, name } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to convert an extrusion to a spline loft.".into());
+                cx.redraw_all();
+                return;
+            }
+            let Some((c, _)) = &self.program else {
+                self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+                cx.redraw_all();
+                return;
+            };
+            match plate_edit::extrude_to_loft_edits(c, instance, name) {
+                Ok((edits, top_spline)) => {
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                        let job = host.edit(edits);
+                        self.paste_job = Some((job, vec![(instance.clone(), top_spline)], Vec::new()));
+                        self.state.ui.notices.say(NoticeView::Plate, format!("Converted {name} into an editable spline loft"));
+                    }
+                }
+                Err(msg) => {
+                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                }
+            }
+            cx.redraw_all();
+            return;
+        }
+        if let PartAction::Merge { objects } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to merge objects.".into());
+                cx.redraw_all();
+                return;
+            }
+            let (Some((c, _)), Some(ev)) = (&self.program, &self.plate) else {
+                self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+                cx.redraw_all();
+                return;
+            };
+            match merge::merge_plan(c, ev, objects) {
+                Ok(plan) => {
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                        let job = host.edit(plan.changes);
+                        self.paste_job = Some((job, Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.state.ui.notices.say(NoticeView::Plate, plan.summary);
+                    } else {
+                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready to merge yet.".into());
+                    }
+                }
+                Err(msg) => {
+                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                }
+            }
+            cx.redraw_all();
+            return;
+        }
+        if self.state.slice_blocks_edits() && matches!(a, PartAction::Place { .. } | PartAction::Scale { .. } | PartAction::Drop { .. } | PartAction::LayFlat { .. } | PartAction::Tilt { .. } | PartAction::SetVisible { .. } | PartAction::SetHidden { .. } | PartAction::SetPrint { .. } | PartAction::Preview(Some(_)) | PartAction::Arrange | PartAction::SetArrangeGap(_) | PartAction::SeamBevel { .. }) {
             return;
         }
         let deletion = match a {
@@ -6123,8 +6685,10 @@ impl MatchEvent for App {
                 }
             }
             if let Some(a) = action.downcast_ref::<fab::print::PrintAction>() {
+                let old_modeling = self.state.modeling();
                 let local_playhead = self.state.print.play.active && self.state.print.following().is_none() && a.moves_playhead();
                 if self.print_action(cx, a) {
+                    self.sync_modeling_plate_state(cx, old_modeling);
                     if local_playhead {
                         // A step of an already-visible slice: its view, layer slider and readouts.
                         fab::ui::redraw_plates(cx, &self.ui, fab::ui::stage::PLAYHEAD);
@@ -6531,10 +7095,19 @@ impl MatchEvent for App {
         let modify = live_id!(fab_modify);
         if let Some(anchor) = fab::ui::popover::dropdown_clicked(actions, modify) {
             let has_part = fab::ui::parts::active_part(&self.state).is_some();
-            fab::ui::popover::open_menu(cx, modify, code_edit::modify_menu(has_part), anchor, fab::ui::popover::MenuPlace::Below);
+            let can_merge = !fab::tools::merge::overlapping_selection(&self.state).is_empty();
+            fab::ui::popover::open_menu(cx, modify, code_edit::modify_menu(has_part, can_merge), anchor, fab::ui::popover::MenuPlace::Below);
         }
         if let Some(pick) = fab::ui::popover::menu_picked(actions, modify) {
-            if let Some(feature) = code_edit::add_pick(pick) {
+            if pick == LiveId::from_str("modify_merge") {
+                let objects = fab::tools::merge::overlapping_selection(&self.state);
+                if objects.len() >= 2 {
+                    self.part_action(cx, &PartAction::Merge { objects });
+                } else {
+                    self.state.ui.notices.say(NoticeView::Plate, "Select two or more overlapping objects to merge.".into());
+                    self.ui.redraw(cx);
+                }
+            } else if let Some(feature) = code_edit::add_pick(pick) {
                 self.add_feature(cx, feature);
             } else if let Some(op) = code_edit::shape_pick(pick) {
                 if let Some(object) = fab::ui::parts::active_part(&self.state).map(|i| self.state.plate.parts[i].object.clone()) {
@@ -7234,6 +7807,9 @@ impl AppMain for App {
         switch_watch::mark("before the widgets");
         self.ui
             .handle_event(cx, event, &mut Scope::with_data(&mut self.state));
+        if let Event::TextCopy(e) | Event::TextCut(e) = event {
+            self.text_clipboard_handled = e.written().is_some();
+        }
         if let Event::Draw(_) = event {
             self.drawn_print = self.state.print.revision;
         }

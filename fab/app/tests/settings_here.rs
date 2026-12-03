@@ -683,7 +683,7 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     assert!(!render_mode::shown(&app, "Sliced"), "the box's tool went to the Sliced view");
     wait(&app, "the box's row, picked", || Some(override_row(&app, "Print settings box 1: Density 100 %")).filter(|r| r.2));
     wait(&app, "the picked box drawn", || drawn_box(&app));
-    assert_eq!(app.locator(Selector::id("t_select")).snapshot().checked(), Some(true), "the box drawn, the tool is the Select one");
+    assert_eq!(app.locator(Selector::id("t_settings_here")).snapshot().checked(), Some(false), "the box drawn, the tool returns to Select");
     println!("[settings-here] in Normal the tool drew {:?}", drawn_box(&app).map(|w| w.node.description.to_string()));
 
     // Its Size Z field (the box's height on the plate, its rows reading in the plate's axes),
@@ -751,7 +751,7 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     let placed = block_place(&app);
     // (framed again: the camera's drag above may have left the Scale grip past the view's edge)
     frame(&app);
-    app.locator(Selector::id("t_scale")).wait_visible().click();
+    app.press_key(KeyCode::KeyS);
     let (hx, hy) = steady(&app, Role::Generic, "Scale");
     let view = app.locator(Selector::id("viewport")).snapshot().bounds;
     assert!(view.contains(hx as f32, hy as f32), "the Scale grip at ({hx:.0}, {hy:.0}) is off the view {view:?}");
@@ -768,7 +768,7 @@ fn a_box_is_drawn_while_picked_follows_its_fields_and_a_click_on_the_model_picks
     println!("[settings-here] the click picked the part and the Scale tool scaled it: {scaled}");
 
     // Esc in the view: nothing picked, no box drawn.
-    app.locator(Selector::id("t_select")).click();
+    app.press_key(KeyCode::KeyW);
     let (cx, cy) = middle(&app.locator(Selector::id("viewport")).snapshot());
     mouse(&app, "down", cx, cy, 0);
     mouse(&app, "up", cx, cy, 0);

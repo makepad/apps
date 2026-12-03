@@ -610,7 +610,7 @@ const SHAPE_EDITS: [(&str, &str, fab::api::ShapeOp); 9] = {
 /// away or joined, a flat or a plane cut, a split, a print settings box over it. Off with no part
 /// selected. Its picks are the feature menu's and the shape edits' ids ([`add_pick`],
 /// [`shape_pick`]) and `modify_settings_here`.
-pub fn modify_menu(has_part: bool) -> Vec<fab::ui::popover::MenuItem> {
+pub fn modify_menu(has_part: bool, can_merge: bool) -> Vec<fab::ui::popover::MenuItem> {
     use fab::ui::popover::MenuItem;
     use makepad_widgets::LiveId;
     let features: Vec<MenuItem> = add_menu().into_iter().filter(|m| m.id != LiveId::from_str("add_group_primitive")).collect();
@@ -620,6 +620,8 @@ pub fn modify_menu(has_part: bool) -> Vec<fab::ui::popover::MenuItem> {
     let cuts = ["self://resources/icons/cut_box.svg", "self://resources/icons/cut_cylinder.svg", "self://resources/icons/cut_sphere.svg"];
     let joins = [icon("box"), icon("cylinder"), icon("sphere")];
     vec![
+        MenuItem::new(LiveId::from_str("modify_merge"), "Merge overlapping").svg("self://resources/icons/add.svg").enabled_if(can_merge),
+        MenuItem::sep(),
         MenuItem::new(LiveId::from_str("modify_feature"), "Add feature").svg("self://resources/icons/plus.svg").flyout(features).enabled_if(has_part),
         MenuItem::new(LiveId::from_str("modify_cut"), "Cut away").svg(cuts[0]).flyout(prims("subtract", cuts)).enabled_if(has_part),
         MenuItem::new(LiveId::from_str("modify_join"), "Join").svg("self://resources/icons/add.svg").flyout(prims("add", joins)).enabled_if(has_part),

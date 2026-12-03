@@ -1569,6 +1569,8 @@ pub struct UiState {
     /// Edit > Undo the AI's Last Turn: the presses of Undo that take the AI's last turn back,
     /// while its steps are the newest (None: not offered).
     pub undo_turn: Option<usize>,
+    /// Whether the app's shape/spline/model clipboard currently holds something to paste.
+    pub has_clipboard: bool,
     pub workspaces: crate::workspaces::Workspaces,
     /// The plate's mode, kept while no Plate editor shows ([`Self::mode`] is the one in force).
     pub plate_mode: PlateMode,
@@ -1811,6 +1813,7 @@ impl Default for UiState {
             modelling: Modelling::Fast,
             invert_wheel: false,
             undo_turn: None,
+            has_clipboard: false,
             workspaces: crate::workspaces::Workspaces::default(),
             plate_mode: PlateMode::Design,
             modeling: true,
@@ -2276,6 +2279,30 @@ impl PlatePart {
     }
 }
 
+/// Exact intersection seam of a merged B-rep solid (`// Fab merge:`), expressed in plate mm
+/// (Z-up) for on-canvas intersection-line rendering and interactive fillet/chamfer handles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergedSeam {
+    /// Placed plate part object id (e.g. `"merge1/merged_done"`).
+    pub object: String,
+    /// Script instance name (e.g. `"merge1"`).
+    pub instance: String,
+    /// Parameter key for the signed seam bevel (`"merge1/merged_seam"`).
+    pub param_key: String,
+    /// Current bevel/chamfer size in mm (`>= 0.0`).
+    pub value: f64,
+    /// `false` = round fillet, `true` = chamfer.
+    pub chamfer: bool,
+    /// Maximum sensible bevel/chamfer size in mm.
+    pub max: f64,
+    /// Exact 3D intersection seam polylines in plate mm.
+    pub curves: Vec<Vec<[f64; 3]>>,
+    /// Handle anchor point on the intersection seam in plate mm.
+    pub anchor: [f64; 3],
+    /// Unit outward bisector normal at `anchor` in plate space.
+    pub normal: [f64; 3],
+}
+
 /// The plate the app evaluated, and the printer it is for.
 #[derive(Clone, Debug, Default)]
 pub struct PlateInfo {
@@ -2286,6 +2313,8 @@ pub struct PlateInfo {
     /// The sketch scripts' solids: the script instance, the solid's name (its part's), and how
     /// it is made.
     pub sketch_solids: Vec<(String, String, SketchMake)>,
+    /// Exact intersection seams of merged B-rep objects on the plate.
+    pub merged_seams: Vec<MergedSeam>,
     /// The project's requested shelf-pack gap in mm, before any sequential-print clearance.
     pub arrange_gap: Option<f64>,
     pub nozzles: Vec<String>,
@@ -2434,7 +2463,9 @@ pub enum PartAction {
     /// The plate's global set back to the profile.
     ClearPlateSettings,
     /// Its origin to `at` on the bed (mm), turned about it to `rotate` about Z (degrees).
-    Place { object: String, at: [f64; 2], rotate: f64 },
+    /// When `z` is `Some(z_mm)` (Design view), places the model origin at `z_mm` with `drop: false`
+    /// (allowing movement below Z = 0); when `None` (Print view), drops the part onto the plate.
+    Place { object: String, at: [f64; 2], z: Option<f64>, rotate: f64 },
     /// Scaled to `scale` about its origin: its `place` scale itself, factors along its own axes
     /// (the printer's X, Y, Z before its turn), one undo step.
     Scale { object: String, scale: [f64; 3] },
@@ -2473,14 +2504,29 @@ pub enum PartAction {
     SketchMove { instance: String, splines: Vec<SketchSpline>, remake: Option<(String, SketchMake)> },
     /// A solid made of splines of sketch `instance`, one undo step.
     SketchMake { instance: String, make: SketchMake },
-    /// Solid `name` of sketch `instance` made anew (an extrusion's height and bevels), one undo
-    /// step.
+    /// Multiple solids made in sketch `instance` (e.g. composed overlapping regions), one undo step.
+    SketchMakeMany { instance: String, makes: Vec<SketchMake> },
+    /// Solid `name` of sketch `instance` made anew (an extrusion's height, taper, twist, or bevels),
+    /// one undo step.
     SketchRemake { instance: String, name: String, make: SketchMake },
+    /// Convert extrusion `name` of sketch `instance` into a `Loft` by materializing its extruded
+    /// end shape (with current taper & twist) as an editable spline while preserving top/bottom
+    /// bevel and chamfer properties, one undo step.
+    SketchExtrudeToLoft { instance: String, name: String },
     /// Splines of sketch `instance` as a drag leaves them, shown live with the solids made of
     /// them (evaluated, not committed: only the newest); none, the preview ends.
     SketchPreview(Option<SketchLive>),
     /// Splines of sketch `instance` taken out, with the solids made of them, one undo step.
     SketchDelete { instance: String, splines: Vec<String> },
+    /// Merge two or more overlapping 3D objects into one exact B-rep union with an interactive
+    /// intersection seam (fillet/chamfer), one undo step.
+    Merge { objects: Vec<String> },
+    /// Commit a merged object's intersection seam bevel/chamfer size (`value >= 0`) and style,
+    /// one undo step.
+    SeamBevel { instance: String, value: f64, chamfer: bool },
+    /// Live preview while dragging or scrubbing a merged object's intersection seam bevel/chamfer;
+    /// `None` cancels the preview.
+    SeamBevelPreview(Option<(String, f64, bool)>),
     /// Live feedback while a gizmo drags (no edit yet): offset in mm and
     /// turn in degrees; `None` ends it.
     Preview(Option<(String, [f64; 3], f64)>),
@@ -2719,10 +2765,16 @@ pub struct SketchLive {
 /// A solid the spline toolbar makes of selected splines (`fab_model::sketch::Make`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SketchMake {
-    Loft(Vec<String>),
-    /// A closed spline raised `height` mm, its top and bottom edges bevelled (mm), round or with
-    /// a chamfer.
-    Extrude { of: String, height: f64, top: f64, bottom: f64, chamfer: bool, taper: f64 },
+    /// Through closed splines, bottom to top, with independent top and bottom round/chamfer bevels.
+    Loft { of: Vec<String>, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool },
+    /// A closed spline raised `height` mm, its top and bottom edges bevelled (mm), each
+    /// independently round (`false`) or chamfered (`true`), with top `taper` scale and `twist`
+    /// rotation (degrees CCW).
+    Extrude { of: String, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: f64, twist: f64 },
+    /// A closed planar region (outer boundary + optional holes, in plate mm on plane `z`) raised
+    /// `height` mm, with independent top/bottom round or chamfer bevels, `taper` scale, and `twist`
+    /// rotation (degrees CCW).
+    ExtrudeRegion { z: f64, outer: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: f64, twist: f64 },
     Lathe(String),
     Sweep { profile: String, path: String },
     /// A wall on a closed spline's outline, its top rim spline `rim` (empty: a new one); a

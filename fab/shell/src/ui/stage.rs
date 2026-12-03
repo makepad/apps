@@ -89,32 +89,51 @@ fn part_sidebar_width(preferred: f64, view_w: f64) -> f64 {
     preferred.clamp(PART_SIDE_MIN_W, max_w)
 }
 
-/// The picked part when it is a sketch's sheet or wall: its sketch, its name and how it is made.
+/// The selected sketch sheet or wall: the one selected spline's sheet or wall when any spline is
+/// selected, else the picked 3D part's (matches `tools::sketch::lift_target`).
 fn selected_wall(state: &AppState) -> Option<(String, String, SketchMake)> {
-    // the picked part, else the one selected spline's sheet or wall (its outline just extruded)
-    let part = active_part(state).and_then(|i| state.plate.parts.get(i)).and_then(|p| {
-        state.plate.sketch_solids.iter()
-            .find(|(instance, name, make)| *instance == p.script && *name == p.name && matches!(make, SketchMake::Wall { .. }))
-            .cloned()
-    });
-    part.or_else(|| match crate::tools::sketch::selected(state).as_slice() {
-        [s] => crate::tools::sketch::extrusion_of(state, s).filter(|(_, m)| matches!(m, SketchMake::Wall { .. })).map(|(name, make)| (s.instance.clone(), name, make)),
-        _ => None,
-    })
+    let draft = crate::tools::sketch::draft();
+    if !draft.selected.is_empty() {
+        return match crate::tools::sketch::selected(state).as_slice() {
+            [s] => crate::tools::sketch::extrusion_of(state, s)
+                .filter(|(_, m)| matches!(m, SketchMake::Wall { .. }))
+                .map(|(name, make)| (s.instance.clone(), name, make)),
+            _ => None,
+        };
+    }
+    let (s, name, make) = crate::tools::sketch::selected_part_extrusion(state)?;
+    matches!(make, SketchMake::Wall { .. }).then(|| (s.instance.clone(), name, make))
 }
 
-/// The picked part when it is a sketch's extrusion: its sketch, its name and how it is made.
+/// The selected sketch extrusion or loft: the one selected spline's solid when any spline is
+/// selected, else the picked 3D part's (matches `tools::sketch::lift_target`).
 fn selected_extrusion(state: &AppState) -> Option<(String, String, SketchMake)> {
-    // the picked part, else the one selected spline's extrusion (just extruded: its depth at hand)
-    let part = active_part(state).and_then(|i| state.plate.parts.get(i)).and_then(|p| {
-        state.plate.sketch_solids.iter()
-            .find(|(instance, name, make)| *instance == p.script && *name == p.name && matches!(make, SketchMake::Extrude { .. }))
-            .cloned()
-    });
-    part.or_else(|| match crate::tools::sketch::selected(state).as_slice() {
-        [s] => crate::tools::sketch::extrusion_of(state, s).map(|(name, make)| (s.instance.clone(), name, make)),
-        _ => None,
-    })
+    let draft = crate::tools::sketch::draft();
+    if !draft.selected.is_empty() {
+        return match crate::tools::sketch::selected(state).as_slice() {
+            [s] => crate::tools::sketch::extrusion_of(state, s)
+                .filter(|(_, m)| matches!(m, SketchMake::Extrude { .. } | SketchMake::Loft { .. }))
+                .map(|(name, make)| (s.instance.clone(), name, make)),
+            _ => None,
+        };
+    }
+    let (s, name, make) = crate::tools::sketch::selected_part_extrusion(state)?;
+    matches!(
+        make,
+        SketchMake::Extrude { .. } | SketchMake::ExtrudeRegion { .. } | SketchMake::Loft { .. }
+    )
+    .then(|| (s.instance.clone(), name, make))
+}
+
+/// An active extrusion eligible to convert its extruded top end shape into an editable loft spline.
+fn convertible_extrusion(state: &AppState) -> Option<(String, String)> {
+    let (instance, name, make) = selected_extrusion(state)?;
+    let ok = match &make {
+        SketchMake::Extrude { .. } => true,
+        SketchMake::ExtrudeRegion { holes, .. } => holes.is_empty(),
+        _ => false,
+    };
+    ok.then_some((instance, name))
 }
 
 /// The Part sidebar's gap to the view's right edge.
@@ -233,18 +252,6 @@ script_mod! {
                     flow: Down
                     padding: 3
                     spacing: 1
-                    FabTip{ text: #(keymap::tooltip(Key::Select))
-                        t_select := Tool{ a11y: {label: "Select"} draw_icon +: { svg: crate_resource("self://resources/icons/select.svg") } }
-                    }
-                    FabTip{ text: #(keymap::tooltip(Key::Move))
-                        t_move := Tool{ a11y: {label: "Move"} draw_icon +: { svg: crate_resource("self://resources/icons/move.svg") } }
-                    }
-                    rotate_tip := FabTip{ text: #(keymap::tooltip(Key::Rotate))
-                        t_rotate := Tool{ a11y: {label: "Turn"} draw_icon +: { svg: crate_resource("self://resources/icons/rotate.svg") } }
-                    }
-                    FabTip{ text: #(keymap::tooltip(Key::Scale))
-                        t_scale := Tool{ a11y: {label: "Scale"} draw_icon +: { svg: crate_resource("self://resources/icons/scale.svg") } }
-                    }
                     FabTip{ text: #(keymap::tooltip(Key::Shape))
                         t_shape := Tool{ a11y: {label: "Edit shape"} draw_icon +: { svg: crate_resource("self://resources/icons/shape.svg") } }
                     }
@@ -572,8 +579,8 @@ script_mod! {
                             sk_sides := mod.widgets.ValueInput{width: 100 height: 26 label: "Corners" a11y: {label: "Corners"} min: 3.0 max: 32.0 step: 1.0 precision: 0}
                         }
                         VSep{}
-                        FabTip{ text: "The height over the bed of the plane the next section is drawn on (each closed section raises it)"
-                            sk_height := mod.widgets.ValueInput{width: 120 height: 26 label: "Height" a11y: {label: "Sketch height"} min: 0.0 max: 400.0 step: 1.0 precision: 0 suffix: " mm"}
+                        FabTip{ text: "The height of the plane the next section is drawn on (in Design view, may be below 0; each closed section raises it)"
+                            sk_height := mod.widgets.ValueInput{width: 120 height: 26 label: "Height" a11y: {label: "Sketch height"} min: -400.0 max: 400.0 step: 1.0 precision: 0 suffix: " mm"}
                         }
                         VSep{}
                         FabTip{ text: "Take the last point back (Backspace)"
@@ -596,12 +603,23 @@ script_mod! {
                         spacing: 4
                         a11y: {label: "Splines"}
                         spline_count := mod.widgets.FabLabelSmall{ text: "" margin: Inset{right: 4} draw_text +: { color: fab.color_text_dim } }
+                        sp_close_group := View{
+                            visible: false
+                            width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 4
+                            FabTip{ text: "Close the selected open polyline or spline into a closed loop so it can be extruded"
+                                sp_close := mod.widgets.FabButton{ text: "Close" height: 26 }
+                            }
+                            VSep{}
+                        }
                         FabTip{ text: "Loft: a part through the selected closed splines, bottom to top (each at its own height)"
                             sp_loft := mod.widgets.FabButton{ text: "Loft" height: 26 }
                         }
                         VSep{}
-                        FabTip{ text: "Extrude: each selected closed spline raised into a part, this high off its plane"
+                        FabTip{ text: "Extrude: raise each selected closed shape or spline into a 3D solid (with height, bevel, chamfer and taper handles)"
                             sp_extrude := mod.widgets.FabButton{ text: "Extrude" height: 26 }
+                        }
+                        FabTip{ text: "Wall: raise a hollow wall along each selected closed outline (height, thickness, side and taper editable)"
+                            sp_wall := mod.widgets.FabButton{ text: "Wall" height: 26 }
                         }
                         FabTip{ text: "How high Extrude raises a spline"
                             sp_height := mod.widgets.ValueInput{width: 104 height: 26 label: "Height" a11y: {label: "Extrude height"} min: 0.1 max: 400.0 step: 1.0 precision: 1 suffix: " mm"}
@@ -614,8 +632,8 @@ script_mod! {
                             sp_sweep := mod.widgets.FabButton{ text: "Sweep" height: 26 }
                         }
                     }
-                    // The selected extrusion: its height and bevels (its handles in the view set them
-                    // too), round or with a chamfer.
+                    // The selected extrusion or loft: height/taper/rotation (for extrusions),
+                    // independent top & bottom bevel/chamfer controls, and Convert to spline.
                     bevel_bar := ToolRow{
                         visible: false
                         flow: Right
@@ -623,24 +641,51 @@ script_mod! {
                         padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
                         spacing: 4
                         a11y: {label: "Extrusion"}
-                        FabTip{ text: "How high the spline is raised (the arrow on the part sets it too)"
-                            ex_height := mod.widgets.ValueInput{width: 112 height: 26 label: "Height" a11y: {label: "Extrusion height"} min: 0.2 max: 400.0 step: 0.5 precision: 1 suffix: " mm"}
+                        ex_shape_group := View{
+                            width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 4
+                            FabTip{ text: "How high the spline is raised (the arrow on the part sets it too)"
+                                ex_height := mod.widgets.ValueInput{width: 108 height: 26 label: "Height" a11y: {label: "Extrusion height"} min: 0.2 max: 400.0 step: 0.5 precision: 1 suffix: " mm"}
+                            }
+                            FabTip{ text: "Scale of the extruded top shape relative to the base (100%: straight)"
+                                ex_taper := mod.widgets.ValueInput{width: 96 height: 26 label: "Taper" a11y: {label: "Extrusion taper"} min: 5.0 max: 800.0 step: 5.0 precision: 0 suffix: "%"}
+                            }
+                            FabTip{ text: "Rotation of the extruded top shape about its center (twist)"
+                                ex_twist := mod.widgets.ValueInput{width: 96 height: 26 label: "Rotate" a11y: {label: "Extruded end rotation"} min: -360.0 max: 360.0 step: 5.0 precision: 0 suffix: "°"}
+                            }
+                            VSep{}
                         }
-                        VSep{}
                         FabTip{ text: "The bevel round the top edge (0: none)"
                             ex_top := mod.widgets.ValueInput{width: 104 height: 26 label: "Top" a11y: {label: "Top bevel"} min: 0.0 max: 100.0 step: 0.2 precision: 1 suffix: " mm"}
                         }
+                        View{
+                            width: Fit height: Fit flow: Right align: Align{y: 0.5}
+                            a11y: {role: "radio_group" label: "Top bevel style"}
+                            FabTip{ text: "Round top edge (fillet)"
+                                ex_top_round := mod.widgets.FabSegmentTab{ text: "Round" a11y: {label: "Round top edge"} }
+                            }
+                            FabTip{ text: "Chamfered top edge"
+                                ex_top_chamfer := mod.widgets.FabSegmentTab{ text: "Chamfer" a11y: {label: "Chamfered top edge"} }
+                            }
+                        }
+                        VSep{}
                         FabTip{ text: "The bevel round the bottom edge (0: none)"
                             ex_bottom := mod.widgets.ValueInput{width: 116 height: 26 label: "Bottom" a11y: {label: "Bottom bevel"} min: 0.0 max: 100.0 step: 0.2 precision: 1 suffix: " mm"}
                         }
                         View{
                             width: Fit height: Fit flow: Right align: Align{y: 0.5}
-                            a11y: {role: "radio_group" label: "Bevel"}
-                            FabTip{ text: "Round bevels"
-                                ex_round := mod.widgets.FabSegmentTab{ text: "Round" a11y: {label: "Round bevels"} }
+                            a11y: {role: "radio_group" label: "Bottom bevel style"}
+                            FabTip{ text: "Round bottom edge (fillet)"
+                                ex_bottom_round := mod.widgets.FabSegmentTab{ text: "Round" a11y: {label: "Round bottom edge"} }
                             }
-                            FabTip{ text: "Chamfered bevels"
-                                ex_chamfer := mod.widgets.FabSegmentTab{ text: "Chamfer" a11y: {label: "Chamfered bevels"} }
+                            FabTip{ text: "Chamfered bottom edge"
+                                ex_bottom_chamfer := mod.widgets.FabSegmentTab{ text: "Chamfer" a11y: {label: "Chamfered bottom edge"} }
+                            }
+                        }
+                        ex_spline_group := View{
+                            width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 4
+                            VSep{}
+                            FabTip{ text: "Convert the extruded top shape into an editable spline (switches this extrusion to a loft while preserving bevel and chamfer properties)"
+                                ex_to_spline := mod.widgets.FabButton{ text: "To spline" height: 26 }
                             }
                         }
                     }
@@ -672,6 +717,43 @@ script_mod! {
                         }
                         FabTip{ text: "Thicken the sheet into a wall of this thickness"
                             wl_thicken := mod.widgets.FabButtonAccent{ text: "Thicken" height: 26 padding: Inset{left: 12 right: 12} margin: Inset{left: 4} }
+                        }
+                    }
+                    // Overlapping selected 3D objects: merge into one exact B-rep solid with an
+                    // interactive intersection seam.
+                    merge_bar := ToolRow{
+                        visible: false
+                        flow: Right
+                        align: Align{y: 0.5}
+                        padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
+                        spacing: 6
+                        a11y: {label: "Merge overlapping objects"}
+                        merge_count := mod.widgets.FabLabelSmall{ text: "" margin: Inset{right: 4} draw_text +: { color: fab.color_text_dim } }
+                        FabTip{ text: "Merge the selected overlapping 3D objects into one solid with an editable intersection line"
+                            merge_go := mod.widgets.FabButtonAccent{ text: "Merge" height: 26 padding: Inset{left: 12 right: 12} }
+                        }
+                    }
+                    // The selected merged object's intersection seam bevel / chamfer control
+                    // (matching the extrusion bevel bar's Round / Chamfer UX).
+                    seam_bar := ToolRow{
+                        visible: false
+                        flow: Right
+                        align: Align{y: 0.5}
+                        padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
+                        spacing: 4
+                        a11y: {label: "Intersection bevel"}
+                        FabTip{ text: "Bevel size along the merged objects' intersection line (0: sharp intersection)"
+                            seam_val := mod.widgets.ValueInput{width: 148 height: 26 label: "Intersection" a11y: {label: "Intersection bevel"} min: 0.0 max: 40.0 step: 0.2 precision: 1 suffix: " mm"}
+                        }
+                        View{
+                            width: Fit height: Fit flow: Right align: Align{y: 0.5}
+                            a11y: {role: "radio_group" label: "Intersection bevel style"}
+                            FabTip{ text: "Round intersection line (fillet)"
+                                seam_round := mod.widgets.FabSegmentTab{ text: "Round" a11y: {label: "Round intersection"} }
+                            }
+                            FabTip{ text: "Chamfered intersection line"
+                                seam_chamfer := mod.widgets.FabSegmentTab{ text: "Chamfer" a11y: {label: "Chamfer intersection"} }
+                            }
                         }
                     }
                     // Arrange: the room it keeps between parts, and the button that arranges them all.
@@ -1329,15 +1411,32 @@ struct ToolBarsKey {
     lay_flat: Option<(bool, crate::tools::picks::PickKind)>,
     sculpt: Option<StrokeOp>,
     force: Option<ForceKind>,
-    /// The sketch's row: spline or polyline, the shape drawn, its corners, and the plane's
-    /// height (bits).
-    sketch: Option<(bool, Option<ShapeKind>, u32, u64)>,
-    /// The selected splines' row: how many are selected.
-    splines: Option<usize>,
-    /// The selected extrusion's row: its height and bevels (bits) and whether they are chamfers.
-    bevel: Option<(u64, u64, u64, bool)>,
+    /// The sketch's row: spline or polyline, the shape drawn, its corners, the plane's
+    /// height (bits), and whether Design modeling mode is active (controls negative Z bounds).
+    sketch: Option<(bool, Option<ShapeKind>, u32, u64, bool)>,
+    /// The selected splines'/shapes'/regions'/segments' row: count, kind tag, and whether any open 3+ pt spline/polyline can be closed.
+    splines: Option<(usize, u8, bool)>,
+    /// The selected extrusion's or loft's row: geometry & bevel controls.
+    bevel: Option<BevelBarKey>,
     /// The selected sheet's or wall's row: its height and thickness (bits), its side, a sheet.
     wall: Option<(u64, u64, bool, bool)>,
+    /// Number of selected overlapping 3D objects eligible for Merge.
+    merge: Option<usize>,
+    /// Selected merged object's intersection bevel (value bits, chamfer, max bits).
+    seam: Option<(u64, bool, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct BevelBarKey {
+    is_extrude: bool,
+    can_to_spline: bool,
+    height: u64,
+    taper_pct: u64,
+    twist: u64,
+    top: u64,
+    bottom: u64,
+    top_chamfer: bool,
+    bottom_chamfer: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1827,9 +1926,26 @@ impl FabStage {
         if state.slice_blocks_edits() {
             // Keep Delete discoverable; the app explains that editing needs Design.
             let part = if tree.is_some() { "Delete part" } else { "Delete" };
-            return tree.into_iter().chain([settings, test_cube, MenuItem::new(live_id!(part_delete), part).key(&keymap::shortcut(Key::Delete)).enabled_if(has)]).collect();
+            let copy = MenuItem::new(live_id!(part_copy), "Copy").key(&keymap::shortcut(Key::Copy)).enabled_if(has || !crate::tools::sketch::selected(state).is_empty());
+            return tree.into_iter().chain([settings, test_cube, copy, MenuItem::new(live_id!(part_delete), part).key(&keymap::shortcut(Key::Delete)).enabled_if(has)]).collect();
         }
         let mut items: Vec<MenuItem> = tree.into_iter().collect();
+        let can_merge = crate::tools::merge::overlapping_selection(state).len() >= 2;
+        if can_merge {
+            items.push(MenuItem::new(live_id!(ctx_merge), "Merge overlapping objects"));
+        }
+        if convertible_extrusion(state).is_some() {
+            items.push(MenuItem::new(live_id!(ctx_extrude_to_spline), "Convert extruded end to spline"));
+        }
+        let open_sel = crate::tools::sketch::selected(state);
+        if open_sel.iter().any(|s| !s.closed && s.points.len() >= 3) {
+            let label = if open_sel.iter().filter(|s| !s.closed && s.points.len() >= 3).all(|s| !s.smooth) {
+                "Close polyline"
+            } else {
+                "Close spline"
+            };
+            items.push(MenuItem::new(live_id!(ctx_close_spline), label));
+        }
         items.push(MenuItem::new(live_id!(ctx_drop), "Drop to plate").enabled_if(has));
         items.extend(override_feature);
         items.push(settings);
@@ -2342,27 +2458,18 @@ impl Widget for FabStage {
         }
         let tools = ids!(model_ui.left.tools);
         let tv = v.view(cx, tools);
-        if tv.radio_button(cx, ids!(t_select)).clicked(actions) {
-            Self::set_mode(cx, state, GizmoMode::Off);
-        }
-        if tv.radio_button(cx, ids!(t_move)).clicked(actions) {
-            Self::set_mode(cx, state, GizmoMode::Move);
-        }
-        if tv.radio_button(cx, ids!(t_rotate)).clicked(actions) {
-            Self::set_mode(cx, state, GizmoMode::Rotate);
-        }
-        if tv.radio_button(cx, ids!(t_scale)).clicked(actions) {
-            Self::set_mode(cx, state, GizmoMode::Scale);
-        }
+        let toggle_mode = |mode: GizmoMode| {
+            if state.tool == Tool::Select && state.ui.gizmo == mode { GizmoMode::Off } else { mode }
+        };
         if tv.radio_button(cx, ids!(t_shape)).clicked(actions) {
-            Self::set_mode(cx, state, GizmoMode::Shape);
+            Self::set_mode(cx, state, toggle_mode(GizmoMode::Shape));
         }
         if tv.radio_button(cx, ids!(t_paint)).clicked(actions) {
-            Self::set_mode(cx, state, GizmoMode::Paint);
+            Self::set_mode(cx, state, toggle_mode(GizmoMode::Paint));
             cx.redraw_area(v.area());
         }
         if tv.radio_button(cx, ids!(t_sculpt)).clicked(actions) {
-            Self::set_mode(cx, state, GizmoMode::Sculpt);
+            Self::set_mode(cx, state, toggle_mode(GizmoMode::Sculpt));
             cx.redraw_area(v.area());
         }
         // Arrange: the rail's button opens its row (and closes it); the row's Arrange arranges
@@ -2395,7 +2502,11 @@ impl Widget for FabStage {
             }
         }
         if tv.radio_button(cx, ids!(t_force)).clicked(actions) {
-            Self::force_tool(cx, state);
+            if state.force_tool() {
+                Self::set_mode(cx, state, GizmoMode::Off);
+            } else {
+                Self::force_tool(cx, state);
+            }
             cx.redraw_area(v.area());
         }
         // The paint strip beside the rail.
@@ -2543,7 +2654,8 @@ impl Widget for FabStage {
             self.draw_keys.tools = None;
         }
         if let Some(z) = sk.value_input(cx, ids!(sk_height)).ended(actions).filter(|z| z.is_finite()) {
-            crate::tools::sketch::edit(cx, |d| d.z = z.max(0.0));
+            let z = if state.modeling() { z } else { z.max(0.0) };
+            crate::tools::sketch::edit(cx, |d| d.z = z);
         }
         if sk.radio_button(cx, ids!(sk_undo)).clicked(actions) {
             crate::tools::sketch::edit(cx, |d| { d.points.pop(); });
@@ -2565,19 +2677,63 @@ impl Widget for FabStage {
         let names = || of.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
         let make = |cx: &mut Cx, make: SketchMake| if let Some(instance) = instance.clone() { cx.action(PartAction::SketchMake { instance, make }) };
         let say = |cx: &mut Cx, why: &str| cx.action(ShellAction::Notice { view: NoticeView::Plate, text: why.into() });
-        if sp.button(cx, ids!(sp_loft)).clicked(actions) {
-            make(cx, SketchMake::Loft(names()));
+        if sp.button(cx, ids!(sp_close)).clicked(actions) {
+            crate::tools::sketch::close_selected(cx, state);
         }
-        // a fill extrudes into a solid; an outline into a sheet (to be thickened into a wall)
+        if sp.button(cx, ids!(sp_loft)).clicked(actions) {
+            make(cx, SketchMake::Loft { of: names(), top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false });
+        }
+        // Extrude raises any selected closed shape, spline, overlapping fill region(s), or
+        // closed line-segment composition into a solid with height/bevel/taper/twist gizmos;
+        // Wall raises a hollow wall along the closed outline.
+        let composed_sel = crate::tools::sketch::composed_selection(state, &crate::tools::sketch::draft());
         if sp.button(cx, ids!(sp_extrude)).clicked(actions) {
-            let fills = crate::tools::sketch::draft().fills;
+            match &composed_sel {
+                crate::tools::sketch::ComposedSelection::Regions { regions, .. }
+                | crate::tools::sketch::ComposedSelection::SegmentsClosed { regions, .. } if !regions.is_empty() => {
+                    let inst = regions[0].instance.clone();
+                    let makes: Vec<SketchMake> = regions
+                        .iter()
+                        .map(|r| SketchMake::ExtrudeRegion {
+                            z: r.z,
+                            outer: r.outer.clone(),
+                            holes: r.holes.clone(),
+                            height: self.extrude_h,
+                            top: 0.0,
+                            bottom: 0.0,
+                            top_chamfer: false,
+                            bottom_chamfer: false,
+                            taper: 1.0,
+                            twist: 0.0,
+                        })
+                        .collect();
+                    if makes.len() == 1 {
+                        cx.action(PartAction::SketchMake { instance: inst, make: makes.into_iter().next().unwrap() });
+                    } else {
+                        cx.action(PartAction::SketchMakeMany { instance: inst, makes });
+                    }
+                    crate::tools::sketch::clear_selection(cx);
+                }
+                crate::tools::sketch::ComposedSelection::SegmentsOpen { .. } => {
+                    say(cx, "Extrude: select closing line segments to form a closed shape first");
+                }
+                _ => {
+                    for s in &of {
+                        if s.closed {
+                            make(cx, SketchMake::Extrude { of: s.name.clone(), height: self.extrude_h, top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 });
+                        } else {
+                            say(cx, "Extrude: close the spline first (click its first point) to extrude it into a solid");
+                        }
+                    }
+                }
+            }
+        }
+        if sp.button(cx, ids!(sp_wall)).clicked(actions) {
             for s in &of {
-                if fills.iter().any(|k| k.0 == s.instance && k.1 == s.name) {
-                    make(cx, SketchMake::Extrude { of: s.name.clone(), height: self.extrude_h, top: 0.0, bottom: 0.0, chamfer: false, taper: 1.0 });
-                } else if s.closed {
-                    make(cx, SketchMake::Wall { of: s.name.clone(), rim: String::new(), height: self.extrude_h, thickness: 2.0, outward: true, sheet: true, taper: 1.0 });
+                if s.closed {
+                    make(cx, SketchMake::Wall { of: s.name.clone(), rim: String::new(), height: self.extrude_h, thickness: 2.0, outward: true, sheet: false, taper: 1.0 });
                 } else {
-                    say(cx, "Extrude: an open spline's outline makes no sheet yet; close it, or select a closed shape's fill");
+                    say(cx, "Wall: close the spline first (click its first point) to raise a wall on it");
                 }
             }
         }
@@ -2608,18 +2764,103 @@ impl Widget for FabStage {
                 cx.action(PartAction::SketchRemake { instance, name, make: SketchMake::Wall { of, rim, height, thickness, outward, sheet, taper } });
             }
         }
-        // the selected extrusion's height, bevels and their kind
-        if let Some((instance, name, SketchMake::Extrude { of, height, top, bottom, chamfer, taper })) = selected_extrusion(state) {
+        // the selected extrusion's or loft's geometry, bevels, and Convert-to-spline action
+        if let Some((instance, name, make)) = selected_extrusion(state) {
             let ex = v.widget(cx, ids!(model_ui.context.bevel_bar));
-            let mut next = (height, top, bottom, chamfer);
-            if let Some(h) = ex.value_input(cx, ids!(ex_height)).ended(actions).filter(|h| h.is_finite() && *h > 0.0) { next.0 = h; }
-            if let Some(t) = ex.value_input(cx, ids!(ex_top)).ended(actions).filter(|t| t.is_finite()) { next.1 = t.max(0.0); }
-            if let Some(b) = ex.value_input(cx, ids!(ex_bottom)).ended(actions).filter(|b| b.is_finite()) { next.2 = b.max(0.0); }
-            if ex.radio_button(cx, ids!(ex_round)).clicked(actions) { next.3 = false; }
-            if ex.radio_button(cx, ids!(ex_chamfer)).clicked(actions) { next.3 = true; }
-            if next != (height, top, bottom, chamfer) {
-                let (height, top, bottom, chamfer) = next;
-                cx.action(PartAction::SketchRemake { instance, name, make: SketchMake::Extrude { of, height, top, bottom, chamfer, taper } });
+            if ex.button(cx, ids!(ex_to_spline)).clicked(actions) {
+                cx.action(PartAction::SketchExtrudeToLoft { instance, name });
+            } else {
+                let (height, taper, twist, top, bottom, top_chamfer, bottom_chamfer) = match &make {
+                    SketchMake::Extrude { height, taper, twist, top, bottom, top_chamfer, bottom_chamfer, .. }
+                    | SketchMake::ExtrudeRegion { height, taper, twist, top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                        (*height, *taper, *twist, *top, *bottom, *top_chamfer, *bottom_chamfer)
+                    }
+                    SketchMake::Loft { top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                        (0.0, 1.0, 0.0, *top, *bottom, *top_chamfer, *bottom_chamfer)
+                    }
+                    _ => unreachable!(),
+                };
+                let with_vals = |h: f64, tp: f64, tw: f64, t: f64, b: f64, tch: bool, bch: bool| -> SketchMake {
+                    let mut m = make.clone();
+                    match &mut m {
+                        SketchMake::Extrude { height, taper, twist, top, bottom, top_chamfer, bottom_chamfer, .. }
+                        | SketchMake::ExtrudeRegion { height, taper, twist, top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                            (*height, *taper, *twist, *top, *bottom, *top_chamfer, *bottom_chamfer) = (h, tp, tw, t, b, tch, bch);
+                        }
+                        SketchMake::Loft { top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                            (*top, *bottom, *top_chamfer, *bottom_chamfer) = (t, b, tch, bch);
+                        }
+                        _ => {}
+                    }
+                    m
+                };
+                let mut next = (height, taper, twist, top, bottom, top_chamfer, bottom_chamfer);
+                let mut ended = false;
+                if let Some(h) = ex.value_input(cx, ids!(ex_height)).ended(actions).filter(|h| h.is_finite() && *h > 0.0) { next.0 = h; ended = true; }
+                if let Some(tp) = ex.value_input(cx, ids!(ex_taper)).ended(actions).filter(|v| v.is_finite() && *v > 0.0) { next.1 = (tp / 100.0).clamp(0.05, 8.0); ended = true; }
+                if let Some(tw) = ex.value_input(cx, ids!(ex_twist)).ended(actions).filter(|v| v.is_finite()) { next.2 = tw.clamp(-360.0, 360.0); ended = true; }
+                if let Some(t) = ex.value_input(cx, ids!(ex_top)).ended(actions).filter(|t| t.is_finite()) { next.3 = t.max(0.0); ended = true; }
+                if let Some(b) = ex.value_input(cx, ids!(ex_bottom)).ended(actions).filter(|b| b.is_finite()) { next.4 = b.max(0.0); ended = true; }
+                if ex.radio_button(cx, ids!(ex_top_round)).clicked(actions) { next.5 = false; ended = true; }
+                if ex.radio_button(cx, ids!(ex_top_chamfer)).clicked(actions) { next.5 = true; ended = true; }
+                if ex.radio_button(cx, ids!(ex_bottom_round)).clicked(actions) { next.6 = false; ended = true; }
+                if ex.radio_button(cx, ids!(ex_bottom_chamfer)).clicked(actions) { next.6 = true; ended = true; }
+                if next != (height, taper, twist, top, bottom, top_chamfer, bottom_chamfer) {
+                    let (h, tp, tw, t, b, tch, bch) = next;
+                    cx.action(PartAction::SketchRemake { instance, name, make: with_vals(h, tp, tw, t, b, tch, bch) });
+                } else if ended {
+                    cx.action(PartAction::SketchPreview(None));
+                } else {
+                    let mut live = (height, taper, twist, top, bottom);
+                    let mut changed = false;
+                    if let Some(h) = ex.value_input(cx, ids!(ex_height)).changed(actions).filter(|h| h.is_finite() && *h > 0.0) { live.0 = h; changed = true; }
+                    if let Some(tp) = ex.value_input(cx, ids!(ex_taper)).changed(actions).filter(|v| v.is_finite() && *v > 0.0) { live.1 = (tp / 100.0).clamp(0.05, 8.0); changed = true; }
+                    if let Some(tw) = ex.value_input(cx, ids!(ex_twist)).changed(actions).filter(|v| v.is_finite()) { live.2 = tw.clamp(-360.0, 360.0); changed = true; }
+                    if let Some(t) = ex.value_input(cx, ids!(ex_top)).changed(actions).filter(|t| t.is_finite()) { live.3 = t.max(0.0); changed = true; }
+                    if let Some(b) = ex.value_input(cx, ids!(ex_bottom)).changed(actions).filter(|b| b.is_finite()) { live.4 = b.max(0.0); changed = true; }
+                    if changed {
+                        let (h, tp, tw, t, b) = live;
+                        let remake = Some((name, with_vals(h, tp, tw, t, b, top_chamfer, bottom_chamfer)));
+                        cx.action(PartAction::SketchPreview(Some(SketchLive { instance, splines: Vec::new(), remake })));
+                    }
+                }
+            }
+        }
+        // Overlapping selected 3D objects: Merge button.
+        let mb = v.widget(cx, ids!(model_ui.context.merge_bar));
+        if mb.button(cx, ids!(merge_go)).clicked(actions) {
+            let objects = crate::tools::merge::overlapping_selection(state);
+            if objects.len() >= 2 {
+                cx.action(PartAction::Merge { objects });
+            }
+        }
+        // Selected merged object's intersection seam bevel / chamfer (live preview while scrubbing).
+        if let Some(seam) = crate::tools::merge::active_seam(state).cloned() {
+            let sb = v.widget(cx, ids!(model_ui.context.seam_bar));
+            let mut next = (seam.value, seam.chamfer);
+            let mut ended = false;
+            if let Some(val) = sb.value_input(cx, ids!(seam_val)).ended(actions).filter(|v| v.is_finite()) {
+                next.0 = val.clamp(0.0, seam.max);
+                ended = true;
+            }
+            if sb.radio_button(cx, ids!(seam_round)).clicked(actions) {
+                next.1 = false;
+                ended = true;
+            }
+            if sb.radio_button(cx, ids!(seam_chamfer)).clicked(actions) {
+                next.1 = true;
+                ended = true;
+            }
+            if next != (seam.value, seam.chamfer) {
+                cx.action(PartAction::SeamBevel {
+                    instance: seam.instance,
+                    value: next.0,
+                    chamfer: next.1,
+                });
+            } else if ended {
+                cx.action(PartAction::SeamBevelPreview(None));
+            } else if let Some(val) = sb.value_input(cx, ids!(seam_val)).changed(actions).filter(|v| v.is_finite()) {
+                cx.action(PartAction::SeamBevelPreview(Some((seam.instance, val.clamp(0.0, seam.max), seam.chamfer))));
             }
         }
         if sk.button(cx, ids!(sk_done)).clicked(actions) {
@@ -2798,6 +3039,20 @@ impl Widget for FabStage {
             let objects = Self::selected_objects(state);
             crate::ui::parts::part_menu_action(cx, state, &objects, pick);
             match pick {
+                id if id == live_id!(ctx_merge) => {
+                    let merge_objs = crate::tools::merge::overlapping_selection(state);
+                    if merge_objs.len() >= 2 {
+                        cx.action(PartAction::Merge { objects: merge_objs });
+                    }
+                }
+                id if id == live_id!(ctx_extrude_to_spline) => {
+                    if let Some((instance, name)) = convertible_extrusion(state) {
+                        cx.action(PartAction::SketchExtrudeToLoft { instance, name });
+                    }
+                }
+                id if id == live_id!(ctx_close_spline) => {
+                    crate::tools::sketch::close_selected(cx, state);
+                }
                 id if id == live_id!(ctx_drop) => objects.into_iter().for_each(|object| cx.action(PartAction::Drop { object })),
                 id if id == live_id!(ctx_frame_sel) => cx.action(ShellAction::FrameSelected),
                 id if id == live_id!(ctx_frame_all) => cx.action(ShellAction::FrameAll),
@@ -3052,17 +3307,115 @@ impl Widget for FabStage {
                 force: (gizmo == Some(GizmoMode::Force) && mode == RenderMode::Force).then_some(state.ui.force_kind),
                 sketch: (design && state.tool == Tool::Sketch).then(|| {
                     let d = crate::tools::sketch::draft();
-                    (d.smooth, d.shape, d.sides, d.z.to_bits())
+                    (d.smooth, d.shape, d.sides, d.z.to_bits(), modeling)
                 }),
-                splines: Some(crate::tools::sketch::selected(state).len()).filter(|n| design && *n > 0 && crate::tools::sketch::editing(state)),
+                splines: if design && crate::tools::sketch::editing(state) {
+                    let sel = crate::tools::sketch::selected(state);
+                    if !sel.is_empty() {
+                        let can_close = sel.iter().any(|s| !s.closed && s.points.len() >= 3);
+                        let kind = if sel.iter().all(|s| s.shape.is_some()) {
+                            1
+                        } else if sel.iter().all(|s| !s.smooth) {
+                            5
+                        } else {
+                            0
+                        };
+                        Some((sel.len(), kind, can_close))
+                    } else {
+                        match crate::tools::sketch::composed_selection(state, &crate::tools::sketch::draft()) {
+                            crate::tools::sketch::ComposedSelection::Regions { count, .. } => Some((count, 2, false)),
+                            crate::tools::sketch::ComposedSelection::SegmentsClosed { count, .. } => Some((count, 3, false)),
+                            crate::tools::sketch::ComposedSelection::SegmentsOpen { count, .. } => Some((count, 4, false)),
+                            crate::tools::sketch::ComposedSelection::None => None,
+                        }
+                    }
+                } else {
+                    None
+                },
                 wall: selected_wall(state).filter(|_| design).and_then(|(_, _, m)| match m {
                     SketchMake::Wall { height, thickness, outward, sheet, .. } => Some((height.to_bits(), thickness.to_bits(), outward, sheet)),
                     _ => None,
                 }),
-                bevel: selected_extrusion(state).filter(|_| design).and_then(|(_, _, m)| match m {
-                    SketchMake::Extrude { height, top, bottom, chamfer, .. } => Some((height.to_bits(), top.to_bits(), bottom.to_bits(), chamfer)),
-                    _ => None,
+                bevel: selected_extrusion(state).filter(|_| design).and_then(|(inst, name, m)| {
+                    let lift = crate::tools::sketch::draft().lift.filter(|l| l.instance == inst && l.solid == name);
+                    match m {
+                        SketchMake::Extrude { height, taper, twist, top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                            let h = lift.as_ref().filter(|l| l.taper.is_none() && l.twist.is_none() && l.bevel.is_none()).map_or(height, |l| l.height);
+                            let tp = lift.as_ref().and_then(|l| l.taper).unwrap_or(taper);
+                            let tw = lift.as_ref().and_then(|l| l.twist).map(|(_, deg)| deg.round()).unwrap_or(twist);
+                            let (t, tch, b, bch) = match lift.as_ref().and_then(|l| l.bevel) {
+                                Some((true, v, c)) => (v, c, bottom, bottom_chamfer),
+                                Some((false, v, c)) => (top, top_chamfer, v, c),
+                                None => (top, top_chamfer, bottom, bottom_chamfer),
+                            };
+                            Some(BevelBarKey {
+                                is_extrude: true,
+                                can_to_spline: true,
+                                height: h.to_bits(),
+                                taper_pct: (tp * 100.0).round().to_bits(),
+                                twist: tw.to_bits(),
+                                top: t.to_bits(),
+                                bottom: b.to_bits(),
+                                top_chamfer: tch,
+                                bottom_chamfer: bch,
+                            })
+                        }
+                        SketchMake::ExtrudeRegion { holes, height, taper, twist, top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                            let h = lift.as_ref().filter(|l| l.taper.is_none() && l.twist.is_none() && l.bevel.is_none()).map_or(height, |l| l.height);
+                            let tp = lift.as_ref().and_then(|l| l.taper).unwrap_or(taper);
+                            let tw = lift.as_ref().and_then(|l| l.twist).map(|(_, deg)| deg.round()).unwrap_or(twist);
+                            let (t, tch, b, bch) = match lift.as_ref().and_then(|l| l.bevel) {
+                                Some((true, v, c)) => (v, c, bottom, bottom_chamfer),
+                                Some((false, v, c)) => (top, top_chamfer, v, c),
+                                None => (top, top_chamfer, bottom, bottom_chamfer),
+                            };
+                            Some(BevelBarKey {
+                                is_extrude: true,
+                                can_to_spline: holes.is_empty(),
+                                height: h.to_bits(),
+                                taper_pct: (tp * 100.0).round().to_bits(),
+                                twist: tw.to_bits(),
+                                top: t.to_bits(),
+                                bottom: b.to_bits(),
+                                top_chamfer: tch,
+                                bottom_chamfer: bch,
+                            })
+                        }
+                        SketchMake::Loft { top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                            let (t, tch, b, bch) = match lift.as_ref().and_then(|l| l.bevel) {
+                                Some((true, v, c)) => (v, c, bottom, bottom_chamfer),
+                                Some((false, v, c)) => (top, top_chamfer, v, c),
+                                None => (top, top_chamfer, bottom, bottom_chamfer),
+                            };
+                            Some(BevelBarKey {
+                                is_extrude: false,
+                                can_to_spline: false,
+                                height: 0.0f64.to_bits(),
+                                taper_pct: 100.0f64.to_bits(),
+                                twist: 0.0f64.to_bits(),
+                                top: t.to_bits(),
+                                bottom: b.to_bits(),
+                                top_chamfer: tch,
+                                bottom_chamfer: bch,
+                            })
+                        }
+                        _ => None,
+                    }
                 }),
+                merge: {
+                    let n = crate::tools::merge::overlapping_selection(state).len();
+                    (design && n >= 2).then_some(n)
+                },
+                seam: crate::tools::merge::active_seam(state)
+                    .filter(|_| design)
+                    .map(|s| {
+                        let d = crate::tools::merge::draft();
+                        let (val, ch) = match &d.drag {
+                            Some(dr) if dr.object == s.object => (dr.value, dr.chamfer),
+                            _ => (s.value, s.chamfer),
+                        };
+                        (val.to_bits(), ch, s.max.to_bits())
+                    }),
             };
             // one tool row at a time: another tool's row coming up closes Arrange's
             let rows = |k: &ToolBarsKey| (k.paint.is_some(), k.fit, k.lay_flat.is_some(), k.sculpt.is_some(), k.force.is_some(), k.sketch.is_some());
@@ -3115,20 +3468,58 @@ impl Widget for FabStage {
                 }
                 let ex = v.widget(cx, ids!(model_ui.context.bevel_bar));
                 ex.set_visible(cx, tools.bevel.is_some());
-                if let Some((h, t, b, chamfer)) = tools.bevel {
-                    for (path, value) in [(ids!(ex_height), h), (ids!(ex_top), t), (ids!(ex_bottom), b)] {
+                if let Some(bk) = tools.bevel {
+                    ex.widget(cx, ids!(ex_shape_group)).set_visible(cx, bk.is_extrude);
+                    ex.widget(cx, ids!(ex_spline_group)).set_visible(cx, bk.can_to_spline);
+                    for (path, value) in [
+                        (ids!(ex_height), bk.height),
+                        (ids!(ex_taper), bk.taper_pct),
+                        (ids!(ex_twist), bk.twist),
+                        (ids!(ex_top), bk.top),
+                        (ids!(ex_bottom), bk.bottom),
+                    ] {
                         let field = ex.value_input(cx, path);
                         if !field.borrow().is_some_and(|f| f.is_interacting()) {
                             field.set_value(cx, f64::from_bits(value));
                         }
                     }
-                    ex.radio_button(cx, ids!(ex_round)).set_active(cx, !chamfer, Animate::No);
-                    ex.radio_button(cx, ids!(ex_chamfer)).set_active(cx, chamfer, Animate::No);
+                    ex.radio_button(cx, ids!(ex_top_round)).set_active(cx, !bk.top_chamfer, Animate::No);
+                    ex.radio_button(cx, ids!(ex_top_chamfer)).set_active(cx, bk.top_chamfer, Animate::No);
+                    ex.radio_button(cx, ids!(ex_bottom_round)).set_active(cx, !bk.bottom_chamfer, Animate::No);
+                    ex.radio_button(cx, ids!(ex_bottom_chamfer)).set_active(cx, bk.bottom_chamfer, Animate::No);
+                }
+                let mb = v.widget(cx, ids!(model_ui.context.merge_bar));
+                mb.set_visible(cx, tools.merge.is_some());
+                if let Some(n) = tools.merge {
+                    mb.label(cx, ids!(merge_count)).set_text(cx, &format!("{n} overlapping objects"));
+                }
+                let seam_b = v.widget(cx, ids!(model_ui.context.seam_bar));
+                seam_b.set_visible(cx, tools.seam.is_some());
+                if let Some((val_bits, chamfer, max_bits)) = tools.seam {
+                    let field = seam_b.value_input(cx, ids!(seam_val));
+                    if let Some(mut f) = field.borrow_mut() {
+                        f.min = 0.0;
+                        f.max = f64::from_bits(max_bits);
+                    }
+                    if !field.borrow().is_some_and(|f| f.is_interacting()) {
+                        field.set_value(cx, f64::from_bits(val_bits));
+                    }
+                    seam_b.radio_button(cx, ids!(seam_round)).set_active(cx, !chamfer, Animate::No);
+                    seam_b.radio_button(cx, ids!(seam_chamfer)).set_active(cx, chamfer, Animate::No);
                 }
                 let sp = v.widget(cx, ids!(model_ui.context.spline_bar));
                 sp.set_visible(cx, tools.splines.is_some());
-                if let Some(n) = tools.splines {
-                    sp.label(cx, ids!(spline_count)).set_text(cx, &if n == 1 { "1 spline".to_string() } else { format!("{n} splines") });
+                if let Some((n, kind, can_close)) = tools.splines {
+                    sp.widget(cx, ids!(sp_close_group)).set_visible(cx, can_close);
+                    let word = match kind {
+                        1 => if n == 1 { "1 shape".to_string() } else { format!("{n} shapes") },
+                        2 => if n == 1 { "1 region".to_string() } else { format!("{n} regions") },
+                        3 => if n == 1 { "1 segment (closed)".to_string() } else { format!("{n} segments (closed)") },
+                        4 => if n == 1 { "1 segment (open)".to_string() } else { format!("{n} segments (open)") },
+                        5 => if n == 1 { "1 polyline".to_string() } else { format!("{n} polylines") },
+                        _ => if n == 1 { "1 spline".to_string() } else { format!("{n} splines") },
+                    };
+                    sp.label(cx, ids!(spline_count)).set_text(cx, &word);
                     let field = sp.value_input(cx, ids!(sp_height));
                     if !field.borrow().is_some_and(|f| f.is_interacting()) {
                         field.set_value(cx, self.extrude_h);
@@ -3136,7 +3527,7 @@ impl Widget for FabStage {
                 }
                 let sk = v.widget(cx, ids!(model_ui.context.sketch_bar));
                 sk.set_visible(cx, tools.sketch.is_some());
-                if let Some((smooth, shape, sides, z)) = tools.sketch {
+                if let Some((smooth, shape, sides, z, _)) = tools.sketch {
                     for (path, on) in [
                         (ids!(sk_spline), shape.is_none() && smooth), (ids!(sk_poly), shape.is_none() && !smooth),
                         (ids!(sk_rect), shape == Some(ShapeKind::Rect)), (ids!(sk_circle), shape == Some(ShapeKind::Circle)),
@@ -3151,6 +3542,9 @@ impl Widget for FabStage {
                         corners.set_value(cx, sides as f64);
                     }
                     let field = sk.value_input(cx, ids!(sk_height));
+                    if let Some(mut f) = field.borrow_mut() {
+                        f.min = if modeling { -400.0 } else { 0.0 };
+                    }
                     if !field.borrow().is_some_and(|f| f.is_interacting()) {
                         field.set_value(cx, f64::from_bits(z));
                     }
@@ -3220,7 +3614,6 @@ impl Widget for FabStage {
                 self.synced = Some(key);
                 let tv = v.view(cx, ids!(model_ui.left.tools));
                 tv.redraw(cx);
-                tv.tip(cx, ids!(rotate_tip)).set_text(&if sculpt_on { keymap::entry(Key::Rotate).action.into() } else { keymap::tooltip(Key::Rotate) });
                 tv.tip(cx, ids!(section_tip)).set_text(&if sculpt_on { keymap::entry(Key::Section).action.into() } else { keymap::tooltip(Key::Section) });
                 tv.widget(cx, ids!(t_shape)).set_visible(cx, design);
                 // The area tools draw on the shown slice: where its trees stand, on its layers.
@@ -3235,10 +3628,6 @@ impl Widget for FabStage {
                 v.widget(cx, ids!(render_row.render_mode.label)).set_text(cx, shown);
                 let select = state.tool == Tool::Select;
                 for (id, on) in [
-                    (ids!(t_select), select && state.ui.gizmo == GizmoMode::Off),
-                    (ids!(t_move), select && state.ui.gizmo == GizmoMode::Move),
-                    (ids!(t_rotate), select && state.ui.gizmo == GizmoMode::Rotate),
-                    (ids!(t_scale), select && state.ui.gizmo == GizmoMode::Scale),
                     (ids!(t_shape), select && state.ui.gizmo == GizmoMode::Shape),
                     (ids!(t_paint), select && state.ui.gizmo == GizmoMode::Paint),
                     (ids!(t_sculpt), select && state.ui.gizmo == GizmoMode::Sculpt),

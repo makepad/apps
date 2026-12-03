@@ -585,6 +585,8 @@ pub struct PartHandles {
     pub part: Option<String>,
     pub place: Option<String>,
     pub at: Option<[f64; 2]>,
+    /// Model origin Z (mm) when `drop` is false.
+    pub z: f64,
     /// Degrees about X, Y, Z of that call.
     pub rotate: [f64; 3],
     /// Its factors along the printer's X, Y, Z of the unturned part (all equal: uniform).

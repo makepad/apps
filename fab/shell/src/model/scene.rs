@@ -203,7 +203,13 @@ impl Scene {
     /// `pool`: the workers the build's big passes spread over (the overlap analysis, the pointer's
     /// tree, the lit model's packing): the same scene as without.
     pub fn from_document_reusing(document: crate::document::Document, previous: Option<&Scene>, pool: Option<&TaskPool>, progress: &mut dyn FnMut(&'static str, f32)) -> Scene {
-        Self::from_model_reusing(document.into_model_data(), previous, &[], pool, progress)
+        Self::from_model_reusing(document.into_model_data(), previous, &[], pool, false, progress)
+    }
+
+    /// Build a transient drag-preview scene quickly on the UI thread by skipping the
+    /// coplanar overlap analysis (the committed build runs the full analysis on release).
+    pub fn from_document_preview(document: crate::document::Document, previous: Option<&Scene>) -> Scene {
+        Self::from_model_reusing(document.into_model_data(), previous, &[], None, true, &mut |_, _| {})
     }
 
     /// Build with `copies`: elements that repeat another element's triangles, `(copy,
@@ -214,7 +220,7 @@ impl Scene {
     /// a copy takes the draw priority and group its original's parts got (the highest), so
     /// copies meet one another as their originals do.
     pub fn from_document_with_copies(document: crate::document::Document, copies: &[(String, String)], progress: &mut dyn FnMut(&'static str, f32)) -> Scene {
-        Self::from_model_reusing(document.into_model_data(), None, copies, None, progress)
+        Self::from_model_reusing(document.into_model_data(), None, copies, None, false, progress)
     }
 
     /// Build the scene. Runs on the loader thread; never call from the UI
@@ -226,10 +232,10 @@ impl Scene {
     /// As [`Scene::from_model`], with a named stage alongside the fraction so
     /// the loader can say what it is doing ("batches", "overlap", "bvh").
     pub fn from_model_with(model: ModelData, progress: &mut dyn FnMut(&'static str, f32)) -> Scene {
-        Self::from_model_reusing(model, None, &[], None, progress)
+        Self::from_model_reusing(model, None, &[], None, false, progress)
     }
 
-    fn from_model_reusing(mut model: ModelData, previous: Option<&Scene>, copies: &[(String, String)], pool: Option<&TaskPool>, progress: &mut dyn FnMut(&'static str, f32)) -> Scene {
+    fn from_model_reusing(mut model: ModelData, previous: Option<&Scene>, copies: &[(String, String)], pool: Option<&TaskPool>, skip_overlap: bool, progress: &mut dyn FnMut(&'static str, f32)) -> Scene {
         let t0 = std::time::Instant::now();
         let scale = model.units.source_to_meters;
         let normalise = normalisation_matrix(model.up_axis, scale);
@@ -566,10 +572,16 @@ impl Scene {
             .collect();
         let element_of = |name: &str| elements.iter().position(|e| e.name == name);
         let apart: Vec<bool> = parts.iter().map(|p| copies.iter().any(|(copy, _)| *copy == elements[p.element.index()].name)).collect();
-        let mut overlap_report = previous.filter(|old| overlap::same_analysis_inputs(old, &batches, &parts, &elements, &materials))
-            .map(|old| old.overlap_report.clone())
-            .unwrap_or_else(|| overlap::analyze(&batches, &parts, &elements, &materials, DEFAULT_COPLANAR_TOL_M, &apart, pool));
-        overlap::resolve(&mut overlap_report, &mut parts, &materials);
+        let mut overlap_report = if skip_overlap {
+            OverlapReport::default()
+        } else {
+            previous.filter(|old| overlap::same_analysis_inputs(old, &batches, &parts, &elements, &materials))
+                .map(|old| old.overlap_report.clone())
+                .unwrap_or_else(|| overlap::analyze(&batches, &parts, &elements, &materials, DEFAULT_COPLANAR_TOL_M, &apart, pool))
+        };
+        if !skip_overlap {
+            overlap::resolve(&mut overlap_report, &mut parts, &materials);
+        }
         for (copy, original) in copies {
             let (Some(copy), Some(original)) = (element_of(copy), element_of(original)) else { continue };
             let (priority, group) = parts.iter().filter(|p| p.element.index() == original).map(|p| (p.draw_priority, p.coplanar_group)).max().unwrap_or((0, 0));
@@ -985,7 +997,7 @@ mod tests {
         };
         // three faces in one place: each two of them pair
         assert_eq!(pairs(&Scene::from_model(model.clone(), &mut |_| {})).len(), 3);
-        let scene = Scene::from_model_reusing(model, None, &[("copy".into(), "original".into())], None, &mut |_, _| {});
+        let scene = Scene::from_model_reusing(model, None, &[("copy".into(), "original".into())], None, false, &mut |_, _| {});
         assert_eq!(pairs(&scene), [["neighbour".to_string(), "original".to_string()]], "the copy pairs with neither");
         let of = |name: &str| {
             let e = scene.elements.iter().position(|e| e.name == name).unwrap();

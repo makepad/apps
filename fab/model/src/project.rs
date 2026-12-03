@@ -75,7 +75,7 @@ const ROOTS: &[RootFn] = &[
     RootFn { name: "test_print", args: &["name", "instance", "object", "link", "at", "size", "turn", "pose", "on", "brim"], model: false },
     RootFn { name: "script", args: &["file", "name", "params"], model: false },
     RootFn { name: "color", args: &["name", "rgb", "at", "material"], model: false },
-    RootFn { name: "place", args: &["instance", "object", "link", "at", "rotate", "scale", "drop", "name", "color", "paint", "print", "show", "hidden", "settings", "supports"], model: false },
+    RootFn { name: "place", args: &["instance", "object", "link", "at", "z", "rotate", "scale", "drop", "name", "color", "paint", "print", "show", "hidden", "settings", "supports"], model: false },
 ];
 
 /// A script placed in the project, with its parameter values.
@@ -98,6 +98,8 @@ pub struct Placement {
     pub name: Option<String>,
     /// Where its model origin sits on the bed (mm); none: arranged with the free objects.
     pub at: Option<[f64; 2]>,
+    /// Model origin Z (mm) when `drop` is false (0 puts its model origin on Z=0; may be negative in Design view).
+    pub z: f64,
     /// Degrees about the printer's X, Y, Z.
     pub rotate: [f64; 3],
     /// Factors along the printer's X, Y, Z of the unturned object (`scale: 2` is all three; a
@@ -128,7 +130,7 @@ pub enum SupportMark {
 
 impl Placement {
     pub fn new(instance: &str, object: &str) -> Placement {
-        Placement { instance: instance.into(), object: object.into(), link: 0, name: None, at: None, rotate: [0.0; 3], scale: [1.0; 3], drop: true, color: None, paint: Vec::new(), print: true, show: true, hidden: false, settings: Vec::new(), supports: Vec::new() }
+        Placement { instance: instance.into(), object: object.into(), link: 0, name: None, at: None, z: 0.0, rotate: [0.0; 3], scale: [1.0; 3], drop: true, color: None, paint: Vec::new(), print: true, show: true, hidden: false, settings: Vec::new(), supports: Vec::new() }
     }
     /// As the evaluator takes it, for body `solid` of the object.
     pub fn placed(&self, solid: usize) -> crate::program::Placed {
@@ -137,6 +139,7 @@ impl Placement {
             object: self.object.clone(),
             name: self.name.clone(),
             at: self.at,
+            z: self.z,
             rotate: self.rotate,
             scale: self.scale,
             drop: self.drop,
@@ -651,6 +654,18 @@ fn place_xy(root: &lang::Root, key: &str) -> Result<[f64; 2], Diag> {
     Ok([mm(x)?, mm(y)?])
 }
 
+/// A placement `at` in script lengths: `[x, y]` or `[x, y, z]` (converted to printer millimetres).
+fn place_at(root: &lang::Root, key: &str) -> Result<([f64; 2], Option<f64>), Diag> {
+    let bad = || diag(root.loc, format!("place: '{key}' must be two or three finite lengths"));
+    let Some(V::Arr(a)) = value(root, key) else { return Err(bad()) };
+    let mm = |v: &V| v.num().map(|n| n * UNIT).filter(|n| n.is_finite()).ok_or_else(bad);
+    match a.as_slice() {
+        [x, y] => Ok(([mm(x)?, mm(y)?], None)),
+        [x, y, z] => Ok(([mm(x)?, mm(y)?], Some(mm(z)?))),
+        _ => Err(bad()),
+    }
+}
+
 pub(crate) fn checked_arrange_gap(mm: f64) -> Result<f64, String> {
     if mm.is_finite() && mm >= 0.0 { Ok(mm) } else { Err("arrange: gap must be a finite, non-negative length".into()) }
 }
@@ -697,9 +712,21 @@ fn placement(root: &lang::Root) -> Result<Placement, Diag> {
         Some(n) if n.fract() == 0.0 && (1.0..=u32::MAX as f64).contains(&n) => n as u32,
         Some(_) => return Err(bad("'link' must be a positive integer; omit it for the original".into())),
     };
+    let mut at_z = None;
     p.at = match value(root, "at") {
         Some(V::Id(id)) if id == "free" => None,
-        _ => root.get("at").map(|_| place_xy(root, "at")).transpose()?,
+        _ => match root.get("at").map(|_| place_at(root, "at")).transpose()? {
+            Some((xy, z)) => {
+                at_z = z;
+                Some(xy)
+            }
+            None => None,
+        },
+    };
+    p.z = match value(root, "z") {
+        None => at_z.unwrap_or(0.0),
+        Some(V::Num(z)) if (z * UNIT).is_finite() => z * UNIT,
+        Some(v) => return Err(bad(format!("'z' must be a finite length, not {}", v.describe()))),
     };
     p.rotate = match value(root, "rotate") {
         None => [0.0; 3],
@@ -980,9 +1007,17 @@ pub fn changes(text: &str) -> Result<Vec<crate::Change>, Vec<Diag>> {
                         return Err(diag(root.loc, "place: use one of at, center or corner"));
                     }
                     let p = placement(root)?;
+                    let at_has_z = matches!(value(root, "at"), Some(V::Arr(a)) if a.len() == 3);
                     for (key, _) in &root.args {
                         let arg = match key.as_str() {
-                            "at" => PlaceArg::At(p.at),
+                            "at" => {
+                                out.push(Change::Place { instance: crate::program::link_name(&p.instance, p.link), object: p.object.clone(), arg: PlaceArg::At(p.at) });
+                                if at_has_z {
+                                    out.push(Change::Place { instance: crate::program::link_name(&p.instance, p.link), object: p.object.clone(), arg: PlaceArg::Z(p.z) });
+                                }
+                                continue;
+                            }
+                            "z" => PlaceArg::Z(p.z),
                             "center" => PlaceArg::Center(place_xy(root, key)?),
                             "corner" => PlaceArg::Corner(place_xy(root, key)?),
                             "rotate" => PlaceArg::Rotate(p.rotate),
@@ -1144,7 +1179,13 @@ pub fn write(project: &Project, unit: &dyn Fn(&str, &str) -> Unit) -> String {
             args.push(format!("link: {}", p.link));
         }
         if let Some(at) = p.at {
-            args.push(format!("at: [{}mm, {}mm]", num(at[0]), num(at[1])));
+            if p.z != 0.0 {
+                args.push(format!("at: [{}mm, {}mm, {}mm]", num(at[0]), num(at[1]), num(p.z)));
+            } else {
+                args.push(format!("at: [{}mm, {}mm]", num(at[0]), num(at[1])));
+            }
+        } else if p.z != 0.0 {
+            args.push(format!("z: {}mm", num(p.z)));
         }
         if p.rotate != [0.0; 3] {
             if p.rotate[0] == 0.0 && p.rotate[1] == 0.0 {

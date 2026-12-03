@@ -167,7 +167,7 @@ pub fn modal_active() -> bool {
 enum Handle {
     MoveX,
     MoveY,
-    /// A feature's height (a part sits on the bed).
+    /// Move along Z (a feature's height, or a part's elevation in Design view where Z may go below 0).
     MoveZ,
     MoveFree,
     Turn,
@@ -202,6 +202,10 @@ struct Drag {
     base: Pose,
     /// What it turns and scales about (mm): its origin (a part's on the plate at its bottom).
     pivot: [f64; 3],
+    /// The part's model origin Z (mm) and drop state at drag start, for preserving or updating
+    /// 3D elevation in Design view.
+    origin_z: f64,
+    dropped: bool,
     rotate: f64,
     scale: [f64; 3],
     /// The part's own axes (columns, in the plate's frame): what a scale by axis goes along.
@@ -308,14 +312,22 @@ fn pivot(part: &PlatePart) -> [f64; 3] {
 
 /// Where a part turns and scales about: a sketch's solid about the middle of its splines (where
 /// they are drawn, at the part's bottom), any other part about its origin.
-fn pivot_in(state: &AppState, part: &PlatePart) -> [f64; 3] {
+pub(crate) fn pivot_in(state: &AppState, part: &PlatePart) -> [f64; 3] {
     let Some((instance, _, make)) = sketch_solid(state, part) else { return pivot(part) };
     let placed = placement(part);
-    let pts: Vec<[f64; 2]> = state.plate.sketches.iter()
-        .filter(|s| s.instance == instance && inputs(&make).contains(&s.name.as_str()))
-        .flat_map(|s| s.points.iter().map(move |p| world_mm(pose_apply(&placed, mm_to_world([p[0], p[1], s.z])))))
-        .map(|p| [p[0], p[1]])
-        .collect();
+    let pts: Vec<[f64; 2]> = if let SketchMake::ExtrudeRegion { z, ref outer, .. } = make {
+        outer
+            .iter()
+            .map(|p| world_mm(pose_apply(&placed, mm_to_world([p[0], p[1], z]))))
+            .map(|p| [p[0], p[1]])
+            .collect()
+    } else {
+        state.plate.sketches.iter()
+            .filter(|s| s.instance == instance && inputs(&make).contains(&s.name.as_str()))
+            .flat_map(|s| s.points.iter().map(move |p| world_mm(pose_apply(&placed, mm_to_world([p[0], p[1], s.z])))))
+            .map(|p| [p[0], p[1]])
+            .collect()
+    };
     if pts.is_empty() {
         return pivot(part);
     }
@@ -332,8 +344,9 @@ pub(crate) fn sketch_solid(state: &AppState, part: &PlatePart) -> Option<(String
 /// The splines a sketch's solid is made from (a wall's rim follows its outline: not one).
 pub(crate) fn inputs(make: &SketchMake) -> Vec<&str> {
     match make {
-        SketchMake::Loft(of) => of.iter().map(String::as_str).collect(),
+        SketchMake::Loft { of, .. } => of.iter().map(String::as_str).collect(),
         SketchMake::Extrude { of, .. } | SketchMake::Wall { of, .. } | SketchMake::Lathe(of) => vec![of.as_str()],
+        SketchMake::ExtrudeRegion { .. } => Vec::new(),
         SketchMake::Sweep { profile, path } => vec![profile.as_str(), path.as_str()],
     }
 }
@@ -378,10 +391,39 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
     SketchSpline { points: s.points.iter().map(|p| { let q = at(*p); [q[0], q[1]] }).collect(), z, shape: None, ..s.clone() }
 }
 
+fn region_posed(make: &SketchMake, pose: &Pose) -> Option<SketchMake> {
+    let SketchMake::ExtrudeRegion { z, outer, holes, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist } = make else {
+        return None;
+    };
+    let at = |p: [f64; 2]| world_mm(pose_apply(pose, mm_to_world([p[0], p[1], *z])));
+    let new_z = at(outer.first().copied().unwrap_or([0.0; 2]))[2];
+    let xform_ring = |ring: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        ring.iter().map(|p| { let q = at(*p); [q[0], q[1]] }).collect()
+    };
+    let (by, _) = pose_scale_turn(pose, &part_axes([0.0; 3]));
+    let (up, across) = (by[2] as f64, ((by[0] + by[1]) * 0.5) as f64);
+    let scale = up.min(across);
+    Some(SketchMake::ExtrudeRegion {
+        z: new_z,
+        outer: xform_ring(outer),
+        holes: holes.iter().map(|h| xform_ring(h)).collect(),
+        height: *height * up,
+        top: *top * scale,
+        bottom: *bottom * scale,
+        top_chamfer: *top_chamfer,
+        bottom_chamfer: *bottom_chamfer,
+        taper: *taper,
+        twist: *twist,
+    })
+}
+
 /// A sketch's solid moved by `drag` (on top of the placement it had): its splines where they go
 /// and, scaled, the solid remade (its height, thickness and bevels by the scale up and across).
 fn sketch_moved(state: &AppState, part: &PlatePart, instance: &str, name: &str, make: &SketchMake, drag: &Drag) -> PartAction {
-    let pose = pose_mul(&drag_pose(drag), &placement(part));
+    let pose = pose_mul(&pose_mul(&drag_pose(drag), &drag.base), &placement(part));
+    if let Some(updated) = region_posed(make, &pose) {
+        return PartAction::SketchMove { instance: instance.to_string(), splines: Vec::new(), remake: Some((name.to_string(), updated)) };
+    }
     let names = inputs(make);
     let splines = state.plate.sketches.iter()
         .filter(|s| s.instance == instance && names.contains(&s.name.as_str()))
@@ -396,6 +438,9 @@ fn sketch_moved(state: &AppState, part: &PlatePart, instance: &str, name: &str, 
                 *height *= up;
                 (*top, *bottom) = (*top * up.min(across), *bottom * up.min(across));
             }
+            SketchMake::Loft { top, bottom, .. } => {
+                (*top, *bottom) = (*top * up.min(across), *bottom * up.min(across));
+            }
             SketchMake::Wall { height, thickness, .. } => {
                 *height *= up;
                 *thickness *= across;
@@ -405,6 +450,21 @@ fn sketch_moved(state: &AppState, part: &PlatePart, instance: &str, name: &str, 
         (name.to_string(), m)
     }).filter(|(_, m)| m != make);
     PartAction::SketchMove { instance: instance.to_string(), splines, remake }
+}
+
+/// If `part` is a sketch solid, build a `SketchMove` shifting its input splines (or composed region) by `by` (mm).
+pub(crate) fn sketch_shifted(state: &AppState, part: &PlatePart, by: [f64; 3]) -> Option<PartAction> {
+    let (instance, name, make) = sketch_solid(state, part)?;
+    let pose = pose_mul(&pose_turn_shift(vec3(0.0, 0.0, 0.0), 0.0, mm_to_world(by)), &placement(part));
+    if let Some(updated) = region_posed(&make, &pose) {
+        return Some(PartAction::SketchMove { instance, splines: Vec::new(), remake: Some((name, updated)) });
+    }
+    let names = inputs(&make);
+    let splines = state.plate.sketches.iter()
+        .filter(|s| s.instance == instance && names.contains(&s.name.as_str()))
+        .map(|s| spline_posed(s, &pose))
+        .collect();
+    Some(PartAction::SketchMove { instance, splines, remake: None })
 }
 
 /// A turn of `deg` about the printer's X (`axis` 0) or Y (1) through `about`.
@@ -825,7 +885,13 @@ impl FabPartGizmo {
         if !design_overlay_active(self.visible, state) { return; }
         if self.drag.is_some() { return; }
         let hover = match input.kind {
-            ViewportInputKind::PointerMove { pos, buttons: 0, .. } => self.handle_at(cx, state, pos),
+            ViewportInputKind::PointerMove { pos, buttons: 0, .. } => {
+                if super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos) {
+                    None
+                } else {
+                    self.handle_at(cx, state, pos)
+                }
+            }
             ViewportInputKind::HoverOut => None,
             _ => return,
         };
@@ -949,12 +1015,23 @@ impl Widget for FabPartGizmo {
         // A plain left press on a handle is ours; any other press (the other buttons, Cmd/Ctrl's
         // dolly) goes on to the view.
         if let Event::MouseDown(fe) = event {
-            if !fe.button.is_primary() || fe.modifiers.control || fe.modifiers.logo || self.handle_at(cx, state, fe.abs).is_none() {
+            if !fe.button.is_primary()
+                || fe.modifiers.control
+                || fe.modifiers.logo
+                || super::sketch::extrude_handle_at(state, self.area.rect(cx), self.pane, fe.abs)
+                || super::merge::handle_at(state, self.area.rect(cx), self.pane, fe.abs)
+                || self.handle_at(cx, state, fe.abs).is_none()
+            {
                 return;
             }
         }
         if let Event::TouchUpdate(e) = event {
-            if self.drag.is_none() && !e.touches.iter().any(|t| self.handle_at(cx, state, t.abs).is_some()) { return; }
+            if self.drag.is_none()
+                && (!e.touches.iter().any(|t| self.handle_at(cx, state, t.abs).is_some())
+                    || e.touches.iter().any(|t| super::sketch::extrude_handle_at(state, self.area.rect(cx), self.pane, t.abs) || super::merge::handle_at(state, self.area.rect(cx), self.pane, t.abs)))
+            {
+                return;
+            }
         }
         let ev = |abs: DVec2, modifiers: KeyModifiers, cancelled: bool| Ev { abs, modifiers, cancelled, forced: None };
         let step = match event.hits(cx, self.area) {
@@ -997,6 +1074,7 @@ impl FabPartGizmo {
                     (h, ..) if is_move(h) => match (axis, plane) {
                         (0, false) | (1, true) => Handle::MoveX,
                         (1, false) | (0, true) => Handle::MoveY,
+                        (2, false) if state.modeling() => Handle::MoveZ,
                         _ => Handle::MoveFree,
                     },
                     (Handle::Turn | Handle::Tilt(_), 0 | 1, _) if !sketch => Handle::Tilt(axis),
@@ -1081,6 +1159,8 @@ impl FabPartGizmo {
                         feature: Some(b),
                         base: POSE_IDENTITY,
                         pivot: o,
+                        origin_z: o[2],
+                        dropped: false,
                         rotate: 0.0,
                         scale: [1.0; 3],
                         axes: part_axes([0.0; 3]),
@@ -1104,9 +1184,12 @@ impl FabPartGizmo {
                 let part = shown_part(state, rest);
                 let mut o = pivot_in(state, &part);
                 let start_plate = self.plate_at(cx, state, fe.abs, part.min_mm[2]).unwrap_or([o[0], o[1]]);
-                // a tilt: about the part's middle, from the angle the press is at (kept in start_z)
+                // a tilt: about the part's middle, from the angle the press is at (kept in start_z);
+                // a Z move: the height along the vertical through the pivot (allowed below 0 in Design).
                 let mut start_z = 0.0;
-                if let Handle::Tilt(a) = handle {
+                if handle == Handle::MoveZ {
+                    start_z = self.height_at(cx, state, fe.abs, o).unwrap_or(o[2]);
+                } else if let Handle::Tilt(a) = handle {
                     o[2] = (part.min_mm[2] + part.max_mm[2]) * 0.5;
                     let Some(t) = tilt_angle(&self.projector(cx, state).ray(fe.abs), o, a) else { return };
                     start_z = t;
@@ -1117,7 +1200,7 @@ impl FabPartGizmo {
                     Handle::Tilt(_) => [Fine::new(0.0); 3],
                     Handle::Scale => [Fine::new(part.scale[0]); 3],
                     Handle::ScaleAxis(_) | Handle::ScalePlane(_) => part.scale.map(Fine::new),
-                    _ => [Fine::new(part.origin[0]), Fine::new(part.origin[1]), Fine::new(0.0)],
+                    _ => [Fine::new(part.origin[0]), Fine::new(part.origin[1]), Fine::new(o[2])],
                 };
                 self.drag = Some(Drag {
                     handle,
@@ -1129,6 +1212,8 @@ impl FabPartGizmo {
                     start_z,
                     base,
                     pivot: o,
+                    origin_z: part.origin[2],
+                    dropped: part.dropped,
                     rotate: part.rotate,
                     scale: part.scale,
                     axes: part_axes(part.turn),
@@ -1210,13 +1295,23 @@ impl FabPartGizmo {
                 let mods = &fe.modifiers;
                 // the pose the part shows at: the drag's on top of the one it started from
                 let pose = match drag.handle {
-                    Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost => self.plate_at(cx, state, fe.abs, z).map(|p| {
+                    Handle::MoveX | Handle::MoveY | Handle::MoveFree | Handle::Ghost => self.plate_at(cx, state, fe.abs, z).map(|p| {
                         let (o, d) = (drag.pivot, [p[0] - drag.start_plate[0], p[1] - drag.start_plate[1]]);
                         // where its origin goes along each axis the handle moves, fine and snapped
                         let x = if drag.handle == Handle::MoveY { 0.0 } else { drag.fine[0].value(o[0] + d[0], mods, SNAP_MM) - o[0] };
                         let y = if drag.handle == Handle::MoveX { 0.0 } else { drag.fine[1].value(o[1] + d[1], mods, SNAP_MM) - o[1] };
                         drag.offset = [x, y, 0.0];
                         pose_turn_shift(about, 0.0, mm_to_world([x, y, 0.0]))
+                    }),
+                    Handle::MoveZ => self.height_at(cx, state, fe.abs, drag.pivot).map(|h| {
+                        let raw = drag.pivot[2] + (h - drag.start_z);
+                        let mut next_z = drag.fine[2].value(raw, mods, SNAP_MM);
+                        if !state.modeling() {
+                            next_z = next_z.max(0.0);
+                        }
+                        let dz = next_z - drag.pivot[2];
+                        drag.offset = [0.0, 0.0, dz];
+                        pose_turn_shift(about, 0.0, mm_to_world([0.0, 0.0, dz]))
                     }),
                     Handle::Turn => self.plate_at(cx, state, fe.abs, z).map(|b| {
                         let t = swept_deg(drag.start_plate, b, [drag.pivot[0], drag.pivot[1]]);
@@ -1306,7 +1401,12 @@ impl FabPartGizmo {
                 match drag.handle {
                     Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost => {
                         if drag.offset != [0.0; 3] {
-                            cx.action(PartAction::Place { object: drag.object, at: [o[0] + drag.offset[0], o[1] + drag.offset[1]], rotate: drag.rotate });
+                            let z = if state.modeling() && (drag.handle == Handle::MoveZ || !drag.dropped) {
+                                Some(drag.origin_z + drag.offset[2])
+                            } else {
+                                None
+                            };
+                            cx.action(PartAction::Place { object: drag.object, at: [o[0] + drag.offset[0], o[1] + drag.offset[1]], z, rotate: drag.rotate });
                         } else {
                             Self::restore_part(state, &drag);
                         }
@@ -1327,7 +1427,8 @@ impl FabPartGizmo {
                             while r <= -180.0 {
                                 r += 360.0;
                             }
-                            cx.action(PartAction::Place { object: drag.object, at: [o[0], o[1]], rotate: r });
+                            let z = (state.modeling() && !drag.dropped).then_some(drag.origin_z);
+                            cx.action(PartAction::Place { object: drag.object, at: [o[0], o[1]], z, rotate: r });
                         } else {
                             Self::restore_part(state, &drag);
                         }
@@ -1363,9 +1464,10 @@ impl FabPartGizmo {
         // Drawn where the part shows: its placement preview is the drag's pose.
         let Some(rest) = state.plate.parts.get(i) else { return DrawStep::done() };
         let part = shown_part(state, rest);
-        // the scale handles go along the part's own axes as it rests (a drag's stretch keeps them)
+        // the scale handles go along the part's own axes as it rests (a drag's stretch keeps them);
+        // in Design view, parts can move freely along Z (including below 0), while Print keeps them on the plate.
         let axes = part_axes(part.turn);
-        let Some(mut shapes) = self.build_shapes(cx, state, pivot_in(state, &part), part.size(), part.max_mm, false, Some(&axes)) else { return DrawStep::done() };
+        let Some(mut shapes) = self.build_shapes(cx, state, pivot_in(state, &part), part.size(), part.max_mm, state.modeling(), Some(&axes)) else { return DrawStep::done() };
         if sketch_solid(state, rest).is_some() {
             shapes.tilt = [Vec::new(), Vec::new()];
         }
@@ -1385,11 +1487,22 @@ impl FabPartGizmo {
                     let col = self.colour(Handle::MoveY, AXIS_Y);
                     self.arrow(cx, c, t, col);
                 }
+                if let Some(t) = shapes.z_tip {
+                    let col = self.colour(Handle::MoveZ, AXIS_Z);
+                    self.arrow(cx, c, t, col);
+                }
                 let col = self.colour(Handle::MoveFree, MOVE_FREE);
                 self.dot(cx, c, 7.0, col, true);
                 if let Some(d) = self.drag.clone().filter(|d| is_move(d.handle)) {
                     // Where it is, as the Part panel's Position reads it.
-                    self.readout(cx, d.pointer, &format!("X {:.2}  Y {:.2} mm", part.origin[0], part.origin[1]));
+                    let text = if d.handle == Handle::MoveZ {
+                        format!("Z {:.2} mm ({:+.2})", part.min_mm[2], d.offset[2])
+                    } else if state.modeling() && part.min_mm[2].abs() > 1e-3 {
+                        format!("X {:.2}  Y {:.2}  Z {:.2} mm", part.origin[0], part.origin[1], part.min_mm[2])
+                    } else {
+                        format!("X {:.2}  Y {:.2} mm", part.origin[0], part.origin[1])
+                    };
+                    self.readout(cx, d.pointer, &text);
                 }
             }
             if rt && dragging.is_none_or(|h| h == Handle::Turn) {

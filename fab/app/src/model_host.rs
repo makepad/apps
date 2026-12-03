@@ -757,6 +757,7 @@ struct KeptScene {
     name: String,
     overhangs: bool,
     zones: bool,
+    blocked: bool,
     scene: Arc<Scene>,
 }
 
@@ -783,6 +784,7 @@ impl Scenes {
     fn of_with(&mut self, session: &Session, ev: &Arc<Evaluated>, overhangs: bool, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
         let name = &session.model.name;
         let zones = plate_scene::SHOW_ZONES.load(Ordering::Relaxed);
+        let blocked = plate_scene::SHOW_BLOCKED.load(Ordering::Relaxed);
         let is = |w: &std::sync::Weak<Evaluated>, ev: &Arc<Evaluated>| std::ptr::eq(w.as_ptr(), Arc::as_ptr(ev));
         // The usual switch/repaint needs neither geometry hashing nor geometry copying, nor does
         // a new allocation of the inputs of a kept build still held (print settings, a colour
@@ -791,8 +793,8 @@ impl Scenes {
         if content.is_none() && self.kept.iter().any(|k| k.name == *name) {
             content = Some(scene_content(ev));
         }
-        let kept = content.and_then(|content| self.kept.iter().find(|k| k.content == content && k.name == *name && k.overhangs == overhangs && k.zones == zones)).map(|k| k.scene.clone());
-        let previous = self.kept.iter().rev().find(|k| k.name == *name && k.overhangs == overhangs && k.zones == zones).map(|k| k.scene.as_ref());
+        let kept = content.and_then(|content| self.kept.iter().find(|k| k.content == content && k.name == *name && k.overhangs == overhangs && k.zones == zones && k.blocked == blocked)).map(|k| k.scene.clone());
+        let previous = self.kept.iter().rev().find(|k| k.name == *name && k.overhangs == overhangs && k.zones == zones && k.blocked == blocked).map(|k| k.scene.as_ref());
         let pool = self.pool.as_ref();
         let build = |progress: &mut dyn FnMut(&'static str, f32)| plate_scene::build_analysis_reusing(ev, name, overhangs, previous, pool, progress);
         let (scene, content) = match (kept, content) {
@@ -818,8 +820,8 @@ impl Scenes {
             }
         }
         self.kept.retain(|k| (!is(&k.build, ev) || k.name == *name) && session.builds().any(|b| is(&k.build, b)));
-        if held && !self.kept.iter().any(|k| is(&k.build, ev) && k.name == *name && k.overhangs == overhangs && k.zones == zones) {
-            self.kept.push(KeptScene { build: Arc::downgrade(ev), content, name: name.clone(), overhangs, zones, scene: scene.clone() });
+        if held && !self.kept.iter().any(|k| is(&k.build, ev) && k.name == *name && k.overhangs == overhangs && k.zones == zones && k.blocked == blocked) {
+            self.kept.push(KeptScene { build: Arc::downgrade(ev), content, name: name.clone(), overhangs, zones, blocked, scene: scene.clone() });
         }
         scene
     }
@@ -2444,6 +2446,76 @@ impl HostState {
         }
     }
 
+/// Commit a parameter edit while preserving painted brush strokes and smooth flood seeds on
+/// single-solid non-sketch parts (e.g. Box/Cylinder resized via Parameters or 3D handles): when
+/// the solid's model-frame bounding box changes, remap its strokes & `Flood{seed: ...}` seeds
+/// linearly from the old box to the new box in the same atomic undoable transaction.
+fn commit_param_preserving_paint(
+    session: &mut fab_ai::Session,
+    key: &str,
+    value: &fab_model::params::PValue,
+    step: Option<&str>,
+) -> fab_ai::Reply {
+    let target_inst = key.split('/').next().unwrap_or("");
+    let remap_info = (|| {
+        let c = session.compiled.as_ref()?;
+        let ev = session.last.as_ref()?;
+        let inst = c.instance(target_inst)?;
+        let src = inst.script.source();
+        if fab_model::sketch::Sketch::is_sketch(src) || inst.script.objects.len() != 1 {
+            return None;
+        }
+        let stroke_files: Vec<String> = fab_model::program::strokes_files(src)
+            .into_iter()
+            .filter(|f| session.model.state().strokes.get(f).is_some_and(|s| !s.is_empty()))
+            .collect();
+        let has_flood = src.contains("Flood{seed: [");
+        if stroke_files.is_empty() && !has_flood {
+            return None;
+        }
+        let obj_name = format!("{}/{}", inst.name, inst.script.objects[0].name);
+        let (old_min, old_max) = ev.objects.iter().find(|o| o.name == obj_name)?.bounds?;
+        Some((inst.name.clone(), inst.script.file.clone(), obj_name, old_min, old_max, stroke_files, has_flood))
+    })();
+
+    let Some((inst_name, file, obj_name, old_min, old_max, stroke_files, has_flood)) = remap_info else {
+        return session.set_param_at_step(key, value, step);
+    };
+
+    let change = match session.param_edit(key, value) {
+        Ok(ch) => ch,
+        Err(_) => return session.set_param_at_step(key, value, step),
+    };
+    let Ok((pv_c, pv_ev, _)) = session.preview_param(key, value, None) else {
+        return session.set_param_at_step(key, value, step);
+    };
+    let Some((new_min, new_max)) = pv_ev.objects.iter().find(|o| o.name == obj_name).and_then(|o| o.bounds) else {
+        return session.set_param_at_step(key, value, step);
+    };
+    let moved = (0..3).any(|k| (old_min[k] - new_min[k]).abs() > 1e-3 || (old_max[k] - new_max[k]).abs() > 1e-3);
+    if !moved {
+        return session.set_param_at_step(key, value, step);
+    }
+
+    let mut edits = vec![change];
+    for sf in stroke_files {
+        if let Some(log) = session.model.state().strokes.get(&sf) {
+            let mapped = log.mapped(|p| fab_model::sketch::remap_aabb_point(p, old_min, old_max, new_min, new_max));
+            edits.push(fab_model::Change::StrokesSet { file: sf, strokes: std::sync::Arc::new(mapped) });
+        }
+    }
+    if has_flood {
+        if let Some(pv_inst) = pv_c.instance(&inst_name) {
+            if let Some(remapped) = fab_model::sketch::remap_flood_seeds(pv_inst.script.source(), |p| {
+                fab_model::sketch::remap_aabb_point(p, old_min, old_max, new_min, new_max)
+            }) {
+                edits.push(fab_model::Change::Script { file, edit: fab_model::Edit::Program { source: remapped } });
+            }
+        }
+    }
+    session.commit("param", edits)
+}
+
     fn process(&mut self, (job, mut running, author): Queued, ticket: Ticket) {
         let Self { session, xr, overhangs, scenes, grows, pool, plates_seen, list_reads, painting, paint_dirty, docs_newest, .. } = self;
         let mut authored = session.as_mut().expect("model initialized before jobs").as_author(author);
@@ -3005,7 +3077,7 @@ impl HostState {
             }
             Job::Param { id, key, value, fallback, step, asked } => {
                 let started = std::time::Instant::now();
-                let mut reply = session.set_param_at_step(&key, &value, step.as_deref());
+                let mut reply = Self::commit_param_preserving_paint(&mut session, &key, &value, step.as_deref());
                 // a lost selector is no cap: its draft shows and a pick names the selector again
                 if !reply.ok && !crate::picks::lost_failure(&reply.text) {
                     if let Some((good, decimals)) = fallback {
@@ -3025,7 +3097,7 @@ impl HostState {
                         } else {
                             good
                         };
-                        let again = session.set_param_at_step(&key, &best, step.as_deref());
+                        let again = Self::commit_param_preserving_paint(&mut session, &key, &best, step.as_deref());
                         if again.ok {
                             capped = Some((best, why));
                             reply = again;

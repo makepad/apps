@@ -32,6 +32,9 @@ use fab::api::{CONTEXT_PREFIX as CONTEXT, FILAMENT_ROUGHNESS, ZONE_PREFIX as ZON
 /// Whether scenes carry the nozzle-zone overlay (the view's Nozzle zones
 /// chip). Read by every build, on whichever thread builds.
 pub static SHOW_ZONES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether scenes tint parts red when the bed check blocks them (Print/Plate view only; Design
+/// view models free of the printer plate, including below Z = 0).
+pub static SHOW_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Texels per millimetre of the plate texture.
 const TEXELS_PER_MM: f32 = 3.0;
@@ -282,15 +285,20 @@ pub fn build(ev: &Evaluated, name: &str) -> Arc<Scene> {
     build_analysis(ev, name, false)
 }
 
+/// Fast transient drag-preview scene of `ev`: skips coplanar overlap analysis while a handle is dragged.
+pub fn build_preview(ev: &Evaluated, name: &str, previous: Option<&Scene>) -> Arc<Scene> {
+    build_with(ev, name, previous, false, false, None, &[], &[], "", &[], &[], &[], None, true, &mut |_, _| {})
+}
+
 pub fn build_analysis(ev: &Evaluated, name: &str, overhangs: bool) -> Arc<Scene> {
-    build_with(ev, name, None, overhangs, false, None, &[], &[], "", &[], &[], &[], None, &mut |_, _| {})
+    build_with(ev, name, None, overhangs, false, None, &[], &[], "", &[], &[], &[], None, false, &mut |_, _| {})
 }
 
 /// The worker's analysis scene, borrowing a retained scene for unchanged overlap inputs.
 /// `pool`: the workers its build's big passes spread over.
 /// `progress`: the build's stage as it goes ("geometry") and how far it is, 0..=1.
 pub fn build_analysis_reusing(ev: &Evaluated, name: &str, overhangs: bool, previous: Option<&Scene>, pool: Option<&TaskPool>, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
-    build_with(ev, name, previous, overhangs, false, None, &[], &[], "", &[], &[], &[], pool, progress)
+    build_with(ev, name, previous, overhangs, false, None, &[], &[], "", &[], &[], &[], pool, false, progress)
 }
 
 
@@ -298,7 +306,7 @@ pub fn build_analysis_reusing(ev: &Evaluated, name: &str, overhangs: bool, previ
 /// link, all sharing one link mesh, named `<object>~<link>`, so the sim moves each link on its own; and
 /// the ball a cloth drapes over (printer mm), when there is one.
 pub fn build_mechanics(ev: &Evaluated, name: &str, ball: Option<([f64; 3], f64)>) -> Arc<Scene> {
-    build_with(ev, name, None, false, true, ball, &[], &[], "", &[], &[], &[], None, &mut |_, _| {})
+    build_with(ev, name, None, false, true, ball, &[], &[], "", &[], &[], &[], None, false, &mut |_, _| {})
 }
 
 /// The Mechanics scene of a jointed piece that has a flexible part or strings: its parts but the flexible
@@ -306,20 +314,20 @@ pub fn build_mechanics(ev: &Evaluated, name: &str, ball: Option<([f64; 3], f64)>
 /// its own as the part bends, and its strings' segments (their objects' names), each a thin rod from the
 /// origin along x, 1 mm long, that the sim poses from end to end every frame.
 pub fn build_jointed(ev: &Evaluated, name: &str, pieces: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])], skip: &[String], strings: &[String]) -> Arc<Scene> {
-    build_with(ev, name, None, false, false, None, pieces, &[], "Flexible part", skip, strings, &[], None, &mut |_, _| {})
+    build_with(ev, name, None, false, false, None, pieces, &[], "Flexible part", skip, strings, &[], None, false, &mut |_, _| {})
 }
 
 /// The Mechanics scene of free parts some of which move as their solids: its parts but those (`skip`,
 /// their objects), and each solid as an object of its own: a mesh part's (name, plate mm mesh, colour),
 /// a field part's (name and its field's box on the plate, mm: the view draws it by its field).
 pub fn build_solids(ev: &Evaluated, name: &str, solids: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])], fields: &[(String, [f64; 3], [f64; 3])], skip: &[String]) -> Arc<Scene> {
-    build_with(ev, name, None, false, false, None, solids, &[], "Part", skip, &[], fields, None, &mut |_, _| {})
+    build_with(ev, name, None, false, false, None, solids, &[], "Part", skip, &[], fields, None, false, &mut |_, _| {})
 }
 
 /// The Mechanics scene of the plate's supports: its parts, and each loose piece as an object of its
 /// own (name, plate mm mesh, colour).
 pub fn build_loose(ev: &Evaluated, name: &str, pieces: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])]) -> Arc<Scene> {
-    build_with(ev, name, None, false, false, None, pieces, &[], "Support", &[], &[], &[], None, &mut |_, _| {})
+    build_with(ev, name, None, false, false, None, pieces, &[], "Support", &[], &[], &[], None, false, &mut |_, _| {})
 }
 
 /// The Mechanics scene of a joint check: its parts (but `skip`, flexible parts shown as their
@@ -327,7 +335,7 @@ pub fn build_loose(ev: &Evaluated, name: &str, pieces: &[(String, &fab_loose::me
 /// colour), which it shows see-through, turned. `copies` names those ghosts and the part each
 /// repeats: they draw in the ghosts' own pass and take their part's draw priority.
 pub fn build_ghosts(ev: &Evaluated, name: &str, pieces: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])], copies: &[(String, String)], skip: &[String]) -> Arc<Scene> {
-    build_with(ev, name, None, false, false, None, pieces, copies, "Joint check", skip, &[], &[], None, &mut |_, _| {})
+    build_with(ev, name, None, false, false, None, pieces, copies, "Joint check", skip, &[], &[], None, false, &mut |_, _| {})
 }
 
 /// The name of the whole part's ghost piece in a step's scene (`<part>~whole`).
@@ -346,7 +354,7 @@ pub fn build_step(shown: &Evaluated, name: &str, part: usize, whole: &fab_plate:
     };
     let piece = fab_loose::mesh::PieceMesh { positions: whole.positions.clone(), normals: whole.normals.clone(), indices: whole.indices.clone() };
     let ghost = whole_name(&p.object);
-    build_with(shown, name, None, false, false, None, &[(ghost.clone(), &piece, p.color)], &[(ghost, p.object.clone())], "Step", &[], &[], &[], None, &mut |_, _| {})
+    build_with(shown, name, None, false, false, None, &[(ghost.clone(), &piece, p.color)], &[(ghost, p.object.clone())], "Step", &[], &[], &[], None, false, &mut |_, _| {})
 }
 
 /// The scene of a resin printer's slice: the plate's, and the supports its parts stand on
@@ -356,7 +364,7 @@ pub fn build_resin(ev: &Evaluated, name: &str, supports: &fab_plate::PartMesh) -
     let c = ev.plate.parts.first().map_or([0.6, 0.6, 0.6, 1.0], |p| p.color);
     let colour = [0.6 * c[0] + 0.4 * 0.85, 0.6 * c[1] + 0.4 * 0.85, 0.6 * c[2] + 0.4 * 0.85, 1.0];
     let piece = fab_loose::mesh::creased(&supports.positions, &supports.triangles, 40.0);
-    build_with(ev, name, None, false, false, None, &[(format!("{CONTEXT}resin-supports"), &piece, colour)], &[], "Support", &[], &[], &[], None, &mut |_, _| {})
+    build_with(ev, name, None, false, false, None, &[(format!("{CONTEXT}resin-supports"), &piece, colour)], &[], "Support", &[], &[], &[], None, false, &mut |_, _| {})
 }
 
 /// A string's colour: undyed thread.
@@ -449,7 +457,7 @@ fn link_mesh(name: &str, links: &fab_model::weave::LinkInstances, materials: Vec
     }
 }
 
-fn build_with(ev: &Evaluated, name: &str, previous: Option<&Scene>, overhangs: bool, links: bool, ball: Option<([f64; 3], f64)>, pieces: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])], copies: &[(String, String)], piece_material: &str, skip: &[String], strings: &[String], fields: &[(String, [f64; 3], [f64; 3])], pool: Option<&TaskPool>, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
+fn build_with(ev: &Evaluated, name: &str, previous: Option<&Scene>, overhangs: bool, links: bool, ball: Option<([f64; 3], f64)>, pieces: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])], copies: &[(String, String)], piece_material: &str, skip: &[String], strings: &[String], fields: &[(String, [f64; 3], [f64; 3])], pool: Option<&TaskPool>, preview: bool, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
     let mut b = DocumentBuilder::new(name);
     b.coordinates(Units { source_to_meters: 1.0, ..Units::millimeters() }, UpAxis::Z, Handedness::Right);
     add_bed(&mut b, &ev.machine);
@@ -461,7 +469,7 @@ fn build_with(ev: &Evaluated, name: &str, previous: Option<&Scene>, overhangs: b
         if skip.contains(&part.object) {
             continue;
         }
-        let blocked = ev.reports.get(i).is_some_and(|r| r.blocking());
+        let blocked = SHOW_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) && ev.reports.get(i).is_some_and(|r| r.blocking());
         let color = if blocked {
             let c = part.color;
             [0.35 * c[0] + 0.65 * 0.8, 0.35 * c[1] + 0.65 * 0.05, 0.35 * c[2] + 0.65 * 0.03, 1.0]
@@ -560,6 +568,7 @@ fn build_with(ev: &Evaluated, name: &str, previous: Option<&Scene>, overhangs: b
     }
     let document = b.finish();
     let build = |progress: &mut dyn FnMut(&'static str, f32)| match copies {
+        [] if preview => Scene::from_document_preview(document, previous),
         [] => Scene::from_document_reusing(document, previous, pool, progress),
         _ => Scene::from_document_with_copies(document, copies, progress),
     };

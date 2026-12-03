@@ -711,6 +711,7 @@ script_mod! {
         // layer wins the press race against the dock.
         menu_layer := FabMenuLayer{}
         tip_layer := TipLayer{}
+        cursor_spinner := mod.widgets.FabCursorSpinner{}
     }
 }
 

@@ -161,6 +161,8 @@ pub enum HistoryAction {
 pub enum PlaceArg {
     /// Where its model origin sits on the bed (mm); none: arranged with the free objects.
     At(Option<[f64; 2]>),
+    /// Model origin Z (mm) when `Drop(false)` is set (may be negative in Design view).
+    Z(f64),
     /// Tool edit targets in bed mm, resolved to `At` against the built footprint before applying.
     Center([f64; 2]),
     Corner([f64; 2]),
@@ -241,6 +243,9 @@ pub enum Change {
     /// frame (mm); a paint stroke's colour is `rgb` (linear; none: erase). The print colour it
     /// prints as is its placement's paint pair for that colour.
     Stroke { file: String, op: fab_paint_field::StrokeOp, rgb: Option<[f32; 3]>, radius: f64, strength: f64, points: Vec<[f64; 3]>, plane: Option<([f32; 3], [f32; 3])> },
+    /// Replace a strokes file's log atomically (e.g. remapping painted strokes onto a deformed
+    /// surface when taper, twist, height, or shape geometry changes). Undoes/redoes with the edit.
+    StrokesSet { file: String, strokes: Arc<fab_paint_field::Strokes> },
 }
 
 impl Change {
@@ -396,7 +401,7 @@ fn label_of(changes: &[Change]) -> String {
         Change::Script { file, edit: e } => format!("{}: {}", project::stem(file), edit(e)),
         Change::Place { object, arg, .. } => {
             let what = match arg {
-                PlaceArg::At(_) | PlaceArg::Center(_) | PlaceArg::Corner(_) => "move",
+                PlaceArg::At(_) | PlaceArg::Z(_) | PlaceArg::Center(_) | PlaceArg::Corner(_) => "move",
                 PlaceArg::Rotate(_) => "turn",
                 PlaceArg::Scale(_) => "scale",
                 PlaceArg::Drop(_) => "drop",
@@ -427,6 +432,7 @@ fn label_of(changes: &[Change]) -> String {
         Change::TestPrint { name, set: Some(_) } => format!("test print {name}"),
         Change::TestPrint { name, set: None } => format!("remove test print {name}"),
         Change::Stroke { file, op, .. } => format!("{}: {}", project::stem(file), if op.is_paint() { "paint stroke" } else { "sculpt stroke" }),
+        Change::StrokesSet { file, .. } => format!("{}: update paint strokes", project::stem(file)),
     };
     match changes {
         [c] => one(c),
@@ -910,6 +916,7 @@ impl FabModel {
                     if let Some(insert) = &o.insert {
                         let host = &placements[insert.into.as_str()];
                         p.at = host.at;
+                        p.z = host.z;
                         p.rotate = host.rotate;
                         p.scale = host.scale;
                         p.drop = host.drop;
@@ -918,7 +925,7 @@ impl FabModel {
                     p.print &= p.show;
                     placed.extend(o.bodies.iter().map(|b| p.placed(*b)));
                 }
-                instances.push(Instance { name: link_name(&sref.name, link), script_instance: sref.name.clone(), link, script: script.clone(), placed });
+                instances.push(Instance { name: link_name(&sref.name, link), script_instance: sref.name.clone(), link, params: sref.params.clone(), script: script.clone(), placed });
             }
         }
         // Every placement names an emitted object.
@@ -1142,11 +1149,18 @@ impl FabModel {
                     let p = state.project.place_link_mut(base, &object, link);
                     match arg.clone() {
                         PlaceArg::At(v) => p.at = v,
+                        PlaceArg::Z(v) if v.is_finite() => p.z = v,
+                        PlaceArg::Z(v) => return Err(invalid(format!("z must be a finite length in mm, not {v}"))),
                         PlaceArg::Center(_) | PlaceArg::Corner(_) => return Err(invalid("place the part with fab.place to resolve its footprint to at".into())),
                         PlaceArg::Rotate(v) => p.rotate = v,
                         PlaceArg::Scale(v) if v.iter().all(|&k| k > 0.0 && k <= 1000.0) => p.scale = v,
                         PlaceArg::Scale(v) => return Err(invalid(format!("scale is a positive factor along each axis, not {v:?}"))),
-                        PlaceArg::Drop(v) => p.drop = v,
+                        PlaceArg::Drop(v) => {
+                            p.drop = v;
+                            if v {
+                                p.z = 0.0;
+                            }
+                        }
                         PlaceArg::Name(v) => p.name = v,
                         PlaceArg::Color(v) => p.color = v,
                         PlaceArg::Paint(v) => p.paint = v,
@@ -1446,6 +1460,14 @@ impl FabModel {
                         log.push(op, *radius, *strength, points);
                     }
                 }
+                Change::StrokesSet { file, strokes } => {
+                    project::script_file_name(file).map_err(invalid)?;
+                    if !program::is_strokes_file(file) {
+                        return Err(invalid(format!("'{file}' is no strokes file (.{})", program::STROKES_EXTENSION)));
+                    }
+                    let files = Arc::make_mut(&mut state.strokes);
+                    files.insert(file.clone(), strokes.clone());
+                }
                 Change::MeasureRemove { index: measure_index } => {
                     if *measure_index >= state.project.measures.len() {
                         return Err(invalid(format!("no measure {measure_index}")));
@@ -1673,7 +1695,7 @@ impl FabModel {
                 Change::MeasureAdd { .. } => note("measures".into()),
                 Change::MeasureSet { index, .. } | Change::MeasureRemove { index } => note(format!("measure/{index}")),
                 Change::TestPrint { name, .. } => note(format!("test_print/{name}")),
-                Change::Stroke { file, .. } => {
+                Change::Stroke { file, .. } | Change::StrokesSet { file, .. } => {
                     for i in c.instances.iter().filter(|i| program::strokes_files(i.script.source()).contains(file)) {
                         note(i.name.clone());
                     }

@@ -7,7 +7,7 @@ use makepad_csg_brep::kernel::Kernel;
 use makepad_csg_brep::math::{Point3, Vec3};
 use makepad_csg_brep::nurbs::b_spline_curve::p1::NurbCircleParam;
 use makepad_csg_brep::nurbs::b_spline_curve::BSplineCurve;
-use makepad_csg_brep::nurbs::crv_fit::p1::ParamMethod;
+use makepad_csg_brep::nurbs::math::CPoint;
 use makepad_csg_brep::primitive::api_curves;
 use makepad_csg_cad::{Seg, Shape, Sketch};
 
@@ -109,17 +109,73 @@ impl Piece {
         match self {
             Piece::Line(a, b) => line(f, *a, *b),
             Piece::Arc(c, r, a0, a1) => arc(k, f, *c, *r, *a0, *a1),
-            // through every point (centripetal), as the field engine's spline: the kernel's
-            // `create_curve` takes them as control points, which the curve only nears
-            Piece::Spline(p) => {
-                let points: Vec<Point3> = p.iter().map(|q| f.at(*q)).collect();
-                if points.len() == 2 {
-                    return Ok(Curve::from(BSplineCurve::create_line_segment(3, points[0], points[1])?));
-                }
-                Ok(Curve::from(BSplineCurve::interpolate_points(&points, None, 3.min(points.len() - 1), None, None, false, ParamMethod::Centripetal)?))
-            }
+            // Exact uniform Catmull-Rom as a single C1 degree-3 B-spline with double interior
+            // knots, matching the sketch viewport (`tools::sketch::curve`) and field engine
+            // (`csg_cad::sketch::catmull_rom`) to machine precision with O(n) construction.
+            Piece::Spline(p) => catmull_rom_curve(f, p),
         }
     }
+}
+
+/// Exact uniform Catmull-Rom curve through `raw` as a single C1 degree-3 B-spline with double
+/// interior knots. When `raw` ends where it starts (with at least 3 distinct points), the end
+/// tangents wrap periodically so the seam is smooth too.
+fn catmull_rom_curve(f: &Frame, raw: &[P2]) -> Result<Curve, BrepError> {
+    let mut pts: Vec<P2> = Vec::with_capacity(raw.len());
+    for &q in raw {
+        if pts.last().is_none_or(|&prev| len(sub(q, prev)) >= 1e-9) {
+            pts.push(q);
+        }
+    }
+    let closed = pts.len() >= 4 && len(sub(pts[0], pts[pts.len() - 1])) < 1e-9;
+    if closed {
+        pts.pop();
+    }
+    let n = pts.len();
+    if n < 2 {
+        return Err(input("a spline needs at least two distinct points"));
+    }
+    if !closed && n == 2 {
+        return Ok(Curve::from(BSplineCurve::create_line_segment(3, f.at(pts[0]), f.at(pts[1]))?));
+    }
+    let at = |i: isize| -> Point3 {
+        let idx = if closed {
+            i.rem_euclid(n as isize) as usize
+        } else {
+            i.clamp(0, n as isize - 1) as usize
+        };
+        f.at(pts[idx])
+    };
+    let spans = if closed { n } else { n - 1 };
+    let to_cp = |p: Point3| CPoint::new(p.x, p.y, p.z, 1.0);
+    let mut cp = Vec::with_capacity(2 * spans + 2);
+    cp.push(to_cp(at(0)));
+    for i in 0..spans as isize {
+        let [p0, p1, p2, p3] = [at(i - 1), at(i), at(i + 1), at(i + 2)];
+        let b1 = Point3::new(
+            p1.x + (p2.x - p0.x) / 6.0,
+            p1.y + (p2.y - p0.y) / 6.0,
+            p1.z + (p2.z - p0.z) / 6.0,
+        );
+        let b2 = Point3::new(
+            p2.x - (p3.x - p1.x) / 6.0,
+            p2.y - (p3.y - p1.y) / 6.0,
+            p2.z - (p3.z - p1.z) / 6.0,
+        );
+        cp.push(to_cp(b1));
+        cp.push(to_cp(b2));
+    }
+    cp.push(to_cp(at(spans as isize)));
+    let mut u = Vec::with_capacity(2 * spans + 6);
+    u.extend([0.0, 0.0, 0.0, 0.0]);
+    for i in 1..spans {
+        let k = i as f64;
+        u.push(k);
+        u.push(k);
+    }
+    let end = spans as f64;
+    u.extend([end, end, end, end]);
+    Ok(Curve::from(BSplineCurve::from_data(3, cp.len() - 1, u.len() - 1, 3, &cp, &u)?))
 }
 
 /// The arc from `a` through `m` to `b`.
@@ -341,19 +397,78 @@ fn rect_pieces(center: P2, size: P2, corner_r: f64, chamfer: f64) -> Vec<Piece> 
 }
 
 fn polygon_pieces(points: &[P2], fillet: f64) -> Result<Vec<Piece>, BrepError> {
-    if points.len() < 3 {
+    let mut pts: Vec<P2> = Vec::with_capacity(points.len());
+    for &p in points {
+        if pts.last().is_none_or(|&prev| len(sub(p, prev)) >= 1e-9) {
+            pts.push(p);
+        }
+    }
+    if pts.len() > 1 && len(sub(pts[0], pts[pts.len() - 1])) < 1e-9 {
+        pts.pop();
+    }
+    let n = pts.len();
+    if n < 3 {
         return Err(input("a polygon needs three points"));
     }
     if fillet <= 0.0 {
-        return Ok((0..points.len()).map(|i| Piece::Line(points[i], points[(i + 1) % points.len()])).collect());
+        return Ok((0..n).map(|i| Piece::Line(pts[i], pts[(i + 1) % n])).collect());
     }
-    let mut segs: Vec<Seg> = Vec::new();
-    for p in &points[1..] {
-        segs.push(Seg::Line(*p));
-        segs.push(Seg::Fillet(fillet));
+    // Round every corner (including vertex 0) symmetrically from the original polygon edges so
+    // the closing corner is never left sharp and tangent-meeting arcs work cleanly.
+    let mut corners: Vec<(f64, P2, P2, Option<Piece>)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = pts[(i + n - 1) % n];
+        let b = pts[i];
+        let c = pts[(i + 1) % n];
+        let (in_d, out_d) = (sub(b, a), sub(c, b));
+        let (li, lo) = (len(in_d), len(out_d));
+        if li < 1e-12 || lo < 1e-12 {
+            return Err(input("a corner's lines have no length"));
+        }
+        let (ui, uo) = ([in_d[0] / li, in_d[1] / li], [out_d[0] / lo, out_d[1] / lo]);
+        let turn = ui[0] * uo[1] - ui[1] * uo[0];
+        let cos = ui[0] * uo[0] + ui[1] * uo[1];
+        if turn.abs() < 1e-9 {
+            corners.push((0.0, b, b, None));
+            continue;
+        }
+        let back = fillet * ((1.0 - cos).max(0.0) / (1.0 + cos).max(1e-12)).sqrt();
+        let p_in = [b[0] - ui[0] * back, b[1] - ui[1] * back];
+        let p_out = [b[0] + uo[0] * back, b[1] + uo[1] * back];
+        let perp = if turn > 0.0 { [-ui[1], ui[0]] } else { [ui[1], -ui[0]] };
+        let center = [p_in[0] + perp[0] * fillet, p_in[1] + perp[1] * fillet];
+        let (a0, mut a1) = (deg(sub(p_in, center)), deg(sub(p_out, center)));
+        if turn > 0.0 {
+            while a1 < a0 {
+                a1 += 360.0;
+            }
+        } else {
+            while a1 > a0 {
+                a1 -= 360.0;
+            }
+        }
+        corners.push((back, p_in, p_out, Some(Piece::Arc(center, fillet, a0, a1))));
     }
-    segs.push(Seg::Line(points[0]));
-    path_pieces(points[0], &segs)
+    for i in 0..n {
+        let edge_len = len(sub(pts[(i + 1) % n], pts[i]));
+        let used = corners[i].0 + corners[(i + 1) % n].0;
+        if used > edge_len + 1e-9 {
+            return Err(input(format!("a corner of {fillet} does not fit between its lines")));
+        }
+    }
+    let mut pieces = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let from = corners[i].2;
+        let to = corners[next].1;
+        if len(sub(to, from)) > 1e-9 {
+            pieces.push(Piece::Line(from, to));
+        }
+        if let Some(arc) = corners[next].3.clone() {
+            pieces.push(arc);
+        }
+    }
+    Ok(pieces)
 }
 
 fn shape_pieces(shape: &Shape) -> Result<Vec<Piece>, BrepError> {
@@ -404,4 +519,103 @@ pub fn sketch_curves(k: &Kernel, sketch: &Sketch, frame: &Frame) -> Result<Vec<V
         out.push(curves);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::{new_kernel, Modelling};
+
+    fn catmull_rom(pts: &[P2], closed: bool, seg: usize, t: f64) -> P2 {
+        let n = pts.len() as isize;
+        let at = |i: isize| {
+            let idx = if closed { i.rem_euclid(n) as usize } else { i.clamp(0, n - 1) as usize };
+            pts[idx]
+        };
+        let [p0, p1, p2, p3] = [at(seg as isize - 1), at(seg as isize), at(seg as isize + 1), at(seg as isize + 2)];
+        let (t2, t3) = (t * t, t * t * t);
+        std::array::from_fn(|c| {
+            0.5 * (2.0 * p1[c]
+                + (p2[c] - p0[c]) * t
+                + (2.0 * p0[c] - 5.0 * p1[c] + 4.0 * p2[c] - p3[c]) * t2
+                + (3.0 * p1[c] - p0[c] - 3.0 * p2[c] + p3[c]) * t3)
+        })
+    }
+
+    #[test]
+    fn closed_and_open_splines_match_catmull_rom_and_stay_c1_at_seam() {
+        let k = new_kernel(Modelling::Fast);
+        let frame = Frame { origin: [0.0, 0.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+        let cases: &[(&str, Vec<P2>, bool)] = &[
+            ("3pt closed", vec![[0.0, -30.0], [35.0, 20.0], [-25.0, 30.0]], true),
+            ("4pt closed", vec![[-30.0, -20.0], [30.0, -25.0], [35.0, 25.0], [-20.0, 30.0]], true),
+            ("4pt open", vec![[0.0, 0.0], [15.0, 12.0], [35.0, -5.0], [50.0, 18.0]], false),
+        ];
+        for (name, pts, closed) in cases {
+            let mut seg_pts = pts[1..].to_vec();
+            if *closed {
+                seg_pts.push(pts[0]);
+            }
+            let sketch = Sketch::new(vec![Shape::Path { start: pts[0], segs: vec![Seg::Spline(seg_pts)] }]);
+            let curves = sketch_curves(&k, &sketch, &frame).unwrap();
+            assert_eq!(curves.len(), 1);
+            assert_eq!(curves[0].len(), if *closed { 1 } else { 2 });
+            let curve = &curves[0][0];
+            let spans = if *closed { pts.len() } else { pts.len() - 1 };
+            let mut max_err = 0.0f64;
+            for seg in 0..spans {
+                for step in 0..=16 {
+                    let t = step as f64 / 16.0;
+                    let u = seg as f64 + t;
+                    let got = curve.evaluate_point(&k, u).unwrap();
+                    let want = frame.at(catmull_rom(pts, *closed, seg, t));
+                    let err = ((got.x - want.x).powi(2) + (got.y - want.y).powi(2) + (got.z - want.z).powi(2)).sqrt();
+                    max_err = max_err.max(err);
+                }
+            }
+            assert!(max_err < 1e-11, "{name}: max deviation {max_err} exceeds 1e-11 mm");
+            if *closed {
+                let mut d0 = [Vec3::ZERO; 2];
+                let mut d1 = [Vec3::ZERO; 2];
+                curve.evaluate_into(&k, 0.0, false, false, &mut d0).unwrap();
+                curve.evaluate_into(&k, spans as f64, true, false, &mut d1).unwrap();
+                let diff = (d0[1] - d1[1]).length();
+                assert!(diff < 1e-11, "{name}: seam tangent discontinuity {diff}");
+            }
+        }
+    }
+
+    #[test]
+    fn filleted_polygon_rounds_every_corner_including_first() {
+        let k = new_kernel(Modelling::Fast);
+        let frame = Frame { origin: [0.0, 0.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+        let corners = vec![[-20.0, -10.0], [20.0, -10.0], [20.0, 10.0], [-20.0, 10.0]];
+        let r = 6.0;
+        let sketch = Sketch::new(vec![Shape::Polygon { points: corners.clone(), fillet: r }]);
+        let pieces = shape_pieces(&sketch.shapes[0]).unwrap();
+        let arc_count = pieces.iter().filter(|p| matches!(p, Piece::Arc(..))).count();
+        let line_count = pieces.iter().filter(|p| matches!(p, Piece::Line(..))).count();
+        assert_eq!((line_count, arc_count), (4, 4), "all 4 sides and all 4 corners must be rounded");
+
+        let curves = &sketch_curves(&k, &sketch, &frame).unwrap()[0];
+        assert_eq!(curves.len(), 8);
+        // Continuous closed loop and every sampled point stays clear of all 4 sharp corners by r*(sqrt(2)-1).
+        let min_clear = r * (2.0_f64.sqrt() - 1.0) - 1e-6;
+        for (i, c) in curves.iter().enumerate() {
+            let ivl = c.natural_interval();
+            let next = &curves[(i + 1) % curves.len()];
+            let end = c.evaluate_point(&k, ivl.max()).unwrap();
+            let start_next = next.evaluate_point(&k, next.natural_interval().min()).unwrap();
+            assert!((end - start_next).length() < 1e-9, "gap between curve {i} and next");
+            for s in 0..=8 {
+                let u = ivl.min() + (ivl.max() - ivl.min()) * (s as f64 / 8.0);
+                let p = c.evaluate_point(&k, u).unwrap();
+                for &corner in &corners {
+                    let cp = frame.at(corner);
+                    let d = (p - cp).length();
+                    assert!(d >= min_clear, "point {p:?} hit sharp corner {corner:?} (dist {d} < {min_clear})");
+                }
+            }
+        }
+    }
 }

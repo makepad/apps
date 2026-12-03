@@ -122,13 +122,14 @@ fn gesture(scheme: NavScheme, button: PointerButton, mods: KeyModifiers, select:
     }
 }
 
-/// A primary press with `mods` under `scheme` may drag a marquee (in the Select tool): where a bare
-/// left drag orbits (Fab's, the slicers'), Shift with it, as the slicers do; elsewhere a left drag
-/// without Alt (Alt+left is a camera gesture in Blender's and Maya's). O(1).
-fn marquee_gesture(scheme: NavScheme, mods: KeyModifiers, select: bool) -> bool {
+/// A primary press with `mods` under `scheme` may drag a marquee (in the Select tool):
+/// dragging over the empty canvas (`empty_canvas == true`) always starts a marquee without
+/// modifiers (and Shift+LMB starts an additive marquee anywhere, even starting over a part);
+/// Alt+LMB stays a camera gesture. O(1).
+fn marquee_gesture(scheme: NavScheme, mods: KeyModifiers, select: bool, empty_canvas: bool) -> bool {
     let ctrl = mods.control || mods.logo;
     select && !mods.alt && match scheme {
-        NavScheme::Fab | NavScheme::Slicer => mods.shift && !ctrl,
+        NavScheme::Fab | NavScheme::Slicer => !ctrl && (empty_canvas || mods.shift),
         _ => true,
     }
 }
@@ -625,7 +626,7 @@ impl Navigator {
                     Some(hit) => Some(Press { point: hit.point, part: Some(hit.element) }),
                     None => state.plate.bed_point(&ViewProjector::new(*state.view.camera(self.pane), input.rect).ray(pos)).map(|point| Press { point, part: None }),
                 };
-                if crate::tools::annotate::owns_input(state, input) || crate::tools::paint::owns_input(state, input) || crate::tools::sculpt::owns_input(state, input) || crate::tools::sketch::owns_input(state, input, self.pane) {
+                if crate::tools::annotate::owns_input(state, input) || crate::tools::paint::owns_input(state, input) || crate::tools::sculpt::owns_input(state, input) || crate::tools::merge::owns_input(state, input, self.pane) || crate::tools::sketch::owns_input(state, input, self.pane) {
                     // A brush press stops camera motion and leaves the drag to the tool.
                     self.anim = None;
                     return InputResponse::default();
@@ -639,8 +640,9 @@ impl Navigator {
                     && !crate::tools::picks::active(state)
                     && !crate::tools::paint::active(state)
                     && !crate::tools::sculpt::active(state);
-                if button == PointerButton::Primary && tap_count < 2 && marquee_gesture(state.ui.nav, mods, selecting) {
-                    let additive = mods.is_primary() || (mods.shift && !matches!(state.ui.nav, NavScheme::Fab | NavScheme::Slicer)) || state.ui.nav == NavScheme::Onshape;
+                let empty_canvas = input.hit.is_none();
+                if button == PointerButton::Primary && tap_count < 2 && marquee_gesture(state.ui.nav, mods, selecting, empty_canvas) {
+                    let additive = mods.is_primary() || mods.shift || state.ui.nav == NavScheme::Onshape;
                     self.marquee = Some(Marquee { from: pos, to: pos, additive, active: false });
                     return InputResponse::default();
                 }
@@ -745,6 +747,8 @@ impl Navigator {
                     return InputResponse::default();
                 }
                 let picked = marquee_pick(state, self.pane, input.rect, &m);
+                let picked_splines = crate::tools::sketch::marquee_pick(state, self.pane, input.rect, m.from, m.to, &picked);
+                crate::tools::sketch::apply_marquee(cx, state, picked_splines, m.additive);
                 cx.action(ShellAction::SelectSet(picked));
                 crate::ui::redraw(cx, &[ids!(tool_overlay)]);
                 InputResponse { consumed: true, redraw: true, cursor: Some(MouseCursor::Default), ..Default::default() }
@@ -1490,9 +1494,9 @@ mod tests {
         let press_and_turn = |state: &mut AppState, cx: &mut Cx, pos: DVec2| {
             let mut nav = Navigator::default();
             let mods = KeyModifiers::default();
-            send(&mut nav, cx, state, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count: 1 });
+            send(&mut nav, cx, state, ViewportInputKind::PointerDown { button: PointerButton::Middle, pos, mods, tap_count: 1 });
             for _ in 0..4 {
-                send(&mut nav, cx, state, ViewportInputKind::PointerMove { pos, delta: dvec2(6.0, -4.0), mods, buttons: 1 });
+                send(&mut nav, cx, state, ViewportInputKind::PointerMove { pos, delta: dvec2(6.0, -4.0), mods, buttons: 4 });
             }
             send(&mut nav, cx, state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 });
             nav.pivot.expect("an orbit's pivot")
@@ -1591,9 +1595,10 @@ mod tests {
         let orbit = |state: &mut AppState, cx: &mut Cx, pos: DVec2, hit: Option<RayHit>| {
             let mut nav = Navigator::default();
             let mods = KeyModifiers::default();
-            nav.handle(cx, &input(ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count: 1 }, hit), state);
+            let (button, buttons) = if hit.is_some() { (PointerButton::Primary, 1) } else { (PointerButton::Middle, 4) };
+            nav.handle(cx, &input(ViewportInputKind::PointerDown { button, pos, mods, tap_count: 1 }, hit), state);
             for _ in 0..4 {
-                nav.handle(cx, &input(ViewportInputKind::PointerMove { pos, delta: dvec2(6.0, -4.0), mods, buttons: 1 }, hit), state);
+                nav.handle(cx, &input(ViewportInputKind::PointerMove { pos, delta: dvec2(6.0, -4.0), mods, buttons }, hit), state);
             }
             nav.handle(cx, &input(ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 }, None), state);
             nav.pivot.expect("an orbit's pivot")
@@ -1755,10 +1760,71 @@ mod tests {
         assert_eq!(gesture(NavScheme::Onshape, Secondary, m(false, false, true), false), Some((Drag::Pan, false)));
         assert_eq!(gesture(NavScheme::Maya, Middle, none, true), None);
         assert_eq!(gesture(NavScheme::Maya, Secondary, m(false, true, false), true), Some((Drag::Dolly, false)));
-        assert!(marquee_gesture(NavScheme::Fab, m(true, false, false), true) && !marquee_gesture(NavScheme::Fab, none, true));
-        assert!(!marquee_gesture(NavScheme::Fab, m(true, false, false), false), "only in the Select tool");
-        assert!(marquee_gesture(NavScheme::Blender, none, true) && !marquee_gesture(NavScheme::Maya, m(false, true, false), true));
+        assert!(marquee_gesture(NavScheme::Fab, m(true, false, false), true, false), "Shift+LMB starts marquee over parts");
+        assert!(marquee_gesture(NavScheme::Fab, none, true, true), "bare LMB on empty canvas starts marquee");
+        assert!(!marquee_gesture(NavScheme::Fab, none, true, false), "bare LMB on a 3D part still orbits in Fab");
+        assert!(!marquee_gesture(NavScheme::Fab, m(true, false, false), false, true), "only in the Select tool");
+        assert!(marquee_gesture(NavScheme::Blender, none, true, false) && !marquee_gesture(NavScheme::Maya, m(false, true, false), true, true));
         assert_eq!(gesture(NavScheme::Slicer, Primary, m(true, false, false), false), Some((Drag::Orbit, false)));
+    }
+
+    #[test]
+    fn empty_canvas_drag_does_marquee_selection_for_3d_and_2d_shapes() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PLATE_ZERO;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 700.0) };
+        let none = KeyModifiers::default();
+
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.tool = Tool::Select;
+        state.ui.nav = NavScheme::Fab;
+
+        // Add two 2D sketch shapes on the canvas.
+        let s1_pts = vec![[80.0, 80.0], [100.0, 80.0], [100.0, 100.0], [80.0, 100.0]];
+        let s2_pts = vec![[180.0, 180.0], [200.0, 180.0], [200.0, 200.0], [180.0, 200.0]];
+        state.plate.sketches = vec![
+            SketchSpline { instance: "sketch1".into(), name: "spline1".into(), z: 0.0, points: s1_pts, smooth: false, closed: true, shape: None },
+            SketchSpline { instance: "sketch1".into(), name: "spline2".into(), z: 0.0, points: s2_pts, smooth: false, closed: true, shape: None },
+        ];
+        crate::tools::sketch::clear_selection(&mut cx);
+
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let p_min = proj.project(vec3(0.070, 0.070, 0.0)).unwrap();
+        let p_max = proj.project(vec3(0.110, 0.110, 0.0)).unwrap();
+        let from = dvec2(p_min.x.min(p_max.x) - 18.0, p_min.y.min(p_max.y) - 18.0);
+        let to = dvec2(p_min.x.max(p_max.x) + 18.0, p_min.y.max(p_max.y) + 18.0);
+
+        let mut nav = Navigator::default();
+        nav.pane = pane;
+        // 1. Bare LMB drag starting on empty canvas (`hit: None`) activates marquee and selects spline1.
+        let down = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: from, mods: none, tap_count: 1 }, hit: None };
+        let r_down = nav.handle(&mut cx, &down, &mut state);
+        assert!(!r_down.consumed, "press waits for drag threshold before consuming");
+        assert!(nav.marquee.is_some(), "empty-canvas bare LMB primes marquee");
+        assert!(nav.pending.is_none(), "empty-canvas bare LMB does not prime orbit");
+
+        let mv = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: to, delta: to - from, mods: none, buttons: 1 }, hit: None };
+        let r_mv = nav.handle(&mut cx, &mv, &mut state);
+        assert!(r_mv.consumed && r_mv.cursor == Some(MouseCursor::Crosshair));
+        assert_eq!(state.ui.marquee, Some((pane, from, to)), "marquee overlay rect is active during drag");
+
+        let up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: to, mods: none }, hit: None };
+        let mut r_up = InputResponse::default();
+        let actions = cx.capture_actions(|cx| {
+            r_up = nav.handle(cx, &up, &mut state);
+        });
+        assert!(r_up.consumed && r_up.cursor == Some(MouseCursor::Default));
+        assert!(state.ui.marquee.is_none(), "marquee cleared on release");
+        assert!(actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SelectSet(_)))));
+        assert_eq!(crate::tools::sketch::draft().selected, vec![("sketch1".to_string(), "spline1".to_string())], "marquee selected enclosed 2D shape");
+
+        // 2. Bare LMB press on a 3D part (`hit: Some(...)`) in Fab still primes Orbit (not marquee).
+        crate::tools::sketch::clear_selection(&mut cx);
+        let part_hit = Some(RayHit { element: ElementId(1), batch: 0, triangle: 0, t: 0.2, point: vec3(0.0, 0.0, 0.0), normal: vec3(0.0, 0.0, 1.0), bary: [0.0; 2] });
+        let down_part = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: from, mods: none, tap_count: 1 }, hit: part_hit };
+        nav.handle(&mut cx, &down_part, &mut state);
+        assert!(nav.marquee.is_none() && nav.pending.is_some(), "dragging from a 3D part still orbits in Fab");
     }
 
     /// In Sculpt and Paint, bare primary drags belong to the brush and secondary drags still pan,

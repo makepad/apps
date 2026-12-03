@@ -247,12 +247,12 @@ impl Builder {
             for i in col.lower.clone() {
                 let l = self.load(slots, i)?;
                 let x = self.abs(l);
-                // max and x are magnitudes. Replace a NaN accumulator with x, and keep
-                // a numeric accumulator when x is NaN (the ordered greater test is false).
+                // max and x are magnitudes, max starting at |d|. For a d that is not NaN, max
+                // never is (only an x ordered above it replaces it), so the ordered greater test
+                // is `f64::max`: a NaN x keeps max, and equal magnitudes have equal bits. For a
+                // NaN d the pivot check fails on `|d| > 0` whatever max holds.
                 let greater = self.cmp(Cond::Gt, x, max);
-                let max_nan = self.cmp(Cond::Ne, max, max);
-                let take_x = self.value(Cls::I, |d| Inst::IBin(IOp::Or, U64, d, greater, max_nan));
-                max = self.value(Cls::F64, |d| Inst::Sel(d, take_x, x, max));
+                max = self.value(Cls::F64, |d| Inst::Sel(d, greater, x, max));
             }
             let positive = self.cmp(Cond::Gt, magnitude, zero);
             let threshold = self.bin(FOp::Mul, tol, max);

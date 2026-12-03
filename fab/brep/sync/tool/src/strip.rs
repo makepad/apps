@@ -104,7 +104,7 @@ impl<'a> Source<'a> {
         if opens(self.kind(i)) { self.mate[i] + 1 } else { i + 1 }
     }
 
-    fn before(&self, i: usize) -> usize {
+    pub(crate) fn before(&self, i: usize) -> usize {
         if i == 0 { return ROOT; }
         if closes(self.kind(i - 1)) { self.mate[i - 1] } else { i - 1 }
     }

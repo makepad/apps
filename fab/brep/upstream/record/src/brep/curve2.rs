@@ -55,9 +55,6 @@ pub(super) fn curve2(c: &Curve2, budget: &mut Budget) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    
-
-    
-}
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1.
+#[path = "curve2_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, T1.

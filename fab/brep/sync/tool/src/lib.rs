@@ -1,5 +1,6 @@
 pub mod build_script;
 mod config;
+pub mod hoist;
 pub mod inventory;
 pub mod manifest;
 pub mod modules;

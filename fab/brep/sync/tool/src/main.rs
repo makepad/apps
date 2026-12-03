@@ -196,7 +196,7 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
         |at, file| stage::file_at(upstream, at, file))
         .map_err(|stops| Failure { message: stops::messages(&stops), stops })?;
     let mut counts = Counts::new();
-    for id in ["C1", "C2", "C3", "B1", "D1", "S1", "S2", "S3", "S4", "M1", "F1", "I1", "I2", "A1", "N1"] {
+    for id in ["C1", "C2", "C3", "B1", "D1", "S1", "S2", "S3", "S4", "M1", "F1", "I1", "I2", "A1", "T1", "N1"] {
         counts.insert(id.into(), 0);
     }
     counts.insert("C1".into(), tree.len());
@@ -352,6 +352,9 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
     applied.ensure_clean().map_err(|message| Failure { message, stops: patch_stops })?;
     let inventory_patched = inventory::after_queue(&files, table, &inventory, previous, &raw, &prepared.summaries)
         .map_err(|s| Failure { message: format!("{}: {}", s.class, s.message), stops: vec![s] })?;
+    let hoisted = makepad_solidsync::hoist::apply(&mut files, table, &mut changes)?;
+    counts.insert("T1".into(), hoisted);
+    println!("T1: {hoisted} inline test modules moved to sibling files");
     if persist {
         patch::write_guards(&dir, &dest_root(), &table.crates, &files, &applied.patches)?;
         round.guards = std::fs::read(dir.join("guards.txt")).map_err(|e| format!("guards.txt: {e}"))?;

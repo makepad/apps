@@ -3855,6 +3855,31 @@ fn template_moves(src: &str) -> bool {
     })
 }
 
+struct PrintOrder {
+    by_object: bool,
+    sequence: Vec<(usize, usize, usize)>,
+    pause_at: std::collections::BTreeMap<usize, Vec<(usize, usize)>>,
+}
+
+impl PrintOrder {
+    fn object_layer(&self, li: usize) -> usize {
+        if self.by_object { self.sequence[li].2 } else { li }
+    }
+}
+
+struct LayerPlan<'p> {
+    used: Vec<usize>,
+    multi: bool,
+    plans: Vec<Vec<(usize, Vec<Planned<'p>>)>>,
+    windows: Vec<(usize, usize)>,
+    caps: Vec<Option<f64>>,
+    outer_caps: Vec<Option<f64>>,
+    est_times: Vec<f64>,
+    inners: Vec<Option<SegGrid<u32>>>,
+    object_skirts: Vec<Option<Skirt>>,
+    total_changes: usize,
+}
+
 fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family, sink: Sink<'a>, stop: &(dyn Fn() -> bool + Sync)) -> (Writer<'a>, usize, Vec<usize>, bool, f64) {
     fmt::take_nonfinite();
     let by_object = sequential::active(tp, job);
@@ -3872,18 +3897,35 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
     }
     let reordered = by_object.then(|| sequential::reordered(tp, &sequence));
     let tp = reordered.as_ref().unwrap_or(tp);
-    let object_layer = |li: usize| if by_object { sequence[li].2 } else { li };
+    let order = PrintOrder { by_object, sequence, pause_at };
     let mut w = Writer::new(job, family, sink);
     w.by_object = by_object;
     if by_object { w.push("; timelapse off: printing by object"); }
     let prof_plan = makepad_fab_toolpath::prof::scope(makepad_fab_toolpath::prof::Stage::GcodePlan);
+    let nl = tp.layers.len();
+    let mut plan = match plan_layers(&mut w, tp, &order, stop) {
+        Ok(plan) => plan,
+        Err((used, multi)) => return (w, nl, used, multi, 0.0),
+    };
+    write_start(&mut w, tp, &order, &plan);
+    let (max_z, recovery_open) = write_layers(&mut w, tp, &order, &mut plan, stop, prof_plan);
+    write_finish(&mut w, nl, &order, max_z, recovery_open);
+    (w, nl, plan.used, plan.multi, max_z)
+}
+
+fn plan_layers<'p>(
+    w: &mut Writer<'_>, tp: &'p Toolpaths, print_order: &PrintOrder, stop: &(dyn Fn() -> bool + Sync),
+) -> Result<LayerPlan<'p>, (Vec<usize>, bool)> {
+    let job = w.job;
+    let family = w.family;
+    let by_object = print_order.by_object;
     let cfg = &job.cfg;
     let nl = tp.layers.len();
     let mut windows = vec![(0, nl); nl];
     if by_object {
         let mut start = 0;
         for li in 0..nl {
-            if li + 1 == nl || object_layer(li + 1) == 0 {
+            if li + 1 == nl || print_order.object_layer(li + 1) == 0 {
                 windows[start..=li].fill((start, li + 1));
                 start = li + 1;
             }
@@ -3938,7 +3980,7 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
     for (li, layer) in tp.layers.iter().enumerate() {
         if stop() {
             w.nonfinite = fmt::take_nonfinite();
-            return (w, nl, used, multi, 0.0);
+            return Err((used, multi));
         }
         let order = plan.order(&change_model, &present[li], present.get(li + 1).map_or(&[][..], |n| n.as_slice()));
         let mut groups = order_layer(layer, cur, order, nearest);
@@ -3947,7 +3989,7 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         let mut adjustable = Vec::new();
         let mut fixed = 0.0;
         let tspeed = w.travel_speed() / 60.0;
-        let first = object_layer(li) == 0;
+        let first = print_order.object_layer(li) == 0;
         if by_object && first && li > 0 {
             if let Some(p) = groups.iter().find_map(|(_, paths)| paths.first()) { cur = p.first(); }
         }
@@ -4020,7 +4062,7 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         });
     }
     // Each layer's parts, in parallel: a travel inside one, from fill to fill, crosses no outline.
-    let mut inners: Vec<Option<makepad_fab_slicer::grid::SegGrid<u32>>> = makepad_fab_toolpath::par::map(nl, |li| {
+    let inners: Vec<Option<makepad_fab_slicer::grid::SegGrid<u32>>> = makepad_fab_toolpath::par::map(nl, |li| {
         if stop() { return None; }
         let parts = makepad_fab_slicer::clip::union_ex(&tp.layers[li].objects.iter().flat_map(|o| o.slices.iter().cloned()).collect::<Vec<_>>());
         (!parts.is_empty()).then(|| makepad_fab_slicer::grid::SegGrid::of_regions(&parts, |k| k as u32))
@@ -4080,10 +4122,10 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         w.tower = Some(plan_tower(job, tp, &used, &changes_per_layer, lc));
     }
     w.skirt = plan_skirt(job, tp, w.tower.as_ref(), plans.first().and_then(|g| g.first()).map_or(w.filament, |g| g.0));
-    let mut object_skirts: Vec<Option<Skirt>> = (0..nl).map(|li| {
-        if !by_object || object_layer(li) != 0 { return None; }
-        let f = plans[li].first().map_or(tp.objects[sequence[li].1].filament, |g| g.0);
-        plan_object_skirt(job, &tp.layers[li], sequence[li].1, &tp.np_blocks, f)
+    let object_skirts: Vec<Option<Skirt>> = (0..nl).map(|li| {
+        if !by_object || print_order.object_layer(li) != 0 { return None; }
+        let f = plans[li].first().map_or(tp.objects[print_order.sequence[li].1].filament, |g| g.0);
+        plan_object_skirt(job, &tp.layers[li], print_order.sequence[li].1, &tp.np_blocks, f)
     }).collect();
     // Cooling: a tower layer without a change prints the tower's empty
     // layer too, which the part cools through.
@@ -4104,7 +4146,7 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
                 }
             }
         }
-        if let Some(skirt) = &w.skirt { fixed += skirt.layer_time(job, li, f, object_layer(li) == 0); }
+        if let Some(skirt) = &w.skirt { fixed += skirt.layer_time(job, li, f, print_order.object_layer(li) == 0); }
         if let Some(skirt) = &object_skirts[li] { fixed += skirt.layer_time(job, 0, f, true); }
         // The first layer slows for cooling like any other (R5.3 §4).
         let cap = if job.fil("slow_down_for_layer_cooling", f) > 0.0 { cooling_cap(&adjustable, fixed, job.fil("slow_down_layer_time", f), job.fil("slow_down_min_speed", f)) } else { None };
@@ -4124,7 +4166,7 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         .collect();
     let outer_caps: Vec<Option<f64>> = (0..nl)
         .map(|i| {
-            if !continuous || object_layer(i) < 2 {
+            if !continuous || print_order.object_layer(i) < 2 {
                 return caps[i];
             }
             let lo = i.saturating_sub(window).max(windows[i].0 + 2);
@@ -4144,11 +4186,18 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
             Some(caps[i].map_or(mean, |c| c.min(mean)))
         })
         .collect();
+    Ok(LayerPlan { used, multi, plans, windows, caps, outer_caps, est_times, inners, object_skirts, total_changes })
+}
+
+fn write_start(w: &mut Writer<'_>, tp: &Toolpaths, order: &PrintOrder, plan: &LayerPlan<'_>) {
+    let job = w.job;
+    let cfg = &job.cfg;
+    let used = &plan.used;
     // First layer bounds (the bed probe's area): the sliced regions, and every first-layer extrusion with its
     // half width, so supports with no region of their own (tree supports) and any skirt or brim are probed too.
     let mut fb = BBox::empty();
     let mut farea = 0.0;
-    for (li, l0) in tp.layers.iter().enumerate().filter(|(li, _)| object_layer(*li) == 0) {
+    for (li, l0) in tp.layers.iter().enumerate().filter(|(li, _)| order.object_layer(*li) == 0) {
         for ol in &l0.objects {
             for s in ol.slices.iter() {
                 fb.merge(&s.bbox());
@@ -4182,14 +4231,14 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         fmin = [fmin[0].min(b.min.x_mm()), fmin[1].min(b.min.y_mm())];
         fmax = [fmax[0].max(b.max.x_mm()), fmax[1].max(b.max.y_mm())];
     }
-    for skirt in w.skirt.iter().chain(object_skirts.iter().filter_map(|s| s.as_ref())) {
+    for skirt in w.skirt.iter().chain(plan.object_skirts.iter().filter_map(|s| s.as_ref())) {
         let b = skirt.loops[0].bbox();
         let r = skirt.width / 2.0;
         fmin = [fmin[0].min(b.min.x_mm() - r), fmin[1].min(b.min.y_mm() - r)];
         fmax = [fmax[0].max(b.max.x_mm() + r), fmax[1].max(b.max.y_mm() + r)];
     }
     let mut print_top = tp.layers.iter().map(|l| l.print_z).fold(0.0, f64::max);
-    if by_object {
+    if order.by_object {
         for layer in &tp.layers {
             for p in layer.objects.iter().flat_map(|o| &o.islands).flat_map(|i| i.walls.iter().chain(&i.fills)) {
                 print_top = p.z.iter().fold(print_top, |z, dz| z.max(layer.print_z + dz));
@@ -4200,7 +4249,7 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         }
     }
     let facts = PlateFacts {
-        total_layers: nl,
+        total_layers: tp.layers.len(),
         max_print_z: print_top,
         first_layer_min: fmin,
         first_layer_max: fmax,
@@ -4208,10 +4257,10 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         used: used.clone(),
         has_wipe_tower: w.tower.is_some(),
         wipe_tower_center: w.tower.as_ref().map(|t| [t.x + t.w / 2.0, t.y + t.d / 2.0]).unwrap_or([0.0, 0.0]),
-        total_toolchanges: total_changes,
+        total_toolchanges: plan.total_changes,
     };
     let mut start_env = Env::new(cfg, w.template_dialect);
-    vars::set_start_vars(&mut start_env, job, family, &facts);
+    vars::set_start_vars(&mut start_env, job, w.family, &facts);
     w.start_vars = Some(start_env.vars);
 
     if cfg.str("gcode_flavor") != "klipper" {
@@ -4260,7 +4309,18 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
     // The template left the head somewhere we do not track.
     w.xy_known = false;
     w.z_known = false;
+}
 
+fn write_layers(
+    w: &mut Writer<'_>, tp: &Toolpaths, order: &PrintOrder, plan: &mut LayerPlan<'_>,
+    stop: &(dyn Fn() -> bool + Sync), prof_plan: makepad_fab_toolpath::prof::Scope,
+) -> (f64, bool) {
+    let job = w.job;
+    let cfg = &job.cfg;
+    let by_object = order.by_object;
+    let multi = plan.multi;
+    let total_changes = plan.total_changes;
+    let LayerPlan { used, plans, windows, caps, outer_caps, est_times, inners, object_skirts, .. } = plan;
     let layer_tpl = { let s = cfg.str("layer_change_gcode"); if s.is_empty() { fallback::LAYER.to_string() } else { s.to_string() } };
     // The printer's sequence before each layer change, when its profile has one.
     let before_layer_tpl = cfg.str("before_layer_change_gcode").to_string();
@@ -4288,7 +4348,7 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         if stop() {
             break;
         }
-        let j = object_layer(li);
+        let j = order.object_layer(li);
         let first = j == 0;
         let lz = layer.print_z;
         w.layer_index = li;
@@ -4296,7 +4356,7 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         w.object_layer_start = windows[li].0;
         w.layer_time = est_times[li];
         if by_object && first {
-            let object = sequence[li].1;
+            let object = order.sequence[li].1;
             w.accel_object = object;
             w.skirt = object_skirts[li].take();
             w.push(&format!("; PRINTING_OBJECT: {objects_finished}"));
@@ -4332,7 +4392,7 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
             w.overhang_fan = None;
             w.overhang_fan_on = false;
         } else if by_object { w.skirt = None; }
-        if let Some(items) = pause_at.get(&li) {
+        if let Some(items) = order.pause_at.get(&li) {
             let embeds: Vec<&makepad_fab_toolpath::ObjectEmbed> = items.iter().map(|&(o, k)| &tp.objects[o].embeds[k]).collect();
             let names: Vec<&str> = embeds.iter().map(|e| e.name.as_str()).collect();
             let n = embeds.len() as f64;
@@ -4622,14 +4682,19 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         }
     }
     drop(prof_layers);
+    (max_z, recovery_open)
+}
+
+fn write_finish(w: &mut Writer<'_>, nl: usize, order: &PrintOrder, max_z: f64, recovery_open: bool) {
+    let cfg = &w.job.cfg;
     // End of print.
-    if !by_object || recovery_open {
+    if !order.by_object || recovery_open {
         for line in w.firmware.recovery(false) {
             w.push(line);
         }
     }
     w.lift_if_z_unknown(max_z);
-    let first = by_object && nl > 0 && object_layer(nl - 1) == 0;
+    let first = order.by_object && nl > 0 && order.object_layer(nl - 1) == 0;
     w.retract(first);
     let ta = w.travel_accel(first);
     w.set_accel(ta);
@@ -4668,7 +4733,6 @@ fn write_lines<'a>(tp: &Toolpaths, job: &'a Job, family: &'static family::Family
         pipe.send(last, true);
     }
     w.nonfinite = fmt::take_nonfinite();
-    (w, nl, used, multi, max_z)
 }
 
 #[allow(clippy::too_many_arguments)]

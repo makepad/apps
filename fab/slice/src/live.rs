@@ -3552,552 +3552,892 @@ impl Drop for Assembled<'_> {
     }
 }
 
-async fn run(shared: &Arc<Shared>, snap: &Snapshot, phase: &std::sync::atomic::AtomicU8) {
-    let t0 = std::time::Instant::now();
-    let rev = snap.revision;
-    let stale = || (snap.checkpoint)() || over_memory(shared);
-    let cancel = &stale as &(dyn Fn() -> bool + Sync);
-    let sink = &shared.sink;
-    let input = snap.input.as_ref().expect("snapshot built");
-    let fail = |e: String| {
-        sink(LiveEvent::Failed { revision: rev, error: e.clone() });
-        if let Some(tag) = snap.settle {
-            sink(LiveEvent::Settled { tag, revision: rev, result: Err(e), seconds: t0.elapsed().as_secs_f64() });
-        }
-    };
-    // The code this revision runs: what it makes is kept under it.
-    let code = loaded_code();
-    shared.run_under(code);
-    let made = shared.setups.lock().unwrap().as_ref().filter(|(k, _)| *k == input.key()).map(|(_, s)| s.clone());
-    let setup = match made {
-        Some(s) => s,
-        None => match (input.setup)(None) {
-            Ok(s) => {
-                let s = Arc::new(s);
-                *shared.setups.lock().unwrap() = Some((input.key(), s.clone()));
-                s
-            }
-            Err(e) => return fail(e),
-        },
-    };
-    let setup = &setup;
-    let job = match prepare_job(setup) {
-        Ok(j) => Arc::new(j),
-        Err(e) => return fail(e),
-    };
-    for p in input.plate.parts.iter().filter(|p| !p.print.is_empty()) {
-        if let Err(e) = makepad_fab_toolpath::check(&job.with_overrides(&p.print)) {
-            return fail(format!("{}: {e}", p.name));
+#[derive(Clone, Copy)]
+struct RunRevision<'a> {
+    shared: &'a Arc<Shared>,
+    snap: &'a Snapshot,
+    input: &'a Arc<LiveInput>,
+    phase: &'a std::sync::atomic::AtomicU8,
+    started: std::time::Instant,
+}
+
+impl RunRevision<'_> {
+    fn stale(&self) -> bool {
+        (self.snap.checkpoint)() || over_memory(self.shared)
+    }
+
+    fn fail(&self, error: String) {
+        let revision = self.snap.revision;
+        (self.shared.sink)(LiveEvent::Failed { revision, error: error.clone() });
+        if let Some(tag) = self.snap.settle {
+            (self.shared.sink)(LiveEvent::Settled { tag, revision, result: Err(error), seconds: self.started.elapsed().as_secs_f64() });
         }
     }
-    let materials = Materials::from_job(&job);
-    let meter = Meter::new(shared, snap.settle, rev);
-    // The plate as placed (for the plate-level checks).
-    let parts: Vec<Part> = input.plate.parts.iter().enumerate().map(|(i, p)| match (input.pieces.as_ref().and_then(|c| c.parts.get(i)), snap.xf.get(i).copied().flatten()) {
-        (Some(piece), _) => piece.part.clone(),
-        (None, Some(m)) => placed_part(p, &m),
-        (None, None) => p.clone(),
-    }).collect();
-    let placed = Arc::new(Plate { excluded: Vec::new(), parts, settings: input.plate.settings.clone() });
-    let mut filaments = Vec::with_capacity(placed.parts.len());
-    for (i, p) in placed.parts.iter().enumerate() {
-        match part_filament(setup, i, p) {
-            Ok(f) => filaments.push(f),
-            Err(e) => return fail(e),
+}
+
+struct RunPlate<'a> {
+    code: LoadedCode,
+    setup: Arc<JobSetup>,
+    job: Arc<Job>,
+    materials: Materials,
+    meter: Meter<'a>,
+    placed: Arc<Plate>,
+    filaments: Vec<usize>,
+    model: u64,
+    settings: u64,
+    part_work: Vec<Arc<PartWork>>,
+}
+
+struct RunSlots {
+    parts: Vec<Slot>,
+    piece_stacks: Vec<Option<Arc<crate::piece::Stack>>>,
+    groups: crate::glue::Gluing,
+}
+
+impl<'a> RunPlate<'a> {
+    fn prepare(revision: RunRevision<'a>) -> Result<(Self, RunSlots), String> {
+        let RunRevision { shared, snap, input, .. } = revision;
+        let rev = snap.revision;
+        let sink = &shared.sink;
+        // The code this revision runs: what it makes is kept under it.
+        let code = loaded_code();
+        shared.run_under(code);
+        let made = shared.setups.lock().unwrap().as_ref().filter(|(k, _)| *k == input.key()).map(|(_, s)| s.clone());
+        let setup = match made {
+            Some(s) => s,
+            None => match (input.setup)(None) {
+                Ok(s) => {
+                    let s = Arc::new(s);
+                    *shared.setups.lock().unwrap() = Some((input.key(), s.clone()));
+                    s
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        let job = Arc::new(prepare_job(&setup)?);
+        for p in input.plate.parts.iter().filter(|p| !p.print.is_empty()) {
+            if let Err(e) = makepad_fab_toolpath::check(&job.with_overrides(&p.print)) {
+                return Err(format!("{}: {e}", p.name));
+            }
         }
+        let materials = Materials::from_job(&job);
+        let meter = Meter::new(shared, snap.settle, rev);
+        // The plate as placed (for the plate-level checks).
+        let parts: Vec<Part> = input.plate.parts.iter().enumerate().map(|(i, p)| match (input.pieces.as_ref().and_then(|c| c.parts.get(i)), snap.xf.get(i).copied().flatten()) {
+            (Some(piece), _) => piece.part.clone(),
+            (None, Some(m)) => placed_part(p, &m),
+            (None, None) => p.clone(),
+        }).collect();
+        let placed = Arc::new(Plate { excluded: Vec::new(), parts, settings: input.plate.settings.clone() });
+        let mut filaments = Vec::with_capacity(placed.parts.len());
+        for (i, p) in placed.parts.iter().enumerate() {
+            filaments.push(part_filament(&setup, i, p)?);
+        }
+        // The cuts and model layers keep under what a part's slice reads and the code that makes
+        // them (`model`), its plan with its supports under that and what the supports read and the
+        // code that makes them (`settings`). What the sink shows is made under the slice's settings
+        // and the nozzle map: under others it shows nothing of the old, so every part's cut and plan
+        // goes to it again. A filament moved to a nozzle like its own is sent again with its new
+        // nozzle, from the same cuts and plans. A support setting, or a live patch of the support
+        // code, keeps all the sink shows but the supports.
+        let keys = paths_keys(&job, &input.plate, code);
+        let (model, settings) = (keys.part, plan_key(&keys));
+        let view = shown_key(&job, model);
+        if shared.settings.swap(view, Ordering::Relaxed) != view {
+            let mut c = shared.caches.lock().unwrap();
+            c.sent_cut.fill(u64::MAX);
+            c.sent_plan.fill(u64::MAX);
+            c.sent_supports.fill(u64::MAX);
+            let partial = std::mem::take(&mut c.partial_plans);
+            drop(c);
+            drop(partial);
+            sink(LiveEvent::Settings);
+        }
+        let n = placed.parts.len();
+        let part_work = {
+            let mut work = shared.part_work.lock().unwrap();
+            work.resize_with(n, || Arc::new(PartWork::default()));
+            work.clone()
+        };
+        // What grew on slots the plate has no more is let go of with the lock released.
+        let gone = {
+            let mut c = shared.caches.lock().unwrap();
+            c.sent_cut.resize(n, u64::MAX);
+            c.sent_plan.resize(n, u64::MAX);
+            c.sent_supports.resize(n, u64::MAX);
+            c.trees_kept.resize_with(n, Default::default);
+            let kept = n.min(c.grown.len());
+            c.grown.split_off(kept)
+        };
+        drop(gone);
+        let plate = Self { code, setup, job, materials, meter, placed, filaments, model, settings, part_work };
+        let slots = plate.prepare_slots(revision)?;
+        Ok((plate, slots))
     }
-    // The cuts and model layers keep under what a part's slice reads and the code that makes
-    // them (`model`), its plan with its supports under that and what the supports read and the
-    // code that makes them (`settings`). What the sink shows is made under the slice's settings
-    // and the nozzle map: under others it shows nothing of the old, so every part's cut and plan
-    // goes to it again. A filament moved to a nozzle like its own is sent again with its new
-    // nozzle, from the same cuts and plans. A support setting, or a live patch of the support
-    // code, keeps all the sink shows but the supports.
-    let keys = paths_keys(&job, &input.plate, code);
-    let (model, settings) = (keys.part, plan_key(&keys));
-    let view = shown_key(&job, model);
-    if shared.settings.swap(view, Ordering::Relaxed) != view {
-        let mut c = shared.caches.lock().unwrap();
-        c.sent_cut.fill(u64::MAX);
-        c.sent_plan.fill(u64::MAX);
-        c.sent_supports.fill(u64::MAX);
-        let partial = std::mem::take(&mut c.partial_plans);
-        drop(c);
-        drop(partial);
-        sink(LiveEvent::Settings);
-    }
-    let n = placed.parts.len();
-    let part_work = {
-        let mut work = shared.part_work.lock().unwrap();
-        work.resize_with(n, || Arc::new(PartWork::default()));
-        work.clone()
-    };
-    // What grew on slots the plate has no more is let go of with the lock released.
-    let gone = {
-        let mut c = shared.caches.lock().unwrap();
-        c.sent_cut.resize(n, u64::MAX);
-        c.sent_plan.resize(n, u64::MAX);
-        c.sent_supports.resize(n, u64::MAX);
-        c.trees_kept.resize_with(n, Default::default);
-        let kept = n.min(c.grown.len());
-        c.grown.split_off(kept)
-    };
-    drop(gone);
-    // Each part's contour source in its own frame, and where that frame sits.
-    let mut slots: Vec<Slot> = Vec::with_capacity(n);
-    // Per slot, the map from the evaluated plate to its frame (what carries its embedded items).
-    let mut to_slot: Vec<Affine> = Vec::with_capacity(n);
-    for (i, p) in input.plate.parts.iter().enumerate() {
-        let xf = input.pieces.as_ref().and_then(|p| p.parts[i].xf).or_else(|| snap.xf.get(i).copied().flatten()).unwrap_or(IDENTITY);
-        // An exact part's contours come from its print-tolerance mesh, in the plate's frame.
-        let fine = p.print_mesh.as_ref().and_then(|f| match (f.0)() {
-            Ok(mesh) => Some(mesh),
-            Err(e) => {
-                eprintln!("[fab] {}: no print-tolerance mesh, slicing its display mesh: {e}", p.name);
-                None
-            }
-        });
-        let frame = input.frames.as_ref().and_then(|f| f.get(i)).filter(|f| fine.is_none() && f.local.triangles.len() == p.mesh.triangles.len());
-        let (src, lift, mut off) = match (fine, frame) {
-            (Some(mesh), _) => (Arc::new(mesh), 0.0, [0.0, 0.0]),
-            (None, Some(f)) => (f.local.clone(), f.offset[2], [f.offset[0], f.offset[1]]),
-            (None, None) => (Arc::new(p.mesh.clone()), 0.0, [0.0, 0.0]),
-        };
-        let base = off;
-        // A move in X and Y stays an offset; anything else is a new mesh.
-        let rest = match xy_only(&xf) {
-            Some((dx, dy)) => {
-                off = [off[0] + dx, off[1] + dy];
-                IDENTITY
-            }
-            None => xf,
-        };
-        let lin = (rest != IDENTITY).then_some(rest);
-        // A pure SDF part is cut from its field, also while it is turned, lifted or scaled
-        // live (the transform goes onto the field, about the part's place on the plate).
-        let moved = match (frame.and_then(|f| f.field.as_ref()), lin) {
-            (Some(f), Some(m)) => {
-                let (t, back) = (affine_translate([off[0], off[1], lift]), affine_translate([-off[0], -off[1], -lift]));
-                f.moved(&affine_mul(&back, &affine_mul(&m, &t)))
-            }
-            _ => None,
-        };
-        let field = moved.as_ref().or(frame.and_then(|f| f.field.as_ref()).filter(|_| lin.is_none()));
-        if let Some(field) = field {
-            // Its slopes before its source reads them: a first read may measure the shape, and
-            // takes the cells the edit leaves from the last field's.
-            let last = shared.caches.lock().unwrap().slot_fields.get(i).and_then(Option::as_ref).map(|(pf, ..)| pf.clone());
-            field.slope();
-            field.prove_bands(last.as_ref());
-            // Its non-planar top, when the job asks for one and the head is known (cached by field, lift,
-            // settings and head; made here on the engine's thread).
-            let mut np_k = 0;
-            let own = (!p.print.is_empty()).then(|| job.with_overrides(&p.print));
-            let np = match (np_settings(own.as_ref().unwrap_or(&job)), input.np_head.as_ref()) {
-                (Some(s), Some(head)) => {
-                    np_k = np_key(&s, head);
-                    let k = (field.content, lift.to_bits(), np_k);
-                    let hit = shared.caches.lock().unwrap().np_plans.iter().find(|e| e.0 == k).map(|e| e.1.clone());
-                    match hit {
-                        Some(p) => Some(p),
-                        None => match np_plan_of(field, lift, &s, head) {
-                            Ok(p) => {
-                                let p = Arc::new(p);
-                                let mut c = shared.caches.lock().unwrap();
-                                c.np_plans.push((k, p.clone()));
-                                bound(&mut c.np_plans, 2 * n.max(1));
-                                Some(p)
-                            }
-                            Err(e) => return fail(e),
-                        },
-                    }
+
+    fn prepare_slots(&self, revision: RunRevision<'_>) -> Result<RunSlots, String> {
+        let RunRevision { shared, snap, input, .. } = revision;
+        let job = &self.job;
+        let n = self.placed.parts.len();
+        let filaments = &self.filaments;
+        let model = self.model;
+        // Each part's contour source in its own frame, and where that frame sits.
+        let mut slots: Vec<Slot> = Vec::with_capacity(n);
+        // Per slot, the map from the evaluated plate to its frame (what carries its embedded items).
+        let mut to_slot: Vec<Affine> = Vec::with_capacity(n);
+        for (i, p) in input.plate.parts.iter().enumerate() {
+            let xf = input.pieces.as_ref().and_then(|p| p.parts[i].xf).or_else(|| snap.xf.get(i).copied().flatten()).unwrap_or(IDENTITY);
+            // An exact part's contours come from its print-tolerance mesh, in the plate's frame.
+            let fine = p.print_mesh.as_ref().and_then(|f| match (f.0)() {
+                Ok(mesh) => Some(mesh),
+                Err(e) => {
+                    eprintln!("[fab] {}: no print-tolerance mesh, slicing its display mesh: {e}", p.name);
+                    None
+                }
+            });
+            let frame = input.frames.as_ref().and_then(|f| f.get(i)).filter(|f| fine.is_none() && f.local.triangles.len() == p.mesh.triangles.len());
+            let (src, lift, mut off) = match (fine, frame) {
+                (Some(mesh), _) => (Arc::new(mesh), 0.0, [0.0, 0.0]),
+                (None, Some(f)) => (f.local.clone(), f.offset[2], [f.offset[0], f.offset[1]]),
+                (None, None) => (Arc::new(p.mesh.clone()), 0.0, [0.0, 0.0]),
+            };
+            let base = off;
+            // A move in X and Y stays an offset; anything else is a new mesh.
+            let rest = match xy_only(&xf) {
+                Some((dx, dy)) => {
+                    off = [off[0] + dx, off[1] + dy];
+                    IDENTITY
+                }
+                None => xf,
+            };
+            let lin = (rest != IDENTITY).then_some(rest);
+            // A pure SDF part is cut from its field, also while it is turned, lifted or scaled
+            // live (the transform goes onto the field, about the part's place on the plate).
+            let moved = match (frame.and_then(|f| f.field.as_ref()), lin) {
+                (Some(f), Some(m)) => {
+                    let (t, back) = (affine_translate([off[0], off[1], lift]), affine_translate([-off[0], -off[1], -lift]));
+                    f.moved(&affine_mul(&back, &affine_mul(&m, &t)))
                 }
                 _ => None,
             };
-            let sliced = Frame { local: src.clone(), offset: [off[0], off[1], lift], field: Some(field.clone()) };
-            let src = match field_source(field, lift) {
-                Ok(s) => s,
-                Err(e) => return fail(e),
-            };
-            slots.push(Slot { src, mesh: None, np, key: field_key(field.content, filaments[i], lift, np_k, &p.print), content: field.content, off: Pt::from_mm(off[0], off[1]), sliced, glued: false });
-            // A field turned live turns about its place; an XY move stays the slot's offset.
-            to_slot.push(affine_mul(&affine_translate([-base[0], -base[1], 0.0]), &lin.unwrap_or(IDENTITY)));
-            continue;
-        }
-        let key = (Arc::as_ptr(&src) as usize, lift.to_bits(), bits(&rest));
-        let hit = shared.caches.lock().unwrap().meshes.iter().find(|e| e.0 == key && Arc::ptr_eq(&e.1, &src)).map(|e| (e.2.clone(), e.3));
-        let (mesh, mkey) = match hit {
-            Some(h) => h,
-            None => {
-                // Not under the lock: building and hashing reads the whole mesh.
-                let mut pm = (*src).clone();
-                if let Some(m) = lin {
-                    // In printer coordinates: the frame's offset first, then the transform.
-                    for q in &mut pm.positions {
-                        let w = [q[0] + off[0], q[1] + off[1], q[2] + lift];
-                        *q = std::array::from_fn(|r| m[r][0] * w[0] + m[r][1] * w[1] + m[r][2] * w[2] + m[r][3]);
+            let field = moved.as_ref().or(frame.and_then(|f| f.field.as_ref()).filter(|_| lin.is_none()));
+            if let Some(field) = field {
+                // Its slopes before its source reads them: a first read may measure the shape, and
+                // takes the cells the edit leaves from the last field's.
+                let last = shared.caches.lock().unwrap().slot_fields.get(i).and_then(Option::as_ref).map(|(pf, ..)| pf.clone());
+                field.slope();
+                field.prove_bands(last.as_ref());
+                // Its non-planar top, when the job asks for one and the head is known (cached by field, lift,
+                // settings and head; made here on the engine's thread).
+                let mut np_k = 0;
+                let own = (!p.print.is_empty()).then(|| job.with_overrides(&p.print));
+                let np = match (np_settings(own.as_ref().unwrap_or(job)), input.np_head.as_ref()) {
+                    (Some(s), Some(head)) => {
+                        np_k = np_key(&s, head);
+                        let k = (field.content, lift.to_bits(), np_k);
+                        let hit = shared.caches.lock().unwrap().np_plans.iter().find(|e| e.0 == k).map(|e| e.1.clone());
+                        match hit {
+                            Some(p) => Some(p),
+                            None => match np_plan_of(field, lift, &s, head) {
+                                Ok(p) => {
+                                    let p = Arc::new(p);
+                                    let mut c = shared.caches.lock().unwrap();
+                                    c.np_plans.push((k, p.clone()));
+                                    bound(&mut c.np_plans, 2 * n.max(1));
+                                    Some(p)
+                                }
+                                Err(e) => return Err(e),
+                            },
+                        }
                     }
-                } else if lift != 0.0 {
-                    for q in &mut pm.positions {
-                        q[2] += lift;
-                    }
-                }
-                let part = Part { mesh: pm, print_mesh: None, paint: None, ..p.clone() };
-                let mesh = painted_mesh(&part, input.paint.get(i));
-                let mkey = hash_mesh(&mesh);
-                let mesh = Arc::new(MeshSource::new(mesh));
-                let mut c = shared.caches.lock().unwrap();
-                c.meshes.push((key, src.clone(), mesh.clone(), mkey));
-                bound(&mut c.meshes, 4 * n.max(1));
-                (mesh, mkey)
-            }
-        };
-        // (A transformed part was baked into printer coordinates above.)
-        let off = if lin.is_some() { [0.0, 0.0] } else { off };
-        let sliced = Frame { local: Arc::new(PartMesh { positions: mesh.mesh.verts.clone(), triangles: mesh.mesh.tris.clone() }), offset: [off[0], off[1], 0.0], field: None };
-        slots.push(Slot { src: mesh.clone(), mesh: Some(mesh), np: None, key: with_overrides(mesh_key(mkey, filaments[i]), &p.print), content: mkey, off: Pt::from_mm(off[0], off[1]), sliced, glued: false });
-        // A mesh turned live is baked in printer coordinates.
-        to_slot.push(lin.unwrap_or_else(|| affine_translate([-base[0], -base[1], 0.0])));
-    }
-    // Parts painted by position: the source splits by the paint at the plate point a slot's point
-    // was at when the model was evaluated (a live move or turn carries the paint along).
-    {
-        let regions = crate::plate::PaintRegions::default();
-        for (i, p) in input.plate.parts.iter().enumerate() {
-            let Some(sp) = p.paint.as_ref() else { continue };
-            let xf = input.pieces.as_ref().and_then(|p| p.parts[i].xf).or_else(|| snap.xf.get(i).copied().flatten()).unwrap_or(IDENTITY);
-            let Some(back) = affine_invert(&xf) else { continue };
-            let (ox, oy) = (slots[i].off.x_mm(), slots[i].off.y_mm());
-            let src = crate::plate::painted(p, slots[i].src.clone(), filaments[i] as u32 + 1, move |q| {
-                let w = [q[0] + ox, q[1] + oy, q[2]];
-                std::array::from_fn(|r| back[r][0] * w[0] + back[r][1] * w[1] + back[r][2] * w[2] + back[r][3])
-            }, |q| {
-                let w: [f64; 3] = std::array::from_fn(|r| xf[r][0] * q[0] + xf[r][1] * q[1] + xf[r][2] * q[2] + xf[r][3]);
-                [w[0] - ox, w[1] - oy, w[2]]
-            }, fab_plate::stretch(&back), Some((&regions, &[xf.concat(), vec![ox, oy]].concat())));
-            if src.painted() || sp.support_block.is_some() || sp.support_enforce.is_some() || !sp.settings.is_empty() {
-                // the paint is the same in the slot's frame however far it moved in X and Y
-                let key = slots[i].key ^ paint_key(sp).rotate_left(17);
-                slots[i] = Slot { src, mesh: None, key, ..slots[i].clone() };
-            } else if sp.no_trees.is_some() {
-                // No-trees areas alone: the part cuts as it is, and only its supports read them
-                // (they key its plan, `settings_of`).
-                slots[i] = Slot { src, ..slots[i].clone() };
-            }
-        }
-    }
-    // A test plate: each slot is cut to its cube, printing the print's layers from the cube's up.
-    let mut piece_stacks: Vec<Option<Arc<crate::piece::Stack>>> = vec![None; n];
-    if let Some(pieces) = &input.pieces {
-        let groups = input.plate.groups();
-        let mut used = Vec::with_capacity(n);
-        for i in 0..n {
-            let (piece, whole) = (&pieces.parts[i], slots[i].clone());
-            let own = (!input.plate.parts[i].print.is_empty()).then(|| job.with_overrides(&input.plate.parts[i].print));
-            let params = Params::from_job(own.as_ref().unwrap_or(&job), filaments[i]);
-            // The print's layers: a glued group's are its own.
-            let group: Option<&Vec<usize>> = groups.iter().find(|g| g.contains(&i)).filter(|_| params.exp.adaptive.is_some());
-            let print = match group {
-                Some(g) => {
-                    let first = slots[g[0]].off;
-                    let members: Vec<crate::glue::Member> = g.iter().map(|&j| crate::glue::Member { src: slots[j].src.clone(), at: slots[j].off.sub(first), state: crate::glue::state_of(filaments[j], filaments[g[0]]) }).collect();
-                    makepad_fab_toolpath::layers::object_heights(&crate::glue::Glued::new(members), &params)
-                }
-                None => makepad_fab_toolpath::layers::object_heights(&*whole.src, &params),
-            };
-            let stack = Arc::new(crate::piece::Stack::of(&print, &params, piece.cube.bottom(), piece.cube.top()));
-            let (planes, cut) = {
-                let mut c = shared.caches.lock().unwrap();
-                let k = (whole.key, model);
-                let planes = match c.piece_planes.iter().find(|e| e.0 == k) {
-                    Some(e) => e.1.clone(),
-                    None => {
-                        let planes = Arc::new(crate::piece::Planes::new(shared.planes_cut.clone()));
-                        c.piece_planes.push((k, planes.clone()));
-                        planes
-                    }
+                    _ => None,
                 };
-                (planes, cached(&c.cuts, k))
+                let sliced = Frame { local: src.clone(), offset: [off[0], off[1], lift], field: Some(field.clone()) };
+                let src = match field_source(field, lift) {
+                    Ok(s) => s,
+                    Err(e) => return Err(e),
+                };
+                slots.push(Slot { src, mesh: None, np, key: field_key(field.content, filaments[i], lift, np_k, &p.print), content: field.content, off: Pt::from_mm(off[0], off[1]), sliced, glued: false });
+                // A field turned live turns about its place; an XY move stays the slot's offset.
+                to_slot.push(affine_mul(&affine_translate([-base[0], -base[1], 0.0]), &lin.unwrap_or(IDENTITY)));
+                continue;
+            }
+            let key = (Arc::as_ptr(&src) as usize, lift.to_bits(), bits(&rest));
+            let hit = shared.caches.lock().unwrap().meshes.iter().find(|e| e.0 == key && Arc::ptr_eq(&e.1, &src)).map(|e| (e.2.clone(), e.3));
+            let (mesh, mkey) = match hit {
+                Some(h) => h,
+                None => {
+                    // Not under the lock: building and hashing reads the whole mesh.
+                    let mut pm = (*src).clone();
+                    if let Some(m) = lin {
+                        // In printer coordinates: the frame's offset first, then the transform.
+                        for q in &mut pm.positions {
+                            let w = [q[0] + off[0], q[1] + off[1], q[2] + lift];
+                            *q = std::array::from_fn(|r| m[r][0] * w[0] + m[r][1] * w[1] + m[r][2] * w[2] + m[r][3]);
+                        }
+                    } else if lift != 0.0 {
+                        for q in &mut pm.positions {
+                            q[2] += lift;
+                        }
+                    }
+                    let part = Part { mesh: pm, print_mesh: None, paint: None, ..p.clone() };
+                    let mesh = painted_mesh(&part, input.paint.get(i));
+                    let mkey = hash_mesh(&mesh);
+                    let mesh = Arc::new(MeshSource::new(mesh));
+                    let mut c = shared.caches.lock().unwrap();
+                    c.meshes.push((key, src.clone(), mesh.clone(), mkey));
+                    bound(&mut c.meshes, 4 * n.max(1));
+                    (mesh, mkey)
+                }
             };
-            // What the whole part's slice has cut already is that plane's contour.
-            if let Some(cut) = cut {
-                planes.seed(cut.iter().map(|(z, h, l)| (makepad_fab_toolpath::cut_z(&params, *z, *h), l.regions.clone())), &stack);
-            }
-            let stack = Arc::new(stack.grounded(&print, &params, &*whole.src, &planes, &piece.cube, whole.off));
-            used.push((whole.key, model));
-            let off = whole.off.add(Pt::from_mm(piece.shift[0], piece.shift[1]));
-            let source = crate::piece::PieceSource::new(whole.src.clone(), planes, piece.cube, whole.off, stack.clone(), piece.xf);
-            let key = source.key(whole.key);
-            let sliced = Frame { offset: [off.x_mm(), off.y_mm(), whole.sliced.offset[2] - stack.fall()], ..whole.sliced.clone() };
-            piece_stacks[i] = Some(stack);
-            slots[i] = Slot { src: Arc::new(source), mesh: None, np: None, key, content: key, off, sliced, glued: true };
+            // (A transformed part was baked into printer coordinates above.)
+            let off = if lin.is_some() { [0.0, 0.0] } else { off };
+            let sliced = Frame { local: Arc::new(PartMesh { positions: mesh.mesh.verts.clone(), triangles: mesh.mesh.tris.clone() }), offset: [off[0], off[1], 0.0], field: None };
+            slots.push(Slot { src: mesh.clone(), mesh: Some(mesh), np: None, key: with_overrides(mesh_key(mkey, filaments[i]), &p.print), content: mkey, off: Pt::from_mm(off[0], off[1]), sliced, glued: false });
+            // A mesh turned live is baked in printer coordinates.
+            to_slot.push(lin.unwrap_or_else(|| affine_translate([-base[0], -base[1], 0.0])));
         }
-        shared.caches.lock().unwrap().piece_planes.retain(|e| used.contains(&e.0));
-    }
-    // Parts that print as one body: a group's first part slices the union of its parts'
-    // layers, a later part owning where it overlaps an earlier, the others none of their own
-    // ([`crate::glue`]).
-    let crate::glue::Gluing { glued, apart } = crate::glue::groups(&input.plate.groups(), n, |g| crate::glue::apart(g, |i| &*slots[i].src, |i| input.plate.parts[i].object.as_str()));
-    for g in &glued {
-        let first = slots[g[0]].clone();
-        let at: Vec<Pt> = g.iter().map(|&i| slots[i].off.sub(first.off)).collect();
-        let members = g.iter().zip(&at).map(|(&i, &at)| crate::glue::Member { src: slots[i].src.clone(), at, state: crate::glue::state_of(filaments[i], filaments[g[0]]) }).collect();
-        // What the group slices: its parts, each where it sits in the first's frame.
-        let mut key = 0xcbf2_9ce4_8422_2325u64;
-        for (&i, d) in g.iter().zip(&at) {
-            for x in [slots[i].key, d.x as u64, d.y as u64] {
-                key = (key ^ x).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-        for (k, &i) in g.iter().enumerate().skip(1) {
-            let s = slots[i].clone();
-            let carried = key ^ (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            slots[i] = Slot { src: Arc::new(crate::glue::Carried::of(&*s.src)), mesh: None, np: None, key: carried, content: carried, glued: true, ..s };
-        }
-        slots[g[0]] = Slot { src: Arc::new(crate::glue::Glued::new(members)), mesh: None, np: None, key, content: key, glued: true, ..first };
-    }
-    // Items printed into a part (`insert(.., embed: true)`): its slot (its glued group's, when it
-    // has one) cuts their cavities ([`makepad_fab_slicer::embed`]). An item rides its host, so it
-    // is carried into the slot's frame by the host's map; the slot's key takes the items there,
-    // so a host that only moved on the bed keeps its cut and plan.
-    if input.pieces.is_none() {
-        for (host, items) in input.plate.embeds() {
-            let own = (!input.plate.parts[host].print.is_empty()).then(|| job.with_overrides(&input.plate.parts[host].print));
-            let thickest = makepad_fab_toolpath::layers::thickest(&Params::from_job(own.as_ref().unwrap_or(&job), filaments[host]));
-            let (src, key) = embedded(slots[host].src.clone(), slots[host].key, &to_slot[host], &items, thickest);
-            // Like a glued group's, no edit of its own reaches only some of its layers: an edit of
-            // a field host is not diffed against its last cut, which its items cut too.
-            slots[host] = Slot { src, mesh: None, key, content: key, glued: true, ..slots[host].clone() };
-        }
-    }
-    // Copies of one mesh on one filament share the representative's content
-    // (one cut, one plan), placed at their own offsets. (Field parts of equal
-    // content share theirs through the content key.)
-    {
-        let ms: Vec<usize> = (0..n).filter(|&i| slots[i].mesh.is_some()).collect();
-        let keys: Vec<u64> = ms.iter().map(|&i| slots[i].key).collect();
-        let hit = shared.caches.lock().unwrap().classes.as_ref().filter(|(k, _)| *k == keys).map(|(_, c)| c.clone());
-        let classes = match hit {
-            Some(c) => c,
-            None => {
-                let refs: Vec<&Mesh> = ms.iter().map(|&i| &slots[i].mesh.as_ref().expect("a mesh slot").mesh).collect();
-                let c = makepad_fab_slicer::instance::classes(&refs);
-                shared.caches.lock().unwrap().classes = Some((keys, c.clone()));
-                c
-            }
-        };
-        for (k, (r, d)) in classes.into_iter().enumerate() {
-            let (i, r) = (ms[k], ms[r]);
-            if r != i && filaments[r] == filaments[i] && input.plate.parts[r].print == input.plate.parts[i].print && no_trees_key(&input.plate.parts[r]) == no_trees_key(&input.plate.parts[i]) {
-                let rep = slots[r].clone();
-                let off = copy_plan_offset(slots[i].off, d);
-                let sliced = Frame { offset: [off.x_mm(), off.y_mm(), 0.0], ..rep.sliced.clone() };
-                slots[i] = Slot { off, sliced, ..rep };
+        // Parts painted by position: the source splits by the paint at the plate point a slot's point
+        // was at when the model was evaluated (a live move or turn carries the paint along).
+        {
+            let regions = crate::plate::PaintRegions::default();
+            for (i, p) in input.plate.parts.iter().enumerate() {
+                let Some(sp) = p.paint.as_ref() else { continue };
+                let xf = input.pieces.as_ref().and_then(|p| p.parts[i].xf).or_else(|| snap.xf.get(i).copied().flatten()).unwrap_or(IDENTITY);
+                let Some(back) = affine_invert(&xf) else { continue };
+                let (ox, oy) = (slots[i].off.x_mm(), slots[i].off.y_mm());
+                let src = crate::plate::painted(p, slots[i].src.clone(), filaments[i] as u32 + 1, move |q| {
+                    let w = [q[0] + ox, q[1] + oy, q[2]];
+                    std::array::from_fn(|r| back[r][0] * w[0] + back[r][1] * w[1] + back[r][2] * w[2] + back[r][3])
+                }, |q| {
+                    let w: [f64; 3] = std::array::from_fn(|r| xf[r][0] * q[0] + xf[r][1] * q[1] + xf[r][2] * q[2] + xf[r][3]);
+                    [w[0] - ox, w[1] - oy, w[2]]
+                }, fab_plate::stretch(&back), Some((&regions, &[xf.concat(), vec![ox, oy]].concat())));
+                if src.painted() || sp.support_block.is_some() || sp.support_enforce.is_some() || !sp.settings.is_empty() {
+                    // the paint is the same in the slot's frame however far it moved in X and Y
+                    let key = slots[i].key ^ paint_key(sp).rotate_left(17);
+                    slots[i] = Slot { src, mesh: None, key, ..slots[i].clone() };
+                } else if sp.no_trees.is_some() {
+                    // No-trees areas alone: the part cuts as it is, and only its supports read them
+                    // (they key its plan, `settings_of`).
+                    slots[i] = Slot { src, ..slots[i].clone() };
+                }
             }
         }
+        // A test plate: each slot is cut to its cube, printing the print's layers from the cube's up.
+        let mut piece_stacks: Vec<Option<Arc<crate::piece::Stack>>> = vec![None; n];
+        if let Some(pieces) = &input.pieces {
+            let groups = input.plate.groups();
+            let mut used = Vec::with_capacity(n);
+            for i in 0..n {
+                let (piece, whole) = (&pieces.parts[i], slots[i].clone());
+                let own = (!input.plate.parts[i].print.is_empty()).then(|| job.with_overrides(&input.plate.parts[i].print));
+                let params = Params::from_job(own.as_ref().unwrap_or(job), filaments[i]);
+                // The print's layers: a glued group's are its own.
+                let group: Option<&Vec<usize>> = groups.iter().find(|g| g.contains(&i)).filter(|_| params.exp.adaptive.is_some());
+                let print = match group {
+                    Some(g) => {
+                        let first = slots[g[0]].off;
+                        let members: Vec<crate::glue::Member> = g.iter().map(|&j| crate::glue::Member { src: slots[j].src.clone(), at: slots[j].off.sub(first), state: crate::glue::state_of(filaments[j], filaments[g[0]]) }).collect();
+                        makepad_fab_toolpath::layers::object_heights(&crate::glue::Glued::new(members), &params)
+                    }
+                    None => makepad_fab_toolpath::layers::object_heights(&*whole.src, &params),
+                };
+                let stack = Arc::new(crate::piece::Stack::of(&print, &params, piece.cube.bottom(), piece.cube.top()));
+                let (planes, cut) = {
+                    let mut c = shared.caches.lock().unwrap();
+                    let k = (whole.key, model);
+                    let planes = match c.piece_planes.iter().find(|e| e.0 == k) {
+                        Some(e) => e.1.clone(),
+                        None => {
+                            let planes = Arc::new(crate::piece::Planes::new(shared.planes_cut.clone()));
+                            c.piece_planes.push((k, planes.clone()));
+                            planes
+                        }
+                    };
+                    (planes, cached(&c.cuts, k))
+                };
+                // What the whole part's slice has cut already is that plane's contour.
+                if let Some(cut) = cut {
+                    planes.seed(cut.iter().map(|(z, h, l)| (makepad_fab_toolpath::cut_z(&params, *z, *h), l.regions.clone())), &stack);
+                }
+                let stack = Arc::new(stack.grounded(&print, &params, &*whole.src, &planes, &piece.cube, whole.off));
+                used.push((whole.key, model));
+                let off = whole.off.add(Pt::from_mm(piece.shift[0], piece.shift[1]));
+                let source = crate::piece::PieceSource::new(whole.src.clone(), planes, piece.cube, whole.off, stack.clone(), piece.xf);
+                let key = source.key(whole.key);
+                let sliced = Frame { offset: [off.x_mm(), off.y_mm(), whole.sliced.offset[2] - stack.fall()], ..whole.sliced.clone() };
+                piece_stacks[i] = Some(stack);
+                slots[i] = Slot { src: Arc::new(source), mesh: None, np: None, key, content: key, off, sliced, glued: true };
+            }
+            shared.caches.lock().unwrap().piece_planes.retain(|e| used.contains(&e.0));
+        }
+        // Parts that print as one body: a group's first part slices the union of its parts'
+        // layers, a later part owning where it overlaps an earlier, the others none of their own
+        // ([`crate::glue`]).
+        let groups = crate::glue::groups(&input.plate.groups(), n, |g| crate::glue::apart(g, |i| &*slots[i].src, |i| input.plate.parts[i].object.as_str()));
+        for g in &groups.glued {
+            let first = slots[g[0]].clone();
+            let at: Vec<Pt> = g.iter().map(|&i| slots[i].off.sub(first.off)).collect();
+            let members = g.iter().zip(&at).map(|(&i, &at)| crate::glue::Member { src: slots[i].src.clone(), at, state: crate::glue::state_of(filaments[i], filaments[g[0]]) }).collect();
+            // What the group slices: its parts, each where it sits in the first's frame.
+            let mut key = 0xcbf2_9ce4_8422_2325u64;
+            for (&i, d) in g.iter().zip(&at) {
+                for x in [slots[i].key, d.x as u64, d.y as u64] {
+                    key = (key ^ x).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            for (k, &i) in g.iter().enumerate().skip(1) {
+                let s = slots[i].clone();
+                let carried = key ^ (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                slots[i] = Slot { src: Arc::new(crate::glue::Carried::of(&*s.src)), mesh: None, np: None, key: carried, content: carried, glued: true, ..s };
+            }
+            slots[g[0]] = Slot { src: Arc::new(crate::glue::Glued::new(members)), mesh: None, np: None, key, content: key, glued: true, ..first };
+        }
+        // Items printed into a part (`insert(.., embed: true)`): its slot (its glued group's, when it
+        // has one) cuts their cavities ([`makepad_fab_slicer::embed`]). An item rides its host, so it
+        // is carried into the slot's frame by the host's map; the slot's key takes the items there,
+        // so a host that only moved on the bed keeps its cut and plan.
+        if input.pieces.is_none() {
+            for (host, items) in input.plate.embeds() {
+                let own = (!input.plate.parts[host].print.is_empty()).then(|| job.with_overrides(&input.plate.parts[host].print));
+                let thickest = makepad_fab_toolpath::layers::thickest(&Params::from_job(own.as_ref().unwrap_or(job), filaments[host]));
+                let (src, key) = embedded(slots[host].src.clone(), slots[host].key, &to_slot[host], &items, thickest);
+                // Like a glued group's, no edit of its own reaches only some of its layers: an edit of
+                // a field host is not diffed against its last cut, which its items cut too.
+                slots[host] = Slot { src, mesh: None, key, content: key, glued: true, ..slots[host].clone() };
+            }
+        }
+        // Copies of one mesh on one filament share the representative's content
+        // (one cut, one plan), placed at their own offsets. (Field parts of equal
+        // content share theirs through the content key.)
+        {
+            let ms: Vec<usize> = (0..n).filter(|&i| slots[i].mesh.is_some()).collect();
+            let keys: Vec<u64> = ms.iter().map(|&i| slots[i].key).collect();
+            let hit = shared.caches.lock().unwrap().classes.as_ref().filter(|(k, _)| *k == keys).map(|(_, c)| c.clone());
+            let classes = match hit {
+                Some(c) => c,
+                None => {
+                    let refs: Vec<&Mesh> = ms.iter().map(|&i| &slots[i].mesh.as_ref().expect("a mesh slot").mesh).collect();
+                    let c = makepad_fab_slicer::instance::classes(&refs);
+                    shared.caches.lock().unwrap().classes = Some((keys, c.clone()));
+                    c
+                }
+            };
+            for (k, (r, d)) in classes.into_iter().enumerate() {
+                let (i, r) = (ms[k], ms[r]);
+                if r != i && filaments[r] == filaments[i] && input.plate.parts[r].print == input.plate.parts[i].print && no_trees_key(&input.plate.parts[r]) == no_trees_key(&input.plate.parts[i]) {
+                    let rep = slots[r].clone();
+                    let off = copy_plan_offset(slots[i].off, d);
+                    let sliced = Frame { offset: [off.x_mm(), off.y_mm(), 0.0], ..rep.sliced.clone() };
+                    slots[i] = Slot { off, sliced, ..rep };
+                }
+            }
+        }
+        Ok(RunSlots { parts: slots, piece_stacks, groups })
     }
-    // Contours and final model layers share the view's band order. Cached
-    // plans need no work; copies share the first slot of the same content.
-    let part_params: Vec<_> = (0..n).map(|i| {
-        let own = input.plate.parts.get(i).filter(|p| !p.print.is_empty()).map(|p| job.with_overrides(&p.print));
-        Params::from_job(own.as_ref().unwrap_or(&job), filaments[i])
-    }).collect();
-    let precut = |i: usize, field: bool, by_z| {
-        let slot = &slots[i];
+
+    fn precut(&self, slot: &Slot, i: usize, field: bool, by_z: HashMap<u64, Regions>) -> ObjectInput {
         // The cut key under the code that makes parts: a live patch of the grading never finds
         // a warp the code before it solved.
-        let source = Precut { key: Some(with_code(slot.key, code.part)), mesh: slot.src.clone(), field, bounds: slot.src.bounds(), by_z, np: slot.np.clone() };
-        ObjectInput { overrides: placed.parts[i].print.clone(), name: placed.parts[i].name.clone(), source: Box::new(source), filament: filaments[i] }
-    };
-    let planning = !snap.moving || snap.settle.is_some();
-    // Each part's plan settings: the plate's with its own support settings and no-trees areas.
-    let mut settings_of: Vec<u64> = input.plate.parts.iter().map(|p| part_settings(settings, &p.print, no_trees_key(p))).collect();
-    // A glued group's supports read its parts' no-trees areas too.
-    for g in &glued {
-        settings_of[g[0]] = g[1..].iter().fold(settings_of[g[0]], |h, &j| (h ^ settings_of[j]).wrapping_mul(0x100_0000_01b3));
+        let source = Precut { key: Some(with_code(slot.key, self.code.part)), mesh: slot.src.clone(), field, bounds: slot.src.bounds(), by_z, np: slot.np.clone() };
+        ObjectInput { overrides: self.placed.parts[i].print.clone(), name: self.placed.parts[i].name.clone(), source: Box::new(source), filament: self.filaments[i] }
     }
-    let owners: Vec<usize> = (0..n).map(|i| (0..i).find(|&j| slots[j].key == slots[i].key && settings_of[j] == settings_of[i]).unwrap_or(i)).collect();
-    let mut plans: Vec<Option<Arc<ObjectPlan>>> = slots.iter().zip(&settings_of).map(|(slot, &settings)| cached(&shared.caches.lock().unwrap().plans, (slot.key, settings))).collect();
-    let dirty: Vec<bool> = (0..n).map(|i| planning && plans[i].is_none() && owners[i] == i).collect();
-    // A part is edited when its content or its slice's settings differ from the last
-    // revision's: its viewed layer is drawn even once a newer input came, and it goes first.
-    let edited: Vec<bool> = {
-        let mut last = shared.run_keys.lock().unwrap();
-        let edited = slots.iter().enumerate().map(|(i, s)| last.get(i) != Some(&(s.key, model))).collect();
-        *last = slots.iter().map(|s| (s.key, model)).collect();
-        edited
-    };
-    let mut planes: Vec<Option<Vec<(f64, f64)>>> = Vec::with_capacity(n);
-    let mut layer_count: Vec<usize> = Vec::with_capacity(n);
-    for (i, slot) in slots.iter().enumerate() {
-        match cached(&shared.caches.lock().unwrap().cuts, (slot.key, model)) {
-            Some(c) => {
-                layer_count.push(c.len());
-                planes.push(None);
-            }
-            None => {
-                let h = makepad_fab_toolpath::layers::object_heights(&*slot.src, &part_params[i]);
-                layer_count.push(h.len());
-                planes.push(Some(h));
-            }
+}
+
+// The focus first, then down to 0, then up to the top. Moving the focus reorders
+// only the layers not planned yet.
+struct LayerBands {
+    pending: VecDeque<(usize, usize)>,
+    /// Model layers already planned (only traced during a grab).
+    done: Vec<bool>,
+}
+impl LayerBands {
+    fn add(&mut self, a: usize, b: usize, down: bool) {
+        let mut runs = Vec::new();
+        let mut k = a;
+        while k < b {
+            while k < b && self.done[k] { k += 1; }
+            let lo = k;
+            while k < b && !self.done[k] { k += 1; }
+            if lo < k { runs.push((lo, k)); }
+        }
+        if down { runs.reverse(); }
+        self.pending.extend(runs);
+    }
+
+    fn reorder(&mut self, focus: Option<usize>) {
+        self.pending.clear();
+        let total = self.done.len();
+        if total == 0 { return; }
+        let focus = focus.unwrap_or(0).min(total - 1);
+        self.add(focus, focus + 1, false);
+        let (mut lo, mut size) = (focus, 1);
+        while lo > 0 {
+            let a = lo.saturating_sub(size);
+            self.add(a, lo, true);
+            lo = a;
+            size = (size * 2).min(MAX_BAND_LAYERS);
+        }
+        let (mut hi, mut size) = (focus + 1, 1);
+        while hi < total {
+            let b = (hi + size).min(total);
+            self.add(hi, b, false);
+            hi = b;
+            size = (size * 2).min(MAX_BAND_LAYERS);
         }
     }
-    // What part `i`'s supports cost, in the meter's units: none when it has none to plan.
-    let support_units = |i: usize| {
-        let p = &part_params[i];
-        if p.support.is_some() || p.normal_support.is_some() { layer_count[i] as f64 * SUPPORT_LAYER_UNITS } else { 0.0 }
-    };
-    {
-        let traced: f64 = planes.iter().enumerate().filter(|(i, _)| owners[*i] == *i).map(|(_, p)| p.as_ref().map_or(0.0, |h| h.len() as f64)).sum();
-        let planned: f64 = layer_count.iter().enumerate().filter(|(i, _)| dirty[*i]).map(|(_, &l)| l as f64).sum();
-        let supports: f64 = (0..n).filter(|&i| dirty[i] && owners[i] == i).map(|i| support_units(i)).sum();
-        let layers = if snap.settle.is_some() { layer_count.iter().copied().max().unwrap_or(0) as f64 } else { 0.0 };
-        meter.stage(0, &[(0, traced + planned), (1, supports), (2, layers)]);
+}
+
+/// Part inputs, cached contours and partially assembled layers for one revision.
+/// The assembly stays owned across the yield so dropping the future keeps its work.
+struct RunCtx<'a> {
+    revision: RunRevision<'a>,
+    assembled: Assembled<'a>,
+    work: RunLayers,
+    plate: RunPlate<'a>,
+    slots: RunSlots,
+    part_params: Vec<Params>,
+    settings_of: Vec<u64>,
+    owners: Vec<usize>,
+    dirty: Vec<bool>,
+    edited: Vec<bool>,
+    layer_count: Vec<usize>,
+    before: Vec<u64>,
+    kept_settings: Vec<u64>,
+    heights: Vec<Vec<(f64, f64)>>,
+    cuts: Vec<Option<Arc<CutLayers>>>,
+}
+
+/// The working layers can be mutated independently of the part inputs shared with workers.
+struct RunLayers {
+    traces: Vec<Option<Trace>>,
+    bands: Vec<Option<LayerBands>>,
+    plans: Vec<Option<Arc<ObjectPlan>>>,
+    order: Vec<usize>,
+}
+
+type KeptLayers = (usize, Vec<usize>, LastModel);
+type TracedCut = (Arc<CutLayers>, Vec<(u32, u32)>, bool);
+
+async fn run(shared: &Arc<Shared>, snap: &Snapshot, phase: &std::sync::atomic::AtomicU8) {
+    let started = std::time::Instant::now();
+    let input = snap.input.as_ref().expect("snapshot built");
+    let revision = RunRevision { shared, snap, input, phase, started };
+    let Some(ctx) = RunCtx::prepare_and_focus(revision) else { return };
+    // The rest is polled at its own urgency.
+    live_trace::Yield::default().await;
+    ctx.finish_rest_and_settle();
+}
+
+impl<'a> RunCtx<'a> {
+    fn prepare_and_focus(revision: RunRevision<'a>) -> Option<Self> {
+        let (plate, slots) = match RunPlate::prepare(revision) {
+            Ok(prepared) => prepared,
+            Err(e) => { revision.fail(e); return None }
+        };
+        let mut ctx = Self::prepare_layers(revision, plate, slots);
+        let kept = ctx.restore_layers();
+        if !plan_focus(&mut ctx, kept) { return None }
+        Some(ctx)
     }
-    let current: Vec<u64> = slots.iter().map(|s| s.key).collect();
-    let (before, kept_settings) = {
-        let mut c = shared.caches.lock().unwrap();
-        if c.plate_keys != current {
-            c.keys_before = std::mem::replace(&mut c.plate_keys, current.clone());
+
+    fn stale(&self) -> bool {
+        self.revision.stale()
+    }
+
+    fn fail(&self, error: String) {
+        self.revision.fail(error);
+    }
+
+    fn precut(&self, i: usize, field: bool, by_z: HashMap<u64, Regions>) -> ObjectInput {
+        self.plate.precut(&self.slots.parts[i], i, field, by_z)
+    }
+
+    fn support_units(&self, i: usize) -> f64 {
+        support_work(&self.part_params[i], self.layer_count[i])
+    }
+
+    fn prepare_layers(revision: RunRevision<'a>, plate: RunPlate<'a>, sources: RunSlots) -> Self {
+        let RunRevision { shared, snap, input, .. } = revision;
+        let (job, meter, filaments) = (&plate.job, &plate.meter, &plate.filaments);
+        let (settings, model) = (plate.settings, plate.model);
+        let slots = &sources.parts;
+        let n = slots.len();
+        // Contours and final model layers share the view's band order. Cached
+        // plans need no work; copies share the first slot of the same content.
+        let part_params: Vec<_> = (0..n).map(|i| {
+            let own = input.plate.parts.get(i).filter(|p| !p.print.is_empty()).map(|p| job.with_overrides(&p.print));
+            Params::from_job(own.as_ref().unwrap_or(job), filaments[i])
+        }).collect();
+        let planning = !snap.moving || snap.settle.is_some();
+        // Each part's plan settings: the plate's with its own support settings and no-trees areas.
+        let mut settings_of: Vec<u64> = input.plate.parts.iter().map(|p| part_settings(settings, &p.print, no_trees_key(p))).collect();
+        // A glued group's supports read its parts' no-trees areas too.
+        for g in &sources.groups.glued {
+            settings_of[g[0]] = g[1..].iter().fold(settings_of[g[0]], |h, &j| (h ^ settings_of[j]).wrapping_mul(0x100_0000_01b3));
         }
-        let mut before = c.keys_before.clone();
-        let mut kept_settings = settings_of.clone();
-        match &input.pieces {
-            None => c.whole_plate = Some((input.plate_id, current.clone(), settings_of.clone())),
-            // A test plate keeps the very plate it is cut from, and nothing older.
-            Some(p) => {
-                if c.whole_plate.as_ref().is_some_and(|w| w.0 != p.whole_plate) {
-                    c.whole_plate = None;
+        let owners: Vec<usize> = (0..n).map(|i| (0..i).find(|&j| slots[j].key == slots[i].key && settings_of[j] == settings_of[i]).unwrap_or(i)).collect();
+        let plans: Vec<Option<Arc<ObjectPlan>>> = slots.iter().zip(&settings_of).map(|(slot, &settings)| cached(&shared.caches.lock().unwrap().plans, (slot.key, settings))).collect();
+        let dirty: Vec<bool> = (0..n).map(|i| planning && plans[i].is_none() && owners[i] == i).collect();
+        // A part is edited when its content or its slice's settings differ from the last
+        // revision's: its viewed layer is drawn even once a newer input came, and it goes first.
+        let edited: Vec<bool> = {
+            let mut last = shared.run_keys.lock().unwrap();
+            let edited = slots.iter().enumerate().map(|(i, s)| last.get(i) != Some(&(s.key, model))).collect();
+            *last = slots.iter().map(|s| (s.key, model)).collect();
+            edited
+        };
+        let mut planes: Vec<Option<Vec<(f64, f64)>>> = Vec::with_capacity(n);
+        let mut layer_count: Vec<usize> = Vec::with_capacity(n);
+        for (i, slot) in slots.iter().enumerate() {
+            match cached(&shared.caches.lock().unwrap().cuts, (slot.key, model)) {
+                Some(c) => {
+                    layer_count.push(c.len());
+                    planes.push(None);
                 }
-                if let Some((_, keys, settings)) = &c.whole_plate {
-                    before.extend_from_slice(keys);
-                    kept_settings.extend_from_slice(settings);
+                None => {
+                    let h = makepad_fab_toolpath::layers::object_heights(&*slot.src, &part_params[i]);
+                    layer_count.push(h.len());
+                    planes.push(Some(h));
                 }
             }
         }
-        (before, kept_settings)
-    };
-    // Each part's layers to trace (none when its cut is cached): an edited field only the
-    // planes its edit reaches, the others as its last cut had them.
-    let mut traces: Vec<Option<Trace>> = Vec::with_capacity(n);
-    let mut cuts: Vec<Option<Arc<CutLayers>>> = Vec::with_capacity(n);
-    for (i, slot) in slots.iter().enumerate() {
-        if let Some(c) = cached(&shared.caches.lock().unwrap().cuts, (slot.key, model)) {
-            cuts.push(Some(c));
-            traces.push(None);
-            continue;
+        {
+            let traced: f64 = planes.iter().enumerate().filter(|(i, _)| owners[*i] == *i).map(|(_, p)| p.as_ref().map_or(0.0, |h| h.len() as f64)).sum();
+            let planned: f64 = layer_count.iter().enumerate().filter(|(i, _)| dirty[*i]).map(|(_, &l)| l as f64).sum();
+            let supports: f64 = (0..n).filter(|&i| dirty[i] && owners[i] == i).map(|i| support_work(&part_params[i], layer_count[i])).sum();
+            let layers = if snap.settle.is_some() { layer_count.iter().copied().max().unwrap_or(0) as f64 } else { 0.0 };
+            meter.stage(0, &[(0, traced + planned), (1, supports), (2, layers)]);
         }
-        let params = &part_params[i];
-        let heights = planes[i].take().unwrap_or_else(|| makepad_fab_toolpath::layers::object_heights(&*slot.src, params));
-        let zs: Vec<f64> = heights.iter().map(|&(z, h)| makepad_fab_toolpath::cut_z(params, z, h)).collect();
-        let focus = snap.focus_z.map(|z| heights.partition_point(|(pz, _)| *pz < z));
-        // An edited field re-traces only the layers its edit reaches (a glued group's cut reads
-        // its other parts too).
-        let field = slot.sliced.field.as_ref().filter(|_| !slot.glued);
-        let lift = slot.sliced.offset[2];
-        // (each condition that traces every layer says so, for [`LiveEngine::part_kept`])
-        let prev: Result<(Arc<CutLayers>, Vec<(f64, f64)>, u64), String> = match field {
-            Some(f) => {
-                let last = shared.caches.lock().unwrap().slot_fields.get(i).cloned().flatten();
-                (|| {
-                    let (pf, pl, ps, pc) = last.as_ref().ok_or("no last field")?;
+        let current: Vec<u64> = slots.iter().map(|s| s.key).collect();
+        let (before, kept_settings) = {
+            let mut c = shared.caches.lock().unwrap();
+            if c.plate_keys != current {
+                c.keys_before = std::mem::replace(&mut c.plate_keys, current.clone());
+            }
+            let mut before = c.keys_before.clone();
+            let mut kept_settings = settings_of.clone();
+            match &input.pieces {
+                None => c.whole_plate = Some((input.plate_id, current.clone(), settings_of.clone())),
+                // A test plate keeps the very plate it is cut from, and nothing older.
+                Some(p) => {
+                    if c.whole_plate.as_ref().is_some_and(|w| w.0 != p.whole_plate) {
+                        c.whole_plate = None;
+                    }
+                    if let Some((_, keys, settings)) = &c.whole_plate {
+                        before.extend_from_slice(keys);
+                        kept_settings.extend_from_slice(settings);
+                    }
+                }
+            }
+            (before, kept_settings)
+        };
+        // Each part's layers to trace (none when its cut is cached): an edited field only the
+        // planes its edit reaches, the others as its last cut had them.
+        let mut traces: Vec<Option<Trace>> = Vec::with_capacity(n);
+        let mut cuts: Vec<Option<Arc<CutLayers>>> = Vec::with_capacity(n);
+        for (i, slot) in slots.iter().enumerate() {
+            if let Some(c) = cached(&shared.caches.lock().unwrap().cuts, (slot.key, model)) {
+                cuts.push(Some(c));
+                traces.push(None);
+                continue;
+            }
+            let params = &part_params[i];
+            let heights = planes[i].take().unwrap_or_else(|| makepad_fab_toolpath::layers::object_heights(&*slot.src, params));
+            let zs: Vec<f64> = heights.iter().map(|&(z, h)| makepad_fab_toolpath::cut_z(params, z, h)).collect();
+            let focus = snap.focus_z.map(|z| heights.partition_point(|(pz, _)| *pz < z));
+            // An edited field re-traces only the layers its edit reaches (a glued group's cut reads
+            // its other parts too).
+            let field = slot.sliced.field.as_ref().filter(|_| !slot.glued);
+            let lift = slot.sliced.offset[2];
+            // (each condition that traces every layer says so, for [`LiveEngine::part_kept`])
+            let prev: Result<(Arc<CutLayers>, Vec<(f64, f64)>, u64), String> = match field {
+                Some(f) => {
+                    let last = shared.caches.lock().unwrap().slot_fields.get(i).cloned().flatten();
+                    (|| {
+                        let (pf, pl, ps, pc) = last.as_ref().ok_or("no last field")?;
+                        if *ps != model {
+                            return Err("other slice settings".to_string());
+                        }
+                        if *pl != lift.to_bits() {
+                            return Err(format!("lifted from {:.3} to {lift:.3} mm", f64::from_bits(*pl)));
+                        }
+                        let (was, now) = (&pf.to_frame, &f.to_frame);
+                        if !(0..3).all(|r| (0..3).all(|k| was[r][k].to_bits() == now[r][k].to_bits())) {
+                            return Err("turned or scaled on the plate".to_string());
+                        }
+                        if !(0..3).all(|r| was[r][3].to_bits() == now[r][3].to_bits()) {
+                            let d: [f64; 3] = std::array::from_fn(|r| now[r][3] - was[r][3]);
+                            return Err(format!("moved on the plate by [{:.4} {:.4} {:.4}] mm", d[0], d[1], d[2]));
+                        }
+                        let reach = 2.0 * SdfParams::default().coarse * 2f64.sqrt() + SdfParams::default().fine;
+                        let ranges = crate::sdf_diff::changed_layers(pf, f, reach).ok_or("the field changed where its change has no bounds")?;
+                        Ok((pc.clone(), ranges, pf.content))
+                    })()
+                }
+                // An edited mesh of the same triangles re-cuts only the planes its moved vertices reach.
+                None => (|| {
+                    let m = slot.mesh.as_ref().ok_or(if slot.glued { "glued" } else { "neither a field nor a mesh" })?;
+                    if slot.src.painted() {
+                        return Err("a painted mesh".to_string());
+                    }
+                    let last = shared.caches.lock().unwrap().slot_meshes.get(i).cloned().flatten();
+                    let (pm, pk, ps, pc) = last.as_ref().ok_or("no last mesh")?;
                     if *ps != model {
                         return Err("other slice settings".to_string());
                     }
-                    if *pl != lift.to_bits() {
-                        return Err(format!("lifted from {:.3} to {lift:.3} mm", f64::from_bits(*pl)));
-                    }
-                    let (was, now) = (&pf.to_frame, &f.to_frame);
-                    if !(0..3).all(|r| (0..3).all(|k| was[r][k].to_bits() == now[r][k].to_bits())) {
-                        return Err("turned or scaled on the plate".to_string());
-                    }
-                    if !(0..3).all(|r| was[r][3].to_bits() == now[r][3].to_bits()) {
-                        let d: [f64; 3] = std::array::from_fn(|r| now[r][3] - was[r][3]);
-                        return Err(format!("moved on the plate by [{:.4} {:.4} {:.4}] mm", d[0], d[1], d[2]));
-                    }
-                    let reach = 2.0 * SdfParams::default().coarse * 2f64.sqrt() + SdfParams::default().fine;
-                    let ranges = crate::sdf_diff::changed_layers(pf, f, reach).ok_or("the field changed where its change has no bounds")?;
-                    Ok((pc.clone(), ranges, pf.content))
-                })()
-            }
-            // An edited mesh of the same triangles re-cuts only the planes its moved vertices reach.
-            None => (|| {
-                let m = slot.mesh.as_ref().ok_or(if slot.glued { "glued" } else { "neither a field nor a mesh" })?;
-                if slot.src.painted() {
-                    return Err("a painted mesh".to_string());
+                    let ranges = crate::mesh_diff::changed_z(&pm.mesh, &m.mesh).ok_or("other triangles")?;
+                    Ok((pc.clone(), ranges, *pk))
+                })(),
+            };
+            let reuse: Vec<Option<CutLayer>> = match &prev {
+                Ok((pc, ranges, _)) => zs.iter().enumerate().map(|(k, &z)| {
+                    let p = pc.get(k).filter(|p| p.0.to_bits() == heights[k].0.to_bits() && p.1.to_bits() == heights[k].1.to_bits())?;
+                    let zf = z - lift;
+                    (!ranges.iter().any(|&(a, b)| zf >= a && zf <= b)).then(|| p.2.clone())
+                }).collect(),
+                Err(_) => vec![None; zs.len()],
+            };
+            if owners[i] == i { meter.done(reuse.iter().filter(|r| r.is_some()).count() as f64); }
+            let last = shared.caches.lock().unwrap().last_cuts.get(i).cloned().flatten().filter(|(s, _)| *s == model).map(|(_, c)| c);
+            // What a superseded revision of this content traced already. The cache keeps it: a
+            // revision dropped between its polls never runs `keep`, and taking the layers out would
+            // lose them, so an unchanged part traced again and again.
+            let (traced, taken_over) = {
+                let c = shared.caches.lock().unwrap();
+                match c.partial_cuts.get(i).and_then(|p| p.as_ref()).filter(|(k, s, l)| *k == slot.key && *s == model && l.len() == zs.len()) {
+                    Some((_, _, l)) => (l.clone(), true),
+                    None => (vec![None; zs.len()], false),
                 }
-                let last = shared.caches.lock().unwrap().slot_meshes.get(i).cloned().flatten();
-                let (pm, pk, ps, pc) = last.as_ref().ok_or("no last mesh")?;
-                if *ps != model {
-                    return Err("other slice settings".to_string());
-                }
-                let ranges = crate::mesh_diff::changed_z(&pm.mesh, &m.mesh).ok_or("other triangles")?;
-                Ok((pc.clone(), ranges, *pk))
-            })(),
-        };
-        let reuse: Vec<Option<CutLayer>> = match &prev {
-            Ok((pc, ranges, _)) => zs.iter().enumerate().map(|(k, &z)| {
-                let p = pc.get(k).filter(|p| p.0.to_bits() == heights[k].0.to_bits() && p.1.to_bits() == heights[k].1.to_bits())?;
-                let zf = z - lift;
-                (!ranges.iter().any(|&(a, b)| zf >= a && zf <= b)).then(|| p.2.clone())
-            }).collect(),
-            Err(_) => vec![None; zs.len()],
-        };
-        if owners[i] == i { meter.done(reuse.iter().filter(|r| r.is_some()).count() as f64); }
-        let last = shared.caches.lock().unwrap().last_cuts.get(i).cloned().flatten().filter(|(s, _)| *s == model).map(|(_, c)| c);
-        // What a superseded revision of this content traced already. The cache keeps it: a
-        // revision dropped between its polls never runs `keep`, and taking the layers out would
-        // lose them, so an unchanged part traced again and again.
-        let (traced, taken_over) = {
-            let c = shared.caches.lock().unwrap();
-            match c.partial_cuts.get(i).and_then(|p| p.as_ref()).filter(|(k, s, l)| *k == slot.key && *s == model && l.len() == zs.len()) {
-                Some((_, _, l)) => (l.clone(), true),
-                None => (vec![None; zs.len()], false),
-            }
-        };
-        if taken_over && owners[i] == i { meter.done(traced.iter().zip(&reuse).filter(|(t, r)| t.is_some() && r.is_none()).count() as f64); }
-        traces.push(Some(Trace { heights, zs, reuse, last, focus, traced, from: prev.map(|p| (p.2, p.0.len())) }));
-        cuts.push(None);
+            };
+            if taken_over && owners[i] == i { meter.done(traced.iter().zip(&reuse).filter(|(t, r)| t.is_some() && r.is_none()).count() as f64); }
+            traces.push(Some(Trace { heights, zs, reuse, last, focus, traced, from: prev.map(|p| (p.2, p.0.len())) }));
+            cuts.push(None);
+        }
+        let heights: Vec<Vec<(f64, f64)>> = (0..n).map(|i| match (&traces[i], &cuts[i]) {
+            (Some(t), _) => t.heights.clone(),
+            (_, Some(c)) => c.iter().map(|l| (l.0, l.1)).collect(),
+            _ => unreachable!("every slot has layer planes"),
+        }).collect();
+        let grades = (0..n).map(|i| {
+            part_params[i].sparse_opts.adaptive?;
+            let key = grade_key(&plate.precut(&slots[i], i, false, HashMap::new()), job, &heights[i])?;
+            Some(PartGrade { key, warp: None })
+        }).collect();
+        let assembled = Assembled { shared, keys: current, settings: model, parts: vec![Vec::new(); n], grades };
+        let work = RunLayers { traces, bands: Vec::new(), plans, order: Vec::new() };
+        Self { revision, work, assembled, plate, slots: sources, part_params, settings_of, owners, dirty, edited, layer_count, before, kept_settings, heights, cuts }
     }
+
+    fn restore_layers(&mut self) -> Vec<Option<KeptLayers>> {
+        let RunRevision { shared, snap, input, .. } = self.revision;
+        let RunPlate { filaments, part_work, meter, .. } = &self.plate;
+        let model = self.plate.model;
+        let dirty = &self.dirty;
+        let layer_count = &self.layer_count;
+        let owners = &self.owners;
+        let heights = &self.heights;
+        let part_params = &self.part_params;
+        let settings_of = &self.settings_of;
+        let slots = &self.slots.parts;
+        let n = slots.len();
+        let traces = &self.work.traces;
+        // The model layers a superseded revision of the same content planned, and the sink still
+        // shows, are not planned again.
+        {
+            let shown = shared.shown.lock().unwrap().clone();
+            let mut c = shared.caches.lock().unwrap();
+            for i in 0..n {
+                if !dirty[i] || shown.get(i) != Some(&slots[i].key) { continue; }
+                let total = layer_count[i];
+                let Some(p) = c.partial_plans.get_mut(i).and_then(|p| p.take_if(|(k, s, a)| *k == slots[i].key && *s == model && a.iter().all(|r| r.len() == total))) else { continue };
+                let mut held = p.2;
+                // A plate pass stops between a layer's regions, and the plan makes only the whole
+                // layer: one held in part is planned again, with its sent regions.
+                for k in 0..total {
+                    if !held.iter().all(|r| r[k].is_some()) {
+                        for r in &mut held { r[k] = None; }
+                    }
+                }
+                self.assembled[i] = held;
+            }
+        }
+        for i in 0..n {
+            if self.assembled[i].is_empty() { continue; }
+            let planned: usize = self.assembled[i].iter().map(|r| r.iter().filter(|l| l.is_some()).count()).sum();
+            meter.more(self.assembled[i].len().saturating_sub(1) as f64 * layer_count[i] as f64);
+            meter.done(planned as f64);
+        }
+        let mut bands: Vec<Option<LayerBands>> = (0..n).map(|i| {
+            if owners[i] != i || (!dirty[i] && traces[i].is_none()) { return None; }
+            let a = &self.assembled[i];
+            let mut b = LayerBands { pending: VecDeque::new(), done: (0..layer_count[i]).map(|k| !a.is_empty() && a.iter().all(|r| r[k].is_some())).collect() };
+            b.reorder(snap.focus_z.map(|z| heights[i].partition_point(|(pz, _)| *pz < z)));
+            Some(b)
+        }).collect();
+        // An edit of a field or of a mesh's vertices plans only the layers whose contour context it
+        // reached: the others are the last plan's, when that plan was made of the cut this edit's
+        // contours start from. Plain parts and parts painted by position (not region paint, vase or
+        // non-planar top, which reach across layers), whose box kept the infill's centre. A part
+        // painted by position also plans again the layers its paint edit reached. A part with
+        // supports keeps the model layers its last plan was finished from (the plan's own layers hold
+        // its supports), and its supports are planned anew.
+        // The kept layers are copied and sent once every part's viewed layer is drawn: copying a
+        // plan's paths and making their records takes longer than tracing and planning that layer.
+        let mut kept: Vec<Option<KeptLayers>> = (0..n).map(|_| None).collect();
+        for i in 0..n {
+            let (Some(t), Some(band)) = (traces[i].as_ref(), bands[i].as_mut()) else { continue };
+            if !dirty[i] || !self.assembled[i].is_empty() {
+                continue;
+            }
+            // Each condition that keeps none says so ([`LiveEngine::part_kept`]).
+            let decided = (|| -> Result<(usize, Vec<usize>, LastModel), String> {
+                let (from, old_total) = t.from.clone().map_err(|why| format!("no last cut: {why}"))?;
+                let params = &part_params[i];
+                let slot = &slots[i];
+                if params.exp.vase.is_some() {
+                    return Err("vase mode reads every layer".into());
+                }
+                if slot.np.is_some() {
+                    return Err("a non-planar top".into());
+                }
+                // (a part with regions' print settings plans its layers with them: their key is the slot's)
+                if input.plate.parts[i].paint.as_ref().is_some_and(|sp| !sp.settings.is_empty()) {
+                    return Err("regions of print settings".into());
+                }
+                let total = heights[i].len();
+                let field = match slot.sliced.field {
+                    Some(_) => field_key(from, filaments[i], slot.sliced.offset[2], 0, &input.plate.parts[i].print),
+                    None => with_overrides(mesh_key(from, filaments[i]), &input.plate.parts[i].print),
+                };
+                // The last plan's key, and the heights where the paint can split differently.
+                let (prev_key, repainted): (u64, Vec<(f64, f64)>) = if slot.src.painted() {
+                    let sp = input.plate.parts[i].paint.as_ref().filter(|_| slot.src.paint_at().is_some()).ok_or("region paint reads every layer")?;
+                    let old = shared.caches.lock().unwrap().slot_paints.get(i).cloned().flatten().ok_or("no last paint")?;
+                    // the paint samples at the layers' own heights (no live turn or lift), splits each
+                    // layer apart (no raft reordering its streams) and holds no support channel
+                    if !snap.xf.get(i).copied().flatten().is_none_or(|m| xy_only(&m).is_some()) {
+                        return Err("turned or lifted live".into());
+                    }
+                    if params.raft_layers > 0 {
+                        return Err("a raft".into());
+                    }
+                    let channels = |p: &fab_plate::SpatialPaint| p.support_block.is_some() || p.support_enforce.is_some();
+                    if channels(sp) || channels(&old) {
+                        return Err("support paint".into());
+                    }
+                    // a colour on another tool prints anew wherever it shows
+                    let own = filaments[i] as u32 + 1;
+                    if sp.states(own) != old.states(own) {
+                        return Err("a colour moved to or from another tool".into());
+                    }
+                    let heights = sp.changed(&old).ok_or("the paint changed where its change has no bounds")?;
+                    (field ^ paint_key(&old).rotate_left(17), heights)
+                } else {
+                    (field, Vec::new())
+                };
+                let prev = cached(&shared.caches.lock().unwrap().plans, (prev_key, settings_of[i])).ok_or("the last plan is not kept")?;
+                // The infill's centre and reach are the pivot box's in X and Y (a field's own tree's), and
+                // the part's box stays as it was; its height sets the first layer's auto brim.
+                let ((lo, hi), pivot) = (slot.src.bounds(), slot.src.pivot_box());
+                let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+                let xy = |lo: &[f64], hi: &[f64]| format!("[{:.3} {:.3}]..[{:.3} {:.3}]", lo[0], lo[1], hi[0], hi[1]);
+                if !(same(&prev.info.min[..2], &lo[..2]) && same(&prev.info.max[..2], &hi[..2])) {
+                    return Err(format!("its XY box moved, {} to {}", xy(&prev.info.min, &prev.info.max), xy(&lo, &hi)));
+                }
+                if !(same(&prev.pivot.0, &pivot.0) && same(&prev.pivot.1, &pivot.1)) {
+                    return Err(format!("its pivot box moved in XY, {} to {}", xy(&prev.pivot.0, &prev.pivot.1), xy(&pivot.0, &pivot.1)));
+                }
+                let same_height = (prev.info.max[2] - prev.info.min[2]).to_bits() == (hi[2] - lo[2]).to_bits();
+                // A painted plan's streams (regions), each of the cut's layers. A taller or shorter plain
+                // part keeps the layers below its new or old top.
+                let fits = |regions: usize| regions > 0 && (regions == 1 || old_total == total) && (regions > 1) == slot.src.painted();
+                let painted_at = |j: usize| {
+                    let (z, h) = heights[i][j];
+                    repainted.iter().any(|&(a, b): &(f64, f64)| z - h <= b && z >= a)
+                };
+                let keep: Vec<usize> = (0..total.min(old_total)).filter(|&k| {
+                    let (a, b) = plan_reads(params, k, k + 1, total);
+                    (k > 0 || same_height) && (a..b).all(|j| t.reuse[j].is_some() && !painted_at(j))
+                }).collect();
+                if keep.is_empty() {
+                    let traced = (0..total).filter(|&j| t.reuse[j].is_none()).count();
+                    let repainted = (0..total).filter(|&j| painted_at(j)).count();
+                    return Err(format!("the edit reached every layer's reads ({traced} of {total} layers traced, {repainted} repainted)"));
+                }
+                if params.support.is_some() {
+                    // the model layers the plan was finished from, kept for a later revision of its content
+                    let whole = |(key, settings, a): &(u64, u64, Assembly)| *key == prev_key && *settings == model && fits(a.len()) && a.iter().all(|r| r.len() == old_total && r.iter().all(Option::is_some));
+                    let (_, _, held) = shared.caches.lock().unwrap().partial_plans.get_mut(i).and_then(|p| p.take_if(|p| whole(p))).ok_or("the model layers its last plan was finished from are not kept")?;
+                    Ok((held.len(), keep, LastModel::Held(held)))
+                } else {
+                    // height-ordered, a painted plan's regions stable at each height
+                    let layers: Vec<usize> = prev.layers.iter().enumerate().filter(|(_, l)| !l.2.support_only).map(|(k, _)| k).collect();
+                    let regions = layers.len() / old_total.max(1);
+                    if !fits(regions) || layers.len() != regions * old_total {
+                        return Err("its regions changed".into());
+                    }
+                    Ok((regions, keep, LastModel::Plan(prev, layers)))
+                }
+            })();
+            let why = match decided {
+                Ok((regions, keep, last)) => {
+                    for &k in &keep {
+                        band.done[k] = true;
+                    }
+                    band.reorder(snap.focus_z.map(|z| heights[i].partition_point(|(pz, _)| *pz < z)));
+                    kept[i] = Some((regions, keep, last));
+                    String::new()
+                }
+                Err(why) => why,
+            };
+            *part_work[i].kept_none.lock().unwrap() = why;
+        }
+        self.work.bands = bands;
+        kept
+    }
+
     // Superseded: the next revision of part `i`'s content goes on from what is traced.
-    let keep = |i: usize, t: &mut Trace| {
+    fn keep(&mut self, i: usize) {
+        let Some(t) = self.work.traces[i].as_mut() else { return };
         if t.traced.iter().all(|l| l.is_none()) {
             return;
         }
         let traced = std::mem::take(&mut t.traced);
-        let mut c = shared.caches.lock().unwrap();
+        let mut c = self.revision.shared.caches.lock().unwrap();
         if c.partial_cuts.len() <= i {
             c.partial_cuts.resize(i + 1, None);
         }
         // What an earlier revision kept is in the cache already: the run's layers join it.
-        match c.partial_cuts[i].as_mut().filter(|(k, s, l)| *k == slots[i].key && *s == model && l.len() == traced.len()) {
+        match c.partial_cuts[i].as_mut().filter(|(k, s, l)| *k == self.slots.parts[i].key && *s == self.plate.model && l.len() == traced.len()) {
             Some((_, _, cached)) => for (at, r) in cached.iter_mut().zip(traced) { if r.is_some() { *at = r; } },
-            None => c.partial_cuts[i] = Some((slots[i].key, model, traced)),
+            None => c.partial_cuts[i] = Some((self.slots.parts[i].key, self.plate.model, traced)),
         }
-    };
-    let keep_all = |traces: &mut [Option<Trace>]| {
-        for (i, t) in traces.iter_mut().enumerate() {
-            if let Some(t) = t.as_mut() {
-                keep(i, t);
-            }
+    }
+
+    fn keep_all(&mut self) {
+        for i in 0..self.work.traces.len() {
+            self.keep(i);
         }
-    };
+    }
+
     // A part's contours as the sink was last given them.
-    let send_cut = |i: usize, key: u64, layers: Arc<CutLayers>, stale: Vec<(u32, u32)>, again: bool| {
+    fn send_cut(&self, i: usize, key: u64, layers: Arc<CutLayers>, stale: Vec<(u32, u32)>, again: bool) {
         let send = {
-            let mut c = shared.caches.lock().unwrap();
+            let mut c = self.revision.shared.caches.lock().unwrap();
             let s = again || c.sent_cut[i] != key;
             c.sent_cut[i] = key;
             s
         };
         if send {
-            sink(LiveEvent::PartCut { part: i, key, layers, stale });
+            (self.revision.shared.sink)(LiveEvent::PartCut { part: i, key, layers, stale });
         }
-    };
-    // Every part's cut as traced so far (the rest as its last cut had them): (cut, its stale
-    // layers, traced now).
-    let cuts_now = |traces: &[Option<Trace>]| -> Vec<Option<(Arc<CutLayers>, Vec<(u32, u32)>, bool)>> {
-        (0..slots.len()).map(|i| match (&traces[i], &cuts[i]) {
+    }
+
+    // Every part's cut as traced so far, its stale layers, and whether it was traced now.
+    fn cuts_now(&self, traces: &[Option<Trace>]) -> Vec<Option<TracedCut>> {
+        (0..self.slots.parts.len()).map(|i| match (&traces[i], &self.cuts[i]) {
             (Some(t), _) => {
                 let (cut, stale) = t.cut();
                 Some((Arc::new(cut), stale, true))
@@ -4105,307 +4445,122 @@ async fn run(shared: &Arc<Shared>, snap: &Snapshot, phase: &std::sync::atomic::A
             (None, Some(c)) => Some((c.clone(), Vec::new(), false)),
             (None, None) => None,
         }).collect()
-    };
-    // Those cuts to the sink, then `Contours`.
-    let send_cuts = |now: Vec<Option<(Arc<CutLayers>, Vec<(u32, u32)>, bool)>>| {
+    }
+
+    fn send_cuts(&self, now: Vec<Option<TracedCut>>) {
+        let RunRevision { shared, snap, input, .. } = self.revision;
+        let slots = &self.slots.parts;
         for (i, (slot, cut)) in slots.iter().zip(now).enumerate() {
             if let Some((cut, stale, again)) = cut {
-                send_cut(i, slot.key, cut, stale, again);
+                self.send_cut(i, slot.key, cut, stale, again);
             }
         }
-        sink(LiveEvent::Contours { revision: rev, parts: slots.iter().map(|s| (s.key, s.off)).collect(), objects: input.plate.parts.iter().map(|p| p.object.clone()).collect(), age: snap.touched.elapsed().as_secs_f64() });
-    };
-    // The focus first, then down to 0, then up to the top. Every dirty part gets one band per
-    // round. Moving the focus reorders only the layers not planned yet; a newer input stops
-    // after the focus chunk and keeps the contours already traced for the next revision.
-    struct Bands {
-        pending: VecDeque<(usize, usize)>,
-        /// Model layers already planned (only traced during a grab).
-        done: Vec<bool>,
+        (shared.sink)(LiveEvent::Contours { revision: snap.revision, parts: slots.iter().map(|s| (s.key, s.off)).collect(), objects: input.plate.parts.iter().map(|p| p.object.clone()).collect(), age: snap.touched.elapsed().as_secs_f64() });
     }
-    impl Bands {
-        fn add(&mut self, a: usize, b: usize, down: bool) {
-            let mut runs = Vec::new();
-            let mut k = a;
-            while k < b {
-                while k < b && self.done[k] { k += 1; }
-                let lo = k;
-                while k < b && !self.done[k] { k += 1; }
-                if lo < k { runs.push((lo, k)); }
-            }
-            if down { runs.reverse(); }
-            self.pending.extend(runs);
-        }
 
-        fn reorder(&mut self, focus: Option<usize>) {
-            self.pending.clear();
-            let total = self.done.len();
-            if total == 0 { return; }
-            let focus = focus.unwrap_or(0).min(total - 1);
-            self.add(focus, focus + 1, false);
-            let (mut lo, mut size) = (focus, 1);
-            while lo > 0 {
-                let a = lo.saturating_sub(size);
-                self.add(a, lo, true);
-                lo = a;
-                size = (size * 2).min(MAX_BAND_LAYERS);
-            }
-            let (mut hi, mut size) = (focus + 1, 1);
-            while hi < total {
-                let b = (hi + size).min(total);
-                self.add(hi, b, false);
-                hi = b;
-                size = (size * 2).min(MAX_BAND_LAYERS);
-            }
-        }
+    fn focus_of(&self, i: usize, z: Option<f64>) -> Option<usize> {
+        z.map(|z| self.heights[i].partition_point(|(pz, _)| *pz < z))
     }
-    let heights: Vec<Vec<(f64, f64)>> = (0..n).map(|i| match (&traces[i], &cuts[i]) {
-        (Some(t), _) => t.heights.clone(),
-        (_, Some(c)) => c.iter().map(|l| (l.0, l.1)).collect(),
-        _ => unreachable!("every slot has layer planes"),
-    }).collect();
-    let grades = (0..n).map(|i| {
-        part_params[i].sparse_opts.adaptive?;
-        let key = grade_key(&precut(i, false, HashMap::new()), &job, &heights[i])?;
-        Some(PartGrade { key, warp: None })
-    }).collect();
-    let mut assembled = Assembled { shared, keys: current.clone(), settings: model, parts: vec![Vec::new(); n], grades };
-    // The model layers a superseded revision of the same content planned, and the sink still
-    // shows, are not planned again.
-    {
-        let shown = shared.shown.lock().unwrap().clone();
-        let mut c = shared.caches.lock().unwrap();
-        for i in 0..n {
-            if !dirty[i] || shown.get(i) != Some(&slots[i].key) { continue; }
-            let total = layer_count[i];
-            let Some(p) = c.partial_plans.get_mut(i).and_then(|p| p.take_if(|(k, s, a)| *k == slots[i].key && *s == model && a.iter().all(|r| r.len() == total))) else { continue };
-            let mut held = p.2;
-            // A plate pass stops between a layer's regions, and the plan makes only the whole
-            // layer: one held in part is planned again, with its sent regions.
-            for k in 0..total {
-                if !held.iter().all(|r| r[k].is_some()) {
-                    for r in &mut held { r[k] = None; }
-                }
-            }
-            assembled[i] = held;
-        }
-    }
-    for i in 0..n {
-        if assembled[i].is_empty() { continue; }
-        let planned: usize = assembled[i].iter().map(|r| r.iter().filter(|l| l.is_some()).count()).sum();
-        meter.more(assembled[i].len().saturating_sub(1) as f64 * layer_count[i] as f64);
-        meter.done(planned as f64);
-    }
-    let mut bands: Vec<Option<Bands>> = (0..n).map(|i| {
-        if owners[i] != i || (!dirty[i] && traces[i].is_none()) { return None; }
-        let a = &assembled[i];
-        let mut b = Bands { pending: VecDeque::new(), done: (0..layer_count[i]).map(|k| !a.is_empty() && a.iter().all(|r| r[k].is_some())).collect() };
-        b.reorder(snap.focus_z.map(|z| heights[i].partition_point(|(pz, _)| *pz < z)));
-        Some(b)
-    }).collect();
-    // An edit of a field or of a mesh's vertices plans only the layers whose contour context it
-    // reached: the others are the last plan's, when that plan was made of the cut this edit's
-    // contours start from. Plain parts and parts painted by position (not region paint, vase or
-    // non-planar top, which reach across layers), whose box kept the infill's centre. A part
-    // painted by position also plans again the layers its paint edit reached. A part with
-    // supports keeps the model layers its last plan was finished from (the plan's own layers hold
-    // its supports), and its supports are planned anew.
-    // The kept layers are copied and sent once every part's viewed layer is drawn: copying a
-    // plan's paths and making their records takes longer than tracing and planning that layer.
-    let mut kept: Vec<Option<(usize, Vec<usize>, LastModel)>> = (0..n).map(|_| None).collect();
-    for i in 0..n {
-        let (Some(t), Some(band)) = (traces[i].as_ref(), bands[i].as_mut()) else { continue };
-        if !dirty[i] || !assembled[i].is_empty() {
-            continue;
-        }
-        // Each condition that keeps none says so ([`LiveEngine::part_kept`]).
-        let decided = (|| -> Result<(usize, Vec<usize>, LastModel), String> {
-            let (from, old_total) = t.from.clone().map_err(|why| format!("no last cut: {why}"))?;
-            let params = &part_params[i];
-            let slot = &slots[i];
-            if params.exp.vase.is_some() {
-                return Err("vase mode reads every layer".into());
-            }
-            if slot.np.is_some() {
-                return Err("a non-planar top".into());
-            }
-            // (a part with regions' print settings plans its layers with them: their key is the slot's)
-            if input.plate.parts[i].paint.as_ref().is_some_and(|sp| !sp.settings.is_empty()) {
-                return Err("regions of print settings".into());
-            }
-            let total = heights[i].len();
-            let field = match slot.sliced.field {
-                Some(_) => field_key(from, filaments[i], slot.sliced.offset[2], 0, &input.plate.parts[i].print),
-                None => with_overrides(mesh_key(from, filaments[i]), &input.plate.parts[i].print),
-            };
-            // The last plan's key, and the heights where the paint can split differently.
-            let (prev_key, repainted): (u64, Vec<(f64, f64)>) = if slot.src.painted() {
-                let sp = input.plate.parts[i].paint.as_ref().filter(|_| slot.src.paint_at().is_some()).ok_or("region paint reads every layer")?;
-                let old = shared.caches.lock().unwrap().slot_paints.get(i).cloned().flatten().ok_or("no last paint")?;
-                // the paint samples at the layers' own heights (no live turn or lift), splits each
-                // layer apart (no raft reordering its streams) and holds no support channel
-                if !snap.xf.get(i).copied().flatten().is_none_or(|m| xy_only(&m).is_some()) {
-                    return Err("turned or lifted live".into());
-                }
-                if params.raft_layers > 0 {
-                    return Err("a raft".into());
-                }
-                let channels = |p: &fab_plate::SpatialPaint| p.support_block.is_some() || p.support_enforce.is_some();
-                if channels(sp) || channels(&old) {
-                    return Err("support paint".into());
-                }
-                // a colour on another tool prints anew wherever it shows
-                let own = filaments[i] as u32 + 1;
-                if sp.states(own) != old.states(own) {
-                    return Err("a colour moved to or from another tool".into());
-                }
-                let heights = sp.changed(&old).ok_or("the paint changed where its change has no bounds")?;
-                (field ^ paint_key(&old).rotate_left(17), heights)
-            } else {
-                (field, Vec::new())
-            };
-            let prev = cached(&shared.caches.lock().unwrap().plans, (prev_key, settings_of[i])).ok_or("the last plan is not kept")?;
-            // The infill's centre and reach are the pivot box's in X and Y (a field's own tree's), and
-            // the part's box stays as it was; its height sets the first layer's auto brim.
-            let ((lo, hi), pivot) = (slot.src.bounds(), slot.src.pivot_box());
-            let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
-            let xy = |lo: &[f64], hi: &[f64]| format!("[{:.3} {:.3}]..[{:.3} {:.3}]", lo[0], lo[1], hi[0], hi[1]);
-            if !(same(&prev.info.min[..2], &lo[..2]) && same(&prev.info.max[..2], &hi[..2])) {
-                return Err(format!("its XY box moved, {} to {}", xy(&prev.info.min, &prev.info.max), xy(&lo, &hi)));
-            }
-            if !(same(&prev.pivot.0, &pivot.0) && same(&prev.pivot.1, &pivot.1)) {
-                return Err(format!("its pivot box moved in XY, {} to {}", xy(&prev.pivot.0, &prev.pivot.1), xy(&pivot.0, &pivot.1)));
-            }
-            let same_height = (prev.info.max[2] - prev.info.min[2]).to_bits() == (hi[2] - lo[2]).to_bits();
-            // A painted plan's streams (regions), each of the cut's layers. A taller or shorter plain
-            // part keeps the layers below its new or old top.
-            let fits = |regions: usize| regions > 0 && (regions == 1 || old_total == total) && (regions > 1) == slot.src.painted();
-            let painted_at = |j: usize| {
-                let (z, h) = heights[i][j];
-                repainted.iter().any(|&(a, b): &(f64, f64)| z - h <= b && z >= a)
-            };
-            let keep: Vec<usize> = (0..total.min(old_total)).filter(|&k| {
-                let (a, b) = plan_reads(params, k, k + 1, total);
-                (k > 0 || same_height) && (a..b).all(|j| t.reuse[j].is_some() && !painted_at(j))
-            }).collect();
-            if keep.is_empty() {
-                let traced = (0..total).filter(|&j| t.reuse[j].is_none()).count();
-                let repainted = (0..total).filter(|&j| painted_at(j)).count();
-                return Err(format!("the edit reached every layer's reads ({traced} of {total} layers traced, {repainted} repainted)"));
-            }
-            if params.support.is_some() {
-                // the model layers the plan was finished from, kept for a later revision of its content
-                let whole = |(key, settings, a): &(u64, u64, Assembly)| *key == prev_key && *settings == model && fits(a.len()) && a.iter().all(|r| r.len() == old_total && r.iter().all(Option::is_some));
-                let (_, _, held) = shared.caches.lock().unwrap().partial_plans.get_mut(i).and_then(|p| p.take_if(|p| whole(p))).ok_or("the model layers its last plan was finished from are not kept")?;
-                Ok((held.len(), keep, LastModel::Held(held)))
-            } else {
-                // height-ordered, a painted plan's regions stable at each height
-                let layers: Vec<usize> = prev.layers.iter().enumerate().filter(|(_, l)| !l.2.support_only).map(|(k, _)| k).collect();
-                let regions = layers.len() / old_total.max(1);
-                if !fits(regions) || layers.len() != regions * old_total {
-                    return Err("its regions changed".into());
-                }
-                Ok((regions, keep, LastModel::Plan(prev, layers)))
-            }
-        })();
-        let why = match decided {
-            Ok((regions, keep, last)) => {
-                for &k in &keep {
-                    band.done[k] = true;
-                }
-                band.reorder(snap.focus_z.map(|z| heights[i].partition_point(|(pz, _)| *pz < z)));
-                kept[i] = Some((regions, keep, last));
-                String::new()
-            }
-            Err(why) => why,
-        };
-        *part_work[i].kept_none.lock().unwrap() = why;
-    }
-    let field_ms = snap.started.elapsed().as_secs_f64() * 1e3;
-    let mut focus_z = snap.focus_z;
-    let focus_of = |i: usize, z: Option<f64>| z.map(|z| heights[i].partition_point(|(pz, _)| *pz < z));
+
     // The requested model layers and the contours the window must be given.
-    let reads_of = |i: usize, a: usize, b: usize, held: bool| {
-        let total = heights[i].len();
-        let params = &part_params[i];
+    fn reads_of(&self, i: usize, a: usize, b: usize, held: bool) -> (usize, usize, usize, usize) {
+        let total = self.heights[i].len();
+        let params = &self.part_params[i];
         let (a, b) = if params.exp.vase.is_some() { (0, total) } else { (a, b) };
-        let src = &slots[i].src;
+        let src = &self.slots.parts[i].src;
         let position_paint = src.paint_at().is_some();
         let (ra, rb) = if src.painted() && !position_paint {
             (0, total)
         } else {
             let (ra, rb) = if held { plan_reads_held(params, a, b, total) } else { plan_reads(params, a, b, total) };
             // Paint by position reads the outlines within its skin, which can reach past the context.
-            let (pa, pb) = if position_paint { paint_reads(params, &heights[i], a, b) } else { (ra, rb) };
+            let (pa, pb) = if position_paint { paint_reads(params, &self.heights[i], a, b) } else { (ra, rb) };
             (ra.min(pa), rb.max(pb))
         };
         (a, b, ra, rb)
-    };
-    let regions_at = |i: usize, k: usize, t: Option<&Trace>| -> Regions {
-        match (t, &cuts[i]) {
+    }
+
+    fn regions_at(&self, i: usize, k: usize) -> Regions {
+        match (self.work.traces[i].as_ref(), &self.cuts[i]) {
             (Some(t), _) => t.traced[k].as_ref().or(t.reuse[k].as_ref()).expect("the window's contours are traced").regions.clone(),
             (_, Some(c)) => c[k].2.regions.clone(),
             _ => unreachable!("window has contours"),
         }
-    };
+    }
+}
+
+fn plan_focus(ctx: &mut RunCtx<'_>, kept: Vec<Option<KeptLayers>>) -> bool {
+    let RunRevision { shared, snap, phase, .. } = ctx.revision;
+    let rev = snap.revision;
+    let sink = &shared.sink;
+    let cancel = || ctx.revision.stale();
+    let RunPlate { meter, job, part_work, .. } = &ctx.plate;
+    let dirty = &ctx.dirty;
+    let edited = &ctx.edited;
+    let heights = &ctx.heights;
+    let part_params = &ctx.part_params;
+    let slots = &ctx.slots.parts;
+    let field_ms = snap.started.elapsed().as_secs_f64() * 1e3;
+    let mut focus_z = snap.focus_z;
     // Edited parts first, their viewed layers drawn even once a newer input came; then the other
     // parts' viewed layers, ahead of all other work, stopped by a newer input; then the rest.
-    let order: Vec<usize> = (0..n).filter(|&i| edited[i]).chain((0..n).filter(|&i| !edited[i])).collect();
+    let order: Vec<usize> = (0..slots.len()).filter(|&i| edited[i]).chain((0..slots.len()).filter(|&i| !edited[i])).collect();
     // The viewed layers: each part's focus band, alone, first.
     let mut planned_views = Vec::new();
     for &i in &order {
         let protect = edited[i];
         if !protect {
             phase.store(live_trace::FOCUS, Ordering::Release);
-            if stale() { return keep_all(&mut traces); }
+            if ctx.stale() { ctx.keep_all(); return false; }
         }
         let newest = shared.state.lock().unwrap().focus_z;
         if newest.map(f64::to_bits) != focus_z.map(f64::to_bits) {
             focus_z = newest;
-            for (i, b) in bands.iter_mut().enumerate() {
-                let focus = focus_of(i, focus_z);
-                if let Some(t) = traces[i].as_mut() { t.focus = focus; }
-                if let Some(b) = b { b.reorder(focus); }
+            for i in 0..ctx.work.bands.len() {
+                let focus = ctx.focus_of(i, focus_z);
+                if let Some(t) = ctx.work.traces[i].as_mut() { t.focus = focus; }
+                if let Some(b) = ctx.work.bands[i].as_mut() { b.reorder(focus); }
             }
         }
-        let Some(band) = bands[i].as_mut() else { continue };
+        let Some(band) = ctx.work.bands[i].as_ref() else { continue };
         let total = band.done.len();
-        let focus_k = focus_of(i, focus_z).unwrap_or(0).min(total.saturating_sub(1));
-        let part = &mut assembled.grades[i];
+        let focus_k = ctx.focus_of(i, focus_z).unwrap_or(0).min(total.saturating_sub(1));
+        let part = &mut ctx.assembled.grades[i];
         if let Some(part) = part {
             // The previous revision or an earlier part of this one may hold the warp.
             part.warp = grade::held(part.key);
         }
         let held = part.as_ref().is_some_and(|g| g.warp.is_some());
-        let missing = part.as_mut().filter(|_| !held && dirty[i] && !band.pending.is_empty());
+        let missing = part.is_some() && !held && dirty[i] && !band.pending.is_empty();
         // A viewed layer planned already (by a superseded revision of this content, or kept from
         // the last plan) is this revision's viewed layer with no work: said once it is sent.
         let mut window = if band.done.get(focus_k) == Some(&true) {
             planned_views.push(LiveEvent::Viewed { revision: rev, part: i, layer: focus_k as u32, field_ms, slice_ms: 0.0, plan_ms: 0.0 });
             None
-        } else { band.pending.pop_front().map(|(a, b)| reads_of(i, a, b, held)) };
+        } else { ctx.work.bands[i].as_mut().unwrap().pending.pop_front().map(|(a, b)| ctx.reads_of(i, a, b, held)) };
         // A missing warp needs every contour once, including when only later windows remain.
-        let trace_range = if missing.is_some() { 0..total }
+        let trace_range = if missing { 0..total }
             else if let Some((_, _, a, b)) = window { a..b }
             else { continue };
         let trace_at = std::time::Instant::now();
-        let chunk_cancel = if protect { None } else { Some(cancel) };
-        if let Some(t) = traces[i].as_mut() {
+        let chunk_cancel = if protect { None } else { Some(&cancel as &(dyn Fn() -> bool + Sync)) };
+        if let Some(t) = ctx.work.traces[i].as_mut() {
             let ks = trace_range.filter(|&k| t.todo(k)).collect();
-            if !live_trace::trace(shared, &slots[i], t, ks, chunk_cancel, &meter, &part_work[i]) {
-                return keep_all(&mut traces);
+            if !live_trace::trace(shared, &slots[i], t, ks, chunk_cancel, meter, &part_work[i]) {
+                ctx.keep_all();
+                return false;
             }
         }
         let slice_ms = trace_at.elapsed().as_secs_f64() * 1e3;
         let plan_at = std::time::Instant::now();
-        send_cuts(cuts_now(&traces));
-        if let Some(part) = missing {
-            let contours = (0..total).map(|k| regions_at(i, k, traces[i].as_ref()).to_vec()).collect();
-            let o = precut(i, true, HashMap::new());
+        ctx.send_cuts(ctx.cuts_now(&ctx.work.traces));
+        if missing {
+            let contours = (0..total).map(|k| ctx.regions_at(i, k).to_vec()).collect();
+            let o = ctx.precut(i, true, HashMap::new());
             let ctl = par::Ctl { cancel: chunk_cancel, focus: Some(focus_k), ..Default::default() };
-            let Ok(warp) = solve_grade(ctl, &o, &job, &heights[i], contours) else { return keep_all(&mut traces) };
-            part.warp = Some(warp.expect("a keyed adaptive part has a warp"));
-            window = window.map(|(a, b, _, _)| reads_of(i, a, b, true));
+            let Ok(warp) = solve_grade(ctl, &o, job, &heights[i], contours) else { ctx.keep_all(); return false };
+            ctx.assembled.grades[i].as_mut().unwrap().warp = Some(warp.expect("a keyed adaptive part has a warp"));
+            window = window.map(|(a, b, _, _)| ctx.reads_of(i, a, b, true));
         }
         let Some((a, b, read_a, read_b)) = window else {
             part_work[i].plan_ns.fetch_add(plan_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -4416,12 +4571,12 @@ async fn run(shared: &Arc<Shared>, snap: &Snapshot, phase: &std::sync::atomic::A
             let params = &part_params[i];
             let by_z = (read_a..read_b).map(|k| {
                 let (z, h) = heights[i][k];
-                (makepad_fab_toolpath::cut_z(params, z, h).to_bits(), regions_at(i, k, traces[i].as_ref()))
+                (makepad_fab_toolpath::cut_z(params, z, h).to_bits(), ctx.regions_at(i, k))
             }).collect();
             let slot = &slots[i];
             let key = slot.key;
-            let o = precut(i, slot.sliced.field.is_some(), by_z);
-            if let Err(e) = check_inputs(&job, std::slice::from_ref(&o)) { return fail(e); }
+            let o = ctx.precut(i, slot.sliced.field.is_some(), by_z);
+            if let Err(e) = check_inputs(job, std::slice::from_ref(&o)) { ctx.fail(e); return false; }
             #[cfg(test)]
             {
                 let inject = {
@@ -4437,63 +4592,64 @@ async fn run(shared: &Arc<Shared>, snap: &Snapshot, phase: &std::sync::atomic::A
                     });
                 }
             }
-            let first = assembled[i].is_empty();
+            let first = ctx.assembled[i].is_empty();
             if first { forget_sent(shared, i); }
             let regions = std::sync::atomic::AtomicUsize::new(0);
             let emit = |e: Emit| match e {
                 Emit::Supports | Emit::Tree { .. } => {}
                 Emit::Regions { count } => {
                     regions.store(count, Ordering::Relaxed);
-                    if first && (protect || !stale()) {
+                    if first && (protect || !ctx.stale()) {
                         meter.more(count.saturating_sub(1) as f64 * total as f64);
                         sink(LiveEvent::PartRegions { part: i, key, regions: count as u32, total: total as u32 });
                     }
                 }
                 Emit::Layer { region, index, z, layer, .. } => {
                     part_work[i].planned.fetch_add(1, Ordering::Relaxed);
-                    if !protect && stale() { return; }
+                    if !protect && ctx.stale() { return; }
                     meter.done(1.0);
                     let pass = if protect { Pass::Viewed } else { Pass::Focus };
-                    focus_events.lock().unwrap().push(LiveEvent::PartLayers { revision: rev, pass, part: i, key, region: region as u32, layers: vec![(index as u32, LivePaths::of(index, z, layer, &job))], total: total as u32 });
+                    focus_events.lock().unwrap().push(LiveEvent::PartLayers { revision: rev, pass, part: i, key, region: region as u32, layers: vec![(index as u32, LivePaths::of(index, z, layer, job))], total: total as u32 });
                 }
             };
             let ctl = par::Ctl { cancel: chunk_cancel, focus: Some(focus_k), emit: Some(&emit), tick: None, phase: None };
-            let Ok(layers) = makepad_fab_toolpath::plan_window(ctl, i, &o, &job, &heights[i], a, b) else {
-                return keep_all(&mut traces);
+            let Ok(layers) = makepad_fab_toolpath::plan_window(ctl, i, &o, job, &heights[i], a, b) else {
+                ctx.keep_all();
+                return false;
             };
             let regions = regions.load(Ordering::Relaxed);
             assert_eq!(layers.len(), (b - a) * regions, "every model layer returned once per region");
             part_work[i].plan_ns.fetch_add(plan_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            if first { assembled[i] = vec![vec![None; total]; regions]; }
-            assert_eq!(assembled[i].len(), regions, "region inventory stays fixed across windows");
+            if first { ctx.assembled[i] = vec![vec![None; total]; regions]; }
+            assert_eq!(ctx.assembled[i].len(), regions, "region inventory stays fixed across windows");
             // Returned layers are height-ordered, with regions stable at equal z.
             for (k, layer) in layers.into_iter().enumerate() {
-                let at = &mut assembled[i][k % regions][a + k / regions];
+                let at = &mut ctx.assembled[i][k % regions][a + k / regions];
                 assert!(at.is_none(), "a model layer is planned only once");
                 *at = Some(layer);
             }
         }
         sink(LiveEvent::Viewed { revision: rev, part: i, layer: a as u32, field_ms, slice_ms, plan_ms: plan_at.elapsed().as_secs_f64() * 1e3 });
         for event in focus_events.into_inner().unwrap() { sink(event); }
-        band.done[a..b].fill(true);
+        ctx.work.bands[i].as_mut().unwrap().done[a..b].fill(true);
     }
     // Then the kept layers into the plans and to the sink. A revision stopped before they are
     // sent never holds them: what it planned is what the sink shows.
     for (i, kept) in kept.into_iter().enumerate() {
         let Some((regions, keep, mut last)) = kept else { continue };
         let (key, total) = (slots[i].key, heights[i].len());
-        if assembled[i].is_empty() {
-            assembled[i] = vec![vec![None; total]; regions];
+        if ctx.assembled[i].is_empty() {
+            ctx.assembled[i] = vec![vec![None; total]; regions];
             forget_sent(shared, i);
             meter.more(regions.saturating_sub(1) as f64 * total as f64);
             sink(LiveEvent::PartRegions { part: i, key, regions: regions as u32, total: total as u32 });
         }
-        assert_eq!(assembled[i].len(), regions, "the kept layers' regions are the plan's");
-        for (r, at) in assembled[i].iter_mut().enumerate() {
+        assert_eq!(ctx.assembled[i].len(), regions, "the kept layers' regions are the plan's");
+        for (r, at) in ctx.assembled[i].iter_mut().enumerate() {
             let planned = keep.iter().map(|&k| {
                 let l = last.take(k, r, regions);
                 assert!(at[k].is_none(), "a kept layer is not planned again");
-                let paths = LivePaths::of(k, l.0, &l.2, &job);
+                let paths = LivePaths::of(k, l.0, &l.2, job);
                 at[k] = Some(l);
                 (k as u32, paths)
             }).collect();
@@ -4504,647 +4660,719 @@ async fn run(shared: &Arc<Shared>, snap: &Snapshot, phase: &std::sync::atomic::A
     }
     for event in planned_views { sink(event); }
     phase.store(live_trace::REST, Ordering::Release);
-    if stale() { return keep_all(&mut traces); }
-    // The rest is polled at its own urgency.
-    live_trace::Yield::default().await;
-    // The rest of every part on one plate: whichever part's most wanted ready task ranks highest
-    // runs next, so no part waits for another or for a band. The layers still to trace are cut
-    // by the plate's tasks: every one of them (the cut is cached whole).
-    focus_z = shared.state.lock().unwrap().focus_z;
-    let mut members: Vec<usize> = Vec::new();
-    let mut inputs: Vec<ObjectInput> = Vec::new();
-    for &i in &order {
-        let Some(band) = bands[i].as_ref() else { continue };
-        let open = dirty[i] && band.done.iter().any(|d| !d) || traces[i].as_ref().is_some_and(|t| (0..t.zs.len()).any(|k| t.todo(k)));
-        if !open { continue; }
-        // Contours outside the cut come from the part's own source (a CPU part's trace tasks).
-        let o = precut(i, false, HashMap::new());
-        if dirty[i] {
-            if let Err(e) = check_inputs(&job, std::slice::from_ref(&o)) { return fail(e); }
-        }
-        members.push(i);
-        inputs.push(o);
+    if ctx.stale() { ctx.keep_all(); return false; }
+    ctx.work.order = order;
+    true
+}
+
+impl RunCtx<'_> {
+    fn finish_rest_and_settle(mut self) {
+        if !self.plan_rest() { return }
+        let Some((cuts, placement)) = self.finish_cuts() else { return };
+        if !self.finish_supports(&cuts) { return }
+        self.settle(cuts, placement);
     }
-    let part_plans: Vec<PartPlan> = members.iter().zip(&inputs).map(|(&i, o)| PartPlan::new(i, o, &job, heights[i].clone())).collect();
-    // The layers a part has (traced, reused, or its cached cut) go into its plan before the plate
-    // is made, on every thread: the plate takes them as made and cuts only the others. A planned
-    // part reads, around each run of layers still to plan, that run's plan_reads; a part only
-    // traced (during a grab) reads none it has.
-    let mut known: Vec<(usize, usize, CutLayer)> = Vec::new();
-    for (p, &i) in members.iter().enumerate() {
-        if !dirty[i] { continue; }
-        let done = &bands[i].as_ref().unwrap().done;
-        let mut reads = vec![false; done.len()];
-        let held = assembled.grades[i].as_ref().is_some_and(|g| g.warp.is_some());
-        let mut k = 0;
-        while k < done.len() {
-            if done[k] { k += 1; continue; }
-            let a = k;
-            while k < done.len() && !done[k] { k += 1; }
-            let (_, _, ra, rb) = reads_of(i, a, k, held);
-            reads[ra..rb].fill(true);
-        }
-        for k in (0..done.len()).filter(|&k| reads[k]) {
-            let layer = match (&traces[i], &cuts[i]) {
-                (Some(t), _) => t.traced[k].clone().or_else(|| t.reuse[k].clone()),
-                (_, Some(c)) => Some(c[k].2.clone()),
-                _ => unreachable!("every slot has layer planes"),
-            };
-            if let Some(l) = layer { known.push((p, k, l)); }
-        }
-    }
-    {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        makepad_fab_slicer::par::fan(par::threads(), &|_| loop {
-            let j = next.fetch_add(1, Ordering::Relaxed);
-            let Some((p, k, layer)) = known.get(j) else { return };
-            part_plans[*p].put_trace(*k, layer.regions.to_vec(), None);
-        });
-    }
-    let plate = stages::Plate::new(members.iter().enumerate().map(|(p, &i)| {
-        let band = bands[i].as_ref().unwrap();
-        let mut targets = if dirty[i] { part_plans[p].layer_targets((0..band.done.len()).filter(|&k| !band.done[k])) } else { Vec::new() };
-        if let Some(t) = traces[i].as_ref() {
-            targets.extend((0..t.zs.len()).filter(|&k| t.todo(k)).map(Task::trace));
-        }
-        PlatePart { plan: &part_plans[p], targets, urgency: u8::from(!edited[i]), focus: focus_of(i, focus_z) }
-    }).collect());
-    let traces_mx = Mutex::new(std::mem::take(&mut traces));
-    // Every 20 ms one worker moves the focus (the viewer scrolled) and shows the cut as traced.
-    let checked_ms = AtomicU64::new(0);
-    let focus_bits = AtomicU64::new(focus_z.map_or(u64::MAX, f64::to_bits));
-    let cut_changed = AtomicBool::new(false);
-    // One worker polls at a time; the others go on with their work.
-    let polling = AtomicBool::new(false);
-    let poll = || {
-        let Some(_one) = claim(&polling) else { return };
-        let now = t0.elapsed().as_millis() as u64;
-        if now >= checked_ms.load(Ordering::Relaxed) + 20 {
-            checked_ms.store(now, Ordering::Relaxed);
-            let z = shared.state.lock().unwrap().focus_z;
-            let bits = z.map_or(u64::MAX, f64::to_bits);
-            if focus_bits.swap(bits, Ordering::Relaxed) != bits {
-                for (p, &i) in members.iter().enumerate() {
-                    plate.set_focus(p, focus_of(i, z));
-                }
+
+    fn plan_rest(&mut self) -> bool {
+        let RunRevision { shared, snap, started: t0, .. } = self.revision;
+        let rev = snap.revision;
+        let sink = &shared.sink;
+        let RunPlate { part_work, job, meter, .. } = &self.plate;
+        let layer_count = &self.layer_count;
+        let dirty = &self.dirty;
+        let edited = &self.edited;
+        let heights = &self.heights;
+        let slots = &self.slots.parts;
+        let bands = &self.work.bands;
+        // The rest of every part on one plate: whichever part's most wanted ready task ranks highest
+        // runs next, so no part waits for another or for a band. The layers still to trace are cut
+        // by the plate's tasks: every one of them (the cut is cached whole).
+        let focus_z = shared.state.lock().unwrap().focus_z;
+        let mut members: Vec<usize> = Vec::new();
+        let mut inputs: Vec<ObjectInput> = Vec::new();
+        for &i in &self.work.order {
+            let Some(band) = bands[i].as_ref() else { continue };
+            let open = dirty[i] && band.done.iter().any(|d| !d) || self.work.traces[i].as_ref().is_some_and(|t| (0..t.zs.len()).any(|k| t.todo(k)));
+            if !open { continue; }
+            // Contours outside the cut come from the part's own source (a CPU part's trace tasks).
+            let o = self.precut(i, false, HashMap::new());
+            if dirty[i] {
+                if let Err(e) = check_inputs(job, std::slice::from_ref(&o)) { self.fail(e); return false; }
             }
-            if cut_changed.swap(false, Ordering::Relaxed) {
-                let traced = cuts_now(&traces_mx.lock().unwrap());
-                send_cuts(traced);
-            }
+            members.push(i);
+            inputs.push(o);
         }
-    };
-    let cut_traced = |p: usize, k: usize, raw: &[ExPolygon]| {
-        let i = members[p];
-        shared.traced.fetch_add(1, Ordering::Relaxed);
-        part_work[i].traced.fetch_add(1, Ordering::Relaxed);
-        if let Some(t) = traces_mx.lock().unwrap()[i].as_mut() {
-            t.traced[k] = Some(CutLayer { regions: Regions::from(raw.to_vec()) });
-        }
-        cut_changed.store(true, Ordering::Relaxed);
-    };
-    let first: Vec<bool> = members.iter().map(|&i| assembled[i].is_empty()).collect();
-    for (p, &i) in members.iter().enumerate() {
-        if dirty[i] && first[p] { forget_sent(shared, i); }
-    }
-    let regions: Vec<std::sync::atomic::AtomicUsize> = members.iter().map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
-    // The layers the sink was sent as they were planned: this content keeps them when the plate
-    // is cancelled, so a newer revision of it plans and sends the whole ones never again.
-    let sent: Vec<Mutex<Vec<(usize, usize, (f64, f64, ObjectLayer))>>> = members.iter().map(|_| Mutex::new(Vec::new())).collect();
-    let emit = |p: usize, e: Emit| {
-        let i = members[p];
-        // A part only traced (during a grab) shows no plan.
-        if !dirty[i] { return; }
-        let (key, total) = (slots[i].key, layer_count[i]);
-        match e {
-            Emit::Supports | Emit::Tree { .. } => {}
-            Emit::Regions { count } => {
-                regions[p].store(count, Ordering::Relaxed);
-                if first[p] && !stale() {
-                    meter.more(count.saturating_sub(1) as f64 * total as f64);
-                    sink(LiveEvent::PartRegions { part: i, key, regions: count as u32, total: total as u32 });
-                }
+        let part_plans: Vec<PartPlan> = members.iter().zip(&inputs).map(|(&i, o)| PartPlan::new(i, o, job, heights[i].clone())).collect();
+        // The layers a part has (traced, reused, or its cached cut) go into its plan before the plate
+        // is made, on every thread: the plate takes them as made and cuts only the others. A planned
+        // part reads, around each run of layers still to plan, that run's plan_reads; a part only
+        // traced (during a grab) reads none it has.
+        let mut known: Vec<(usize, usize, CutLayer)> = Vec::new();
+        for (p, &i) in members.iter().enumerate() {
+            if !dirty[i] { continue; }
+            let done = &bands[i].as_ref().unwrap().done;
+            let mut reads = vec![false; done.len()];
+            let held = self.assembled.grades[i].as_ref().is_some_and(|g| g.warp.is_some());
+            let mut k = 0;
+            while k < done.len() {
+                if done[k] { k += 1; continue; }
+                let a = k;
+                while k < done.len() && !done[k] { k += 1; }
+                let (_, _, ra, rb) = self.reads_of(i, a, k, held);
+                reads[ra..rb].fill(true);
             }
-            Emit::Layer { region, index, z, h, layer } => {
-                part_work[i].planned.fetch_add(1, Ordering::Relaxed);
-                if stale() { return; }
-                meter.done(1.0);
-                sink(LiveEvent::PartLayers { revision: rev, pass: Pass::Window, part: i, key, region: region as u32, layers: vec![(index as u32, LivePaths::of(index, z, layer, &job))], total: total as u32 });
-                sent[p].lock().unwrap().push((region, index, (z, h, layer.clone())));
-            }
-        }
-    };
-    let tick = |n: usize| meter.done(n as f64);
-    let ctl = PlateCtl { cancel: Some(cancel), emit: Some(&emit), traced: Some(&cut_traced), poll: Some(&poll), tick: Some(&tick), revision: rev };
-    let outcome = plate.run(ctl);
-    for (p, &i) in members.iter().enumerate() {
-        part_work[i].plan_ns.fetch_add((plate.busy_s(p) * 1e9) as u64, Ordering::Relaxed);
-        let sent = std::mem::take(&mut *sent[p].lock().unwrap());
-        if sent.is_empty() { continue; }
-        let regions = regions[p].load(Ordering::Relaxed);
-        if first[p] { assembled[i] = vec![vec![None; layer_count[i]]; regions]; }
-        assert_eq!(assembled[i].len(), regions, "region inventory stays fixed across the plate");
-        for (region, index, layer) in sent {
-            let at = &mut assembled[i][region][index];
-            assert!(at.is_none(), "a model layer is planned only once");
-            *at = Some(layer);
-        }
-    }
-    drop(plate);
-    traces = traces_mx.into_inner().unwrap();
-    if outcome != PlateRun::Finished {
-        return keep_all(&mut traces);
-    }
-    let mut done: Vec<Arc<CutLayers>> = Vec::with_capacity(n);
-    for (i, slot) in slots.iter().enumerate() {
-        let cut = if owners[i] != i {
-            done[owners[i]].clone()
-        } else {
-            match (traces[i].as_mut(), cuts[i].take()) {
-                (Some(t), _) => {
-                    let ks = (0..t.zs.len()).filter(|&k| t.todo(k)).collect();
-                    if !live_trace::trace(shared, &slots[i], t, ks, Some(cancel), &meter, &part_work[i]) {
-                        return keep_all(&mut traces);
-                    }
-                    let cut: Arc<CutLayers> = Arc::new(t.cut().0);
-                    let ck = (slot.key, model);
-                    let field = slot.sliced.field.as_ref().filter(|_| !slot.glued).map(|f| (f.clone(), slot.sliced.offset[2].to_bits(), model, cut.clone()));
-                    let mesh = slot.mesh.as_ref().filter(|_| slot.sliced.field.is_none() && !slot.src.painted()).map(|m| (m.clone(), slot.content, model, cut.clone()));
-                    // What the cut replaces is let go of with the caches let go.
-                    let (cuts, replaced) = {
-                        let mut c = shared.caches.lock().unwrap();
-                        let partial = c.partial_cuts.get_mut(i).and_then(Option::take);
-                        c.cuts.push((ck, cut.clone()));
-                        let field = field.and_then(|f| {
-                            if c.slot_fields.len() <= i {
-                                c.slot_fields.resize(i + 1, None);
-                            }
-                            c.slot_fields[i].replace(f)
-                        });
-                        let mesh = mesh.and_then(|m| {
-                            if c.slot_meshes.len() <= i {
-                                c.slot_meshes.resize(i + 1, None);
-                            }
-                            c.slot_meshes[i].replace(m)
-                        });
-                        (c.cuts.clone(), (partial, field, mesh))
-                    };
-                    let (keep, bytes) = kept_of(&cuts, &current, &before, &[model], |cut, seen| {
-                        cut.iter().filter(|(_, _, l)| seen.insert(Arc::as_ptr(&l.regions) as *const ExPolygon as usize)).map(|(_, _, l)| regions_bytes(&l.regions)).sum()
-                    });
-                    let gone = let_go_of(&mut shared.caches.lock().unwrap().cuts, &cuts, &keep, "cuts", bytes);
-                    drop((cuts, replaced, gone));
-                    cut
-                }
-                (None, Some(c)) => c,
-                (None, None) => unreachable!("every slot has a cut or a trace"),
-            }
-        };
-        {
-            let mut c = shared.caches.lock().unwrap();
-            if c.last_cuts.len() <= i {
-                c.last_cuts.resize(i + 1, None);
-            }
-            c.last_cuts[i] = Some((model, cut.clone()));
-        }
-        send_cut(i, slot.key, cut.clone(), Vec::new(), traces[i].is_some());
-        done.push(cut);
-    }
-    let cuts = done;
-    if stale() {
-        return;
-    }
-    let placement: Vec<(u64, Pt)> = slots.iter().map(|s| (s.key, s.off)).collect();
-    sink(LiveEvent::Contours { revision: rev, parts: placement.clone(), objects: input.plate.parts.iter().map(|p| p.object.clone()).collect(), age: snap.touched.elapsed().as_secs_f64() });
-    if snap.moving && snap.settle.is_none() {
-        return;
-    }
-    // Every dirty part's model layers are in. Supports run in the background
-    // order, then the assembled plans merge at their placements.
-    meter.stage(1, &[]);
-    let planning: Vec<usize> = (0..slots.len()).filter(|&i| owners[i] == i && dirty[i]).collect();
-    for (i, slot) in slots.iter().enumerate() {
-        if stale() { return; }
-        if owners[i] != i {
-            plans[i] = plans[owners[i]].clone();
-        } else if dirty[i] {
-            let params = &part_params[i];
-            let by_z = cuts[i].iter().map(|(z, h, r)| (makepad_fab_toolpath::cut_z(params, *z, *h).to_bits(), r.regions.clone())).collect();
-            let outlines = cuts[i].iter().map(|l| l.2.regions.to_vec()).collect();
-            let o = precut(i, slot.sliced.field.is_some(), by_z);
-            if let Err(e) = check_inputs(&job, std::slice::from_ref(&o)) { return fail(e); }
-            // The planner tells where it is within its share of this part's supports; their
-            // records and the finished plan take the rest.
-            let units = support_units(i);
-            meter.part(&placed.parts[i].name, (planning.iter().position(|&j| j == i).map_or(0, |k| k as u32 + 1), planning.len() as u32));
-            let phase = |what: &str, step: Option<(u32, u32)>, f: f64| meter.phase(units, what, step, f * SUPPORT_PLAN_SHARE);
-            // The part's settings but for the trees the user deleted on it. When the sink shows this
-            // content's supports planned under them, only the deleted trees changed: it keeps
-            // showing those supports, less the trees just deleted, until the plan replaces them,
-            // and nothing grows in the view meanwhile. When it shows them growing under them, they
-            // grow on from what it shows, less the trees just deleted.
-            let print = &placed.parts[i].print;
-            let base = part_settings(settings, &print.iter().filter(|(k, _)| k != DROPPED_TIPS).cloned().collect::<Vec<_>>(), no_trees_key(&placed.parts[i]));
-            let dropped = print.iter().find(|(k, _)| k == DROPPED_TIPS).map(|(_, v)| makepad_fab_toolpath::dropped_in(v)).unwrap_or_default();
-            let (shown, grew) = {
-                let mut c = shared.caches.lock().unwrap();
-                let sent = std::mem::replace(&mut c.sent_supports[i], u64::MAX);
-                // A plan shown less some trees: that plan, and its layers sent so.
-                let (whole, before) = match (sent, c.pruned.get_mut(i).and_then(Option::take)) {
-                    (PRUNED, Some(p)) => p,
-                    (sent, _) => (sent, Vec::new()),
+            for k in (0..done.len()).filter(|&k| reads[k]) {
+                let layer = match (&self.work.traces[i], &self.cuts[i]) {
+                    (Some(t), _) => t.traced[k].clone().or_else(|| t.reuse[k].clone()),
+                    (_, Some(c)) => Some(c[k].2.clone()),
+                    _ => unreachable!("every slot has layer planes"),
                 };
-                let trees = (c.sent_plan[i] == slot.key).then(|| cached(&c.trees, (slot.key, whole))).flatten().filter(|t| t.1 == base);
-                ((sent, trees.and_then(|t| cached(&c.plans, (slot.key, whole)).map(|plan| (whole, plan, t.0, before)))), c.grown.get_mut(i).and_then(Option::take))
-            };
-            // What the sink shows growing goes on when it is this content's under these settings
-            // and the sink has its trees; else it is let go of, the caches' lock released.
-            let grew = grew.filter(|g| shown.0 == GROWING && g.0 == slot.key && g.1 == base && g.2.lock().unwrap().trees.is_some()).map(|g| g.2);
-            let (quiet, carried) = (shown.1.is_some(), grew.is_some());
-            // What the planner makes shows as it grows, in the live view only.
-            let growing = Growing { shared, part: i, key: slot.key, filament: filaments[i], heights: &heights[i], job: &job, state: grew.unwrap_or_default(), flushing: AtomicBool::new(false), trees: Mutex::new(None) };
-            if !quiet {
-                let mut c = shared.caches.lock().unwrap();
-                if carried {
-                    c.sent_supports[i] = GROWING;
-                }
-                if c.grown.len() <= i { c.grown.resize_with(i + 1, || None); }
-                c.grown[i] = Some((slot.key, base, growing.state.clone()));
+                if let Some(l) = layer { known.push((p, k, l)); }
             }
-            let grown = |e: Emit| {
-                if let Emit::Tree { layer, grown, frame, .. } = e {
-                    if !stale() && (!quiet || matches!(grown, makepad_fab_toolpath::tree::Grown::Trees { .. })) {
-                        growing.tell(layer, grown, frame);
-                    }
-                }
-            };
-            let ctl = par::Ctl { cancel: Some(cancel), phase: Some(&phase), emit: Some(&grown), ..Default::default() };
-            match shown {
-                (_, Some((whole, plan, trees, before))) => {
-                    let (layers, now) = pruned(&plan, &trees, &dropped, &job, &before);
-                    {
-                        let mut c = shared.caches.lock().unwrap();
-                        c.sent_supports[i] = PRUNED;
-                        if c.pruned.len() <= i { c.pruned.resize_with(i + 1, || None); }
-                        c.pruned[i] = Some((whole, now));
-                    }
-                    if !layers.is_empty() {
-                        sink(LiveEvent::PartSupports { part: i, key: slot.key, layers, done: false });
-                    }
-                }
-                _ if carried => growing.delete(&dropped),
-                // The sink shows this content with other supports (another plan's, or one's as
-                // it grew under others): it drops them, and their trees.
-                (sent, None) if sent != u64::MAX => {
-                    sink(LiveEvent::PartSupports { part: i, key: slot.key, layers: Vec::new(), done: false });
-                    sink(LiveEvent::PartTrees { part: i, key: slot.key, trees: Arc::new([]) });
-                }
-                _ => {}
-            }
-            let Ok(outline) = makepad_fab_toolpath::plan_outline(ctl, &o, &job, &heights[i], outlines) else { return };
-            let mut kept = shared.caches.lock().unwrap().trees_kept.get_mut(i).map(std::mem::take).unwrap_or_default();
-            // A tree's report (what its rules check and hold measure tell) follows the toolpaths.
-            let planned = makepad_fab_toolpath::plan_support_paths(ctl, i, &o, &job, &outline, &heights[i], &mut kept);
-            *part_work[i].trees.lock().unwrap() += kept.take_work();
-            // What the trees kept goes back for the next plan: a plan cut short keeps what it took
-            // and what it made.
-            if planned.is_err() || growing.trees.lock().unwrap().as_ref().is_some_and(|t| !t.is_empty()) {
-                if let Some(k) = shared.caches.lock().unwrap().trees_kept.get_mut(i) {
-                    *k = kept;
-                }
-            }
-            let Ok(supports) = planned else { return };
-            if stale() { return; }
-            let mut next = layer_count[i];
-            let count = supports.additions.len();
-            // A separate layer's index comes next after the last, in order; their records side by side.
-            let indices: Vec<Option<usize>> = supports.additions.iter().map(|(index, ..)| (params.raft_layers == 0 || *index != usize::MAX).then(|| {
-                if *index == usize::MAX {
-                    next += 1;
-                    next - 1
-                } else {
-                    *index
-                }
-            })).collect();
-            let finished = std::sync::atomic::AtomicUsize::new(0);
-            let records = par::try_map(ctl, count, |k| {
-                let (_, z, _, layer) = &supports.additions[k];
-                let made = indices[k].map(|index| (index as u32, LivePaths::of(index, *z, layer, &job)));
-                let done = finished.fetch_add(1, Ordering::Relaxed) + 1;
-                meter.phase(units, "finishing", Some((done as u32, count as u32)), SUPPORT_PLAN_SHARE + (1.0 - SUPPORT_PLAN_SHARE) * done as f64 / count as f64);
-                made
+        }
+        {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            makepad_fab_slicer::par::fan(par::threads(), &|_| loop {
+                let j = next.fetch_add(1, Ordering::Relaxed);
+                let Some((p, k, layer)) = known.get(j) else { return };
+                part_plans[*p].put_trace(*k, layer.regions.to_vec(), None);
             });
-            let Ok(records) = records else { return };
-            let mut support_layers: Vec<(u32, LivePaths)> = records.into_iter().flatten().collect();
-            // The part's layers stay for a later revision that plans only its supports again
-            // (other support settings on the same slice).
-            let held = std::mem::take(&mut assembled[i]);
-            let layers = held.iter().flat_map(|r| r.iter().map(|l| l.clone().expect("every model layer planned"))).collect();
-            let plan = Arc::new(makepad_fab_toolpath::finish_plan(&o, &job, &heights[i], &outline, layers, supports));
-            if params.raft_layers > 0 {
-                for (z, _, layer) in &plan.layers {
-                    if stale() { return; }
-                    if layer.support_only {
-                        support_layers.push((next as u32, LivePaths::of(next, *z, layer, &job)));
-                        next += 1;
+        }
+        let plate = stages::Plate::new(members.iter().enumerate().map(|(p, &i)| {
+            let band = bands[i].as_ref().unwrap();
+            let mut targets = if dirty[i] { part_plans[p].layer_targets((0..band.done.len()).filter(|&k| !band.done[k])) } else { Vec::new() };
+            if let Some(t) = self.work.traces[i].as_ref() {
+                targets.extend((0..t.zs.len()).filter(|&k| t.todo(k)).map(Task::trace));
+            }
+            PlatePart { plan: &part_plans[p], targets, urgency: u8::from(!edited[i]), focus: self.focus_of(i, focus_z) }
+        }).collect());
+        let traces_mx = Mutex::new(std::mem::take(&mut self.work.traces));
+        // Every 20 ms one worker moves the focus (the viewer scrolled) and shows the cut as traced.
+        let checked_ms = AtomicU64::new(0);
+        let focus_bits = AtomicU64::new(focus_z.map_or(u64::MAX, f64::to_bits));
+        let cut_changed = AtomicBool::new(false);
+        // One worker polls at a time; the others go on with their work.
+        let polling = AtomicBool::new(false);
+        let poll = || {
+            let Some(_one) = claim(&polling) else { return };
+            let now = t0.elapsed().as_millis() as u64;
+            if now >= checked_ms.load(Ordering::Relaxed) + 20 {
+                checked_ms.store(now, Ordering::Relaxed);
+                let z = shared.state.lock().unwrap().focus_z;
+                let bits = z.map_or(u64::MAX, f64::to_bits);
+                if focus_bits.swap(bits, Ordering::Relaxed) != bits {
+                    for (p, &i) in members.iter().enumerate() {
+                        plate.set_focus(p, self.focus_of(i, z));
                     }
                 }
-            }
-            if stale() { return; }
-            if layer_count[i] == 0 {
-                sink(LiveEvent::PartRegions { part: i, key: slot.key, regions: 1, total: 0 });
-            }
-            sink(LiveEvent::PartSupports { part: i, key: slot.key, layers: support_layers, done: true });
-            // The trees went to the sink as the planner placed them; a plan that placed none says so.
-            let told = growing.trees.lock().unwrap().take();
-            if told.is_none() {
-                sink(LiveEvent::PartTrees { part: i, key: slot.key, trees: Arc::new([]) });
-            }
-            let trees: Arc<[TreeShape]> = told.unwrap_or_else(|| Arc::new([]));
-            shared.planned.fetch_add(1, Ordering::Relaxed);
-            meter.part_done(units);
-            let sent = if stale() { u64::MAX } else { slot.key };
-            // A stale revision's sink may show these or its growing ones: the next plan drops them.
-            let supports = if stale() { GROWING } else { settings_of[i] };
-            let paint = input.plate.parts[i].paint.clone().filter(|_| slot.src.paint_at().is_some());
-            // What the plan replaces is let go of with the caches let go.
-            let (all, replaced) = {
-                let mut c = shared.caches.lock().unwrap();
-                c.plans.push(((slot.key, settings_of[i]), plan.clone()));
-                c.trees.push(((slot.key, settings_of[i]), (trees, base)));
-                c.sent_plan[i] = sent;
-                c.sent_supports[i] = supports;
-                let grown = c.grown.get_mut(i).and_then(Option::take);
-                if c.partial_plans.len() <= i { c.partial_plans.resize_with(i + 1, || None); }
-                let partial = c.partial_plans[i].replace((slot.key, model, held));
-                if c.slot_paints.len() <= i {
-                    c.slot_paints.resize(i + 1, None);
+                if cut_changed.swap(false, Ordering::Relaxed) {
+                    let traced = self.cuts_now(&traces_mx.lock().unwrap());
+                    self.send_cuts(traced);
                 }
-                let paint = std::mem::replace(&mut c.slot_paints[i], paint);
-                (c.plans.clone(), (grown, partial, paint))
-            };
-            let (keep, bytes) = kept_of(&all, &current, &before, &kept_settings, |plan, seen| plan.weigh(seen));
-            let gone = {
-                let mut c = shared.caches.lock().unwrap();
-                let gone = let_go_of(&mut c.plans, &all, &keep, "plans", bytes);
-                (gone, follow_plans(&mut c, &shared.estimates))
-            };
-            drop((all, replaced, gone));
-            plans[i] = Some(plan);
+            }
+        };
+        let cut_traced = |p: usize, k: usize, raw: &[ExPolygon]| {
+            let i = members[p];
+            shared.traced.fetch_add(1, Ordering::Relaxed);
+            part_work[i].traced.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = traces_mx.lock().unwrap()[i].as_mut() {
+                t.traced[k] = Some(CutLayer { regions: Regions::from(raw.to_vec()) });
+            }
+            cut_changed.store(true, Ordering::Relaxed);
+        };
+        let first: Vec<bool> = members.iter().map(|&i| self.assembled[i].is_empty()).collect();
+        for (p, &i) in members.iter().enumerate() {
+            if dirty[i] && first[p] { forget_sent(shared, i); }
         }
-        // Only cached plans need replaying; this revision's layers were sent once.
-        if !dirty[i] { send_plan_if_new(shared, rev, i, slot.key, settings_of[i], &job); }
+        let regions: Vec<std::sync::atomic::AtomicUsize> = members.iter().map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+        // The layers the sink was sent as they were planned: this content keeps them when the plate
+        // is cancelled, so a newer revision of it plans and sends the whole ones never again.
+        let sent: Vec<Mutex<Vec<(usize, usize, (f64, f64, ObjectLayer))>>> = members.iter().map(|_| Mutex::new(Vec::new())).collect();
+        let emit = |p: usize, e: Emit| {
+            let i = members[p];
+            // A part only traced (during a grab) shows no plan.
+            if !dirty[i] { return; }
+            let (key, total) = (slots[i].key, layer_count[i]);
+            match e {
+                Emit::Supports | Emit::Tree { .. } => {}
+                Emit::Regions { count } => {
+                    regions[p].store(count, Ordering::Relaxed);
+                    if first[p] && !self.stale() {
+                        meter.more(count.saturating_sub(1) as f64 * total as f64);
+                        sink(LiveEvent::PartRegions { part: i, key, regions: count as u32, total: total as u32 });
+                    }
+                }
+                Emit::Layer { region, index, z, h, layer } => {
+                    part_work[i].planned.fetch_add(1, Ordering::Relaxed);
+                    if self.stale() { return; }
+                    meter.done(1.0);
+                    sink(LiveEvent::PartLayers { revision: rev, pass: Pass::Window, part: i, key, region: region as u32, layers: vec![(index as u32, LivePaths::of(index, z, layer, job))], total: total as u32 });
+                    sent[p].lock().unwrap().push((region, index, (z, h, layer.clone())));
+                }
+            }
+        };
+        let tick = |n: usize| meter.done(n as f64);
+        let ctl = PlateCtl { cancel: Some(&|| self.stale()), emit: Some(&emit), traced: Some(&cut_traced), poll: Some(&poll), tick: Some(&tick), revision: rev };
+        let outcome = plate.run(ctl);
+        for (p, &i) in members.iter().enumerate() {
+            part_work[i].plan_ns.fetch_add((plate.busy_s(p) * 1e9) as u64, Ordering::Relaxed);
+            let sent = std::mem::take(&mut *sent[p].lock().unwrap());
+            if sent.is_empty() { continue; }
+            let regions = regions[p].load(Ordering::Relaxed);
+            if first[p] { self.assembled[i] = vec![vec![None; layer_count[i]]; regions]; }
+            assert_eq!(self.assembled[i].len(), regions, "region inventory stays fixed across the plate");
+            for (region, index, layer) in sent {
+                let at = &mut self.assembled[i][region][index];
+                assert!(at.is_none(), "a model layer is planned only once");
+                *at = Some(layer);
+            }
+        }
+        drop(plate);
+        self.work.traces = traces_mx.into_inner().unwrap();
+        if outcome != PlateRun::Finished {
+            self.keep_all();
+            return false;
+        }
+        true
     }
-    if stale() { return; }
-    // The mesh checks of the plate as placed, and each part's contour checks, run beside the
-    // merged plate and its G-code, which never read them: the toolpaths go out without waiting
-    // for them, and only the settled result (what export and print take) waits for their verdict.
-    let total_layers: u32 = cuts.iter().map(|c| c.len() as u32).max().unwrap_or(0);
-    let checks = || {
-        // A part above its object's rest has its floor proven here, for its gap (the evaluate
-        // leaves it pending): beside the toolpaths, before the checks that tell it.
-        for p in &placed.parts {
-            p.prove_floor();
-        }
-        let checked = shared.caches.lock().unwrap().plate_checks.as_ref()
-            .filter(|(key, at, _, _)| *key == input.key() && *at == placement)
-            .map(|(_, _, report, contours)| (report.clone(), contours.clone()));
-        let (plate_report, contour_issues) = match checked {
-            Some(hit) => hit,
-            None => {
-                // The SDF parts' fields in plate coordinates: printability judges their
-                // slopes by the field's gradient, not the display mesh's facets.
-                type PlateField = Arc<dyn Fn(f64, f64, f64) -> f64 + Send + Sync>;
-                let plate_fields: Vec<Option<PlateField>> = slots.iter().enumerate().map(|(i, s)| {
-                    let pf = s.sliced.field.as_ref()?;
-                    let g = pf.field().ok()?;
-                    let (ox, oy, lift) = (s.off.x_mm(), s.off.y_mm(), s.sliced.offset[2]);
-                    let field = move |x: f64, y: f64, z: f64| g(x - ox, y - oy, z - lift);
-                    Some(match (input.pieces.as_ref().and_then(|p| p.parts.get(i)), &piece_stacks[i]) {
-                        // a piece is that solid inside its cube, where it prints
-                        (Some(piece), Some(stack)) => {
-                            let inside = piece.solid(stack);
-                            Arc::new(move |x: f64, y: f64, z: f64| field(x, y, z).max(inside([x, y, z]))) as PlateField
+
+    fn finish_cuts(&mut self) -> Option<(Vec<Arc<CutLayers>>, Vec<(u64, Pt)>)> {
+        let RunRevision { shared, snap, input, .. } = self.revision;
+        let rev = snap.revision;
+        let sink = &shared.sink;
+        let RunPlate { part_work, meter, .. } = &self.plate;
+        let model = self.plate.model;
+        let slots = &self.slots.parts;
+        let owners = &self.owners;
+        let n = slots.len();
+        let mut done: Vec<Arc<CutLayers>> = Vec::with_capacity(n);
+        for (i, slot) in slots.iter().enumerate() {
+            let cut = if owners[i] != i {
+                done[owners[i]].clone()
+            } else {
+                match (self.work.traces[i].as_mut(), self.cuts[i].take()) {
+                    (Some(t), _) => {
+                        let ks = (0..t.zs.len()).filter(|&k| t.todo(k)).collect();
+                        if !live_trace::trace(shared, &slots[i], t, ks, Some(&|| self.revision.stale()), meter, &part_work[i]) {
+                            self.keep_all();
+                            return None;
                         }
-                        _ => Arc::new(field) as PlateField,
-                    })
-                }).collect();
-                let field_of = |i: usize| -> Option<fab_printability::PartField<'_>> { plate_fields.get(i)?.as_deref().map(|f| f as fab_printability::PartField<'_>) };
-                let mut contour_issues = Vec::new();
-                for (i, Slot { key: mkey, off: d, .. }) in slots.iter().enumerate() {
-                    if stale() { return None; }
-                    let ck = (*mkey, model);
-                    let hit = cached(&shared.caches.lock().unwrap().checks, ck);
-                    let found = match hit {
-                        Some(h) => h,
-                        None => {
-                            let mut v = fab_printability::contour_checks(&placed.parts[i].object, &cuts[i], &stale)?;
-                            // A part in spiral-vase mode (its own setting or the plate's): one outline per layer.
-                            let pj = if placed.parts[i].print.is_empty() { None } else { Some(job.with_overrides(&placed.parts[i].print)) };
-                            let pj = pj.as_ref().unwrap_or(&job);
-                            if pj.b("spiral_mode") {
-                                let bottom = pj.cfg.i64_at("bottom_shell_layers", 0).max(1) as usize;
-                                v.extend(fab_printability::vase_checks(&placed.parts[i].object, &cuts[i], bottom));
-                            }
-                            let v = Arc::new(v);
+                        let cut: Arc<CutLayers> = Arc::new(t.cut().0);
+                        let ck = (slot.key, model);
+                        let field = slot.sliced.field.as_ref().filter(|_| !slot.glued).map(|f| (f.clone(), slot.sliced.offset[2].to_bits(), model, cut.clone()));
+                        let mesh = slot.mesh.as_ref().filter(|_| slot.sliced.field.is_none() && !slot.src.painted()).map(|m| (m.clone(), slot.content, model, cut.clone()));
+                        // What the cut replaces is let go of with the caches let go.
+                        let (cuts, replaced) = {
                             let mut c = shared.caches.lock().unwrap();
-                            c.checks.push((ck, v.clone()));
-                            bound(&mut c.checks, 4 * n.max(1));
-                            v
-                        }
-                    };
-                    for it in found.iter() {
-                        let mut it = it.clone();
-                        // A test print's piece has a brim of its own to give it.
-                        if input.pieces.is_some() && it.kind == "plate_contact" {
-                            it.hint = "Give the test print a brim of its own (Brim in its fields; fab.test_print set brim: true), or lay it on a larger face.".into();
-                        }
-                        it.at_mm[0] += d.x_mm();
-                        it.at_mm[1] += d.y_mm();
-                        it.footprint = it.footprint.translated([d.x_mm(), d.y_mm()]);
-                        contour_issues.push(it);
+                            let partial = c.partial_cuts.get_mut(i).and_then(Option::take);
+                            c.cuts.push((ck, cut.clone()));
+                            let field = field.and_then(|f| {
+                                if c.slot_fields.len() <= i {
+                                    c.slot_fields.resize(i + 1, None);
+                                }
+                                c.slot_fields[i].replace(f)
+                            });
+                            let mesh = mesh.and_then(|m| {
+                                if c.slot_meshes.len() <= i {
+                                    c.slot_meshes.resize(i + 1, None);
+                                }
+                                c.slot_meshes[i].replace(m)
+                            });
+                            (c.cuts.clone(), (partial, field, mesh))
+                        };
+                        let (keep, bytes) = kept_of(&cuts, &self.assembled.keys, &self.before, &[model], |cut, seen| {
+                            cut.iter().filter(|(_, _, l)| seen.insert(Arc::as_ptr(&l.regions) as *const ExPolygon as usize)).map(|(_, _, l)| regions_bytes(&l.regions)).sum()
+                        });
+                        let gone = let_go_of(&mut shared.caches.lock().unwrap().cuts, &cuts, &keep, "cuts", bytes);
+                        drop((cuts, replaced, gone));
+                        cut
                     }
+                    (None, Some(c)) => c,
+                    (None, None) => unreachable!("every slot has a cut or a trace"),
                 }
-                // an object that prints its bodies apart, though it prints them as one, says so
-                contour_issues.extend(apart.iter().map(|(g, why)| fab_printability::bodies_apart(&placed, g, why)));
-                if stale() { return None; }
-                let known = input.known_overlaps().filter(|_| snap.xf.iter().all(Option::is_none));
-                let (plate_report, _) = fab_printability::analyse_plate_known(&input.machine, &placed, &materials, &field_of, known, &stale)?;
-                if stale() { return None; }
-                let (report, contours) = (Arc::new(plate_report), Arc::new(contour_issues));
-                shared.caches.lock().unwrap().plate_checks = Some((input.key(), placement.clone(), report.clone(), contours.clone()));
-                (report, contours)
+            };
+            {
+                let mut c = shared.caches.lock().unwrap();
+                if c.last_cuts.len() <= i {
+                    c.last_cuts.resize(i + 1, None);
+                }
+                c.last_cuts[i] = Some((model, cut.clone()));
             }
-        };
-        // A part's supports do not exist yet: whether one reaches its mid-air islands is the
-        // sliced checks' to say.
-        let awaits_supports = |i: &fab_printability::Issue| i.kind == "mid_air" && placed.parts.iter().any(|p| i.object.as_deref() == Some(p.object.as_str()) && materials.of_part(p).supports);
-        let mut early = (*plate_report).clone();
-        early.issues.extend(contour_issues.iter().filter(|i| !awaits_supports(i)).cloned());
-        early.sort();
-        sink(LiveEvent::Issues { revision: rev, report: Arc::new(early), done: 0, total: total_layers });
-        Some((plate_report, contour_issues))
-    };
-    makepad_fab_toolpath::par::set_settling(rev);
-    let merged_from: Vec<(u64, u64, Pt)> = slots.iter().zip(&settings_of).map(|(s, &settings)| (s.key, settings, s.off)).collect();
-    let names: Vec<String> = placed.parts.iter().map(|p| p.name.clone()).collect();
-    let paths = || {
-        // Merged from the same plans, the toolpaths print with this revision's job: a filament
-        // moved to a nozzle like its own changes only what the writer makes of them.
-        let reuse = shared.caches.lock().unwrap().toolpaths.as_ref().filter(|(k, _)| *k == merged_from).map(|(_, t)| t.clone());
-        let plate_paths = match reuse {
-            Some(t) => t,
-            None => {
-                let plans = plans.iter().zip(&slots).map(|(p, s)| (p.clone().expect("every part planned"), s.off)).collect();
-                let paths = Arc::new(PlatePaths { plans, names: names.clone(), merged: Default::default() });
-                shared.caches.lock().unwrap().toolpaths = Some((merged_from.clone(), paths.clone()));
-                paths
-            }
-        };
-        let job = job.clone();
-        let toolpaths = plate_paths.read();
-        if stale() {
+            self.send_cut(i, slot.key, cut.clone(), Vec::new(), self.work.traces[i].is_some());
+            done.push(cut);
+        }
+        let cuts = done;
+        if self.stale() {
             return None;
         }
-        // Held before they are sent: whoever sees them whole can have them estimated at once.
-        drop(shared.sent_toolpaths.replace(Arc::new(Some(SentPaths { revision: rev, toolpaths: plate_paths.clone(), job: job.clone(), key: input.key(), setup: input.setup.clone(), merged_from: merged_from.clone() }))));
-        sink(LiveEvent::Toolpaths { revision: rev, parts: placement.clone(), age: snap.touched.elapsed().as_secs_f64(), toolpaths: plate_paths });
-        // Then what each part's supports tell, which neither the toolpaths nor the G-code read:
-        // the report of trees planned ahead of it is measured from now on in the background,
-        // beside the G-code. The settled slice does not wait for it; the sliced checks, which
-        // Print waits for, end only once it is in ([`told_issues`]).
-        let untold: Vec<Arc<ObjectPlan>> = plans.iter().flatten().filter(|plan| plan.skeleton.told().is_none()).cloned().collect();
-        if !untold.is_empty() {
-            in_background(shared, snap, move |stale, _| {
-                for plan in &untold {
-                    if plan.skeleton.tell(par::Ctl { cancel: Some(stale), ..Default::default() }).is_err() {
-                        return;
+        let placement: Vec<(u64, Pt)> = slots.iter().map(|s| (s.key, s.off)).collect();
+        sink(LiveEvent::Contours { revision: rev, parts: placement.clone(), objects: input.plate.parts.iter().map(|p| p.object.clone()).collect(), age: snap.touched.elapsed().as_secs_f64() });
+        if snap.moving && snap.settle.is_none() {
+            return None;
+        }
+        Some((cuts, placement))
+    }
+
+    fn finish_supports(&mut self, cuts: &[Arc<CutLayers>]) -> bool {
+        let RunRevision { shared, snap, input, .. } = self.revision;
+        let rev = snap.revision;
+        let sink = &shared.sink;
+        let RunPlate { part_work, placed, filaments, meter, job, .. } = &self.plate;
+        let (settings, model) = (self.plate.settings, self.plate.model);
+        let dirty = &self.dirty;
+        let owners = &self.owners;
+        let settings_of = &self.settings_of;
+        let heights = &self.heights;
+        let layer_count = &self.layer_count;
+        let part_params = &self.part_params;
+        let slots = &self.slots.parts;
+        // Every dirty part's model layers are in. Supports run in the background
+        // order, then the assembled plans merge at their placements.
+        meter.stage(1, &[]);
+        let planning: Vec<usize> = (0..slots.len()).filter(|&i| owners[i] == i && dirty[i]).collect();
+        for (i, slot) in slots.iter().enumerate() {
+            if self.stale() { return false; }
+            if owners[i] != i {
+                self.work.plans[i] = self.work.plans[owners[i]].clone();
+            } else if dirty[i] {
+                let params = &part_params[i];
+                let by_z = cuts[i].iter().map(|(z, h, r)| (makepad_fab_toolpath::cut_z(params, *z, *h).to_bits(), r.regions.clone())).collect();
+                let outlines = cuts[i].iter().map(|l| l.2.regions.to_vec()).collect();
+                let o = self.precut(i, slot.sliced.field.is_some(), by_z);
+                if let Err(e) = check_inputs(job, std::slice::from_ref(&o)) { self.fail(e); return false; }
+                // The planner tells where it is within its share of this part's supports; their
+                // records and the finished plan take the rest.
+                let units = self.support_units(i);
+                meter.part(&placed.parts[i].name, (planning.iter().position(|&j| j == i).map_or(0, |k| k as u32 + 1), planning.len() as u32));
+                let phase = |what: &str, step: Option<(u32, u32)>, f: f64| meter.phase(units, what, step, f * SUPPORT_PLAN_SHARE);
+                // The part's settings but for the trees the user deleted on it. When the sink shows this
+                // content's supports planned under them, only the deleted trees changed: it keeps
+                // showing those supports, less the trees just deleted, until the plan replaces them,
+                // and nothing grows in the view meanwhile. When it shows them growing under them, they
+                // grow on from what it shows, less the trees just deleted.
+                let print = &placed.parts[i].print;
+                let base = part_settings(settings, &print.iter().filter(|(k, _)| k != DROPPED_TIPS).cloned().collect::<Vec<_>>(), no_trees_key(&placed.parts[i]));
+                let dropped = print.iter().find(|(k, _)| k == DROPPED_TIPS).map(|(_, v)| makepad_fab_toolpath::dropped_in(v)).unwrap_or_default();
+                let (shown, grew) = {
+                    let mut c = shared.caches.lock().unwrap();
+                    let sent = std::mem::replace(&mut c.sent_supports[i], u64::MAX);
+                    // A plan shown less some trees: that plan, and its layers sent so.
+                    let (whole, before) = match (sent, c.pruned.get_mut(i).and_then(Option::take)) {
+                        (PRUNED, Some(p)) => p,
+                        (sent, _) => (sent, Vec::new()),
+                    };
+                    let trees = (c.sent_plan[i] == slot.key).then(|| cached(&c.trees, (slot.key, whole))).flatten().filter(|t| t.1 == base);
+                    ((sent, trees.and_then(|t| cached(&c.plans, (slot.key, whole)).map(|plan| (whole, plan, t.0, before)))), c.grown.get_mut(i).and_then(Option::take))
+                };
+                // What the sink shows growing goes on when it is this content's under these settings
+                // and the sink has its trees; else it is let go of, the caches' lock released.
+                let grew = grew.filter(|g| shown.0 == GROWING && g.0 == slot.key && g.1 == base && g.2.lock().unwrap().trees.is_some()).map(|g| g.2);
+                let (quiet, carried) = (shown.1.is_some(), grew.is_some());
+                // What the planner makes shows as it grows, in the live view only.
+                let growing = Growing { shared, part: i, key: slot.key, filament: filaments[i], heights: &heights[i], job: job, state: grew.unwrap_or_default(), flushing: AtomicBool::new(false), trees: Mutex::new(None) };
+                if !quiet {
+                    let mut c = shared.caches.lock().unwrap();
+                    if carried {
+                        c.sent_supports[i] = GROWING;
+                    }
+                    if c.grown.len() <= i { c.grown.resize_with(i + 1, || None); }
+                    c.grown[i] = Some((slot.key, base, growing.state.clone()));
+                }
+                let grown = |e: Emit| {
+                    if let Emit::Tree { layer, grown, frame, .. } = e {
+                        if !self.stale() && (!quiet || matches!(grown, makepad_fab_toolpath::tree::Grown::Trees { .. })) {
+                            growing.tell(layer, grown, frame);
+                        }
+                    }
+                };
+                let ctl = par::Ctl { cancel: Some(&|| self.stale()), phase: Some(&phase), emit: Some(&grown), ..Default::default() };
+                match shown {
+                    (_, Some((whole, plan, trees, before))) => {
+                        let (layers, now) = pruned(&plan, &trees, &dropped, job, &before);
+                        {
+                            let mut c = shared.caches.lock().unwrap();
+                            c.sent_supports[i] = PRUNED;
+                            if c.pruned.len() <= i { c.pruned.resize_with(i + 1, || None); }
+                            c.pruned[i] = Some((whole, now));
+                        }
+                        if !layers.is_empty() {
+                            sink(LiveEvent::PartSupports { part: i, key: slot.key, layers, done: false });
+                        }
+                    }
+                    _ if carried => growing.delete(&dropped),
+                    // The sink shows this content with other supports (another plan's, or one's as
+                    // it grew under others): it drops them, and their trees.
+                    (sent, None) if sent != u64::MAX => {
+                        sink(LiveEvent::PartSupports { part: i, key: slot.key, layers: Vec::new(), done: false });
+                        sink(LiveEvent::PartTrees { part: i, key: slot.key, trees: Arc::new([]) });
+                    }
+                    _ => {}
+                }
+                let Ok(outline) = makepad_fab_toolpath::plan_outline(ctl, &o, job, &heights[i], outlines) else { return false };
+                let mut kept = shared.caches.lock().unwrap().trees_kept.get_mut(i).map(std::mem::take).unwrap_or_default();
+                // A tree's report (what its rules check and hold measure tell) follows the toolpaths.
+                let planned = makepad_fab_toolpath::plan_support_paths(ctl, i, &o, job, &outline, &heights[i], &mut kept);
+                *part_work[i].trees.lock().unwrap() += kept.take_work();
+                // What the trees kept goes back for the next plan: a plan cut short keeps what it took
+                // and what it made.
+                if planned.is_err() || growing.trees.lock().unwrap().as_ref().is_some_and(|t| !t.is_empty()) {
+                    if let Some(k) = shared.caches.lock().unwrap().trees_kept.get_mut(i) {
+                        *k = kept;
                     }
                 }
-            });
-        }
-        // Level 3, on request: the exact G-code, on the tools that print.
-        let result = snap.settle.map(|_| {
-            meter.stage(2, &[]);
-            let bound = bind(&toolpaths, job.filaments(), |kept| kept_job(shared, input.key(), code.part, &input.setup, kept))?;
-            let (tp, job, setup, tools) = match bound {
-                Some(b) => (b.toolpaths, b.job, b.setup, b.tools),
-                None => (toolpaths.clone(), job.clone(), setup.clone(), (0..job.filaments()).collect()),
-            };
-            let boxes: Vec<_> = tp.objects.iter().map(|o| (o.min, o.max)).collect();
-            finish((*job).clone(), tp.clone(), &names, &boxes, &|f: f32, _: &str| meter.fraction((f as f64 - 0.55) / 0.45), &stale).map(|r| (r, tp, setup, tools))
-        });
-        Some((toolpaths, job, result))
-    };
-    let (checked, made) = (Mutex::new(None), Mutex::new(None));
-    makepad_fab_toolpath::par::map(2, |i| if i == 0 { *made.lock().unwrap() = paths() } else { *checked.lock().unwrap() = checks() });
-    let (Some((plate_report, contour_issues)), Some((toolpaths, job, result))) = (checked.into_inner().unwrap(), made.into_inner().unwrap()) else { return };
-    if stale() {
-        return;
-    }
-    // The sliced checks find islands without material below themselves.
-    let contour_issues: Vec<_> = contour_issues.iter().filter(|i| i.kind != "mid_air").cloned().collect();
-    // What the supports leave out, as each part's plan says ([`told_issues`]). A glued group
-    // stands as one: its lowest part tells whether it floats.
-    let mut stands = (0..n).collect::<Vec<usize>>();
-    for g in &glued {
-        let floor = |j: usize| placed.parts[j].known_floor().unwrap_or_else(|| placed.parts[j].bounds().min[2]);
-        stands[g[0]] = g.iter().copied().min_by(|&a, &b| floor(a).total_cmp(&floor(b)).then(a.cmp(&b))).unwrap_or(g[0]);
-    }
-    let reports: Vec<PartReport> = plans.iter().zip(&slots).enumerate().filter_map(|(i, (plan, slot))| Some(PartReport {
-        plan: plan.clone()?,
-        part: i,
-        stands: stands[i],
-        heights: heights[i].clone(),
-        lowest: cuts[i].iter().position(|(_, _, c)| !c.regions.is_empty()),
-        at: [slot.off.x_mm(), slot.off.y_mm()],
-    })).collect();
-    // Told now where every part's report is in; else after the settled slice, before the sliced
-    // checks, which only `reports` left here wait for.
-    let (contour_issues, reports) = if reports.iter().all(|r| r.plan.skeleton.told().is_some()) {
-        let Some(issues) = told_issues(&input.machine, &placed, &materials, &reports, contour_issues, cancel) else { return };
-        (issues, Vec::new())
-    } else {
-        (contour_issues, reports)
-    };
-    // Where each part keeps its trees out, as its plan says: the sliced checks tell none of the
-    // overhang over it as uncovered.
-    let kept: Vec<Option<fab_printability::KeptOut>> = plans.iter().zip(&slots).enumerate().map(|(i, (plan, slot))| {
-        let shape = plan.as_ref()?.skeleton.shape();
-        (!shape.keep_out.iter().all(Vec::is_empty)).then(|| fab_printability::KeptOut { regions: shape.keep_out.clone(), zs: heights[i].iter().map(|h| h.0).collect(), offset: slot.off })
-    }).collect();
-    // Each part's content with the input's own settings (the checks read each record's
-    // nozzle), made by this code (the checks read its supports too): what its sliced checks are
-    // kept under.
-    let check_keys: Vec<u64> = slots.iter().map(|s| {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for x in [s.key, input.settings_id] { h = (h ^ x).wrapping_mul(0x100_0000_01b3); }
-        with_code(with_code(with_code(h, code.part), code.supports), code.output)
-    }).collect();
-    let memo = shared.slice_memo.clone();
-    if let (Some(tag), Some(result)) = (snap.settle, result) {
-        // The settled slice goes out as soon as the G-code is made (the printer-safety check runs
-        // on it in the app); the sliced printability report streams after as `Issues`, with
-        // what the supports tell where it was not in yet, and Print waits for it whole.
-        let mut early = (*plate_report).clone();
-        early.issues.extend(contour_issues.iter().cloned());
-        early.sort();
-        let checking = (!reports.is_empty()).then(|| early.clone());
-        // A slice on fewer tools than the input's is checked on them: its records name them.
-        let mut printed = None;
-        let result = result.map(|(mut r, tp, setup, tools)| {
-            if tools.len() < job.filaments() {
-                printed = Some((tp, Materials::from_job(&r.job), tools.clone()));
+                let Ok(supports) = planned else { return false };
+                if self.stale() { return false; }
+                let mut next = layer_count[i];
+                let count = supports.additions.len();
+                // A separate layer's index comes next after the last, in order; their records side by side.
+                let indices: Vec<Option<usize>> = supports.additions.iter().map(|(index, ..)| (params.raft_layers == 0 || *index != usize::MAX).then(|| {
+                    if *index == usize::MAX {
+                        next += 1;
+                        next - 1
+                    } else {
+                        *index
+                    }
+                })).collect();
+                let finished = std::sync::atomic::AtomicUsize::new(0);
+                let records = par::try_map(ctl, count, |k| {
+                    let (_, z, _, layer) = &supports.additions[k];
+                    let made = indices[k].map(|index| (index as u32, LivePaths::of(index, *z, layer, job)));
+                    let done = finished.fetch_add(1, Ordering::Relaxed) + 1;
+                    meter.phase(units, "finishing", Some((done as u32, count as u32)), SUPPORT_PLAN_SHARE + (1.0 - SUPPORT_PLAN_SHARE) * done as f64 / count as f64);
+                    made
+                });
+                let Ok(records) = records else { return false };
+                let mut support_layers: Vec<(u32, LivePaths)> = records.into_iter().flatten().collect();
+                // The part's layers stay for a later revision that plans only its supports again
+                // (other support settings on the same slice).
+                let held = std::mem::take(&mut self.assembled[i]);
+                let layers = held.iter().flat_map(|r| r.iter().map(|l| l.clone().expect("every model layer planned"))).collect();
+                let plan = Arc::new(makepad_fab_toolpath::finish_plan(&o, job, &heights[i], &outline, layers, supports));
+                if params.raft_layers > 0 {
+                    for (z, _, layer) in &plan.layers {
+                        if self.stale() { return false; }
+                        if layer.support_only {
+                            support_layers.push((next as u32, LivePaths::of(next, *z, layer, job)));
+                            next += 1;
+                        }
+                    }
+                }
+                if self.stale() { return false; }
+                if layer_count[i] == 0 {
+                    sink(LiveEvent::PartRegions { part: i, key: slot.key, regions: 1, total: 0 });
+                }
+                sink(LiveEvent::PartSupports { part: i, key: slot.key, layers: support_layers, done: true });
+                // The trees went to the sink as the planner placed them; a plan that placed none says so.
+                let told = growing.trees.lock().unwrap().take();
+                if told.is_none() {
+                    sink(LiveEvent::PartTrees { part: i, key: slot.key, trees: Arc::new([]) });
+                }
+                let trees: Arc<[TreeShape]> = told.unwrap_or_else(|| Arc::new([]));
+                shared.planned.fetch_add(1, Ordering::Relaxed);
+                meter.part_done(units);
+                let sent = if self.stale() { u64::MAX } else { slot.key };
+                // A stale revision's sink may show these or its growing ones: the next plan drops them.
+                let supports = if self.stale() { GROWING } else { settings_of[i] };
+                let paint = input.plate.parts[i].paint.clone().filter(|_| slot.src.paint_at().is_some());
+                // What the plan replaces is let go of with the caches let go.
+                let (all, replaced) = {
+                    let mut c = shared.caches.lock().unwrap();
+                    c.plans.push(((slot.key, settings_of[i]), plan.clone()));
+                    c.trees.push(((slot.key, settings_of[i]), (trees, base)));
+                    c.sent_plan[i] = sent;
+                    c.sent_supports[i] = supports;
+                    let grown = c.grown.get_mut(i).and_then(Option::take);
+                    if c.partial_plans.len() <= i { c.partial_plans.resize_with(i + 1, || None); }
+                    let partial = c.partial_plans[i].replace((slot.key, model, held));
+                    if c.slot_paints.len() <= i {
+                        c.slot_paints.resize(i + 1, None);
+                    }
+                    let paint = std::mem::replace(&mut c.slot_paints[i], paint);
+                    (c.plans.clone(), (grown, partial, paint))
+                };
+                let (keep, bytes) = kept_of(&all, &self.assembled.keys, &self.before, &self.kept_settings, |plan, seen| plan.weigh(seen));
+                let gone = {
+                    let mut c = shared.caches.lock().unwrap();
+                    let gone = let_go_of(&mut c.plans, &all, &keep, "plans", bytes);
+                    (gone, follow_plans(&mut c, &shared.estimates))
+                };
+                drop((all, replaced, gone));
+                self.work.plans[i] = Some(plan);
             }
-            // The writer's per-line times: the settled slice is kept until its package is made.
-            r.timeline.line_end = Vec::new();
-            let sliced = slots.iter().map(|s| s.sliced.clone()).collect();
-            let transformed = snap.xf.iter().any(|x| x.is_some());
-            let layers = { let _t = makepad_fab_toolpath::prof::scope(makepad_fab_toolpath::prof::Stage::LayerTimeline); makepad_fab_toolpath::par::plate_span("layer timeline", || makepad_fab_gcode::layers::LayerTimeline::from_timeline(&mut r.timeline, shared.last_layers.lock().unwrap().as_ref())) };
-            *shared.last_layers.lock().unwrap() = Some(layers.clone());
-            let nonplanar = slots.iter().enumerate().filter_map(|(i, s)| s.np.clone().map(|p| (i, p, [s.off.x_mm(), s.off.y_mm()]))).collect();
-            Arc::new(Settled { gcode: crate::gcode_text::GcodeText::new(r.gcode), timeline: r.timeline, layers, stats: r.stats, report: early, setup, tools, transformed, sliced, nonplanar, job: r.job, objects: r.objects, layer_filaments: r.layer_filaments })
-        });
+            // Only cached plans need replaying; this revision's layers were sent once.
+            if !dirty[i] { send_plan_if_new(shared, rev, i, slot.key, settings_of[i], job); }
+        }
+        !self.stale()
+    }
+
+    fn settle(self, cuts: Vec<Arc<CutLayers>>, placement: Vec<(u64, Pt)>) {
+        let plans = self.work.plans;
+        let RunRevision { shared, snap, input, started: t0, .. } = self.revision;
+        let rev = snap.revision;
+        let sink = &shared.sink;
+        let stale = || self.revision.stale();
+        let cancel = &stale as &(dyn Fn() -> bool + Sync);
+        let RunPlate { placed, materials, code, job, setup, meter, model, .. } = self.plate;
+        let RunSlots { parts: ref slots, piece_stacks, groups: crate::glue::Gluing { glued, apart } } = self.slots;
+        let n = slots.len();
+        let settings_of = &self.settings_of;
+        let heights = &self.heights;
+        // The mesh checks of the plate as placed, and each part's contour checks, run beside the
+        // merged plate and its G-code, which never read them: the toolpaths go out without waiting
+        // for them, and only the settled result (what export and print take) waits for their verdict.
+        let total_layers: u32 = cuts.iter().map(|c| c.len() as u32).max().unwrap_or(0);
+        let checks = || {
+            // A part above its object's rest has its floor proven here, for its gap (the evaluate
+            // leaves it pending): beside the toolpaths, before the checks that tell it.
+            for p in &placed.parts {
+                p.prove_floor();
+            }
+            let checked = shared.caches.lock().unwrap().plate_checks.as_ref()
+                .filter(|(key, at, _, _)| *key == input.key() && *at == placement)
+                .map(|(_, _, report, contours)| (report.clone(), contours.clone()));
+            let (plate_report, contour_issues) = match checked {
+                Some(hit) => hit,
+                None => {
+                    // The SDF parts' fields in plate coordinates: printability judges their
+                    // slopes by the field's gradient, not the display mesh's facets.
+                    type PlateField = Arc<dyn Fn(f64, f64, f64) -> f64 + Send + Sync>;
+                    let plate_fields: Vec<Option<PlateField>> = slots.iter().enumerate().map(|(i, s)| {
+                        let pf = s.sliced.field.as_ref()?;
+                        let g = pf.field().ok()?;
+                        let (ox, oy, lift) = (s.off.x_mm(), s.off.y_mm(), s.sliced.offset[2]);
+                        let field = move |x: f64, y: f64, z: f64| g(x - ox, y - oy, z - lift);
+                        Some(match (input.pieces.as_ref().and_then(|p| p.parts.get(i)), &piece_stacks[i]) {
+                            // a piece is that solid inside its cube, where it prints
+                            (Some(piece), Some(stack)) => {
+                                let inside = piece.solid(stack);
+                                Arc::new(move |x: f64, y: f64, z: f64| field(x, y, z).max(inside([x, y, z]))) as PlateField
+                            }
+                            _ => Arc::new(field) as PlateField,
+                        })
+                    }).collect();
+                    let field_of = |i: usize| -> Option<fab_printability::PartField<'_>> { plate_fields.get(i)?.as_deref().map(|f| f as fab_printability::PartField<'_>) };
+                    let mut contour_issues = Vec::new();
+                    for (i, Slot { key: mkey, off: d, .. }) in slots.iter().enumerate() {
+                        if stale() { return None; }
+                        let ck = (*mkey, model);
+                        let hit = cached(&shared.caches.lock().unwrap().checks, ck);
+                        let found = match hit {
+                            Some(h) => h,
+                            None => {
+                                let mut v = fab_printability::contour_checks(&placed.parts[i].object, &cuts[i], &stale)?;
+                                // A part in spiral-vase mode (its own setting or the plate's): one outline per layer.
+                                let pj = if placed.parts[i].print.is_empty() { None } else { Some(job.with_overrides(&placed.parts[i].print)) };
+                                let pj = pj.as_ref().unwrap_or(&job);
+                                if pj.b("spiral_mode") {
+                                    let bottom = pj.cfg.i64_at("bottom_shell_layers", 0).max(1) as usize;
+                                    v.extend(fab_printability::vase_checks(&placed.parts[i].object, &cuts[i], bottom));
+                                }
+                                let v = Arc::new(v);
+                                let mut c = shared.caches.lock().unwrap();
+                                c.checks.push((ck, v.clone()));
+                                bound(&mut c.checks, 4 * n.max(1));
+                                v
+                            }
+                        };
+                        for it in found.iter() {
+                            let mut it = it.clone();
+                            // A test print's piece has a brim of its own to give it.
+                            if input.pieces.is_some() && it.kind == "plate_contact" {
+                                it.hint = "Give the test print a brim of its own (Brim in its fields; fab.test_print set brim: true), or lay it on a larger face.".into();
+                            }
+                            it.at_mm[0] += d.x_mm();
+                            it.at_mm[1] += d.y_mm();
+                            it.footprint = it.footprint.translated([d.x_mm(), d.y_mm()]);
+                            contour_issues.push(it);
+                        }
+                    }
+                    // an object that prints its bodies apart, though it prints them as one, says so
+                    contour_issues.extend(apart.iter().map(|(g, why)| fab_printability::bodies_apart(&placed, g, why)));
+                    if stale() { return None; }
+                    let known = input.known_overlaps().filter(|_| snap.xf.iter().all(Option::is_none));
+                    let (plate_report, _) = fab_printability::analyse_plate_known(&input.machine, &placed, &materials, &field_of, known, &stale)?;
+                    if stale() { return None; }
+                    let (report, contours) = (Arc::new(plate_report), Arc::new(contour_issues));
+                    shared.caches.lock().unwrap().plate_checks = Some((input.key(), placement.clone(), report.clone(), contours.clone()));
+                    (report, contours)
+                }
+            };
+            // A part's supports do not exist yet: whether one reaches its mid-air islands is the
+            // sliced checks' to say.
+            let awaits_supports = |i: &fab_printability::Issue| i.kind == "mid_air" && placed.parts.iter().any(|p| i.object.as_deref() == Some(p.object.as_str()) && materials.of_part(p).supports);
+            let mut early = (*plate_report).clone();
+            early.issues.extend(contour_issues.iter().filter(|i| !awaits_supports(i)).cloned());
+            early.sort();
+            sink(LiveEvent::Issues { revision: rev, report: Arc::new(early), done: 0, total: total_layers });
+            Some((plate_report, contour_issues))
+        };
+        makepad_fab_toolpath::par::set_settling(rev);
+        let merged_from: Vec<(u64, u64, Pt)> = slots.iter().zip(settings_of).map(|(s, &settings)| (s.key, settings, s.off)).collect();
+        let names: Vec<String> = placed.parts.iter().map(|p| p.name.clone()).collect();
+        let paths = || {
+            // Merged from the same plans, the toolpaths print with this revision's job: a filament
+            // moved to a nozzle like its own changes only what the writer makes of them.
+            let reuse = shared.caches.lock().unwrap().toolpaths.as_ref().filter(|(k, _)| *k == merged_from).map(|(_, t)| t.clone());
+            let plate_paths = match reuse {
+                Some(t) => t,
+                None => {
+                    let plans = plans.iter().zip(slots).map(|(p, s)| (p.clone().expect("every part planned"), s.off)).collect();
+                    let paths = Arc::new(PlatePaths { plans, names: names.clone(), merged: Default::default() });
+                    shared.caches.lock().unwrap().toolpaths = Some((merged_from.clone(), paths.clone()));
+                    paths
+                }
+            };
+            let job = job.clone();
+            let toolpaths = plate_paths.read();
+            if stale() {
+                return None;
+            }
+            // Held before they are sent: whoever sees them whole can have them estimated at once.
+            drop(shared.sent_toolpaths.replace(Arc::new(Some(SentPaths { revision: rev, toolpaths: plate_paths.clone(), job: job.clone(), key: input.key(), setup: input.setup.clone(), merged_from: merged_from.clone() }))));
+            sink(LiveEvent::Toolpaths { revision: rev, parts: placement.clone(), age: snap.touched.elapsed().as_secs_f64(), toolpaths: plate_paths });
+            // Then what each part's supports tell, which neither the toolpaths nor the G-code read:
+            // the report of trees planned ahead of it is measured from now on in the background,
+            // beside the G-code. The settled slice does not wait for it; the sliced checks, which
+            // Print waits for, end only once it is in ([`told_issues`]).
+            let untold: Vec<Arc<ObjectPlan>> = plans.iter().flatten().filter(|plan| plan.skeleton.told().is_none()).cloned().collect();
+            if !untold.is_empty() {
+                in_background(shared, snap, move |stale, _| {
+                    for plan in &untold {
+                        if plan.skeleton.tell(par::Ctl { cancel: Some(stale), ..Default::default() }).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            // Level 3, on request: the exact G-code, on the tools that print.
+            let result = snap.settle.map(|_| {
+                meter.stage(2, &[]);
+                let bound = bind(&toolpaths, job.filaments(), |kept| kept_job(shared, input.key(), code.part, &input.setup, kept))?;
+                let (tp, job, setup, tools) = match bound {
+                    Some(b) => (b.toolpaths, b.job, b.setup, b.tools),
+                    None => (toolpaths.clone(), job.clone(), setup.clone(), (0..job.filaments()).collect()),
+                };
+                let boxes: Vec<_> = tp.objects.iter().map(|o| (o.min, o.max)).collect();
+                finish((*job).clone(), tp.clone(), &names, &boxes, &|f: f32, _: &str| meter.fraction((f as f64 - 0.55) / 0.45), &stale).map(|r| (r, tp, setup, tools))
+            });
+            Some((toolpaths, job, result))
+        };
+        let (checked, made) = (Mutex::new(None), Mutex::new(None));
+        makepad_fab_toolpath::par::map(2, |i| if i == 0 { *made.lock().unwrap() = paths() } else { *checked.lock().unwrap() = checks() });
+        let (Some((plate_report, contour_issues)), Some((toolpaths, job, result))) = (checked.into_inner().unwrap(), made.into_inner().unwrap()) else { return };
         if stale() {
             return;
         }
-        // The app holds the settled slice: the issues read its timeline, no copy.
-        let settled = result.as_ref().ok().cloned();
-        meter.finish();
-        sink(LiveEvent::Settled { tag, revision: rev, result, seconds: t0.elapsed().as_secs_f64() });
-        if let Some(settled) = settled {
-            let (input, report) = (input.clone(), (*plate_report).clone());
-            // What the supports tell is read with the plate's materials; the sliced checks with
-            // those of the tools that print.
-            let told_with = materials.clone();
-            let (toolpaths, materials, check_keys) = match printed {
-                Some((tp, materials, tools)) => {
-                    // Its findings name its own tools: kept apart from the input's.
-                    let t = tools.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
-                    (tp, materials, check_keys.iter().map(|&k| (k ^ t).wrapping_mul(0x100_0000_01b3)).collect())
-                }
-                None => (toolpaths, materials, check_keys),
-            };
-            // A report still to come: the sliced checks are under way from the settled slice on,
-            // so Print waits for them, and they for it.
-            if let Some(checking) = checking {
-                sink(LiveEvent::Issues { revision: rev, report: Arc::new(checking), done: 0, total: toolpaths.layers.len() as u32 });
-            }
-            in_background(shared, snap, move |stale, sink| {
-                let Some(contour_issues) = told_issues(&input.machine, &placed, &told_with, &reports, contour_issues, stale) else { return };
-                stream_issues(&input.machine, &placed, &materials, report, &toolpaths.layers, &settled.timeline,
-                    &mut settled.layers.records(), &contour_issues, (&check_keys, &memo, &kept), rev, stale, sink);
-            });
+        // The sliced checks find islands without material below themselves.
+        let contour_issues: Vec<_> = contour_issues.iter().filter(|i| i.kind != "mid_air").cloned().collect();
+        // What the supports leave out, as each part's plan says ([`told_issues`]). A glued group
+        // stands as one: its lowest part tells whether it floats.
+        let mut stands = (0..n).collect::<Vec<usize>>();
+        for g in &glued {
+            let floor = |j: usize| placed.parts[j].known_floor().unwrap_or_else(|| placed.parts[j].bounds().min[2]);
+            stands[g[0]] = g.iter().copied().min_by(|&a, &b| floor(a).total_cmp(&floor(b)).then(a.cmp(&b))).unwrap_or(g[0]);
         }
-        return;
+        let reports: Vec<PartReport> = plans.iter().zip(slots).enumerate().filter_map(|(i, (plan, slot))| Some(PartReport {
+            plan: plan.clone()?,
+            part: i,
+            stands: stands[i],
+            heights: heights[i].clone(),
+            lowest: cuts[i].iter().position(|(_, _, c)| !c.regions.is_empty()),
+            at: [slot.off.x_mm(), slot.off.y_mm()],
+        })).collect();
+        // Told now where every part's report is in; else after the settled slice, before the sliced
+        // checks, which only `reports` left here wait for.
+        let (contour_issues, reports) = if reports.iter().all(|r| r.plan.skeleton.told().is_some()) {
+            let Some(issues) = told_issues(&input.machine, &placed, &materials, &reports, contour_issues, cancel) else { return };
+            (issues, Vec::new())
+        } else {
+            (contour_issues, reports)
+        };
+        // Where each part keeps its trees out, as its plan says: the sliced checks tell none of the
+        // overhang over it as uncovered.
+        let kept: Vec<Option<fab_printability::KeptOut>> = plans.iter().zip(slots).enumerate().map(|(i, (plan, slot))| {
+            let shape = plan.as_ref()?.skeleton.shape();
+            (!shape.keep_out.iter().all(Vec::is_empty)).then(|| fab_printability::KeptOut { regions: shape.keep_out.clone(), zs: heights[i].iter().map(|h| h.0).collect(), offset: slot.off })
+        }).collect();
+        // Each part's content with the input's own settings (the checks read each record's
+        // nozzle), made by this code (the checks read its supports too): what its sliced checks are
+        // kept under.
+        let check_keys: Vec<u64> = slots.iter().map(|s| {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for x in [s.key, input.settings_id] { h = (h ^ x).wrapping_mul(0x100_0000_01b3); }
+            with_code(with_code(with_code(h, code.part), code.supports), code.output)
+        }).collect();
+        let memo = shared.slice_memo.clone();
+        if let (Some(tag), Some(result)) = (snap.settle, result) {
+            // The settled slice goes out as soon as the G-code is made (the printer-safety check runs
+            // on it in the app); the sliced printability report streams after as `Issues`, with
+            // what the supports tell where it was not in yet, and Print waits for it whole.
+            let mut early = (*plate_report).clone();
+            early.issues.extend(contour_issues.iter().cloned());
+            early.sort();
+            let checking = (!reports.is_empty()).then(|| early.clone());
+            // A slice on fewer tools than the input's is checked on them: its records name them.
+            let mut printed = None;
+            let result = result.map(|(mut r, tp, setup, tools)| {
+                if tools.len() < job.filaments() {
+                    printed = Some((tp, Materials::from_job(&r.job), tools.clone()));
+                }
+                // The writer's per-line times: the settled slice is kept until its package is made.
+                r.timeline.line_end = Vec::new();
+                let sliced = slots.iter().map(|s| s.sliced.clone()).collect();
+                let transformed = snap.xf.iter().any(|x| x.is_some());
+                let layers = { let _t = makepad_fab_toolpath::prof::scope(makepad_fab_toolpath::prof::Stage::LayerTimeline); makepad_fab_toolpath::par::plate_span("layer timeline", || makepad_fab_gcode::layers::LayerTimeline::from_timeline(&mut r.timeline, shared.last_layers.lock().unwrap().as_ref())) };
+                *shared.last_layers.lock().unwrap() = Some(layers.clone());
+                let nonplanar = slots.iter().enumerate().filter_map(|(i, s)| s.np.clone().map(|p| (i, p, [s.off.x_mm(), s.off.y_mm()]))).collect();
+                Arc::new(Settled { gcode: crate::gcode_text::GcodeText::new(r.gcode), timeline: r.timeline, layers, stats: r.stats, report: early, setup, tools, transformed, sliced, nonplanar, job: r.job, objects: r.objects, layer_filaments: r.layer_filaments })
+            });
+            if stale() {
+                return;
+            }
+            // The app holds the settled slice: the issues read its timeline, no copy.
+            let settled = result.as_ref().ok().cloned();
+            meter.finish();
+            sink(LiveEvent::Settled { tag, revision: rev, result, seconds: t0.elapsed().as_secs_f64() });
+            if let Some(settled) = settled {
+                let (input, report) = (input.clone(), (*plate_report).clone());
+                // What the supports tell is read with the plate's materials; the sliced checks with
+                // those of the tools that print.
+                let told_with = materials.clone();
+                let (toolpaths, materials, check_keys) = match printed {
+                    Some((tp, materials, tools)) => {
+                        // Its findings name its own tools: kept apart from the input's.
+                        let t = tools.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+                        (tp, materials, check_keys.iter().map(|&k| (k ^ t).wrapping_mul(0x100_0000_01b3)).collect())
+                    }
+                    None => (toolpaths, materials, check_keys),
+                };
+                // A report still to come: the sliced checks are under way from the settled slice on,
+                // so Print waits for them, and they for it.
+                if let Some(checking) = checking {
+                    sink(LiveEvent::Issues { revision: rev, report: Arc::new(checking), done: 0, total: toolpaths.layers.len() as u32 });
+                }
+                in_background(shared, snap, move |stale, sink| {
+                    let Some(contour_issues) = told_issues(&input.machine, &placed, &told_with, &reports, contour_issues, stale) else { return };
+                    stream_issues(&input.machine, &placed, &materials, report, &toolpaths.layers, &settled.timeline,
+                        &mut settled.layers.records(), &contour_issues, (&check_keys, &memo, &kept), rev, stale, sink);
+                });
+            }
+            return;
+        }
+        // Level 4 (live, lowest): printability on the toolpaths, layer by layer.
+        let (input, report) = (input.clone(), (*plate_report).clone());
+        in_background(shared, snap, move |stale, sink| {
+            let Some(contour_issues) = told_issues(&input.machine, &placed, &materials, &reports, contour_issues, stale) else { return };
+            stream_issues(&input.machine, &placed, &materials, report, &toolpaths.layers, &Timeline::default(), &mut records_of(&toolpaths, &job, stale), &contour_issues, (&check_keys, &memo, &kept), rev, stale, sink);
+        });
     }
-    // Level 4 (live, lowest): printability on the toolpaths, layer by layer.
-    let (input, report) = (input.clone(), (*plate_report).clone());
-    in_background(shared, snap, move |stale, sink| {
-        let Some(contour_issues) = told_issues(&input.machine, &placed, &materials, &reports, contour_issues, stale) else { return };
-        stream_issues(&input.machine, &placed, &materials, report, &toolpaths.layers, &Timeline::default(), &mut records_of(&toolpaths, &job, stale), &contour_issues, (&check_keys, &memo, &kept), rev, stale, sink);
-    });
 }
+
+/// What a part's supports cost in meter units.
+fn support_work(p: &Params, layers: usize) -> f64 {
+    if p.support.is_some() || p.normal_support.is_some() { layers as f64 * SUPPORT_LAYER_UNITS } else { 0.0 }
+}
+
 
 /// A part's plan, and what the issues of its supports' report are read with ([`told_issues`]).
 struct PartReport {

@@ -110,7 +110,7 @@ makepad-compute-program-gpu = { path = "../../../../libs/compute_program_gpu", v
 makepad-app-registry = { path = "../../../../libs/app_registry" }
 makepad-csg-math = { path = "../../../../libs/csg/csg_math" }
 makepad-app-aichat = { path = "../../../aichat", default-features = false, features = ["engine"] }
-makepad-app-shell = { path = "../../libs/app_shell" }
+makepad-app-shell = { path = "../../libs/app_shell", default-features = false }
 makepad-desk-link = { path = "../../../../libs/desk_link" }
 makepad-xr-stream = { path = "../../../../libs/xr_stream" }
 makepad-xr-nav = { path = "../../../../libs/xr_nav" }

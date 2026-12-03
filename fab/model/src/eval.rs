@@ -1786,6 +1786,81 @@ struct Last {
     sides: HashMap<usize, Vec<Option<String>>>,
 }
 
+/// Instance-wide results kept through placement and partitioning.
+struct MeshBuild {
+    objects: Vec<ObjectInfo>,
+    built: Vec<Last>,
+    mechs: Vec<Mech>,
+    expects: Vec<crate::expect::Judged>,
+    pending_clay_tier3: Vec<crate::clay_regen::PendingTier3>,
+    warnings: Vec<String>,
+    colors: Vec<fab_plate::PrintColor>,
+}
+
+/// These arrays stay in placement order until the printed/excluded split.
+struct PlacementMeshes {
+    parts: Vec<Part>,
+    render: Vec<RenderMesh>,
+    handles: Vec<PartHandles>,
+    printed: Vec<bool>,
+    visible: Vec<bool>,
+    links: Vec<Option<String>>,
+    named: Vec<Option<(String, [[f64; 4]; 3])>>,
+    inserts: Vec<Option<fab_plate::Insert>>,
+    part_src: Vec<(usize, usize)>,
+    part_shapes: Vec<Option<ViewShape>>,
+    part_colors: Vec<String>,
+}
+
+struct InstanceMeshes {
+    meshes: PlacementMeshes,
+    placements: BTreeMap<String, Placement>,
+    part_group: Vec<String>,
+    attached: Vec<bool>,
+    part_fields: Vec<Option<(NodeId, Arc<makepad_csg_graph::SdfShape>, [u8; 32])>>,
+    part_volumes: Vec<Option<FieldVolume>>,
+    part_rests: Vec<Option<(Arc<makepad_csg_graph::SdfShape>, [u8; 32])>>,
+    part_solids: Vec<Option<Arc<makepad_csg_graph::SdfShape>>>,
+}
+
+struct LaidOutPlate {
+    meshes: PlacementMeshes,
+    model_to_plate: Vec<[[f64; 4]; 3]>,
+    frames: Vec<PartFrame>,
+    fields: Vec<Option<PartField>>,
+    paint: Vec<Option<Arc<PartPaint>>>,
+    gap: f64,
+    by_object: bool,
+}
+
+struct PartitionedPlate {
+    plate: Plate,
+    render: Vec<RenderMesh>,
+    handles: Vec<PartHandles>,
+    model_to_plate: Vec<[[f64; 4]; 3]>,
+    frames: Vec<PartFrame>,
+    fields: Vec<Option<PartField>>,
+    paint: Vec<Option<Arc<PartPaint>>>,
+    features: Vec<Arc<Vec<crate::paint::Feature>>>,
+    studies: Vec<Option<Arc<crate::study::Study>>>,
+    part_src: Vec<(usize, usize)>,
+    kept_shapes: Vec<Option<ViewShape>>,
+    excluded_fields: Vec<Option<PartField>>,
+    excluded_paint: Vec<Option<Arc<PartPaint>>>,
+    excluded_features: Vec<Arc<Vec<crate::paint::Feature>>>,
+    excluded_studies: Vec<Option<Arc<crate::study::Study>>>,
+    excluded_src: Vec<(usize, usize)>,
+    excluded_shapes: Vec<Option<ViewShape>>,
+    part_colors: Vec<String>,
+    hands: Vec<Vec<[f64; 3]>>,
+    weaves: Vec<crate::weave::WeavePart>,
+    changes: Vec<PartChange>,
+    last_parts: Vec<(String, PartFrame, Option<[u8; 32]>, u64)>,
+    reports: Vec<PartReport>,
+    gap: f64,
+    by_object: bool,
+}
+
 /// Qualify direct Path children with the identifier written in the builder's sketch field.
 fn written_sides(p: &Program) -> HashMap<usize, Vec<Option<String>>> {
     use makepad_model_script::lang::{edit, protos};
@@ -2866,6 +2941,20 @@ impl Evaluator {
 
     fn evaluate_meshes(&mut self, c: &Compiled, arrange_gap: Option<f64>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
         let started = std::time::Instant::now();
+        let mapped = self.mapped.clone();
+        // The build's steps on the job it works for ([`Steps`]); deep code (the B-rep kernel)
+        // reports inside the step it runs in.
+        let mut steps = Steps::new(c, self.gate.take(), cancelled);
+        let (mut build, instances) = self.mesh_instances(c, &mapped, &mut steps)?;
+        let meshed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let plate_step = steps.next("laying out the plate", 1)?;
+        let layout = self.plan_and_layout_plate(c, arrange_gap, instances, &mut build, &mapped, &steps, plate_step.as_ref())?;
+        let plate = self.partition_printed_and_excluded(c, layout, &mut build, &mapped);
+        self.hash_and_finish_evaluated(c, arrange_gap, build, plate, &steps, plate_step.as_ref(), started, meshed_ms)
+    }
+
+    fn mesh_instances(&mut self, c: &Compiled, mapped: &Mapped, steps: &mut Steps<'_>) -> Result<(MeshBuild, InstanceMeshes), Failure> {
+        let cancelled = steps.cancelled;
         let mut objects: Vec<ObjectInfo> = Vec::new();
         let mut parts: Vec<Part> = Vec::new();
         let mut printed = Vec::new();
@@ -2898,16 +2987,9 @@ impl Evaluator {
         // The print colours: the project's, and an implicit one for what names none.
         let mut colors = c.colors.clone();
         let mut part_colors: Vec<String> = Vec::new();
-        let mapped = self.mapped.clone();
         let inks = &mapped.inks;
         let empty = HashMap::new();
         let view_inks = if self.printer_linked { inks } else { &empty };
-        // The build's steps on the job it works for ([`Steps`]); deep code (the B-rep kernel)
-        // reports inside the step it runs in.
-        let mut steps = Steps::new(c, self.gate.take(), cancelled);
-        // A cancel ends the build at its next part or check: no step begins past it ([`Steps::next`])
-        // and none of them runs long past it.
-        let halt = || if cancelled.is_some_and(|stop| stop()) { Err(Failure::cancelled()) } else { Ok(()) };
         for (ii, inst) in c.instances.iter().enumerate() {
             let emitted: HashMap<&str, &crate::program::Emitted> = inst.script.objects.iter().map(|o| (o.name.as_str(), o)).collect();
             self.graph.draft = self.draft.as_ref().filter(|(i, _)| *i == inst.name).map_or(if self.picture { PICTURE_DRAFT } else { 1.0 }, |(_, f)| *f);
@@ -3048,7 +3130,7 @@ impl Evaluator {
                 _ => None,
             }).collect();
             for (k, (placed, (m, field))) in inst.placed.iter().zip(meshes).enumerate() {
-                halt()?;
+                steps.halt()?;
                 let _share = share(measuring.as_ref(), k, inst.placed.len() + 1, shown(&p.solids[placed.solid].id));
                 let id = part_id(&inst.name, &p.solids[placed.solid].id);
                 let emission = emitted[placed.object.as_str()];
@@ -3078,7 +3160,7 @@ impl Evaluator {
                     None => format!("{object_name} {}", p.solids[placed.solid].id),
                 };
                 let printer_box = field.as_ref().and_then(|(_, shape, key)| extent_of(shape, *key, &TO_PRINTER)).map(|e| Bounds { min: e.min, max: e.max });
-                halt()?;
+                steps.halt()?;
                 // A body filled whole (`m.fill(body, material)`) prints in that material all through,
                 // its first layer and its inside too, as its own colour.
                 let whole = inst.script.paint.get(&placed.solid).and_then(|op| op.whole()).map(|(w, _)| swatch_color(&placed.paint, &w, &mut colors));
@@ -3251,8 +3333,21 @@ impl Evaluator {
         if parts.is_empty() && c.instances.iter().any(|i| !i.script.program.solids.is_empty()) {
             warnings.push("nothing is on the plate: a script emits its objects with object(name)".into());
         }
-        let meshed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let plate_step = steps.next("laying out the plate", 1)?;
+        let build = MeshBuild { objects, built, mechs, expects, pending_clay_tier3, warnings, colors };
+        let meshes = PlacementMeshes { parts, render, handles, printed, visible, links, named, inserts, part_src, part_shapes, part_colors };
+        Ok((build, InstanceMeshes { meshes, placements, part_group, attached, part_fields, part_volumes, part_rests, part_solids }))
+    }
+
+    fn plan_and_layout_plate(
+        &self, c: &Compiled, arrange_gap: Option<f64>, instances: InstanceMeshes, build: &mut MeshBuild,
+        mapped: &Mapped, steps: &Steps<'_>, plate_step: Option<&makepad_jobs::JobReporter>,
+    ) -> Result<LaidOutPlate, Failure> {
+        let InstanceMeshes { mut meshes, placements, part_group, attached, part_fields, part_volumes, part_rests, part_solids } = instances;
+        let PlacementMeshes { parts, render, part_src, part_colors, printed, .. } = &mut meshes;
+        let MeshBuild { colors, warnings, built, .. } = build;
+        let inks = &mapped.inks;
+        let empty = HashMap::new();
+        let view_inks = if self.printer_linked { inks } else { &empty };
         let print_steps: Vec<Option<Vec<makepad_csg_graph::BrepStep>>> = part_src
             .iter()
             .zip(&part_fields)
@@ -3278,7 +3373,7 @@ impl Evaluator {
         // stands never changes the pattern.
         let pattern_meshes: Vec<Option<Arc<PartMesh>>> = parts
             .iter()
-            .zip(&part_src)
+            .zip(part_src.iter())
             .map(|(part, (ii, s))| {
                 let inst = &c.instances[*ii];
                 let op = inst.script.paint.get(&inst.placed_of(*s)?.solid)?;
@@ -3289,7 +3384,7 @@ impl Evaluator {
         let mut picture_errors = Vec::new();
         let mut plans: Vec<Option<PaintPlan>> = parts
             .iter()
-            .zip(&part_src)
+            .zip(part_src.iter())
             .map(|(part, (ii, s))| {
                 let inst = &c.instances[*ii];
                 let placed = inst.placed_of(*s)?;
@@ -3306,7 +3401,7 @@ impl Evaluator {
                 // else the job's print colours (each a filament the printer loads), as they show
                 let mut pictures = Vec::new();
                 let op = if op.program.has_rasters() {
-                    let loaded: Vec<(String, [f32; 3])> = colors.iter().filter(|c| !c.implicit).map(|c| (c.name.clone(), shown_color(&colors, inks, &c.name))).collect();
+                    let loaded: Vec<(String, [f32; 3])> = colors.iter().filter(|c| !c.implicit).map(|c| (c.name.clone(), shown_color(colors, inks, &c.name))).collect();
                     let mut palette = (*op.palette).clone();
                     for spec in crate::picture::raster_specs(&op.program) {
                         let set = match crate::picture::set_of(spec, &loaded, &self.calibrated) {
@@ -3337,25 +3432,25 @@ impl Evaluator {
                 let own = fab_plate::paint::PaintColor { rgb: [part.color[0], part.color[1], part.color[2]], color: None, filament: None, nozzle: None };
                 let colors: Vec<fab_plate::paint::PaintColor> = std::iter::once(own)
                     .chain(op.palette.iter().map(|w| {
-                        let name = swatch_color(&placed.paint, w, &mut colors);
-                        fab_plate::paint::PaintColor { rgb: display_color(&colors, view_inks, self.colour_mode, &name), color: Some(name), filament: None, nozzle: None }
+                        let name = swatch_color(&placed.paint, w, colors);
+                        fab_plate::paint::PaintColor { rgb: display_color(colors, view_inks, self.colour_mode, &name), color: Some(name), filament: None, nozzle: None }
                     }))
                     .collect();
                 Some(PaintPlan { op, pictures, colors })
             })
             .collect();
         // All swatches are known now, including a design colour first supplied by another part.
-        for ((part, name), plan) in parts.iter_mut().zip(&part_colors).zip(&mut plans) {
-            let own = display_color(&colors, view_inks, self.colour_mode, name);
+        for ((part, name), plan) in parts.iter_mut().zip(part_colors.iter()).zip(&mut plans) {
+            let own = display_color(colors, view_inks, self.colour_mode, name);
             part.color[..3].copy_from_slice(&own);
             if let Some(plan) = plan {
                 plan.colors[0].rgb = own;
             }
         }
         // Each object stands where every nozzle its colours print with reaches.
-        let nozzles = object_nozzles(&plans, &part_colors, &printed, &attached, &part_group, &colors, &mapped);
-        let (model_to_plate, frames, in_part, rest_gaps, unplaced) = layout(&self.machine, &self.rim, by_object, gap, &mut parts, &mut render, &placements, &part_group, &nozzles, &part_fields, &part_rests, &part_solids, &attached, layer_height(&c.settings), &mut |shape, key, m| extent_of(shape, key, m));
-        halt()?;
+        let nozzles = object_nozzles(&plans, part_colors, printed, &attached, &part_group, colors, mapped);
+        let (model_to_plate, frames, in_part, rest_gaps, unplaced) = layout(&self.machine, &self.rim, by_object, gap, parts, render, &placements, &part_group, &nozzles, &part_fields, &part_rests, &part_solids, &attached, layer_height(&c.settings), &mut |shape, key, m| extent_of(shape, key, m));
+        steps.halt()?;
         warnings.extend(unplaced.into_iter().map(|(g, size)| no_room(&self.machine, &g, size, &nozzles[&g])));
         for ((part, steps), m) in parts.iter_mut().zip(print_steps).zip(&model_to_plate) {
             // A drag slices what it shows; the finished part slices at print tolerance.
@@ -3386,16 +3481,17 @@ impl Evaluator {
         for (i, gap) in rest_gaps {
             warnings.push(format!("'{}' may sit up to {gap:.3} mm into the bed: the bottom of the shape it rests on is proven only that close", parts[i].name));
         }
-        halt()?;
+        steps.halt()?;
+        let cancelled = steps.cancelled;
         let stop = || cancelled.is_some_and(|c| c());
-        if let Some(step) = &plate_step {
+        if let Some(step) = plate_step {
             step.stage("painting", None, Some(0.4));
         }
         let nozzle = self.profile.nozzle;
         let paint: Vec<Option<Arc<PartPaint>>> = parts
             .iter()
             .zip(&model_to_plate)
-            .zip(&part_src)
+            .zip(part_src.iter())
             .zip(&fields)
             .zip(&pattern_meshes)
             .zip(plans)
@@ -3466,7 +3562,7 @@ impl Evaluator {
         }
         warnings.extend(picture_errors);
         // a picture part prints with the settings its grid needs, under its placement's own
-        for (part, (ii, s)) in parts.iter_mut().zip(&part_src) {
+        for (part, (ii, s)) in parts.iter_mut().zip(part_src.iter()) {
             let inst = &c.instances[*ii];
             let Some(arg) = inst.placed_of(*s).and_then(|placed| inst.script.program.solids[placed.solid].picture.as_ref()) else { continue };
             let mut print = crate::picture::settings(arg, nozzle);
@@ -3474,6 +3570,13 @@ impl Evaluator {
             print.append(&mut part.print);
             part.print = print;
         }
+        Ok(LaidOutPlate { meshes, model_to_plate, frames, fields, paint, gap, by_object })
+    }
+
+    fn partition_printed_and_excluded(&self, c: &Compiled, layout: LaidOutPlate, build: &mut MeshBuild, mapped: &Mapped) -> PartitionedPlate {
+        let LaidOutPlate { meshes, model_to_plate, frames, fields, paint, gap, by_object } = layout;
+        let PlacementMeshes { parts, render, handles, printed, visible, mut links, mut named, mut inserts, part_src, part_shapes, part_colors } = meshes;
+        let MeshBuild { built, colors, warnings, .. } = build;
         // Layout includes every placement so toggling print never shifts its neighbours.
         // Split before checks, fields, mechanics and slicing expose their indexed arrays.
         let printed_hosts: std::collections::HashSet<&str> = parts.iter().zip(&printed)
@@ -3525,7 +3628,7 @@ impl Evaluator {
         let part_colors: Vec<String> = shown_colors().filter(|(_, p)| **p).chain(shown_colors().filter(|(_, p)| !**p)).map(|(c, _)| c.clone()).collect();
         let (parts, render, handles, model_to_plate, frames, fields, mut paint, part_src) =
             (kept_parts, kept_render, kept_handles, kept_matrices, kept_frames, kept_fields, kept_paint, kept_src);
-        let tools = job_tools(&mapped, &colors, &parts, &part_colors);
+        let tools = job_tools(mapped, colors, &parts, &part_colors);
         paint.iter_mut().chain(excluded_paint.iter_mut()).for_each(|p| paint_tools(p, &tools));
         let weaves = part_src
             .iter()
@@ -3577,6 +3680,23 @@ impl Evaluator {
         plate.map_colors(&part_colors, &|n| tools.get(n).copied());
         warnings.extend(melt_warnings(&plate));
         let reports = machine::check(&self.machine, &plate);
+        PartitionedPlate {
+            plate, render, handles, model_to_plate, frames, fields, paint, features, studies, part_src,
+            kept_shapes, excluded_fields, excluded_paint, excluded_features, excluded_studies, excluded_src,
+            excluded_shapes, part_colors, hands, weaves, changes, last_parts, reports, gap, by_object,
+        }
+    }
+
+    fn hash_and_finish_evaluated(
+        &mut self, c: &Compiled, arrange_gap: Option<f64>, build: MeshBuild, partitioned: PartitionedPlate,
+        steps: &Steps<'_>, plate_step: Option<&makepad_jobs::JobReporter>, started: std::time::Instant, meshed_ms: f64,
+    ) -> Result<Evaluated, Failure> {
+        let MeshBuild { objects, built, mechs, expects, pending_clay_tier3, colors, warnings } = build;
+        let PartitionedPlate {
+            plate, render, handles, model_to_plate, frames, fields, paint, features, studies, part_src,
+            kept_shapes, excluded_fields, excluded_paint, excluded_features, excluded_studies, excluded_src,
+            excluded_shapes, part_colors, hands, weaves, changes, last_parts, reports, gap, by_object,
+        } = partitioned;
         let mut content = Sha256::new();
         for inst in &c.instances {
             content.update(inst.name.as_bytes());
@@ -3646,8 +3766,8 @@ impl Evaluator {
             }
         }
         let built_count = self.graph.built;
-        halt()?;
-        if let Some(step) = &plate_step {
+        steps.halt()?;
+        if let Some(step) = plate_step {
             step.stage("checking it prints", None, Some(0.8));
         }
         let (mut printability, overlaps) = analyse_plate_known(&self.machine, &plate, &fields, &self.materials, None);

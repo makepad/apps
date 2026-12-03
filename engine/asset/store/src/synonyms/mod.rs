@@ -191,37 +191,46 @@ fn curated_of(word: &str, out: &mut Vec<String>) -> bool {
 
 /// The word starting at `off` in the WordNet blob: up to the next separator.
 fn word_at(off: u32) -> &'static str {
-    let blob = wordnet::WORDNET_BLOB.as_bytes();
+    let blob = wordnet::WORDNET_BLOB;
     let start = off as usize;
     let mut end = start;
     while end < blob.len() && blob[end] != b' ' && blob[end] != b'\n' {
         end += 1;
     }
-    // The blob is pure ASCII (`table_is_ascii_and_indexed` proves it), so
-    // every byte offset is a char boundary.
-    &wordnet::WORDNET_BLOB[start..end]
+    std::str::from_utf8(&blob[start..end]).expect("wordnet blob is ASCII")
 }
 
 /// The whole group line containing the word slot at `off`.
 fn group_at(off: u32) -> &'static str {
     let blob = wordnet::WORDNET_BLOB;
     let off = off as usize;
-    let start = blob[..off].rfind('\n').map_or(0, |i| i + 1);
-    let end = blob[off..].find('\n').map_or(blob.len(), |i| off + i);
-    &blob[start..end]
+    let start = blob[..off].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let end = blob[off..].iter().position(|&b| b == b'\n').map_or(blob.len(), |i| off + i);
+    std::str::from_utf8(&blob[start..end]).expect("wordnet blob is ASCII")
 }
 
 /// Members of every WordNet group containing `word`, in blob order.
 fn wordnet_of(word: &str, out: &mut Vec<String>) {
-    let index = wordnet::WORDNET_INDEX;
-    let mut i = index.partition_point(|&off| word_at(off) < word);
-    while i < index.len() && word_at(index[i]) == word {
-        for w in group_at(index[i]).split(' ') {
+    let len = wordnet::index_len();
+    let (mut lo, mut hi) = (0, len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if word_at(wordnet::index_at(mid)) < word {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for i in lo..len {
+        let off = wordnet::index_at(i);
+        if word_at(off) != word {
+            break;
+        }
+        for w in group_at(off).split(' ') {
             if w != word {
                 out.push(w.to_string());
             }
         }
-        i += 1;
     }
 }
 
@@ -271,24 +280,25 @@ mod tests {
     fn table_is_ascii_and_indexed() {
         let blob = wordnet::WORDNET_BLOB;
         assert!(blob.is_ascii(), "blob must be ASCII");
-        assert!(!blob.is_empty());
-        for b in blob.bytes() {
+        assert!(std::str::from_utf8(blob).is_ok(), "blob must be valid UTF-8");
+        assert_eq!(blob.last(), Some(&b'\n'), "last group must end in a newline");
+        for &b in blob {
             assert!(
                 b.is_ascii_lowercase() || b.is_ascii_digit() || b == b' ' || b == b'\n',
                 "unexpected byte {b:?} in blob"
             );
         }
-        let index = wordnet::WORDNET_INDEX;
-        assert_eq!(index.len(), blob.split('\n').filter(|l| !l.is_empty()).map(|l| l.split(' ').count()).sum::<usize>());
-        let mut prev = "";
-        for &off in index {
-            let off = off as usize;
-            assert!(off == 0 || blob.as_bytes()[off - 1] == b' ' || blob.as_bytes()[off - 1] == b'\n');
-            let w = word_at(off as u32);
+        let slots = blob.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty()).count();
+        assert_eq!(wordnet::index_len(), slots);
+        let mut prev = ("", 0);
+        for i in 0..wordnet::index_len() {
+            let off = wordnet::index_at(i);
+            assert!(off == 0 || matches!(blob[off as usize - 1], b' ' | b'\n'));
+            let w = word_at(off);
             assert!(!w.is_empty());
-            assert!(prev <= w, "index not sorted: {prev} > {w}");
-            assert!(group_at(off as u32).split(' ').any(|m| m == w));
-            prev = w;
+            assert!(prev < (w, off), "index out of order or duplicate at {w} ({off})");
+            assert!(group_at(off).split(' ').any(|m| m == w));
+            prev = (w, off);
         }
     }
 

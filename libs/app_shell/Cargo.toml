@@ -12,6 +12,10 @@ description = "The product shell shared by the product windows"
 [lib]
 name = "makepad_app_shell"
 
+[features]
+default = ["output-window"]
+output-window = ["dep:makepad-live-frame"]
+
 [dependencies]
 makepad-widgets = { path = "../../../../widgets", default-features = false }
 makepad-ai-hub = { path = "../../../../libs/ai/hub", default-features = false }
@@ -20,7 +24,7 @@ makepad-ai-services = { path = "../../../../libs/ai/services" }
 makepad-app-aichat = { path = "../../../aichat", default-features = false }
 makepad-strict-json = { path = "../../../../libs/strict_json" }
 # The output window's picture (`output_window`).
-makepad-live-frame = { path = "../../../../libs/live_frame" }
+makepad-live-frame = { path = "../../../../libs/live_frame", optional = true }
 # The AI control API catalogue the tool host checks calls against.
 makepad-studio-api = { path = "../studio_api" }
 # The document tools' tree (`tool_host::Documents`).

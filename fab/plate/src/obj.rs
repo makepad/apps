@@ -3,11 +3,19 @@
 
 use crate::{Part, Plate};
 use std::fmt::Write;
+use std::path::Path;
 
 /// A name as one OBJ token: whitespace and control characters become `_`; `part` when empty.
 fn token(name: &str) -> String {
     let token: String = name.trim().chars().map(|c| if c.is_whitespace() || c.is_control() { '_' } else { c }).collect();
     if token.is_empty() { "part".into() } else { token }
+}
+
+/// The file name of the MTL that goes beside the OBJ at `obj_path`: the OBJ's stem as one token
+/// with `.mtl`. An `mtllib` line is split at whitespace, so the file on disk has none in its
+/// name: write the MTL under this name and give the same name to [`plate_to_obj`].
+pub fn mtl_file_name(obj_path: &Path) -> String {
+    format!("{}.mtl", token(&obj_path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()))
 }
 
 /// Each part's object name: its own name (else its object's) as a token, numbered where an
@@ -58,8 +66,9 @@ fn material_name(index: usize) -> String {
 
 /// The plate's printed parts as one OBJ: an `o` object per part with its vertices (`v`), a
 /// unit normal per facet (`vn`; a facet without area has `0 0 1`) and `f v//vn` faces, indices
-/// 1-based and running on through the file. With `mtl_file`, an `mtllib` line names it and each
-/// part has the `usemtl` of its colour ([`plate_to_mtl`] writes that file).
+/// 1-based and running on through the file. A triangle with an index outside its part's vertices
+/// is left out. With `mtl_file` (a name from [`mtl_file_name`]), an `mtllib` line names it and
+/// each part has the `usemtl` of its colour ([`plate_to_mtl`] writes that file).
 pub fn plate_to_obj(plate: &Plate, mtl_file: Option<&str>) -> String {
     let mut out = String::from("# Makepad Fab\n");
     if let Some(mtl) = mtl_file {
@@ -78,8 +87,7 @@ pub fn plate_to_obj(plate: &Plate, mtl_file: Option<&str>) -> String {
             let _ = writeln!(out, "usemtl {}", material_name(*material));
         }
         for t in &m.triangles {
-            let corner = |i: usize| m.positions.get(t[i] as usize).copied().unwrap_or([0.0; 3]);
-            let (a, b, c) = (corner(0), corner(1), corner(2));
+            let (Some(&a), Some(&b), Some(&c)) = (m.positions.get(t[0] as usize), m.positions.get(t[1] as usize), m.positions.get(t[2] as usize)) else { continue };
             let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
             let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
@@ -128,7 +136,10 @@ mod tests {
             parts: vec![part("left cube", [0.0; 3], [1.0, 0.2, 0.0, 1.0]), part("right", [20.0, 0.0, 0.0], [0.0, 0.5, 1.0, 0.5])],
             excluded: Vec::new(), settings: Vec::new(),
         };
-        let obj = plate_to_obj(&plate, Some("two parts.mtl"));
+        let mtl_file = mtl_file_name(Path::new("out dir/two parts.obj"));
+        assert_eq!(mtl_file, "two_parts.mtl", "the MTL's name is one token, the same on disk and in the OBJ");
+        assert_eq!((mtl_file_name(Path::new("plain.obj")), mtl_file_name(Path::new(" .obj"))), ("plain.mtl".into(), "part.mtl".into()));
+        let obj = plate_to_obj(&plate, Some(&mtl_file));
         let mtl = plate_to_mtl(&plate);
         let (obj, mtl) = (obj.as_str(), mtl.as_str());
         assert_eq!(lines(obj, "mtllib"), ["mtllib two_parts.mtl"]);
@@ -171,5 +182,17 @@ mod tests {
         assert_eq!(plate_to_mtl(&same).matches("newmtl").count(), 1);
         let text = plate_to_obj(&same, Some("same.mtl"));
         assert!(text.contains("o a\n") && text.contains("o a_2\n") && text.matches("usemtl fab_colour_1").count() == 2, "same names are numbered, same colours share");
+
+        // a triangle that names a vertex its part does not have is left out: no face points
+        // into the next part or past the last vertex
+        let mut broken = same;
+        broken.parts[0].mesh.triangles.insert(5, [0, 1, 8]);
+        broken.parts[1].mesh.triangles.push([7, 6, u32::MAX]);
+        let text = plate_to_obj(&broken, None);
+        assert_eq!((lines(&text, "f").len(), lines(&text, "vn").len()), (24, 24), "the 24 whole facets, a normal each");
+        for (k, face) in lines(&text, "f").into_iter().enumerate() {
+            let range = if k < 12 { 1..=8 } else { 9..=16 };
+            assert!(face.split(' ').skip(1).all(|c| c.split_once("//").is_some_and(|(v, n)| range.contains(&v.parse::<usize>().unwrap()) && n.parse() == Ok(k + 1))), "facet {k} stays in its part: {face}");
+        }
     }
 }

@@ -10,7 +10,7 @@ pub use makepad_csg_brep_step::topology::Failure as StepItemFailure;
 use makepad_csg_brep_step::write::product::{self as write_product, bodies as write_bodies, ExportBody, ExportProduct, Header};
 use makepad_csg_graph::{StepSchema, TriMesh, PRINT_CHORD};
 use makepad_csg_math::{dvec3, Mat4d};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct StepImport {
     /// Messages from the exchange translator, including geometry it could only partially read.
@@ -178,9 +178,23 @@ fn record_error(name: &str, error: Unsupported) -> BrepError {
     }
 }
 
+/// `base`, or the first of `base_2`, `base_3`, ... that `taken` does not hold; `taken` then holds it.
+fn unique_name(taken: &mut HashSet<String>, base: &str) -> String {
+    let mut name = base.to_string();
+    let mut n = 2;
+    while !taken.insert(name.clone()) {
+        name = format!("{base}_{n}");
+        n += 1;
+    }
+    name
+}
+
 /// Write placed bodies as one STEP assembly on the model worker: a product per part under a
 /// root product named after the file, each part placed by a rigid occurrence. A part's scale
-/// is written into its body first; its colour is written as sRGB.
+/// is written into its body first; its colour is written as sRGB. A product's name is also its
+/// `PRODUCT.id`, which ISO 10303-41 wants unique in the exchange: a part named as an earlier
+/// one is numbered (`_2`, `_3`), and a root named as a part is `<name>_assembly`. Each
+/// occurrence has its product's name; a solid keeps its part's.
 pub(crate) fn write_step_assembly(parts: &mut [AssemblyPart], file_name: &str, schema: StepSchema, cancel: &CancelToken) -> Result<String, BrepError> {
     if parts.is_empty() {
         return Err(BrepError::Input("nothing to export".into()));
@@ -203,14 +217,16 @@ pub(crate) fn write_step_assembly(parts: &mut [AssemblyPart], file_name: &str, s
         records.push((record, rigid));
     }
     cancel.check()?;
-    let mut products: Vec<ExportProduct> = parts.iter().zip(&records).map(|(part, (record, _))| {
+    let mut taken = HashSet::with_capacity(parts.len() + 1);
+    let ids: Vec<String> = parts.iter().map(|part| unique_name(&mut taken, if part.name.trim().is_empty() { "Part" } else { &part.name })).collect();
+    let mut products: Vec<ExportProduct> = parts.iter().zip(&records).zip(&ids).map(|((part, (record, _)), id)| {
         let color = part.color.map(|c| write_product::Colour {
             rgb: [srgb(c[0]), srgb(c[1]), srgb(c[2])],
             opacity: if c[3].is_finite() { c[3].clamp(0.0, 1.0) } else { 1.0 },
             name: String::new(),
         });
         let body = ExportBody { name: part.name.clone(), record, color, faces: Vec::new(), layer: part.layer.clone() };
-        ExportProduct { name: part.name.clone(), bodies: vec![body], children: Vec::new() }
+        ExportProduct { name: id.clone(), bodies: vec![body], children: Vec::new() }
     }).collect();
     let stem = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let stem = [".step", ".stp"].iter().find_map(|ext| {
@@ -218,8 +234,10 @@ pub(crate) fn write_step_assembly(parts: &mut [AssemblyPart], file_name: &str, s
         stem.get(cut..).filter(|tail| tail.eq_ignore_ascii_case(ext)).and(stem.get(..cut))
     }).unwrap_or(stem);
     let root = products.len();
-    let children = parts.iter().zip(&records).enumerate().map(|(i, (part, (_, rigid)))| (i, *rigid, part.name.clone())).collect();
-    products.push(ExportProduct { name: if stem.trim().is_empty() { "Assembly".into() } else { stem.to_string() }, bodies: Vec::new(), children });
+    let children = records.iter().zip(&ids).enumerate().map(|(i, ((_, rigid), id))| (i, *rigid, id.clone())).collect();
+    let stem = if stem.trim().is_empty() { "Assembly" } else { stem };
+    let root_name = if taken.contains(stem) { unique_name(&mut taken, &format!("{stem}_assembly")) } else { stem.to_string() };
+    products.push(ExportProduct { name: root_name, bodies: Vec::new(), children });
     let header = Header {
         file_name: file_name.into(), preprocessor_version: "Makepad Fab".into(),
         originating_system: "Makepad Fab".into(),
@@ -291,7 +309,7 @@ mod tests {
     use super::*;
     use crate::{engine_for, query};
     use makepad_csg_brep_record::step::protocol::{declared, Protocol};
-    use makepad_csg_graph::{BrepOp, BrepStep, StepExportPart};
+    use makepad_csg_graph::{BoolMode, BrepOp, BrepStep, StepExportPart};
 
     fn corners(min: [f64; 3], max: [f64; 3], m: &[[f64; 4]; 4]) -> ([f64; 3], [f64; 3]) {
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -396,5 +414,83 @@ mod tests {
         let refused = engine.export_step(&[StepExportPart { name: "Skew".into(), steps: block, transform: sheared, color: None, layer: String::new() }], "skew.step", StepSchema::Ap242, None);
         assert!(matches!(&refused, Err(f) if f.message.contains("Skew") && f.message.contains("shears")), "a sheared placement is refused by name: {refused:?}");
         assert!(matches!(engine.export_step(&[], "none.step", StepSchema::Ap242, None), Err(f) if f.message.contains("nothing to export")));
+    }
+
+    /// Every product in an exported assembly has its own `PRODUCT.id` and every occurrence its
+    /// own name, also when the file is named as a part and parts share a name. And a mirrored
+    /// placement (a negative determinant, with a stretch and a turn) of a body with no mirror
+    /// plane is written into the body: it reads back as a solid of the same positive volume,
+    /// wound outward, under a rigid occurrence, at the placement's bounds.
+    #[test]
+    fn step_assembly_ids_are_unique_and_a_mirrored_placement_round_trips() {
+        let engine = engine_for(Modelling::Exact);
+        let cancel = CancelToken::new();
+        let kernel = new_kernel(Modelling::Exact);
+        let block = vec![BrepStep { key: [211; 32], op: BrepOp::Box { size: [10.0, 20.0, 30.0] }, inputs: vec![] }];
+        let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+        let part = |name: &str, x: f64| StepExportPart { name: name.into(), steps: block.clone(), transform: at(x), color: None, layer: String::new() };
+        let ids = |text: &str, entity: &str| -> Vec<String> {
+            text.split(&format!("={entity}('")).skip(1).map(|rest| rest.split('\'').next().unwrap_or_default().to_string()).collect()
+        };
+        let unique = |mut names: Vec<String>| {
+            let count = names.len();
+            names.sort();
+            names.dedup();
+            names.len() == count
+        };
+
+        // the file is named as its one part
+        let text = engine.export_step(&[part("bracket", 0.0)], "out/bracket.step", StepSchema::Ap242, None).unwrap_or_else(|f| panic!("{}", f.message));
+        assert_eq!(ids(&text, "PRODUCT"), ["bracket", "bracket_assembly"], "the root is told apart from its part");
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP('bracket'").count(), 1, "the solid keeps the part's name");
+
+        // parts that share a name, one of them the file's, one a numbered name and one blank
+        let same = [part("bracket", 0.0), part("bracket", 20.0), part("bracket_2", 40.0), part("bracket", 60.0), part(" ", 80.0), part("", 100.0)];
+        let text = engine.export_step(&same, "bracket.stp", StepSchema::Ap214, None).unwrap_or_else(|f| panic!("{}", f.message));
+        let products = ids(&text, "PRODUCT");
+        assert_eq!(products, ["bracket", "bracket_2", "bracket_2_2", "bracket_3", "Part", "Part_2", "bracket_assembly"], "each PRODUCT.id is its own");
+        let occurrences = ids(&text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE");
+        assert!(unique(products) && occurrences.len() == 6 && unique(occurrences.clone()), "each occurrence under the root has its own name: {occurrences:?}");
+        let import = import_step(&text, &cancel).unwrap();
+        assert!(import.failures.is_empty() && import.bodies.len() == 6, "all six placed bodies read back: {:?}", import.failures);
+        let mut xs: Vec<f64> = import.bodies.iter().map(|(_, placement)| placement.transform[3][0]).collect();
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs, [0.0, 20.0, 40.0, 60.0, 80.0, 100.0], "each at its own placement");
+
+        // A box with a smaller one out of one corner: no plane mirrors it onto itself.
+        let lopsided = vec![
+            block[0].clone(),
+            BrepStep { key: [212; 32], op: BrepOp::Box { size: [4.0, 6.0, 8.0] }, inputs: vec![] },
+            BrepStep { key: [213; 32], op: BrepOp::Place { at: [6.0, 9.0, 14.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![[212; 32]] },
+            BrepStep { key: [214; 32], op: BrepOp::Boolean { mode: BoolMode::Union }, inputs: vec![[211; 32], [213; 32]] },
+        ];
+        let original = engine.measure(lopsided.clone()).unwrap();
+        assert!((original.volume - 6172.0).abs() < 1e-6 && original.min == [-5.0, -10.0, -15.0] && original.max == [8.0, 12.0, 18.0], "the lopsided body: {original:?}");
+        // X to 2 Y, Y to X, Z to Z / 2: a quarter turn, a stretch and a mirror (determinant -1).
+        let mirrored = [[0.0, 2.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.5, 0.0], [7.0, 8.0, 9.0, 1.0]];
+        let parts = [StepExportPart { name: "Lopsided".into(), steps: lopsided, transform: mirrored, color: None, layer: String::new() }];
+        for schema in [StepSchema::Ap242, StepSchema::Ap203Ed2] {
+            let text = engine.export_step(&parts, "mirrored.step", schema, None).unwrap_or_else(|f| panic!("{schema:?}: {}", f.message));
+            let mut import = import_step(&text, &cancel).unwrap_or_else(|e| panic!("{schema:?} reads back: {e}"));
+            assert!(import.failures.is_empty() && import.warnings.is_empty() && import.bodies.len() == 1, "{schema:?}: {:?} {:?}", import.failures, import.warnings);
+            let (body, placement) = &mut import.bodies[0];
+            let m = placement.transform;
+            let axes = [dvec3(m[0][0], m[0][1], m[0][2]), dvec3(m[1][0], m[1][1], m[1][2]), dvec3(m[2][0], m[2][1], m[2][2])];
+            assert!((axes[0].cross(axes[1]).dot(axes[2]) - 1.0).abs() < 1e-9 && (0..3).all(|d| (m[3][d] - mirrored[3][d]).abs() < 1e-9), "{schema:?}: the occurrence is rigid and right-handed, at the placement's origin: {m:?}");
+            let read = query::measure(&kernel, body).unwrap();
+            assert!(read.solid && (read.volume - original.volume).abs() <= 1e-3, "{schema:?}: a solid of positive volume {} for {}", read.volume, original.volume);
+            let (want_lo, want_hi) = corners(original.min, original.max, &mirrored);
+            let (lo, hi) = corners(read.min, read.max, &m);
+            for d in 0..3 {
+                assert!((lo[d] - want_lo[d]).abs() <= 1e-5 && (hi[d] - want_hi[d]).abs() <= 1e-5, "{schema:?}: the mirrored box {lo:?}..{hi:?} for {want_lo:?}..{want_hi:?}");
+            }
+            // its facets wind outward: their signed volume is the body's, not its negative
+            let mesh = tessellate(&kernel, body, &TessOptions { chord: PRINT_CHORD, ..TessOptions::default() }).unwrap().mesh;
+            let signed: f64 = mesh.triangles.iter().map(|t| {
+                let [a, b, c] = t.map(|v| mesh.vertices[v as usize]);
+                a.dot(b.cross(c)) / 6.0
+            }).sum();
+            assert!((signed - original.volume).abs() <= 1e-3, "{schema:?}: the facets' signed volume is {signed} for {}", original.volume);
+        }
     }
 }

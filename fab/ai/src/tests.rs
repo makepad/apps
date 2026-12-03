@@ -3627,6 +3627,7 @@ fn fab_export_obj_mtl_round_trip_reads_back() {
     let r = call(&mut s, "export", &[("format", "obj"), ("path", path.to_str().unwrap())]);
     assert!(r.ok, "{}", r.text);
     assert!(r.text.contains("mtl_path") && r.text.contains("two.mtl") && r.text.contains("validation") && r.text.contains("watertight: true"), "{}", r.text);
+    assert!(!r.text.contains("warning") && !r.text.contains("watertight: false"), "closed parts get no warning beside a clean certificate: {}", r.text);
     assert_eq!(answered(&r.text, "triangles"), Some(plate_triangles as i64), "{}", r.text);
     let obj = std::fs::read_to_string(&path).unwrap();
     let mtl = std::fs::read_to_string(dir.join("two.mtl")).expect("the MTL beside the OBJ");
@@ -3649,6 +3650,83 @@ fn fab_export_obj_mtl_round_trip_reads_back() {
     assert!(!r.ok && r.text.contains("'nope'") && r.text.contains("post"), "{}", r.text);
     let r = call(&mut s, "export", &[("format", "stl"), ("frame", "model")]);
     assert!(!r.ok && r.text.contains("frame"), "{}", r.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The export session's first plate part with `mesh` for its mesh, as a broken import would leave it.
+fn set_export_mesh(s: &mut Session, mesh: fab_plate::PartMesh) {
+    let mut ev = (**s.last.as_ref().unwrap()).clone();
+    ev.plate.parts[0].mesh = mesh;
+    s.last = Some(Arc::new(ev));
+}
+
+/// The export certificate and what is written agree on a broken mesh. A triangle that names a
+/// missing vertex fails a strict export as an invalid index, and a loose one leaves it out of
+/// the STL and the OBJ and refuses a 3MF. The warning is the certificate's own counts: a
+/// flipped facet is not called an open edge. A vertex defect's witness names a vertex, the
+/// others a triangle. An empty mesh is not watertight. An OBJ whose path has a space names the
+/// MTL that is on disk.
+#[test]
+fn fab_export_certificate_matches_what_is_written() {
+    let (mut s, dir) = export_session("certificate", "let base = m.box({size: [20mm 5mm 20mm] at: [0 2.5mm 0]})\nobject(base)\n");
+    let whole = s.last.as_ref().unwrap().plate.parts[0].mesh.clone();
+    let facets = whole.triangles.len();
+    let strict = |s: &mut Session, format: &str, file: &str| s.call("export", &args(&format!(r#"{{"format":"{format}","strict":true,"path":{}}}"#, quoted(dir.join(file).to_str().unwrap()))), None);
+    let warning = |text: &str| text.lines().find(|l| l.contains("warning")).unwrap_or_default().to_string();
+
+    // a triangle that names a vertex the part does not have
+    let mut broken = whole.clone();
+    broken.triangles.insert(2, [0, 1, broken.positions.len() as u32 + 7]);
+    set_export_mesh(&mut s, broken);
+    let r = strict(&mut s, "stl", "bad.stl");
+    assert!(!r.ok && r.text.contains("strict export refused") && r.text.contains("watertight: false"), "an invalid index fails a strict export: {}", r.text);
+    assert_eq!(answered(&r.text, "invalid_index_triangles"), Some(1), "{}", r.text);
+    assert!(r.text.contains("kind: @invalid_index") && r.text.contains("triangle: 2") && !r.text.contains("vertex: "), "its witness names the triangle: {}", r.text);
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "a refused export writes no file");
+    let r = call(&mut s, "export", &[("format", "stl"), ("path", dir.join("bad.stl").to_str().unwrap())]);
+    assert!(r.ok && warning(&r.text).contains("1 triangle with an invalid index"), "{}", r.text);
+    let bytes = std::fs::read(dir.join("bad.stl")).unwrap();
+    assert_eq!((u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize, bytes.len()), (facets, 84 + 50 * facets), "the STL holds the whole facets alone");
+    let r = call(&mut s, "export", &[("format", "3mf"), ("path", dir.join("bad.3mf").to_str().unwrap())]);
+    assert!(!r.ok && r.text.contains("stl or obj") && !dir.join("bad.3mf").exists(), "a 3MF cannot leave a triangle out: {}", r.text);
+
+    // an OBJ whose path has a space: the MTL on disk is the one its mtllib line names
+    let spaced = dir.join("two parts.obj");
+    let r = call(&mut s, "export", &[("format", "obj"), ("path", spaced.to_str().unwrap())]);
+    assert!(r.ok && r.text.contains("two_parts.mtl") && r.text.contains("two parts.obj"), "{}", r.text);
+    let obj = std::fs::read_to_string(&spaced).unwrap();
+    let named: Vec<&str> = obj.lines().filter_map(|l| l.strip_prefix("mtllib ")).collect();
+    assert_eq!(named, ["two_parts.mtl"], "one token, so a reader that splits at whitespace finds it");
+    assert!(dir.join(named[0]).is_file() && !dir.join("two parts.mtl").exists(), "the MTL is written under the name the OBJ gives");
+    let vertices = obj.lines().filter(|l| l.starts_with("v ")).count();
+    let faces: Vec<&str> = obj.lines().filter(|l| l.starts_with("f ")).collect();
+    assert_eq!(faces.len(), facets, "the broken triangle is left out of the OBJ");
+    assert!(faces.iter().all(|f| f.split(' ').skip(1).all(|c| c.split("//").next().and_then(|v| v.parse::<usize>().ok()).is_some_and(|v| (1..=vertices).contains(&v)))), "every face index is a vertex of the file");
+
+    // a flipped facet on a closed mesh: flipped edges, no open edge, in the certificate and the warning alike
+    let mut flipped = whole.clone();
+    flipped.triangles[0].swap(1, 2);
+    set_export_mesh(&mut s, flipped);
+    let r = call(&mut s, "export", &[("format", "stl"), ("path", dir.join("flipped.stl").to_str().unwrap())]);
+    assert!(r.ok && r.text.contains("watertight: false"), "{}", r.text);
+    assert_eq!(answered(&r.text, "open_edges"), Some(0), "{}", r.text);
+    assert!(answered(&r.text, "flipped_edges").is_some_and(|n| n > 0), "{}", r.text);
+    assert!(warning(&r.text).contains("flipped edge") && !warning(&r.text).contains("open edge"), "the warning says what the certificate says: {}", r.text);
+
+    // two tetrahedra that meet at one vertex: the witness is that vertex
+    let positions = vec![[0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0], [-10.0, 0.0, 0.0], [0.0, -10.0, 0.0], [0.0, 0.0, -10.0]];
+    let triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3], [0, 4, 5], [0, 6, 4], [0, 5, 6], [4, 6, 5]];
+    set_export_mesh(&mut s, fab_plate::PartMesh { positions, triangles });
+    let r = strict(&mut s, "stl", "pinched.stl");
+    assert!(!r.ok && answered(&r.text, "non_manifold_vertices") == Some(1), "a pinched vertex fails a strict export: {}", r.text);
+    assert!(r.text.contains("kind: @non_manifold_vertex") && r.text.contains("vertex: 0") && !r.text.contains("triangle: "), "its witness names the vertex: {}", r.text);
+
+    // no triangles at all
+    set_export_mesh(&mut s, fab_plate::PartMesh { positions: Vec::new(), triangles: Vec::new() });
+    let r = strict(&mut s, "stl", "empty.stl");
+    assert!(!r.ok && r.text.contains("watertight: false") && r.text.contains("empty: true") && !dir.join("empty.stl").exists(), "an empty mesh is no closed solid: {}", r.text);
+    let r = call(&mut s, "export", &[("format", "stl"), ("path", dir.join("empty.stl").to_str().unwrap())]);
+    assert!(r.ok && warning(&r.text).contains("1 empty part"), "{}", r.text);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

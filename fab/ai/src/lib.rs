@@ -1830,7 +1830,8 @@ pub fn project_name(path: &Path) -> String {
 pub const PICTURE_WIDTH_MM: f64 = 100.0;
 
 /// A plate part's mesh for the export certificate: its vertices welded where they coincide, so
-/// an edge two facets share is one edge.
+/// an edge two facets share is one edge. An index outside the part's vertices stays invalid
+/// (`u32::MAX`), so the certificate counts its triangle.
 fn export_mesh(mesh: &fab_plate::PartMesh) -> makepad_csg_mesh::TriMesh {
     let mut ids: HashMap<[u64; 3], u32> = HashMap::with_capacity(mesh.positions.len());
     let mut tri = makepad_csg_mesh::TriMesh::new();
@@ -1841,7 +1842,7 @@ fn export_mesh(mesh: &fab_plate::PartMesh) -> makepad_csg_mesh::TriMesh {
             (tri.vertices.len() - 1) as u32
         })
     }).collect();
-    tri.triangles = mesh.triangles.iter().filter(|t| t.iter().all(|&v| (v as usize) < map.len())).map(|t| t.map(|v| map[v as usize])).collect();
+    tri.triangles = mesh.triangles.iter().map(|t| t.map(|v| map.get(v as usize).copied().unwrap_or(u32::MAX))).collect();
     tri
 }
 
@@ -2771,15 +2772,33 @@ impl Session {
         let strict = args.get("strict").and_then(Value::as_bool) == Some(true);
         let mut validation = Vec::with_capacity(picked.len());
         let mut defects = Vec::new();
+        // What the certificates found over all exported parts, for the answer's warning: (count, one, many).
+        let mut found = [
+            (0usize, "open edge", "open edges"), (0, "flipped edge", "flipped edges"), (0, "non-manifold edge", "non-manifold edges"),
+            (0, "non-manifold vertex", "non-manifold vertices"), (0, "self-intersection", "self-intersections"),
+            (0, "triangle with an invalid index", "triangles with an invalid index"), (0, "vertex that is not finite", "vertices that are not finite"),
+            (0, "shell wound inside out", "shells wound inside out"), (0, "empty part", "empty parts"),
+        ];
         for &i in &picked {
             if cancelled.is_some_and(|c| c()) {
                 return Reply::err("cancelled");
             }
             let part = &ev.plate.parts[i];
             let report = makepad_csg_mesh::validate_mesh_with(&export_mesh(&part.mesh), makepad_csg_mesh::ValidateOptions { check_self_intersections: true, max_witnesses: 4, ..Default::default() });
+            // No triangles close nothing: an empty mesh is no solid, though it has no defect.
+            let empty = part.mesh.triangles.is_empty();
+            let watertight = report.is_watertight && !empty;
+            let inside_out = report.is_closed && report.is_consistently_oriented && !report.is_outward_oriented && !empty;
+            let counts = [
+                report.boundary_edges, report.flipped_edges, report.non_manifold_edges, report.non_manifold_vertices, report.self_intersections,
+                report.invalid_index_triangles, report.non_finite_vertices, inside_out as usize, empty as usize,
+            ];
+            for (total, count) in found.iter_mut().zip(counts) {
+                total.0 += count;
+            }
             let mut row = vec![
                 ("part", s(&part.object)),
-                ("watertight", flag(report.is_watertight)),
+                ("watertight", flag(watertight)),
                 ("euler", int(report.euler)),
                 ("open_edges", int(report.boundary_edges)),
                 ("non_manifold_edges", int(report.non_manifold_edges)),
@@ -2791,13 +2810,21 @@ impl Session {
             if let Some(wall) = ev.printability.objects.iter().find(|o| o.object == part.object).and_then(|o| o.min_wall_mm) {
                 row.push(("min_wall_mm", mm(wall)));
             }
-            if !report.is_watertight || report.non_manifold_edges > 0 || report.self_intersections > 0 {
+            if report.invalid_index_triangles > 0 {
+                row.push(("invalid_index_triangles", int(report.invalid_index_triangles)));
+            }
+            if empty {
+                row.push(("empty", flag(true)));
+            }
+            if !watertight || report.non_manifold_edges > 0 || report.self_intersections > 0 {
                 let mut failed = row.clone();
                 failed.push(("witnesses", arr(report.witnesses.iter().map(|w| {
                     let kind: String = format!("{:?}", w.kind).chars().enumerate()
                         .flat_map(|(k, c)| (c.is_ascii_uppercase() && k > 0).then_some('_').into_iter().chain(std::iter::once(c.to_ascii_lowercase())))
                         .collect();
-                    out::line(obj(vec![("kind", name(&kind)), ("at", mm3([w.at.x, w.at.y, w.at.z])), ("triangle", int(w.index))]))
+                    // A witness's index is a vertex of the welded mesh for a vertex defect, else a triangle.
+                    let index = if matches!(w.kind, makepad_csg_mesh::DefectKind::NonManifoldVertex | makepad_csg_mesh::DefectKind::NonFiniteVertex) { "vertex" } else { "triangle" };
+                    out::line(obj(vec![("kind", name(&kind)), ("at", mm3([w.at.x, w.at.y, w.at.z])), (index, int(w.index))]))
                 }))));
                 defects.push(obj(failed));
             }
@@ -2805,11 +2832,14 @@ impl Session {
         }
         if strict && !defects.is_empty() {
             let report = obj(vec![
-                ("error", s(format!("strict export refused: {} of {} parts are open, non-manifold or self-intersecting; nothing was written. Repair them (fab.make_printable for an imported mesh) or export without strict.", defects.len(), picked.len()))),
+                ("error", s(format!("strict export refused: {} of {} parts are open, non-manifold, self-intersecting, empty or hold invalid triangles; nothing was written. Repair them (fab.make_printable for an imported mesh) or export without strict.", defects.len(), picked.len()))),
                 ("written", flag(false)),
                 ("defects", arr(defects)),
             ]);
             return Reply { images: Vec::new(), ok: false, text: out::text(&report), update: None, render: None };
+        }
+        if format == "3mf" && found[5].0 > 0 {
+            return Reply::err(format!("{} of the exported triangles name a vertex their part does not have, which a 3MF cannot leave out: repair the mesh (fab.make_printable for an imported mesh) or export stl or obj, which skip them", found[5].0));
         }
         let mut plate = std::borrow::Cow::Borrowed(&ev.plate);
         if picked.len() != ev.plate.parts.len() {
@@ -2831,9 +2861,9 @@ impl Session {
         let bytes = match format {
             "stl" => stl::plate_to_stl(&plate),
             "obj" => {
-                let mtl = (args.get("mtl").and_then(Value::as_bool) != Some(false)).then(|| path.with_extension("mtl"));
-                let mtl_name = mtl.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-                if let Some(mtl) = mtl {
+                // One name for the MTL, on disk and in the OBJ's `mtllib` line (a single token).
+                let mtl_name = (args.get("mtl").and_then(Value::as_bool) != Some(false)).then(|| fab_plate::obj::mtl_file_name(&path));
+                if let Some(mtl) = mtl_name.as_ref().map(|name| path.with_file_name(name)) {
                     if let Err(e) = write_atomic(&mtl, fab_plate::obj::plate_to_mtl(&plate).as_bytes()) {
                         return Reply::err(e);
                     }
@@ -2848,7 +2878,6 @@ impl Session {
         };
         match write_atomic(&path, &bytes) {
             Ok(()) => {
-                let open: usize = plate.parts.iter().map(|p| p.mesh.open_edges()).sum();
                 let mut fields = vec![
                     ("exported", s(path.display().to_string())),
                     ("bytes", int(bytes.len())),
@@ -2858,8 +2887,12 @@ impl Session {
                 if let Some(mtl) = mtl_path {
                     fields.push(("mtl_path", s(mtl.display().to_string())));
                 }
-                if open > 0 {
-                    fields.push(("warning", s(format!("{open} open edges: some parts are not closed solids"))));
+                // The warning is the certificates' own counts, so it never says otherwise than `validation`.
+                let said: Vec<String> = found.iter().filter(|(count, ..)| *count > 0).map(|(count, one, many)| format!("{count} {}", if *count == 1 { one } else { many })).collect();
+                if !said.is_empty() {
+                    fields.push(("warning", s(format!("{}: {} of {} parts are not clean closed solids (see validation)", said.join(", "), defects.len(), plate.parts.len()))));
+                } else if !defects.is_empty() {
+                    fields.push(("warning", s(format!("{} of {} parts are not watertight (see validation)", defects.len(), plate.parts.len()))));
                 }
                 if ev.blocking_issues() > 0 {
                     fields.push(("placement_issues", int(ev.blocking_issues())));

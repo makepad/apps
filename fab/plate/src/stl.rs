@@ -9,7 +9,7 @@ use std::io::{self, Write};
 /// header is written after a `Makepad ` prefix.
 pub fn binary_header(header: &str) -> [u8; 80] {
     let text = header.as_bytes();
-    let solid = text.len() >= 5 && text[..5].eq_ignore_ascii_case(b"solid");
+    let solid = text.trim_ascii_start().get(..5).is_some_and(|head| head.eq_ignore_ascii_case(b"solid"));
     let prefix: &[u8] = if solid { b"Makepad " } else { b"" };
     let mut head = [0u8; 80];
     for (slot, byte) in head.iter_mut().zip(prefix.iter().chain(text)) {
@@ -21,13 +21,15 @@ pub fn binary_header(header: &str) -> [u8; 80] {
 /// Write `parts` as one binary STL.
 pub fn write_binary(parts: &[&Part], header: &str, out: &mut impl Write) -> io::Result<()> {
     out.write_all(&binary_header(header))?;
-    let count: usize = parts.iter().map(|p| p.mesh.triangles.len()).sum();
+    // A triangle with an index outside its part's vertices has no corners to write: left out.
+    let valid = |m: &crate::PartMesh, t: &[u32; 3]| t.iter().all(|&v| (v as usize) < m.positions.len());
+    let count: usize = parts.iter().map(|p| p.mesh.triangles.iter().filter(|t| valid(&p.mesh, t)).count()).sum();
     let count = u32::try_from(count).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many triangles for STL"))?;
     out.write_all(&count.to_le_bytes())?;
     let mut rec = [0u8; 50];
     for part in parts {
         let m = &part.mesh;
-        for t in &m.triangles {
+        for t in m.triangles.iter().filter(|t| valid(m, t)) {
             let a = m.positions[t[0] as usize];
             let b = m.positions[t[1] as usize];
             let c = m.positions[t[2] as usize];
@@ -86,11 +88,11 @@ mod tests {
     fn binary_stl_never_starts_with_solid_magic() {
         let part = Part { object: "c".into(), name: "c".into(), filament: 1, color: [1.0; 4], mesh: test_cube([1.0, 2.0, 3.0], 10.0), ..Default::default() };
         let long = "solid".repeat(40);
-        for header in ["solid bad", "SOLID bad", "solidsolid", "sOlId", "Makepad Fab", "", long.as_str()] {
+        for header in ["solid bad", "SOLID bad", "  solid bad", "\tSOLID", "solidsolid", "sOlId", "Makepad Fab", "", long.as_str()] {
             let mut bytes = Vec::new();
             write_binary(&[&part], header, &mut bytes).unwrap();
             assert_eq!(bytes.len(), 84 + 12 * 50, "{header:?}: an 80-byte header, a count and 12 facets");
-            assert!(!bytes[..5].eq_ignore_ascii_case(b"solid"), "{header:?} still reads as ASCII: {:?}", &bytes[..12]);
+            assert!(!bytes[..80].trim_ascii_start()[..5].eq_ignore_ascii_case(b"solid"), "{header:?} still reads as ASCII: {:?}", &bytes[..12]);
             assert_eq!(u32::from_le_bytes(bytes[80..84].try_into().unwrap()), 12, "{header:?}: the count follows the header");
             // each facet: a normal, then three corners that are the cube's own
             let m = &part.mesh;
@@ -103,6 +105,14 @@ mod tests {
             }
         }
         assert_eq!(&binary_header("SOLID bad")[..17], b"Makepad SOLID bad");
+        assert_eq!(&binary_header("\tSOLID")[..14], b"Makepad \tSOLID", "a header that reads as ASCII after its leading whitespace is prefixed too");
         assert_eq!(&binary_header("Makepad Fab")[..12], b"Makepad Fab\0");
+
+        // a triangle that names a vertex its part does not have is left out, and the count says so
+        let mut broken = part.clone();
+        broken.mesh.triangles.insert(3, [0, 1, 99]);
+        let mut bytes = Vec::new();
+        write_binary(&[&broken], "Makepad Fab", &mut bytes).unwrap();
+        assert_eq!((bytes.len(), u32::from_le_bytes(bytes[80..84].try_into().unwrap())), (84 + 12 * 50, 12), "the 12 whole facets alone");
     }
 }

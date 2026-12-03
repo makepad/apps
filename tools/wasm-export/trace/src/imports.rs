@@ -95,13 +95,13 @@ fn queue(q: Queued) {
 
 // ---- use counts: every import the program called, how often
 
-pub const NAMES: [&str; 16] = [
+pub const NAMES: [&str; 18] = [
     "js_console_log", "js_console_error", "js_time_now", "js_monotonic_now", "js_wake_ui", "js_worker_wait",
     "js_spawn_thread", "js_network_http_request", "js_network_http_cancel", "js_network_ws_open",
     "js_network_ws_send_binary", "js_network_ws_send_text", "js_network_ws_close", "js_open_web_socket",
-    "js_web_socket_send_string", "js_web_socket_send_binary",
+    "js_web_socket_send_string", "js_web_socket_send_binary", "js_web_glyph_measure", "js_web_glyph_rasterize",
 ];
-pub static CALLS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+pub static CALLS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 /// The program's error lines (js_console_error, and log lines at error level `[E]`), distinct,
 /// at most [`MAX_ERRORS`]: the gate fails on an error B printed and A did not (a Splash item the
 /// shake dropped surfaces as a script error, not a stub).
@@ -258,6 +258,16 @@ extern "C" fn js_web_socket_send_binary(_id: u32, _ptr: u32, _len: u32) {
     count(15);
 }
 
+extern "C" fn js_web_glyph_measure(_text: u32, _len: u32, _flags: u32, _out: u32) -> u32 {
+    count(16);
+    0
+}
+
+extern "C" fn js_web_glyph_rasterize(_text: u32, _len: u32, _em: f32, _flags: u32, _meta: u32, _rgba: u32, _cap: u32) -> u32 {
+    count(17);
+    0
+}
+
 /// The import a symbol of the program binds to (relax_compiler::web::set_embedder_symbols).
 pub fn symbol(name: &[u8]) -> Option<usize> {
     Some(match name {
@@ -277,6 +287,8 @@ pub fn symbol(name: &[u8]) -> Option<usize> {
         b"js_open_web_socket" => js_open_web_socket as *const () as usize,
         b"js_web_socket_send_string" => js_web_socket_send_string as *const () as usize,
         b"js_web_socket_send_binary" => js_web_socket_send_binary as *const () as usize,
+        b"js_web_glyph_measure" => js_web_glyph_measure as *const () as usize,
+        b"js_web_glyph_rasterize" => js_web_glyph_rasterize as *const () as usize,
         _ => return None,
     })
 }

@@ -16,6 +16,9 @@ doctest = false
 solidcore = { package = "makepad-csg-brep", path = "../kernel" }
 solidcore-record = { package = "makepad-csg-brep-record", path = "../record" }
 
+[package.metadata.relax]
+app-scope = false
+
 [package.metadata.source]
 pin = "5bc7fcb3fd08198aded492790acdef145074e582"
 path = "solidcore/crates/solidcore-convert"

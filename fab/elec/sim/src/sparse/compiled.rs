@@ -140,8 +140,8 @@ impl PartialEq for PlanJit {
 /// again within a few steps is not worth the compile.
 pub const JIT_AFTER: u32 = 64;
 /// Compiled plans an LU keeps, the most recently used last (drum16's LUs return to at most 6
-/// pivot sequences in Fast).
-pub const JIT_KEEP: usize = 4;
+/// pivot sequences in Fast; the headroom keeps a revisited sequence from compiling again).
+pub const JIT_KEEP: usize = 16;
 /// Plans below this many ops stay interpreted (the call costs more than compiling saves).
 pub const JIT_MIN_OPS: usize = 64;
 /// Plans above this many ops stay interpreted, logged once: straight-line code of that size costs
@@ -150,7 +150,7 @@ pub const JIT_MAX_OPS: usize = 16384;
 /// The thrash guard: an LU that asks for `JIT_WINDOW_ASKS` compiles within `JIT_WINDOW`
 /// refactors stops asking until the window ends, logged once; it runs interpreted meanwhile.
 pub const JIT_WINDOW: u64 = 65536;
-pub const JIT_WINDOW_ASKS: u32 = 8;
+pub const JIT_WINDOW_ASKS: u32 = 32;
 
 /// Compiled plans across LUs, blocks and plans (ESIMRT A-R3): a block cut again in a shape it had
 /// has LUs of the same pattern, ordering and pivot sequence, so the same `LuPlan`, and a factor
@@ -165,7 +165,7 @@ pub struct CodeCache {
 }
 
 /// Compiled plans a `CodeCache` keeps: a few times a board's blocks' shapes.
-pub const CODE_KEEP: usize = 256;
+pub const CODE_KEEP: usize = 512;
 
 impl CodeCache {
     /// The code of `plan` if it was compiled, marked most recently used. O(entries) compares of

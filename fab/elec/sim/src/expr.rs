@@ -887,6 +887,156 @@ impl Tape {
     }
 }
 
+/// A tape whose shape is one of the op-amp macro-model's behavioural currents, which a bank may
+/// evaluate natively ([`FastExpr::eval`]) instead of running the tape: the same operations in the
+/// same order on the same values, so the value, the partials and the corners' sides are the
+/// tape's bit for bit. Operands are tape inputs (indices into [`Tape::inputs`]) or constants (a
+/// number, or a node folded to ground).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FastExpr {
+    /// `k * (uramp(v(x) - hi) - uramp(lo - v(x)))`: the dominant-pole node's rail clamp. `hi` is
+    /// `Some(input)` for `v(hi)`, or `None` with the constant `hi_v` (likewise `lo`).
+    OpAmpClamp { k: f64, x: u32, hi: Option<u32>, hi_v: f64, lo: Option<u32>, lo_v: f64 },
+    /// `ilim * tanh((v(a) - b) / v0)`: the output stage. `b` is `Some(input)` for `v(b)`, or
+    /// `None` with the constant `b_v` (a node at ground is `0`; `v(a) / v0` alone reads as
+    /// `v(a) - 0`, which is `v(a)` bit for bit, its partial included).
+    OpAmpTanh { ilim: f64, v0: f64, a: u32, b: Option<u32>, b_v: f64 },
+}
+
+/// A value and its partials by up to three inputs, as [`Tape::eval`]'s forward pass carries
+/// them: the same slope rules, the same skipping of a zero partial.
+#[derive(Clone, Copy)]
+struct Dual {
+    v: f64,
+    d: [f64; 3],
+}
+
+impl Dual {
+    fn input(v: f64, j: u32) -> Dual {
+        let mut d = [0.0; 3];
+        d[j as usize] = 1.0;
+        Dual { v, d }
+    }
+    fn operand(ins: &[f64], o: Option<u32>, value: f64) -> Dual {
+        match o {
+            Some(j) => Dual::input(ins[j as usize], j),
+            None => Dual { v: value, d: [0.0; 3] },
+        }
+    }
+    fn un(f: Un, a: Dual) -> Dual {
+        let v = un(f, a.v);
+        let s = un_slope(f, a.v, v);
+        Dual { v, d: a.d.map(|da| if da != 0.0 { s * da } else { 0.0 }) }
+    }
+    fn bin(f: Bin, a: Dual, b: Dual) -> Dual {
+        let v = bin(f, a.v, b.v);
+        let (sa, sb) = bin_slopes(f, a.v, b.v, v);
+        let mut d = [0.0; 3];
+        for (r, (&da, &db)) in d.iter_mut().zip(a.d.iter().zip(&b.d)) {
+            let mut g = 0.0;
+            if da != 0.0 {
+                g += sa * da;
+            }
+            if db != 0.0 {
+                g += sb * db;
+            }
+            *r = g;
+        }
+        Dual { v, d }
+    }
+}
+
+impl FastExpr {
+    /// The value at the tape's inputs `ins` (by input index), its partials into
+    /// `grad[..ins.len()]` and its corners' sides into `sides[..corners]`, as [`Tape::eval`] and
+    /// [`Tape::sides`] give them.
+    pub fn eval(&self, ins: &[f64], grad: &mut [f64], sides: &mut [f64]) -> f64 {
+        let k = ins.len();
+        let out = match *self {
+            FastExpr::OpAmpClamp { k: gain, x, hi, hi_v, lo, lo_v } => {
+                let vx = Dual::input(ins[x as usize], x);
+                let d_hi = Dual::bin(Bin::Sub, vx, Dual::operand(ins, hi, hi_v));
+                let u_hi = Dual::un(Un::Uramp, d_hi);
+                let d_lo = Dual::bin(Bin::Sub, Dual::operand(ins, lo, lo_v), vx);
+                let u_lo = Dual::un(Un::Uramp, d_lo);
+                sides[0] = sgn(d_hi.v);
+                sides[1] = sgn(d_lo.v);
+                Dual::bin(Bin::Mul, Dual { v: gain, d: [0.0; 3] }, Dual::bin(Bin::Sub, u_hi, u_lo))
+            }
+            FastExpr::OpAmpTanh { ilim, v0, a, b, b_v } => {
+                let diff = Dual::bin(Bin::Sub, Dual::input(ins[a as usize], a), Dual::operand(ins, b, b_v));
+                let t = Dual::un(Un::Tanh, Dual::bin(Bin::Div, diff, Dual { v: v0, d: [0.0; 3] }));
+                Dual::bin(Bin::Mul, Dual { v: ilim, d: [0.0; 3] }, t)
+            }
+        };
+        grad[..k].copy_from_slice(&out.d[..k]);
+        out.v
+    }
+
+    /// The corners' sides alone at the inputs `ins`, as [`Tape::sides_at`] gives them.
+    pub fn sides_at(&self, ins: &[f64], sides: &mut [f64]) {
+        if let FastExpr::OpAmpClamp { x, hi, hi_v, lo, lo_v, .. } = *self {
+            let vx = ins[x as usize];
+            sides[0] = sgn(vx - hi.map_or(hi_v, |j| ins[j as usize]));
+            sides[1] = sgn(lo.map_or(lo_v, |j| ins[j as usize]) - vx);
+        }
+    }
+}
+
+impl Tape {
+    /// The native kernel this tape's shape matches ([`FastExpr`]), if any: the shape as the
+    /// op-amp macro-model writes it (the gain first), with distinct inputs on either side of each
+    /// difference, at most three inputs, no step and no time.
+    pub fn match_fast(&self) -> Option<FastExpr> {
+        if !self.steps.is_empty() || self.time || self.inputs.len() > 3 {
+            return None;
+        }
+        let ops = &self.ops;
+        let op = |i: u32| ops[i as usize];
+        let num = |i: u32| if let Op::Num(v) = op(i) { Some(v) } else { None };
+        let input = |i: u32| if let Op::In(j) = op(i) { Some(j) } else { None };
+        // an input, or a constant: (Some(input), 0) or (None, value)
+        let operand = |i: u32| match op(i) {
+            Op::In(j) => Some((Some(j), 0.0)),
+            Op::Num(v) => Some((None, v)),
+            _ => None,
+        };
+        let root = ops.len().checked_sub(1)? as u32;
+        let Op::Bin(Bin::Mul, gain, body) = op(root) else { return None };
+        let gain = num(gain)?;
+        match op(body) {
+            Op::Bin(Bin::Sub, u1, u2) => {
+                let (Op::Un(Un::Uramp, s1), Op::Un(Un::Uramp, s2)) = (op(u1), op(u2)) else { return None };
+                let (Op::Bin(Bin::Sub, x, h), Op::Bin(Bin::Sub, l, x2)) = (op(s1), op(s2)) else { return None };
+                let xj = input(x)?;
+                let ((hi, hi_v), (lo, lo_v)) = (operand(h)?, operand(l)?);
+                // the same input read twice, a side on each other input, the corners in this order
+                if input(x2)? != xj || hi == Some(xj) || lo == Some(xj) || u1 >= u2 || self.corners != [u1, u2] {
+                    return None;
+                }
+                Some(FastExpr::OpAmpClamp { k: gain, x: xj, hi, hi_v, lo, lo_v })
+            }
+            Op::Un(Un::Tanh, arg) => {
+                let Op::Bin(Bin::Div, top, v0) = op(arg) else { return None };
+                let v0 = num(v0)?;
+                let (a, b, b_v) = match op(top) {
+                    Op::In(a) => (a, None, 0.0),
+                    Op::Bin(Bin::Sub, a, b) => {
+                        let (b, b_v) = operand(b)?;
+                        (input(a)?, b, b_v)
+                    }
+                    _ => return None,
+                };
+                if b == Some(a) || !self.corners.is_empty() {
+                    return None;
+                }
+                Some(FastExpr::OpAmpTanh { ilim: gain, v0, a, b, b_v })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The partials of operation `o` among the rows of `k` before the current one.
 fn operand(done: &[f64], o: u32, k: usize) -> &[f64] {
     &done[o as usize * k..o as usize * k + k]

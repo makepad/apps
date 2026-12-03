@@ -333,6 +333,8 @@ pub struct BoundaryBank {
     /// and three per memory: (branch, w), (w, w), (w, branch). Unused slots are the trash cell.
     slots: Vec<u32>,
     tables: Vec<Option<(Arc<Table>, f64)>>,
+    /// Moves with every fed table and set value: a port's, an echo's gain (`Bank::state_gen`).
+    state_gen: u64,
 }
 
 const SLOTS: usize = 11;
@@ -340,7 +342,7 @@ const SLOTS: usize = 11;
 impl BoundaryBank {
     pub fn new(inst: Vec<Boundary>) -> Self {
         let tables = vec![None; inst.len()];
-        BoundaryBank { inst, br: Vec::new(), ports: Vec::new(), echoes: Vec::new(), slots: Vec::new(), tables }
+        BoundaryBank { inst, br: Vec::new(), ports: Vec::new(), echoes: Vec::new(), slots: Vec::new(), tables, state_gen: 0 }
     }
 
     fn value(&self, i: usize, cx: &EvalCx) -> f64 {
@@ -603,6 +605,7 @@ impl Bank for BoundaryBank {
         })
     }
     fn feed(&mut self, inst: usize, table: Arc<Table>, delay: f64) -> bool {
+        self.state_gen = self.state_gen.wrapping_add(1);
         // An empty feed clears a previous echo when the live history has a gap.
         self.tables[inst] = if table.t.is_empty() && matches!(self.inst[inst].kind, BoundaryKind::Echo { .. }) {
             None
@@ -616,6 +619,9 @@ impl Bank for BoundaryBank {
     /// gain (`g`) and whether it reads an exported gain (`exported`, 1 or 0). Switching that
     /// drops the gain table, so a newly exported gain starts from `g` until its first feed.
     fn set_param(&mut self, inst: usize, key: &str, v: f64) -> bool {
+        // any call may set a value: the count moves for a refused key too, which costs a fast path
+        // one fresh look
+        self.state_gen = self.state_gen.wrapping_add(1);
         if let BoundaryKind::Echo { of } = self.inst[inst].kind {
             let Some(e) = self.echoes.get_mut(of as usize).and_then(|es| es.iter_mut().find(|e| e.inst == inst)) else { return false };
             match key {
@@ -671,5 +677,8 @@ impl Bank for BoundaryBank {
             "l" => Some(p.l),
             _ => None,
         }
+    }
+    fn state_gen(&self) -> u64 {
+        self.state_gen
     }
 }

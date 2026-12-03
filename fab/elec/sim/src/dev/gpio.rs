@@ -1,7 +1,7 @@
 //! MCU pads with rail conductances, finite edges, PWM preload and voltage watches.
 
 use crate::circuit::{Gpio, GpioParams, PinEdge, PinMode, PinPull, Retuned};
-use crate::stamp::{Bank, EvalCx, Stamps, Topology, Unk};
+use crate::stamp::{Bank, EvalCx, Stamps, Tier, Topology, Unk};
 
 #[derive(Clone, Copy)]
 struct Ramp {
@@ -46,6 +46,10 @@ pub struct GpioBank {
     hits: Vec<(u32, f64)>,
     /// The time resolution (`Bank::set_res`): an edge's ramp no longer than it ends with no corner.
     res: f64,
+    /// A pad's tier changed since the solver last asked (`Bank::take_tier_dirty`).
+    tier_dirty: bool,
+    /// Moves with every change of a pad's mode, ramp or pending write (`Bank::state_gen`).
+    state_gen: u64,
 }
 
 fn valid_mode(mode: PinMode) -> bool {
@@ -174,7 +178,13 @@ impl GpioBank {
     pub fn new(inst: Vec<Gpio>) -> Self {
         let runtime = vec![Runtime::default(); inst.len()];
         let slots = Vec::with_capacity(8 * inst.len());
-        Self { inst, runtime, slots, watches: Vec::new(), hits: Vec::new(), res: 0.0 }
+        Self { inst, runtime, slots, watches: Vec::new(), hits: Vec::new(), res: 0.0, tier_dirty: false, state_gen: 0 }
+    }
+
+    /// A pad's mode, ramp or pending write changed: its tier may have.
+    fn changed(&mut self) {
+        self.tier_dirty = true;
+        self.state_gen = self.state_gen.wrapping_add(1);
     }
 
     // Evaluating a candidate never commits a preload: rejected steps can go back in time.
@@ -199,15 +209,34 @@ impl GpioBank {
         (gh, gl)
     }
 
-    fn settle(&mut self, i: usize, t: f64) {
+    /// Applies a pending write due at `t`; true when it did.
+    fn settle(&mut self, i: usize, t: f64) -> bool {
         if let Some((at, mode)) = self.runtime[i].pending {
             if t >= at {
                 self.inst[i].mode = mode;
                 self.runtime[i].pending = None;
                 self.runtime[i].ramp = None;
                 self.runtime[i].memo = None;
+                return true;
             }
         }
+        false
+    }
+
+    /// Ends a ramp whose edge is over at `t`, a time no evaluation precedes any more: from `t` on,
+    /// `conductances` reads its end (`s` clamped to 1, `0 * old + 1 * new`), which is the rest's
+    /// value bit for bit, so the pad is at rest (a rewind restores the ramp with `set_state`).
+    /// True when it ended one.
+    fn end_ramp(&mut self, i: usize, t: f64) -> bool {
+        let Some(ramp) = self.runtime[i].ramp else { return false };
+        let t_edge = self.inst[i].params.t_edge;
+        // the ramp's own fraction is at its end, and so is every later time's (both monotonic)
+        if (t - ramp.t) / t_edge >= 1.0 && !after(ramp.t + t_edge, t) {
+            self.runtime[i].ramp = None;
+            self.runtime[i].memo = None;
+            return true;
+        }
+        false
     }
     fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
         for i in insts {
@@ -395,10 +424,19 @@ impl Bank for GpioBank {
         }
         // Each batch lies after earlier accepted batches; sort only this step's hits in place.
         self.hits[start..].sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let mut changed = false;
         for i in 0..self.inst.len() {
+            // A ramp over by the previous accepted point ends here: every time evaluated from now
+            // on lies after that point, a point a step emits after this accept (an edge's) included.
+            if let (true, Some((t_prev, _))) = (cx.tran, self.runtime[i].accepted) {
+                changed |= self.end_ramp(i, t_prev);
+            }
             let pin = &self.inst[i];
             self.runtime[i].accepted = Some((cx.t, x[pin.pad as usize] - x[pin.vss as usize]));
-            self.settle(i, cx.t);
+            changed |= self.settle(i, cx.t);
+        }
+        if changed {
+            self.changed();
         }
     }
     fn set_param(&mut self, inst: usize, key: &str, v: f64) -> bool {
@@ -415,6 +453,7 @@ impl Bank for GpioBank {
             "t_edge" => pin.params.t_edge = v,
             _ => return false,
         }
+        self.changed();
         true
     }
     fn param(&self, inst: usize, key: &str) -> Option<f64> {
@@ -434,6 +473,7 @@ impl Bank for GpioBank {
         }
         self.settle(inst, t);
         self.runtime[inst].memo = None;
+        self.changed();
         if let (PinMode::Pwm { period, origin, .. }, PinMode::Pwm { period: new_period, high, .. }) = (self.inst[inst].mode, mode) {
             let at = self.runtime[inst].pending.map_or_else(|| period_start(t, origin, period), |pending| pending.0);
             self.runtime[inst].pending = Some((at, PinMode::Pwm { period: new_period, high, origin: at }));
@@ -499,5 +539,25 @@ impl Bank for GpioBank {
         };
         self.inst[inst].mode = mode;
         self.runtime[inst] = Runtime { ramp, pending, accepted: None, memo: None };
+        self.changed();
+    }
+    /// A pad at rest (an output, an input or an open drain, with no edge ramping and no write
+    /// pending) is `Fixed`: its conductances are constants and its currents linear in `x`. A PWM
+    /// pad, a ramping edge or a pending write follows time and iterates. The tier changes on an
+    /// accepted point (an edge's ramp ends, a write lands) or a write or state set on the bank,
+    /// which `take_tier_dirty` reports.
+    fn tier(&self, inst: usize) -> Tier {
+        let rt = &self.runtime[inst];
+        if matches!(self.inst[inst].mode, PinMode::Pwm { .. }) || rt.ramp.is_some() || rt.pending.is_some() {
+            Tier::Iterate
+        } else {
+            Tier::Fixed
+        }
+    }
+    fn take_tier_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.tier_dirty)
+    }
+    fn state_gen(&self) -> u64 {
+        self.state_gen
     }
 }

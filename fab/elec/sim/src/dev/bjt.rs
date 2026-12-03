@@ -217,6 +217,27 @@ struct Last {
     evaluated: bool,
 }
 
+/// A fresh evaluation `settle` made and found off the solve's line: the confirming load that
+/// follows evaluates the same transistor at the same point unless a limiter moves it, so it takes
+/// this one when its (limited) inputs are these bit for bit. `evaluate` is a function of these
+/// inputs and the model alone, and every change of the model drops it.
+#[derive(Clone, Copy)]
+struct StagedEval {
+    vbe: f64,
+    vbc: f64,
+    vbext: f64,
+    vsub: f64,
+    gmin: f64,
+    out: Last,
+}
+
+impl StagedEval {
+    fn is_for(&self, vbe: f64, vbc: f64, vbext: f64, vsub: f64, gmin: f64) -> bool {
+        self.vbe.to_bits() == vbe.to_bits() && self.vbc.to_bits() == vbc.to_bits() && self.vbext.to_bits() == vbext.to_bits()
+            && self.vsub.to_bits() == vsub.to_bits() && self.gmin.to_bits() == gmin.to_bits()
+    }
+}
+
 struct Currents {
     ibf: Bias,
     ibr: Bias,
@@ -246,11 +267,26 @@ fn currents(m: &BjtModel, d: &Derived, vbe: f64, vbc: f64, gmin: f64) -> Current
     };
     let qb = q1.mul(high);
     let ice = ibf.add(ibr.scale(-1.0)).div(qb);
-    let (ee, de) = exp_lin(vbe / (m.ne * d.vt));
-    let (ec, dc) = exp_lin(vbc / (m.nc * d.vt));
-    let ibe = ibf.scale(1.0 / d.bf).add(Bias { v: d.ise * (ee - 1.0) + gmin * vbe, be: d.ise * de / (m.ne * d.vt) + gmin, bc: 0.0 });
-    let ibc = ibr.scale(1.0 / d.br).add(Bias { v: d.isc * (ec - 1.0) + gmin * vbc, be: 0.0, bc: d.isc * dc / (m.nc * d.vt) + gmin });
+    let (le, dle) = leakage(d.ise, m.ne * d.vt, vbe, gmin);
+    let (lc, dlc) = leakage(d.isc, m.nc * d.vt, vbc, gmin);
+    let ibe = ibf.scale(1.0 / d.bf).add(Bias { v: le, be: dle, bc: 0.0 });
+    let ibc = ibr.scale(1.0 / d.br).add(Bias { v: lc, be: 0.0, bc: dlc });
     Currents { ibf, ibr, qb, ic: ice.add(ibc.scale(-1.0)), ib: ibe.add(ibc) }
+}
+
+/// A junction's recombination leakage `is (exp(v / nvt) - 1)` with the junction's `gmin`, and its
+/// slope. A model without it (`ise` or `isc` 0, most) skips the exponential where it is finite
+/// (below `exp_lin`'s linear part, which can overflow): `0 * (e - 1)` and `0 * de` are zeros,
+/// which leave `gmin v` and `gmin` as they are unless those are -0 (then the zeros' signs decide,
+/// and the formula is taken), so the bits are the full formula's wherever it is skipped.
+fn leakage(is: f64, nvt: f64, v: f64, gmin: f64) -> (f64, f64) {
+    let gv = gmin * v;
+    let x = v / nvt;
+    if is == 0.0 && x < 80.0 && gv.is_finite() && !(gv == 0.0 && gv.is_sign_negative()) && !gmin.is_sign_negative() {
+        return (0.0 + gv, 0.0 + gmin);
+    }
+    let (e, de) = exp_lin(x);
+    (is * (e - 1.0) + gv, is * de / nvt + gmin)
 }
 
 /// The finite-IRB spreading factor and d(factor)/dx, x = max(ib/irb, 0).
@@ -370,6 +406,11 @@ pub struct BjtBank {
     pub bypass: bool,
     /// Evaluations the bypass skipped (`Bank::bypassed`).
     bypassed: u64,
+    /// Per instance, the evaluation `settle` refused (`StagedEval`); neither iteration history nor
+    /// state (`iter_state`, `state` leave it out), as it changes no result.
+    staged: Vec<Option<StagedEval>>,
+    /// Moves with every set value or state (`Bank::state_gen`).
+    state_gen: u64,
 }
 
 // Intrinsic 3x3, base resistor 2x4, collector/emitter resistors, external BC and substrate.
@@ -381,8 +422,12 @@ impl BjtBank {
         Self {
             inst, model, der: vec![Derived::default(); n], last: vec![Last::default(); n], factor_forward: vec![(false, false); n],
             bi: Vec::new(), ci: Vec::new(), ei: Vec::new(), slots: Vec::new(), temp: 300.15, tnom: 300.15,
-            bypass: false, bypassed: 0,
+            bypass: false, bypassed: 0, staged: vec![None; n], state_gen: 0,
         }
+    }
+    /// The model or the derived values changed: no staged evaluation stands.
+    fn drop_staged(&mut self) {
+        self.staged.fill(None);
     }
     fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
         for i in insts {
@@ -415,7 +460,12 @@ impl BjtBank {
                 }
                     (vbe, vbc)
                 };
-                let lin = evaluate(m, d, vbe, vbc, vbext, vsub, cx.gmin);
+                // checked after the limiters: a limited junction misses and is evaluated where
+                // the limiter put it
+                let lin = match self.staged[i].take() {
+                    Some(staged) if staged.is_for(vbe, vbc, vbext, vsub, cx.gmin) => staged.out,
+                    _ => evaluate(m, d, vbe, vbc, vbext, vsub, cx.gmin),
+                };
                 let step = [be - last.vbe, bc - last.vbc];
                 let pred_ic = last.ic.linearised(step);
                 let pred_ib = last.ib.linearised(step);
@@ -566,6 +616,7 @@ impl Bank for BjtBank {
             self.der[i] = Derived::new(m, q.area, temp, tnom);
             self.last[i].evaluated = false;
         }
+        self.drop_staged();
     }
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
@@ -644,6 +695,8 @@ impl Bank for BjtBank {
         *field = v;
         self.der[inst] = Derived::new(&self.model[inst], self.inst[inst].area, self.temp, self.tnom);
         self.last[inst].evaluated = false;
+        self.drop_staged();
+        self.state_gen = self.state_gen.wrapping_add(1);
         true
     }
     fn param(&self, inst: usize, key: &str) -> Option<f64> {
@@ -677,6 +730,10 @@ impl Bank for BjtBank {
     }
     fn value_edited(&mut self) {
         self.last.iter_mut().for_each(|last| last.evaluated = false);
+        self.drop_staged();
+    }
+    fn state_gen(&self) -> u64 {
+        self.state_gen
     }
     fn bypassed(&self) -> u64 {
         self.bypassed
@@ -715,6 +772,8 @@ impl Bank for BjtBank {
                 && cx.agrees(now.qs, last.qs + last.cs * (vsub - last.vsub), cx.chgtol)
                 && (m.rb <= 0.0 || cx.agrees(vb / now.rbb.v, base_current(last.rbb, vb, step), cx.abstol));
             if !agrees {
+                // the confirming load evaluates it again at this point, unless a limiter moves it
+                self.staged[i] = Some(StagedEval { vbe: be, vbc: bc, vbext, vsub, gmin: cx.gmin, out: now });
                 return false;
             }
             self.last[i] = now;
@@ -729,6 +788,36 @@ impl Bank for BjtBank {
             self.last[inst].vbe = *vbe;
             self.last[inst].vbc = *vbc;
             self.last[inst].evaluated = false;
+            self.staged[inst] = None;
+            self.state_gen = self.state_gen.wrapping_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model without recombination leakage (`ise`, `isc` 0) skips the exponential: the value and
+    /// slope are the full formula's bits at every finite voltage, a -0 among them (a PNP's
+    /// unbiased junction) and a `gmin` of 0, and a leaking junction takes the full formula.
+    #[test]
+    fn leakage_without_is_skips_the_exponential_bit_for_bit() {
+        let nvt = 1.5 * junction::vt(300.15);
+        let full = |is: f64, v: f64, gmin: f64| {
+            let (e, de) = exp_lin(v / nvt);
+            (is * (e - 1.0) + gmin * v, is * de / nvt + gmin)
+        };
+        // the exponential's own range, its linear part (80 nVt and up) and its overflow
+        let volts = [0.0, -0.0, 1e-320, -1e-320, 1e-300, -1e-300, 1e-17, -1e-17, 0.3, -0.3, 0.75, -5.0, 3.1, 80.0 * nvt, 9.0, 1e3, -1e3, 1e300, -1e300];
+        for is in [0.0, -0.0, 2e-14] {
+            for gmin in [1e-12, 0.0, -0.0, 1e-9] {
+                for v in volts {
+                    let (a, b) = (leakage(is, nvt, v, gmin), full(is, v, gmin));
+                    assert_eq!((a.0.to_bits(), a.1.to_bits()), (b.0.to_bits(), b.1.to_bits()),
+                        "is {is:e}, gmin {gmin:e}, v {v:e}: {a:?} against the full formula's {b:?}");
+                }
+            }
         }
     }
 }

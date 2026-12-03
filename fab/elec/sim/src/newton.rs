@@ -519,6 +519,20 @@ impl Solver {
         written
     }
 
+    /// A bank whose instances changed tier by their own state (`Bank::take_tier_dirty`: a GPIO's
+    /// edge began or ended, a state set on the bank directly) drops the tier plan, so the next
+    /// transient load folds what now rests and evaluates what now moves. Every bank is asked, so
+    /// each clears its flag.
+    fn check_tier_dirty(&mut self) {
+        let mut dirty = false;
+        for b in &mut self.banks {
+            dirty |= b.take_tier_dirty();
+        }
+        if dirty {
+            self.tiers = None;
+        }
+    }
+
     /// A value of instance `i` of bank `b` may have changed: a plan that folded it, or that would
     /// fold it now, is dropped, and the next transient load builds it again from the new values.
     fn edited(&mut self, b: usize, i: usize) {
@@ -574,6 +588,7 @@ impl Solver {
     /// transient (`Options::tiers`) the iterating ones on top of the folded rest (`tiers`), which
     /// writes the same arrays. Returns the non-converged count and the last such (bank, instance).
     pub fn load(&mut self, cx: &EvalCx) -> (u32, Option<(usize, u32)>) {
+        self.check_tier_dirty();
         self.chord.contracting = false;
         self.stats.loads += 1;
         let timed;
@@ -858,6 +873,7 @@ impl Solver {
     /// Jacobian always gets an ordinary Newton confirmation, so charge_at_solution
     /// and the stiff error filter see the accepted step's C and numeric factors.
     fn chord_step(&mut self, cx: &EvalCx, ig: Integ, previous: Option<f64>) -> Option<bool> {
+        self.check_tier_dirty();
         let plan = self.tiers.as_mut()?;
         if !plan.synced || (ig.a0 - plan.jac_a0).abs() > 0.02 * plan.jac_a0 { return None; }
         let timed = self.profile.is_some().then(Instant::now);

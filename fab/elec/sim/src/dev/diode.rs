@@ -140,6 +140,18 @@ struct Last {
     pwl: bool,
 }
 
+/// A fresh evaluation `settle` made and found off the solve's line, for the confirming load at the
+/// same point (`bjt::StagedEval`'s twin): taken when that load's limited junction voltage, `gmin`
+/// and piecewise mode are these bit for bit. Every change of the model, its derived values or its
+/// forward line drops it.
+#[derive(Clone, Copy)]
+struct StagedDiode {
+    vd: f64,
+    gmin: f64,
+    pwl: bool,
+    out: Last,
+}
+
 #[derive(Clone)]
 pub struct DiodeBank {
     pub inst: Vec<Diode>,
@@ -158,6 +170,11 @@ pub struct DiodeBank {
     tnom: f64,
     coarse: bool,
     factor_v: Vec<f64>,
+    /// Per instance, the evaluation `settle` refused (`StagedDiode`); neither iteration history nor
+    /// state, as it changes no result.
+    staged: Vec<Option<StagedDiode>>,
+    /// Moves with every set value or state (`Bank::state_gen`).
+    state_gen: u64,
 }
 
 const SLOTS: usize = 8;
@@ -168,6 +185,7 @@ impl DiodeBank {
         DiodeBank {
             inst, model, der: vec![Derived::default(); n], last: vec![Last::default(); n], ai: Vec::new(), slots: Vec::new(),
             bypass: false, bypassed: 0, temp: 300.15, tnom: 300.15, coarse: false, factor_v: vec![0.0; n],
+            staged: vec![None; n], state_gen: 0,
         }
     }
 
@@ -195,6 +213,7 @@ impl DiodeBank {
         };
         // the last evaluation was of the old temperature's junction: no bypass on it
         self.last[i].evaluated = false;
+        self.staged[i] = None;
     }
 
     /// The model's DC current and conductance at junction voltage `vd`, and the diffusion part
@@ -303,7 +322,12 @@ impl DiodeBank {
             } else {
                 vx
             };
-            let now = Self::evaluate(m, dv, vd, cx.gmin, pwl);
+            // checked after the limiter: a limited junction misses and is evaluated where the
+            // limiter put it
+            let now = match self.staged[i].take() {
+                Some(st) if st.vd.to_bits() == vd.to_bits() && st.gmin.to_bits() == cx.gmin.to_bits() && st.pwl == pwl => st.out,
+                _ => Self::evaluate(m, dv, vd, cx.gmin, pwl),
+            };
             let Last { id, gd, q, c, .. } = now;
             let pred = last.id + last.gd * (vx - last.vd);
             if (pred - id).abs() > cx.reltol * pred.abs().max(id.abs()) + cx.abstol {
@@ -411,6 +435,7 @@ impl Bank for DiodeBank {
             _ => return false,
         }
         self.derive(inst);
+        self.state_gen = self.state_gen.wrapping_add(1);
         true
     }
     fn param(&self, inst: usize, key: &str) -> Option<f64> {
@@ -476,6 +501,8 @@ impl Bank for DiodeBank {
     /// Require the junction current to agree with the series-branch current
     /// before fitting, so a capacitive edge cannot set the forward drop.
     fn accept(&mut self, x: &[f64], cx: &EvalCx) {
+        // a forward line fitted here changes what a piecewise evaluation gives
+        self.staged.fill(None);
         if !self.coarse || cx.reltol < 1e-2 || !cx.tran { return; }
         for (i, (d, dv)) in self.inst.iter().zip(&mut self.der).enumerate() {
             if dv.forward.is_some() || dv.gs <= ForwardLine::OFF || !self.last[i].evaluated || self.last[i].pwl { continue; }
@@ -501,6 +528,8 @@ impl Bank for DiodeBank {
         if let Some(&v) = s.first() {
             self.last[inst].vd = v;
             self.last[inst].evaluated = false;
+            self.staged[inst] = None;
+            self.state_gen = self.state_gen.wrapping_add(1);
         }
     }
     fn value_edited(&mut self) {
@@ -508,6 +537,10 @@ impl Bank for DiodeBank {
             last.evaluated = false;
             dv.forward = None;
         }
+        self.staged.fill(None);
+    }
+    fn state_gen(&self) -> u64 {
+        self.state_gen
     }
     fn bypassed(&self) -> u64 {
         self.bypassed
@@ -536,6 +569,8 @@ impl Bank for DiodeBank {
             let now = Self::evaluate(m, dv, vx, cx.gmin, pwl);
             let step = vx - last.vd;
             if !cx.agrees(now.id, last.id + last.gd * step, cx.abstol) || !cx.agrees(now.q, last.q + last.c * step, cx.chgtol) {
+                // the confirming load evaluates it again at this point, unless the limiter moves it
+                self.staged[i] = Some(StagedDiode { vd: vx, gmin: cx.gmin, pwl, out: now });
                 return false;
             }
             self.last[i] = now;

@@ -1,5 +1,5 @@
 //! The three-tier load (`tiers`, ESIMRT S3). A transient load folds the linear devices (R, C, L,
-//! K, E, F, G, H, V and I) and evaluates the others on top:
+//! K, E, F, G, H, V and I, and a GPIO pad at rest) and evaluates the others on top:
 //! - its `g` and `c` are bit-equal to a whole load's, and `f` and `q` agree within rounding, on a
 //!   circuit with every kind of device;
 //! - a Newton iteration's factor with it is bit-equal to one without it, whatever moved between
@@ -7,7 +7,10 @@
 //! - a transient with it agrees with one without it within rounding-level differences;
 //! - a value edit mid-run is heard at once: the load right after it is bit-equal to a fresh
 //!   solver's built with the new value, and the run follows the whole-load reference from there,
-//!   in Exact and in Fast.
+//!   in Exact and in Fast;
+//! - a GPIO pad folds while it rests, iterates from a write through its edge's ramp and folds
+//!   again once an accepted point lies past the ramp, the loads bit-equal in `g` and `c` to whole
+//!   ones throughout, a state set on its bank directly (a rewind) included.
 
 use fab_elec_sim::analysis::op::operating_point;
 use fab_elec_sim::analysis::tran::{Accepted, Stepper};
@@ -23,7 +26,7 @@ fn expr(text: &str) -> Expr {
 }
 
 /// Every kind of device around one supply: folded ones (R, C, L, K, E, F, G, H, a DC V, a pulsed V,
-/// a noise I) and iterating ones (D, Q, B, S, GPIO).
+/// a noise I, a resting GPIO) and iterating ones (D, Q, B, S).
 fn mixed() -> SimCircuit {
     let mut c = SimCircuit::new();
     c.model("dm", ModelKind::Diode, &[("cjo", 2e-12), ("rs", 5.0), ("bv", 6.0)]);
@@ -81,8 +84,8 @@ fn tiered_load_matches_whole_load() {
     let mut tiered = Solver::new(&mixed()).expect("the mixed circuit builds");
     let tiers: Vec<(&str, Tier)> = tiered.banks.iter().flat_map(|b| (0..b.len()).map(move |i| (b.kind(), b.tier(i)))).collect();
     for (kind, tier) in &tiers {
-        let folded = matches!(*kind, "R" | "C" | "L" | "K" | "ctl" | "V" | "I");
-        assert_eq!(tier.folded(), folded, "{kind} is folded exactly when it is linear: {tier:?}");
+        let folded = matches!(*kind, "R" | "C" | "L" | "K" | "ctl" | "V" | "I" | "GPIO");
+        assert_eq!(tier.folded(), folded, "{kind} is folded exactly when it is linear (a pad at rest is): {tier:?}");
     }
     assert_eq!(tiers.iter().filter(|t| t.1 == Tier::Timed).count(), 2, "the pulsed V and the noise I follow time");
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
@@ -328,4 +331,144 @@ fn a_smooth_rc_reuses_the_lu_and_refactors_after_an_edit() {
             assert!((x[out] - v).abs() < 1e-5, "res {res} at {t}: {} V against {v} V", x[out]);
         }
     }
+}
+
+/// One load of each at `x` and `t` (a transient's, limiting on): `g` and `c` bit-equal, `f` and `q`
+/// within the rounding of each row's terms.
+fn same_load(whole: &mut Solver, tiered: &mut Solver, x: &[f64], t: f64, what: &str) {
+    whole.x.copy_from_slice(x);
+    tiered.x.copy_from_slice(x);
+    let mut cx = whole.base_cx();
+    cx.tran = true;
+    cx.t = t;
+    let (a, b) = (whole.load(&cx), tiered.load(&cx));
+    assert_eq!(a.0, b.0, "{what}: the same instances flag non-convergence");
+    for s in 1..whole.g.len() {
+        assert_eq!(whole.g[s].to_bits(), tiered.g[s].to_bits(), "{what}: g[{s}] {:e} against {:e}", whole.g[s], tiered.g[s]);
+        assert_eq!(whole.c[s].to_bits(), tiered.c[s].to_bits(), "{what}: c[{s}] {:e} against {:e}", whole.c[s], tiered.c[s]);
+    }
+    for u in 1..whole.f.len() {
+        let mut scale = 0.0f64;
+        for s in 1..whole.g.len() {
+            if whole.slot_row[s] as usize == u {
+                scale += (whole.g[s].abs() + whole.c[s].abs()) * x[whole.slot_col[s] as usize].abs();
+            }
+        }
+        let (fa, fb, qa, qb) = (whole.f[u], tiered.f[u], whole.q[u], tiered.q[u]);
+        assert!((fa - fb).abs() <= 1e-14 * (scale + fa.abs()) + 1e-300, "{what}: f[{u}] {fa:e} against {fb:e}");
+        assert!((qa - qb).abs() <= 1e-14 * (scale + qa.abs()) + 1e-300, "{what}: q[{u}] {qa:e} against {qb:e}");
+    }
+}
+
+/// A GPIO pad folds while it rests and iterates while its edge ramps: a write starts the ramp (the
+/// pad iterates at once), and the first accepted point after one that lies past the ramp's end
+/// folds it again (the bank tells the solver, which builds its plan anew). A state set on the bank
+/// directly, past the solver (a rewind to a point inside the ramp), unfolds it as well. Every load
+/// on the way is a whole load's in `g` and `c`, bit for bit; and a transient with a write mid-run
+/// follows the whole-load run and ends with its pad folded.
+#[test]
+fn gpio_resting_folds_and_ramp_unfolds_then_refolds() {
+    let mut whole = Solver::new(&mixed()).expect("the mixed circuit builds");
+    whole.opts.tiers = false;
+    let mut tiered = Solver::new(&mixed()).expect("the mixed circuit builds");
+    let pad = tiered.find_device("p1").expect("the pad");
+    let t_edge = PIN.t_edge;
+    let voltage: Vec<bool> = whole.unknowns.iter().map(|u| u.kind == UnkKind::Voltage).collect();
+    let mut rng = Rng(0x6a09_e667_f3bc_c909);
+    let fresh_x = |rng: &mut Rng| -> Vec<f64> {
+        (0..voltage.len()).map(|u| if u == 0 { 0.0 } else if voltage[u] { 6.0 * rng.next() - 1.0 } else { 1e-3 * (rng.next() - 0.5) }).collect()
+    };
+    // how the pad stands, in the bank and in the plan the last load used
+    let folded = |s: &Solver| {
+        let tier = s.banks[pad.0].tier(pad.1);
+        let plan = s.tiers.as_ref().expect("a transient load builds the plan");
+        let in_plan = plan.iterate[pad.0].binary_search(&(pad.1 as u32)).is_err();
+        assert_eq!(tier.folded(), in_plan, "the plan folds the pad exactly when its tier does: {tier:?}");
+        in_plan
+    };
+    let accept = |s: &mut Solver, x: &[f64], t: f64| {
+        let mut cx = s.base_cx();
+        cx.tran = true;
+        cx.t = t;
+        for b in s.banks.iter_mut() {
+            b.accept(x, &cx);
+        }
+    };
+    let gen = |s: &Solver| s.banks[pad.0].state_gen();
+    let xs = fresh_x(&mut rng);
+    same_load(&mut whole, &mut tiered, &xs, 1e-6, "at rest");
+    assert!(folded(&tiered), "a pad at rest is folded");
+    accept(&mut whole, &xs, 1e-6);
+    accept(&mut tiered, &xs, 1e-6);
+    // a write at 2 us: the ramp runs to 2 us + t_edge
+    let g0 = gen(&tiered);
+    let t_write = 2e-6;
+    for s in [&mut whole, &mut tiered] {
+        s.pin_write(pad, t_write, PinMode::OutLow).expect("the pad takes the write");
+    }
+    assert!(gen(&tiered) != g0, "a write moves the bank's state count");
+    let inside = tiered.banks[pad.0].state(pad.1);
+    let xs = fresh_x(&mut rng);
+    same_load(&mut whole, &mut tiered, &xs, t_write + 0.3 * t_edge, "inside the ramp");
+    assert!(!folded(&tiered), "a ramping pad iterates");
+    // accepted inside the ramp, then past its end: still iterating (the ramp ends at the next one)
+    for (t, what) in [(t_write + 0.5 * t_edge, "inside the ramp, accepted"), (t_write + 3.0 * t_edge, "past the ramp, first accepted")] {
+        accept(&mut whole, &xs, t);
+        accept(&mut tiered, &xs, t);
+        let xs = fresh_x(&mut rng);
+        same_load(&mut whole, &mut tiered, &xs, t + 0.1 * t_edge, what);
+        assert!(!folded(&tiered), "{what}: the pad still iterates");
+    }
+    let g1 = gen(&tiered);
+    accept(&mut whole, &xs, t_write + 5.0 * t_edge);
+    accept(&mut tiered, &xs, t_write + 5.0 * t_edge);
+    assert!(gen(&tiered) != g1, "the ramp's end moves the bank's state count");
+    for k in 0..3 {
+        let xs = fresh_x(&mut rng);
+        same_load(&mut whole, &mut tiered, &xs, t_write + (6.0 + k as f64) * t_edge, "rest after the ramp");
+        assert!(folded(&tiered), "an accepted point past the ramp folds the pad again");
+    }
+    // a rewind on the bank itself, past the solver, back inside the ramp
+    for s in [&mut whole, &mut tiered] {
+        s.banks[pad.0].set_state(pad.1, &inside);
+    }
+    let xs = fresh_x(&mut rng);
+    same_load(&mut whole, &mut tiered, &xs, t_write + 0.6 * t_edge, "rewound inside the ramp");
+    assert!(!folded(&tiered), "a state set inside the ramp unfolds the pad");
+
+    // a transient with a write mid-run (an edge, then rest), Exact, against whole loads
+    let run_edge = |c: SimCircuit| {
+        let mut s = Solver::new(&c).expect("the circuit builds");
+        let mut st = Stepper::start(&mut s, false, 1e-6).expect("the operating point converges");
+        let pad_net = s.unknown("pad").expect("the pad's net") as usize;
+        let mut points = Vec::new();
+        let mut written = false;
+        while st.t() < 6e-6 {
+            st.step(&mut s, 6e-6, &mut |s: &Solver, a: &Accepted| points.push((a.t, s.x[pad_net]))).expect("the transient runs");
+            if !written && st.t() >= 2e-6 {
+                let t = st.t();
+                s.pin_write(pad, t, PinMode::OutLow).expect("the pad takes the write");
+                st.restart(&s);
+                written = true;
+            }
+        }
+        (s, points)
+    };
+    let mut reference = mixed();
+    reference.opts.tiers = false;
+    let (s, a) = run_edge(mixed());
+    let (_, b) = run_edge(reference);
+    assert!(folded(&s), "the pad rests folded at the run's end");
+    assert!(a.iter().any(|p| p.0 > 3e-6 && p.1 < 0.5) && a.iter().any(|p| p.0 < 2e-6 && p.1 > 3.0), "the pad falls from its pull-up to low");
+    let mut same = 0;
+    for (p, q) in a.iter().zip(&b) {
+        if p.0 != q.0 {
+            break;
+        }
+        same += 1;
+        assert!((p.1 - q.1).abs() <= 1e-9 * q.1.abs().max(1.0), "the pad at {:e}: {:e} against the whole-load {:e}", p.0, p.1, q.1);
+    }
+    assert!(same >= 5, "the steps part at point {same}");
+    let (ea, eb) = (a.last().expect("points"), b.last().expect("points"));
+    assert!((ea.1 - eb.1).abs() < 1e-3, "the pad ends at {:e} against the whole-load {:e}", ea.1, eb.1);
 }

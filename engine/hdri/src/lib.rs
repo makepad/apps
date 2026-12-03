@@ -31,6 +31,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use makepad_draw::*;
+use makepad_hdri_studio::{camera_white, clean_texel as texel, tinted, MAX_RADIANCE};
 use makepad_render_material::ibl::{self, EnvMap};
 
 pub mod params;
@@ -168,10 +169,6 @@ const SHELL_FILL_ALBEDO: f32 = 4.0;
 /// they lie within this share of its distance (`Env::street_lamps_over`): the horizon haze's blend changes by about
 /// twice the share there (at 100 m its share of a rail's own light by 0.2 % of it), the air over a distance by less.
 const AIR_KEPT: f32 = 0.01;
-
-/// The strongest radiance a bake writes: far above any real sun, but finite,
-/// so a layer bug cannot put infinity into an export or the SH projection.
-const MAX_RADIANCE: f32 = 1.0e30;
 
 /// The width a shadow caster's bloom raster is tied to when an `Env` is not told
 /// the width it is baked at ([`Env::new_for_width`]): the released preview's and
@@ -532,7 +529,7 @@ use makepad_render::{sky, sun};
 /// `hdri_` and the preset's name, lowercase with `_` for spaces and dashes.
 pub const HDRI_PREFIX: &str = "hdri_";
 /// A preset named in a Scene3D document is baked at this width.
-pub const PROCEDURAL_HDRI_WIDTH: usize = 1024;
+pub use makepad_hdri_studio::PROCEDURAL_HDRI_WIDTH;
 /// The presets as Scene3D names them, in `presets::PRESET_NAMES` order:
 /// [`HDRI_PREFIX`] and the preset's name, lowercase with `_` for spaces and
 /// dashes (`presets::preset` ignores case and treats '-', '_' and ' ' alike,
@@ -585,22 +582,6 @@ const RAIL_ALPHA: f32 = 0.26;
 /// How far off a room's axis the ground's road may bow at the room's mouth before its bend is moved past the mouth
 /// (metres; the road's lanes are 3.5 m wide).
 pub const ROOM_BEND_SAGITTA_M: f32 = 0.5;
-
-/// What a camera balanced at `kelvin` makes of the display's white (the generator's sky and sun, D65): the inverse of
-/// that colour temperature's white (`studio::kelvin_to_rgb`, on the Planckian locus), at luminance 1, so a light at
-/// `kelvin` reads white, as a camera's kelvin setting makes it, and the rest of the map keeps its brightness. 6500 K
-/// is therefore not the display's white: the locus there lies a little under D65 (Duv about -0.003), so a camera
-/// balanced at 6500 K turns the map about 5 % greener (r/g 0.94, b/g 0.95); only None keeps the display's white.
-fn camera_white(kelvin: f32) -> Vec3f {
-    let k = studio::kelvin_to_rgb(kelvin);
-    let t = vec3f(1.0 / k.x.max(1.0e-3), 1.0 / k.y.max(1.0e-3), 1.0 / k.z.max(1.0e-3));
-    t / crate::sky::luminance(t)
-}
-
-/// `c` through the camera's white (`Env::white`), channel by channel.
-fn tinted(c: Vec3f, white: Vec3f) -> Vec3f {
-    vec3f(c.x * white.x, c.y * white.y, c.z * white.z)
-}
 
 /// What a bake asks of its marched cloud volumes ([`Env::new_for_bake_par`]; cloud volumes design §12.1). The default
 /// is a released bake whose clouds the CPU may march: every grid filled, as `Env::new_for_width_par`.
@@ -5547,9 +5528,7 @@ impl Env {
         // The key's reach: its covering cone (a disc's outer limb, a light's
         // reach box) and two texels past it, which holds the refinement's 1.5
         // around a disc.
-        let step = std::f32::consts::PI / h as f32;
-        let cone = key.cos_cover.min(key.cos_radius).clamp(-1.0, 1.0).acos();
-        let reach = (cone + 2.0 * step).min(std::f32::consts::PI);
+        let reach = makepad_hdri_studio::key_rebake_reach(&key, h);
         let mut keyless = map.clone();
         rebake_cone(&mut keyless, key.dir.normalize(), reach, &self.hot_spots(), &radiance, run);
         Some(keyless)
@@ -5916,23 +5895,6 @@ fn floor_mirror_share(d: Vec3f, normal: Vec3f, kept: f32, water: f32, ice: f32) 
     kept * (weather::water_fresnel((-d.dot(normal)).clamp(0.0, 1.0)) * water + frozen * ice)
 }
 
-/// One baked channel made safe for every consumer: NaN becomes 0, a negative
-/// becomes 0 (radiance is never negative) and the rest stays finite. Layer
-/// tests that need the raw values call `Env::radiance` directly.
-fn clean_radiance(v: f32) -> f32 {
-    if v.is_nan() {
-        0.0
-    } else {
-        v.clamp(0.0, MAX_RADIANCE)
-    }
-}
-
-/// A texel's RGB from a radiance: the array crossing plus the clean-up. Both
-/// bakes go through this one function, which is what keeps them bit-identical.
-fn texel(radiance: Vec3f) -> [f32; 3] {
-    [clean_radiance(radiance.x), clean_radiance(radiance.y), clean_radiance(radiance.z)]
-}
-
 /// The serial bake behind `Env::bake`, over any radiance function.
 fn bake_with(width: usize, radiance: &dyn Fn(Vec3f) -> Vec3f) -> EnvMap {
     EnvMap::from_fn(width, |d| texel(radiance(vec(d))))
@@ -5959,6 +5921,9 @@ fn bake_par_hot(
     hot: &[HotSpot],
     run: impl FnOnce(usize, &(dyn Fn(usize) + Sync)),
 ) -> EnvMap {
+    if hot.is_empty() {
+        return makepad_hdri_studio::bake_equirect_par(width, radiance, run);
+    }
     // from_fn's size rounding, so the two bakes agree on every request.
     let width = width.max(2);
     let height = (width / 2).max(1);
@@ -6017,6 +5982,9 @@ fn rebake_cone(
     radiance: &(dyn Fn(Vec3f) -> Vec3f + Sync),
     run: impl FnOnce(usize, &(dyn Fn(usize) + Sync)),
 ) {
+    if hot.is_empty() {
+        return makepad_hdri_studio::rebake_cone_par(map, centre, reach, radiance, run);
+    }
     let (width, height) = (map.width, map.height);
     let cos_reach = reach.cos();
     let spots = hot_reaches(hot, width, height);

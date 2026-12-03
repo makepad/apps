@@ -1169,25 +1169,22 @@ fn ring_light() -> HdriParams {
 /// - "Bounce card": a dim, broad card low in front lifts plastic faces and gives metal a
 ///   soft frontal reflection without filling the dark gaps.
 fn product_table() -> HdriParams {
-    let overhead = LightParams {
-        name: "Overhead scrim".to_string(),
-        shape: "scrim".to_string(),
-        azimuth_deg: 0.0,
-        elevation_deg: 70.0,
-        width_deg: 100.0,
-        height_deg: 70.0,
-        intensity_ev: 2.0,
-        kelvin: 6000.0,
-        scrim: Some(ScrimParams { source_size: 0.6, frame: 0.02 }),
-        ..LightParams::default()
-    };
-    studio(24, [0.025; 3], [0.03; 3], [0.02; 3], 0.25, vec![
-        as_key(look(light("Key", "rect", 250.0, 52.0, 45.0, 35.0, 5.2, 5600.0), 0.15, 0.35, 0.2)),
-        overhead,
-        look(light("Strip left", "rect", 280.0, 20.0, 8.0, 60.0, 3.0, 6500.0), 0.1, 0.2, 0.0),
-        look(light("Strip right", "rect", 80.0, 20.0, 8.0, 60.0, 3.0, 6500.0), 0.1, 0.2, 0.0),
-        look(light("Bounce card", "rect", 180.0, 5.0, 70.0, 15.0, -0.5, 5500.0), 0.3, 0.8, 0.0),
-    ])
+    from_studio_scene(makepad_hdri_studio::presets::product_table())
+}
+
+fn from_studio_scene(p: makepad_hdri_studio::StudioSceneParams) -> HdriParams {
+    let lights = p.lights.into_iter().map(|l| LightParams {
+        enabled: l.enabled, name: l.name, shape: l.shape.as_str().into(),
+        corner: l.corner, inner: l.inner, azimuth_deg: l.azimuth_deg, elevation_deg: l.elevation_deg,
+        width_deg: l.width_deg, height_deg: l.height_deg, roll_deg: l.roll_deg, softness: l.softness, hotspot: l.hotspot,
+        intensity_ev: l.intensity_ev, kelvin: l.kelvin, tint: l.tint, blend: l.blend.as_str().into(),
+        key: l.key, rgb: l.rgb, scrim: l.scrim, ..Default::default()
+    }).collect();
+    let mut scene = studio(p.seed, p.studio.top, p.studio.horizon, p.studio.floor, p.studio.horizon_softness, lights);
+    scene.intensity_ev = p.intensity_ev;
+    scene.rotation_deg = p.rotation_deg;
+    scene.white_balance_k = p.white_balance_k;
+    scene
 }
 
 /// A studio in a room: the gradient stays as it was (the room replaces it), the lights stand in it.

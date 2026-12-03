@@ -53,7 +53,7 @@ makepad-edit-values = { path = "../../../../libs/edit_values" }
 makepad-script = { path = "../../../../platform/script" }
 makepad-model-script = { path = "../../engine/model_script" }
 # The studio lighting's environment: the generator's Three-point rig, baked off the UI thread.
-makepad-hdri-engine = { path = "../../engine/hdri" }
+makepad-hdri-studio = { path = "../../engine/hdri_studio" }
 fab_controls = { package = "fab-controls", path = "../controls" }
 makepad-xr-stream = { path = "../../../../libs/xr_stream" }
 # The Force render mode's surface and its ray buckets.

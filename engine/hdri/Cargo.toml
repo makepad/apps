@@ -7,6 +7,7 @@ publish = false
 description = "The procedural HDRI generator: skies, studio rigs, casters, paint, skyline and floor layers as the engine's EnvMap"
 
 [dependencies]
+makepad-hdri-studio = { path = "../hdri_studio" }
 makepad-draw = { path = "../../../../draw", version = "2.0.0" }
 # The environment-map plumbing (env_map: direction helpers, the key light, the
 # IBL preparation) and the sky and sun maths are makepad free's.

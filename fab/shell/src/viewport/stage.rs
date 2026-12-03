@@ -12,7 +12,7 @@
 
 use crate::api::*;
 use crate::viewport::pack::to_render;
-use makepad_hdri_engine::HdriParams;
+use makepad_hdri_studio::StudioSceneParams;
 use makepad_render::env_map::GeneratedEnvMap;
 use makepad_scene::{Background, EnvSun, Environment, Fog, Ibl, IblSource, KeyReflection, SkyConfig, SunConfig, TextureRef, World};
 use makepad_widgets_core::makepad_draw::*;
@@ -79,8 +79,8 @@ pub(crate) struct StudioKeys {
 
 /// The selected studio's generator parameters. A missing preset or bounce card is a bug,
 /// never another look.
-pub(crate) fn studio_params(set: StudioSet) -> HdriParams {
-    let mut p = makepad_hdri_engine::presets::preset(STUDIO_PRESET).unwrap_or_else(|| panic!("the HDRI generator has no '{STUDIO_PRESET}' preset"));
+pub(crate) fn studio_params(set: StudioSet) -> StudioSceneParams {
+    let mut p = makepad_hdri_studio::presets::preset(STUDIO_PRESET).unwrap_or_else(|| panic!("the HDRI generator has no '{STUDIO_PRESET}' preset"));
     if set == StudioSet::Bright {
         p.studio.top = BRIGHT_STUDIO_TOP;
         p.studio.horizon = BRIGHT_STUDIO_HORIZON;
@@ -101,8 +101,8 @@ pub(crate) fn studio_params(set: StudioSet) -> HdriParams {
 
 /// The studio, baked at the generator's width for a named environment, its rows spread by
 /// `run`: the map with its key, the map without it, and its keys.
-pub(crate) fn bake_studio(params: &HdriParams, run: impl Fn(usize, &(dyn Fn(usize) + Sync))) -> GeneratedEnvMap {
-    makepad_hdri_engine::envmap::bake_generated_env_map(params, makepad_hdri_engine::PROCEDURAL_HDRI_WIDTH, run)
+pub(crate) fn bake_studio(params: &StudioSceneParams, run: impl Fn(usize, &(dyn Fn(usize) + Sync))) -> GeneratedEnvMap {
+    makepad_hdri_studio::bake_studio_env_map(params, makepad_hdri_studio::PROCEDURAL_HDRI_WIDTH, run)
 }
 /// Where the key hangs: turned this far from the camera about the vertical
 /// (to the camera's left), so its shadow falls beside the part in view.

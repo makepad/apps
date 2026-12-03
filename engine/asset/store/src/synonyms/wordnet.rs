@@ -61,12 +61,12 @@
 //!         idx.append((w, at))
 //!         at += len(w) + 1
 //! idx.sort()
-//! (P / "wordnet_words.bin").write_bytes("".join(g + "\n" for g in out).encode("ascii"))
+//! (P / "wordnet_words.bin").write_bytes("".join(g + "\0" for g in out).encode("ascii"))
 //! (P / "wordnet_offsets.bin").write_bytes(b"".join(o.to_bytes(4, "little") for _, o in idx))
 //! PY
 //! ```
 
-/// Synonym groups: words joined by ' ', groups terminated by '\n'. Pure ASCII.
+/// Synonym groups: words joined by ' ', groups terminated by '\0' (NUL so git/Windows never converts LF->CRLF). Pure ASCII.
 pub(super) static WORDNET_BLOB: &[u8; 340_679] = include_bytes!("wordnet_words.bin");
 
 /// Little-endian byte offsets sorted by word, then by offset for ties.

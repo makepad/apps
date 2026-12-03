@@ -194,7 +194,7 @@ fn word_at(off: u32) -> &'static str {
     let blob = wordnet::WORDNET_BLOB;
     let start = off as usize;
     let mut end = start;
-    while end < blob.len() && blob[end] != b' ' && blob[end] != b'\n' {
+    while end < blob.len() && blob[end] != b' ' && blob[end] != b'\0' {
         end += 1;
     }
     std::str::from_utf8(&blob[start..end]).expect("wordnet blob is ASCII")
@@ -204,8 +204,8 @@ fn word_at(off: u32) -> &'static str {
 fn group_at(off: u32) -> &'static str {
     let blob = wordnet::WORDNET_BLOB;
     let off = off as usize;
-    let start = blob[..off].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let end = blob[off..].iter().position(|&b| b == b'\n').map_or(blob.len(), |i| off + i);
+    let start = blob[..off].iter().rposition(|&b| b == b'\0').map_or(0, |i| i + 1);
+    let end = blob[off..].iter().position(|&b| b == b'\0').map_or(blob.len(), |i| off + i);
     std::str::from_utf8(&blob[start..end]).expect("wordnet blob is ASCII")
 }
 
@@ -281,19 +281,19 @@ mod tests {
         let blob = wordnet::WORDNET_BLOB;
         assert!(blob.is_ascii(), "blob must be ASCII");
         assert!(std::str::from_utf8(blob).is_ok(), "blob must be valid UTF-8");
-        assert_eq!(blob.last(), Some(&b'\n'), "last group must end in a newline");
+        assert_eq!(blob.last(), Some(&b'\0'), "last group must end in a NUL byte");
         for &b in blob {
             assert!(
-                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b' ' || b == b'\n',
+                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b' ' || b == b'\0',
                 "unexpected byte {b:?} in blob"
             );
         }
-        let slots = blob.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty()).count();
+        let slots = blob.split(|&b| b == b' ' || b == b'\0').filter(|w| !w.is_empty()).count();
         assert_eq!(wordnet::index_len(), slots);
         let mut prev = ("", 0);
         for i in 0..wordnet::index_len() {
             let off = wordnet::index_at(i);
-            assert!(off == 0 || matches!(blob[off as usize - 1], b' ' | b'\n'));
+            assert!(off == 0 || matches!(blob[off as usize - 1], b' ' | b'\0'));
             let w = word_at(off);
             assert!(!w.is_empty());
             assert!(prev < (w, off), "index out of order or duplicate at {w} ({off})");

@@ -46,6 +46,8 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::sep(),
         MenuItem::new(live_id!(file_export_3mf), "Export 3MF").key(&keymap::shortcut(Key::Export3mf)),
         MenuItem::new(live_id!(file_export_stl), "Export STL").key(&keymap::shortcut(Key::ExportStl)),
+        MenuItem::new(live_id!(file_export_step), "Export STEP"),
+        MenuItem::new(live_id!(file_export_obj), "Export OBJ"),
         MenuItem::new(live_id!(file_reslice), "Slice again from scratch").key(&keymap::shortcut(Key::Slice)),
         MenuItem::sep(),
         MenuItem::new(live_id!(file_examples), "Examples").flyout(
@@ -350,6 +352,8 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             _ if id == live_id!(file_save_as) => Some(ShellAction::SaveAsDialog),
             _ if id == live_id!(file_export_3mf) => Some(ShellAction::Command("export 3mf".into())),
             _ if id == live_id!(file_export_stl) => Some(ShellAction::Command("export stl".into())),
+            _ if id == live_id!(file_export_step) => Some(ShellAction::Command("export step".into())),
+            _ if id == live_id!(file_export_obj) => Some(ShellAction::Command("export obj".into())),
             _ if id == live_id!(file_reslice) => Some(ShellAction::Command("slice".into())),
             _ if id == live_id!(edit_undo) => Some(ShellAction::Command("undo".into())),
             _ if id == live_id!(edit_redo) => Some(ShellAction::Command("redo".into())),

@@ -25,7 +25,7 @@ use crate::names::{self, Names};
 use crate::ops::{self, Body, Modelling};
 use crate::profile::Frame;
 use crate::query::{self, EdgeInfo, EdgeShape};
-use crate::step::{import_step, StepImport, StepMesh};
+use crate::step::{import_step, AssemblyPart, StepImport, StepMesh};
 use crate::tess::{tessellate, TessOptions};
 use makepad_csg_brep::geom::check_memo::CheckMemo;
 use makepad_csg_brep::kernel::Kernel;
@@ -36,7 +36,7 @@ use makepad_csg_brep::topology::{brep, FaceId};
 use makepad_csg_cad::split;
 use makepad_csg_graph::edges::{DurableFaceRef, EdgeFilter, EdgeKind, EdgeSel, Face, FaceName, FaceResolve, FeatureRef, RigidFaceFrame, Role};
 use makepad_csg_graph::eval::plane_frame;
-use makepad_csg_graph::{BoolMode, BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepOp, BrepStep, BrepTaken, HoleKind, Key, MirrorPlane, Open, P3, SplitPiece, SplitPins, StepNote, TriMesh};
+use makepad_csg_graph::{BoolMode, BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepOp, BrepStep, BrepTaken, HoleKind, Key, MirrorPlane, Open, P3, SplitPiece, SplitPins, StepExportPart, StepNote, StepSchema, TriMesh};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -106,6 +106,9 @@ enum Request {
     Recipe(Vec<BrepStep>, Want),
     Step { text: Arc<str>, tessellate: bool },
     StepOut { bodies: Vec<(String, Body)>, file_name: String },
+    /// Placed recipes as one STEP assembly: each part's body is the worker's own (built, or kept
+    /// from the build that showed it).
+    StepAssembly { parts: Vec<StepExportPart>, file_name: String, schema: StepSchema },
     Iges(Arc<str>),
 }
 
@@ -535,6 +538,13 @@ impl BrepEngine for Moded {
     fn note(&self, key: Key) -> Option<StepNote> {
         self.engine.shared.note((key, self.mode), None)
     }
+    fn export_step(&self, parts: &[StepExportPart], file_name: &str, schema: StepSchema, cancelled: Option<&dyn Fn() -> bool>) -> Result<String, BrepFailure> {
+        let request = Request::StepAssembly { parts: parts.to_vec(), file_name: file_name.into(), schema };
+        match self.engine.request(self.mode, request, CancelToken::new(), cancelled)? {
+            Answer::StepText(text) => text.map_err(|e| BrepFailure { step: None, lost: None, message: e.to_string() }),
+            _ => Err(gone()),
+        }
+    }
 }
 
 /// The worker's loop: of the jobs waiting, the one of the highest class first (the budget's
@@ -863,6 +873,18 @@ impl Worker {
             match &mut job.request {
                 Request::Recipe(steps, want) => self.run(steps, want, &cancel, job.mode),
                 Request::StepOut { bodies, file_name } => Ok(Answer::StepText(crate::step::write_step(bodies, file_name, &cancel))),
+                Request::StepAssembly { parts, file_name, schema } => {
+                    let mut placed = Vec::with_capacity(parts.len());
+                    for part in parts.iter() {
+                        cancel.check()?;
+                        let Answer::Body(body) = self.run(&part.steps, &Want::Body, &cancel, job.mode)? else {
+                            return Err(BrepError::Internal("unexpected body reply".into()));
+                        };
+                        self.failing = None;
+                        placed.push(AssemblyPart { name: part.name.clone(), body: *body, transform: part.transform, color: part.color, layer: part.layer.clone() });
+                    }
+                    Ok(Answer::StepText(crate::step::write_step_assembly(&mut placed, file_name, *schema, &cancel)))
+                }
                 Request::Iges(text) => Ok(Answer::StepBodies(crate::iges::import_iges(text, &cancel))),
                 Request::Step { text, tessellate } => {
                     let import = import_step(text, &cancel);

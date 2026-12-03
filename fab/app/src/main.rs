@@ -1463,6 +1463,14 @@ impl App {
                 self.export("stl");
                 Handled
             }
+            "export step" | "step" => {
+                self.export("step");
+                Handled
+            }
+            "export obj" | "obj" => {
+                self.export("obj");
+                Handled
+            }
             "export 3mf" | "3mf" | "export" => {
                 self.export("3mf");
                 Handled

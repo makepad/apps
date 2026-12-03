@@ -15,6 +15,8 @@ use crate::p21::Param;
 pub mod product;
 pub mod topology;
 
+pub use product::StepSchema;
+
 /// Room for the longest text a finite `f64` makes: a sign, 17 mantissa digits, `.`, `e`, a sign
 /// and three exponent digits (24 in all).
 const REAL_MAX: usize = 32;

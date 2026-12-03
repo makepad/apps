@@ -45,6 +45,8 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("save as", "Save Plate As…", Some(Key::SaveAs)),
     ("export 3mf", "Export 3MF", Some(Key::Export3mf)),
     ("export stl", "Export STL", Some(Key::ExportStl)),
+    ("export step", "Export STEP", None),
+    ("export obj", "Export OBJ", None),
     ("slice", "Slice the Plate", Some(Key::Slice)),
     ("slice view", "Slice Render Mode", Some(Key::SliceView)),
     ("show supports", "Show or Hide the Supports", Some(Key::ShowSupports)),

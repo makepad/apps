@@ -490,6 +490,61 @@ impl<C: Fn() -> bool, D: FnOnce(TaskResult)> Tiled<C, D> {
     }
 }
 
+
+/// Commands and accumulated changes for one inbox, including fills a command may need early.
+#[derive(Default)]
+struct StepAcc {
+    queue: VecDeque<Queued>,
+    preview: Option<Sample>,
+    committing: Vec<Sample>,
+    preview_ticket: Option<(u64, Ticket, String)>,
+    committed: Vec<(BoardId, ItemId, u64, Arc<RuleMatrix>, ZoneFill)>,
+    deltas: BTreeMap<BoardId, BoardDelta>,
+    revision: Option<u64>,
+    preview_before: Option<u64>,
+    preview_eval_before: bool,
+    eval_before: bool,
+    refusal_before: Option<Arc<Refusal>>,
+    commit_before: Option<Arc<Committed>>,
+    changed: bool,
+    // Committed results include all changes up to a preview adoption or fill-dependent action.
+    carried: bool,
+    refreshed: bool,
+    merged: bool,
+    committed_fills_changed: bool,
+    checks_merged: bool,
+    evaluated: bool,
+    preview_changed: bool,
+    proposals_changed: bool,
+    profiles_changed: bool,
+    refusal_changed: bool,
+    case_changed: bool,
+    asked: Vec<BoardId>,
+    parked: Option<(Ticket, JobId, BoardId)>,
+    routes: Vec<RouteStart>,
+    evals: Vec<EvalJob>,
+    fills: Vec<FillJob>,
+    rejected: Vec<(String, String)>,
+    outcomes: Vec<(Ticket, Outcome)>,
+}
+
+impl StepAcc {
+    fn merge_committed(&mut self, engine: &mut Engine) {
+        let mut applied = false;
+        for (unit, zone, generation, rules, fill) in self.committed.drain(..) {
+            if engine.in_flight.get(&(unit, zone)).is_some_and(|(g, r)| *g == generation && Arc::ptr_eq(r, &rules)) {
+                engine.in_flight.remove(&(unit, zone));
+            }
+            if let Some(results) = engines::merge_fill(&engine.results, &engine.design, unit, zone, generation, &rules, fill) {
+                engine.results = results;
+                applied = true;
+            }
+        }
+        self.committed_fills_changed |= applied;
+        self.merged |= applied;
+    }
+}
+
 pub struct Step {
     /// At most one committed evaluation and one preview evaluation to start on the pool.
     pub evals: Vec<EvalJob>,
@@ -973,44 +1028,74 @@ impl Engine {
 
     /// One strand job over a taken inbox; publish each snapshot as soon as it exists.
     pub fn step(&mut self, inbox: Inbox, publish: &mut dyn FnMut(Arc<DesignSnapshot>)) -> Step {
-        let Inbox { cmds, mut preview, results, dead, dead_answers, dead_samples, mut committing } = inbox;
+        let Inbox { cmds, preview, results, dead, dead_answers, dead_samples, committing } = inbox;
         if let Some(sample) = &preview {
             self.preview_seq.fetch_max(sample.seq, SeqCst);
         }
-        let mut preview_ticket: Option<(u64, Ticket, String)> = None;
-        let revision = self.docs.as_ref().map(Docs::revision);
-        let preview_before = self.preview.as_ref().map(|p| p.sample.seq);
-        let preview_eval_before = self.preview_job.is_some();
-        let eval_before = self.eval_blocked();
-        let refusal_before = self.last_refusal.clone();
-        let commit_before = self.last_commit.clone();
-        let mut rejected = Vec::new();
-        let mut asked: Vec<BoardId> = Vec::new();
-        let mut routes = Vec::new();
-        let mut parked = None;
-        let mut outcomes = Vec::new();
-        let mut deltas = BTreeMap::new();
-        let mut changed = false;
-        let mut evals = Vec::new();
-        let mut queue = std::mem::take(&mut self.held);
-        queue.extend(cmds.into_iter().map(|(_, cmd)| Queued { cmd, sample: None, seq: None }));
+        let mut acc = StepAcc {
+            preview, committing,
+            revision: self.docs.as_ref().map(Docs::revision),
+            preview_before: self.preview.as_ref().map(|p| p.sample.seq),
+            preview_eval_before: self.preview_job.is_some(),
+            eval_before: self.eval_blocked(),
+            refusal_before: self.last_refusal.clone(),
+            commit_before: self.last_commit.clone(),
+            ..StepAcc::default()
+        };
+        acc.queue = std::mem::take(&mut self.held);
+        acc.queue.extend(cmds.into_iter().map(|(_, cmd)| Queued { cmd, sample: None, seq: None }));
+        self.adopt_step_results(&mut acc, results);
+        self.run_step_commands(&mut acc);
+        let rebase = self.update_step_boards(&mut acc, publish);
+        self.update_step_preview(&mut acc, rebase);
+        let checks = self.publish_step_results(&mut acc, rebase, publish);
+        let waiting = !self.held.is_empty() || !self.waiting_for_fills.is_empty() || self.eval.is_some();
+
+        let undo = self.log.head.checked_sub(1).map(|i| self.log.entries[i].seq);
+        let redo = if self.logged.load(SeqCst) == self.redo_mark {
+            self.log.entries.get(self.log.head).map(|entry| entry.seq)
+        } else {
+            None
+        };
+        let docs = self.docs.as_ref().filter(|docs| Some(docs.revision()) != acc.revision).map(|docs| Written {
+            docs: docs.texts(),
+            assets: Arc::new(docs.sources().assets().iter()
+                .map(|name| (name.clone(), self.own_assets.get(name).map(|bytes| bytes.0.clone()))).collect()),
+        });
+        // A command may cancel a preview job started by a result earlier in this same step.
+        acc.evals.retain(|job| job.preview.is_none() || self.preview_job.as_ref().is_some_and(|running| running.id == job.id));
+        let bases = self.step_route_bases(&mut acc, publish);
+        // Keep retired snapshots, answers and samples alive through every publish and all engine work.
+        drop((dead, dead_answers, dead_samples));
+        let StepAcc { fills, routes, parked, evals, rejected, outcomes, .. } = acc;
+        for (ticket, outcome) in &outcomes {
+            if let Some(reply) = self.gesture_replies.remove(ticket) {
+                match outcome {
+                    Outcome::Done { seq, .. } => reply(Ok(*seq)),
+                    Outcome::Proposed { .. } | Outcome::Declined { .. } => reply(Err("the proposal made no edit".into())),
+                    Outcome::Refused(r) => reply(Err(r.text.clone())),
+                    // A press commits its edit; a preview is not its answer, so it keeps waiting.
+                    Outcome::Previewed { .. } => { self.gesture_replies.insert(*ticket, reply); }
+                }
+            }
+        }
+        Step { fills, checks, routes, parked, bases, evals, waiting, rejected, outcomes, undo, redo, docs }
+    }
+
+    fn adopt_step_results(&mut self, acc: &mut StepAcc, results: Vec<TaskResult>) {
         let mut fill_results = Vec::new();
-        let mut checks_merged = false;
-        let mut evaluated = false;
-        let mut preview_changed = false;
-        let mut proposals_changed = false;
         // Adoption precedes commands and fills, so held commands can run in this step.
         for result in results {
             match result {
                 TaskResult::Eval(done) => {
                     if self.proposal_job.as_ref().is_some_and(|job| job.job == done.id) {
-                        self.finish_proposal(*done, &mut queue, &mut rejected, &mut outcomes);
-                        proposals_changed = true;
+                        self.finish_proposal(*done, &mut acc.queue, &mut acc.rejected, &mut acc.outcomes);
+                        acc.proposals_changed = true;
                     } else if self.preview_job.as_ref().is_some_and(|job| job.id == done.id && done.preview == Some(job.sample.seq)) {
-                        preview_changed |= self.finish_preview(*done, &mut evals, &mut rejected, &mut outcomes);
+                        acc.preview_changed |= self.finish_preview(*done, &mut acc.evals, &mut acc.rejected, &mut acc.outcomes);
                     } else if self.eval.as_ref().is_some_and(|job| job.id == done.id) {
-                        evaluated = true;
-                        changed |= self.finish_eval(*done, &mut queue, &mut deltas, &mut rejected, &mut outcomes);
+                        acc.evaluated = true;
+                        acc.changed |= self.finish_eval(*done, &mut acc.queue, &mut acc.deltas, &mut acc.rejected, &mut acc.outcomes);
                     }
                 }
                 TaskResult::Checks { unit, generation, rules, fills, conn, drc } => {
@@ -1021,22 +1106,21 @@ impl Engine {
                         .or_else(|| started.and_then(|c| engines::rebase_checks(&self.results, &self.design, &c.base, &c.board, conn, drc, &self.factories)));
                     if let Some(results) = merged {
                         self.results = results;
-                        checks_merged = true;
+                        acc.checks_merged = true;
                     }
                 }
                 fill => fill_results.push(fill),
             }
         }
-        let mut refusal_changed = self.last_refusal != refusal_before;
+        acc.refusal_changed = self.last_refusal != acc.refusal_before;
         // The live preview's fills merge first, so a sample or a commit in this inbox continues
         // from them. A live preview issues its fills once, at its board generation; a fill of an
         // older build of the same sample (rebuilt over a new committed design) is not exact for it.
-        let mut merged = false;
-        let mut committed = Vec::with_capacity(fill_results.len());
+        acc.committed = Vec::with_capacity(fill_results.len());
         for result in fill_results {
             let TaskResult::Fill { unit, zone, generation, rules, fill, preview } = result else { unreachable!("evaluation results were handled first") };
             let Some(seq) = preview else {
-                committed.push((unit, zone, generation, rules, fill));
+                acc.committed.push((unit, zone, generation, rules, fill));
                 continue;
             };
             let Some(live) = self.preview.as_mut().filter(|live| live.sample.seq == seq) else { continue };
@@ -1044,49 +1128,32 @@ impl Engine {
                 if let Some(results) = engines::merge_fill(&live.results, &live.design, unit, zone, generation, &rules, fill) {
                     live.results = results;
                     live.merged.insert(unit);
-                    merged = true;
+                    acc.merged = true;
                 }
             }
         }
-        let mut case_changed = false;
-        // Committed results already include all changes up to a preview adoption or fill-dependent action.
-        let mut carried = false;
-        let mut refreshed = false;
-        let mut committed_fills_changed = false;
-        let mut merge_committed = |engine: &mut Self| {
-            let mut applied = false;
-            for (unit, zone, generation, rules, fill) in committed.drain(..) {
-                if engine.in_flight.get(&(unit, zone)).is_some_and(|(g, r)| *g == generation && Arc::ptr_eq(r, &rules)) {
-                    engine.in_flight.remove(&(unit, zone));
-                }
-                if let Some(results) = engines::merge_fill(&engine.results, &engine.design, unit, zone, generation, &rules, fill) {
-                    engine.results = results;
-                    applied = true;
-                }
-            }
-            committed_fills_changed |= applied;
-            applied
-        };
-        let mut profiles_changed = false;
+    }
+
+    fn run_step_commands(&mut self, acc: &mut StepAcc) {
         loop {
-            profiles_changed |= self.refresh_profiles(false, &mut deltas);
-            let resolver = queue.front().and_then(|call| self.resolver_for(&call.cmd));
-            if (matches!(resolver, Some(ActionResolver::WithResults(..))) || (queue.is_empty() && !self.waiting_for_fills.is_empty()))
+            acc.profiles_changed |= self.refresh_profiles(false, &mut acc.deltas);
+            let resolver = acc.queue.front().and_then(|call| self.resolver_for(&call.cmd));
+            if (matches!(resolver, Some(ActionResolver::WithResults(..))) || (acc.queue.is_empty() && !self.waiting_for_fills.is_empty()))
                 && self.held.is_empty() && !self.eval_blocked() {
                 // Pass A normally follows the batch. Bring the board and committed fills up
                 // to date before resolving the action, including a move or zone removal in this inbox.
-                if (changed && !carried) || !deltas.is_empty() {
-                    let prior = std::mem::take(&mut deltas).into_iter().collect::<Vec<_>>();
+                if (acc.changed && !acc.carried) || !acc.deltas.is_empty() {
+                    let prior = std::mem::take(&mut acc.deltas).into_iter().collect::<Vec<_>>();
                     self.results = engines::update_held(&self.results, &self.design, &prior, &self.factories);
-                    refreshed = true;
-                    carried = true;
+                    acc.refreshed = true;
+                    acc.carried = true;
                 }
-                merged |= merge_committed(self);
-                if !self.waiting_for_fills.is_empty() && self.resume_fill_waiters(&mut queue) {
+                acc.merge_committed(self);
+                if !self.waiting_for_fills.is_empty() && self.resume_fill_waiters(&mut acc.queue) {
                     continue; // A resumed call is now at the front. Select its resolver.
                 }
             }
-            let Some(call) = queue.pop_front() else { break };
+            let Some(call) = acc.queue.pop_front() else { break };
             if matches!(&call.cmd, Cmd::Undo | Cmd::Redo) {
                 self.typing = None;
             }
@@ -1120,679 +1187,696 @@ impl Engine {
                     continue;
                 }
             }
-            let Queued { cmd, sample: tag, seq } = call;
-            match cmd {
-                Cmd::Planner { call, edit, ticket } => {
-                    let planned = match &edit {
-                        PlannerEdit::Direct { edit, .. } => Some((&edit.ops, &edit.place)),
-                        PlannerEdit::Release { seq, tag } => committing.iter().chain(preview.iter())
-                            .chain(self.preview.iter().map(|p| &p.sample))
-                            .chain(self.preview_next.iter()).chain(self.preview_job.iter().map(|p| &p.sample))
-                            .find(|s| Some(s.seq) == *seq && s.tag == *tag).map(|s| (&s.ops, &s.place)),
-                    };
-                    let has_plan = planned.is_some();
-                    // The resolver uses the before documents. Keep hints, other insertion sites,
-                    // ambiguous names and different wiring semantics all leave a plain effect.
-                    let binding = self.journal.as_ref().and_then(|journal| {
-                        let exact = match (resolver, planned) {
-                            (Some(ActionResolver::Plain(resolve)), Some((ops, place))) =>
-                                matches!(resolve(&self.design, self.docs.as_ref(), call.name, &call.args),
-                                    Ok(Plan::Edit(e)) if &e.ops == ops && &e.place == place),
-                            (_, None) => true, // the drop still gets its recorded refusal
-                            _ => false,
-                        };
-                        if exact { journal.gesture(ticket, call.name, &call.args) } else { None }
-                    });
-                    let bound = binding.map(|reply| { self.gesture_replies.insert(ticket, reply); ticket });
-                    let cmd = match edit {
-                        PlannerEdit::Direct { edit, circuits } => Cmd::Commit {
-                            ops: edit.ops, place: edit.place, label: edit.label, circuits, expect: None, by: By::Person, ticket: bound,
-                        },
-                        PlannerEdit::Release { seq, tag } => {
-                            if let Some(ticket) = bound { self.gesture_landings.insert(tag, ticket); }
-                            let Some(seq) = seq.filter(|_| has_plan) else {
-                                // A restart can reuse a sample sequence. Only its original tag
-                                // can settle this release, even if another pane now has that seq.
-                                let refused = self.refused_preview.as_ref().is_some_and(|(_, r)| r.sample == Some(tag))
-                                    && seq.is_some_and(|seq| self.answer_refused(seq, &mut rejected));
-                                if !refused { rejected.push(self.ended(tag)); }
-                                refusal_changed = true;
-                                continue;
-                            };
-                            Cmd::CommitPreview { seq, tag }
-                        }
-                    };
-                    queue.push_front(Queued { cmd, sample: None, seq: None });
+            self.dispatch_step_command(acc, call, resolver);
+        }
+    }
+
+    fn dispatch_step_command(&mut self, acc: &mut StepAcc, call: Queued, resolver: Option<ActionResolver>) {
+        let Queued { cmd, sample: tag, seq } = call;
+        match cmd {
+            Cmd::Planner { call, edit, ticket } => self.step_planner(acc, call, edit, ticket, resolver),
+            Cmd::Commit { ops, place, label, circuits, expect, by, ticket } => {
+                let op = op_kind(&ops);
+                if let Err(refused) = self.check_circuits(&circuits) {
+                    acc.rejected.push(self.refuse(label, op, tag, refused));
+                    self.refusal_outcome(ticket, &mut acc.outcomes);
+                    acc.refusal_changed = true;
+                    return;
                 }
-                Cmd::Commit { ops, place, label, circuits, expect, by, ticket } => {
-                    let op = op_kind(&ops);
-                    if let Err(refused) = self.check_circuits(&circuits) {
-                        rejected.push(self.refuse(label, op, tag, refused));
-                        self.refusal_outcome(ticket, &mut outcomes);
-                        refusal_changed = true;
-                        continue;
-                    }
-                    if self.needs_verify(&ops) {
-                        match self.check_expect(expect).and_then(|()| self.check_verify(&ops)) {
-                            Ok(()) => {
-                                let seq = seq.unwrap_or_else(|| self.steps.fetch_add(1, SeqCst) + 1);
-                                evals.push(self.start_eval(Some(Verify { seq, ops, place, circuits, label, by, ticket, sample: tag, text: None })));
-                            }
-                            Err(refused) => {
-                                rejected.push(self.refuse(label, op, tag, refused));
-                                self.refusal_outcome(ticket, &mut outcomes);
-                                refusal_changed = true;
-                            }
-                        }
-                        continue;
-                    }
-                    let place_ticket = tag.and_then(|tag| ticket.or_else(|| self.preview_tickets.get(&tag).map(|p| p.0)));
-                    match self.board_ops(ops, &place).and_then(|ops| self.commit(ops, label.clone(), expect, by, place_ticket)) {
-                        Ok(batch) => {
-                            let (created, sites) = self.board_created();
-                            self.committed(tag, ticket, created, sites, None, &mut outcomes);
-                            refusal_changed |= self.last_refusal.take().is_some();
-                            changed |= batch.changed;
-                            carried &= !batch.changed;
-                            fold(&mut deltas, batch.deltas);
-                        }
-                        Err(refused) => {
-                            rejected.push(self.refuse(label, op, tag, refused));
-                            self.refusal_outcome(ticket, &mut outcomes);
-                            refusal_changed = true;
-                        }
-                    }
-                }
-                Cmd::Text { doc, base_rev, edits, group, label, tag, by, ticket } => {
-                    match self.text(doc, base_rev, edits, group, label.clone(), by) {
-                        Ok((sites, circuit)) => {
-                            self.committed(None, ticket, vec![], sites, Some(circuit), &mut outcomes);
-                            refusal_changed |= self.last_refusal.take().is_some();
-                        }
-                        Err(refused) => {
-                            rejected.push(self.refuse(label, "text", tag, refused));
-                            self.refusal_outcome(ticket, &mut outcomes);
-                            refusal_changed = true;
-                        }
-                    }
-                }
-                // Verified on the pool like a circuit commit; the person's `Text` above never is.
-                Cmd::CheckedText { doc, base_rev, edits, label, by, ticket } => {
-                    let checked = self.docs.as_ref().map_or_else(
-                        || Err(Refused { text: "the engine has no project documents".into(), site: None }),
-                        |docs| docs.check_text(doc, base_rev, &edits).map_err(|diag| Refused { site: docs.site_of(&diag), text: diag.message }),
-                    );
-                    match checked {
+                if self.needs_verify(&ops) {
+                    match self.check_expect(expect).and_then(|()| self.check_verify(&ops)) {
                         Ok(()) => {
                             let seq = seq.unwrap_or_else(|| self.steps.fetch_add(1, SeqCst) + 1);
-                            evals.push(self.start_eval(Some(Verify {
-                                seq, ops: vec![], place: vec![], circuits: vec![], label, by, ticket: Some(ticket), sample: None,
-                                text: Some((doc, base_rev, edits)),
-                            })));
+                            acc.evals.push(self.start_eval(Some(Verify { seq, ops, place, circuits, label, by, ticket, sample: tag, text: None })));
                         }
                         Err(refused) => {
-                            rejected.push(self.refuse(label, "text", None, refused));
-                            self.refusal_outcome(Some(ticket), &mut outcomes);
-                            refusal_changed = true;
+                            acc.rejected.push(self.refuse(label, op, tag, refused));
+                            self.refusal_outcome(ticket, &mut acc.outcomes);
+                            acc.refusal_changed = true;
                         }
                     }
+                    return;
                 }
-                Cmd::Propose { slot, set, label, by, ticket } => {
-                    self.propose(slot, set, label, by, ticket, &mut rejected, &mut outcomes);
-                    proposals_changed = true;
-                }
-                Cmd::CheckProposal { id, ticket } => {
-                    self.check_proposal(id, ticket, &mut rejected, &mut outcomes);
-                    proposals_changed = true;
-                }
-                Cmd::Decide { id, shown, accept, ticket } => {
-                    if self.decide(id, shown, accept, ticket, &mut rejected, &mut outcomes) {
-                        changed = true;
-                        carried = true;
-                        deltas.clear();
+                let place_ticket = tag.and_then(|tag| ticket.or_else(|| self.preview_tickets.get(&tag).map(|p| p.0)));
+                match self.board_ops(ops, &place).and_then(|ops| self.commit(ops, label.clone(), expect, by, place_ticket)) {
+                    Ok(batch) => {
+                        let (created, sites) = self.board_created();
+                        self.committed(tag, ticket, created, sites, None, &mut acc.outcomes);
+                        acc.refusal_changed |= self.last_refusal.take().is_some();
+                        acc.changed |= batch.changed;
+                        acc.carried &= !batch.changed;
+                        fold(&mut acc.deltas, batch.deltas);
                     }
-                    proposals_changed = true;
-                }
-                Cmd::Invoke { tool, args, preview: want_preview, by, ticket } => {
-                    let resolved = match resolver {
-                        Some(resolve) => match resolve {
-                            ActionResolver::WithResults(_, f) => f(&self.design, &self.results, &tool, &args),
-                            ActionResolver::WithProfiles(f) => f(&self.design, &self.profiles, &tool, &args),
-                            ActionResolver::Plain(f) => f(&self.design, self.docs.as_ref(), &tool, &args),
-                            ActionResolver::Authored(f) => f(&self.design, self.docs.as_ref(), &tool, &args, by),
-                        }.map_err(|diag| Refused {
-                            site: self.docs.as_ref().and_then(|docs| docs.site_of(&diag)), text: diag.message,
-                        }),
-                        None => {
-                            let prefix = tool.rsplit_once('.').map_or(tool.as_str(), |(prefix, _)| prefix);
-                            Err(Refused { text: format!("no plan function for {prefix} yet"), site: None })
-                        }
-                    };
-                    let (Resolved { ops, place, label }, notes) = match resolved {
-                        Ok(Plan::Edit(edit)) => (edit, Vec::new()),
-                        Ok(Plan::Noted { edit, notes }) => (edit, notes),
-                        Ok(Plan::Job(mut job)) => {
-                            self.jobs += 1;
-                            job.number(JobId(self.jobs));
-                            let tag = job.id().tag();
-                            self.preview_tickets.insert(tag, (ticket, tool.clone()));
-                            let unit = job.unit();
-                            match self.design.unit(unit).filter(|found| found.board.is_some()) {
-                                Some(_) => {
-                                    if let Some((old_ticket, _, old)) = self.waiting_route.take() {
-                                        let (_, label) = self.preview_tickets.remove(&old.id().tag())
-                                            .expect("a parked route retains its caller");
-                                        rejected.push(self.refuse(label, "invoke", Some(old.id().tag()), Refused {
-                                            text: "replaced by a newer route".into(), site: None,
-                                        }));
-                                        self.refusal_outcome(Some(old_ticket), &mut outcomes);
-                                        refusal_changed = true;
-                                    }
-                                    if let Job::Place(place) = &mut job {
-                                        match self.bring_for_place(place, ticket, by) {
-                                            Ok(Some(batch)) => {
-                                                parked = Some((ticket, place.job, unit));
-                                                changed |= batch.changed;
-                                                carried &= !batch.changed;
-                                                fold(&mut deltas, batch.deltas);
-                                            }
-                                            Ok(None) => {}
-                                            Err(refused) => {
-                                                self.preview_tickets.remove(&tag);
-                                                rejected.push(self.refuse(tool, "bring", Some(tag), refused));
-                                                self.refusal_outcome(Some(ticket), &mut outcomes);
-                                                refusal_changed = true;
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                    // Parked until the end of the step: later commands of this step
-                                    // and pass A move the committed board and fills it starts on.
-                                    self.waiting_route = Some((ticket, by, job));
-                                }
-                                None => {
-                                    self.preview_tickets.remove(&tag);
-                                    rejected.push(self.refuse(tool, "invoke", Some(tag), Refused {
-                                        text: format!("unit {} has no board", unit.0), site: None,
-                                    }));
-                                    self.refusal_outcome(Some(ticket), &mut outcomes);
-                                    refusal_changed = true;
-                                }
-                            }
-                            continue;
-                        }
-                        Err(refused) => {
-                            rejected.push(self.refuse(tool, "invoke", None, refused));
-                            self.refusal_outcome(Some(ticket), &mut outcomes);
-                            refusal_changed = true;
-                            continue;
-                        }
-                    };
-                    let circuits = circuits_named(&self.design, &ops);
-                    if want_preview {
-                        if let Some((tag, old_ticket, label)) = preview_ticket.take() {
-                            rejected.push(self.refuse(label, "invoke", Some(tag), Refused {
-                                text: "the preview was replaced before it became live; ask again".into(), site: None,
-                            }));
-                            self.refusal_outcome(Some(old_ticket), &mut outcomes);
-                            refusal_changed = true;
-                        }
-                        let seq = self.preview_seq.fetch_add(1, SeqCst) + 1;
-                        let tag = next_tag();
-                        preview_ticket = Some((tag, ticket, label.clone()));
-                        preview = Some(Sample { seq, tag, ops, place, label, by, proposal: None, notes: vec![], circuits, expect: None });
-                    } else {
-                        if !notes.is_empty() {
-                            self.answer_notes.insert(ticket, notes);
-                        }
-                        queue.push_front(Queued {
-                            cmd: Cmd::Commit { circuits, ops, place, label, expect: None, by, ticket: Some(ticket) },
-                            sample: None, seq: None,
-                        });
-                    }
-                }
-                Cmd::RouteBase { unit } => {
-                    asked.push(unit);
-                }
-                Cmd::LibraryModels(models) => {
-                    for (name, key) in models {
-                        if !self.mesh_keys.contains_key(&name) && !self.library_keys.contains_key(&name) {
-                            self.library_keys.insert(name, key);
-                            self.library_changed = true;
-                        }
-                    }
-                }
-                Cmd::LibraryDrop(prefix) => {
-                    let before = self.library_keys.len();
-                    self.library_keys.retain(|name, _| !name.starts_with(&prefix));
-                    self.library_changed |= self.library_keys.len() != before;
-                }
-                Cmd::Docs { set, label, by, ticket } => {
-                    let documents = set.iter().any(|change| !matches!(change, DocSet::Asset { .. }));
-                    let mut keys = BTreeMap::new();
-                    let mut reason = None;
-                    if self.docs.is_none() {
-                        reason = Some("the engine has no project documents");
-                    } else {
-                        for change in &set {
-                            let DocSet::Asset { name, key } = change else { continue };
-                            if self.mesh_keys.get(name).or_else(|| keys.get(name)).is_some_and(|old| old != key) {
-                                reason = Some("a changed asset reloads the bed's documents");
-                                break;
-                            }
-                            keys.insert(name.clone(), key.clone());
-                        }
-                    }
-                    if let Some(reason) = reason {
-                        rejected.push(self.refuse(label, "docs", None, Refused {
-                            text: reason.into(), site: None,
-                        }));
-                        self.refusal_outcome(ticket, &mut outcomes);
-                        refusal_changed = true;
-                        continue;
-                    }
-                    let docs = self.docs.as_mut().expect("document changes and asset registration have documents");
-                    if documents {
-                        let (text, text_inverse) = match docs.doc_set(&set) {
-                            Ok(steps) => steps,
-                            Err(diag) => {
-                                let refused = Refused { site: docs.site_of(&diag), text: diag.message };
-                                rejected.push(self.refuse(label, "docs", None, refused));
-                                self.refusal_outcome(ticket, &mut outcomes);
-                                refusal_changed = true;
-                                continue;
-                            }
-                        };
-                        // doc_set installed the exact DocSet::Add text in Sources. journal_effect
-                        // retains that original Arc while the committed presence step is in hand.
-                        let seq = self.steps.fetch_add(1, SeqCst) + 1;
-                        self.log.push(OpEntry {
-                            seq, by, label, ops: vec![], inverse: vec![], text, text_inverse,
-                            epochs: vec![], kind: EntryKind::Eval, group: None,
-                        });
-                        self.logged.fetch_max(seq, SeqCst);
-                        self.typing = None;
-                    }
-                    for (name, key) in keys {
-                        docs.add_asset(name.clone());
-                        self.mesh_keys.insert(name, key);
-                    }
-                    if documents {
-                        self.committed(None, ticket, vec![], vec![], None, &mut outcomes);
-                        refusal_changed |= self.last_refusal.take().is_some();
-                    }
-                }
-                Cmd::CommitPreview { seq, tag } => {
-                    let stash_notes = |engine: &mut Self, sample: &Sample| {
-                        if let Some(notes) = sharp_notes(sample) {
-                            engine.commit_notes.insert(sample.tag, notes);
-                        }
-                        // Return the worker's measurements with the ticket that commits this offer.
-                        if let (Some(notes), Some(&(ticket, _))) = (job_notes(&engine.design, sample), engine.preview_tickets.get(&sample.tag)) {
-                            engine.answer_notes.entry(ticket).or_default().extend(notes);
-                        }
-                    };
-                    // Its sample was replaced in the slot after this commit was queued: commit it
-                    // here, in this command's place, as a plain commit of the sample (verified
-                    // when needed, never with the newer preview's results).
-                    if let Some(i) = committing.iter().position(|sample| sample.seq == seq && sample.tag == tag) {
-                        let sample = committing.swap_remove(i);
-                        if let Some(refused) = self.base_moved(&sample) {
-                            self.refuse_preview(sample, refused, &mut rejected, &mut outcomes);
-                            refusal_changed = true;
-                            continue;
-                        }
-                        self.preview = None;
-                        self.clear_preview_jobs(seq);
-                        stash_notes(self, &sample);
-                        let ticket = self.preview_tickets.remove(&tag).map(|(ticket, _)| ticket);
-                        let reserved = self.needs_verify(&sample.ops).then(|| self.steps.fetch_add(1, SeqCst) + 1);
-                        queue.push_front(Queued {
-                            cmd: Cmd::Commit {
-                                ops: sample.ops, place: sample.place, label: sample.label, circuits: sample.circuits, expect: sample.expect,
-                                by: sample.by, ticket,
-                            },
-                            sample: Some(sample.tag),
-                            seq: reserved,
-                        });
-                        continue;
-                    }
-                    if self.answer_refused(seq, &mut rejected) {
-                        self.commit_notes.remove(&tag);
-                        refusal_changed = true;
-                        continue;
-                    }
-                    if !self.held.is_empty() {
-                        let sample = if preview.as_ref().is_some_and(|s| s.seq == seq) {
-                            preview.take()
-                        } else if self.preview.as_ref().is_some_and(|p| p.sample.seq == seq) {
-                            self.preview.take().map(|p| p.sample)
-                        } else if self.preview_job.as_ref().is_some_and(|job| job.sample.seq == seq) {
-                            self.preview_job.take().map(|job| job.sample)
-                        } else if self.preview_next.as_ref().is_some_and(|sample| sample.seq == seq) {
-                            self.preview_next.take()
-                        } else {
-                            None
-                        };
-                        if let Some(sample) = sample {
-                            self.preview = None;
-                            self.clear_preview_jobs(seq);
-                            if preview.as_ref().is_some_and(|s| s.seq <= seq) {
-                                preview = None;
-                            }
-                            let reserved = self.needs_verify(&sample.ops).then(|| self.steps.fetch_add(1, SeqCst) + 1);
-                            stash_notes(self, &sample);
-                            self.held.push_back(Queued {
-                                cmd: Cmd::Commit {
-                                    ops: sample.ops, place: sample.place, label: sample.label, circuits: sample.circuits, expect: sample.expect,
-                                    by: sample.by, ticket: None,
-                                },
-                                sample: Some(sample.tag),
-                                seq: reserved,
-                            });
-                        } else {
-                            rejected.push(self.ended(tag));
-                            refusal_changed = true;
-                        }
-                        continue;
-                    }
-                    // While the committed results still describe the committed design, the
-                    // sample's live preview over it is exactly what the commit makes (the same ops
-                    // on the same design): the commit takes its results over, held and merged fills
-                    // included, so the drop shows no older fill and refills nothing it filled.
-                    let current = !changed && !refreshed && deltas.is_empty();
-                    let (sample, carry) = if preview.as_ref().is_some_and(|s| s.seq == seq) {
-                        let sample = preview.take().expect("the slot holds this sample");
-                        let old = self.preview.take();
-                        if !current || self.needs_verify(&sample.ops) {
-                            (Some(sample), None)
-                        } else {
-                            match self.live(sample, old) {
-                                Ok(live) => (Some(live.sample), Some(live.results)),
-                                Err((sample, ..)) => (Some(sample), None),
-                            }
-                        }
-                    } else if self.preview.as_ref().is_some_and(|p| p.sample.seq == seq) {
-                        let mut live = self.preview.take().expect("the live preview is this sample");
-                        // Taking this live sample by seq fixes both its ops and placement.
-                        let can_carry = current && Arc::ptr_eq(&live.base, &self.design)
-                            && self.held.is_empty() && self.eval.is_none()
-                            && live.carry.as_ref().is_some_and(|carry| {
-                                Arc::ptr_eq(&carry.factories, &self.factories)
-                                    && self.docs.as_ref().is_some_and(|docs| {
-                                        docs.same_texts(&carry.sources_before) && Arc::ptr_eq(docs.libs(), &carry.libs)
-                                    })
-                            });
-                        if can_carry {
-                            let carry = live.carry.take().expect("this live sample has a verified carry");
-                            let sample = live.sample;
-                            stash_notes(self, &sample);
-                            self.clear_preview_jobs(seq);
-                            if preview.as_ref().is_some_and(|s| s.seq <= seq) {
-                                preview = None;
-                            }
-                            let seq = self.steps.fetch_add(1, SeqCst) + 1;
-                            self.design = live.design;
-                            self.results = live.results;
-                            // The preview's rows were synced over these same committed rows: keeping
-                            // its index Arcs leaves sync_sheets nothing to do, so no view lays out again.
-                            self.sheets = live.sheets;
-                            carried = true;
-                            changed = true;
-                            self.follow_keys(&carry.edit.assets);
-                            let docs = self.docs.as_mut().expect("a verified carry has documents");
-                            for unit in carry.replaced {
-                                docs.bump_epoch(unit);
-                            }
-                            docs.adopt_evaluated(Some(carry.sources), carry.evaluated, carry.benches);
-                            self.log.push(OpEntry {
-                                seq, by: sample.by, label: sample.label, ops: sample.ops, inverse: vec![],
-                                text: carry.edit, text_inverse: carry.inverse, epochs: vec![],
-                                kind: EntryKind::Eval, group: None,
-                            });
-                            self.logged.fetch_max(seq, SeqCst);
-                            self.typing = None;
-                            refusal_changed |= self.last_refusal.take().is_some();
-                            self.committed(Some(sample.tag), None, live.created, carry.sites, None, &mut outcomes);
-                            makepad_widgets_core::log!("electronics: preview {} committed without a second evaluation", sample.seq);
-                            continue;
-                        }
-                        let carry = (current && Arc::ptr_eq(&live.base, &self.design)).then_some(live.results);
-                        (Some(live.sample), carry)
-                    } else if self.preview_job.as_ref().is_some_and(|job| job.sample.seq == seq) {
-                        (self.preview_job.take().map(|job| job.sample), None)
-                    } else if self.preview_next.as_ref().is_some_and(|sample| sample.seq == seq) {
-                        (self.preview_next.take(), None)
-                    } else {
-                        (None, None)
-                    };
-                    if let Some(sample) = sample {
-                        stash_notes(self, &sample);
-                        self.preview = None;
-                        self.clear_preview_jobs(seq);
-                        if preview.as_ref().is_some_and(|s| s.seq <= seq) {
-                            preview = None;
-                        }
-                        let op = op_kind(&sample.ops);
-                        if self.needs_verify(&sample.ops) {
-                            let reserved = self.steps.fetch_add(1, SeqCst) + 1;
-                            queue.push_front(Queued {
-                                cmd: Cmd::Commit {
-                                    ops: sample.ops, place: sample.place, label: sample.label, circuits: sample.circuits, expect: sample.expect,
-                                    by: sample.by, ticket: None,
-                                },
-                                sample: Some(sample.tag),
-                                seq: Some(reserved),
-                            });
-                            continue;
-                        }
-                        match self.check_circuits(&sample.circuits)
-                            .and_then(|()| self.board_ops(sample.ops, &sample.place))
-                            .and_then(|ops| self.commit(ops, sample.label.clone(), sample.expect, sample.by, self.preview_tickets.get(&sample.tag).map(|p| p.0))) {
-                            Ok(batch) => {
-                                let (created, sites) = self.board_created();
-                                self.committed(Some(sample.tag), None, created, sites, None, &mut outcomes);
-                                refusal_changed |= self.last_refusal.take().is_some();
-                                changed |= batch.changed;
-                                match carry {
-                                    Some(results) => {
-                                        self.results = results;
-                                        carried = true;
-                                    }
-                                    None => {
-                                        carried &= !batch.changed;
-                                        fold(&mut deltas, batch.deltas);
-                                    }
-                                }
-                            }
-                            Err(refused) => {
-                                rejected.push(self.refuse(sample.label, op, Some(sample.tag), refused));
-                                refusal_changed = true;
-                            }
-                        }
-                    } else {
-                        rejected.push(self.ended(tag));
-                        refusal_changed = true;
-                    }
-                }
-                Cmd::DiscardJob { seq, tag } => {
-                    let mut reason = String::from("the route was discarded");
-                    if let Some((ticket, _)) = self.preview_tickets.get(&tag) {
-                        if let Some(bring) = self.brings.remove(ticket) {
-                            if let Some(why) = bring.separate_step(&self.log) {
-                                reason = format!("{reason}. {why}");
-                            } else {
-                                let entry = self.log.entries.last().expect("the bring is the applied head").clone();
-                                match self.history(&entry, true) {
-                                    Ok(batch) => {
-                                        self.log.entries.pop();
-                                        self.log.head -= 1;
-                                        changed |= batch.changed;
-                                        carried &= !batch.changed;
-                                        fold(&mut deltas, batch.deltas);
-                                    }
-                                    Err(refused) => reason = format!("{reason}. The bring could not be undone: {}", refused.text),
-                                }
-                            }
-                        }
-                    }
-                    if self.waiting_route.as_ref().is_some_and(|(_, _, job)| job.id().tag() == tag) {
-                        self.waiting_route = None;
-                    }
-                    queue.push_front(Queued { cmd: Cmd::RefusePreview { seq, tag, reason }, sample: None, seq: None });
-                }
-                // The host's refusal of a view's sample ends it (and older ones) as a cancel
-                // does, with one refusal under its tag: the stored one if it was refused already.
-                Cmd::RefusePreview { seq, tag, reason } => {
-                    if self.waiting_route.as_ref().is_some_and(|(_, _, job)| job.id().tag() == tag) {
-                        self.waiting_route = None;
-                    }
-                    if self.answer_refused(seq, &mut rejected) {
-                        refusal_changed = true;
-                        continue;
-                    }
-                    let found = if preview.as_ref().is_some_and(|s| s.seq == seq) {
-                        preview.take()
-                    } else if self.preview.as_ref().is_some_and(|p| p.sample.seq == seq) {
-                        self.preview.take().map(|p| p.sample)
-                    } else if self.preview_job.as_ref().is_some_and(|job| job.sample.seq == seq) {
-                        self.preview_job.take().map(|job| job.sample)
-                    } else if self.preview_next.as_ref().is_some_and(|sample| sample.seq == seq) {
-                        self.preview_next.take()
-                    } else {
-                        None
-                    };
-                    self.clear_preview_jobs(seq);
-                    if self.preview.as_ref().is_some_and(|p| p.sample.seq <= seq) {
-                        self.preview = None;
-                    }
-                    if preview.as_ref().is_some_and(|s| s.seq <= seq) {
-                        preview = None;
-                    }
-                    let (label, op) = found.map_or_else(|| ("preview".to_string(), "preview"), |sample| {
-                        let op = op_kind(&sample.ops);
-                        (sample.label, op)
-                    });
-                    rejected.push(self.refuse(label, op, Some(tag), Refused { text: reason, site: None }));
-                    if let Some((ticket, _)) = self.preview_tickets.remove(&tag) {
-                        self.refusal_outcome(Some(ticket), &mut outcomes);
-                    }
-                    refusal_changed = true;
-                }
-                Cmd::CancelPreview { seq } => {
-                    self.clear_preview_jobs(seq);
-                    if self.refused_preview.as_ref().is_some_and(|(sample, _)| *sample <= seq) {
-                        self.refused_preview = None;
-                    }
-                    if self.preview.as_ref().is_some_and(|p| p.sample.seq <= seq) {
-                        self.preview = None;
-                    }
-                    if preview.as_ref().is_some_and(|s| s.seq <= seq) {
-                        preview = None;
-                    }
-                }
-                Cmd::Undo | Cmd::Redo => {
-                    let undo = matches!(cmd, Cmd::Undo);
-                    if self.logged.load(SeqCst) != self.redo_mark {
-                        let label = self.log.entries.get(self.log.head).map(|entry| entry.label.clone()).unwrap_or_else(|| "Redo".into());
-                        // A later undo must not revive redo killed by a commit in the other history.
-                        self.log.entries.truncate(self.log.head);
-                        if !undo {
-                            rejected.push(self.refuse(label, "redo", None, Refused { text: "nothing to redo: an edit came after the undo".into(), site: None }));
-                            refusal_changed = true;
-                            continue;
-                        }
-                    }
-                    let index = if undo { self.log.head.checked_sub(1) } else { Some(self.log.head) };
-                    let Some(entry) = index.and_then(|i| self.log.entries.get(i)).cloned() else { continue };
-                    let applied = self.history(&entry, undo);
-                    match applied {
-                        Ok(batch) => {
-                            refusal_changed |= self.last_refusal.take().is_some();
-                            changed |= batch.changed;
-                            carried &= !batch.changed;
-                            fold(&mut deltas, batch.deltas);
-                            if undo {
-                                self.log.head -= 1;
-                                self.redo_mark = self.logged.load(SeqCst);
-                            } else {
-                                self.log.head += 1;
-                            }
-                        }
-                        Err(refused) => {
-                            let label = entry.label.clone();
-                            rejected.push(self.refuse(label, if undo { "undo" } else { "redo" }, None, refused));
-                            refusal_changed = true;
-                        }
-                    }
-                }
-                Cmd::SetFactories(factories) => {
-                    if !Arc::ptr_eq(&self.base_factories, &factories) {
-                        self.base_factories = factories;
-                        profiles_changed |= self.refresh_profiles(true, &mut deltas);
-                    }
-                }
-                Cmd::CaseOutcome { unit, stamp, reason } => {
-                    if let Some((ticket, _, job)) = &self.waiting_route {
-                        if let Some(bring) = self.brings.get_mut(ticket).filter(|bring|
-                            job.unit() == unit && bring.wait_for.is_some_and(|generation| stamp >= generation)) {
-                            bring.wait_for = None;
-                            let line = match reason {
-                                Some(why) => format!("the case did not publish for the new parts ({why}): placed without their rooms"),
-                                None => "the parts were brought and waited for the case".into(),
-                            };
-                            self.answer_notes.entry(*ticket).or_default().push(("case".into(), line));
-                        }
-                    }
-                }
-                Cmd::CaseFindings { unit, generation, run, cased, mut findings } => {
-                    if self.case.get(&unit).is_some_and(|(held, _)| (held.generation, held.run) > (generation, run)) {
-                        continue;
-                    }
-                    let Some(board) = self.design.unit(unit).and_then(|u| u.board.as_ref()) else { continue };
-                    findings.sort_by_key(|v| v.id);
-                    let waived: HashSet<_> = board.rules.waivers.iter().map(|w| w.violation).collect();
-                    findings.retain(|v| !waived.contains(&v.id));
-                    self.case.insert(unit, (CaseHeld { unit, generation, run, cased }, Arc::new(findings)));
-                    case_changed = true;
-                }
-                Cmd::CaseKeepouts { unit, generation, sets, rooms, plan } => {
-                    let Some(board) = self.design.unit(unit).and_then(|u| u.board.as_ref()) else { continue };
-                    self.case_rooms.insert(unit, CaseRooms { generation, ports: rooms, plan });
-                    let named = |name: &str| sets.iter().any(|(set, _)| set == name);
-                    let mut gone: Vec<FeatureRef> = Vec::new();
-                    for keepout in &board.keepouts {
-                        if let Origin::Derived { from: from @ FeatureRef::Panel(source) } = &keepout.origin {
-                            if source.strip_prefix(CASE_KEEPOUT).is_some_and(|name| !named(name)) && !gone.contains(from) {
-                                gone.push(from.clone());
-                            }
-                        }
-                    }
-                    // A copy, so an unchanged publication leaves the committed design's Arc as it is.
-                    let mut design = (*self.design).clone();
-                    let mut moved = BoardDelta::default();
-                    let mut any = false;
-                    let sets = sets.into_iter().map(|(name, items)| (FeatureRef::Panel(format!("{CASE_KEEPOUT}{name}")), items));
-                    for (from, items) in sets.chain(gone.into_iter().map(|from| (from, Vec::new()))) {
-                        match design.set_derived(unit, &from, items) {
-                            Ok(Some(delta)) => {
-                                engines::merge_delta(&mut moved, &delta);
-                                any = true;
-                            }
-                            Ok(None) => {}
-                            Err(error) => makepad_widgets_core::log!("electronics: the case keepout {from:?} was not applied: {error:?}"),
-                        }
-                    }
-                    if any {
-                        self.design = Arc::new(design);
-                        engines::merge_delta(deltas.entry(unit).or_default(), &moved);
+                    Err(refused) => {
+                        acc.rejected.push(self.refuse(label, op, tag, refused));
+                        self.refusal_outcome(ticket, &mut acc.outcomes);
+                        acc.refusal_changed = true;
                     }
                 }
             }
+            Cmd::Text { doc, base_rev, edits, group, label, tag, by, ticket } => {
+                match self.text(doc, base_rev, edits, group, label.clone(), by) {
+                    Ok((sites, circuit)) => {
+                        self.committed(None, ticket, vec![], sites, Some(circuit), &mut acc.outcomes);
+                        acc.refusal_changed |= self.last_refusal.take().is_some();
+                    }
+                    Err(refused) => {
+                        acc.rejected.push(self.refuse(label, "text", tag, refused));
+                        self.refusal_outcome(ticket, &mut acc.outcomes);
+                        acc.refusal_changed = true;
+                    }
+                }
+            }
+            // Verified on the pool like a circuit commit; the person's `Text` above never is.
+            Cmd::CheckedText { doc, base_rev, edits, label, by, ticket } => {
+                let checked = self.docs.as_ref().map_or_else(
+                    || Err(Refused { text: "the engine has no project documents".into(), site: None }),
+                    |docs| docs.check_text(doc, base_rev, &edits).map_err(|diag| Refused { site: docs.site_of(&diag), text: diag.message }),
+                );
+                match checked {
+                    Ok(()) => {
+                        let seq = seq.unwrap_or_else(|| self.steps.fetch_add(1, SeqCst) + 1);
+                        acc.evals.push(self.start_eval(Some(Verify {
+                            seq, ops: vec![], place: vec![], circuits: vec![], label, by, ticket: Some(ticket), sample: None,
+                            text: Some((doc, base_rev, edits)),
+                        })));
+                    }
+                    Err(refused) => {
+                        acc.rejected.push(self.refuse(label, "text", None, refused));
+                        self.refusal_outcome(Some(ticket), &mut acc.outcomes);
+                        acc.refusal_changed = true;
+                    }
+                }
+            }
+            Cmd::Propose { slot, set, label, by, ticket } => {
+                self.propose(slot, set, label, by, ticket, &mut acc.rejected, &mut acc.outcomes);
+                acc.proposals_changed = true;
+            }
+            Cmd::CheckProposal { id, ticket } => {
+                self.check_proposal(id, ticket, &mut acc.rejected, &mut acc.outcomes);
+                acc.proposals_changed = true;
+            }
+            Cmd::Decide { id, shown, accept, ticket } => {
+                if self.decide(id, shown, accept, ticket, &mut acc.rejected, &mut acc.outcomes) {
+                    acc.changed = true;
+                    acc.carried = true;
+                    acc.deltas.clear();
+                }
+                acc.proposals_changed = true;
+            }
+            Cmd::Invoke { tool, args, preview: want_preview, by, ticket } => self.step_invoke(acc, tool, args, want_preview, by, ticket, resolver),
+            Cmd::RouteBase { unit } => {
+                acc.asked.push(unit);
+            }
+            Cmd::LibraryModels(models) => {
+                for (name, key) in models {
+                    if !self.mesh_keys.contains_key(&name) && !self.library_keys.contains_key(&name) {
+                        self.library_keys.insert(name, key);
+                        self.library_changed = true;
+                    }
+                }
+            }
+            Cmd::LibraryDrop(prefix) => {
+                let before = self.library_keys.len();
+                self.library_keys.retain(|name, _| !name.starts_with(&prefix));
+                self.library_changed |= self.library_keys.len() != before;
+            }
+            Cmd::Docs { set, label, by, ticket } => self.step_docs(acc, set, label, by, ticket),
+            Cmd::CommitPreview { seq, tag } => self.step_commit_preview(acc, seq, tag),
+            Cmd::DiscardJob { seq, tag } => {
+                let mut reason = String::from("the route was discarded");
+                if let Some((ticket, _)) = self.preview_tickets.get(&tag) {
+                    if let Some(bring) = self.brings.remove(ticket) {
+                        if let Some(why) = bring.separate_step(&self.log) {
+                            reason = format!("{reason}. {why}");
+                        } else {
+                            let entry = self.log.entries.last().expect("the bring is the applied head").clone();
+                            match self.history(&entry, true) {
+                                Ok(batch) => {
+                                    self.log.entries.pop();
+                                    self.log.head -= 1;
+                                    acc.changed |= batch.changed;
+                                    acc.carried &= !batch.changed;
+                                    fold(&mut acc.deltas, batch.deltas);
+                                }
+                                Err(refused) => reason = format!("{reason}. The bring could not be undone: {}", refused.text),
+                            }
+                        }
+                    }
+                }
+                if self.waiting_route.as_ref().is_some_and(|(_, _, job)| job.id().tag() == tag) {
+                    self.waiting_route = None;
+                }
+                acc.queue.push_front(Queued { cmd: Cmd::RefusePreview { seq, tag, reason }, sample: None, seq: None });
+            }
+            // The host's refusal of a view's sample ends it (and older ones) as a cancel
+            // does, with one refusal under its tag: the stored one if it was refused already.
+            Cmd::RefusePreview { seq, tag, reason } => {
+                if self.waiting_route.as_ref().is_some_and(|(_, _, job)| job.id().tag() == tag) {
+                    self.waiting_route = None;
+                }
+                if self.answer_refused(seq, &mut acc.rejected) {
+                    acc.refusal_changed = true;
+                    return;
+                }
+                let found = if acc.preview.as_ref().is_some_and(|s| s.seq == seq) {
+                    acc.preview.take()
+                } else if self.preview.as_ref().is_some_and(|p| p.sample.seq == seq) {
+                    self.preview.take().map(|p| p.sample)
+                } else if self.preview_job.as_ref().is_some_and(|job| job.sample.seq == seq) {
+                    self.preview_job.take().map(|job| job.sample)
+                } else if self.preview_next.as_ref().is_some_and(|sample| sample.seq == seq) {
+                    self.preview_next.take()
+                } else {
+                    None
+                };
+                self.clear_preview_jobs(seq);
+                if self.preview.as_ref().is_some_and(|p| p.sample.seq <= seq) {
+                    self.preview = None;
+                }
+                if acc.preview.as_ref().is_some_and(|s| s.seq <= seq) {
+                    acc.preview = None;
+                }
+                let (label, op) = found.map_or_else(|| ("preview".to_string(), "preview"), |sample| {
+                    let op = op_kind(&sample.ops);
+                    (sample.label, op)
+                });
+                acc.rejected.push(self.refuse(label, op, Some(tag), Refused { text: reason, site: None }));
+                if let Some((ticket, _)) = self.preview_tickets.remove(&tag) {
+                    self.refusal_outcome(Some(ticket), &mut acc.outcomes);
+                }
+                acc.refusal_changed = true;
+            }
+            Cmd::CancelPreview { seq } => {
+                self.clear_preview_jobs(seq);
+                if self.refused_preview.as_ref().is_some_and(|(sample, _)| *sample <= seq) {
+                    self.refused_preview = None;
+                }
+                if self.preview.as_ref().is_some_and(|p| p.sample.seq <= seq) {
+                    self.preview = None;
+                }
+                if acc.preview.as_ref().is_some_and(|s| s.seq <= seq) {
+                    acc.preview = None;
+                }
+            }
+            Cmd::Undo | Cmd::Redo => self.step_history(acc, matches!(cmd, Cmd::Undo)),
+            Cmd::SetFactories(factories) => {
+                if !Arc::ptr_eq(&self.base_factories, &factories) {
+                    self.base_factories = factories;
+                    acc.profiles_changed |= self.refresh_profiles(true, &mut acc.deltas);
+                }
+            }
+            Cmd::CaseOutcome { unit, stamp, reason } => {
+                if let Some((ticket, _, job)) = &self.waiting_route {
+                    if let Some(bring) = self.brings.get_mut(ticket).filter(|bring|
+                        job.unit() == unit && bring.wait_for.is_some_and(|generation| stamp >= generation)) {
+                        bring.wait_for = None;
+                        let line = match reason {
+                            Some(why) => format!("the case did not publish for the new parts ({why}): placed without their rooms"),
+                            None => "the parts were brought and waited for the case".into(),
+                        };
+                        self.answer_notes.entry(*ticket).or_default().push(("case".into(), line));
+                    }
+                }
+            }
+            Cmd::CaseFindings { unit, generation, run, cased, mut findings } => {
+                if self.case.get(&unit).is_some_and(|(held, _)| (held.generation, held.run) > (generation, run)) {
+                    return;
+                }
+                let Some(board) = self.design.unit(unit).and_then(|u| u.board.as_ref()) else { return };
+                findings.sort_by_key(|v| v.id);
+                let waived: HashSet<_> = board.rules.waivers.iter().map(|w| w.violation).collect();
+                findings.retain(|v| !waived.contains(&v.id));
+                self.case.insert(unit, (CaseHeld { unit, generation, run, cased }, Arc::new(findings)));
+                acc.case_changed = true;
+            }
+            Cmd::CaseKeepouts { unit, generation, sets, rooms, plan } => self.step_case_keepouts(acc, unit, generation, sets, rooms, plan),
         }
+    }
 
+    fn step_planner(&mut self, acc: &mut StepAcc, call: fab_elec_view::snapshot::Invocation, edit: PlannerEdit, ticket: Ticket, resolver: Option<ActionResolver>) {
+        let planned = match &edit {
+            PlannerEdit::Direct { edit, .. } => Some((&edit.ops, &edit.place)),
+            PlannerEdit::Release { seq, tag } => acc.committing.iter().chain(acc.preview.iter())
+                .chain(self.preview.iter().map(|p| &p.sample))
+                .chain(self.preview_next.iter()).chain(self.preview_job.iter().map(|p| &p.sample))
+                .find(|s| Some(s.seq) == *seq && s.tag == *tag).map(|s| (&s.ops, &s.place)),
+        };
+        let has_plan = planned.is_some();
+        // The resolver uses the before documents. Keep hints, other insertion sites,
+        // ambiguous names and different wiring semantics all leave a plain effect.
+        let binding = self.journal.as_ref().and_then(|journal| {
+            let exact = match (resolver, planned) {
+                (Some(ActionResolver::Plain(resolve)), Some((ops, place))) =>
+                    matches!(resolve(&self.design, self.docs.as_ref(), call.name, &call.args),
+                        Ok(Plan::Edit(e)) if &e.ops == ops && &e.place == place),
+                (_, None) => true, // the drop still gets its recorded refusal
+                _ => false,
+            };
+            if exact { journal.gesture(ticket, call.name, &call.args) } else { None }
+        });
+        let bound = binding.map(|reply| { self.gesture_replies.insert(ticket, reply); ticket });
+        let cmd = match edit {
+            PlannerEdit::Direct { edit, circuits } => Cmd::Commit {
+                ops: edit.ops, place: edit.place, label: edit.label, circuits, expect: None, by: By::Person, ticket: bound,
+            },
+            PlannerEdit::Release { seq, tag } => {
+                if let Some(ticket) = bound { self.gesture_landings.insert(tag, ticket); }
+                let Some(seq) = seq.filter(|_| has_plan) else {
+                    // A restart can reuse a sample sequence. Only its original tag
+                    // can settle this release, even if another pane now has that seq.
+                    let refused = self.refused_preview.as_ref().is_some_and(|(_, r)| r.sample == Some(tag))
+                        && seq.is_some_and(|seq| self.answer_refused(seq, &mut acc.rejected));
+                    if !refused { acc.rejected.push(self.ended(tag)); }
+                    acc.refusal_changed = true;
+                    return;
+                };
+                Cmd::CommitPreview { seq, tag }
+            }
+        };
+        acc.queue.push_front(Queued { cmd, sample: None, seq: None });
+    }
+
+    fn step_invoke(&mut self, acc: &mut StepAcc, tool: String, args: Vec<(String, String)>, want_preview: bool, by: By, ticket: Ticket, resolver: Option<ActionResolver>) {
+        let resolved = match resolver {
+            Some(resolve) => match resolve {
+                ActionResolver::WithResults(_, f) => f(&self.design, &self.results, &tool, &args),
+                ActionResolver::WithProfiles(f) => f(&self.design, &self.profiles, &tool, &args),
+                ActionResolver::Plain(f) => f(&self.design, self.docs.as_ref(), &tool, &args),
+                ActionResolver::Authored(f) => f(&self.design, self.docs.as_ref(), &tool, &args, by),
+            }.map_err(|diag| Refused {
+                site: self.docs.as_ref().and_then(|docs| docs.site_of(&diag)), text: diag.message,
+            }),
+            None => {
+                let prefix = tool.rsplit_once('.').map_or(tool.as_str(), |(prefix, _)| prefix);
+                Err(Refused { text: format!("no plan function for {prefix} yet"), site: None })
+            }
+        };
+        let (Resolved { ops, place, label }, notes) = match resolved {
+            Ok(Plan::Edit(edit)) => (edit, Vec::new()),
+            Ok(Plan::Noted { edit, notes }) => (edit, notes),
+            Ok(Plan::Job(mut job)) => {
+                self.jobs += 1;
+                job.number(JobId(self.jobs));
+                let tag = job.id().tag();
+                self.preview_tickets.insert(tag, (ticket, tool.clone()));
+                let unit = job.unit();
+                match self.design.unit(unit).filter(|found| found.board.is_some()) {
+                    Some(_) => {
+                        if let Some((old_ticket, _, old)) = self.waiting_route.take() {
+                            let (_, label) = self.preview_tickets.remove(&old.id().tag())
+                                .expect("a parked route retains its caller");
+                            acc.rejected.push(self.refuse(label, "invoke", Some(old.id().tag()), Refused {
+                                text: "replaced by a newer route".into(), site: None,
+                            }));
+                            self.refusal_outcome(Some(old_ticket), &mut acc.outcomes);
+                            acc.refusal_changed = true;
+                        }
+                        if let Job::Place(place) = &mut job {
+                            match self.bring_for_place(place, ticket, by) {
+                                Ok(Some(batch)) => {
+                                    acc.parked = Some((ticket, place.job, unit));
+                                    acc.changed |= batch.changed;
+                                    acc.carried &= !batch.changed;
+                                    fold(&mut acc.deltas, batch.deltas);
+                                }
+                                Ok(None) => {}
+                                Err(refused) => {
+                                    self.preview_tickets.remove(&tag);
+                                    acc.rejected.push(self.refuse(tool, "bring", Some(tag), refused));
+                                    self.refusal_outcome(Some(ticket), &mut acc.outcomes);
+                                    acc.refusal_changed = true;
+                                    return;
+                                }
+                            }
+                        }
+                        // Parked until the end of the step: later commands of this step
+                        // and pass A move the committed board and fills it starts on.
+                        self.waiting_route = Some((ticket, by, job));
+                    }
+                    None => {
+                        self.preview_tickets.remove(&tag);
+                        acc.rejected.push(self.refuse(tool, "invoke", Some(tag), Refused {
+                            text: format!("unit {} has no board", unit.0), site: None,
+                        }));
+                        self.refusal_outcome(Some(ticket), &mut acc.outcomes);
+                        acc.refusal_changed = true;
+                    }
+                }
+                return;
+            }
+            Err(refused) => {
+                acc.rejected.push(self.refuse(tool, "invoke", None, refused));
+                self.refusal_outcome(Some(ticket), &mut acc.outcomes);
+                acc.refusal_changed = true;
+                return;
+            }
+        };
+        let circuits = circuits_named(&self.design, &ops);
+        if want_preview {
+            if let Some((tag, old_ticket, label)) = acc.preview_ticket.take() {
+                acc.rejected.push(self.refuse(label, "invoke", Some(tag), Refused {
+                    text: "the preview was replaced before it became live; ask again".into(), site: None,
+                }));
+                self.refusal_outcome(Some(old_ticket), &mut acc.outcomes);
+                acc.refusal_changed = true;
+            }
+            let seq = self.preview_seq.fetch_add(1, SeqCst) + 1;
+            let tag = next_tag();
+            acc.preview_ticket = Some((tag, ticket, label.clone()));
+            acc.preview = Some(Sample { seq, tag, ops, place, label, by, proposal: None, notes: vec![], circuits, expect: None });
+        } else {
+            if !notes.is_empty() {
+                self.answer_notes.insert(ticket, notes);
+            }
+            acc.queue.push_front(Queued {
+                cmd: Cmd::Commit { circuits, ops, place, label, expect: None, by, ticket: Some(ticket) },
+                sample: None, seq: None,
+            });
+        }
+    }
+
+    fn step_docs(&mut self, acc: &mut StepAcc, set: Vec<DocSet>, label: String, by: By, ticket: Option<Ticket>) {
+        let documents = set.iter().any(|change| !matches!(change, DocSet::Asset { .. }));
+        let mut keys = BTreeMap::new();
+        let mut reason = None;
+        if self.docs.is_none() {
+            reason = Some("the engine has no project documents");
+        } else {
+            for change in &set {
+                let DocSet::Asset { name, key } = change else { continue };
+                if self.mesh_keys.get(name).or_else(|| keys.get(name)).is_some_and(|old| old != key) {
+                    reason = Some("a changed asset reloads the bed's documents");
+                    break;
+                }
+                keys.insert(name.clone(), key.clone());
+            }
+        }
+        if let Some(reason) = reason {
+            acc.rejected.push(self.refuse(label, "docs", None, Refused {
+                text: reason.into(), site: None,
+            }));
+            self.refusal_outcome(ticket, &mut acc.outcomes);
+            acc.refusal_changed = true;
+            return;
+        }
+        let docs = self.docs.as_mut().expect("document changes and asset registration have documents");
+        if documents {
+            let (text, text_inverse) = match docs.doc_set(&set) {
+                Ok(steps) => steps,
+                Err(diag) => {
+                    let refused = Refused { site: docs.site_of(&diag), text: diag.message };
+                    acc.rejected.push(self.refuse(label, "docs", None, refused));
+                    self.refusal_outcome(ticket, &mut acc.outcomes);
+                    acc.refusal_changed = true;
+                    return;
+                }
+            };
+            // doc_set installed the exact DocSet::Add text in Sources. journal_effect
+            // retains that original Arc while the committed presence step is in hand.
+            let seq = self.steps.fetch_add(1, SeqCst) + 1;
+            self.log.push(OpEntry {
+                seq, by, label, ops: vec![], inverse: vec![], text, text_inverse,
+                epochs: vec![], kind: EntryKind::Eval, group: None,
+            });
+            self.logged.fetch_max(seq, SeqCst);
+            self.typing = None;
+        }
+        for (name, key) in keys {
+            docs.add_asset(name.clone());
+            self.mesh_keys.insert(name, key);
+        }
+        if documents {
+            self.committed(None, ticket, vec![], vec![], None, &mut acc.outcomes);
+            acc.refusal_changed |= self.last_refusal.take().is_some();
+        }
+    }
+
+    fn step_commit_preview(&mut self, acc: &mut StepAcc, seq: u64, tag: u64) {
+        let stash_notes = |engine: &mut Self, sample: &Sample| {
+            if let Some(notes) = sharp_notes(sample) {
+                engine.commit_notes.insert(sample.tag, notes);
+            }
+            // Return the worker's measurements with the ticket that commits this offer.
+            if let (Some(notes), Some(&(ticket, _))) = (job_notes(&engine.design, sample), engine.preview_tickets.get(&sample.tag)) {
+                engine.answer_notes.entry(ticket).or_default().extend(notes);
+            }
+        };
+        // Its sample was replaced in the slot after this commit was queued: commit it
+        // here, in this command's place, as a plain commit of the sample (verified
+        // when needed, never with the newer preview's results).
+        if let Some(i) = acc.committing.iter().position(|sample| sample.seq == seq && sample.tag == tag) {
+            let sample = acc.committing.swap_remove(i);
+            if let Some(refused) = self.base_moved(&sample) {
+                self.refuse_preview(sample, refused, &mut acc.rejected, &mut acc.outcomes);
+                acc.refusal_changed = true;
+                return;
+            }
+            self.preview = None;
+            self.clear_preview_jobs(seq);
+            stash_notes(self, &sample);
+            let ticket = self.preview_tickets.remove(&tag).map(|(ticket, _)| ticket);
+            let reserved = self.needs_verify(&sample.ops).then(|| self.steps.fetch_add(1, SeqCst) + 1);
+            acc.queue.push_front(Queued {
+                cmd: Cmd::Commit {
+                    ops: sample.ops, place: sample.place, label: sample.label, circuits: sample.circuits, expect: sample.expect,
+                    by: sample.by, ticket,
+                },
+                sample: Some(sample.tag),
+                seq: reserved,
+            });
+            return;
+        }
+        if self.answer_refused(seq, &mut acc.rejected) {
+            self.commit_notes.remove(&tag);
+            acc.refusal_changed = true;
+            return;
+        }
+        if !self.held.is_empty() {
+            let sample = if acc.preview.as_ref().is_some_and(|s| s.seq == seq) {
+                acc.preview.take()
+            } else if self.preview.as_ref().is_some_and(|p| p.sample.seq == seq) {
+                self.preview.take().map(|p| p.sample)
+            } else if self.preview_job.as_ref().is_some_and(|job| job.sample.seq == seq) {
+                self.preview_job.take().map(|job| job.sample)
+            } else if self.preview_next.as_ref().is_some_and(|sample| sample.seq == seq) {
+                self.preview_next.take()
+            } else {
+                None
+            };
+            if let Some(sample) = sample {
+                self.preview = None;
+                self.clear_preview_jobs(seq);
+                if acc.preview.as_ref().is_some_and(|s| s.seq <= seq) {
+                    acc.preview = None;
+                }
+                let reserved = self.needs_verify(&sample.ops).then(|| self.steps.fetch_add(1, SeqCst) + 1);
+                stash_notes(self, &sample);
+                self.held.push_back(Queued {
+                    cmd: Cmd::Commit {
+                        ops: sample.ops, place: sample.place, label: sample.label, circuits: sample.circuits, expect: sample.expect,
+                        by: sample.by, ticket: None,
+                    },
+                    sample: Some(sample.tag),
+                    seq: reserved,
+                });
+            } else {
+                acc.rejected.push(self.ended(tag));
+                acc.refusal_changed = true;
+            }
+            return;
+        }
+        // While the committed results still describe the committed design, the
+        // sample's live preview over it is exactly what the commit makes (the same ops
+        // on the same design): the commit takes its results over, held and merged fills
+        // included, so the drop shows no older fill and refills nothing it filled.
+        let current = !acc.changed && !acc.refreshed && acc.deltas.is_empty();
+        let (sample, carry) = if acc.preview.as_ref().is_some_and(|s| s.seq == seq) {
+            let sample = acc.preview.take().expect("the slot holds this sample");
+            let old = self.preview.take();
+            if !current || self.needs_verify(&sample.ops) {
+                (Some(sample), None)
+            } else {
+                match self.live(sample, old) {
+                    Ok(live) => (Some(live.sample), Some(live.results)),
+                    Err((sample, ..)) => (Some(sample), None),
+                }
+            }
+        } else if self.preview.as_ref().is_some_and(|p| p.sample.seq == seq) {
+            let mut live = self.preview.take().expect("the live preview is this sample");
+            // Taking this live sample by seq fixes both its ops and placement.
+            let can_carry = current && Arc::ptr_eq(&live.base, &self.design)
+                && self.held.is_empty() && self.eval.is_none()
+                && live.carry.as_ref().is_some_and(|carry| {
+                    Arc::ptr_eq(&carry.factories, &self.factories)
+                        && self.docs.as_ref().is_some_and(|docs| {
+                            docs.same_texts(&carry.sources_before) && Arc::ptr_eq(docs.libs(), &carry.libs)
+                        })
+                });
+            if can_carry {
+                let carry = live.carry.take().expect("this live sample has a verified carry");
+                let sample = live.sample;
+                stash_notes(self, &sample);
+                self.clear_preview_jobs(seq);
+                if acc.preview.as_ref().is_some_and(|s| s.seq <= seq) {
+                    acc.preview = None;
+                }
+                let seq = self.steps.fetch_add(1, SeqCst) + 1;
+                self.design = live.design;
+                self.results = live.results;
+                // The preview's rows were synced over these same committed rows: keeping
+                // its index Arcs leaves sync_sheets nothing to do, so no view lays out again.
+                self.sheets = live.sheets;
+                acc.carried = true;
+                acc.changed = true;
+                self.follow_keys(&carry.edit.assets);
+                let docs = self.docs.as_mut().expect("a verified carry has documents");
+                for unit in carry.replaced {
+                    docs.bump_epoch(unit);
+                }
+                docs.adopt_evaluated(Some(carry.sources), carry.evaluated, carry.benches);
+                self.log.push(OpEntry {
+                    seq, by: sample.by, label: sample.label, ops: sample.ops, inverse: vec![],
+                    text: carry.edit, text_inverse: carry.inverse, epochs: vec![],
+                    kind: EntryKind::Eval, group: None,
+                });
+                self.logged.fetch_max(seq, SeqCst);
+                self.typing = None;
+                acc.refusal_changed |= self.last_refusal.take().is_some();
+                self.committed(Some(sample.tag), None, live.created, carry.sites, None, &mut acc.outcomes);
+                makepad_widgets_core::log!("electronics: preview {} committed without a second evaluation", sample.seq);
+                return;
+            }
+            let carry = (current && Arc::ptr_eq(&live.base, &self.design)).then_some(live.results);
+            (Some(live.sample), carry)
+        } else if self.preview_job.as_ref().is_some_and(|job| job.sample.seq == seq) {
+            (self.preview_job.take().map(|job| job.sample), None)
+        } else if self.preview_next.as_ref().is_some_and(|sample| sample.seq == seq) {
+            (self.preview_next.take(), None)
+        } else {
+            (None, None)
+        };
+        if let Some(sample) = sample {
+            stash_notes(self, &sample);
+            self.preview = None;
+            self.clear_preview_jobs(seq);
+            if acc.preview.as_ref().is_some_and(|s| s.seq <= seq) {
+                acc.preview = None;
+            }
+            let op = op_kind(&sample.ops);
+            if self.needs_verify(&sample.ops) {
+                let reserved = self.steps.fetch_add(1, SeqCst) + 1;
+                acc.queue.push_front(Queued {
+                    cmd: Cmd::Commit {
+                        ops: sample.ops, place: sample.place, label: sample.label, circuits: sample.circuits, expect: sample.expect,
+                        by: sample.by, ticket: None,
+                    },
+                    sample: Some(sample.tag),
+                    seq: Some(reserved),
+                });
+                return;
+            }
+            match self.check_circuits(&sample.circuits)
+                .and_then(|()| self.board_ops(sample.ops, &sample.place))
+                .and_then(|ops| self.commit(ops, sample.label.clone(), sample.expect, sample.by, self.preview_tickets.get(&sample.tag).map(|p| p.0))) {
+                Ok(batch) => {
+                    let (created, sites) = self.board_created();
+                    self.committed(Some(sample.tag), None, created, sites, None, &mut acc.outcomes);
+                    acc.refusal_changed |= self.last_refusal.take().is_some();
+                    acc.changed |= batch.changed;
+                    match carry {
+                        Some(results) => {
+                            self.results = results;
+                            acc.carried = true;
+                        }
+                        None => {
+                            acc.carried &= !batch.changed;
+                            fold(&mut acc.deltas, batch.deltas);
+                        }
+                    }
+                }
+                Err(refused) => {
+                    acc.rejected.push(self.refuse(sample.label, op, Some(sample.tag), refused));
+                    acc.refusal_changed = true;
+                }
+            }
+        } else {
+            acc.rejected.push(self.ended(tag));
+            acc.refusal_changed = true;
+        }
+    }
+
+    fn step_history(&mut self, acc: &mut StepAcc, undo: bool) {
+        if self.logged.load(SeqCst) != self.redo_mark {
+            let label = self.log.entries.get(self.log.head).map(|entry| entry.label.clone()).unwrap_or_else(|| "Redo".into());
+            // A later undo must not revive redo killed by a commit in the other history.
+            self.log.entries.truncate(self.log.head);
+            if !undo {
+                acc.rejected.push(self.refuse(label, "redo", None, Refused { text: "nothing to redo: an edit came after the undo".into(), site: None }));
+                acc.refusal_changed = true;
+                return;
+            }
+        }
+        let index = if undo { self.log.head.checked_sub(1) } else { Some(self.log.head) };
+        let Some(entry) = index.and_then(|i| self.log.entries.get(i)).cloned() else { return };
+        let applied = self.history(&entry, undo);
+        match applied {
+            Ok(batch) => {
+                acc.refusal_changed |= self.last_refusal.take().is_some();
+                acc.changed |= batch.changed;
+                acc.carried &= !batch.changed;
+                fold(&mut acc.deltas, batch.deltas);
+                if undo {
+                    self.log.head -= 1;
+                    self.redo_mark = self.logged.load(SeqCst);
+                } else {
+                    self.log.head += 1;
+                }
+            }
+            Err(refused) => {
+                let label = entry.label.clone();
+                acc.rejected.push(self.refuse(label, if undo { "undo" } else { "redo" }, None, refused));
+                acc.refusal_changed = true;
+            }
+        }
+    }
+
+    fn step_case_keepouts(&mut self, acc: &mut StepAcc, unit: BoardId, generation: u64, sets: Vec<(String, Vec<fab_elec_board::Item>)>, rooms: Vec<PortRoom>, plan: Result<Option<Arc<dyn fab_elec_route::PlacePlan>>, String>) {
+        let Some(board) = self.design.unit(unit).and_then(|u| u.board.as_ref()) else { return };
+        self.case_rooms.insert(unit, CaseRooms { generation, ports: rooms, plan });
+        let named = |name: &str| sets.iter().any(|(set, _)| set == name);
+        let mut gone: Vec<FeatureRef> = Vec::new();
+        for keepout in &board.keepouts {
+            if let Origin::Derived { from: from @ FeatureRef::Panel(source) } = &keepout.origin {
+                if source.strip_prefix(CASE_KEEPOUT).is_some_and(|name| !named(name)) && !gone.contains(from) {
+                    gone.push(from.clone());
+                }
+            }
+        }
+        // A copy, so an unchanged publication leaves the committed design's Arc as it is.
+        let mut design = (*self.design).clone();
+        let mut moved = BoardDelta::default();
+        let mut any = false;
+        let sets = sets.into_iter().map(|(name, items)| (FeatureRef::Panel(format!("{CASE_KEEPOUT}{name}")), items));
+        for (from, items) in sets.chain(gone.into_iter().map(|from| (from, Vec::new()))) {
+            match design.set_derived(unit, &from, items) {
+                Ok(Some(delta)) => {
+                    engines::merge_delta(&mut moved, &delta);
+                    any = true;
+                }
+                Ok(None) => {}
+                Err(error) => makepad_widgets_core::log!("electronics: the case keepout {from:?} was not applied: {error:?}"),
+            }
+        }
+        if any {
+            self.design = Arc::new(design);
+            engines::merge_delta(acc.deltas.entry(unit).or_default(), &moved);
+        }
+    }
+
+    fn update_step_boards(&mut self, acc: &mut StepAcc, publish: &mut dyn FnMut(Arc<DesignSnapshot>)) -> bool {
         // Commit (including preview), undo and redo all prune against the committed design.
-        if changed {
+        if acc.changed {
             let mut dropped = HashSet::new();
             self.notes.retain(|_, notes| {
                 notes.retain(|note| {
@@ -1808,7 +1892,7 @@ impl Engine {
             let before = self.case.len();
             self.case.retain(|unit, _| self.design.unit(*unit).is_some_and(|u| u.board.is_some()));
             self.case_rooms.retain(|unit, _| self.design.unit(*unit).is_some_and(|u| u.board.is_some()));
-            case_changed |= self.case.len() != before;
+            acc.case_changed |= self.case.len() != before;
             // A waiver committed with the rules applies to the held findings at once, not at the
             // next case rebuild (a rules edit moves no case input). O(C + waivers).
             for (unit, (_, findings)) in self.case.iter_mut() {
@@ -1816,34 +1900,36 @@ impl Engine {
                 let waived: HashSet<_> = board.rules.waivers.iter().map(|w| w.violation).collect();
                 if findings.iter().any(|v| waived.contains(&v.id)) {
                     Arc::make_mut(findings).retain(|v| !waived.contains(&v.id));
-                    case_changed = true;
+                    acc.case_changed = true;
                 }
             }
         }
-        if case_changed {
+        if acc.case_changed {
             self.case_sorted = self.case.values().flat_map(|(_, findings)| findings.iter()).cloned().collect();
             self.case_sorted.sort_by_key(|v| v.id);
             self.case_sorted.dedup_by_key(|v| v.id);
             self.case_held = Arc::new(self.case.values().map(|(held, _)| *held).collect());
         }
-        if changed {
+        if acc.changed {
             // Only commits, undo and redo move the committed design; the preview never does.
             self.sync_sheets();
             // Results a commit took over already describe its design; only later changes need pass A.
-            if !(carried && deltas.is_empty()) {
+            if !(acc.carried && acc.deltas.is_empty()) {
                 publish(self.make_snapshot(StageFlags::CONNECT.with(StageFlags::DRC)));
             }
         }
 
-        let deltas: Vec<_> = deltas.into_iter().collect();
-        let mut fills = Vec::new();
+        let deltas: Vec<_> = std::mem::take(&mut acc.deltas).into_iter().collect();
         // A job with only fill results (or nothing) runs no pass A and publishes only what merged.
-        if (changed && !carried) || !deltas.is_empty() {
+        if (acc.changed && !acc.carried) || !deltas.is_empty() {
             self.results = engines::update_held(&self.results, &self.design, &deltas, &self.factories);
         }
         // A committed change rebuilds the live sample over the new committed results; factory
         // changes also require rebasing a live preview's effective rules.
-        let rebase = changed || refreshed || !deltas.is_empty();
+        acc.changed || acc.refreshed || !deltas.is_empty()
+    }
+
+    fn update_step_preview(&mut self, acc: &mut StepAcc, rebase: bool) {
         // A circuit result over old text stays visible until its replacement arrives. A running
         // job retries on completion; never queue the older visible sample behind a newer job.
         let text_moved = self.preview.as_ref().and_then(|live| live.carry.as_ref()).is_some_and(|carry| {
@@ -1851,66 +1937,66 @@ impl Engine {
         });
         // A sample planned on a board that changed since is refused under its tag; its drop
         // answers with that refusal (`refused_preview`).
-        if let Some(refused) = preview.as_ref().and_then(|sample| self.base_moved(sample)) {
-            let sample = preview.take().expect("the waiting sample's base moved");
-            let ticket = preview_ticket.take_if(|(tag, ..)| *tag == sample.tag).map(|(_, ticket, _)| ticket);
-            self.refuse_preview(sample, refused, &mut rejected, &mut outcomes);
-            self.refusal_outcome(ticket, &mut outcomes);
-            preview_changed = true;
+        if let Some(refused) = acc.preview.as_ref().and_then(|sample| self.base_moved(sample)) {
+            let sample = acc.preview.take().expect("the waiting sample's base moved");
+            let ticket = acc.preview_ticket.take_if(|(tag, ..)| *tag == sample.tag).map(|(_, ticket, _)| ticket);
+            self.refuse_preview(sample, refused, &mut acc.rejected, &mut acc.outcomes);
+            self.refusal_outcome(ticket, &mut acc.outcomes);
+            acc.preview_changed = true;
         }
-        let sample = preview.or_else(|| {
+        let sample = acc.preview.take().or_else(|| {
             ((rebase || text_moved) && self.preview_job.is_none() && self.preview_next.is_none())
                 .then(|| self.preview.as_ref().map(|live| live.sample.clone())).flatten()
         });
         if let Some(sample) = sample {
             if let Some(refused) = self.base_moved(&sample) {
-                self.refuse_preview(sample, refused, &mut rejected, &mut outcomes);
-                preview_changed = true;
+                self.refuse_preview(sample, refused, &mut acc.rejected, &mut acc.outcomes);
+                acc.preview_changed = true;
             } else if self.needs_verify(&sample.ops) {
-                if preview_ticket.as_ref().is_some_and(|(tag, ..)| *tag == sample.tag) {
-                    let (tag, ticket, label) = preview_ticket.take().expect("the sample has this ticket");
+                if acc.preview_ticket.as_ref().is_some_and(|(tag, ..)| *tag == sample.tag) {
+                    let (tag, ticket, label) = acc.preview_ticket.take().expect("the sample has this ticket");
                     self.preview_tickets.insert(tag, (ticket, label));
                 }
-                self.queue_preview(sample, &mut evals, &mut rejected, &mut outcomes);
+                self.queue_preview(sample, &mut acc.evals, &mut acc.rejected, &mut acc.outcomes);
             } else {
                 self.preview_job = None;
                 self.preview_next = None;
                 let old = self.preview.take().filter(|_| !rebase);
                 match self.live(sample, old) {
                     Ok(live) => {
-                        if preview_ticket.as_ref().is_some_and(|(tag, ..)| *tag == live.sample.tag) {
-                            let (tag, ticket, _) = preview_ticket.take().expect("the live sample has this ticket");
-                            outcomes.push((ticket, Outcome::Previewed { tag }));
+                        if acc.preview_ticket.as_ref().is_some_and(|(tag, ..)| *tag == live.sample.tag) {
+                            let (tag, ticket, _) = acc.preview_ticket.take().expect("the live sample has this ticket");
+                            acc.outcomes.push((ticket, Outcome::Previewed { tag }));
                         }
-                        refusal_changed |= self.last_refusal.take().is_some();
+                        acc.refusal_changed |= self.last_refusal.take().is_some();
                         self.preview = Some(live);
                     }
                     Err((sample, refused)) => {
-                        let ticket = if preview_ticket.as_ref().is_some_and(|(tag, ..)| *tag == sample.tag) {
-                            preview_ticket.take().map(|(_, ticket, _)| ticket)
+                        let ticket = if acc.preview_ticket.as_ref().is_some_and(|(tag, ..)| *tag == sample.tag) {
+                            acc.preview_ticket.take().map(|(_, ticket, _)| ticket)
                         } else { None };
-                        self.refuse_preview(sample, refused, &mut rejected, &mut outcomes);
-                        self.refusal_outcome(ticket, &mut outcomes);
-                        refusal_changed = true;
+                        self.refuse_preview(sample, refused, &mut acc.rejected, &mut acc.outcomes);
+                        self.refusal_outcome(ticket, &mut acc.outcomes);
+                        acc.refusal_changed = true;
                     }
                 }
-                preview_changed = true;
+                acc.preview_changed = true;
             }
         }
         // Cancelling only the older in-flight sample may leave a newer waiting sample.
         if self.preview_job.is_none() {
             if let Some(sample) = self.preview_next.take() {
-                self.queue_preview(sample, &mut evals, &mut rejected, &mut outcomes);
+                self.queue_preview(sample, &mut acc.evals, &mut acc.rejected, &mut acc.outcomes);
             }
         }
-        if preview_changed {
+        if acc.preview_changed {
             if let Some(live) = &self.preview {
                 for task in engines::owed(&live.results) {
                     let Ok(i) = live.results.boards.binary_search_by_key(&task.unit, |b| b.unit) else { continue };
                     let results = &live.results.boards[i];
                     let Some(board) = live.design.unit(task.unit).and_then(|u| u.board.as_ref()) else { continue };
                     let Ok(f) = results.fills.binary_search_by_key(&task.zone, |f| f.zone) else { continue };
-                    fills.push(FillJob {
+                    acc.fills.push(FillJob {
                         task, board: board.clone(), rules: results.rules.clone(),
                         index: results.index.0.clone(),
                         prev: results.fills[f].clone(), delta: results.pending.debt.clone(),
@@ -1920,9 +2006,9 @@ impl Engine {
             }
         }
         // A kept sample its commit did not claim ends here, so none outlives its step.
-        for sample in committing {
-            rejected.push(self.ended(sample.tag));
-            refusal_changed = true;
+        for sample in acc.committing.drain(..) {
+            acc.rejected.push(self.ended(sample.tag));
+            acc.refusal_changed = true;
         }
         // Every Invoke gets one answer, including a queued sample replaced or cancelled before
         // evaluation. Running samples keep their ticket until their result is shown or refused.
@@ -1933,31 +2019,34 @@ impl Engine {
         }).collect();
         for tag in ended {
             let (ticket, label) = self.preview_tickets.remove(&tag).expect("the ended sample has a ticket");
-            rejected.push(self.refuse(label, "invoke", Some(tag), Refused {
+            acc.rejected.push(self.refuse(label, "invoke", Some(tag), Refused {
                 text: "the preview ended before it became live; ask again".into(), site: None,
             }));
-            self.refusal_outcome(Some(ticket), &mut outcomes);
-            refusal_changed = true;
+            self.refusal_outcome(Some(ticket), &mut acc.outcomes);
+            acc.refusal_changed = true;
         }
-        refusal_changed |= self.last_refusal != refusal_before;
-        if let Some((tag, ticket, label)) = preview_ticket {
-            rejected.push(self.refuse(label, "invoke", Some(tag), Refused {
+        acc.refusal_changed |= self.last_refusal != acc.refusal_before;
+        if let Some((tag, ticket, label)) = acc.preview_ticket.take() {
+            acc.rejected.push(self.refuse(label, "invoke", Some(tag), Refused {
                 text: "the preview ended before it became live; ask again".into(), site: None,
             }));
-            self.refusal_outcome(Some(ticket), &mut outcomes);
-            refusal_changed = true;
+            self.refusal_outcome(Some(ticket), &mut acc.outcomes);
+            acc.refusal_changed = true;
         }
-        if changed || profiles_changed || refreshed || preview_changed || case_changed || refusal_changed || self.last_commit != commit_before || !deltas.is_empty()
-            || self.preview.as_ref().map(|p| p.sample.seq) != preview_before {
+    }
+
+    fn publish_step_results(&mut self, acc: &mut StepAcc, rebase: bool, publish: &mut dyn FnMut(Arc<DesignSnapshot>)) -> Vec<CheckJob> {
+        if rebase || acc.profiles_changed || acc.preview_changed || acc.case_changed || acc.refusal_changed || self.last_commit != acc.commit_before
+            || self.preview.as_ref().map(|p| p.sample.seq) != acc.preview_before {
             publish(self.make_snapshot(StageFlags::NONE));
-            merged = false;
+            acc.merged = false;
         }
 
-        merged |= merge_committed(self);
-        if !self.proposals.is_empty() && (committed_fills_changed || checks_merged || case_changed) {
-            proposals_changed |= self.merged_proposal_checks(case_changed);
+        acc.merge_committed(self);
+        if !self.proposals.is_empty() && (acc.committed_fills_changed || acc.checks_merged || acc.case_changed) {
+            acc.proposals_changed |= self.merged_proposal_checks(acc.case_changed);
         }
-        if merged || checks_merged {
+        if acc.merged || acc.checks_merged {
             publish(self.make_snapshot(StageFlags::NONE));
         }
 
@@ -1974,7 +2063,7 @@ impl Engine {
             let Some(board) = self.design.unit(task.unit).and_then(|u| u.board.as_ref()) else { continue };
             let Ok(f) = results.fills.binary_search_by_key(&task.zone, |f| f.zone) else { continue };
             self.in_flight.insert((task.unit, task.zone), (task.generation, results.rules.clone()));
-            fills.push(FillJob {
+            acc.fills.push(FillJob {
                 task, board: board.clone(), rules: results.rules.clone(),
                 index: results.index.0.clone(),
                 prev: results.fills[f].clone(), delta: results.pending.debt.clone(),
@@ -1995,13 +2084,13 @@ impl Engine {
         }
 
         if self.eval.is_none() && self.eval_blocked() {
-            evals.push(self.start_eval(None));
+            acc.evals.push(self.start_eval(None));
         }
         // The pre-save check before the plate stores the texts this step changed: a mismatch of
         // the system text and the model is a located note (`Docs::check_system`). An adopted
         // evaluation replaces the units the system text lowers against, so it checks again too.
         let mut noted = false;
-        if self.docs.as_ref().is_some_and(|docs| evaluated || Some(docs.revision()) != revision) {
+        if self.docs.as_ref().is_some_and(|docs| acc.evaluated || Some(docs.revision()) != acc.revision) {
             let design = self.design.clone();
             if let Some(docs) = self.docs.as_mut() {
                 let view = docs.view().clone();
@@ -2009,31 +2098,20 @@ impl Engine {
                 noted = !Arc::ptr_eq(&view, docs.view());
             }
         }
-        if !self.proposals.is_empty() && (proposals_changed || evaluated || rebase || profiles_changed || self.docs.as_ref().map(Docs::revision) != revision) {
-            proposals_changed |= self.refresh_proposals(&mut rejected, &mut outcomes);
+        if !self.proposals.is_empty() && (acc.proposals_changed || acc.evaluated || rebase || acc.profiles_changed || self.docs.as_ref().map(Docs::revision) != acc.revision) {
+            acc.proposals_changed |= self.refresh_proposals(&mut acc.rejected, &mut acc.outcomes);
             if self.held.is_empty() && !self.eval_blocked() {
-                self.schedule_proposal(&mut evals);
+                self.schedule_proposal(&mut acc.evals);
             }
         }
-        if proposals_changed || noted || eval_before != self.eval_blocked() || preview_eval_before != self.preview_job.is_some()
-            || self.docs.as_ref().map(Docs::revision) != revision {
+        if acc.proposals_changed || noted || acc.eval_before != self.eval_blocked() || acc.preview_eval_before != self.preview_job.is_some()
+            || self.docs.as_ref().map(Docs::revision) != acc.revision {
             publish(self.make_snapshot(StageFlags::NONE));
         }
-        let waiting = !self.held.is_empty() || !self.waiting_for_fills.is_empty() || self.eval.is_some();
+        checks
+    }
 
-        let undo = self.log.head.checked_sub(1).map(|i| self.log.entries[i].seq);
-        let redo = if self.logged.load(SeqCst) == self.redo_mark {
-            self.log.entries.get(self.log.head).map(|entry| entry.seq)
-        } else {
-            None
-        };
-        let docs = self.docs.as_ref().filter(|docs| Some(docs.revision()) != revision).map(|docs| Written {
-            docs: docs.texts(),
-            assets: Arc::new(docs.sources().assets().iter()
-                .map(|name| (name.clone(), self.own_assets.get(name).map(|bytes| bytes.0.clone()))).collect()),
-        });
-        // A command may cancel a preview job started by a result earlier in this same step.
-        evals.retain(|job| job.preview.is_none() || self.preview_job.as_ref().is_some_and(|running| running.id == job.id));
+    fn step_route_bases(&mut self, acc: &mut StepAcc, publish: &mut dyn FnMut(Arc<DesignSnapshot>)) -> Vec<Base> {
         // O(1) when no route is parked; otherwise its unit's committed base, once exact. Before the
         // bases below, so a started unit's base goes once, with its job.
         if let Some((ticket, _, job)) = &self.waiting_route {
@@ -2053,31 +2131,31 @@ impl Engine {
                         }
                     }
                     self.routed.insert(job.unit(), base.clone());
-                    routes.push(RouteStart { ticket, by, job, base });
+                    acc.routes.push(RouteStart { ticket, by, job, base });
                 }
                 Some(_) => {}
                 None => {
                     let (ticket, _, job) = self.waiting_route.take().expect("a route is parked");
                     let (_, label) = self.preview_tickets.remove(&job.id().tag()).expect("a parked route retains its caller");
-                    rejected.push(self.refuse(label, "invoke", Some(job.id().tag()), Refused {
+                    acc.rejected.push(self.refuse(label, "invoke", Some(job.id().tag()), Refused {
                         text: format!("unit {} has no board", job.unit().0), site: None,
                     }));
-                    self.refusal_outcome(Some(ticket), &mut outcomes);
+                    self.refusal_outcome(Some(ticket), &mut acc.outcomes);
                     publish(self.make_snapshot(StageFlags::NONE));
                 }
             }
         }
         let mut bases = Vec::new();
-        for unit in &asked {
+        for unit in &acc.asked {
             match self.base_of(*unit) {
                 Some(base) => {
                     self.routed.insert(*unit, base.clone());
                     bases.push(base);
                 }
-                None => rejected.push(("route base".into(), format!("unit {} has no board", unit.0))),
+                None => acc.rejected.push(("route base".into(), format!("unit {} has no board", unit.0))),
             }
         }
-        let routed: Vec<_> = self.routed.keys().copied().filter(|unit| !asked.contains(unit)).collect();
+        let routed: Vec<_> = self.routed.keys().copied().filter(|unit| !acc.asked.contains(unit)).collect();
         for unit in routed {
             match self.base_of(unit) {
                 Some(base) => {
@@ -2091,20 +2169,7 @@ impl Engine {
                 None => { self.routed.remove(&unit); }
             }
         }
-        // Keep retired snapshots, answers and samples alive through every publish and all engine work.
-        drop((dead, dead_answers, dead_samples));
-        for (ticket, outcome) in &outcomes {
-            if let Some(reply) = self.gesture_replies.remove(ticket) {
-                match outcome {
-                    Outcome::Done { seq, .. } => reply(Ok(*seq)),
-                    Outcome::Proposed { .. } | Outcome::Declined { .. } => reply(Err("the proposal made no edit".into())),
-                    Outcome::Refused(r) => reply(Err(r.text.clone())),
-                    // A press commits its edit; a preview is not its answer, so it keeps waiting.
-                    Outcome::Previewed { .. } => { self.gesture_replies.insert(*ticket, reply); }
-                }
-            }
-        }
-        Step { fills, checks, routes, parked, bases, evals, waiting, rejected, outcomes, undo, redo, docs }
+        bases
     }
 
     /// Evaluation serialises circuit/bench commits and history, but never blocks board previews.

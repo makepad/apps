@@ -33,10 +33,6 @@
 
 
 #[cfg(test)]
-mod tests {
-    
-    
-
-    
-}
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1.
+#[path = "stage_sites_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, T1.

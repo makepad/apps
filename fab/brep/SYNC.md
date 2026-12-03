@@ -361,6 +361,7 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 | I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 19 reviewed kinds |
 | I2 | Count production capability sites before and after the queue. Check the patches' increase against the installed pin. | Only the 4 reviewed kinds |
 | A1 | Append the attribution section. Refuse a heading already present upstream. | 1 section per crate from `sync/attribution.md` |
+| T1 | After patches and I2, replace top-level inline `#[cfg(test)]` modules with `#[path]` declarations. Keep local roots, existing path attributes, nonstandard brace spacing and bodies with outlined children, path attributes, location macros or includes inline. | One collision-checked `<stem>_tests.rs` or `<stem>__<name>.rs` sibling per hoist. Patch refresh restores the exact inline bytes before checking its result hash. |
 | N1 | Append a language-appropriate last-line notice naming the rules and patches that changed the bytes. | One per changed, surviving file |
 | C1/M1/N1 | Stage the local manifest and library root. Validate the package and mapped path dependencies and keep both files byte-identical. | makepad-csg-brep-import from `sync/local/import` |
 | S1/S2 | A subset skip removes the declared test module and its unreachable files. | Each subset skip in `makepad-csg-brep-import` matches one cfg(test) module |

@@ -84,10 +84,6 @@ pub struct Stacks {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-    
-
-    
-}
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1.
+#[path = "hole_stacks_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, T1.

@@ -155,6 +155,12 @@ fn local_manifest(tree: &Tree, source: &str, spec: &CrateSpec, table: &Table) ->
                 }
                 check_legal(tree, spec, table, &row.string("license")?)?;
             }
+            ("package.metadata.relax", false) => {
+                if row.boolean("app-scope")? {
+                    return Err(format!("M1 {source}: expected app-scope = false"));
+                }
+                row.finish()?;
+            }
             ("dependencies", false) => {
                 for (name, (at, value)) in row.fields {
                     if !spec.dependencies.contains(&name) {
@@ -267,6 +273,7 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
     out.push_str("publish = false\n\n[lib]\ntest = true\ndoctest = false\n");
     if seen.contains("dependencies") { write!(out, "\n[dependencies]\n{deps}").unwrap(); }
     if seen.contains("features") { write!(out, "\n[features]\n{features}").unwrap(); }
+    out.push_str("\n[package.metadata.relax]\napp-scope = false\n");
     writeln!(out, "\n[package.metadata.source]\npin = {pin:?}\npath = {:?}", spec.upstream).unwrap();
     Ok(out)
 }
@@ -318,7 +325,12 @@ mod tests {
             ("dest/src/reader.rs".into(), reader.to_vec()), ("dest/LICENSE-MIT".into(), b"license".to_vec()),
             ("dest/NOTICE".into(), b"notice".to_vec()), ("dest/ATTRIBUTION.md".into(), section.as_bytes().to_vec()),
         ]));
-        for extra in ["build = \"custom.rs\"", "[dependencies]\nforeign = \"1\""] {
+        let scoped = [manifest.as_slice(), b"\n[package.metadata.relax]\napp-scope = false\n"].concat();
+        tree.insert("sample/Cargo.toml".into(), scoped.clone());
+        assert_eq!(generate(&tree, spec, &table, "pin").unwrap().as_bytes(), scoped);
+        for extra in ["build = \"custom.rs\"", "[dependencies]\nforeign = \"1\"",
+            "[package.metadata.relax]\napp-scope = true", "[package.metadata.relax]\napp-scope = \"false\"",
+            "[package.metadata.relax]\napp-scope = false\nunknown = false"] {
             tree.insert("sample/Cargo.toml".into(), [manifest.as_slice(), extra.as_bytes()].concat());
             assert!(generate(&tree, spec, &table, "pin").is_err(), "accepted {extra}");
         }
@@ -344,6 +356,7 @@ mod tests {
             ("", "", "edition = \"2024\"")] {
             tree.insert("sample/Cargo.toml".into(), manifest.replace(a, b).into_bytes());
             let result = generate(&tree, &rules.crates[0], &rules, "pin").unwrap();
+            assert!(result.contains("\n[package.metadata.relax]\napp-scope = false\n\n[package.metadata.source]\n"));
             assert_eq!(result.matches("publish = false").count(), 1, "generate one workspace publication setting");
             assert!(result.contains(expected) && result.contains("rust-version = \"1.85\"") && result.contains("../../shims/dep"));
         }

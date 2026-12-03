@@ -16,6 +16,9 @@ doctest = false
 serde = { package = "makepad-solidsync-serde", path = "../../sync/shims/serde" }
 thiserror = { package = "makepad-solidsync-thiserror", path = "../../sync/shims/thiserror" }
 
+[package.metadata.relax]
+app-scope = false
+
 [package.metadata.source]
 pin = "5bc7fcb3fd08198aded492790acdef145074e582"
 path = "solidcore/crates/solidcore-record"

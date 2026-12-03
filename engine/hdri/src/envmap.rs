@@ -245,6 +245,76 @@ mod tests {
     }
 
     #[test]
+    fn test_product_table_studio_bake_parity() {
+        use makepad_hdri_studio as studio;
+
+        // The small map compares every texel. At production width ask the same row runner
+        // for samples of the poles, key, strips, backdrop, and the cone used for the lighting copy.
+        for bright in [false, true] {
+            let mut p = crate::presets::preset("product_table").unwrap();
+            let mut q = studio::presets::product_table();
+            if bright {
+                p.studio.top = [0.1; 3];
+                p.studio.horizon = [0.12; 3];
+                p.studio.floor = [0.08; 3];
+                q.studio.top = p.studio.top;
+                q.studio.horizon = p.studio.horizon;
+                q.studio.floor = p.studio.floor;
+                let mut front = p.lights.iter().find(|l| l.name == "Bounce card").unwrap().clone();
+                front.name = "Front scrim".into();
+                front.azimuth_deg = 180.0;
+                front.elevation_deg = 30.0;
+                front.width_deg = 140.0;
+                front.height_deg = 60.0;
+                front.intensity_ev = 3.0;
+                let mut slim_front = q.lights.iter().find(|l| l.name == "Bounce card").unwrap().clone();
+                slim_front.name = front.name.clone();
+                slim_front.azimuth_deg = front.azimuth_deg;
+                slim_front.elevation_deg = front.elevation_deg;
+                slim_front.width_deg = front.width_deg;
+                slim_front.height_deg = front.height_deg;
+                slim_front.intensity_ev = front.intensity_ev;
+                p.lights.push(front);
+                q.lights.push(slim_front);
+            }
+            for adjusted in [false, true] {
+                if adjusted {
+                    p.rotation_deg = 37.5;
+                    p.intensity_ev = -0.5;
+                    p.white_balance_k = Some(5200.0);
+                    q.rotation_deg = p.rotation_deg;
+                    q.intensity_ev = p.intensity_ev;
+                    q.white_balance_k = p.white_balance_k;
+                }
+                for width in [256, studio::PROCEDURAL_HDRI_WIDTH] {
+                    let sample_rows = |n: usize, f: &(dyn Fn(usize) + Sync)| {
+                        if width == 256 || n < 8 {
+                            serial(n, f);
+                        } else {
+                            for i in [0, n / 8, n / 5, n / 4, n / 2, 3 * n / 4, n - 1] {
+                                f(i);
+                            }
+                        }
+                    };
+                    let full = bake_generated_env_map(&p, width, sample_rows);
+                    let slim = studio::bake_studio_env_map(&q, width, sample_rows);
+                    assert!(full.daylight.is_none());
+                    let key_bits = |s: EnvSun| [
+                        s.dir.x, s.dir.y, s.dir.z, s.radiance.x, s.radiance.y, s.radiance.z, s.cos_radius, s.cos_cover, s.facing
+                    ].map(f32::to_bits);
+                    assert_eq!(key_bits(full.sun.unwrap()), key_bits(slim.sun.unwrap()), "key at {width}, bright={bright}, adjusted={adjusted}");
+                    for (a, b) in [(&full.map, &slim.map), (full.keyless.as_ref().unwrap(), slim.keyless.as_ref().unwrap())] {
+                        for (i, (x, y)) in a.data.iter().zip(&b.data).enumerate() {
+                            assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits), "texel {i} at {width}, bright={bright}, adjusted={adjusted}");
+                        }
+                    }
+                    assert_eq!(full, slim);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_baked_map_is_the_env_and_its_sun() {
         let p = HdriParams::default();
         let (map, sun) = bake_env_map(&p, 64, serial);

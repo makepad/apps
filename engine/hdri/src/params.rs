@@ -18,21 +18,13 @@
 //! - No `pub(crate)` on these structs or their fields; it breaks the derive.
 
 use makepad_draw::makepad_micro_serde::*;
+pub use makepad_hdri_studio::{Blend, ScrimParams, BLEND_NAMES, DEFAULT_LIGHT_NAME, KELVIN_DEFAULT, KELVIN_RANGE, LIGHT_LIMIT, SHAPED_SPAN_MAX_DEG};
+use makepad_hdri_studio::params::{hold, wrap_azimuth, LIGHT_NAME_LIMIT, LIGHT_SPAN_MAX_DEG};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
-/// Most layers a map holds, lights and shadow casters together (16 in phase
-/// 1b; 256 since the car rooms, which stand as many lights as a room wants).
-/// clamp() cuts a longer list at its end. What each light costs a bake grows
-/// with the list (its lookup per texel where its cone holds, its share of
-/// the room's pieces, which ROOM_PIECES bounds in all, and the floor's
-/// mirror, which `room::MIRROR_LAYERS_MAX` bounds).
-pub const LIGHT_LIMIT: usize = 256;
-/// The name `LightParams::default()` gives a light, and the one an app shows
-/// for a light whose name is empty.
-pub const DEFAULT_LIGHT_NAME: &str = "Light";
 /// The name a shadow caster gets where none is given (`LightParams::new_caster`,
 /// a caster a patch adds: `merge_json`), and the one an app shows for a caster
 /// whose name is empty.
@@ -73,8 +65,6 @@ pub const LIGHT_SHAPE_NAMES: &[&str] = &["rect", "disc", "ring", "polygon", "str
 /// the generators (each writes the SVG it draws, pattern.rs), then "svg", the
 /// document's own SVG text (`PatternParams::svg`).
 pub const PATTERN_SOURCE_NAMES: &[&str] = &["hexagons", "bars", "chevrons", "triangles", "frames", "lines", "svg"];
-/// Accepted values of `LightParams::blend`; the first is the fallback.
-pub const BLEND_NAMES: &[&str] = &["add", "multiply"];
 /// Accepted values of `LightParams::kind`; the first is the fallback (redesign §5):
 /// a light, or a shadow caster (a pattern layer that darkens what is drawn
 /// before it and adds no light).
@@ -108,17 +98,6 @@ pub const IMAGE_FIT_NAMES: &[&str] = &["stretch", "fit", "fill"];
 /// and the base image (`BaseImageParams::key`).
 const IMAGE_KEY_LIMIT: usize = 1024;
 
-/// Longest light name kept, in characters; a list row has no room for more.
-const LIGHT_NAME_LIMIT: usize = 64;
-
-/// The colour temperatures a light takes, kelvin: its `kelvin` and a stroke's
-/// `end_kelvin`, the range `studio::kelvin_to_rgb`'s fit of the blackbody
-/// colours holds over. clamp() holds both to it, and the colour and the CRI
-/// readout both read the light as clamp() holds it (`LightParams::clamped`),
-/// so they read one Kelvin for any settings (L:104).
-pub const KELVIN_RANGE: (f32, f32) = (1000.0, 20_000.0);
-/// A light's Kelvin by default, and where clamp() puts a NaN one.
-pub const KELVIN_DEFAULT: f32 = 6500.0;
 /// Most points a polygon's outline or a stroke keeps; clamp() drops the rest,
 /// and the point editor adds no more.
 pub const POINT_LIMIT: usize = 64;
@@ -193,16 +172,6 @@ pub const AURORA_COLOR_NAMES: &[&str] = &["classic", "magenta tops", "storm", "c
 /// over its fading cyan top, so no purple strip shows where the green and the bands' blue end.
 pub const AURORA_PRESET_MIX: [[f32; 3]; 3] = [[1.0, 0.005, 0.05], [1.0, 0.25, 0.2], [2.0, 0.4, 2.0]];
 
-/// clamp()'s rule for one number: NaN is `fallback`, anything else
-/// (infinities too) is held into `lo..=hi`.
-fn hold(value: f32, (lo, hi): (f32, f32), fallback: f32) -> f32 {
-    if value.is_nan() {
-        fallback
-    } else {
-        value.clamp(lo, hi)
-    }
-}
-
 /// `clamped()` on every settings block that has a range: the sky's sun,
 /// atmosphere, sun disc, deck, night, volume and weather, the studio's
 /// backdrop, a base image, and each light with its polygon, stroke, scrim,
@@ -272,7 +241,6 @@ clamped_copy!(
     LightParams,
     PolygonParams,
     StrokeParams,
-    ScrimParams,
     LightImageParams,
     GoboParams,
     AimParams,
@@ -4058,15 +4026,6 @@ impl LightImageParams {
     }
 }
 
-/// Widest a polygon, a scrim or a shadow caster may be, each way, in degrees.
-/// clamp() holds them there and reports the change; the panel resyncs its
-/// Width and Height sliders to it (A11 resyncs whenever clamp() changed
-/// something). `LightParams::max_span_deg` says which cap a light takes.
-pub const SHAPED_SPAN_MAX_DEG: f32 = 120.0;
-
-/// Widest any other light (rect, disc, ring, stroke) may be, each way, in degrees (A1).
-const LIGHT_SPAN_MAX_DEG: f32 = 170.0;
-
 /// A polygon light's outline, in the light's unit box: x and y from -1 to 1,
 /// y up and x toward increasing azimuth (the viewer's right on the panorama),
 /// stretched to the light's width and height.
@@ -5618,17 +5577,6 @@ impl Default for StrokeParams {
     }
 }
 
-/// An azimuth folded into 0..360.
-fn wrap_azimuth(azimuth_deg: f32) -> f32 {
-    let wrapped = azimuth_deg.rem_euclid(360.0);
-    // rem_euclid rounds up to exactly 360 for tiny negative inputs.
-    if wrapped >= 360.0 {
-        0.0
-    } else {
-        wrapped
-    }
-}
-
 impl StrokeParams {
     /// The default stroke with a gentle arch of three points centred on
     /// (azimuth, elevation) and `span_deg` wide: what a stroke light draws
@@ -5727,34 +5675,6 @@ impl SerJson for StrokeParams {
     }
 }
 
-/// A scrim light: a rect of diffusion cloth lit from behind.
-#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
-pub struct ScrimParams {
-    /// 0.05..=1: the spread of the glow the lamp behind the cloth makes, as a
-    /// fraction of the half size. The cloth glows with the lamp's irradiance,
-    /// (1 + (r/d)²)^-1.5 at r half sizes from its middle, the lamp d = 1.54 x
-    /// this behind it, so the glow falls to half where a Gaussian of this
-    /// sigma would. 0.05 is a tight hot spot, 1 nearly even; at 0.5 the lamp is
-    /// 0.77 half sizes back, as a photographed backlit scrim's is.
-    pub source_size: f32,
-    /// 0..=0.2: a dark frame inside the outline, as a fraction of the shorter half size.
-    pub frame: f32,
-}
-
-impl Default for ScrimParams {
-    fn default() -> Self {
-        ScrimParams { source_size: 0.5, frame: 0.0 }
-    }
-}
-
-impl ScrimParams {
-    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
-        let d = ScrimParams::default();
-        f.range(prefix, "source_size", &mut self.source_size, 0.05, 1.0, d.source_size);
-        f.range(prefix, "frame", &mut self.frame, 0.0, 0.2, d.frame);
-    }
-}
-
 /// Typed view of `HdriParams::mode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -5816,13 +5736,6 @@ pub enum LightShape {
     Pattern,
 }
 
-/// Typed view of `LightParams::blend`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Blend {
-    Add,
-    Multiply,
-}
-
 /// Typed view of `LightParams::kind` (redesign §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightKind {
@@ -5866,15 +5779,6 @@ impl LightShape {
             LightShape::Scrim => "scrim",
             LightShape::Paint => "paint",
             LightShape::Pattern => "pattern",
-        }
-    }
-}
-
-impl Blend {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Blend::Add => "add",
-            Blend::Multiply => "multiply",
         }
     }
 }
@@ -6021,34 +5925,36 @@ impl Default for AuroraParams {
 
 impl Default for StudioParams {
     fn default() -> Self {
-        StudioParams { top: [0.05; 3], horizon: [0.2; 3], floor: [0.1; 3], horizon_softness: 0.2, room: None, cathedral: None }
+        let p = makepad_hdri_studio::StudioBackdropParams::default();
+        StudioParams { top: p.top, horizon: p.horizon, floor: p.floor, horizon_softness: p.horizon_softness, room: None, cathedral: None }
     }
 }
 
 impl Default for LightParams {
     fn default() -> Self {
+        let p = makepad_hdri_studio::StudioLightParams::default();
         LightParams {
-            enabled: true,
-            name: DEFAULT_LIGHT_NAME.to_string(),
-            shape: "rect".to_string(),
-            corner: 0.2,
-            inner: 0.5,
-            azimuth_deg: 0.0,
-            elevation_deg: 30.0,
-            width_deg: 30.0,
-            height_deg: 20.0,
-            roll_deg: 0.0,
-            softness: 0.2,
-            hotspot: 0.0,
-            intensity_ev: 3.0,
-            kelvin: KELVIN_DEFAULT,
-            tint: 0.0,
-            blend: "add".to_string(),
-            key: false,
-            rgb: None,
+            enabled: p.enabled,
+            name: p.name,
+            shape: p.shape.as_str().to_string(),
+            corner: p.corner,
+            inner: p.inner,
+            azimuth_deg: p.azimuth_deg,
+            elevation_deg: p.elevation_deg,
+            width_deg: p.width_deg,
+            height_deg: p.height_deg,
+            roll_deg: p.roll_deg,
+            softness: p.softness,
+            hotspot: p.hotspot,
+            intensity_ev: p.intensity_ev,
+            kelvin: p.kelvin,
+            tint: p.tint,
+            blend: p.blend.as_str().to_string(),
+            key: p.key,
+            rgb: p.rgb,
             polygon: None,
             stroke: None,
-            scrim: None,
+            scrim: p.scrim,
             gels: None,
             source: None,
             source_quality: None,
@@ -6780,7 +6686,7 @@ impl LightParams {
             stroke.clamp_fields(&join_path(prefix, "stroke"), f);
         }
         if let Some(scrim) = self.scrim.as_mut() {
-            scrim.clamp_fields(&join_path(prefix, "scrim"), f);
+            scrim.clamp_fields(&join_path(prefix, "scrim"), &mut f.changed);
         }
         // A polygon, a scrim or a caster is drawn in the light's gnomonic
         // box, which stretches toward its edges: past about 120 degrees

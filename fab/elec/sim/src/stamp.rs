@@ -283,9 +283,25 @@ pub trait Bank: Send + BankClone {
         false
     }
     /// Instance `i`'s tier (`Tier`); a bank that does not know answers `Iterate`, which is always
-    /// right. The answer may change only through a value edit on that instance.
+    /// right. The answer may change only through a value edit on that instance, or through the
+    /// bank's own state when it says so with `take_tier_dirty` (a GPIO's edge ends at an accepted
+    /// point).
     fn tier(&self, _i: usize) -> Tier {
         Tier::Iterate
+    }
+    /// Whether an instance's `tier` changed since the last call, other than through a value edit
+    /// made by the solver (a GPIO starting or finishing its edge's ramp, a state set directly on
+    /// the bank); clears the flag. The solver drops its tier plan then (`Solver::load`), so a pad
+    /// that came to rest is folded again and one that started an edge iterates.
+    fn take_tier_dirty(&mut self) -> bool {
+        false
+    }
+    /// A count that moves whenever the bank's state changes outside an evaluation (`set_state`,
+    /// `set_param`, `pin_write`, a switch's flip or a GPIO's change in `accept`, a boundary's
+    /// echo gain), so a solver's fast path can tell that its banks were changed directly
+    /// (`Solver::banks`). Banks without such state answer 0.
+    fn state_gen(&self) -> u64 {
+        0
     }
     /// A time step was accepted at `x`.
     fn accept(&mut self, _x: &[f64], _cx: &EvalCx) {}

@@ -29,9 +29,9 @@ impl Watch {
 }
 
 thread_local! {
-    static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    static WATCH: RefCell<Option<Watch>> = RefCell::new(None);
     /// The steps marked in the event being timed: (step, when).
-    static STEPS: RefCell<Vec<(&'static str, f64)>> = const { RefCell::new(Vec::new()) };
+    static STEPS: RefCell<Vec<(&'static str, f64)>> = RefCell::new(Vec::new());
 }
 
 /// A step of the event being timed ends here (nothing unless a switch is watched).

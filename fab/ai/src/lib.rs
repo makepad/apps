@@ -512,8 +512,8 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "export",
-            "Export the plate for printing: STL (one mesh) or 3MF (one object per part, with its filament and colour). Default path: next to the project, else the Fab documents folder.",
-            schema(r#""format":{"type":"string","enum":["stl","3mf"]},"path":{"type":"string"}"#, &["format"]),
+            "Export the plate: STL (one mesh), 3MF (one object per part, with its filament and colour), OBJ (one object per part, with an .mtl of the parts' colours beside it) or STEP (the exact B-rep parts as an assembly, a product per part; mesh and distance-field parts are listed in `skipped_non_brep`, never faceted). A mesh export answers each part's `validation` (watertight, euler, open_edges, non_manifold_edges, non_manifold_vertices, flipped_edges, outward_oriented, self_intersections, min_wall_mm); with `strict`, a part that is open, non-manifold or self-intersecting stops the export and nothing is written: the answer lists the defects with witnesses in plate mm. Default path: next to the project, else the Fab documents folder.",
+            schema(r#""format":{"type":"string","enum":["stl","3mf","step","obj"]},"path":{"type":"string","description":"The file to write; its extension follows the format (a STEP path may end in .stp)."},"schema":{"type":"string","enum":["ap242","ap214","ap203ed2"],"description":"STEP only: the application protocol, default ap242. ap203ed2 writes no colours."},"frame":{"type":"string","enum":["plate","model"],"description":"STEP only: model (default) writes each part where its script builds it, Y up; plate writes it as laid out on the bed, Z up, like STL, 3MF and OBJ."},"object":{"type":"string","description":"Only this plate part (instance/object, or its object or display name); left out, every part."},"strict":{"type":"boolean","description":"Mesh formats: refuse to write a part that is open, non-manifold or self-intersecting (default false: write and report)."},"mtl":{"type":"boolean","description":"OBJ only: write the .mtl beside the file (default true)."}"#, &["format"]),
             Risk::Request,
         ));
     with_elec_tools(manifest)
@@ -1829,6 +1829,22 @@ pub fn project_name(path: &Path) -> String {
 /// A photo tile's width when none is given (mm).
 pub const PICTURE_WIDTH_MM: f64 = 100.0;
 
+/// A plate part's mesh for the export certificate: its vertices welded where they coincide, so
+/// an edge two facets share is one edge.
+fn export_mesh(mesh: &fab_plate::PartMesh) -> makepad_csg_mesh::TriMesh {
+    let mut ids: HashMap<[u64; 3], u32> = HashMap::with_capacity(mesh.positions.len());
+    let mut tri = makepad_csg_mesh::TriMesh::new();
+    let map: Vec<u32> = mesh.positions.iter().map(|p| {
+        let key = p.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        *ids.entry(key).or_insert_with(|| {
+            tri.vertices.push(makepad_csg_math::dvec3(p[0], p[1], p[2]));
+            (tri.vertices.len() - 1) as u32
+        })
+    }).collect();
+    tri.triangles = mesh.triangles.iter().filter(|t| t.iter().all(|&v| (v as usize) < map.len())).map(|t| t.map(|v| map[v as usize])).collect();
+    tri
+}
+
 fn safe_stem(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let s = s.trim_matches('-').to_string();
@@ -2671,6 +2687,190 @@ impl Session {
     /// Evaluate the current project (after opening one).
     /// `ev` with its field parts meshed, for what reads triangles (an export, the weave's
     /// mesh slice): evaluated once more, this plate only.
+    /// fab.export: the plate (or one part of it) as STL, 3MF, OBJ with its MTL, or STEP.
+    fn export_tool(&mut self, args: &Value, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
+        let Some(ev) = self.last.clone() else { return Reply::err("nothing to export yet") };
+        if ev.plate.parts.is_empty() {
+            return Reply::err("the plate is empty");
+        }
+        let format = match str_arg(args, "format") {
+            Some(f @ ("stl" | "3mf" | "step" | "obj")) => f,
+            _ => return Reply::err("'format' must be stl, 3mf, step or obj"),
+        };
+        let object = str_arg(args, "object");
+        let path = match str_arg(args, "path") {
+            Some(p) => {
+                let p = PathBuf::from(p);
+                let stp = format == "step" && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("stp"));
+                if stp { p } else { p.with_extension(format) }
+            }
+            None => {
+                let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.documents.clone());
+                dir.join(format!("{}.{format}", safe_stem(&self.model.name)))
+            }
+        };
+        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if format == "step" {
+            // The exact bodies are the engine's own: no part is meshed for a STEP export.
+            let schema = match str_arg(args, "schema") {
+                None | Some("ap242") => makepad_csg_graph::StepSchema::Ap242,
+                Some("ap214") => makepad_csg_graph::StepSchema::Ap214,
+                Some("ap203ed2") => makepad_csg_graph::StepSchema::Ap203Ed2,
+                _ => return Reply::err("'schema' must be ap242, ap214 or ap203ed2"),
+            };
+            let frame = match str_arg(args, "frame") {
+                None | Some("model") => fab_model::eval::ExportFrame::Model,
+                Some("plate") => fab_model::eval::ExportFrame::Plate,
+                _ => return Reply::err("'frame' must be plate or model"),
+            };
+            let Some(compiled) = self.compiled.clone() else { return Reply::err("nothing to export yet") };
+            let written = match self.eval.export_step(&compiled, &ev, object, frame, schema, &file_name, cancelled) {
+                Ok(written) => written,
+                Err(e) => return Reply::err(e),
+            };
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            return match write_atomic(&path, written.text.as_bytes()) {
+                Ok(()) => {
+                    let mut fields = vec![
+                        ("exported", s(path.display().to_string())),
+                        ("bytes", int(written.text.len())),
+                        ("format", name("step")),
+                        ("schema", name(str_arg(args, "schema").unwrap_or("ap242"))),
+                        ("frame", name(if frame == fab_model::eval::ExportFrame::Plate { "plate" } else { "model" })),
+                        ("parts", arr(written.exported_parts.iter().map(s))),
+                    ];
+                    if !written.skipped_non_brep.is_empty() {
+                        fields.push(("skipped_non_brep", arr(written.skipped_non_brep.iter().map(s))));
+                        fields.push(("warning", s("the skipped parts are meshes or distance fields, which STEP export leaves out: build them with m.brep.* or export stl, 3mf or obj")));
+                    }
+                    Reply::ok(obj(fields))
+                }
+                Err(e) => Reply::err(e),
+            };
+        }
+        if str_arg(args, "frame") == Some("model") {
+            return Reply::err("'frame: model' is for format step: stl, 3mf and obj are written in the plate's frame");
+        }
+        // A part drawn from its distance field has no mesh: the export meshes it (the
+        // one place a field part is meshed, besides Mesh shading).
+        let ev = match self.meshed(ev, cancelled) {
+            Ok(ev) => ev,
+            Err(e) => return Reply::err(e),
+        };
+        let picked: Vec<usize> = ev.plate.parts.iter().enumerate()
+            .filter(|(_, p)| object.is_none_or(|o| p.object == o || p.name == o || fab_model::program::split_id(&p.object).is_some_and(|(_, bare)| bare == o)))
+            .map(|(i, _)| i)
+            .collect();
+        if picked.is_empty() {
+            let all: Vec<String> = ev.plate.parts.iter().map(|p| format!("'{}'", p.object)).collect();
+            return Reply::err(format!("no plate part is named '{}': the plate has {}", object.unwrap_or_default(), all.join(", ")));
+        }
+        // The certificate: each exported part's mesh, welded where its vertices coincide.
+        let strict = args.get("strict").and_then(Value::as_bool) == Some(true);
+        let mut validation = Vec::with_capacity(picked.len());
+        let mut defects = Vec::new();
+        for &i in &picked {
+            if cancelled.is_some_and(|c| c()) {
+                return Reply::err("cancelled");
+            }
+            let part = &ev.plate.parts[i];
+            let report = makepad_csg_mesh::validate_mesh_with(&export_mesh(&part.mesh), makepad_csg_mesh::ValidateOptions { check_self_intersections: true, max_witnesses: 4, ..Default::default() });
+            let mut row = vec![
+                ("part", s(&part.object)),
+                ("watertight", flag(report.is_watertight)),
+                ("euler", int(report.euler)),
+                ("open_edges", int(report.boundary_edges)),
+                ("non_manifold_edges", int(report.non_manifold_edges)),
+                ("non_manifold_vertices", int(report.non_manifold_vertices)),
+                ("flipped_edges", int(report.flipped_edges)),
+                ("outward_oriented", flag(report.is_outward_oriented)),
+                ("self_intersections", int(report.self_intersections)),
+            ];
+            if let Some(wall) = ev.printability.objects.iter().find(|o| o.object == part.object).and_then(|o| o.min_wall_mm) {
+                row.push(("min_wall_mm", mm(wall)));
+            }
+            if !report.is_watertight || report.non_manifold_edges > 0 || report.self_intersections > 0 {
+                let mut failed = row.clone();
+                failed.push(("witnesses", arr(report.witnesses.iter().map(|w| {
+                    let kind: String = format!("{:?}", w.kind).chars().enumerate()
+                        .flat_map(|(k, c)| (c.is_ascii_uppercase() && k > 0).then_some('_').into_iter().chain(std::iter::once(c.to_ascii_lowercase())))
+                        .collect();
+                    out::line(obj(vec![("kind", name(&kind)), ("at", mm3([w.at.x, w.at.y, w.at.z])), ("triangle", int(w.index))]))
+                }))));
+                defects.push(obj(failed));
+            }
+            validation.push(out::line(obj(row)));
+        }
+        if strict && !defects.is_empty() {
+            let report = obj(vec![
+                ("error", s(format!("strict export refused: {} of {} parts are open, non-manifold or self-intersecting; nothing was written. Repair them (fab.make_printable for an imported mesh) or export without strict.", defects.len(), picked.len()))),
+                ("written", flag(false)),
+                ("defects", arr(defects)),
+            ]);
+            return Reply { images: Vec::new(), ok: false, text: out::text(&report), update: None, render: None };
+        }
+        let mut plate = std::borrow::Cow::Borrowed(&ev.plate);
+        if picked.len() != ev.plate.parts.len() {
+            plate = std::borrow::Cow::Owned(fab_plate::Plate { parts: picked.iter().map(|&i| ev.plate.parts[i].clone()).collect(), excluded: Vec::new(), settings: ev.plate.settings.clone() });
+        }
+        if format != "stl" {
+            for (k, &i) in picked.iter().enumerate() {
+                let Some(colour) = ev.part_colors.get(i) else { continue };
+                let rgb = fab_model::eval::shown_color(&ev.colors, &ev.mapped.inks, colour);
+                if plate.parts[k].color[..3] != rgb {
+                    plate.to_mut().parts[k].color[..3].copy_from_slice(&rgb);
+                }
+            }
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut mtl_path = None;
+        let bytes = match format {
+            "stl" => stl::plate_to_stl(&plate),
+            "obj" => {
+                let mtl = (args.get("mtl").and_then(Value::as_bool) != Some(false)).then(|| path.with_extension("mtl"));
+                let mtl_name = mtl.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+                if let Some(mtl) = mtl {
+                    if let Err(e) = write_atomic(&mtl, fab_plate::obj::plate_to_mtl(&plate).as_bytes()) {
+                        return Reply::err(e);
+                    }
+                    mtl_path = Some(mtl);
+                }
+                fab_plate::obj::plate_to_obj(&plate, mtl_name.as_deref()).into_bytes()
+            }
+            _ => match threemf::plate_to_3mf(&plate, &threemf::Info { title: self.model.name.clone(), designer: String::new() }) {
+                Ok(b) => b,
+                Err(e) => return Reply::err(e.to_string()),
+            },
+        };
+        match write_atomic(&path, &bytes) {
+            Ok(()) => {
+                let open: usize = plate.parts.iter().map(|p| p.mesh.open_edges()).sum();
+                let mut fields = vec![
+                    ("exported", s(path.display().to_string())),
+                    ("bytes", int(bytes.len())),
+                    ("parts", int(plate.parts.len())),
+                    ("triangles", int(plate.triangle_count())),
+                ];
+                if let Some(mtl) = mtl_path {
+                    fields.push(("mtl_path", s(mtl.display().to_string())));
+                }
+                if open > 0 {
+                    fields.push(("warning", s(format!("{open} open edges: some parts are not closed solids"))));
+                }
+                if ev.blocking_issues() > 0 {
+                    fields.push(("placement_issues", int(ev.blocking_issues())));
+                }
+                fields.push(("validation", arr(validation)));
+                Reply::ok(obj(fields))
+            }
+            Err(e) => Reply::err(e),
+        }
+    }
+
     fn meshed(&mut self, ev: Arc<Evaluated>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Arc<Evaluated>, String> {
         if !ev.plate.parts.iter().any(|p| p.field_bounds.is_some() && p.mesh.triangles.is_empty()) {
             return Ok(ev);
@@ -4723,68 +4923,7 @@ impl Session {
                 }
             }
             "plates" => self.plates_tool(args),
-            "export" => {
-                let Some(ev) = self.last.clone() else { return Reply::err("nothing to export yet") };
-                if ev.plate.parts.is_empty() {
-                    return Reply::err("the plate is empty");
-                }
-                // A part drawn from its distance field has no mesh: the export meshes it (the
-                // one place a field part is meshed, besides Mesh shading).
-                let ev = match self.meshed(ev, cancelled) {
-                    Ok(ev) => ev,
-                    Err(e) => return Reply::err(e),
-                };
-                let format = match args.get("format").and_then(Value::as_str) {
-                    Some("stl") => "stl",
-                    Some("3mf") => "3mf",
-                    _ => return Reply::err("'format' must be stl or 3mf"),
-                };
-                let path = match args.get("path").and_then(Value::as_str) {
-                    Some(p) => PathBuf::from(p).with_extension(format),
-                    None => {
-                        let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.documents.clone());
-                        dir.join(format!("{}.{format}", safe_stem(&self.model.name)))
-                    }
-                };
-                let bytes = match format {
-                    "stl" => stl::plate_to_stl(&ev.plate),
-                    _ => {
-                        let mut plate = std::borrow::Cow::Borrowed(&ev.plate);
-                        for (i, name) in ev.part_colors.iter().take(ev.plate.parts.len()).enumerate() {
-                            let rgb = fab_model::eval::shown_color(&ev.colors, &ev.mapped.inks, name);
-                            if plate.parts[i].color[..3] != rgb {
-                                plate.to_mut().parts[i].color[..3].copy_from_slice(&rgb);
-                            }
-                        }
-                        match threemf::plate_to_3mf(&plate, &threemf::Info { title: self.model.name.clone(), designer: String::new() }) {
-                            Ok(b) => b,
-                            Err(e) => return Reply::err(e.to_string()),
-                        }
-                    }
-                };
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                match write_atomic(&path, &bytes) {
-                    Ok(()) => {
-                        let open: usize = ev.plate.parts.iter().map(|p| p.mesh.open_edges()).sum();
-                        let mut fields = vec![
-                            ("exported", s(path.display().to_string())),
-                            ("bytes", int(bytes.len())),
-                            ("parts", int(ev.plate.parts.len())),
-                            ("triangles", int(ev.plate.triangle_count())),
-                        ];
-                        if open > 0 {
-                            fields.push(("warning", s(format!("{open} open edges: some parts are not closed solids"))));
-                        }
-                        if ev.blocking_issues() > 0 {
-                            fields.push(("placement_issues", int(ev.blocking_issues())));
-                        }
-                        Reply::ok(obj(fields))
-                    }
-                    Err(e) => Reply::err(e),
-                }
-            }
+            "export" => self.export_tool(args, cancelled),
             other => Reply::err(format!("unknown tool '{other}'")),
         }
     }
@@ -4803,6 +4942,17 @@ fn the_manifest_holds() {
         assert_eq!(choices.iter().filter_map(Value::as_str).collect::<Vec<_>>(), ["model", "material"]);
         assert!(schema.get("required").unwrap().as_arr().unwrap().iter().all(|v| v.as_str() != Some(argument)));
     }
+    let export = manifest.tools.iter().find(|t| t.name == "export").unwrap();
+    let schema = makepad_model::json::parse(export.parameters.as_bytes()).unwrap();
+    let properties = schema.get("properties").unwrap();
+    let choices = |argument: &str| properties.get(argument).unwrap().get("enum").unwrap().as_arr().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    assert_eq!(choices("format"), ["stl", "3mf", "step", "obj"]);
+    assert_eq!(choices("schema"), ["ap242", "ap214", "ap203ed2"]);
+    assert_eq!(choices("frame"), ["plate", "model"]);
+    for (argument, kind) in [("path", "string"), ("object", "string"), ("strict", "boolean"), ("mtl", "boolean")] {
+        assert_eq!(properties.get(argument).unwrap().get("type").and_then(Value::as_str), Some(kind), "fab.export's {argument}");
+    }
+    assert_eq!(schema.get("required").unwrap().as_arr().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>(), ["format"]);
 }
 
 #[cfg(test)]

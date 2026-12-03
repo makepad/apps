@@ -2300,7 +2300,102 @@ fn print_mesh(steps: Vec<makepad_csg_graph::BrepStep>, m: [[f64; 4]; 3], chord: 
 
 const IDENTITY3: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
+/// The frame a STEP export writes its parts in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportFrame {
+    /// The model's frame (mm, Y up): each part where its script builds it.
+    #[default]
+    Model,
+    /// The plate's frame (printer mm, Z up): each part as laid out, as STL and 3MF write it.
+    Plate,
+}
+
+/// What [`Evaluator::export_step`] wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepExportResult {
+    /// The exchange (ISO 10303-21).
+    pub text: String,
+    /// The parts written ([`Part::object`]), in plate order.
+    pub exported_parts: Vec<String>,
+    /// The parts left out because they are no exact B-rep body (a mesh or a distance field).
+    pub skipped_non_brep: Vec<String>,
+}
+
+/// A row-major 3×4 `p' = m * p` as the column-major 4×4 a STEP placement takes: the images of
+/// X, Y and Z, then the origin, each with its homogeneous entry last.
+fn column_major(m: &[[f64; 4]; 3]) -> [[f64; 4]; 4] {
+    std::array::from_fn(|col| [m[0][col], m[1][col], m[2][col], if col == 3 { 1.0 } else { 0.0 }])
+}
+
 impl Evaluator {
+    /// The plate's exact B-rep parts as one STEP assembly, a product per part: every printed
+    /// part, or the one `object` names (its object id, its bare object name or its display
+    /// name). In [`ExportFrame::Plate`] each part is placed as the plate lays it out (a scale
+    /// is written into the body); in [`ExportFrame::Model`] it stays where its script builds
+    /// it. Colours are the ones the parts show in. A mesh or distance-field part is never
+    /// written as facets: it is listed in `skipped_non_brep`, and an export with no exact part
+    /// at all is refused with what to do about it. `cancelled` is polled.
+    pub fn export_step(
+        &mut self,
+        _compiled: &Compiled,
+        ev: &Evaluated,
+        object: Option<&str>,
+        frame: ExportFrame,
+        schema: makepad_csg_graph::StepSchema,
+        file_name: &str,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<StepExportResult, String> {
+        let Some(engine) = self.graph.brep.clone() else {
+            return Err("STEP export needs the exact B-rep engine, and this session has none".into());
+        };
+        let named = |part: &Part| {
+            object.is_none_or(|o| part.object == o || part.name == o || crate::program::split_id(&part.object).is_some_and(|(_, bare)| bare == o))
+        };
+        let (mut parts, mut exported_parts, mut skipped_non_brep) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, part) in ev.plate.parts.iter().enumerate().filter(|(_, part)| named(part)) {
+            let steps = match ev.shapes.get(i) {
+                Some(Some(ViewShape::Exact(graph, node))) => makepad_csg_graph::eval::brep_steps(graph, *node),
+                _ => Vec::new(),
+            };
+            if steps.is_empty() {
+                skipped_non_brep.push(part.object.clone());
+                continue;
+            }
+            let transform = match frame {
+                ExportFrame::Model => column_major(&IDENTITY3),
+                ExportFrame::Plate => column_major(ev.model_to_plate.get(i).unwrap_or(&TO_PRINTER)),
+            };
+            let rgb = ev.part_colors.get(i).map_or([part.color[0], part.color[1], part.color[2]], |name| shown_color(&ev.colors, &ev.mapped.inks, name));
+            parts.push(makepad_csg_graph::StepExportPart {
+                name: if part.name.trim().is_empty() { part.object.clone() } else { part.name.clone() },
+                steps,
+                transform,
+                color: Some([rgb[0], rgb[1], rgb[2], part.color[3]]),
+                layer: String::new(),
+            });
+            exported_parts.push(part.object.clone());
+        }
+        if parts.is_empty() {
+            let list = |names: &[String]| names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+            return Err(match object {
+                Some(o) if skipped_non_brep.is_empty() => {
+                    let all: Vec<String> = ev.plate.parts.iter().map(|p| p.object.clone()).collect();
+                    format!("no plate part is named '{o}': the plate has {}", if all.is_empty() { "no parts".to_string() } else { list(&all) })
+                }
+                _ if skipped_non_brep.is_empty() => "the plate has no parts to export".to_string(),
+                _ => format!(
+                    "STEP export writes exact B-rep bodies only, and {} a mesh or distance-field part. Build it with the exact builders (m.brep.box, m.brep.cylinder, m.brep.extrude, ...) to export STEP, or export format stl, 3mf or obj instead.",
+                    match skipped_non_brep.as_slice() {
+                        [one] => format!("'{one}' is"),
+                        many => format!("each of {} is", list(many)),
+                    }
+                ),
+            });
+        }
+        let text = engine.export_step(&parts, file_name, schema, cancelled).map_err(|f| f.message)?;
+        Ok(StepExportResult { text, exported_parts, skipped_non_brep })
+    }
+
     pub fn new(machine: Machine, modelling: crate::Modelling) -> Evaluator {
         Self::with_brep(machine, modelling, makepad_csg_brep_model::engine_for(modelling))
     }
@@ -4641,6 +4736,80 @@ fn split_without_pins(no_room: SplitNoRoom) -> String {
     match no_room.fits.map(|r| (10.0 * r).floor() / 10.0).filter(|r| *r >= 0.5) {
         Some(r) => format!("split without pins: the cut has no room for a {tried} mm pin; a {} mm one fits (pin: {r}mm, its radius)", width(r)),
         None => format!("split without pins: the cut has no room for a {tried} mm pin, nor for a 1 mm one"),
+    }
+}
+
+#[cfg(test)]
+mod export_step_tests {
+    use super::*;
+    use makepad_csg_brep_model::{new_kernel, query, step::import_step, CancelToken};
+    use makepad_csg_graph::StepSchema;
+
+    const HEAD: &str = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n\n";
+
+    fn built(body: &str) -> (Evaluator, Compiled, Evaluated) {
+        let model = crate::FabModel::with_script("test", "t.cad.splash", &format!("{HEAD}{body}"));
+        let mut e = Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), crate::Modelling::Exact);
+        let (c, ev) = model.evaluate(&mut e, None).unwrap_or_else(|f| panic!("{f}"));
+        (e, c, ev)
+    }
+
+    /// A plate with an exact part and a distance-field part exports the exact one and lists
+    /// the other as skipped; in the plate frame the exact body reads back where the plate laid
+    /// it out. A selection or a plate with no exact part is refused with what to do.
+    #[test]
+    fn step_export_reports_skipped_mesh_parts() {
+        let (mut e, c, ev) = built(
+            "let block = m.brep.box({size: [13mm 7mm 9mm] at: [0 3.5mm 0]})\nobject(block)\n\
+             let blob = m.sdf({bounds: [[-9mm, 0, -9mm], [9mm, 17mm, 9mm]] field: fn(p) { return sdf_sphere(p - vec3(0, 8mm, 0), 6mm) }})\nobject(blob)\n",
+        );
+        assert_eq!(ev.plate.parts.len(), 2, "both objects are on the plate");
+        let block = ev.plate.parts.iter().position(|p| p.object.ends_with("block")).expect("the exact part");
+        let blob = ev.plate.parts[1 - block].object.clone();
+        assert_eq!((ev.engine(block), ev.engine(1 - block)), (Engine::Exact, Engine::Field));
+
+        let model = e.export_step(&c, &ev, None, ExportFrame::Model, StepSchema::Ap214, "mixed.step", None).unwrap_or_else(|m| panic!("{m}"));
+        assert_eq!(model.exported_parts, [ev.plate.parts[block].object.clone()], "the exact part is written");
+        assert_eq!(model.skipped_non_brep, [blob.clone()], "the field part is listed, not faceted");
+        assert!(model.text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));") && model.text.matches("MANIFOLD_SOLID_BREP(").count() == 1, "one exact solid, in the schema asked");
+        assert!(model.text.contains("COLOUR_RGB("), "the part's colour is written");
+
+        // The plate frame: the body under its occurrence is the plate's part.
+        let plate = e.export_step(&c, &ev, Some("block"), ExportFrame::Plate, StepSchema::Ap242, "plate.step", None).unwrap_or_else(|m| panic!("{m}"));
+        assert!(plate.skipped_non_brep.is_empty(), "a selection skips nothing it did not select");
+        let kernel = new_kernel(crate::Modelling::Exact);
+        let bounds_of = |text: &str| {
+            let mut import = import_step(text, &CancelToken::new()).unwrap_or_else(|e| panic!("the export reads back: {e}"));
+            assert!(import.failures.is_empty() && import.bodies.len() == 1, "one body reads back: {:?}", import.failures);
+            let (body, placement) = &mut import.bodies[0];
+            let (min, max) = query::bounds(&kernel, body).unwrap();
+            let m = placement.transform;
+            let mut b = Bounds::EMPTY;
+            for i in 0..8 {
+                let p = [if i & 1 == 0 { min[0] } else { max[0] }, if i & 2 == 0 { min[1] } else { max[1] }, if i & 4 == 0 { min[2] } else { max[2] }];
+                b.add_point(std::array::from_fn(|d| m[0][d] * p[0] + m[1][d] * p[1] + m[2][d] * p[2] + m[3][d]));
+            }
+            b
+        };
+        let (read, want) = (bounds_of(&plate.text), ev.plate.parts[block].mesh.bounds());
+        for d in 0..3 {
+            assert!((read.min[d] - want.min[d]).abs() < 1e-6 && (read.max[d] - want.max[d]).abs() < 1e-6, "the plate frame's box {read:?} for the part's {want:?}");
+        }
+        assert!(want.min[2].abs() < 1e-6 && (want.size()[2] - 7.0).abs() < 1e-6, "the part lies on the bed, its model Y up the printer's Z: {want:?}");
+        // The model frame keeps the script's: Y up, the box from 0 to 7 mm.
+        let read = bounds_of(&model.text);
+        assert!(read.min[1].abs() < 1e-6 && (read.max[1] - 7.0).abs() < 1e-6 && (read.size()[0] - 13.0).abs() < 1e-6, "the model frame's box: {read:?}");
+
+        let refused = e.export_step(&c, &ev, Some("blob"), ExportFrame::Model, StepSchema::Ap242, "blob.step", None).unwrap_err();
+        assert!(refused.contains(&blob) && refused.contains("m.brep") && refused.contains("stl"), "a field part alone says what to do: {refused}");
+        let unknown = e.export_step(&c, &ev, Some("nope"), ExportFrame::Model, StepSchema::Ap242, "nope.step", None).unwrap_err();
+        assert!(unknown.contains("'nope'") && unknown.contains(&blob), "an unknown part lists the plate's: {unknown}");
+
+        // A plate of meshes only.
+        let (mut e, c, ev) = built("let ball = m.sphere({radius: 5mm at: [0 5mm 0]})\nobject(ball)\n");
+        assert_eq!(ev.engine(0), Engine::Mesh);
+        let refused = e.export_step(&c, &ev, None, ExportFrame::Plate, StepSchema::Ap242, "ball.step", None).unwrap_err();
+        assert!(refused.contains(&ev.plate.parts[0].object) && refused.contains("m.brep") && refused.contains("3mf"), "a mesh plate says what to do: {refused}");
     }
 }
 

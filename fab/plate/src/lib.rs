@@ -14,6 +14,7 @@
 pub mod contour;
 pub mod machine;
 pub mod melt;
+pub mod obj;
 pub mod paint;
 pub mod settings;
 pub mod stl;

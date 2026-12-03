@@ -75,9 +75,61 @@ pub struct Exported {
     pub face_ids: Vec<Vec<Vec<u64>>>,
 }
 
+/// The application protocol the exchange declares: its `FILE_SCHEMA`, its application context
+/// and its protocol definition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepSchema {
+    /// ISO 10303-242 (`AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF`), the default: exact
+    /// bodies, assemblies, colours and layers.
+    #[default]
+    Ap242,
+    /// ISO 10303-214 (`AUTOMOTIVE_DESIGN`): the same content, for readers that take no AP242.
+    Ap214,
+    /// ISO 10303-203 edition 2
+    /// (`AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF`):
+    /// bodies and assemblies; colours and layers are left out.
+    Ap203Ed2,
+}
+
+impl StepSchema {
+    /// The `FILE_SCHEMA` name with its object identifier.
+    pub fn file_schema(self) -> &'static str {
+        match self {
+            Self::Ap242 => "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }",
+            Self::Ap214 => "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }",
+            Self::Ap203Ed2 => "AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF { 1 0 10303 403 1 1 4 }",
+        }
+    }
+
+    /// `APPLICATION_CONTEXT`'s application.
+    fn application(self) -> &'static str {
+        match self {
+            Self::Ap242 => "managed model based 3d engineering",
+            Self::Ap214 => "core data for automotive mechanical design processes",
+            Self::Ap203Ed2 => "configuration controlled 3d designs of mechanical parts and assemblies",
+        }
+    }
+
+    /// `APPLICATION_PROTOCOL_DEFINITION`'s schema name and year.
+    fn protocol(self) -> (&'static str, i64) {
+        match self {
+            Self::Ap242 => ("ap242_managed_model_based_3d_engineering", 2014),
+            Self::Ap214 => ("automotive_design", 2000),
+            Self::Ap203Ed2 => ("configuration_controlled_3d_design_of_mechanical_parts_and_assemblies", 2011),
+        }
+    }
+
+    /// Whether colours (`STYLED_ITEM`) and layers (`PRESENTATION_LAYER_ASSIGNMENT`) are written.
+    fn presentation(self) -> bool {
+        self != Self::Ap203Ed2
+    }
+}
+
 /// Header fields. Each is written as given; an empty field is written as an empty string.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
+    /// The application protocol the file is written as; AP242 by default.
+    pub schema: StepSchema,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,
     /// FILE_NAME time stamp (ISO 8601), empty when unknown.
@@ -197,7 +249,8 @@ fn rigid_frame(m: &[[f64; 4]; 4]) -> Result<([f64; 3], [f64; 3], [f64; 3])> {
     Ok(([m[3][0], m[3][1], m[3][2]], [z.x, z.y, z.z], [x.x, x.y, x.z]))
 }
 
-/// STEP text (AP242) for products with bodies and assembly placements; `root` is the top product.
+/// STEP text for products with bodies and assembly placements, as the protocol `header.schema`
+/// names (AP242 by default); `root` is the top product.
 ///
 /// # Errors
 ///
@@ -262,11 +315,11 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
     let uncertainty = reached.iter().flat_map(|(_, p)| &p.bodies).map(|b| accuracy(b.record)).fold(MIN_UNCERTAINTY, f64::max);
 
     let mut w = Writer::new();
-    let app = w.add_distinct("APPLICATION_CONTEXT", &[s("managed model based 3d engineering")]);
-    w.add_distinct(
-        "APPLICATION_PROTOCOL_DEFINITION",
-        &[s("international standard"), s("ap242_managed_model_based_3d_engineering"), Param::Int(2014), r(app)],
-    );
+    let app = w.add_distinct("APPLICATION_CONTEXT", &[s(header.schema.application())]);
+    let (protocol, year) = header.schema.protocol();
+    w.add_distinct("APPLICATION_PROTOCOL_DEFINITION", &[s("international standard"), s(protocol), Param::Int(year), r(app)]);
+    // AP203 edition 2 has no presentation: colours and layers are left out of it.
+    let presentation = header.schema.presentation();
     let pctx = w.add_distinct("PRODUCT_CONTEXT", &[s(""), r(app), s("mechanical")]);
     let pdctx = w.add_distinct("PRODUCT_DEFINITION_CONTEXT", &[s("part definition"), r(app), s("design")]);
     let mm = w.add_complex(&[
@@ -345,20 +398,20 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
             let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).collect();
-            if let Some(c) = &b.color {
+            if let Some(c) = b.color.as_ref().filter(|_| presentation) {
                 for item in &items {
                     styled.push(style(&mut w, *item, c));
                 }
             }
             let layer = b.layer.trim();
-            if !layer.is_empty() && !items.is_empty() {
+            if presentation && !layer.is_empty() && !items.is_empty() {
                 match layers.iter_mut().find(|(name, _)| *name == layer) {
                     Some((_, assigned)) => assigned.extend(&items),
                     None => layers.push((layer, items.clone())),
                 }
             }
             // Faces with colours of their own.
-            for (index, c) in &b.faces {
+            for (index, c) in b.faces.iter().filter(|_| presentation) {
                 if let Some(&face) = written.faces.get(*index).filter(|id| **id != 0) {
                     styled.push(style(&mut w, face, c));
                 }
@@ -444,7 +497,7 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
         string(&header.preprocessor_version),
         string(&header.originating_system)
     );
-    text.push_str("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\nENDSEC;\nDATA;\n");
+    let _ = writeln!(text, "FILE_SCHEMA(({}));\nENDSEC;\nDATA;", string(header.schema.file_schema()));
     text.push_str(&w.data());
     text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
     Ok(Exported { text, face_ids })
@@ -631,6 +684,54 @@ mod tests {
         }
     }
 
+    /// Each protocol declares its own schema, context and definition and parses back; AP203
+    /// edition 2 leaves colours and layers out, and the default is AP242 as before.
+    #[test]
+    fn schema_variants_write_their_headers() {
+        let bx = solidcore_ops::make_box([0.0; 3], [10.0, 20.0, 5.0]).unwrap();
+        let (record, _) = bx.to_record().unwrap();
+        let write = |schema: StepSchema| {
+            let colour = Colour { rgb: [1.0, 0.5, 0.0], opacity: 1.0, name: "Orange".into() };
+            let body = ExportBody { name: "Block".into(), record: &record, color: Some(colour.clone()), faces: vec![(0, colour)], layer: "Shell".into() };
+            bodies(vec![body], &Header { file_name: "block.step".into(), schema, ..Default::default() }).unwrap()
+        };
+        let expected = [
+            (
+                StepSchema::Ap242,
+                "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));",
+                "APPLICATION_CONTEXT('managed model based 3d engineering')",
+                "'ap242_managed_model_based_3d_engineering',2014,",
+            ),
+            (
+                StepSchema::Ap214,
+                "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));",
+                "APPLICATION_CONTEXT('core data for automotive mechanical design processes')",
+                "'automotive_design',2000,",
+            ),
+            (
+                StepSchema::Ap203Ed2,
+                "FILE_SCHEMA(('AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF { 1 0 10303 403 1 1 4 }'));",
+                "APPLICATION_CONTEXT('configuration controlled 3d designs of mechanical parts and assemblies')",
+                "'configuration_controlled_3d_design_of_mechanical_parts_and_assemblies',2011,",
+            ),
+        ];
+        for (schema, file_schema, context, protocol) in expected {
+            let text = write(schema);
+            assert_eq!(text.matches("FILE_SCHEMA(").count(), 1, "{schema:?}");
+            assert!(text.contains(file_schema), "{schema:?}: {}", text.lines().nth(4).unwrap_or_default());
+            assert!(text.contains(context) && text.contains(protocol), "{schema:?}: its context and protocol definition");
+            assert_eq!(p21::parse(&text).map(|_| ()).map_err(|e| e.to_string()), Ok(()), "{schema:?} parses");
+            assert_eq!(text.matches("MANIFOLD_SOLID_BREP('Block'").count(), 1, "{schema:?}: the body is written");
+            let presentation = schema != StepSchema::Ap203Ed2;
+            for entity in ["COLOUR_RGB(", "STYLED_ITEM(", "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(", "PRESENTATION_LAYER_ASSIGNMENT("] {
+                assert_eq!(text.contains(entity), presentation, "{schema:?}: {entity}");
+            }
+        }
+        assert_eq!(Header::default().schema, StepSchema::Ap242);
+        let default = bodies(vec![ExportBody { name: "Block".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }], &Header::default()).unwrap();
+        assert!(default.contains("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\nENDSEC;\nDATA;\n"));
+    }
+
     /// A solidcore box and a cut cylinder written in one call: one part with two named solids,
     /// AP242, and the errors for nothing to write.
     #[test]
@@ -730,6 +831,7 @@ mod tests {
             description: "d".into(),
             preprocessor_version: "p".into(),
             originating_system: "s".into(),
+            schema: StepSchema::Ap242,
         };
         let text = solidcore_bodies(&[("Block", &bx)], &header).unwrap();
         assert!(text.contains("FILE_DESCRIPTION(('d'),'2;1');\nFILE_NAME('f.step','2026-11-12T00:00:00',('a'),('o'),'p','s','');\n"), "{text}");

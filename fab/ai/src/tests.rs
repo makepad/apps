@@ -3562,3 +3562,118 @@ fn fab_ai_constrained_sketch_brep_keeps_analytic_arcs() {
     let want = (30.0 * 10.0 + std::f64::consts::PI * 25.0) * 12.0;
     assert!((body.measure.volume - want).abs() < 1e-6, "the exact slot holds {} mm3 of {want}", body.measure.volume);
 }
+
+/// A session whose plate is `body`'s objects, with a scratch folder of its own.
+fn export_session(tag: &str, body: &str) -> (Session, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("fab-ai-export-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    if !body.is_empty() {
+        let h = head(&s);
+        let r = call(&mut s, "script", &[("request_id", "export"), ("expected", &h), ("source", &format!("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n{body}"))]);
+        assert!(r.ok, "{}", r.text);
+    }
+    (s, dir)
+}
+
+/// The number after `key: ` where the answer first has it.
+fn answered(text: &str, key: &str) -> Option<i64> {
+    let rest = text.split_once(&format!("{key}: "))?.1;
+    rest.split(|c: char| !c.is_ascii_digit() && c != '-').next()?.parse().ok()
+}
+
+/// fab.export writes the exact parts as STEP without meshing anything, names the parts it
+/// left out, keeps a `.stp` path, and refuses a selection that has no exact body.
+#[test]
+fn fab_export_step_writes_exact_parts_and_lists_skipped() {
+    let (mut s, dir) = export_session("step", "let block = m.brep.box({size: [13mm 7mm 9mm] at: [0 3.5mm 0]})\nobject(block)\nlet blob = m.sdf({bounds: [[-9mm, 0, -9mm], [9mm, 17mm, 9mm]] field: fn(p) { return sdf_sphere(p - vec3(0, 8mm, 0), 6mm) }})\nobject(blob)\n");
+    let evaluations = s.eval.evaluations;
+    let path = dir.join("mixed.stp");
+    let r = call(&mut s, "export", &[("format", "step"), ("schema", "ap214"), ("frame", "plate"), ("path", path.to_str().unwrap())]);
+    assert!(r.ok, "{}", r.text);
+    assert_eq!(s.eval.evaluations, evaluations, "a STEP export meshes no field part: it builds nothing");
+    assert!(r.text.contains("mixed.stp") && r.text.contains("schema: @ap214") && r.text.contains("frame: @plate"), "{}", r.text);
+    assert!(r.text.contains("skipped_non_brep") && r.text.contains("blob") && r.text.contains("warning"), "the field part is named as skipped: {}", r.text);
+    let text = std::fs::read_to_string(&path).expect("the .stp path is kept");
+    assert!(text.starts_with("ISO-10303-21;") && text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));"), "an AP214 exchange");
+    assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1, "the exact part alone");
+
+    // the default: AP242 in the model frame, under a .step extension
+    let r = call(&mut s, "export", &[("format", "step"), ("object", "block"), ("path", dir.join("block.out").to_str().unwrap())]);
+    assert!(r.ok && r.text.contains("schema: @ap242") && r.text.contains("frame: @model") && !r.text.contains("skipped_non_brep"), "{}", r.text);
+    let text = std::fs::read_to_string(dir.join("block.step")).expect("the format's extension");
+    assert!(text.contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }"));
+
+    let r = call(&mut s, "export", &[("format", "step"), ("object", "blob"), ("path", dir.join("blob.step").to_str().unwrap())]);
+    assert!(!r.ok && r.text.contains("m.brep") && r.text.contains("blob"), "a field part alone is refused with what to do: {}", r.text);
+    assert!(!dir.join("blob.step").exists(), "a refused export writes nothing");
+    let r = call(&mut s, "export", &[("format", "step"), ("schema", "ap999")]);
+    assert!(!r.ok && r.text.contains("'schema'"), "{}", r.text);
+    let r = call(&mut s, "export", &[("format", "iges")]);
+    assert!(!r.ok && r.text.contains("stl, 3mf, step or obj"), "{}", r.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// fab.export writes a two-part plate as OBJ with its MTL beside it: the OBJ names the MTL,
+/// has an object per part and reads back through the mesh library with the plate's triangles;
+/// `mtl: false` writes the OBJ alone, and `object` writes one part.
+#[test]
+fn fab_export_obj_mtl_round_trip_reads_back() {
+    let (mut s, dir) = export_session("obj", "let base = m.box({size: [20mm 5mm 20mm] at: [0 2.5mm 0]})\nobject(base)\nlet post = m.cylinder({radius: 4mm height: 12mm at: [30mm 6mm 0]})\nobject(post)\n");
+    let plate_triangles = s.last.as_ref().unwrap().plate.triangle_count();
+    let path = dir.join("two.obj");
+    let r = call(&mut s, "export", &[("format", "obj"), ("path", path.to_str().unwrap())]);
+    assert!(r.ok, "{}", r.text);
+    assert!(r.text.contains("mtl_path") && r.text.contains("two.mtl") && r.text.contains("validation") && r.text.contains("watertight: true"), "{}", r.text);
+    assert_eq!(answered(&r.text, "triangles"), Some(plate_triangles as i64), "{}", r.text);
+    let obj = std::fs::read_to_string(&path).unwrap();
+    let mtl = std::fs::read_to_string(dir.join("two.mtl")).expect("the MTL beside the OBJ");
+    assert_eq!(obj.lines().filter(|l| l.starts_with("mtllib ")).collect::<Vec<_>>(), ["mtllib two.mtl"]);
+    assert_eq!(obj.lines().filter(|l| l.starts_with("o ")).count(), 2, "an object per part");
+    assert_eq!(obj.lines().filter(|l| l.starts_with("usemtl ")).count(), 2);
+    assert!(mtl.contains("newmtl fab_colour_1") && mtl.lines().any(|l| l.starts_with("Kd ")), "{mtl}");
+    let read = makepad_csg_mesh::obj::read_obj(path.to_str().unwrap()).expect("the OBJ parses");
+    assert_eq!(read.triangle_count(), plate_triangles, "every face reads back with valid running indices");
+    assert_eq!(read.vertex_count(), obj.lines().filter(|l| l.starts_with("v ")).count());
+    let report = makepad_csg_mesh::validate_mesh(&read);
+    assert_eq!((report.pieces, report.boundary_edges), (2, 0), "two closed shells, as on the plate");
+
+    let alone = dir.join("alone.obj");
+    let r = s.call("export", &args(&format!(r#"{{"format":"obj","mtl":false,"object":"post","path":{}}}"#, quoted(alone.to_str().unwrap()))), None);
+    assert!(r.ok && !r.text.contains("mtl_path") && answered(&r.text, "parts") == Some(1), "{}", r.text);
+    let obj = std::fs::read_to_string(&alone).unwrap();
+    assert!(!obj.contains("mtllib") && !obj.contains("usemtl") && obj.lines().filter(|l| l.starts_with("o ")).count() == 1 && !dir.join("alone.mtl").exists(), "the OBJ alone, one part");
+    let r = call(&mut s, "export", &[("format", "obj"), ("object", "nope")]);
+    assert!(!r.ok && r.text.contains("'nope'") && r.text.contains("post"), "{}", r.text);
+    let r = call(&mut s, "export", &[("format", "stl"), ("frame", "model")]);
+    assert!(!r.ok && r.text.contains("frame"), "{}", r.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A strict export of an open shell is refused before anything is written, with the part's
+/// open edges and where they are; without `strict` the same plate is written and reported.
+#[test]
+fn fab_export_strict_blocks_open_mesh_with_witnesses() {
+    let (mut s, dir) = export_session("strict", "");
+    let fitted = img2mesh::fit(&holed_icosphere(), 12.0).unwrap();
+    assert!(fitted.open_edges > 0);
+    let from = img2mesh::Provenance { image: "figure.png".into(), model: img2mesh::MODEL.into() };
+    let imported = s.import_mesh("figure", &fitted, &from, None, vec![]);
+    assert!(imported.ok, "{}", imported.text);
+    let path = dir.join("open.stl");
+    let strict = s.call("export", &args(&format!(r#"{{"format":"stl","strict":true,"path":{}}}"#, quoted(path.to_str().unwrap()))), None);
+    assert!(!strict.ok, "an open shell must not pass a strict export: {}", strict.text);
+    assert!(strict.text.contains("strict export refused") && strict.text.contains("written: false") && strict.text.contains("watertight: false"), "{}", strict.text);
+    assert!(answered(&strict.text, "open_edges").is_some_and(|n| n > 0), "the open edges are counted: {}", strict.text);
+    assert!(strict.text.contains("witnesses") && strict.text.contains("kind: @boundary_edge") && strict.text.contains("at: ["), "with where they are: {}", strict.text);
+    assert!(!path.exists() && std::fs::read_dir(&dir).unwrap().next().is_none(), "a refused export writes no file");
+
+    let loose = call(&mut s, "export", &[("format", "stl"), ("path", path.to_str().unwrap())]);
+    assert!(loose.ok && path.exists(), "{}", loose.text);
+    assert!(loose.text.contains("validation") && loose.text.contains("watertight: false") && loose.text.contains("warning"), "the same defects are reported beside the file: {}", loose.text);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(!bytes[..5].eq_ignore_ascii_case(b"solid") && bytes.len() == 84 + 50 * u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize);
+    let _ = std::fs::remove_dir_all(&dir);
+}

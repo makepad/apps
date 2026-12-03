@@ -99,6 +99,11 @@ pub struct SparseLu<S> {
     pending: Vec<u64>,
     recomputed: Vec<u64>,
     remembered: bool,
+    /// True iff `slots` and `recip` hold complete factors of the values the last successful
+    /// `factor`, `refactor`, `refactor_compiled` or `refactor_dirty` loaded: cleared before any
+    /// of them writes `slots` or `recip`, set at each `Ok`. A dirty refactor with nothing dirty
+    /// keeps such factors as they are.
+    clean_factors: bool,
     /// The full factor's numeric columns (L, U, the diagonals) and a step's entries in earlier
     /// blocks' rows, and `build_plan`'s row of each slot and slot and value of each row: cleared
     /// for each factor at the largest sizes it has needed, not made again.
@@ -190,6 +195,7 @@ impl<S: Scalar> SparseLu<S> {
             pending: vec![0; n.div_ceil(64)],
             recomputed: vec![0; n.div_ceil(64)],
             remembered: false,
+            clean_factors: false,
             scratch_l: Vec::new(),
             scratch_u: Vec::new(),
             scratch_diag: Vec::new(),
@@ -237,6 +243,7 @@ impl<S: Scalar> SparseLu<S> {
     /// Full factor with pivot search. `vals` is the value array (index 0 is the trash cell).
     pub fn factor(&mut self, vals: &[S]) -> Result<(), Singular> {
         self.have = false;
+        self.clean_factors = false;
         self.current = None;
         self.factors += 1;
         let n = self.n;
@@ -363,6 +370,7 @@ impl<S: Scalar> SparseLu<S> {
         self.build_plan(&l_val, &u_val, &u_diag);
         (self.scratch_l, self.scratch_u, self.scratch_diag, self.scratch_off) = (l_val, u_val, u_diag, off);
         self.have = true;
+        self.clean_factors = true;
         self.key_from = self.refactors;
         self.key_done = false;
         self.current = self.lookup();
@@ -497,16 +505,32 @@ impl<S: Scalar> SparseLu<S> {
     /// listed columns and every column that reads a recomputed one, in step order, and nothing
     /// else; it compares no values. The first refactor after a full factor visits every column
     /// to remember its loads; an unusable kept pivot falls back to a full factor.
+    ///
+    /// Nothing dirty over clean factors (`clean_factors`) is a refactor that recomputes nothing:
+    /// the factors are already those of `vals`, bit for bit (a refactor repeats the factor's
+    /// arithmetic), so it skips every column, compiled plan or not. Without remembered loads it
+    /// still visits every column once, so a later comparing `refactor` has them.
     pub fn refactor_dirty(&mut self, vals: &[S], dirty: &[u32]) -> Result<(), Singular> {
         if !self.have {
             return self.factor(vals);
         }
         if self.current.is_some() {
+            if dirty.is_empty() && self.clean_factors {
+                self.refactors += 1;
+                self.columns_skipped += self.n as u64;
+                return Ok(());
+            }
             return self.refactor_compiled(vals);
         }
-        if !self.remembered {
+        if !self.remembered || !self.clean_factors {
             return self.refactor_impl(vals, true);
         }
+        if dirty.is_empty() {
+            self.refactors += 1;
+            self.columns_skipped += self.n as u64;
+            return Ok(());
+        }
+        self.clean_factors = false;
         self.refactors += 1;
         self.pending.fill(0);
         self.recomputed.fill(0);
@@ -561,6 +585,7 @@ impl<S: Scalar> SparseLu<S> {
                 *l = *l * inv;
             }
         }
+        self.clean_factors = true;
         Ok(())
     }
 
@@ -568,6 +593,7 @@ impl<S: Scalar> SparseLu<S> {
         if !self.have {
             return self.factor(vals);
         }
+        self.clean_factors = false;
         self.refactors += 1;
         // A rebuilt plan has no remembered inputs; its first refactor visits every column.
         let force = all || !self.remembered;
@@ -622,6 +648,7 @@ impl<S: Scalar> SparseLu<S> {
             }
         }
         self.remembered = true;
+        self.clean_factors = true;
         Ok(())
     }
 
@@ -715,6 +742,8 @@ impl<S: Scalar> SparseLu<S> {
     /// arithmetic in the same order, so the same bits. A failed pivot check factors afresh, as the
     /// interpreted refactor does.
     fn refactor_compiled(&mut self, vals: &[S]) -> Result<(), Singular> {
+        // the code writes the slots before its pivot check can fail
+        self.clean_factors = false;
         let ran = match (self.current.as_deref(), S::as_f64(vals), S::as_f64_mut(&mut self.slots), S::as_f64_mut(&mut self.recip)) {
             (Some(code), Some(v), Some(slots), Some(recip)) => Some(code.refactor(v, slots, recip)),
             _ => None,
@@ -727,7 +756,10 @@ impl<S: Scalar> SparseLu<S> {
         // the loads were not remembered: an interpreted refactor after this one recomputes all
         self.remembered = false;
         match ran {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.clean_factors = true;
+                Ok(())
+            }
             Err(_) => self.factor(vals),
         }
     }
@@ -830,6 +862,16 @@ impl<S: Scalar> SparseLu<S> {
         if self.refused.iter().chain(self.asked.iter().map(|(p, _)| p)).any(|p| **p == *self.piv) {
             return;
         }
+        let (Some(jit), Some(plan)) = (self.jit.clone(), self.plan()) else {
+            return;
+        };
+        // another LU of the same plan (a sibling block's) compiled it since this one's factor
+        // looked: take its code, asking no compile and spending none of the guard's window
+        if let Some(code) = jit.codes.get(&plan) {
+            self.keep(self.piv.as_slice().into(), code.clone());
+            self.current = Some(code);
+            return;
+        }
         if self.refactors - self.window.0 >= compiled::JIT_WINDOW {
             self.window = (self.refactors, 0, self.window.2);
         }
@@ -844,9 +886,6 @@ impl<S: Scalar> SparseLu<S> {
             }
             return;
         }
-        let (Some(jit), Some(plan)) = (self.jit.clone(), self.plan()) else {
-            return;
-        };
         self.window.1 += 1;
         self.compiles_asked += 1;
         let answer: Answer = Arc::new(OnceLock::new());

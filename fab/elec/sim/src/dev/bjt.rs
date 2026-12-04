@@ -3,6 +3,7 @@
 
 use super::junction::{self, exp_lin, pnjlim, vcrit, Depletion};
 use crate::circuit::{Bjt, ModelCard, ModelKind};
+use crate::schur::LocalStamps;
 use crate::stamp::{Bank, EvalCx, Stamps, Topology, Unk};
 use std::f64::consts::PI;
 
@@ -380,11 +381,17 @@ fn be_charge(m: &BjtModel, d: &Derived, cur: &Currents, vbe: f64, vbc: f64) -> B
     q
 }
 
-/// Intrinsic rows [c', b', e'], columns [b', e', c']. Polarity cancels in the derivatives.
-fn intrinsic(matrix: &mut [f64], slots: &[u32], rows: [Bias; 3]) {
+/// Intrinsic rows [c', b', e'], columns [b', e', c'] (slots 0..9): into `g`, or `c` for `cap`.
+/// Polarity cancels in the derivatives.
+#[inline(always)]
+fn intrinsic<S: Sink>(sink: &mut S, cap: bool, rows: [Bias; 3]) {
     for (r, v) in rows.iter().enumerate() {
         for (col, dv) in [v.be + v.bc, -v.be, -v.bc].into_iter().enumerate() {
-            matrix[slots[r * 3 + col] as usize] += dv;
+            if cap {
+                sink.c(r * 3 + col, dv);
+            } else {
+                sink.g(r * 3 + col, dv);
+            }
         }
     }
 }
@@ -415,6 +422,10 @@ pub struct BjtBank {
     /// nor state.
     factor: Vec<Last>,
     refreshed: Vec<bool>,
+    /// Per instance, the accepted steps left before a transistor that last conducted counts as
+    /// cold for Fast's Schur step (`Bank::schur_active`): set to `SCHUR_HOT_STEPS` by every
+    /// evaluation that conducts, counted down by `accept`. Neither iteration history nor state.
+    hot: Vec<u16>,
     /// Moves with every set value or state (`Bank::state_gen`).
     state_gen: u64,
 }
@@ -423,12 +434,39 @@ pub struct BjtBank {
 const SLOTS: usize = 33;
 
 impl BjtBank {
+    /// Instance `i`'s factored line holds at `x` (`Bank::affine_guard`'s test, one instance).
+    fn line_holds(&self, i: usize, x: &[f64], cx: &EvalCx) -> bool {
+        let (q, m, d) = (&self.inst[i], &self.model[i], &self.der[i]);
+        let line = self.factor_line(i);
+        if !line.evaluated || line.gmin.to_bits() != cx.gmin.to_bits() {
+            return false;
+        }
+        let (bi, ci, ei) = (self.bi[i] as usize, self.ci[i] as usize, self.ei[i] as usize);
+        let (be, bc) = (m.p * (x[bi] - x[ei]), m.p * (x[bi] - x[ci]));
+        let (vbext, vsub) = (m.p * (x[q.b as usize] - x[ci]), m.p * (x[q.s as usize] - x[ci]));
+        if holds(line, [be, bc, vbext, vsub], cx) {
+            return true;
+        }
+        if cx.limit && (pnjlim(be, line.vbe, m.nf * d.vt, d.vcrit_be).1 || pnjlim(bc, line.vbc, m.nr * d.vt, d.vcrit_bc).1) {
+            return false;
+        }
+        let now = evaluate(m, d, be, bc, vbext, vsub, cx.gmin);
+        let step = [be - line.vbe, bc - line.vbc];
+        let vb = x[q.b as usize] - x[bi];
+        cx.agrees_closely(now.ic.v, line.ic.linearised(step), cx.abstol)
+            && cx.agrees_closely(now.ib.v, line.ib.linearised(step), cx.abstol)
+            && cx.agrees_closely(now.qbe.v, line.qbe.linearised(step), cx.chgtol)
+            && cx.agrees_closely(now.qbc.v, line.qbc.linearised(step), cx.chgtol)
+            && cx.agrees_closely(now.qx, line.qx + line.cxj * (vbext - line.vbext), cx.chgtol)
+            && cx.agrees_closely(now.qs, line.qs + line.cs * (vsub - line.vsub), cx.chgtol)
+            && (m.rb <= 0.0 || cx.agrees_closely(vb / now.rbb.v, base_current(line.rbb, vb, step), cx.abstol))
+    }
     pub fn new(inst: Vec<Bjt>, model: Vec<BjtModel>) -> Self {
         let n = inst.len();
         Self {
             inst, model, der: vec![Derived::default(); n], last: vec![Last::default(); n], factor_forward: vec![(false, false); n],
             bi: Vec::new(), ci: Vec::new(), ei: Vec::new(), slots: Vec::new(), temp: 300.15, tnom: 300.15,
-            bypass: false, bypassed: 0, staged: vec![None; n], factor: vec![Last::default(); n], refreshed: vec![false; n], state_gen: 0,
+            bypass: false, bypassed: 0, staged: vec![None; n], factor: vec![Last::default(); n], refreshed: vec![false; n], hot: vec![0; n], state_gen: 0,
         }
     }
     /// The model or the derived values changed: no staged evaluation stands, and no line kept
@@ -441,94 +479,294 @@ impl BjtBank {
     fn factor_line(&self, i: usize) -> &Last {
         if self.refreshed[i] { &self.factor[i] } else { &self.last[i] }
     }
-    fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
-        for i in insts {
-            let (q, m, d) = (&self.inst[i], &self.model[i], &self.der[i]);
-            let (bi, ci, ei) = (self.bi[i], self.ci[i], self.ei[i]);
-            let (be, bc) = (m.p * (x[bi as usize] - x[ei as usize]), m.p * (x[bi as usize] - x[ci as usize]));
+    /// Instance `i`'s line at `x`: Fast's bypass keeping the last evaluation (where `bypass_ok`),
+    /// or the limited junctions evaluated afresh (`evaluate`), which becomes the last. Returns it,
+    /// whether it was bypassed, whether a limiter moved a junction, and how many times it reported
+    /// itself not converged (limited, or its currents off the last line). Shared by the load and
+    /// the Schur step; for the Schur step (`schur`) the extrinsic and substrate junctions are read
+    /// only where they charge (`schur_unks`), at 0 V otherwise, where they hold nothing.
+    fn eval_one(&mut self, i: usize, x: &[f64], cx: &EvalCx, bypass_ok: bool, schur: bool) -> (Last, bool, bool, u32) {
+        let (q, m, d) = (&self.inst[i], &self.model[i], &self.der[i]);
+        let (bi, ci, ei) = (self.bi[i], self.ci[i], self.ei[i]);
+        let (be, bc) = (m.p * (x[bi as usize] - x[ei as usize]), m.p * (x[bi as usize] - x[ci as usize]));
+        let vbext = if !schur || d.bx.is_nonzero() { m.p * (x[q.b as usize] - x[ci as usize]) } else { 0.0 };
+        let vsub = if !schur || d.sub.is_nonzero() { m.p * (x[q.s as usize] - x[ci as usize]) } else { 0.0 };
+        let last = self.last[i];
+        let mut noncon = 0;
+        let mut limited = false;
+        // Fast's bypass: every junction moved by less than a tenth of the tolerance since the
+        // last evaluation, made at the junctions' `gmin` now (a failed step's retry raises it),
+        // whose stamps stand (the same stamps, so the matrix does not change), its currents and
+        // charges carried along their slopes
+        let bypassed = bypass_ok && self.bypass && cx.bypass && !cx.init_junctions && last.evaluated && last.gmin == cx.gmin && holds(&last, [be, bc, vbext, vsub], cx);
+        if bypassed {
+            self.bypassed += 1;
+            if cx.tran && is_conducting(&last, cx) {
+                self.hot[i] = SCHUR_HOT_STEPS;
+            }
+            return (last, true, false, 0);
+        }
+        let (vbe, vbc) = if !cx.limit {
+            (be, bc)
+        } else if cx.init_junctions {
+            noncon += 1;
+            limited = true;
+            (if q.off { 0.0 } else { d.vcrit_be }, 0.0)
+        } else {
+            let (vbe, lbe) = pnjlim(be, last.vbe, m.nf * d.vt, d.vcrit_be);
+            let (vbc, lbc) = pnjlim(bc, last.vbc, m.nr * d.vt, d.vcrit_bc);
+            if lbe || lbc {
+                noncon += 1;
+                limited = true;
+            }
+            (vbe, vbc)
+        };
+        // checked after the limiters: a limited junction misses and is evaluated where
+        // the limiter put it
+        let lin = match self.staged[i].take() {
+            Some(staged) if staged.is_for(vbe, vbc, vbext, vsub, cx.gmin) => staged.out,
+            _ => evaluate(m, d, vbe, vbc, vbext, vsub, cx.gmin),
+        };
+        let step = [be - last.vbe, bc - last.vbc];
+        let pred_ic = last.ic.linearised(step);
+        let pred_ib = last.ib.linearised(step);
+        if (pred_ic - lin.ic.v).abs() > cx.reltol * pred_ic.abs().max(lin.ic.v.abs()) + cx.abstol
+            || (pred_ib - lin.ib.v).abs() > cx.reltol * pred_ib.abs().max(lin.ib.v.abs()) + cx.abstol {
+            noncon += 1;
+        }
+        self.last[i] = lin;
+        // conducting lately counts in a transient: the operating point's iterates pass through
+        // conduction (its first puts every junction at its `vcrit`) on the way to a cold solution
+        if cx.tran && is_conducting(&lin, cx) {
+            self.hot[i] = SCHUR_HOT_STEPS;
+        }
+        (lin, false, limited, noncon)
+    }
+    /// Stamps instance `i`'s line `lin` at `x` (its currents and charges carried along it) into
+    /// `sink`, by slot number in `setup`'s order. A bypassed line carries the extrinsic and
+    /// substrate charges along their capacitances as well.
+    #[inline(always)]
+    fn stamp_line<S: Sink>(&self, i: usize, lin: &Last, bypassed: bool, x: &[f64], sink: &mut S) {
+        let (q, m, d) = (&self.inst[i], &self.model[i], &self.der[i]);
+        let (bi, ci, ei) = (self.bi[i], self.ci[i], self.ei[i]);
+        let (be, bc) = (m.p * (x[bi as usize] - x[ei as usize]), m.p * (x[bi as usize] - x[ci as usize]));
+        let vbext = m.p * (x[q.b as usize] - x[ci as usize]);
+        let vsub = m.p * (x[q.s as usize] - x[ci as usize]);
+        let delta = [be - lin.vbe, bc - lin.vbc];
+        intrinsic(sink, false, [lin.ic, lin.ib, lin.ic.add(lin.ib).scale(-1.0)]);
+        sink.i2(ci, ei, m.p * lin.ic.linearised(delta));
+        sink.i2(bi, ei, m.p * lin.ib.linearised(delta));
+
+        let (qbe, qbc) = (lin.qbe, lin.qbc);
+        intrinsic(sink, true, [qbc.scale(-1.0), qbe.add(qbc), qbe.scale(-1.0)]);
+        sink.q2(bi, ei, m.p * qbe.linearised(delta));
+        sink.q2(bi, ci, m.p * qbc.linearised(delta));
+
+        if m.rb > 0.0 {
+            let r = lin.rbb;
+            let g = 1.0 / r.v;
+            // The external base drop is an independent, unlimited voltage. Its current
+            // uses physical polarity; the junction partials therefore acquire one p.
+            let ibb = (x[q.b as usize] - x[bi as usize]) * g;
+            let ir = Bias { v: ibb, be: -ibb * g * r.be, bc: -ibb * g * r.bc };
+            let cols = [g, -g + m.p * (ir.be + ir.bc), -m.p * ir.be, -m.p * ir.bc];
+            for (col, value) in cols.into_iter().enumerate() {
+                sink.g(9 + col, value);
+                sink.g(13 + col, -value);
+            }
+            sink.i2(q.b, bi, base_current(r, x[q.b as usize] - x[bi as usize], delta));
+        }
+        if d.gc > 0.0 {
+            g4(sink, 17, d.gc);
+            sink.i2(q.c, ci, d.gc * (x[q.c as usize] - x[ci as usize]));
+        }
+        if d.ge > 0.0 {
+            g4(sink, 21, d.ge);
+            sink.i2(q.e, ei, d.ge * (x[q.e as usize] - x[ei as usize]));
+        }
+        // a bypass carries the extrinsic and substrate charges along their capacitances
+        let (qx, qs) = if bypassed { (lin.qx + lin.cxj * (vbext - lin.vbext), lin.qs + lin.cs * (vsub - lin.vsub)) } else { (lin.qx, lin.qs) };
+        c4(sink, 25, lin.cxj);
+        sink.q2(q.b, ci, m.p * qx);
+        c4(sink, 29, lin.cs);
+        sink.q2(q.s, ci, m.p * qs);
+    }
+    /// Stamps the nonlinear part of instance `i`'s line `lin` at `x` straight into the Schur
+    /// step's local system: the intrinsic transistor, a base resistance that moves with bias, and
+    /// the extrinsic and substrate junctions where they charge. The constant series resistances
+    /// (`rc`, `re`, a base resistance at `rbm` throughout) are linear and stay in the factored
+    /// rest. A bypassed line carries the extrinsic and substrate charges along their capacitances.
+    fn stamp_schur_line(&self, i: usize, lin: &Last, bypassed: bool, x: &[f64], st: &mut LocalStamps) {
+        let (q, m, d) = (&self.inst[i], &self.model[i], &self.der[i]);
+        let (bi, ci, ei) = (self.bi[i], self.ci[i], self.ei[i]);
+        let (be, bc) = (m.p * (x[bi as usize] - x[ei as usize]), m.p * (x[bi as usize] - x[ci as usize]));
+        let delta = [be - lin.vbe, bc - lin.vbc];
+        let w = st.m;
+        let (lci, lbi, lei) = (st.local(ci), st.local(bi), st.local(ei));
+        // intrinsic rows [c', b', e'], columns [b', e', c']
+        let rows = [lci, lbi, lei];
+        let cols = [lbi, lei, lci];
+        let qbe = lin.qbe;
+        let qbc = lin.qbc;
+        let gr = [lin.ic, lin.ib, lin.ic.add(lin.ib).scale(-1.0)];
+        let cr = [qbc.scale(-1.0), qbe.add(qbc), qbe.scale(-1.0)];
+        for r in 0..3 {
+            let Some(lr) = rows[r] else { continue };
+            let (gv, cv) = (gr[r], cr[r]);
+            for (col, (dg, dc)) in [(gv.be + gv.bc, cv.be + cv.bc), (-gv.be, -cv.be), (-gv.bc, -cv.bc)].into_iter().enumerate() {
+                if let Some(lc) = cols[col] {
+                    st.g[lr * w + lc] += dg;
+                    st.c[lr * w + lc] += dc;
+                }
+            }
+        }
+        let (ic, ib) = (m.p * lin.ic.linearised(delta), m.p * lin.ib.linearised(delta));
+        let (qe, qc) = (m.p * qbe.linearised(delta), m.p * qbc.linearised(delta));
+        if let Some(l) = lci {
+            st.f[l] += ic;
+            st.q[l] -= qc;
+        }
+        if let Some(l) = lbi {
+            st.f[l] += ib;
+            st.q[l] += qe;
+            st.q[l] += qc;
+        }
+        if let Some(l) = lei {
+            st.f[l] -= ic;
+            st.f[l] -= ib;
+            st.q[l] -= qe;
+        }
+        if m.rb > 0.0 && d.rb != d.rbm {
+            let r = lin.rbb;
+            let g = 1.0 / r.v;
+            let ibb = (x[q.b as usize] - x[bi as usize]) * g;
+            let ir = Bias { v: ibb, be: -ibb * g * r.be, bc: -ibb * g * r.bc };
+            let vals = [g, -g + m.p * (ir.be + ir.bc), -m.p * ir.be, -m.p * ir.bc];
+            let lb = st.local(q.b);
+            let rcols = [lb, lbi, lei, lci];
+            for (col, value) in vals.into_iter().enumerate() {
+                if let Some(lc) = rcols[col] {
+                    if let Some(l) = lb {
+                        st.g[l * w + lc] += value;
+                    }
+                    if let Some(l) = lbi {
+                        st.g[l * w + lc] -= value;
+                    }
+                }
+            }
+            st.i2(q.b, bi, base_current(r, x[q.b as usize] - x[bi as usize], delta));
+        }
+        if d.bx.is_nonzero() {
             let vbext = m.p * (x[q.b as usize] - x[ci as usize]);
-            let vsub = m.p * (x[q.s as usize] - x[ci as usize]);
-            let last = self.last[i];
-            let s = &self.slots[i * SLOTS..(i + 1) * SLOTS];
-            // Fast's bypass: every junction moved by less than a tenth of the tolerance since the
-            // last evaluation, made at the junctions' `gmin` now (a failed step's retry raises it),
-            // whose stamps stand (the same stamps, so the matrix does not change), its currents and
-            // charges carried along their slopes
-            let bypassed = self.bypass && cx.bypass && !cx.init_junctions && last.evaluated && last.gmin == cx.gmin && holds(&last, [be, bc, vbext, vsub], cx);
-            let lin = if bypassed {
-                self.bypassed += 1;
-                last
-            } else {
-                let (vbe, vbc) = if !cx.limit {
-                (be, bc)
-            } else if cx.init_junctions {
-                st.not_converged(i);
-                (if q.off { 0.0 } else { d.vcrit_be }, 0.0)
-            } else {
-                let (vbe, lbe) = pnjlim(be, last.vbe, m.nf * d.vt, d.vcrit_be);
-                let (vbc, lbc) = pnjlim(bc, last.vbc, m.nr * d.vt, d.vcrit_bc);
-                if lbe || lbc {
-                    st.not_converged(i);
-                }
-                    (vbe, vbc)
-                };
-                // checked after the limiters: a limited junction misses and is evaluated where
-                // the limiter put it
-                let lin = match self.staged[i].take() {
-                    Some(staged) if staged.is_for(vbe, vbc, vbext, vsub, cx.gmin) => staged.out,
-                    _ => evaluate(m, d, vbe, vbc, vbext, vsub, cx.gmin),
-                };
-                let step = [be - last.vbe, bc - last.vbc];
-                let pred_ic = last.ic.linearised(step);
-                let pred_ib = last.ib.linearised(step);
-                if (pred_ic - lin.ic.v).abs() > cx.reltol * pred_ic.abs().max(lin.ic.v.abs()) + cx.abstol
-                    || (pred_ib - lin.ib.v).abs() > cx.reltol * pred_ib.abs().max(lin.ib.v.abs()) + cx.abstol {
-                    st.not_converged(i);
-                }
-                self.last[i] = lin;
-                lin
-            };
-            self.factor_forward[i] = (lin.vbe > 0.0, lin.vbc > 0.0);
-            self.refreshed[i] = false;
-            let delta = [be - lin.vbe, bc - lin.vbc];
-            intrinsic(st.g, &s[0..9], [lin.ic, lin.ib, lin.ic.add(lin.ib).scale(-1.0)]);
-            st.i2(ci, ei, m.p * lin.ic.linearised(delta));
-            st.i2(bi, ei, m.p * lin.ib.linearised(delta));
-
-            let (qbe, qbc) = (lin.qbe, lin.qbc);
-            intrinsic(st.c, &s[0..9], [qbc.scale(-1.0), qbe.add(qbc), qbe.scale(-1.0)]);
-            st.q2(bi, ei, m.p * qbe.linearised(delta));
-            st.q2(bi, ci, m.p * qbc.linearised(delta));
-
-            if m.rb > 0.0 {
-                let r = lin.rbb;
-                let g = 1.0 / r.v;
-                // The external base drop is an independent, unlimited voltage. Its current
-                // uses physical polarity; the junction partials therefore acquire one p.
-                let ibb = (x[q.b as usize] - x[bi as usize]) * g;
-                let ir = Bias { v: ibb, be: -ibb * g * r.be, bc: -ibb * g * r.bc };
-                let cols = [g, -g + m.p * (ir.be + ir.bc), -m.p * ir.be, -m.p * ir.bc];
-                for (col, value) in cols.into_iter().enumerate() {
-                    st.g[s[9 + col] as usize] += value;
-                    st.g[s[13 + col] as usize] -= value;
-                }
-                st.i2(q.b, bi, base_current(r, x[q.b as usize] - x[bi as usize], delta));
-            }
-            if d.gc > 0.0 {
-                st.g4(&s[17..21], d.gc);
-                st.i2(q.c, ci, d.gc * (x[q.c as usize] - x[ci as usize]));
-            }
-            if d.ge > 0.0 {
-                st.g4(&s[21..25], d.ge);
-                st.i2(q.e, ei, d.ge * (x[q.e as usize] - x[ei as usize]));
-            }
-            // a bypass carries the extrinsic and substrate charges along their capacitances
-            let (qx, qs) = if bypassed { (lin.qx + lin.cxj * (vbext - lin.vbext), lin.qs + lin.cs * (vsub - lin.vsub)) } else { (lin.qx, lin.qs) };
-            st.c4(&s[25..29], lin.cxj);
+            let qx = if bypassed { lin.qx + lin.cxj * (vbext - lin.vbext) } else { lin.qx };
+            st.add_c(q.b, q.b, lin.cxj);
+            st.add_c(q.b, ci, -lin.cxj);
+            st.add_c(ci, q.b, -lin.cxj);
+            st.add_c(ci, ci, lin.cxj);
             st.q2(q.b, ci, m.p * qx);
-            st.c4(&s[29..33], lin.cs);
+        }
+        if d.sub.is_nonzero() {
+            let vsub = m.p * (x[q.s as usize] - x[ci as usize]);
+            let qs = if bypassed { lin.qs + lin.cs * (vsub - lin.vsub) } else { lin.qs };
+            st.add_c(q.s, q.s, lin.cs);
+            st.add_c(q.s, ci, -lin.cs);
+            st.add_c(ci, q.s, -lin.cs);
+            st.add_c(ci, ci, lin.cs);
             st.q2(q.s, ci, m.p * qs);
         }
+    }
+    fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
+        for i in insts {
+            let (lin, bypassed, _, noncon) = self.eval_one(i, x, cx, true, false);
+            for _ in 0..noncon {
+                st.not_converged(i);
+            }
+            self.factor_forward[i] = (lin.vbe > 0.0, lin.vbc > 0.0);
+            self.refreshed[i] = false;
+            let s = &self.slots[i * SLOTS..(i + 1) * SLOTS];
+            self.stamp_line(i, &lin, bypassed, x, &mut SparseSink { st: &mut *st, s });
+        }
+    }
+}
+
+/// Where `BjtBank::stamp_line` writes: the solver's value slots of a load. `g` and `c` add to slot
+/// `k` of the instance (in `setup`'s order).
+trait Sink {
+    fn g(&mut self, k: usize, v: f64);
+    fn c(&mut self, k: usize, v: f64);
+    fn i2(&mut self, a: Unk, b: Unk, i: f64);
+    fn q2(&mut self, a: Unk, b: Unk, q: f64);
+}
+
+struct SparseSink<'s, 'a> {
+    st: &'s mut Stamps<'a>,
+    s: &'s [u32],
+}
+
+impl Sink for SparseSink<'_, '_> {
+    #[inline(always)]
+    fn g(&mut self, k: usize, v: f64) {
+        self.st.g[self.s[k] as usize] += v;
+    }
+    #[inline(always)]
+    fn c(&mut self, k: usize, v: f64) {
+        self.st.c[self.s[k] as usize] += v;
+    }
+    #[inline(always)]
+    fn i2(&mut self, a: Unk, b: Unk, i: f64) {
+        self.st.i2(a, b, i);
+    }
+    #[inline(always)]
+    fn q2(&mut self, a: Unk, b: Unk, q: f64) {
+        self.st.q2(a, b, q);
+    }
+}
+
+/// A two-terminal conductance on slots `k..k + 4` (`Stamps::g4`'s order and signs).
+#[inline(always)]
+fn g4<S: Sink>(sink: &mut S, k: usize, g: f64) {
+    sink.g(k, g);
+    sink.g(k + 1, -g);
+    sink.g(k + 2, -g);
+    sink.g(k + 3, g);
+}
+
+/// A two-terminal capacitance on slots `k..k + 4` (`Stamps::c4`'s order and signs).
+#[inline(always)]
+fn c4<S: Sink>(sink: &mut S, k: usize, c: f64) {
+    sink.c(k, c);
+    sink.c(k + 1, -c);
+    sink.c(k + 2, -c);
+    sink.c(k + 3, c);
+}
+
+/// A transistor's last line and the one its factored matrix holds, as `f64`s (`Bank::schur_save`).
+fn push_last(l: &Last, out: &mut Vec<f64>) {
+    out.extend_from_slice(&[l.vbe, l.vbc]);
+    for b in [l.ic, l.ib, l.qbe, l.qbc, l.rbb] {
+        out.extend_from_slice(&[b.v, b.be, b.bc]);
+    }
+    out.extend_from_slice(&[l.vbext, l.qx, l.cxj, l.vsub, l.qs, l.cs, l.gmin, l.evaluated as u8 as f64]);
+}
+
+const LAST_LEN: usize = 25;
+
+/// The accepted steps a transistor stays in Fast's Schur devices after it last conducted (5.3 ms at
+/// 96 kHz: more than one and a half periods of a 307 Hz chopper's source, while a struck voice's
+/// follower cools within a few milliseconds after its hit).
+const SCHUR_HOT_STEPS: u16 = 512;
+
+/// A transistor's line conducts: not evaluated yet, a current past a thousand times `abstol`, or a
+/// junction forward biased past 0.35 V.
+fn is_conducting(line: &Last, cx: &EvalCx) -> bool {
+    !line.evaluated || line.ic.v.abs().max(line.ib.v.abs()) > 1e3 * cx.abstol || line.vbe > 0.35 || line.vbc > 0.35
+}
+
+fn read_last(s: &[f64]) -> Last {
+    let bias = |k: usize| Bias { v: s[k], be: s[k + 1], bc: s[k + 2] };
+    Last {
+        vbe: s[0], vbc: s[1], ic: bias(2), ib: bias(5), qbe: bias(8), qbc: bias(11), rbb: bias(14),
+        vbext: s[17], qx: s[18], cxj: s[19], vsub: s[20], qs: s[21], cs: s[22], gmin: s[23], evaluated: s[24] != 0.0,
     }
 }
 
@@ -761,33 +999,84 @@ impl Bank for BjtBank {
     /// bypass band of it, or evaluated afresh where no limiter would move it and agreeing with it
     /// in every current and charge within a tenth of Newton's device test (`EvalCx::agrees_closely`).
     fn affine_guard(&self, x: &[f64], insts: &[u32], cx: &EvalCx) -> bool {
-        insts.iter().all(|&i| {
-            let i = i as usize;
-            let (q, m, d) = (&self.inst[i], &self.model[i], &self.der[i]);
-            let line = self.factor_line(i);
-            if !line.evaluated || line.gmin.to_bits() != cx.gmin.to_bits() {
-                return false;
+        insts.iter().all(|&i| self.line_holds(i as usize, x, cx))
+    }
+    /// A transistor of `D_L` whose line missed at a turned-back Schur step's solution conducts
+    /// or swings past what a line carries: the next snapshot holds it in `D_N`.
+    fn schur_heat(&mut self, x: &[f64], insts: &[u32], cx: &EvalCx) {
+        for &i in insts {
+            if !self.line_holds(i as usize, x, cx) {
+                self.hot[i as usize] = SCHUR_HOT_STEPS;
             }
-            let (bi, ci, ei) = (self.bi[i] as usize, self.ci[i] as usize, self.ei[i] as usize);
-            let (be, bc) = (m.p * (x[bi] - x[ei]), m.p * (x[bi] - x[ci]));
-            let (vbext, vsub) = (m.p * (x[q.b as usize] - x[ci]), m.p * (x[q.s as usize] - x[ci]));
-            if holds(line, [be, bc, vbext, vsub], cx) {
-                return true;
-            }
-            if cx.limit && (pnjlim(be, line.vbe, m.nf * d.vt, d.vcrit_be).1 || pnjlim(bc, line.vbc, m.nr * d.vt, d.vcrit_bc).1) {
-                return false;
-            }
-            let now = evaluate(m, d, be, bc, vbext, vsub, cx.gmin);
-            let step = [be - line.vbe, bc - line.vbc];
-            let vb = x[q.b as usize] - x[bi];
-            cx.agrees_closely(now.ic.v, line.ic.linearised(step), cx.abstol)
-                && cx.agrees_closely(now.ib.v, line.ib.linearised(step), cx.abstol)
-                && cx.agrees_closely(now.qbe.v, line.qbe.linearised(step), cx.chgtol)
-                && cx.agrees_closely(now.qbc.v, line.qbc.linearised(step), cx.chgtol)
-                && cx.agrees_closely(now.qx, line.qx + line.cxj * (vbext - line.vbext), cx.chgtol)
-                && cx.agrees_closely(now.qs, line.qs + line.cs * (vsub - line.vsub), cx.chgtol)
-                && (m.rb <= 0.0 || cx.agrees_closely(vb / now.rbb.v, base_current(line.rbb, vb, step), cx.abstol))
-        })
+        }
+    }
+    fn supports_schur(&self) -> bool {
+        true
+    }
+    /// Conducting within the last `SCHUR_HOT_STEPS` accepted steps, or on its last line (the
+    /// factored one right after a load; inside a Schur snapshot, where the factored line stays
+    /// the snapshot's, the newest evaluation, so a struck voice's follower cools out of `D_N`).
+    fn schur_active(&self, inst: usize, cx: &EvalCx) -> bool {
+        self.hot[inst] > 0 || is_conducting(&self.last[inst], cx)
+    }
+    /// The internal nodes, and the external base and substrate only where the base resistance
+    /// moves with bias or the junctions there charge: constant series resistances are linear.
+    fn schur_unks(&self, i: usize, out: &mut Vec<Unk>) {
+        let (q, m, d) = (&self.inst[i], &self.model[i], &self.der[i]);
+        out.extend_from_slice(&[self.ci[i], self.bi[i], self.ei[i]]);
+        if (m.rb > 0.0 && d.rb != d.rbm) || d.bx.is_nonzero() {
+            out.push(q.b);
+        }
+        if d.sub.is_nonzero() {
+            out.push(q.s);
+        }
+    }
+    /// The extrinsic and substrate junction voltages a Schur evaluation left at 0 V (they charge
+    /// nothing) set from the step's solution, as a load would have read them.
+    fn schur_sync(&mut self, i: usize, x: &[f64]) {
+        let (q, m, d) = (&self.inst[i], &self.model[i], &self.der[i]);
+        let ci = self.ci[i] as usize;
+        if !d.bx.is_nonzero() {
+            self.last[i].vbext = m.p * (x[q.b as usize] - x[ci]);
+        }
+        if !d.sub.is_nonzero() {
+            self.last[i].vsub = m.p * (x[q.s as usize] - x[ci]);
+        }
+    }
+    fn accept(&mut self, _x: &[f64], _cx: &EvalCx) {
+        for h in &mut self.hot {
+            *h = h.saturating_sub(1);
+        }
+    }
+    fn schur_snapshot_inst(&self, inst: usize, x: &[f64], st: &mut LocalStamps) {
+        // the line the factored matrix holds, its charges carried to `x` (a load's own point,
+        // where that carries nothing)
+        let line = *self.factor_line(inst);
+        self.stamp_schur_line(inst, &line, true, x, st);
+    }
+    /// A load's evaluation of the instance into the local system, never bypassed, reporting only a
+    /// limiter's move as not converged (the Schur step's own test judges the rest). The factored
+    /// matrix still holds the line its last load stamped, so that line is kept for it (`factor`,
+    /// as `settle` keeps it) while the last moves.
+    fn eval_schur_inst(&mut self, inst: usize, x: &[f64], cx: &EvalCx, st: &mut LocalStamps) {
+        if !self.refreshed[inst] {
+            self.factor[inst] = self.last[inst];
+            self.refreshed[inst] = true;
+        }
+        let (lin, bypassed, limited, _) = self.eval_one(inst, x, cx, false, true);
+        st.noncon += u32::from(limited);
+        self.stamp_schur_line(inst, &lin, bypassed, x, st);
+    }
+    fn schur_save(&self, inst: usize, out: &mut Vec<f64>) {
+        push_last(&self.last[inst], out);
+        push_last(&self.factor[inst], out);
+        out.push(self.refreshed[inst] as u8 as f64);
+    }
+    fn schur_restore(&mut self, inst: usize, saved: &[f64]) -> usize {
+        self.last[inst] = read_last(&saved[..LAST_LEN]);
+        self.factor[inst] = read_last(&saved[LAST_LEN..2 * LAST_LEN]);
+        self.refreshed[inst] = saved[2 * LAST_LEN] != 0.0;
+        2 * LAST_LEN + 1
     }
     fn settle(&mut self, x: &[f64], cx: &EvalCx) -> bool {
         if !self.bypass || cx.init_junctions {
@@ -832,6 +1121,9 @@ impl Bank for BjtBank {
                 self.refreshed[i] = true;
             }
             self.last[i] = now;
+            if cx.tran && is_conducting(&now, cx) {
+                self.hot[i] = SCHUR_HOT_STEPS;
+            }
         }
         true
     }

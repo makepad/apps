@@ -83,6 +83,11 @@ impl Depletion {
             k: 0.5 * m / pb,
         }
     }
+    /// Whether the junction has any capacitance at all (a zero `cj0` charges nothing at any bias).
+    #[inline(always)]
+    pub fn is_nonzero(&self) -> bool {
+        self.cj0 != 0.0
+    }
     /// Charge and capacitance at `v`.
     pub fn at(&self, v: f64) -> (f64, f64) {
         let Depletion { cj0, pb, m, corner, f1, f2, f3, k } = *self;

@@ -9,6 +9,7 @@
 use crate::analysis::op::OpStage;
 use crate::blocks::BlockPlan;
 use crate::circuit::{Options, SimCircuit};
+use crate::schur::{Outcome, SchurState, View};
 use crate::sparse::{Layout, Lu};
 use crate::stamp::{Bank, EvalCx, Stamps, Topology, Unk, UnkKind, UnknownInfo};
 use crate::tiers::TierPlan;
@@ -414,6 +415,8 @@ pub struct Solver {
     cycle_factors: u64,
     /// Fast's direct step (`try_direct_solve`).
     direct: DirectState,
+    /// Fast's Schur step (`try_schur_solve`).
+    schur: SchurState,
     /// The last solve wrote `q` at the solution itself (a direct step): `charge_at_solution`
     /// copies it without adding `C dx`.
     q_at_solution: bool,
@@ -521,6 +524,7 @@ impl Solver {
             iter_history: Vec::new(),
             cycle_factors: 0,
             direct: DirectState { on: true, ..DirectState::default() },
+            schur: SchurState::new(),
             q_at_solution: false,
             last_full: false,
         })
@@ -549,6 +553,7 @@ impl Solver {
         };
         let Some((b, i, own, set)) = found else { return false };
         self.direct.valid = false;
+        self.schur.valid = false;
         self.edited(b, i);
         self.banks.iter_mut().for_each(|bank| bank.value_edited());
         if set {
@@ -568,6 +573,7 @@ impl Solver {
         let (b, i) = self.find_device(name)?;
         let retuned = self.banks[b].retune(i, t, source);
         self.direct.valid = false;
+        self.schur.valid = false;
         self.edited(b, i);
         self.banks.iter_mut().for_each(|bank| bank.value_edited());
         retuned
@@ -586,9 +592,13 @@ impl Solver {
         // a direct step reads the fed values at its own time, and judges an echo's gain against
         // the one it was factored with (`Bank::affine_guard`): new points keep its snapshot
         let kept = self.direct.valid && self.direct.state_gen == self.banks_state_gen();
+        let kept_schur = self.schur.valid && self.schur.state_gen == self.banks_state_gen();
         let fed = self.banks[b].feed(i, table, delay);
         if kept {
             self.direct.state_gen = self.banks_state_gen();
+        }
+        if kept_schur {
+            self.schur.state_gen = self.banks_state_gen();
         }
         fed
     }
@@ -601,6 +611,7 @@ impl Solver {
         }
         let written = bank.pin_write(dev.1, t, mode);
         self.direct.valid = false;
+        self.schur.valid = false;
         self.edited(dev.0, dev.1);
         written
     }
@@ -675,6 +686,7 @@ impl Solver {
     /// writes the same arrays. Returns the non-converged count and the last such (bank, instance).
     pub fn load(&mut self, cx: &EvalCx) -> (u32, Option<(usize, u32)>) {
         self.direct.valid = false;
+        self.schur.valid = false;
         self.q_at_solution = false;
         self.check_tier_dirty();
         self.chord.contracting = false;
@@ -950,17 +962,21 @@ impl Solver {
         self.iterate(cx, init, integ, ex, max_iter, 0.0)
     }
 
-    pub(crate) fn transient_newton(&mut self, cx: &EvalCx, ig: Integ, itl: u32, start: f64, h: f64, smooth: bool) -> Result<u32, NewtonFail> {
+    /// `smooth`: the step continues the last one with nothing between them (no breakpoint, retry or
+    /// restart); `steady_a0`: it also runs at the full order and the largest step, so its `a0` is
+    /// the one the next steps keep (a Schur snapshot pays off there).
+    pub(crate) fn transient_newton(&mut self, cx: &EvalCx, ig: Integ, itl: u32, start: f64, h: f64, smooth: bool, steady_a0: bool) -> Result<u32, NewtonFail> {
         let commits = self.banks.iter().map(|b| b.commits()).sum();
         self.chord.contracting &= smooth && self.chord.end == start && self.chord.commits == commits
             && (h - self.chord.last_h).abs() <= 0.02 * self.chord.last_h
             && (h - self.chord.h).abs() <= 0.02 * self.chord.h;
         self.chord.commits = commits;
-        if self.try_direct_solve(cx, ig) {
+        if self.try_direct_solve(cx, ig) || self.try_schur_solve(cx, ig) {
             // no Newton sequence measured a contraction for the chord
             self.chord.contracting = false;
             self.chord.last_h = h;
             self.chord.end = cx.t;
+            self.schur.last_a0 = ig.a0;
             return Ok(1);
         }
         let result = self.iterate(cx, false, Some(ig), &Extras::default(), itl, h);
@@ -968,7 +984,17 @@ impl Solver {
         self.chord.end = cx.t;
         self.chord.contracting &= result.is_ok();
         if result.is_ok() {
-            self.capture_direct(cx, ig.a0);
+            // a conducting transistor breaks every direct snapshot's line guard: skip its m solves
+            let active_schur = self.schur.on && !self.opts.exact && cx.bypass && self.has_active_schur_devs(cx);
+            if !active_schur {
+                self.capture_direct(cx, ig.a0);
+            } else {
+                self.direct.valid = false;
+            }
+            if !self.direct.valid {
+                self.capture_schur(cx, ig.a0, smooth, steady_a0);
+            }
+            self.schur.last_a0 = ig.a0;
         }
         result
     }
@@ -1239,6 +1265,8 @@ impl Solver {
     pub fn refresh(&mut self) {
         self.fresh = true;
         self.direct.valid = false;
+        self.schur.valid = false;
+        self.schur.last_a0 = f64::NAN;
     }
 
     /// Allows or forbids Fast's direct steps (`try_direct_solve`; allowed by default). Forbidden,
@@ -1396,6 +1424,14 @@ impl Solver {
             p.load_ns += ns(guarding);
         }
         if !agrees {
+            // a transistor whose line missed is active: the next snapshot is a Schur one holding it
+            if finite && self.schur.on {
+                for (b, insts) in self.banks.iter_mut().zip(&plan.iterate) {
+                    if !insts.is_empty() && b.supports_schur() {
+                        b.schur_heat(&self.direct.x_try, insts, cx);
+                    }
+                }
+            }
             self.drop_direct(true);
             return false;
         }
@@ -1419,6 +1455,104 @@ impl Solver {
         if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) {
             p.update_ns += ns(since);
         }
+        true
+    }
+
+    /// Allows or forbids Fast's Schur steps (`try_schur_solve`; allowed by default).
+    pub fn set_schur(&mut self, on: bool) {
+        self.schur.on = on;
+        self.schur.valid = false;
+    }
+
+    /// Fast's Schur steps so far: (steps taken, inner Newton iterations, snapshots built, steps
+    /// whose inner Newton failed, steps a guard turned back).
+    pub fn schur_stats(&self) -> (u64, u64, u64, u64, u64) {
+        let s = &self.schur;
+        (s.steps, s.inner_iters, s.builds, s.fails, s.trips)
+    }
+
+    /// Transient steps taken by a Schur step so far.
+    pub fn schur_steps(&self) -> u64 {
+        self.schur.steps
+    }
+
+    /// Whether a Schur step's snapshot stands: taken, and no bank changed since; with the size of
+    /// its dense system.
+    pub fn schur_holds(&self) -> Option<usize> {
+        (self.schur.valid && self.schur.state_gen == self.banks_state_gen()).then_some(self.schur.m)
+    }
+
+    /// Takes Fast's Schur snapshot (`crate::schur`) after a converged transient solve at `cx` and
+    /// `a0` that left no direct-step snapshot, on the same conditions as that one: its last
+    /// iteration loaded and factored on the tiered path under a time resolution.
+    /// Only on a smooth step whose `a0` the next ones keep (`steady_a0`, or the last step's held):
+    /// a snapshot on a climbing step size dies at the next step's `a0` before it pays for its `Z`.
+    fn capture_schur(&mut self, cx: &EvalCx, a0: f64, smooth: bool, steady_a0: bool) {
+        self.schur.valid = false;
+        if !(smooth && (steady_a0 || a0_holds(a0, self.schur.last_a0))) {
+            return;
+        }
+        if !self.schur.on || self.opts.exact || !self.opts.tiers || !self.tiered || self.fresh || !self.last_full
+            || !cx.bypass || !cx.tran || cx.src_scale != 1.0 || cx.gmin.to_bits() != self.opts.gmin.to_bits()
+            || self.profile.as_ref().is_some_and(|p| p.attrib.is_some())
+        {
+            return;
+        }
+        let state_gen = self.banks_state_gen();
+        let Some(plan) = self.tiers.as_deref_mut() else { return };
+        if !plan.synced || !a0_holds(a0, plan.jac_a0) {
+            return;
+        }
+        let timed = self.profile.is_some().then(Instant::now);
+        // the `a0` the LU holds
+        let held = plan.jac_a0;
+        let view = View { banks: &mut self.banks, plan, lu: &mut self.lu, n: self.n };
+        let solves = self.schur.build(view, &self.g, &self.c, &self.f, &self.q, &self.x, &self.dx, &self.slot_row, &self.slot_col, &self.abs_tol, held, cx, state_gen);
+        self.stats.solves += solves;
+        if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) {
+            p.solve_ns += ns(since);
+        }
+    }
+
+    /// Whether an iterating instance of a bank with Schur steps is conducting (or did lately), so
+    /// a Schur snapshot, not a direct one, can serve the next steps.
+    fn has_active_schur_devs(&self, cx: &EvalCx) -> bool {
+        let Some(plan) = self.tiers.as_deref() else { return false };
+        self.banks.iter().zip(&plan.iterate).any(|(bank, insts)| {
+            !insts.is_empty() && bank.supports_schur() && insts.iter().any(|&i| bank.schur_active(i as usize, cx))
+        })
+    }
+
+    /// Fast's Schur step for the transient step at `cx` with `ig` (`crate::schur`): the active
+    /// transistors' dense Newton on the snapshot's factored system, taken when every other
+    /// iterating instance agrees with its line at the solution. True when it set `x`, `dx` and `q`
+    /// (the charge at the solution); false, with nothing changed (the transistors' iteration
+    /// history put back), when Newton must solve the step. Exact never takes one.
+    pub fn try_schur_solve(&mut self, cx: &EvalCx, ig: Integ) -> bool {
+        if !self.schur.valid {
+            return false;
+        }
+        self.check_tier_dirty();
+        let holds = self.schur.on && !self.opts.exact && self.opts.tiers && !self.fresh && cx.bypass && cx.tran && cx.src_scale == 1.0
+            && a0_holds(ig.a0, self.schur.a0) && self.schur.gmin.to_bits() == cx.gmin.to_bits()
+            && self.schur.state_gen == self.banks_state_gen()
+            && self.tiers.as_ref().is_some_and(|p| p.synced && p.jac_a0.to_bits() == self.schur.a0.to_bits());
+        if !holds {
+            self.schur.valid = false;
+            return false;
+        }
+        let timed = self.profile.is_some().then(Instant::now);
+        let plan = self.tiers.as_deref_mut().expect("checked above");
+        let view = View { banks: &mut self.banks, plan, lu: &mut self.lu, n: self.n };
+        let outcome = self.schur.step(view, &mut self.x, &mut self.dx, &mut self.q, cx, ig.a0, ig.hist);
+        self.stats.solves += 1;
+        if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) {
+            p.load_ns += ns(since);
+        }
+        if outcome != Outcome::Taken {
+            return false;
+        }
+        self.q_at_solution = true;
         true
     }
 

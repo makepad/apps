@@ -1052,7 +1052,7 @@ script_mod! {
     // starts with one, so the tab bar above holds only the area's tabs.
     // A row of tools that scrolls sideways once it is wider than its room: a drag (from a button
     // too) or the mouse wheel moves it, with no bar drawn. `mask` covers its side padding with
-    // the editor ground, so tools scrolled under the area's selector or close button go under.
+    // the editor ground, so tools scrolled under the area's selector go under.
     mod.widgets.FabToolScrollBase = #(FabToolScroll::register_widget(vm))
     mod.widgets.FabToolScroll = set_type_default() do mod.widgets.FabToolScrollBase{
         width: Fill height: Fit flow: Right
@@ -1084,7 +1084,6 @@ script_mod! {
                 return vec4(g.xyz * g.w * (1.0 - foot), g.w + foot * (1.0 - g.w))
             }
         }
-        // (the right end is the tab's close button's, drawn by the notch layer)
         padding: Inset{left: #(crate::ui::area_notch::TOOLBAR_SLOT) right: #(crate::ui::area_notch::TOOLBAR_END)}
         // a rule after the selector: what follows is this editor's own
         rule := mod.widgets.FabVRule{}

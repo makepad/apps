@@ -1567,6 +1567,39 @@ impl FabModel {
         eval::exact_keys(&c, head).is_some_and(|keys| makepad_csg_brep_model::engine_for(self.context.modelling).built(&keys))
     }
 
+    /// Lightweight B-rep probe for one instance after applying `changes`: builds only its emitted
+    /// B-rep solid(s) via `Want::Body` (reusing cached steps and warming the cache for commit)
+    /// without tessellation, printability, overlap checks, or touching any other part on the plate.
+    pub fn probe_instance_brep(
+        &self,
+        changes: &[Change],
+        instance: &str,
+        mode: Modelling,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), String> {
+        let (_, c) = self.edited_in(changes, mode).map_err(|e| e.to_string())?;
+        let inst = c.instance(instance).ok_or_else(|| format!("'{instance}' is not on the plate"))?;
+        let p = &inst.script.program;
+        let brep_mode = match mode {
+            Modelling::Fast => makepad_csg_brep_model::Modelling::Fast,
+            Modelling::Exact => makepad_csg_brep_model::Modelling::Exact,
+        };
+        let mut probed = false;
+        for emitted in &inst.script.objects {
+            let Some(solid) = p.solids.get(emitted.solid) else { continue };
+            if matches!(p.graph.node(solid.node).op, makepad_csg_graph::Op::Brep { .. }) {
+                let steps = makepad_csg_graph::eval::brep_steps(&p.graph, solid.node);
+                makepad_csg_brep_model::probe_recipe(steps, brep_mode, cancelled)
+                    .map_err(|f| f.message)?;
+                probed = true;
+            }
+        }
+        if !probed {
+            return Err(format!("'{instance}' has no exact B-rep solid to probe"));
+        }
+        Ok(())
+    }
+
     fn fingerprint(expected: Head, changes: &[Change]) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(&expected.generation.to_le_bytes());

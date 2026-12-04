@@ -103,7 +103,7 @@ script_mod! {
                 }
                 // what the view shows, at the bar's right end as on the plate's bar in the other
                 // modes: the plate's mode and the view's options (the stage answers both: their
-                // tags are the plate bar's), a rule before the area's close
+                // tags are the plate bar's)
                 Filler{}
                 run_view := Run{
                     spacing: 6
@@ -129,7 +129,6 @@ script_mod! {
                             label +: { text: "View options" }
                         }
                     }
-                    mod.widgets.FabVRule{ margin: Inset{right: 4} }
                 }
             }
         }

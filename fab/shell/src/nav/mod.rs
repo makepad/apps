@@ -1784,8 +1784,8 @@ mod tests {
         let s1_pts = vec![[80.0, 80.0], [100.0, 80.0], [100.0, 100.0], [80.0, 100.0]];
         let s2_pts = vec![[180.0, 180.0], [200.0, 180.0], [200.0, 200.0], [180.0, 200.0]];
         state.plate.sketches = vec![
-            SketchSpline { instance: "sketch1".into(), name: "spline1".into(), z: 0.0, points: s1_pts, smooth: false, closed: true, shape: None },
-            SketchSpline { instance: "sketch1".into(), name: "spline2".into(), z: 0.0, points: s2_pts, smooth: false, closed: true, shape: None },
+            SketchSpline { instance: "sketch1".into(), name: "spline1".into(), z: 0.0, points: s1_pts, smooth: false, closed: true, handles: Vec::new(), shape: None, plane: None, project: None },
+            SketchSpline { instance: "sketch1".into(), name: "spline2".into(), z: 0.0, points: s2_pts, smooth: false, closed: true, handles: Vec::new(), shape: None, plane: None, project: None },
         ];
         crate::tools::sketch::clear_selection(&mut cx);
 

@@ -1289,7 +1289,7 @@ fn path_side_count(start: [f64; 2], segs: &[Seg]) -> usize {
     let mut prev = start;
     for seg in segs {
         let to = match seg {
-            Seg::Line(to) | Seg::ArcThrough { to, .. } | Seg::ArcRadius { to, .. } | Seg::Tangent(to) => *to,
+            Seg::Line(to) | Seg::ArcThrough { to, .. } | Seg::ArcRadius { to, .. } | Seg::Tangent(to) | Seg::Cubic { to, .. } => *to,
             Seg::Spline(points) => points.last().copied().unwrap_or(at),
             Seg::Rel(d) => [at[0] + d[0], at[1] + d[1]],
             Seg::H(dx) => [at[0] + dx, at[1]],
@@ -3101,6 +3101,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                         },
                         "TangentTo" => Seg::Tangent(off(gf.p2("to")?)),
                         "SplineTo" => Seg::Spline(gf.points2("points")?.into_iter().map(off).collect()),
+                        "CubicTo" => Seg::Cubic { c1: off(gf.p2("c1")?), c2: off(gf.p2("c2")?), to: off(gf.p2("to")?) },
                         "RoundCorner" => Seg::Fillet(gf.len("r")?),
                         "CutCorner" => Seg::Chamfer(gf.len("d")?),
                         other => return gf.err(format!("'{other}' is not a path segment")),

@@ -18,7 +18,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::api::{ShapeKind, SketchSpline};
-use crate::tools::sketch::{curve, Key};
+use crate::tools::sketch::{curve_with_handles, Key};
 use makepad_csg_cad::region::{clean_loop, contains, signed_area2};
 
 /// Vertex welding tolerance (plate mm).
@@ -196,8 +196,8 @@ pub fn discretize_spline(s: &SketchSpline) -> Vec<[f64; 2]> {
             ShapeKind::Rect if sh.corner > 1e-6 => sh.outline().0,
             _ => s.points.clone(),
         }
-    } else if s.smooth && s.points.len() >= 3 {
-        let mut c = curve(&s.points, true, s.closed, SMOOTH_PER);
+    } else if s.has_curves() {
+        let mut c = curve_with_handles(&s.points, &s.handles, s.smooth, s.closed, SMOOTH_PER);
         if s.closed && c.len() > 1 && dist2(c[0], *c.last().unwrap()) < 1e-10 {
             c.pop();
         }
@@ -418,13 +418,138 @@ struct RawEdge {
     key: Key,
 }
 
+fn circle_of(s: &SketchSpline) -> Option<([f64; 2], f64)> {
+    let sh = s.shape?;
+    if sh.kind == ShapeKind::Circle {
+        let r = sh.size[0].abs();
+        (r > 1e-6).then_some((sh.center, r))
+    } else {
+        None
+    }
+}
+
+/// Exact analytical intersection points of two circles `(c1, r1)` and `(c2, r2)`.
+fn circle_circle_intersections(c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64) -> Vec<[f64; 2]> {
+    let dx = c2[0] - c1[0];
+    let dy = c2[1] - c1[1];
+    let d = dx.hypot(dy);
+    if d < 1e-9 || d > r1 + r2 + 1e-9 || d < (r1 - r2).abs() - 1e-9 {
+        return Vec::new();
+    }
+    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+    let h2 = r1 * r1 - a * a;
+    if h2 < -1e-6 {
+        return Vec::new();
+    }
+    let h = h2.max(0.0).sqrt();
+    let ux = dx / d;
+    let uy = dy / d;
+    let px = c1[0] + a * ux;
+    let py = c1[1] + a * uy;
+    if h < 1e-9 {
+        vec![[px, py]]
+    } else {
+        vec![[px - h * uy, py + h * ux], [px + h * uy, py - h * ux]]
+    }
+}
+
+/// Exact analytical intersection points of circle `(c, r)` with line segment `[a, b]`.
+fn circle_segment_intersections(c: [f64; 2], r: f64, a: [f64; 2], b: [f64; 2]) -> Vec<[f64; 2]> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let f = [a[0] - c[0], a[1] - c[1]];
+    let qa = d[0] * d[0] + d[1] * d[1];
+    if qa < 1e-18 {
+        return Vec::new();
+    }
+    let qb = 2.0 * (f[0] * d[0] + f[1] * d[1]);
+    let qc = f[0] * f[0] + f[1] * f[1] - r * r;
+    let disc = qb * qb - 4.0 * qa * qc;
+    if disc < -1e-9 * qa {
+        return Vec::new();
+    }
+    let s = disc.max(0.0).sqrt();
+    let mut out = Vec::with_capacity(2);
+    for t in [(-qb - s) / (2.0 * qa), (-qb + s) / (2.0 * qa)] {
+        if t >= -1e-6 && t <= 1.0 + 1e-6 {
+            let tc = t.clamp(0.0, 1.0);
+            let p = [a[0] + d[0] * tc, a[1] + d[1] * tc];
+            if out.last().is_none_or(|&q| dist2(p, q) > 1e-10) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn ang_dist(a: f64, b: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let d = (a - b).rem_euclid(tau);
+    d.min(tau - d)
+}
+
+/// Inject exact analytical circle-circle and circle-segment intersection points onto each
+/// `ShapeKind::Circle` member so every arc vertex — including both intersection endpoints —
+/// sits on the exact mathematical circle instead of being pulled inward by 64-gon chord sagitta.
+fn refine_circle_members(members: &[(&SketchSpline, Vec<[f64; 2]>)]) -> Vec<Vec<[f64; 2]>> {
+    let tau = std::f64::consts::TAU;
+    // Drop uniform circle samples within ~1.4 deg of an exact intersection so no tiny sliver
+    // micro-edges appear next to junctions.
+    let min_sep = 0.25 * (tau / CIRCLE_SEGS as f64);
+    members
+        .iter()
+        .enumerate()
+        .map(|(i, (s, pts))| {
+            let Some((c, r)) = circle_of(s) else {
+                return pts.clone();
+            };
+            let mut exact_angles: Vec<f64> = Vec::new();
+            for (j, (other_s, other_pts)) in members.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let hits = if let Some((c2, r2)) = circle_of(other_s) {
+                    circle_circle_intersections(c, r, c2, r2)
+                } else {
+                    let mut h = Vec::new();
+                    for (a, b) in spline_edges(other_pts, other_s.closed) {
+                        h.extend(circle_segment_intersections(c, r, a, b));
+                    }
+                    h
+                };
+                for p in hits {
+                    let ang = (p[1] - c[1]).atan2(p[0] - c[0]).rem_euclid(tau);
+                    if !exact_angles.iter().any(|&a| ang_dist(a, ang) < 1e-6) {
+                        exact_angles.push(ang);
+                    }
+                }
+            }
+            if exact_angles.is_empty() {
+                return pts.clone();
+            }
+            let mut angles = exact_angles.clone();
+            for k in 0..CIRCLE_SEGS {
+                let a = tau * k as f64 / CIRCLE_SEGS as f64;
+                if exact_angles.iter().all(|&ex| ang_dist(a, ex) > min_sep) {
+                    angles.push(a);
+                }
+            }
+            angles.sort_by(|a, b| a.total_cmp(b));
+            angles
+                .into_iter()
+                .map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()])
+                .collect()
+        })
+        .collect()
+}
+
 fn build_cluster(cluster_idx: usize, z: f64, zk: i64, members: &[(&SketchSpline, Vec<[f64; 2]>)]) -> PlaneCluster {
     let instance = members.first().map(|(s, _)| s.instance.clone()).unwrap_or_default();
     let splines: Vec<Key> = members.iter().map(|(s, _)| (s.instance.clone(), s.name.clone())).collect();
+    let refined = refine_circle_members(members);
 
     // 1. Collect all atomic segments.
     let mut raw: Vec<RawEdge> = Vec::new();
-    for (si, (s, pts)) in members.iter().enumerate() {
+    for (si, ((s, _), pts)) in members.iter().zip(&refined).enumerate() {
         let key = (s.instance.clone(), s.name.clone());
         let edges = spline_edges(pts, s.closed);
         let m = edges.len();
@@ -900,7 +1025,7 @@ fn extract_fill_regions(
 pub fn compute_arrangement(splines: &[SketchSpline]) -> Arrangement {
     let mut by_z: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, s) in splines.iter().enumerate() {
-        if s.points.len() >= 2 {
+        if s.points.len() >= 2 && s.plane.is_none() && s.project.is_none() {
             by_z.entry(z_key(s.z)).or_default().push(i);
         }
     }
@@ -978,6 +1103,11 @@ fn fingerprint(splines: &[SketchSpline]) -> u64 {
             p[0].to_bits().hash(&mut h);
             p[1].to_bits().hash(&mut h);
         }
+        s.handles.len().hash(&mut h);
+        for hd in &s.handles {
+            hd[0].to_bits().hash(&mut h);
+            hd[1].to_bits().hash(&mut h);
+        }
         if let Some(sh) = s.shape {
             (sh.kind as u8).hash(&mut h);
             sh.center[0].to_bits().hash(&mut h);
@@ -987,6 +1117,19 @@ fn fingerprint(splines: &[SketchSpline]) -> u64 {
             sh.corner.to_bits().hash(&mut h);
             sh.sides.hash(&mut h);
             sh.turn.to_bits().hash(&mut h);
+        }
+        s.plane.is_some().hash(&mut h);
+        if let Some(pl) = s.plane {
+            for v in pl.origin.iter().chain(&pl.u).chain(&pl.v).chain(&pl.normal) {
+                v.to_bits().hash(&mut h);
+            }
+        }
+        s.project.is_some().hash(&mut h);
+        if let Some(pr) = &s.project {
+            pr.target.hash(&mut h);
+            for v in &pr.dir {
+                v.to_bits().hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -1270,13 +1413,13 @@ mod tests {
     fn circle(name: &str, cx: f64, cy: f64, r: f64, z: f64) -> SketchSpline {
         let sh = SketchShape { kind: ShapeKind::Circle, center: [cx, cy], size: [r, r], corner: 0.0, sides: 6, turn: 0.0 };
         let (points, smooth) = sh.outline();
-        SketchSpline { instance: "sketch1".into(), name: name.into(), points, z, smooth, closed: true, shape: Some(sh) }
+        SketchSpline { instance: "sketch1".into(), name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(sh), plane: None, project: None }
     }
 
     fn rect(name: &str, cx: f64, cy: f64, w: f64, h: f64, z: f64) -> SketchSpline {
         let sh = SketchShape { kind: ShapeKind::Rect, center: [cx, cy], size: [w, h], corner: 0.0, sides: 4, turn: 0.0 };
         let (points, smooth) = sh.outline();
-        SketchSpline { instance: "sketch1".into(), name: name.into(), points, z, smooth, closed: true, shape: Some(sh) }
+        SketchSpline { instance: "sketch1".into(), name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(sh), plane: None, project: None }
     }
 
     #[test]
@@ -1387,7 +1530,10 @@ mod tests {
             z: 0.0,
             smooth: false,
             closed: false,
+            handles: Vec::new(),
             shape: None,
+            plane: None,
+            project: None,
         };
         let arr = compute_arrangement(&[r, divider]);
         assert_eq!(arr.clusters.len(), 1);
@@ -1405,5 +1551,31 @@ mod tests {
         let arr = compute_arrangement(&[s1, s2]);
         assert!(arr.clusters.is_empty());
         assert!(arr.overlapping_splines.is_empty());
+    }
+
+    #[test]
+    fn overlapping_circle_regions_keep_exact_analytical_circle_intersections() {
+        let c1 = circle("c1", 100.0, 100.0, 30.0, 0.0);
+        let c2 = circle("c2", 130.0, 100.0, 30.0, 0.0);
+        let arr = compute_arrangement(&[c1, c2]);
+        assert_eq!(arr.clusters.len(), 1);
+        let cl = &arr.clusters[0];
+        assert_eq!(cl.regions.len(), 3, "left crescent, middle lens, right crescent");
+        // Every vertex of every region must lie on exact circle 1 or exact circle 2 to < 1e-6 mm!
+        for reg in &cl.regions {
+            for &p in &reg.outer {
+                let d1 = ((p[0] - 100.0).hypot(p[1] - 100.0) - 30.0).abs();
+                let d2 = ((p[0] - 130.0).hypot(p[1] - 100.0) - 30.0).abs();
+                assert!(d1.min(d2) < 1e-6, "vertex {p:?} drifted from exact circles (d1={d1}, d2={d2})");
+            }
+        }
+        // Check that both true intersection cusps (115, 100 ± 15*sqrt(3)) are exact vertices!
+        let dy = 15.0 * 3.0_f64.sqrt();
+        for want in [[115.0, 100.0 + dy], [115.0, 100.0 - dy]] {
+            assert!(
+                cl.vertices.iter().any(|&v| (v[0] - want[0]).hypot(v[1] - want[1]) < 1e-6),
+                "missing exact intersection cusp {want:?}"
+            );
+        }
     }
 }

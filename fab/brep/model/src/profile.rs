@@ -90,6 +90,8 @@ enum Piece {
     /// Centre, radius, from and to angle in degrees (to > from: counter-clockwise).
     Arc(P2, f64, f64, f64),
     Spline(Vec<P2>),
+    /// One or more C1-joined cubic Bezier spans `[p0, c1, c2, p3]`.
+    CubicChain(Vec<[P2; 4]>),
 }
 
 impl Piece {
@@ -103,6 +105,11 @@ impl Piece {
                 [-t.sin() * s, t.cos() * s]
             }
             Piece::Spline(p) => sub(p[p.len() - 1], p[p.len() - 2]),
+            Piece::CubicChain(spans) => {
+                let last = spans[spans.len() - 1];
+                let d = sub(last[3], last[2]);
+                if len(d) > 1e-9 { d } else { sub(last[3], last[0]) }
+            }
         }
     }
     fn curve(&self, k: &Kernel, f: &Frame) -> Result<Curve, BrepError> {
@@ -113,6 +120,7 @@ impl Piece {
             // knots, matching the sketch viewport (`tools::sketch::curve`) and field engine
             // (`csg_cad::sketch::catmull_rom`) to machine precision with O(n) construction.
             Piece::Spline(p) => catmull_rom_curve(f, p),
+            Piece::CubicChain(spans) => cubic_chain_curve(f, spans),
         }
     }
 }
@@ -174,6 +182,122 @@ fn catmull_rom_curve(f: &Frame, raw: &[P2]) -> Result<Curve, BrepError> {
         u.push(k);
     }
     let end = spans as f64;
+    u.extend([end, end, end, end]);
+    Ok(Curve::from(BSplineCurve::from_data(3, cp.len() - 1, u.len() - 1, 3, &cp, &u)?))
+}
+
+/// Normalize a cubic Bezier `[p0, c1, c2, p3]` so endpoint derivatives stay strictly non-zero
+/// (required by B-rep face normals, offsets, and fillets), collapsing pure straight chords to
+/// `Piece::Line`.
+fn cubic_piece(p0: P2, mut c1: P2, mut c2: P2, p3: P2) -> Piece {
+    let chord = sub(p3, p0);
+    if len(chord) < 1e-9 {
+        return Piece::Line(p0, p3);
+    }
+    let d1 = sub(c1, p0);
+    let d2 = sub(c2, p3);
+    let z1 = len(d1) < 1e-6;
+    let z2 = len(d2) < 1e-6;
+    if z1 && z2 {
+        return Piece::Line(p0, p3);
+    }
+    if z1 {
+        let dir = if len(sub(c2, p0)) > 1e-6 { sub(c2, p0) } else { chord };
+        c1 = [p0[0] + dir[0] * 1e-3, p0[1] + dir[1] * 1e-3];
+    }
+    if z2 {
+        let dir = if len(sub(c1, p3)) > 1e-6 { sub(c1, p3) } else { sub(p0, p3) };
+        c2 = [p3[0] + dir[0] * 1e-3, p3[1] + dir[1] * 1e-3];
+    }
+    Piece::CubicChain(vec![[p0, c1, c2, p3]])
+}
+
+/// Whether two adjacent cubic Bezier spans meet with symmetric C1 tangents (eligible to coalesce
+/// into a single double-knot cubic B-spline without introducing a crease or redundant seam edge).
+fn is_c1_cubic_join(prev: &[P2; 4], next: &[P2; 4]) -> bool {
+    let p = prev[3];
+    let q = next[0];
+    if len(sub(p, q)) > 1e-4 {
+        return false;
+    }
+    let v_in = sub(p, prev[2]);
+    let v_out = sub(next[1], q);
+    let li = len(v_in);
+    let lo = len(v_out);
+    let ch_a = len(sub(prev[3], prev[0])).max(1e-3);
+    let ch_b = len(sub(next[3], next[0])).max(1e-3);
+    // Keep nudged zero-tangent sharp corners as distinct C0 B-rep edges.
+    if li <= 5e-3 * ch_a || lo <= 5e-3 * ch_b {
+        return false;
+    }
+    let tol = (2e-3_f64).max(5e-3 * li.max(lo));
+    if len(sub(v_in, v_out)) > tol {
+        return false;
+    }
+    let cos = (v_in[0] * v_out[0] + v_in[1] * v_out[1]) / (li * lo);
+    cos >= 0.999
+}
+
+/// Coalesce consecutive C1-symmetric cubic Bezier pieces (including across a closed loop's
+/// start/end seam) into single double-knot cubic B-splines while preserving sharp C0 corners.
+fn coalesce_cubics(pieces: Vec<Piece>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        match (out.last_mut(), piece) {
+            (Some(Piece::CubicChain(prev)), Piece::CubicChain(mut next))
+                if !prev.is_empty() && !next.is_empty() && is_c1_cubic_join(prev.last().unwrap(), &next[0]) =>
+            {
+                prev.append(&mut next);
+            }
+            (_, p) => out.push(p),
+        }
+    }
+    if out.len() >= 2 {
+        let wrap_c1 = match (out.last(), out.first()) {
+            (Some(Piece::CubicChain(last)), Some(Piece::CubicChain(first)))
+                if !last.is_empty() && !first.is_empty() =>
+            {
+                is_c1_cubic_join(last.last().unwrap(), &first[0])
+            }
+            _ => false,
+        };
+        if wrap_c1 {
+            if let Some(Piece::CubicChain(mut tail)) = out.pop() {
+                if let Some(Piece::CubicChain(first)) = out.first_mut() {
+                    tail.append(first);
+                    *first = tail;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact C1 cubic Bezier chain as a single degree-3 B-spline with double interior knots.
+fn cubic_chain_curve(f: &Frame, spans: &[[P2; 4]]) -> Result<Curve, BrepError> {
+    let m = spans.len();
+    if m == 0 {
+        return Err(input("a cubic curve needs at least one span"));
+    }
+    let to_cp = |p: P2| {
+        let q = f.at(p);
+        CPoint::new(q.x, q.y, q.z, 1.0)
+    };
+    let mut cp = Vec::with_capacity(2 * m + 2);
+    cp.push(to_cp(spans[0][0]));
+    for s in spans {
+        cp.push(to_cp(s[1]));
+        cp.push(to_cp(s[2]));
+    }
+    cp.push(to_cp(spans[m - 1][3]));
+    let mut u = Vec::with_capacity(2 * m + 6);
+    u.extend([0.0, 0.0, 0.0, 0.0]);
+    for i in 1..m {
+        let k = i as f64;
+        u.push(k);
+        u.push(k);
+    }
+    let end = m as f64;
     u.extend([end, end, end, end]);
     Ok(Curve::from(BSplineCurve::from_data(3, cp.len() - 1, u.len() - 1, 3, &cp, &u)?))
 }
@@ -350,6 +474,12 @@ fn path_pieces(start: P2, segs: &[Seg]) -> Result<Vec<Piece>, BrepError> {
                 pieces.push(spline(at, points));
                 at = points[points.len() - 1];
             }
+            Seg::Cubic { c1, c2, to } => {
+                if len(sub(*to, at)) > 1e-9 {
+                    pieces.push(cubic_piece(at, *c1, *c2, *to));
+                }
+                at = *to;
+            }
             Seg::Fillet(r) => pending = Some((*r, true)),
             Seg::Chamfer(d) => pending = Some((*d, false)),
         }
@@ -361,7 +491,7 @@ fn path_pieces(start: P2, segs: &[Seg]) -> Result<Vec<Piece>, BrepError> {
     if len(sub(at, start)) > 1e-9 {
         pieces.push(Piece::Line(at, start));
     }
-    Ok(pieces)
+    Ok(coalesce_cubics(pieces))
 }
 
 fn rect_pieces(center: P2, size: P2, corner_r: f64, chamfer: f64) -> Vec<Piece> {

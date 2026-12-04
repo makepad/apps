@@ -136,19 +136,6 @@ script_mod! {
                 draw_icon +: {svg: crate_resource("self://resources/icons/plus.svg") color: fab.color_text_dim}
             }
         }
-        // a toolbar's close button, at its right end past the search: closes the area's tab
-        CloseTab := mod.widgets.FabTip{
-            text: "Close this tab"
-            button := mod.widgets.FabIconButton{
-                a11y: {label: "Close tab"}
-                width: 22 height: 20
-                // its glyph square and centred, on the toolbar's middle as its other icons
-                align: Align{x: 0.5 y: 0.5}
-                padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
-                icon_walk: Walk{width: 16 height: 16}
-                draw_icon +: {svg: crate_resource("self://resources/icons/close.svg") color: fab.color_text_dim}
-            }
-        }
         // one nub per editor kind (`Editor::kind`), its glyph and its menu name
         Viewport := Notch{tip +: {text: "3D" chip +: {a11y: {label: "3D: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/place_plate.svg")}}}}
         Device := Notch{tip +: {text: "Product" chip +: {a11y: {label: "Product: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/area_3d.svg")}}}}
@@ -196,9 +183,6 @@ pub struct NotchedArea {
     pub kind: LiveId,
     pub bar: bool,
     pub strip: bool,
-    /// Whether its front tab may close (the area has another tab, or there is another area):
-    /// then its toolbar shows a close button at its right end.
-    pub closable: bool,
     /// Its last tab, while its tab bar shows: the new-tab button sits after it.
     pub last: Option<LiveId>,
 }
@@ -266,10 +250,8 @@ pub(crate) const BAR_H: f64 = 28.0;
 /// its area's nub takes (the chip, 22 wide, `TOOL_INSET` in, then a gap before the bar's rule).
 pub(crate) const TOOLBAR_H: f64 = 40.0;
 pub(crate) const TOOLBAR_SLOT: f64 = 34.0;
-/// The room a toolbar keeps at its right end for its tab's close button (`CloseTab`), drawn by
-/// this layer: the button (22) and its inset from the edge; the toolbar's last tool (its
-/// search) sits right against it.
-pub(crate) const TOOLBAR_END: f64 = 28.0;
+/// The inset a toolbar keeps at its right end, matching the left nub's inset.
+pub(crate) const TOOLBAR_END: f64 = TOOL_INSET;
 const TOOL_INSET: f64 = 6.0;
 /// Where a toolbar's nub draws from its editor's top-left: its chip (the template's 8, 4 in,
 /// 20 high) `TOOL_INSET` in and centred in the toolbar's height.
@@ -315,9 +297,6 @@ pub struct FabAreaNotches {
     /// The nub of each area's tab, the template it was made from, and where it sits.
     #[rust]
     items: ComponentMap<LiveId, (WidgetRef, LiveId, Place)>,
-    /// Each toolbar's close button, by its area's front tab.
-    #[rust]
-    closes: ComponentMap<LiveId, WidgetRef>,
     /// Each tab bar's new-tab button, by its area's front tab.
     #[rust]
     adds: ComponentMap<LiveId, WidgetRef>,
@@ -421,7 +400,6 @@ impl FabAreaNotches {
     pub fn set_areas(&mut self, cx: &mut Cx, dock: DockRef, areas: Vec<NotchedArea>) {
         self.corners.clear();
         self.items.retain(|tab, _| areas.iter().any(|a| a.tab == *tab));
-        self.closes.retain(|tab, _| areas.iter().any(|a| a.tab == *tab && a.closable));
         self.adds.retain(|tab, _| areas.iter().any(|a| a.tab == *tab && a.last.is_some()));
         self.notice_items.retain(|tab, _| areas.iter().any(|a| a.tab == *tab));
         self.notice_revision = None;
@@ -496,9 +474,6 @@ impl FabAreaNotches {
         self.area.redraw(cx);
     }
 
-    /// The area whose chip was pressed, and the chip's rectangle (the menu opens under it). A
-    /// press that dragged the area is none.
-    /// The front tab whose close button (at its toolbar's right end) was clicked.
     /// A tab bar's new-tab button pressed (its menu opens on the press, as the editor menu's):
     /// its area's front tab, and the button's rect for the menu to hang from.
     pub fn add_pressed(&self, cx: &Cx, actions: &Actions) -> Option<(LiveId, Rect)> {
@@ -508,10 +483,8 @@ impl FabAreaNotches {
         })
     }
 
-    pub fn closed(&self, cx: &Cx, actions: &Actions) -> Option<LiveId> {
-        self.closes.iter().find_map(|(tab, w)| w.button(cx, ids!(button)).clicked(actions).then_some(*tab))
-    }
-
+    /// The area whose chip was pressed, and the chip's rectangle (the menu opens under it). A
+    /// press that dragged the area is none.
     pub fn pressed(&self, cx: &Cx, actions: &Actions) -> Option<(LiveId, Rect)> {
         if self.dragging.is_some() {
             return None;
@@ -621,7 +594,7 @@ impl FabAreaNotches {
         }
     }
 
-    /// The close button of `tab`'s toolbar.
+    /// The new-tab button of `tab`'s tab bar.
     fn add(&mut self, cx: &mut Cx, tab: LiveId) -> Option<WidgetRef> {
         if let Some(w) = self.adds.get(&tab) {
             return Some(w.clone());
@@ -630,17 +603,6 @@ impl FabAreaNotches {
         let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         cx.widget_tree_insert_child(self.uid, LiveId::from_str(&format!("add:{}", tab.0)), w.clone());
         self.adds.insert(tab, w.clone());
-        Some(w)
-    }
-
-    fn close(&mut self, cx: &mut Cx, tab: LiveId) -> Option<WidgetRef> {
-        if let Some(w) = self.closes.get(&tab) {
-            return Some(w.clone());
-        }
-        let value: ScriptValue = self.templates.get(&live_id!(CloseTab))?.as_object().into();
-        let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
-        cx.widget_tree_insert_child(self.uid, LiveId::from_str(&format!("close:{}", tab.0)), w.clone());
-        self.closes.insert(tab, w.clone());
         Some(w)
     }
 
@@ -730,9 +692,6 @@ impl Widget for FabAreaNotches {
         for (_, (w, ..)) in self.items.iter_mut() {
             w.handle_event(cx, event, scope);
         }
-        for (_, w) in self.closes.iter_mut() {
-            w.handle_event(cx, event, scope);
-        }
         for (_, w) in self.adds.iter_mut() {
             w.handle_event(cx, event, scope);
         }
@@ -802,14 +761,6 @@ impl Widget for FabAreaNotches {
                 let at = if place == Place::Tool { rect.pos + TOOL_AT } else { rect.pos };
                 let walk = w.walk(cx).with_abs_pos(at);
                 w.draw_walk_all(cx, scope, walk);
-            }
-            // its toolbar's right end: the button that closes the tab, where it may close
-            if place == Place::Tool && area.closable {
-                if let Some(close) = self.close(cx, area.tab) {
-                    let at = dvec2(rect.pos.x + rect.size.x - TOOL_INSET - 22.0, rect.pos.y + (TOOLBAR_H - 20.0) / 2.0);
-                    let walk = close.walk(cx).with_abs_pos(at);
-                    close.draw_walk_all(cx, scope, walk);
-                }
             }
             // after its last tab, while its tab bar shows: the new-tab button
             if let (Some(last), Some(dock)) = (area.last, dock.as_ref()) {

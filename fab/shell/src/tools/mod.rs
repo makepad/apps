@@ -723,6 +723,11 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
                     s.sketch.hover = None;
                     s.sketch.snapped = None;
                     s.sketch.hover_close = false;
+                    s.sketch.hover_surface = None;
+                    s.sketch.draw_plane = None;
+                    s.sketch.draw_z = None;
+                    s.sketch.project_pick = false;
+                    s.sketch.project_hover = None;
                     s.sketch.anchor = None;
                     s.sketch.points.clear();
                 }

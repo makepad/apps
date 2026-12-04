@@ -209,7 +209,13 @@ impl Scene {
     /// Build a transient drag-preview scene quickly on the UI thread by skipping the
     /// coplanar overlap analysis (the committed build runs the full analysis on release).
     pub fn from_document_preview(document: crate::document::Document, previous: Option<&Scene>) -> Scene {
-        Self::from_model_reusing(document.into_model_data(), previous, &[], None, true, &mut |_, _| {})
+        Self::from_document_preview_on(document, previous, None)
+    }
+
+    /// Build a transient drag-preview scene quickly, skipping coplanar overlap analysis while
+    /// still parallelizing BVH construction and static-preview packing across `pool`.
+    pub fn from_document_preview_on(document: crate::document::Document, previous: Option<&Scene>, pool: Option<&TaskPool>) -> Scene {
+        Self::from_model_reusing(document.into_model_data(), previous, &[], pool, true, &mut |_, _| {})
     }
 
     /// Build with `copies`: elements that repeat another element's triangles, `(copy,

@@ -870,6 +870,7 @@ pub const PROTOS: &[Proto] = &[
     ], example: "ArcTo{to: [0 20mm] r: 15mm}" },
     Proto { name: "TangentTo", call: "", args: &[], group: Group::Segment, help: "An arc to a point, tangent to the last segment.", fields: &[o("to", "To", Kind::Point2, true, "")], example: "TangentTo{to: [10mm 10mm]}" },
     Proto { name: "SplineTo", call: "", args: &[], group: Group::Segment, help: "A smooth curve through points, ending at the last.", fields: &[o("points", "Points", Kind::Points2, true, "")], example: "SplineTo{points: [[5mm 3mm] [10mm 0]]}" },
+    Proto { name: "CubicTo", call: "", args: &[], group: Group::Segment, help: "A cubic Bezier curve to `to` with control points `c1` and `c2`.", fields: &[o("c1", "Control 1", Kind::Point2, true, ""), o("c2", "Control 2", Kind::Point2, true, ""), o("to", "To", Kind::Point2, true, "")], example: "CubicTo{c1: [3mm 5mm] c2: [7mm 5mm] to: [10mm 0]}" },
     Proto { name: "RoundCorner", call: "", args: &[], group: Group::Segment, help: "Rounds the corner at the current point.", fields: &[f("r", "Radius", Kind::Radius, true, 0.0, 500.0 * MM, 0.1 * MM, "")], example: "RoundCorner{r: 2mm}" },
     Proto { name: "CutCorner", call: "", args: &[], group: Group::Segment, help: "Cuts the corner at the current point back by d on each side.", fields: &[f("d", "Distance", Kind::Length, true, 0.0, 500.0 * MM, 0.1 * MM, "")], example: "CutCorner{d: 1mm}" },
     // ---- handles: where a parameter's drag handle sits (`handle(height, Arrow{..})`)

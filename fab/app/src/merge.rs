@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 pub const MARK: &str = "// Fab merge:";
 
 /// Sketch helper functions hoisted once when any merged operand came from a Fab sketch.
-const SKETCH_HELPERS: &str = r#"fn closed(s) { return for i in 0..s.points.len() + 1 { if i == s.points.len() { s.points[0] } else { s.points[i] } } }
+pub(crate) const SKETCH_HELPERS: &str = r#"fn closed(s) { return for i in 0..s.points.len() + 1 { if i == s.points.len() { s.points[0] } else { s.points[i] } } }
 fn outline(s) { return if s.smooth { Path{from: s.points[0] segs: [SplineTo{points: for i in 1..s.points.len() + 1 { if i == s.points.len() { s.points[0] } else { s.points[i] } }}]} } else { Polygon{points: s.points} } }
 fn section(s) { return Section{sketch: outline(s) at: s.z} }
 "#;
@@ -95,24 +95,344 @@ pub fn seam_state(inst: &Instance) -> Option<(f64, bool)> {
     Some((value, chamfer))
 }
 
-/// Update `// Fab merge: ...` and `let merged_seam = param(...)` in a merged script source.
-pub fn set_seam_source(source: &str, value: f64, chamfer: bool) -> Option<String> {
+/// Parse a Splash length literal (mm/cm/in/m or bare metres) into millimetres.
+fn parse_mm_literal(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if let Some(v) = s.strip_suffix("mm") {
+        v.trim().parse::<f64>().ok().filter(|x| x.is_finite())
+    } else if let Some(v) = s.strip_suffix("cm") {
+        v.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(|x| x * 10.0)
+    } else if let Some(v) = s.strip_suffix("in") {
+        v.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(|x| x * 25.4)
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.trim().parse::<f64>().ok().filter(|x| x.is_finite()).map(|x| x * 1000.0)
+    } else {
+        s.parse::<f64>().ok().filter(|x| x.is_finite()).map(|x| x * 1000.0)
+    }
+}
+
+/// If `node` is a literal un-filleted `Polygon{points: [[x, y] ...]}` with >= 12 vertices,
+/// return its 2D coordinates in millimetres.
+fn parse_literal_polygon_mm(src: &str, node: &Node) -> Option<Vec<[f64; 2]>> {
+    let Kind::Object { ty: Some(ty), fields, .. } = &node.kind else { return None };
+    if ty != "Polygon" || fields.len() != 1 {
+        return None;
+    }
+    let f = &fields[0];
+    if f.name.as_deref() != Some("points") {
+        return None;
+    }
+    let Kind::Array { items, .. } = &f.value.kind else { return None };
+    if items.len() < 12 {
+        return None;
+    }
+    let mut pts = Vec::with_capacity(items.len());
+    for item in items {
+        let Kind::Array { items: pair, .. } = &item.kind else { return None };
+        if pair.len() != 2 {
+            return None;
+        }
+        let x = parse_mm_literal(&src[pair[0].span.clone()])?;
+        let y = parse_mm_literal(&src[pair[1].span.clone()])?;
+        pts.push([x, y]);
+    }
+    Some(pts)
+}
+
+fn collect_loft_polygons<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+    if matches!(&node.kind, Kind::Object { ty: Some(ty), .. } if ty == "Polygon") {
+        out.push(node);
+        return;
+    }
+    for child in node.children() {
+        collect_loft_polygons(child, out);
+    }
+}
+
+/// Collect span replacements upgrading faceted smooth-curve `Polygon{points: [...]}` literals
+/// inside `node` to exact analytical `Circle` / `Path{ArcTo|SplineTo}` outlines.
+/// Inside `loft(...)`, all polygon sections must upgrade to matching segment counts or stay untouched.
+fn collect_polygon_upgrades(src: &str, node: &Node, out: &mut Vec<(usize, usize, String)>) {
+    if let Kind::Call { callee, .. } = &node.kind {
+        let cname = src[callee.span.clone()].trim();
+        if cname == "m.brep.loft" || cname == "m.loft" {
+            let mut polys = Vec::new();
+            collect_loft_polygons(node, &mut polys);
+            if polys.len() >= 2 {
+                let mut upgraded = Vec::with_capacity(polys.len());
+                let mut first_count = None;
+                let mut all_match = true;
+                for p in &polys {
+                    if let Some((text, count)) = parse_literal_polygon_mm(src, p)
+                        .and_then(|pts| fab_model::sketch::upgrade_faceted_polygon(&pts))
+                    {
+                        if first_count.is_none_or(|c| c == count) {
+                            first_count = Some(count);
+                            upgraded.push((p.span.start, p.span.end, text));
+                        } else {
+                            all_match = false;
+                            break;
+                        }
+                    } else {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if all_match && !upgraded.is_empty() {
+                    out.extend(upgraded);
+                }
+            }
+            return;
+        }
+    }
+    if let Some((text, _)) = parse_literal_polygon_mm(src, node)
+        .and_then(|pts| fab_model::sketch::upgrade_faceted_polygon(&pts))
+    {
+        out.push((node.span.start, node.span.end, text));
+        return;
+    }
+    for child in node.children() {
+        collect_polygon_upgrades(src, child, out);
+    }
+}
+
+fn apply_span_edits(src: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+    if edits.is_empty() {
+        return src.to_string();
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut cursor = 0usize;
+    for (start, end, repl) in edits {
+        if start >= cursor && end <= src.len() {
+            out.push_str(&src[cursor..start]);
+            out.push_str(&repl);
+            cursor = end;
+        }
+    }
+    out.push_str(&src[cursor..]);
+    out
+}
+
+fn collect_referenced_idents(node: &Node, out: &mut HashSet<String>) {
+    match &node.kind {
+        Kind::Ident(s) => {
+            out.insert(s.clone());
+            if let Some((root, _)) = s.split_once('.') {
+                out.insert(root.to_string());
+            }
+        }
+        Kind::Let { value: Some(v), .. } => {
+            collect_referenced_idents(v, out);
+        }
+        _ => {
+            for child in node.children() {
+                collect_referenced_idents(child, out);
+            }
+        }
+    }
+}
+
+fn node_has_mutation(node: &Node) -> bool {
+    if matches!(node.kind, Kind::Assign { .. }) {
+        return true;
+    }
+    if matches!(&node.kind, Kind::Let { keyword, .. } if keyword == "var") {
+        return true;
+    }
+    node.children().into_iter().any(node_has_mutation)
+}
+
+/// Given an ordered list of top-level statements inside an operand script or `merge_op_*()` body,
+/// return a boolean mask indicating which statements are live (transitively referenced by `seed`
+/// names or any non-`let` side-effect/return statement). Leaves all statements live if any mutable
+/// `var`/assignment exists.
+fn live_statement_mask(stmts: &[&Node], seed_names: &[&str]) -> Vec<bool> {
+    if stmts.iter().any(|s| node_has_mutation(s)) {
+        return vec![true; stmts.len()];
+    }
+    let mut keep = vec![false; stmts.len()];
+    let mut needed: HashSet<String> = seed_names.iter().map(|s| (*s).to_string()).collect();
+    for (i, stmt) in stmts.iter().enumerate().rev() {
+        match &stmt.kind {
+            Kind::Let { names, value, .. } => {
+                if names.iter().any(|n| needed.contains(n)) {
+                    keep[i] = true;
+                    for n in names {
+                        needed.remove(n);
+                    }
+                    if let Some(v) = value {
+                        collect_referenced_idents(v, &mut needed);
+                    }
+                }
+            }
+            _ => {
+                keep[i] = true;
+                collect_referenced_idents(stmt, &mut needed);
+            }
+        }
+    }
+    keep
+}
+
+/// Parse the positive `max:` (mm) from a `let merged_seam = param(..., max: Xmm, ...)` line.
+fn parse_seam_param_max_mm(source: &str) -> Option<f64> {
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        let Some(after) = trimmed.strip_prefix("let merged_seam = param(") else { continue };
+        let rest = after.split("max:").nth(1)?;
+        let tok = rest.split([',', ')']).next()?.trim();
+        return parse_mm_literal(tok);
+    }
+    None
+}
+
+/// Upgrade a legacy `// Fab merge:` script by pruning dead solids inside `merge_op_*()` helpers
+/// and reconstructing smooth analytical curves (`Circle`/`ArcTo`/`SplineTo`) from legacy faceted
+/// `Polygon{points: [...]}` loops. Returns `Some(upgraded)` only when the source actually changes.
+pub fn upgrade_merge_source(source: &str) -> Option<String> {
     if !source.contains(MARK) {
         return None;
     }
+    let tree = syntax::parse(source).ok()?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut kept_ops_text = String::new();
+    for stmt in tree.statements() {
+        let Kind::Fn { name: Some(name), body, .. } = &stmt.kind else { continue };
+        if !name.starts_with("merge_op_") {
+            continue;
+        }
+        let Kind::Block(block) = &body.kind else { continue };
+        let refs: Vec<&Node> = block.stmts.iter().collect();
+        let keep = live_statement_mask(&refs, &[]);
+        let any_pruned = keep.iter().any(|&k| !k);
+        let mut poly_edits = Vec::new();
+        for (s, &is_live) in refs.iter().zip(&keep) {
+            if is_live {
+                collect_polygon_upgrades(source, s, &mut poly_edits);
+            }
+        }
+        if !any_pruned && poly_edits.is_empty() {
+            kept_ops_text.push_str(&source[body.span.clone()]);
+            continue;
+        }
+        if !any_pruned {
+            let base = body.span.start;
+            let shifted: Vec<(usize, usize, String)> = poly_edits
+                .iter()
+                .map(|(a, b, r)| (a - base, b - base, r.clone()))
+                .collect();
+            kept_ops_text.push_str(&apply_span_edits(&source[body.span.clone()], shifted));
+            edits.extend(poly_edits);
+        } else {
+            let mut lines = Vec::new();
+            for (s, &is_live) in refs.iter().zip(&keep) {
+                if !is_live {
+                    continue;
+                }
+                let mut local = Vec::new();
+                collect_polygon_upgrades(source, s, &mut local);
+                let base = s.span.start;
+                let shifted: Vec<(usize, usize, String)> = local
+                    .into_iter()
+                    .map(|(a, b, r)| (a - base, b - base, r))
+                    .collect();
+                let text = apply_span_edits(&source[s.span.clone()], shifted);
+                lines.push(format!("    {text}"));
+            }
+            let next_body = format!("{{\n{}\n}}", lines.join("\n"));
+            kept_ops_text.push_str(&next_body);
+            edits.push((body.span.start, body.span.end, next_body));
+        }
+    }
+    // Prune unused legacy SKETCH_HELPERS (`closed`, `outline`, `section`) once no live op uses them.
+    let uses_sketch_helpers = kept_ops_text.contains("outline(")
+        || kept_ops_text.contains("section(")
+        || kept_ops_text.contains("closed(");
+    if !uses_sketch_helpers {
+        for stmt in tree.statements() {
+            if let Kind::Fn { name: Some(name), .. } = &stmt.kind {
+                if matches!(name.as_str(), "closed" | "outline" | "section") {
+                    let mut end = stmt.span.end;
+                    if source.as_bytes().get(end) == Some(&b'\r') {
+                        end += 1;
+                    }
+                    if source.as_bytes().get(end) == Some(&b'\n') {
+                        end += 1;
+                    }
+                    edits.push((stmt.span.start, end, String::new()));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let next = apply_span_edits(source, edits);
+    (next != source).then_some(next)
+}
+
+/// True when a `// Fab merge:` script benefits from smooth-polygon / dead-op / headroom upgrade.
+pub fn needs_upgrade(source: &str, seam_max: f64) -> bool {
+    if !source.contains(MARK) {
+        return false;
+    }
+    if parse_seam_param_max_mm(source).is_some_and(|m| m + 0.5 < seam_max) {
+        return true;
+    }
+    upgrade_merge_source(source).is_some()
+}
+
+/// Rewrite `min: -X, max: X` in `tail` (everything after the first comma of `param(val, ...)`)
+/// to at least `new_max` mm.
+fn expand_param_bounds(tail: &str, new_max: f64) -> String {
+    let max_s = fmt_mm(new_max);
+    if let (Some(min_pos), Some(max_pos)) = (tail.find("min:"), tail.find("max:")) {
+        if min_pos < max_pos {
+            let after_max = &tail[max_pos..];
+            if let Some(comma) = after_max.find(',') {
+                let mut s = String::with_capacity(tail.len() + 16);
+                s.push_str(&tail[..min_pos]);
+                s.push_str(&format!("min: -{max_s}, max: {max_s}"));
+                s.push_str(&after_max[comma..]);
+                return s;
+            }
+        }
+    }
+    tail.to_string()
+}
+
+/// Update `// Fab merge: ...` and `let merged_seam = param(...)` in a merged script source,
+/// automatically upgrading legacy faceted polygon curves / dead ops and expanding cramped
+/// `min`/`max` headroom when `min_max` (or `value`) exceeds the existing limit.
+pub fn set_seam_source_with_max(
+    source: &str,
+    value: f64,
+    chamfer: bool,
+    min_max: Option<f64>,
+) -> Option<String> {
+    if !source.contains(MARK) {
+        return None;
+    }
+    let upgraded_buf = upgrade_merge_source(source);
+    let base = upgraded_buf.as_deref().unwrap_or(source);
     let val = round_mm(value.max(0.0));
     let signed = if chamfer && val > 0.0 { -val } else { val };
     let style = if chamfer { "chamfer" } else { "round" };
-    let mut out = String::with_capacity(source.len() + 32);
+    let cur_max = parse_seam_param_max_mm(base).unwrap_or(0.0);
+    let want_max = round_mm(cur_max.max(min_max.unwrap_or(0.0)).max(val));
+    let expand = want_max > cur_max + 0.05;
+    let mut out = String::with_capacity(base.len() + 32);
     let mut found_header = false;
     let mut found_param = false;
-    for line in source.split_inclusive('\n') {
+    for line in base.split_inclusive('\n') {
         let trimmed = line.trim_start();
         if trimmed.starts_with(MARK) {
             out.push_str(&format!("{MARK} {val} {style}\n"));
             found_header = true;
         } else if let Some(after) = trimmed.strip_prefix("let merged_seam = param(") {
             if let Some((_, tail)) = after.split_once(',') {
+                let tail = if expand { expand_param_bounds(tail, want_max) } else { tail.to_string() };
                 out.push_str(&format!("let merged_seam = param({},{}", fmt_mm(signed), tail));
                 found_param = true;
             } else {
@@ -125,10 +445,22 @@ pub fn set_seam_source(source: &str, value: f64, chamfer: bool) -> Option<String
     (found_header && found_param).then_some(out)
 }
 
-/// Atomic changes committing a merged object's intersection seam bevel/chamfer.
-pub fn seam_bevel_edits(c: &Compiled, instance: &str, value: f64, chamfer: bool) -> Result<Vec<Change>, String> {
+/// Update `// Fab merge: ...` and `let merged_seam = param(...)` in a merged script source.
+pub fn set_seam_source(source: &str, value: f64, chamfer: bool) -> Option<String> {
+    set_seam_source_with_max(source, value, chamfer, None)
+}
+
+/// Atomic changes committing a merged object's intersection seam bevel/chamfer, optionally
+/// expanding the script's `merged_seam` param bounds to at least `min_max` mm.
+pub fn seam_bevel_edits_with_max(
+    c: &Compiled,
+    instance: &str,
+    value: f64,
+    chamfer: bool,
+    min_max: Option<f64>,
+) -> Result<Vec<Change>, String> {
     let inst = c.instance(instance).ok_or_else(|| format!("Merged part '{instance}' is no longer on the plate."))?;
-    let next = set_seam_source(inst.script.source(), value, chamfer)
+    let next = set_seam_source_with_max(inst.script.source(), value, chamfer, min_max)
         .ok_or_else(|| format!("'{instance}' is not a merged part."))?;
     Ok(vec![
         Change::Script {
@@ -143,11 +475,35 @@ pub fn seam_bevel_edits(c: &Compiled, instance: &str, value: f64, chamfer: bool)
     ])
 }
 
-/// Live preview `(file, source)` for dragging/scrubbing a merged object's intersection seam.
-pub fn seam_bevel_preview(c: &Compiled, instance: &str, value: f64, chamfer: bool) -> Option<(String, String)> {
-    let inst = c.instance(instance)?;
-    let next = set_seam_source(inst.script.source(), value, chamfer)?;
-    Some((inst.script.file.clone(), next))
+/// Atomic changes committing a merged object's intersection seam bevel/chamfer.
+pub fn seam_bevel_edits(c: &Compiled, instance: &str, value: f64, chamfer: bool) -> Result<Vec<Change>, String> {
+    seam_bevel_edits_with_max(c, instance, value, chamfer, None)
+}
+
+/// Parse a kernel blend room hint (`"(fits up to X.X mm)"`) from a B-rep error message.
+pub fn parse_fit_hint_mm(msg: &str) -> Option<f64> {
+    let rest = msg.split("fits up to ").nth(1)?;
+    let num = rest.split(" mm)").next()?.trim();
+    num.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Format a clear user-facing cap notice for a signed `merged_seam` bevel value (`+` = fillet,
+/// `-` = chamfer, `0` = sharp).
+pub fn seam_cap_message(hold_signed: f64, why: &str) -> String {
+    let kind = if hold_signed < -1e-6 {
+        "Intersection chamfer"
+    } else if hold_signed > 1e-6 {
+        "Intersection fillet"
+    } else {
+        "Intersection bevel"
+    };
+    let mag = hold_signed.abs();
+    let short_why = why.lines().next().unwrap_or(why).trim();
+    if short_why.is_empty() {
+        format!("{kind} held at {mag:.1} mm")
+    } else {
+        format!("{kind} held at {mag:.1} mm: {short_why}")
+    }
 }
 
 fn xf_point(m: &[[f64; 4]; 3], p: [f64; 3]) -> [f64; 3] {
@@ -202,6 +558,11 @@ pub fn merged_seams(c: Option<&Compiled>, ev: &Evaluated) -> Vec<MergedSeam> {
             .iter()
             .map(|pts| pts.iter().map(|&p| xf_point(frame, p)).collect())
             .collect();
+        let curve_normals: Vec<Vec<[f64; 3]>> = seam
+            .curve_normals
+            .iter()
+            .map(|nrms| nrms.iter().map(|&n| xf_normal(frame, n)).collect())
+            .collect();
         let anchor = xf_point(frame, seam.anchor);
         let normal = xf_normal(frame, seam.normal);
         out.push(MergedSeam {
@@ -212,6 +573,7 @@ pub fn merged_seams(c: Option<&Compiled>, ev: &Evaluated) -> Vec<MergedSeam> {
             chamfer,
             max: seam.max,
             curves,
+            curve_normals,
             anchor,
             normal,
         });
@@ -222,7 +584,7 @@ pub fn merged_seams(c: Option<&Compiled>, ev: &Evaluated) -> Vec<MergedSeam> {
 /// Decompose a placed part's plate frame `m` relative to `origin_plate` into exact model-space
 /// `BrepOp::Place` parameters `(at, rotate_deg, scale)` such that placing the merged solid at
 /// `origin_plate` (with `drop: false`, `rotate: [0; 3]`, `scale: [1; 3]`) reproduces `m` identically.
-fn decompose_model_place(m: &[[f64; 4]; 3], origin_plate: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+pub(crate) fn decompose_model_place(m: &[[f64; 4]; 3], origin_plate: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
     // Merged plate transform maps model (x, y, z) -> plate (x + ox, -z + oy, y + oz).
     // Inverse maps plate (px, py, pz) -> model (px - ox, pz - oz, -(py - oy)).
     let local = [
@@ -252,7 +614,7 @@ fn decompose_model_place(m: &[[f64; 4]; 3], origin_plate: [f64; 3]) -> ([f64; 3]
 }
 
 /// Format an expression wrapped in its exact `at` / `rotate` / `scale` B-rep placement.
-fn wrap_place(expr: &str, at: [f64; 3], rotate: [f64; 3], scale: [f64; 3]) -> String {
+pub(crate) fn wrap_place(expr: &str, at: [f64; 3], rotate: [f64; 3], scale: [f64; 3]) -> String {
     let mut opts = Vec::new();
     if at.iter().any(|v| v.abs() > 1e-4) {
         opts.push(format!("at: [{}, {}, {}]", fmt_mm(at[0]), fmt_mm(at[1]), fmt_mm(at[2])));
@@ -294,86 +656,88 @@ fn format_param_value(inst: &Instance, name: &str) -> Option<String> {
     }
 }
 
-/// Rewrite a Splash expression so mesh primitives/ops become their exact `m.brep.*` equivalents
-/// and any hoisted helper function calls are renamed with `fn_map`.
-fn rewrite_expr_to_brep(src: &str, node: &Node, fn_map: &BTreeMap<String, String>) -> String {
+/// Rewrite a Splash expression, optionally promoting mesh primitives/ops to exact `m.brep.*`
+/// equivalents, and renaming any hoisted helper function calls via `fn_map`.
+fn rewrite_expr(src: &str, node: &Node, fn_map: &BTreeMap<String, String>, to_brep: bool) -> String {
     match &node.kind {
         Kind::Call { callee, args, .. } => {
             let cname = src[callee.span.clone()].trim();
-            // Mesh primitive -> exact B-rep promotion.
-            match cname {
-                "m.box" => {
-                    if let Some(Node { kind: Kind::Object { fields, .. }, .. }) = args.first() {
-                        let mut box_fields = Vec::new();
-                        let mut outer_fields = Vec::new();
-                        let mut radius_expr: Option<String> = None;
-                        for f in fields {
-                            let val = rewrite_expr_to_brep(src, &f.value, fn_map);
-                            match f.name.as_deref() {
-                                Some("radius") => {
-                                    let is_zero = matches!(f.value.kind, Kind::Number(n) if n.abs() < 1e-9)
-                                        || val.trim() == "0"
-                                        || val.trim() == "0mm";
-                                    if !is_zero {
-                                        radius_expr = Some(val);
+            if to_brep {
+                // Mesh primitive -> exact B-rep promotion.
+                match cname {
+                    "m.box" => {
+                        if let Some(Node { kind: Kind::Object { fields, .. }, .. }) = args.first() {
+                            let mut box_fields = Vec::new();
+                            let mut outer_fields = Vec::new();
+                            let mut radius_expr: Option<String> = None;
+                            for f in fields {
+                                let val = rewrite_expr(src, &f.value, fn_map, to_brep);
+                                match f.name.as_deref() {
+                                    Some("radius") => {
+                                        let is_zero = matches!(f.value.kind, Kind::Number(n) if n.abs() < 1e-9)
+                                            || val.trim() == "0"
+                                            || val.trim() == "0mm";
+                                        if !is_zero {
+                                            radius_expr = Some(val);
+                                        }
                                     }
+                                    Some("at" | "rotate" | "scale") => {
+                                        outer_fields.push(format!("{}: {}", f.name.as_deref().unwrap(), val));
+                                    }
+                                    Some("segments" | "rings" | "sides") => {}
+                                    Some(k) => box_fields.push(format!("{k}: {val}")),
+                                    None => box_fields.push(val),
                                 }
-                                Some("at" | "rotate" | "scale") => {
-                                    outer_fields.push(format!("{}: {}", f.name.as_deref().unwrap(), val));
+                            }
+                            if let Some(rad) = radius_expr {
+                                let inner = format!("m.brep.box({{{}}})", box_fields.join(" "));
+                                if outer_fields.is_empty() {
+                                    return format!("m.brep.fillet({inner}, {rad})");
                                 }
-                                Some("segments" | "rings" | "sides") => {}
-                                Some(k) => box_fields.push(format!("{k}: {val}")),
-                                None => box_fields.push(val),
+                                return format!("m.brep.fillet({inner}, {rad}, {{{}}})", outer_fields.join(" "));
                             }
+                            box_fields.extend(outer_fields);
+                            return format!("m.brep.box({{{}}})", box_fields.join(" "));
                         }
-                        if let Some(rad) = radius_expr {
-                            let inner = format!("m.brep.box({{{}}})", box_fields.join(" "));
-                            if outer_fields.is_empty() {
-                                return format!("m.brep.fillet({inner}, {rad})");
-                            }
-                            return format!("m.brep.fillet({inner}, {rad}, {{{}}})", outer_fields.join(" "));
-                        }
-                        box_fields.extend(outer_fields);
-                        return format!("m.brep.box({{{}}})", box_fields.join(" "));
                     }
-                }
-                "m.cylinder" | "m.sphere" | "m.torus" => {
-                    let brep_name = format!("m.brep.{}", &cname[2..]);
-                    if let Some(Node { kind: Kind::Object { fields, .. }, .. }) = args.first() {
-                        let mut kept = Vec::new();
-                        for f in fields {
-                            if matches!(f.name.as_deref(), Some("segments" | "rings" | "sides")) {
-                                continue;
+                    "m.cylinder" | "m.sphere" | "m.torus" => {
+                        let brep_name = format!("m.brep.{}", &cname[2..]);
+                        if let Some(Node { kind: Kind::Object { fields, .. }, .. }) = args.first() {
+                            let mut kept = Vec::new();
+                            for f in fields {
+                                if matches!(f.name.as_deref(), Some("segments" | "rings" | "sides")) {
+                                    continue;
+                                }
+                                let val = rewrite_expr(src, &f.value, fn_map, to_brep);
+                                match f.name.as_deref() {
+                                    Some(k) => kept.push(format!("{k}: {val}")),
+                                    None => kept.push(val),
+                                }
                             }
-                            let val = rewrite_expr_to_brep(src, &f.value, fn_map);
-                            match f.name.as_deref() {
-                                Some(k) => kept.push(format!("{k}: {val}")),
-                                None => kept.push(val),
-                            }
+                            return format!("{brep_name}({{{}}})", kept.join(" "));
                         }
-                        return format!("{brep_name}({{{}}})", kept.join(" "));
                     }
+                    "m.extrude" | "m.revolve" | "m.sweep" | "m.loft" | "m.union" | "m.subtract"
+                    | "m.intersect" | "m.fillet" | "m.chamfer" | "m.shell" | "m.mirror" => {
+                        let brep_name = format!("m.brep.{}", &cname[2..]);
+                        let rargs: Vec<String> = args.iter().map(|a| rewrite_expr(src, a, fn_map, to_brep)).collect();
+                        return format!("{brep_name}({})", rargs.join(", "));
+                    }
+                    _ => {}
                 }
-                "m.extrude" | "m.revolve" | "m.sweep" | "m.loft" | "m.union" | "m.subtract"
-                | "m.intersect" | "m.fillet" | "m.chamfer" | "m.shell" | "m.mirror" => {
-                    let brep_name = format!("m.brep.{}", &cname[2..]);
-                    let rargs: Vec<String> = args.iter().map(|a| rewrite_expr_to_brep(src, a, fn_map)).collect();
-                    return format!("{brep_name}({})", rargs.join(", "));
-                }
-                _ => {}
             }
             // Rewrite hoisted helper function calls & recurse into call arguments.
-            let mapped_callee = fn_map.get(cname).cloned().unwrap_or_else(|| rewrite_expr_to_brep(src, callee, fn_map));
+            let mapped_callee = fn_map.get(cname).cloned().unwrap_or_else(|| rewrite_expr(src, callee, fn_map, to_brep));
             if args.is_empty() {
                 return format!("{mapped_callee}()");
             }
-            let rargs: Vec<String> = args.iter().map(|a| rewrite_expr_to_brep(src, a, fn_map)).collect();
+            let rargs: Vec<String> = args.iter().map(|a| rewrite_expr(src, a, fn_map, to_brep)).collect();
             format!("{mapped_callee}({})", rargs.join(", "))
         }
         _ => {
             // Splice rewritten child spans cleanly without disturbing whitespace/operators.
             let mut edits: Vec<(usize, usize, String)> = Vec::new();
-            collect_call_rewrites(src, node, fn_map, &mut edits);
+            collect_call_rewrites(src, node, fn_map, to_brep, &mut edits);
             if edits.is_empty() {
                 return src[node.span.clone()].to_string();
             }
@@ -401,38 +765,71 @@ fn collect_call_rewrites(
     src: &str,
     node: &Node,
     fn_map: &BTreeMap<String, String>,
+    to_brep: bool,
     out: &mut Vec<(usize, usize, String)>,
 ) {
     if matches!(node.kind, Kind::Call { .. }) {
-        let rewritten = rewrite_expr_to_brep(src, node, fn_map);
+        let rewritten = rewrite_expr(src, node, fn_map, to_brep);
         if rewritten != src[node.span.clone()] {
             out.push((node.span.start, node.span.end, rewritten));
         }
         return;
     }
     for child in node.children() {
-        collect_call_rewrites(src, child, fn_map, out);
+        collect_call_rewrites(src, child, fn_map, to_brep, out);
     }
 }
 
-struct InlinedOperand {
-    uses_sketch_helpers: bool,
-    hoisted_fns: Vec<String>,
-    fn_code: String,
-    fn_name: String,
+pub(crate) struct InlinedOperand {
+    pub(crate) uses_sketch_helpers: bool,
+    pub(crate) hoisted_fns: Vec<String>,
+    pub(crate) fn_code: String,
+    pub(crate) fn_name: String,
+}
+
+/// Upgrade any faceted smooth-curve `Polygon{points: [...]}` expressions inside a Splash snippet.
+fn upgrade_polygons_in_snippet(snippet: &str) -> String {
+    let Ok(tree) = syntax::parse(snippet) else {
+        return snippet.to_string();
+    };
+    let mut edits = Vec::new();
+    for stmt in tree.statements() {
+        collect_polygon_upgrades(snippet, stmt, &mut edits);
+    }
+    apply_span_edits(snippet, edits)
 }
 
 /// Inline an object's script into a self-contained zero-argument Splash function `merge_op_{idx}()`
-/// returning its exact B-rep solid, baking active parameter values and hoisting any helper fns.
-fn inline_brep_operand(
+/// returning its exact B-rep solid, baking active parameter values, hoisting any helper fns,
+/// pruning unused sibling solids, and upgrading any legacy faceted polygon curves.
+pub(crate) fn inline_brep_operand(
     inst: &Instance,
     solid_id: &str,
     idx: usize,
 ) -> Result<InlinedOperand, String> {
+    inline_operand(inst, solid_id, idx, true)
+}
+
+/// Inline an object's script into a self-contained zero-argument Splash function keeping non-B-rep
+/// field/mesh/import calls intact while baking active params and pruning dead sibling solids.
+pub(crate) fn inline_raw_operand(
+    inst: &Instance,
+    solid_id: &str,
+    idx: usize,
+) -> Result<InlinedOperand, String> {
+    inline_operand(inst, solid_id, idx, false)
+}
+
+fn inline_operand(
+    inst: &Instance,
+    solid_id: &str,
+    idx: usize,
+    to_brep: bool,
+) -> Result<InlinedOperand, String> {
     let src = inst.script.source();
     let tree = syntax::parse(src).map_err(|e| format!("Could not parse '{}': {e:?}", inst.script.file))?;
     let fn_name = format!("merge_op_{idx}");
-    let mut uses_sketch_helpers = false;
+    let mut has_sketch_helpers = false;
     let mut fn_map: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_fns: Vec<(String, &Node)> = Vec::new();
 
@@ -440,7 +837,7 @@ fn inline_brep_operand(
     for stmt in tree.statements() {
         if let Kind::Fn { name: Some(name), .. } = &stmt.kind {
             if matches!(name.as_str(), "closed" | "outline" | "section") {
-                uses_sketch_helpers = true;
+                has_sketch_helpers = true;
             } else {
                 let renamed = format!("{fn_name}_{name}");
                 fn_map.insert(name.clone(), renamed.clone());
@@ -453,13 +850,14 @@ fn inline_brep_operand(
     for (renamed, stmt) in raw_fns {
         if let Kind::Fn { params, body, .. } = &stmt.kind {
             let plist: Vec<&str> = params.iter().map(|p| src[p.span.clone()].trim()).collect();
-            let rewritten_body = rewrite_expr_to_brep(src, body, &fn_map);
-            hoisted_fns.push(format!("fn {renamed}({}) {rewritten_body}\n", plist.join(", ")));
+            let rewritten_body = rewrite_expr(src, body, &fn_map, to_brep);
+            let fn_text = format!("fn {renamed}({}) {rewritten_body}\n", plist.join(", "));
+            hoisted_fns.push(if to_brep { upgrade_polygons_in_snippet(&fn_text) } else { fn_text });
         }
     }
 
-    // Second pass: collect statements into `fn merge_op_{idx}() { ... return <solid_id> }`.
-    let mut body_lines = Vec::new();
+    // Second pass: filter executable statements, prune unused sibling solids, and inline.
+    let mut candidates: Vec<&Node> = Vec::new();
     for stmt in tree.statements() {
         match &stmt.kind {
             Kind::Use { .. } | Kind::Fn { .. } => continue,
@@ -471,13 +869,27 @@ fn inline_brep_operand(
                 ) {
                     continue;
                 }
-                body_lines.push(format!("    {}", rewrite_expr_to_brep(src, stmt, &fn_map)));
+                candidates.push(stmt);
             }
             Kind::Let { names, value: Some(val), .. } => {
                 // Skip `let m = mod.model` (declared once at top of the merged script).
                 if names.len() == 1 && names[0] == "m" && src[val.span.clone()].trim() == "mod.model" {
                     continue;
                 }
+                candidates.push(stmt);
+            }
+            _ => candidates.push(stmt),
+        }
+    }
+    let keep = live_statement_mask(&candidates, &[solid_id]);
+
+    let mut body_lines = Vec::new();
+    for (stmt, &is_live) in candidates.iter().zip(&keep) {
+        if !is_live {
+            continue;
+        }
+        match &stmt.kind {
+            Kind::Let { names, value: Some(val), .. } => {
                 // Bake declared `param(...)` calls to their current evaluated/overridden values.
                 let is_param_call = matches!(
                     &val.kind,
@@ -491,16 +903,21 @@ fn inline_brep_operand(
                     }
                 }
                 let pat = src[stmt.span.start..val.span.start].trim_end();
-                let rhs = rewrite_expr_to_brep(src, val, &fn_map);
+                let rhs = rewrite_expr(src, val, &fn_map, to_brep);
                 body_lines.push(format!("    {pat} {rhs}"));
             }
             _ => {
-                body_lines.push(format!("    {}", rewrite_expr_to_brep(src, stmt, &fn_map)));
+                body_lines.push(format!("    {}", rewrite_expr(src, stmt, &fn_map, to_brep)));
             }
         }
     }
     body_lines.push(format!("    return {solid_id}"));
-    let fn_code = format!("fn {fn_name}() {{\n{}\n}}\n", body_lines.join("\n"));
+    let raw_fn = format!("fn {fn_name}() {{\n{}\n}}\n", body_lines.join("\n"));
+    let fn_code = if to_brep { upgrade_polygons_in_snippet(&raw_fn) } else { raw_fn };
+    let uses_sketch_helpers = has_sketch_helpers
+        && (std::iter::once(fn_code.as_str())
+            .chain(hoisted_fns.iter().map(String::as_str))
+            .any(|s| s.contains("closed(") || s.contains("outline(") || s.contains("section(")));
 
     Ok(InlinedOperand {
         uses_sketch_helpers,
@@ -607,8 +1024,9 @@ pub fn merge_plan(c: &Compiled, ev: &Evaluated, objects: &[String]) -> Result<Me
         round_mm((lo[1] + hi[1]) * 0.5),
         round_mm((lo[2] + hi[2]) * 0.5),
     ];
-    let min_span = (hi[0] - lo[0]).min(hi[1] - lo[1]).min(hi[2] - lo[2]).max(2.0);
-    let max_bevel = round_mm((min_span * 0.35).clamp(2.0, 40.0));
+    let mut spans = [(hi[0] - lo[0]).abs(), (hi[1] - lo[1]).abs(), (hi[2] - lo[2]).abs()];
+    spans.sort_by(|a, b| a.total_cmp(b));
+    let max_bevel = round_mm((spans[1] * 0.5).max(spans[0] * 0.95).clamp(4.0, 200.0));
 
     // Inline every source operand into a scoped Splash helper function.
     let mut uses_sketch_helpers = false;
@@ -798,7 +1216,7 @@ mod tests {
             turn: 0.0,
         };
         let (points, smooth) = shape.outline();
-        Spline { name: name.into(), points, z, smooth, closed: true, shape: Some(shape.to_text()) }
+        Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(shape.to_text()), plane: None, project: None }
     }
 
     fn rect_spline(name: &str, cx: f64, cy: f64, w: f64, h: f64, corner: f64, z: f64) -> Spline {
@@ -811,7 +1229,7 @@ mod tests {
             turn: 0.0,
         };
         let (points, smooth) = shape.outline();
-        Spline { name: name.into(), points, z, smooth, closed: true, shape: Some(shape.to_text()) }
+        Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(shape.to_text()), plane: None, project: None }
     }
 
     #[test]
@@ -1142,5 +1560,309 @@ mod tests {
         let (_, ev) = apply(&mut model, &mut eval, "2.5mm chamfer", &c_edits);
         assert!(ev.warnings.is_empty());
         assert!(placed_volume(&ev, &merged_obj) > vol_sharp + 10.0, "concave 2.5mm chamfer adds material along intersection");
+    }
+
+    #[test]
+    fn parse_fit_hint_and_cap_messages_format_cleanly() {
+        assert_eq!(
+            parse_fit_hint_mm("fillet: the 3.5 mm fillet does not fit (fits up to 2.9 mm): a face it runs onto is narrower than that"),
+            Some(2.9)
+        );
+        assert_eq!(parse_fit_hint_mm("chamfer: the 0.4 mm chamfer does not fit (fits up to 0.15 mm): narrow"), Some(0.15));
+        assert_eq!(parse_fit_hint_mm("no hint here"), None);
+        assert!(seam_cap_message(2.3, "too wide").starts_with("Intersection fillet held at 2.3 mm"));
+        assert!(seam_cap_message(-1.8, "too wide").starts_with("Intersection chamfer held at 1.8 mm"));
+        assert!(seam_cap_message(0.0, "too wide").starts_with("Intersection bevel held at 0.0 mm"));
+    }
+
+    #[test]
+    fn seam_bevel_stitches_curves_with_normals_supports_equal_chamfer_and_preserves_paint() {
+        let mut model = FabModel::new("plate");
+        let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Fast);
+        let (c, ev) = apply(
+            &mut model,
+            &mut eval,
+            "add default box and cylinder on bed",
+            &[
+                Change::AddInstance { file: "a.cad.splash".into(), source: Some(preset_script("a", "box")), name: Some("a".into()), at: Some([80.0, 80.0]) },
+                Change::AddInstance { file: "b.cad.splash".into(), source: Some(preset_script("b", "cylinder")), name: Some("b".into()), at: Some([92.0, 84.0]) },
+            ],
+        );
+        let objs: Vec<String> = ev.plate.placed_parts().map(|p| p.object.clone()).collect();
+        let plan = merge_plan(&c, &ev, &objs).expect("merge plan");
+        let (c, ev) = apply(&mut model, &mut eval, &plan.summary, &plan.changes);
+        assert!(ev.warnings.is_empty());
+
+        // Stitched intersection curves and parallel per-vertex outward normals are extracted.
+        let seams = merged_seams(Some(&c), &ev);
+        assert_eq!(seams.len(), 1);
+        assert!(!seams[0].curves.is_empty());
+        assert_eq!(seams[0].curves.len(), seams[0].curve_normals.len());
+        for (pts, nrms) in seams[0].curves.iter().zip(&seams[0].curve_normals) {
+            assert_eq!(pts.len(), nrms.len());
+            assert!(pts.len() >= 2);
+            for n in nrms {
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                assert!((len - 1.0).abs() < 1e-4, "curve normal must be unit length: {n:?}");
+            }
+        }
+
+        // Equal-distance chamfer on rounded-box + cylinder succeeds up to 3.5 mm.
+        let c35 = seam_bevel_edits(&c, &plan.instance, 3.5, true).expect("3.5mm chamfer");
+        let (c, ev) = apply(&mut model, &mut eval, "3.5mm chamfer", &c35);
+        assert!(ev.warnings.is_empty());
+
+        // Add a paint statement onto the merged script and verify changing the seam bevel preserves it.
+        let inst = c.instance(&plan.instance).unwrap();
+        let painted_src = format!(
+            "{}let merged_painted = m.paint(merged_done, [{{color: \"#ff3300\" region: Flood{{seed: [0mm 5mm 0mm] angle: 40°}}}}])\n",
+            inst.script.source()
+        );
+        let updated = set_seam_source(&painted_src, 1.0, false).expect("update seam on painted source");
+        assert!(updated.contains("Flood{seed: [0mm 5mm 0mm] angle: 40°}"), "paint statement preserved across seam bevel edit");
+        assert!(updated.contains("// Fab merge: 1 round"));
+        assert!(updated.contains("let merged_seam = param(1mm,"));
+
+        // Verify live param preview & fit_size hint on overflowing fillet (`rbox+cyl_top`).
+        let mut model2 = FabModel::new("plate");
+        let mut eval2 = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Fast);
+        let (c2, ev2) = apply(
+            &mut model2,
+            &mut eval2,
+            "add box and top cylinder",
+            &[
+                Change::AddInstance { file: "a.cad.splash".into(), source: Some(preset_script("a", "box")), name: Some("a".into()), at: Some([80.0, 80.0]) },
+                Change::AddInstance { file: "b.cad.splash".into(), source: Some(preset_script("b", "cylinder")), name: Some("b".into()), at: Some([80.0, 80.0]) },
+                Change::Place { instance: "b".into(), object: "b".into(), arg: PlaceArg::Drop(false) },
+                Change::Place { instance: "b".into(), object: "b".into(), arg: PlaceArg::Z(14.0) },
+                Change::Place { instance: "b".into(), object: "b".into(), arg: PlaceArg::Scale([0.6, 0.6, 1.0]) },
+            ],
+        );
+        let objs2: Vec<String> = ev2.plate.placed_parts().map(|p| p.object.clone()).collect();
+        let plan2 = merge_plan(&c2, &ev2, &objs2).expect("merge plan 2");
+        let (c2, _) = apply(&mut model2, &mut eval2, &plan2.summary, &plan2.changes);
+        let over = seam_bevel_edits(&c2, &plan2.instance, 4.0, false).unwrap();
+        let err = model2.apply(&mut eval2, "overflow", model2.head(), &over, None).unwrap_err().to_string();
+        let hint = parse_fit_hint_mm(&err).expect("overflow error carries kernel fit_size hint");
+        assert!((hint - 2.9).abs() < 0.2, "expected ~2.9 mm fit hint, got {hint} ({err})");
+        let clamped = seam_bevel_edits(&c2, &plan2.instance, hint, false).unwrap();
+        let (_, ev_ok) = apply(&mut model2, &mut eval2, "clamped fillet", &clamped);
+        assert!(ev_ok.warnings.is_empty());
+    }
+
+    #[test]
+    fn merge_overlapping_circle_regions_lens_and_crescent_supports_fillet_and_chamfer() {
+        let (mut model, mut eval) = empty_model();
+        let c1 = circle_spline("spline1", 80.0, 90.0, 25.0, 0.0);
+        let c2 = circle_spline("spline2", 112.0, 90.0, 25.0, 0.0);
+        let api_splines = vec![
+            fab::api::SketchSpline {
+                instance: "sketch1".into(),
+                name: c1.name.clone(),
+                points: c1.points.clone(),
+                z: c1.z,
+                smooth: c1.smooth,
+                closed: c1.closed,
+                handles: c1.handles.clone(),
+                shape: c1.shape.as_deref().and_then(fab::api::SketchShape::from_text),
+                plane: None,
+                project: None,
+            },
+            fab::api::SketchSpline {
+                instance: "sketch1".into(),
+                name: c2.name.clone(),
+                points: c2.points.clone(),
+                z: c2.z,
+                smooth: c2.smooth,
+                closed: c2.closed,
+                handles: c2.handles.clone(),
+                shape: c2.shape.as_deref().and_then(fab::api::SketchShape::from_text),
+                plane: None,
+                project: None,
+            },
+        ];
+        let arr = fab::tools::sketch_regions::compute_arrangement(&api_splines);
+        assert_eq!(arr.clusters.len(), 1);
+        let mut sorted = arr.clusters[0].regions.clone();
+        assert_eq!(sorted.len(), 3, "two overlapping circles form 3 regions");
+        // Sort regions left-to-right by anchor X: [0] left crescent, [1] middle lens, [2] right crescent.
+        sorted.sort_by(|a, b| a.anchor[0].total_cmp(&b.anchor[0]));
+        let left_crescent = &sorted[0];
+        let middle_lens = &sorted[1];
+
+        let sk = Sketch {
+            splines: vec![c1, c2],
+            solids: vec![
+                Solid {
+                    name: "extrude1".into(),
+                    make: Make::ExtrudeRegion {
+                        z: 0.0,
+                        outer: middle_lens.outer.clone(),
+                        holes: middle_lens.holes.clone(),
+                        height: 35.0,
+                        top: 0.0,
+                        bottom: 0.0,
+                        top_chamfer: false,
+                        bottom_chamfer: false,
+                        taper: 1.0,
+                        twist: 0.0,
+                    },
+                },
+                Solid {
+                    name: "extrude2".into(),
+                    make: Make::ExtrudeRegion {
+                        z: 0.0,
+                        outer: left_crescent.outer.clone(),
+                        holes: left_crescent.holes.clone(),
+                        height: 12.0,
+                        top: 0.0,
+                        bottom: 0.0,
+                        top_chamfer: false,
+                        bottom_chamfer: false,
+                        taper: 1.0,
+                        twist: 0.0,
+                    },
+                },
+            ],
+            tail: Vec::new(),
+        };
+        let (c, ev) = apply(
+            &mut model,
+            &mut eval,
+            "extrude lens and crescent",
+            &sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk),
+        );
+        assert!(ev.warnings.is_empty(), "sketch extrusions warnings: {:?}", ev.warnings);
+        let to_merge = clipboard::resolve_part_ids(
+            &c,
+            &[
+                ("sketch1".into(), "extrude1".into()),
+                ("sketch1".into(), "extrude2".into()),
+            ],
+        );
+        assert_eq!(to_merge.len(), 2);
+
+        let plan = merge_plan(&c, &ev, &to_merge).expect("merge plan succeeds");
+        let (mut c, ev) = apply(&mut model, &mut eval, &plan.summary, &plan.changes);
+        assert!(ev.warnings.is_empty(), "merge warnings: {:?}", ev.warnings);
+        let merged_obj = ev.plate.placed_parts().next().unwrap().object.clone();
+        let vol_sharp = placed_volume(&ev, &merged_obj);
+        let seams = merged_seams(Some(&c), &ev);
+        assert_eq!(seams.len(), 1, "merged lens+crescent produces an interactive seam");
+        assert!(!seams[0].curves.is_empty(), "seam has curves");
+
+        // Verify both Round fillet and Chamfer stay watertight (zero warnings) and add concave
+        // volume across small AND large transitions (up to ~78% of the 23 mm step height) in both
+        // Exact and Fast (default app) modelling modes.
+        let mut fast_eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Fast);
+        for (is_chamfer, kind) in [(false, "fillet"), (true, "chamfer")] {
+            let mut prev_vol = vol_sharp;
+            for size in [1.0_f64, 4.0, 18.0] {
+                let edits = seam_bevel_edits(&c, &plan.instance, size, is_chamfer).expect("seam edits");
+                let (c_next, ev_exact) = apply(&mut model, &mut eval, &format!("{kind} {size}mm"), &edits);
+                assert!(ev_exact.warnings.is_empty(), "Exact {kind} {size}mm warnings: {:?}", ev_exact.warnings);
+                let vol_exact = placed_volume(&ev_exact, &merged_obj);
+                assert!(
+                    vol_exact > prev_vol + 5.0,
+                    "Exact concave {kind} {size}mm must add material: prev={prev_vol:.2} now={vol_exact:.2}"
+                );
+                let ev_fast = fast_eval.evaluate(&c_next, None).expect("Fast evaluate succeeds");
+                assert!(
+                    ev_fast.warnings.iter().all(|w| !w.contains("is not closed")),
+                    "Fast {kind} {size}mm must be watertight: {:?}",
+                    ev_fast.warnings
+                );
+                let vol_fast = placed_volume(&ev_fast, &merged_obj);
+                assert!(
+                    vol_fast > prev_vol + 5.0,
+                    "Fast concave {kind} {size}mm must add material: prev={prev_vol:.2} now={vol_fast:.2}"
+                );
+                prev_vol = vol_exact;
+                c = c_next;
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_faceted_merge_upgrades_to_smooth_arcs_prunes_dead_ops_and_supports_large_transitions() {
+        let legacy_src = r#"use mod.model.*
+use mod.fab.*
+let m = mod.model
+
+// Fab merge: 4.2 chamfer
+fn closed(s) { return for i in 0..s.points.len() + 1 { if i == s.points.len() { s.points[0] } else { s.points[i] } } }
+fn outline(s) { return if s.smooth { Path{from: s.points[0] segs: [SplineTo{points: for i in 1..s.points.len() + 1 { if i == s.points.len() { s.points[0] } else { s.points[i] } }}]} } else { Polygon{points: s.points} } }
+fn section(s) { return Section{sketch: outline(s) at: s.z} }
+fn merge_op_1() {
+    let unused_height = 50mm
+    let unused_body = m.brep.box({size: [10mm, 10mm, 10mm]})
+    let extrude3_height = 94.6mm
+    let extrude3_body = m.brep.extrude({sketch: Polygon{points: [[700.409mm, 76.27mm] [696.022mm, 70.355mm] [689.996mm, 60.302mm] [684.985mm, 49.706mm] [681.036mm, 38.67mm] [678.188mm, 27.301mm] [676.468mm, 15.707mm] [675.893mm, 4mm] [676.468mm, -7.707mm] [678.188mm, -19.301mm] [681.036mm, -30.67mm] [684.985mm, -41.706mm] [689.996mm, -52.302mm] [696.022mm, -62.355mm] [700.409mm, -68.27mm] [701.099mm, -67.509mm] [707.688mm, -58.624mm] [713.375mm, -49.136mm] [718.105mm, -39.136mm] [721.831mm, -28.721mm] [724.519mm, -17.991mm] [726.142mm, -7.049mm] [726.685mm, 4mm] [726.142mm, 15.049mm] [724.519mm, 25.991mm] [721.831mm, 36.721mm] [718.105mm, 47.136mm] [713.375mm, 57.136mm] [707.688mm, 66.624mm] [701.099mm, 75.509mm]]} plane: @xz height: extrude3_height at: [0, 0mm, 0]})
+    return extrude3_body
+}
+fn merge_op_2() {
+    let dead_box = m.brep.box({size: [20mm, 20mm, 20mm]})
+    let extrude4_height = 44.6mm
+    let extrude4_body = m.brep.extrude({sketch: Polygon{points: [[914.765mm, 4mm] [914.19mm, 15.707mm] [912.47mm, 27.301mm] [909.622mm, 38.67mm] [905.673mm, 49.706mm] [900.662mm, 60.302mm] [894.636mm, 70.355mm] [887.654mm, 79.769mm] [879.783mm, 88.454mm] [871.098mm, 96.325mm] [861.684mm, 103.307mm] [851.631mm, 109.333mm] [841.035mm, 114.344mm] [829.999mm, 118.293mm] [818.63mm, 121.141mm] [807.036mm, 122.861mm] [795.329mm, 123.436mm] [783.622mm, 122.861mm] [772.028mm, 121.141mm] [760.659mm, 118.293mm] [749.623mm, 114.344mm] [739.027mm, 109.333mm] [728.974mm, 103.307mm] [719.56mm, 96.325mm] [710.875mm, 88.454mm] [703.004mm, 79.769mm] [700.409mm, 76.27mm] [701.099mm, 75.509mm] [707.688mm, 66.624mm] [713.375mm, 57.136mm] [718.105mm, 47.136mm] [721.831mm, 36.721mm] [724.519mm, 25.991mm] [726.142mm, 15.049mm] [726.685mm, 4mm] [726.142mm, -7.049mm] [724.519mm, -17.991mm] [721.831mm, -28.721mm] [718.105mm, -39.136mm] [713.375mm, -49.136mm] [707.688mm, -58.624mm] [701.099mm, -67.509mm] [700.409mm, -68.27mm] [703.004mm, -71.769mm] [710.875mm, -80.454mm] [719.56mm, -88.325mm] [728.974mm, -95.307mm] [739.027mm, -101.333mm] [749.623mm, -106.344mm] [760.659mm, -110.293mm] [772.028mm, -113.141mm] [783.622mm, -114.861mm] [795.329mm, -115.436mm] [807.036mm, -114.861mm] [818.63mm, -113.141mm] [829.999mm, -110.293mm] [841.035mm, -106.344mm] [851.631mm, -101.333mm] [861.684mm, -95.307mm] [871.098mm, -88.325mm] [879.783mm, -80.454mm] [887.654mm, -71.769mm] [894.636mm, -62.355mm] [900.662mm, -52.302mm] [905.673mm, -41.706mm] [909.622mm, -30.67mm] [912.47mm, -19.301mm] [914.19mm, -7.707mm]]} plane: @xz height: extrude4_height at: [0, 0mm, 0]})
+    return extrude4_body
+}
+let op1 = m.brep.place(merge_op_1(), {at: [-795.329mm, -47.3mm, 4mm]})
+let op2 = m.brep.place(merge_op_2(), {at: [-795.329mm, -47.3mm, 4mm]})
+let merged_seam = param(-4.2mm, min: -47.3mm, max: 47.3mm, label: "Intersection bevel", group: "merged")
+let merged_body = m.brep.union(op1, op2)
+let merged_done = if merged_seam > 0 { m.brep.fillet(merged_body, merged_seam, {edges: {seam: true}}) } else { if merged_seam < 0 { m.brep.chamfer(merged_body, 0mm - merged_seam, {edges: {seam: true}}) } else { m.brep.place(merged_body, {}) } }
+object(merged_done, name: "merged")
+"#;
+        assert!(needs_upgrade(legacy_src, 119.0), "legacy faceted merge script must be flagged for upgrade");
+        let upgraded = set_seam_source_with_max(legacy_src, 35.0, false, Some(119.0)).expect("upgrade succeeds");
+        assert!(!upgraded.contains("unused_body") && !upgraded.contains("dead_box"), "dead sibling solids pruned");
+        assert!(upgraded.contains("ArcTo{"), "faceted circular arcs upgraded to ArcTo:\n{upgraded}");
+        assert!(!upgraded.contains("Polygon{"), "no legacy Polygon or unused outline() helper left:\n{upgraded}");
+        assert!(upgraded.contains("min: -119mm, max: 119mm"), "cramped param bounds expanded to match seam headroom");
+        assert!(!needs_upgrade(&upgraded, 119.0), "upgraded merge script no longer needs upgrade");
+
+        // Genuine sharp polygons must stay Polygon (never falsely turned into arcs).
+        let sharp_poly_merge = r#"use mod.model.*
+use mod.fab.*
+let m = mod.model
+// Fab merge: 0 round
+fn merge_op_1() {
+    let b = m.brep.extrude({sketch: Polygon{points: [[0mm, 0mm] [40mm, 0mm] [40mm, 40mm] [0mm, 40mm]]} plane: @xz height: 30mm})
+    return b
+}
+let merged_seam = param(0mm, min: -30mm, max: 30mm, label: "Intersection bevel", group: "merged")
+"#;
+        assert!(upgrade_merge_source(sharp_poly_merge).is_none(), "sharp rectangle stays Polygon untouched");
+
+        // End-to-end evaluation of the upgraded legacy merge2 at 0 mm, 35 mm fillet, and 45 mm chamfer!
+        let (mut model, mut eval) = empty_model();
+        let (c, ev0) = apply(
+            &mut model,
+            &mut eval,
+            "add legacy merge2",
+            &[Change::AddInstance {
+                file: "merge2.cad.splash".into(),
+                source: Some(legacy_src.to_string()),
+                name: Some("merge2".into()),
+                at: Some([175.0, 175.0]),
+            }],
+        );
+        let seams0 = merged_seams(Some(&c), &ev0);
+        assert_eq!(seams0.len(), 1);
+        assert!(seams0[0].max > 100.0, "generous seam.max headroom for 240x240x95 solid: {}", seams0[0].max);
+        let obj = ev0.plate.placed_parts().next().unwrap().object.clone();
+        let v_small = placed_volume(&ev0, &obj);
+
+        let fillet35 = seam_bevel_edits_with_max(&c, "merge2", 35.0, false, Some(seams0[0].max)).unwrap();
+        let (c, ev_f35) = apply(&mut model, &mut eval, "seam fillet 35mm", &fillet35);
+        assert!(ev_f35.warnings.is_empty(), "upgraded 35mm fillet warnings: {:?}", ev_f35.warnings);
+        let v_f35 = placed_volume(&ev_f35, &obj);
+        assert!(v_f35 > v_small + 25_000.0, "35mm fillet adds substantial material: v0={v_small:.0} v35={v_f35:.0}");
+
+        let chamfer45 = seam_bevel_edits_with_max(&c, "merge2", 45.0, true, Some(seams0[0].max)).unwrap();
+        let (_, ev_c45) = apply(&mut model, &mut eval, "seam chamfer 45mm", &chamfer45);
+        assert!(ev_c45.warnings.is_empty(), "upgraded 45mm chamfer warnings: {:?}", ev_c45.warnings);
+        let v_c45 = placed_volume(&ev_c45, &obj);
+        assert!(v_c45 > v_f35 + 50_000.0, "45mm chamfer adds substantial material: vf35={v_f35:.0} vc45={v_c45:.0}");
     }
 }

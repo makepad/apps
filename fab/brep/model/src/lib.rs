@@ -17,7 +17,7 @@ mod stack;
 pub mod step;
 pub mod tess;
 
-pub use engine::engine_for;
+pub use engine::{draft_mesh_recipe, engine_for, probe_recipe};
 pub use guard::{guarded, stack_size, BrepError, CancelToken};
 pub use ops::{new_kernel, Body, Modelling};
 pub use tess::{tessellate, TessMesh, TessOptions};

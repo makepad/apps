@@ -425,6 +425,20 @@ pub fn extrude_mesh(
     if indices.is_empty() {
         return None;
     }
+    if let Some(pl) = spline.plane {
+        for p in &mut positions {
+            let q = pl.to_plate([p[0] as f64, p[1] as f64], p[2] as f64);
+            *p = [q[0] as f32, q[1] as f32, q[2] as f32];
+        }
+        for n in &mut normals {
+            let q = [
+                pl.u[0] * n[0] as f64 + pl.v[0] * n[1] as f64 + pl.normal[0] * n[2] as f64,
+                pl.u[1] * n[0] as f64 + pl.v[1] * n[1] as f64 + pl.normal[1] * n[2] as f64,
+                pl.u[2] * n[0] as f64 + pl.v[2] * n[1] as f64 + pl.normal[2] * n[2] as f64,
+            ];
+            *n = [q[0] as f32, q[1] as f32, q[2] as f32];
+        }
+    }
     Some(RenderMesh { positions, normals, indices })
 }
 
@@ -482,12 +496,40 @@ fn extract_base_loop(spline: &SketchSpline) -> Option<Vec<BasePt>> {
                 spline.points.iter().map(|&p| BasePt { p, sharp: true }).collect()
             }
         }
-    } else if spline.smooth && spline.points.len() >= 3 {
-        let mut sampled = fab_model::sketch::curve(&spline.points, true, true, 12);
-        if sampled.len() > 1 {
-            sampled.pop(); // drop duplicate closing point
+    } else if spline.has_curves() {
+        let n = spline.points.len();
+        let per = 12usize;
+        let mut out = Vec::with_capacity(n * per);
+        let tangents: Vec<([f64; 2], [f64; 2])> = (0..n)
+            .map(|i| fab_model::sketch::vertex_tangents(&spline.points, &spline.handles, spline.smooth, true, i))
+            .collect();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (p1, p2) = (spline.points[i], spline.points[j]);
+            let h1 = fab_model::sketch::vertex_handle(&spline.handles, i, spline.smooth);
+            let h2 = fab_model::sketch::vertex_handle(&spline.handles, j, spline.smooth);
+            let sharp_i = h1[1] < 0.999;
+            if h1[0].abs() < 1e-4 && h1[1] < 1e-4 && h2[0].abs() < 1e-4 && h2[1] < 1e-4 {
+                out.push(BasePt { p: p1, sharp: true });
+                continue;
+            }
+            let m1 = tangents[i].1;
+            let m2 = tangents[j].0;
+            let b1 = [p1[0] + m1[0] / 3.0, p1[1] + m1[1] / 3.0];
+            let b2 = [p2[0] - m2[0] / 3.0, p2[1] - m2[1] / 3.0];
+            for k in 0..per {
+                let t = k as f64 / per as f64;
+                let u = 1.0 - t;
+                let (u2, t2) = (u * u, t * t);
+                let (w0, w1, w2, w3) = (u2 * u, 3.0 * u2 * t, 3.0 * u * t2, t2 * t);
+                let p = [
+                    w0 * p1[0] + w1 * b1[0] + w2 * b2[0] + w3 * p2[0],
+                    w0 * p1[1] + w1 * b1[1] + w2 * b2[1] + w3 * p2[1],
+                ];
+                out.push(BasePt { p, sharp: k == 0 && sharp_i });
+            }
         }
-        sampled.into_iter().map(|p| BasePt { p, sharp: false }).collect()
+        out
     } else {
         spline.points.iter().map(|&p| BasePt { p, sharp: true }).collect()
     };
@@ -506,6 +548,31 @@ fn extract_base_loop(spline: &SketchSpline) -> Option<Vec<BasePt>> {
             clean.pop();
         } else {
             break;
+        }
+    }
+    // Synthesized `ExtrudeRegion` loops (`shape.is_none() && !smooth`) carry curved arcs alongside
+    // sharp junctions. Classify gently turning vertices (< ~23 deg, cos >= 0.92) as smooth after
+    // deduplication so curved walls shade smoothly while sharp corners and arc cusps stay crisp.
+    if spline.shape.is_none() && !spline.smooth && clean.len() >= 8 {
+        let n = clean.len();
+        let sharp_flags: Vec<bool> = (0..n)
+            .map(|i| {
+                let prev = clean[(i + n - 1) % n].p;
+                let curr = clean[i].p;
+                let next = clean[(i + 1) % n].p;
+                let d0 = [curr[0] - prev[0], curr[1] - prev[1]];
+                let d1 = [next[0] - curr[0], next[1] - curr[1]];
+                let l0 = d0[0].hypot(d0[1]);
+                let l1 = d1[0].hypot(d1[1]);
+                if l0 > 1e-9 && l1 > 1e-9 {
+                    (d0[0] * d1[0] + d0[1] * d1[1]) / (l0 * l1) < 0.92
+                } else {
+                    true
+                }
+            })
+            .collect();
+        for (pt, sharp) in clean.iter_mut().zip(sharp_flags) {
+            pt.sharp = sharp;
         }
     }
     (clean.len() >= 3).then_some(clean)
@@ -666,7 +733,10 @@ mod tests {
             z: 0.0,
             smooth,
             closed: true,
+            handles: Vec::new(),
             shape: Some(shape),
+            plane: None,
+            project: None,
         }
     }
 
@@ -685,7 +755,10 @@ mod tests {
             z: 2.0,
             smooth: true,
             closed: true,
+            handles: Vec::new(),
             shape: None,
+            plane: None,
+            project: None,
         }
     }
 
@@ -727,6 +800,23 @@ mod tests {
             let m = extrude_mesh(&blob, 15.0, 2.0, 1.5, top_chamfer, bottom_chamfer, 0.8, 25.0).unwrap();
             check_mesh(&m, 2.0, 17.0);
         }
+        // Spline with mixed pointy (0.0), rotated (+30 deg), and extra-soft (1.7) vertex handles.
+        let shaped = SketchSpline {
+            instance: "sketch1".into(),
+            name: "teardrop".into(),
+            points: vec![[60.0, 60.0], [130.0, 85.0], [60.0, 115.0]],
+            z: 0.0,
+            smooth: true,
+            closed: true,
+            handles: vec![[0.0, 1.7], [0.0, 0.0], [30.0, 1.0]],
+            shape: None,
+            plane: None,
+            project: None,
+        };
+        for (top_chamfer, bottom_chamfer) in [(false, false), (true, true), (false, true), (true, false)] {
+            let m = extrude_mesh(&shaped, 15.0, 1.5, 1.0, top_chamfer, bottom_chamfer, 0.85, 15.0).unwrap();
+            check_mesh(&m, 0.0, 15.0);
+        }
     }
 
     #[test]
@@ -748,7 +838,10 @@ mod tests {
                 z: 0.0,
                 smooth,
                 closed: true,
+                handles: Vec::new(),
                 shape: Some(sh),
+                plane: None,
+                project: None,
             };
             for taper in [1.0, 0.7, 1.25] {
                 for twist in [0.0, 30.0, -45.0] {

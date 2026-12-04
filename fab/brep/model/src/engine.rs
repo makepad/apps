@@ -69,6 +69,9 @@ const SPLIT_CHORD: f64 = 0.1;
 enum Want {
     Body,
     Mesh(f64),
+    /// Transient drag/preview mesh: tessellates within `chord` mm without triggering full
+    /// hand-out proof checks, preserving `Trust::Unchecked` so committed builds still validate.
+    DraftMesh(f64),
     Bounds,
     Measure,
     Centroid,
@@ -78,11 +81,15 @@ enum Want {
 
 impl Want {
     fn hands_out(&self) -> bool {
-        !matches!(self, Want::Bounds)
+        !matches!(self, Want::Bounds | Want::DraftMesh(_))
     }
 
     fn job(&self) -> Option<makepad_jobs::JobReporter> {
-        if matches!(self, Want::Mesh(chord) if *chord < PRINT_DETAIL) { None } else { makepad_jobs::current() }
+        if matches!(self, Want::DraftMesh(_)) || matches!(self, Want::Mesh(chord) if *chord < PRINT_DETAIL) {
+            None
+        } else {
+            makepad_jobs::current()
+        }
     }
 }
 
@@ -147,6 +154,34 @@ pub fn recipe_body(steps: Vec<BrepStep>, mode: Modelling) -> Result<Body, BrepFa
     let request = Request::Recipe(steps, Want::Body);
     match shared_engine().request(mode, request, CancelToken::new(), None)? {
         Answer::Body(body) => Ok(*body),
+        _ => Err(gone()),
+    }
+}
+
+/// Check whether a B-rep recipe builds a valid closed body (`Want::Body`), reusing and warming the
+/// worker's step cache without tessellation, full-plate evaluation, or hand-out checks.
+pub fn probe_recipe(
+    steps: Vec<BrepStep>,
+    mode: Modelling,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<(), BrepFailure> {
+    let request = Request::Recipe(steps, Want::Body);
+    shared_engine().request(mode, request, CancelToken::new(), cancelled)?;
+    Ok(())
+}
+
+/// Tessellate a B-rep recipe within `chord` mm for live drag/preview feedback (`Want::DraftMesh`),
+/// reusing cached bodies and skipping full hand-out proof checks so interactive drags stay responsive
+/// while committed builds (`Want::Mesh`) still run full validation.
+pub fn draft_mesh_recipe(
+    steps: Vec<BrepStep>,
+    chord: f64,
+    mode: Modelling,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<Arc<TriMesh>, BrepFailure> {
+    let request = Request::Recipe(steps, Want::DraftMesh(chord));
+    match shared_engine().request(mode, request, CancelToken::new(), cancelled)? {
+        Answer::Mesh(m) => Ok(m),
         _ => Err(gone()),
     }
 }
@@ -949,7 +984,7 @@ impl Worker {
         let meshed = |meshes: &Meshes| meshes.keys().any(|(k, _)| *k == last_key);
         match want {
             Want::Body => {}
-            Want::Mesh(chord) => {
+            Want::Mesh(chord) | Want::DraftMesh(chord) => {
                 if let Some(m) = meshes.get_mut(&(last_key, chord.to_bits())) {
                     m.2 = *clock;
                     return Ok(Answer::Mesh(m.0.clone()));
@@ -1001,7 +1036,7 @@ impl Worker {
         };
         let answer = match want {
             Want::Body => Answer::Body(Box::new(owned)),
-            Want::Mesh(chord) => {
+            Want::Mesh(chord) | Want::DraftMesh(chord) => {
                 if let Some(job) = &job {
                     job.stage("meshing", None, None);
                 }
@@ -1152,6 +1187,7 @@ impl Worker {
             let alias = Kept { body: Rc::clone(&proved.body), weight: proved.weight, trust: Trust::Exact, verdict, used: proved.used,
                 names: proved.names.clone(), bounds: None, measure: None, centroid: None, entities: None };
             self.shared.forget_measure(fast);
+            self.meshes.retain(|(body_key, _), _| *body_key != fast);
             if let Some(old) = self.bodies.insert(fast, alias) {
                 if Rc::strong_count(&old.body) == 1 {
                     self.body_bytes -= old.weight;
@@ -1328,7 +1364,21 @@ impl Worker {
                 if w.fast != Shortcuts::FAST {
                     set_shortcuts(&mut k, w.fast);
                 }
-                let body = w.build(&mut k, step, mode)?;
+                let body = match w.build(&mut k, step, mode) {
+                    Ok(body) => body,
+                    // A clean geometric blend refusal on already-verified inputs where zero Fast
+                    // shortcuts fired will execute identically in Exact; skip the redundant retry.
+                    Err(BrepError::Kernel(msg))
+                        if !chain
+                            && matches!(step.op, BrepOp::Fillet { .. } | BrepOp::Chamfer { .. })
+                            && hits(&k) == [0; 4]
+                            && makepad_csg_brep::makepad_fast::blend_certification_hits(&k) == 0
+                            && ops::is_blend_geometric_refusal(&msg) =>
+                    {
+                        return Err(BrepError::Input(msg));
+                    }
+                    Err(e) => return Err(e),
+                };
                 Ok(StepBuild::Fast(Rc::new(body), hits(&k)))
             }, |w| {
                 if chain {
@@ -1818,7 +1868,25 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
     for f in &sel.any {
         if f.seam && seam_ids.is_none() {
             let names = names.ok_or_else(|| BrepError::Input("seam edges need the body's operand names".into()))?;
-            seam_ids = Some(names::seam_edges(b, names)?.into_iter().collect());
+            let raw = names::seam_edges(b, names)?;
+            // Keep only edges the blend kernel accepts as sharp (skip near-tangent/smooth seam
+            // edges where co-cylindrical/co-planar faces meet within the kernel's 0.5° crease angle).
+            let blendable: HashSet<makepad_csg_brep::EdgeId> = b.with_rollback(
+                |body| {
+                    let mut ok = HashSet::with_capacity(raw.len());
+                    for &e in &raw {
+                        if makepad_csg_brep::topology::edge::blend_edgeuse_or_why(k, body, e)
+                            .ok()
+                            .is_some_and(|r| r.is_ok())
+                        {
+                            ok.insert(e);
+                        }
+                    }
+                    Ok(ok)
+                },
+                |_| false,
+            )?;
+            seam_ids = Some(blendable);
         }
         let hits: Vec<&EdgeInfo> = edges
             .iter()
@@ -2634,5 +2702,38 @@ mod tests {
         assert!(!Arc::ptr_eq(&e, &f), "the meshes at the same chord belong to different builds");
         drop((fast, exact, engine));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn draft_mesh_skips_hand_out_and_subsequent_mesh_validates_and_evicts_stale_draft() {
+        on_kernel_stack(|| {
+            let steps = filleted_box_steps();
+            let key = steps[1].key;
+            let chord = 0.2;
+            let cancel = CancelToken::new();
+            let engine = Arc::new(Engine::default());
+            let mut w = Worker::new(engine.shared.clone());
+
+            // 1. DraftMesh in Fast mode skips hand_out validation and leaves Trust::Unchecked.
+            let Answer::Mesh(draft) = w.run(&steps, &Want::DraftMesh(chord), &cancel, Modelling::Fast)? else {
+                unreachable!()
+            };
+            assert!(!draft.triangles.is_empty(), "draft mesh has triangles");
+            assert_eq!(w.hand_out_checks, 0, "DraftMesh must skip full_check hand_out");
+            assert!(w.bodies[&(key, Modelling::Fast)].trust == Trust::Unchecked, "body remains unchecked after DraftMesh");
+            assert!(w.meshes.contains_key(&((key, Modelling::Fast), chord.to_bits())));
+
+            // 2. Subsequent committed Want::Mesh runs hand_out; if Fast fails validation, Exact
+            //    repairs it and evicts the cached draft mesh so the repaired mesh is returned.
+            w.fail_check = Some(key);
+            let Answer::Mesh(exact_mesh) = w.run(&steps, &Want::Mesh(chord), &cancel, Modelling::Fast)? else {
+                unreachable!()
+            };
+            assert_eq!(w.hand_out_checks, 1, "committed Want::Mesh validates via hand_out");
+            assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 1, "Exact repair ran once");
+            assert!(w.bodies[&(key, Modelling::Fast)].trust == Trust::Exact, "repaired body aliases Exact");
+            assert!(!Arc::ptr_eq(&draft, &exact_mesh), "stale draft mesh was evicted and remeshed from repaired Exact body");
+            Ok(())
+        });
     }
 }

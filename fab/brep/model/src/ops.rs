@@ -6,8 +6,20 @@
 
 use crate::guard::BrepError;
 use crate::profile::{sketch_curves, Frame};
+use makepad_csg_brep::blend::blend_corner::{
+    crossing_ends::{plan as crossing_end_plan, CrossingEndPlan},
+    rollover::{chain_off_seams, concave_chain_ends, has_end_arc, is_concave_chain, seams_back},
+    separate_ends::{plan as separate_end_plan, SectionKind, SeparateEndPlan},
+    BlendChamferCorner, BlendCornerEvent, BlendTurn, TurnChoice,
+};
+use makepad_csg_brep::blend::fillet_executive::p3::{FitSize, NoRoomReason};
 use makepad_csg_brep::blend::fillet_executive::session::FilletSession;
+use makepad_csg_brep::blend::fillet_geom::p1::FilletErrorType;
 use makepad_csg_brep::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+use makepad_csg_brep::geom::attribute::{ids as attr_ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use makepad_csg_brep::surface::procedural_blend::chamfer::ChamferSize;
+use makepad_csg_brep::EntityRef;
+use makepad_csg_brep_ops::blend::without_splits_at_picks;
 use makepad_csg_brep::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use makepad_csg_brep::curve::curve::Curve;
 use makepad_csg_brep::geom::attribute::ObjectKey;
@@ -480,13 +492,133 @@ pub fn check_valid(k: &mut Kernel, body: &Body, op: &'static str) -> Result<(), 
     Ok(())
 }
 
-fn blend(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64, generator: FilletSurfaceGeneratorType, bevel: bool) -> Result<(), BrepError> {
-    if edges.is_empty() {
-        return Err(input("no edges selected"));
+/// Tag carrying each picked edge's index across a two-pass overflow-first blend.
+const OVERFLOW_PICK_ATTR: u64 = attr_ids::USER_1 - 1;
+
+#[derive(Debug, Clone, PartialEq)]
+struct OverflowPick(usize);
+
+impl AttributeHandlers for OverflowPick {}
+
+fn overflow_pick_on(b: &Body, e: EdgeId) -> Option<(AttributeHandle, usize)> {
+    let (h, a) = b
+        .entity_attributes(EntityRef::Edge(e))
+        .into_iter()
+        .find(|(_, a)| a.attribute_id() == OVERFLOW_PICK_ATTR)?;
+    a.application_value::<OverflowPick>().map(|p| (h, p.0))
+}
+
+fn untag_overflow_picks(b: &mut Body) -> Result<(), BrepError> {
+    for e in b.edge_list().to_vec() {
+        if let Some((h, _)) = overflow_pick_on(b, e) {
+            b.remove_attribute(EntityRef::Edge(e), h)?;
+        }
     }
+    Ok(())
+}
+
+fn map_edges_by_index(from: &Body, to: &Body, edges: &[EdgeId]) -> Vec<EdgeId> {
+    let src = from.edge_list();
+    let dst = to.edge_list();
+    edges
+        .iter()
+        .filter_map(|e| src.iter().position(|x| x == e).and_then(|i| dst.get(i).copied()))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlendPassMode {
+    Round(TurnChoice),
+    ChamferEqual,
+    ChamferLinear,
+}
+
+impl BlendPassMode {
+    fn is_chamfer(self) -> bool {
+        matches!(self, Self::ChamferEqual | Self::ChamferLinear)
+    }
+}
+
+struct PassFail {
+    error: BrepError,
+    no_room: Option<NoRoomReason>,
+    had_swept_turn: bool,
+    overflow_edges: Option<Vec<EdgeId>>,
+    mitred_edges: Vec<EdgeId>,
+}
+
+fn run_blend_pass(
+    k: &mut Kernel,
+    b: &mut Body,
+    edges: &[EdgeId],
+    size: f64,
+    mode: BlendPassMode,
+    earlier_faces: &[FaceId],
+    overflow_first: bool,
+    classify_only: bool,
+    roll_over_ends: Option<Vec<makepad_csg_brep::topology::VertexId>>,
+) -> Result<Vec<FaceId>, PassFail> {
+    let before: std::collections::HashSet<FaceId> = b.face_list().iter().copied().collect();
+    let bevel = mode.is_chamfer();
+    let op = if bevel { "chamfer" } else { "fillet" };
+    let mut had_swept_turn = false;
     {
-        let mut session = FilletSession::new(k, b)?;
-        session.prepare_per_edge_constant_radius(k, edges, &vec![size; edges.len()], &vec![generator; edges.len()], 1, 1.0)?;
+        let mut session = FilletSession::new(k, b).map_err(|e| PassFail {
+            error: e.into(),
+            no_room: None,
+            had_swept_turn: false,
+            overflow_edges: None,
+            mitred_edges: Vec::new(),
+        })?;
+        for &face in earlier_faces {
+            session.add_earlier_pass_face(face);
+        }
+        if overflow_first {
+            session.set_overflow_first(true);
+            if classify_only {
+                session.set_classify_only(true);
+            }
+        }
+        if let Some(ends) = roll_over_ends {
+            session.set_roll_over_pass(ends);
+        }
+        let prep = match mode {
+            BlendPassMode::Round(turn) => {
+                session.set_turns(turn);
+                session.prepare_per_edge_constant_radius(
+                    k,
+                    edges,
+                    &vec![size; edges.len()],
+                    &vec![FilletSurfaceGeneratorType::Circular; edges.len()],
+                    1,
+                    1.0,
+                )
+            }
+            BlendPassMode::ChamferEqual => {
+                session.set_turns(TurnChoice::Mitre);
+                session.set_chamfer_corner(BlendChamferCorner::Mitre);
+                session.prepare_chamfers(k, edges, &vec![ChamferSize::Distances([size, size]); edges.len()])
+            }
+            BlendPassMode::ChamferLinear => session.prepare_per_edge_constant_radius(
+                k,
+                edges,
+                &vec![size; edges.len()],
+                &vec![FilletSurfaceGeneratorType::Linear; edges.len()],
+                1,
+                1.0,
+            ),
+        };
+        if let Err(e) = prep {
+            let no_room = session.executive().error.no_room_reason();
+            let fit = session.fit_size();
+            return Err(PassFail {
+                error: blend_failure(e, &session.executive().error, fit, size, bevel),
+                no_room,
+                had_swept_turn: false,
+                overflow_edges: None,
+                mitred_edges: Vec::new(),
+            });
+        }
         let done = if bevel {
             session.create_corners(k, None).and_then(|()| {
                 for corner in session.fillet_corners()? {
@@ -495,27 +627,478 @@ fn blend(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64, generator: F
                 session.do_filleting(k, None)
             })
         } else {
-            session.do_fillet(k)
+            session.create_corners(k, None).and_then(|()| {
+                if matches!(mode, BlendPassMode::Round(TurnChoice::Auto)) {
+                    for corner_id in session.fillet_corners()? {
+                        if let Ok(c) = session.corner(corner_id) {
+                            if c.blend.is_some_and(|bc| bc.event == BlendCornerEvent::Turn && bc.turn == BlendTurn::Swept) {
+                                had_swept_turn = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                session.do_filleting(k, None)
+            })
         };
         if let Err(e) = done {
-            return Err(blend_failure(e, &session.executive().error, size, bevel));
+            let info_code = session.executive().error.code;
+            let no_room = session.executive().error.no_room_reason();
+            let fit = session.fit_size();
+            let overflow_edges = (info_code == FilletErrorType::OverflowFirst as i32)
+                .then(|| session.overflow_edges());
+            let mitred_edges = if overflow_edges.is_some() {
+                session.mitred_edges()
+            } else {
+                Vec::new()
+            };
+            return Err(PassFail {
+                error: blend_failure(e, &session.executive().error, fit, size, bevel),
+                no_room,
+                had_swept_turn,
+                overflow_edges,
+                mitred_edges,
+            });
         }
     }
-    p5::stitch_and_orient(k, b, &p5::StitchAndOrientOptions::default())?;
+    p5::stitch_and_orient(k, b, &p5::StitchAndOrientOptions::default()).map_err(|e| PassFail {
+        error: e.into(),
+        no_room: None,
+        had_swept_turn,
+        overflow_edges: None,
+        mitred_edges: Vec::new(),
+    })?;
     b.refresh_cached_topology();
-    Ok(())
+    check_solid(b, op).map_err(|error| PassFail {
+        error,
+        no_room: None,
+        had_swept_turn,
+        overflow_edges: None,
+        mitred_edges: Vec::new(),
+    })?;
+    let made: Vec<FaceId> = b.face_list().iter().copied().filter(|f| !before.contains(f)).collect();
+    repair_blend_face_orientations(k, b, &made);
+    Ok(made)
+}
+
+/// Repair newly created blend end-cap faces whose surface normal was built opposite to the solid's
+/// outer-shell loop winding (`SmTrimmingTools`: "Face Loop has bad orientation"). Swapping `(u, v)`
+/// and restoring faceuse orientation flips only the surface normal and UV trim winding while
+/// preserving shell membership, keeping tessellation watertight without touching healthy faces.
+fn repair_blend_face_orientations(k: &Kernel, b: &mut Body, made: &[FaceId]) {
+    use makepad_csg_brep::geom::assert_array::AssertArray;
+    use makepad_csg_brep::topology::{face::p1 as face1, trimming_tools};
+    for &f in made {
+        let tol = b.face(f).map(|fc| fc.tolerance).unwrap_or(k.tolerances.zone_tol_3d);
+        let mut alist = AssertArray::new();
+        // `check_face` populates `alist` and may return `Err` when reporting a defect; inspect `alist` regardless.
+        let _ = trimming_tools::check_face(k, b, f, tol, Some(&mut alist), true);
+        let bad_orient = alist
+            .reports()
+            .iter()
+            .any(|r| r.message.as_deref() == Some("Face Loop has bad orientation"));
+        if !bad_orient {
+            continue;
+        }
+        if face1::swap_uv(k, b, f).is_ok() {
+            let _ = face1::flip_face_orientation(b, f);
+            let _ = trimming_tools::clear_uv_trim_curves(b, f);
+            let _ = trimming_tools::create_uv_trim_curves(k, b, f);
+        }
+    }
+}
+
+/// Two-pass overflow-first fillet: edges whose blends overflow across cliffs (and edges mitred to
+/// them) go first, then the remaining tagged edges blend onto what the first pass left.
+#[allow(clippy::too_many_arguments)]
+fn blend_overflow_first(
+    k: &mut Kernel,
+    classify_body: &mut Body,
+    mut fresh: Body,
+    edges: &[EdgeId],
+    size: f64,
+    turn: TurnChoice,
+    overflowing: &[EdgeId],
+    mitred: &[EdgeId],
+) -> Result<Body, BrepError> {
+    let again = map_edges_by_index(classify_body, &fresh, edges);
+    if again.len() != edges.len() {
+        return Err(BrepError::Kernel("overflow-first: edge mapping mismatch".into()));
+    }
+    let mut goes_first = vec![false; edges.len()];
+    for (i, (&e, &to)) in edges.iter().zip(&again).enumerate() {
+        let mut probe = p3::brep_copy(k, classify_body)?;
+        let probe_edges = map_edges_by_index(classify_body, &probe, &[e]);
+        if let Some(&pe) = probe_edges.first() {
+            match run_blend_pass(k, &mut probe, &[pe], size, BlendPassMode::Round(turn), &[], true, true, None) {
+                Err(PassFail { overflow_edges: Some(over), .. }) => {
+                    goes_first[i] = !over.is_empty() && overflowing.contains(&e);
+                }
+                Err(PassFail { error: BrepError::Cancelled, .. }) => return Err(BrepError::Cancelled),
+                _ => {}
+            }
+        }
+        fresh.add_attribute(EntityRef::Edge(to), Attribute::application(OVERFLOW_PICK_ATTR, Behavior::Copy, OverflowPick(i)))?;
+    }
+    // Any edge mitred to one that goes first joins the first pass transitively.
+    let place = |e: &EdgeId| edges.iter().position(|p| p == e);
+    let pairs: Vec<(usize, usize)> = mitred
+        .chunks_exact(2)
+        .filter_map(|c| Some((place(&c[0])?, place(&c[1])?)))
+        .collect();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for &(a, c) in &pairs {
+            if goes_first[a] != goes_first[c] {
+                goes_first[a] = true;
+                goes_first[c] = true;
+                grew = true;
+            }
+        }
+    }
+    let lead: Vec<EdgeId> = again.iter().zip(&goes_first).filter(|(_, &f)| f).map(|(&e, _)| e).collect();
+    let rest: Vec<usize> = (0..edges.len()).filter(|&i| !goes_first[i]).collect();
+    if lead.is_empty() || rest.is_empty() {
+        run_blend_pass(k, &mut fresh, &again, size, BlendPassMode::Round(turn), &[], false, false, None)
+            .map_err(|f| f.error)?;
+        untag_overflow_picks(&mut fresh)?;
+        return Ok(fresh);
+    }
+    let first_faces = run_blend_pass(k, &mut fresh, &lead, size, BlendPassMode::Round(turn), &[], false, false, None)
+        .map_err(|f| f.error)?;
+    let mut rest_edges = Vec::new();
+    for i in rest {
+        for e in fresh.edge_list().to_vec() {
+            if overflow_pick_on(&fresh, e).is_some_and(|(_, p)| p == i) && !rest_edges.contains(&e) {
+                rest_edges.push(e);
+            }
+        }
+    }
+    if !rest_edges.is_empty() {
+        run_blend_pass(k, &mut fresh, &rest_edges, size, BlendPassMode::Round(turn), &first_faces, false, false, None)
+            .map_err(|f| f.error)?;
+    }
+    untag_overflow_picks(&mut fresh)?;
+    Ok(fresh)
+}
+
+/// Concave-chain roll-over fallback: when a concave seam meets an earlier rounded edge's cliff,
+/// rotate interfering cylinder seams out of the way, run the roll-over pass, and restore seams.
+fn try_roll_over_chain(
+    k: &mut Kernel,
+    input: &Body,
+    edges: &[EdgeId],
+    size: f64,
+    turn: TurnChoice,
+) -> Result<Option<Body>, BrepError> {
+    let mut copy = p3::brep_copy(k, input)?;
+    let mapped = map_edges_by_index(input, &copy, edges);
+    if mapped.len() != edges.len() {
+        return Ok(None);
+    }
+    let is_chain = match is_concave_chain(k, &mut copy, &mapped) {
+        Ok(yes) => yes,
+        Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
+        Err(_) => return Ok(None),
+    };
+    if !is_chain {
+        return Ok(None);
+    }
+    let sizes = vec![size; mapped.len()];
+    let (chain, ends, turned) = match chain_off_seams(k, &mut copy, &mapped, &sizes) {
+        Ok(Some(off)) => {
+            let ends = match concave_chain_ends(k, &mut copy, &off.edges) {
+                Ok(e) => e,
+                Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
+                Err(_) => return Ok(None),
+            };
+            (off.edges, ends, off.turned)
+        }
+        Ok(None) => {
+            let ends = match concave_chain_ends(k, &mut copy, &mapped) {
+                Ok(e) => e,
+                Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
+                Err(_) => return Ok(None),
+            };
+            (mapped, ends, Vec::new())
+        }
+        Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
+        Err(_) => return Ok(None),
+    };
+    if ends.is_empty() {
+        return Ok(None);
+    }
+    match run_blend_pass(k, &mut copy, &chain, size, BlendPassMode::Round(turn), &[], false, false, Some(ends)) {
+        Ok(_) => {
+            if !turned.is_empty() {
+                if let Err(e) = seams_back(k, &mut copy, &turned) {
+                    if e.root_cause().is_cancelled() {
+                        return Err(e.into());
+                    }
+                    return Ok(None);
+                }
+            }
+            if check_solid(&copy, "fillet").is_ok() {
+                Ok(Some(copy))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(PassFail { error: BrepError::Cancelled, .. }) => Err(BrepError::Cancelled),
+        Err(_) => Ok(None),
+    }
+}
+
+fn blend(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64, bevel: bool) -> Result<(), BrepError> {
+    if edges.is_empty() {
+        return Err(input("no edges selected"));
+    }
+    let sizes = vec![size; edges.len()];
+    // Strip spurious boolean split edges on faces beside picked seam edges so the blend runs
+    // through without hitting artificial vertices.
+    let (mut work, work_edges, merged_splits) = match without_splits_at_picks(k, b, edges, &sizes) {
+        Ok(Some((clean, picks, _))) if !picks.is_empty() => (clean, picks, true),
+        Ok(_) => (p3::brep_copy(k, b)?, Vec::new(), false),
+        Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
+        Err(_) => (p3::brep_copy(k, b)?, Vec::new(), false),
+    };
+    let work_edges = if merged_splits {
+        work_edges
+    } else {
+        map_edges_by_index(b, &work, edges)
+    };
+    let work_sizes = vec![size; work_edges.len()];
+
+    // Multi-edge separate-ends plan (two concave blends separated at a vertex by an opening).
+    if work_edges.len() > 1 {
+        let kind = if bevel { SectionKind::Chamfer } else { SectionKind::Round };
+        match separate_end_plan(k, &mut work, &work_edges, &work_sizes, kind) {
+            Ok(SeparateEndPlan::Limited { size: fit, .. }) => {
+                let what = if bevel { "chamfer" } else { "fillet" };
+                let fit_hint = format_fit_hint(fit, size);
+                return Err(BrepError::Kernel(format!(
+                    "the {size} mm {what} does not fit{fit_hint}: a face it runs onto is narrower than that (a smaller size, or more material beside the edge)"
+                )));
+            }
+            Ok(SeparateEndPlan::Ends(groups)) => {
+                let mut sep_body = p3::brep_copy(k, &work)?;
+                let sep_mode = if bevel { BlendPassMode::ChamferEqual } else { BlendPassMode::Round(TurnChoice::Mitre) };
+                let res = groups.build(k, &mut sep_body, |k, body, es, szs| {
+                    let s = szs.first().copied().unwrap_or(size);
+                    match run_blend_pass(k, body, es, s, sep_mode, &[], false, false, None) {
+                        Ok(_) => Ok(Ok(())),
+                        Err(PassFail { error: BrepError::Cancelled, .. }) => Err(makepad_csg_brep::SolidError::cancelled("blend")),
+                        Err(f) => Ok(Err(f.error)),
+                    }
+                });
+                match res {
+                    Ok(Ok(())) => {
+                        *b = sep_body;
+                        return Ok(());
+                    }
+                    Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
+                    _ => {}
+                }
+            }
+            Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
+            _ => {}
+        }
+    }
+
+    if bevel {
+        // Multi-edge chamfers whose Ends meet across an unblended edge: two-pass plan.
+        if work_edges.len() > 1 {
+            match crossing_end_plan(k, &mut work, &work_edges, &work_sizes) {
+                Ok(CrossingEndPlan::Passes(passes)) => {
+                    let mut cross_body = p3::brep_copy(k, &work)?;
+                    let res = passes.build(k, &mut cross_body, |k, body, es, szs| {
+                        let s = szs.first().copied().unwrap_or(size);
+                        match run_blend_pass(k, body, es, s, BlendPassMode::ChamferEqual, &[], false, false, None) {
+                            Ok(_) => Ok(Ok(())),
+                            Err(PassFail { error: BrepError::Cancelled, .. }) => Err(makepad_csg_brep::SolidError::cancelled("chamfer")),
+                            Err(f) => Ok(Err(f.error)),
+                        }
+                    });
+                    match res {
+                        Ok(Ok(())) => {
+                            *b = cross_body;
+                            return Ok(());
+                        }
+                        Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
+                        _ => {}
+                    }
+                }
+                Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
+                _ => {}
+            }
+        }
+        // True equal-distance chamfer first; if a tangent-continuous or acute curved union seam
+        // fails (e.g. `JoinOffsetsDiffer` across plane+fillet joins or acute offset explosion on
+        // curved intersections), fall back cleanly to uniform-offset linear bevel. Skip the
+        // fallback when every picked edge is a straight orthogonal plane-plane edge, where both
+        // chamfer definitions are geometrically identical.
+        let mut attempt = p3::brep_copy(k, &work)?;
+        let attempt_edges = map_edges_by_index(&work, &attempt, &work_edges);
+        match run_blend_pass(k, &mut attempt, &attempt_edges, size, BlendPassMode::ChamferEqual, &[], false, false, None) {
+            Ok(_) => {
+                *b = attempt;
+                return Ok(());
+            }
+            Err(PassFail { error: BrepError::Cancelled, .. }) => return Err(BrepError::Cancelled),
+            Err(fail) => {
+                let worth_linear_fallback = fail.no_room == Some(NoRoomReason::JoinOffsetsDiffer)
+                    || has_curved_or_non_orthogonal_edge(k, b, edges);
+                if worth_linear_fallback {
+                    let mut fallback = p3::brep_copy(k, b)?;
+                    let fb_edges = map_edges_by_index(b, &fallback, edges);
+                    match run_blend_pass(k, &mut fallback, &fb_edges, size, BlendPassMode::ChamferLinear, &[], false, false, None) {
+                        Ok(_) => {
+                            *b = fallback;
+                            return Ok(());
+                        }
+                        Err(PassFail { error: BrepError::Cancelled, .. }) => return Err(BrepError::Cancelled),
+                        Err(_) => {}
+                    }
+                }
+                return Err(fail.error);
+            }
+        }
+    }
+
+    // Round fillet: try `TurnChoice::Auto` (swept torus turns where valid, mitre elsewhere), with
+    // overflow-first 2-pass, mitre fallback when Auto attempted a swept turn, and concave-chain
+    // roll-over fallback when a union seam meets an earlier fillet's cliff.
+    let may_overflow_first = !merged_splits && work_edges.len() > 1;
+    let mut attempt = p3::brep_copy(k, &work)?;
+    let attempt_edges = map_edges_by_index(&work, &attempt, &work_edges);
+    let first_err = match run_blend_pass(
+        k,
+        &mut attempt,
+        &attempt_edges,
+        size,
+        BlendPassMode::Round(TurnChoice::Auto),
+        &[],
+        may_overflow_first,
+        false,
+        None,
+    ) {
+        Ok(_) => {
+            *b = attempt;
+            return Ok(());
+        }
+        Err(PassFail { error: BrepError::Cancelled, .. }) => return Err(BrepError::Cancelled),
+        Err(fail) => {
+            if let Some(ref overflowing) = fail.overflow_edges {
+                let fresh = p3::brep_copy(k, &work)?;
+                match blend_overflow_first(k, &mut attempt, fresh, &attempt_edges, size, TurnChoice::Auto, overflowing, &fail.mitred_edges) {
+                    Ok(made) => {
+                        *b = made;
+                        return Ok(());
+                    }
+                    Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
+                    Err(_) => {}
+                }
+            }
+            fail
+        }
+    };
+
+    // If `TurnChoice::Auto` attempted any swept turn and failed, retry with pure `TurnChoice::Mitre`
+    // so Auto never refuses a fillet that Mitre builds.
+    let mut best_err = first_err.error;
+    if first_err.had_swept_turn {
+        let mut mitre_body = p3::brep_copy(k, &work)?;
+        let mitre_edges = map_edges_by_index(&work, &mitre_body, &work_edges);
+        match run_blend_pass(k, &mut mitre_body, &mitre_edges, size, BlendPassMode::Round(TurnChoice::Mitre), &[], false, false, None) {
+            Ok(_) => {
+                *b = mitre_body;
+                return Ok(());
+            }
+            Err(PassFail { error: BrepError::Cancelled, .. }) => return Err(BrepError::Cancelled),
+            Err(f) => best_err = f.error,
+        }
+    }
+
+    // Concave-chain roll-over fallback (e.g., cylinder/boss union seam meeting an earlier rounded edge).
+    if has_end_arc(k, &mut work, &work_edges).unwrap_or(false) {
+        if let Some(rolled) = try_roll_over_chain(k, &work, &work_edges, size, TurnChoice::Mitre)? {
+            *b = rolled;
+            return Ok(());
+        }
+    }
+
+    Err(best_err)
+}
+
+fn format_fit_hint(fit: f64, asked: f64) -> String {
+    if !(fit.is_finite() && fit > 0.0 && fit < asked) {
+        return String::new();
+    }
+    let text = if fit < 0.2 {
+        format!("{:.2}", (fit * 100.0).floor() / 100.0)
+    } else {
+        format!("{:.1}", (fit * 10.0).floor() / 10.0)
+    };
+    format!(" (fits up to {text} mm)")
+}
+
+/// True when any picked edge is non-planar or meets at a non-90° angle (where equal-distance
+/// chamfer setbacks differ from uniform-offset linear bevels).
+fn has_curved_or_non_orthogonal_edge(_k: &Kernel, b: &Body, edges: &[EdgeId]) -> bool {
+    use makepad_csg_brep::surface::surface::SurfaceKind;
+    use makepad_csg_brep::topology::face::p2 as face2;
+    for &e in edges {
+        let Ok(faces) = crate::names::edge_faces(b, e) else { return true };
+        if faces.len() != 2 {
+            return true;
+        }
+        let mut normals = Vec::with_capacity(2);
+        for f in faces {
+            match face2::surface(b, f).ok().flatten().map(|s| s.kind()) {
+                Some(SurfaceKind::Plane(p)) => normals.push(p.evaluate_normal()),
+                _ => return true,
+            }
+        }
+        let dot = normals[0].dot(normals[1]).abs();
+        if dot > 0.05 {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a formatted blend error is a clean geometric refusal from `blend_failure` (used by
+/// `engine` to skip redundant Exact-mode retries when inputs are verified and zero Fast shortcuts fired).
+pub(crate) fn is_blend_geometric_refusal(msg: &str) -> bool {
+    (msg.contains("does not fit") && msg.contains("a face it runs onto is narrower than that"))
+        || msg.contains("runs into a neighbouring face it cannot trim against")
+        || msg.contains("cannot close a corner where the selected edges meet")
+        || msg.contains("cannot be built along a selected edge")
+}
+
+#[cfg(test)]
+pub(crate) fn is_blend_no_room_msg(msg: &str) -> bool {
+    msg.contains("does not fit") && msg.contains("a face it runs onto is narrower than that")
 }
 
 /// A failed fillet or chamfer, in the words of the executive's error record when it has one
 /// (the kernel's own status alone is a bare "upstream status 1001").
-fn blend_failure<O>(e: makepad_csg_brep::SolidError, info: &makepad_csg_brep::blend::fillet_executive::p3::ErrorInfo<O>, size: f64, bevel: bool) -> BrepError {
+fn blend_failure<O, E>(
+    e: makepad_csg_brep::SolidError,
+    info: &makepad_csg_brep::blend::fillet_executive::p3::ErrorInfo<O>,
+    fit: Option<FitSize<E>>,
+    size: f64,
+    bevel: bool,
+) -> BrepError {
     use makepad_csg_brep::blend::fillet_geom::p1::FilletErrorType as T;
     if e.root_cause().is_cancelled() || e.is_unported() {
         return e.into();
     }
     let what = if bevel { "chamfer" } else { "fillet" };
+    let fit_hint = fit.map(|f| format_fit_hint(f.size, size)).unwrap_or_default();
     let why = match info.code {
-        c if c == T::NoRoom as i32 => format!("the {size} mm {what} does not fit: a face it runs onto is narrower than that (a smaller size, or more material beside the edge)"),
+        c if c == T::NoRoom as i32 => format!("the {size} mm {what} does not fit{fit_hint}: a face it runs onto is narrower than that (a smaller size, or more material beside the edge)"),
         c if c == T::BadMerge as i32 || c == T::BadTrim as i32 || c == T::BadInt as i32 => format!("the {size} mm {what} runs into a neighbouring face it cannot trim against (often too large for the material beside the edge: try a smaller size)"),
         c if c == T::VertexProblem as i32 || c == T::CornerUnsupported as i32 => format!("the {size} mm {what} cannot close a corner where the selected edges meet"),
         c if c == T::EdgeProblem as i32 => format!("the {size} mm {what} cannot be built along a selected edge"),
@@ -535,8 +1118,7 @@ pub fn fillet(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], radius: f64) -> Re
     if radius <= 0.0 {
         return Err(input("a fillet needs a positive radius"));
     }
-    blend(k, b, edges, radius, FilletSurfaceGeneratorType::Circular, false)?;
-    check_solid(b, "fillet")
+    blend(k, b, edges, radius, false)
 }
 
 /// Bevels these edges by `size` on each side.
@@ -545,8 +1127,7 @@ pub fn chamfer(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64) -> Res
     if size <= 0.0 {
         return Err(input("a chamfer needs a positive size"));
     }
-    blend(k, b, edges, size, FilletSurfaceGeneratorType::Linear, true)?;
-    check_solid(b, "chamfer")
+    blend(k, b, edges, size, true)
 }
 
 /// Hollows a body, walls `thickness` inward, leaving these faces open (none: a closed cavity).
@@ -795,4 +1376,308 @@ fn crossing(k: &mut Kernel, b: &Body, open: &[FaceId], out: &mut Body, t: f64) -
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod seam_blend_tests {
+    use super::*;
+    use crate::names;
+    use crate::query;
+
+    fn make_union_with_seams(k: &mut Kernel, a: Body, b: Body) -> (Body, Vec<EdgeId>) {
+        let a_copy = p3::brep_copy(k, &a).unwrap();
+        let b_copy = p3::brep_copy(k, &b).unwrap();
+        let na = vec![names::Names::new(); names::faces_of(&a).unwrap().len()];
+        let nb = vec![names::Names::new(); names::faces_of(&b).unwrap().len()];
+        let mut u = boolean(k, BoolMode::Union, a, b).unwrap();
+        let step = names::Step { key: [7u8; 32], offset: 0.0, shell: 0.0, blend: None, boolean: true };
+        let mut inputs = vec![a_copy, b_copy];
+        let in_names = vec![na, nb];
+        let unames = names::carry(k, &mut u, &mut inputs, &in_names, &step).unwrap();
+        let seams = names::seam_edges(&u, &unames).unwrap();
+        let edges_info = query::edges(k, &mut u).unwrap();
+        let sharp_seams: Vec<EdgeId> = seams
+            .into_iter()
+            .filter(|id| edges_info.iter().find(|e| e.id == *id).is_some_and(|e| !e.smooth))
+            .collect();
+        (u, sharp_seams)
+    }
+
+    fn blend_copy(k: &mut Kernel, u: &Body, seams: &[EdgeId], size: f64, is_chamfer: bool) -> Result<(), BrepError> {
+        let mut b = p3::brep_copy(k, u)?;
+        let mapped = map_edges_by_index(u, &b, seams);
+        if is_chamfer {
+            chamfer(k, &mut b, &mapped, size)
+        } else {
+            fillet(k, &mut b, &mapped, size)
+        }
+    }
+
+    #[test]
+    fn union_seam_blends_equal_chamfer_fallback_fit_hint_and_cone_names() {
+        std::thread::Builder::new()
+            .stack_size(crate::guard::stack_size())
+            .spawn(|| {
+                let mut k = new_kernel(Modelling::Fast);
+                let mk_rbox = |k: &mut Kernel, at: [f64; 3]| {
+                    let mut b = make_box(k, [20.0, 20.0, 20.0]).unwrap();
+                    let all: Vec<EdgeId> = makepad_csg_brep::topology::brep::p1::edges(&b, None).unwrap();
+                    fillet(k, &mut b, &all, 1.0).unwrap();
+                    place(k, &mut b, at, [0.0; 3]).unwrap();
+                    b
+                };
+
+                // 1. Rounded box + cylinder on bed: equal-distance chamfer succeeds all the way to 3.5 mm.
+                let a1 = mk_rbox(&mut k, [0.0; 3]);
+                let mut cyl = make_cylinder(&mut k, 10.0, 20.0).unwrap();
+                place(&mut k, &mut cyl, [12.0, 0.0, -4.0], [0.0; 3]).unwrap();
+                let (u_bc, seams_bc) = make_union_with_seams(&mut k, a1, cyl);
+                assert!(!seams_bc.is_empty());
+                blend_copy(&mut k, &u_bc, &seams_bc, 1.0, false).expect("rbox+cyl fillet 1mm");
+                blend_copy(&mut k, &u_bc, &seams_bc, 3.5, true).expect("rbox+cyl equal-distance chamfer 3.5mm");
+
+                // 2. Rounded box + rounded box on bed: chamfer falls back cleanly across tangent plane+fillet join,
+                //    and overflowing fillet reports exact fit_size hint.
+                let a2 = mk_rbox(&mut k, [0.0; 3]);
+                let b2 = mk_rbox(&mut k, [12.0, 0.0, -8.0]);
+                let (u_bb, seams_bb) = make_union_with_seams(&mut k, a2, b2);
+                assert!(!seams_bb.is_empty());
+                blend_copy(&mut k, &u_bb, &seams_bb, 2.0, false).expect("rbox+rbox fillet 2mm");
+                blend_copy(&mut k, &u_bb, &seams_bb, 3.5, true).expect("rbox+rbox chamfer 3.5mm");
+                let err = blend_copy(&mut k, &u_bb, &seams_bb, 3.5, false).unwrap_err();
+                let msg = err.to_string();
+                assert!(is_blend_no_room_msg(&msg), "expected clean NoRoom message: {msg}");
+                assert!(msg.contains("fits up to 2.3 mm"), "expected fit_size hint in message: {msg}");
+
+                // 3. Rounded box + cylinder on top: reports exact 2.9 mm fit hint on 3.5 mm overflow.
+                let a3 = mk_rbox(&mut k, [0.0; 3]);
+                let mut top_cyl = make_cylinder(&mut k, 6.0, 20.0).unwrap();
+                place(&mut k, &mut top_cyl, [0.0, 14.0, 0.0], [0.0; 3]).unwrap();
+                let (u_top, seams_top) = make_union_with_seams(&mut k, a3, top_cyl);
+                blend_copy(&mut k, &u_top, &seams_top, 2.5, false).expect("rbox+cyl_top fillet 2.5mm");
+                blend_copy(&mut k, &u_top, &seams_top, 2.5, true).expect("rbox+cyl_top chamfer 2.5mm");
+                let err_top = blend_copy(&mut k, &u_top, &seams_top, 3.5, true).unwrap_err().to_string();
+                assert!(err_top.contains("fits up to 2.9 mm"), "expected 2.9 mm fit hint: {err_top}");
+
+                // 4. Rounded box + sphere on bed: both fillet and chamfer succeed at 2.0 mm.
+                let a4 = mk_rbox(&mut k, [0.0; 3]);
+                let mut sph = make_sphere(&mut k, 10.0).unwrap();
+                place(&mut k, &mut sph, [12.0, 0.0, 0.0], [0.0; 3]).unwrap();
+                let (u_bs, seams_bs) = make_union_with_seams(&mut k, a4, sph);
+                blend_copy(&mut k, &u_bs, &seams_bs, 2.0, false).expect("rbox+sph_bed fillet 2mm");
+                blend_copy(&mut k, &u_bs, &seams_bs, 2.0, true).expect("rbox+sph_bed chamfer 2mm");
+
+                // 5. Perpendicular crossing cylinders: curved saddle seam fillet, chamfer, and fit hint.
+                let c1 = make_cylinder(&mut k, 10.0, 20.0).unwrap();
+                let mut c2 = make_cylinder(&mut k, 7.0, 28.0).unwrap();
+                place(&mut k, &mut c2, [0.0; 3], [90.0, 0.0, 0.0]).unwrap();
+                let (u_cc, seams_cc) = make_union_with_seams(&mut k, c1, c2);
+                assert!(!seams_cc.is_empty());
+                blend_copy(&mut k, &u_cc, &seams_cc, 2.0, false).expect("cyl+cyl_cross fillet 2mm");
+                blend_copy(&mut k, &u_cc, &seams_cc, 2.0, true).expect("cyl+cyl_cross chamfer 2mm");
+                let err_cc = blend_copy(&mut k, &u_cc, &seams_cc, 3.5, false).unwrap_err().to_string();
+                assert!(err_cc.contains("fits up to 2.9 mm"), "expected 2.9 mm fit hint on cyl+cyl: {err_cc}");
+
+                // 6. 3D offset boxes: multi-plane L-shaped union seam fillet and equal-distance chamfer.
+                let sb1 = make_box(&mut k, [20.0, 20.0, 20.0]).unwrap();
+                let mut sb2 = make_box(&mut k, [20.0, 20.0, 20.0]).unwrap();
+                place(&mut k, &mut sb2, [12.0, 8.0, -8.0], [0.0; 3]).unwrap();
+                let (u_sb, seams_sb) = make_union_with_seams(&mut k, sb1, sb2);
+                blend_copy(&mut k, &u_sb, &seams_sb, 3.5, false).expect("sbox+sbox_3d fillet 3.5mm");
+                blend_copy(&mut k, &u_sb, &seams_sb, 3.5, true).expect("sbox+sbox_3d chamfer 3.5mm");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn lens_crescent_and_rect_region_seams_fillet_and_chamfer_watertight() {
+        use makepad_csg_cad::{Seg, Shape, Sketch};
+        let measure_watertight = |k: &Kernel, b: &mut Body| -> (f64, usize) {
+            let mesh = crate::tess::tessellate(k, b, &crate::tess::TessOptions::default()).unwrap();
+            let mut vol = 0.0;
+            let mut directed = std::collections::HashMap::<(u32, u32), i32>::new();
+            for tri in &mesh.mesh.triangles {
+                let (a, p, c) = (
+                    mesh.mesh.vertices[tri[0] as usize],
+                    mesh.mesh.vertices[tri[1] as usize],
+                    mesh.mesh.vertices[tri[2] as usize],
+                );
+                vol += (a.x * (p.y * c.z - p.z * c.y) + a.y * (p.z * c.x - p.x * c.z) + a.z * (p.x * c.y - p.y * c.x)) / 6.0;
+                for (u0, v0) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    if u0 < v0 {
+                        *directed.entry((u0, v0)).or_default() += 1;
+                    } else {
+                        *directed.entry((v0, u0)).or_default() -= 1;
+                    }
+                }
+            }
+            let open = directed.values().filter(|&&n| n != 0).count();
+            (vol, open)
+        };
+        std::thread::Builder::new()
+            .stack_size(crate::guard::stack_size())
+            .spawn(move || {
+                let mut k = new_kernel(Modelling::Exact);
+                let frame = Frame { origin: [0.0, 0.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+
+                // 1. Overlapping-circle lens (35 mm) + left crescent (12 mm) regions merged into one solid.
+                let lens_sk = Sketch::new(vec![Shape::Path {
+                    start: [96.0, 109.209],
+                    segs: vec![
+                        Seg::ArcThrough { to: [96.0, 70.791], through: [87.0, 90.0] },
+                        Seg::ArcThrough { to: [96.0, 109.209], through: [105.0, 90.0] },
+                    ],
+                }]);
+                let cresc_sk = Sketch::new(vec![Shape::Path {
+                    start: [96.0, 109.209],
+                    segs: vec![
+                        Seg::ArcThrough { to: [55.0, 90.0], through: [69.393, 112.638] },
+                        Seg::ArcThrough { to: [96.0, 70.791], through: [69.393, 67.362] },
+                        Seg::ArcThrough { to: [96.0, 109.209], through: [87.0, 90.0] },
+                    ],
+                }]);
+                let op1 = extrude(&mut k, &lens_sk, &frame, [0.0, 1.0, 0.0], 35.0).unwrap();
+                let op2 = extrude(&mut k, &cresc_sk, &frame, [0.0, 1.0, 0.0], 12.0).unwrap();
+                let (mut u, seams) = make_union_with_seams(&mut k, op1, op2);
+                assert_eq!(seams.len(), 1, "merged lens+crescent exposes its concave arc seam");
+                let (sharp_vol, sharp_open) = measure_watertight(&k, &mut u);
+                assert_eq!(sharp_open, 0);
+
+                let mut prev_f = sharp_vol;
+                let mut prev_c = sharp_vol;
+                for size in [1.0_f64, 2.0, 4.0, 8.0] {
+                    let mut bf = p3::brep_copy(&mut k, &u).unwrap();
+                    let mf = map_edges_by_index(&u, &bf, &seams);
+                    fillet(&mut k, &mut bf, &mf, size).unwrap_or_else(|e| panic!("lens+crescent fillet {size}mm failed: {e}"));
+                    // Verify no face has inverted loop orientation and the tessellated solid is 100% watertight.
+                    for f in bf.face_list().to_vec() {
+                        let mut alist = makepad_csg_brep::geom::assert_array::AssertArray::new();
+                        let ftol = bf.face(f).map(|fc| fc.tolerance).unwrap_or(k.tolerances.zone_tol_3d);
+                        let _ = makepad_csg_brep::topology::trimming_tools::check_face(&k, &mut bf, f, ftol, Some(&mut alist), true);
+                        assert!(
+                            !alist.reports().iter().any(|r| r.message.as_deref() == Some("Face Loop has bad orientation")),
+                            "lens+crescent fillet {size}mm must not leave inverted loop orientations on {f:?}"
+                        );
+                    }
+                    let (vf, of) = measure_watertight(&k, &mut bf);
+                    assert_eq!(of, 0, "lens+crescent fillet {size}mm must be watertight");
+                    assert!(vf > prev_f + 5.0, "concave fillet {size}mm must add material: prev={prev_f:.2} now={vf:.2}");
+                    prev_f = vf;
+
+                    let mut bc = p3::brep_copy(&mut k, &u).unwrap();
+                    let mc = map_edges_by_index(&u, &bc, &seams);
+                    chamfer(&mut k, &mut bc, &mc, size).unwrap_or_else(|e| panic!("lens+crescent chamfer {size}mm failed: {e}"));
+                    let (vc, oc) = measure_watertight(&k, &mut bc);
+                    assert_eq!(oc, 0, "lens+crescent chamfer {size}mm must be watertight");
+                    assert!(vc > prev_c + 10.0, "concave chamfer {size}mm must add material: prev={prev_c:.2} now={vc:.2}");
+                    prev_c = vc;
+                }
+
+                // 2. Overlapping rectangle regions (shared corner & step): L-shaped seam fillet & chamfer.
+                let r1 = Sketch::new(vec![Shape::Polygon {
+                    points: vec![[0.0, 0.0], [30.0, 0.0], [30.0, 20.0], [0.0, 20.0]],
+                    fillet: 0.0,
+                }]);
+                let r2 = Sketch::new(vec![Shape::Polygon {
+                    points: vec![[30.0, 0.0], [50.0, 0.0], [50.0, 30.0], [20.0, 30.0], [20.0, 20.0], [30.0, 20.0]],
+                    fillet: 0.0,
+                }]);
+                let ro1 = extrude(&mut k, &r1, &frame, [0.0, 1.0, 0.0], 25.0).unwrap();
+                let ro2 = extrude(&mut k, &r2, &frame, [0.0, 1.0, 0.0], 10.0).unwrap();
+                let (mut ru, rseams) = make_union_with_seams(&mut k, ro1, ro2);
+                assert!(!rseams.is_empty(), "stepped rect regions expose concave seam");
+                let (rsharp_vol, rsharp_open) = measure_watertight(&k, &mut ru);
+                assert_eq!(rsharp_open, 0);
+                for (is_ch, kind) in [(false, "fillet"), (true, "chamfer")] {
+                    for size in [1.0_f64, 3.0] {
+                        let mut rb = p3::brep_copy(&mut k, &ru).unwrap();
+                        let rm = map_edges_by_index(&ru, &rb, &rseams);
+                        let res = if is_ch { chamfer(&mut k, &mut rb, &rm, size) } else { fillet(&mut k, &mut rb, &rm, size) };
+                        res.unwrap_or_else(|e| panic!("rect region {kind} {size}mm failed: {e}"));
+                        let (rv, ro) = measure_watertight(&k, &mut rb);
+                        assert_eq!(ro, 0, "rect region {kind} {size}mm must be watertight");
+                        assert!(rv > rsharp_vol + 2.0, "rect region concave {kind} {size}mm adds material");
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn large_unequal_circle_region_seam_skips_smooth_tangent_edges_and_reaches_full_step_height() {
+        use makepad_csg_cad::{Seg, Shape, Sketch};
+        use makepad_csg_graph::edges::{EdgeFilter, EdgeSel};
+        std::thread::Builder::new()
+            .stack_size(crate::guard::stack_size())
+            .spawn(move || {
+                let mut k = new_kernel(Modelling::Exact);
+                let frame = Frame { origin: [0.0, 0.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+                // Unequal overlapping circles (r1=119.436, r2=112.721), heights 94.6 mm & 44.6 mm (step 50 mm).
+                let lens = Sketch::new(vec![Shape::Path {
+                    start: [700.409, 76.27],
+                    segs: vec![
+                        Seg::ArcThrough { to: [700.409, -68.27], through: [675.893, 4.0] },
+                        Seg::ArcThrough { to: [700.409, 76.27], through: [726.685, 4.0] },
+                    ],
+                }]);
+                let cresc = Sketch::new(vec![Shape::Path {
+                    start: [700.409, 76.27],
+                    segs: vec![
+                        Seg::ArcThrough { to: [700.409, -68.27], through: [726.685, 4.0] },
+                        Seg::ArcThrough { to: [914.765, 4.0], through: [833.538, -109.106] },
+                        Seg::ArcThrough { to: [700.409, 76.27], through: [833.538, 117.106] },
+                    ],
+                }]);
+                let op1 = extrude(&mut k, &lens, &frame, [0.0, 1.0, 0.0], 94.6).unwrap();
+                let op2 = extrude(&mut k, &cresc, &frame, [0.0, 1.0, 0.0], 44.6).unwrap();
+                let a_copy = p3::brep_copy(&mut k, &op1).unwrap();
+                let b_copy = p3::brep_copy(&mut k, &op2).unwrap();
+                let na = vec![names::Names::new(); names::faces_of(&op1).unwrap().len()];
+                let nb = vec![names::Names::new(); names::faces_of(&op2).unwrap().len()];
+                let mut u = boolean(&mut k, BoolMode::Union, op1, op2).unwrap();
+                let step = names::Step { key: [3u8; 32], offset: 0.0, shell: 0.0, blend: None, boolean: true };
+                let mut inputs = vec![a_copy, b_copy];
+                let in_names = vec![na, nb];
+                let unames = names::carry(&mut k, &mut u, &mut inputs, &in_names, &step).unwrap();
+
+                // `select_edges` with `{seam: true}` must skip the 2 near-tangent vertical co-cylindrical edges
+                // and pick only the 1 sharp concave horizontal arc edge.
+                let sel = EdgeSel {
+                    any: vec![EdgeFilter { seam: true, ..EdgeFilter::default() }],
+                    named: Vec::new(),
+                };
+                let mut taken = Vec::new();
+                let picked = crate::engine::select_edges(&k, &mut u, &sel, Some(&unames), &mut taken).unwrap();
+                assert_eq!(picked.len(), 1, "only the 1 sharp concave seam arc should be selected, not smooth co-cylindrical walls");
+
+                let (v0, _) = crate::query::volume_area(&k, &mut u, 1e-4).unwrap();
+                for (is_ch, kind) in [(false, "fillet"), (true, "chamfer")] {
+                    let mut prev = v0;
+                    for size in [10.0_f64, 25.0, 45.0] {
+                        let mut b = p3::brep_copy(&mut k, &u).unwrap();
+                        let mapped = map_edges_by_index(&u, &b, &picked);
+                        let res = if is_ch { chamfer(&mut k, &mut b, &mapped, size) } else { fillet(&mut k, &mut b, &mapped, size) };
+                        res.unwrap_or_else(|e| panic!("large {kind} {size}mm failed: {e}"));
+                        let (vol, _) = crate::query::volume_area(&k, &mut b, 1e-4).unwrap();
+                        assert!(vol > prev + 1000.0, "large {kind} {size}mm must substantially increase concave volume: prev={prev:.0} now={vol:.0}");
+                        let tm = crate::tess::tessellate(&k, &mut b, &crate::tess::TessOptions::default()).unwrap();
+                        let mut directed = std::collections::HashMap::<(u32, u32), i32>::new();
+                        for tri in &tm.mesh.triangles {
+                            for (a, c) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                                if a < c { *directed.entry((a, c)).or_default() += 1; } else { *directed.entry((c, a)).or_default() -= 1; }
+                            }
+                        }
+                        assert_eq!(directed.values().filter(|&&n| n != 0).count(), 0, "large {kind} {size}mm must be watertight");
+                        prev = vol;
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

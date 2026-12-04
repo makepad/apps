@@ -11,6 +11,7 @@ mod calibrate;
 mod chat;
 mod clipboard;
 mod merge;
+mod project;
 mod closed_box;
 mod device_assembly;
 mod motion_link;
@@ -58,6 +59,7 @@ mod shape_edit;
 mod sla;
 mod snapshot_service;
 mod study_edit;
+mod subobject_preview;
 mod undo_order;
 mod turn_undo;
 mod variant_sheet;
@@ -814,6 +816,9 @@ pub struct App {
     /// put back.
     #[rust]
     taper_shown: bool,
+    /// GPU-nudged subobject drag preview state (additive union subobjects & rigid cutter ghosts).
+    #[rust]
+    subobject_drag: subobject_preview::SubobjectDragState,
     /// Live distance fields of a drag (their own thread).
     #[rust]
     live: Option<sdf_live::LiveWorker>,
@@ -2535,10 +2540,12 @@ impl App {
     /// Code-tab drafts, pending typing and in-flight source commits keep their state.
     fn undo_redo(&mut self, undo: bool) -> bool {
         self.forget_drag();
+        self.subobject_drag.waiting = None;
         self.state.params.dragging = None;
         live_slice::set_drag_live(false);
         let Some(host) = &mut self.host else { return false };
         host.grow_runs.cancel(self.live_gen);
+        host.cancel_subobject_split();
         host.history(undo);
         self.preview_floor = host.cancel_preview();
         true
@@ -2947,12 +2954,23 @@ impl App {
             None => format!("{file} · not committed: a statement lost its selector, its draft shows"),
         }).or_else(|| self.round_said.take());
         if let Some(c) = &commit {
+            let cap_msg = |pv: Option<&fab::params::ParamView>, hold: &fab::params::ParamValue, why: &str| -> String {
+                if c.key.ends_with("/merged_seam") {
+                    merge::seam_cap_message(hold.num().unwrap_or(0.0), why)
+                } else {
+                    pv.map(|pv| fab::params::cap_message(pv, hold, why)).unwrap_or_else(|| why.to_string())
+                }
+            };
             if done.update.is_some() {
                 if let Some((hold, why)) = &done.capped {
                     let hold = param_view::value(hold);
-                    cap_line = self.param_view(&c.key).map(|pv| fab::params::cap_message(&pv, &hold, why));
+                    let pv = self.param_view(&c.key);
+                    cap_line = Some(cap_msg(pv.as_ref(), &hold, why));
                     self.state.params.refuse(&c.key, hold, Cx::time_now());
                 } else {
+                    if self.state.params.capped.as_ref().is_some_and(|cap| cap.key == c.key && c.key.ends_with("/merged_seam")) {
+                        self.state.params.capped = None;
+                    }
                     cap_line = c.said.clone();
                 }
             } else if lost_draft {
@@ -2961,9 +2979,12 @@ impl App {
                     None => format!("{} · not committed: a statement lost its selector, its draft shows", c.key),
                 });
             } else if !done.ok && model_host::reason(&done.text) != "cancelled" {
+                let why = model_host::reason(&done.text);
                 if let Some(pv) = self.param_view(&c.key) {
-                    cap_line = Some(fab::params::cap_message(&pv, &pv.value, &model_host::reason(&done.text)));
+                    cap_line = Some(cap_msg(Some(&pv), &pv.value, &why));
                     self.state.params.refuse(&c.key, pv.value.clone(), Cx::time_now());
+                } else if c.key.ends_with("/merged_seam") {
+                    cap_line = Some(merge::seam_cap_message(0.0, &why));
                 }
             }
         }
@@ -2991,6 +3012,9 @@ impl App {
         if done.update.is_none() && !done.ok && self.taper_shown {
             self.restore_committed(cx);
         }
+        if done.update.is_none() && self.subobject_drag.active.as_ref().is_some_and(|a| a.settling_job == Some(done.id)) {
+            self.end_subobject_drag(cx, true);
+        }
         if (done.update.is_none() || !done.ok) && self.paste_job.as_ref().is_some_and(|(id, _, _)| *id == done.id) {
             self.paste_job = None;
             if !done.ok {
@@ -3002,6 +3026,7 @@ impl App {
         }
         if let Some((ev, scene, markers, mut params, program, measurements, _, measures_structure)) = done.update.clone() {
             self.taper_shown = false;
+            self.subobject_drag.reset_for_new_head();
             if self.state.tool == Tool::MeasureFit && (switched || self.plate.as_ref().is_none_or(|plate| plate.content != ev.content)) {
                 tools::session::with(|s| s.fit.clear());
             }
@@ -3092,6 +3117,7 @@ impl App {
                     fab::tools::sketch::edit(cx, |d| {
                         d.selected = valid_splines.clone();
                         d.fills = fills;
+                        d.selected_end = None;
                         d.picked = None;
                         d.picked_points.clear();
                         d.change = None;
@@ -3126,6 +3152,11 @@ impl App {
             let frame = (!self.framed || (!had_parts && !self.state.plate.parts.is_empty())) && !std::mem::take(&mut self.keep_view);
             self.framed = true;
             self.plate = Some(ev.clone());
+            if let Some(focus) = self.state.params.focus.clone() {
+                if let Some(obj) = self.part_object_for_feature(&focus) {
+                    self.prewarm_subobject_split(&obj, &focus);
+                }
+            }
             if self.place_boards() {
                 fab::ui::redraw_now(cx, &self.ui, &[ids!(viewport)]);
             }
@@ -3343,13 +3374,58 @@ impl App {
         self.preview_asks.clear();
     }
 
+    /// When a legacy `// Fab merge:` script benefits from smooth-curve / dead-op / headroom upgrade,
+    /// return the preview changes applying that upgrade at `value` so live drags immediately reach
+    /// full smooth transition sizes instead of hitting legacy faceted rollover limits.
+    fn seam_upgrade_preview_changes(
+        &self,
+        key: &str,
+        value: &fab::params::ParamValue,
+    ) -> Option<Vec<fab_model::Change>> {
+        let inst_name = key.strip_suffix("/merged_seam")?;
+        let signed = value.num()?;
+        let (c, _) = self.program.as_ref()?;
+        let inst = c.instance(inst_name)?;
+        let seam = self.state.plate.merged_seams.iter().find(|s| s.instance == inst_name);
+        let seam_max = seam.map(|s| s.max).unwrap_or(0.0);
+        if !merge::needs_upgrade(inst.script.source(), seam_max) {
+            return None;
+        }
+        let chamfer = if signed < 0.0 {
+            true
+        } else if signed > 0.0 {
+            false
+        } else {
+            seam.is_some_and(|s| s.chamfer)
+        };
+        merge::seam_bevel_edits_with_max(
+            c,
+            inst_name,
+            signed.abs(),
+            chamfer,
+            (seam_max > 0.0).then_some(seam_max),
+        )
+        .ok()
+    }
+
     /// Follow the newest cap result with a probe, or restore the held build once probing is done.
     fn cap_step(&mut self, key: &str) {
         let Some(pv) = self.param_view(key) else { return };
         let Some(cap) = self.drag_cap.as_ref().filter(|c| c.key() == key) else { return };
         let Some(held) = self.held.as_mut().filter(|h| h.key == key) else { return };
         let decimals = fab::params::precision(pv.kind, pv.step);
-        let next = if let Some(value) = cap.probe(decimals) {
+        // When a blend refusal reports the exact fitting size, probe it first so live drags
+        // converge to the geometric limit in 1-2 previews instead of a full binary search.
+        let probe_default = cap.probe(decimals);
+        let hint_probe = probe_default.as_ref().and_then(|p| p.num()).and_then(|mid| {
+            let hint = merge::parse_fit_hint_mm(&held.why)?;
+            let scale = 10.0_f64.powi(decimals as i32);
+            let h = (hint * scale).floor() / scale;
+            let sign = if mid < 0.0 { -1.0 } else { 1.0 };
+            let candidate = fab::params::ParamValue::Num(sign * h);
+            (h > 0.0 && !cap.knows(&candidate) && cap.blocked(&candidate).is_none()).then_some(candidate)
+        });
+        let next = if let Some(value) = hint_probe.or(probe_default) {
             Some((value, false))
         } else if self.shown_ok.as_ref().is_none_or(|(k, value)| k.as_str() != key || value != &held.hold) {
             Some((held.hold.clone(), true))
@@ -3358,7 +3434,10 @@ impl App {
         };
         held.next = None;
         // a command's value is tried as the changes it writes; a part's, as its parameter
-        let changes = next.as_ref().and_then(|(value, _)| self.round_changes(key, value.num()?));
+        let changes = next.as_ref().and_then(|(value, _)| {
+            self.round_changes(key, value.num()?)
+                .or_else(|| self.seam_upgrade_preview_changes(key, value))
+        });
         let Some(held) = self.held.as_mut() else { return };
         if let (Some((value, is_re_preview)), Some(host)) = (next, &mut self.host) {
             let key = key.to_string();
@@ -3432,6 +3511,11 @@ impl App {
             P::Hover(k) => {
                 if self.state.params.hover != *k {
                     self.state.params.hover = k.clone();
+                    if let Some((feature, _)) = k.as_deref().and_then(subobject_preview::parse_placement_key) {
+                        if let Some(obj) = self.part_object_for_feature(&feature) {
+                            self.prewarm_subobject_split(&obj, &feature);
+                        }
+                    }
                     // A hovered parameter shows its tool's ghost (while nothing is being edited).
                     if self.state.params.dragging.is_none() && self.state.params.pending.is_empty() && self.selected_ghost().is_none() {
                         match k.as_ref().and_then(|k| self.param_value(k)) {
@@ -3441,7 +3525,14 @@ impl App {
                     }
                 }
             }
-            P::Focus(o) => self.state.params.focus = o.clone(),
+            P::Focus(o) => {
+                self.state.params.focus = o.clone();
+                if let Some(feature) = o.as_deref() {
+                    if let Some(obj) = self.part_object_for_feature(feature) {
+                        self.prewarm_subobject_split(&obj, feature);
+                    }
+                }
+            }
             P::Weigh { object, open } => self.weigh(cx, object, *open),
             P::Place { object, feature, gesture, done } => {
                 // The gizmo's gesture as the feature's placement in its script (from the
@@ -3493,27 +3584,44 @@ impl App {
                 self.state.params.dragging = Some((key.clone(), value.clone()));
                 live_slice::set_drag_live(true);
                 self.state.params.set_pending(key, value.clone());
-                self.request_ghost(key, value);
-                // A part drawn from its field shows the live value in its field; any other
-                // part (or one shown as its mesh): its instance rebuilt in draft (newest wins).
-                let steps = &self.state.steps;
-                if let Some(i) = steps.editing.filter(|i| steps.marker == Some(*i) && steps.preview_off.is_none()) {
-                    self.request_step(i, Some((key.clone(), param_view::model_value(value))));
-                } else if self.field_drawn(object) {
-                    self.request_live(key, value);
-                } else if let Some(PartAction::SketchRemake { instance, name, make }) = self.sketch_param(object, key, value) {
-                    let live = fab::api::SketchLive { instance, splines: Vec::new(), remake: Some((name, make)) };
-                    if !self.taper_preview(cx, &live) {
+                // A part drawn from its field shows the live value in its field; an additive
+                // subobject inside a unioned / composed part glides via GPU `SceneState::nudge`;
+                // any other part (or one shown as its mesh): its instance rebuilt in draft.
+                let step_editing = self.state.steps.editing.filter(|i| self.state.steps.marker == Some(*i) && self.state.steps.preview_off.is_none());
+                if step_editing.is_none() && !self.field_drawn(object) && self.subobject_preview_try(cx, object, key, value) {
+                    // Handled purely via GPU subobject split nudge (zero B-rep work during drag).
+                } else {
+                    if self.subobject_drag.is_active() {
+                        self.end_subobject_drag(cx, true);
+                    }
+                    self.subobject_drag.waiting = None;
+                    if !self.try_rigid_cutter_ghost(object, key, value) {
+                        self.request_ghost(key, value);
+                    }
+                    if let Some(i) = step_editing {
+                        self.request_step(i, Some((key.clone(), param_view::model_value(value))));
+                    } else if self.field_drawn(object) {
+                        self.request_live(key, value);
+                    } else if let Some(PartAction::SketchRemake { instance, name, make }) = self.sketch_param(object, key, value) {
+                        let live = fab::api::SketchLive { instance, splines: Vec::new(), remake: Some((name, make)) };
+                        if !self.taper_preview(cx, &live) {
+                            if let Some(host) = &mut self.host {
+                                let gen = host.preview_param(key.clone(), param_view::model_value(value));
+                                self.preview_asks.insert(gen, (key.clone(), value.clone()));
+                                self.preview_latest = gen;
+                            }
+                        }
+                    } else if let Some(changes) = self.seam_upgrade_preview_changes(key, value) {
                         if let Some(host) = &mut self.host {
-                            let gen = host.preview_param(key.clone(), param_view::model_value(value));
+                            let gen = host.preview_changes(key.clone(), param_view::model_value(value), changes, false);
                             self.preview_asks.insert(gen, (key.clone(), value.clone()));
                             self.preview_latest = gen;
                         }
+                    } else if let Some(host) = &mut self.host {
+                        let gen = host.preview_param(key.clone(), param_view::model_value(value));
+                        self.preview_asks.insert(gen, (key.clone(), value.clone()));
+                        self.preview_latest = gen;
                     }
-                } else if let Some(host) = &mut self.host {
-                    let gen = host.preview_param(key.clone(), param_view::model_value(value));
-                    self.preview_asks.insert(gen, (key.clone(), value.clone()));
-                    self.preview_latest = gen;
                 }
             }
             // a sketch extrusion's height or bevel from the part's own handles: the sketch's
@@ -3537,11 +3645,8 @@ impl App {
                     } else {
                         self.state.plate.merged_seams.iter().find(|s| s.instance == inst).is_some_and(|s| s.chamfer)
                     };
-                    self.drag_cap = None;
-                    self.held = None;
-                    self.state.params.dragging = None;
-                    live_slice::set_drag_live(false);
-                    self.preview_asks.clear();
+                    // Keep `drag_cap` & `held` alive so `PartAction::SeamBevel` can seed its
+                    // binary-search clamping from what the live drag already proved!
                     self.part_action(cx, &PartAction::SeamBevel { instance: inst.to_string(), value: v.abs(), chamfer });
                 }
             }
@@ -3571,8 +3676,14 @@ impl App {
                 // the worker's fallback, and a capped answer moves the control there (refuse).
                 let held_back = drag.as_ref().is_some_and(|cap| cap.blocked(value).is_some());
                 let shown = if held_back { good.clone().unwrap_or_else(|| asked.clone()) } else { asked.clone() };
+                self.subobject_drag.waiting = None;
+                self.subobject_drag.ghost_base = None;
+                let subobject_commit = self.update_subobject_commit_nudge(object, key, &shown);
+                if !subobject_commit && self.subobject_drag.is_active() {
+                    self.end_subobject_drag(cx, true);
+                }
                 let field = self.field_drawn(object);
-                if !fab_model::params::commits_only(key) {
+                if !fab_model::params::commits_only(key) && !subobject_commit {
                     self.request_ghost(key, &shown);
                     if field {
                         self.request_live(key, &shown);
@@ -3592,11 +3703,17 @@ impl App {
                 let Some(host) = &mut self.host else { return };
                 // A preview still to come is older than the commit: never shown over it. One
                 // building the value let go goes on: the commit reads what it builds.
+                host.cancel_subobject_split();
                 self.preview_floor = host.commit_preview(key, &param_view::model_value(&asked));
                 let steps = &self.state.steps;
                 let step = steps.editing.and_then(|i| steps.chips.get(i)).map(|c| format!("{} ({})", c.verb, c.id));
                 let id = host.set_param(key, param_view::model_value(&asked), good.map(|g| (param_view::model_value(&g), decimals)), step);
                 self.param_job = Some(id);
+                if subobject_commit {
+                    if let Some(active) = &mut self.subobject_drag.active {
+                        active.settling_job = Some(id);
+                    }
+                }
                 self.param_commit = Some(ParamCommit { id, key: key.clone(), said, value: param_view::model_value(&asked) });
             }
             P::Link { object, key, code, value } => {
@@ -3604,6 +3721,7 @@ impl App {
                     return;
                 }
                 self.forget_drag();
+                self.end_subobject_drag(cx, true);
                 self.state.params.dragging = None;
                 live_slice::set_drag_live(false);
                 self.state.params.set_pending(key, fab::params::ParamValue::Num(*value));
@@ -3656,6 +3774,8 @@ impl App {
 
     /// Back to the committed plate after a cancelled preview.
     fn restore_committed(&mut self, cx: &mut Cx) {
+        self.subobject_drag.ghost_base = None;
+        self.end_subobject_drag(cx, true);
         if std::mem::take(&mut self.taper_shown) {
             if let Some(scene) = self.model_scene.clone() {
                 cx.action(ShellAction::SceneUpdated { scene, frame: false });
@@ -3687,6 +3807,254 @@ impl App {
             }
         }
         self.ui.redraw(cx);
+    }
+
+    /// Find the placed part object (`instance/root`) that owns a subobject (`instance/feature`).
+    fn part_object_for_feature(&self, feature: &str) -> Option<String> {
+        let (feat_inst, _) = fab_model::program::split_id(feature)?;
+        let (Some((c, _)), Some(ev)) = (&self.program, &self.plate) else { return None };
+        // Prefer the currently active / selected part when it belongs to the same instance.
+        if let Some(active_el) = self.state.scene_state.selection.active {
+            if let Some(part) = self.state.plate.part_of(active_el).and_then(|i| self.state.plate.parts.get(i)) {
+                if fab_model::program::split_id(&part.object).is_some_and(|(i, _)| i == feat_inst)
+                    && subobject_preview::can_union_split(c, ev, &part.object, feature)
+                {
+                    return Some(part.object.clone());
+                }
+            }
+        }
+        ev.plate
+            .placed_parts()
+            .find(|p| {
+                fab_model::program::split_id(&p.object).is_some_and(|(i, _)| i == feat_inst)
+                    && subobject_preview::can_union_split(c, ev, &p.object, feature)
+            })
+            .map(|p| p.object.clone())
+    }
+
+    /// Background-prepare the static/moving split scene for an additive union subobject so that
+    /// dragging starts immediately at 120 FPS on the GPU with zero wait.
+    fn prewarm_subobject_split(&mut self, object: &str, feature: &str) {
+        if self.wants_bed_only() || self.state.plate.whole.is_some() || self.step_view.scene.is_some() {
+            return;
+        }
+        let Some(head) = self.status.head else { return };
+        if self.subobject_drag.is_unsplittable(head, object, feature)
+            || self.subobject_drag.prepared_for(head, object, feature).is_some()
+            || self.subobject_drag.pending_for(head, object, feature).is_some()
+        {
+            return;
+        }
+        let (Some((c, _)), Some(ev)) = (&self.program, &self.plate) else { return };
+        if !subobject_preview::can_union_split(c, ev, object, feature) {
+            return;
+        }
+        let Some(host) = &mut self.host else { return };
+        let gen = host.prepare_subobject_split(object.to_string(), feature.to_string());
+        self.subobject_drag.pending_req = Some((gen, head, object.to_string(), feature.to_string()));
+    }
+
+    /// Install the split scene (once) and update `SceneState::nudge` on the moving subobject element.
+    fn apply_subobject_nudge(
+        &mut self,
+        cx: &mut Cx,
+        object: &str,
+        feature: &str,
+        field: subobject_preview::PlacementField,
+        value: &fab::params::ParamValue,
+    ) -> bool {
+        let Some(head) = self.status.head else { return false };
+        let already_active = self.subobject_drag.active.as_ref().is_some_and(|a| a.object == object && a.feature == feature);
+        if already_active {
+            let (sub_name, pose) = {
+                let active = self.subobject_drag.active.as_ref().unwrap();
+                let Some((at, rot, scale)) = subobject_preview::apply_placement_value(active.split.own_place, field, value) else {
+                    return false;
+                };
+                let Some(pose) = active.split.delta_pose_m(at, rot, scale) else { return false };
+                (active.sub_name.clone(), pose)
+            };
+            let Some(sub_el) = self.state.scene.elements.iter().find(|e| e.name == sub_name).map(|e| e.id) else {
+                return false;
+            };
+            self.state.scene_state.set_nudge(Some((sub_el, pose)));
+            if let Some(active) = &mut self.subobject_drag.active {
+                active.last_pose = pose;
+            }
+            return true;
+        }
+        let Some((sub_name, split, scene)) = self.subobject_drag.prepared_for(head, object, feature).map(|p| {
+            (p.sub_name.clone(), p.split.clone(), p.scene.clone())
+        }) else {
+            return false;
+        };
+        let Some((at, rot, scale)) = subobject_preview::apply_placement_value(split.own_place, field, value) else {
+            return false;
+        };
+        let Some(pose) = split.delta_pose_m(at, rot, scale) else { return false };
+        // Install the transient split scene synchronously so `sub_name` exists in `state.scene`
+        // and `set_nudge` applies before the very next draw (zero 1-frame flash at rest pose).
+        self.dispatch(cx, &ShellAction::SceneUpdated { scene, frame: false });
+        let Some(sub_el) = self.state.scene.elements.iter().find(|e| e.name == sub_name).map(|e| e.id) else {
+            return false;
+        };
+        self.state.scene_state.set_nudge(Some((sub_el, pose)));
+        self.subobject_drag.active = Some(subobject_preview::ActiveSubobjectDrag {
+            object: object.to_string(),
+            feature: feature.to_string(),
+            sub_name,
+            split,
+            last_pose: pose,
+            settling_job: None,
+        });
+        true
+    }
+
+    /// Try to handle a `ParamAction::Preview` purely on the GPU via a split union scene.
+    fn subobject_preview_try(&mut self, cx: &mut Cx, object: &str, key: &str, value: &fab::params::ParamValue) -> bool {
+        if self.wants_bed_only() || self.state.plate.whole.is_some() || self.step_view.scene.is_some() {
+            return false;
+        }
+        let Some((feature, field)) = subobject_preview::parse_placement_key(key) else {
+            return false;
+        };
+        if matches!(field, subobject_preview::PlacementField::Scale | subobject_preview::PlacementField::ScaleAxis(_))
+            && self.param_view(key).is_some_and(|pv| pv.kind != fab::params::ParamKind::Ratio)
+        {
+            return false;
+        }
+        let Some(head) = self.status.head else { return false };
+        if self.subobject_drag.is_unsplittable(head, object, &feature) {
+            return false;
+        }
+        let eligible = matches!((&self.program, &self.plate), (Some((c, _)), Some(ev)) if subobject_preview::can_union_split(c, ev, object, &feature));
+        if !eligible {
+            return false;
+        }
+        if self.subobject_drag.active.as_ref().is_some_and(|a| a.object != object || a.feature != feature) {
+            self.end_subobject_drag(cx, false);
+        }
+        if self.apply_subobject_nudge(cx, object, &feature, field, value) {
+            self.subobject_drag.waiting = None;
+            return true;
+        }
+        // Not pre-warmed yet: request the split on demand and hold this frame's value until it lands (~5-15 ms).
+        if self.subobject_drag.pending_for(head, object, &feature).is_none() {
+            let Some(host) = &mut self.host else { return false };
+            let g = host.prepare_subobject_split(object.to_string(), feature.clone());
+            self.subobject_drag.pending_req = Some((g, head, object.to_string(), feature.clone()));
+        }
+        self.subobject_drag.waiting = Some(subobject_preview::WaitingSubobjectDrag {
+            object: object.to_string(),
+            feature,
+            key: key.to_string(),
+            field,
+            value: value.clone(),
+        });
+        true
+    }
+
+    /// If a GPU subobject drag is active for `(object, key)`, snap its nudge to the final committed
+    /// value so it stays seamlessly in place while `Job::Param` computes the exact union/seam.
+    fn update_subobject_commit_nudge(&mut self, object: &str, key: &str, value: &fab::params::ParamValue) -> bool {
+        let Some((feature, field)) = subobject_preview::parse_placement_key(key) else {
+            return false;
+        };
+        let Some(active) = self.subobject_drag.active.as_mut().filter(|a| a.object == object && a.feature == feature) else {
+            return false;
+        };
+        if let Some((at, rot, scale)) = subobject_preview::apply_placement_value(active.split.own_place, field, value) {
+            if let Some(pose) = active.split.delta_pose_m(at, rot, scale) {
+                if let Some(sub_el) = self.state.scene.elements.iter().find(|e| e.name == active.sub_name).map(|e| e.id) {
+                    self.state.scene_state.set_nudge(Some((sub_el, pose)));
+                    active.last_pose = pose;
+                }
+            }
+        }
+        true
+    }
+
+    /// Rigidly transform a committed single-body subtractive cutter ghost on the UI thread so the
+    /// cutter outline moves at 120 FPS without waiting for `GhostWorker`.
+    fn try_rigid_cutter_ghost(&mut self, object: &str, key: &str, value: &fab::params::ParamValue) -> bool {
+        let Some((feature, field)) = subobject_preview::parse_placement_key(key) else {
+            return false;
+        };
+        if matches!(field, subobject_preview::PlacementField::Scale | subobject_preview::PlacementField::ScaleAxis(_))
+            && self.param_view(key).is_some_and(|pv| pv.kind != fab::params::ParamKind::Ratio)
+        {
+            return false;
+        }
+        let Some(head) = self.status.head else { return false };
+        let has_base = self.subobject_drag.ghost_base.as_ref().is_some_and(|b| b.head == head && b.object == object && b.feature == feature);
+        if !has_base {
+            let captured = match (&self.program, &self.plate, &self.state.params.ghost) {
+                (Some((c, _)), Some(ev), Some(ghost)) => {
+                    subobject_preview::capture_cutter_ghost(head, c, ev, object, &feature, ghost)
+                }
+                _ => None,
+            };
+            self.subobject_drag.ghost_base = captured;
+        }
+        let Some(base) = &self.subobject_drag.ghost_base else { return false };
+        let Some(transformed) = subobject_preview::transform_ghost(base, key, field, value) else {
+            return false;
+        };
+        self.ghost_gen += 1;
+        self.state.params.ghost = Some(transformed);
+        true
+    }
+
+    /// Tear down any active GPU subobject split scene, optionally restoring `self.model_scene`.
+    fn end_subobject_drag(&mut self, cx: &mut Cx, restore_scene: bool) {
+        self.subobject_drag.waiting = None;
+        if self.subobject_drag.active.take().is_some() {
+            self.state.scene_state.set_nudge(None);
+            if restore_scene && !self.wants_bed_only() && self.state.plate.whole.is_none() && self.step_view.scene.is_none() {
+                if let Some(scene) = self.model_scene.clone() {
+                    self.dispatch(cx, &ShellAction::SceneUpdated { scene, frame: false });
+                }
+            }
+        }
+    }
+
+    /// Receive a prepared split scene from the model worker and immediately apply it if a drag is waiting.
+    fn host_subobject_split(&mut self, cx: &mut Cx, done: &model_host::SubobjectSplitDone) {
+        if self.subobject_drag.pending_req.as_ref().is_some_and(|(g, ..)| *g == done.gen) {
+            self.subobject_drag.pending_req = None;
+        }
+        if Some(done.head) != self.status.head {
+            return;
+        }
+        match &done.split {
+            Some((split, scene)) => {
+                self.subobject_drag.prepared = Some(subobject_preview::PreparedSplit {
+                    head: done.head,
+                    object: done.object.clone(),
+                    feature: done.feature.clone(),
+                    sub_name: done.sub_name.clone(),
+                    split: split.clone(),
+                    scene: scene.clone(),
+                });
+                let waiting = self.subobject_drag.waiting.take_if(|w| w.object == done.object && w.feature == done.feature);
+                if let Some(w) = waiting.filter(|_| self.state.params.dragging.is_some()) {
+                    if self.apply_subobject_nudge(cx, &w.object, &w.feature, w.field, &w.value) {
+                        fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
+                    }
+                }
+            }
+            None => {
+                self.subobject_drag.unsplittable = Some((done.head, done.object.clone(), done.feature.clone()));
+                let waiting = self.subobject_drag.waiting.take_if(|w| w.object == done.object && w.feature == done.feature);
+                if let Some(w) = waiting.filter(|_| self.state.params.dragging.is_some()) {
+                    if let Some(host) = &mut self.host {
+                        let gen = host.preview_param(w.key.clone(), param_view::model_value(&w.value));
+                        self.preview_asks.insert(gen, (w.key, w.value));
+                        self.preview_latest = gen;
+                    }
+                }
+            }
+        }
     }
 
     /// The code panel and the feature tree.
@@ -4010,7 +4378,7 @@ impl App {
         }
         self.plate = Some(ev.clone());
         self.model_scene = Some(scene.clone());
-        if !self.previewing && !self.showing_bed && self.state.plate.whole.is_none() {
+        if !self.previewing && !self.showing_bed && self.state.plate.whole.is_none() && !self.subobject_drag.is_active() {
             cx.action(ShellAction::SceneUpdated { scene: scene.clone(), frame: false });
         }
     }
@@ -4018,6 +4386,9 @@ impl App {
     /// A live preview arrived: show it unless a commit or cancel overtook it.
     fn host_preview(&mut self, cx: &mut Cx, p: &model_host::PreviewDone) {
         if p.gen <= self.preview_floor {
+            return;
+        }
+        if self.subobject_drag.is_active() && p.key != "source" && p.key != model_host::DROP_PREVIEW {
             return;
         }
         if p.key == model_host::DROP_PREVIEW {
@@ -4087,13 +4458,20 @@ impl App {
                             if !is_re_preview {
                                 held.hold = value.clone();
                                 self.state.params.cap(key, value.clone(), Cx::time_now(), false);
-                                held.message = pv.as_ref().map(|pv| fab::params::cap_message(pv, &held.hold, &held.why)).unwrap_or_else(|| held.why.clone());
+                                held.message = if key.ends_with("/merged_seam") {
+                                    merge::seam_cap_message(held.hold.num().unwrap_or(0.0), &held.why)
+                                } else {
+                                    pv.as_ref().map(|pv| fab::params::cap_message(pv, &held.hold, &held.why)).unwrap_or_else(|| held.why.clone())
+                                };
                             }
                             self.state.ui.notices.say(NoticeView::Plate, held.message.clone());
                         }
                         if !is_re_preview { self.cap_step(key); }
                     } else {
                         self.held = None;
+                        if p.key.ends_with("/merged_seam") && self.state.params.capped.as_ref().is_some_and(|c| c.key == p.key) {
+                            self.state.params.capped = None;
+                        }
                     }
                 }
                 // A mesh part's parameter dragged under the slice view reslices from its preview.
@@ -4110,18 +4488,25 @@ impl App {
                 if p.gen >= self.preview_latest {
                     if let Some((key, hold)) = capped {
                         let pv = self.param_view(key);
+                        let format_cap = |h: &fab::params::ParamValue, why: &str| {
+                            if key.ends_with("/merged_seam") {
+                                merge::seam_cap_message(h.num().unwrap_or(0.0), why)
+                            } else {
+                                pv.as_ref().map(|pv| fab::params::cap_message(pv, h, why)).unwrap_or_else(|| why.to_string())
+                            }
+                        };
                         let next = self.held.as_ref().filter(|h| h.key == *key)
                             .and_then(|h| h.next.filter(|(gen, _)| *gen == p.gen));
                         if let Some((_, is_re_preview)) = next {
                             if let Some(held) = &mut self.held {
                                 held.why = e.clone();
-                                held.message = pv.as_ref().map(|pv| fab::params::cap_message(pv, &held.hold, e)).unwrap_or_else(|| e.clone());
+                                held.message = format_cap(&held.hold, e);
                                 held.next = None;
                                 self.state.ui.notices.say(NoticeView::Plate, held.message.clone());
                             }
                             if !is_re_preview { self.cap_step(key); }
                         } else {
-                            let message = pv.as_ref().map(|pv| fab::params::cap_message(pv, &hold, e)).unwrap_or_else(|| e.clone());
+                            let message = format_cap(&hold, e);
                             self.state.params.cap(key, hold.clone(), Cx::time_now(), true);
                             self.state.ui.notices.say(NoticeView::Plate, message.clone());
                             self.held = Some(Held { key: key.clone(), hold, why: e.clone(), message, next: None });
@@ -5803,7 +6188,7 @@ impl App {
         let Some(rm) = ev.render.get_mut(i) else { return false };
 
         let mut built_bevel = false;
-        if bevel_edit {
+        if bevel_edit || s.plane.is_some() {
             let extrude_vals = match make {
                 SketchMake::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, taper, twist, .. } => {
                     Some((*height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist))
@@ -5830,7 +6215,7 @@ impl App {
                     }
                 }
             }
-            if !built_bevel && !stretch_only {
+            if !built_bevel && (!stretch_only || s.plane.is_some()) {
                 return false;
             }
         }
@@ -6005,14 +6390,109 @@ impl App {
             return;
         }
         if let PartAction::SeamBevelPreview(preview) = a {
-            let Some(host) = &mut self.host else { return };
-            match preview
-                .as_ref()
-                .and_then(|(instance, value, chamfer)| merge::seam_bevel_preview(&self.program.as_ref()?.0, instance, *value, *chamfer))
-            {
-                Some((file, text)) => { host.preview_source(file, text); }
-                None => { host.cancel_preview(); }
+            match preview {
+                Some((instance, value, chamfer)) => {
+                    let key = format!("{instance}/merged_seam");
+                    let signed = if *chamfer && *value > 0.0 { -*value } else { *value };
+                    let pv = fab::params::ParamValue::Num(signed);
+                    if self.drag_cap.as_ref().is_none_or(|c| c.key() != key.as_str()) {
+                        self.forget_drag();
+                        let start_signed = self
+                            .state
+                            .plate
+                            .merged_seams
+                            .iter()
+                            .find(|s| s.instance == *instance)
+                            .map(|s| if s.chamfer && s.value > 0.0 { -s.value } else { s.value })
+                            .unwrap_or(0.0);
+                        let start = fab::params::ParamValue::Num(start_signed);
+                        self.shown_ok = Some((key.clone(), start.clone()));
+                        self.drag_cap = Some(fab::params::DragCap::new(&key, &start));
+                    }
+                    if let Some(hold) = self.drag_cap.as_ref().and_then(|c| c.blocked(&pv)) {
+                        self.state.params.cap(&key, hold, Cx::time_now(), true);
+                        cx.redraw_all();
+                        return;
+                    }
+                    self.state.params.dragging = Some((key.clone(), pv.clone()));
+                    live_slice::set_drag_live(true);
+                    self.state.params.set_pending(&key, pv.clone());
+                    let upgrade = self.seam_upgrade_preview_changes(&key, &pv);
+                    if let Some(host) = &mut self.host {
+                        let gen = match upgrade {
+                            Some(changes) => host.preview_changes(key.clone(), fab_model::params::PValue::Num(signed), changes, false),
+                            None => host.preview_param(key.clone(), fab_model::params::PValue::Num(signed)),
+                        };
+                        self.preview_asks.insert(gen, (key, pv));
+                        self.preview_latest = gen;
+                    }
+                }
+                None => {
+                    self.forget_drag();
+                    self.state.params.dragging = None;
+                    live_slice::set_drag_live(false);
+                    self.state.params.pending.retain(|(k, _)| !k.ends_with("/merged_seam"));
+                    if self.state.params.capped.as_ref().is_some_and(|c| c.key.ends_with("/merged_seam")) {
+                        self.state.params.capped = None;
+                    }
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                    }
+                    self.restore_committed(cx);
+                    self.state.ui.notices.clear(NoticeView::Plate);
+                    cx.redraw_all();
+                }
             }
+            return;
+        }
+        if let PartAction::SeamBevel { instance, value, chamfer } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                return;
+            }
+            let key = format!("{instance}/merged_seam");
+            let drag = self.drag_cap.take().filter(|c| c.key() == key.as_str());
+            let held = self.held.take().filter(|h| h.key == key);
+            self.preview_asks.clear();
+            self.shown_ok = None;
+            self.state.params.dragging = None;
+            live_slice::set_drag_live(false);
+            self.state.params.pending.retain(|(k, _)| *k != key);
+            let sign = if *chamfer && *value > 0.0 { -1.0 } else { 1.0 };
+            let asked_pv = fab::params::ParamValue::Num(sign * *value);
+            // If the live drag already converged onto the exact geometric limit, commit it directly;
+            // otherwise seed `Job::SeamBevel`'s binary search with the highest valid same-style value.
+            let (commit_val, good) = if *value > 0.0 {
+                if let Some(cap) = &drag {
+                    if let Some(hold) = cap.blocked(&asked_pv).and_then(|h| h.num()) {
+                        if cap.probe(1).is_none() && hold * sign >= 0.0 {
+                            (hold.abs(), hold.abs())
+                        } else {
+                            let g = if hold * sign >= 0.0 { hold.abs() } else { 0.0 };
+                            (*value, g)
+                        }
+                    } else {
+                        let g = cap.hold_for(&asked_pv).num().filter(|h| h * sign >= 0.0).map(f64::abs).unwrap_or(0.0);
+                        (*value, g)
+                    }
+                } else {
+                    (*value, 0.0)
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            if let Some(host) = &mut self.host {
+                let commit_signed = if *chamfer && commit_val > 0.0 { -commit_val } else { commit_val };
+                self.preview_floor = host.commit_preview(&key, &fab_model::params::PValue::Num(commit_signed));
+                let id = host.seam_bevel(instance.clone(), commit_val, *chamfer, good);
+                self.param_job = Some(id);
+                self.param_commit = Some(ParamCommit {
+                    id,
+                    key,
+                    said: held.map(|h| h.message),
+                    value: fab_model::params::PValue::Num(commit_signed),
+                });
+            }
+            cx.redraw_all();
             return;
         }
         if let PartAction::SketchExtrudeToLoft { instance, name } = a {
@@ -6033,6 +6513,35 @@ impl App {
                         let job = host.edit(edits);
                         self.paste_job = Some((job, vec![(instance.clone(), top_spline)], Vec::new()));
                         self.state.ui.notices.say(NoticeView::Plate, format!("Converted {name} into an editable spline loft"));
+                    }
+                }
+                Err(msg) => {
+                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                }
+            }
+            cx.redraw_all();
+            return;
+        }
+        if let PartAction::SketchProjectExtrude { instance, spline, target, dir, height, conformal } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to extrude a projected shape.".into());
+                cx.redraw_all();
+                return;
+            }
+            let (Some((c, _)), Some(ev)) = (&self.program, &self.plate) else {
+                self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+                cx.redraw_all();
+                return;
+            };
+            match project::project_extrude_plan(c, ev, instance, spline, target, *dir, *height, *conformal) {
+                Ok(plan) => {
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                        let job = host.edit(plan.changes);
+                        self.paste_job = Some((job, Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.state.ui.notices.say(NoticeView::Plate, plan.summary);
+                    } else {
+                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready yet.".into());
                     }
                 }
                 Err(msg) => {
@@ -6193,6 +6702,7 @@ impl App {
                     return;
                 }
                 let Some((program, _)) = &self.program else { return };
+                let created_sketch_solids = plate_edit::sketch_make_created(program, a);
                 let edits = match plate_edit::edits(program, &ev, a) {
                     Ok(edits) => edits,
                     Err(why) => {
@@ -6203,6 +6713,9 @@ impl App {
                 };
                 if let (false, Some(host)) = (edits.is_empty(), &mut self.host) {
                     let job = host.edit(edits);
+                    if !created_sketch_solids.is_empty() {
+                        self.paste_job = Some((job, Vec::new(), created_sketch_solids));
+                    }
                     if let PartAction::SetPrint { objects, print } = a {
                         self.eyes.extend(objects.iter().map(|object| (job, object.clone(), Eye::Print(*print))));
                         self.show_eyes();
@@ -6652,6 +7165,9 @@ impl MatchEvent for App {
             if let Some(ghost::GhostAction(gen, view)) = action.downcast_ref::<ghost::GhostAction>() {
                 // Only the newest request's ghost shows (a slower older one never overwrites it).
                 if *gen == self.ghost_gen {
+                    if self.state.params.dragging.is_none() && self.state.params.pending.is_empty() {
+                        self.subobject_drag.ghost_base = None;
+                    }
                     self.state.params.ghost = view.clone().filter(|g| !g.bodies.is_empty());
                     // Ghost geometry and its presence readout live in the viewport and part panel.
                     fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(tab_part), ids!(xr)]);
@@ -6956,6 +7472,9 @@ impl MatchEvent for App {
                     }
                     HostAction::Preview(p) => {
                         self.host_preview(cx, p);
+                    }
+                    HostAction::SubobjectSplit(done) => {
+                        self.host_subobject_split(cx, done);
                     }
                     HostAction::RoundPlan { id, plan } => {
                         self.round_planned(cx, *id, plan);

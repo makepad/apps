@@ -4582,7 +4582,7 @@ fn a_sketch_builds_its_solids_where_its_splines_are() {
         let a = i as f64 * std::f64::consts::TAU / n as f64;
         [((cx + r * a.cos()) * 1000.0).round() / 1000.0, ((cy + r * a.sin()) * 1000.0).round() / 1000.0]
     }).collect::<Vec<_>>();
-    let spline = |name: &str, points, z, smooth, closed| Spline { name: name.into(), points, z, smooth, closed, shape: None };
+    let spline = |name: &str, points, z, smooth, closed| Spline { name: name.into(), points, z, smooth, closed, handles: Vec::new(), shape: None, plane: None, project: None };
     let mut sketch = Sketch {
         splines: vec![
             spline("spline1", ring(150.0, 120.0, 12.0, 5), 0.0, true, true),
@@ -4634,7 +4634,7 @@ fn a_sketch_builds_its_solids_where_its_splines_are() {
     assert!((part(&ev3, "extrude1").max[2] - 9.0).abs() < 0.05, "taller, chamfered top and bottom");
     // a circle's outline as a sheet, its rim a spline at its top, then thickened outward: a pipe
     let mut piped = sketch.clone();
-    piped.splines.push(Spline { name: "rim1".into(), points: Vec::new(), z: 0.0, smooth: true, closed: true, shape: None });
+    piped.splines.push(Spline { name: "rim1".into(), points: Vec::new(), z: 0.0, smooth: true, closed: true, handles: Vec::new(), shape: None, plane: None, project: None });
     piped.solids = vec![Solid { name: "wall1".into(), make: Make::Wall { of: "spline1".into(), rim: "rim1".into(), height: 8.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 } }];
     piped.sync_rims();
     assert_eq!((piped.spline("rim1").unwrap().z, piped.spline("rim1").unwrap().points.len()), (8.0, 5), "the rim is the outline at the top");
@@ -4679,7 +4679,7 @@ fn an_old_sketch_with_rods_is_rewritten_whole() {
     let mut m = FabModel::load("old", project, [("sketch1.cad.splash".to_string(), old.to_string())].into()).expect("the old sketch loads");
     let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
     let sketch = Sketch::parse(old).expect("reads the old sketch");
-    assert_eq!(sketch.splines, vec![Spline { name: "spline1".into(), points: vec![[100.0, 100.0], [120.0, 100.0], [110.0, 120.0]], z: 0.0, smooth: true, closed: true, shape: None }]);
+    assert_eq!(sketch.splines, vec![Spline { name: "spline1".into(), points: vec![[100.0, 100.0], [120.0, 100.0], [110.0, 120.0]], z: 0.0, smooth: true, closed: true, handles: Vec::new(), shape: None, plane: None, project: None }]);
     assert!(crate::sketch::has_rods(old) && !crate::sketch::has_rods(&sketch.source()));
     let (_, _, ev) = apply(&mut m, &mut e, "rewrite", crate::sketch::changes("sketch1", "sketch1.cad.splash", false, true, &sketch));
     assert_eq!(ev.plate.placed_parts().count(), 0, "no rods: the sketch emits nothing yet");
@@ -4690,7 +4690,7 @@ fn an_old_sketch_with_rods_is_rewritten_whole() {
 #[test]
 fn shapes_build_from_their_exact_outlines() {
     use crate::sketch::{Make, Sketch, Solid, Spline};
-    let shape = |name: &str, text: &str, points: Vec<[f64; 2]>, smooth: bool| Spline { name: name.into(), points, z: 0.0, smooth, closed: true, shape: Some(text.into()) };
+    let shape = |name: &str, text: &str, points: Vec<[f64; 2]>, smooth: bool| Spline { name: name.into(), points, z: 0.0, smooth, closed: true, handles: Vec::new(), shape: Some(text.into()), plane: None, project: None };
     // (their points as the sketch tool writes them; the builds read the shapes)
     let rect = shape("spline1", "rect 100 100 40 30 5 4 0", vec![[95.0, 85.0], [115.0, 85.0], [120.0, 90.0], [120.0, 110.0], [115.0, 115.0], [85.0, 115.0], [80.0, 110.0], [80.0, 90.0], [85.0, 85.0]], false);
     let circle = shape("spline2", "circle 200 100 10 0 0 0 0", (0..12).map(|i| { let a = i as f64 * std::f64::consts::TAU / 12.0; [200.0 + 10.0 * a.cos(), 100.0 + 10.0 * a.sin()] }).collect(), true);
@@ -4751,12 +4751,12 @@ fn basic_shapes_extrude_taper_fillet_and_chamfer_cleanly() {
         }).collect()
     };
     let splines = vec![
-        Spline { name: "s_circle".into(), points: circle_pts(60.0, 80.0, 15.0), z: 0.0, smooth: true, closed: true, shape: Some("circle 60 80 15 0 0 0 0".into()) },
-        Spline { name: "s_rect".into(), points: vec![[100.0, 65.0], [140.0, 65.0], [140.0, 95.0], [100.0, 95.0]], z: 0.0, smooth: false, closed: true, shape: Some("rect 120 80 40 30 0 4 0".into()) },
-        Spline { name: "s_rrect".into(), points: vec![[175.0, 65.0], [205.0, 65.0], [210.0, 70.0], [210.0, 90.0], [205.0, 95.0], [175.0, 95.0], [170.0, 90.0], [170.0, 70.0]], z: 0.0, smooth: false, closed: true, shape: Some("rect 190 80 40 30 5 4 0".into()) },
-        Spline { name: "s_tri".into(), points: poly_pts(60.0, 160.0, 18.0, 3), z: 0.0, smooth: false, closed: true, shape: Some("polygon 60 160 18 0 0 3 0".into()) },
-        Spline { name: "s_hex".into(), points: poly_pts(130.0, 160.0, 16.0, 6), z: 0.0, smooth: false, closed: true, shape: Some("polygon 130 160 16 0 0 6 0".into()) },
-        Spline { name: "s_star".into(), points: star_pts(200.0, 160.0, 18.0, 9.0, 5), z: 0.0, smooth: false, closed: true, shape: Some("star 200 160 18 9 0 5 0".into()) },
+        Spline { name: "s_circle".into(), points: circle_pts(60.0, 80.0, 15.0), z: 0.0, smooth: true, closed: true, handles: Vec::new(), shape: Some("circle 60 80 15 0 0 0 0".into()), plane: None, project: None },
+        Spline { name: "s_rect".into(), points: vec![[100.0, 65.0], [140.0, 65.0], [140.0, 95.0], [100.0, 95.0]], z: 0.0, smooth: false, closed: true, handles: Vec::new(), shape: Some("rect 120 80 40 30 0 4 0".into()), plane: None, project: None },
+        Spline { name: "s_rrect".into(), points: vec![[175.0, 65.0], [205.0, 65.0], [210.0, 70.0], [210.0, 90.0], [205.0, 95.0], [175.0, 95.0], [170.0, 90.0], [170.0, 70.0]], z: 0.0, smooth: false, closed: true, handles: Vec::new(), shape: Some("rect 190 80 40 30 5 4 0".into()), plane: None, project: None },
+        Spline { name: "s_tri".into(), points: poly_pts(60.0, 160.0, 18.0, 3), z: 0.0, smooth: false, closed: true, handles: Vec::new(), shape: Some("polygon 60 160 18 0 0 3 0".into()), plane: None, project: None },
+        Spline { name: "s_hex".into(), points: poly_pts(130.0, 160.0, 16.0, 6), z: 0.0, smooth: false, closed: true, handles: Vec::new(), shape: Some("polygon 130 160 16 0 0 6 0".into()), plane: None, project: None },
+        Spline { name: "s_star".into(), points: star_pts(200.0, 160.0, 18.0, 9.0, 5), z: 0.0, smooth: false, closed: true, handles: Vec::new(), shape: Some("star 200 160 18 9 0 5 0".into()), plane: None, project: None },
     ];
     let (mut m, mut e) = setup();
     for (step, (top_chamfer, bottom_chamfer, taper)) in [
@@ -4804,7 +4804,10 @@ fn negative_z_sketch_and_3d_placement_round_trip_and_drop() {
             z: -25.0,
             smooth: false,
             closed: true,
+            handles: Vec::new(),
             shape: Some("rect 100 100 20 20 0 0 0".into()),
+            plane: None,
+            project: None,
         }],
         solids: vec![Solid {
             name: "ex1".into(),
@@ -4907,7 +4910,10 @@ fn extrude_twist_and_convert_to_loft_preserves_bevels_and_chamfers() {
                 z: 0.0,
                 smooth: false,
                 closed: true,
+                handles: Vec::new(),
                 shape: Some("rect 60 65 40 30 0 4 0".into()),
+                plane: None,
+                project: None,
             },
             Spline {
                 name: "s_rrect".into(),
@@ -4915,7 +4921,10 @@ fn extrude_twist_and_convert_to_loft_preserves_bevels_and_chamfers() {
                 z: 0.0,
                 smooth: false,
                 closed: true,
+                handles: Vec::new(),
                 shape: Some("rect 120 65 40 30 5 4 0".into()),
+                plane: None,
+                project: None,
             },
             Spline {
                 name: "s_circle".into(),
@@ -4923,7 +4932,10 @@ fn extrude_twist_and_convert_to_loft_preserves_bevels_and_chamfers() {
                 z: 0.0,
                 smooth: true,
                 closed: true,
+                handles: Vec::new(),
                 shape: Some("circle 190 65 16 0 0 0 0".into()),
+                plane: None,
+                project: None,
             },
             Spline {
                 name: "s_hex".into(),
@@ -4931,7 +4943,10 @@ fn extrude_twist_and_convert_to_loft_preserves_bevels_and_chamfers() {
                 z: 0.0,
                 smooth: false,
                 closed: true,
+                handles: Vec::new(),
                 shape: Some("polygon 60 155 18 0 0 6 0".into()),
+                plane: None,
+                project: None,
             },
             Spline {
                 name: "s_free".into(),
@@ -4939,7 +4954,10 @@ fn extrude_twist_and_convert_to_loft_preserves_bevels_and_chamfers() {
                 z: 0.0,
                 smooth: true,
                 closed: true,
+                handles: Vec::new(),
                 shape: None,
+                plane: None,
+                project: None,
             },
         ],
         solids: vec![
@@ -5081,7 +5099,10 @@ fn painted_sketch_preserves_and_warps_paint_across_taper_twist_height_bevel_and_
             z: 0.0,
             smooth: false,
             closed: true,
+            handles: Vec::new(),
             shape: Some("rect 100 100 40 40 0 4 0".into()),
+            plane: None,
+            project: None,
         }],
         solids: vec![Solid {
             name: "ex1".into(),
@@ -5219,4 +5240,971 @@ fn painted_sketch_preserves_and_warps_paint_across_taper_twist_height_bevel_and_
     let p_idx_u = ev_undo.plate.parts.iter().position(|p| p.name == "ex1").unwrap();
     let paint_u = ev_undo.placed_paint(p_idx_u).expect("paint restored on undo");
     assert_ne!(paint_u.program.sample(fab_paint_field::Channel::Color, wall_pt0).slot, 0, "original un-warped wall stroke restored on undo");
+}
+
+#[test]
+fn subobject_union_split_covers_positive_and_negative_cases_and_exact_delta_pose() {
+    use crate::eval::{subobject_union_split, Evaluator};
+
+    // 1. Flat union + trailing seam fillet (like a merged solid)
+    let (mut m, mut e) = setup();
+    let (_, c, ev) = program(
+        &mut m,
+        &mut e,
+        "u1",
+        "let op1 = m.brep.box({size: [20mm 20mm 16mm] at: [0mm 8mm 0mm]})\n\
+         let op2 = m.brep.cylinder({radius: 8mm height: 20mm at: [10mm 10mm 0mm]})\n\
+         let u = m.brep.union(op1, op2)\n\
+         let merged = m.brep.fillet(u, 1mm, {edges: {seam: true}})\n\
+         object(merged)\n",
+    );
+    assert!(Evaluator::can_subobject_union_split(&c, &ev, "t/merged", "t/op1"));
+    assert!(Evaluator::can_subobject_union_split(&c, &ev, "t/merged", "t/op2"));
+    assert!(!Evaluator::can_subobject_union_split(&c, &ev, "t/merged", "t/merged"));
+    let split = e.subobject_split_meshes(&c, &ev, "t/merged", "t/op1", None).expect("split op1");
+    assert!(!split.static_mesh.indices.is_empty());
+    assert!(!split.moving_mesh.indices.is_empty());
+
+    // 2. Nested beveled union: union(fillet(union(a, b)), c) splits cleanly for both `a` and `c`.
+    let (mut m2, mut e2) = setup();
+    let (_, c2, ev2) = program(
+        &mut m2,
+        &mut e2,
+        "u2",
+        "let a = m.brep.box({size: [16mm 16mm 16mm] at: [0mm 8mm 0mm]})\n\
+         let b = m.brep.cylinder({radius: 6mm height: 16mm at: [8mm 8mm 0mm]})\n\
+         let inner = m.brep.fillet(m.brep.union(a, b), 0.8mm, {edges: {seam: true}})\n\
+         let c = m.brep.box({size: [12mm 12mm 12mm] at: [-10mm 6mm 0mm]})\n\
+         let top = m.brep.union(inner, c)\n\
+         object(top)\n",
+    );
+    assert!(Evaluator::can_subobject_union_split(&c2, &ev2, "t/top", "t/a"), "inner operand of nested beveled union splits");
+    assert!(Evaluator::can_subobject_union_split(&c2, &ev2, "t/top", "t/c"), "outer operand of nested beveled union splits");
+
+    // 3. Mixed tree: union(subtract(base, hole), boss) splits for `boss`, rejects `base` and `hole`.
+    let (mut m3, mut e3) = setup();
+    let (_, c3, ev3) = program(
+        &mut m3,
+        &mut e3,
+        "u3",
+        "let base = m.brep.box({size: [24mm 16mm 24mm] at: [0mm 8mm 0mm]})\n\
+         let hole = m.brep.cylinder({radius: 4mm height: 20mm at: [0mm 10mm 0mm]})\n\
+         let cut = m.brep.subtract(base, hole)\n\
+         let boss = m.brep.box({size: [10mm 10mm 10mm] at: [14mm 5mm 0mm]})\n\
+         let part = m.brep.union(cut, boss)\n\
+         object(part)\n",
+    );
+    assert!(Evaluator::can_subobject_union_split(&c3, &ev3, "t/part", "t/boss"));
+    assert!(!Evaluator::can_subobject_union_split(&c3, &ev3, "t/part", "t/hole"));
+    assert!(!Evaluator::can_subobject_union_split(&c3, &ev3, "t/part", "t/base"));
+
+    // 4. Negative cases: intersect, shell, and shared DAG reuse must be rejected.
+    let (mut m4, mut e4) = setup();
+    let (_, c4, ev4) = program(
+        &mut m4,
+        &mut e4,
+        "u4",
+        "let a = m.brep.box({size: [16mm 16mm 16mm] at: [0mm 8mm 0mm]})\n\
+         let b = m.brep.box({size: [16mm 16mm 16mm] at: [6mm 8mm 0mm]})\n\
+         let inter = m.brep.intersect(a, b)\n\
+         object(inter)\n",
+    );
+    assert!(!Evaluator::can_subobject_union_split(&c4, &ev4, "t/inter", "t/a"));
+
+    let (mut m5, mut e5) = setup();
+    let (_, c5, _ev5) = program(
+        &mut m5,
+        &mut e5,
+        "u5",
+        "let a = m.brep.box({size: [14mm 14mm 14mm] at: [0mm 7mm 0mm]})\n\
+         let b = m.brep.place(a, {at: [10mm 0mm 0mm]})\n\
+         let dup = m.brep.union(a, b)\n\
+         object(dup)\n",
+    );
+    let p5 = &c5.instance("t").unwrap().script.program;
+    let r5 = p5.solids.iter().find(|s| s.id == "dup").unwrap().node;
+    let t5 = p5.solids.iter().find(|s| s.id == "a").unwrap().node;
+    assert!(subobject_union_split(&p5.graph, r5, t5).is_none(), "shared DAG operand must not split");
+
+    // 5. Exact math verification: moving + rotating a subobject inside a transformed union matches full rebuild.
+    let script_at = |x: f64, y: f64, z: f64, rot_y: f64| format!(
+        "let a = m.brep.box({{size: [12mm 10mm 8mm] at: [{x}mm, {y}mm, {z}mm] rotate: [0°, {rot_y}°, 0°]}})\n\
+         let b = m.brep.box({{size: [20mm 20mm 20mm] at: [-20mm, 10mm, 0mm]}})\n\
+         let u = m.brep.place(m.brep.union(a, b), {{at: [5mm, 0mm, 3mm] rotate: [0°, 35°, 0°]}})\n\
+         object(u)\n"
+    );
+    let (mut m6, mut e6) = setup();
+    let (_, c6, ev6) = program(&mut m6, &mut e6, "u6", &script_at(10.0, 5.0, 2.0, 0.0));
+    let split6 = e6.subobject_split_meshes(&c6, &ev6, "t/u", "t/a", None).expect("split under placed union");
+    let new_at = [22.0, 11.0, -4.0];
+    let new_rot = [0.0, 50.0, 0.0];
+    let new_scale = [1.0, 1.0, 1.0];
+    let delta = split6.delta_mm(new_at, new_rot, new_scale).expect("delta_mm");
+    let (mut pred_min, mut pred_max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in &split6.moving_mesh.positions {
+        let q = [
+            delta[0][0] * p[0] as f64 + delta[0][1] * p[1] as f64 + delta[0][2] * p[2] as f64 + delta[0][3],
+            delta[1][0] * p[0] as f64 + delta[1][1] * p[1] as f64 + delta[1][2] * p[2] as f64 + delta[1][3],
+            delta[2][0] * p[0] as f64 + delta[2][1] * p[1] as f64 + delta[2][2] * p[2] as f64 + delta[2][3],
+        ];
+        for k in 0..3 {
+            pred_min[k] = pred_min[k].min(q[k]);
+            pred_max[k] = pred_max[k].max(q[k]);
+        }
+    }
+    // Evaluate `a` alone placed under the exact same outer transform and plate frame!
+    let (mut m7, mut e7) = setup();
+    let (_, _, ev7) = program(&mut m7, &mut e7, "u6", &script_at(new_at[0], new_at[1], new_at[2], new_rot[1]));
+    // Compare using `u6` evaluated at the new placement with the same `plate_frame`!
+    let (_, _, _) = program(
+        &mut m7,
+        &mut e7,
+        "u7",
+        &format!(
+            "let a = m.brep.box({{size: [12mm 10mm 8mm] at: [{}mm, {}mm, {}mm] rotate: [0°, {}°, 0°]}})\n\
+             let u = m.brep.place(a, {{at: [5mm, 0mm, 3mm] rotate: [0°, 35°, 0°]}})\n\
+             object(u)\n",
+            new_at[0], new_at[1], new_at[2], new_rot[1]
+        ),
+    );
+    let tri7 = e7.object_mesh("t/u").unwrap();
+    let (mut ref_min, mut ref_max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let pf = split6.plate_frame;
+    for v in &tri7.vertices {
+        let q = [
+            pf[0][0] * v.x + pf[0][1] * v.y + pf[0][2] * v.z + pf[0][3],
+            pf[1][0] * v.x + pf[1][1] * v.y + pf[1][2] * v.z + pf[1][3],
+            pf[2][0] * v.x + pf[2][1] * v.y + pf[2][2] * v.z + pf[2][3],
+        ];
+        for k in 0..3 {
+            ref_min[k] = ref_min[k].min(q[k]);
+            ref_max[k] = ref_max[k].max(q[k]);
+        }
+    }
+    let _ = ev7;
+    for k in 0..3 {
+        assert!((pred_min[k] - ref_min[k]).abs() < 0.05, "min[{k}]: pred={} ref={}", pred_min[k], ref_min[k]);
+        assert!((pred_max[k] - ref_max[k]).abs() < 0.05, "max[{k}]: pred={} ref={}", pred_max[k], ref_max[k]);
+    }
+}
+
+#[test]
+fn extrude_region_emits_exact_analytical_arcs_circles_and_splines_not_faceted_polygons() {
+    use crate::sketch::{Make, Sketch, Solid};
+    let tau = std::f64::consts::TAU;
+
+    // 1. Exact crescent from two overlapping R=30 circles at (0, 0) and (30, 0) (matching the user's screenshot).
+    // Intersection angles on circle 1 are +60 deg and -60 deg; on circle 2 are +120 deg and +240 deg.
+    let mut crescent = Vec::new();
+    // Outer arc of circle 1 from +60 deg CCW to +300 deg (240 deg sweep, 44 points)
+    for k in 0..=44 {
+        let a = (60.0 + 240.0 * k as f64 / 44.0).to_radians();
+        crescent.push([30.0 * a.cos(), 30.0 * a.sin()]);
+    }
+    // Inner concave arc of circle 2 from +240 deg CW to +120 deg (120 deg sweep, 22 points; skip endpoints)
+    for k in 1..22 {
+        let a = (240.0 - 120.0 * k as f64 / 22.0).to_radians();
+        crescent.push([30.0 + 30.0 * a.cos(), 30.0 * a.sin()]);
+    }
+
+    // 2. Circle hole (64 pts) inside a sharp rectangle.
+    let rect_outer = vec![[-25.0, -20.0], [25.0, -20.0], [25.0, 20.0], [-25.0, 20.0]];
+    let circle_hole: Vec<[f64; 2]> = (0..64)
+        .map(|k| {
+            let a = -tau * k as f64 / 64.0;
+            [10.0 * a.cos(), 10.0 * a.sin()]
+        })
+        .collect();
+
+    // 3. Sharp regular 12-gon polygon (must stay crisp Polygon, NOT turn into a Circle!).
+    let dodecagon: Vec<[f64; 2]> = (0..12)
+        .map(|k| {
+            let a = tau * k as f64 / 12.0;
+            [15.0 * a.cos(), 15.0 * a.sin()]
+        })
+        .collect();
+
+    // 4. Rounded rectangle (4 straight sides + 4 exact 90-deg corner arcs of 6 segments each).
+    let mut rrect = Vec::new();
+    let (hw, hh, r) = (20.0, 12.0, 4.0);
+    for (cx, cy, a0) in [(hw - r, -hh + r, -90.0_f64), (hw - r, hh - r, 0.0), (-hw + r, hh - r, 90.0), (-hw + r, -hh + r, 180.0)] {
+        for k in 0..=6 {
+            let a = (a0 + 90.0 * k as f64 / 6.0).to_radians();
+            rrect.push([cx + r * a.cos(), cy + r * a.sin()]);
+        }
+    }
+
+    // 5. Smooth organic non-circular blob (ellipse sampled at 48 pts -> must become smooth SplineTo!).
+    let ellipse: Vec<[f64; 2]> = (0..48)
+        .map(|k| {
+            let a = tau * k as f64 / 48.0;
+            [24.0 * a.cos(), 13.0 * a.sin()]
+        })
+        .collect();
+
+    let sk = Sketch {
+        splines: Vec::new(),
+        solids: vec![
+            Solid {
+                name: "crescent".into(),
+                make: Make::ExtrudeRegion { z: 0.0, outer: crescent.clone(), holes: Vec::new(), height: 15.0, top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 },
+            },
+            Solid {
+                name: "crescent_bevel".into(),
+                make: Make::ExtrudeRegion { z: 0.0, outer: crescent.clone(), holes: Vec::new(), height: 15.0, top: 1.5, bottom: 1.0, top_chamfer: false, bottom_chamfer: true, taper: 0.85, twist: 15.0 },
+            },
+            Solid {
+                name: "holed_frame".into(),
+                make: Make::ExtrudeRegion { z: 0.0, outer: rect_outer, holes: vec![circle_hole], height: 12.0, top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 },
+            },
+            Solid {
+                name: "dodecagon".into(),
+                make: Make::ExtrudeRegion { z: 0.0, outer: dodecagon, holes: Vec::new(), height: 10.0, top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 },
+            },
+            Solid {
+                name: "rrect".into(),
+                make: Make::ExtrudeRegion { z: 0.0, outer: rrect, holes: Vec::new(), height: 10.0, top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 },
+            },
+            Solid {
+                name: "ellipse_blob".into(),
+                make: Make::ExtrudeRegion { z: 0.0, outer: ellipse, holes: Vec::new(), height: 10.0, top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 },
+            },
+        ],
+        tail: Vec::new(),
+    };
+
+    let src = sk.source();
+    // Round-trip Sketch::parse preserves every region loop intact (at 0.001 mm precision).
+    let parsed = Sketch::parse(&src).expect("analytical ExtrudeRegion script parses");
+    assert_eq!(parsed.solids.len(), sk.solids.len());
+    assert_eq!(Sketch::parse(&parsed.source()), Some(parsed), "parsed ExtrudeRegion script round-trips identically");
+
+    // Verify generated script primitives per solid.
+    let line_for = |var: &str| src.lines().find(|l| l.starts_with(&format!("let {var} ="))).unwrap_or_else(|| panic!("missing {var} in:\n{src}"));
+    assert!(line_for("crescent_body").contains("ArcTo{") && !line_for("crescent_body").contains("Polygon{"), "crescent must use exact ArcTo: {}", line_for("crescent_body"));
+    assert!(line_for("crescent_bevel_body").contains("ArcTo{") && line_for("crescent_bevel_body").contains("m.brep.loft"), "tapered/twisted crescent must loft exact ArcTo: {}", line_for("crescent_bevel_body"));
+    assert!(line_for("holed_frame_body").contains("Polygon{") && line_for("holed_frame_body").contains("Circle{radius: 10mm"), "holed frame must use Polygon + exact Circle: {}", line_for("holed_frame_body"));
+    assert!(line_for("dodecagon_body").contains("Polygon{") && !line_for("dodecagon_body").contains("Circle{"), "12-gon must stay crisp Polygon: {}", line_for("dodecagon_body"));
+    assert!(line_for("rrect_body").contains("LineTo{") && line_for("rrect_body").contains("ArcTo{"), "rounded rect must use exact LineTo + ArcTo: {}", line_for("rrect_body"));
+    assert!(
+        line_for("ellipse_blob_body").contains("SplineTo{")
+            && !line_for("ellipse_blob_body").contains("LineTo{")
+            && !line_for("ellipse_blob_body").contains("ArcTo{"),
+        "smooth non-circular loop must emit a single closed SplineTo: {}",
+        line_for("ellipse_blob_body")
+    );
+
+    // Real B-rep evaluation of all 6 solids!
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "smooth-regions", crate::sketch::changes("sk", "sk.cad.splash", true, false, &sk));
+    assert_eq!(ev.plate.parts.len(), 6, "all 6 analytical ExtrudeRegion B-rep solids evaluated cleanly");
+
+    // Verify exact B-rep face counts prove ZERO polygonal faceting!
+    let faces_of = |name: &str| -> usize {
+        let part = ev.plate.parts.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("missing part {name}"));
+        let info = ev.objects.iter().find(|o| o.name == part.object).unwrap();
+        info.exact.as_ref().expect("exact brep measure").read().expect("measure").faces
+    };
+    let crescent_faces = faces_of("crescent");
+    assert!(crescent_faces <= 6, "crescent must have <= 6 analytical faces (2-3 cylindrical walls + 2 caps), got {crescent_faces} (faceted!)");
+    let frame_faces = faces_of("holed_frame");
+    assert_eq!(frame_faces, 7, "rect with circular hole must have 7 analytical faces (4 outer + 1 cylinder + 2 caps), got {frame_faces}");
+    let rrect_faces = faces_of("rrect");
+    assert_eq!(rrect_faces, 10, "rounded rect must have 10 analytical faces (4 planes + 4 corner cylinders + 2 caps), got {rrect_faces}");
+    let dodec_faces = faces_of("dodecagon");
+    assert_eq!(dodec_faces, 14, "12-gon keeps 14 crisp faces (12 planes + 2 caps), got {dodec_faces}");
+
+    // Verify smooth analytical wall normals on `crescent` and `ellipse_blob`: along curved walls,
+    // vertices must share smooth radial/tangent normals (no flat-faceted side-strip discontinuities).
+    let check_smooth_walls = |name: &str| {
+        let p_idx = ev.plate.parts.iter().position(|p| p.name == name).unwrap();
+        let rm = &ev.render[p_idx];
+        let mut wall_tris = 0usize;
+        let mut smooth_wall_tris = 0usize;
+        for tri in rm.indices.chunks_exact(3) {
+            let n0 = rm.normals[tri[0] as usize];
+            let n1 = rm.normals[tri[1] as usize];
+            let n2 = rm.normals[tri[2] as usize];
+            // Side wall triangles have nearly horizontal normals (|nz| < 0.2).
+            if n0[2].abs() < 0.2 && n1[2].abs() < 0.2 && n2[2].abs() < 0.2 {
+                wall_tris += 1;
+                let d01 = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2];
+                let d12 = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2];
+                let d20 = n2[0] * n0[0] + n2[1] * n0[1] + n2[2] * n0[2];
+                // Smooth curved wall triangles have varying per-vertex normals across the triangle
+                // (unlike flat planar polygon walls where all 3 vertices share one identical face normal).
+                if d01 < 0.99999 || d12 < 0.99999 || d20 < 0.99999 {
+                    smooth_wall_tris += 1;
+                }
+            }
+        }
+        assert!(wall_tris > 20, "{name}: expected curved wall triangles, got {wall_tris}");
+        assert!(
+            smooth_wall_tris * 10 > wall_tris * 8,
+            "{name}: expected >80% smooth-shaded curved wall triangles, got {smooth_wall_tris}/{wall_tris}"
+        );
+    };
+    check_smooth_walls("crescent");
+    check_smooth_walls("ellipse_blob");
+
+    // Verify exact crescent volume: pi*R^2 - lens = R^2*(pi - (2*pi/3 - sqrt(3)/2)) * height.
+    let c_part = ev.plate.parts.iter().find(|p| p.name == "crescent").unwrap();
+    let c_vol = ev.objects.iter().find(|o| o.name == c_part.object).unwrap().exact.as_ref().unwrap().read().unwrap().volume;
+    let r2 = 30.0_f64 * 30.0;
+    let lens = r2 * (2.0 * std::f64::consts::FRAC_PI_3 - 3.0_f64.sqrt() / 2.0);
+    let want_vol = (std::f64::consts::PI * r2 - lens) * 15.0;
+    assert!((c_vol - want_vol).abs() / want_vol < 0.005, "crescent volume {c_vol:.1} vs analytical {want_vol:.1}");
+}
+
+#[test]
+fn sketch_without_solids_preserves_shapes_cleans_wall_rims_and_filters_tail() {
+    use crate::sketch::{Make, Sketch, Solid, Spline};
+
+    let sketch = Sketch {
+        splines: vec![
+            Spline {
+                name: "spline1".into(),
+                points: vec![[80.0, 80.0], [100.0, 80.0], [100.0, 100.0], [80.0, 100.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("rect 90 90 20 20 0 4 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "spline2".into(),
+                points: vec![[130.0, 80.0], [150.0, 80.0], [150.0, 100.0], [130.0, 100.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rim1".into(),
+                points: vec![[130.0, 80.0], [150.0, 80.0], [150.0, 100.0], [130.0, 100.0]],
+                z: 10.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+        ],
+        solids: vec![
+            Solid {
+                name: "extrude1".into(),
+                make: Make::Extrude {
+                    of: "spline1".into(),
+                    height: 15.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 1.0,
+                    twist: 0.0,
+                },
+            },
+            Solid {
+                name: "wall1".into(),
+                make: Make::Wall {
+                    of: "spline2".into(),
+                    rim: "rim1".into(),
+                    height: 10.0,
+                    thickness: 2.0,
+                    outward: true,
+                    sheet: false,
+                    taper: 1.0,
+                },
+            },
+        ],
+        tail: vec![
+            "m.fill(extrude1_done, \"red\")".into(),
+            "m.fill(wall1, \"blue\")".into(),
+        ],
+    };
+
+    let after_extrude = sketch.without_solids(&["extrude1".into()]);
+    assert_eq!(after_extrude.splines.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["spline1", "spline2", "rim1"]);
+    assert_eq!(after_extrude.solids.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["wall1"]);
+    assert_eq!(after_extrude.tail, vec!["m.fill(wall1, \"blue\")".to_string()]);
+
+    let after_both = after_extrude.without_solids(&["wall1".into()]);
+    assert_eq!(after_both.splines.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["spline1", "spline2"]);
+    assert!(after_both.solids.is_empty());
+    assert!(after_both.tail.is_empty());
+}
+
+#[test]
+fn spline_vertex_handles_roundtrip_and_build_exact_brep_solids() {
+    use crate::sketch::{curve, curve_with_handles, Make, Sketch, Solid, Spline};
+
+    // 3-point teardrop spline (matching screenshot):
+    // - vertex 0: extra soft (scale = 1.6)
+    // - vertex 1: razor-sharp pointy tip (scale = 0.0)
+    // - vertex 2: rotated tangent (+30 deg, scale = 1.0)
+    let pts = vec![[60.0, 60.0], [135.0, 85.0], [60.0, 115.0]];
+    let handles = vec![[0.0, 1.6], [0.0, 0.0], [30.0, 1.0]];
+
+    // 1. Default handles match Catmull-Rom identically; custom handles deform curve cleanly.
+    let default_cr = curve(&pts, true, true, 12);
+    let via_handles = curve_with_handles(&pts, &[[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], true, true, 12);
+    for (a, b) in default_cr.iter().zip(&via_handles) {
+        assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9, "default handles match Catmull-Rom");
+    }
+    let shaped = curve_with_handles(&pts, &handles, true, true, 12);
+    let diff = default_cr.iter().zip(&shaped).map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1])).fold(0.0, f64::max);
+    assert!(diff > 2.5, "vertex turn & softness must deform curve meaningfully, diff={diff}");
+
+    // 2. Sketch script serialization & parse round-trip preserves handles losslessly,
+    //    and exact B-rep evaluates extruded, filleted/chamfered, tapered/twisted, lofted,
+    //    walled, and softened-polyline solids without warnings!
+    let top_pts: Vec<[f64; 2]> = pts.iter().map(|p| [p[0] + 100.0, p[1]]).collect();
+    let poly_pts = vec![[170.0, 140.0], [220.0, 140.0], [195.0, 190.0]];
+    let sk = Sketch {
+        splines: vec![
+            Spline {
+                name: "spline1".into(),
+                points: pts.clone(),
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: handles.clone(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "spline2".into(),
+                points: top_pts.clone(),
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: handles.clone(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "spline3".into(),
+                points: top_pts.iter().map(|p| [p[0] * 0.85 + 25.0, p[1] * 0.85 + 12.0]).collect(),
+                z: 18.0,
+                smooth: true,
+                closed: true,
+                handles: vec![[0.0, 1.2], [0.0, 0.0], [-20.0, 1.0]],
+                shape: None,
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "poly1".into(),
+                points: poly_pts,
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: vec![[0.0, 0.0], [0.0, 0.0], [15.0, 1.2]],
+                shape: None,
+                plane: None,
+                project: None,
+            },
+        ],
+        solids: vec![
+            Solid {
+                name: "extrude1".into(),
+                make: Make::Extrude {
+                    of: "spline1".into(),
+                    height: 16.0,
+                    top: 1.5,
+                    bottom: 1.0,
+                    top_chamfer: false,
+                    bottom_chamfer: true,
+                    taper: 1.0,
+                    twist: 0.0,
+                },
+            },
+            Solid {
+                name: "taper1".into(),
+                make: Make::Extrude {
+                    of: "spline1".into(),
+                    height: 14.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 0.8,
+                    twist: 15.0,
+                },
+            },
+            Solid {
+                name: "loft1".into(),
+                make: Make::Loft {
+                    of: vec!["spline2".into(), "spline3".into()],
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                },
+            },
+            Solid {
+                name: "poly_ex".into(),
+                make: Make::Extrude {
+                    of: "poly1".into(),
+                    height: 12.0,
+                    top: 1.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 1.0,
+                    twist: 0.0,
+                },
+            },
+        ],
+        tail: Vec::new(),
+    };
+
+    let src = sk.source();
+    assert!(src.contains("// handles spline1:"), "script persists per-vertex handles:\n{src}");
+    assert!(src.contains("CubicTo{"), "custom vertex handles emit exact CubicTo segments:\n{src}");
+    assert!(src.contains("LineTo{"), "straight span between pointy polyline vertices emits LineTo:\n{src}");
+
+    let parsed = Sketch::parse(&src).expect("sketch with vertex handles parses");
+    assert_eq!(parsed.splines[0].handles, handles);
+    assert_eq!(parsed.splines[3].handles, vec![[0.0, 0.0], [0.0, 0.0], [15.0, 1.2]]);
+    assert_eq!(Sketch::parse(&parsed.source()), Some(parsed), "script with vertex handles round-trips identically");
+
+    // 3. Exact B-rep evaluation of all 4 solids!
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "vertex-handles", crate::sketch::changes("sk", "sk.cad.splash", true, false, &sk));
+    assert_eq!(ev.plate.parts.len(), 4, "all 4 B-rep solids with pointy/rotated/soft vertices evaluated cleanly; warnings={:?}", ev.warnings);
+    for p in &ev.plate.parts {
+        let info = ev.objects.iter().find(|o| o.name == p.object).unwrap();
+        let meas = info.exact.as_ref().expect("exact brep measure").read().expect("measure");
+        assert!(meas.volume > 100.0, "solid {} has positive volume ({:.1})", p.name, meas.volume);
+    }
+}
+
+/// Converting a curved `ExtrudeRegion` (e.g. a 60+ point crescent), a `Circle`, or a rounded
+/// `Rect` extrusion into a spline produces compact editable vector control points & handles
+/// (preserving crisp cusps + smooth curved walls), survives single-vertex tangent/softness edits
+/// without Loft curve-count errors, and supports multi-level chained extrusions stacked cleanly
+/// on top of each converted spline.
+#[test]
+fn extruded_region_and_shapes_convert_to_clean_vector_splines_and_chain_extrusions() {
+    use crate::sketch::{changes, Make, Sketch, Solid, Spline};
+
+    // Build a realistic 64-segment crescent region (circle R=60 at (120,120) minus circle R=50 at (170,120)).
+    let c1 = [120.0_f64, 120.0];
+    let r1 = 60.0_f64;
+    let c2 = [170.0_f64, 120.0];
+    let r2 = 50.0_f64;
+    let d = c2[0] - c1[0];
+    let x_int = c1[0] + (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
+    let y_off = (r1 * r1 - (x_int - c1[0]).powi(2)).sqrt();
+    let a1_top = y_off.atan2(x_int - c1[0]);
+    let a1_bot = (-y_off).atan2(x_int - c1[0]);
+    let a2_top = y_off.atan2(x_int - c2[0]);
+    let a2_bot = (-y_off).atan2(x_int - c2[0]);
+    let mut crescent = Vec::new();
+    // Outer arc CCW from top cusp around the back (-X) to bottom cusp (~240 deg).
+    let outer_sweep = std::f64::consts::TAU - (a1_top - a1_bot);
+    for i in 0..42 {
+        let a = a1_top + outer_sweep * (i as f64 / 42.0);
+        crescent.push([c1[0] + r1 * a.cos(), c1[1] + r1 * a.sin()]);
+    }
+    // Inner arc CW from bottom cusp back to top cusp (~120 deg).
+    let inner_sweep = {
+        let mut s = a2_top - a2_bot;
+        if s > std::f64::consts::PI { s -= std::f64::consts::TAU; }
+        if s < -std::f64::consts::PI { s += std::f64::consts::TAU; }
+        s
+    };
+    for i in 0..22 {
+        let a = a2_bot + inner_sweep * (i as f64 / 22.0);
+        crescent.push([c2[0] + r2 * a.cos(), c2[1] + r2 * a.sin()]);
+    }
+    assert_eq!(crescent.len(), 64);
+
+    // Circle (12 pts) + rounded rectangle (28 pts) base splines alongside the crescent ExtrudeRegion.
+    let circle_pts: Vec<[f64; 2]> = (0..12)
+        .map(|i| {
+            let a = i as f64 / 12.0 * std::f64::consts::TAU;
+            [240.0 + 22.0 * a.cos(), 120.0 + 22.0 * a.sin()]
+        })
+        .collect();
+    let mut rrect_pts = Vec::new();
+    let (cx, cy, hw, hh, cr) = (240.0, 200.0, 25.0, 18.0, 6.0);
+    for (kx, ky, a0) in [(hw - cr, -hh + cr, -90.0_f64), (hw - cr, hh - cr, 0.0), (-hw + cr, hh - cr, 90.0), (-hw + cr, -hh + cr, 180.0)] {
+        for k in 0..=6 {
+            let a = (a0 + 90.0 * k as f64 / 6.0).to_radians();
+            rrect_pts.push([cx + kx + cr * a.cos(), cy + ky + cr * a.sin()]);
+        }
+    }
+
+    let mut sk = Sketch {
+        splines: vec![
+            Spline {
+                name: "circ1".into(),
+                points: circle_pts,
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 240 120 22 22 0 12 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rrect1".into(),
+                points: rrect_pts,
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("rect 240 200 50 36 6 4 0".into()),
+                plane: None,
+                project: None,
+            },
+        ],
+        solids: vec![
+            Solid {
+                name: "crescent1".into(),
+                make: Make::ExtrudeRegion {
+                    z: 0.0,
+                    outer: crescent,
+                    holes: Vec::new(),
+                    height: 30.0,
+                    top: 2.0,
+                    bottom: 1.5,
+                    top_chamfer: false,
+                    bottom_chamfer: true,
+                    taper: 0.85,
+                    twist: 15.0,
+                },
+            },
+            Solid {
+                name: "circ_ex".into(),
+                make: Make::Extrude {
+                    of: "circ1".into(),
+                    height: 24.0,
+                    top: 1.5,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 0.85,
+                    twist: 0.0,
+                },
+            },
+            Solid {
+                name: "rrect_ex".into(),
+                make: Make::Extrude {
+                    of: "rrect1".into(),
+                    height: 20.0,
+                    top: 1.5,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 0.9,
+                    twist: 10.0,
+                },
+            },
+        ],
+        tail: Vec::new(),
+    };
+
+    // 1. Convert all 3 extrusions to editable vector splines.
+    let cres_top = sk.convert_extrude_to_loft("crescent1").expect("convert crescent ExtrudeRegion");
+    let circ_top = sk.convert_extrude_to_loft("circ_ex").expect("convert circle Extrude");
+    let rrect_top = sk.convert_extrude_to_loft("rrect_ex").expect("convert rounded rect Extrude");
+
+    let cres_sp = sk.spline(&cres_top).unwrap().clone();
+    assert!(
+        cres_sp.points.len() >= 6 && cres_sp.points.len() <= 14,
+        "64-point crescent simplifies to clean compact vector control points, got {}",
+        cres_sp.points.len()
+    );
+    assert!(cres_sp.has_curves(), "converted crescent spline stays curved");
+    let sharp_count = (0..cres_sp.points.len())
+        .filter(|&i| crate::sketch::vertex_handle(&cres_sp.handles, i, cres_sp.smooth)[1] < 1e-4)
+        .count();
+    let smooth_count = (0..cres_sp.points.len())
+        .filter(|&i| crate::sketch::vertex_handle(&cres_sp.handles, i, cres_sp.smooth)[1] > 0.5)
+        .count();
+    assert_eq!(sharp_count, 2, "crescent keeps its 2 sharp cusps");
+    assert!(smooth_count >= 4, "crescent keeps smooth interior arc control points");
+
+    let rrect_sp = sk.spline(&rrect_top).unwrap();
+    assert!(
+        rrect_sp.points.len() <= 14 && rrect_sp.has_curves(),
+        "28-point rounded rect simplifies to compact curved vector spline (got {} pts)",
+        rrect_sp.points.len()
+    );
+
+    // 2. Manipulate vector positions AND vertex tangent rotation / softness handles on BOTH the
+    //    converted crescent AND the converted circle (previously crashed Loft with [1, 12] curves!).
+    {
+        let sp = sk.splines.iter_mut().find(|s| s.name == cres_top).unwrap();
+        let move_i = (0..sp.points.len())
+            .find(|&i| crate::sketch::vertex_handle(&sp.handles, i, sp.smooth)[1] > 0.5)
+            .unwrap();
+        sp.points[move_i][0] -= 6.0;
+        sp.handles[move_i] = [18.0, 1.45];
+    }
+    {
+        let sp = sk.splines.iter_mut().find(|s| s.name == circ_top).unwrap();
+        sp.points[0][0] += 5.0;
+        let mut hs = vec![[0.0, 1.0]; sp.points.len()];
+        hs[0] = [20.0, 0.0]; // make one circle vertex pointy + rotated!
+        hs[3] = [-15.0, 1.6]; // make another vertex softer!
+        sp.handles = hs;
+    }
+
+    // 3. Chain a 2nd extrusion directly on top of the edited crescent top spline (`z = 30 -> 52`),
+    //    convert THAT 2nd extrusion to a 3rd spline (`z = 52`), and chain a 3rd extrusion (`z = 52 -> 68`)!
+    sk.solids.push(Solid {
+        name: "crescent2".into(),
+        make: Make::Extrude {
+            of: cres_top.clone(),
+            height: 22.0,
+            top: 1.5,
+            bottom: 0.0,
+            top_chamfer: true,
+            bottom_chamfer: false,
+            taper: 0.8,
+            twist: -12.0,
+        },
+    });
+    let cres_top2 = sk.convert_extrude_to_loft("crescent2").expect("convert chained 2nd extrusion to loft");
+    assert!((sk.spline(&cres_top2).unwrap().z - 52.0).abs() < 1e-6);
+    sk.solids.push(Solid {
+        name: "crescent3".into(),
+        make: Make::Extrude {
+            of: cres_top2.clone(),
+            height: 16.0,
+            top: 1.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: 0.9,
+            twist: 0.0,
+        },
+    });
+
+    let parsed = Sketch::parse(&sk.source()).expect("chained loft + extrude sketch parses");
+    assert_eq!(Sketch::parse(&parsed.source()), Some(parsed.clone()), "chained loft + extrude sketch round-trips cleanly");
+    assert_eq!(parsed.solids, sk.solids);
+    assert_eq!(parsed.splines.len(), sk.splines.len());
+
+    // 4. Evaluate EVERY solid in Exact B-rep mode: zero warnings, positive volumes, exact stacked Z bounds!
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "chained-extrusions", changes("sk_chain", "sk_chain.cad.splash", true, false, &sk));
+    assert!(ev.warnings.is_empty(), "chained converted lofts & extrusions must evaluate with zero warnings: {:?}", ev.warnings);
+    assert_eq!(ev.plate.parts.len(), 5, "all 5 solids built cleanly");
+    for (name, z0, z1) in [
+        ("crescent1", 0.0, 30.0),
+        ("crescent2", 30.0, 52.0),
+        ("crescent3", 52.0, 68.0),
+        ("circ_ex", 0.0, 24.0),
+        ("rrect_ex", 0.0, 20.0),
+    ] {
+        let p = ev.plate.placed_parts().find(|p| p.name == name).unwrap_or_else(|| panic!("missing solid {name}"));
+        let b = p.bounds();
+        assert!(
+            (b.min[2] - z0).abs() < 0.25 && (b.max[2] - z1).abs() < 0.25,
+            "{name}: expected Z in {z0}..{z1}, got {:?}..{:?}",
+            b.min[2],
+            b.max[2]
+        );
+        let info = ev.objects.iter().find(|o| o.name == p.object).unwrap();
+        let meas = info.exact.as_ref().expect("exact brep").read().expect("measure");
+        assert!(meas.volume > 100.0, "{name} volume > 100 (got {:.1})", meas.volume);
+    }
+}
+
+/// Sketching directly on vertical (`+X`, `-Y`) and tilted (`45°`) 3D faces round-trips
+/// `// plane` and `// project` annotations cleanly, extrudes exact B-rep solids along each face
+/// normal with independent top/bottom bevels & chamfers + taper + twist, converts extruded ends
+/// to editable vector splines on the same face plane, and supports chained extrusions along the
+/// face normal.
+#[test]
+fn sketch_on_3d_faces_extrudes_with_bevels_and_chains_along_face_normal() {
+    use crate::sketch::{changes, Make, Sketch, SketchPlane, SketchProject, Solid, Spline};
+
+    let x_plane = SketchPlane::from_point_normal([120.0, 100.0, 20.0], [1.0, 0.0, 0.0]);
+    let y_plane = SketchPlane::from_point_normal([100.0, 80.0, 20.0], [0.0, -1.0, 0.0]);
+    let tilt_plane = SketchPlane::from_point_normal([100.0, 140.0, 25.0], [0.0, 1.0, 1.0]);
+
+    let circ_pts: Vec<[f64; 2]> = (0..12)
+        .map(|i| {
+            let a = i as f64 / 12.0 * std::f64::consts::TAU;
+            [10.0 * a.cos(), 10.0 * a.sin()]
+        })
+        .collect();
+    let rect_pts = vec![[-10.0, -7.0], [10.0, -7.0], [10.0, 7.0], [-10.0, 7.0]];
+    let hex_pts: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let a = i as f64 / 6.0 * std::f64::consts::TAU;
+            [9.0 * a.cos(), 9.0 * a.sin()]
+        })
+        .collect();
+
+    let mut sk = Sketch {
+        splines: vec![
+            Spline {
+                name: "x_circ".into(),
+                points: circ_pts.clone(),
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 0 0 10 0 0 0 0".into()),
+                plane: Some(x_plane),
+                project: None,
+            },
+            Spline {
+                name: "y_rect".into(),
+                points: rect_pts.clone(),
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("rect 0 0 20 14 2 0 0".into()),
+                plane: Some(y_plane),
+                project: None,
+            },
+            Spline {
+                name: "tilt_hex".into(),
+                points: hex_pts,
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                plane: Some(tilt_plane),
+                project: None,
+            },
+            Spline {
+                name: "proj_circ".into(),
+                points: circ_pts,
+                z: 50.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: Some(SketchProject {
+                    target: "sphere1/ball".into(),
+                    dir: [0.0, 0.0, -1.0],
+                }),
+            },
+        ],
+        solids: vec![
+            Solid {
+                name: "x_boss".into(),
+                make: Make::Extrude {
+                    of: "x_circ".into(),
+                    height: 15.0,
+                    top: 1.5,
+                    bottom: 1.0,
+                    top_chamfer: false,
+                    bottom_chamfer: true,
+                    taper: 0.85,
+                    twist: 20.0,
+                },
+            },
+            Solid {
+                name: "y_boss".into(),
+                make: Make::Extrude {
+                    of: "y_rect".into(),
+                    height: 12.0,
+                    top: 1.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 1.0,
+                    twist: 0.0,
+                },
+            },
+            Solid {
+                name: "tilt_boss".into(),
+                make: Make::Extrude {
+                    of: "tilt_hex".into(),
+                    height: 14.0,
+                    top: 1.0,
+                    bottom: 0.0,
+                    top_chamfer: true,
+                    bottom_chamfer: false,
+                    taper: 0.9,
+                    twist: 0.0,
+                },
+            },
+        ],
+        tail: Vec::new(),
+    };
+
+    // 1. Round-trip `// plane` and `// project` metadata cleanly through Sketch::source / Sketch::parse.
+    let src = sk.source();
+    assert!(src.contains("// plane x_circ:"), "emits plane comment:\n{src}");
+    assert!(src.contains("// project proj_circ: 0 0 -1 sphere1/ball"), "emits project comment:\n{src}");
+    let parsed = Sketch::parse(&src).expect("3D-face sketch parses");
+    assert_eq!(parsed.splines[0].plane, Some(x_plane));
+    let parsed_tilt = parsed.splines[2].plane.expect("parsed tilt_plane");
+    for k in 0..3 {
+        assert!((parsed_tilt.origin[k] - tilt_plane.origin[k]).abs() < 1e-4);
+        assert!((parsed_tilt.normal[k] - tilt_plane.normal[k]).abs() < 1e-5);
+    }
+    assert_eq!(parsed.splines[3].project, sk.splines[3].project);
+    assert_eq!(Sketch::parse(&parsed.source()), Some(parsed), "3D-face sketch round-trips identically");
+
+    // 2. Convert `x_boss` to an editable Loft spline on the SAME +X face plane (at z=15 along +X),
+    //    tweak a vector vertex, and chain a second extrusion `x_boss2` (height 10mm) off it!
+    let x_top = sk.convert_extrude_to_loft("x_boss").expect("convert off-axis +X extrusion to loft");
+    {
+        let top_sp = sk.splines.iter_mut().find(|s| s.name == x_top).unwrap();
+        assert_eq!(top_sp.plane, Some(x_plane), "converted top spline inherits face plane");
+        assert!((top_sp.z - 15.0).abs() < 1e-6, "converted top spline sits at local z=15 along +X");
+        top_sp.points[0][0] += 2.0;
+    }
+    sk.solids.push(Solid {
+        name: "x_boss2".into(),
+        make: Make::Extrude {
+            of: x_top,
+            height: 10.0,
+            top: 1.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: 0.8,
+            twist: 0.0,
+        },
+    });
+
+    // 3. Evaluate all 4 off-axis B-rep solids: zero warnings, watertight, exact 3D placement!
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "3d-faces", changes("sk_3d", "sk_3d.cad.splash", true, false, &sk));
+    assert!(ev.warnings.is_empty(), "off-axis 3D face extrusions must evaluate with zero warnings: {:?}", ev.warnings);
+    assert_eq!(ev.plate.parts.len(), 4, "all 4 off-axis 3D face solids built");
+
+    let part = |name: &str| ev.plate.placed_parts().find(|p| p.name == name).unwrap_or_else(|| panic!("missing {name}"));
+    for name in ["x_boss", "x_boss2", "y_boss", "tilt_boss"] {
+        let p = part(name);
+        assert_eq!(p.mesh.open_edges(), 0, "{name} is watertight");
+        let info = ev.objects.iter().find(|o| o.name == p.object).unwrap();
+        let meas = info.exact.as_ref().expect("exact brep").read().expect("measure");
+        assert!(meas.volume > 500.0, "{name} volume > 500 (got {:.1})", meas.volume);
+    }
+
+    let bx1 = part("x_boss").bounds();
+    assert!((bx1.min[0] - 120.0).abs() < 0.25 && (bx1.max[0] - 135.0).abs() < 0.25, "x_boss spans X 120..135: {bx1:?}");
+    let bx2 = part("x_boss2").bounds();
+    assert!((bx2.min[0] - 135.0).abs() < 0.25 && (bx2.max[0] - 145.0).abs() < 0.25, "chained x_boss2 spans X 135..145: {bx2:?}");
+    let by = part("y_boss").bounds();
+    assert!((by.min[1] - 68.0).abs() < 0.25 && (by.max[1] - 80.0).abs() < 0.25, "y_boss extrudes along -Y 68..80: {by:?}");
+    let bt = part("tilt_boss").bounds();
+    // Normal is (0, 1, 1)/sqrt(2), starting at (100, 140, 25), height 14 -> tip center at (100, 149.9, 34.9), plus R=9 along v -> max Z ≈ 40.5..41.5.
+    assert!(bt.max[1] > 152.0 && bt.max[2] > 38.0, "tilt_boss extends diagonally along (0, +Y, +Z): {bt:?}");
 }

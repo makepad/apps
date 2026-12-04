@@ -233,13 +233,29 @@ fn lies_on(
         let c = match face_classify_uv(k, body, g, *uv) {
             Ok(c) => c,
             // The classifier is not ported for every surface: the face's own triangles then.
+            // Retry coarser chords if a tight triangulation fails on degenerate poles (e.g. cone apex).
             Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
             Err(_) => {
                 if mesh_cache.is_none() {
-                    *mesh_cache = Some(tessellate(k, body, &TessOptions { chord: 0.005, ..TessOptions::default() })?);
+                    let mut last_err = None;
+                    for chord in [0.005, 0.02, 0.05, 0.1] {
+                        match tessellate(k, body, &TessOptions { chord, ..TessOptions::default() }) {
+                            Ok(m) => {
+                                *mesh_cache = Some(m);
+                                last_err = None;
+                                break;
+                            }
+                            Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    if let Some(err) = last_err {
+                        return Err(err);
+                    }
                 }
                 let mesh = mesh_cache.as_ref().unwrap();
-                if mesh_distance(mesh, g.index() as u32, p) < 0.02 { PointClassType::Face } else { PointClassType::Nothing }
+                let dist_tol = (2.0 * mesh.chord).max(0.02);
+                if mesh_distance(mesh, g.index() as u32, p) < dist_tol { PointClassType::Face } else { PointClassType::Nothing }
             }
         };
         if c == PointClassType::Face {

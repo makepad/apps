@@ -13,7 +13,7 @@ use crate::ui::keymap::{self, ShortcutId as Key};
 use crate::model::state::{part_axes, pose_stretch_about, pose_turn_shift, Pose};
 use crate::print::colour_map::{ColorLinkRows, FabColorLink, PartPick};
 use crate::print::trays::DrawFabChip;
-use crate::tools::transform::{mm_to_world, pivot_in, shown_part, sketch_shifted, sketch_solid};
+use crate::tools::transform::{mm_to_world, pivot_in, shown_part, sketch_scaled, sketch_shifted, sketch_solid, sketch_turned};
 use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, MenuItem, MenuPlace};
 use std::collections::{HashMap, HashSet};
 use makepad_widgets_core::*;
@@ -756,24 +756,13 @@ script_mod! {
     }
 }
 
-/// The plate's Add menu (its button stands in the 3D view's bar): new parts (the primitives, an
-/// import, from a picture). The demos are the Plates grid's; what changes a part is Modify's. Handled for the
-/// app (`main`), wherever the button is, so a second 3D view raises no second menu.
+/// The plate's Add menu (its button stands in the 3D view's bar): importing models and creating
+/// parts from pictures. 3D primitives live in the floating vertical toolbar's primitives submenu;
+/// demos are the Plates grid's; what changes a part is Modify's. Handled for the app (`main`),
+/// wherever the button is, so a second 3D view raises no second menu.
 pub fn part_add_menu(cx: &mut Cx, actions: &Actions) {
     if let Some(anchor) = dropdown_clicked(actions, ADD_MENU) {
         let items = vec![
-            MenuItem::new(live_id!(add_box), "Box").svg("self://resources/icons/add_box.svg"),
-            MenuItem::new(live_id!(add_cylinder), "Cylinder").svg("self://resources/icons/add_cylinder.svg"),
-            MenuItem::new(live_id!(add_sphere), "Sphere").svg("self://resources/icons/add_sphere.svg"),
-            MenuItem::new(live_id!(add_cone), "Cone").svg("self://resources/icons/add_cylinder.svg"),
-            MenuItem::new(live_id!(add_torus), "Torus").svg("self://resources/icons/radio_off.svg"),
-            MenuItem::sep(),
-            // built from sketches: through sections, along a path, about an axis (each a preset to
-            // edit in its script, or with the spline tools)
-            MenuItem::new(live_id!(add_loft), "Loft").svg("self://resources/icons/add_loft.svg"),
-            MenuItem::new(live_id!(add_sweep), "Sweep").svg("self://resources/icons/add_sweep.svg"),
-            MenuItem::new(live_id!(add_revolve), "Revolve").svg("self://resources/icons/add_revolve.svg"),
-            MenuItem::sep(),
             // tiles: short labels (the import's formats and key are in its dialog and the keymap)
             MenuItem::new(live_id!(add_import), "Import…").svg("self://resources/icons/import.svg"),
             MenuItem::new(live_id!(add_picture), "Colour picture…").svg("self://resources/icons/palette.svg"),
@@ -782,14 +771,7 @@ pub fn part_add_menu(cx: &mut Cx, actions: &Actions) {
         open_menu(cx, ADD_MENU, items, anchor, MenuPlace::Below);
     }
     if let Some(pick) = menu_picked(actions, ADD_MENU) {
-        let shape = [(live_id!(add_box), "box"), (live_id!(add_cylinder), "cylinder"), (live_id!(add_sphere), "sphere"), (live_id!(add_cone), "cone"), (live_id!(add_torus), "torus"),
-                (live_id!(add_loft), "loft"), (live_id!(add_sweep), "sweep"), (live_id!(add_revolve), "revolve")]
-            .iter()
-            .find(|(id, _)| *id == pick)
-            .map(|(_, s)| *s);
-        if let Some(shape) = shape {
-            cx.action(PartAction::Add { shape: shape.into() });
-        } else if pick == live_id!(add_import) {
+        if pick == live_id!(add_import) {
             cx.action(ShellAction::ImportDialog);
         } else if pick == live_id!(add_picture) {
             cx.action(ShellAction::ColourPictureDialog);
@@ -2440,7 +2422,7 @@ impl Widget for FabPartPanel {
             v.value_input(cx, ids!(body.transform.rs.scale.value.num_z)),
         ];
         // While a number scrubs, the part follows through the placement preview.
-        let about = mm_to_world([o[0], o[1], p.min_mm[2]]);
+        let about = mm_to_world(pivot_in(state, p));
         let zero = vec3(0.0, 0.0, 0.0);
         let pose = if let Some(nx) = x.changed(actions) {
             Some(pose_turn_shift(zero, 0.0, mm_to_world([nx - anchor_xyz[0], 0.0, 0.0])))
@@ -2459,8 +2441,8 @@ impl Widget for FabPartPanel {
         };
         if let (Some(pose), Some(e)) = (pose, p.element) {
             state.scene_state.set_nudge(Some((e, pose)));
-            // The nudge appears in the viewport and these placement controls.
-            crate::ui::redraw(cx, &[ids!(tab_viewport), ids!(tab_part)]);
+            // The nudge appears in the viewport, overlays, gizmo, and these placement controls.
+            crate::ui::redraw(cx, &[ids!(tab_viewport), ids!(tab_part), ids!(tool_overlay), ids!(part_gizmo)]);
         }
         let modeling = state.modeling();
         let p = &state.plate.parts[index];
@@ -2489,12 +2471,22 @@ impl Widget for FabPartPanel {
             crate::ui::redraw(cx, &[ids!(tab_part)]);
         }
         if let Some(r) = v.value_input(cx, ids!(body.transform.rs.rot.value.num)).ended(actions) {
-            let pz = (modeling && !p.dropped).then_some(p.origin[2]);
-            cx.action(PartAction::Place { object: object.clone(), at: [o[0], o[1]], z: pz, rotate: r });
+            if let Some(action) = sketch_turned(state, p, r - p.rotate) {
+                cx.action(action);
+            } else {
+                let pz = (modeling && !p.dropped).then_some(p.origin[2]);
+                cx.action(PartAction::Place { object: object.clone(), at: [o[0], o[1]], z: pz, rotate: r });
+            }
         }
         for (axis, field) in scales.iter().enumerate() {
             if let Some(value) = field.ended(actions) {
-                cx.action(PartAction::Scale { object: object.clone(), scale: scale_by_field(p.scale, axis, value, state.ui.scale_locked) });
+                let new = scale_by_field(p.scale, axis, value, state.ui.scale_locked);
+                let factors = std::array::from_fn(|i| new[i] / p.scale[i].max(1e-6));
+                if let Some(action) = sketch_scaled(state, p, factors) {
+                    cx.action(action);
+                } else {
+                    cx.action(PartAction::Scale { object: object.clone(), scale: new });
+                }
             }
         }
     }

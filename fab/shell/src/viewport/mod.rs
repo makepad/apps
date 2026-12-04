@@ -637,11 +637,14 @@ fn pick_line_buffers(lines: &[Vec<Vec3f>]) -> (Vec<u32>, Vec<f32>) {
 /// The picks' outlines in the world, by group: what a click would take (in the pane it was
 /// asked in), the picks, the one whose chat chip is under the pointer. O(their points) a frame.
 fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
-    use crate::tools::picks::on_plate;
+    use crate::tools::picks::on_plate_for;
     let picks = &state.picks;
-    let world = |object: &str, lines: &[Vec<[f64; 3]>], out: &mut Vec<Vec<Vec3f>>| {
+    let world = |object: &str, label: Option<&str>, lines: &[Vec<[f64; 3]>], out: &mut Vec<Vec<Vec3f>>| {
         for line in lines {
-            let pts: Option<Vec<Vec3f>> = line.iter().map(|p| on_plate(state, object, *p).map(crate::tools::transform::mm_to_world)).collect();
+            let pts: Option<Vec<Vec3f>> = line
+                .iter()
+                .map(|p| on_plate_for(state, object, label, *p).map(crate::tools::transform::mm_to_world))
+                .collect();
             if let Some(pts) = pts.filter(|p| p.len() > 1) {
                 out.push(pts);
             }
@@ -650,12 +653,12 @@ fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
     let mut out: [Vec<Vec<Vec3f>>; 3] = Default::default();
     if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
         if let Some((object, lines)) = under.outline.as_ref().filter(|_| under.view.0 == *state.view.camera(pane)) {
-            world(object, lines, &mut out[0]);
+            world(object, None, lines, &mut out[0]);
         }
     }
     for pick in picks.list.iter() {
         let lit = picks.lit.as_deref() == Some(pick.id.as_str());
-        world(&pick.object, &pick.outline, &mut out[if lit { 2 } else { 1 }]);
+        world(&pick.object, Some(pick.label.as_str()), &pick.outline, &mut out[if lit { 2 } else { 1 }]);
     }
     out
 }

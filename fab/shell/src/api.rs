@@ -2295,9 +2295,11 @@ pub struct MergedSeam {
     pub chamfer: bool,
     /// Maximum sensible bevel/chamfer size in mm.
     pub max: f64,
-    /// Exact 3D intersection seam polylines in plate mm.
+    /// Exact stitched 3D intersection seam polylines in plate mm.
     pub curves: Vec<Vec<[f64; 3]>>,
-    /// Handle anchor point on the intersection seam in plate mm.
+    /// Unit outward bisector normals parallel to `curves` in plate space.
+    pub curve_normals: Vec<Vec<[f64; 3]>>,
+    /// Fallback handle anchor point on the intersection seam in plate mm.
     pub anchor: [f64; 3],
     /// Unit outward bisector normal at `anchor` in plate space.
     pub normal: [f64; 3],
@@ -2518,6 +2520,16 @@ pub enum PartAction {
     SketchPreview(Option<SketchLive>),
     /// Splines of sketch `instance` taken out, with the solids made of them, one undo step.
     SketchDelete { instance: String, splines: Vec<String> },
+    /// Project splines of sketch `instance` onto a 3D target object (`target` = `inst/obj`) along
+    /// plate-space ray direction `dir`, one undo step.
+    SketchProject { instance: String, splines: Vec<String>, target: String, dir: [f64; 3] },
+    /// Clear the 3D surface projection from splines of sketch `instance`, returning them to their
+    /// original sketch plane, one undo step.
+    SketchUnproject { instance: String, splines: Vec<String> },
+    /// Extrude a projected spline (`instance`/`spline`) off the curved surface of `target` by
+    /// `height` mm (`conformal`: follow target curvature; `false`: flat planar top cap), creating
+    /// a new standalone projected 3D solid, one undo step.
+    SketchProjectExtrude { instance: String, spline: String, target: String, dir: [f64; 3], height: f64, conformal: bool },
     /// Merge two or more overlapping 3D objects into one exact B-rep union with an interactive
     /// intersection seam (fillet/chamfer), one undo step.
     Merge { objects: Vec<String> },
@@ -2654,9 +2666,126 @@ pub struct TestDrag {
 
 /// What the test print list, its fields and its gizmo ask of the app. Each edit is one undo step,
 /// on the path `fab.test_print` takes.
+/// An orthonormal 3D sketch plane in plate millimetres (Z-up right-handed: `u × v = normal`).
+/// A spline point `(lx, ly)` at local offset `z` lies at `origin + u*lx + v*ly + normal*z`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SketchPlane {
+    pub origin: [f64; 3],
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+impl SketchPlane {
+    pub fn horizontal(z: f64) -> Self {
+        Self {
+            origin: [0.0, 0.0, z],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+        }
+    }
+
+    /// Build a canonical right-handed plane (`u × v = normal`) at `origin` with outward `normal`
+    /// (snapping near-cardinal normals within ~0.5° to exact axes).
+    pub fn from_point_normal(origin: [f64; 3], normal: [f64; 3]) -> Self {
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if !len.is_finite() || len < 1e-9 {
+            return Self::horizontal(origin[2]);
+        }
+        let mut n = [normal[0] / len, normal[1] / len, normal[2] / len];
+        const CARDINALS: [[f64; 3]; 6] = [
+            [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0], [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+        ];
+        for c in CARDINALS {
+            if n[0] * c[0] + n[1] * c[1] + n[2] * c[2] > 0.99996 {
+                n = c;
+                break;
+            }
+        }
+        let (u, v) = if n[2] > 0.9999 {
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        } else if n[2] < -0.9999 {
+            ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0])
+        } else {
+            let ux = -n[1];
+            let uy = n[0];
+            let ul = ux.hypot(uy).max(1e-12);
+            let u = [ux / ul, uy / ul, 0.0];
+            let v = [
+                n[1] * u[2] - n[2] * u[1],
+                n[2] * u[0] - n[0] * u[2],
+                n[0] * u[1] - n[1] * u[0],
+            ];
+            (u, v)
+        };
+        Self { origin, u, v, normal: n }
+    }
+
+    pub fn is_horizontal_up(&self) -> bool {
+        self.normal[2] > 0.9999 && self.u[0] > 0.9999 && self.v[1] > 0.9999
+    }
+
+    pub fn to_plate(&self, p: [f64; 2], h: f64) -> [f64; 3] {
+        [
+            self.origin[0] + self.u[0] * p[0] + self.v[0] * p[1] + self.normal[0] * h,
+            self.origin[1] + self.u[1] * p[0] + self.v[1] * p[1] + self.normal[1] * h,
+            self.origin[2] + self.u[2] * p[0] + self.v[2] * p[1] + self.normal[2] * h,
+        ]
+    }
+
+    pub fn dir_to_plate(&self, d: [f64; 2]) -> [f64; 3] {
+        [
+            self.u[0] * d[0] + self.v[0] * d[1],
+            self.u[1] * d[0] + self.v[1] * d[1],
+            self.u[2] * d[0] + self.v[2] * d[1],
+        ]
+    }
+
+    pub fn project_plate(&self, p3: [f64; 3]) -> ([f64; 2], f64) {
+        let d = [p3[0] - self.origin[0], p3[1] - self.origin[1], p3[2] - self.origin[2]];
+        let lx = d[0] * self.u[0] + d[1] * self.u[1] + d[2] * self.u[2];
+        let ly = d[0] * self.v[0] + d[1] * self.v[1] + d[2] * self.v[2];
+        let lz = d[0] * self.normal[0] + d[1] * self.normal[1] + d[2] * self.normal[2];
+        ([lx, ly], lz)
+    }
+
+    /// Transform this plane by a 4x4 plate-space pose matrix (metres -> plate mm translation).
+    pub fn transformed(&self, m: &Mat4f) -> Self {
+        let pt = |p: [f64; 3]| -> [f64; 3] {
+            let v = m.transform_vec4(vec4(p[0] as f32 / 1000.0, p[1] as f32 / 1000.0, p[2] as f32 / 1000.0, 1.0));
+            [v.x as f64 * 1000.0, v.y as f64 * 1000.0, v.z as f64 * 1000.0]
+        };
+        let dir = |d: [f64; 3]| -> [f64; 3] {
+            let v = m.transform_vec4(vec4(d[0] as f32, d[1] as f32, d[2] as f32, 0.0));
+            let l = ((v.x as f64).powi(2) + (v.y as f64).powi(2) + (v.z as f64).powi(2)).sqrt().max(1e-12);
+            [v.x as f64 / l, v.y as f64 / l, v.z as f64 / l]
+        };
+        let origin = pt(self.origin);
+        let u = dir(self.u);
+        let n = dir(self.normal);
+        let v = [
+            n[1] * u[2] - n[2] * u[1],
+            n[2] * u[0] - n[0] * u[2],
+            n[0] * u[1] - n[1] * u[0],
+        ];
+        Self { origin, u, v, normal: n }
+    }
+}
+
+/// Live projection of a 2D spline onto a 3D target object (`instance/object`) along a plate-space
+/// ray direction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchProject {
+    pub target: String,
+    pub dir: [f64; 3],
+}
+
 /// A spline of a sketch script, as the app read it back: the script instance, its name there, its
-/// points on the bed (plate mm), its plane's height, whether it is smooth and whether it closes.
-/// Not a part: the plate view draws it (`tools::sketch`).
+/// points on its sketch plane (plate mm), its plane offset `z`, whether it is smooth and whether
+/// it closes. Not a part: the plate view draws it (`tools::sketch`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SketchSpline {
     pub instance: String,
@@ -2665,8 +2794,65 @@ pub struct SketchSpline {
     pub z: f64,
     pub smooth: bool,
     pub closed: bool,
+    /// Optional per-vertex `[turn_deg, scale]` tangent overrides (empty = all default: `[0.0, 1.0]`
+    /// for smooth splines, `[0.0, 0.0]` for straight polylines). `turn_deg` rotates the vertex's
+    /// curve tangent CCW (degrees); `scale` scales its tangent length (`0` = pointy corner, `1` =
+    /// default Catmull-Rom softness, `> 1` = softer/wider).
+    pub handles: Vec<[f64; 2]>,
     /// A parametric shape's parameters (its outline is `points`); none for a free spline.
     pub shape: Option<SketchShape>,
+    /// Optional 3D workplane (e.g. a vertical or angled face of a 3D object). `None` means the
+    /// horizontal bed plane `(u = +X, v = +Y, normal = +Z)` at height `z`.
+    pub plane: Option<SketchPlane>,
+    /// Optional projection onto a 3D target object (`instance/object`).
+    pub project: Option<SketchProject>,
+}
+
+impl SketchSpline {
+    /// Its 3D orthonormal workplane (horizontal bed plane at z = 0 when `plane` is `None`).
+    pub fn plane_frame(&self) -> SketchPlane {
+        self.plane.unwrap_or_else(|| SketchPlane::horizontal(0.0))
+    }
+
+    /// Map a 2D point on this spline (plus optional offset `extra_h` along the plane normal)
+    /// into plate 3D millimetres.
+    pub fn point_3d(&self, p: [f64; 2], extra_h: f64) -> [f64; 3] {
+        match self.plane {
+            Some(pl) => pl.to_plate(p, self.z + extra_h),
+            None => [p[0], p[1], self.z + extra_h],
+        }
+    }
+
+    /// Default `[turn_deg, scale]` for a vertex on this spline.
+    pub fn default_handle(&self) -> [f64; 2] {
+        [0.0, if self.smooth { 1.0 } else { 0.0 }]
+    }
+
+    /// `[turn_deg, scale]` at vertex `i`.
+    pub fn vertex_handle(&self, i: usize) -> [f64; 2] {
+        self.handles.get(i).copied().unwrap_or_else(|| self.default_handle())
+    }
+
+    /// Whether any vertex deviates from the default tangent handle.
+    pub fn has_custom_handles(&self) -> bool {
+        let def = self.default_handle();
+        self.handles.iter().any(|h| (h[0] - def[0]).abs() > 1e-6 || (h[1] - def[1]).abs() > 1e-6)
+    }
+
+    /// Whether any vertex is soft (`scale > 0`) or rotated (`turn_deg != 0`), so the spline renders with cubic Bézier spans.
+    pub fn has_curves(&self) -> bool {
+        if self.points.len() < 3 {
+            return false;
+        }
+        if self.handles.is_empty() {
+            return self.smooth;
+        }
+        let def = self.default_handle();
+        (0..self.points.len()).any(|i| {
+            let h = self.handles.get(i).copied().unwrap_or(def);
+            h[1] > 1e-6 || h[0].abs() > 1e-4
+        })
+    }
 }
 
 /// The kinds of parametric shape the sketch tool draws.
@@ -2782,15 +2968,18 @@ pub enum SketchMake {
     Wall { of: String, rim: String, height: f64, thickness: f64, outward: bool, sheet: bool, taper: f64 },
 }
 
-/// A closed section the sketch tool drew: its points on the bed (plate mm), the height of its
-/// plane, and whether a spline runs through them (else they are a polygon's corners).
+/// A closed section the sketch tool drew: its points on its sketch plane (plate mm), its plane
+/// offset `z`, whether a spline runs through them (else they are a polygon's corners), and an
+/// optional 3D workplane when drawn on a non-horizontal face.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SketchSection {
     pub z: f64,
     pub points: Vec<[f64; 2]>,
     pub smooth: bool,
     pub closed: bool,
+    pub handles: Vec<[f64; 2]>,
     pub shape: Option<SketchShape>,
+    pub plane: Option<SketchPlane>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

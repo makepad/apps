@@ -373,18 +373,199 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// Static + moving plate-space render meshes for hardware-accelerated live dragging
+/// of an additive subobject inside a unioned / composed part.
+#[derive(Clone, Debug)]
+pub struct SubobjectSplit {
+    /// Placed part index in `ev.plate.parts` (printed) or `parts.len() + k` (excluded).
+    pub part: usize,
+    /// Placed part object id (`instance/root_solid`).
+    pub object: String,
+    /// Focused subobject id (`instance/feature_solid`).
+    pub feature: String,
+    /// Plate-space render mesh of all stationary sibling operands combined.
+    pub static_mesh: RenderMesh,
+    /// Plate-space render mesh of the moving subobject at its committed rest pose.
+    pub moving_mesh: RenderMesh,
+    /// Model-to-plate 3×4 affine frame of the parent part (mm).
+    pub plate_frame: [[f64; 4]; 3],
+    /// Parent solid's world 3×4 frame inside the instance's model frame (mm).
+    pub parent_frame: [[f64; 4]; 3],
+    /// The feature solid's committed `(at, rotate, scale)` in its parent's frame.
+    pub own_place: ([f64; 3], [f64; 3], [f64; 3]),
+}
+
+/// Plate-space 3×4 delta transform (mm) mapping geometry in `plate_frame * parent_frame * T(from)`
+/// to `plate_frame * parent_frame * T(to)`, where each placement is `(at_mm, rotate_deg, scale)`.
+pub fn placement_delta_mm(
+    plate_frame: &[[f64; 4]; 3],
+    parent_frame: &[[f64; 4]; 3],
+    from: ([f64; 3], [f64; 3], [f64; 3]),
+    to: ([f64; 3], [f64; 3], [f64; 3]),
+) -> Option<[[f64; 4]; 3]> {
+    let base = affine_mul(plate_frame, parent_frame);
+    let m0 = affine_mul(&base, &makepad_csg_graph::eval::transform_matrix(from.0, from.1, from.2));
+    let inv_m0 = invert_affine(&m0)?;
+    let m1 = affine_mul(&base, &makepad_csg_graph::eval::transform_matrix(to.0, to.1, to.2));
+    Some(affine_mul(&m1, &inv_m0))
+}
+
+impl SubobjectSplit {
+    /// Plate-space 3×4 delta transform (mm) taking `moving_mesh` from `self.own_place`
+    /// to `(at, rotate, scale)`.
+    pub fn delta_mm(&self, at: [f64; 3], rotate: [f64; 3], scale: [f64; 3]) -> Option<[[f64; 4]; 3]> {
+        placement_delta_mm(&self.plate_frame, &self.parent_frame, self.own_place, (at, rotate, scale))
+    }
+
+    /// Plate-space 3×4 delta pose (Fab metres, Z-up) for `SceneState::nudge`.
+    pub fn delta_pose_m(&self, at: [f64; 3], rotate: [f64; 3], scale: [f64; 3]) -> Option<[[f32; 4]; 3]> {
+        let delta = self.delta_mm(at, rotate, scale)?;
+        Some(std::array::from_fn(|r| [
+            delta[r][0] as f32,
+            delta[r][1] as f32,
+            delta[r][2] as f32,
+            (delta[r][3] * 0.001) as f32,
+        ]))
+    }
+}
+
+/// Decompose a unioned / composed solid graph (`root`) into `(moving, statics)` for `target`,
+/// where `moving` is `(target_node, outer_model_xf)` and `statics` are all stationary sibling
+/// subtrees `(sibling_node, outer_model_xf)`. Returns `None` unless `target` appears exactly once
+/// along a pure-additive union path (with optional `Tag`, `Place`/`Transform`, and trailing
+/// `Fillet`/`Chamfer` above the union) and there is at least one stationary sibling.
+pub fn subobject_union_split(
+    g: &Graph,
+    root: NodeId,
+    target: NodeId,
+) -> Option<((NodeId, [[f64; 4]; 3]), Vec<(NodeId, [[f64; 4]; 3])>)> {
+    use makepad_csg_graph::{BoolMode, BrepOp, Op};
+
+    fn untag(g: &Graph, mut id: NodeId) -> NodeId {
+        while let Op::Tag { source, .. } = &g.node(id).op {
+            id = *source;
+        }
+        id
+    }
+
+    fn contains(g: &Graph, node: NodeId, target: NodeId, memo: &mut HashMap<NodeId, bool>) -> bool {
+        let n = untag(g, node);
+        if let Some(&hit) = memo.get(&n) {
+            return hit;
+        }
+        let hit = if n == target {
+            true
+        } else {
+            g.node(n).op.inputs().into_iter().any(|inp| contains(g, inp, target, memo))
+        };
+        memo.insert(n, hit);
+        hit
+    }
+
+    fn walk(
+        g: &Graph,
+        node: NodeId,
+        target: NodeId,
+        xf: [[f64; 4]; 3],
+        memo: &mut HashMap<NodeId, bool>,
+        statics: &mut Vec<(NodeId, [[f64; 4]; 3])>,
+        moving: &mut Option<(NodeId, [[f64; 4]; 3])>,
+        saw_union: &mut bool,
+    ) -> bool {
+        let n = untag(g, node);
+        if n == target {
+            if moving.is_some() {
+                return false;
+            }
+            *moving = Some((n, xf));
+            return true;
+        }
+        match &g.node(n).op {
+            Op::Transform { source, at, rotate, scale } => {
+                let next = affine_mul(&xf, &makepad_csg_graph::eval::transform_matrix(*at, *rotate, *scale));
+                walk(g, *source, target, next, memo, statics, moving, saw_union)
+            }
+            Op::Brep { op: BrepOp::Place { at, rotate, scale }, inputs } if inputs.len() == 1 => {
+                let next = affine_mul(&xf, &makepad_csg_graph::eval::transform_matrix(*at, *rotate, *scale));
+                walk(g, inputs[0], target, next, memo, statics, moving, saw_union)
+            }
+            Op::Boolean { mode: BoolMode::Union, a, b } => {
+                *saw_union = true;
+                let mut hit_count = 0usize;
+                for child in std::iter::once(*a).chain(b.iter().copied()) {
+                    if contains(g, child, target, memo) {
+                        hit_count += 1;
+                        if hit_count > 1 || !walk(g, child, target, xf, memo, statics, moving, saw_union) {
+                            return false;
+                        }
+                    } else {
+                        statics.push((untag(g, child), xf));
+                    }
+                }
+                hit_count == 1
+            }
+            Op::Brep { op: BrepOp::Boolean { mode: BoolMode::Union }, inputs } if !inputs.is_empty() => {
+                *saw_union = true;
+                let mut hit_count = 0usize;
+                for &child in inputs {
+                    if contains(g, child, target, memo) {
+                        hit_count += 1;
+                        if hit_count > 1 || !walk(g, child, target, xf, memo, statics, moving, saw_union) {
+                            return false;
+                        }
+                    } else {
+                        statics.push((untag(g, child), xf));
+                    }
+                }
+                hit_count == 1
+            }
+            // Allow unary fillets/chamfers (e.g. merged intersection seam bevels, including nested merges)
+            // anywhere along the pure-additive path strictly above `target`.
+            Op::Brep { op: BrepOp::Fillet { .. } | BrepOp::Chamfer { .. }, inputs } if inputs.len() == 1 => {
+                walk(g, inputs[0], target, xf, memo, statics, moving, saw_union)
+            }
+            Op::Fillet { source, .. } | Op::Chamfer { source, .. } => {
+                walk(g, *source, target, xf, memo, statics, moving, saw_union)
+            }
+            _ => false,
+        }
+    }
+
+    let root = untag(g, root);
+    let target = untag(g, target);
+    if root == target {
+        return None;
+    }
+    let mut memo = HashMap::new();
+    if !contains(g, root, target, &mut memo) {
+        return None;
+    }
+    let mut statics = Vec::new();
+    let mut moving = None;
+    let mut saw_union = false;
+    if !walk(g, root, target, IDENTITY3, &mut memo, &mut statics, &mut moving, &mut saw_union) {
+        return None;
+    }
+    if !saw_union || statics.is_empty() {
+        return None;
+    }
+    moving.map(|m| (m, statics))
+}
+
 /// Intersection seam curves of a merged B-rep solid (in the solid's model frame, mm).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvaluatedSeam {
     /// Placed object id (`instance/solid`).
     pub object: String,
-    /// Exact 3D intersection seam polylines (model frame, mm).
+    /// Stitched 3D intersection seam polylines (model frame, mm).
     pub curves: Vec<Vec<[f64; 3]>>,
-    /// Handle anchor point on the intersection seam (model frame, mm).
+    /// Unit outward bisector normals parallel to `curves` (model frame).
+    pub curve_normals: Vec<Vec<[f64; 3]>>,
+    /// Default handle anchor point on the intersection seam (model frame, mm).
     pub anchor: [f64; 3],
     /// Unit outward bisector normal at `anchor` (model frame).
     pub normal: [f64; 3],
-    /// Conservative upper bound on bevel/chamfer size (mm) from the solid's span.
+    /// Upper bound on bevel/chamfer size (mm) from the solid's span.
     pub max: f64,
 }
 
@@ -1705,8 +1886,18 @@ pub struct Inspected(Option<Vec<Last>>);
 /// Says why work must stop for memory (the app's budget), or nothing.
 pub type MemoryGuard = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+struct CachedPartMesh {
+    src: std::sync::Weak<TriMesh>,
+    print: PartMesh,
+    render: RenderMesh,
+    open_edges: usize,
+}
+
 pub struct Evaluator {
     modelling: crate::Modelling,
+    /// True when `self.graph.brep` is the process's shared B-rep worker (`Evaluator::new`),
+    /// enabling `draft_mesh_recipe` to bypass full hand-out checks during transient previews.
+    uses_shared_brep: bool,
     committed: Vec<makepad_csg_graph::Key>,
     /// Says why an evaluation must stop for memory: a mesh in progress ends at its next check,
     /// and the evaluation fails with this reason.
@@ -1727,6 +1918,9 @@ pub struct Evaluator {
     /// times their cell (2 is eight times fewer cells); every other instance, and every
     /// committed evaluation, at their cell (so their meshes stay cached).
     pub draft: Option<(String, f64)>,
+    /// When true, even live drag drafts run full-plate printability/overhang analysis (needed
+    /// only when the Overhangs overlay is active).
+    pub draft_printability: bool,
     /// Mesh the parts made from a distance field too (Mesh shading, an export). Otherwise a
     /// field part is laid out, checked, sliced and drawn from its field alone: no mesh.
     pub mesh_fields: bool,
@@ -1756,6 +1950,15 @@ pub struct Evaluator {
     evaluated: Option<Compiled>,
     /// The previous evaluation's parts, by solid id: their frames and, a field part, its key.
     last_parts: Vec<(String, PartFrame, Option<[u8; 32]>, u64)>,
+    /// Cached welded `(PartMesh, RenderMesh, open_edges)` keyed by `Arc<TriMesh>` address
+    /// (verified with `Weak::upgrade` + `Arc::ptr_eq`), eliminating redundant welding and
+    /// open-edge scans on unchanged parts across multi-part plates.
+    part_cache: HashMap<usize, CachedPartMesh>,
+    /// Cached model-space bounds of B-rep nodes by canonical step key, avoiding MPSC round-trips
+    /// for unchanged sub-solids on multi-part plates.
+    brep_bounds_cache: HashMap<makepad_csg_graph::Key, ([f64; 3], [f64; 3])>,
+    /// Cached model-frame intersection seams of merged B-rep bodies by `(object, body_key)`.
+    seam_cache: HashMap<(String, makepad_csg_graph::Key), Option<EvaluatedSeam>>,
 }
 
 /// The draft a still picture's build meshes at ([`Evaluator::picture`]): twice the fields' and
@@ -2004,27 +2207,77 @@ const FROM_PRINTER: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
 
 /// An exact part's display mesh: `m` (model frame) placed by `frame` (model to plate), with its
 /// per-corner normals turned along.
-fn placed_render(m: &TriMesh, frame: &[[f64; 4]; 3]) -> RenderMesh {
+fn append_placed_render(rm: &mut RenderMesh, m: &TriMesh, frame: &[[f64; 4]; 3]) {
     let normals = match m.exact_normals() {
         Some(normals) => normals.iter().map(|n| [n.x, n.y, n.z]).collect(),
         None => corner_normals(m),
     };
-    let at = |v: [f64; 3]| -> [f32; 3] { std::array::from_fn(|r| (frame[r][0] * v[0] + frame[r][1] * v[1] + frame[r][2] * v[2] + frame[r][3]) as f32) };
+    let a = [
+        [frame[0][0], frame[0][1], frame[0][2]],
+        [frame[1][0], frame[1][1], frame[1][2]],
+        [frame[2][0], frame[2][1], frame[2][2]],
+    ];
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    let flip = det < 0.0;
+    let cof = [
+        [
+            a[1][1] * a[2][2] - a[1][2] * a[2][1],
+            a[1][2] * a[2][0] - a[1][0] * a[2][2],
+            a[1][0] * a[2][1] - a[1][1] * a[2][0],
+        ],
+        [
+            a[0][2] * a[2][1] - a[0][1] * a[2][2],
+            a[0][0] * a[2][2] - a[0][2] * a[2][0],
+            a[0][1] * a[2][0] - a[0][0] * a[2][1],
+        ],
+        [
+            a[0][1] * a[1][2] - a[0][2] * a[1][1],
+            a[0][2] * a[1][0] - a[0][0] * a[1][2],
+            a[0][0] * a[1][1] - a[0][1] * a[1][0],
+        ],
+    ];
+    let sign = if flip { -1.0 } else { 1.0 };
+    let at = |v: [f64; 3]| -> [f32; 3] {
+        std::array::from_fn(|r| (frame[r][0] * v[0] + frame[r][1] * v[1] + frame[r][2] * v[2] + frame[r][3]) as f32)
+    };
     let turn = |n: [f64; 3]| -> [f32; 3] {
-        let t: [f64; 3] = std::array::from_fn(|r| frame[r][0] * n[0] + frame[r][1] * n[1] + frame[r][2] * n[2]);
+        let t: [f64; 3] = std::array::from_fn(|r| (cof[r][0] * n[0] + cof[r][1] * n[1] + cof[r][2] * n[2]) * sign);
         let l = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
         std::array::from_fn(|r| if l > 0.0 { (t[r] / l) as f32 } else { 0.0 })
     };
-    let mut rm = RenderMesh::default();
+    let order = if flip { [0usize, 2, 1] } else { [0, 1, 2] };
     for (i, t) in m.triangles.iter().enumerate() {
-        for k in 0..3 {
+        for &k in &order {
             let v = m.vertices[t[k] as usize];
             rm.indices.push(rm.positions.len() as u32);
             rm.positions.push(at([v.x, v.y, v.z]));
             rm.normals.push(turn(normals[i * 3 + k]));
         }
     }
+}
+
+fn placed_render(m: &TriMesh, frame: &[[f64; 4]; 3]) -> RenderMesh {
+    let mut rm = RenderMesh::default();
+    append_placed_render(&mut rm, m, frame);
     rm
+}
+
+fn brep_has_tags(g: &Graph, id: NodeId) -> bool {
+    let mut stack = vec![id];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let op = &g.node(n).op;
+        if matches!(op, makepad_csg_graph::Op::Tag { .. }) {
+            return true;
+        }
+        stack.extend(op.inputs());
+    }
+    false
 }
 
 /// Fallback normals for meshes without exact normals.
@@ -2177,12 +2430,45 @@ const IDENTITY3: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0
 
 impl Evaluator {
     pub fn new(machine: Machine, modelling: crate::Modelling) -> Evaluator {
-        Self::with_brep(machine, modelling, makepad_csg_brep_model::engine_for(modelling))
+        let mut e = Self::with_brep(machine, modelling, makepad_csg_brep_model::engine_for(modelling));
+        e.uses_shared_brep = true;
+        e
     }
 
     pub(super) fn with_brep(machine: Machine, modelling: crate::Modelling, engine: Arc<dyn makepad_csg_graph::BrepEngine>) -> Evaluator {
         let graph = makepad_csg_graph::Evaluator::with_brep(engine);
-        Evaluator { modelling, committed: Vec::new(), memory_guard: None, machine, profile: Default::default(), materials: Default::default(), mapped: Default::default(), colour_mode: Default::default(), printer_linked: true, calibrated: Default::default(), draft: None, mesh_fields: false, picture: false, patterns_wait: true, evaluations: 0, gate: None, print_chord: default_print_chord(), rim: Rim::default(), view: View { chord: graph.brep_chord, meshes: false }, graph, last: None, last_parts: Vec::new(), generated: Default::default(), complete: false, evaluated: None }
+        Evaluator {
+            modelling,
+            uses_shared_brep: false,
+            committed: Vec::new(),
+            memory_guard: None,
+            machine,
+            profile: Default::default(),
+            materials: Default::default(),
+            mapped: Default::default(),
+            colour_mode: Default::default(),
+            printer_linked: true,
+            calibrated: Default::default(),
+            draft: None,
+            draft_printability: false,
+            mesh_fields: false,
+            picture: false,
+            patterns_wait: true,
+            evaluations: 0,
+            gate: None,
+            print_chord: default_print_chord(),
+            rim: Rim::default(),
+            view: View { chord: graph.brep_chord, meshes: false },
+            graph,
+            last: None,
+            last_parts: Vec::new(),
+            generated: Default::default(),
+            complete: false,
+            evaluated: None,
+            part_cache: HashMap::new(),
+            brep_bounds_cache: HashMap::new(),
+            seam_cache: HashMap::new(),
+        }
     }
 
     pub fn modelling(&self) -> crate::Modelling {
@@ -2201,11 +2487,146 @@ impl Evaluator {
         graph.keep(self.committed.iter().copied());
         self.graph = graph;
         self.modelling = modelling;
+        self.uses_shared_brep = true;
         self.generated = Default::default();
         self.last_parts.clear();
         self.last = None;
         self.evaluated = None;
         self.complete = false;
+        self.part_cache.clear();
+        self.brep_bounds_cache.clear();
+        self.seam_cache.clear();
+    }
+
+    fn brep_mode(&self) -> makepad_csg_brep_model::Modelling {
+        match self.modelling {
+            crate::Modelling::Fast => makepad_csg_brep_model::Modelling::Fast,
+            crate::Modelling::Exact => makepad_csg_brep_model::Modelling::Exact,
+        }
+    }
+
+    /// Mesh a graph node quickly for transient drag/preview feedback: for exact B-rep nodes on
+    /// the shared engine, uses `draft_mesh_recipe` to skip full hand-out proof checks while
+    /// reusing cached operand bodies.
+    fn draft_node_mesh(
+        &mut self,
+        g: &Graph,
+        node: NodeId,
+        chord: f64,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Arc<TriMesh>, makepad_csg_graph::Failure> {
+        if self.uses_shared_brep
+            && matches!(g.node(node).op, makepad_csg_graph::Op::Brep { .. })
+            && !brep_has_tags(g, node)
+        {
+            let steps = makepad_csg_graph::eval::brep_steps(g, node);
+            return makepad_csg_brep_model::draft_mesh_recipe(steps, chord, self.brep_mode(), cancelled).map_err(|f| {
+                let at = f.step.and_then(|k| g.nodes.iter().position(|n| n.key == k)).map_or(node, |i| NodeId(i as u32));
+                makepad_csg_graph::Failure { node: at, op: g.node(at).op.name(), lost: f.lost, message: f.message }
+            });
+        }
+        let prev = self.graph.draft;
+        self.graph.draft = (chord / self.graph.brep_chord.max(1e-6)).max(1.0);
+        let out = self.graph.mesh(g, node, cancelled);
+        self.graph.draft = prev;
+        out
+    }
+
+    /// Fast O(nodes) eligibility check for whether `feature` is a pure-additive subobject of
+    /// `object` that can be split into stationary + moving meshes without running any B-rep boolean.
+    pub fn can_subobject_union_split(c: &Compiled, ev: &Evaluated, object: &str, feature: &str) -> bool {
+        let Some((obj_inst, obj_solid)) = crate::program::split_id(object) else { return false };
+        let Some((feat_inst, feat_solid)) = crate::program::split_id(feature) else { return false };
+        if obj_inst != feat_inst || obj_solid == feat_solid {
+            return false;
+        }
+        let Some(inst) = c.instance(obj_inst) else { return false };
+        if c.instances.iter().filter(|i| i.script.file == inst.script.file).count() != 1 {
+            return false;
+        }
+        let p = &inst.script.program;
+        if crate::mech::jointed(p) {
+            return false;
+        }
+        let Some(part_idx) = ev.plate.placed_parts().position(|pt| pt.object == object) else {
+            return false;
+        };
+        if ev.placed_field(part_idx).is_some() {
+            return false;
+        }
+        let Some(root) = p.solids.iter().find(|s| s.id == obj_solid).map(|s| s.node) else {
+            return false;
+        };
+        let Some(target) = p.solids.iter().find(|s| s.id == feat_solid).map(|s| s.node) else {
+            return false;
+        };
+        subobject_union_split(&p.graph, root, target).is_some()
+    }
+
+    /// Extract plate-space stationary and moving render meshes for an additive subobject
+    /// inside a unioned / composed part without running any B-rep boolean or seam fillet.
+    /// Returns `None` when `feature` is not a pure-additive subobject of `object`, when the
+    /// part is drawn as an SDF field, or when the script has mechanism joints.
+    pub fn subobject_split_meshes(
+        &mut self,
+        c: &Compiled,
+        ev: &Evaluated,
+        object: &str,
+        feature: &str,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Option<SubobjectSplit> {
+        let (obj_inst, obj_solid) = crate::program::split_id(object)?;
+        let (feat_inst, feat_solid) = crate::program::split_id(feature)?;
+        if obj_inst != feat_inst || obj_solid == feat_solid {
+            return None;
+        }
+        let inst = c.instance(obj_inst)?;
+        let p = &inst.script.program;
+        if crate::mech::jointed(p) {
+            return None;
+        }
+        let part_idx = ev.plate.placed_parts().position(|pt| pt.object == object)?;
+        if ev.placed_field(part_idx).is_some() {
+            return None;
+        }
+        let plate_frame = *ev.placed_frame(part_idx)?;
+        let root_idx = p.solids.iter().position(|s| s.id == obj_solid)?;
+        let feat_idx = p.solids.iter().position(|s| s.id == feat_solid)?;
+        let (moving, statics) = subobject_union_split(&p.graph, p.solids[root_idx].node, p.solids[feat_idx].node)?;
+        let preview_chord = (self.graph.brep_chord * 2.0).max(0.10);
+        let moving_tri = self.draft_node_mesh(&p.graph, moving.0, preview_chord, cancelled).ok()?;
+        let moving_frame = affine_mul(&plate_frame, &moving.1);
+        let moving_mesh = placed_render(&moving_tri, &moving_frame);
+        if moving_mesh.indices.is_empty() {
+            return None;
+        }
+        let mut static_mesh = RenderMesh::default();
+        for (s_node, s_xf) in statics {
+            if cancelled.is_some_and(|stop| stop()) {
+                return None;
+            }
+            let tri = self.draft_node_mesh(&p.graph, s_node, preview_chord, cancelled).ok()?;
+            let frame = affine_mul(&plate_frame, &s_xf);
+            append_placed_render(&mut static_mesh, &tri, &frame);
+        }
+        if static_mesh.indices.is_empty() {
+            return None;
+        }
+        // `moving.1` is the exact accumulated graph transform above `target` inside the model
+        // (matching `moving_frame` above), so `delta_mm` transforms `moving_mesh` accurately even
+        // when the union itself is wrapped in a `place` / `transform`.
+        let parent_frame = moving.1;
+        let own_place = own_placement(p, feat_idx).unwrap_or(([0.0; 3], [0.0; 3], [1.0; 3]));
+        Some(SubobjectSplit {
+            part: part_idx,
+            object: object.to_string(),
+            feature: feature.to_string(),
+            static_mesh,
+            moving_mesh,
+            plate_frame,
+            parent_frame,
+            own_place,
+        })
     }
 
     /// A solid of the last evaluated project (`instance/solid`) as a model-frame mesh.
@@ -2660,7 +3081,17 @@ impl Evaluator {
                 let analytic = field_of(&graph, node, &p.solids[placed.solid].id);
                 let needs_mesh = self.mesh_fields || emitted[placed.object.as_str()].insert.is_some();
                 let mut mesh = if analytic.is_none() || needs_mesh {
-                    Some(self.graph.mesh(&graph, node, cancelled).map_err(|f| fail(placed.solid, f))?)
+                    let built = if self.draft.is_some()
+                        && self.uses_shared_brep
+                        && self.graph.draft > 1.0
+                        && matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. })
+                        && !brep_has_tags(&graph, node)
+                    {
+                        self.draft_node_mesh(&graph, node, self.graph.brep_chord * self.graph.draft, cancelled)
+                    } else {
+                        self.graph.mesh(&graph, node, cancelled)
+                    };
+                    Some(built.map_err(|f| fail(placed.solid, f))?)
                 } else {
                     None
                 };
@@ -2743,7 +3174,7 @@ impl Evaluator {
                         FIRST_COLOUR.into()
                     }
                 };
-                let (mut part, rm) = self.part(&id, &label, placed, display_color(&colors, view_inks, self.colour_mode, &color), m.as_deref(), printer_box, &mut warnings);
+                let (mut part, rm) = self.part(&id, &label, placed, display_color(&colors, view_inks, self.colour_mode, &color), m.as_ref(), printer_box, &mut warnings);
                 // Reading optics costs O(1) per solid. Each emitted body carries its own record,
                 // including an insert; an object list does not share its first body's optics.
                 part.optics = p.solids[placed.solid].optics.map(|o| fab_plate::Optics {
@@ -2828,7 +3259,14 @@ impl Evaluator {
                 } else if let Some((_, shape)) = field_of(&graph, nodes[i], &p.solids[i].id) {
                     objects[base + i].bounds = Some((shape.min, shape.max));
                 } else if self.mesh_fields || root_field.is_none() {
-                    if let Some(Ok((min, max))) = self.graph.brep_bounds(&graph, nodes[i]) {
+                    let bkey = graph.node(nodes[i]).key;
+                    if let Some(&cached) = self.brep_bounds_cache.get(&bkey) {
+                        objects[base + i].bounds = Some(cached);
+                    } else if let Some(Ok((min, max))) = self.graph.brep_bounds(&graph, nodes[i]) {
+                        if self.brep_bounds_cache.len() > 512 {
+                            self.brep_bounds_cache.clear();
+                        }
+                        self.brep_bounds_cache.insert(bkey, (min, max));
                         objects[base + i].bounds = Some((min, max));
                     } else if let Ok(m) = self.graph.mesh(&graph, nodes[i], cancelled) {
                         objects[base + i].triangles = m.triangles.len();
@@ -3299,22 +3737,31 @@ impl Evaluator {
         if let Some(step) = &plate_step {
             step.stage("checking it prints", None, Some(0.8));
         }
-        let (mut printability, overlaps) = analyse_plate_known(&self.machine, &plate, &fields, &self.materials, None);
+        let (mut printability, overlaps) = if self.draft.is_some() && !self.draft_printability {
+            (fab_printability::Report::default(), None)
+        } else {
+            let (p, o) = analyse_plate_known(&self.machine, &plate, &fields, &self.materials, None);
+            (p, Some(o))
+        };
         // A texture finer than a line or shallower than a layer: warned, still sliced.
-        for (part, field) in plate.parts.iter().zip(&fields) {
-            let Some(f) = field else { continue };
-            let mut found = Vec::new();
-            makepad_csg_sdf::texture::textures(&f.shape.root, &mut found);
-            if found.is_empty() {
-                continue;
+        if self.draft.is_none() || self.draft_printability {
+            for (part, field) in plate.parts.iter().zip(&fields) {
+                let Some(f) = field else { continue };
+                let mut found = Vec::new();
+                makepad_csg_sdf::texture::textures(&f.shape.root, &mut found);
+                if found.is_empty() {
+                    continue;
+                }
+                let b = part.bounds();
+                let at = [(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5, b.max[2]];
+                let found: Vec<(f64, f64)> = found.iter().map(|t| (t.feature, t.depth)).collect();
+                printability.issues.extend(fab_printability::texture_issues(&part.object, at, fab_printability::Footprint::of_bounds(b), &found, &self.materials));
+                printability.sort();
             }
-            let b = part.bounds();
-            let at = [(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5, b.max[2]];
-            let found: Vec<(f64, f64)> = found.iter().map(|t| (t.feature, t.depth)).collect();
-            printability.issues.extend(fab_printability::texture_issues(&part.object, at, fab_printability::Footprint::of_bounds(b), &found, &self.materials));
-            printability.sort();
         }
         // Extract exact model-frame intersection seam curves for merged B-rep solids (`// Fab merge:`).
+        // Cached by `(object, merged_body_key)` and skipped for the actively drafted instance during
+        // transient drags so `Want::Entities` + face-naming never stalls interactive drags.
         let mut seams = Vec::new();
         for (object, &(ii, s)) in plate.parts.iter().map(|p| p.object.as_str()).zip(&part_src)
             .chain(plate.excluded.iter().map(|p| p.part.object.as_str()).zip(&excluded_src))
@@ -3328,8 +3775,24 @@ impl Evaluator {
                 .position(|id| id == "merged_body")
                 .map(|idx| built[ii].nodes[idx])
                 .unwrap_or(built[ii].nodes[s]);
+            let body_key = built[ii].graph.node(body_node).key;
+            let cache_key = (object.to_string(), body_key);
+            if let Some(cached) = self.seam_cache.get(&cache_key) {
+                if let Some(seam) = cached {
+                    seams.push(seam.clone());
+                }
+                continue;
+            }
+            if self.draft.as_ref().is_some_and(|(di, _)| *di == c.instances[ii].name) {
+                continue;
+            }
             if let Some(Ok((edges, faces))) = self.graph.brep_entities(&built[ii].graph, body_node) {
-                if let Some(seam) = extract_evaluated_seam(object, &edges, &faces) {
+                let extracted = extract_evaluated_seam(object, &edges, &faces);
+                if self.seam_cache.len() > 64 {
+                    self.seam_cache.clear();
+                }
+                self.seam_cache.insert(cache_key, extracted.clone());
+                if let Some(seam) = extracted {
                     seams.push(seam);
                 }
             }
@@ -3345,7 +3808,7 @@ impl Evaluator {
             shapes: kept_shapes.into_iter().chain(excluded_shapes).collect(),
             handles,
             printability: Arc::new(printability),
-            overlaps: Some(overlaps),
+            overlaps,
             content: content.finish(),
             plate,
             render,
@@ -3426,45 +3889,83 @@ impl Evaluator {
 
     /// A placed solid as a plate part (printer frame, welded) and its render mesh. A field
     /// part (`field_box`: its box in the printer frame) has a mesh only when one was built.
-    fn part(&self, id: &str, name: &str, placed: &Placed, color: [f32; 3], m: Option<&TriMesh>, field_box: Option<Bounds>, warnings: &mut Vec<String>) -> (Part, RenderMesh) {
-        let to_printer = |p: [f64; 3]| [p[0], -p[2], p[1]];
-        let empty = TriMesh::new();
-        let m = m.unwrap_or(&empty);
-        let normals = match m.exact_normals() {
-            Some(normals) => normals.iter().map(|n| [n.x, n.y, n.z]).collect(),
-            None => corner_normals(m),
+    fn part(&mut self, id: &str, name: &str, placed: &Placed, color: [f32; 3], m: Option<&Arc<TriMesh>>, field_box: Option<Bounds>, warnings: &mut Vec<String>) -> (Part, RenderMesh) {
+        let check_open = placed.print && field_box.is_none();
+        let (print, rm, open) = match m {
+            Some(arc) => {
+                let ptr = Arc::as_ptr(arc) as usize;
+                let hit = self.part_cache.get(&ptr).and_then(|entry| {
+                    entry.src.upgrade().filter(|u| Arc::ptr_eq(u, arc)).map(|_| {
+                        (entry.print.clone(), entry.render.clone(), entry.open_edges)
+                    })
+                });
+                match hit {
+                    Some((print, rm, cached_open)) => {
+                        let open = if check_open {
+                            if cached_open == usize::MAX { print.open_edges() } else { cached_open }
+                        } else {
+                            0
+                        };
+                        (print, rm, open)
+                    }
+                    None => {
+                        let to_printer = |p: [f64; 3]| [p[0], -p[2], p[1]];
+                        let normals = match arc.exact_normals() {
+                            Some(normals) => normals.iter().map(|n| [n.x, n.y, n.z]).collect(),
+                            None => corner_normals(arc),
+                        };
+                        let mut print = PartMesh::default();
+                        let mut weld: HashMap<[u64; 3], u32> = HashMap::with_capacity(arc.vertices.len());
+                        let ids: Vec<u32> = arc
+                            .vertices
+                            .iter()
+                            .map(|v| {
+                                let q = to_printer([v.x, v.y, v.z]);
+                                let next = print.positions.len() as u32;
+                                *weld.entry([q[0].to_bits(), q[1].to_bits(), q[2].to_bits()]).or_insert_with(|| {
+                                    print.positions.push(q);
+                                    next
+                                })
+                            })
+                            .collect();
+                        let mut rm = RenderMesh::default();
+                        for (i, t) in arc.triangles.iter().enumerate() {
+                            let w = [ids[t[0] as usize], ids[t[1] as usize], ids[t[2] as usize]];
+                            if w[0] == w[1] || w[1] == w[2] || w[0] == w[2] {
+                                continue;
+                            }
+                            print.triangles.push(w);
+                            for k in 0..3 {
+                                let v = arc.vertices[t[k] as usize];
+                                let q = to_printer([v.x, v.y, v.z]);
+                                let n = to_printer(normals[i * 3 + k]);
+                                rm.indices.push(rm.positions.len() as u32);
+                                rm.positions.push([q[0] as f32, q[1] as f32, q[2] as f32]);
+                                rm.normals.push([n[0] as f32, n[1] as f32, n[2] as f32]);
+                            }
+                        }
+                        let open = if check_open { print.open_edges() } else { 0 };
+                        if self.part_cache.len() >= 64 {
+                            self.part_cache.retain(|_, v| v.src.strong_count() > 0);
+                            if self.part_cache.len() >= 64 {
+                                self.part_cache.clear();
+                            }
+                        }
+                        self.part_cache.insert(
+                            ptr,
+                            CachedPartMesh {
+                                src: Arc::downgrade(arc),
+                                print: print.clone(),
+                                render: rm.clone(),
+                                open_edges: if check_open { open } else { usize::MAX },
+                            },
+                        );
+                        (print, rm, open)
+                    }
+                }
+            }
+            None => (PartMesh::default(), RenderMesh::default(), 0),
         };
-        let mut print = PartMesh::default();
-        let mut weld: HashMap<[u64; 3], u32> = HashMap::with_capacity(m.vertices.len());
-        let ids: Vec<u32> = m
-            .vertices
-            .iter()
-            .map(|v| {
-                let q = to_printer([v.x, v.y, v.z]);
-                let next = print.positions.len() as u32;
-                *weld.entry([q[0].to_bits(), q[1].to_bits(), q[2].to_bits()]).or_insert_with(|| {
-                    print.positions.push(q);
-                    next
-                })
-            })
-            .collect();
-        let mut rm = RenderMesh::default();
-        for (i, t) in m.triangles.iter().enumerate() {
-            let w = [ids[t[0] as usize], ids[t[1] as usize], ids[t[2] as usize]];
-            if w[0] == w[1] || w[1] == w[2] || w[0] == w[2] {
-                continue;
-            }
-            print.triangles.push(w);
-            for k in 0..3 {
-                let v = m.vertices[t[k] as usize];
-                let q = to_printer([v.x, v.y, v.z]);
-                let n = to_printer(normals[i * 3 + k]);
-                rm.indices.push(rm.positions.len() as u32);
-                rm.positions.push([q[0] as f32, q[1] as f32, q[2] as f32]);
-                rm.normals.push([n[0] as f32, n[1] as f32, n[2] as f32]);
-            }
-        }
-        let open = if !placed.print || field_box.is_some() { 0 } else { print.open_edges() };
         if open > 0 {
             warnings.push(format!("'{id}' is not closed ({open} open edges): it will not slice as a solid"));
         }
@@ -4997,8 +5498,8 @@ impl Evaluated {
     }
 }
 
-/// Extract the exact intersection seam curves, handle anchor, and outward bisector normal
-/// (model frame, mm, Y-up) from a merged B-rep union body's entities.
+/// Extract the exact intersection seam curves, per-vertex outward bisector normals, handle anchor,
+/// and outward bisector normal (model frame, mm, Y-up) from a merged B-rep union body's entities.
 fn extract_evaluated_seam(
     object: &str,
     edges: &[makepad_csg_graph::BrepEntity],
@@ -5021,6 +5522,7 @@ fn extract_evaluated_seam(
 
     let mut face_ops: HashMap<u32, Vec<u32>> = HashMap::with_capacity(faces.len());
     let mut face_normals: HashMap<u32, Option<[f64; 3]>> = HashMap::with_capacity(faces.len());
+    let mut op_accum: HashMap<u32, ([f64; 3], f64)> = HashMap::new();
     for f in faces {
         let ops: Vec<u32> = f
             .names
@@ -5030,9 +5532,21 @@ fn extract_evaluated_seam(
                 _ => None,
             })
             .collect();
+        let w = f.size.max(1e-3);
+        for &op in &ops {
+            let entry = op_accum.entry(op).or_insert(([0.0; 3], 0.0));
+            for k in 0..3 {
+                entry.0[k] += f.at[k] * w;
+            }
+            entry.1 += w;
+        }
         face_ops.insert(f.id, ops);
         face_normals.insert(f.id, f.normal);
     }
+    let op_centers: HashMap<u32, [f64; 3]> = op_accum
+        .into_iter()
+        .map(|(op, (sum, w))| (op, [sum[0] / w, sum[1] / w, sum[2] / w]))
+        .collect();
 
     // Overall body AABB from all edge vertices (for outward fallback & bevel max).
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
@@ -5049,8 +5563,9 @@ fn extract_evaluated_seam(
         (lo[1] + hi[1]) * 0.5,
         (lo[2] + hi[2]) * 0.5,
     ];
-    let min_span = (hi[0] - lo[0]).min(hi[1] - lo[1]).min(hi[2] - lo[2]).max(1.0);
-    let max_bevel = (min_span * 0.35).clamp(1.0, 40.0);
+    let mut spans = [(hi[0] - lo[0]).abs(), (hi[1] - lo[1]).abs(), (hi[2] - lo[2]).abs()];
+    spans.sort_by(|a, b| a.total_cmp(b));
+    let max_bevel = (spans[1] * 0.5).max(spans[0] * 0.95).clamp(4.0, 200.0);
 
     let mut seam_edges: Vec<&makepad_csg_graph::BrepEntity> = Vec::new();
     for e in edges {
@@ -5067,54 +5582,176 @@ fn extract_evaluated_seam(
         return None;
     }
 
-    let curves: Vec<Vec<[f64; 3]>> = seam_edges.iter().map(|e| e.points.clone()).collect();
-    let max_len = seam_edges.iter().map(|e| e.size).fold(0.0f64, f64::max);
-
     let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let dist2 = |a: [f64; 3], b: [f64; 3]| {
+        let d = sub(a, b);
+        dot(d, d)
+    };
     let norm = |v: [f64; 3]| -> Option<[f64; 3]> {
         let l = dot(v, v).sqrt();
         (l > 1e-9).then(|| [v[0] / l, v[1] / l, v[2] / l])
     };
-
-    // Pick a prominent, easily reachable anchor on the highest-Y (topmost in plate Z) substantial seam edge.
-    let best = seam_edges
-        .iter()
-        .filter(|e| e.size >= max_len * 0.2)
-        .max_by(|a, b| {
-            let ay = a.points[a.points.len() / 2][1];
-            let by = b.points[b.points.len() / 2][1];
-            ay.total_cmp(&by).then_with(|| a.size.total_cmp(&b.size))
-        })
-        .copied()
-        .unwrap_or(seam_edges[0]);
-
-    let mid_i = best.points.len() / 2;
-    let anchor = best.points[mid_i];
-    let p_prev = best.points[mid_i.saturating_sub(1)];
-    let p_next = best.points[(mid_i + 1).min(best.points.len() - 1)];
-    let tang = norm(sub(p_next, p_prev)).unwrap_or([1.0, 0.0, 0.0]);
-
-    let proj_perp = |v: [f64; 3]| -> [f64; 3] {
+    let proj_perp = |v: [f64; 3], tang: [f64; 3]| -> [f64; 3] {
         let d = dot(v, tang);
         [v[0] - d * tang[0], v[1] - d * tang[1], v[2] - d * tang[2]]
     };
 
-    let n0 = face_normals.get(&best.faces[0]).copied().flatten();
-    let n1 = face_normals.get(&best.faces[1]).copied().flatten();
-    let radial = norm(proj_perp(sub(anchor, body_center))).unwrap_or([0.0, 1.0, 0.0]);
-    let raw_n = match (n0, n1) {
-        (Some(a), Some(b)) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
-        (Some(a), None) | (None, Some(a)) => [a[0] + radial[0], a[1] + radial[1], a[2] + radial[2]],
-        (None, None) => radial,
+    // Compute per-sample outward bisector normals for each raw seam edge using exact planar face
+    // normals where available and per-operand outward radial directions for curved faces.
+    let face_outward = |fid: u32, p: [f64; 3], tang: [f64; 3]| -> Option<[f64; 3]> {
+        if let Some(n) = face_normals.get(&fid).copied().flatten() {
+            return norm(proj_perp(n, tang));
+        }
+        let center = face_ops
+            .get(&fid)
+            .and_then(|ops| ops.first())
+            .and_then(|op| op_centers.get(op))
+            .copied()
+            .unwrap_or(body_center);
+        norm(proj_perp(sub(p, center), tang))
     };
-    let normal = norm(proj_perp(raw_n))
-        .or_else(|| norm(proj_perp([0.0, 1.0, 0.0])))
-        .unwrap_or([0.0, 1.0, 0.0]);
+
+    let mut pieces: Vec<(Vec<[f64; 3]>, Vec<[f64; 3]>)> = Vec::with_capacity(seam_edges.len());
+    for e in &seam_edges {
+        let pts = &e.points;
+        let n = pts.len();
+        let closed_edge = n >= 3 && dist2(pts[0], pts[n - 1]) < 1e-6;
+        let mut norms = Vec::with_capacity(n);
+        for i in 0..n {
+            let p = pts[i];
+            let (p_prev, p_next) = if closed_edge && (i == 0 || i + 1 == n) {
+                (pts[n - 2], pts[1])
+            } else {
+                (pts[i.saturating_sub(1)], pts[(i + 1).min(n - 1)])
+            };
+            let tang = norm(sub(p_next, p_prev)).unwrap_or([1.0, 0.0, 0.0]);
+            let radial = norm(proj_perp(sub(p, body_center), tang)).unwrap_or([0.0, 1.0, 0.0]);
+            let n0 = face_outward(e.faces[0], p, tang);
+            let n1 = face_outward(e.faces[1], p, tang);
+            let raw = match (n0, n1) {
+                (Some(a), Some(b)) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+                (Some(a), None) | (None, Some(a)) => [a[0] + radial[0], a[1] + radial[1], a[2] + radial[2]],
+                (None, None) => radial,
+            };
+            let out_n = norm(proj_perp(raw, tang))
+                .or_else(|| norm(proj_perp(sub(p, body_center), tang)))
+                .or_else(|| norm(proj_perp([0.0, 1.0, 0.0], tang)))
+                .unwrap_or([0.0, 1.0, 0.0]);
+            norms.push(out_n);
+        }
+        pieces.push((pts.clone(), norms));
+    }
+
+    // Stitch connected seam edges endpoint-to-endpoint into continuous polylines/loops.
+    let stitch_eps2 = 1e-4_f64; // 0.01 mm
+    let blend_norm = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        norm([a[0] + b[0], a[1] + b[1], a[2] + b[2]]).unwrap_or(a)
+    };
+    let mut used = vec![false; pieces.len()];
+    let mut curves: Vec<Vec<[f64; 3]>> = Vec::new();
+    let mut curve_normals: Vec<Vec<[f64; 3]>> = Vec::new();
+    for seed in 0..pieces.len() {
+        if used[seed] {
+            continue;
+        }
+        used[seed] = true;
+        let (mut c_pts, mut c_nrms) = pieces[seed].clone();
+        loop {
+            let head = c_pts[0];
+            let tail = *c_pts.last().unwrap();
+            if c_pts.len() >= 3 && dist2(head, tail) <= stitch_eps2 {
+                let avg = blend_norm(c_nrms[0], *c_nrms.last().unwrap());
+                c_nrms[0] = avg;
+                if let Some(last) = c_nrms.last_mut() {
+                    *last = avg;
+                }
+                break;
+            }
+            // Find the closest unused piece whose endpoint touches `tail` or `head`.
+            // (mode: 0 = tail<-start, 1 = tail<-end, 2 = head<-end, 3 = head<-start)
+            let mut found: Option<(usize, u8, f64)> = None;
+            for j in 0..pieces.len() {
+                if used[j] {
+                    continue;
+                }
+                let p_start = pieces[j].0[0];
+                let p_end = *pieces[j].0.last().unwrap();
+                for (mode, d2) in [
+                    (0u8, dist2(tail, p_start)),
+                    (1u8, dist2(tail, p_end)),
+                    (2u8, dist2(head, p_end)),
+                    (3u8, dist2(head, p_start)),
+                ] {
+                    if d2 <= stitch_eps2 && found.is_none_or(|(_, _, bd)| d2 < bd) {
+                        found = Some((j, mode, d2));
+                    }
+                }
+            }
+            let Some((j, mode, _)) = found else { break };
+            used[j] = true;
+            let (mut p2, mut n2) = pieces[j].clone();
+            match mode {
+                0 => {
+                    let avg = blend_norm(*c_nrms.last().unwrap(), n2[0]);
+                    *c_nrms.last_mut().unwrap() = avg;
+                    c_pts.extend_from_slice(&p2[1..]);
+                    c_nrms.extend_from_slice(&n2[1..]);
+                }
+                1 => {
+                    p2.reverse();
+                    n2.reverse();
+                    let avg = blend_norm(*c_nrms.last().unwrap(), n2[0]);
+                    *c_nrms.last_mut().unwrap() = avg;
+                    c_pts.extend_from_slice(&p2[1..]);
+                    c_nrms.extend_from_slice(&n2[1..]);
+                }
+                2 => {
+                    let avg = blend_norm(c_nrms[0], *n2.last().unwrap());
+                    c_nrms[0] = avg;
+                    p2.pop();
+                    n2.pop();
+                    p2.extend(c_pts);
+                    n2.extend(c_nrms);
+                    c_pts = p2;
+                    c_nrms = n2;
+                }
+                _ => {
+                    p2.reverse();
+                    n2.reverse();
+                    let avg = blend_norm(c_nrms[0], *n2.last().unwrap());
+                    c_nrms[0] = avg;
+                    p2.pop();
+                    n2.pop();
+                    p2.extend(c_pts);
+                    n2.extend(c_nrms);
+                    c_pts = p2;
+                    c_nrms = n2;
+                }
+            }
+        }
+        curves.push(c_pts);
+        curve_normals.push(c_nrms);
+    }
+
+    // Default anchor on the highest-Y (topmost in plate Z) substantial seam point.
+    let mut anchor = curves[0][curves[0].len() / 2];
+    let mut normal = curve_normals[0][curve_normals[0].len() / 2];
+    let mut best_y = f64::MIN;
+    for (pts, nrms) in curves.iter().zip(&curve_normals) {
+        for (&p, &n) in pts.iter().zip(nrms) {
+            if p[1] > best_y {
+                best_y = p[1];
+                anchor = p;
+                normal = n;
+            }
+        }
+    }
 
     Some(EvaluatedSeam {
         object: object.to_string(),
         curves,
+        curve_normals,
         anchor,
         normal,
         max: max_bevel,

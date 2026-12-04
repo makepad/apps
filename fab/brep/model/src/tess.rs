@@ -1405,7 +1405,9 @@ pub fn edge_is_convex(k: &Kernel, b: &mut Body, e: EdgeId) -> Result<(bool, bool
     let [(n1, same1), (n2, _)] = seen[..] else { return Ok((true, false)) };
     let (l1, l2) = (n1.length().max(1e-30), n2.length().max(1e-30));
     let cos = n1.dot(n2) / (l1 * l2);
-    let smooth = cos > 1.0 - 1e-6;
+    // Match the blend kernel's tangency threshold (`CREASE_ANGLE = 89.5°`: faces within 0.5° are
+    // smooth/tangent and refused by `blend_edgeuse_or_why`).
+    let smooth = cos > 0.5_f64.to_radians().cos();
     let dir = if same1 { tangent } else { -tangent };
     // The material-side use keeps its face on the right of n x t, so into the face is
     // t x n. On a convex edge going that way dips under the other face.

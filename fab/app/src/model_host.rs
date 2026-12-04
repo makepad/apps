@@ -94,6 +94,9 @@ pub enum Job {
     /// Evaluate a live parameter or source preview, committing nothing. `since` is the count
     /// of `stops` when it was asked: a stop after it ends the build.
     Preview { gen: u64, req: PreviewReq, asked: std::time::Instant, stops: Arc<PreviewStops>, since: u64 },
+    /// Prepare static + moving split meshes and a transient viewport scene for GPU-nudged
+    /// dragging of an additive subobject inside a unioned / composed part.
+    SubobjectSplit { gen: u64, object: String, feature: String },
     /// Commit a project, script or paint file as one undo step, with one parameter's value
     /// when the text was written for it (a selector picked again on a parameter's draft).
     Source { id: u64, file: String, text: String, param: Option<(String, PValue)> },
@@ -104,6 +107,10 @@ pub enum Job {
     /// toward `good` (one the drag saw build, or `from`, where the model is) that builds is searched
     /// and committed, as a part's value is: the kernel's own stop. Nothing commits at `from`.
     Command { id: u64, template: fab_model::params::Template, value: f64, from: f64, good: f64, decimals: usize },
+    /// Commit a merged solid's intersection seam bevel/chamfer as one undo step, automatically
+    /// clamping via lightweight single-instance B-rep probing to the largest fitting size (0.1 mm)
+    /// when the requested size overflows adjacent geometry. Newer seam bevels supersede older ones.
+    SeamBevel { id: u64, instance: String, value: f64, chamfer: bool, good: f64, gen: u64 },
     /// Pointer input and marker changes from the installed viewport.
     ViewPick { id: u64, request: fab_ai::picks::ViewPick },
     /// What a command at the picks (`picks`, none: all) would write, and its handle
@@ -438,6 +445,8 @@ pub enum HostAction {
     XrPlate(Mutex<Option<crate::xr::PreparedPlate>>),
     /// A live preview of the code panel's text.
     Preview(Box<PreviewDone>),
+    /// Transient split scene + metadata ready for GPU-nudged dragging of an additive subobject.
+    SubobjectSplit(Box<SubobjectSplitDone>),
     /// The plan of a round asked with [`ModelHost::round_plan`] (`id`), or why there is none.
     RoundPlan { id: u64, plan: Box<Result<fab_ai::round::Plan, String>> },
     Fit { id: u64, result: Result<Arc<PlateFit>, String> },
@@ -447,6 +456,26 @@ pub enum HostAction {
     Grown(Box<crate::grow_live::Shown>),
     /// A grown part settled: queue what to keep for the model ([`ModelHost::grown_settled`]).
     GrownSettled(Box<crate::grow_live::Settled>),
+}
+
+pub struct SubobjectSplitDone {
+    pub gen: u64,
+    pub head: Head,
+    pub object: String,
+    pub feature: String,
+    pub sub_name: String,
+    pub split: Option<(Arc<fab_model::eval::SubobjectSplit>, Arc<Scene>)>,
+}
+
+impl std::fmt::Debug for SubobjectSplitDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubobjectSplitDone")
+            .field("gen", &self.gen)
+            .field("object", &self.object)
+            .field("feature", &self.feature)
+            .field("ready", &self.split.is_some())
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for PreviewDone {
@@ -503,6 +532,11 @@ pub struct ModelHost {
     preview_version: Version,
     preview_stops: Arc<PreviewStops>,
     preview_gen: u64,
+    /// Subobject split preparations queued with an older ticket never start.
+    subobject_version: Version,
+    subobject_gen: u64,
+    /// Monotonic counter so a newer seam-bevel commit cancels older queued/probing ones immediately.
+    seam_bevel_gen: Arc<AtomicU64>,
     thumbnail: ThumbnailSlot,
     /// The jobs queued or running that change the shape ([`SliceHold`]).
     shape_held: Arc<AtomicUsize>,
@@ -780,6 +814,24 @@ impl Scenes {
         self.of_with(session, ev, overhangs, &mut |_, _| {})
     }
 
+    fn last_scene(&self, name: &str, overhangs: bool) -> Option<&Scene> {
+        let zones = plate_scene::SHOW_ZONES.load(Ordering::Relaxed);
+        let blocked = plate_scene::SHOW_BLOCKED.load(Ordering::Relaxed);
+        self.kept.iter().rev().find(|k| k.name == name && k.overhangs == overhangs && k.zones == zones && k.blocked == blocked).map(|k| k.scene.as_ref())
+    }
+
+    /// Fast transient drag-preview scene: skips SHA-256 content hashing and coplanar overlap analysis.
+    fn preview(&self, session: &Session, ev: &Evaluated, overhangs: bool) -> Arc<Scene> {
+        let previous = self.last_scene(&session.model.name, overhangs);
+        plate_scene::build_preview_on(ev, &session.model.name, overhangs, previous, self.pool.as_ref())
+    }
+
+    /// Transient scene splitting one additive subobject into its own scene object for GPU nudging.
+    fn subobject_preview(&self, session: &Session, ev: &Evaluated, split: &fab_model::eval::SubobjectSplit, sub_name: &str) -> Arc<Scene> {
+        let previous = self.last_scene(&session.model.name, false);
+        plate_scene::build_subobject_preview(ev, &session.model.name, split.part, &split.static_mesh, sub_name, &split.moving_mesh, previous, self.pool.as_ref())
+    }
+
     /// [`Self::of`], saying how a scene it builds goes ([`plate_scene::build_analysis_reusing`]).
     fn of_with(&mut self, session: &Session, ev: &Arc<Evaluated>, overhangs: bool, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
         let name = &session.model.name;
@@ -1030,6 +1082,7 @@ fn job_words(job: &Job) -> String {
         Job::EncodeSheets { .. } => "the review sheets".to_string(),
         Job::ServeXr => "the headset link".to_string(),
         Job::Preview { .. } => "the live preview".to_string(),
+        Job::SubobjectSplit { .. } => "the subobject preview".to_string(),
         Job::Solved(s) => s.study.to_string(),
         Job::SetEnv { .. } => "the electronics boards".to_string(),
         Job::Docs { .. } => "the electronics documents".to_string(),
@@ -1080,7 +1133,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Call { tool, .. } => tool_title(tool),
         Job::ImportMesh { made, .. } => format!("Placing {}", made.name),
         Job::MakePrintable { .. } => "Making it printable".to_string(),
-        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
+        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
         Job::TestPrints { .. } | Job::LayTest { .. } => "Updating the test prints".to_string(),
         Job::History { undo, .. } => if *undo { "Undoing" } else { "Redoing" }.to_string(),
         Job::Quit { .. } => "Saving the plate before quitting".to_string(),
@@ -1088,7 +1141,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Modelling(mode) => format!("Rebuilding in {mode:?} mode"),
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
     })
 }
 
@@ -1284,7 +1337,7 @@ mod load_hold {
 fn builds_model(job: &Job) -> bool {
     match job {
         Job::Modelling(_) | Job::SetEnv { .. } | Job::SnapshotOpen { .. } => true,
-        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
+        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
         Job::Call { tool, .. } => matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new" | "plates"),
         _ => false,
     }
@@ -1323,7 +1376,7 @@ fn left_at_quit(job: &Job) -> bool {
 /// Work a quit makes stale by its ticket ([`ModelHost::quit`]): queued, it never starts; it reads
 /// what the view shows and keeps nothing.
 fn stale_at_quit(job: &Job) -> bool {
-    matches!(job, Job::Preview { .. } | Job::PrintSetup { .. } | Job::OverhangList { .. } | Job::Fit { .. })
+    matches!(job, Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::PrintSetup { .. } | Job::OverhangList { .. } | Job::Fit { .. })
 }
 
 /// One job a quit waits for ([`ModelHost::keeping`]), counted from its queueing until it ends or is
@@ -1553,7 +1606,7 @@ pub fn tool_title(tool: &str) -> String {
 fn job_call_id(job: &Job) -> Option<u64> {
     match job {
         Job::SnapshotOpen { id, .. } => Some(*id),
-        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
+        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::SeamBevel { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -1879,6 +1932,7 @@ struct HostState {
     painting_alone: bool,
     /// A quit is on its way ([`ModelHost::quit`]): no picture starts.
     quitting: Arc<AtomicBool>,
+    seam_bevel_gen: Arc<AtomicU64>,
     /// [`ModelHost::saved`].
     saved: Arc<AtomicBool>,
     persist: bool,
@@ -2102,6 +2156,35 @@ impl HostState {
                 log!("fab colours: {} for {} parts in {:.2} ms on model worker", mode.label(), ev.part_colors.len(), started.elapsed().as_secs_f64() * 1000.0);
                 Cx::post_action(HostAction::Colours(Box::new((ev, scene))));
             }
+            return;
+        }
+        if let Job::SubobjectSplit { gen, object, feature } = queued.0 {
+            if ticket.is_stale() {
+                return;
+            }
+            let Some(session) = self.session.as_mut() else { return };
+            let head = session.model.head();
+            let sub_name = format!("{object}~sub");
+            let cancelled = || ticket.is_stale();
+            let split = session.subobject_split(&object, &feature, Some(&cancelled)).and_then(|split| {
+                if ticket.is_stale() {
+                    return None;
+                }
+                let ev = session.last.as_ref()?;
+                let scene = self.scenes.subobject_preview(session, ev, &split, &sub_name);
+                Some((Arc::new(split), scene))
+            });
+            if ticket.is_stale() {
+                return;
+            }
+            Cx::post_action(HostAction::SubobjectSplit(Box::new(SubobjectSplitDone {
+                gen,
+                head,
+                object,
+                feature,
+                sub_name,
+                split,
+            })));
             return;
         }
         if let Job::Fit { id, a, b, turn } = queued.0 {
@@ -3003,6 +3086,7 @@ fn commit_param_preserving_paint(
                 // The step worker receives the draft program. The Session keeps resolving
                 // names on the committed build, including after a cancelled drag.
                 let inspection = matches!(req, PreviewReq::Changes { at_step: true, .. }).then(|| (session.eval.inspected(), session.draft.clone()));
+                session.eval.draft_printability = *overhangs;
                 let built = match &req {
                     PreviewReq::Param { key, value } => session.preview_param(key, value, Some(&stop_param)),
                     PreviewReq::Source { file, text } => match session.preview_source(file, text, Some(&stop)) {
@@ -3017,6 +3101,7 @@ fn commit_param_preserving_paint(
                     PreviewReq::Drop { paths } => session.preview_script_files(paths, Some(&stop)),
                     PreviewReq::Changes { changes, .. } => session.preview_changes(changes, Some(&stop)),
                 };
+                session.eval.draft_printability = false;
                 if let Some((inspected, draft)) = inspection {
                     session.eval.put_back(inspected);
                     session.draft = draft;
@@ -3039,7 +3124,7 @@ fn commit_param_preserving_paint(
                     }
                     stages[1] = ms(t);
                     let t = std::time::Instant::now();
-                    let scene = scenes.of(session, &ev, *overhangs);
+                    let scene = scenes.preview(session, &ev, *overhangs);
                     stages[2] = ms(t);
                     let t = std::time::Instant::now();
                     let markers = fab::print::issue_markers(&ev.printability);
@@ -3085,6 +3170,26 @@ fn commit_param_preserving_paint(
                         let best = if let (PValue::Num(lo), PValue::Num(hi)) = (&good, &value) {
                             let (mut lo, mut hi) = (*lo, *hi);
                             let scale = 10.0_f64.powi(decimals as i32);
+                            // Jump straight to the kernel's `fit_size()` hint when available.
+                            if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
+                                let signed_hint = if hi < lo { -hint } else { hint };
+                                let probe = ((signed_hint * scale).trunc()) / scale;
+                                if (lo < probe && probe < hi) || (hi < probe && probe < lo) {
+                                    match session.preview_param(&key, &PValue::Num(probe), None) {
+                                        Ok(_) => {
+                                            lo = probe;
+                                            let step_past = (((probe + if hi > lo { 1.0 } else { -1.0 } / scale) * scale).round()) / scale;
+                                            if (lo < step_past && step_past < hi) || (hi < step_past && step_past < lo) {
+                                                match session.preview_param(&key, &PValue::Num(step_past), None) {
+                                                    Ok(_) => lo = step_past,
+                                                    Err(e) => { hi = step_past; why = e; }
+                                                }
+                                            }
+                                        }
+                                        Err(e) => { hi = probe; why = e; }
+                                    }
+                                }
+                            }
                             for _ in 0..24 {
                                 let mid = (((lo + hi) / 2.0) * scale).round() / scale;
                                 if !((lo < mid && mid < hi) || (hi < mid && mid < lo)) { break; }
@@ -3162,6 +3267,132 @@ fn commit_param_preserving_paint(
                 }
                 log!("fab: command: {}{}", if reply.ok { "committed" } else { reply.text.as_str() }, capped.as_ref().map(|(v, _)| format!(" (held at {v:?})")).unwrap_or_default());
                 (id, reply)
+            }
+            Job::SeamBevel { id, instance, value, chamfer, good, gen } => {
+                let started = std::time::Instant::now();
+                let stale = || {
+                    self.quitting.load(Ordering::Acquire)
+                        || self.seam_bevel_gen.load(Ordering::Acquire) != gen
+                };
+                if stale() {
+                    let reply = failed("cancelled".into());
+                    (id, reply)
+                } else {
+                    let sign = if chamfer { -1.0 } else { 1.0 };
+                    let mode = session.eval.modelling();
+                    let seam_max = session.last.as_ref().and_then(|ev| {
+                        ev.seams
+                            .iter()
+                            .find(|s| {
+                                fab_model::program::split_id(&s.object)
+                                    .is_some_and(|(i, _)| i == instance)
+                            })
+                            .map(|s| s.max)
+                    });
+                    let probe = |session: &fab_ai::Session, v: f64| -> Result<(), String> {
+                        if stale() {
+                            return Err("cancelled".into());
+                        }
+                        let c = session.compiled.as_ref().ok_or_else(|| "No plate is ready to edit".to_string())?;
+                        let edits = crate::merge::seam_bevel_edits_with_max(c, &instance, v, chamfer, seam_max)?;
+                        session.model.probe_instance_brep(&edits, &instance, mode, Some(&stale))
+                    };
+                    let mut target = value;
+                    let mut cap_why: Option<String> = None;
+                    let mut early_err: Option<String> = None;
+                    if value > 0.0 {
+                        match probe(&session, value) {
+                            Ok(()) => {}
+                            Err(why) if stale() || why.contains("cancelled") => {
+                                early_err = Some("cancelled".into());
+                            }
+                            Err(mut why) => {
+                                let budget = std::time::Duration::from_millis(2500);
+                                let mut lo = if good > 0.0 && good < value && probe(&session, good).is_ok() {
+                                    good
+                                } else {
+                                    0.0
+                                };
+                                let mut hi = value;
+                                // Jump straight to the kernel's `fit_size()` hint when present.
+                                if !stale() {
+                                    if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
+                                        let p = ((hint * 10.0).floor() / 10.0).clamp(0.0, hi - 0.1);
+                                        if p > lo + 1e-6 && p < hi - 1e-6 {
+                                            match probe(&session, p) {
+                                                Ok(()) => {
+                                                    lo = p;
+                                                    let step_past = (((p + 0.1) * 10.0).round()) / 10.0;
+                                                    if !stale() && started.elapsed() < budget && step_past < hi - 1e-6 {
+                                                        match probe(&session, step_past) {
+                                                            Ok(()) => lo = step_past,
+                                                            Err(e) => { hi = step_past; why = e; }
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => { hi = p; why = e; }
+                                            }
+                                        }
+                                    }
+                                }
+                                for _ in 0..12 {
+                                    if stale() || started.elapsed() >= budget {
+                                        break;
+                                    }
+                                    let mid = (((lo + hi) * 0.5) * 10.0).round() / 10.0;
+                                    if !(mid > lo + 1e-6 && mid < hi - 1e-6) {
+                                        break;
+                                    }
+                                    match probe(&session, mid) {
+                                        Ok(()) => lo = mid,
+                                        Err(e) => {
+                                            hi = mid;
+                                            why = e;
+                                        }
+                                    }
+                                }
+                                if stale() {
+                                    early_err = Some("cancelled".into());
+                                } else if lo >= 0.1 - 1e-6 {
+                                    target = lo;
+                                    cap_why = Some(why);
+                                } else {
+                                    early_err = Some(why);
+                                }
+                            }
+                        }
+                    }
+                    let reply = if let Some(err) = early_err {
+                        failed(err)
+                    } else if stale() {
+                        failed("cancelled".into())
+                    } else {
+                        let edits = session
+                            .compiled
+                            .as_ref()
+                            .ok_or_else(|| "No plate is ready to edit".to_string())
+                            .and_then(|c| crate::merge::seam_bevel_edits_with_max(c, &instance, target, chamfer, seam_max));
+                        match edits {
+                            Ok(edits) => {
+                                let r = session.commit("edit", edits);
+                                if r.ok {
+                                    if let Some(why) = cap_why {
+                                        capped = Some((PValue::Num(sign * target), why));
+                                    }
+                                }
+                                r
+                            }
+                            Err(error) => failed(error),
+                        }
+                    };
+                    log!(
+                        "fab: seam bevel {instance}: {} in {:.0} ms{}",
+                        if reply.ok { "committed" } else { reply.text.as_str() },
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        capped.as_ref().map(|(v, _)| format!(" (held at {v:?})")).unwrap_or_default()
+                    );
+                    (id, reply)
+                }
             }
             Job::DeleteParts { id, objects, scripts } => {
                 let edits = session.compiled.as_ref().ok_or_else(|| "No plate is ready to edit".to_string())
@@ -3242,7 +3473,7 @@ fn commit_param_preserving_paint(
                 return;
             }
             // taken by `run`
-            Job::ColourMode(..) | Job::Painted(_) | Job::SaveView { .. } | Job::Quit { .. } | Job::Fit { .. } | Job::SnapshotGet(_) => return,
+            Job::ColourMode(..) | Job::Painted(_) | Job::SaveView { .. } | Job::Quit { .. } | Job::Fit { .. } | Job::SubobjectSplit { .. } | Job::SnapshotGet(_) => return,
             Job::Thumbnail(slot) => {
                 let Some(ThumbnailFrame { width, height, rgba, demo }) = slot.lock().unwrap().take() else { return };
                 match fab_ai::plates::thumbnail_png(width, height, &rgba) {
@@ -3469,13 +3700,14 @@ impl ModelHost {
         let recovery = persist.then(|| JobSpec::new("the plate left on the bed").machine(HERE).shown_elsewhere().start());
         let recovery_job = recovery.as_ref().map(|j| j.id());
         let quitting = Arc::new(AtomicBool::new(false));
+        let seam_bevel_gen = Arc::new(AtomicU64::new(0));
         let saved = Arc::new(AtomicBool::new(false));
         let docs_newest = Arc::new(Mutex::new(HashMap::new()));
         let replacing = Arc::new(AtomicUsize::new(0));
         let switched_now = Arc::new(AtomicU64::new(0));
         let state = HostState { app_data: dirs.app_data.clone(), documents: dirs.documents.clone(),
             setup_failed: false, journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overhangs: false, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
-            painting: Default::default(), paint_dirty: Default::default(), painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
+            painting: Default::default(), paint_dirty: Default::default(), painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), seam_bevel_gen: seam_bevel_gen.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
             pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), recovery };
         let strand = Strand::with_state(&cx.task_pool(), "fab model", state);
         strand.submit(Class::Visible, Ticket::none(), |state| {
@@ -3485,7 +3717,7 @@ impl ModelHost {
             state.switched_now.store(state.session.as_ref().map_or(0, |s| s.switched), Ordering::Release);
         }).detach();
         ModelHost { app_data: dirs.app_data.clone(), documents: dirs.documents.clone(),
-            steps, logged, words, grow_runs, strand, setup_version: Version::new(), overhang_list_version: Version::new(), fit_version: Version::new(), retry: HashMap::new(), call_jobs: HashMap::new(), build_jobs: Vec::new(), next_id: 1, plate_journal: None, person_calls: Vec::new(), xr: false, preview_version: Version::new(), preview_stops: Arc::default(), preview_gen: 0, thumbnail: ThumbnailSlot::default(), shape_held: Arc::new(AtomicUsize::new(0)), building: 0, load: None, recovery: recovery_job, quitting,
+            steps, logged, words, grow_runs, strand, setup_version: Version::new(), overhang_list_version: Version::new(), fit_version: Version::new(), retry: HashMap::new(), call_jobs: HashMap::new(), build_jobs: Vec::new(), next_id: 1, plate_journal: None, person_calls: Vec::new(), xr: false, preview_version: Version::new(), preview_stops: Arc::default(), preview_gen: 0, subobject_version: Version::new(), subobject_gen: 0, seam_bevel_gen, thumbnail: ThumbnailSlot::default(), shape_held: Arc::new(AtomicUsize::new(0)), building: 0, load: None, recovery: recovery_job, quitting,
             keeping: Arc::new(AtomicUsize::new(0)), saved, persist, pool: cx.task_pool(), docs_newest, docs_seq: 0, held: Vec::new(), barrier: false, replacing, switched_now }
     }
 
@@ -3505,6 +3737,22 @@ impl ModelHost {
         *self.preview_stops.newest.lock().unwrap() = Some((self.preview_gen, key.clone(), value.clone()));
         self.queue(Job::Preview { gen: self.preview_gen, req: PreviewReq::Param { key, value }, asked: std::time::Instant::now(), stops: self.preview_stops.clone(), since: self.preview_stops.count.load(Ordering::Acquire) });
         self.preview_gen
+    }
+
+    /// Pre-warm static + moving split meshes and transient scene for GPU-accelerated live dragging
+    /// of an additive subobject inside a unioned / composed part.
+    pub fn prepare_subobject_split(&mut self, object: String, feature: String) -> u64 {
+        self.subobject_gen += 1;
+        let gen = self.subobject_gen;
+        self.queue(Job::SubobjectSplit { gen, object, feature });
+        gen
+    }
+
+    /// Supersede any queued or running subobject split preparation.
+    pub fn cancel_subobject_split(&mut self) -> u64 {
+        self.subobject_version.bump();
+        self.subobject_gen += 1;
+        self.subobject_gen
     }
 
     /// A command's batch at a dragged value, evaluated, not committed: only the newest is.
@@ -3623,6 +3871,7 @@ impl ModelHost {
         // a quit never waits on a hold on loads
         load_hold::HOLD.set(false);
         self.cancel_preview();
+        self.subobject_version.bump();
         self.setup_version.bump();
         self.overhang_list_version.bump();
         self.fit_version.bump();
@@ -3687,6 +3936,16 @@ impl ModelHost {
     pub fn command(&mut self, template: fab_model::params::Template, value: f64, from: f64, good: f64, decimals: usize) -> u64 {
         let id = self.reserve_call_id();
         self.queue(Job::Command { id, template, value, from, good, decimals });
+        id
+    }
+
+    /// Commit a merged object's intersection seam bevel/chamfer, auto-clamping to the largest
+    /// fitting size (0.1 mm) when the requested value overflows adjacent faces. Newer calls
+    /// immediately cancel older queued or probing seam-bevel jobs.
+    pub fn seam_bevel(&mut self, instance: String, value: f64, chamfer: bool, good: f64) -> u64 {
+        let gen = self.seam_bevel_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let id = self.reserve_call_id();
+        self.queue(Job::SeamBevel { id, instance, value, chamfer, good, gen });
         id
     }
 
@@ -3809,6 +4068,7 @@ impl ModelHost {
         let class = class_of(&job);
         let ticket = match &job {
             Job::Preview { .. } => self.preview_version.next(),
+            Job::SubobjectSplit { .. } => self.subobject_version.next(),
             Job::PrintSetup { .. } => self.setup_version.next(),
             Job::OverhangList { .. } => self.overhang_list_version.next(),
             Job::Fit { .. } => self.fit_version.next(),

@@ -105,12 +105,39 @@ script_mod! {
     }
 
     // A dock tab: the panel's name, half-way between the dim and the body ink at rest (a name to
-    // read, not a caption), bright with an accent underline when it is the shown one.
+    // read, not a caption), bright with an accent underline when it is the shown one. When
+    // closable, its close button sits left of the label (`Tab::draw`).
     mod.widgets.FabPanelTab = mod.widgets.TabFlat{
         closeable: false
         height: 28
         padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
         margin: 0.
+        close_button +: {
+            width: 16.0
+            height: 16.0
+            margin: Inset{left: 0.0 right: 2.0 top: 0.0 bottom: 0.0}
+            draw_button +: {
+                color: fab.color_text_dim
+                color_hover: fab.color_text_active
+                color_active: mix(fab.color_text_dim, fab.color_text, 0.35)
+                pixel: fn() {
+                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                    sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, fab.radius)
+                    sdf.fill(vec4(fab.color_button_hover.xyz, fab.color_button_hover.w * self.hover))
+                    let mid = self.rect_size * 0.5
+                    let half = 3.25
+                    sdf.move_to(mid.x - half, mid.y - half)
+                    sdf.line_to(mid.x + half, mid.y + half)
+                    sdf.move_to(mid.x - half, mid.y + half)
+                    sdf.line_to(mid.x + half, mid.y - half)
+                    let ink = self.color
+                        .mix(self.color_active, self.active)
+                        .mix(self.color_hover, self.hover)
+                    sdf.stroke(ink, 1.15)
+                    return sdf.result
+                }
+            }
+        }
         draw_text +: {
             text_style: theme.font_regular{ font_size: fab.font_size_ui }
             color: mix(fab.color_text_dim, fab.color_text, 0.5)
@@ -134,7 +161,10 @@ script_mod! {
     // pixels (the shown tab, drawn over it, stays open to its panel).
     mod.widgets.FabPanelTabBar = mod.widgets.TabBarFlat{
         height: 28
-        CloseableTab := mod.widgets.FabPanelTab{closeable: true}
+        CloseableTab := mod.widgets.FabPanelTab{
+            closeable: true
+            padding: Inset{left: 6 right: 10 top: 0 bottom: 0}
+        }
         PermanentTab := mod.widgets.FabPanelTab{closeable: false}
         draw_bg +: {
             pixel: fn() {
@@ -241,9 +271,9 @@ script_mod! {
                 tabs_parts := DockTabs{ tabs: [@tab_parts] selected: 0 closable: false }
                 tabs_part := DockTabs{ tabs: [@tab_part] selected: 0 closable: false }
 
-                tab_viewport := DockTab{ name: "3D" template: @PermanentTab kind: @Viewport }
-                tab_parts := DockTab{ name: "Parts" template: @PermanentTab kind: @Parts }
-                tab_part := DockTab{ name: "Part" template: @PermanentTab kind: @Part }
+                tab_viewport := DockTab{ name: "3D" template: @CloseableTab kind: @Viewport }
+                tab_parts := DockTab{ name: "Parts" template: @CloseableTab kind: @Parts }
+                tab_part := DockTab{ name: "Part" template: @CloseableTab kind: @Part }
 
                 Viewport := FabStage{}
                 Device := FabDevice3d{}
@@ -1846,17 +1876,14 @@ impl FabShell {
         let dock = self.view.dock(cx, ids!(main.dock));
         // a page over the workspace has Back, not an area's nub
         let layout = if self.page.is_some() { &DockMap::new() } else { &self.layout };
-        // a tab may close where its area has another, or there is another area ("Close tab")
-        let area_count = layout.values().filter(|item| matches!(item, DockItem::Tabs { .. })).count();
         let mut areas: Vec<(LiveId, NotchedArea)> = layout.iter().filter_map(|(set, item)| match item {
             DockItem::Tabs { tabs, selected, hide_tab_bar, .. } => {
                 let tab = *tabs.get(*selected)?;
                 match layout.get(&tab) {
                     Some(DockItem::Tab { kind, .. }) if tab != GHOST_TAB => {
                         let strip = self.plate_strip && *kind == Editor::Viewport.kind();
-                        let closable = (tabs.len() > 1 || area_count > 1) && !self.is_transient_tab(tab);
                         let last = tabs.last().copied().filter(|_| !hide_tab_bar);
-                        Some((*set, NotchedArea { tab, kind: *kind, bar: !hide_tab_bar, strip, closable, last }))
+                        Some((*set, NotchedArea { tab, kind: *kind, bar: !hide_tab_bar, strip, last }))
                     }
                     _ => None,
                 }
@@ -2074,15 +2101,6 @@ impl FabShell {
         if let Some((tab, button)) = added {
             self.open_add_menu(cx, tab, button);
         }
-        // a toolbar's close button: its area's front tab closes, as the area menu's Close tab
-        let closed = nubs.borrow::<FabAreaNotches>().and_then(|n| n.closed(cx, actions));
-        if let Some(tab) = closed {
-            if let Some(area) = self.area_of_shown_tab(tab) {
-                if let Some(instance) = self.areas.as_ref().and_then(|tree| tree.instance(area)) {
-                    cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area, instance }));
-                }
-            }
-        }
         let strip = self.view.dock(cx, ids!(main.dock)).item(Editor::Transport.tab()).child(id!(controls)).widget_uid();
         if let Some(ControlsStripAction::Pressed) = actions.find_widget_action(strip).map(|a| a.cast()) {
             self.show_panel(cx, Editor::BoardControls);
@@ -2104,6 +2122,13 @@ impl FabShell {
                     }
                 }
                 DockAction::TabWasPressed(tab) => self.tab_pressed(cx, tab),
+                DockAction::TabCloseWasPressed(tab) => {
+                    if let Some((area, instance)) = self.areas.as_ref().and_then(|tree| {
+                        tree.instances().into_iter().find(|(_, i)| i.tab() == tab)
+                    }) {
+                        cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area, instance }));
+                    }
+                }
                 _ => {}
             }
         }
@@ -4156,5 +4181,52 @@ pub(crate) mod tests {
             }
             }
         }
+    }
+
+    #[test]
+    fn dock_tab_close_button_closes_specific_tab_and_drops_closeable_on_last_tab() {
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show_design_with_parts(&mut cx, &mut shell, &mut state);
+
+        // Start from a known 2-area tree: [Plates, Parts] (Plates front) beside [Viewport].
+        let ws_id = state.ui.workspaces.current;
+        if let Some(def) = state.ui.workspaces.list.iter_mut().find(|d| d.id == ws_id) {
+            def.tree = AreaTree::beside(
+                AreaTree::stack(&[Editor::Plates, Editor::Parts], 0),
+                AreaTree::area(Editor::Viewport),
+                0.3,
+            ).numbered();
+            def.shape += 1;
+        }
+        shell.sync_with(&mut cx, &mut state);
+
+        let template_of = |shell: &FabShell, tab: LiveId| match shell.layout.get(&tab) {
+            Some(DockItem::Tab { template, .. }) => Some(*template),
+            _ => None,
+        };
+        assert_eq!(template_of(&shell, Editor::Plates.tab()), Some(live_id!(CloseableTab)));
+        assert_eq!(template_of(&shell, Editor::Parts.tab()), Some(live_id!(CloseableTab)));
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(CloseableTab)));
+
+        let dock_uid = shell.view.dock(&cx, ids!(main.dock)).widget_uid();
+        let close_tab = |cx: &mut Cx, shell: &mut FabShell, state: &mut AppState, tab: LiveId| {
+            let actions = cx.capture_actions(|cx| cx.widget_action(dock_uid, DockAction::TabCloseWasPressed(tab)));
+            act(cx, shell, state, actions);
+        };
+
+        // Closing the background tab (Parts) closes Parts and keeps Plates active.
+        close_tab(&mut cx, &mut shell, &mut state, Editor::Parts.tab());
+        assert_eq!(template_of(&shell, Editor::Parts.tab()), None, "Parts closed from its tab button");
+        assert_eq!(template_of(&shell, Editor::Plates.tab()), Some(live_id!(CloseableTab)), "Plates remains and stays closable");
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(CloseableTab)));
+
+        // Closing Plates removes its area and leaves Viewport alone as a non-closable PermanentTab.
+        close_tab(&mut cx, &mut shell, &mut state, Editor::Plates.tab());
+        assert_eq!(template_of(&shell, Editor::Plates.tab()), None);
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(PermanentTab)), "last remaining tab drops close button");
+
+        // Closing the lone remaining tab is ignored cleanly.
+        close_tab(&mut cx, &mut shell, &mut state, Editor::Viewport.tab());
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(PermanentTab)));
     }
 }

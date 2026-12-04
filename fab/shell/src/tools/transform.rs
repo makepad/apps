@@ -351,12 +351,45 @@ pub(crate) fn inputs(make: &SketchMake) -> Vec<&str> {
     }
 }
 
+/// Every spline that moves visually with a sketch solid (including a wall's top rim).
+fn shown_inputs(make: &SketchMake) -> Vec<&str> {
+    match make {
+        SketchMake::Wall { of, rim, .. } => {
+            if rim.is_empty() { vec![of.as_str()] } else { vec![of.as_str(), rim.as_str()] }
+        }
+        _ => inputs(make),
+    }
+}
+
+/// Live world pose of `part` (`nudge * placement(part)`), mapping sketch-local metres to where
+/// the part is currently drawn on screen.
+pub(crate) fn part_live_pose(state: &AppState, part: &PlatePart) -> Pose {
+    let nudge = state.scene_state.nudge_of(part.element);
+    let placed = placement(part);
+    if nudge == POSE_IDENTITY {
+        placed
+    } else if placed == POSE_IDENTITY {
+        nudge
+    } else {
+        pose_mul(&nudge, &placed)
+    }
+}
+
+/// Live world pose of sketch solid `(instance, solid)` (`nudge * placement`), or identity if none.
+pub(crate) fn solid_live_pose(state: &AppState, instance: &str, solid: &str) -> Pose {
+    state.plate.parts.iter()
+        .find(|p| p.link == 0 && p.script == instance && p.name == solid)
+        .or_else(|| state.plate.parts.iter().find(|p| p.script == instance && p.name == solid))
+        .map_or(POSE_IDENTITY, |p| part_live_pose(state, p))
+}
+
 /// A part's placement as a pose: its turn and scale, then its origin where it sits.
 fn placement(part: &PlatePart) -> Pose {
+    let s = part.scale.map(|v| if v.abs() > 1e-9 { v } else { 1.0 });
     let r = crate::model::state::turn_matrix(part.turn);
     let o = mm_to_world(part.origin);
     let o = [o.x, o.y, o.z];
-    std::array::from_fn(|i| [(r[i][0] * part.scale[0]) as f32, (r[i][1] * part.scale[1]) as f32, (r[i][2] * part.scale[2]) as f32, o[i]])
+    std::array::from_fn(|i| [(r[i][0] * s[0]) as f32, (r[i][1] * s[1]) as f32, (r[i][2] * s[2]) as f32, o[i]])
 }
 
 fn world_mm(p: Vec3f) -> [f64; 3] {
@@ -364,10 +397,48 @@ fn world_mm(p: Vec3f) -> [f64; 3] {
     [r(p.x), r(p.y), r(p.z)]
 }
 
-/// Spline `s` through `pose` (plate metres): its points and level moved; a shape keeps its
-/// parameters while the pose keeps it one (its own axes still square), else it is a free
-/// spline of its points.
+/// Spline `s` through `pose` (plate metres): its points and level moved (or its 3D workplane
+/// transformed when `s.plane` is `Some`); a shape keeps its parameters while the pose keeps it
+/// one (its own axes still square), else it is a free spline of its points.
 pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
+    if let Some(pl) = s.plane {
+        let new_origin = world_mm(pose_apply(pose, mm_to_world(pl.origin)));
+        let lin = |d: [f64; 3]| -> ([f64; 3], f64) {
+            let v = [
+                pose[0][0] as f64 * d[0] + pose[0][1] as f64 * d[1] + pose[0][2] as f64 * d[2],
+                pose[1][0] as f64 * d[0] + pose[1][1] as f64 * d[1] + pose[1][2] as f64 * d[2],
+                pose[2][0] as f64 * d[0] + pose[2][1] as f64 * d[1] + pose[2][2] as f64 * d[2],
+            ];
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if l > 1e-9 { ([v[0] / l, v[1] / l, v[2] / l], l) } else { (d, 1.0) }
+        };
+        let (u, su) = lin(pl.u);
+        let (_, sv) = lin(pl.v);
+        let (n, sn) = lin(pl.normal);
+        let v = [
+            n[1] * u[2] - n[2] * u[1],
+            n[2] * u[0] - n[0] * u[2],
+            n[0] * u[1] - n[1] * u[0],
+        ];
+        let new_plane = Some(SketchPlane { origin: new_origin, u, v, normal: n });
+        let z = ((s.z * sn) * 1000.0).round() / 1000.0;
+        let scaled = (su - 1.0).abs() > 1e-4 || (sv - 1.0).abs() > 1e-4;
+        if !scaled {
+            return SketchSpline { z, plane: new_plane, ..s.clone() };
+        }
+        if let Some(shape) = s.shape {
+            let round = shape.kind != ShapeKind::Rect;
+            if !round || (su - sv).abs() < 1e-4 * su {
+                let mut out = shape;
+                out.center = [shape.center[0] * su, shape.center[1] * sv];
+                out.size = [shape.size[0] * su, shape.size[1] * sv];
+                out.corner = shape.corner * su.min(sv);
+                return SketchSpline { z, plane: new_plane, ..crate::tools::sketch::shaped(s, out) };
+            }
+        }
+        let points = s.points.iter().map(|p| [p[0] * su, p[1] * sv]).collect();
+        return SketchSpline { points, z, shape: None, plane: new_plane, ..s.clone() };
+    }
     let at = |p: [f64; 2]| world_mm(pose_apply(pose, mm_to_world([p[0], p[1], s.z])));
     let z = at(s.points.first().copied().unwrap_or([0.0; 2]))[2];
     if let Some(shape) = s.shape {
@@ -376,7 +447,9 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
         // its own X and Y still square and level: the pose keeps it the shape
         let la = |j: usize| -> [f32; 3] { std::array::from_fn(|i| (0..3).map(|k| pose[i][k] * axes[k][j]).sum()) };
         let (x, y) = (la(0), la(1));
-        let square = (x[0] * y[0] + x[1] * y[1] + x[2] * y[2]).abs() < 1e-4 * by[0] * by[1] && x[2].abs() < 1e-4 && y[2].abs() < 1e-4;
+        let square = (x[0] * y[0] + x[1] * y[1] + x[2] * y[2]).abs() < 1e-4 * by[0] * by[1]
+            && x[2].abs() < 1e-4 * by[0].max(1e-6)
+            && y[2].abs() < 1e-4 * by[1].max(1e-6);
         let round = shape.kind != ShapeKind::Rect;
         if square && (!round || (by[0] - by[1]).abs() < 1e-4 * by[0]) {
             let mut out = shape;
@@ -384,7 +457,8 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
             out.center = [c[0], c[1]];
             out.size = [shape.size[0] * by[0] as f64, shape.size[1] * by[1] as f64];
             out.corner = shape.corner * by[0].min(by[1]) as f64;
-            out.turn = (heading as f64 * 1000.0).round() / 1000.0;
+            // `pose_scale_turn` returns the delta rotation about Z; add it to `shape.turn`.
+            out.turn = ((shape.turn + heading as f64) * 1000.0).round() / 1000.0;
             return SketchSpline { z, ..crate::tools::sketch::shaped(s, out) };
         }
     }
@@ -417,10 +491,43 @@ fn region_posed(make: &SketchMake, pose: &Pose) -> Option<SketchMake> {
     })
 }
 
-/// A sketch's solid moved by `drag` (on top of the placement it had): its splines where they go
-/// and, scaled, the solid remade (its height, thickness and bevels by the scale up and across).
-fn sketch_moved(state: &AppState, part: &PlatePart, instance: &str, name: &str, make: &SketchMake, drag: &Drag) -> PartAction {
-    let pose = pose_mul(&pose_mul(&drag_pose(drag), &drag.base), &placement(part));
+/// `make` transformed through `pose` (plate metres): composed `ExtrudeRegion` loops, Z, height
+/// and bevels follow `pose` directly; spline-backed solids scale their height, thickness and bevels
+/// whenever `pose` scales.
+pub(crate) fn make_posed(make: &SketchMake, pose: &Pose) -> SketchMake {
+    if *pose == POSE_IDENTITY {
+        return make.clone();
+    }
+    if let Some(updated) = region_posed(make, pose) {
+        return updated;
+    }
+    let (by, _) = pose_scale_turn(pose, &part_axes([0.0; 3]));
+    let (up, across) = (by[2] as f64, ((by[0] + by[1]) * 0.5) as f64);
+    if (up - 1.0).abs() <= 1e-4 && (across - 1.0).abs() <= 1e-4 {
+        return make.clone();
+    }
+    let mut m = make.clone();
+    match &mut m {
+        SketchMake::Extrude { height, top, bottom, .. } => {
+            *height *= up;
+            (*top, *bottom) = (*top * up.min(across), *bottom * up.min(across));
+        }
+        SketchMake::Loft { top, bottom, .. } => {
+            (*top, *bottom) = (*top * up.min(across), *bottom * up.min(across));
+        }
+        SketchMake::Wall { height, thickness, .. } => {
+            *height *= up;
+            *thickness *= across;
+        }
+        _ => {}
+    }
+    m
+}
+
+/// Build a `SketchMove` applying `delta_pose` (plate metres, on top of `placement(part)`) to
+/// `part`'s input splines or composed `ExtrudeRegion`.
+fn sketch_transformed(state: &AppState, part: &PlatePart, instance: &str, name: &str, make: &SketchMake, delta_pose: &Pose) -> PartAction {
+    let pose = pose_mul(delta_pose, &placement(part));
     if let Some(updated) = region_posed(make, &pose) {
         return PartAction::SketchMove { instance: instance.to_string(), splines: Vec::new(), remake: Some((name.to_string(), updated)) };
     }
@@ -429,42 +536,39 @@ fn sketch_moved(state: &AppState, part: &PlatePart, instance: &str, name: &str, 
         .filter(|s| s.instance == instance && names.contains(&s.name.as_str()))
         .map(|s| spline_posed(s, &pose))
         .collect();
-    let (by, _) = pose_scale_turn(&pose, &part_axes([0.0; 3]));
-    let (up, across) = (by[2] as f64, ((by[0] + by[1]) * 0.5) as f64);
-    let remake = ((up - 1.0).abs() > 1e-4 || (across - 1.0).abs() > 1e-4).then(|| {
-        let mut m = make.clone();
-        match &mut m {
-            SketchMake::Extrude { height, top, bottom, .. } => {
-                *height *= up;
-                (*top, *bottom) = (*top * up.min(across), *bottom * up.min(across));
-            }
-            SketchMake::Loft { top, bottom, .. } => {
-                (*top, *bottom) = (*top * up.min(across), *bottom * up.min(across));
-            }
-            SketchMake::Wall { height, thickness, .. } => {
-                *height *= up;
-                *thickness *= across;
-            }
-            _ => {}
-        }
-        (name.to_string(), m)
-    }).filter(|(_, m)| m != make);
+    let updated_make = make_posed(make, &pose);
+    let remake = (updated_make != *make).then_some((name.to_string(), updated_make));
     PartAction::SketchMove { instance: instance.to_string(), splines, remake }
+}
+
+/// A sketch's solid moved by `drag` (on top of the placement it had): its splines where they go
+/// and, scaled, the solid remade (its height, thickness and bevels by the scale up and across).
+fn sketch_moved(state: &AppState, part: &PlatePart, instance: &str, name: &str, make: &SketchMake, drag: &Drag) -> PartAction {
+    let delta = pose_mul(&drag_pose(drag), &drag.base);
+    sketch_transformed(state, part, instance, name, make, &delta)
 }
 
 /// If `part` is a sketch solid, build a `SketchMove` shifting its input splines (or composed region) by `by` (mm).
 pub(crate) fn sketch_shifted(state: &AppState, part: &PlatePart, by: [f64; 3]) -> Option<PartAction> {
     let (instance, name, make) = sketch_solid(state, part)?;
-    let pose = pose_mul(&pose_turn_shift(vec3(0.0, 0.0, 0.0), 0.0, mm_to_world(by)), &placement(part));
-    if let Some(updated) = region_posed(&make, &pose) {
-        return Some(PartAction::SketchMove { instance, splines: Vec::new(), remake: Some((name, updated)) });
-    }
-    let names = inputs(&make);
-    let splines = state.plate.sketches.iter()
-        .filter(|s| s.instance == instance && names.contains(&s.name.as_str()))
-        .map(|s| spline_posed(s, &pose))
-        .collect();
-    Some(PartAction::SketchMove { instance, splines, remake: None })
+    let delta = pose_turn_shift(vec3(0.0, 0.0, 0.0), 0.0, mm_to_world(by));
+    Some(sketch_transformed(state, part, &instance, &name, &make, &delta))
+}
+
+/// If `part` is a sketch solid, build a `SketchMove` rotating it by `delta_deg` CCW about its pivot.
+pub(crate) fn sketch_turned(state: &AppState, part: &PlatePart, delta_deg: f64) -> Option<PartAction> {
+    let (instance, name, make) = sketch_solid(state, part)?;
+    let about = mm_to_world(pivot_in(state, part));
+    let delta = pose_turn_shift(about, delta_deg as f32, vec3(0.0, 0.0, 0.0));
+    Some(sketch_transformed(state, part, &instance, &name, &make, &delta))
+}
+
+/// If `part` is a sketch solid, build a `SketchMove` scaling it by `factors` along its own axes about its pivot.
+pub(crate) fn sketch_scaled(state: &AppState, part: &PlatePart, factors: [f64; 3]) -> Option<PartAction> {
+    let (instance, name, make) = sketch_solid(state, part)?;
+    let about = mm_to_world(pivot_in(state, part));
+    let delta = pose_stretch_about(about, &part_axes(part.turn), factors.map(|f| f as f32));
+    Some(sketch_transformed(state, part, &instance, &name, &make, &delta))
 }
 
 /// A turn of `deg` about the printer's X (`axis` 0) or Y (1) through `about`.
@@ -501,14 +605,21 @@ fn drag_pose(drag: &Drag) -> Pose {
     }
 }
 
-/// The spline `s` where it shows while a part made from it is dragged: through the drag's
-/// placement preview (none: where it is).
+/// The spline `s` where it shows while a part made from it is dragged or placed: through the
+/// part's live pose (`nudge * placement`), including a wall's top rim (none: where it is).
 pub(crate) fn spline_shown(state: &AppState, s: &SketchSpline) -> Option<SketchSpline> {
-    state.plate.parts.iter().find_map(|p| {
+    let matching = |p: &PlatePart| -> Option<Pose> {
         let (instance, _, make) = sketch_solid(state, p)?;
-        let pose = state.scene_state.nudge_of(p.element);
-        (instance == s.instance && pose != POSE_IDENTITY && inputs(&make).contains(&s.name.as_str())).then(|| spline_posed(s, &pose))
-    })
+        if instance != s.instance || !shown_inputs(&make).contains(&s.name.as_str()) {
+            return None;
+        }
+        let pose = part_live_pose(state, p);
+        (pose != POSE_IDENTITY).then_some(pose)
+    };
+    let pose = state.plate.parts.iter()
+        .find_map(|p| (state.scene_state.nudge_of(p.element) != POSE_IDENTITY).then(|| matching(p)).flatten())
+        .or_else(|| state.plate.parts.iter().find_map(matching))?;
+    Some(spline_posed(s, &pose))
 }
 
 pub(crate) fn mm_to_world(p: [f64; 3]) -> Vec3f {
@@ -632,7 +743,7 @@ impl FabPartGizmo {
     /// What the gizmo works on now. A feature has its handles in Move, Turn and Scale, and in
     /// Select and Edit shape (whose handles are its parameters') its cutter's ghost only.
     fn wanted(state: &AppState) -> Option<Target> {
-        if crate::ui::test_prints::picked(state).is_some() { return None; }
+        if crate::ui::test_prints::picked(state).is_some() || super::sketch::end_shape_selected(state) { return None; }
         if state.slice_blocks_edits() || matches!(state.ui.gizmo, GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force) || state.tool != Tool::Select {
             return None;
         }
@@ -1268,7 +1379,7 @@ impl FabPartGizmo {
                     cx.action(ParamAction::Place { object: drag.object.clone(), feature: f.object.clone(), gesture: g, done: false });
                 }
                 self.drag = Some(drag);
-                crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
+                crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
             }
             Step::Up(fe) if self.drag.as_ref().is_some_and(|d| d.feature.is_some()) => {
                 let Some(drag) = self.drag.take() else { return };
@@ -1284,7 +1395,7 @@ impl FabPartGizmo {
                     cx.action(ParamAction::Place { object: drag.object, feature: f.object.clone(), gesture: g, done: true });
                     self.settling = Some(Settling { feature: f, gesture: g });
                 }
-                crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
+                crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
             }
             Step::Move(fe) => {
                 let Some(mut drag) = self.drag.clone() else { return };
@@ -1366,8 +1477,8 @@ impl FabPartGizmo {
                     state.scene_state.set_nudge(Some((e, pose_mul(&pose, &drag.base))));
                 }
                 self.drag = Some(drag);
-                // Placement previews appear in the viewport and the part transform readouts.
-                crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
+                // Placement previews appear in the viewport, overlay (seams/picks/splines), and transform readouts.
+                crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
             }
             Step::Up(fe) => {
                 let Some(drag) = self.drag.take() else { return };
@@ -1375,8 +1486,8 @@ impl FabPartGizmo {
                 // committed plate has it); a cancelled or empty drag goes back to where it was.
                 if fe.cancelled {
                     Self::restore_part(state, &drag);
-                    // Placement previews appear in the viewport and the part transform readouts.
-                    crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
+                    // Placement previews appear in the viewport, overlay, and transform readouts.
+                    crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
                     return;
                 }
                 // a sketch's solid: its splines go where it goes, the solid with them
@@ -1441,8 +1552,8 @@ impl FabPartGizmo {
                         }
                     }
                 }
-                // Placement previews appear in the viewport and the part transform readouts.
-                crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
+                // Placement previews appear in the viewport, overlay, and transform readouts.
+                crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
             }
         }
     }

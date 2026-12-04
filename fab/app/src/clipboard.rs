@@ -171,9 +171,15 @@ fn solid_stem(make: &Make) -> &'static str {
     }
 }
 
-/// Shift a spline's control points AND parametric shape center in XY by `delta` (mm).
+/// Shift a spline's control points AND parametric shape center in plate XY by `delta` (mm).
+/// For splines on an off-axis 3D workplane, shifts `plane.origin` in plate XY instead.
 fn shift_spline(mut s: Spline, delta: [f64; 2]) -> Spline {
     if delta[0].abs() < 1e-9 && delta[1].abs() < 1e-9 {
+        return s;
+    }
+    if let Some(pl) = &mut s.plane {
+        pl.origin[0] = round_mm(pl.origin[0] + delta[0]);
+        pl.origin[1] = round_mm(pl.origin[1] + delta[1]);
         return s;
     }
     for p in &mut s.points {
@@ -962,7 +968,7 @@ mod tests {
             turn: 0.0,
         };
         let (points, smooth) = shape.outline();
-        Spline { name: name.into(), points, z, smooth, closed: true, shape: Some(shape.to_text()) }
+        Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(shape.to_text()), plane: None, project: None }
     }
 
     fn rect_spline(name: &str, cx: f64, cy: f64, w: f64, h: f64, corner: f64, z: f64) -> Spline {
@@ -975,7 +981,7 @@ mod tests {
             turn: 0.0,
         };
         let (points, smooth) = shape.outline();
-        Spline { name: name.into(), points, z, smooth, closed: true, shape: Some(shape.to_text()) }
+        Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(shape.to_text()), plane: None, project: None }
     }
 
     fn api_spline(instance: &str, s: &Spline) -> SketchSpline {
@@ -986,7 +992,10 @@ mod tests {
             z: s.z,
             smooth: s.smooth,
             closed: s.closed,
+            handles: s.handles.clone(),
             shape: s.shape.as_deref().and_then(SketchShape::from_text),
+            plane: s.plane.map(|pl| fab::api::SketchPlane { origin: pl.origin, u: pl.u, v: pl.v, normal: pl.normal }),
+            project: s.project.as_ref().map(|pr| fab::api::SketchProject { target: pr.target.clone(), dir: pr.dir }),
         }
     }
 
@@ -1000,7 +1009,10 @@ mod tests {
             z: 5.0,
             smooth: true,
             closed: false,
+            handles: Vec::new(),
             shape: None,
+            plane: None,
+            project: None,
         };
         let sk = Sketch { splines: vec![circle.clone(), freeform.clone()], solids: Vec::new(), tail: Vec::new() };
         let (c, ev) = apply(&mut model, &mut eval, "add sketch", &sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk));
@@ -1328,7 +1340,7 @@ mod tests {
         let make_rect = |name: &str, cx: f64, cy: f64, w: f64, h: f64, z: f64| -> Spline {
             let sh = SketchShape { kind: ShapeKind::Rect, center: [cx, cy], size: [w, h], corner: 0.0, sides: 4, turn: 0.0 };
             let (points, smooth) = sh.outline();
-            Spline { name: name.into(), points, z, smooth, closed: true, shape: Some(sh.to_text()) }
+            Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(sh.to_text()), plane: None, project: None }
         };
 
         // 1. Overlapping circles union -> ExtrudeRegion (straight & tapered) AND crossing-rectangles L/plus union with independent top round bevel + bottom chamfer + taper + negative Z.

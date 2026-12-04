@@ -209,10 +209,9 @@ fn interpolate(points: &[Point], at: f64, unknown: usize) -> f64 {
 
 pub(super) fn tran(c: &SimCircuit, spec: &TranSpec, sink: &mut dyn Sink, ctl: &Control) -> Result<Summary, SimDiag> {
     let mut circuit = c.clone();
-    circuit.opts.exact = false;
     let analysis = Analysis::Tran(spec.clone());
     let mut previous = Recording::default();
-    let mut summary = super::run(&circuit, &analysis, &mut previous, ctl)?;
+    let mut summary = super::run_once(&circuit, &analysis, &mut previous, ctl)?;
     let mut report = ExactReport {
         runs: 1,
         reltol: circuit.opts.reltol,
@@ -237,7 +236,7 @@ pub(super) fn tran(c: &SimCircuit, spec: &TranSpec, sink: &mut dyn Sink, ctl: &C
         circuit.opts.chgtol = c.opts.chgtol * scale;
         let mut newer = Recording::default();
         report.runs += 1;
-        let next_summary = match super::run(&circuit, &analysis, &mut newer, ctl) {
+        let next_summary = match super::run_once(&circuit, &analysis, &mut newer, ctl) {
             Ok(summary) => summary,
             Err(e) => break ExactStop::RunFailed(e.message.clone()),
         };

@@ -3,6 +3,7 @@
 use fab_elec_sim::num::{Scalar, C64};
 use fab_elec_sim::sparse::compiled::{CompileStats, CompiledLu, LuPlan, PlanCompiler, PlanJit, JIT_AFTER};
 use fab_elec_sim::sparse::lu::SparseLu;
+use fab_elec_sim::sparse::order::{min_degree, min_degree_ranked};
 use fab_elec_sim::sparse::{Layout, Lu};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -80,6 +81,83 @@ fn backward<S: Scalar>(n: usize, e: &[(u32, u32, f64)], val: &impl Fn(usize, f64
     let norm = |v: &[S]| v.iter().map(|v| v.mag()).fold(0.0, f64::max);
     let an = row_sum.iter().cloned().fold(0.0, f64::max);
     norm(&r) / (an * norm(x) + norm(b))
+}
+
+#[test]
+fn min_degree_ranked_places_nonlinear_last_preserving_btf() {
+    // Two diagonal blocks joined by a one-way edge. The two-column block exercises the
+    // small-block shortcut; the larger one must update degrees across rank boundaries.
+    let rank = [2, 0, 1, 0, 2, 0, 1, 0];
+    let n = rank.len();
+    let mut entries: Vec<_> = (0..n as u32).map(|c| (c, c, 5.0)).collect();
+    for (a, b) in [(0, 1), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7)] {
+        entries.extend([(a, b, -0.75), (b, a, 0.5)]);
+    }
+    entries.push((1, 2, -0.25));
+    let (layout, vals) = assemble(n, &entries, false, |_, x| x);
+    let Layout::Sparse { pat, .. } = layout else { unreachable!() };
+    let plain = min_degree(&pat);
+    let ranked = min_degree_ranked(&pat, &rank);
+    assert_eq!(plain.blocks, [0, 2, 8]);
+    assert_eq!(ranked.blocks, plain.blocks, "block boundaries");
+    for bounds in plain.blocks.windows(2) {
+        let steps = bounds[0] as usize..bounds[1] as usize;
+        let cols = &ranked.q[steps.clone()];
+        assert!(cols.windows(2).all(|w| rank[w[0] as usize] <= rank[w[1] as usize]), "ranks in block {steps:?}");
+        let sorted = |cols: &[u32]| { let mut v = cols.to_vec(); v.sort_unstable(); v };
+        assert_eq!(sorted(cols), sorted(&plain.q[steps]), "block membership");
+    }
+    assert_eq!(min_degree_ranked(&pat, &[0; 8]).q, plain.q, "equal ranks preserve degree and index ties");
+    assert_eq!(ranked.tail_start, 0, "a one-column prefix stays on the full refactor");
+    let mut lu = SparseLu::<f64>::new(pat, Arc::new(ranked));
+    lu.factor(&vals).unwrap();
+    let rhs: Vec<_> = (1..=n).map(|r| r as f64).collect();
+    let mut x = rhs.clone();
+    lu.solve(&mut x);
+    let residual = backward(n, &entries, &|_, v| v, &x, &rhs, false);
+    assert!(residual < 1e-13, "ranked solve backward error {residual:e}");
+}
+
+#[test]
+fn lu_solver_ranks_shared_stamp_columns_only_in_fast() {
+    use fab_elec_sim::{circuit::ModelKind, live::LiveCmd, livesim::{LiveSim, LiveSpec}, newton::Solver, SimCircuit};
+
+    let mut c = SimCircuit::new();
+    c.opts.force_dense = Some(false);
+    for (a, b) in [("collector", "base"), ("base", "a"), ("a", "b"), ("b", "c"), ("c", "d"), ("d", "anode")] {
+        c.r(&format!("r{a}"), a, b, 1000.0);
+    }
+    c.model("npn", ModelKind::Npn, &[]);
+    c.model("diode", ModelKind::Diode, &[]);
+    c.q("q", "collector", "base", "0", "npn");
+    c.d("diode", "anode", "base", "diode");
+    let check_order = |s: &Solver, exact: bool| {
+        let Layout::Sparse { pat, ord } = &s.layout else { unreachable!() };
+        // The diode shares the transistor's base. Its column keeps the higher rank.
+        let ranked = min_degree_ranked(pat, &[2, 2, 0, 0, 0, 0, 1]);
+        let plain = min_degree(pat);
+        assert_ne!(ranked.q, plain.q, "the two modes exercise distinct elimination orders");
+        let want = if exact { plain } else { ranked };
+        assert_eq!((&ord.q, &ord.pref, ord.tail_start), (&want.q, &want.pref, if exact { 0 } else { 4 }));
+    };
+    for exact in [true, false] {
+        c.opts.exact = exact;
+        check_order(&Solver::new(&c).unwrap(), exact);
+    }
+
+    // Live selects the order from the resolution at construction, including after a Replace.
+    // Its circuit can keep rounds enabled in either mode.
+    for (initial, next) in [(0.0, 100e-6), (100e-6, 0.0)] {
+        let spec = LiveSpec { res: initial, ..LiveSpec::default() };
+        let mut sim = LiveSim::new(c.clone(), Default::default(), 1, spec).unwrap();
+        check_order(sim.solver(), initial == 0.0);
+        assert!(!sim.solver().opts.exact);
+        sim.set_res(next);
+        sim.apply(LiveCmd::Replace { generation: 2, circuit: Box::new(c.clone()), plan: Default::default() });
+        assert_eq!(sim.generation(), 2);
+        check_order(sim.solver(), next == 0.0);
+        assert!(!sim.solver().opts.exact);
+    }
 }
 
 fn solved<S: Scalar>(lu: &mut Lu<S>, b: &[S], transposed: bool) -> Vec<S> {

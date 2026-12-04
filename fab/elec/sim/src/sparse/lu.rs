@@ -487,7 +487,7 @@ impl<S: Scalar> SparseLu<S> {
     /// pivot has become too small (or no factor exists yet). Unchanged columns keep their slots.
     pub fn refactor(&mut self, vals: &[S]) -> Result<(), Singular> {
         if self.have && self.current.is_some() {
-            return self.refactor_compiled(vals);
+            return self.refactor_compiled(vals, 0);
         }
         self.refactor_impl(vals, false)
     }
@@ -514,13 +514,21 @@ impl<S: Scalar> SparseLu<S> {
         if !self.have {
             return self.factor(vals);
         }
-        if self.current.is_some() {
-            if dirty.is_empty() && self.clean_factors {
-                self.refactors += 1;
-                self.columns_skipped += self.n as u64;
-                return Ok(());
+        if let Some(code) = &self.current {
+            if self.clean_factors {
+                if dirty.is_empty() {
+                    self.refactors += 1;
+                    self.columns_skipped += self.n as u64;
+                    return Ok(());
+                }
+                // A step reads only its own inputs and earlier L columns. The clean prefix
+                // therefore stays bit-identical when every changed column lies in the tail.
+                let start = code.tail_start();
+                if start > 0 && dirty.iter().all(|&c| self.qinv[c as usize] >= start) {
+                    return self.refactor_compiled(vals, start);
+                }
             }
-            return self.refactor_compiled(vals);
+            return self.refactor_compiled(vals, 0);
         }
         if !self.remembered || !self.clean_factors {
             return self.refactor_impl(vals, true);
@@ -741,11 +749,15 @@ impl<S: Scalar> SparseLu<S> {
     /// The refactor through the present pivot sequence's compiled plan: the interpreted
     /// arithmetic in the same order, so the same bits. A failed pivot check factors afresh, as the
     /// interpreted refactor does.
-    fn refactor_compiled(&mut self, vals: &[S]) -> Result<(), Singular> {
+    fn refactor_compiled(&mut self, vals: &[S], start: u32) -> Result<(), Singular> {
         // the code writes the slots before its pivot check can fail
         self.clean_factors = false;
         let ran = match (self.current.as_deref(), S::as_f64(vals), S::as_f64_mut(&mut self.slots), S::as_f64_mut(&mut self.recip)) {
-            (Some(code), Some(v), Some(slots), Some(recip)) => Some(code.refactor(v, slots, recip)),
+            (Some(code), Some(v), Some(slots), Some(recip)) => Some(if start == 0 {
+                code.refactor(v, slots, recip)
+            } else {
+                code.refactor_tail(v, slots, recip)
+            }),
             _ => None,
         };
         let Some(ran) = ran else {
@@ -753,6 +765,9 @@ impl<S: Scalar> SparseLu<S> {
         };
         self.refactors += 1;
         self.compiled_refactors += 1;
+        self.columns_skipped += u64::from(start);
+        let end = ran.err().map_or(self.n as u64, |k| u64::from(k) + 1);
+        self.columns_recomputed += end - u64::from(start);
         // the loads were not remembered: an interpreted refactor after this one recomputes all
         self.remembered = false;
         match ran {
@@ -771,6 +786,7 @@ impl<S: Scalar> SparseLu<S> {
         }
         Some(LuPlan {
             n: self.n as u32,
+            tail_start: self.ord.tail_start,
             slots: self.slots.len() as u32,
             vals: (self.pat.nnz() + 1) as u32,
             lower_base: (self.u_step.len() + self.n) as u32,

@@ -24,7 +24,7 @@ use fab_elec_sim::dev::boundary::Table;
 use fab_elec_sim::expr::Expr;
 use fab_elec_sim::livesim::FAST_RELTOL;
 use fab_elec_sim::newton::{Extras, Integ};
-use fab_elec_sim::stamp::{Bank, Stamps, Tier, UnkKind};
+use fab_elec_sim::stamp::{Stamps, Tier, UnkKind};
 use fab_elec_sim::{BKind, CtlKind, GpioParams, ModelKind, PinMode, PinPull, SimCircuit, Solver, Source, Wave};
 use std::sync::Arc;
 

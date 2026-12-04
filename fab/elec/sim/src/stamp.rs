@@ -11,6 +11,7 @@
 
 use crate::circuit::{NodeInfo, PinEdge, PinMode, Retuned, Source};
 use crate::num::C64;
+use crate::schur::LocalStamps;
 use std::collections::HashMap;
 
 pub type Unk = u32;
@@ -437,6 +438,46 @@ pub trait Bank: Send + BankClone {
     /// Whether `affine_timed_rhs` adds anything for this bank's iterating instances.
     fn has_affine_timed_rhs(&self) -> bool {
         false
+    }
+    /// Fast's Schur step (`Solver::try_schur_solve`): whether this bank's instances can join the
+    /// dense inner Newton's devices (`D_N`, `crate::schur`). False by default.
+    fn supports_schur(&self) -> bool {
+        false
+    }
+    /// Whether instance `inst` moves enough to belong in `D_N` when not every candidate fits there:
+    /// a transistor in deep cutoff stays in the linear rest, guarded there (`affine_guard`).
+    fn schur_active(&self, _inst: usize, _cx: &EvalCx) -> bool {
+        true
+    }
+    /// Appends only the unknowns instance `inst` touches nonlinearly inside `D_N` (constant linear
+    /// series resistances stay in `A_base`). Defaults to `inst_unks`.
+    fn schur_unks(&self, inst: usize, out: &mut Vec<Unk>) {
+        self.inst_unks(inst, out);
+    }
+    /// Called after a Schur step commits the reconstructed full `x`, so banks whose `schur_unks`
+    /// omits linear external pins can keep their cached terminal voltages consistent with `x`.
+    fn schur_sync(&mut self, _inst: usize, _x: &[f64]) {}
+    /// Called when a Schur step was turned back at `x` with `insts` (this bank's share of `D_L`,
+    /// each on its factored line): marks those whose line misses at `x` active (`schur_active`),
+    /// so the next snapshot holds them in `D_N`. Nothing by default.
+    fn schur_heat(&mut self, _x: &[f64], _insts: &[u32], _cx: &EvalCx) {}
+    /// Stamps instance `inst`'s part of the solver's last factored matrix at `x` into the local
+    /// system: the line its last load stamped (as `affine_guard` judges against), not a fresh
+    /// evaluation, so the Schur snapshot's `J_0` is the factored block itself. Changes nothing.
+    fn schur_snapshot_inst(&self, _inst: usize, _x: &[f64], _st: &mut LocalStamps) {
+        unreachable!("bank does not support Schur local evaluation");
+    }
+    /// Evaluates instance `inst` directly into `LocalStamps` at `x` (reading only unknowns in `N`),
+    /// with the same limiting as a load and updating the instance's iteration history as a load
+    /// would; never bypassed.
+    fn eval_schur_inst(&mut self, _inst: usize, _x: &[f64], _cx: &EvalCx, _st: &mut LocalStamps) {
+        unreachable!("bank does not support Schur local evaluation");
+    }
+    /// Appends what `eval_schur_inst` may change on instance `inst`, for `schur_restore`.
+    fn schur_save(&self, _inst: usize, _out: &mut Vec<f64>) {}
+    /// Puts back what `schur_save` appended for instance `inst`; returns the values it read.
+    fn schur_restore(&mut self, _inst: usize, _saved: &[f64]) -> usize {
+        0
     }
     /// The first instance that cannot run in a transient though it can at DC and in AC (a lossy
     /// line the transient has no exact form for), and why; `None` by default.

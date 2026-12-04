@@ -123,6 +123,9 @@ pub struct SparseLu<S> {
     topo: Vec<u32>,
     touched: Vec<u32>,
     have: bool,
+    /// True iff `have` and every step of the current factor pivoted on `ord.pref[k]`: a
+    /// refactor of any values then is the full factor's, bit for bit (`refactor_if_pref`).
+    all_pref: bool,
     pub factors: u64,
     /// Full factors whose pivot sequence differed from the one before.
     pub pivot_changes: u64,
@@ -211,6 +214,7 @@ impl<S: Scalar> SparseLu<S> {
             topo: Vec::new(),
             touched: Vec::new(),
             have: false,
+            all_pref: false,
             factors: 0,
             pivot_changes: 0,
             refactors: 0,
@@ -243,6 +247,7 @@ impl<S: Scalar> SparseLu<S> {
     /// Full factor with pivot search. `vals` is the value array (index 0 is the trash cell).
     pub fn factor(&mut self, vals: &[S]) -> Result<(), Singular> {
         self.have = false;
+        self.all_pref = false;
         self.clean_factors = false;
         self.current = None;
         self.factors += 1;
@@ -273,6 +278,7 @@ impl<S: Scalar> SparseLu<S> {
         // the first factor sets the sequence; a later one counts when it changes it
         let mut moved = false;
         let before = self.factors > 1;
+        let mut all_pref = true;
         for k in 0..n {
             let c = ord.q[k] as usize;
             let first = self.block_of[k];
@@ -349,6 +355,7 @@ impl<S: Scalar> SparseLu<S> {
                 return Err(Singular { col: c as u32 });
             }
             let prow = if pref_ok && self.x[pref].mag() >= PIVOT_TOL * best_mag { pref } else { best as usize };
+            all_pref &= prow == pref;
             let diag = self.x[prow];
             moved |= self.piv[k] != prow as u32;
             self.piv[k] = prow as u32;
@@ -370,6 +377,7 @@ impl<S: Scalar> SparseLu<S> {
         self.build_plan(&l_val, &u_val, &u_diag);
         (self.scratch_l, self.scratch_u, self.scratch_diag, self.scratch_off) = (l_val, u_val, u_diag, off);
         self.have = true;
+        self.all_pref = all_pref;
         self.clean_factors = true;
         self.key_from = self.refactors;
         self.key_done = false;
@@ -490,6 +498,20 @@ impl<S: Scalar> SparseLu<S> {
             return self.refactor_compiled(vals, 0);
         }
         self.refactor_impl(vals, false)
+    }
+
+    /// `factor(vals)`, bit for bit, through the refactor's plan (unchanged columns skipped) when
+    /// every step of the current factor pivoted on the ordering's preferred row (`all_pref`).
+    /// A refactor's pivot check at a step is the full factor's test of that preferred row against
+    /// the same candidates with the same values: passing everywhere, the factor would keep every
+    /// preferred row and repeat the refactor's arithmetic in the same order; failing anywhere,
+    /// the refactor runs the full factor. Any order of calls gives `factor`'s factors.
+    pub fn refactor_if_pref(&mut self, vals: &[S]) -> Result<(), Singular> {
+        if self.have && self.all_pref && self.current.is_none() {
+            self.refactor_impl(vals, false)
+        } else {
+            self.factor(vals)
+        }
     }
 
     /// Recomputes every column: the reference against which skipping is measured. Remembers
@@ -711,6 +733,95 @@ impl<S: Scalar> SparseLu<S> {
         }
         for k in 0..n {
             b[self.ord.q[k] as usize] = self.w[k];
+        }
+    }
+
+    /// `solve` of four right-hand sides at once, each lane of `b` one of them: bit for bit four
+    /// `solve` calls. Each entry of the factors is read once for the four; a lane whose value is
+    /// zero skips its updates as `solve` does. `w` is the solve's workspace, sized here.
+    pub fn solve_4(&mut self, b: &mut [[S; 4]], w: &mut Vec<[S; 4]>) {
+        debug_assert!(self.have);
+        let n = self.n;
+        if self.current.is_some() {
+            // a compiled plan solves one right-hand side at a time
+            let mut lane = vec![S::ZERO; n];
+            for m in 0..4 {
+                for (x, y) in lane.iter_mut().zip(b.iter()) {
+                    *x = y[m];
+                }
+                self.solve(&mut lane);
+                for (y, x) in b.iter_mut().zip(&lane) {
+                    y[m] = *x;
+                }
+            }
+            return;
+        }
+        // `dst[m] -= a * y[m]` on the lanes where `y[m]` is nonzero, as `solve`'s guard skips
+        #[inline(always)]
+        fn update<S: Scalar>(dst: &mut [S; 4], a: S, y: [S; 4], nz: [bool; 4], all: bool) {
+            if all {
+                for m in 0..4 {
+                    dst[m] -= a * y[m];
+                }
+            } else {
+                for m in 0..4 {
+                    if nz[m] {
+                        dst[m] -= a * y[m];
+                    }
+                }
+            }
+        }
+        let nonzero = |y: [S; 4]| [y[0] != S::ZERO, y[1] != S::ZERO, y[2] != S::ZERO, y[3] != S::ZERO];
+        w.clear();
+        w.resize(n, [S::ZERO; 4]);
+        let diag_base = self.u_step.len();
+        let lower_base = diag_base + n;
+        for bi in (0..self.starts.len() - 1).rev() {
+            let (first, end) = (self.starts[bi] as usize, self.starts[bi + 1] as usize);
+            for k in first..end {
+                let yk = b[self.piv[k] as usize];
+                let nz = nonzero(yk);
+                if nz == [false; 4] {
+                    continue;
+                }
+                let all = nz == [true; 4];
+                for i in self.l_ptr[k] as usize..self.l_ptr[k + 1] as usize {
+                    let l = self.slots[lower_base + i];
+                    update(&mut b[self.l_row[i] as usize], l, yk, nz, all);
+                }
+            }
+            for k in first..end {
+                w[k] = b[self.piv[k] as usize];
+            }
+            for k in (first..end).rev() {
+                let r = self.recip[k];
+                let wk = [w[k][0] * r, w[k][1] * r, w[k][2] * r, w[k][3] * r];
+                w[k] = wk;
+                let nz = nonzero(wk);
+                if nz == [false; 4] {
+                    continue;
+                }
+                let all = nz == [true; 4];
+                for i in self.u_ptr[k] as usize..self.u_off[k] as usize {
+                    let u = self.slots[i];
+                    update(&mut w[self.u_step[i] as usize], u, wk, nz, all);
+                }
+            }
+            for k in first..end {
+                let xk = w[k];
+                let nz = nonzero(xk);
+                if nz == [false; 4] {
+                    continue;
+                }
+                let all = nz == [true; 4];
+                for i in self.u_off[k] as usize..self.u_ptr[k + 1] as usize {
+                    let u = self.slots[i];
+                    update(&mut b[self.piv[self.u_step[i] as usize] as usize], u, xk, nz, all);
+                }
+            }
+        }
+        for k in 0..n {
+            b[self.ord.q[k] as usize] = w[k];
         }
     }
 

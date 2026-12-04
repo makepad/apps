@@ -1347,6 +1347,40 @@ fn a_plan_that_skips_what_is_the_bases_is_the_plain_plan() {
     assert!(hs.memo > hp.memo, "the skipping plan takes tests shared with the base from there: {} taken from before, plainly {}", hs.memo, hp.memo);
 }
 
+/// Slice 5b's reuse in the planner (`Lu::refactor_if_pref` in the held tests and the round map's
+/// responses, alike right-hand sides solved once and four at a time, the key's maps passed at the
+/// plain bars taken under the keep rule's) changes no plan. The pads into a mix are planned cold
+/// on a cache and then again with that plan in force, on the same cache: the second plan maps
+/// nothing (every map it needs passed at the plain bars), and its plan, round map past its counts
+/// and held search are a cold planner's with the plan in force on a fresh cache, bit for bit.
+#[test]
+fn held_and_round_slice5b_bit_exact_and_replan_cache_reuse() {
+    let mut run = LiveSim::new(pads_into_a_mix(), ValuePlan::default(), 1, spec(SAMPLE, SAMPLE)).expect("the board's operating point converges");
+    let mut record = Record::default();
+    record.begin(&run.solver().unknowns);
+    advance(&mut run, 0.25e-3, &mut record);
+    let (s, t) = (run.solver().clone(), run.t());
+    let cores = Helpers { post: pool(2), count: 2 };
+    let plan = |cache: &StateCache, in_force: Option<&RoundPlan>| {
+        plan_blocks_kept(&pads_into_a_mix(), &s, t, &RAIL_OPTS, cache, Some(&cores), in_force).expect("the board plans").expect("the board splits")
+    };
+    let what = |p: &BlockPlan| {
+        let h = &p.held;
+        (format!("{:?}\n{:?}", p.plan, RoundMap { ms: 0.0, key_maps: 0, kept: 0, ..p.map.clone() }), format!("{:?}\n{:?}\n{:?}", h.islands, h.merges, h.nodes))
+    };
+    let cache = StateCache::default();
+    let cold = plan(&cache, None);
+    assert!(cold.map.key_maps > 0, "the cold plan maps the key's states: {} maps", cold.map.key_maps);
+    let replan = plan(&cache, Some(&cold.plan));
+    assert_eq!(replan.map.key_maps, 0, "the plan made again in force maps nothing: its maps passed at the plain bars ({} kept)", replan.map.kept);
+    assert!(replan.map.kept > 0, "it takes them from the cache");
+    let fresh = plan(&StateCache::default(), Some(&cold.plan));
+    assert!(fresh.map.key_maps > 0, "a cold planner with the plan in force maps afresh");
+    let (a, b) = (what(&replan), what(&fresh));
+    assert_eq!(a.1, b.1, "the held search: the same islands, merges and cuts with their figures in every state");
+    assert_eq!(a.0, b.0, "the same plan and round map as a cold planner's with the plan in force");
+}
+
 /// A pad and its listener: the pad on its pull-up, the listener on it through `rlis` into 1 nF.
 /// The listener is a block of its own whose current returns to the pad a round late (the pad's
 /// hub form): the loop's gain a round is about the pad's impedance over `rlis`. The circuit is

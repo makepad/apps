@@ -321,6 +321,9 @@ impl Bank for TBank {
     fn state_gen(&self) -> u64 {
         self.state_gen
     }
+    fn has_ac_stamp(&self) -> bool {
+        true
+    }
     fn ac_stamp(&self, w: f64, vals: &mut [C64]) {
         for (k, o) in self.inst.iter().enumerate() {
             let s = &self.slots[k * SLOTS..(k + 1) * SLOTS];

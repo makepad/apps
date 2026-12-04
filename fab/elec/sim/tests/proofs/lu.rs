@@ -899,3 +899,98 @@ fn lu_jit_keep_retains_six_pivot_orders_without_eviction() {
     assert!(late.compiled_stats().is_some() && late.compiles_asked == 0, "the late LU takes the cached code, asking no compile");
     assert_eq!(compiles.load(AtomicOrdering::Relaxed), n as u32, "still one compile per sequence");
 }
+
+/// `refactor_if_pref` and `solve_4` against a fresh `factor` and one `solve` per right-hand side,
+/// bit for bit, on a complex nodal matrix `G + jwC` swept over its points: conductances on every
+/// node and capacitors on some (so a resistive column keeps its values from point to point), and
+/// a node held by a capacitor alone, singular at DC. Its preferred (matched) pivots hold at every
+/// AC point, so the kept factor refactors there. The sweep starts at DC (refused, as the fresh
+/// factor refuses it), then the AC points one after another, DC again and back: every factor and
+/// solution is the fresh factor's to the bit, -0.0 inputs and all-zero lanes included. Over the
+/// AC points after the first, the kept factor keeps its pivots (no full factor) and skips the
+/// resistive columns.
+#[test]
+fn lu_refactor_if_pref_and_solve_4_bit_exact_with_factor_c64() {
+    let mut rng = Lcg(0x5b5b_0c64);
+    let (n0, mut entries) = mna(&mut rng, 36, 0, 0);
+    // (row, column, g, c): the conductances, a capacitor on every fourth node to ground and
+    // across some pairs, and node `n0` held to node 0 by a capacitor only
+    let mut e: Vec<(u32, u32, f64, f64)> = entries.drain(..).map(|(r, c, g)| (r, c, g, 0.0)).collect();
+    let cap = |a: u32, b: Option<u32>, c: f64, e: &mut Vec<(u32, u32, f64, f64)>| {
+        e.push((a, a, 0.0, c));
+        if let Some(b) = b {
+            e.push((b, b, 0.0, c));
+            e.push((a, b, 0.0, -c));
+            e.push((b, a, 0.0, -c));
+        }
+    };
+    for a in (0..33u32).step_by(4) {
+        cap(a, None, 1e-9 * (1.0 + rng.next()), &mut e);
+    }
+    for _ in 0..6 {
+        let (a, b) = (rng.pick(33) as u32, rng.pick(33) as u32);
+        if a != b {
+            cap(a, Some(b), 1e-10 * (1.0 + rng.next()), &mut e);
+        }
+    }
+    let n = n0 + 1;
+    cap(n0 as u32, Some(0), 1e-9, &mut e);
+    let coords: Vec<(u32, u32)> = e.iter().map(|&(r, c, _, _)| (r, c)).collect();
+    let (layout, map) = Layout::build(n, &coords, Some(false));
+    // an off-diagonal value given as -0.0: it loads as +0.0 in both
+    let (rows, cols) = layout.coords();
+    let negative_zero = (1..layout.len()).find(|&i| rows[i] != cols[i]).expect("an off-diagonal entry");
+    let at = |w: f64| -> Vec<C64> {
+        let mut v = vec![C64::ZERO_C; layout.len()];
+        for (k, &(_, _, g, c)) in e.iter().enumerate() {
+            v[map[k] as usize] += C64::new(g, w * c);
+        }
+        v[negative_zero] = C64::new(-0.0, -0.0);
+        v
+    };
+    let bits = |z: C64| [z.re.to_bits(), z.im.to_bits()];
+    // seven right-hand sides: some zeros, a -0.0, one all zero
+    let rhs: Vec<Vec<C64>> = (0..7).map(|m| (0..n).map(|i| match (m, i % 3) {
+        (5, _) => C64::ZERO_C,
+        (_, 0) => C64::new(-0.0, 0.0),
+        _ => C64::new(rng.next() - 0.5, rng.next() - 0.5),
+    }).collect()).collect();
+    let ac: Vec<f64> = (0..12).map(|i| 2.0 * std::f64::consts::PI * 10.0 * 2f64.powi(i)).collect();
+    let sweep: Vec<f64> = [0.0].into_iter().chain(ac.iter().copied()).chain([0.0]).chain(ac.iter().rev().copied()).collect();
+    let mut kept = layout.lu::<C64>();
+    let mut w4 = Vec::new();
+    let mut ac_factors: Option<u64> = None;
+    for (step, &w) in sweep.iter().enumerate() {
+        let vals = at(w);
+        let mut fresh = layout.lu::<C64>();
+        let (got, want) = (kept.refactor_if_pref(&vals), fresh.factor(&vals));
+        assert_eq!(got, want, "step {step} (w {w:e}): the kept factor succeeds or refuses as the fresh one");
+        if want.is_err() {
+            assert_eq!(w, 0.0, "only DC is singular");
+            continue;
+        }
+        let mut b4: Vec<[C64; 4]> = (0..n).map(|i| [rhs[0][i], rhs[1][i], rhs[2][i], rhs[3][i]]).collect();
+        kept.solve_4(&mut b4, &mut w4);
+        for (m, b) in rhs.iter().enumerate() {
+            let mut x = b.clone();
+            fresh.solve(&mut x);
+            let mine: Vec<C64> = if m < 4 {
+                b4.iter().map(|lane| lane[m]).collect()
+            } else {
+                let mut y = b.clone();
+                kept.solve(&mut y);
+                y
+            };
+            for i in 0..n {
+                assert_eq!(bits(mine[i]), bits(x[i]), "step {step} (w {w:e}), right-hand side {m}, entry {i}: {:?} against {:?}", mine[i], x[i]);
+            }
+        }
+        // past the first AC factor, the AC points before DC again refactor on the kept pivots
+        if (1..=ac.len()).contains(&step) {
+            let factors = kept.counts().0;
+            assert_eq!(*ac_factors.get_or_insert(factors), factors, "step {step}: the AC points keep their pivots, no full factor");
+        }
+    }
+    let (skipped, recomputed) = kept.column_counts();
+    assert!(skipped > 0 && recomputed > 0, "the refactors skip the columns that keep their values: {skipped} skipped, {recomputed} recomputed");
+}

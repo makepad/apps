@@ -156,6 +156,11 @@ pub struct SchurState {
     j_phi_inv_det: f64,
     j_phi_valid: bool,
     j_phi_is_identity: bool,
+    /// Generation of the device evaluation in `g_n` and `c_n`. A cache hit preserves it.
+    eval_gen: u64,
+    /// Evaluation and integration coefficient used for the retained factor.
+    j_phi_eval_gen: u64,
+    j_phi_a0: f64,
     /// Exact cached evaluation from the previous converged Schur step: the inner solution it was
     /// made at (`g_n`, `c_n`, `f_n`, `q_n` still hold it) and the junctions' `gmin` and the
     /// temperature it was made under.
@@ -347,6 +352,8 @@ impl SchurState {
         slot_row: &[u32], slot_col: &[u32], abs_tol: &[f64], a0: f64, cx: &EvalCx, state_gen: u64) -> u64 {
         self.valid = false;
         self.cached_valid = false;
+        self.eval_gen = 0;
+        self.j_phi_eval_gen = u64::MAX;
         if self.skip > 0 {
             self.skip -= 1;
             return 0;
@@ -529,6 +536,7 @@ impl SchurState {
         self.j_phi_inv_det = 1.0;
         self.j_phi_valid = true;
         self.j_phi_is_identity = true;
+        self.j_phi_a0 = a0;
         self.a0 = a0;
         self.gmin = cx.gmin;
         self.state_gen = state_gen;
@@ -547,6 +555,7 @@ impl SchurState {
     /// Puts back what the inner Newton changed on `D_N`'s instances; a snapshot turned back before
     /// it paid for its `Z` backs the next ones off. The cached evaluation and the chord factor go.
     fn restore(&mut self, banks: &mut [Box<dyn Bank>]) {
+        self.valid = false;
         if self.since_capture < self.min_useful() {
             self.backoff = (self.backoff * 2).clamp(1, MAX_BACKOFF);
             self.skip = self.backoff;
@@ -602,12 +611,19 @@ impl SchurState {
             dense_factor_col(&mut self.j_phi_lu, &mut self.j_phi_piv, m)
         };
         self.j_phi_valid = ok;
+        if ok {
+            self.j_phi_eval_gen = self.eval_gen;
+            self.j_phi_a0 = a0;
+        }
         ok
     }
 
-    /// `dx_n = J_phi^-1 dx_n` on the retained factor; false on a value not finite.
+    /// Solves `J_phi dx_n = -Phi` on the retained factor. False on a non-finite result.
     fn solve_j_phi(&mut self) -> bool {
         let m = self.m;
+        for i in 0..m {
+            self.dx_n[i] = -self.phi[i];
+        }
         if self.j_phi_is_identity {
             return self.dx_n.iter().all(|v| v.is_finite());
         }
@@ -622,6 +638,10 @@ impl SchurState {
             return dense_solve_col(&self.j_phi_lu, &self.j_phi_piv, &mut self.dx_n, m);
         }
         self.dx_n.iter().all(|v| v.is_finite())
+    }
+
+    fn step_small(&self, cx: &EvalCx) -> bool {
+        (0..self.m).all(|i| self.within(i, self.dx_n[i], self.x_n[i] + self.dx_n[i], self.x_n[i], cx))
     }
 
     /// Whether `J_N` at the last evaluation moved off the factored one by a quarter (a device just
@@ -660,6 +680,7 @@ impl SchurState {
         }
         lu.solve(&mut self.x0[1..]);
         if !self.x0[1..].iter().all(|v| v.is_finite()) {
+            self.valid = false;
             self.fails += 1;
             return Outcome::Failed;
         }
@@ -690,6 +711,7 @@ impl SchurState {
                 false
             } else {
                 self.inner_iters += 1;
+                self.eval_gen += 1;
                 eval_dn(banks, &self.devs, &self.local_of, m, &self.x_try, cx, false, &mut self.g_n, &mut self.c_n, &mut self.f_n, &mut self.q_n) > 0
             };
             self.residual(a0);
@@ -706,7 +728,7 @@ impl SchurState {
             // a fresh factor where the chord may not serve: small systems, a limited or new
             // evaluation, a slow contraction, or a Jacobian moved off the factored one
             let fresh = m <= 2 || !self.j_phi_valid || limited || chord_uses >= 4 || (iter > 0 && phi_inf > 0.35 * prev_phi_inf)
-                || (iter == 0 && self.drifted(a0));
+                || self.drifted(a0);
             if fresh {
                 if !self.factor_j_phi(a0) {
                     break;
@@ -715,31 +737,29 @@ impl SchurState {
             } else {
                 chord_uses += 1;
             }
-            for i in 0..m {
-                self.dx_n[i] = -self.phi[i];
-            }
             if !self.solve_j_phi() {
                 // a chord that failed gets one fresh factor
                 if fresh || !self.factor_j_phi(a0) {
                     break;
                 }
                 chord_uses = 0;
-                for i in 0..m {
-                    self.dx_n[i] = -self.phi[i];
-                }
                 if !self.solve_j_phi() {
                     break;
                 }
             }
-            // the last update within the bypass band (a tenth of Newton's test): the charge at the
-            // solution is carried along C_N over it, off a whole load's by its square, which the
-            // trapezoidal history rings with on a saturated junction's diffusion capacitance
-            let step_small = (0..m).all(|i| self.within(i, self.dx_n[i], self.x_n[i] + self.dx_n[i], self.x_n[i], cx));
-            // the evaluation stands at x_n unlimited, its residual and the update it asks for both
-            // within Newton's test: the solution is x_n + dx_n, as Newton takes its last update,
-            // with no further evaluation. di_N carried along dJ dx_n makes x^(0) - Z di_N land on
-            // it (Phi + J_phi dx_n = 0)
-            if !limited && phi_small && step_small {
+            // Confirm a small chord update with the current evaluation's Jacobian. A cache hit
+            // can already hold that factor. If the confirmed update is large, iterate with it.
+            let mut accept = !limited && phi_small && self.step_small(cx);
+            if accept && !fresh && (self.j_phi_eval_gen != self.eval_gen || (a0 - self.j_phi_a0).abs() > 1e-9 * self.j_phi_a0.abs()) {
+                if !self.factor_j_phi(a0) || !self.solve_j_phi() {
+                    break;
+                }
+                chord_uses = 0;
+                accept = self.step_small(cx);
+            }
+            // Both the residual and the confirmed update fit Newton's tolerance. Carrying di_N
+            // along this same dJ makes x^(0) - Z di_N land on x_n + dx_n (Phi + J_phi dx_n = 0).
+            if accept {
                 for (idx, &(j, k)) in self.dj_nz.iter().enumerate() {
                     let (j, k) = (usize::from(j), usize::from(k));
                     let dj = self.g_n[j * m + k] + a0 * self.c_n[j * m + k] - self.j0_nz[idx];
@@ -771,23 +791,24 @@ impl SchurState {
                 }
             }
         }
-        let agrees = self.x_try[1..=n].iter().all(|v| v.is_finite())
+        let recon_ok = self.x_try[1..=n].iter().all(|v| v.is_finite())
             && (0..m).all(|i| {
                 let at = self.x_n[i] + self.dx_n[i];
                 self.within(i, self.x_try[self.nodes[i] as usize] - at, at, 0.0, cx)
             });
         // step 4: every D_L instance on its line at the solution
-        let agrees = agrees && banks.iter().zip(&self.dl_iter).all(|(b, insts)| insts.is_empty() || b.affine_guard(&self.x_try, insts, cx));
-        if !agrees {
+        let dl_ok = recon_ok && banks.iter().zip(&self.dl_iter).all(|(b, insts)| insts.is_empty() || b.affine_guard(&self.x_try, insts, cx));
+        if !dl_ok {
             self.restore(banks);
             // a transistor whose line missed joins the next snapshot's D_N
-            for (b, insts) in banks.iter_mut().zip(&self.dl_iter) {
-                if !insts.is_empty() && b.supports_schur() {
-                    b.schur_heat(&self.x_try, insts, cx);
+            if recon_ok {
+                for (b, insts) in banks.iter_mut().zip(&self.dl_iter) {
+                    if !insts.is_empty() && b.supports_schur() {
+                        b.schur_heat(&self.x_try, insts, cx);
+                    }
                 }
             }
             self.trips += 1;
-            self.valid = false;
             return Outcome::Tripped;
         }
         // step 5: the solution and its charge, d_L + d_timed(t) + C_base x + q_N(x_N)

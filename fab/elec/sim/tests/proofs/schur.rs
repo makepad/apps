@@ -324,6 +324,59 @@ fn schur_handles_singular_all_via_woodbury_identity() {
     assert!(apart < 1e-12, "the Schur solution is Newton's within {apart:e} V");
 }
 
+/// Two emitter followers share a base drive. Their emitter loads give the conducting junctions
+/// high gain. With the loads biased at 24 V, the on-state chord's correction fits Fast's relative
+/// voltage tolerance even as the drive takes the followers into cutoff. The true update is large.
+#[test]
+fn schur_chord_confirms_exact_jacobian_on_bjt_turnoff() {
+    let mut c = SimCircuit::new();
+    c.model("qs", ModelKind::Npn, &[("is", 7e-15), ("bf", 300.0)]);
+    c.v("vcc", "cc", "0", Source::dc(28.0));
+    c.v("vref", "ref", "0", Source::dc(24.0));
+    c.v("drive", "b", "0", Source::wave(Wave::Pwl(vec![(0.0, 25.2), (20.0 * RES, 25.2), (21.0 * RES, 22.5)])));
+    for (q, e, r, cap, ohms) in [("q1", "e1", "r1", "c1", 10e3), ("q2", "e2", "r2", "c2", 33e3)] {
+        c.q(q, "cc", "b", e, "qs");
+        c.r(r, e, "ref", ohms);
+        c.c(cap, e, "0", 100e-12);
+    }
+    for (reltol, max_error) in [(1e-9, 1e-12), (FAST_RELTOL, FAST_RELTOL)] {
+        let mut c = c.clone();
+        c.opts.reltol = reltol;
+        if reltol != FAST_RELTOL {
+            c.opts.vntol = 1e-12;
+            c.opts.abstol = 1e-15;
+        }
+        let (mut s, _) = holding(&c, 0.0, 20.0 * RES);
+        assert_eq!(s.schur_holds(), Some(4), "both followers share the collector and base");
+        let b = s.unknown("b").unwrap() as usize;
+        let e = s.unknown("e1").unwrap() as usize;
+        assert!(s.x[b] - s.x[e] > 0.55, "the snapshot holds a conducting junction");
+        let (cx, a0, hist) = step_at(&s, 22.0 * RES);
+        let ig = Integ { a0, hist: &hist };
+        let exact = EvalCx { bypass: false, limit: false, ..cx.clone() };
+        let mut newton = s.clone();
+        newton.newton(&exact, false, Some(ig), &Extras::default(), 100).expect("full Newton solves the falling edge");
+        let trips = s.schur_stats().4;
+        assert!(s.try_schur_solve(&cx, ig), "the conducting snapshot solves the falling edge at reltol {reltol}");
+        assert_eq!(s.schur_stats().4, trips, "the falling edge did not trip reconstruction");
+        assert!(newton.x[b] - newton.x[e] < 0.0, "the falling edge reverse biases the junction");
+        for u in 1..=s.n {
+            let error = (s.x[u] - newton.x[u]).abs();
+            assert!(error < max_error, "unknown {u} is {} against Newton's {} at reltol {reltol} (error {error:e})", s.x[u], newton.x[u]);
+        }
+        s.opts.tiers = false;
+        s.load(&exact);
+        let mut scale = 0.0f64;
+        for u in 1..=s.n {
+            scale = scale.max((a0 * s.q[u]).abs()).max(hist[u].abs()).max(s.f[u].abs());
+        }
+        for u in 1..=s.n {
+            let residual = s.f[u] + a0 * s.q[u] + hist[u];
+            assert!(residual.abs() < 1e-12 * scale, "row {u} residual {residual:e} of {scale:e} at reltol {reltol}");
+        }
+    }
+}
+
 /// The bench's small-signal NPN with a base resistance falling from 100 to 10 ohm with the
 /// current, half its base-collector capacitance on the external base and a substrate junction.
 fn npn_ext(c: &mut SimCircuit) {

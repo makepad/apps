@@ -41,6 +41,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug, PartialEq)]
 pub struct LuPlan {
     pub n: u32,
+    /// First step of the compiled tail, or zero when there is no eligible linear prefix.
+    pub tail_start: u32,
     /// Length of the slot array.
     pub slots: u32,
     /// The value arrays a refactor reads are longer than every load's `value`.
@@ -103,6 +105,12 @@ pub trait CompiledLu: Send + Sync {
     /// The refactor; `Err(k)` when step `k`'s pivot fails its check (the slots are then partly
     /// written, and the caller factors afresh).
     fn refactor(&self, vals: &[f64], slots: &mut [f64], recip: &mut [f64]) -> Result<(), u32>;
+    /// Refactors from `tail_start()` with the earlier factors intact. A failed pivot's step
+    /// is numbered from the beginning of the full plan.
+    fn refactor_tail(&self, vals: &[f64], slots: &mut [f64], recip: &mut [f64]) -> Result<(), u32> {
+        self.refactor(vals, slots, recip)
+    }
+    fn tail_start(&self) -> u32 { 0 }
     /// The solve, in place in `b`; `w` is a workspace of `n`.
     fn solve(&self, slots: &[f64], recip: &[f64], b: &mut [f64], w: &mut [f64]);
     fn stats(&self) -> CompileStats;

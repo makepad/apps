@@ -10,7 +10,7 @@ use crate::analysis::op::OpStage;
 use crate::blocks::BlockPlan;
 use crate::circuit::{Options, SimCircuit};
 use crate::schur::{Outcome, SchurState, View};
-use crate::sparse::{Layout, Lu};
+use crate::sparse::{order::min_degree_ranked, pattern::Pattern, Layout, Lu, DENSE_MAX};
 use crate::stamp::{Bank, EvalCx, Stamps, Topology, Unk, UnkKind, UnknownInfo};
 use crate::tiers::TierPlan;
 use std::time::Instant;
@@ -338,8 +338,7 @@ const MAX_BACKOFF: u32 = 32;
 
 /// Relative tolerance for holding a factored `a0` across IEEE-754 uniform-grid subtraction
 /// jitter (`k * grid - (k - 1) * grid` varies by up to ~3e-11 over 2 s, ~2e-8 over 1000 s).
-/// Strictly Fast-only: under a time resolution (`EvalCx::bypass`), as `Options::exact` is cleared
-/// for each of Exact's inner runs; every real step cut (>= 0.1%) misses cleanly.
+/// Used in Fast under a time resolution (`EvalCx::bypass`); every real step cut (>= 0.1%) misses cleanly.
 const A0_HOLD_REL: f64 = 1e-7;
 
 /// True when a step's `a0` is within `A0_HOLD_REL` of the one the matrix was factored with, so
@@ -427,7 +426,12 @@ pub struct Solver {
 pub const KELVIN: f64 = 273.15;
 
 impl Solver {
-    pub fn new(ckt: &SimCircuit) -> Result<Solver, SimDiag> {
+    pub fn new(ckt: &SimCircuit) -> Result<Self, SimDiag> {
+        Self::new_ordered(ckt, !ckt.opts.exact)
+    }
+
+    /// Builds the sparse ordering for this solver. Live runs choose it from their resolution.
+    pub(crate) fn new_ordered(ckt: &SimCircuit, ranked: bool) -> Result<Self, SimDiag> {
         let mut banks = crate::dev::build(ckt).map_err(SimDiag::setup)?;
         let mut topo = Topology::from_nodes(&ckt.nodes);
         for b in banks.iter_mut() {
@@ -442,7 +446,28 @@ impl Solver {
             }
         }
         let entries: Vec<(u32, u32)> = topo.entries.iter().map(|&(r, c)| (r - 1, c - 1)).collect();
-        let (layout, map) = Layout::build(n, &entries, ckt.opts.force_dense);
+        let (layout, map) = if !ranked || ckt.opts.force_dense.unwrap_or(n < DENSE_MAX) {
+            Layout::build(n, &entries, ckt.opts.force_dense)
+        } else {
+            let mut rank = vec![0u8; n];
+            for bank in &mut banks {
+                let device_rank = match bank.kind() {
+                    "b" | "D" | "S" => 1,
+                    "Q" | "M" | "J" => 2,
+                    _ => continue,
+                };
+                // Before remapping, each non-ground stamp is a 1-based request into entries.
+                for &slot in bank.slots().iter() {
+                    if slot != 0 {
+                        let col = entries[slot as usize - 1].1 as usize;
+                        rank[col] = rank[col].max(device_rank);
+                    }
+                }
+            }
+            let (pat, map) = Pattern::from_entries(n, &entries);
+            let ord = min_degree_ranked(&pat, &rank);
+            (Layout::Sparse { pat: pat.into(), ord: ord.into() }, map)
+        };
         let remap = |s: &mut u32| {
             if *s != 0 {
                 *s = map[*s as usize - 1];

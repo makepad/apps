@@ -1692,7 +1692,7 @@ impl LiveSim {
         circuit.opts.reltol = spec.reltol_at(spec.res);
         let period = spec.period(&circuit);
         tune_noise(&mut circuit, period);
-        let mut s = Solver::new(&circuit)?;
+        let mut s = Solver::new_ordered(&circuit, spec.res > 0.0)?;
         let mut edits = Vec::new();
         for (device, key, value) in params {
             if s.set_param(device, key, *value) {
@@ -3688,7 +3688,7 @@ impl LiveSim {
         lowering.opts.reltol = self.spec.reltol_at(self.spec.res);
         tune_noise(lowering, self.period);
         let pins = lowered_pins(&circuit);
-        let mut ns = match Solver::new(&circuit) {
+        let mut ns = match Solver::new_ordered(&circuit, self.spec.res > 0.0) {
             Ok(ns) => ns,
             Err(d) => {
                 self.stats.replace_error = Some(d);

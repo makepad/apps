@@ -1,5 +1,5 @@
 use fab_elec_sim::sparse::compiled::{CompiledLu, LuPlan, PlanCompiler, PlanJit, JIT_AFTER};
-use fab_elec_sim::sparse::{lu::SparseLu, order::order, pattern::Pattern, Singular};
+use fab_elec_sim::sparse::{lu::SparseLu, order::{min_degree_ranked, order}, pattern::Pattern, Singular};
 use fab_elec_sim::wave::{WaveCompiler as _, WavePlan};
 use fab_elec_simjit::{Compiler, WaveCompiler};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -301,6 +301,78 @@ fn reference_refactor(p: &LuPlan, from: usize, vals: &[f64], slots: &mut [f64], 
 
 fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn refactor_tail_bit_exact_with_full_refactor() {
+    let n = 7;
+    let mut rng = Lcg(0x7461_696c);
+    let entries = entries(n, n, &mut rng);
+    let (pat, map) = Pattern::from_entries(n, &entries);
+    let rank = [2, 0, 0, 1, 0, 0, 1];
+    let ord = min_degree_ranked(&pat, &rank);
+    let mut vals = vec![0.0; pat.nnz() + 1];
+    for (&(r, c), &s) in entries.iter().zip(&map) {
+        vals[s as usize] = rng.coefficient(r, c);
+    }
+    let mut lu = SparseLu::<f64>::new(Arc::new(pat), Arc::new(ord));
+    lu.factor(&vals).unwrap();
+    let plan = lu.plan().unwrap();
+    let code = Compiler.compile(&plan).unwrap();
+    assert_eq!((plan.tail_start, code.tail_start()), (4, 4), "four rank-zero columns qualify");
+    let mut slots = vec![0.0; plan.slots as usize];
+    let mut recip = vec![0.0; n];
+    code.refactor(&vals, &mut slots, &mut recip).unwrap();
+    let mut full = lu.clone();
+    assert!(lu.compile_now(&Compiler));
+    let rhs = [1.0, -0.3, 0.8, 0.0, -0.0, 2.0, -0.6];
+    let t = plan.tail_start as usize;
+    // Poison a prefix input after factoring it. The standalone tail must use the existing
+    // factors and never load that input; accidentally running the full entry fails its pivot.
+    let mut probe = vals.clone();
+    for (&(_, c), &s) in entries.iter().zip(&map) {
+        if c == plan.q[0] { probe[s as usize] = 0.0; }
+    }
+    code.refactor_tail(&probe, &mut slots, &mut recip).expect("tail leaves prefix inputs unread");
+    // Start exactly at the boundary, then strictly after it, then dirty both sides.
+    for changed in [&plan.q[t..], &plan.q[n - 1..], &[plan.q[t], plan.q[t - 1]][..]] {
+        for (&(r, c), &s) in entries.iter().zip(&map) {
+            if changed.contains(&c) {
+                vals[s as usize] = rng.coefficient(r, c);
+            }
+        }
+        let mut want_slots = vec![f64::NAN; slots.len()];
+        let mut want_recip = vec![f64::NAN; n];
+        code.refactor(&vals, &mut want_slots, &mut want_recip).unwrap();
+        let before = (lu.columns_skipped, lu.columns_recomputed);
+        lu.refactor_dirty(&vals, changed).unwrap();
+        let tail_only = changed.iter().all(|&c| rank[c as usize] != 0);
+        let skipped = if tail_only { t } else { 0 };
+        assert_eq!((lu.columns_skipped - before.0, lu.columns_recomputed - before.1), (skipped as u64, (n - skipped) as u64));
+        if tail_only {
+            code.refactor_tail(&vals, &mut slots, &mut recip).unwrap();
+            assert_eq!(bits(&slots), bits(&want_slots), "all factor slots");
+            assert_eq!(bits(&recip), bits(&want_recip), "all reciprocals");
+        } else {
+            slots = want_slots;
+            recip = want_recip;
+        }
+        full.refactor_all(&vals).unwrap();
+        let (mut got, mut want) = (rhs, rhs);
+        lu.solve(&mut got);
+        full.solve(&mut want);
+        assert_eq!(bits(&got), bits(&want), "dirty dispatch vs a full interpreted solve");
+    }
+    // A singular tail column must report its absolute step and fall back to pivot search.
+    for (&(_, c), &s) in entries.iter().zip(&map) {
+        if c == plan.q[t] {
+            vals[s as usize] = 0.0;
+        }
+    }
+    assert_eq!(code.refactor_tail(&vals, &mut slots, &mut recip), Err(t as u32));
+    let singular = Err(Singular { col: plan.q[t] });
+    assert_eq!(lu.refactor_dirty(&vals, &[plan.q[t]]), singular);
+    assert_eq!(lu.refactor_dirty(&vals, &[]), singular, "failed factors cannot be reused");
 }
 
 /// `bits` with every NaN one value: which payload an operation on two NaNs keeps is the

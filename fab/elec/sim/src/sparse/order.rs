@@ -24,12 +24,23 @@ pub struct Ordering {
     pub pref: Vec<u32>,
     /// Start step of each diagonal block, plus `n` at the end.
     pub blocks: Vec<u32>,
+    /// First nonlinear step when at least four linear steps precede it, otherwise zero.
+    pub tail_start: u32,
     /// Columns no row could be matched to: the matrix is structurally singular there.
     pub unmatched: Vec<u32>,
 }
 
-pub fn order(p: &Pattern) -> Ordering {
+pub use min_degree as order;
+
+pub fn min_degree(p: &Pattern) -> Ordering {
+    min_degree_ranked(p, &[])
+}
+
+/// Within each BTF block, eliminate the lowest remaining rank first, breaking ties by
+/// minimum degree and then column index. An empty rank slice gives every column rank zero.
+pub fn min_degree_ranked(p: &Pattern, rank: &[u8]) -> Ordering {
     let n = p.n;
+    assert!(rank.is_empty() || rank.len() == n);
     let (col_match, unmatched) = max_transversal(p);
     let mut row_match = vec![NONE; n];
     for c in 0..n {
@@ -50,17 +61,21 @@ pub fn order(p: &Pattern) -> Ordering {
     let blocks = tarjan_blocks(p, &row_match);
     let mut q = Vec::with_capacity(n);
     let mut starts = Vec::with_capacity(blocks.len() + 1);
-    for block in &blocks {
+    for mut block in blocks {
         starts.push(q.len() as u32);
         if block.len() <= 2 {
-            q.extend_from_slice(block);
+            if block.len() == 2 && !rank.is_empty() && rank[block[0] as usize] > rank[block[1] as usize] {
+                block.swap(0, 1);
+            }
+            q.extend_from_slice(&block);
         } else {
-            min_degree_block(p, &row_match, block, &mut q);
+            min_degree_block(p, &row_match, &block, rank, &mut q);
         }
     }
     starts.push(n as u32);
     let pref = q.iter().map(|&c| col_match[c as usize]).collect();
-    Ordering { q, pref, blocks: starts, unmatched }
+    let tail_start = if rank.is_empty() { None } else { q.iter().position(|&c| rank[c as usize] != 0) };
+    Ordering { q, pref, blocks: starts, unmatched, tail_start: tail_start.filter(|&k| k >= 4).unwrap_or(0) as u32 }
 }
 
 /// A maximum matching of columns to rows (depth-first augmenting paths after a cheap greedy
@@ -187,7 +202,7 @@ fn tarjan_blocks(p: &Pattern, row_match: &[u32]) -> Vec<Vec<u32>> {
 }
 
 /// Minimum degree on the symmetrised pattern of one block, appended to `q`.
-fn min_degree_block(p: &Pattern, row_match: &[u32], block: &[u32], q: &mut Vec<u32>) {
+fn min_degree_block(p: &Pattern, row_match: &[u32], block: &[u32], rank: &[u8], q: &mut Vec<u32>) {
     let m = block.len();
     // local index of each column of the block
     let mut local = std::collections::HashMap::with_capacity(m);
@@ -212,11 +227,13 @@ fn min_degree_block(p: &Pattern, row_match: &[u32], block: &[u32], q: &mut Vec<u
         a.dedup();
     }
     let mut alive = vec![true; m];
-    let mut heap: BinaryHeap<Reverse<(u32, u32)>> = (0..m).map(|v| Reverse((adj[v].len() as u32, v as u32))).collect();
+    // Ordering the heap by rank first exhausts the current rank before advancing to the next.
+    let priority = |v: usize, degree: usize| Reverse((rank.get(block[v] as usize).copied().unwrap_or(0), degree as u32, v as u32));
+    let mut heap: BinaryHeap<_> = (0..m).map(|v| priority(v, adj[v].len())).collect();
     let mut mark = vec![NONE; m];
     let mut stamp = 0u32;
     let mut scratch: Vec<u32> = Vec::new();
-    while let Some(Reverse((d, v))) = heap.pop() {
+    while let Some(Reverse((_, d, v))) = heap.pop() {
         let v = v as usize;
         if !alive[v] || adj[v].len() as u32 != d {
             continue;
@@ -243,7 +260,7 @@ fn min_degree_block(p: &Pattern, row_match: &[u32], block: &[u32], q: &mut Vec<u
             }
             scratch.sort_unstable();
             std::mem::swap(&mut adj[u], &mut scratch);
-            heap.push(Reverse((adj[u].len() as u32, u as u32)));
+            heap.push(priority(u, adj[u].len()));
         }
     }
 }

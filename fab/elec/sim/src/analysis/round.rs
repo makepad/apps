@@ -108,7 +108,7 @@ use crate::newton::{SimDiag, Solver};
 use crate::num::C64;
 use crate::rounds::{fan_out, flipped, hold_switches, lag_rounds, seed_from, slot_of, switches, Block, CarriedPlan, CarryRefused, Chain, Coupling, Echo, Fanned, GainCoupling, Helpers, HolderPort, Lag, Planner, RoundPlan, Unit, Warm};
 use crate::sparse::Layout;
-use crate::stamp::{EvalCx, Stamps, UnkKind};
+use crate::stamp::{Bank, EvalCx, Stamps, UnkKind};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
@@ -116,6 +116,33 @@ use std::fmt::Write;
 use std::ops::Range;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
+
+thread_local! {
+    /// The planner's exact skips are off on this thread (`plain_plans`).
+    static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the planner's exact skips off on this thread: every held test in the key's
+/// states measured in its own state, and every block's matrix and responses in the round map
+/// and the imports' test made in each state, where a plan skips what is the base's bit for bit
+/// (a test that reads nothing a state changes, a block whose matrix a state leaves as it is). A
+/// plan made either way is the same, bit for bit; the proofs make both and compare them.
+pub fn plain_plans<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PLAIN.with(|p| p.set(self.0));
+        }
+    }
+    let _back = Back(PLAIN.with(|p| p.replace(true)));
+    f()
+}
+
+/// Whether the planner skips what is the base's bit for bit (`plain_plans`), read on the thread
+/// that plans.
+pub(crate) fn skips() -> bool {
+    !PLAIN.with(|p| p.get())
+}
 
 /// A plan (its blocks, their couplings, the copied sources' shares and the ghosts of each cut
 /// element, `RoundPlan`) with its solvers, what the round map found and the held search it was cut
@@ -1221,14 +1248,20 @@ fn returns_order(placed: &Placed, island: &[usize], cuts: &[Cut], root: &mut [us
 /// The linearisation of `s`'s banks at its `x` and time `t` (limiting and bypass off), on a copy of
 /// the banks: `g`, `c` and the static currents `f`.
 fn linearise(s: &Solver, t: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    linearise_parts(s, &s.x, &s.banks, t)
+}
+
+/// `linearise` of a solver whose solution is `x` and banks `banks` (a copy of them put in a
+/// state, `Seed::put_in`), its options and layout `s`'s.
+fn linearise_parts(s: &Solver, x: &[f64], banks: &[Box<dyn Bank>], t: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let cx = EvalCx { t, tran: true, init_junctions: false, limit: false, edge_hold: false, bypass: false, settle: false, ..s.base_cx() };
-    let mut banks = s.banks.clone();
+    let mut banks = banks.to_vec();
     let len = s.g.len();
     let (mut g, mut c) = (vec![0.0; len], vec![0.0; len]);
     let (mut f, mut q) = (vec![0.0; s.n + 1], vec![0.0; s.n + 1]);
     for b in banks.iter_mut() {
         let mut st = Stamps { g: &mut g, c: &mut c, f: &mut f, q: &mut q, noncon: 0, noncon_at: 0 };
-        b.eval(&s.x, &cx, &mut st);
+        b.eval(x, &cx, &mut st);
     }
     g[0] = 0.0;
     c[0] = 0.0;
@@ -2171,11 +2204,13 @@ impl Seedable {
         Seedable { s: s.clone(), unks, devs }
     }
 
-    /// Its matrix at the map's points (`Load`) in the state `seed` holds.
+    /// Its matrix at the map's points (`Load`) in the state `seed` holds: its solver's solution
+    /// and banks copied and put in that state (`Seed::put_in`), all a load reads of a solver put
+    /// there, without a copy of the rest (its factors and workspaces).
     fn load(&self, seed: &Seed, shape: &Shape) -> Load {
-        let mut s = self.s.clone();
-        seed.put(&mut s, &self.unks, &self.devs);
-        Load::of(&s, seed.t, shape)
+        let (mut x, mut banks) = (self.s.x.clone(), self.s.banks.clone());
+        seed.put_in(&mut x, &mut banks, &self.unks, &self.devs);
+        Load::of_parts(&self.s, &x, &banks, seed.t, shape)
     }
 }
 
@@ -2220,16 +2255,19 @@ fn key_maps(b: &Built, whole: &Solver, others: &Arc<Others>, points: &[(C64, Str
         (!reached.is_empty()).then(|| (m.at, m.stability_only, m.what.to_string(), reached))
     }).collect();
     count.states = states.len();
-    // the base's responses, every block put in it, when a map in the key's states is made
-    let respond_base = || -> Result<Vec<Arc<Responses>>, SimDiag> {
-        let units: Vec<Unit<Responses>> = (0..blocks.len()).map(|k| {
+    // the base's matrices and responses, every block put in it, when a map in the key's states
+    // is made
+    let respond_base = || -> Result<(Vec<Arc<Load>>, Vec<Arc<Responses>>), SimDiag> {
+        let units: Vec<Unit<(Load, Responses)>> = (0..blocks.len()).map(|k| {
             let (block, shape, others) = (blocks[k].clone(), shape.clone(), others.clone());
             Box::new(move || {
                 let (seed, _) = others.base_seed().expect("a base");
-                shape.respond(k, &block.load(seed, &shape), 0..shape.points.len())
-            }) as Unit<Responses>
+                let load = block.load(seed, &shape);
+                let resp = shape.respond(k, &load, 0..shape.points.len());
+                (load, resp)
+            }) as Unit<(Load, Responses)>
         }).collect();
-        Ok(fan_out(units, pool).map_err(|f| f.diag("round map: a block's responses at the base"))?.into_iter().map(Arc::new).collect())
+        Ok(fan_out(units, pool).map_err(|f| f.diag("round map: a block's responses at the base"))?.into_iter().map(|(l, r)| (Arc::new(l), Arc::new(r))).unzip())
     };
     let mut base_resp = None;
     let base = match kept(usize::MAX) {
@@ -2238,11 +2276,11 @@ fn key_maps(b: &Built, whole: &Solver, others: &Arc<Others>, points: &[(C64, Str
             got
         }
         None => {
-            let resp = respond_base()?;
+            let (loads, resp) = respond_base()?;
             let got = shape.fold((0..n).map(|p| shape.point(p, &resp.iter().map(|r| &r[p]).collect::<Vec<_>>(), true)));
             count.key_maps += 1;
             keep(usize::MAX, &got);
-            base_resp = Some(resp);
+            base_resp = Some((loads, resp));
             got
         }
     };
@@ -2254,22 +2292,26 @@ fn key_maps(b: &Built, whole: &Solver, others: &Arc<Others>, points: &[(C64, Str
     count.kept += got.iter().filter(|g| g.is_some()).count();
     let fresh: Vec<usize> = (0..states.len()).filter(|&i| got[i].is_none()).collect();
     if !fresh.is_empty() {
-        let resp = match base_resp {
+        let (base_loads, resp) = match base_resp {
             Some(r) => r,
             None => respond_base()?,
         };
-        let units: Vec<Unit<Found>> = fresh.iter().map(|&i| {
-            let (at, stability_only) = (states[i].0, states[i].1);
-            let reached: Vec<(usize, Seedable)> = states[i].3.iter().map(|&k| (k, blocks[k].clone())).collect();
-            let (shape, others, resp) = (shape.clone(), others.clone(), resp.clone());
-            Box::new(move || {
-                let seed = others.seed(at);
-                let edited = Arc::new(reached.iter().map(|(k, block)| (*k, block.load(seed, &shape))).collect::<Vec<_>>());
-                let done = Share { shape: shape.clone(), resp, edited, points: 0..shape.points.len(), accuracy: !stability_only }.run();
-                shape.fold(done.outs.into_iter())
-            }) as Unit<Found>
-        }).collect();
-        let made = fan_out(units, pool).map_err(|f| f.diag("round map: a state's map"))?;
+        let made = if skips() {
+            fresh_maps(&blocks, others, &shape, &states, &fresh, &base_loads, &resp, pool)?
+        } else {
+            let units: Vec<Unit<Found>> = fresh.iter().map(|&i| {
+                let (at, stability_only) = (states[i].0, states[i].1);
+                let reached: Vec<(usize, Seedable)> = states[i].3.iter().map(|&k| (k, blocks[k].clone())).collect();
+                let (shape, others, resp) = (shape.clone(), others.clone(), resp.clone());
+                Box::new(move || {
+                    let seed = others.seed(at);
+                    let edited = Arc::new(reached.iter().map(|(k, block)| (*k, block.load(seed, &shape))).collect::<Vec<_>>());
+                    let done = Share { shape: shape.clone(), resp, edited, points: 0..shape.points.len(), accuracy: !stability_only }.run();
+                    shape.fold(done.outs.into_iter())
+                }) as Unit<Found>
+            }).collect();
+            fan_out(units, pool).map_err(|f| f.diag("round map: a state's map"))?
+        };
         count.key_maps += made.len();
         for (&i, m) in fresh.iter().zip(made) {
             keep(states[i].0, &m);
@@ -2290,6 +2332,80 @@ fn key_maps(b: &Built, whole: &Solver, others: &Arc<Others>, points: &[(C64, Str
         }
     }
     Ok((worst, None))
+}
+
+/// The maps of the key's `fresh` states (places in `states`: each state's place in the others,
+/// whether only the stability bar holds there, what it is and the blocks it reaches), as
+/// `key_maps` makes each one plainly (every block it reaches put in it and responding, the rest
+/// the base's `resp`, `Share`), bit for bit, with what is the base's or another state's skipped:
+/// - A block a state puts as the base does (`Seed::puts_as`) is the base's; else its matrix there
+///   is made, and one the same as the base's to the bit (`Load::bit_eq`) is the base's too: its
+///   responses are the base's (`Shape::respond` reads its matrix alone).
+/// - The matrices left, over the states, each responds once: alike by their bits' hash
+///   (`Load::content_hash`), then to the bit.
+/// - States with the same responses in every block and the same bars have the same map, made once
+///   (every state whose blocks are all the base's: the base's map on its bars).
+///
+/// Each stage is a set of units on `pool`'s cores (`fan_out`). The matrices made are dropped once
+/// they respond.
+#[allow(clippy::too_many_arguments)]
+fn fresh_maps(blocks: &[Seedable], others: &Arc<Others>, shape: &Arc<Shape>, states: &[(usize, bool, String, Vec<usize>)], fresh: &[usize], base_loads: &[Arc<Load>], resp: &[Arc<Responses>],
+    pool: Option<&Helpers>) -> Result<Vec<Found>, SimDiag>
+{
+    let (base_seed, _) = others.base_seed().expect("the key's maps stand on a base");
+    // per fresh state, the blocks it reaches whose matrix there is not the base's
+    let units: Vec<Unit<Vec<(usize, Load)>>> = fresh.iter().map(|&i| {
+        let at = states[i].0;
+        let seed = others.seed(at);
+        let reached: Vec<(usize, Seedable)> = states[i].3.iter().filter(|&&k| !seed.puts_as(base_seed, &blocks[k].unks, &blocks[k].devs)).map(|&k| (k, blocks[k].clone())).collect();
+        let (shape, others, base_loads) = (shape.clone(), others.clone(), base_loads.to_vec());
+        Box::new(move || {
+            let seed = others.seed(at);
+            reached.iter().map(|(k, block)| (*k, block.load(seed, &shape))).filter(|(k, load)| !load.bit_eq(&base_loads[*k])).collect()
+        }) as Unit<Vec<(usize, Load)>>
+    }).collect();
+    let edited = fan_out(units, pool).map_err(|f| f.diag("round map: a state's matrices"))?;
+    // the matrices alike over the states, each once: per state, (block, its place in `unique`)
+    let mut unique: Vec<(usize, Load)> = Vec::new();
+    let mut by_hash: HashMap<(usize, u128), Vec<usize>> = HashMap::new();
+    let uses: Vec<Vec<(usize, usize)>> = edited.into_iter().map(|loads| loads.into_iter().map(|(k, load)| {
+        let list = by_hash.entry((k, load.content_hash())).or_default();
+        let j = match list.iter().copied().find(|&j| unique[j].1.bit_eq(&load)) {
+            Some(j) => j,
+            None => {
+                unique.push((k, load));
+                list.push(unique.len() - 1);
+                unique.len() - 1
+            }
+        };
+        (k, j)
+    }).collect()).collect();
+    let units: Vec<Unit<Responses>> = unique.into_iter().map(|(k, load)| {
+        let shape = shape.clone();
+        Box::new(move || shape.respond(k, &load, 0..shape.points.len())) as Unit<Responses>
+    }).collect();
+    let responded: Vec<Arc<Responses>> = fan_out(units, pool).map_err(|f| f.diag("round map: a block's responses in a state"))?.into_iter().map(Arc::new).collect();
+    // the maps: one per set of responses and bars
+    let mut maps: HashMap<(Vec<(usize, usize)>, bool), usize> = HashMap::new();
+    let mut jobs: Vec<(Vec<(usize, usize)>, bool)> = Vec::new();
+    let of: Vec<usize> = fresh.iter().zip(uses).map(|(&i, mut u)| {
+        u.sort_unstable();
+        let job = (u, !states[i].1);
+        *maps.entry(job.clone()).or_insert_with(|| {
+            jobs.push(job);
+            jobs.len() - 1
+        })
+    }).collect();
+    let units: Vec<Unit<Found>> = jobs.into_iter().map(|(u, accuracy)| {
+        let mut at: Vec<Arc<Responses>> = resp.to_vec();
+        for &(k, j) in &u {
+            at[k] = responded[j].clone();
+        }
+        let shape = shape.clone();
+        Box::new(move || shape.fold((0..shape.points.len()).map(|p| shape.point(p, &at.iter().map(|r| &r[p]).collect::<Vec<_>>(), accuracy)))) as Unit<Found>
+    }).collect();
+    let found = fan_out(units, pool).map_err(|f| f.diag("round map: a state's map"))?;
+    Ok(of.into_iter().map(|j| found[j].clone()).collect())
 }
 
 /// A block's response at one point of the round map to a unit at one of its boundaries: at the
@@ -2437,17 +2553,39 @@ struct Load {
 
 impl Load {
     fn of(s: &Solver, t: f64, shape: &Shape) -> Load {
-        let (g, c, _) = linearise(s, t);
+        Load::of_parts(s, &s.x, &s.banks, t, shape)
+    }
+
+    /// `of` a solver whose solution is `x` and banks `banks`, the rest `s`'s.
+    fn of_parts(s: &Solver, x: &[f64], banks: &[Box<dyn Bank>], t: f64, shape: &Shape) -> Load {
+        let (g, c, _) = linearise_parts(s, x, banks, t);
         let load = |sp: C64| -> Vec<C64> {
             let mut vals: Vec<C64> = g.iter().zip(&c).map(|(&g, &c)| C64::new(g + sp.re * c, sp.im * c)).collect();
             if sp.re == 0.0 {
-                for bank in &s.banks {
+                for bank in banks {
                     bank.ac_stamp(sp.im, &mut vals);
                 }
             }
             vals
         };
         Load { layout: s.layout.clone(), n: s.n, at: shape.points.iter().map(|(sp, _)| load(*sp)).collect(), floor: load(C64::new(0.0, 2.0 * PI * shape.dc_alt)) }
+    }
+
+    /// The same matrix as `other` at every point and at the floor, bit for bit (two loads of one
+    /// block, so on one layout): its responses (`Shape::respond`) are then `other`'s, bit for bit.
+    fn bit_eq(&self, other: &Load) -> bool {
+        let same = |a: &[C64], b: &[C64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.re.to_bits() == y.re.to_bits() && x.im.to_bits() == y.im.to_bits());
+        self.n == other.n && self.at.len() == other.at.len() && self.at.iter().zip(&other.at).all(|(a, b)| same(a, b)) && same(&self.floor, &other.floor)
+    }
+
+    /// A hash of its values' bits (`bit_eq`'s), to find a load alike to another's among many.
+    fn content_hash(&self) -> u128 {
+        let mut h = Bits::new();
+        h.u64(self.n as u64);
+        for vals in self.at.iter().chain([&self.floor]) {
+            h.u64s(vals.iter().flat_map(|z| [z.re.to_bits(), z.im.to_bits()]).collect::<Vec<_>>().into_iter());
+        }
+        h.key()
     }
 }
 

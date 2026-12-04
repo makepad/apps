@@ -262,6 +262,22 @@ impl TierPlan {
         self.at = cx.t;
     }
 
+    /// Adds the `Timed` instances' time-varying part of `f(0)` and `q(0)` at `cx.t` to `rhs` and
+    /// `q` (the `Fixed` part and every slope left out), re-reading it unless it is held for that
+    /// time: Fast's direct step (`Solver::try_direct_solve`) rebuilds a step's right-hand side from
+    /// its snapshot's constants with it, touching no matrix and reading no `x`.
+    pub fn eval_timed_rhs(&mut self, banks: &mut [Box<dyn Bank>], cx: &EvalCx, rhs: &mut [f64], q: &mut [f64]) {
+        if self.timed_rows.is_empty() {
+            return;
+        }
+        self.at_time(banks, cx);
+        for &u in &self.timed_rows {
+            let u = u as usize;
+            rhs[u] += self.scratch_f[u];
+            q[u] += self.scratch_q[u];
+        }
+    }
+
     fn folded(&mut self, banks: &mut [Box<dyn Bank>], x: &[f64], cx: &EvalCx, f: &mut [f64], q: &mut [f64]) {
         self.at_time(banks, cx);
         // the folded currents and charges: f = b + Gfix x, q = d + Cfix x

@@ -409,6 +409,12 @@ pub struct BjtBank {
     /// Per instance, the evaluation `settle` refused (`StagedEval`); neither iteration history nor
     /// state (`iter_state`, `state` leave it out), as it changes no result.
     staged: Vec<Option<StagedEval>>,
+    /// Per instance, the line the last load stamped, kept once `settle` evaluates it afresh
+    /// (`refreshed`) and moves `last` past it: what the factored matrix still holds, which Fast's
+    /// direct step judges a later point against (`Bank::affine_guard`). Neither iteration history
+    /// nor state.
+    factor: Vec<Last>,
+    refreshed: Vec<bool>,
     /// Moves with every set value or state (`Bank::state_gen`).
     state_gen: u64,
 }
@@ -422,12 +428,18 @@ impl BjtBank {
         Self {
             inst, model, der: vec![Derived::default(); n], last: vec![Last::default(); n], factor_forward: vec![(false, false); n],
             bi: Vec::new(), ci: Vec::new(), ei: Vec::new(), slots: Vec::new(), temp: 300.15, tnom: 300.15,
-            bypass: false, bypassed: 0, staged: vec![None; n], state_gen: 0,
+            bypass: false, bypassed: 0, staged: vec![None; n], factor: vec![Last::default(); n], refreshed: vec![false; n], state_gen: 0,
         }
     }
-    /// The model or the derived values changed: no staged evaluation stands.
+    /// The model or the derived values changed: no staged evaluation stands, and no line kept
+    /// for the factored matrix (`factor`) is the model's.
     fn drop_staged(&mut self) {
         self.staged.fill(None);
+        self.refreshed.fill(false);
+    }
+    /// The line instance `i`'s last load stamped (`factor`).
+    fn factor_line(&self, i: usize) -> &Last {
+        if self.refreshed[i] { &self.factor[i] } else { &self.last[i] }
     }
     fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
         for i in insts {
@@ -477,6 +489,7 @@ impl BjtBank {
                 lin
             };
             self.factor_forward[i] = (lin.vbe > 0.0, lin.vbc > 0.0);
+            self.refreshed[i] = false;
             let delta = [be - lin.vbe, bc - lin.vbc];
             intrinsic(st.g, &s[0..9], [lin.ic, lin.ib, lin.ic.add(lin.ib).scale(-1.0)]);
             st.i2(ci, ei, m.p * lin.ic.linearised(delta));
@@ -738,6 +751,44 @@ impl Bank for BjtBank {
     fn bypassed(&self) -> u64 {
         self.bypassed
     }
+    fn affine_snapshot_ok(&self, insts: &[u32], cx: &EvalCx) -> bool {
+        insts.iter().all(|&i| {
+            let line = self.factor_line(i as usize);
+            line.evaluated && line.gmin.to_bits() == cx.gmin.to_bits()
+        })
+    }
+    /// `settle`'s test against the factored line, changing nothing: every junction inside the
+    /// bypass band of it, or evaluated afresh where no limiter would move it and agreeing with it
+    /// in every current and charge within a tenth of Newton's device test (`EvalCx::agrees_closely`).
+    fn affine_guard(&self, x: &[f64], insts: &[u32], cx: &EvalCx) -> bool {
+        insts.iter().all(|&i| {
+            let i = i as usize;
+            let (q, m, d) = (&self.inst[i], &self.model[i], &self.der[i]);
+            let line = self.factor_line(i);
+            if !line.evaluated || line.gmin.to_bits() != cx.gmin.to_bits() {
+                return false;
+            }
+            let (bi, ci, ei) = (self.bi[i] as usize, self.ci[i] as usize, self.ei[i] as usize);
+            let (be, bc) = (m.p * (x[bi] - x[ei]), m.p * (x[bi] - x[ci]));
+            let (vbext, vsub) = (m.p * (x[q.b as usize] - x[ci]), m.p * (x[q.s as usize] - x[ci]));
+            if holds(line, [be, bc, vbext, vsub], cx) {
+                return true;
+            }
+            if cx.limit && (pnjlim(be, line.vbe, m.nf * d.vt, d.vcrit_be).1 || pnjlim(bc, line.vbc, m.nr * d.vt, d.vcrit_bc).1) {
+                return false;
+            }
+            let now = evaluate(m, d, be, bc, vbext, vsub, cx.gmin);
+            let step = [be - line.vbe, bc - line.vbc];
+            let vb = x[q.b as usize] - x[bi];
+            cx.agrees_closely(now.ic.v, line.ic.linearised(step), cx.abstol)
+                && cx.agrees_closely(now.ib.v, line.ib.linearised(step), cx.abstol)
+                && cx.agrees_closely(now.qbe.v, line.qbe.linearised(step), cx.chgtol)
+                && cx.agrees_closely(now.qbc.v, line.qbc.linearised(step), cx.chgtol)
+                && cx.agrees_closely(now.qx, line.qx + line.cxj * (vbext - line.vbext), cx.chgtol)
+                && cx.agrees_closely(now.qs, line.qs + line.cs * (vsub - line.vsub), cx.chgtol)
+                && (m.rb <= 0.0 || cx.agrees_closely(vb / now.rbb.v, base_current(line.rbb, vb, step), cx.abstol))
+        })
+    }
     fn settle(&mut self, x: &[f64], cx: &EvalCx) -> bool {
         if !self.bypass || cx.init_junctions {
             return false;
@@ -776,6 +827,10 @@ impl Bank for BjtBank {
                 self.staged[i] = Some(StagedEval { vbe: be, vbc: bc, vbext, vsub, gmin: cx.gmin, out: now });
                 return false;
             }
+            if !self.refreshed[i] {
+                self.factor[i] = last;
+                self.refreshed[i] = true;
+            }
             self.last[i] = now;
         }
         true
@@ -788,6 +843,7 @@ impl Bank for BjtBank {
             self.last[inst].vbe = *vbe;
             self.last[inst].vbc = *vbc;
             self.last[inst].evaluated = false;
+            self.refreshed[inst] = false;
             self.staged[inst] = None;
             self.state_gen = self.state_gen.wrapping_add(1);
         }

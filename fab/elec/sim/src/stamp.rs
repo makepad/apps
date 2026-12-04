@@ -179,6 +179,14 @@ impl EvalCx {
     pub fn agrees(&self, fresh: f64, line: f64, abs: f64) -> bool {
         fresh.is_finite() && line.is_finite() && (fresh - line).abs() <= self.reltol * fresh.abs().max(line.abs()) + abs
     }
+    /// Fast's direct step's device test (`Bank::affine_guard`): `agrees` within a tenth of its
+    /// tolerance, as the bypass band is a tenth of Newton's. A direct step keeps one line across
+    /// many steps, so its error would sit at the edge of Newton's test on every one of them where
+    /// a Newton solve's, from a line made one step back, lies well inside it.
+    #[inline]
+    pub fn agrees_closely(&self, fresh: f64, line: f64, abs: f64) -> bool {
+        fresh.is_finite() && line.is_finite() && (fresh - line).abs() <= 0.1 * (self.reltol * fresh.abs().max(line.abs()) + abs)
+    }
 }
 
 /// How often an instance's evaluation can change, which decides when a transient Newton iteration
@@ -401,6 +409,33 @@ pub trait Bank: Send + BankClone {
     /// edit clears what is kept (`value_edited`). A bank that does not know answers false, so
     /// Newton takes its confirming iteration.
     fn settle(&mut self, _x: &[f64], _cx: &EvalCx) -> bool {
+        false
+    }
+    /// Fast's direct step (`Solver::try_direct_solve`), asked once when the solver takes its
+    /// snapshot right after a converged transient solve: whether every listed iterating instance
+    /// stands on a line the snapshot may keep across steps, its stamps a function of nothing but
+    /// `x` (no time, no branch step), so that `affine_guard` can judge a later point against it.
+    /// The line is the one the solver's last factored matrix holds (a device that `settle`
+    /// evaluated afresh since keeps that matrix's line for this). False by default, which is
+    /// always right: a bank that does not know never lets a direct step past it.
+    fn affine_snapshot_ok(&self, _insts: &[u32], _cx: &EvalCx) -> bool {
+        false
+    }
+    /// Fast's direct step: whether, at the trial solution `x` solved on the snapshot's frozen
+    /// system, every listed iterating instance agrees with the line the snapshot holds for it, by
+    /// the test Fast's single pass accepts a point with (`Bank::settle`: inside the bypass band,
+    /// or evaluated afresh and agreeing) held to a tenth of its tolerance
+    /// (`EvalCx::agrees_closely`), and no limiter would act. It must not change the bank
+    /// (`&self`). False by default.
+    fn affine_guard(&self, _x: &[f64], _insts: &[u32], _cx: &EvalCx) -> bool {
+        false
+    }
+    /// Fast's direct step, for an iterating bank whose stamps (`g`, `c`) hold while its currents
+    /// and charges move with time (a boundary voltage with echoes): adds only the listed
+    /// instances' time-varying, `x`-free terms at `cx.t` to `rhs` and `q`, none of `G x` or `C x`.
+    fn affine_timed_rhs(&self, _insts: &[u32], _cx: &EvalCx, _rhs: &mut [f64], _q: &mut [f64]) {}
+    /// Whether `affine_timed_rhs` adds anything for this bank's iterating instances.
+    fn has_affine_timed_rhs(&self) -> bool {
         false
     }
     /// The first instance that cannot run in a transient though it can at DC and in AC (a lossy

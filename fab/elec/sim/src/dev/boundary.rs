@@ -315,6 +315,9 @@ struct EchoSlot {
     gain: Option<usize>,
     /// Whether the stamp reads that table (an exported gain) or keeps `g` (a static echo).
     exported: bool,
+    /// The gain the last load stamped (`gain_at`; 0 where it stamped none): an exported gain moves
+    /// with time, and Fast's direct step keeps its matrix only while the gain is this one.
+    factor_g: f64,
 }
 
 /// Terminals are node, ground for every kind. A current boundary injects into the node, so
@@ -348,6 +351,20 @@ impl BoundaryBank {
     fn value(&self, i: usize, cx: &EvalCx) -> f64 {
         let t = if cx.tran { cx.t } else { 0.0 };
         self.tables[i].as_ref().map_or(self.inst[i].v0, |(table, delay)| table.value(t - delay)) * cx.src_scale
+    }
+
+    /// The gain echo `e` stamps at `cx`: 0 while its echo has no table (before its first feed, or
+    /// over a gap), else its exported gain's table at the time, or its static fit before that
+    /// table's first feed. A gain has no source scaling; an empty gain table marks a gap and
+    /// supplies zero for the round.
+    fn gain_at(&self, e: &EchoSlot, cx: &EvalCx) -> f64 {
+        if self.tables[e.inst].is_none() {
+            return 0.0;
+        }
+        e.gain.filter(|_| e.exported).and_then(|i| self.tables[i].as_ref()).map_or(e.g, |(table, delay)| {
+            let t = if cx.tran { cx.t } else { 0.0 };
+            table.value(t - delay)
+        })
     }
 
     /// The port of voltage boundary `i`, if it has one. O(1).
@@ -400,20 +417,14 @@ impl BoundaryBank {
                             st.c[s[9] as usize] += p.tau2;
                         }
                     }
-                    if let Some(echoes) = self.echoes.get(i) {
-                        for e in echoes {
-                            if self.tables[e.inst].is_none() { continue; }
-                            // A gain has no source scaling. Before its first feed use the static
-                            // fit. An empty gain table marks a gap and supplies zero for the round.
-                            let g = e.gain.filter(|_| e.exported).and_then(|i| self.tables[i].as_ref()).map_or(e.g, |(table, delay)| {
-                                let t = if cx.tran { cx.t } else { 0.0 };
-                                table.value(t - delay)
-                            });
-                            if g != 0.0 {
-                                st.f[br] -= g * (x[self.inst[e.inst].node as usize] - self.value(e.inst, cx));
-                                st.g[self.slots[e.slot] as usize] -= g;
-                            }
+                    for k in 0..self.echoes.get(i).map_or(0, Vec::len) {
+                        let e = &self.echoes[i][k];
+                        let g = self.gain_at(e, cx);
+                        if g != 0.0 {
+                            st.f[br] -= g * (x[self.inst[e.inst].node as usize] - self.value(e.inst, cx));
+                            st.g[self.slots[e.slot] as usize] -= g;
                         }
+                        self.echoes[i][k].factor_g = g;
                     }
                 }
                 BoundaryKind::Current => st.i2(GND, b.node, self.value(i, cx)),
@@ -527,7 +538,7 @@ impl Bank for BoundaryBank {
                 if self.echoes.is_empty() {
                     self.echoes.resize_with(self.inst.len(), Vec::new);
                 }
-                self.echoes[of as usize].push(EchoSlot { inst, slot: self.slots.len(), g: 0.0, gain: None, exported: true });
+                self.echoes[of as usize].push(EchoSlot { inst, slot: self.slots.len(), g: 0.0, gain: None, exported: true, factor_g: 0.0 });
                 self.slots.push(topo.slot(self.br[of as usize], b.node));
             }
         }
@@ -571,6 +582,60 @@ impl Bank for BoundaryBank {
     }
     fn eval_some(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: &[u32]) {
         self.eval_iter(x, cx, st, insts.iter().map(|&i| i as usize));
+    }
+    /// An iterating boundary (a voltage with echoes, an echo) is affine in `x` at every instant:
+    /// only its echoes' gains can move its matrix, which `affine_guard` checks.
+    fn affine_snapshot_ok(&self, _insts: &[u32], _cx: &EvalCx) -> bool {
+        true
+    }
+    /// Every echo of a listed voltage boundary stamps, at the trial's time, the gain the factored
+    /// matrix holds (a static gain always; an exported one while its table gives the same value).
+    fn affine_guard(&self, _x: &[f64], insts: &[u32], cx: &EvalCx) -> bool {
+        insts.iter().all(|&i| {
+            self.echoes.get(i as usize).is_none_or(|es| {
+                es.iter().all(|e| {
+                    let g = self.gain_at(e, cx);
+                    (g == 0.0 && e.factor_g == 0.0) || g.to_bits() == e.factor_g.to_bits()
+                })
+            })
+        })
+    }
+    /// The listed boundaries' `x`-free terms at `cx.t`, as `eval` adds them at `x = 0` and in its
+    /// order: a current's fed value; a voltage's fed value, its port's (`r`, `l`, `rb`, `rb2`
+    /// times the port's own value) and each echo's gain times the echo's fed value. A port, an
+    /// echo or a gain table adds nothing (their terms are their voltage boundary's).
+    fn affine_timed_rhs(&self, insts: &[u32], cx: &EvalCx, rhs: &mut [f64], q: &mut [f64]) {
+        for &i in insts {
+            let i = i as usize;
+            match self.inst[i].kind {
+                BoundaryKind::Voltage => {}
+                BoundaryKind::Current => {
+                    rhs[self.inst[i].node as usize] -= self.value(i, cx);
+                    continue;
+                }
+                _ => continue,
+            }
+            let br = self.br[i] as usize;
+            rhs[br] -= self.value(i, cx);
+            if let Some(p) = self.ports[i] {
+                let own = self.value(p.own as usize, cx);
+                rhs[br] += p.r * own;
+                q[br] += p.l * own;
+                rhs[p.w as usize] += p.rb * own;
+                if p.w2 != 0 {
+                    rhs[p.w2 as usize] += p.rb2 * own;
+                }
+            }
+            for e in self.echoes.get(i).into_iter().flatten() {
+                let g = self.gain_at(e, cx);
+                if g != 0.0 {
+                    rhs[br] += g * self.value(e.inst, cx);
+                }
+            }
+        }
+    }
+    fn has_affine_timed_rhs(&self) -> bool {
+        true
     }
     fn next_break(&self, t: f64) -> f64 {
         self.breaking().map(|(table, delay)| {

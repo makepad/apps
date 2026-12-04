@@ -77,12 +77,13 @@
 //! waveform while its bank has a corner ahead.
 
 use super::ac::AcSweep;
-use super::partition::{components, condense, control_set, hz, line, measure, measure_each, measure_each_in, peak, sort_graph, structure, with_scratch, Edge, Entry, Groups, LocalMatrix, Measured, NodeTest, PartOpts, Sets, Structure};
+use super::partition::{components, condense, control_set, hz, line, measure, measure_each, measure_each_in, peak, sort_graph, structure, with_scratch, Edge, Entry, Groups, LocalMatrix, LocalTemplate, Measured, NodeTest, PartOpts, Sets, Structure};
 use super::round::{RoundMap, KEEP};
 use crate::newton::{SimDiag, Solver};
 use crate::rounds::{fan_out, Helpers, Unit};
 use crate::num::C64;
 use crate::stamp::{Bank, EvalCx, Stamps, Tier, UnkKind};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::fmt::Write;
@@ -429,20 +430,31 @@ impl Others {
         let (first, states): (Vec<State>, Vec<State>) = states.into_iter().partition(|x| x.first_instant);
         let first = first.into_iter().map(|x| First { seed: Seed::of(&x.s, x.t), touch: x.touch, what: x.what }).collect();
         let base = states.first().filter(|_| fixed).map(|x| (Mutex::new(x.s.clone()), x.t, 0));
-        let units: Vec<Unit<Other>> = states.into_iter().map(|x| {
-            let g = g.clone();
-            Box::new(move || Other { lin: Arc::new(Kept::of(linearise(&x.s, x.t, &g.freqs, g.step, g.dc_alt), &g)), seed: Seed::of(&x.s, x.t), touch: x.touch,
-                stability_only: x.stability_only, bound: x.bound, what: x.what, diff: None }) as Unit<Other>
-        }).collect();
-        let mut list = fan_out(units, pool).map_err(|f| f.diag("held: a state's linearisation"))?;
-        // with a fixed start, each other state's values against the base's (`BaseDiff`)
-        if base.is_some() {
-            if let Some((b, rest)) = list.split_first_mut() {
-                for x in rest {
-                    x.diff = BaseDiff::of(&x.lin, &b.lin);
-                }
+        let other = |x: State, g: &Grid, base: Option<&Arc<Kept>>| {
+            let lin = Arc::new(kept_of_solver(&x.s, x.t, g, base.map(|b| b.insts.as_slice())));
+            // with a fixed start, its values against the base's (`BaseDiff`)
+            let diff = base.and_then(|b| BaseDiff::of(&lin, b));
+            Other { lin, seed: Seed::of(&x.s, x.t), touch: x.touch, stability_only: x.stability_only, bound: x.bound, what: x.what, diff }
+        };
+        // with a fixed start the base first: each other state copies its invariant instances
+        // (`instances_from`) and takes its difference from it in its own unit
+        let mut states = states.into_iter();
+        let mut list = Vec::new();
+        let base_lin = match base.is_some().then(|| states.next()).flatten() {
+            Some(x) => {
+                let first = other(x, &g, None);
+                let lin = first.lin.clone();
+                list.push(first);
+                Some(lin)
             }
-        }
+            None => None,
+        };
+        let g = Arc::new(g);
+        let units: Vec<Unit<Other>> = states.map(|x| {
+            let (g, base_lin) = (g.clone(), base_lin.clone());
+            Box::new(move || other(x, &g, base_lin.as_ref())) as Unit<Other>
+        }).collect();
+        list.extend(fan_out(units, pool).map_err(|f| f.diag("held: a state's linearisation"))?);
         Ok(Others { list, first, len: whole.g.len(), n: whole.n, memo: Mutex::new(HashMap::new()), base_tests: Mutex::new(HashMap::new()), base, maps: Mutex::new(HashMap::new()), ports: Mutex::new(HashMap::new()), what, ms: ms + start.elapsed().as_secs_f64() * 1e3, planned: Default::default(), own: Some(own) })
     }
 
@@ -547,22 +559,27 @@ impl Kept {
         Kept { insts, gt, ct, ac }
     }
 
-    /// The band (`values` at each frequency, then `values_step`) and the DC fallback's values, made
-    /// again in `band` and `fallback`.
-    fn band_into(&self, g: &Grid, band: &mut Vec<Vec<C64>>, fallback: &mut Vec<C64>) {
-        let at = |w: f64, ac: &[(u32, C64)], vals: &mut Vec<C64>| {
-            vals.clear();
-            vals.extend(self.gt.iter().zip(&self.ct).map(|(&g, &c)| C64::new(g, w * c)));
-            for &(v, z) in ac {
-                vals[v as usize] = z;
-            }
-        };
+    /// Its values at angular frequency `w` with the kept AC terms `ac`, made again in `vals`.
+    fn at_into(&self, w: f64, ac: &[(u32, C64)], vals: &mut Vec<C64>) {
+        vals.clear();
+        vals.extend(self.gt.iter().zip(&self.ct).map(|(&g, &c)| C64::new(g, w * c)));
+        for &(v, z) in ac {
+            vals[v as usize] = z;
+        }
+    }
+
+    /// The band (`values` at each frequency, then `values_step`), made again in `band`.
+    fn band_only_into(&self, g: &Grid, band: &mut Vec<Vec<C64>>) {
         band.resize_with(g.freqs.len() + 1, Vec::new);
         for ((&f, ac), vals) in g.freqs.iter().zip(&self.ac).zip(band.iter_mut()) {
-            at(2.0 * PI * f, ac, vals);
+            self.at_into(2.0 * PI * f, ac, vals);
         }
         values_step_into(&self.gt, &self.ct, 2.0 / g.step, &mut band[g.freqs.len()]);
-        at(2.0 * PI * g.dc_alt, &self.ac[g.freqs.len()], fallback);
+    }
+
+    /// The DC fallback's values, made again in `fallback`.
+    fn fallback_into(&self, g: &Grid, fallback: &mut Vec<C64>) {
+        self.at_into(2.0 * PI * g.dc_alt, &self.ac[g.freqs.len()], fallback);
     }
 
     /// What keeping it costs, bytes.
@@ -759,19 +776,55 @@ struct Inst {
 /// Every instance evaluated alone at `s.x` and time `t` (limiting and bypass off) on a copy of
 /// the banks, so the solver's own state and memories are untouched.
 fn instances(s: &Solver, t: f64) -> Vec<Inst> {
+    instances_from(s, t, None)
+}
+
+/// The banks whose stamps (`g` and `c`, `Inst::slots`) read neither the solution nor the time nor
+/// a device's state: the same in every state of one circuit.
+fn invariant_stamps(kind: &str) -> bool {
+    matches!(kind, "R" | "C" | "L" | "K" | "ctl" | "V" | "I")
+}
+
+/// `instances`, bit for bit. With `base`, the instances of another state of the same circuit
+/// (`Others`' base), an invariant bank's instances (`invariant_stamps`) are copied from it, their
+/// events and tier taken again at `t`, without evaluating them. Only the banks evaluated are
+/// copied, and after each instance only what it wrote of `f` and `q` is cleared.
+fn instances_from(s: &Solver, t: f64, base: Option<&[Inst]>) -> Vec<Inst> {
     let cx = EvalCx { t, tran: true, init_junctions: false, limit: false, edge_hold: false, bypass: false, settle: false, ..s.base_cx() };
     let len = s.g.len();
-    let mut banks = s.banks.clone();
     let (mut g, mut c) = (vec![0.0; len], vec![0.0; len]);
     let (mut f, mut q) = (vec![0.0; s.n + 1], vec![0.0; s.n + 1]);
     let (mut sl, mut un) = (Vec::new(), Vec::new());
+    let mut ac: Vec<C64> = Vec::new();
     let mut out = Vec::new();
-    for (bi, b) in banks.iter_mut().enumerate() {
-        let mut ac = vec![C64::ZERO_C; len];
-        s.banks[bi].ac_stamp(2.0 * PI * 1e3, &mut ac);
-        let kind = b.kind();
-        let breaks = b.next_break(t).is_finite();
-        let reads_time = b.varies_after(t);
+    for src in &s.banks {
+        let kind = src.kind();
+        let breaks = src.next_break(t).is_finite();
+        let reads_time = src.varies_after(t);
+        let events = |b: &dyn Bank, i: usize| match kind {
+            "GPIO" | "S" => true,
+            "b" => reads_time,
+            _ => breaks && b.tier(i) != Tier::Fixed,
+        };
+        let at = out.len();
+        let copied = base.filter(|base| {
+            invariant_stamps(kind) && base.len() >= at + src.len()
+                && base[at..at + src.len()].iter().enumerate().all(|(i, x)| x.kind == kind && x.name == src.inst_name(i))
+        });
+        if let Some(base) = copied {
+            for (i, x) in base[at..at + src.len()].iter().enumerate() {
+                out.push(Inst { name: x.name.clone(), kind, slots: x.slots.clone(), unks: x.unks.clone(), rc: x.rc, wide: x.wide, events: events(&**src, i), pad: x.pad,
+                    timed: src.tier(i) == Tier::Timed });
+            }
+            continue;
+        }
+        let mut b = src.clone();
+        let has_ac = src.has_ac_stamp();
+        if has_ac {
+            ac.clear();
+            ac.resize(len, C64::ZERO_C);
+            src.ac_stamp(2.0 * PI * 1e3, &mut ac);
+        }
         for i in 0..b.len() {
             let mut st = Stamps { g: &mut g, c: &mut c, f: &mut f, q: &mut q, noncon: 0, noncon_at: 0 };
             b.eval_some(&s.x, &cx, &mut st, &[i as u32]);
@@ -785,7 +838,7 @@ fn instances(s: &Solver, t: f64) -> Vec<Inst> {
                 let v = v as usize;
                 if v == 0 || s.slot_row[v] == 0 || s.slot_col[v] == 0 { continue; }
                 slots.push((v, s.slot_row[v] as usize, s.slot_col[v] as usize, g[v], c[v]));
-                wide |= ac[v] != C64::ZERO_C;
+                wide |= has_ac && ac[v] != C64::ZERO_C;
             }
             for &v in &sl {
                 g[v as usize] = 0.0;
@@ -793,22 +846,46 @@ fn instances(s: &Solver, t: f64) -> Vec<Inst> {
             }
             g[0] = 0.0;
             c[0] = 0.0;
-            f.fill(0.0);
-            q.fill(0.0);
             un.clear();
             b.inst_unks(i, &mut un);
+            // an instance writes `f` and `q` only at its own unknowns (`Bank::inst_unks`)
+            for &u in &un {
+                f[u as usize] = 0.0;
+                q[u as usize] = 0.0;
+            }
+            f[0] = 0.0;
+            q[0] = 0.0;
             let mut unks: Vec<usize> = un.iter().map(|&u| u as usize).filter(|&u| u != 0).collect();
             unks.sort_unstable();
             unks.dedup();
-            let events = match kind {
-                "GPIO" | "S" => true,
-                "b" => reads_time,
-                _ => breaks && b.tier(i) != Tier::Fixed,
-            };
+            let events = events(&*b, i);
             out.push(Inst { name: b.inst_name(i).to_string(), kind, slots, unks, rc: matches!(kind, "R" | "C"), wide, events, pad: kind == "GPIO", timed: b.tier(i) == Tier::Timed });
         }
     }
     out
+}
+
+/// `Kept::of(linearise(s, t, ..), g)` on the grid `g`, bit for bit, with the instances of
+/// `instances_from` (`base`'s invariant ones copied). Where no bank has its own AC terms
+/// (`Bank::has_ac_stamp`), every band value is `G + jwC` and the kept AC terms are none: the band
+/// is not made.
+fn kept_of_solver(s: &Solver, t: f64, g: &Grid, base: Option<&[Inst]>) -> Kept {
+    let insts = instances_from(s, t, base);
+    let len = s.g.len();
+    let (mut gt, mut ct) = (vec![0.0; len], vec![0.0; len]);
+    for d in &insts {
+        for &(v, _, _, g, c) in &d.slots {
+            gt[v] += g;
+            ct[v] += c;
+        }
+    }
+    if !s.banks.iter().any(|b| b.has_ac_stamp()) {
+        return Kept { insts, gt, ct, ac: vec![Vec::new(); g.freqs.len() + 1] };
+    }
+    let mut band: Vec<Vec<C64>> = g.freqs.iter().map(|&f| values(s, &gt, &ct, f)).collect();
+    band.push(values_step(&gt, &ct, 2.0 / g.step));
+    let fallback = values(s, &gt, &ct, g.dc_alt);
+    Kept::of(Lin { insts, gt, ct, band, fallback }, g)
 }
 
 /// `G + jwC` from the instances' totals, with the banks' own AC terms.
@@ -1131,11 +1208,17 @@ struct Common {
 fn measure_state(lin: &Kept, g: &Grid, mut tests: Vec<NodeTest>, dc_moved: Vec<Vec<C64>>, c: &Common) -> Vec<(Result<Measured, usize>, bool)> {
     with_scratch(|s| {
         let (mut band, mut fallback) = (std::mem::take(&mut s.band), std::mem::take(&mut s.fallback));
-        lin.band_into(g, &mut band, &mut fallback);
+        lin.band_only_into(g, &mut band);
         let measured = measure_each_in(s, &tests, &c.row_of, &c.entries, &c.voltage, &band);
+        // the DC fallback's values only once a test falls back to them
+        let mut made = false;
         let out = tests.iter_mut().zip(dc_moved).zip(measured).map(|((test, dc), mut result)| {
             let fell = matches!(result, Err(0));
             if fell {
+                if !made {
+                    lin.fallback_into(g, &mut fallback);
+                    made = true;
+                }
                 for (m, z) in test.moved.iter_mut().zip(dc) {
                     m[0] = z;
                 }
@@ -1319,7 +1402,7 @@ pub fn held_states(s: &Solver, others: &Arc<Others>, t: f64, o: &PartOpts, pool:
     let mut views: Vec<View> = others.list.iter().enumerate().filter(|&(i, _)| Some(i) != base_at)
         .map(|(at, x)| View { at, lin: x.lin.clone(), touch: &x.touch, stability_only: x.stability_only, bound: x.bound, what: &x.what, kept: true, base_diff: None }).collect();
     if let Some((p, pt)) = present {
-        views.push(View { at: others.list.len(), lin: Arc::new(Kept::of(linearise(p, pt, freqs, step, dc_alt), &g)), touch: &all, stability_only: true, bound: false,
+        views.push(View { at: others.list.len(), lin: Arc::new(kept_of_solver(p, pt, &g, None)), touch: &all, stability_only: true, bound: false,
             what: "the present state (a guard)", kept: false, base_diff: None });
     }
     // the planner's exact skips (`round::plain_plans` turns them off): a state's test that reads
@@ -1575,6 +1658,22 @@ impl HeldSearch<'_> {
             }
         }
         out.searched.blocks += 1;
+        // the islands' templates (`LocalTemplate`) by their members, made once for every pass and
+        // state of the block that measures a test on them
+        let tpl_cache: RefCell<HashMap<Vec<usize>, Arc<LocalTemplate>>> = RefCell::new(HashMap::new());
+        let template = |nodes: &[usize]| -> Arc<LocalTemplate> {
+            if let Some(t) = tpl_cache.borrow().get(nodes) {
+                return t.clone();
+            }
+            let t = LocalTemplate::new(nodes, row_of, entries);
+            tpl_cache.borrow_mut().insert(nodes.to_vec(), t.clone());
+            t
+        };
+        let with_tpls = |mut t: NodeTest| -> NodeTest {
+            t.stiff_tpl = Some(template(&t.stiff));
+            t.soft_tpls = t.soft.iter().map(|p| template(p)).collect();
+            t
+        };
         let a = loop {
             out.searched.passes += 1;
             let a = search.anchor(insts, hub, &forced);
@@ -1665,7 +1764,7 @@ impl HeldSearch<'_> {
                     .collect();
                 imports.sort_unstable();
                 imports.dedup();
-                NodeTest { node: h, stiff, soft, moved, diag: s.diag[h] as usize, imports }
+                NodeTest { node: h, stiff, soft, moved, diag: s.diag[h] as usize, imports, stiff_tpl: None, soft_tpls: Vec::new() }
             };
             // the holder's instances at h's part that move by themselves (`forward`'s `moving`)
             let moving_at = |h: usize, holder: usize| -> Vec<String> {
@@ -1726,7 +1825,7 @@ impl HeldSearch<'_> {
             };
             let fresh: Vec<usize> = (0..got.len()).filter(|&i| got[i].is_none()).collect();
             if !fresh.is_empty() {
-                let tests: Vec<NodeTest> = fresh.iter().map(|&i| node_tests[i].clone()).collect();
+                let tests: Vec<NodeTest> = fresh.iter().map(|&i| with_tpls(node_tests[i].clone())).collect();
                 let measured = measure_each(&tests, row_of, entries, voltage, band);
                 let mut memo = self.others.base_tests.lock().unwrap_or_else(|e| e.into_inner());
                 for ((&i, mut test), mut result) in fresh.iter().zip(tests).zip(measured) {
@@ -1830,7 +1929,7 @@ impl HeldSearch<'_> {
                 }).collect();
                 let dc_point = C64::new(0.0, 2.0 * PI * dc_alt);
                 let pass = StatePass { block, parts: &part, islands: &a.sets, cuts: &sigs, state_sigs: &mut state_sigs, results: &mut results };
-                failures = self.test_other_states(pass, out, node_test,
+                failures = self.test_other_states(pass, out, |insts, h, ds, r, reached| with_tpls(node_test(insts, h, ds, r, reached)),
                     |insts, h, ds, r| own_terms(insts, h, ds, r, dc_point),
                     judged,
                     |cut, result, why| fail(cut.h, cut.holder, cut.soft_roots.clone(), &cut.shape.0.stiff, &cut.shape.0.soft, result, why),
@@ -1894,7 +1993,10 @@ impl HeldSearch<'_> {
         let StatePass { block, parts: part, islands, cuts, state_sigs, results } = pass;
         let (views, pool, others, bar, weights) = (&self.views, self.pool, self.others, &self.bars, &self.weights);
         let mut failures = Vec::new();
-        let wave = pool.map_or(1, |p| 4 * (p.count + 1));
+        // a wave starts at a state per core and doubles while its states pass, up to four per
+        // core: a pass that fails early measures little ahead, one that passes runs pipelined
+        let max_wave = pool.map_or(1, |p| 4 * (p.count + 1));
+        let mut wave = pool.map_or(1, |p| p.count + 1);
         let mut next = 0;
         while next < views.len() && failures.is_empty() {
             let end = (next + wave).min(views.len());
@@ -2000,6 +2102,7 @@ impl HeldSearch<'_> {
                 }
             }
             next = end;
+            wave = (wave * 2).min(max_wave);
             for (vi, due, _, got, measured, _, _) in ready {
                 if !failures.is_empty() { break; }
                 let x = &views[vi];
@@ -2407,5 +2510,83 @@ impl Held {
     /// The held node named `name`, if it is one.
     pub fn node(&self, name: &str) -> Option<&HeldNode> {
         self.nodes.iter().find(|h| self.names[h.node as usize] == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{grid, kept_of_solver, linearise, Grid, Kept};
+    use crate::analysis::op::operating_point;
+    use crate::analysis::partition::PartOpts;
+    use crate::newton::Solver;
+    use crate::{ModelKind, SimCircuit, Source, Wave};
+
+    /// Two linearisations alike to the bit: every instance (stamps, unknowns, flags), the totals
+    /// and the kept AC terms. `Err` names the first difference.
+    fn alike(a: &Kept, b: &Kept) -> Result<(), String> {
+        let f = |x: f64| x.to_bits();
+        if a.insts.len() != b.insts.len() {
+            return Err(format!("{} instances against {}", a.insts.len(), b.insts.len()));
+        }
+        for (x, y) in a.insts.iter().zip(&b.insts) {
+            let slots = |i: &super::Inst| i.slots.iter().map(|s| (s.0, s.1, s.2, f(s.3), f(s.4))).collect::<Vec<_>>();
+            if x.name != y.name || x.kind != y.kind || slots(x) != slots(y) || x.unks != y.unks
+                || (x.rc, x.wide, x.events, x.pad, x.timed) != (y.rc, y.wide, y.events, y.pad, y.timed)
+            {
+                return Err(format!("instance {}", x.name));
+            }
+        }
+        let vals = |v: &[f64]| v.iter().map(|&x| f(x)).collect::<Vec<_>>();
+        if vals(&a.gt) != vals(&b.gt) || vals(&a.ct) != vals(&b.ct) {
+            return Err("the totals".into());
+        }
+        let ac = |k: &Kept| k.ac.iter().map(|p| p.iter().map(|&(v, z)| (v, f(z.re), f(z.im))).collect::<Vec<_>>()).collect::<Vec<_>>();
+        if ac(a) != ac(b) {
+            return Err("the AC terms".into());
+        }
+        Ok(())
+    }
+
+    /// `kept_of_solver` is `Kept::of(linearise(..))` to the bit, with no base and with another
+    /// state's instances as the base (its invariant banks copied, the time's events taken again):
+    /// on a circuit of every invariant bank, a diode and a timed source, without a line (no bank
+    /// with AC terms: none kept, the band not made) and with one (`Bank::has_ac_stamp`).
+    #[test]
+    fn kept_of_solver_is_the_kept_linearisation_bit_for_bit() {
+        let o = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 1,
+            control: Vec::new(), supplies: Vec::new(), heard: Vec::new(), round: 32.0 / 96e3 };
+        let g: Grid = grid(&o).expect("the grid");
+        for line in [false, true] {
+            let mut c = SimCircuit::new();
+            c.v("supply", "vdd", "0", Source::dc(3.3));
+            c.v("clock", "ck", "0", Source::wave(Wave::Pulse { v1: 0.0, v2: 3.3, td: 1e-4, tr: 1e-6, tf: 1e-6, pw: 2e-4, per: 5e-4 }));
+            c.model("led", ModelKind::Diode, &[("is", 1e-18), ("n", 2.0), ("cjo", 5e-12)]);
+            c.r("r1", "vdd", "a", 1e3);
+            c.d("d1", "a", "0", "led");
+            c.c("c1", "a", "0", 1e-9);
+            c.r("r2", "ck", "b", 10e3);
+            c.l("l1", "b", "m", 1e-3);
+            c.l("l2", "m", "0", 2e-3);
+            c.k("k12", "l1", "l2", 0.5);
+            c.c("c2", "m", "0", 1e-9);
+            if line {
+                c.tline("t1", "a", "0", "p", "0", 50.0, 1e-9);
+                c.r("rt", "p", "0", 50.0);
+            }
+            let mut s = Solver::new(&c).expect("the circuit lowers");
+            operating_point(&mut s, false).expect("the operating point");
+            let reference = |s: &Solver, t: f64| Kept::of(linearise(s, t, &g.freqs, g.step, g.dc_alt), &g);
+            let base = reference(&s, 0.0);
+            assert_eq!(base.ac.iter().all(|a| a.is_empty()), !line, "AC terms are kept only with the line");
+            alike(&kept_of_solver(&s, 0.0, &g, None), &base).unwrap_or_else(|e| panic!("line {line}, no base: {e}"));
+            // another state: the diode's anode moved, at a time the clock source is mid-pulse
+            let mut other = s.clone();
+            let a = other.unknown("a").expect("node a") as usize;
+            other.x[a] *= 0.9;
+            let t = 1.5e-4;
+            let want = reference(&other, t);
+            alike(&kept_of_solver(&other, t, &g, Some(&base.insts)), &want).unwrap_or_else(|e| panic!("line {line}, from the base: {e}"));
+            alike(&kept_of_solver(&other, t, &g, None), &want).unwrap_or_else(|e| panic!("line {line}, no base, another state: {e}"));
+        }
     }
 }

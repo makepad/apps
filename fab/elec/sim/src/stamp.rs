@@ -372,6 +372,11 @@ pub trait Bank: Send + BankClone {
     /// `G + jwC` cannot say at angular frequency `w`: a delay's `exp(-jw td)`, a line's hyperbolic
     /// two-port. Banks without such terms add nothing.
     fn ac_stamp(&self, _w: f64, _vals: &mut [C64]) {}
+    /// Whether `ac_stamp` can add anything: false for a bank that keeps the default, whose AC
+    /// matrix is then `G + jwC` alone.
+    fn has_ac_stamp(&self) -> bool {
+        false
+    }
     /// The longest time step this bank can follow (a delay line reads its own past, which is known
     /// only that far back); infinite by default.
     fn max_step(&self) -> f64 {

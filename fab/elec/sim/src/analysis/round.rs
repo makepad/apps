@@ -107,7 +107,7 @@ use crate::circuit::{Boundary, BoundaryKind, SimCircuit};
 use crate::newton::{SimDiag, Solver};
 use crate::num::C64;
 use crate::rounds::{fan_out, flipped, hold_switches, lag_rounds, seed_from, slot_of, switches, Block, CarriedPlan, CarryRefused, Chain, Coupling, Echo, Fanned, GainCoupling, Helpers, HolderPort, Lag, Planner, RoundPlan, Unit, Warm};
-use crate::sparse::Layout;
+use crate::sparse::{Layout, Lu};
 use crate::stamp::{Bank, EvalCx, Stamps, UnkKind};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2243,7 +2243,15 @@ fn key_maps(b: &Built, whole: &Solver, others: &Arc<Others>, points: &[(C64, Str
     }
     let structure = structure_of(&b.plan);
     let key = |at: usize| (structure, at, scale.to_bits());
-    let kept = |at: usize| others.maps.lock().unwrap_or_else(|e| e.into_inner()).get(&key(at)).cloned();
+    // a map kept at this scale, or one that passed at the plain bars: `scale` loosens only the
+    // accuracy bars (`Shape::cut_tol`, `hub_tol`), no figure of the map reads it, so a map that
+    // failed nothing at scale 1 fails nothing looser and is this one, bit for bit
+    let kept = |at: usize| {
+        let maps = others.maps.lock().unwrap_or_else(|e| e.into_inner());
+        maps.get(&key(at)).cloned().or_else(|| {
+            (scale > 1.0).then(|| maps.get(&(structure, at, 1.0f64.to_bits())).filter(|(_, fail)| fail.is_none()).cloned()).flatten()
+        })
+    };
     let keep = |at: usize, got: &Found| {
         others.maps.lock().unwrap_or_else(|e| e.into_inner()).insert(key(at), got.clone());
     };
@@ -2380,11 +2388,36 @@ fn fresh_maps(blocks: &[Seedable], others: &Arc<Others>, shape: &Arc<Shape>, sta
         };
         (k, j)
     }).collect()).collect();
-    let units: Vec<Unit<Responses>> = unique.into_iter().map(|(k, load)| {
-        let shape = shape.clone();
-        Box::new(move || shape.respond(k, &load, 0..shape.points.len())) as Unit<Responses>
-    }).collect();
-    let responded: Vec<Arc<Responses>> = fan_out(units, pool).map_err(|f| f.diag("round map: a block's responses in a state"))?.into_iter().map(Arc::new).collect();
+    // their responses, block by block: a unit takes a block's matrices over the states at one
+    // point after another, so each factor after the first differs from the one before only where
+    // the states differ (`Lu::refactor_if_pref`, the full factor's bit for bit); a block's points
+    // are shared out between units
+    let n = shape.points.len();
+    let count = unique.len();
+    let mut of_block: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    let mut loads: Vec<Vec<Load>> = (0..blocks.len()).map(|_| Vec::new()).collect();
+    for (j, (k, load)) in unique.into_iter().enumerate() {
+        of_block[k].push(j);
+        loads[k].push(load);
+    }
+    let chunk = n.div_ceil(pool.map_or(1, |h| h.count + 1).min(14)).clamp(4, 14);
+    let mut placed: Vec<usize> = Vec::new();
+    let mut units: Vec<Unit<Vec<Responses>>> = Vec::new();
+    for (k, loads) in loads.into_iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+        let loads = Arc::new(loads);
+        for start in (0..n).step_by(chunk) {
+            let (shape, loads) = (shape.clone(), loads.clone());
+            placed.push(k);
+            units.push(Box::new(move || shape.respond_all(k, &loads, start..(start + chunk).min(n))) as Unit<Vec<Responses>>);
+        }
+    }
+    let mut responded: Vec<Responses> = (0..count).map(|_| Vec::with_capacity(n)).collect();
+    for (&k, got) in placed.iter().zip(fan_out(units, pool).map_err(|f| f.diag("round map: a block's responses in a state"))?) {
+        for (&j, r) in of_block[k].iter().zip(got) {
+            responded[j].extend(r);
+        }
+    }
+    let responded: Vec<Arc<Responses>> = responded.into_iter().map(Arc::new).collect();
     // the maps: one per set of responses and bars
     let mut maps: HashMap<(Vec<(usize, usize)>, bool), usize> = HashMap::new();
     let mut jobs: Vec<(Vec<(usize, usize)>, bool)> = Vec::new();
@@ -2646,6 +2679,12 @@ struct PointGains {
 struct PointScratch {
     ev: Vec<C64>,
     input: Vec<C64>,
+    /// An input's nonzero entries: (late value, its weight).
+    nz: Vec<(usize, C64)>,
+    /// The loop gains' iterates: each map's `x`, a product, and an error's `x`.
+    lg_x: [Vec<f64>; 2],
+    lg_y: Vec<f64>,
+    lg_tmp: Vec<f64>,
     m: Vec<C64>,
     all: Vec<(usize, usize, f64)>,
     ordinary: Vec<(usize, usize, f64)>,
@@ -2656,6 +2695,25 @@ struct PointScratch {
 
 thread_local! {
     static POINT_SCRATCH: RefCell<PointScratch> = RefCell::new(PointScratch::default());
+}
+
+/// What `Shape::respond_point` works in: four right-hand sides and the solve's workspace, and one
+/// right-hand side, by unknown.
+#[derive(Default)]
+struct RespScratch {
+    b4: Vec<[C64; 4]>,
+    w4: Vec<[C64; 4]>,
+    x: Vec<C64>,
+}
+
+/// Two loads' layouts are one (the same pattern and ordering, or dense of one size): one
+/// factorisation serves both.
+fn same_layout(a: &Layout, b: &Layout) -> bool {
+    match (a, b) {
+        (Layout::Dense { n: x }, Layout::Dense { n: y }) => x == y,
+        (Layout::Sparse { pat: p, ord: o }, Layout::Sparse { pat: q, ord: r }) => Arc::ptr_eq(p, q) && Arc::ptr_eq(o, r),
+        _ => false,
+    }
 }
 
 /// How a plan's couplings compose in its round map: its points and bars, the late values (the
@@ -2695,6 +2753,11 @@ struct Shape {
     /// Per block, per boundary: a holder port's impedance as the plan fitted it
     /// (`RoundPlan::ports`), what a unit of its value moves its rows by (`respond`).
     port_z: Vec<Vec<Option<PortZ>>>,
+    /// Per block: the boundaries whose unit `respond` solves for, one of each right-hand side
+    /// (currents into one node, or voltages on one branch at one node, are one); and per boundary,
+    /// its place among them when the map takes its response.
+    canon_rhs: Vec<Vec<usize>>,
+    rhs_dup: Vec<Vec<Option<usize>>>,
     /// Each fitted holder port's holder, the boundary its returns are taken at, its impedance
     /// and its node: what a re-proof checks the holder against again
     /// (`RoundProof::reprove`).
@@ -2773,11 +2836,39 @@ impl Shape {
                 Some((*k as usize, j))
             }).collect()
         }).collect();
+        // the right-hand sides `respond` solves: a boundary's unit sets one entry (a current at
+        // its node, a voltage on its branch) and its response reads its node and the exports, so
+        // two alike in those are one solve
+        let (mut canon_rhs, mut rhs_dup) = (Vec::new(), Vec::new());
+        for (k, bounds) in b.bounds.iter().enumerate() {
+            let mut canon: Vec<usize> = Vec::new();
+            let mut seen: HashMap<(bool, u32, u32), usize> = HashMap::new();
+            let dup = bounds.iter().enumerate().map(|(j, x)| {
+                if !wants[k][j] || matches!(x.kind, BoundaryKind::Echo { .. } | BoundaryKind::EchoGain { .. }) {
+                    return None;
+                }
+                let alike = match x.kind {
+                    BoundaryKind::Current => Some((false, x.node, 0)),
+                    BoundaryKind::Voltage => Some((true, x.branch, x.node)),
+                    _ => None,
+                };
+                if let Some(c) = alike.and_then(|a| seen.get(&a).copied()) {
+                    return Some(c);
+                }
+                canon.push(j);
+                if let Some(a) = alike {
+                    seen.insert(a, canon.len() - 1);
+                }
+                Some(canon.len() - 1)
+            }).collect();
+            canon_rhs.push(canon);
+            rhs_dup.push(dup);
+        }
         Shape {
             points: points.to_vec(), dc_alt, cut_tol: h.cut_tol * scale, hub_tol: h.hub_tol * scale, band, weights, weights_above, lags,
             couplings: couplings.clone(), labels: b.labels.clone(), hub: b.hub.clone(),
             hub_row: lagged.iter().map(|&q| b.hub[q].is_some()).collect(), lagged, row, export_of: couplings.iter().map(|l| export[&l.from]).collect(),
-            exports: export.len(), bounds: b.bounds.clone(), fed, wants, mine, drives, port_z, port_fits,
+            exports: export.len(), bounds: b.bounds.clone(), fed, wants, mine, drives, port_z, port_fits, canon_rhs, rhs_dup,
         }
     }
 
@@ -2785,37 +2876,89 @@ impl Shape {
     /// the band's floor when singular there): what the map takes of a unit at each boundary.
     fn respond(&self, k: usize, load: &Load, points: Range<usize>) -> Responses {
         let mut lu = load.layout.lu::<C64>();
-        // a unit at one boundary, then its solution: one buffer, zeroed for each solve
-        let mut x = vec![C64::ZERO_C; load.n + 1];
-        points.map(|p| {
-            let sp = self.points[p].0;
-            let floor = lu.factor(&load.at[p]).is_err();
-            if floor && !(sp.re == 0.0 && sp.im == 0.0 && lu.factor(&load.floor).is_ok()) {
-                return None;
+        let mut sc = RespScratch::default();
+        points.map(|p| self.respond_point(k, load, p, &mut lu, &mut sc)).collect()
+    }
+
+    /// `respond` of each of `loads` (block `k`'s matrices in several states) at `points`, the
+    /// matrices in turn at each point: loads on one layout share a factorisation, refactored
+    /// from one to the next, the full factor's bit for bit (`Lu::refactor_if_pref`).
+    fn respond_all(&self, k: usize, loads: &[Load], points: Range<usize>) -> Vec<Responses> {
+        let owner: Vec<usize> = (0..loads.len()).map(|i| (0..i).find(|&j| same_layout(&loads[j].layout, &loads[i].layout)).unwrap_or(i)).collect();
+        let mut lus: Vec<Option<Lu<C64>>> = owner.iter().enumerate().map(|(i, &o)| (o == i).then(|| loads[i].layout.lu::<C64>())).collect();
+        let mut sc = RespScratch::default();
+        let mut out: Vec<Responses> = loads.iter().map(|_| Vec::with_capacity(points.len())).collect();
+        for p in points {
+            for (i, load) in loads.iter().enumerate() {
+                let lu = lus[owner[i]].as_mut().expect("a layout's first load owns its factorisation");
+                out[i].push(self.respond_point(k, load, p, lu, &mut sc));
             }
-            Some(self.bounds[k].iter().zip(&self.wants[k]).zip(&self.port_z[k]).map(|((bound, &want), port)| {
-                if !want {
-                    return None;
-                }
+        }
+        out
+    }
+
+    /// Block `k`'s responses at point `p` through its matrix there (`load`; DC through the band's
+    /// floor when singular there), factored in `lu` (`Lu::refactor_if_pref`: the full factor's,
+    /// bit for bit, whatever `lu` factored before) and solved four right-hand sides at a time
+    /// (`Lu::solve_4`, four `solve` calls bit for bit), each alike right-hand side once
+    /// (`Shape::canon_rhs`).
+    fn respond_point(&self, k: usize, load: &Load, p: usize, lu: &mut Lu<C64>, sc: &mut RespScratch) -> Option<Vec<Option<Resp>>> {
+        let sp = self.points[p].0;
+        let floor = lu.refactor_if_pref(&load.at[p]).is_err();
+        if floor && !(sp.re == 0.0 && sp.im == 0.0 && lu.refactor_if_pref(&load.floor).is_ok()) {
+            return None;
+        }
+        let RespScratch { b4, w4, x } = sc;
+        let n = load.n;
+        let canon = &self.canon_rhs[k];
+        let mut solved: Vec<Resp> = Vec::with_capacity(canon.len());
+        // a unit at one boundary, then its solution: one buffer, zeroed for each solve
+        x.clear();
+        x.resize(n + 1, C64::ZERO_C);
+        let mut fours = canon.chunks_exact(4);
+        for four in &mut fours {
+            b4.clear();
+            b4.resize(n, [C64::ZERO_C; 4]);
+            for (m, &j) in four.iter().enumerate() {
                 x.fill(C64::ZERO_C);
-                match (bound.kind, *port) {
-                    (BoundaryKind::Voltage, _) => x[bound.branch as usize] = C64::new(1.0, 0.0),
-                    // A unit of the port's value adds r + s l to the branch residual and
-                    // the section's resistance to each memory residual.
-                    (BoundaryKind::Port { .. }, Some(z)) => {
-                        x[bound.branch as usize] = -(C64::new(z.r, 0.0) + sp.scale(z.l));
-                        x[bound.w as usize] = C64::new(-z.rb, 0.0);
-                        if bound.w2 != 0 { x[bound.w2 as usize] = C64::new(-z.rb2, 0.0); }
-                    }
-                    (BoundaryKind::Port { .. }, None) => {}
-                    (BoundaryKind::Echo { .. } | BoundaryKind::EchoGain { .. }, _) => return None,
-                    (BoundaryKind::Current, _) => x[bound.node as usize] = C64::new(1.0, 0.0),
+                self.unit_rhs(k, j, sp, x);
+                for (lane, &v) in b4.iter_mut().zip(&x[1..]) {
+                    lane[m] = v;
                 }
-                lu.solve(&mut x[1..]);
-                x[0] = C64::ZERO_C;
-                Some(Resp { drive: x[bound.node as usize], out: self.mine[k].iter().map(|&(u, _)| x[u as usize]).collect(), floor })
-            }).collect())
-        }).collect()
+            }
+            lu.solve_4(b4, w4);
+            for (m, &j) in four.iter().enumerate() {
+                let at = |u: u32| if u == 0 { C64::ZERO_C } else { b4[u as usize - 1][m] };
+                solved.push(Resp { drive: at(self.bounds[k][j].node), out: self.mine[k].iter().map(|&(u, _)| at(u)).collect(), floor });
+            }
+        }
+        for &j in fours.remainder() {
+            x.fill(C64::ZERO_C);
+            self.unit_rhs(k, j, sp, x);
+            lu.solve(&mut x[1..]);
+            x[0] = C64::ZERO_C;
+            solved.push(Resp { drive: x[self.bounds[k][j].node as usize], out: self.mine[k].iter().map(|&(u, _)| x[u as usize]).collect(), floor });
+        }
+        Some(self.rhs_dup[k].iter().map(|d| d.map(|c| solved[c].clone())).collect())
+    }
+
+    /// The right-hand side of a unit at block `k`'s boundary `j` at point `sp`, set in `x` (by
+    /// unknown, zero first; index 0 the trash).
+    fn unit_rhs(&self, k: usize, j: usize, sp: C64, x: &mut [C64]) {
+        let bound = &self.bounds[k][j];
+        match (bound.kind, self.port_z[k][j]) {
+            (BoundaryKind::Voltage, _) => x[bound.branch as usize] = C64::new(1.0, 0.0),
+            // A unit of the port's value adds r + s l to the branch residual and
+            // the section's resistance to each memory residual.
+            (BoundaryKind::Port { .. }, Some(z)) => {
+                x[bound.branch as usize] = -(C64::new(z.r, 0.0) + sp.scale(z.l));
+                x[bound.w as usize] = C64::new(-z.rb, 0.0);
+                if bound.w2 != 0 { x[bound.w2 as usize] = C64::new(-z.rb2, 0.0); }
+            }
+            (BoundaryKind::Port { .. }, None) => {}
+            (BoundaryKind::Echo { .. } | BoundaryKind::EchoGain { .. }, _) => unreachable!("an echo boundary takes no response"),
+            (BoundaryKind::Current, _) => x[bound.node as usize] = C64::new(1.0, 0.0),
+        }
     }
 
     /// Late-read error bound at one point for the map of `entries` with loop gain `g`. Each
@@ -2823,12 +2966,19 @@ impl Shape {
     /// The error `g(|M| W)` gathers round the loop (`recirculated`). For one late value this
     /// gives the held tests' `late_wrong`. Equal delays give `late_wrong` of the map's gain.
     /// It works in `colw` and `weighed`, cleared first.
-    fn wrong(&self, weights: &[f64], entries: &[(usize, usize, f64)], r: usize, g: f64, colw: &mut Vec<f64>, weighed: &mut Vec<(usize, usize, f64)>) -> f64 {
+    /// With no entry or every weight zero (DC), every weighed entry is zero or not a number and
+    /// the loop gain of the weighed map is zero: so is the error. Its loop gain is taken without
+    /// allocating (`loop_gain_in`, in `x` and `y`).
+    #[allow(clippy::too_many_arguments)]
+    fn wrong(&self, weights: &[f64], entries: &[(usize, usize, f64)], r: usize, g: f64, colw: &mut Vec<f64>, weighed: &mut Vec<(usize, usize, f64)>, x: &mut Vec<f64>, y: &mut Vec<f64>) -> f64 {
+        if entries.is_empty() || weights.iter().all(|&w| w == 0.0) {
+            return recirculated(0.0, g);
+        }
         colw.clear();
         colw.extend(self.lags.iter().map(|at| at.iter().map(|&k| weights[k]).fold(0.0, f64::max)));
         weighed.clear();
         weighed.extend(entries.iter().map(|&(i, j, a)| (i, j, a * colw[j])));
-        recirculated(loop_gain(weighed, r).0, g)
+        recirculated(loop_gain_in(weighed, r, x, y), g)
     }
 
     /// Point `p` of the map from every block's responses there (`at`, in block order): `M`
@@ -2846,7 +2996,7 @@ impl Shape {
 
     /// `point` in `s`, at a point where no block is singular.
     fn point_in(&self, s: &mut PointScratch, p: usize, at: &[&Vec<Option<Resp>>], accuracy: bool) -> PointGains {
-        let PointScratch { ev, input, m, all, ordinary, weighed, scale, colw } = s;
+        let PointScratch { ev, input, nz, lg_x, lg_y, lg_tmp, m, all, ordinary, weighed, scale, colw } = s;
         let (lagged, hub) = (&self.lagged, &self.hub_row);
         let r = lagged.len();
         scale.clear();
@@ -2867,27 +3017,56 @@ impl Shape {
             }
             for (j, fed) in self.fed[k].iter().enumerate() {
                 let Some(q) = *fed else { continue };
-                input.clear();
+                // the input's nonzero entries: a unit at its row, or another export's combination
+                nz.clear();
                 match self.row[q] {
                     Some(i) => {
-                        input.resize(r, C64::ZERO_C);
-                        input[i] = C64::new(1.0 / scale[i], 0.0);
+                        let v = C64::new(1.0 / scale[i], 0.0);
+                        if v != C64::ZERO_C {
+                            nz.push((i, v));
+                        }
                     }
                     None => {
                         let e = self.export_of[q];
-                        input.extend_from_slice(&ev[e * r..(e + 1) * r]);
+                        nz.extend(ev[e * r..(e + 1) * r].iter().enumerate().filter(|(_, v)| **v != C64::ZERO_C).map(|(t, &v)| (t, v)));
                     }
                 }
-                if input.iter().all(|z| *z == C64::ZERO_C) {
+                if nz.is_empty() {
                     continue;
                 }
                 let x = &at[k][j].as_ref().expect("the map takes every fed boundary of a block that exports").out;
-                for (&a, &(_, e)) in x.iter().zip(mine) {
-                    if a == C64::ZERO_C {
-                        continue;
+                if x.iter().all(|a| a.re.is_finite() && a.im.is_finite()) {
+                    // a finite response times a zero input adds a zero: only the nonzero entries
+                    // move a combination (a zero's sign aside, which only magnitudes read)
+                    for (&a, &(_, e)) in x.iter().zip(mine) {
+                        if a == C64::ZERO_C {
+                            continue;
+                        }
+                        let row = &mut ev[e * r..(e + 1) * r];
+                        for &(t, v) in nz.iter() {
+                            row[t] += a * v;
+                        }
                     }
-                    for (dst, &v) in ev[e * r..(e + 1) * r].iter_mut().zip(input.iter()) {
-                        *dst += a * v;
+                } else {
+                    // one not finite makes not a number of a zero input: every entry, as is
+                    input.clear();
+                    match self.row[q] {
+                        Some(i) => {
+                            input.resize(r, C64::ZERO_C);
+                            input[i] = C64::new(1.0 / scale[i], 0.0);
+                        }
+                        None => {
+                            let e = self.export_of[q];
+                            input.extend_from_slice(&ev[e * r..(e + 1) * r]);
+                        }
+                    }
+                    for (&a, &(_, e)) in x.iter().zip(mine) {
+                        if a == C64::ZERO_C {
+                            continue;
+                        }
+                        for (dst, &v) in ev[e * r..(e + 1) * r].iter_mut().zip(input.iter()) {
+                            *dst += a * v;
+                        }
                     }
                 }
             }
@@ -2905,6 +3084,9 @@ impl Shape {
             let row = &m[i * r..(i + 1) * r];
             let mut sum = 0.0;
             for (j, v) in row.iter().enumerate() {
+                if v.re == 0.0 && v.im == 0.0 {
+                    continue;
+                }
                 let a = v.norm();
                 if a > 0.0 {
                     all.push((i, j, a));
@@ -2918,21 +3100,23 @@ impl Shape {
         }
         ordinary.clear();
         ordinary.extend(all.iter().copied().filter(|&(i, j, _)| !hub[i] && !hub[j]));
-        let gains = [loop_gain(all, r), loop_gain(ordinary, r)];
+        // the gains alone; a failing test takes its loop's vectors after (`loop_gain`)
+        let [x0, x1] = lg_x;
+        let gains = [loop_gain_in(all, r, x0, lg_y), loop_gain_in(ordinary, r, x1, lg_y)];
         // Only one table can have nonzero weights here. The other error stays zero.
         let (weights, wrongs) = if in_band(self.points[p].0, self.band) {
             (&self.weights[p], &mut out.wrongs)
         } else {
             (&self.weights_above[p], out.wrongs_above.insert([0.0; 2]))
         };
-        for (i, (g, _, _)) in gains.iter().enumerate() {
-            out.gains[i] = *g;
-            wrongs[i] = self.wrong(weights, if i == 0 { all } else { ordinary }, r, *g, colw, weighed);
+        for (i, &g) in gains.iter().enumerate() {
+            out.gains[i] = g;
+            wrongs[i] = self.wrong(weights, if i == 0 { all } else { ordinary }, r, g, colw, weighed, lg_tmp, lg_y);
         }
         // the tests: (test, its map, the bar): stability on the whole map, then accuracy
         let tests: [(usize, usize, Option<f64>); 3] = [(0, 0, None), (1, 0, Some(self.hub_tol)), (2, 1, Some(self.cut_tol))];
         for (test, which, bar) in tests.into_iter().filter(|t| accuracy || t.0 == 0) {
-            let (g, x, w) = &gains[which];
+            let g = &gains[which];
             let entries = if which == 0 { &*all } else { &*ordinary };
             let wrong = out.wrongs[which];
             let fails = bar_failed(*g, wrong, bar);
@@ -2945,6 +3129,7 @@ impl Shape {
                 continue;
             }
             // the heaviest link of the dominant loop, and its row's largest terms
+            let (_, x, w) = loop_gain(entries, r);
             let link = entries.iter().copied().max_by(|a, c| (w[a.0] * a.2 * x[a.1]).total_cmp(&(w[c.0] * c.2 * x[c.1]))).unwrap_or((0, 0, 0.0));
             let mut row: Vec<(usize, f64)> = m[link.0 * r..(link.0 + 1) * r].iter().enumerate().map(|(j, v)| (j, v.norm())).filter(|&(_, a)| a > 0.0).collect();
             row.sort_by(|a, c| c.1.total_cmp(&a.1));
@@ -3097,6 +3282,84 @@ fn collatz_wielandt(entries: &[(usize, usize, f64)], r: usize, x: &[f64]) -> Opt
         }
     }
     bound
+}
+
+/// `collatz_wielandt` with its product made in `y`.
+fn collatz_wielandt_in(entries: &[(usize, usize, f64)], r: usize, x: &[f64], y: &mut Vec<f64>) -> Option<f64> {
+    y.clear();
+    y.resize(r, 0.0);
+    for &(i, j, a) in entries {
+        y[i] += a * x[j];
+    }
+    let mut bound: Option<f64> = None;
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        if xi > 0.0 {
+            let ratio = yi / xi;
+            if !ratio.is_finite() {
+                return None;
+            }
+            bound = Some(bound.unwrap_or(0.0).max(ratio));
+        } else if xi == 0.0 && yi > 0.0 {
+            return None;
+        }
+    }
+    bound
+}
+
+/// Whether `loop_gain`'s two power passes (`x = A^n 1` and `w = 1^T A^n`) reach zero at the same
+/// step, so the pass for `x` alone stops where both do: every entry finite and not negative, and
+/// no positive product or quotient of the passes able to round to zero. Each pass's iterate is
+/// scaled to a largest entry of one by a top at most the entries' sum `S`, so its positive
+/// entries stay at least `(a_min / S)^t` after `t` steps; while that and `a_min (a_min / S)^n`
+/// are normal numbers, each pass's support is the matrix's walks of that length, the same for
+/// both.
+fn passes_agree(entries: &[(usize, usize, f64)]) -> bool {
+    let (mut lo, mut sum) = (f64::INFINITY, 0.0f64);
+    for &(_, _, a) in entries {
+        if !(a.is_finite() && a >= 0.0) {
+            return false;
+        }
+        if a > 0.0 {
+            lo = lo.min(a);
+            sum += a;
+        }
+    }
+    sum == 0.0 || (sum < 1e300 && lo.min(1.0) * (lo / sum).powi(LOOP_POWER as i32) > 1e-290)
+}
+
+/// `loop_gain`'s gain, bit for bit, without `w` and without allocating: the iterates in `x` and
+/// `y`, grown to `r`. Where the passes may not agree (`passes_agree`), `loop_gain` itself.
+fn loop_gain_in(entries: &[(usize, usize, f64)], r: usize, x: &mut Vec<f64>, y: &mut Vec<f64>) -> f64 {
+    if entries.is_empty() {
+        return 0.0;
+    }
+    if !passes_agree(entries) {
+        return loop_gain(entries, r).0;
+    }
+    x.clear();
+    x.resize(r, 1.0);
+    y.clear();
+    y.resize(r, 0.0);
+    let mut log = 0.0;
+    for _ in 0..LOOP_POWER {
+        y.fill(0.0);
+        for &(i, j, a) in entries {
+            y[i] += a * x[j];
+        }
+        let top = y.iter().copied().fold(0.0, f64::max);
+        if top == 0.0 {
+            return 0.0;
+        }
+        log += top.ln();
+        for (x, y) in x.iter_mut().zip(y.iter()) {
+            *x = y / top;
+        }
+    }
+    let g = (log / LOOP_POWER as f64).exp();
+    match collatz_wielandt_in(entries, r, x, y) {
+        Some(cw) if g.is_finite() => g.min(cw),
+        _ => g,
+    }
 }
 
 /// The loop gain bound for an `r` by `r` matrix `A` of magnitudes given as (row, column, value).
@@ -3960,3 +4223,33 @@ fn report(h: &Held, b: &Built, cuts: &[Cut], log: &[String], map: &RoundMap, ms:
     out
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::{loop_gain, loop_gain_in};
+
+    /// `loop_gain_in` is `loop_gain`'s gain to the bit, with scratch reused from matrix to matrix:
+    /// a passing loop and a failing one, a rank-one loop, a chain with no loop (nilpotent: zero),
+    /// no entry, zero entries, a matrix whose magnitudes span too far for the lone pass (taken by
+    /// `loop_gain` itself) and one not finite.
+    #[test]
+    fn loop_gain_in_is_loop_gain_bit_for_bit() {
+        let cases: Vec<(&str, usize, Vec<(usize, usize, f64)>)> = vec![
+            ("passing", 3, vec![(0, 1, 0.2), (1, 2, 0.3), (2, 0, 0.4), (0, 0, 0.05), (2, 1, 0.01)]),
+            ("failing", 3, vec![(0, 1, 2.0), (1, 0, 1.5), (1, 2, 0.7), (2, 2, 0.9)]),
+            ("rank one", 4, (0..4).flat_map(|i| (0..4).map(move |j| (i, j, (i + 1) as f64 * 0.1 * (j + 2) as f64))).collect()),
+            ("nilpotent", 4, vec![(1, 0, 0.5), (2, 1, 3.0), (3, 2, 0.25)]),
+            ("empty", 3, Vec::new()),
+            ("zeros", 2, vec![(0, 1, 0.0), (1, 0, 0.0)]),
+            ("wide span", 2, vec![(0, 1, 1e-30), (1, 0, 1e3), (0, 0, 1.0)]),
+            ("not finite", 2, vec![(0, 1, f64::INFINITY), (1, 1, 0.5)]),
+        ];
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        for (what, r, entries) in &cases {
+            let want = loop_gain(entries, *r).0;
+            let got = loop_gain_in(entries, *r, &mut x, &mut y);
+            assert_eq!(got.to_bits(), want.to_bits(), "{what}: {got:e} against {want:e}");
+        }
+        assert!(loop_gain(&cases[1].2, 3).0 > 1.0 && loop_gain(&cases[0].2, 3).0 < 1.0, "one loop fails the stability bar, one passes");
+    }
+}

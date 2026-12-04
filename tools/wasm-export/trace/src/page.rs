@@ -344,6 +344,10 @@ impl Page {
             dpi_factor: self.window.dpi,
             inner_width: self.window.width,
             inner_height: self.window.height,
+            safe_top: 0.0,
+            safe_right: 0.0,
+            safe_bottom: 0.0,
+            safe_left: 0.0,
         }
     }
 
@@ -409,6 +413,7 @@ impl Page {
                 hash: String::new(),
                 has_thread_support: false,
                 is_phone: self.touch,
+                use_renderstack_keyboard: self.touch,
             },
             window_info: self.window_info(),
         };

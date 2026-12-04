@@ -82,7 +82,7 @@ use super::round::{RoundMap, KEEP};
 use crate::newton::{SimDiag, Solver};
 use crate::rounds::{fan_out, Helpers, Unit};
 use crate::num::C64;
-use crate::stamp::{EvalCx, Stamps, Tier, UnkKind};
+use crate::stamp::{Bank, EvalCx, Stamps, Tier, UnkKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::fmt::Write;
@@ -189,6 +189,64 @@ struct Other {
     stability_only: bool,
     bound: bool,
     what: String,
+    /// With a fixed start, what of its linearisation differs from the base's, bit for bit (none
+    /// for the base itself): a test that reads none of it is the base's (`held_states`).
+    diff: Option<BaseDiff>,
+}
+
+/// What a state's linearisation (`Kept`) changes from the base's, bit for bit: per matrix value,
+/// whether its `g`, its `c` or any of the banks' AC terms at it (`Kept::ac`, at any point) differ,
+/// so its value at every point of the band, the step's matrix and the DC fallback may; per
+/// instance, whether any of its stamps (`Inst::slots`) does, so its own terms at a node may. Made
+/// once with the others, in O(values + stamps + AC terms) a state.
+struct BaseDiff {
+    val_diff: Vec<bool>,
+    inst_diff: Vec<bool>,
+}
+
+impl BaseDiff {
+    /// `x` against `base`; none where they are not on one layout (every test then measured).
+    fn of(x: &Kept, base: &Kept) -> Option<BaseDiff> {
+        if x.gt.len() != base.gt.len() || x.ct.len() != base.ct.len() || x.ac.len() != base.ac.len() || x.insts.len() != base.insts.len() {
+            return None;
+        }
+        let differ = |a: f64, b: f64| a.to_bits() != b.to_bits();
+        let mut val_diff: Vec<bool> = x.gt.iter().zip(&base.gt).zip(x.ct.iter().zip(&base.ct)).map(|((&g, &g0), (&c, &c0))| differ(g, g0) || differ(c, c0)).collect();
+        // each point's AC terms, both lists in value order: a value one has and the other has
+        // not, or has otherwise, differs there
+        for (a, b) in x.ac.iter().zip(&base.ac) {
+            let (mut i, mut j) = (0, 0);
+            loop {
+                match (a.get(i), b.get(j)) {
+                    (Some(p), Some(q)) if p.0 == q.0 => {
+                        if differ(p.1.re, q.1.re) || differ(p.1.im, q.1.im) {
+                            val_diff[p.0 as usize] = true;
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                    (Some(p), Some(q)) if p.0 < q.0 => {
+                        val_diff[p.0 as usize] = true;
+                        i += 1;
+                    }
+                    (_, Some(q)) => {
+                        val_diff[q.0 as usize] = true;
+                        j += 1;
+                    }
+                    (Some(p), None) => {
+                        val_diff[p.0 as usize] = true;
+                        i += 1;
+                    }
+                    (None, None) => break,
+                }
+            }
+        }
+        let inst_diff = x.insts.iter().zip(&base.insts).map(|(a, b)| {
+            a.rc != b.rc || a.slots.len() != b.slots.len()
+                || a.slots.iter().zip(&b.slots).any(|(p, q)| (p.0, p.1, p.2) != (q.0, q.1, q.2) || differ(p.3, q.3) || differ(p.4, q.4))
+        }).collect();
+        Some(BaseDiff { val_diff, inst_diff })
+    }
 }
 
 /// A pad's first instant as the others keep it: no linearisation, its seed only.
@@ -223,18 +281,40 @@ impl Seed {
     /// A block's solver `to` put in this state: `unks` its unknowns (local, in the whole), `devs`
     /// its devices ((bank, instance) in the whole, in it), as `rounds::seed_from` does by name.
     pub(crate) fn put(&self, to: &mut Solver, unks: &[(usize, usize)], devs: &[((u32, u32), (usize, usize))]) {
+        self.put_in(&mut to.x, &mut to.banks, unks, devs);
+    }
+
+    /// `put` into a block solver's solution `x` and banks alone (a copy of them).
+    pub(crate) fn put_in(&self, x: &mut [f64], banks: &mut [Box<dyn Bank>], unks: &[(usize, usize)], devs: &[((u32, u32), (usize, usize))]) {
         for &(l, g) in unks {
-            to.x[l] = self.x[g];
+            x[l] = self.x[g];
         }
         for (at, (b, k)) in devs {
             if let Ok(i) = self.dev.binary_search_by(|d| (d.0, d.1).cmp(at)) {
-                to.banks[*b].set_state(*k, &self.dev[i].2);
+                banks[*b].set_state(*k, &self.dev[i].2);
             }
         }
     }
 
     fn bytes(&self) -> usize {
         8 * self.x.len() + self.dev.iter().map(|d| 32 + 8 * d.2.len()).sum::<usize>()
+    }
+
+    /// Whether this state puts a block in the state `other` puts it in (`put`), bit for bit: the
+    /// same time, the same value at each of its unknowns `unks` (in the whole) and at each of its
+    /// devices `devs` the same state, or none in both. A block's matrix there is then the same.
+    /// O(its unknowns + its devices' states).
+    pub(crate) fn puts_as(&self, other: &Seed, unks: &[(usize, usize)], devs: &[((u32, u32), (usize, usize))]) -> bool {
+        fn find<'s>(s: &'s Seed, at: &(u32, u32)) -> Option<&'s [f64]> {
+            s.dev.binary_search_by(|d| (d.0, d.1).cmp(at)).ok().map(|i| s.dev[i].2.as_slice())
+        }
+        self.t.to_bits() == other.t.to_bits()
+            && unks.iter().all(|&(_, g)| self.x[g].to_bits() == other.x[g].to_bits())
+            && devs.iter().all(|(at, _)| match (find(self, at), find(other, at)) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.to_bits() == q.to_bits()),
+                _ => false,
+            })
     }
 }
 
@@ -352,9 +432,17 @@ impl Others {
         let units: Vec<Unit<Other>> = states.into_iter().map(|x| {
             let g = g.clone();
             Box::new(move || Other { lin: Arc::new(Kept::of(linearise(&x.s, x.t, &g.freqs, g.step, g.dc_alt), &g)), seed: Seed::of(&x.s, x.t), touch: x.touch,
-                stability_only: x.stability_only, bound: x.bound, what: x.what }) as Unit<Other>
+                stability_only: x.stability_only, bound: x.bound, what: x.what, diff: None }) as Unit<Other>
         }).collect();
-        let list = fan_out(units, pool).map_err(|f| f.diag("held: a state's linearisation"))?;
+        let mut list = fan_out(units, pool).map_err(|f| f.diag("held: a state's linearisation"))?;
+        // with a fixed start, each other state's values against the base's (`BaseDiff`)
+        if base.is_some() {
+            if let Some((b, rest)) = list.split_first_mut() {
+                for x in rest {
+                    x.diff = BaseDiff::of(&x.lin, &b.lin);
+                }
+            }
+        }
         Ok(Others { list, first, len: whole.g.len(), n: whole.n, memo: Mutex::new(HashMap::new()), base_tests: Mutex::new(HashMap::new()), base, maps: Mutex::new(HashMap::new()), ports: Mutex::new(HashMap::new()), what, ms: ms + start.elapsed().as_secs_f64() * 1e3, planned: Default::default(), own: Some(own) })
     }
 
@@ -1071,6 +1159,23 @@ struct View<'a> {
     bound: bool,
     what: &'a str,
     kept: bool,
+    /// Where the present state only guards, what it changes from the base (`BaseDiff`): per
+    /// unknown, whether a value in its row or its column differs, and per instance whether its
+    /// stamps do. A test that reads none of them is the base's (`HeldSearch::test_other_states`).
+    base_diff: Option<(Vec<bool>, &'a [bool])>,
+}
+
+/// Whether a node test of `shape` reads a value or a stamp `diff` marks (`View::base_diff`): an
+/// unknown of its node, stiff side or consumer parts, or an instance whose own terms it takes. A
+/// test reads the entries in its sides' rows (its matrices, the stiff side's imports, the node's
+/// diagonal), the entries in the node's column in a consumer part's rows and in the node's row in
+/// a consumer part's columns, each marked by its row's unknown or its column; and its consumers'
+/// own terms, by instance. O(the shape's members).
+fn reads_diff(shape: &TestShape, (nodes, insts): (&[bool], &[bool])) -> bool {
+    nodes[shape.node]
+        || shape.stiff.iter().any(|&u| nodes[u])
+        || shape.soft.iter().flatten().any(|&u| nodes[u])
+        || shape.own.iter().flatten().any(|&d| insts[d])
 }
 
 /// The held step at the state `s` holds (its `x` and device states) at time `t`, at that state
@@ -1118,6 +1223,9 @@ struct HeldSearch<'a> {
     pool: Option<&'a Helpers>,
     views: Vec<View<'a>>,
     has_base: bool,
+    /// Where the present state only guards: the base's place in the others and its linearisation,
+    /// where a test a state shares with the base is measured (`View::base_diff`).
+    base_lin: Option<(usize, Arc<Kept>)>,
     grid: Arc<Grid>,
     lin: Lin,
     common: Arc<Common>,
@@ -1209,11 +1317,14 @@ pub fn held_states(s: &Solver, others: &Arc<Others>, t: f64, o: &PartOpts, pool:
     let all = vec![true; n + 1];
     let base_at = present.and(others.base.as_ref()).map(|b| b.2);
     let mut views: Vec<View> = others.list.iter().enumerate().filter(|&(i, _)| Some(i) != base_at)
-        .map(|(at, x)| View { at, lin: x.lin.clone(), touch: &x.touch, stability_only: x.stability_only, bound: x.bound, what: &x.what, kept: true }).collect();
+        .map(|(at, x)| View { at, lin: x.lin.clone(), touch: &x.touch, stability_only: x.stability_only, bound: x.bound, what: &x.what, kept: true, base_diff: None }).collect();
     if let Some((p, pt)) = present {
         views.push(View { at: others.list.len(), lin: Arc::new(Kept::of(linearise(p, pt, freqs, step, dc_alt), &g)), touch: &all, stability_only: true, bound: false,
-            what: "the present state (a guard)", kept: false });
+            what: "the present state (a guard)", kept: false, base_diff: None });
     }
+    // the planner's exact skips (`round::plain_plans` turns them off): a state's test that reads
+    // nothing it changes from the base is the base's
+    let base_lin = base_at.filter(|_| super::round::skips()).map(|b| (b, others.list[b].lin.clone()));
     let mut used = vec![false; len];
     for d in insts {
         for &(v, _, _, _, _) in &d.slots {
@@ -1247,6 +1358,20 @@ pub fn held_states(s: &Solver, others: &Arc<Others>, t: f64, o: &PartOpts, pool:
     let common = Arc::new(Common { row_of, entries, voltage: s.unknowns.iter().map(|u| u.kind == UnkKind::Voltage).collect() });
     let mut col_at = vec![0; n + 1];
     for u in 1..=n { col_at[common.row_of[u]] = u; }
+    // each state's changes from the base by unknown: every value that differs marks its row's
+    // unknown and its column (`View::base_diff`), O(values) a state
+    if base_lin.is_some() {
+        for v in views.iter_mut().filter(|v| v.kept) {
+            let Some(diff) = others.list[v.at].diff.as_ref().filter(|d| d.val_diff.len() == len && d.inst_diff.len() == insts.len()) else { continue };
+            let mut nodes = vec![false; n + 1];
+            for (val, _) in diff.val_diff.iter().enumerate().filter(|x| *x.1) {
+                let (r, c) = (s.slot_row[val] as usize, s.slot_col[val] as usize);
+                nodes[col_at[r]] = true;
+                nodes[c] = true;
+            }
+            v.base_diff = Some((nodes, &diff.inst_diff));
+        }
+    }
     // the nodes a fixed source holds (its row is the node's): constant between edits, so no import
     // that moves a node (`NodeTest::imports`)
     let mut pinned = vec![false; n + 1];
@@ -1283,7 +1408,7 @@ pub fn held_states(s: &Solver, others: &Arc<Others>, t: f64, o: &PartOpts, pool:
         stiff: Vec::new(), failed_supplies: Vec::new(), bandstep: BTreeMap::new(),
     };
     let search = HeldSearch {
-        s, o, others, pool, views, has_base: present.is_some(), grid: g, lin, common,
+        s, o, others, pool, views, has_base: present.is_some(), base_lin, grid: g, lin, common,
         names, block_of, col_at, by_block, control, declared, hub, never, pinned, bars, weights,
     };
     for (b, block) in exact.iter().enumerate() {
@@ -1775,6 +1900,10 @@ impl HeldSearch<'_> {
             let end = (next + wave).min(views.len());
             let mut ready = Vec::new();
             let mut units: Vec<Unit<Vec<(Result<Measured, usize>, bool)>>> = Vec::new();
+            // the wave's tests that are the base's (`View::base_diff`), each once: its cut, and
+            // by shape its place there
+            let mut at_base: Vec<&StateCut<'_>> = Vec::new();
+            let mut base_place: HashMap<Shaped, usize> = HashMap::new();
             for vi in next..end {
                 let (xi, lin, touch) = (views[vi].at, &views[vi].lin, views[vi].touch);
                 let parts: BTreeSet<usize> = block.iter().filter(|&&u| touch[u]).map(|&u| part.find(u)).collect();
@@ -1786,10 +1915,23 @@ impl HeldSearch<'_> {
                     if !reaches || state_sigs.get(&(xi, cut.h)) == Some(&cut.signature) { continue; }
                     due.push(cut);
                 }
+                // a test that reads no value or stamp this state changes from the base is the
+                // base's, bit for bit: every entry, diagonal, import and own term it reads is the
+                // base's, so `measure_state` on the base's linearisation gives what it gives on
+                // this one. It is kept and measured there, once for every state that shares it
+                let based: Vec<bool> = match (&views[vi].base_diff, &self.base_lin) {
+                    (Some((nodes, insts)), Some(_)) => due.iter().map(|cut| !reads_diff(&cut.shape.0, (nodes, insts))).collect(),
+                    _ => vec![false; due.len()],
+                };
+                let base_at = self.base_lin.as_ref().map_or(xi, |b| b.0);
                 // a test made before on all this one reads is taken from there (`TestKey`);
                 // the rest are made (`node_test`) and go to a unit with their consumers' own
                 // terms at the DC fallback
-                let keys: Vec<TestKey> = if views[vi].kept { due.iter().map(|d| TestKey { state: xi, shape: d.shape.clone() }).collect() } else { Vec::new() };
+                let keys: Vec<TestKey> = if views[vi].kept {
+                    due.iter().zip(&based).map(|(d, &b)| TestKey { state: if b { base_at } else { xi }, shape: d.shape.clone() }).collect()
+                } else {
+                    Vec::new()
+                };
                 let got: Vec<Option<Arc<(Result<Measured, usize>, bool)>>> = if views[vi].kept {
                     let memo = others.memo.lock().unwrap_or_else(|e| e.into_inner());
                     keys.iter().map(|k| memo.get(k).cloned()).collect()
@@ -1797,26 +1939,46 @@ impl HeldSearch<'_> {
                     vec![None; due.len()]
                 };
                 let fresh: Vec<usize> = (0..got.len()).filter(|&i| got[i].is_none()).collect();
-                if !fresh.is_empty() {
-                    let tests: Vec<NodeTest> = fresh.iter().map(|&i| {
+                let (from_base, own): (Vec<usize>, Vec<usize>) = fresh.iter().partition(|&&i| based[i]);
+                // the tests measured for this state: its own, and those of the base's it is the
+                // first in the wave to need (the rest are taken from before)
+                let mut measured = own.len();
+                let from_base: Vec<(usize, usize)> = from_base.into_iter().map(|i| {
+                    let cut = due[i];
+                    let place = *base_place.entry(cut.shape.clone()).or_insert_with(|| {
+                        at_base.push(cut);
+                        measured += 1;
+                        at_base.len() - 1
+                    });
+                    (i, place)
+                }).collect();
+                if !own.is_empty() {
+                    let tests: Vec<NodeTest> = own.iter().map(|&i| {
                         let cut = due[i];
                         node_test(&lin.insts, cut.h, cut.ds, &cut.soft_roots, &cut.reached)
                     }).collect();
-                    let dc_moved: Vec<Vec<C64>> = fresh.iter().map(|&i| {
+                    let dc_moved: Vec<Vec<C64>> = own.iter().map(|&i| {
                         let cut = due[i];
                         cut.soft_roots.iter().map(|&r| dc_term(&lin.insts, cut.h, cut.ds, r)).collect()
                     }).collect();
                     let (lin, g, common) = (lin.clone(), self.grid.clone(), self.common.clone());
                     units.push(Box::new(move || measure_state(&lin, &g, tests, dc_moved, &common)));
                 }
-                ready.push((vi, due, keys, got, fresh));
+                ready.push((vi, due, keys, got, measured, own, from_base));
+            }
+            // the base's tests last, one unit
+            if let (false, Some((_, lin))) = (at_base.is_empty(), &self.base_lin) {
+                let tests: Vec<NodeTest> = at_base.iter().map(|cut| node_test(&lin.insts, cut.h, cut.ds, &cut.soft_roots, &cut.reached)).collect();
+                let dc_moved: Vec<Vec<C64>> = at_base.iter().map(|cut| cut.soft_roots.iter().map(|&r| dc_term(&lin.insts, cut.h, cut.ds, r)).collect()).collect();
+                let (lin, g, common) = (lin.clone(), self.grid.clone(), self.common.clone());
+                units.push(Box::new(move || measure_state(&lin, &g, tests, dc_moved, &common)));
             }
             let mut measured = fan_out(units, pool).map_err(|f| f.diag("held: a state's tests"))?.into_iter();
             {
                 let mut memo = others.memo.lock().unwrap_or_else(|e| e.into_inner());
-                for (_, _, keys, got, fresh) in ready.iter_mut().filter(|r| !r.4.is_empty()) {
+                for (_, _, keys, got, _, own, _) in ready.iter_mut().filter(|r| !r.5.is_empty()) {
                     let m = measured.next().expect("a unit for each state with tests to measure");
-                    for (&i, g) in fresh.iter().zip(m) {
+                    for (&i, g) in own.iter().zip(m) {
                         let g = Arc::new(g);
                         if let Some(k) = keys.get(i) {
                             memo.insert(k.clone(), g.clone());
@@ -1824,13 +1986,25 @@ impl HeldSearch<'_> {
                         got[i] = Some(g);
                     }
                 }
+                if !at_base.is_empty() {
+                    let base_at = self.base_lin.as_ref().map_or(0, |b| b.0);
+                    let m: Vec<Arc<(Result<Measured, usize>, bool)>> = measured.next().expect("a unit for the base's tests").into_iter().map(Arc::new).collect();
+                    for (cut, g) in at_base.iter().zip(&m) {
+                        memo.insert(TestKey { state: base_at, shape: cut.shape.clone() }, g.clone());
+                    }
+                    for (_, _, _, got, _, _, from_base) in ready.iter_mut() {
+                        for &(i, place) in from_base.iter() {
+                            got[i] = Some(m[place].clone());
+                        }
+                    }
+                }
             }
             next = end;
-            for (vi, due, _, got, fresh) in ready {
+            for (vi, due, _, got, measured, _, _) in ready {
                 if !failures.is_empty() { break; }
                 let x = &views[vi];
                 let xi = x.at;
-                out.searched.memo += got.len() - fresh.len();
+                out.searched.memo += got.len() - measured;
                 for (cut, got) in due.into_iter().zip(got) {
                     let (h, soft_roots) = (cut.h, &cut.soft_roots);
                     let got = got.expect("each test is measured or taken from before");

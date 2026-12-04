@@ -194,6 +194,24 @@ impl Bank for SwBank {
             dg == 0.0 && l[4] == 0.0 && g.to_bits() == l[3].to_bits()
         })
     }
+    /// A switch keeps its line when the last load stamped a fixed conductance with no control
+    /// slope (outside its band): its current is then `g v`, exactly linear in `x`. `settle`
+    /// writes nothing, so `last` is the factored matrix's line.
+    fn affine_snapshot_ok(&self, insts: &[u32], _cx: &EvalCx) -> bool {
+        insts.iter().all(|&i| self.last[i as usize][4] == 0.0)
+    }
+    /// The trial point leaves the control outside the band at the same end (the conductance the
+    /// snapshot stamped, bit for bit, with no slope): `settle`'s own test, on the listed instances.
+    fn affine_guard(&self, x: &[f64], insts: &[u32], cx: &EvalCx) -> bool {
+        insts.iter().all(|&i| {
+            let i = i as usize;
+            let vc = self.vc(i, x);
+            let vc = if cx.edge_hold && cx.limit { self.held(i, vc) } else { vc };
+            let (_, g, dg) = self.model[i].g(self.on[i], vc);
+            let l = self.last[i];
+            dg == 0.0 && l[4] == 0.0 && g.to_bits() == l[3].to_bits()
+        })
+    }
     fn setup(&mut self, topo: &mut Topology) -> Result<(), String> {
         for s in &self.inst {
             let (cp, cn) = match &s.ctrl {

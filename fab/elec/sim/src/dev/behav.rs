@@ -101,6 +101,14 @@ pub struct BBank {
     factor_sides: Vec<f64>,
     /// Each `I` instance's native kernel (`FastExpr`), matched in `setup`.
     fast: Vec<Option<FastExpr>>,
+    /// Per instance, the evaluation the last load stamped (`kept`, and its inputs and partials at
+    /// `in_at`), kept once `settle` evaluates it afresh (`refreshed`) and moves `kept` past it:
+    /// the line the factored matrix still holds, which Fast's direct step judges a later point
+    /// against (`Bank::affine_guard`), with `factor_sides`. Neither iteration history nor state.
+    refreshed: Vec<bool>,
+    factor_kept: Vec<Kept>,
+    factor_in: Vec<f64>,
+    factor_grad: Vec<f64>,
 }
 
 /// An instance's last evaluation, which Fast's bypass reuses: the expression's value `f`, the
@@ -139,6 +147,19 @@ impl BBank {
             side_at: Vec::new(),
             kept_sides: Vec::new(), factor_sides: Vec::new(),
             fast: Vec::new(),
+            refreshed: Vec::new(),
+            factor_kept: Vec::new(),
+            factor_in: Vec::new(),
+            factor_grad: Vec::new(),
+        }
+    }
+    /// The evaluation instance `i`'s last load stamped, with its inputs and partials (`factor_kept`).
+    fn factor_line(&self, i: usize) -> (&Kept, &[f64], &[f64]) {
+        let (at, k) = (self.in_at[i], self.tapes[i].inputs().len());
+        if self.refreshed[i] {
+            (&self.factor_kept[i], &self.factor_in[at..at + k], &self.factor_grad[at..at + k])
+        } else {
+            (&self.kept[i], &self.kept_in[at..at + k], &self.kept_grad[at..at + k])
         }
     }
     /// Instance `i`'s native kernel and its inputs' values at `x`, when it has one and every
@@ -218,6 +239,7 @@ impl BBank {
             }
             let sides = sa..sa + tape.corners();
             self.factor_sides[sides.clone()].copy_from_slice(&self.kept_sides[sides]);
+            self.refreshed[i] = false;
             let s = &self.slots[self.slot_at[i]..];
             match b.kind {
                 BKind::V => {
@@ -439,10 +461,14 @@ impl Bank for BBank {
             let c = tape.corners().max(w.sides.len());
             w.sides.resize(c, 0.0);
             self.kept.push(Kept::default());
+            self.factor_kept.push(Kept::default());
+            self.refreshed.push(false);
             self.in_at.push(self.kept_in.len());
             for &u in tape.inputs() {
                 self.kept_in.push(0.0);
                 self.kept_grad.push(0.0);
+                self.factor_in.push(0.0);
+                self.factor_grad.push(0.0);
                 self.in_current.push(currents.contains(&u));
             }
             self.why.push(Why::Converging);
@@ -517,6 +543,7 @@ impl Bank for BBank {
     }
     fn value_edited(&mut self) {
         self.kept.iter_mut().for_each(|k| k.evaluated = false);
+        self.refreshed.fill(false);
     }
     fn bypassed(&self) -> u64 {
         self.bypassed
@@ -566,6 +593,12 @@ impl Bank for BBank {
             if !agrees {
                 return false;
             }
+            if !self.refreshed[i] {
+                self.factor_kept[i] = kept;
+                self.factor_in[at..at + k].copy_from_slice(&self.kept_in[at..at + k]);
+                self.factor_grad[at..at + k].copy_from_slice(&self.kept_grad[at..at + k]);
+                self.refreshed[i] = true;
+            }
             self.kept[i] = Kept { evaluated: true, f, y, g, ctl, env: e };
             let corners = sa..sa + tape.corners();
             match kernel {
@@ -576,6 +609,70 @@ impl Bank for BBank {
                 self.kept_in[at + j] = x[u as usize];
             }
             self.kept_grad[at..at + k].copy_from_slice(&w.grad[..k]);
+        }
+        true
+    }
+    /// An instance keeps its line across steps when its expression has no branch step and does
+    /// not read time (its stamps then depend on `x` alone), and the load stamped a finite
+    /// evaluation at this temperature.
+    fn affine_snapshot_ok(&self, insts: &[u32], cx: &EvalCx) -> bool {
+        let e = env(cx);
+        insts.iter().all(|&i| {
+            let i = i as usize;
+            let tape = &self.tapes[i];
+            let (line, _, _) = self.factor_line(i);
+            tape.steps() == 0 && !tape.reads_time() && line.evaluated && line.env.temper == e.temper
+        })
+    }
+    /// `settle`'s test against the factored line, changing nothing: inside the bypass band of it
+    /// with every corner on its side, or evaluated afresh with every corner on the side it had
+    /// (an op-amp's clamp still in its deadband, a rail clamp still clamping) and agreeing with
+    /// the line within a tenth of Newton's device test (`EvalCx::agrees_closely`). A native kernel (`FastExpr`: the op-amp's tanh output,
+    /// its rail clamp) evaluates as a load does.
+    fn affine_guard(&self, x: &[f64], insts: &[u32], cx: &EvalCx) -> bool {
+        let e = env(cx);
+        let w = &mut *self.work.borrow_mut();
+        for &i in insts {
+            let i = i as usize;
+            let (b, tape) = (&self.inst[i], &self.tapes[i]);
+            let (line, line_in, line_grad) = self.factor_line(i);
+            if tape.steps() != 0 || tape.reads_time() || !line.evaluated || line.env.temper != e.temper {
+                return false;
+            }
+            let (k, at, n) = (tape.inputs().len(), self.in_at[i], tape.corners());
+            let kernel = self.kernel(i, x);
+            let (vpn, ctl) = control(b, self.br[i], x);
+            let sides = &self.factor_sides[self.side_at[i]..self.side_at[i] + n];
+            if near(b.kind, ctl, line, tape, x, line_in, &self.in_current[at..at + k], cx)
+                && sides_hold(tape, kernel, x, e, &mut w.scratch, &mut w.sides, sides)
+            {
+                continue;
+            }
+            let f = match kernel {
+                Some((kernel, ins)) => kernel.eval(&ins[..k], &mut w.grad, &mut w.sides),
+                None => {
+                    let f = tape.eval(x, e, &mut w.scratch, &mut w.grad);
+                    tape.sides(&w.scratch, &mut w.sides[..n]);
+                    f
+                }
+            };
+            if w.sides[..n].iter().zip(sides).any(|(a, b)| a.to_bits() != b.to_bits()) {
+                return false;
+            }
+            let (y, _, finite) = outputs(b.kind, f, vpn, ctl, &mut w.grad[..k]);
+            if !finite {
+                return false;
+            }
+            let moved: f64 = tape.inputs().iter().enumerate().map(|(j, &u)| line_grad[j] * (x[u as usize] - line_in[j])).sum();
+            let agrees = match b.kind {
+                BKind::V => cx.agrees_closely(f, line.f + moved, cx.vntol),
+                BKind::I => cx.agrees_closely(f, line.f + moved, cx.abstol),
+                BKind::R => cx.agrees_closely(y, line.y + line.g * (ctl - line.ctl) + moved, cx.abstol),
+                BKind::C | BKind::L => cx.agrees_closely(y, line.y + line.g * (ctl - line.ctl) + moved, cx.chgtol),
+            };
+            if !agrees {
+                return false;
+            }
         }
         true
     }

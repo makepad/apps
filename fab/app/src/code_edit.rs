@@ -198,19 +198,26 @@ fn call_args(text: &str, open: usize) -> Option<Vec<&str>> {
 }
 
 /// The edit that makes operand `id` (a solid, or a loop's row) of its boolean joined (`+`),
-/// cut away (`-`) or intersected (`&`), the operands applying in the same order: the boolean
-/// splits there, its own call on the base and the operands before, then the new role's call
-/// with this operand, then its own call on that and the operands after (`m.subtract(body,
-/// [holes bores])`, holes joined: `m.subtract(m.union(body, holes), bores)`; a smooth one keeps
-/// its radius on every part). One edit of the boolean's code; only a call written with its
-/// operands (and radius) alone is rewritten.
+/// cut away (`-`) or intersected (`&`), or swaps base and operand in a subtraction/carve
+/// (`"swap"`). Non-base operands split the boolean so other operands keep their order
+/// (`m.subtract(body, [holes bores])`, holes joined: `m.subtract(m.union(body, holes), bores)`;
+/// a smooth one keeps its radius on every part). Selecting the base operand also supports
+/// switching to `+`, `-` (subtracting the base from the remaining operands) or `&`.
+/// One edit of the boolean's code; only a call written with its operands (and radius) alone is
+/// rewritten.
 pub fn role_changed(state: &SourceState, inst: &Instance, id: &str, role: &str) -> Result<Vec<Change>, String> {
+    role_changed_in(&state.features, &state.file, inst, id, role)
+}
+
+/// Same as [`role_changed`], targeting an explicit instance's feature `rows` and script `file`
+/// even when another script tab is focused in the Code panel.
+pub fn role_changed_in(rows: &[FeatureRow], file: &str, inst: &Instance, id: &str, role: &str) -> Result<Vec<Change>, String> {
     let p = &inst.script.program;
     let src = inst.script.source();
-    let row = state.feature(id).ok_or("That feature is gone")?;
+    let row = rows.iter().find(|f| f.id == id).ok_or("That feature is gone")?;
     // the solids the row stands for
     let members: Vec<usize> = if row.group {
-        state.features.iter().filter(|f| f.parent.as_deref() == Some(id)).filter_map(|f| solid_index(p, &f.id)).collect()
+        rows.iter().filter(|f| f.parent.as_deref() == Some(id)).filter_map(|f| solid_index(p, &f.id)).collect()
     } else {
         solid_index(p, id).into_iter().collect()
     };
@@ -221,9 +228,7 @@ pub fn role_changed(state: &SourceState, inst: &Instance, id: &str, role: &str) 
     }
     let parent = &p.solids[pi];
     let (smooth, own) = family(parent.proto).ok_or("Only the operands of a union, subtract, intersect, blend or carve change role")?;
-    if own == role { return Ok(Vec::new()); }
     let (old, old_shape) = role_call(smooth, own).ok_or("This boolean's operands keep their roles")?;
-    let (new, new_shape) = role_call(smooth, role).ok_or("A smooth boolean (blend, carve) has no intersect")?;
     let span = parent.span.clone().ok_or("The boolean is not written in the script")?;
     let text = src.get(span.clone()).ok_or("The boolean is not written in the script")?;
     let open = text.find('(').ok_or("The boolean's call is not written as a call")?;
@@ -245,29 +250,82 @@ pub fn role_changed(state: &SourceState, inst: &Instance, id: &str, role: &str) 
             _ => s.id.clone(),
         }
     };
-    let (base, rest) = parent.children.split_first().ok_or("The boolean has no operands")?;
-    if members.contains(base) { return Err("The base of a boolean has no role to change".into()); }
-    // the operands after the base, a loop's instances (one name) as one
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for &c in rest {
+    if parent.children.is_empty() {
+        return Err("The boolean has no operands".into());
+    }
+    // Group operands in order, collapsing a loop's instances (same source name) into one slot.
+    let mut all_groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for &c in &parent.children {
         let code = code_of(c);
-        match groups.last_mut() {
+        match all_groups.last_mut() {
             Some((last, solids)) if *last == code => solids.push(c),
-            _ => groups.push((code, vec![c])),
+            _ => all_groups.push((code, vec![c])),
         }
     }
-    let k = groups.iter().position(|(_, solids)| solids.contains(&first)).ok_or("It is no operand of its boolean")?;
-    if members.iter().any(|m| !groups[k].1.contains(m)) || groups[k].1.len() != members.len() {
+    if all_groups.len() < 2 {
+        return Err("The boolean needs at least two operands".into());
+    }
+    let idx = all_groups.iter().position(|(_, solids)| solids.contains(&first)).ok_or("It is no operand of its boolean")?;
+    if members.iter().any(|m| !all_groups[idx].1.contains(m)) || all_groups[idx].1.len() != members.len() {
         return Err("Change the role of the whole loop, not one of its instances".into());
     }
     fn names(gs: &[(String, Vec<usize>)]) -> Vec<&str> {
         gs.iter().map(|g| g.0.as_str()).collect()
     }
-    let base = code_of(*base);
-    let left = if k == 0 { base } else { call_code(prefix, old, old_shape, &base, &names(&groups[..k]), &extra) };
-    let mid = call_code(prefix, new, new_shape, &left, &[groups[k].0.as_str()], &extra);
-    let code = if k + 1 < groups.len() { call_code(prefix, old, old_shape, &mid, &names(&groups[k + 1..]), &extra) } else { mid };
-    Ok(vec![Change::Script { file: state.file.clone(), edit: Edit::Replace { solid: parent.id.clone(), code } }])
+    let code = if role == "swap" {
+        if own != "-" {
+            return Ok(Vec::new());
+        }
+        let other = if idx == 0 { 1 } else { idx };
+        all_groups.swap(0, other);
+        call_code(prefix, old, old_shape, &all_groups[0].0, &names(&all_groups[1..]), &extra)
+    } else if idx == 0 {
+        let (new, new_shape) = role_call(smooth, role).ok_or("A smooth boolean (blend, carve) has no intersect")?;
+        let base_code = &all_groups[0].0;
+        let rest = &all_groups[1..];
+        match role {
+            "+" => {
+                if own == "+" {
+                    return Ok(Vec::new());
+                }
+                call_code(prefix, new, new_shape, base_code, &names(rest), &extra)
+            }
+            "&" => {
+                if own == "&" {
+                    return Ok(Vec::new());
+                }
+                if rest.len() == 1 {
+                    call_code(prefix, new, new_shape, base_code, &[rest[0].0.as_str()], &extra)
+                } else {
+                    let (add_call, add_shape) = role_call(smooth, "+").ok_or("This boolean's operands keep their roles")?;
+                    let rest_code = call_code(prefix, add_call, add_shape, &rest[0].0, &names(&rest[1..]), &extra);
+                    call_code(prefix, new, new_shape, &rest_code, &[base_code.as_str()], &extra)
+                }
+            }
+            "-" => {
+                let rest_code = if rest.len() == 1 {
+                    rest[0].0.clone()
+                } else {
+                    let (add_call, add_shape) = role_call(smooth, "+").ok_or("This boolean's operands keep their roles")?;
+                    call_code(prefix, add_call, add_shape, &rest[0].0, &names(&rest[1..]), &extra)
+                };
+                call_code(prefix, new, new_shape, &rest_code, &[base_code.as_str()], &extra)
+            }
+            _ => return Err("Unsupported composition role".into()),
+        }
+    } else {
+        if own == role {
+            return Ok(Vec::new());
+        }
+        let (new, new_shape) = role_call(smooth, role).ok_or("A smooth boolean (blend, carve) has no intersect")?;
+        let base = all_groups[0].0.clone();
+        let groups = &all_groups[1..];
+        let k = idx - 1;
+        let left = if k == 0 { base } else { call_code(prefix, old, old_shape, &base, &names(&groups[..k]), &extra) };
+        let mid = call_code(prefix, new, new_shape, &left, &[groups[k].0.as_str()], &extra);
+        if k + 1 < groups.len() { call_code(prefix, old, old_shape, &mid, &names(&groups[k + 1..]), &extra) } else { mid }
+    };
+    Ok(vec![Change::Script { file: file.to_string(), edit: Edit::Replace { solid: parent.id.clone(), code } }])
 }
 
 /// The force study's rows after the solids, in source order: one per `m.fixed` / `m.force` /
@@ -361,8 +419,9 @@ impl Tree<'_> {
                 let op = if group.iter().all(|j| p.solids[list[*j]].proto == s.proto) { s.proto.to_lowercase() } else { "loop".into() };
                 let off = group.iter().all(|j| p.solids[list[*j]].off);
                 let root = group.iter().any(|j| self.roots.contains(&list[*j]));
+                let can_bypass = !root && group.iter().all(|j| can_bypass_solid(p, &self.roots, &self.settings, list[*j]));
                 let object = part_id(&self.inst.name, &id);
-                out.push(FeatureRow { id, named: head.is_some(), object, verb: op.clone(), op, line: (self.line_of)(range.start), range, depth, role: role(p, list[k]), detail: format!("×{n}"), children: n, editable: true, group: true, off, root, ..Default::default() });
+                out.push(FeatureRow { id, named: head.is_some(), object, verb: op.clone(), op, line: (self.line_of)(range.start), range, depth, role: role(p, list[k]), detail: format!("×{n}"), children: n, editable: true, group: true, off, can_bypass, root, ..Default::default() });
                 for j in group {
                     self.solid(list[j], depth + 1, false, out);
                 }
@@ -390,6 +449,8 @@ impl Tree<'_> {
             let call = protos::proto(s.proto).expect("a compiled solid has a prototype").call;
             (s.proto.to_lowercase(), fab_model::steps::verb(call))
         };
+        let editable = editable && s.span.is_some();
+        let can_bypass = editable && can_bypass_solid(p, &self.roots, &self.settings, i);
         out.push(FeatureRow {
             id: s.id.clone(),
             named: s.named,
@@ -398,8 +459,9 @@ impl Tree<'_> {
             object: part_id(&self.inst.name, &s.id),
             link: s.link.clone().unwrap_or_default(),
             line: (self.line_of)(range.start),
-            editable: editable && s.span.is_some(),
+            editable,
             off: s.off,
+            can_bypass,
             root: self.roots.contains(&i),
             range,
             depth,
@@ -425,6 +487,52 @@ fn role(p: &makepad_model_script::lang::Program, i: usize) -> &'static str {
         "Intersect" | "BrepIntersect" => "&",
         _ => "",
     }
+}
+
+fn is_boolean_proto(proto: &str) -> bool {
+    matches!(
+        proto,
+        "Union" | "Difference" | "Intersect" | "BrepUnion" | "BrepDifference" | "BrepIntersect" | "Blend" | "Carve"
+    )
+}
+
+fn is_bypassable_modifier_proto(proto: &str) -> bool {
+    matches!(
+        proto,
+        "BrepFillet" | "BrepChamfer" | "BrepShell" | "BrepPull" | "BrepOffset" | "BrepMirror" | "BrepHole"
+            | "Fillet" | "Chamfer" | "Hole" | "Mirror" | "Shell" | "Offset"
+            | "Twist" | "Bend" | "Taper" | "Fold" | "Texture" | "Voronoi" | "Grow" | "Veins"
+    )
+}
+
+/// Whether solid `i` can be toggled off/on via `SourceAction::Bypass`: its source must be an
+/// editable top-level builder call (not inside a helper `fn` or print-settings box) AND setting
+/// `off: true` must actually bypass it in `model_script` (either as a boolean operand, a non-root
+/// boolean, or a single-source modifier).
+fn can_bypass_solid(
+    p: &makepad_model_script::lang::Program,
+    roots: &std::collections::HashSet<usize>,
+    settings: &std::collections::HashSet<usize>,
+    i: usize,
+) -> bool {
+    let s = &p.solids[i];
+    if settings.contains(&i) || s.call.is_some() {
+        return false;
+    }
+    let Some(span) = &s.span else { return false };
+    let is_call = makepad_model_script::lang::edit::loc_at(&p.names.syntax, span)
+        .and_then(|loc| p.names.syntax.node(&loc))
+        .is_some_and(|n| matches!(n.kind, makepad_script::syntax::Kind::Call { .. }));
+    if !is_call {
+        return false;
+    }
+    if s.parent.is_some_and(|j| is_boolean_proto(p.solids[j].proto)) {
+        return true;
+    }
+    if !roots.contains(&i) && is_boolean_proto(s.proto) {
+        return true;
+    }
+    is_bypassable_modifier_proto(s.proto)
 }
 
 /// A new committed text of the script the panel shows and the project it builds. `own`: it
@@ -558,6 +666,19 @@ fn group_icon(g: Group) -> &'static str {
     }
 }
 
+fn op_icon(name: &'static str, g: Group) -> &'static str {
+    match name {
+        "Fillet" | "BrepFillet" => "self://resources/icons/round.svg",
+        "Chamfer" | "BrepChamfer" => "self://resources/icons/chamfer.svg",
+        "Hole" | "BrepHole" => "self://resources/icons/hole.svg",
+        "Mirror" | "BrepMirror" => "self://resources/icons/mirror.svg",
+        "Split" => "self://resources/icons/split_pins.svg",
+        "Shell" | "BrepShell" => "self://resources/icons/shell.svg",
+        "Offset" | "BrepOffset" => "self://resources/icons/offset.svg",
+        _ => group_icon(g),
+    }
+}
+
 const MENU_GROUPS: [(Group, &str); 10] = [(Group::Generator, "From a sketch"), (Group::Brep, "Exact (B-rep)"), (Group::Combine, "Combine"), (Group::Modify, "Modify"), (Group::Mechanical, "Mechanical"), (Group::Text, "Text"), (Group::Field, "Field"), (Group::Joint, "Joint"), (Group::Weave, "Weave"), (Group::Lighten, "Lighten")];
 
 /// The Design workspace's Add menu: a flyout per group of the vocabulary, each type by its name.
@@ -568,7 +689,7 @@ pub fn add_menu() -> Vec<fab::ui::popover::MenuItem> {
         .flyout(PRIMITIVES.iter().map(|(shape, label)| MenuItem::new(LiveId::from_str(&format!("add_shape_{shape}")), label).svg(icon(shape))).collect())];
     for (g, label) in MENU_GROUPS {
         let svg = group_icon(g);
-        let items: Vec<MenuItem> = PROTOS.iter().filter(|p| p.group == g).map(|p| MenuItem::new(LiveId::from_str(&format!("add_op_{}", p.name)), p.name).svg(svg)).collect();
+        let items: Vec<MenuItem> = PROTOS.iter().filter(|p| p.group == g).map(|p| MenuItem::new(LiveId::from_str(&format!("add_op_{}", p.name)), p.name).svg(op_icon(p.name, g))).collect();
         if !items.is_empty() {
             menu.push(MenuItem::new(LiveId::from_str(&format!("add_group_{}", g.name())), label).svg(svg).flyout(items));
         }
@@ -654,7 +775,7 @@ pub fn with_op(inst: &Instance, name: &str, selected: Option<&str>) -> Option<(V
     let taken = |n: &str| prog.solids.iter().any(|s| s.id == n) || prog.names.syntax.find_let(n).is_some();
     let id = (1..).map(|i| format!("{base}{i}")).find(|n| !taken(n)).unwrap();
     let example = match name {
-        "Links" | "Mail" => p.example.split_once(" = ")?.1,
+        "Links" | "Mail" | "Split" => p.example.split_once(" = ")?.1,
         "Drape" => DRAPE_EXAMPLE,
         "Form" => FORM_EXAMPLE,
         _ => p.example,
@@ -761,5 +882,213 @@ mod tests {
             assert_eq!(part_of_row(&state, &parts, row), Some(1), "{id} picks the vase");
         }
         assert_eq!(part_of_row(&state, &[part("u/cup")], state.feature("cut1").unwrap()), None, "not another script's part");
+    }
+
+    #[test]
+    fn modify_ops_have_distinct_icons_and_split_example_unwraps_let() {
+        let menu = add_menu();
+        let modify = menu.iter().find(|m| m.id == makepad_widgets::LiveId::from_str("add_group_modify")).expect("modify group");
+        let icons: std::collections::HashSet<&str> = modify.submenu.iter().filter_map(|c| c.svg).collect();
+        assert_eq!(icons.len(), modify.submenu.len(), "every Modify op in the menu should have its own distinct icon");
+        assert!(modify.submenu.len() >= 7);
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+        session.model = fab_model::FabModel::with_script("t", "t.cad.splash", &format!("{}let body = m.box({{size: [20mm 20mm 20mm]}})\nobject(body)\n", fab_model::program::EMPTY));
+        session.rebuild().unwrap();
+        let c = session.compiled.as_ref().unwrap();
+        let inst = instance_of(c, "t.cad.splash").unwrap();
+        let (changes, _) = with_op(inst, "Split", Some("t/body")).expect("Split with_op");
+        let fab_model::Change::Script { edit: fab_model::Edit::Add { code, .. }, .. } = &changes[0] else { panic!("expected Add edit") };
+        assert!(code.starts_with("let split1 = m.split("), "Split should not nest `let halves =`: {code}");
+        assert!(makepad_script::parser::parse_warnings(code).is_empty(), "Split code parses cleanly: {code}");
+    }
+
+    #[test]
+    fn compose_mode_switches_subobjects_on_merged_and_boolean_parts() {
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+        session.model = fab_model::FabModel::with_script("merge1", "merge1.cad.splash", fab_model::program::EMPTY);
+        let empty = fab_model::program::EMPTY;
+        let source = format!(
+            "{empty}// Fab merge: 0 round\n\
+            fn merge_op1() {{\n  let b = m.brep.box({{size: [20mm 20mm 20mm]}})\n  b\n}}\n\
+            fn merge_op2() {{\n  let c = m.brep.cylinder({{radius: 8mm height: 26mm}})\n  c\n}}\n\
+            let op1 = m.brep.place(merge_op1(), {{at: [-5mm 0 0]}})\n\
+            let op2 = m.brep.place(merge_op2(), {{at: [5mm 0 0]}})\n\
+            let merged_seam = param(0mm, min: -10mm, max: 10mm, label: \"Intersection bevel\", group: \"merged\")\n\
+            let merged_body = m.brep.union(op1, op2)\n\
+            let merged_done = if merged_seam > 0 {{ m.brep.fillet(merged_body, merged_seam, {{edges: {{seam: true}}}}) }} else {{ if merged_seam < 0 {{ m.brep.chamfer(merged_body, 0mm - merged_seam, {{edges: {{seam: true}}}}) }} else {{ m.brep.place(merged_body, {{}}) }} }}\n\
+            object(merged_done, name: \"merged\")\n"
+        );
+        let (reply, _) = session.set_source("merge1.cad.splash", &source);
+        assert!(reply.ok, "initial merged script failed: {}", reply.text);
+
+        let build_state = |session: &fab_ai::Session| -> SourceState {
+            let c = session.compiled.as_ref().unwrap();
+            let inst = c.instance("merge1").unwrap();
+            let mut s = SourceState {
+                file: "merge1.cad.splash".into(),
+                instance: "merge1".into(),
+                text: Arc::new(session.source("merge1.cad.splash").unwrap()),
+                ..Default::default()
+            };
+            s.install_features(rows(inst));
+            s
+        };
+
+        let apply_role = |session: &mut fab_ai::Session, id: &str, role: &str, expected_part: &str| -> String {
+            let state = build_state(session);
+            let c = session.compiled.clone().unwrap();
+            let inst = c.instance("merge1").unwrap();
+            let edits = role_changed_in(&state.features, &inst.script.file, inst, id, role)
+                .unwrap_or_else(|e| panic!("role_changed_in({id}, {role}) failed: {e}"));
+            assert!(!edits.is_empty(), "expected edit for ({id}, {role})");
+            let reply = session.commit("compose role", edits);
+            assert!(reply.ok, "commit ({id}, {role}) failed: {}", reply.text);
+            let ev = session.last.as_ref().unwrap();
+            assert_eq!(
+                ev.plate.parts.iter().map(|p| p.object.as_str()).collect::<Vec<_>>(),
+                [expected_part],
+                "merged part stays valid on plate after ({id}, {role})"
+            );
+            session.source("merge1.cad.splash").unwrap()
+        };
+
+        // 1. Both op1 (base) and op2 (non-base), as well as inner child under op1, resolve via compose_target.
+        let s0 = build_state(&session);
+        let t_op2 = s0.compose_target("merge1", Some("merge1/op2"), "merge1/merged_done").expect("op2 resolves");
+        assert_eq!((t_op2.id.as_str(), t_op2.is_base, t_op2.active_role(), t_op2.smooth), ("op2", false, "+", false));
+        let t_op1 = s0.compose_target("merge1", Some("merge1/op1"), "merge1/merged_done").expect("op1 resolves");
+        assert_eq!((t_op1.id.as_str(), t_op1.is_base, t_op1.active_role(), t_op1.smooth), ("op1", true, "+", false));
+        if let Some(child) = s0.features.iter().find(|r| r.parent.as_deref() == Some("op1")) {
+            let t_child = s0.compose_target("merge1", Some(&child.object), "merge1/merged_done").expect("inner solid under op1 resolves to op1");
+            assert_eq!(t_child.id, "op1");
+        }
+        assert!(s0.compose_target("merge1", None, "merge1/merged_done").is_none(), "whole object shows no compose target");
+        assert!(s0.compose_target("merge1", Some("merge1/merged_done"), "merge1/merged_done").is_none(), "root object shows no compose target");
+
+        // 2. Non-base operand op2: Combine -> Subtract -> Intersect -> Combine.
+        let src_sub = apply_role(&mut session, "op2", "-", "merge1/merged_done");
+        assert!(src_sub.contains("let merged_body = m.brep.subtract(op1, op2)"), "{src_sub}");
+        let s1 = build_state(&session);
+        let t_op2_sub = s1.compose_target("merge1", Some("merge1/op2"), "merge1/merged_done").unwrap();
+        assert_eq!((t_op2_sub.active_role(), t_op2_sub.parent_role), ("-", "-"));
+        let t_op1_base = s1.compose_target("merge1", Some("merge1/op1"), "merge1/merged_done").unwrap();
+        assert_eq!((t_op1_base.is_base, t_op1_base.active_role(), t_op1_base.parent_role), (true, "", "-"));
+
+        let src_int = apply_role(&mut session, "op2", "&", "merge1/merged_done");
+        assert!(src_int.contains("let merged_body = m.brep.intersect(op1, op2)"), "{src_int}");
+        let src_uni = apply_role(&mut session, "op2", "+", "merge1/merged_done");
+        assert!(src_uni.contains("let merged_body = m.brep.union(op1, op2)"), "{src_uni}");
+
+        // 3. Base operand op1: Combine -> Subtract (flips to subtract(op2, op1)) -> Swap (subtract(op1, op2)) -> Intersect -> Combine.
+        let src_base_sub = apply_role(&mut session, "op1", "-", "merge1/merged_done");
+        assert!(src_base_sub.contains("let merged_body = m.brep.subtract(op2, op1)"), "{src_base_sub}");
+        let src_swapped = apply_role(&mut session, "op1", "swap", "merge1/merged_done");
+        assert!(src_swapped.contains("let merged_body = m.brep.subtract(op1, op2)"), "{src_swapped}");
+        let src_base_int = apply_role(&mut session, "op1", "&", "merge1/merged_done");
+        assert!(src_base_int.contains("let merged_body = m.brep.intersect(op1, op2)"), "{src_base_int}");
+        let src_base_uni = apply_role(&mut session, "op1", "+", "merge1/merged_done");
+        assert!(src_base_uni.contains("let merged_body = m.brep.union(op1, op2)"), "{src_base_uni}");
+
+        // One undo returns to intersect cleanly.
+        let undo = session.undo_redo(fab_model::HistoryAction::Undo);
+        assert!(undo.ok, "{}", undo.text);
+        assert!(session.source("merge1.cad.splash").unwrap().contains("let merged_body = m.brep.intersect(op1, op2)"));
+
+        // 4. Three-operand union: subtracting base op1 subtracts op1 from union(op2, op3).
+        let src3 = format!(
+            "{empty}let op1 = m.brep.box({{size: [20mm 20mm 20mm] at: [-8mm 0 0]}})\n\
+            let op2 = m.brep.box({{size: [20mm 20mm 20mm] at: [0 0 0]}})\n\
+            let op3 = m.brep.box({{size: [20mm 20mm 20mm] at: [8mm 0 0]}})\n\
+            let merged_body = m.brep.union(op1, [op2, op3])\n\
+            object(merged_body, name: \"merged\")\n"
+        );
+        let (reply3, _) = session.set_source("merge1.cad.splash", &src3);
+        assert!(reply3.ok, "3-operand setup failed: {}", reply3.text);
+        let after3 = apply_role(&mut session, "op1", "-", "merge1/merged_body");
+        assert!(after3.contains("let merged_body = m.brep.subtract(m.brep.union(op2, op3), op1)"), "{after3}");
+
+        // 5. Smooth SDF boolean (m.blend / m.carve): switches smoothly and rejects intersect cleanly.
+        let smooth_src = format!(
+            "{empty}let body = m.sphere({{radius: 12mm}})\n\
+            let peg = m.cylinder({{radius: 5mm height: 24mm at: [6mm 0 0]}})\n\
+            let out = m.blend([body peg], 1mm)\n\
+            object(out, name: \"merged\")\n"
+        );
+        let (reply_s, _) = session.set_source("merge1.cad.splash", &smooth_src);
+        assert!(reply_s.ok, "smooth setup failed: {}", reply_s.text);
+        let s_smooth = build_state(&session);
+        let c_s = session.compiled.clone().unwrap();
+        let inst_s = c_s.instance("merge1").unwrap();
+        assert!(role_changed_in(&s_smooth.features, &inst_s.script.file, inst_s, "peg", "&").is_err(), "smooth boolean rejects intersect");
+        let after_carve = apply_role(&mut session, "peg", "-", "merge1/out");
+        assert!(after_carve.contains("let out = m.carve(body, peg, 1mm)"), "{after_carve}");
+        let after_swap_carve = apply_role(&mut session, "peg", "swap", "merge1/out");
+        assert!(after_swap_carve.contains("let out = m.carve(peg, body, 1mm)"), "{after_swap_carve}");
+    }
+
+    /// Only rows whose visibility eye actually edits the script and changes the evaluated solid
+    /// report `can_bypass = true`, and every advertised toggle commits and updates the model.
+    #[test]
+    fn feature_tree_can_bypass_matches_working_toggles_on_merged_and_rounded_parts() {
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+        session.model = fab_model::FabModel::with_script("merge1", "merge1.cad.splash", fab_model::program::EMPTY);
+        let empty = fab_model::program::EMPTY;
+        let merged_src = format!(
+            "{empty}// Fab merge: 0 round\n\
+            fn merge_op1() {{\n  let b = m.brep.box({{size: [20mm 20mm 20mm]}})\n  let r = m.brep.fillet(b, 2mm)\n  return r\n}}\n\
+            fn merge_op2() {{\n  let c = m.brep.cylinder({{radius: 5mm height: 30mm}})\n  return c\n}}\n\
+            let op1 = m.brep.place(merge_op1(), {{at: [0 0 0]}})\n\
+            let op2 = m.brep.place(merge_op2(), {{at: [0 0 0]}})\n\
+            let merged_seam = param(0mm, min: -4mm, max: 4mm, label: \"Intersection bevel\", group: \"merged\")\n\
+            let merged_body = m.brep.subtract(op1, op2)\n\
+            let merged_done = if merged_seam > 0 {{ m.brep.fillet(merged_body, merged_seam, {{edges: {{seam: true}}}}) }} else {{ if merged_seam < 0 {{ m.brep.chamfer(merged_body, 0mm - merged_seam, {{edges: {{seam: true}}}}) }} else {{ m.brep.place(merged_body, {{}}) }} }}\n\
+            object(merged_done, name: \"merged\")\n"
+        );
+        let (reply, _) = session.set_source("merge1.cad.splash", &merged_src);
+        assert!(reply.ok, "{}", reply.text);
+        let c = session.compiled.as_ref().unwrap();
+        let feat = rows(c.instance("merge1").unwrap());
+        let bypassable: Vec<&str> = feat.iter().filter(|r| r.can_bypass).map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            bypassable,
+            vec!["merged_body", "op1", "op2"],
+            "root Place and function-internal rows must not advertise eyes; got {:?}",
+            feat.iter().map(|r| (&r.id, r.can_bypass)).collect::<Vec<_>>()
+        );
+        // Every advertised toggle actually commits `off: true` and `Unset(off)` cleanly.
+        for id in ["merged_body", "op2", "op1"] {
+            let off_reply = session.commit("bypass off", vec![Change::Script {
+                file: "merge1.cad.splash".into(),
+                edit: Edit::Field { solid: id.into(), field: "off".into(), code: "true".into() },
+            }]);
+            assert!(off_reply.ok, "bypass off failed for {id}: {}", off_reply.text);
+            let on_reply = session.commit("bypass on", vec![Change::Script {
+                file: "merge1.cad.splash".into(),
+                edit: Edit::Unset { solid: id.into(), field: "off".into() },
+            }]);
+            assert!(on_reply.ok, "bypass on failed for {id}: {}", on_reply.text);
+        }
+
+        // Standalone rounded part: top-level Round modifier CAN be bypassed (even as root),
+        // while its sole base primitive Box cannot.
+        let rounded_src = format!(
+            "{empty}let body = m.brep.box({{size: [20mm 20mm 20mm]}})\n\
+             let rounded = m.brep.fillet(body, 3mm)\n\
+             object(rounded, name: \"rounded\")\n"
+        );
+        let (reply, _) = session.set_source("merge1.cad.splash", &rounded_src);
+        assert!(reply.ok, "{}", reply.text);
+        let c = session.compiled.as_ref().unwrap();
+        let feat = rows(c.instance("merge1").unwrap());
+        let bypassable: Vec<&str> = feat.iter().filter(|r| r.can_bypass).map(|r| r.id.as_str()).collect();
+        assert_eq!(bypassable, vec!["rounded"], "modifier has eye, sole base primitive does not");
+        let tris_rounded = session.last.as_ref().unwrap().plate.parts[0].mesh.triangles.len();
+        let off_reply = session.commit("bypass round", vec![Change::Script {
+            file: "merge1.cad.splash".into(),
+            edit: Edit::Field { solid: "rounded".into(), field: "off".into(), code: "true".into() },
+        }]);
+        assert!(off_reply.ok, "{}", off_reply.text);
+        let tris_box = session.last.as_ref().unwrap().plate.parts[0].mesh.triangles.len();
+        assert!(tris_box < tris_rounded, "bypassing Round turns rounded mesh ({tris_rounded} tris) back into box ({tris_box} tris)");
     }
 }

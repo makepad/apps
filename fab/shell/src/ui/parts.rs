@@ -14,11 +14,10 @@ use crate::model::state::{part_axes, pose_stretch_about, pose_turn_shift, Pose};
 use crate::print::colour_map::{ColorLinkRows, FabColorLink, PartPick};
 use crate::print::trays::DrawFabChip;
 use crate::tools::transform::{mm_to_world, pivot_in, shown_part, sketch_scaled, sketch_shifted, sketch_solid, sketch_turned};
-use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, MenuItem, MenuPlace};
+use crate::ui::popover::{menu_picked, open_menu, MenuItem, MenuPlace};
 use std::collections::{HashMap, HashSet};
 use makepad_widgets_core::*;
 
-const ADD_MENU: LiveId = live_id!(fab_parts_add);
 const PART_MENU: LiveId = live_id!(fab_parts_context);
 const ORIGIN_FIELD_MAX: f64 = 400.0;
 /// How far a row of the parts tree sits in per level.
@@ -312,6 +311,11 @@ pub(crate) fn part_menu(state: &AppState, objects: &[String], has: bool) -> Vec<
         MenuItem::sep(),
     ]);
     items.extend(duplicate_menu(has));
+    let has_linked = !selected_linked_objects(state).is_empty()
+        || objects.iter().any(|o| state.plate.parts.iter().find(|p| p.object == *o).is_some_and(|p| is_linked_instance(state, p)));
+    if has_linked {
+        items.push(MenuItem::new(live_id!(part_make_real), "Make real").enabled_if(has && can_edit));
+    }
     items.extend([
         MenuItem::new(live_id!(part_delete), "Delete").key(&keymap::shortcut(Key::Delete)).enabled_if(has),
         MenuItem::new(live_id!(part_delete_script), "Delete script (all linked instances)").enabled_if(has),
@@ -361,6 +365,19 @@ pub(crate) fn part_menu_action(cx: &mut Cx, state: &AppState, objects: &[String]
         }
         return true;
     }
+    if pick == live_id!(part_make_real) {
+        if !state.ui.in_mode(PlateMode::Mechanics) && !state.slice_blocks_edits() {
+            let linked: Vec<String> = objects
+                .iter()
+                .filter(|o| state.plate.parts.iter().find(|p| p.object == **o).is_some_and(|p| is_linked_instance(state, p)))
+                .cloned()
+                .collect();
+            if !linked.is_empty() {
+                cx.action(PartAction::MakeReal { objects: linked });
+            }
+        }
+        return true;
+    }
     let linked = pick == live_id!(part_duplicate_linked);
     let copy = pick == live_id!(part_duplicate_copy);
     let delete = pick == live_id!(part_delete);
@@ -400,14 +417,32 @@ script_mod! {
 
     let EyeIcon = ToolIcon{}
 
-    // A row's fold chevron, the feature tree's: right while folded, down while open. The whole
-    // 18 x 22 slot takes the press; only the small chevron draws (no face on hover or press).
+    // A row's fold disclosure triangle, matching `PropSection`'s filled triangle: right while
+    // folded, down while open. The whole 18 x 16 slot takes the press; only the triangle draws.
     let FoldIcon = mod.widgets.FabIconButton{
         width: 18
-        height: 22
-        icon_walk: Walk{width: 10 height: 10}
-        draw_bg +: {pixel: fn() { return vec4(0.0) }}
-        draw_icon +: {color: fab.color_text_dim}
+        height: 16
+        icon_walk: Walk{width: 0 height: 0}
+        draw_bg +: {
+            opened: instance(0.0)
+            tri_color: uniform(fab.color_text_dim)
+            tri_hover: uniform(fab.color_text_hover)
+            pixel: fn() {
+                let dpi = self.draw_pass.dpi_factor
+                let c = (floor((self.rect_pos + self.rect_size * 0.5) * dpi) + 0.5) / dpi - self.rect_pos
+                let s = theme.prop_chevron
+                let b = s * 0.35
+                let h = b * 1.6
+                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                sdf.rotate(self.opened * PI * 0.5, c.x, c.y)
+                sdf.move_to(c.x - h * 0.4, c.y - b)
+                sdf.line_to(c.x + h * 0.6, c.y)
+                sdf.line_to(c.x - h * 0.4, c.y + b)
+                sdf.close_path()
+                sdf.fill(self.tri_color.mix(self.tri_hover, max(self.hover, self.down)))
+                return sdf.result
+            }
+        }
     }
 
     // A Transform number row: its label column the Parameters rows' (`param_panel::LABEL_W`), so
@@ -424,33 +459,41 @@ script_mod! {
         show_bg: true
         draw_bg +: { color: fab.color_editor }
         draw_shade: mod.draw.FabScrollShade{}
-        // the toolbar: the area's editor selector, then the filter
+        // the toolbar: the area's editor selector, then the filter; as the Plate view's sidebar
+        // (`stage`'s `part_side`), its title, the filter and its minimize/expand button
         tools := mod.widgets.FabEditorBar{
+            title := mod.widgets.FabLabel{ visible: false text: "Parts" draw_text +: { text_style: theme.font_bold{font_size: fab.font_size_ui} } }
             // narrows the list to the parts whose names hold every word typed (Add, Feature and
             // Shape stand in the 3D view's bar)
             filter := mod.widgets.FabSearch{
                 width: Fill{min: 60}
                 row +: { input +: { empty_text: "Filter" a11y: {label: "Filter parts"} } }
             }
+            side_close := ToolIcon{ visible: false a11y: {label: "Minimize parts"} draw_icon +: { svg: crate_resource("self://resources/icons/chevron_up.svg") } }
+            side_open := ToolIcon{ visible: false a11y: {label: "Expand parts"} draw_icon +: { svg: crate_resource("self://resources/icons/chevron_down.svg") } }
         }
-        mod.widgets.FabHr{}
+        hr := mod.widgets.FabHr{}
         empty := View{
             width: Fill
             height: Fit
-            padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
+            padding: Inset{left: 14 right: 14 top: #(crate::ui::widgets::PANEL_TOP) bottom: 14}
             visible: false
             mod.widgets.FabLabelDim{ width: Fill text: "No parts yet. Add a shape, drop an STL, 3MF or glTF file on the window, or ask the AI to design one." }
         }
-        list := PortalList{
+        list_wrap := View{
             width: Fill
             height: Fill
-            flow: Down
-            auto_tail: false
-            // A press picks a row; the list scrolls with the wheel and its bar, never by a drag.
-            drag_scrolling: false
-            // An open part's boolean tree, right under its row (the outliner's features).
-            Features := mod.widgets.FabFeatureTree{ margin: Inset{right: 2} }
-            Row := View{
+            padding: Inset{left: theme.prop_pad right: theme.prop_pad top: #(crate::ui::widgets::PANEL_TOP) bottom: theme.prop_section_gap * 2.0}
+            list := PortalList{
+                width: Fill
+                height: Fill
+                flow: Down
+                auto_tail: false
+                // A press picks a row; the list scrolls with the wheel and its bar, never by a drag.
+                drag_scrolling: false
+                // An open part's boolean tree, right under its row (the outliner's features).
+                Features := mod.widgets.FabFeatureTree{}
+                Row := View{
                 width: Fill
                 height: 34
                 flow: Right
@@ -486,11 +529,11 @@ script_mod! {
                         }
                     }
                 }
-                // The fold's slot is kept on every row, so the swatches line up.
+                // The fold's slot is kept on every row, top-aligned with the part's name line.
                 fold := View{
-                    width: 18 height: Fill flow: Overlay align: Align{x: 0.5 y: 0.5}
-                    branch := FoldIcon{ visible: false a11y: {label: "Expand"} draw_icon +: {svg: crate_resource("self://resources/icons/chevron_right.svg")} }
-                    branch_open := FoldIcon{ visible: false a11y: {label: "Collapse"} draw_icon +: {svg: crate_resource("self://resources/icons/chevron_down.svg")} }
+                    width: 18 height: Fill flow: Overlay padding: Inset{top: 2} align: Align{x: 0.5 y: 0.0}
+                    branch := FoldIcon{ visible: false a11y: {label: "Expand"} draw_bg +: {opened: 0.0} }
+                    branch_open := FoldIcon{ visible: false a11y: {label: "Collapse"} draw_bg +: {opened: 1.0} }
                 }
                 linked := View{
                     width: 14 height: 14 visible: false
@@ -523,8 +566,8 @@ script_mod! {
                         draw_text +: { color: fab.color_text_dim row_alpha: instance(1.0) get_color: fn() { return vec4(self.color.rgb, self.color.a * self.row_alpha) } }
                     }
                 }
-                // The engine that builds the part (Exact, Field, Mesh) as a pill; its tip says what
-                // that engine is good at (`PartEngine::tip`).
+                // The engine that builds the part (Exact, Field, Mesh) as an outlined pill with no
+                // solid fill; its tip says what that engine is good at (`PartEngine::tip`).
                 engine_tip := FabTip{
                     engine := View{
                         width: Fit
@@ -534,13 +577,14 @@ script_mod! {
                         cursor: MouseCursor.Hand
                         show_bg: true
                         draw_bg +: {
+                            outline_color: uniform(fab.color_group_border)
                             pixel: fn() {
                                 let dpi = self.draw_pass.dpi_factor
-                                let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos
-                                let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos
+                                let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos + vec2(0.5)
+                                let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos - vec2(0.5)
                                 let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
                                 sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, fab.radius)
-                                sdf.fill(fab.color_field)
+                                sdf.stroke(self.outline_color, 0.5)
                                 return sdf.result
                             }
                         }
@@ -591,8 +635,10 @@ script_mod! {
                     }
                 }
             }
+            }
         }
         footer := View{
+            visible: false
             width: Fill
             height: Fit
             padding: Inset{left: 10 right: 10 top: 6 bottom: 8}
@@ -658,7 +704,7 @@ script_mod! {
         none := PropSection{
             // (one section alone: nothing to move it among)
             grip: false
-            margin: Inset{left: theme.prop_pad right: theme.prop_pad bottom: theme.prop_section_gap}
+            margin: Inset{left: theme.prop_pad right: theme.prop_pad top: #(crate::ui::widgets::PANEL_TOP) bottom: theme.prop_section_gap * 2.0}
             header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/grid.svg")}} title +: {text: "Plate"}}}
             body +: {
                 plate_summary := mod.widgets.FabLabel{width: Fill text: "" a11y: {label: "Plate summary"}}
@@ -713,13 +759,22 @@ script_mod! {
                             // The part's actions as a light strip (duplicate and delete are the parts list's menu;
                             // Drop to plate and Frame selected are the 3D view's toolbar's).
                             buttons := View{
-                                width: Fill height: Fit flow: Right spacing: 2 margin: Inset{top: 4}
+                                width: Fill height: Fit flow: Right spacing: 4 margin: Inset{top: 4}
                                 align: Align{x: 0.0 y: 0.5}
                                 FabTip{text: "Make printable"
                                     make_printable := mod.widgets.FabActionButton{
                                         visible: false
                                         a11y: {label: "Make printable"}
                                         draw_icon +: {svg: crate_resource("self://resources/icons/cube.svg")}
+                                    }
+                                }
+                                FabTip{text: "Turn selected linked instance(s) into independent full copies"
+                                    make_real := mod.widgets.FabButton{
+                                        visible: false
+                                        text: "Make real"
+                                        height: 22
+                                        padding: Inset{left: 8 right: 8}
+                                        a11y: {label: "Make real"}
                                     }
                                 }
                             }
@@ -756,33 +811,25 @@ script_mod! {
     }
 }
 
-/// The plate's Add menu (its button stands in the 3D view's bar): importing models and creating
-/// parts from pictures. 3D primitives live in the floating vertical toolbar's primitives submenu;
-/// demos are the Plates grid's; what changes a part is Modify's. Handled for the app (`main`),
-/// wherever the button is, so a second 3D view raises no second menu.
-pub fn part_add_menu(cx: &mut Cx, actions: &Actions) {
-    if let Some(anchor) = dropdown_clicked(actions, ADD_MENU) {
-        let items = vec![
-            // tiles: short labels (the import's formats and key are in its dialog and the keymap)
-            MenuItem::new(live_id!(add_import), "Import…").svg("self://resources/icons/import.svg"),
-            MenuItem::new(live_id!(add_picture), "Colour picture…").svg("self://resources/icons/palette.svg"),
-            MenuItem::new(live_id!(add_image), "From image…").svg("self://resources/icons/spark.svg"),
-        ];
-        open_menu(cx, ADD_MENU, items, anchor, MenuPlace::Below);
-    }
-    if let Some(pick) = menu_picked(actions, ADD_MENU) {
-        if pick == live_id!(add_import) {
-            cx.action(ShellAction::ImportDialog);
-        } else if pick == live_id!(add_picture) {
-            cx.action(ShellAction::ColourPictureDialog);
-        } else if pick == live_id!(add_image) {
-            cx.action(ShellAction::ImageToPartDialog);
-        }
-    }
-}
-
 pub fn selected_parts(state: &AppState) -> Vec<usize> {
     state.plate.parts.iter().enumerate().filter(|(_, p)| p.element.is_some_and(|e| state.scene_state.selection.set.contains(&e))).map(|(i, _)| i).collect()
+}
+
+/// True when `part` shares its script with at least one other linked placement on the plate.
+pub fn is_linked_instance(state: &AppState, part: &PlatePart) -> bool {
+    part.link > 0 || state.plate.parts.iter().any(|other| other.script == part.script && other.link > 0)
+}
+
+/// Selected non-hidden objects that belong to a linked instance group (eligible for "Make real").
+pub fn selected_linked_objects(state: &AppState) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in selected_parts(state) {
+        let p = &state.plate.parts[i];
+        if !p.hidden && is_linked_instance(state, p) && !out.contains(&p.object) {
+            out.push(p.object.clone());
+        }
+    }
+    out
 }
 
 /// The part the part panel edits: the primary selection's.
@@ -876,9 +923,23 @@ enum RenameTarget {
 pub struct FabPartsPanel {
     #[deref]
     view: View,
+    /// The Plate view's sidebar (`stage`'s `part_side`) instead of the dock's `Parts` tab.
+    #[live]
+    is_sidebar: bool,
     /// The shadow under the toolbar while the list is scrolled down.
     #[live]
     draw_shade: DrawQuad,
+    /// Maximum height (pt) the sidebar card may occupy in the 3D view's right column.
+    #[rust]
+    sidebar_max_h: f64,
+    #[rust]
+    sidebar_minimized: Option<bool>,
+    #[rust]
+    sidebar_fold: Option<(std::time::Instant, bool)>,
+    #[rust]
+    sidebar_next_frame: NextFrame,
+    #[rust]
+    sidebar_last_h: f64,
     #[rust]
     revision: Option<u64>,
     #[rust]
@@ -936,6 +997,17 @@ pub struct FabPartsPanel {
 }
 
 impl FabPartsPanel {
+    pub(crate) fn set_sidebar_max_h(&mut self, max_h: f64) {
+        self.sidebar_max_h = max_h;
+    }
+
+    pub(crate) fn set_filter(&mut self, cx: &mut Cx, text: String) {
+        if self.filter != text {
+            self.filter = text;
+            self.view.redraw(cx);
+        }
+    }
+
     fn focus_row(&mut self, cx: &mut Cx, scope: &mut Scope, key: u64) {
         self.focused = Some(key);
         cx.set_key_focus(self.view.area());
@@ -1142,9 +1214,14 @@ impl Widget for FabPartsPanel {
     fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         for &i in &self.order {
             let (row, shown) = (&self.tree[i], &self.rows[i]);
+            let row_rect = if shown.rect.is_some() && shown.area.is_valid(cx) {
+                shown.area.rect(cx)
+            } else {
+                shown.rect.unwrap_or_default()
+            };
             let mut node = a11y_tree::Node {
                 role: a11y_tree::Role::TreeItem,
-                bounds: makepad_platform::a11y::semantic_rect(shown.rect.unwrap_or_default()),
+                bounds: makepad_platform::a11y::semantic_rect(row_rect),
                 level: depth(&self.tree, row) + 1,
                 pos_in_set: row.pos_in_set,
                 set_size: row.set_size,
@@ -1206,7 +1283,12 @@ impl Widget for FabPartsPanel {
         } else if request.action == Actions::FOCUS {
             self.focus_row(cx, scope, key);
         } else if request.action == Actions::SHOW_MENU {
-            self.open_row_menu(cx, scope, &row, self.rows[i].rect.unwrap_or_default());
+            let anchor = if self.rows[i].rect.is_some() && self.rows[i].area.is_valid(cx) {
+                self.rows[i].area.rect(cx)
+            } else {
+                self.rows[i].rect.unwrap_or_default()
+            };
+            self.open_row_menu(cx, scope, &row, anchor);
         } else if self.expanded(&row).is_some() && (request.action == Actions::EXPAND || request.action == Actions::COLLAPSE) {
             if self.expanded(&row) != Some(request.action == Actions::EXPAND) { self.toggle_row(cx, key); }
         } else {
@@ -1216,6 +1298,17 @@ impl Widget for FabPartsPanel {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if self.sidebar_next_frame.is_event(event).is_some() {
+            self.view.redraw(cx);
+        }
+        let active = scope.data.get::<AppState>().is_none_or(|state| {
+            if self.is_sidebar {
+                !held_events::in_hidden_subtree(cx) && state.ui.parts_side_shown
+            } else {
+                state.ui.on_screen(crate::ui::editors::Editor::Parts)
+            }
+        });
+        if !active { return; }
         let stale_measures = scope.data.get::<AppState>().is_some_and(|s| self.published_measures != Some(s.measures_structure));
         if stale_measures { self.forget_measurement_targets(); }
         self.view.handle_event(cx, event, scope);
@@ -1460,6 +1553,57 @@ impl Widget for FabPartsPanel {
             shown.rect = None;
             shown.area = Area::Empty;
         }
+        let minimized = self.is_sidebar && !state.ui.parts_sidebar;
+        if self.is_sidebar {
+            if self.sidebar_minimized.is_some_and(|m| m != minimized) {
+                self.sidebar_fold = Some((std::time::Instant::now(), !minimized));
+            }
+            self.sidebar_minimized = Some(minimized);
+            let list = self.view.portal_list(cx, ids!(list));
+            let mut desired_h = 0.0;
+            for (pos, &(i, is_tree)) in self.items.iter().enumerate() {
+                if is_tree {
+                    let key = self.tree[i].key;
+                    let open = self.reveal.get(&key).map_or(if self.closed_trees.contains(&key) { 0.0 } else { 1.0 }, |(now, _)| *now);
+                    if let Some(instance) = self.tree_of.get(&key) {
+                        let live = list.get_item(pos)
+                            .and_then(|(_, item)| item.borrow::<crate::ui::code::FabFeatureTree>().filter(|t| t.instance.as_deref() == Some(instance.as_str())).map(|t| t.current_height(state, instance, open)));
+                        desired_h += live.unwrap_or_else(|| crate::ui::code::feature_tree_height(state, instance, open));
+                    }
+                } else {
+                    desired_h += 34.0;
+                }
+            }
+            const LIST_PAD_V: f64 = crate::ui::widgets::PANEL_TOP + 4.0;
+            let max_h = (if self.sidebar_max_h > 0.0 { self.sidebar_max_h } else { 320.0 } - 48.0).max(68.0);
+            let target_h = if self.tree.is_empty() { 0.0 } else { (desired_h + LIST_PAD_V).clamp(34.0 + LIST_PAD_V, max_h).round() };
+            let (show_empty, show_list, list_h) = match self.sidebar_fold {
+                Some((since, opening)) => {
+                    let f = (since.elapsed().as_secs_f64() / FOLD_TIME).clamp(0.0, 1.0);
+                    let eased = f * f * (3.0 - 2.0 * f);
+                    let k = if opening { eased } else { 1.0 - eased };
+                    let base = if opening { target_h } else { self.sidebar_last_h.max(target_h) };
+                    if f >= 1.0 {
+                        self.sidebar_fold = None;
+                        (!minimized && self.tree.is_empty(), !minimized && !self.tree.is_empty(), target_h)
+                    } else {
+                        self.sidebar_next_frame = cx.new_next_frame();
+                        (false, !self.tree.is_empty(), (base * k).round().max(0.0))
+                    }
+                }
+                None => (!minimized && self.tree.is_empty(), !minimized && !self.tree.is_empty(), target_h),
+            };
+            if !minimized && self.sidebar_fold.is_none() {
+                self.sidebar_last_h = target_h;
+            }
+            self.view.view(cx, ids!(empty)).set_visible(cx, show_empty);
+            let list_wrap = self.view.view(cx, ids!(list_wrap));
+            list_wrap.set_visible(cx, show_list);
+            if let Some(mut lw) = list_wrap.borrow_mut() {
+                lw.walk.height = Size::Fixed(list_h);
+            }
+            self.view.view(cx, ids!(footer)).set_visible(cx, false);
+        }
         self.visible_rows.clear();
         let old_area = self.view.area();
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
@@ -1546,9 +1690,11 @@ impl Widget for FabPartsPanel {
             state.ui.refresh_plate_keys(old_area, self.view.area());
         }
         // the list scrolled down: a shadow along its top, under the toolbar
-        let list = self.view.portal_list(cx, ids!(list));
-        let (first_id, first_scroll) = (list.first_id(), list.scroll_position());
-        crate::ui::widgets::draw_scroll_shade(cx, &mut self.draw_shade, list.area().rect(cx), first_id, first_scroll);
+        if !minimized && (!self.is_sidebar || !self.tree.is_empty()) {
+            let list = self.view.portal_list(cx, ids!(list));
+            let (first_id, first_scroll) = (list.first_id(), list.scroll_position());
+            crate::ui::widgets::draw_scroll_shade(cx, &mut self.draw_shade, list.area().rect(cx), first_id, first_scroll);
+        }
         DrawStep::done()
     }
 }
@@ -2258,6 +2404,9 @@ pub struct FabPartPanel {
     minimized: Option<bool>,
     #[rust]
     next_frame: NextFrame,
+    /// Search query driven from the unified sidebar header when `is_sidebar` is true.
+    #[rust]
+    sidebar_filter: Option<String>,
 }
 
 /// The Part sidebar's sections, in fold order.
@@ -2329,6 +2478,13 @@ impl FabPartPanel {
         self.set_folds(cx, [false; 4]);
     }
 
+    pub(crate) fn set_sidebar_filter(&mut self, cx: &mut Cx, text: String) {
+        if self.sidebar_filter.as_deref() != Some(text.as_str()) {
+            self.sidebar_filter = Some(text);
+            self.view.redraw(cx);
+        }
+    }
+
     /// Its sections open (true) or folded, as they are.
     fn folds_now(&self, cx: &Cx) -> [bool; 4] {
         SECTIONS.map(|path| self.view.widget(cx, path).as_prop_section().is_open(cx))
@@ -2385,11 +2541,14 @@ impl Widget for FabPartPanel {
             }
         }
         // a section held by its grip moves with the pointer, the others sliding aside
-        // (`section_reorder`): first, and with its animation's frames too
+        // (`section_reorder`): first, and with its animation's frames too. `body.rest` has
+        // `new_batch: true`, so redrawing `self.view` alone skips re-recording the sections.
         if matches!(event, Event::MouseDown(_) | Event::MouseMove(_) | Event::MouseUp(_) | Event::NextFrame(_)) {
             let order: Vec<(LiveId, WidgetRef, WidgetRef)> = [(live_id!(transform_slot), live_id!(transform)), (live_id!(params_slot), live_id!(params)), (live_id!(colours_slot), live_id!(colours)), (live_id!(issues_slot), live_id!(issues))]
                 .into_iter().map(|(slot, id)| (slot, self.view.widget(cx, &[id]), self.view.widget(cx, &[slot]))).collect();
-            crate::ui::widgets::section_reorder(cx, event, live_id!(part_sections), &order, self.view.area());
+            if crate::ui::widgets::section_reorder(cx, event, live_id!(part_sections), &order, self.view.area()) {
+                self.view.view(cx, ids!(body.rest)).redraw(cx);
+            }
         }
         // the headers first: a press reads the fold it is about to turn
         if matches!(event, Event::MouseMove(_) | Event::MouseDown(_) | Event::MouseUp(_) | Event::MouseLeave(_) | Event::ClearHover) {
@@ -2410,6 +2569,12 @@ impl Widget for FabPartPanel {
         }
         if p.imported_mesh && v.button(cx, ids!(body.transform.buttons.make_printable)).clicked(actions) {
             cx.action(PartAction::MakePrintable { object: object.clone() });
+        }
+        if v.button(cx, ids!(body.transform.buttons.make_real)).clicked(actions) {
+            let objects = selected_linked_objects(state);
+            if !objects.is_empty() {
+                cx.action(PartAction::MakeReal { objects });
+            }
         }
         let o = p.origin;
         let anchor_xyz = state.ui.part_anchor.xyz_in(state, p);
@@ -2498,8 +2663,9 @@ impl Widget for FabPartPanel {
         if let Some(state) = scope.data.get::<AppState>() {
             // As it shows now: a part being placed reads where it is, not where it was.
             let part = active_part(state).map(|i| (i, shown_part(state, &state.plate.parts[i])));
-            self.view.widget(cx, ids!(none)).set_visible(cx, part.is_none());
-            if part.is_none() {
+            let minimized = self.is_sidebar && !state.ui.part_sidebar;
+            self.view.widget(cx, ids!(none)).set_visible(cx, part.is_none() && !minimized);
+            if part.is_none() && !minimized {
                 self.view.label(cx, ids!(none.plate_summary)).set_text(cx, &plate_summary(state));
             }
             // each object's sections as it left them
@@ -2507,7 +2673,6 @@ impl Widget for FabPartPanel {
             self.follow_folds(cx, object);
             // (a widget, not a View: the body is a scroll box with a shadow, `FabScroll`); the
             // Plate view's sidebar minimized shows its bar alone, the body easing shut and open
-            let minimized = self.is_sidebar && !state.ui.part_sidebar;
             if self.minimized.is_some_and(|m| m != minimized) && part.is_some() {
                 self.fold = Some((std::time::Instant::now(), !minimized));
             }
@@ -2535,6 +2700,7 @@ impl Widget for FabPartPanel {
             if let Some((index, p)) = part {
                 let v = &self.view;
                 v.button(cx, ids!(body.transform.buttons.make_printable)).set_visible(cx, p.imported_mesh);
+                v.button(cx, ids!(body.transform.buttons.make_real)).set_visible(cx, !selected_linked_objects(state).is_empty());
                 let can_edit = !state.slice_blocks_edits();
                 for id in [ids!(body.transform.xy), ids!(body.transform.rs), ids!(body.transform.anchor_row)] {
                     v.widget(cx, id).set_visible(cx, can_edit);
@@ -2583,7 +2749,11 @@ impl Widget for FabPartPanel {
             }
         }
         // the toolbar's search filters the sections' rows (`filter_sections`)
-        let query = self.view.text_input(cx, ids!(editor_bar.search.row.input)).text();
+        let query = if self.is_sidebar {
+            self.sidebar_filter.clone().unwrap_or_default()
+        } else {
+            self.view.text_input(cx, ids!(editor_bar.search.row.input)).text()
+        };
         let sections = [ids!(transform), ids!(params), ids!(colours), ids!(issues)].map(|path| self.view.widget(cx, path));
         crate::ui::widgets::filter_sections(cx, LiveId(self.view.widget_uid().0), &query, &sections);
         let step = self.view.draw_walk(cx, scope, walk);

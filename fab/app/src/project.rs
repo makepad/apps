@@ -515,9 +515,11 @@ pub fn project_extrude_plan(
     height: f64,
     conformal: bool,
 ) -> Result<ProjectPlan, String> {
-    if !height.is_finite() || height < 0.1 {
+    if !height.is_finite() || height.abs() < 0.1 {
         return Err("Projected extrusion height must be at least 0.1 mm.".into());
     }
+    let is_cut = height < 0.0;
+    let depth = height.abs();
     let dlen = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
     if !dlen.is_finite() || dlen < 1e-9 {
         return Err("Invalid projection direction.".into());
@@ -557,10 +559,16 @@ pub fn project_extrude_plan(
 
     // Compute safe prism start depth `s_lo` inside the target without poking out the back wall.
     let sink = (span.min_thick * 0.35).clamp(0.5, 4.0);
-    let mut s_lo = span.s_front_min - sink;
-    if let Some(sb_max) = span.s_back_max {
-        if sb_max < span.s_front_min - 0.15 {
-            s_lo = s_lo.max(sb_max + 0.15);
+    let mut s_lo = if is_cut {
+        span.s_front_min - depth - if conformal { 5.0 } else { 0.0 }
+    } else {
+        span.s_front_min - sink
+    };
+    if !is_cut {
+        if let Some(sb_max) = span.s_back_max {
+            if sb_max < span.s_front_min - 0.15 {
+                s_lo = s_lo.max(sb_max + 0.15);
+            }
         }
     }
     let base_depth = (span.s_front_max - s_lo).max(0.5);
@@ -581,9 +589,10 @@ pub fn project_extrude_plan(
 
     // Script-space outward unit direction: plate (ox, oy, oz) -> script (ox, oz, -oy).
     let sdir = [outward[0], outward[2], -outward[1]];
-    let n_steps = if conformal && span.min_thick > 0.2 && height > span.min_thick * 0.65 {
+    let sdir_in = [-sdir[0], -sdir[1], -sdir[2]];
+    let n_steps = if conformal && span.min_thick > 0.2 && depth > span.min_thick * 0.65 {
         let step = (span.min_thick * 0.6).max(0.5);
-        (height / step).ceil().clamp(2.0, 8.0) as usize
+        (depth / step).ceil().clamp(2.0, 8.0) as usize
     } else {
         1
     };
@@ -598,7 +607,13 @@ pub fn project_extrude_plan(
     let obj_name = "projected".to_string();
 
     let mut src = String::from(fab_model::program::EMPTY);
-    let mode_tag = if conformal { "conformal" } else { "flat" };
+    let mode_tag = if is_cut {
+        if conformal { "cut-conformal" } else { "cut-flat" }
+    } else if conformal {
+        "conformal"
+    } else {
+        "flat"
+    };
     src.push_str(&format!("{MARK} {mode_tag} {target_obj}\n"));
     if inlined.uses_sketch_helpers {
         src.push_str(SKETCH_HELPERS);
@@ -608,86 +623,157 @@ pub fn project_extrude_plan(
     }
     src.push_str(&inlined.fn_code);
     src.push_str(&format!(
-        "let proj_height = param({}, min: 0.2mm, max: 200mm, label: \"Height\", group: \"projected\")\n",
-        fmt_mm(height)
+        "let proj_height = param({}, min: 0.2mm, max: 200mm, label: \"{}\", group: \"projected\")\n",
+        fmt_mm(depth),
+        if is_cut { "Depth" } else { "Height" }
     ));
 
     let fn_call = format!("{}()", inlined.fn_name);
     if use_brep {
         let t_placed = wrap_place(&fn_call, at_t, rot_t, scale_t);
         src.push_str(&format!("let t_base = {t_placed}\n"));
-        let p_h_expr = if conformal {
-            format!("{} + proj_height", fmt_mm(base_depth + 5.0))
-        } else {
-            format!("{} + proj_height", fmt_mm(base_depth))
-        };
-        src.push_str(&format!(
-            "let p_local = m.brep.extrude({{sketch: {sketch_expr} plane: @xz height: {p_h_expr} at: [0mm, {}, 0mm]}})\n",
-            fmt_mm(s_lo_rel)
-        ));
-        src.push_str(&format!(
-            "let prism = {}\n",
-            wrap_place("p_local", at_p, rot_p, [1.0, 1.0, 1.0])
-        ));
-        if conformal {
-            if n_steps == 1 {
-                let shift = fmt_shift_expr(sdir, 1.0);
-                src.push_str(&format!("let t_out = m.brep.place(t_base, {{at: {shift}}})\n"));
-                src.push_str("let clipped = m.brep.intersect(prism, t_out)\n");
+        if is_cut {
+            let cut_h_expr = if conformal {
+                format!("{} + proj_height", fmt_mm((span.s_front_max - span.s_front_min).max(0.5) + 10.0))
             } else {
-                for k in 1..=n_steps {
-                    let frac = k as f64 / n_steps as f64;
-                    let shift = fmt_shift_expr(sdir, frac);
-                    src.push_str(&format!("let t_step_{k} = m.brep.place(t_base, {{at: {shift}}})\n"));
+                format!("{} + proj_height", fmt_mm(5.0))
+            };
+            let cut_lo_expr = if conformal {
+                format!("{} - proj_height", fmt_mm(span.s_front_min - origin_s - 5.0))
+            } else {
+                format!("{} - proj_height", fmt_mm(span.s_front_max - origin_s))
+            };
+            src.push_str(&format!(
+                "let p_local = m.brep.extrude({{sketch: {sketch_expr} plane: @xz height: {cut_h_expr} at: [0mm, {cut_lo_expr}, 0mm]}})\n"
+            ));
+            src.push_str(&format!(
+                "let prism = {}\n",
+                wrap_place("p_local", at_p, rot_p, [1.0, 1.0, 1.0])
+            ));
+            if conformal {
+                if n_steps == 1 {
+                    let shift = fmt_shift_expr(sdir_in, 1.0);
+                    src.push_str(&format!("let t_in = m.brep.place(t_base, {{at: {shift}}})\n"));
+                    src.push_str("let cutter = m.brep.subtract(prism, t_in)\n");
+                } else {
+                    for k in 1..=n_steps {
+                        let frac = k as f64 / n_steps as f64;
+                        let shift = fmt_shift_expr(sdir_in, frac);
+                        src.push_str(&format!("let t_step_{k} = m.brep.place(t_base, {{at: {shift}}})\n"));
+                    }
+                    let mut acc = "t_step_1".to_string();
+                    for k in 2..=n_steps {
+                        src.push_str(&format!("let t_swept_{k} = m.brep.union({acc}, t_step_{k})\n"));
+                        acc = format!("t_swept_{k}");
+                    }
+                    src.push_str(&format!("let cutter = m.brep.subtract(prism, {acc})\n"));
                 }
-                let mut acc = "t_step_1".to_string();
-                for k in 2..=n_steps {
-                    src.push_str(&format!("let t_swept_{k} = m.brep.union({acc}, t_step_{k})\n"));
-                    acc = format!("t_swept_{k}");
-                }
-                src.push_str(&format!("let clipped = m.brep.intersect(prism, {acc})\n"));
+                src.push_str(&format!("let {obj_name} = m.brep.subtract(t_base, cutter)\n"));
+            } else {
+                src.push_str(&format!("let {obj_name} = m.brep.subtract(t_base, prism)\n"));
             }
-            src.push_str(&format!("let {obj_name} = m.brep.subtract(clipped, t_base)\n"));
         } else {
-            src.push_str(&format!("let {obj_name} = m.brep.subtract(prism, t_base)\n"));
+            let p_h_expr = if conformal {
+                format!("{} + proj_height", fmt_mm(base_depth + 5.0))
+            } else {
+                format!("{} + proj_height", fmt_mm(base_depth))
+            };
+            src.push_str(&format!(
+                "let p_local = m.brep.extrude({{sketch: {sketch_expr} plane: @xz height: {p_h_expr} at: [0mm, {}, 0mm]}})\n",
+                fmt_mm(s_lo_rel)
+            ));
+            src.push_str(&format!(
+                "let prism = {}\n",
+                wrap_place("p_local", at_p, rot_p, [1.0, 1.0, 1.0])
+            ));
+            if conformal {
+                if n_steps == 1 {
+                    let shift = fmt_shift_expr(sdir, 1.0);
+                    src.push_str(&format!("let t_out = m.brep.place(t_base, {{at: {shift}}})\n"));
+                    src.push_str("let clipped = m.brep.intersect(prism, t_out)\n");
+                } else {
+                    for k in 1..=n_steps {
+                        let frac = k as f64 / n_steps as f64;
+                        let shift = fmt_shift_expr(sdir, frac);
+                        src.push_str(&format!("let t_step_{k} = m.brep.place(t_base, {{at: {shift}}})\n"));
+                    }
+                    let mut acc = "t_step_1".to_string();
+                    for k in 2..=n_steps {
+                        src.push_str(&format!("let t_swept_{k} = m.brep.union({acc}, t_step_{k})\n"));
+                        acc = format!("t_swept_{k}");
+                    }
+                    src.push_str(&format!("let clipped = m.brep.intersect(prism, {acc})\n"));
+                }
+                src.push_str(&format!("let {obj_name} = m.brep.subtract(clipped, t_base)\n"));
+            } else {
+                src.push_str(&format!("let {obj_name} = m.brep.subtract(prism, t_base)\n"));
+            }
         }
     } else {
         let t_placed = wrap_mesh_place(&fn_call, at_t, rot_t, scale_t);
         src.push_str(&format!("let t_base = {t_placed}\n"));
-        let p_h_expr = if conformal {
-            format!("{} + proj_height", fmt_mm(base_depth + 5.0))
-        } else {
-            format!("{} + proj_height", fmt_mm(base_depth))
-        };
-        src.push_str(&format!(
-            "let p_local = m.extrude({{sketch: {sketch_expr} plane: @xz height: {p_h_expr} at: [0mm, {}, 0mm]}})\n",
-            fmt_mm(s_lo_rel)
-        ));
-        src.push_str(&format!(
-            "let prism = {}\n",
-            wrap_mesh_place("p_local", at_p, rot_p, [1.0, 1.0, 1.0])
-        ));
-        if conformal {
-            if n_steps == 1 {
-                let shift = fmt_shift_expr(sdir, 1.0);
-                src.push_str(&format!("let t_out = m.instance(t_base, [Place{{at: {shift}}}])\n"));
-                src.push_str("let clipped = m.intersect(prism, t_out)\n");
+        if is_cut {
+            let cut_h_expr = if conformal {
+                format!("{} + proj_height", fmt_mm((span.s_front_max - span.s_front_min).max(0.5) + 10.0))
             } else {
-                for k in 1..=n_steps {
-                    let frac = k as f64 / n_steps as f64;
-                    let shift = fmt_shift_expr(sdir, frac);
-                    src.push_str(&format!("let t_step_{k} = m.instance(t_base, [Place{{at: {shift}}}])\n"));
-                }
-                let mut acc = "t_step_1".to_string();
-                for k in 2..=n_steps {
-                    src.push_str(&format!("let t_swept_{k} = m.union({acc}, t_step_{k})\n"));
-                    acc = format!("t_swept_{k}");
-                }
-                src.push_str(&format!("let clipped = m.intersect(prism, {acc})\n"));
+                format!("{} + proj_height", fmt_mm(5.0))
+            };
+            let cut_lo_expr = if conformal {
+                format!("{} - proj_height", fmt_mm(span.s_front_min - origin_s - 5.0))
+            } else {
+                format!("{} - proj_height", fmt_mm(span.s_front_max - origin_s))
+            };
+            src.push_str(&format!(
+                "let p_local = m.extrude({{sketch: {sketch_expr} plane: @xz height: {cut_h_expr} at: [0mm, {cut_lo_expr}, 0mm]}})\n"
+            ));
+            src.push_str(&format!(
+                "let prism = {}\n",
+                wrap_mesh_place("p_local", at_p, rot_p, [1.0, 1.0, 1.0])
+            ));
+            if conformal {
+                let shift = fmt_shift_expr(sdir_in, 1.0);
+                src.push_str(&format!("let t_in = m.instance(t_base, [Place{{at: {shift}}}])\n"));
+                src.push_str("let cutter = m.subtract(prism, t_in)\n");
+                src.push_str(&format!("let {obj_name} = m.subtract(t_base, cutter)\n"));
+            } else {
+                src.push_str(&format!("let {obj_name} = m.subtract(t_base, prism)\n"));
             }
-            src.push_str(&format!("let {obj_name} = m.subtract(clipped, t_base)\n"));
         } else {
-            src.push_str(&format!("let {obj_name} = m.subtract(prism, t_base)\n"));
+            let p_h_expr = if conformal {
+                format!("{} + proj_height", fmt_mm(base_depth + 5.0))
+            } else {
+                format!("{} + proj_height", fmt_mm(base_depth))
+            };
+            src.push_str(&format!(
+                "let p_local = m.extrude({{sketch: {sketch_expr} plane: @xz height: {p_h_expr} at: [0mm, {}, 0mm]}})\n",
+                fmt_mm(s_lo_rel)
+            ));
+            src.push_str(&format!(
+                "let prism = {}\n",
+                wrap_mesh_place("p_local", at_p, rot_p, [1.0, 1.0, 1.0])
+            ));
+            if conformal {
+                if n_steps == 1 {
+                    let shift = fmt_shift_expr(sdir, 1.0);
+                    src.push_str(&format!("let t_out = m.instance(t_base, [Place{{at: {shift}}}])\n"));
+                    src.push_str("let clipped = m.intersect(prism, t_out)\n");
+                } else {
+                    for k in 1..=n_steps {
+                        let frac = k as f64 / n_steps as f64;
+                        let shift = fmt_shift_expr(sdir, frac);
+                        src.push_str(&format!("let t_step_{k} = m.instance(t_base, [Place{{at: {shift}}}])\n"));
+                    }
+                    let mut acc = "t_step_1".to_string();
+                    for k in 2..=n_steps {
+                        src.push_str(&format!("let t_swept_{k} = m.union({acc}, t_step_{k})\n"));
+                        acc = format!("t_swept_{k}");
+                    }
+                    src.push_str(&format!("let clipped = m.intersect(prism, {acc})\n"));
+                }
+                src.push_str(&format!("let {obj_name} = m.subtract(clipped, t_base)\n"));
+            } else {
+                src.push_str(&format!("let {obj_name} = m.subtract(prism, t_base)\n"));
+            }
         }
     }
     src.push_str(&format!("object({obj_name})\n"));
@@ -698,7 +784,11 @@ pub fn project_extrude_plan(
         .find(|p| p.object == emitted.name)
         .and_then(|p| p.color.clone());
 
-    let mut changes = vec![
+    let mut changes = Vec::new();
+    if is_cut {
+        changes.extend(plate_edit::delete_edits(c, &[target_obj.to_string()], false)?);
+    }
+    changes.extend([
         Change::AddInstance {
             file: new_file,
             source: Some(src),
@@ -725,7 +815,7 @@ pub fn project_extrude_plan(
             object: obj_name.clone(),
             arg: PlaceArg::Scale([1.0; 3]),
         },
-    ];
+    ]);
     if let Some(col) = color {
         changes.push(Change::Place {
             instance: new_inst.clone(),
@@ -734,13 +824,23 @@ pub fn project_extrude_plan(
         });
     }
 
-    let summary = format!(
-        "Projected {} onto {} ({}, {:.1} mm)",
-        spline_name,
-        part.name,
-        if conformal { "conformal" } else { "flat cap" },
-        height
-    );
+    let summary = if is_cut {
+        format!(
+            "Subtracted {} into {} ({}, {:.1} mm)",
+            spline_name,
+            part.name,
+            if conformal { "conformal" } else { "flat" },
+            depth
+        )
+    } else {
+        format!(
+            "Projected {} onto {} ({}, {:.1} mm)",
+            spline_name,
+            part.name,
+            if conformal { "conformal" } else { "flat cap" },
+            depth
+        )
+    };
     Ok(ProjectPlan {
         changes,
         instance: new_inst,

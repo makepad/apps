@@ -42,12 +42,17 @@ fn command_name(op: Op) -> &'static str {
         Op::Pull => "pull",
         Op::Hole => "hole",
         Op::Shell => "shell",
+        Op::Offset => "offset",
+        Op::Mirror => "mirror",
     }
 }
 
 /// The worker operation for a pick command, including one saved for Repeat Last.
 pub(super) fn operation(command: &str) -> Option<Op> {
-    [Op::Round, Op::Chamfer, Op::Pull, Op::Hole, Op::Shell].into_iter().find(|&op| command_name(op) == command)
+    if command == "fillet" {
+        return Some(Op::Round);
+    }
+    [Op::Round, Op::Chamfer, Op::Pull, Op::Hole, Op::Shell, Op::Offset, Op::Mirror].into_iter().find(|&op| command_name(op) == command)
 }
 
 /// The command while it lasts.
@@ -61,6 +66,10 @@ pub(super) struct RoundCmd {
 }
 
 impl RoundCmd {
+    pub(super) fn is_committing(&self) -> bool {
+        self.commit.is_some()
+    }
+
     fn kind(&self) -> ParamKind {
         if self.plan.template.kind == fab_model::params::Kind::Radius { ParamKind::Radius } else { ParamKind::Length }
     }
@@ -71,24 +80,91 @@ impl RoundCmd {
 }
 
 impl App {
-    /// Start a command on the picks. True when a new plan was requested from the worker.
+    fn is_exact_object(&self, object: &str) -> bool {
+        self.plate.as_ref().is_some_and(|ev| ev.objects.iter().any(|o| o.name == object && o.exact.is_some()))
+    }
+
+    /// Whether the current picks are compatible with starting `op` immediately.
+    pub(super) fn round_picks_ready(&self, op: Op) -> bool {
+        let picks = &self.state.picks.list;
+        if picks.is_empty() {
+            return false;
+        }
+        match op {
+            Op::Offset | Op::Mirror => true,
+            Op::Pull => picks.iter().any(|p| p.kind == "face"),
+            Op::Round => picks.iter().any(|p| {
+                matches!(p.kind.as_str(), "edge" | "chain" | "crease" | "edges")
+                    || !self.is_exact_object(&p.object)
+            }),
+            Op::Chamfer => picks.iter().any(|p| {
+                matches!(p.kind.as_str(), "edge" | "chain")
+                    || !self.is_exact_object(&p.object)
+            }),
+            Op::Hole | Op::Shell => picks.iter().any(|p| {
+                p.kind == "face" || !self.is_exact_object(&p.object)
+            }),
+        }
+    }
+
+    /// Start a command on the picks (or the active part for whole-part ops like Offset/Mirror and
+    /// non-exact Shell). When a required edge or face pick is missing, arms the pick filter so the
+    /// user's next click immediately opens the live 3D drag handle.
+    /// Returns true when a new plan was requested from the worker.
     pub(super) fn round_start(&mut self, cx: &mut Cx, op: Op) -> bool {
         self.round_again = None;
-        if self.state.picks.list.is_empty() {
+        self.pending_modify = None;
+        if self.round_picks_ready(op) {
+            self.round_end(cx);
+            let Some(host) = &mut self.host else { return false };
+            self.round_ask = Some((host.round_plan(self.state.picks.list.iter().map(|p| p.id.clone()).collect(), op), op));
+            return true;
+        }
+        let active_object = fab::ui::parts::active_part(&self.state).map(|i| self.state.plate.parts[i].object.clone());
+        if let Some(obj) = active_object {
+            let whole_ok = matches!(op, Op::Offset | Op::Mirror) || (op == Op::Shell && !self.is_exact_object(&obj));
+            if whole_ok {
+                self.round_end(cx);
+                let Some(host) = &mut self.host else { return false };
+                let target = format!("{}{obj}", fab_ai::round::OBJECT_TARGET_PREFIX);
+                self.round_ask = Some((host.round_plan(vec![target], op), op));
+                return true;
+            }
+        } else if matches!(op, Op::Offset | Op::Mirror) {
             let hint = match op {
-                Op::Pull => "Pick a face of an exact part to pull first (E)",
-                Op::Hole => "Pick the spot on a flat face of an exact part to drill first (E)",
-                Op::Shell => "Pick the faces of an exact part to leave open first (E)",
-                Op::Round | Op::Chamfer => "Pick what to round first (E): an edge, or a crease or an edit's edges on a part drawn from its field",
+                Op::Offset => "Select a part first to offset",
+                Op::Mirror => "Select a part first to mirror",
+                _ => "",
             };
             fab::tools::session::with(|s| s.hint = hint.into());
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
             return false;
         }
+        // Arm pick-then-drag mode: switch to Edit shape with the matching pick filter so one click
+        // immediately launches the 3D drag arrow.
         self.round_end(cx);
-        let Some(host) = &mut self.host else { return false };
-        self.round_ask = Some((host.round_plan(self.state.picks.list.iter().map(|p| p.id.clone()).collect(), op), op));
-        true
+        self.pending_modify = Some(op);
+        let filter = match op {
+            Op::Round | Op::Chamfer => fab::tools::picks::PickKind::Edge,
+            Op::Pull | Op::Hole | Op::Shell => fab::tools::picks::PickKind::Face,
+            Op::Offset | Op::Mirror => fab::tools::picks::PickKind::Any,
+        };
+        self.state.picks.filter = filter;
+        cx.action(ShellAction::SetTool(Tool::Select));
+        cx.action(StageAction::Gizmo(GizmoMode::Shape));
+        let hint = match op {
+            Op::Round => "Fillet: click an edge to drag its radius (Esc cancels)",
+            Op::Chamfer => "Chamfer: click an edge to drag its bevel (Esc cancels)",
+            Op::Pull => "Pull: click a flat face to drag it (Esc cancels)",
+            Op::Hole => "Hole: click a spot on a face to drill, then drag its diameter (Esc cancels)",
+            Op::Shell => "Shell: click a face to leave open, then drag wall thickness (Esc cancels)",
+            Op::Offset => "Offset: click a part to offset (Esc cancels)",
+            Op::Mirror => "Mirror: click a face to mirror across (Esc cancels)",
+        };
+        fab::tools::session::with(|s| s.hint = hint.into());
+        fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
+        cx.redraw_all();
+        false
     }
 
     /// The worker's plan for the round asked as `id`.
@@ -123,9 +199,16 @@ impl App {
             key: r.key.clone(),
             value: ParamValue::Num(value.clamp(r.plan.min, r.plan.max)),
         });
+        let mirror_preview = (op == Op::Mirror && r.plan.then.is_some() && again.is_none()).then(|| ParamAction::Preview {
+            object: r.plan.object.clone(),
+            key: r.key.clone(),
+            value: ParamValue::Num(r.plan.value),
+        });
         self.round_view(cx);
         if let Some(commit) = again {
             self.round_param(cx, &commit);
+        } else if let Some(preview) = mirror_preview {
+            self.round_param(cx, &preview);
         }
     }
 
@@ -139,7 +222,9 @@ impl App {
         let p = &r.plan;
         let on = |q: [f64; 3]| fab::tools::picks::on_plate(&self.state, &p.object, q);
         let along = |k: f64| [p.at[0] + p.dir[0] * k, p.at[1] + p.dir[1] * k, p.at[2] + p.dir[2] * k];
-        let handle = match (on(p.at), on(along(1.0)), on(along(ARROW_MM + p.value))) {
+        // Keep the handle arrow strictly along +p.dir even for signed values (Offset, Mirror, negative Pull).
+        let arrow_len = if matches!(r.op, Op::Mirror) { ARROW_MM } else { (ARROW_MM + p.value).max(ARROW_MM) };
+        let handle = match (on(p.at), on(along(1.0)), on(along(arrow_len))) {
             (Some(from), Some(one), Some(to)) => {
                 let rate = ((one[0] - from[0]).powi(2) + (one[1] - from[1]).powi(2) + (one[2] - from[2]).powi(2)).sqrt();
                 Some(fab::params::ParamHandle::Linear { from, to, rate })
@@ -177,11 +262,13 @@ impl App {
     /// The command ends (Esc, another command, the plate switched): its handle goes.
     pub(super) fn round_end(&mut self, cx: &mut Cx) {
         self.round_again = None;
+        self.pending_modify = None;
         if self.round.is_none() && self.round_ask.is_none() && self.state.params.command.is_none() {
             return;
         }
         self.round_ask = None;
-        if self.step_view.command_draft {
+        let committing = self.round.as_ref().is_some_and(RoundCmd::is_committing);
+        if !committing && (self.step_view.command_draft || self.previewing) {
             if let Some(host) = &mut self.host {
                 self.preview_floor = host.cancel_preview();
             }
@@ -276,8 +363,13 @@ impl App {
                 let key = key.clone();
                 self.state.params.dragging = None;
                 live_slice::set_drag_live(false);
-                // a value where the model is (a box closed unchanged) commits nothing
-                let unchanged = (v - r.plan.value).abs() < 1e-9 || (r.op != Op::Pull && v <= 0.0 && r.plan.then.is_some());
+                // a value where the model is (a box closed unchanged) commits nothing;
+                // a fresh Mirror commits at any plane coordinate including its starting face
+                let unchanged = match r.op {
+                    Op::Mirror if r.plan.then.is_some() => false,
+                    Op::Pull | Op::Offset | Op::Mirror => (v - r.plan.value).abs() < 1e-9,
+                    _ => (v - r.plan.value).abs() < 1e-9 || (v <= 0.0 && r.plan.then.is_some()),
+                };
                 if unchanged {
                     self.state.params.pending.retain(|(k, _)| *k != key);
                     self.param_action(cx, &P::Cancel { object: object.clone() });
@@ -337,6 +429,12 @@ impl App {
             let number = if number.contains('.') { number.trim_end_matches('0').trim_end_matches('.') } else { number.as_str() };
             let words = format!("{} {} mm", r.plan.label, number);
             self.state.picks.repeat = Some(Repeat { command: command_name(r.op).into(), value: v, words });
+            if r.op == Op::Mirror {
+                let delta = v - r.plan.value;
+                for k in 0..3 {
+                    r.plan.at[k] += r.plan.dir[k] * delta;
+                }
+            }
             r.plan.value = v;
             if let Some(then) = r.plan.then.take() {
                 // its words now say the step it wrote (the face's old name is gone with it)

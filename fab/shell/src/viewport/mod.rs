@@ -1318,6 +1318,9 @@ pub struct FabViewport {
     ssao_table: Option<CortaoTable>,
     #[rust]
     ssao_texture: Option<Texture>,
+    /// Cached GPU texture for `Matcap::Custom`, keyed by `MatcapImage::rev`.
+    #[rust]
+    matcap_texture: Option<(u64, Texture)>,
     /// Retry a pending AO pipeline when DrawShadersReady arrives, before starting StillAa.
     #[rust]
     ssao_waiting: bool,
@@ -1444,7 +1447,7 @@ pub struct FabViewport {
     print_frame: Option<print::PrintFrame>,
     /// What the composite was last recorded from: the hovered part and the shown resin layer.
     #[rust]
-    comp_key: Option<(Option<ElementId>, Option<u64>)>,
+    comp_key: Option<(Option<ElementId>, Option<u64>, Matcap, Option<u64>)>,
     /// Record the scene passes on the next draw whatever the key says (first draw, GPU reset,
     /// a script reapply, a renderer still settling).
     #[rust(true)]
@@ -1888,6 +1891,7 @@ impl FabViewport {
         self.still_aa = StillAa::default();
         self.ssao = CortaoPass::default();
         self.ssao_texture = None;
+        self.matcap_texture = None;
         self.ssao_on = false;
         self.ssao_table = None;
         self.ssao_waiting = false;
@@ -2384,6 +2388,10 @@ impl FabViewport {
         if scene.host != Some(self.pane) {
             self.review.as_deref_mut().unwrap().swap_review_materials(&mut scene.renderer);
         }
+        // Fab parts are single-sided closed solids; match Realtime's back-face
+        // culling in Solid mode so smooth silhouettes never invert normals.
+        self.draw_models.draw_vars.options.cull_mode = CullMode::Back;
+        self.draw_models.draw_vars.set_uniform(cx.cx, live_id!(double_sided), &[0.0]);
         let stats = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id).draw_scene_full(
             cx,
             &mut self.lit_list,
@@ -2477,7 +2485,7 @@ impl FabViewport {
         let section_on = caps_shown(state, planes);
         // the part the composite's key tints (`hover_tint`)
         let hover = self.comp_key
-            .and_then(|(element, _)| element)
+            .and_then(|(element, _, _, _)| element)
             .map(|element| element.0 as f32 + 1.0)
             .unwrap_or(0.0);
         let (lw, lh) = self.elem_lut.size();
@@ -2520,6 +2528,15 @@ impl FabViewport {
             &[1.0 / px.x, 1.0 / px.y, px.x, px.y],
         );
         comp.set_uniform(cx.cx, live_id!(elem_ctl), &[lw, lh, STRIDE as f32, lut_on]);
+        let custom_matcap_tex = if let Some(img) = state.view.custom_matcap.as_ref() {
+            if self.matcap_texture.as_ref().is_none_or(|(rev, _)| *rev != img.rev) {
+                self.matcap_texture = Some((img.rev, img.to_texture(cx.cx)));
+            }
+            self.matcap_texture.as_ref().map(|(_, tex)| tex)
+        } else {
+            self.matcap_texture = None;
+            None
+        };
         let ssao = self.ssao_texture.as_ref().filter(|_| self.ssao_on);
         if let Some(shader) = comp.draw_shader_id {
             let slot_of = |id: LiveId| cx.cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == id);
@@ -2528,6 +2545,9 @@ impl FabViewport {
             }
             if let Some(slot) = slot_of(live_id!(ssao_tex)) {
                 comp.set_texture(slot, ssao.unwrap_or(&self.aux_texture));
+            }
+            if let Some(slot) = slot_of(live_id!(matcap_tex)) {
+                comp.set_texture(slot, custom_matcap_tex.unwrap_or(&self.aux_texture));
             }
         }
         // the screen AO's two terms, as the renderer's model lanes weigh an AO
@@ -2540,9 +2560,10 @@ impl FabViewport {
         comp.set_uniform(cx.cx, live_id!(u_sun_dir), &light.dir);
         comp.set_uniform(cx.cx, live_id!(u_key), &[luminance(light.color), (luminance(light.sky) + luminance(light.ground)) * 0.5, 0.0, 0.0]);
         comp.set_uniform(cx.cx, live_id!(u_plate), &[scene.plate_index.unwrap().1, PLATE_LINE_MINOR, PLATE_LINE_MAJOR, 0.0]);
-        // Solid's matcap (none in Realtime)
-        let matcap = if state.view.shading == Shading::Solid { state.view.matcap.index() } else { 0.0 };
-        comp.set_uniform(cx.cx, live_id!(u_matcap), &[matcap, 0.0, 0.0, 0.0]);
+        // Viewport matcap (applies in both Realtime and Solid shading)
+        let matcap = state.view.matcap.index();
+        let has_custom = if custom_matcap_tex.is_some() { 1.0 } else { 0.0 };
+        comp.set_uniform(cx.cx, live_id!(u_matcap), &[matcap, has_custom, 0.0, 0.0]);
         // Design's ground, crossing at the bed's middle
         let modeling = state.modeling();
         comp.set_uniform(cx.cx, live_id!(u_ground), &[
@@ -2992,6 +3013,7 @@ impl FabViewport {
         // A pipeline that failed to build never answers DrawShadersReady: no AO, no wait.
         self.ssao_waiting = wants_ao && !ssao_ready && !self.ssao.pipelines_failed();
         self.ssao_texture = None;
+        self.matcap_texture = None;
         // Reparent to the prepass only after run succeeds; otherwise aux still feeds lit.
         self.aux_pass.set_pass_parent(cx.cx, lit_id);
 
@@ -4230,6 +4252,7 @@ impl Widget for FabViewport {
                     self.area.redraw(cx);
                     continue;
                 }
+                let was_needing_frames = self.navigator.needs_frames();
                 match action {
                     ShellAction::FrameAll => {
                         let b = state.frame_all_bounds_in(self.pane);
@@ -4297,6 +4320,7 @@ impl Widget for FabViewport {
                     | ShellAction::SdfLive
                     | ShellAction::SetShading(_)
                     | ShellAction::SetMatcap(_)
+                    | ShellAction::SetCustomMatcap { .. }
                     | ShellAction::SetOverlays(_)
                     | ShellAction::SetLighting(_)
                     | ShellAction::ToggleXray
@@ -4309,6 +4333,9 @@ impl Widget for FabViewport {
                     _ => {}
                 }
                 if self.navigator.needs_frames() {
+                    if !was_needing_frames || self.next_frame == NextFrame::default() {
+                        self.last_frame_time = 0.0;
+                    }
                     self.next_frame = cx.new_next_frame();
                 }
             }
@@ -4412,6 +4439,9 @@ impl Widget for FabViewport {
                 ViewportInputKind::Frame { dt, time: ne.time },
                 None,
             );
+        }
+        if self.navigator.needs_frames() && !cx.next_frame_is_pending(self.next_frame) {
+            self.next_frame = cx.new_next_frame();
         }
 
         // The electronics host publishes the run's values before the widgets see the event (the
@@ -5148,7 +5178,12 @@ impl Widget for FabViewport {
         // meshes the SDF parts hide): record again.
         // (a cut that moves over passes holding a still view's jittered sample records them again)
         let scene_changed = self.force_record || sdf_look || lut_changed || self.scene_key.as_ref() != Some(&scene_key) || (self.scene_jittered && self.cut_drawn != cut);
-        let comp_key = (hover_tint(state, &scene), state.resin_shown().and_then(|r| r.image.as_ref()).map(|im| im.id));
+        let comp_key = (
+            hover_tint(state, &scene),
+            state.resin_shown().and_then(|r| r.image.as_ref()).map(|im| im.id),
+            state.view.matcap,
+            state.view.custom_matcap.as_ref().map(|m| m.rev),
+        );
         let spot = state.print.issue_spot.as_ref().filter(|s| self.role == PaneRole::Plate && !state.print.monitor_holds() && s.opacity(Cx::time_now()) > 0.0);
         let spot_changed = spot.is_some() || self.issue_spot_drawn.is_some();
         let comp_changed = self.comp_key != Some(comp_key) || spot_changed;

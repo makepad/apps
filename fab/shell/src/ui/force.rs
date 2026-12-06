@@ -20,7 +20,7 @@ script_mod! {
     use mod.draw
 
     let Seg = mod.widgets.FabSegmentTab{ height: 22 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} }
-    let Segs = View{ width: Fill height: Fit flow: Right{wrap: true} spacing: 2 }
+    let Segs = mod.widgets.FabButtonGroup{ width: Fill height: Fit flow: Right{wrap: true} spacing: 2 }
     let Heading = mod.widgets.FabHeaderLabel{ width: Fill height: Fit margin: Inset{top: 4} }
     let Wrapped = mod.widgets.FabLabel{ width: Fill height: Fit flow: Right{wrap: true} text: "" }
     // A readout on the property rows' columns: its name muted and right-aligned, the value beside it.

@@ -1065,7 +1065,7 @@ impl FabShapeHandles {
                     self.last_pick = None;
                 }
                 let on_strip = super::picks::on_strip(picks::strip_view(state, self.pane, self.area.rect(cx)), &state.picks.list, pos);
-                let on_sketch = super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
+                let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
                 let ray = (self.hover.is_none() && !on_sketch && state.picks.other.is_none() && !on_strip).then(|| self.pick_ray(cx, state, pos));
                 let view = (*state.view.camera(self.pane), self.area.rect(cx));
                 cx.action(PickAction::Hover(ray.map(|(from, dir, pixel)| super::picks::Hover { scene, from, dir, pixel, at: pos, view })));
@@ -1080,7 +1080,7 @@ impl FabShapeHandles {
                 // Select Other open: this press closes it (a row's press is the overlay's); the
                 // kind filter's strip, a command's box and a handle take their own presses.
                 let on_strip = super::picks::on_strip(picks::strip_view(state, self.pane, self.area.rect(cx)), &state.picks.list, pos);
-                let on_sketch = super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
+                let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
                 if state.picks.other.is_some() || on_strip || on_sketch || (self.target_at(pos).is_some() && !self.on_last_pick(state, pos)) {
                     self.held = None;
                     return;
@@ -1166,7 +1166,7 @@ impl FabShapeHandles {
                 if self.hover.is_some() { cx.set_cursor(MouseCursor::Hand); }
             }
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
-                let on_sketch = super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
+                let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
                 self.press = Self::wanted(state).filter(|_| !on_sketch && self.target_at(pos).is_none()).map(|_| pos);
             }
             ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, .. } => {

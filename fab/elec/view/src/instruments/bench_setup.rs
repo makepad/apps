@@ -161,7 +161,7 @@ script_mod! {
         radius_lg: theme.container_corner_radius
         color_popover: theme.color_surface_container_high
         color_popover_border: theme.color_bevel_outset_2
-        color_menu_hover: theme.color_bg_highlight
+        color_menu_hover: #xffffff10
         generator: mod.widgets.DriveLane {}
         controls_panel: mod.widgets.ControlsPanel {}
     }

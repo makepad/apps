@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use fab::api::{SketchShape, SketchSpline};
+use fab::api::{SketchShape, SketchSpline, SketchText};
 use fab_model::eval::{free_spot, spot_reached, Evaluated};
 use fab_model::program::{color_srgb, part_id, split_link, Compiled, Instance};
 use fab_model::project::{self, ColorDef};
@@ -154,7 +154,7 @@ fn apply_extrude_params(sketch: &mut Sketch, params: &[(String, f64)]) {
 fn input_splines(make: &Make) -> Vec<&str> {
     match make {
         Make::Loft { of, .. } => of.iter().map(String::as_str).collect(),
-        Make::Extrude { of, .. } | Make::Lathe(of) | Make::Wall { of, .. } => vec![of.as_str()],
+        Make::Extrude { of, .. } | Make::Lathe { of, .. } | Make::Wall { of, .. } => vec![of.as_str()],
         Make::ExtrudeRegion { .. } => Vec::new(),
         Make::Sweep { profile, path } => vec![profile.as_str(), path.as_str()],
     }
@@ -164,7 +164,7 @@ fn solid_stem(make: &Make) -> &'static str {
     match make {
         Make::Loft { .. } => "loft",
         Make::Extrude { .. } | Make::ExtrudeRegion { .. } => "extrude",
-        Make::Lathe(_) => "lathe",
+        Make::Lathe { .. } => "lathe",
         Make::Sweep { .. } => "sweep",
         Make::Wall { sheet: true, .. } => "sheet",
         Make::Wall { .. } => "wall",
@@ -191,6 +191,10 @@ fn shift_spline(mut s: Spline, delta: [f64; 2]) -> Spline {
             sh.center[0] = round_mm(sh.center[0] + delta[0]);
             sh.center[1] = round_mm(sh.center[1] + delta[1]);
             s.shape = Some(sh.to_text());
+        } else if let Some(mut st) = SketchText::from_text(text) {
+            st.center[0] = round_mm(st.center[0] + delta[0]);
+            st.center[1] = round_mm(st.center[1] + delta[1]);
+            s.shape = Some(st.to_text());
         }
     }
     s
@@ -746,7 +750,7 @@ impl Clipboard {
                             twist: *twist,
                         }
                     }
-                    Make::Lathe(s) => Make::Lathe(map_ref(s)?),
+                    Make::Lathe { of: s, wall } => Make::Lathe { of: map_ref(s)?, wall: *wall },
                     Make::Sweep { profile, path } => Make::Sweep { profile: map_ref(profile)?, path: map_ref(path)? },
                     Make::Wall { of, rim, height, thickness, outward, sheet, taper } => {
                         let new_of = map_ref(of)?;
@@ -994,6 +998,7 @@ mod tests {
             closed: s.closed,
             handles: s.handles.clone(),
             shape: s.shape.as_deref().and_then(SketchShape::from_text),
+            text: s.shape.as_deref().and_then(SketchText::from_text),
             plane: s.plane.map(|pl| fab::api::SketchPlane { origin: pl.origin, u: pl.u, v: pl.v, normal: pl.normal }),
             project: s.project.as_ref().map(|pr| fab::api::SketchProject { target: pr.target.clone(), dir: pr.dir }),
         }

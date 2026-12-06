@@ -44,6 +44,7 @@ pub mod out;
 pub mod picks;
 pub mod hole;
 mod hoist;
+pub mod modify;
 pub mod pull;
 pub mod shell;
 pub mod round;

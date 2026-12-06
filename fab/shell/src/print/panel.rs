@@ -420,7 +420,7 @@ script_mod! {
                         header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/gear.svg")}} title +: {text: "Settings"}}}
                         body +: {
                             mode_row := PrintRow{ name +: { text: "Link" }
-                                modes := View{width: Fit height: Fit flow: Right
+                                modes := mod.widgets.FabButtonGroup{
                                     connected := mod.widgets.FabSegmentTab{text: "Connected" a11y: {label: "Connected mode"}}
                                     disconnected := mod.widgets.FabSegmentTab{text: "Virtual" a11y: {label: "Virtual mode"}}
                                 }

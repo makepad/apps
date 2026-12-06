@@ -1149,7 +1149,7 @@ fn check_step_tool(s: &mut Session, op: round::Op, step: &str, old: &str, statem
         round::Op::Pull => ("pull", "by"),
         round::Op::Shell => ("shell", "thickness"),
         round::Op::Hole => ("hole", "diameter"),
-        round::Op::Chamfer => unreachable!("these cases exercise Round, Pull, Shell and Hole"),
+        round::Op::Chamfer | round::Op::Offset | round::Op::Mirror => unreachable!("these cases exercise Round, Pull, Shell and Hole"),
     };
     let plan = s.command_plan(&[], op).unwrap_or_else(|e| panic!("{tool} must plan on {step}: {e}"));
     assert!(matches!(&plan.template.writes, Writes::After { solid, .. } if solid == step), "{tool}'s After must name {step}: {:?}", plan.template.writes);
@@ -3489,4 +3489,119 @@ fn the_persons_numbers_hold_the_ai_to_them() {
     let person = args(&format!(r#"{{"expected":"{}","fixes":{fix}}}"#, head(&f)));
     let r = f.as_author(Author::Person).call(strengthen::TOOL, &person, None);
     assert!(r.ok && built(&r.text).contains("fail: 1"), "the person's own fix commits, the failure shown: {}", r.text);
+}
+
+/// Direct manipulation plans for Offset and Mirror (both exact and mesh/field parts, with whole-part
+/// `object:` targeting, face-plane snapping, and re-dragging) plus non-exact fallbacks for Shell,
+/// Hole, Round, and Chamfer.
+#[test]
+fn offset_mirror_and_mesh_modify_plans_work_directly() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!(
+        "{PRELUDE}let b = m.brep.box({{size: [20mm, 20mm, 20mm]}})\n\
+         let mbox = m.box({{size: [20mm, 20mm, 20mm] at: [50mm, 0mm, 0mm]}})\n\
+         object(b)\n\
+         object(mbox)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "m0"), ("expected", &h), ("script", "mod.cad.splash"), ("source", &source)]);
+
+    // 1. Offset on exact part via whole-part target (no sub-pick required), commit positive & re-drag negative.
+    let plan = s.command_plan(&[format!("{}mod/b", round::OBJECT_TARGET_PREFIX)], round::Op::Offset).expect("exact offset plan");
+    assert_eq!(plan.label, "Offset");
+    assert!(plan.then.is_some());
+    let r = s.commit("offset", plan.template.changes(1.5));
+    assert!(r.ok, "exact offset commits cleanly: {}", r.text);
+    assert!(s.model.source("mod.cad.splash").unwrap().contains("let b = m.brep.offset(b_box, 1.5mm)"));
+    let again = s.command_plan(&[format!("{}mod/b", round::OBJECT_TARGET_PREFIX)], round::Op::Offset).expect("re-drag offset");
+    assert!(again.then.is_none(), "existing offset edits its own distance");
+    assert!((again.value - 1.5).abs() < 1e-6);
+    let r = s.commit("offset", again.template.changes(-0.5));
+    assert!(r.ok, "negative offset shrink commits cleanly: {}", r.text);
+
+    // 2. Mirror on exact part via whole-part target -> defaults to @yz flush on +X, commits cleanly, and re-drags center.0.
+    let mplan = s.command_plan(&[format!("{}mod/b", round::OBJECT_TARGET_PREFIX)], round::Op::Mirror).expect("exact mirror plan");
+    assert_eq!(mplan.label, "Mirror");
+    assert!(mplan.value > 9.0, "starts flush on +X face: {}", mplan.value);
+    let r = s.commit("mirror", mplan.template.changes(mplan.value));
+    assert!(r.ok, "exact mirror commits cleanly: {}", r.text);
+    assert!(s.model.source("mod.cad.splash").unwrap().contains("m.brep.mirror(b_offset, {plane: @yz center: ["));
+    let m_again = s.command_plan(&[format!("{}mod/b", round::OBJECT_TARGET_PREFIX)], round::Op::Mirror).expect("re-drag mirror");
+    assert!(m_again.then.is_none(), "existing mirror edits center.0 directly");
+    let r = s.commit("mirror", m_again.template.changes(m_again.value + 3.0));
+    assert!(r.ok, "re-dragging mirror plane commits cleanly: {}", r.text);
+
+    // 3. Whole-part Offset, Mirror, and Shell on non-exact (m.box) primitive.
+    let mesh_off = s.command_plan(&[format!("{}mod/mbox", round::OBJECT_TARGET_PREFIX)], round::Op::Offset).expect("mesh offset plan");
+    let r = s.commit("offset", mesh_off.template.changes(1.0));
+    assert!(r.ok, "mesh offset commits cleanly: {}", r.text);
+    assert!(s.model.source("mod.cad.splash").unwrap().contains("m.offset(mbox_box, 1mm)"));
+
+    let mesh_sh = s.command_plan(&[format!("{}mod/mbox", round::OBJECT_TARGET_PREFIX)], round::Op::Shell).expect("mesh shell plan");
+    let r = s.commit("shell", mesh_sh.template.changes(2.0));
+    assert!(r.ok, "mesh shell commits cleanly: {}", r.text);
+    assert!(s.model.source("mod.cad.splash").unwrap().contains("m.shell(mbox_offset, 2mm, {open: @top})"));
+
+    let mesh_mir = s.command_plan(&[format!("{}mod/mbox", round::OBJECT_TARGET_PREFIX)], round::Op::Mirror).expect("mesh mirror plan");
+    let r = s.commit("mirror", mesh_mir.template.changes(62.0));
+    assert!(r.ok, "mesh mirror commits cleanly: {}", r.text);
+    assert!(s.model.source("mod.cad.splash").unwrap().contains("m.mirror(mbox_shell, {plane: @yz center: [62mm, 0mm, 0mm] keep: true})"));
+}
+
+/// Direct-manipulation plans for Offset, Mirror, and non-exact Shell/Hole/Fillet/Chamfer:
+/// whole-object targeting, face-snapped Mirror, re-dragging an already-applied modifier, and
+/// committing cleanly into valid Splash code.
+#[test]
+fn direct_modify_plans_work_for_exact_and_mesh_parts() {
+    use crate::round::{Op, OBJECT_TARGET_PREFIX};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!(
+        "{PRELUDE}\
+         let ex = m.brep.box({{size: [20mm, 20mm, 20mm]}})\n\
+         let prim = m.cylinder({{radius: 10mm height: 20mm at: [40mm, 0mm, 0mm]}})\n\
+         object(ex)\n\
+         object(prim)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "dm0"), ("expected", &h), ("script", "dm.cad.splash"), ("source", &source)]);
+
+    // 1. Offset on exact whole-part -> m.brep.offset, commits cleanly, and re-planning drags `ex.distance`.
+    let ex_target = vec![format!("{OBJECT_TARGET_PREFIX}dm/ex")];
+    let plan = s.command_plan(&ex_target, Op::Offset).expect("exact offset plan");
+    assert_eq!(plan.label, "Offset");
+    assert!(plan.min < 0.0 && plan.max > 0.0, "offset allows shrink and grow: {}..{}", plan.min, plan.max);
+    let r = s.commit("offset", plan.template.changes(1.5));
+    assert!(r.ok, "exact offset commits: {}", r.text);
+    let src = s.model.source("dm.cad.splash").unwrap().to_string();
+    assert!(src.contains("let ex = m.brep.offset(ex_box, 1.5mm)"), "exact offset script:\n{src}");
+    let again = s.command_plan(&ex_target, Op::Offset).expect("re-drag exact offset");
+    assert!((again.value - 1.5).abs() < 1e-6 && again.then.is_none(), "re-drag edits existing distance: {again:?}");
+
+    // 2. Mirror on exact face pick -> snaps to picked face plane (+Y -> @xz) and commits cleanly.
+    let pick = s.call("select", &args(r#"{"set":[{"solid":"dm/ex","select":"ex_box.top"}]}"#), None);
+    assert!(pick.ok, "select ex top: {}", pick.text);
+    let mir_plan = s.command_plan(&[], Op::Mirror).expect("face-snapped mirror plan");
+    assert_eq!(mir_plan.label, "Mirror");
+    assert_eq!(mir_plan.dir, [0.0, 1.0, 0.0], "top face normal snaps mirror axis to Y (@xz)");
+    let r = s.commit("mirror", mir_plan.template.changes(12.0));
+    assert!(r.ok, "exact mirror commits: {}", r.text);
+    let src = s.model.source("dm.cad.splash").unwrap().to_string();
+    assert!(src.contains("m.brep.mirror(") && src.contains("plane: @xz") && src.contains("[0mm, 12mm, 0mm]"), "exact mirror script:\n{src}");
+
+    // 3. Offset, Mirror, and Shell on non-exact primitive (`m.cylinder`) directly from whole-object target.
+    let prim_target = vec![format!("{OBJECT_TARGET_PREFIX}dm/prim")];
+    let prim_off = s.command_plan(&prim_target, Op::Offset).expect("mesh offset plan");
+    let r = s.commit("offset", prim_off.template.changes(1.0));
+    assert!(r.ok, "mesh offset commits: {}", r.text);
+    let prim_sh = s.command_plan(&prim_target, Op::Shell).expect("mesh shell plan");
+    let r = s.commit("shell", prim_sh.template.changes(2.0));
+    assert!(r.ok, "mesh shell commits: {}", r.text);
+    let prim_mir = s.command_plan(&prim_target, Op::Mirror).expect("mesh mirror plan");
+    assert_eq!(prim_mir.dir, [1.0, 0.0, 0.0], "whole-part mirror defaults to @yz (+X)");
+    let r = s.commit("mirror", prim_mir.template.changes(-5.0));
+    assert!(r.ok, "mesh mirror with negative center commits cleanly: {}", r.text);
+    let src = s.model.source("dm.cad.splash").unwrap().to_string();
+    assert!(src.contains("m.offset(") && src.contains("m.shell(") && src.contains("m.mirror(") && src.contains("[-5mm, 0mm, 0mm]"), "mesh modify ops script:\n{src}");
 }

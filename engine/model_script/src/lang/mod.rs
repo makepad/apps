@@ -1637,12 +1637,20 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             let v = f.need(key)?;
             l.child(v, format!("{id}.{key}"), index)
         };
+        let is_empty_mesh = |l: &Self, node: NodeId| {
+            matches!(&l.graph.node(node).op, Op::Mesh { mesh } if mesh.triangles.is_empty())
+        };
         let brep_child = |l: &mut Self, key: &str, v: &V| -> Res<NodeId> {
             let node = l.child(v, format!("{id}.{key}"), index)?;
-            if !matches!(l.graph.node(node).op, Op::Brep { .. }) {
+            if !matches!(l.graph.node(node).op, Op::Brep { .. }) && !is_empty_mesh(l, node) {
                 return f.err(format!("m.brep.{}: '{key}' must be an m.brep part. A mix of engines goes through the mesh: use m.union, m.subtract or m.intersect", f.proto.call));
             }
             Ok(node)
+        };
+        let bypassed = self.solids[index].off;
+        let brep_bypass = |source: NodeId| Op::Brep {
+            op: BrepOp::Place { at: [0.0; 3], rotate: [0.0; 3], scale: [1.0; 3] },
+            inputs: vec![source],
         };
         let op = match f.proto.name {
             "Panel" => return self.panel(obj, id, index),
@@ -1689,7 +1697,10 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 let list = self.operands(&f)?;
                 let mut inputs = Vec::new();
                 for (i, v) in list.into_iter().enumerate() {
-                    inputs.push(brep_child(self, &format!("operand.{i}"), v)?);
+                    let node = brep_child(self, &format!("operand.{i}"), v)?;
+                    if !is_empty_mesh(self, node) {
+                        inputs.push(node);
+                    }
                 }
                 if inputs.len() <= 1 {
                     let node = match inputs.first() {
@@ -1707,46 +1718,88 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             "BrepFillet" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
-                let op = BrepOp::Fillet { radius: f.len("radius")?, edges: self.edges(&f, source)? };
-                self.skipped(id, op, source)
+                if is_empty_mesh(self, source) {
+                    return self.placed(&f, source);
+                }
+                if bypassed {
+                    brep_bypass(source)
+                } else {
+                    let op = BrepOp::Fillet { radius: f.len("radius")?, edges: self.edges(&f, source)? };
+                    self.skipped(id, op, source)
+                }
             }
             "BrepChamfer" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
-                let op = BrepOp::Chamfer { size: f.len("size")?, edges: self.edges(&f, source)? };
-                self.skipped(id, op, source)
+                if is_empty_mesh(self, source) {
+                    return self.placed(&f, source);
+                }
+                if bypassed {
+                    brep_bypass(source)
+                } else {
+                    let op = BrepOp::Chamfer { size: f.len("size")?, edges: self.edges(&f, source)? };
+                    self.skipped(id, op, source)
+                }
             }
             "BrepShell" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
-                let is_face = |v: &V| matches!(v, V::Obj(o) if o.proto.as_deref() == Some("Face"));
-                let open = match f.get("open") {
-                    Some(v) if is_face(v) => Open::Faces(vec![self.selector_face(&f, "open", v, source)?]),
-                    Some(V::Arr(list)) if !list.is_empty() && list.iter().all(is_face) => Open::Faces(list.iter().map(|v| self.selector_face(&f, "open", v, source)).collect::<Res<_>>()?),
-                    _ => match f.choice("open", "top")? {
-                        "bottom" => Open::Bottom,
-                        "closed" => Open::Closed,
-                        _ => Open::Top,
-                    },
-                };
-                self.skipped(id, BrepOp::Shell { thickness: f.len("thickness")?, open }, source)
+                if is_empty_mesh(self, source) {
+                    return self.placed(&f, source);
+                }
+                if bypassed {
+                    brep_bypass(source)
+                } else {
+                    let is_face = |v: &V| matches!(v, V::Obj(o) if o.proto.as_deref() == Some("Face"));
+                    let open = match f.get("open") {
+                        Some(v) if is_face(v) => Open::Faces(vec![self.selector_face(&f, "open", v, source)?]),
+                        Some(V::Arr(list)) if !list.is_empty() && list.iter().all(is_face) => Open::Faces(list.iter().map(|v| self.selector_face(&f, "open", v, source)).collect::<Res<_>>()?),
+                        _ => match f.choice("open", "top")? {
+                            "bottom" => Open::Bottom,
+                            "closed" => Open::Closed,
+                            _ => Open::Top,
+                        },
+                    };
+                    self.skipped(id, BrepOp::Shell { thickness: f.len("thickness")?, open }, source)
+                }
             }
             "BrepPull" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
-                let face = self.selector_face(&f, "face", f.need("face")?, source)?;
-                let by = f.len("by")?;
-                // (a pull by nothing leaves the body as it is: a drag passing 0)
-                if by == 0.0 {
+                if is_empty_mesh(self, source) {
                     return self.placed(&f, source);
                 }
-                self.skipped(id, BrepOp::Pull { face, by }, source)
+                if bypassed {
+                    brep_bypass(source)
+                } else {
+                    let face = self.selector_face(&f, "face", f.need("face")?, source)?;
+                    let by = f.len("by")?;
+                    // (a pull by nothing leaves the body as it is: a drag passing 0)
+                    if by == 0.0 {
+                        return self.placed(&f, source);
+                    }
+                    self.skipped(id, BrepOp::Pull { face, by }, source)
+                }
             }
             "BrepOffset" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
-                Op::Brep { op: BrepOp::Offset { distance: f.len("distance")? }, inputs: vec![source] }
+                if is_empty_mesh(self, source) {
+                    return self.placed(&f, source);
+                }
+                if bypassed {
+                    brep_bypass(source)
+                } else {
+                    Op::Brep { op: BrepOp::Offset { distance: f.len("distance")? }, inputs: vec![source] }
+                }
             }
             "BrepMirror" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
-                let op = BrepOp::Mirror { plane: mirror_plane(f.choice("plane", "yz")?), center: f.opt_p3("center")?.unwrap_or([0.0; 3]), keep: f.flag("keep", true)? };
-                Op::Brep { op, inputs: vec![source] }
+                if is_empty_mesh(self, source) {
+                    return self.placed(&f, source);
+                }
+                if bypassed {
+                    brep_bypass(source)
+                } else {
+                    let op = BrepOp::Mirror { plane: mirror_plane(f.choice("plane", "yz")?), center: f.opt_p3("center")?.unwrap_or([0.0; 3]), keep: f.flag("keep", true)? };
+                    Op::Brep { op, inputs: vec![source] }
+                }
             }
             "BrepPlace" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
@@ -1877,15 +1930,31 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             "Thread" => Op::Thread { diameter: f.len("diameter")?, pitch: f.opt_len("pitch")?, length: f.len("length")?, clearance: f.opt_len("clearance")?.unwrap_or(0.0), left: f.flag("left", false)?, runout: f.opt_len("runout")?, internal: f.flag("internal", false)? },
             "Fillet" => {
                 let source = field_child(self, "source")?;
+                if bypassed {
+                    return self.placed(&f, source);
+                }
                 Op::Fillet { source, radius: f.len("radius")?, edges: self.edges(&f, source)? }
             }
             "Chamfer" => {
                 let source = field_child(self, "source")?;
+                if bypassed {
+                    return self.placed(&f, source);
+                }
                 Op::Chamfer { source, size: f.len("size")?, edges: self.edges(&f, source)? }
             }
             "Hole" | "BrepHole" => {
                 let exact = f.proto.name == "BrepHole";
                 let source = if exact { brep_child(self, "source", f.need("source")?)? } else { field_child(self, "source")? };
+                if exact && is_empty_mesh(self, source) {
+                    return self.placed(&f, source);
+                }
+                if bypassed {
+                    if exact {
+                        brep_bypass(source)
+                    } else {
+                        return self.placed(&f, source);
+                    }
+                } else {
                 let kind = match f.choice("kind", "simple")? {
                     "counterbore" => HoleKind::Counterbore { bore_diameter: f.len("bore_diameter")?, bore_depth: f.len("bore_depth")? },
                     "countersink" => HoleKind::Countersink { sink_diameter: f.len("sink_diameter")?, angle: f.opt_angle("angle")?.unwrap_or(90.0) },
@@ -1931,6 +2000,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                     }
                 } else {
                     Op::Hole { source, kind, diameter, depth, at, dir: dir.unwrap_or([0.0, -1.0, 0.0]) }
+                }
                 }
             }
             "HoleRow" => {
@@ -2052,6 +2122,9 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             "Mirror" => {
                 let source = field_child(self, "source")?;
+                if bypassed {
+                    return self.placed(&f, source);
+                }
                 let plane = mirror_plane(f.choice("plane", "yz")?);
                 Op::Mirror { source, plane, center: f.opt_p3("center")?.unwrap_or([0.0; 3]), keep: f.flag("keep", true)? }
             }
@@ -2068,6 +2141,9 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                     return f.err("side: @both shells a distance-field solid (Blend, Carve, Ellipsoid ...) with open: @closed");
                 }
                 let source = field_child(self, "source")?;
+                if bypassed {
+                    return self.placed(&f, source);
+                }
                 let open = match f.choice("open", "top")? {
                     "bottom" => Open::Bottom,
                     "closed" => Open::Closed,
@@ -2083,6 +2159,9 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             "Offset" => {
                 let source = field_child(self, "source")?;
+                if bypassed {
+                    return self.placed(&f, source);
+                }
                 Op::Offset { source, distance: f.len("distance")?, cell: f.opt_len("cell")? }
             }
             "Union" | "Difference" | "Intersect" => {
@@ -2599,6 +2678,9 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 }
                 let t = f.len("thickness")?;
                 let (of, b) = self.sdf_value(f.need("source")?, &f)?;
+                if f.flag("off", false)? {
+                    return Ok((of, b));
+                }
                 // Shell is |d| - t/2: a wall t thick on the surface, or moved inside it first.
                 let (of, b) = match f.choice("side", "inside")? {
                     "both" => (of, (b.0.map(|x| x - t * 0.5), b.1.map(|x| x + t * 0.5))),
@@ -2609,6 +2691,9 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             "Offset" => {
                 let d = f.len("distance")?;
                 let (of, b) = self.sdf_value(f.need("source")?, &f)?;
+                if f.flag("off", false)? {
+                    return Ok((of, b));
+                }
                 (SdfNode::Round { radius: d, of: Box::new(of) }, grow(b, d.max(0.0)))
             }
             "Import" => {
@@ -2698,6 +2783,9 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             "Twist" | "Bend" | "Taper" | "Fold" => {
                 let (of, b) = self.sdf_value(f.need("source")?, &f)?;
+                if f.flag("off", false)? {
+                    return Ok((of, b));
+                }
                 // Rates are per metre; the field's points are kernel units.
                 let deform = match f.proto.name {
                     "Twist" => SdfDeform::Twist { rate: f.num("rate")? / self.unit },
@@ -2714,22 +2802,34 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             "Texture" => {
                 let (of, b) = self.sdf_value(f.need("source")?, &f)?;
+                if f.flag("off", false)? {
+                    return Ok((of, b));
+                }
                 let tex = self.texture(&f, b)?;
                 let b = csg_sdf::texture::texture_bounds(&tex, b);
                 (SdfNode::Texture { tex: Arc::new(tex), of: Box::new(of) }, b)
             }
             "Voronoi" => {
                 let (of, b) = self.sdf_value(f.need("source")?, &f)?;
+                if f.flag("off", false)? {
+                    return Ok((of, b));
+                }
                 let part = self.part_id(obj);
                 (self.voronoi(&f, &part, of, b)?, b)
             }
             "Grow" => {
                 let (of, b) = self.sdf_value(f.need("source")?, &f)?;
+                if f.flag("off", false)? {
+                    return Ok((of, b));
+                }
                 let part = self.part_id(obj);
                 (self.grow(&f, &part, of, b)?, b)
             }
             "Veins" => {
                 let (of, b) = self.sdf_value(f.need("source")?, &f)?;
+                if f.flag("off", false)? {
+                    return Ok((of, b));
+                }
                 let part = self.part_id(obj);
                 self.veins(&f, &part, of, b)?
             }

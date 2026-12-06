@@ -265,7 +265,7 @@ pub const PLACEMENT: &[Field] = &[
     o("optics", "Optics", Kind::Optics, false, "{throughput: 0..1 source: @estimate | @measured}: the share of source flux leaving the exit face; source defaults to @estimate"),
     o("keepouts", "Board keepouts", Kind::Keepouts, false, "[{board: \"unit name\" name: \"thing\" area: [[x, y], ..] z: [low, high]}]: space kept clear of other parts, in the board's own frame and above its top surface"),
     o("frame", "Host frame", Kind::Place, false, "Frame{name at rotate}: a named frame the host reads, in the part's own frame (it moves with the part's placement)"),
-    o("off", "Bypass", Kind::Bool, false, "omit this operand from its boolean; a bypassed boolean returns its first operand (default: false)"),
+    o("off", "Bypass", Kind::Bool, false, "omit this operand from its boolean; a bypassed boolean returns its first operand and a bypassed modifier returns its source (default: false)"),
     o("at", "Position", Kind::Point, false, "moves the result: [x y z]"),
     f("rotate", "Rotation", Kind::Rotation, false, -2.0 * std::f64::consts::PI, 2.0 * std::f64::consts::PI, DEG, "turns it about X, then Y, then Z: [90° 0 0]"),
     f("scale", "Scale", Kind::Scale, false, 0.01, 100.0, 0.01, "a factor, or [x y z]"),

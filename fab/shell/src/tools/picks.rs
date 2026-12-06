@@ -345,7 +345,7 @@ pub fn commands(view: Rect, picks: &[PickView]) -> Vec<(Rect, &'static str, &'st
 }
 
 pub fn modelling_command(name: &str) -> bool {
-    name == "repeat last" || PICK_COMMANDS.iter().any(|entry| entry.strip && entry.command == name)
+    matches!(name, "repeat last" | "offset" | "mirror") || PICK_COMMANDS.iter().any(|entry| entry.strip && entry.command == name)
 }
 
 /// The ring commands that take the current picks, including a compatible Repeat Last.

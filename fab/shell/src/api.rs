@@ -397,30 +397,65 @@ impl Shading {
     }
 }
 
-/// Solid's matcap (View › Shading): the parts lit by a picture of a lit ball, read by which way
-/// each surface faces the eye (Off: Solid's clay under its studio light).
+/// Viewport matcap (View options › Matcap, View › Shading › Matcap): shades 3D parts by
+/// sampling a lit sphere by view-space normal (`Off`: standard shading).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Matcap {
     #[default]
     Off,
     Clay,
+    Ceramic,
     Chrome,
+    Gold,
     Wax,
     Jade,
+    Zebra,
     Normals,
+    Custom,
 }
 
 impl Matcap {
-    pub const ALL: [Matcap; 6] = [Matcap::Off, Matcap::Clay, Matcap::Chrome, Matcap::Wax, Matcap::Jade, Matcap::Normals];
+    pub const ALL: [Matcap; 10] = [
+        Matcap::Off,
+        Matcap::Clay,
+        Matcap::Ceramic,
+        Matcap::Chrome,
+        Matcap::Gold,
+        Matcap::Wax,
+        Matcap::Jade,
+        Matcap::Zebra,
+        Matcap::Normals,
+        Matcap::Custom,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Matcap::Off => "No Matcap",
             Matcap::Clay => "Clay Matcap",
+            Matcap::Ceramic => "Ceramic Matcap",
             Matcap::Chrome => "Chrome Matcap",
+            Matcap::Gold => "Gold Matcap",
             Matcap::Wax => "Red Wax Matcap",
             Matcap::Jade => "Jade Matcap",
+            Matcap::Zebra => "Zebra Stripes",
             Matcap::Normals => "Normals Matcap",
+            Matcap::Custom => "Custom Matcap",
+        }
+    }
+
+    /// Short caption under a sphere swatch in the View options flyout.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Matcap::Off => "Off",
+            Matcap::Clay => "Clay",
+            Matcap::Ceramic => "Ceramic",
+            Matcap::Chrome => "Chrome",
+            Matcap::Gold => "Gold",
+            Matcap::Wax => "Red Wax",
+            Matcap::Jade => "Jade",
+            Matcap::Zebra => "Zebra",
+            Matcap::Normals => "Normals",
+            Matcap::Custom => "Image",
         }
     }
 
@@ -429,10 +464,14 @@ impl Matcap {
         match self {
             Matcap::Off => "off",
             Matcap::Clay => "clay",
+            Matcap::Ceramic => "ceramic",
             Matcap::Chrome => "chrome",
+            Matcap::Gold => "gold",
             Matcap::Wax => "wax",
             Matcap::Jade => "jade",
+            Matcap::Zebra => "zebra",
             Matcap::Normals => "normals",
+            Matcap::Custom => "custom",
         }
     }
 
@@ -440,7 +479,7 @@ impl Matcap {
         Matcap::ALL.into_iter().find(|m| m.key() == key.trim())
     }
 
-    /// Its number in the composite (0: none).
+    /// Its number in the composite shader (`0.0`: none, `1.0..=8.0`: built-ins, `9.0`: custom image).
     pub fn index(self) -> f32 {
         Matcap::ALL.iter().position(|m| *m == self).unwrap_or(0) as f32
     }
@@ -602,6 +641,95 @@ impl PresetView {
     }
 }
 
+/// Which 3D primitive shape can be placed interactively in the viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrimitiveKind {
+    Box,
+    Cylinder,
+    Sphere,
+    Cone,
+    Torus,
+    Loft,
+    Sweep,
+    Revolve,
+}
+
+impl PrimitiveKind {
+    pub const ALL: [Self; 8] = [
+        Self::Box,
+        Self::Cylinder,
+        Self::Sphere,
+        Self::Cone,
+        Self::Torus,
+        Self::Loft,
+        Self::Sweep,
+        Self::Revolve,
+    ];
+
+    pub fn shape_id(self) -> &'static str {
+        match self {
+            Self::Box => "box",
+            Self::Cylinder => "cylinder",
+            Self::Sphere => "sphere",
+            Self::Cone => "cone",
+            Self::Torus => "torus",
+            Self::Loft => "loft",
+            Self::Sweep => "sweep",
+            Self::Revolve => "revolve",
+        }
+    }
+
+    pub fn from_shape_id(s: &str) -> Option<Self> {
+        match s {
+            "box" => Some(Self::Box),
+            "cylinder" => Some(Self::Cylinder),
+            "sphere" => Some(Self::Sphere),
+            "cone" => Some(Self::Cone),
+            "torus" => Some(Self::Torus),
+            "loft" => Some(Self::Loft),
+            "sweep" => Some(Self::Sweep),
+            "revolve" => Some(Self::Revolve),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Box => "Box",
+            Self::Cylinder => "Cylinder",
+            Self::Sphere => "Sphere",
+            Self::Cone => "Cone",
+            Self::Torus => "Torus",
+            Self::Loft => "Loft",
+            Self::Sweep => "Sweep",
+            Self::Revolve => "Revolve",
+        }
+    }
+
+    pub fn svg(self) -> &'static str {
+        match self {
+            Self::Box => "self://resources/icons/prim_box.svg",
+            Self::Cylinder => "self://resources/icons/prim_cylinder.svg",
+            Self::Sphere => "self://resources/icons/prim_sphere.svg",
+            Self::Cone => "self://resources/icons/prim_cone.svg",
+            Self::Torus => "self://resources/icons/prim_torus.svg",
+            Self::Loft => "self://resources/icons/prim_loft.svg",
+            Self::Sweep => "self://resources/icons/prim_sweep.svg",
+            Self::Revolve => "self://resources/icons/prim_revolve.svg",
+        }
+    }
+}
+
+/// Optional drag-defined dimensions (plate mm) for an interactively created 3D primitive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PrimitiveSize {
+    /// Box width (plate X), depth (plate Y), and height (plate Z) in mm.
+    Box { width: f64, depth: f64, height: f64 },
+    /// Radial primitive (Cylinder, Sphere, Cone, Torus, Loft, Sweep, Revolve):
+    /// primary radius (mm) and optional height (mm).
+    Radial { radius: f64, height: Option<f64> },
+}
+
 /// The view tools: select (with the part gizmo), measure and section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tool {
@@ -621,6 +749,9 @@ pub enum Tool {
     /// (a spline through them, or a polygon); each closed section raises the plane, and Loft
     /// makes a new part through the sections drawn.
     Sketch,
+    /// Design's interactive 3D primitive placement tool (`tools::primitive`): click in the
+    /// viewport to place a default-sized primitive or drag to size its footprint and height.
+    Primitive(PrimitiveKind),
 }
 
 impl Tool {
@@ -638,6 +769,14 @@ impl Tool {
             Tool::NoTrees => "No trees here",
             Tool::SettingsHere => "Print settings here",
             Tool::Sketch => "Sketch",
+            Tool::Primitive(PrimitiveKind::Box) => "Add Box",
+            Tool::Primitive(PrimitiveKind::Cylinder) => "Add Cylinder",
+            Tool::Primitive(PrimitiveKind::Sphere) => "Add Sphere",
+            Tool::Primitive(PrimitiveKind::Cone) => "Add Cone",
+            Tool::Primitive(PrimitiveKind::Torus) => "Add Torus",
+            Tool::Primitive(PrimitiveKind::Loft) => "Add Loft",
+            Tool::Primitive(PrimitiveKind::Sweep) => "Add Sweep",
+            Tool::Primitive(PrimitiveKind::Revolve) => "Add Revolve",
         }
     }
 }
@@ -657,8 +796,12 @@ pub struct ViewportState {
     pub orbit_style: OrbitStyle,
     /// How parts are lit and drawn: the person's choice, saved on this machine.
     pub shading: Shading,
-    /// Solid's matcap: the person's choice, saved on this machine.
+    /// Viewport matcap: the person's choice, saved on this machine.
     pub matcap: Matcap,
+    /// Path to the loaded custom matcap image (if any), persisted in view preferences.
+    pub custom_matcap_path: Option<String>,
+    /// Decoded custom matcap sphere image, uploaded once per `rev` by the viewport and swatch.
+    pub custom_matcap: Option<std::sync::Arc<crate::matcap::MatcapImage>>,
     pub colours: fab_plate::ColourMode,
     /// Used rows missing a spool RGB, updated when the printer mapping changes.
     pub missing_spool_colours: usize,
@@ -714,6 +857,8 @@ impl Default for ViewportState {
             orbit_style: OrbitStyle::Turntable,
             shading: Shading::Realtime,
             matcap: Matcap::Off,
+            custom_matcap_path: None,
+            custom_matcap: None,
             colours: Default::default(),
             missing_spool_colours: 0,
             look: crate::view_prefs::default_look(),
@@ -1640,8 +1785,18 @@ pub struct UiState {
     pub camera_pip: bool,
     /// The Test prints mode's sidebar of tests shows (the plate toolbar's Tests).
     pub tests_sidebar: bool,
+    /// Design's Parts outliner sidebar in the Plate view: open by default until minimized.
+    pub parts_sidebar: bool,
+    /// Whether the lead Plate view hosts the Parts sidebar. Each frame `FabShell::draw_walk`
+    /// decides from that view's width before `FabStage::draw_walk` reads the result.
+    pub parts_side_offered: bool,
+    /// The Parts sidebar is on screen (offered in Design): its controls act. Set as the lead
+    /// Plate view draws.
+    pub parts_side_shown: bool,
     /// Design's Part sidebar in the Plate view (the plate toolbar's Part): on until put away.
     pub part_sidebar: bool,
+    /// Active tab of Design's unified right-edge sidebar (`Parts` outliner vs `Part` properties).
+    pub part_side_tab: PartSideTab,
     /// Whether the lead Plate view hosts the Part sidebar. Each frame `FabShell::draw_walk`
     /// decides from that view's width before `FabStage::draw_walk` reads the result.
     pub part_side_offered: bool,
@@ -1845,7 +2000,11 @@ impl Default for UiState {
             show_zones: false,
             camera_pip: false,
             tests_sidebar: false,
+            parts_sidebar: true,
+            parts_side_offered: false,
+            parts_side_shown: false,
             part_sidebar: true,
+            part_side_tab: PartSideTab::Parts,
             part_side_offered: false,
             part_anchor: Default::default(),
             part_side_shown: false,
@@ -1870,6 +2029,14 @@ impl Default for UiState {
             force_size: [0.0, 10.0, 0.1, 1000.0],
         }
     }
+}
+
+/// Active view tab inside Design's unified right-edge sidebar card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PartSideTab {
+    #[default]
+    Parts,
+    Part,
 }
 
 /// What the paint tool paints: a colour, or the support channels (`m.support_block`,
@@ -2410,6 +2577,24 @@ impl PlateInfo {
     }
 }
 
+/// Boolean composition mode applied between overlapping 3D objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ComposeOp {
+    Combine,
+    Subtract,
+    Intersect,
+}
+
+impl ComposeOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Combine => "Combine",
+            Self::Subtract => "Subtract",
+            Self::Intersect => "Intersect",
+        }
+    }
+}
+
 /// A direct edit of the plate's parts. The app turns each into one undoable
 /// model transaction (the same `fab.apply` the AI uses).
 #[derive(Clone, Debug, PartialEq)]
@@ -2494,6 +2679,14 @@ pub enum PartAction {
     /// A new primitive part ("box", "cylinder", "sphere", "cone", "torus"), or a preset built
     /// from sketches ("loft", "sweep", "revolve").
     Add { shape: String },
+    /// A new 3D primitive created interactively in the viewport at plate XY `at` (mm), resting
+    /// at elevation `z` (mm), with optional drag-defined `size` (`None` = default dimensions).
+    AddPrimitive {
+        kind: PrimitiveKind,
+        at: [f64; 2],
+        z: f64,
+        size: Option<PrimitiveSize>,
+    },
     /// A spline drawn with the sketch tool, added to sketch `instance` (made when there is none
     /// of that name), one undo step.
     SketchAdd { instance: String, section: SketchSection },
@@ -2528,17 +2721,43 @@ pub enum PartAction {
     SketchUnproject { instance: String, splines: Vec<String> },
     /// Extrude a projected spline (`instance`/`spline`) off the curved surface of `target` by
     /// `height` mm (`conformal`: follow target curvature; `false`: flat planar top cap), creating
-    /// a new standalone projected 3D solid, one undo step.
+    /// a new standalone projected 3D solid, one undo step. Negative `height` subtracts an inward
+    /// pocket from `target`.
     SketchProjectExtrude { instance: String, spline: String, target: String, dir: [f64; 3], height: f64, conformal: bool },
+    /// Loft two or more splines (which may live in the same sketch or across different sketch
+    /// instances; secondary splines are imported into the primary sketch atomically), one undo step.
+    SketchLoft { splines: Vec<(String, String)> },
+    /// Extrude a closed spline drawn on a 3D object's surface (`target`) by signed `height` mm:
+    /// positive height unions (`Combine`) with `target`, negative height subtracts (`Subtract`)
+    /// from `target`, producing one exact B-rep composed solid (`// Fab merge:`) in one undo step.
+    SketchSurfaceExtrude { instance: String, spline: String, target: String, height: f64 },
+    /// Array selected 2D splines in sketch `instance`: for each `(delta_uv, delta_z, rot_deg)` in
+    /// `copies`, duplicates each spline in `splines`, rotating around `pivot` (sketch 2D mm) by
+    /// `rot_deg` and translating by `(delta_uv, delta_z)`, one undo step.
+    SketchArray { instance: String, splines: Vec<String>, pivot: [f64; 2], copies: Vec<([f64; 2], f64, f64)> },
+    /// Array selected 3D objects: for each `(delta_mm, rot_deg_xyz)` in `copies`, creates a linked
+    /// placement of each object in `objects` rotated about `pivot` (plate mm) by `rot_deg_xyz` and
+    /// shifted by `delta_mm`, one undo step.
+    ObjectArray { objects: Vec<String>, pivot: [f64; 3], copies: Vec<([f64; 3], [f64; 3])>, full_copy: bool },
+    /// Convert linked instance(s) in-place into independent full copies (`link = 0`).
+    MakeReal { objects: Vec<String> },
     /// Merge two or more overlapping 3D objects into one exact B-rep union with an interactive
     /// intersection seam (fillet/chamfer), one undo step.
     Merge { objects: Vec<String> },
+    /// Compose two or more overlapping 3D objects (`objects[0]` is the target base solid;
+    /// `objects[1..]` are combined, subtracted from, or intersected with it) into one exact
+    /// B-rep solid with an editable intersection seam, one undo step.
+    Compose { op: ComposeOp, objects: Vec<String> },
     /// Commit a merged object's intersection seam bevel/chamfer size (`value >= 0`) and style,
     /// one undo step.
     SeamBevel { instance: String, value: f64, chamfer: bool },
     /// Live preview while dragging or scrubbing a merged object's intersection seam bevel/chamfer;
     /// `None` cancels the preview.
     SeamBevelPreview(Option<(String, f64, bool)>),
+    /// Change how a subobject (`instance`/`id`) composes into its parent boolean (`"+"` combine /
+    /// blend, `"-"` subtract / carve, `"&"` intersect, or `"swap"` to flip A − B ↔ B − A), one
+    /// undo step.
+    SetComposeRole { instance: String, id: String, role: &'static str },
     /// Live feedback while a gizmo drags (no edit yet): offset in mm and
     /// turn in degrees; `None` ends it.
     Preview(Option<(String, [f64; 3], f64)>),
@@ -2801,6 +3020,9 @@ pub struct SketchSpline {
     pub handles: Vec<[f64; 2]>,
     /// A parametric shape's parameters (its outline is `points`); none for a free spline.
     pub shape: Option<SketchShape>,
+    /// Optional vector text specification (its bounding box is `points`; glyph loops are built
+    /// directly from the built-in Sans/Mono fonts and extruded cleanly with `m.text`).
+    pub text: Option<SketchText>,
     /// Optional 3D workplane (e.g. a vertical or angled face of a 3D object). `None` means the
     /// horizontal bed plane `(u = +X, v = +Y, normal = +Z)` at height `z`.
     pub plane: Option<SketchPlane>,
@@ -2862,11 +3084,13 @@ pub enum ShapeKind {
     Circle,
     Polygon,
     Star,
+    Arc,
 }
 
 /// A parametric shape on its plane (plate mm): its middle, its size (a rectangle's width and
-/// height; else its outer radius and, for a star, its inner one), a rectangle's corner rounding,
-/// a polygon's or a star's corners (points), and its turn about the upright (degrees).
+/// height; a circle/polygon's radius; a star's outer and inner radii; an arc's radius and signed
+/// sweep angle in degrees), a rectangle's corner rounding, a polygon's or a star's corners
+/// (points), and its turn about the upright (degrees; for an arc, its start angle CCW from +U).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SketchShape {
     pub kind: ShapeKind,
@@ -2878,8 +3102,13 @@ pub struct SketchShape {
 }
 
 impl SketchShape {
-    /// Its outline as a spline's points, and whether a smooth curve runs through them (a circle)
-    /// or straight lines (the corners of the rest; a rounded corner in short steps).
+    /// Whether this parametric shape is a closed loop (`false` for open circular arcs).
+    pub fn is_closed(&self) -> bool {
+        self.kind != ShapeKind::Arc
+    }
+
+    /// Its outline as a spline's points, and whether a smooth curve runs through them (a circle or
+    /// circular arc) or straight lines (the corners of the rest; a rounded corner in short steps).
     pub fn outline(&self) -> (Vec<[f64; 2]>, bool) {
         let (s, c) = self.turn.to_radians().sin_cos();
         let place = |p: [f64; 2]| [self.center[0] + p[0] * c - p[1] * s, self.center[1] + p[0] * s + p[1] * c];
@@ -2904,6 +3133,17 @@ impl SketchShape {
                 let a = i as f64 / 12.0 * tau;
                 place([self.size[0] * a.cos(), self.size[0] * a.sin()])
             }).collect(), true),
+            ShapeKind::Arc => {
+                let r = self.size[0].abs().max(0.1);
+                let sweep = self.size[1].clamp(-359.0, 359.0);
+                let steps = ((sweep.abs() / 15.0).ceil() as usize).clamp(4, 24);
+                let a0 = self.turn.to_radians();
+                let da = sweep.to_radians() / steps as f64;
+                ((0..=steps).map(|i| {
+                    let a = a0 + da * i as f64;
+                    [self.center[0] + r * a.cos(), self.center[1] + r * a.sin()]
+                }).collect(), true)
+            }
             ShapeKind::Polygon => {
                 let n = self.sides.max(3);
                 ((0..n).map(|i| {
@@ -2925,17 +3165,191 @@ impl SketchShape {
     /// Its parameters as the sketch script keeps them (`rect 120 80 40 20 3 4 0`: kind, middle,
     /// size, corner, sides, turn), and back.
     pub fn to_text(&self) -> String {
-        let kind = match self.kind { ShapeKind::Rect => "rect", ShapeKind::Circle => "circle", ShapeKind::Polygon => "polygon", ShapeKind::Star => "star" };
+        let kind = match self.kind {
+            ShapeKind::Rect => "rect",
+            ShapeKind::Circle => "circle",
+            ShapeKind::Polygon => "polygon",
+            ShapeKind::Star => "star",
+            ShapeKind::Arc => "arc",
+        };
         let r = |v: f64| (v * 1000.0).round() / 1000.0;
         format!("{kind} {} {} {} {} {} {} {}", r(self.center[0]), r(self.center[1]), r(self.size[0]), r(self.size[1]), r(self.corner), self.sides, r(self.turn))
     }
 
     pub fn from_text(text: &str) -> Option<SketchShape> {
         let mut w = text.split_whitespace();
-        let kind = match w.next()? { "rect" => ShapeKind::Rect, "circle" => ShapeKind::Circle, "polygon" => ShapeKind::Polygon, "star" => ShapeKind::Star, _ => return None };
+        let kind = match w.next()? {
+            "rect" => ShapeKind::Rect,
+            "circle" => ShapeKind::Circle,
+            "polygon" => ShapeKind::Polygon,
+            "star" => ShapeKind::Star,
+            "arc" => ShapeKind::Arc,
+            _ => return None,
+        };
         let mut n = || -> Option<f64> { w.next()?.parse().ok() };
         let (cx, cy, sx, sy, corner, sides, turn) = (n()?, n()?, n()?, n()?, n()?, n()?, n()?);
         Some(SketchShape { kind, center: [cx, cy], size: [sx, sy], corner, sides: sides as u32, turn })
+    }
+}
+
+const SKETCH_FONT_SANS: &[u8] = include_bytes!("../../../../../widgets/resources/IBMPlexSans-SemiBold.ttf");
+const SKETCH_FONT_MONO: &[u8] = include_bytes!("../../../../../widgets/resources/LiberationMono-Regular.ttf");
+
+/// Vector text drawn in the Sketch tool on the bed or any 3D face, stored in `// shape <name>: text ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchText {
+    pub text: String,
+    /// Capital height in millimetres.
+    pub size: f64,
+    /// `false` = Sans (`IBMPlexSans-SemiBold`), `true` = Mono (`LiberationMono-Regular`).
+    pub mono: bool,
+    /// Centre in sketch plane coordinates (mm).
+    pub center: [f64; 2],
+    /// Rotation counter-clockwise on the sketch plane (degrees).
+    pub turn: f64,
+}
+
+impl SketchText {
+    fn font_bytes(&self) -> &'static [u8] {
+        if self.mono { SKETCH_FONT_MONO } else { SKETCH_FONT_SANS }
+    }
+
+    fn place_pt(&self, p: [f64; 2]) -> [f64; 2] {
+        let (s, c) = self.turn.to_radians().sin_cos();
+        [self.center[0] + p[0] * c - p[1] * s, self.center[1] + p[0] * s + p[1] * c]
+    }
+
+    /// Flattened glyph regions (outer loop + hole loops) in sketch plane millimetres, matching
+    /// `m.text({align: @center, plane: @xz})` 1:1.
+    pub fn glyph_regions(&self) -> Vec<makepad_csg_cad::Region> {
+        let size = self.size.clamp(1.0, 400.0);
+        if self.text.trim().is_empty() {
+            return Vec::new();
+        }
+        let style = makepad_csg_cad::TextStyle {
+            cap_height: size,
+            spacing: 0.0,
+            line_height: 1.6,
+            align: 0.5,
+            valign: 0.5,
+        };
+        let tol = makepad_csg_cad::Tolerance::default();
+        let Ok(mut regions) = makepad_csg_cad::text_regions(self.font_bytes(), &self.text, &style, &tol) else {
+            return Vec::new();
+        };
+        for r in &mut regions {
+            for p in &mut r.outer {
+                *p = self.place_pt(*p);
+            }
+            for h in &mut r.holes {
+                for p in h {
+                    *p = self.place_pt(*p);
+                }
+            }
+        }
+        regions
+    }
+
+    /// Tight 4-corner bounding box in sketch plane millimetres (used as the spline's `points` for
+    /// picking, snapping, and transform gizmos).
+    pub fn bounding_box_points(&self) -> Vec<[f64; 2]> {
+        let size = self.size.clamp(1.0, 400.0);
+        let style = makepad_csg_cad::TextStyle {
+            cap_height: size,
+            spacing: 0.0,
+            line_height: 1.6,
+            align: 0.5,
+            valign: 0.5,
+        };
+        let tol = makepad_csg_cad::Tolerance::default();
+        let mut lo = [f64::MAX; 2];
+        let mut hi = [f64::MIN; 2];
+        let mut any = false;
+        if !self.text.trim().is_empty() {
+            if let Ok(regions) = makepad_csg_cad::text_regions(self.font_bytes(), &self.text, &style, &tol) {
+                for r in &regions {
+                    for &p in &r.outer {
+                        lo[0] = lo[0].min(p[0]);
+                        lo[1] = lo[1].min(p[1]);
+                        hi[0] = hi[0].max(p[0]);
+                        hi[1] = hi[1].max(p[1]);
+                        any = true;
+                    }
+                }
+            }
+        }
+        let (x0, y0, x1, y1) = if any && hi[0] > lo[0] && hi[1] > lo[1] {
+            let pad = (size * 0.08).clamp(0.4, 2.0);
+            (lo[0] - pad, lo[1] - pad, hi[0] + pad, hi[1] + pad)
+        } else {
+            let hw = (size * 0.35 * self.text.chars().count().max(1) as f64).max(size * 0.5);
+            let hh = size * 0.5;
+            (-hw, -hh, hw, hh)
+        };
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].into_iter().map(|p| self.place_pt(p)).collect()
+    }
+
+    /// Serialize into `// shape <name>: text <cx> <cy> <size> <mono> <turn> <escaped_text>`.
+    pub fn to_text(&self) -> String {
+        let r = |v: f64| {
+            let x = (v * 1000.0).round() / 1000.0;
+            if x.abs() < 1e-12 { 0.0 } else { x }
+        };
+        let mut escaped = String::with_capacity(self.text.len());
+        for ch in self.text.chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => {}
+                c => escaped.push(c),
+            }
+        }
+        format!(
+            "text {} {} {} {} {} {}",
+            r(self.center[0]),
+            r(self.center[1]),
+            r(self.size),
+            if self.mono { 1 } else { 0 },
+            r(self.turn),
+            escaped,
+        )
+    }
+
+    pub fn from_text(text: &str) -> Option<SketchText> {
+        let rest = text.strip_prefix("text ")?;
+        let mut iter = rest.splitn(6, ' ');
+        let cx: f64 = iter.next()?.parse().ok()?;
+        let cy: f64 = iter.next()?.parse().ok()?;
+        let size: f64 = iter.next()?.parse().ok()?;
+        let mono_tok = iter.next()?;
+        let mono = match mono_tok {
+            "1" | "mono" | "true" => true,
+            "0" | "sans" | "false" => false,
+            _ => return None,
+        };
+        let turn: f64 = iter.next()?.parse().ok()?;
+        let raw = iter.next().unwrap_or("");
+        if ![cx, cy, size, turn].iter().all(|v| v.is_finite()) || size <= 0.0 {
+            return None;
+        }
+        let mut unescaped = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => unescaped.push('\n'),
+                    Some('\\') => unescaped.push('\\'),
+                    Some(other) => {
+                        unescaped.push('\\');
+                        unescaped.push(other);
+                    }
+                    None => unescaped.push('\\'),
+                }
+            } else {
+                unescaped.push(c);
+            }
+        }
+        Some(SketchText { text: unescaped, size, mono, center: [cx, cy], turn })
     }
 }
 
@@ -2961,7 +3375,9 @@ pub enum SketchMake {
     /// `height` mm, with independent top/bottom round or chamfer bevels, `taper` scale, and `twist`
     /// rotation (degrees CCW).
     ExtrudeRegion { z: f64, outer: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: f64, twist: f64 },
-    Lathe(String),
+    /// A spline revolved around the vertical `+Z` axis; on open splines `wall` sets the hollow
+    /// shell thickness in mm (`> 0` outward, `< 0` inward, `0` closed solid).
+    Lathe { of: String, wall: f64 },
     Sweep { profile: String, path: String },
     /// A wall on a closed spline's outline, its top rim spline `rim` (empty: a new one); a
     /// `sheet` is a hair's wall that never prints, to be thickened.
@@ -2979,6 +3395,7 @@ pub struct SketchSection {
     pub closed: bool,
     pub handles: Vec<[f64; 2]>,
     pub shape: Option<SketchShape>,
+    pub text: Option<SketchText>,
     pub plane: Option<SketchPlane>,
 }
 
@@ -4686,8 +5103,18 @@ impl AppState {
         if let Some(shading) = prefs.shading {
             self.view.shading = shading;
         }
+        if let Some(path) = prefs.matcap_file {
+            if let Ok(img) = crate::matcap::MatcapImage::from_file(std::path::Path::new(&path)) {
+                self.view.custom_matcap_path = Some(path);
+                self.view.custom_matcap = Some(std::sync::Arc::new(img));
+            }
+        }
         if let Some(matcap) = prefs.matcap {
-            self.view.matcap = matcap;
+            self.view.matcap = if matcap == Matcap::Custom && self.view.custom_matcap.is_none() {
+                Matcap::Off
+            } else {
+                matcap
+            };
         }
         if let Some(overlays) = prefs.overlays {
             self.view.overlays = overlays;
@@ -5514,14 +5941,21 @@ impl AppState {
                 crate::view_prefs::save_shading(*shading);
                 true
             }
-            // a matcap is Solid's: picking one shows Solid
+            // Viewport matcap applies cleanly in both Realtime and Solid shading without clobbering shading mode.
             SetMatcap(matcap) => {
+                if *matcap == Matcap::Custom && self.view.custom_matcap.is_none() {
+                    return false;
+                }
                 self.view.matcap = *matcap;
                 crate::view_prefs::save_matcap(*matcap);
-                if *matcap != Matcap::Off && self.view.shading != Shading::Solid {
-                    self.view.shading = Shading::Solid;
-                    crate::view_prefs::save_shading(Shading::Solid);
-                }
+                true
+            }
+            SetCustomMatcap { path, image } => {
+                self.view.custom_matcap_path = Some(path.clone());
+                self.view.custom_matcap = Some(image.clone());
+                self.view.matcap = Matcap::Custom;
+                crate::view_prefs::save_matcap_file(path);
+                crate::view_prefs::save_matcap(Matcap::Custom);
                 true
             }
             SetDragDetail(detail) => {
@@ -6203,6 +6637,10 @@ pub enum ShellAction {
     SetPaneMode { pane: PaneId, mode: PaneMode },
     SetShading(Shading),
     SetMatcap(Matcap),
+    /// Open the file picker to load a custom spherical matcap image (PNG, JPG, WebP, ...).
+    LoadMatcapDialog,
+    /// Install a decoded custom matcap image and switch to `Matcap::Custom`.
+    SetCustomMatcap { path: String, image: std::sync::Arc<crate::matcap::MatcapImage> },
     SetColourMode(fab_plate::ColourMode),
     SetPartLook(PartLook),
     SetDragDetail(fab_sdf_tiles::trace::DragDetail),

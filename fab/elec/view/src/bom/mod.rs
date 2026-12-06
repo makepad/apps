@@ -71,6 +71,20 @@ script_mod! {
     let DataColumns = View{width: Fill height: 26 flow: Right spacing: 4}
     let RowBand = View{width: Fill height: Fit flow: Right spacing: 4 align: Align{y: 0.5}}
     let ActionColumn = View{width: 110 height: 26 flow: Right align: Align{y: 0.5}}
+    let FlatInput = TextInputFlat{
+        width: Fill height: 24 min_height: 0
+        padding: Inset{left: 6 right: 6 top: 0 bottom: 0}
+        draw_bg +: {
+            color: theme.prop_field color_hover: uniform(theme.prop_field_hover)
+            color_focus: uniform(theme.prop_field_hover) color_down: uniform(theme.prop_field_hover)
+            color_empty: uniform(theme.prop_field) color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+            border_size: 1.0 border_radius: theme.prop_radius
+            border_color: uniform(#x00000000) border_color_empty: uniform(#x00000000)
+            border_color_disabled: uniform(#x00000000)
+            border_color_hover: uniform(#xffffff20) border_color_focus: uniform(#xffffff20)
+            border_color_down: uniform(#xffffff20) border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+        }
+    }
     let EditCell = ButtonFlatter{
         width: Fill height: Fill margin: 0 padding: 0 align: Align{x: 0 y: 0.5}
         label_walk: Walk{width: Fill height: Fill} label_align: Align{x: 0 y: 0.5}
@@ -123,32 +137,32 @@ script_mod! {
             }
         }
         csv := View{visible: false width: Fill height: Fit flow: Down spacing: 2
-            file := TextInput{width: Fill height: 24 empty_text: "CSV file path"}
+            file := FlatInput{empty_text: "CSV file path"}
             preview := ButtonFlatter{text: "Preview columns"}
             mapping := View{visible: false width: Fill height: Fit flow: Down
                 headers := Detail{}
-                columns := TextInput{width: Fill height: 24}
+                columns := FlatInput{}
                 Detail{text: "Map each column in order: mpn, supplier, supplier_part, price, currency, min, moq, multiple, assembly_class, url, or - to skip."}
                 confirm := ButtonFlatter{text: "Import mapped prices"}
             }
         }
         options := View{visible: false width: Fill height: Fit flow: Down spacing: 2
             hand := CheckBoxFlat{text: "Hand assembly"}
-            spares := TextInput{width: Fill height: 24 empty_text: "Hand spares, e.g. 2% 1"}
-            flat := TextInput{width: Fill height: 24 empty_text: "Optional flat amount, e.g. USD 5.00"}
-            fx := TextInput{width: Fill height: 24 empty_text: "Optional exchange rate, e.g. EUR 1.10 USD"}
+            spares := FlatInput{empty_text: "Hand spares, e.g. 2% 1"}
+            flat := FlatInput{empty_text: "Optional flat amount, e.g. USD 5.00"}
+            fx := FlatInput{empty_text: "Optional exchange rate, e.g. EUR 1.10 USD"}
             apply := ButtonFlatter{text: "Apply estimate settings"}
         }
         pricing := View{visible: false width: Fill height: Fit flow: Down spacing: 2
             target := Heading{}
-            breaks := TextInput{width: Fill height: 24 empty_text: "Unit price, or breaks such as 1=0.80, 10=0.65"}
+            breaks := FlatInput{empty_text: "Unit price, or breaks such as 1=0.80, 10=0.65"}
             View{width: Fill height: 24 flow: Right spacing: 4
-                currency := TextInput{width: Fill height: Fill empty_text: "Currency"}
-                moq := TextInput{width: Fill height: Fill empty_text: "Minimum order"}
-                multiple := TextInput{width: Fill height: Fill empty_text: "Order multiple"}
+                currency := FlatInput{height: Fill empty_text: "Currency"}
+                moq := FlatInput{height: Fill empty_text: "Minimum order"}
+                multiple := FlatInput{height: Fill empty_text: "Order multiple"}
             }
-            source := TextInput{width: Fill height: 24 empty_text: "Source (default: User entry)"}
-            url := TextInput{width: Fill height: 24 empty_text: "Source URL (optional)"}
+            source := FlatInput{empty_text: "Source (default: User entry)"}
+            url := FlatInput{empty_text: "Source URL (optional)"}
             View{width: Fill height: Fit flow: Right
                 apply := ButtonFlatter{text: "Save price"} cancel := ButtonFlatter{text: "Cancel price"}
             }
@@ -157,10 +171,10 @@ script_mod! {
             visible: false width: Fill height: Fit flow: Down spacing: 3
             target := Detail{draw_text +: {text_style: theme.font_bold{font_size: 9}}}
             inputs := View{width: Fill height: 27 flow: Right spacing: 4
-                value := TextInput{width: Fill height: Fill empty_text: "MPN or field value"}
-                supplier := TextInput{visible: false width: Fill height: Fill empty_text: "Supplier"}
-                supplier_part := TextInput{visible: false width: Fill height: Fill empty_text: "Supplier part"}
-                alt_note := TextInput{visible: false width: Fill height: Fill empty_text: "Note"}
+                value := FlatInput{height: Fill empty_text: "MPN or field value"}
+                supplier := FlatInput{visible: false height: Fill empty_text: "Supplier"}
+                supplier_part := FlatInput{visible: false height: Fill empty_text: "Supplier part"}
+                alt_note := FlatInput{visible: false height: Fill empty_text: "Note"}
             }
             buttons := View{width: Fill height: Fit flow: Right{wrap: true} spacing: 4
                 save := ButtonFlatter{text: "Apply"}
@@ -218,7 +232,7 @@ script_mod! {
                 width: Fill height: Fit flow: Right{wrap: true} spacing: 5 align: Align{y: 0.5}
                 heading := Title{width: Fit height: 22 text: "Estimate, not a quote"}
                 boards := Cell{width: Fit height: 22 text: "Boards"}
-                qty := TextInput{width: 55 height: 23 text: "10"}
+                qty := FlatInput{width: 55 height: 23 text: "10"}
                 compare := ButtonFlatter{text: "Quantities and charges"}
                 reload := ButtonFlatter{text: "Reload prices and rates"}
             }

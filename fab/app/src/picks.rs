@@ -296,6 +296,16 @@ impl App {
                 }
             }
         }
+        // An armed Modify tool (Fillet, Chamfer, Hole, Shell, Pull) launches its live 3D drag
+        // handle immediately as soon as the user clicks a compatible edge or face.
+        if clicked {
+            if let Some(op) = self.pending_modify {
+                if self.round_picks_ready(op) {
+                    self.pending_modify = None;
+                    self.round_start(cx, op);
+                }
+            }
+        }
     }
 
     /// A preview showing: its statements that lost their selector marked where a person looks

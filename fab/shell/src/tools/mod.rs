@@ -20,6 +20,7 @@
 
 pub mod annotate;
 pub mod areas;
+pub mod array;
 pub mod fine_drag;
 pub mod fit;
 pub mod force_edit;
@@ -31,10 +32,12 @@ pub mod merge;
 pub mod overlay;
 pub mod paint;
 pub mod picks;
+pub mod primitive;
 pub mod sculpt;
 pub mod section;
 pub mod session;
 pub mod sketch;
+pub mod sketch_geom;
 pub mod sketch_regions;
 pub mod snap;
 pub mod test_cube;
@@ -317,7 +320,15 @@ impl ToolController for ToolSet {
             self.down = None;
             return response;
         }
+        if let Some(response) = array::handle(cx, input, state, self.pane) {
+            self.down = None;
+            return response;
+        }
         if let Some(response) = merge::handle(cx, input, state, self.pane) {
+            self.down = None;
+            return response;
+        }
+        if let Some(response) = primitive::handle(cx, input, state, self.pane) {
             self.down = None;
             return response;
         }
@@ -566,7 +577,7 @@ impl ToolController for ToolSet {
                         InputResponse::consumed()
                     }
                     // Out of the Sliced view its tools draw nothing.
-                    Tool::NoTrees | Tool::SettingsHere | Tool::Sketch => InputResponse::default(),
+                    Tool::NoTrees | Tool::SettingsHere | Tool::Sketch | Tool::Primitive(_) => InputResponse::default(),
                 }
             }
 
@@ -664,15 +675,19 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
             session::with(|s| {
                 s.measure_drag = None;
                 s.snap_cursor = None;
+                s.merge.pick = None;
             });
             sketch::clear_selection(cx);
+            array::sync_selection(cx, state);
             true
         }
         ShellAction::SelectSet(_) => {
             session::with(|s| {
                 s.measure_drag = None;
                 s.snap_cursor = None;
+                s.merge.pick = None;
             });
+            array::sync_selection(cx, state);
             true
         }
         ShellAction::Loaded(_) | ShellAction::SceneUpdated { .. } => {
@@ -687,6 +702,16 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
                 let draft = keep_paint.then(|| std::mem::take(&mut s.paint));
                 let keep_sculpt = matches!(action, ShellAction::SceneUpdated { frame: false, .. }) && sculpt::active(state);
                 let sculpt = keep_sculpt.then(|| std::mem::take(&mut s.sculpt));
+                // Live seam bevel/chamfer previews emit `SceneUpdated { frame: false }` mid-drag:
+                // keep the active 3D seam drag alive so PointerMove keeps tracking and PointerUp commits.
+                let merge_drag = if matches!(action, ShellAction::SceneUpdated { frame: false, .. }) && merge::editing(state) {
+                    s.merge.drag.take().filter(|drag| {
+                        state.plate.merged_seams.iter().any(|m| m.object == drag.object)
+                            || state.plate.parts.iter().any(|p| p.object == drag.object)
+                    })
+                } else {
+                    None
+                };
                 // A new display tessellation of the same plate can arrive between the picks.
                 // The host clears a fit when the evaluated model changes.
                 let fit = match action {
@@ -698,6 +723,7 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
                 // the released stroke is in the plate now (its paint bakes and shows it)
                 if let Some(mut draft) = draft { draft.hover = None; draft.pending = None; s.paint = draft; }
                 if let Some(mut draft) = sculpt { draft.hover = None; s.sculpt = draft; }
+                if let Some(drag) = merge_drag { s.merge.drag = Some(drag); }
             });
             true
         }
@@ -712,6 +738,7 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
         ShellAction::SetTool(tool) => {
             if *tool != Tool::Select {
                 state.ui.lay_flat = false;
+                array::cancel(cx);
             } else {
                 cx.set_cursor(MouseCursor::Default);
             }
@@ -723,14 +750,15 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
                     s.sketch.hover = None;
                     s.sketch.snapped = None;
                     s.sketch.hover_close = false;
-                    s.sketch.hover_surface = None;
-                    s.sketch.draw_plane = None;
-                    s.sketch.draw_z = None;
                     s.sketch.project_pick = false;
                     s.sketch.project_hover = None;
-                    s.sketch.anchor = None;
                     s.sketch.points.clear();
+                    sketch::clear_shape_progress(&mut s.sketch);
                 }
+                if !matches!(tool, Tool::Primitive(_)) {
+                    s.primitive.clear();
+                }
+                s.merge.pick = None;
                 if *tool != Tool::MeasureFit { s.fit.clear(); }
                 if let Tool::Measure(k) = tool {
                     s.measure.kind = *k;
@@ -741,6 +769,10 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
         }
         ShellAction::SetWorkspace(_) if !state.ui.in_mode(PlateMode::Design) => {
             state.ui.lay_flat = false;
+            session::with(|s| {
+                s.merge.pick = None;
+                s.primitive.clear();
+            });
             true
         }
         _ => false,

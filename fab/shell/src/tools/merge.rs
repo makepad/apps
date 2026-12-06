@@ -55,11 +55,42 @@ pub enum SeamHover {
     },
 }
 
-/// Transient UI state for intersection-seam bevel interaction (stored in `ToolSession`).
+/// Contextual overlap state for the current selection in Design view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlapContext {
+    /// Currently selected eligible 3D objects (`len >= 1`).
+    pub selected: Vec<String>,
+    /// Eligible overlapping target objects:
+    /// - When selected objects mutually overlap (`multi_selected == true`): those selected objects.
+    /// - Otherwise (e.g. a single selected object overlapping one or more other objects): every
+    ///   other visible 3D part on the plate overlapping at least one selected object.
+    pub targets: Vec<String>,
+    /// True when 2+ mutually overlapping objects are already selected together.
+    pub multi_selected: bool,
+}
+
+/// Interactive target-object pick mode entered after clicking Combine / Subtract / Intersect on
+/// overlapping object(s).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlapPick {
+    pub op: ComposeOp,
+    /// Source selected object(s) when the user clicked the overlap action.
+    pub sources: Vec<String>,
+    /// Valid overlapping target objects the user may click in the 3D viewport.
+    pub candidates: Vec<String>,
+    /// True when `candidates` is the multi-selected group itself (clicked target becomes base
+    /// `op1` while the remaining `sources` become `op2..`).
+    pub pick_from_selected: bool,
+    /// Currently hovered candidate target `(object, hit_mm)`.
+    pub hover: Option<(String, [f64; 3])>,
+}
+
+/// Transient UI state for intersection-seam bevel and overlap target-pick interaction (stored in `ToolSession`).
 #[derive(Clone, Debug, Default)]
 pub struct MergeDraft {
     pub drag: Option<SeamDrag>,
     pub hover: Option<SeamHover>,
+    pub pick: Option<OverlapPick>,
 }
 
 /// Screen-space geometry of the active merged object's intersection bevel/chamfer handle.
@@ -150,6 +181,111 @@ pub fn overlapping_selection(state: &AppState) -> Vec<String> {
         return Vec::new();
     }
     picked.into_iter().map(|p| p.object.clone()).collect()
+}
+
+/// Contextual overlap info for the current selection in Design view:
+/// - If 2+ selected objects overlap each other, returns them (`multi_selected = true`).
+/// - Otherwise, if 1+ selected objects overlap any other visible 3D object(s) on the plate,
+///   returns those other overlapping objects as candidate `targets` (`multi_selected = false`).
+pub fn overlap_context(state: &AppState) -> Option<OverlapContext> {
+    if !editing(state) {
+        return None;
+    }
+    let mut selected_parts: Vec<&PlatePart> = Vec::new();
+    for el in &state.scene_state.selection.set {
+        let Some(i) = state.plate.part_of(*el) else { continue };
+        let part = &state.plate.parts[i];
+        if part.hidden || part.insert || part.is_board() {
+            continue;
+        }
+        if !selected_parts.iter().any(|p| p.object == part.object) {
+            selected_parts.push(part);
+        }
+    }
+    if selected_parts.is_empty() {
+        return None;
+    }
+    // Check if the selected parts overlap each other directly.
+    if selected_parts.len() >= 2 {
+        let mut any_mutual = false;
+        'outer: for i in 0..selected_parts.len() {
+            for j in (i + 1)..selected_parts.len() {
+                if parts_overlap(selected_parts[i], selected_parts[j]) {
+                    any_mutual = true;
+                    break 'outer;
+                }
+            }
+        }
+        if any_mutual {
+            let objs: Vec<String> = selected_parts.into_iter().map(|p| p.object.clone()).collect();
+            return Some(OverlapContext {
+                selected: objs.clone(),
+                targets: objs,
+                multi_selected: true,
+            });
+        }
+    }
+    // Otherwise find every other visible 3D part overlapping at least one selected part.
+    let mut targets: Vec<String> = Vec::new();
+    for other in &state.plate.parts {
+        if other.hidden || other.insert || other.is_board() {
+            continue;
+        }
+        if selected_parts.iter().any(|s| s.object == other.object) {
+            continue;
+        }
+        if selected_parts.iter().any(|s| parts_overlap(s, other)) && !targets.contains(&other.object) {
+            targets.push(other.object.clone());
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    Some(OverlapContext {
+        selected: selected_parts.into_iter().map(|p| p.object.clone()).collect(),
+        targets,
+        multi_selected: false,
+    })
+}
+
+/// Active overlap target-pick session, if any.
+pub fn active_overlap_pick() -> Option<OverlapPick> {
+    session::with(|s| s.merge.pick.clone())
+}
+
+/// Begin interactive target-object picking for `op` on the current overlapping selection, or
+/// execute immediately when 2+ mutually overlapping objects are selected for a symmetric op
+/// (`Combine` / `Intersect`). Returns `true` when target-pick mode was entered.
+pub fn trigger_overlap_op(cx: &mut Cx, state: &AppState, op: ComposeOp) -> bool {
+    let Some(ctx) = overlap_context(state) else {
+        cancel_overlap_pick(cx);
+        return false;
+    };
+    if ctx.multi_selected && matches!(op, ComposeOp::Combine | ComposeOp::Intersect) {
+        cancel_overlap_pick(cx);
+        cx.action(PartAction::Compose { op, objects: ctx.selected });
+        return false;
+    }
+    edit(cx, |d| {
+        d.drag = None;
+        d.hover = None;
+        d.pick = Some(OverlapPick {
+            op,
+            sources: ctx.selected,
+            candidates: ctx.targets,
+            pick_from_selected: ctx.multi_selected,
+            hover: None,
+        });
+    });
+    true
+}
+
+/// Exit overlap target-pick mode without applying an operation.
+pub fn cancel_overlap_pick(cx: &mut Cx) {
+    let had = session::with(|s| s.merge.pick.take().is_some());
+    if had {
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    }
 }
 
 /// The active selected merged object's intersection seam, if a single merged part is selected
@@ -511,19 +647,19 @@ fn drag_cursor(dir: DVec2) -> MouseCursor {
     }
 }
 
-/// True while hovering or dragging an intersection seam handle or line.
+/// True while hovering/dragging an intersection seam or picking an overlapping target object.
 pub fn handle_busy() -> bool {
-    session::with(|s| s.merge.drag.is_some() || s.merge.hover.is_some())
+    session::with(|s| s.merge.drag.is_some() || s.merge.hover.is_some() || s.merge.pick.is_some())
 }
 
 /// True when `pos` hits the active intersection bevel handle or active intersection seam line
-/// (or a drag is in progress). Allows transform gizmos and shape handles to yield cleanly.
+/// (or a drag / overlap target pick is in progress). Allows transform gizmos and shape handles to yield cleanly.
 pub fn handle_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2) -> bool {
     if !editing(state) {
         return false;
     }
     let d = draft();
-    if d.drag.is_some() {
+    if d.drag.is_some() || d.pick.is_some() {
         return true;
     }
     if seam_knob(state, rect, pane, &d).is_some_and(|k| (k.at - pos).length() <= KNOB_REACH) {
@@ -537,13 +673,21 @@ pub fn handle_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2) -> bool
     false
 }
 
-/// Whether the viewport input belongs to the merged intersection-seam tool (keeps navigator
-/// orbit from stealing a seam bevel drag).
+/// Whether the viewport input belongs to the merged intersection-seam or overlap-target tool
+/// (keeps navigator orbit from stealing clicks while still allowing middle/alt orbit & zoom).
 pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool {
     if !editing(state) {
         return false;
     }
     let d = draft();
+    if d.pick.is_some() {
+        return matches!(
+            input.kind,
+            ViewportInputKind::PointerDown { button: PointerButton::Primary | PointerButton::Secondary, .. }
+                | ViewportInputKind::PointerMove { buttons: 0, .. }
+                | ViewportInputKind::KeyDown { key: KeyCode::Escape, .. }
+        );
+    }
     match input.kind {
         ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
             d.drag.is_some()
@@ -578,17 +722,90 @@ fn start_drag(cx: &mut Cx, knob: &SeamKnob, pos: DVec2) -> InputResponse {
     InputResponse { cursor: Some(cursor), ..InputResponse::consumed() }
 }
 
-/// Handle viewport pointer & keyboard events for intersection-seam selection and bevel/chamfer dragging.
+/// Handle viewport pointer & keyboard events for overlap target picking and intersection-seam
+/// selection / bevel-chamfer dragging.
 pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId) -> Option<InputResponse> {
     if !editing(state) {
-        let had = session::with(|s| s.merge.drag.take().is_some() | s.merge.hover.take().is_some());
+        let had = session::with(|s| s.merge.drag.take().is_some() | s.merge.hover.take().is_some() | s.merge.pick.take().is_some());
         if had {
             cx.action(PartAction::SeamBevelPreview(None));
-            crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+            crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
         }
         return None;
     }
     let d = draft();
+
+    // 0. Interactive target-object pick mode for overlapping objects (Combine / Subtract / Intersect).
+    if let Some(pick) = d.pick.clone() {
+        let live_cands = pick.candidates.iter().any(|c| state.plate.parts.iter().any(|p| !p.hidden && p.object == *c));
+        if !live_cands {
+            cancel_overlap_pick(cx);
+            return None;
+        }
+        let hit_candidate = |hit: Option<RayHit>| -> Option<(String, [f64; 3])> {
+            let h = hit?;
+            let i = state.plate.part_of(h.element)?;
+            let part = &state.plate.parts[i];
+            if !pick.candidates.iter().any(|c| *c == part.object) {
+                return None;
+            }
+            let pt = [h.point.x as f64 * 1000.0, h.point.y as f64 * 1000.0, h.point.z as f64 * 1000.0];
+            Some((part.object.clone(), pt))
+        };
+        match input.kind {
+            ViewportInputKind::PointerMove { buttons: 0, .. } => {
+                let hovered = hit_candidate(input.hit);
+                let cursor = if hovered.is_some() { MouseCursor::Hand } else { MouseCursor::Crosshair };
+                if hovered != pick.hover {
+                    session::with(|s| {
+                        if let Some(p) = &mut s.merge.pick {
+                            p.hover = hovered;
+                        }
+                    });
+                    crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                }
+                return Some(InputResponse { cursor: Some(cursor), ..InputResponse::consumed() });
+            }
+            ViewportInputKind::PointerDown { button: PointerButton::Primary, .. } => {
+                let target = hit_candidate(input.hit).or(pick.hover.clone()).map(|(obj, _)| obj);
+                let Some(target) = target else {
+                    cx.action(ShellAction::Notice {
+                        view: NoticeView::Plate,
+                        text: "Click one of the highlighted overlapping objects · Esc to cancel".into(),
+                    });
+                    return Some(InputResponse { cursor: Some(MouseCursor::Crosshair), ..InputResponse::consumed() });
+                };
+                let mut objects = vec![target.clone()];
+                for s in &pick.sources {
+                    if *s != target && !objects.contains(s) {
+                        objects.push(s.clone());
+                    }
+                }
+                cancel_overlap_pick(cx);
+                if objects.len() >= 2 {
+                    cx.action(PartAction::Compose { op: pick.op, objects });
+                }
+                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+            }
+            ViewportInputKind::PointerDown { button: PointerButton::Secondary, .. }
+            | ViewportInputKind::KeyDown { key: KeyCode::Escape, .. } => {
+                cancel_overlap_pick(cx);
+                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+            }
+            ViewportInputKind::HoverOut => {
+                if pick.hover.is_some() {
+                    session::with(|s| {
+                        if let Some(p) = &mut s.merge.pick {
+                            p.hover = None;
+                        }
+                    });
+                    crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
 
     // 1. Active bevel/chamfer drag on the intersection seam.
     if let Some(drag) = d.drag.clone() {
@@ -869,6 +1086,7 @@ mod tests {
                 max: 10.0,
             }),
             hover: None,
+            pick: None,
         };
         let capped_knob = seam_knob(&state, rect, pane, &dragging).expect("capped knob");
         assert_eq!(capped_knob.capped, Some(2.3));

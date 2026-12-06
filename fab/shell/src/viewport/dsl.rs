@@ -454,7 +454,9 @@ script_mod! {
         // Design's ground (no plate): on (x), its origin in world metres (y, z) where the X and
         // Y axes cross
         u_ground: uniform(vec4(0.0, 0.0, 0.0, 0.0))
-        // Solid's matcap: x its number (0 none; `Matcap::index`)
+        // Viewport matcap: x = Matcap::index() (0 none, 1..=8 built-in, 9 custom image),
+        // y = 1 when `matcap_tex` holds a loaded custom matcap image.
+        matcap_tex: texture_2d(float)
         u_matcap: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // The aux pass's camera, inverted; the sun in the render frame.
         u_inv_proj: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
@@ -533,44 +535,76 @@ script_mod! {
 
         // A bead the aux pass shaded carries its lit colour where others keep their normal
         // (viewport/print.rs `DrawFabPathAux`), marked by a y no octahedral normal reaches.
-        // A matcap's colour (linear) for view normal `n` (x right, y up, z to the eye): clay, chrome,
-        // red wax, jade, or the normal itself.
+        // A matcap's colour for view normal `n` (x right, y up, z to the eye):
+        // 1 Clay, 2 Ceramic, 3 Chrome, 4 Gold, 5 Red Wax, 6 Jade (linear light);
+        // 7 Zebra stripes, 8 Normals, 9 Custom image texture (display sRGB).
         matcap: fn(n: vec3f, kind: f32) -> vec3f {
-            let key = normalize(vec3(-0.45, 0.55, 0.70))
+            let key = normalize(vec3(-0.42, 0.58, 0.70))
+            let fill = normalize(vec3(0.65, -0.20, 0.73))
             let d = max(dot(n, key), 0.0)
-            let wrap = clamp((dot(n, key) + 0.35) / 1.35, 0.0, 1.0)
+            let wrap = clamp((dot(n, key) + 0.38) / 1.38, 0.0, 1.0)
             let h = normalize(key + vec3(0.0, 0.0, 1.0))
-            let spec = pow(max(dot(n, h), 0.0), 40.0)
+            let spec = pow(max(dot(n, h), 0.0), 42.0)
+            let spec_sharp = pow(max(dot(n, h), 0.0), 96.0)
             let rim = pow(1.0 - max(n.z, 0.0), 3.0)
             if kind < 1.5 {
-                // clay: warm, soft key, a faint sheen and a cool rim
-                let base = vec3(0.62, 0.55, 0.48)
-                return base * (0.18 + 0.82 * wrap) + vec3(spec * 0.10, spec * 0.10, spec * 0.10) + vec3(0.10, 0.12, 0.16) * rim
+                // 1: Clay — warm sculpting terracotta clay with soft wrap key and cool fill
+                let base = vec3(0.60, 0.44, 0.36)
+                let cool = vec3(0.06, 0.08, 0.11) * max(dot(n, fill), 0.0)
+                return base * (0.14 + 0.86 * wrap) + cool + vec3(spec * 0.08, spec * 0.08, spec * 0.08) + vec3(0.11, 0.12, 0.14) * rim
             }
             if kind < 2.5 {
-                // chrome: a sky over a dark ground, a bright horizon band, hard highlights
-                let y = n.y
-                let sky = vec3(0.55, 0.65, 0.80).mix(vec3(0.95, 0.97, 1.0), smoothstep(0.0, 0.8, y))
-                let ground = vec3(0.05, 0.045, 0.04).mix(vec3(0.20, 0.18, 0.16), smoothstep(-0.9, -0.05, y))
-                var c = ground.mix(sky, smoothstep(-0.04, 0.04, y))
-                let band = 1.0 - smoothstep(0.0, 0.06, abs(y + 0.02))
-                c = c + vec3(band * 0.6, band * 0.6, band * 0.6)
-                return c * (0.6 + 0.4 * rim) + vec3(spec * 1.2, spec * 1.2, spec * 1.2)
+                // 2: Ceramic — bright industrial-design studio porcelain with crisp highlight
+                let base = vec3(0.76, 0.78, 0.81)
+                let bounce = vec3(0.07, 0.09, 0.13) * max(0.0 - n.y, 0.0)
+                return base * (0.20 + 0.78 * wrap) + bounce + vec3(spec_sharp * 0.55, spec_sharp * 0.56, spec_sharp * 0.58) + vec3(0.14, 0.16, 0.20) * rim
             }
             if kind < 3.5 {
-                // red wax: deep red, light let through on the turned-away side, a wet highlight
-                let base = vec3(0.45, 0.04, 0.03)
-                let through = vec3(0.30, 0.03, 0.02) * (1.0 - d) * 0.5
-                return base * (0.12 + 0.88 * wrap) + through + vec3(spec * 0.7, spec * 0.6, spec * 0.6) + vec3(0.25, 0.04, 0.03) * rim
+                // 3: Chrome — studio sky/ground reflection with horizon band & overhead softbox
+                let y = n.y
+                let sky = vec3(0.45, 0.56, 0.72).mix(vec3(0.96, 0.98, 1.0), smoothstep(0.0, 0.75, y))
+                let ground = vec3(0.04, 0.04, 0.045).mix(vec3(0.18, 0.17, 0.16), smoothstep(-0.85, -0.04, y))
+                var c = ground.mix(sky, smoothstep(-0.03, 0.03, y))
+                let band = 1.0 - smoothstep(0.0, 0.055, abs(y + 0.015))
+                let softbox = smoothstep(0.62, 0.78, dot(n, normalize(vec3(-0.35, 0.65, 0.67))))
+                c = c + vec3(band * 0.55, band * 0.55, band * 0.55) + vec3(softbox * 0.45, softbox * 0.46, softbox * 0.48)
+                return c * (0.62 + 0.38 * rim) + vec3(spec * 1.1, spec * 1.1, spec * 1.1)
             }
             if kind < 4.5 {
-                // jade: green and milky, soft wrapped light, a pale rim
-                let base = vec3(0.10, 0.34, 0.20)
-                return base * (0.30 + 0.70 * wrap) + vec3(0.20, 0.30, 0.24) * rim * 0.8 + vec3(spec * 0.35, spec * 0.4, spec * 0.35)
+                // 4: Gold — warm brushed brass/gold studio metallic reflection
+                let y = n.y
+                let sky = vec3(0.55, 0.38, 0.12).mix(vec3(1.0, 0.86, 0.46), smoothstep(0.0, 0.78, y))
+                let ground = vec3(0.08, 0.035, 0.01).mix(vec3(0.32, 0.17, 0.04), smoothstep(-0.85, -0.04, y))
+                var c = ground.mix(sky, smoothstep(-0.04, 0.04, y))
+                let band = 1.0 - smoothstep(0.0, 0.065, abs(y + 0.02))
+                c = c + vec3(band * 0.65, band * 0.48, band * 0.16)
+                return c * (0.65 + 0.35 * rim) + vec3(spec * 1.15, spec * 0.95, spec * 0.52)
             }
-            // the normal: x red, y green, z blue (linear, so it reads as the familiar picture)
-            let c = n * 0.5 + vec3(0.5, 0.5, 0.5)
-            return c * c
+            if kind < 5.5 {
+                // 5: Red Wax — deep crimson sculpting wax with subsurface warmth and wet highlight
+                let base = vec3(0.46, 0.045, 0.035)
+                let through = vec3(0.32, 0.04, 0.025) * pow(1.0 - max(n.z, 0.0), 1.6) * 0.75 + vec3(0.18, 0.02, 0.015) * (1.0 - d) * 0.4
+                return base * (0.14 + 0.86 * wrap) + through + vec3(spec * 0.68, spec * 0.55, spec * 0.52) + vec3(0.26, 0.045, 0.035) * rim
+            }
+            if kind < 6.5 {
+                // 6: Jade — milky translucent emerald with soft wrapped light and pale rim
+                let base = vec3(0.09, 0.36, 0.22)
+                let glow = vec3(0.12, 0.32, 0.20) * pow(1.0 - max(n.z, 0.0), 1.8) * 0.6
+                return base * (0.28 + 0.72 * wrap) + glow + vec3(0.22, 0.34, 0.27) * rim * 0.8 + vec3(spec * 0.36, spec * 0.44, spec * 0.38)
+            }
+            if kind < 7.5 {
+                // 7: Zebra — CAD reflection stripes along reflected view Y for G1/G2 continuity inspection
+                let ry = 2.0 * n.z * n.y
+                let stripe = smoothstep(-0.08, 0.08, sin(ry * 28.0))
+                return vec3(0.05, 0.06, 0.07).mix(vec3(0.95, 0.96, 0.98), stripe)
+            }
+            if kind < 8.5 {
+                // 8: Normals — view-space RGB normals (sRGB display direct)
+                return clamp(n * 0.5 + vec3(0.5, 0.5, 0.5), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            }
+            // 9: Custom — user-loaded spherical matcap image sampled by view normal
+            let muv = vec2(n.x * 0.49 + 0.5, 0.5 - n.y * 0.49)
+            return self.matcap_tex.sample(muv).xyz
         }
 
         bead_lit: fn(g: vec4f) -> vec3f {
@@ -988,12 +1022,25 @@ script_mod! {
                 let luma = dot(col, vec3(0.2126, 0.7152, 0.0722))
                 col = col.mix(vec3(luma, luma, luma), 0.85)
             }
-            // a matcap: Solid's picture of a lit ball, read where the surface faces (view normal)
-            if !realtime && !bead && !is_cap && front && self.u_matcap.x > 0.5 && !(self.u_plate.x >= 0.0 && abs(id - self.u_plate.x) < 0.5) {
+            // Matcap: works across both Realtime and Solid shading (excluding plate, beads, and section caps).
+            let matcap_valid = self.u_matcap.x > 0.5 && (self.u_matcap.x < 8.5 || self.u_matcap.y > 0.5)
+            let is_matcap = !bead && !is_cap && front && matcap_valid && !(self.u_plate.x >= 0.0 && abs(id - self.u_plate.x) < 0.5)
+            let matcap_diag = self.u_matcap.x > 6.5 && self.u_matcap.x < 8.5
+            let matcap_srgb = self.u_matcap.x > 6.5
+            if is_matcap {
                 col = self.matcap(normalize(n), self.u_matcap.x)
+                if matcap_srgb {
+                    shown = true
+                }
             }
-            col = col * cavity
-            if realtime && !bead {
+            if !is_matcap || !matcap_diag {
+                if shown {
+                    col = col * pow(max(cavity, 0.0), 0.4545454)
+                } else {
+                    col = col * cavity
+                }
+            }
+            if realtime && !bead && !is_matcap {
                 // The cascades' shadow on a part the SDF engine draws (its state is negated in
                 // the lookup); a mesh took them in the lit pass.
                 let field = self.field_drawn(id)
@@ -1009,6 +1056,15 @@ script_mod! {
                 }
                 if self.u_ao.x > 0.0 {
                     col = col * self.screen_ao(uv, key * sun.x, !field)
+                }
+            }
+            if realtime && is_matcap && !matcap_diag && self.u_ao.x > 0.0 {
+                // Soft ambient occlusion grounds sculptural and custom matcaps in crevices & holes.
+                let ao = self.cortao_ambient(self.ssao_tex.sample_nearest(uv).x, self.u_ao.x)
+                if shown {
+                    col = col * pow(max(ao, 0.0), 0.4545454)
+                } else {
+                    col = col * ao
                 }
             }
             if realtime && bead && self.u_ao.x > 0.0 {

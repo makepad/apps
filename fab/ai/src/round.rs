@@ -22,6 +22,19 @@ use makepad_model::json::Value;
 /// The tool's name, for the AI and for the view's own rounds.
 pub const TOOL: &str = "round";
 
+/// Synthetic pick id prefix for targeting a whole selected object directly (e.g. Offset, Mirror,
+/// or whole-part Shell) without requiring a sub-pick first.
+pub const OBJECT_TARGET_PREFIX: &str = "object:";
+
+/// Extracts the `instance/solid` target if `ids` carries a synthetic whole-object target.
+pub(crate) fn object_target(ids: &[String]) -> Option<&str> {
+    if ids.len() == 1 {
+        ids[0].strip_prefix(OBJECT_TARGET_PREFIX)
+    } else {
+        None
+    }
+}
+
 /// What a pick must be for a round.
 const NOTHING: &str = "pick what to round first (E): an edge or a chain of an exact part, or a crease or an edit's edges on a part drawn from its field";
 
@@ -135,6 +148,8 @@ pub enum Op {
     Pull,
     Hole,
     Shell,
+    Offset,
+    Mirror,
 }
 
 /// What a command that wrote its step goes on setting, in words (`` sets `r`'s by ``).
@@ -165,6 +180,8 @@ impl Session {
             Op::Pull => self.pull_plan(ids),
             Op::Hole => self.hole_plan(ids, None),
             Op::Shell => self.shell_plan(ids),
+            Op::Offset => self.offset_plan(ids),
+            Op::Mirror => self.mirror_plan(ids),
         }
     }
 
@@ -184,11 +201,102 @@ impl Session {
         if !edges.is_empty() {
             return self.round_exact(&edges, chamfer);
         }
-        match picks.iter().rev().find(|p| matches!(p.kind, Kind::Crease | Kind::Edges)) {
-            Some(_) if chamfer => Err("a chamfer bevels an exact part's edges; on a part drawn from its field a crease or an edit's edges round".into()),
-            Some(p) => self.round_field(p),
-            None => Err(NOTHING.into()),
+        if !chamfer {
+            if let Some(p) = picks.iter().rev().find(|p| matches!(p.kind, Kind::Crease | Kind::Edges)) {
+                if let Ok(plan) = self.round_field(p) {
+                    return Ok(plan);
+                }
+            }
         }
+        // Fallback for non-exact (mesh/field) solids: box rounding (for Fillet) or m.fillet / m.chamfer
+        // on the edge chain nearest the picked spot.
+        if let Some(p) = picks.last() {
+            if self.exact_body(&p.on)?.is_none() {
+                if !chamfer && matches!(p.kind, Kind::Edit | Kind::Body) {
+                    if let Ok(plan) = self.round_box_if_applicable(p) {
+                        return Ok(plan);
+                    }
+                }
+                return self.round_mesh(p, chamfer);
+            }
+        }
+        if chamfer {
+            Err("pick an edge to chamfer first (E)".into())
+        } else {
+            Err(NOTHING.into())
+        }
+    }
+
+    /// Rounds a Box solid's `radius` directly even when picked as an Edit or Body.
+    fn round_box_if_applicable(&mut self, p: &Pick) -> Result<Plan, String> {
+        let mut as_edges = p.clone();
+        as_edges.kind = Kind::Edges;
+        self.round_field(&as_edges)
+    }
+
+    /// Fillet or chamfer on a non-exact (mesh/SDF/primitive) solid: `m.fillet` / `m.chamfer`
+    /// targeting the feature edge chain nearest the picked spot, or re-dragging an existing one.
+    fn round_mesh(&mut self, p: &Pick, chamfer: bool) -> Result<Plan, String> {
+        let params = self.params()?;
+        let (at, normal) = self.handle_spot(p);
+        let dir = unit(normal).unwrap_or([0.0, 1.0, 0.0]);
+        let (inst, k) = self.build_on(&[p])?;
+        let program = &inst.script.program;
+        let solid = &program.solids[k];
+        if !solid.named || solid.call.is_some() {
+            return Err(format!("`{}` has no `let` of its own at the top level: name its body first", solid.id));
+        }
+        let sid = solid.id.clone();
+        let file = inst.script.file.clone();
+        let (op_fn, proto_name, field, label, kind) = if chamfer {
+            ("chamfer", "Chamfer", "size", "Chamfer", PKind::Length)
+        } else {
+            ("fillet", "Fillet", "radius", "Round", PKind::Radius)
+        };
+        if solid.proto == proto_name {
+            if let (Some(proto), Ok(call)) = (makepad_model_script::lang::protos::proto(solid.proto), makepad_model_script::lang::edit::part_call(program, solid)) {
+                let syn = &program.names.syntax;
+                let fields = makepad_model_script::lang::edit::call_fields(syn, &call, proto);
+                let node = fields.iter().find(|(f, _)| f == field).and_then(|(_, n)| syn.node(n.loc()));
+                if let Some((writes, value)) = site_or_param(&params, inst, &sid, field, node)? {
+                    return Ok(Plan {
+                        object: p.object.clone(),
+                        label: label.into(),
+                        says: format!("sets `{sid}`'s {field}"),
+                        template: Template { file, kind, writes },
+                        then: None,
+                        value,
+                        min: 0.1,
+                        max: 50.0,
+                        step: 0.1,
+                        at,
+                        dir,
+                        picks: vec![p.id.clone()],
+                    });
+                }
+            }
+        }
+        let edge_sel = if let Some((q, _)) = p.at {
+            format!("{{near: [{}mm, {}mm, {}mm]}}", fmt_mm(q[0]), fmt_mm(q[1]), fmt_mm(q[2]))
+        } else {
+            "{top: true}".to_string()
+        };
+        let code = format!("m.{op_fn}({sid}, {AT_VALUE}, {{edges: {edge_sel}}})");
+        let says = format!("{} `{sid}` near the picked edge: `{sid}` becomes its {op_fn}", if chamfer { "bevels" } else { "rounds" });
+        Ok(Plan {
+            object: p.object.clone(),
+            label: label.into(),
+            says,
+            template: Template { file: file.clone(), kind, writes: Writes::After { solid: sid.clone(), code } },
+            then: Some(Template { file, kind, writes: Writes::Set { site: format!("{sid}.{field}") } }),
+            value: 0.0,
+            min: 0.1,
+            max: 50.0,
+            step: 0.1,
+            at,
+            dir,
+            picks: vec![p.id.clone()],
+        })
     }
 
     /// Exact edges and chains on one step: a fillet (or chamfer) statement after it.

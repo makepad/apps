@@ -4514,12 +4514,18 @@ fn layout(
     // the shelf pack of every object (a placed one keeps its slot, so placing one never moves
     // another).
     let mut slot: BTreeMap<&str, [f64; 2]> = BTreeMap::new();
-    // Slots are sized by the objects as built (before their turns and scales), so turning or
-    // scaling one never moves another. The gap is the space between those slots.
+    // Free (arranged) objects pack by their actual transformed footprint (`after`) so rotated or
+    // scaled parts respect the gap and bed bounds; pinned objects keep their pre-transform slot
+    // size (`before`) so turning or scaling a placed part never shifts other free parts.
     // A slot keeps what the job prints round the object (its brim and the skirt) where the
     // object's nozzles reach, and as far off the bed's edges.
     let reach = |g: &str, size: [f64; 2], height: f64| inset_on(machine.reach(nozzles.get(g).map_or(&[][..], Vec::as_slice)), machine.bed, rim.past(size, height));
     let mut all: Vec<(&str, [f64; 2], f64, Rect)> = before.iter().map(|(g, b)| {
+        let b = if placements.get(g).is_none_or(|p| p.at.is_none()) {
+            after.get(g).unwrap_or(b)
+        } else {
+            b
+        };
         let (size, height) = ([b.max[0] - b.min[0], b.max[1] - b.min[1]], b.max[2] - b.min[2]);
         (g.as_str(), size, height, reach(g, size, height))
     }).collect();
@@ -4529,7 +4535,7 @@ fn layout(
     }
     // A placed object stands where it was put.
     let unplaced = no_slot.into_iter().filter(|g| placements.get(*g).is_none_or(|p| p.at.is_none())).map(|g| {
-        let [w, d, _] = before[g].size();
+        let [w, d, _] = after.get(g).unwrap_or(&before[g]).size();
         (g.to_string(), [w, d])
     }).collect();
     for (i, (part, rm)) in parts.iter_mut().zip(render.iter_mut()).enumerate() {

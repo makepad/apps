@@ -105,6 +105,20 @@ impl SketchPlane {
         (at, rotate)
     }
 
+    /// Exact script-space `m.brep.place` `(at_mm, rotate_deg)` mapping local `@xy` revolve
+    /// coordinates `(r, h, z_local)` (radius `+X`, revolution axis `+Y`, out-of-plane `+Z`) onto
+    /// `axis_origin + u*r + v*h + normal*z_local` in plate space.
+    pub fn to_script_lathe_at_rotate(&self, axis_origin: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+        let rot = [
+            [self.u[0], self.v[0], self.normal[0]],
+            [self.u[2], self.v[2], self.normal[2]],
+            [-self.u[1], -self.v[1], -self.normal[1]],
+        ];
+        let rotate = crate::eval::euler_xyz(&rot);
+        let at = [axis_origin[0], axis_origin[2], -axis_origin[1]];
+        (at, rotate)
+    }
+
     pub fn to_text(&self) -> String {
         let r4 = |v: f64| {
             let x = (v * 10000.0).round() / 10000.0;
@@ -239,9 +253,10 @@ pub enum Make {
         taper: f64,
         twist: f64,
     },
-    /// A spline read as a profile: across from its leftmost point the radius, along the bed's Y
-    /// the height; turned about the upright through that point, standing on its plane.
-    Lathe(String),
+    /// A spline revolved around the vertical `+Z` axis. On an open spline, `wall` sets the
+    /// revolved shell thickness in mm (`> 0`: grown outward from the spline; `< 0`: grown inward
+    /// toward the axis; `0`: closed solid down to the Z axis).
+    Lathe { of: String, wall: f64 },
     /// A closed spline (the profile, about its middle) along an open one (the path).
     Sweep { profile: String, path: String },
     /// A wall standing `height` mm on a closed spline's outline, `thickness` mm thick, grown
@@ -580,6 +595,669 @@ fn spline_sketch_text(points: &[[f64; 2]], handles: &[[f64; 2]], smooth: bool) -
         }
     }
     format!("Path{{from: {} segs: [{}]}}", pts(&[points[start_idx]]), segs.join(" "))
+}
+
+/// Signed area (×2) of a 2D polygon loop; positive is CCW.
+fn signed_area2(pts: &[[f64; 2]]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    sum
+}
+
+/// Outward (+R when moving +Z) unit normal of an open 2D polyline at vertex `i`.
+fn open_outward_normal(pts: &[[f64; 2]], i: usize) -> [f64; 2] {
+    let n = pts.len();
+    let tv = if i == 0 {
+        [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]]
+    } else if i + 1 >= n {
+        [pts[n - 1][0] - pts[n - 2][0], pts[n - 1][1] - pts[n - 2][1]]
+    } else {
+        [pts[i + 1][0] - pts[i - 1][0], pts[i + 1][1] - pts[i - 1][1]]
+    };
+    let len = tv[0].hypot(tv[1]);
+    if len > 1e-9 {
+        [tv[1] / len, -tv[0] / len]
+    } else {
+        [1.0, 0.0]
+    }
+}
+
+/// Remove folded/reversed swallowtail segments on an offset open curve relative to `base`.
+fn clean_open_offset(base: &[[f64; 2]], off: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if off.len() <= 2 || base.len() != off.len() {
+        return off;
+    }
+    let mut keep = vec![true; off.len()];
+    for i in 1..off.len() - 1 {
+        let bt = [base[i + 1][0] - base[i - 1][0], base[i + 1][1] - base[i - 1][1]];
+        let ot = [off[i + 1][0] - off[i - 1][0], off[i + 1][1] - off[i - 1][1]];
+        if bt[0] * ot[0] + bt[1] * ot[1] <= 0.0 {
+            keep[i] = false;
+        }
+    }
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(off.len());
+    for (i, p) in off.into_iter().enumerate() {
+        if !keep[i] {
+            continue;
+        }
+        if out.last().is_some_and(|q| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-3) {
+            continue;
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Emit Splash `Path` segments (`CubicTo` / `LineTo` / `SplineTo`) tracing open curve `pts`
+/// from `pts[0]` to `pts[last]`.
+fn push_open_curve_segs(
+    segs: &mut Vec<String>,
+    raw: &[[f64; 2]],
+    handles: &[[f64; 2]],
+    smooth: bool,
+    custom: bool,
+    clamp_x_nonneg: bool,
+) {
+    let curves = has_curves(raw.len(), handles, smooth);
+    if curves && raw.len() >= 3 {
+        if custom && handles.len() == raw.len() {
+            let n = raw.len();
+            let tangents: Vec<([f64; 2], [f64; 2])> =
+                (0..n).map(|i| vertex_tangents(raw, handles, smooth, false, i)).collect();
+            for i in 0..n - 1 {
+                let p1 = raw[i];
+                let p2 = raw[i + 1];
+                if (p1[0] - p2[0]).hypot(p1[1] - p2[1]) < 1e-6 {
+                    continue;
+                }
+                let h1 = vertex_handle(handles, i, smooth);
+                let h2 = vertex_handle(handles, i + 1, smooth);
+                if h1[0].abs() < 1e-4 && h1[1] < 1e-4 && h2[0].abs() < 1e-4 && h2[1] < 1e-4 {
+                    segs.push(format!("LineTo{{to: [{}, {}]}}", mm(p2[0]), mm(p2[1])));
+                } else {
+                    let m1 = tangents[i].1;
+                    let m2 = tangents[i + 1].0;
+                    let c1x = p1[0] + m1[0] / 3.0;
+                    let c2x = p2[0] - m2[0] / 3.0;
+                    let c1 = [if clamp_x_nonneg { c1x.max(0.0) } else { c1x }, p1[1] + m1[1] / 3.0];
+                    let c2 = [if clamp_x_nonneg { c2x.max(0.0) } else { c2x }, p2[1] - m2[1] / 3.0];
+                    segs.push(format!(
+                        "CubicTo{{c1: [{}, {}] c2: [{}, {}] to: [{}, {}]}}",
+                        mm4(c1[0]), mm4(c1[1]), mm4(c2[0]), mm4(c2[1]), mm(p2[0]), mm(p2[1])
+                    ));
+                }
+            }
+        } else {
+            segs.push(format!("SplineTo{{points: [{}]}}", pts(&raw[1..])));
+        }
+    } else {
+        for p in &raw[1..] {
+            segs.push(format!("LineTo{{to: [{}, {}]}}", mm(p[0]), mm(p[1])));
+        }
+    }
+}
+
+/// Build a watertight CCW closed 2D ribbon sketch from an open spline thickened by `signed_t` mm
+/// (`> 0` on the right-hand normal side, `< 0` on the left-hand normal side). Used for open-spline
+/// flat sheets (`Make::Wall { sheet: true }`), extruded/thickened open walls (`sheet: false`), and
+/// open-spline loft sheets (`Make::Loft`).
+fn open_ribbon_sketch_text(
+    raw_in: &[[f64; 2]],
+    handles_in: &[[f64; 2]],
+    smooth: bool,
+    signed_t: f64,
+) -> String {
+    let mut raw = raw_in.to_vec();
+    let custom = has_custom_handles(handles_in, smooth) && handles_in.len() == raw.len();
+    let handles = if custom { handles_in.to_vec() } else { Vec::new() };
+    if !custom {
+        raw.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6);
+    }
+    if raw.len() < 2 {
+        return format!("Polygon{{points: [{}]}}", pts(&raw));
+    }
+    let curves = has_curves(raw.len(), &handles, smooth);
+    let outward = signed_t >= 0.0;
+    let t = signed_t.abs().max(0.05);
+    let st = if outward { t } else { -t };
+    let base_pts: Vec<[f64; 2]> = if curves && raw.len() >= 3 {
+        let mut s = curve_with_handles(&raw, if custom { &handles } else { &[] }, smooth, false, 6);
+        s.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4);
+        s
+    } else {
+        raw.clone()
+    };
+    if base_pts.len() < 2 {
+        return format!("Polygon{{points: [{}]}}", pts(&raw));
+    }
+    let mut off: Vec<[f64; 2]> = if curves && raw.len() >= 3 {
+        (0..base_pts.len())
+            .map(|i| {
+                let n = open_outward_normal(&base_pts, i);
+                [base_pts[i][0] + st * n[0], base_pts[i][1] + st * n[1]]
+            })
+            .collect()
+    } else {
+        let seg_n = |i: usize| -> [f64; 2] {
+            let d = [base_pts[i + 1][0] - base_pts[i][0], base_pts[i + 1][1] - base_pts[i][1]];
+            let l = d[0].hypot(d[1]).max(1e-9);
+            [d[1] / l, -d[0] / l]
+        };
+        let n_pts = base_pts.len();
+        (0..n_pts)
+            .map(|i| {
+                if i == 0 {
+                    let n = seg_n(0);
+                    [base_pts[0][0] + st * n[0], base_pts[0][1] + st * n[1]]
+                } else if i + 1 == n_pts {
+                    let n = seg_n(n_pts - 2);
+                    [base_pts[i][0] + st * n[0], base_pts[i][1] + st * n[1]]
+                } else {
+                    let n0 = seg_n(i - 1);
+                    let n1 = seg_n(i);
+                    let b = [n0[0] + n1[0], n0[1] + n1[1]];
+                    let bl = b[0].hypot(b[1]);
+                    if bl > 1e-6 {
+                        let bu = [b[0] / bl, b[1] / bl];
+                        let cos_h = (n0[0] * bu[0] + n0[1] * bu[1]).max(0.33);
+                        let sc = (st / cos_h).clamp(-3.0 * t, 3.0 * t);
+                        [base_pts[i][0] + sc * bu[0], base_pts[i][1] + sc * bu[1]]
+                    } else {
+                        [base_pts[i][0] + st * n0[0], base_pts[i][1] + st * n0[1]]
+                    }
+                }
+            })
+            .collect()
+    };
+    off = clean_open_offset(&base_pts, off);
+    let dist2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    if curves && raw.len() >= 3 && off.len() >= 2 {
+        let mut segs: Vec<String> = Vec::new();
+        let from = if outward {
+            let start = off[0];
+            if off.len() >= 3 {
+                segs.push(format!("SplineTo{{points: [{}]}}", pts(&off[1..])));
+            } else {
+                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off[1][0]), mm(off[1][1])));
+            }
+            let raw_last = raw[raw.len() - 1];
+            if dist2(off[off.len() - 1], raw_last) > 1e-4 {
+                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(raw_last[0]), mm(raw_last[1])));
+            }
+            let mut raw_rev = raw.clone();
+            raw_rev.reverse();
+            let mut h_rev = handles.clone();
+            if custom {
+                h_rev.reverse();
+            }
+            push_open_curve_segs(&mut segs, &raw_rev, &h_rev, smooth, custom, false);
+            if dist2(raw[0], start) > 1e-4 {
+                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(start[0]), mm(start[1])));
+            }
+            start
+        } else {
+            let start = raw[0];
+            push_open_curve_segs(&mut segs, &raw, &handles, smooth, custom, false);
+            let off_last = off[off.len() - 1];
+            if dist2(raw[raw.len() - 1], off_last) > 1e-4 {
+                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off_last[0]), mm(off_last[1])));
+            }
+            let mut off_rev = off.clone();
+            off_rev.reverse();
+            if off_rev.len() >= 3 {
+                segs.push(format!("SplineTo{{points: [{}]}}", pts(&off_rev[1..])));
+            } else {
+                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off_rev[1][0]), mm(off_rev[1][1])));
+            }
+            if dist2(off[0], start) > 1e-4 {
+                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(start[0]), mm(start[1])));
+            }
+            start
+        };
+        return format!("Path{{from: {} segs: [{}]}}", pts(&[from]), segs.join(" "));
+    }
+    let mut loop_pts: Vec<[f64; 2]> = if outward {
+        off.iter().copied().chain(raw.iter().rev().copied()).collect()
+    } else {
+        raw.iter().copied().chain(off.iter().rev().copied()).collect()
+    };
+    loop_pts.dedup_by(|a, b| dist2(*a, *b) < 1e-6);
+    while loop_pts.len() > 2 && dist2(loop_pts[0], loop_pts[loop_pts.len() - 1]) < 1e-6 {
+        loop_pts.pop();
+    }
+    if signed_area2(&loop_pts) < 0.0 {
+        loop_pts.reverse();
+    }
+    format!("Polygon{{points: [{}]}}", pts(&loop_pts))
+}
+
+/// Build a flat closed CCW 2D sketch bounded between two coplanar open splines (used when lofting
+/// two open curves lying on the same plane into a flat sheet).
+fn coplanar_open_loft_sketch(
+    s0: &Spline,
+    pts0: &[[f64; 2]],
+    s1: &Spline,
+    pts1: &[[f64; 2]],
+) -> String {
+    let dist2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let mut a = curve_with_handles(pts0, &s0.handles, s0.smooth, false, 8);
+    let mut b = curve_with_handles(pts1, &s1.handles, s1.smooth, false, 8);
+    a.dedup_by(|p, q| dist2(*p, *q) < 1e-4);
+    b.dedup_by(|p, q| dist2(*p, *q) < 1e-4);
+    if a.len() < 2 || b.len() < 2 {
+        return open_ribbon_sketch_text(pts0, &s0.handles, s0.smooth, SHEET);
+    }
+    // Match orientation so connecting a[last]->b[last] and b[0]->a[0] does not cross.
+    let same_dir = dist2(a[0], b[0]) + dist2(*a.last().unwrap(), *b.last().unwrap());
+    let opp_dir = dist2(a[0], *b.last().unwrap()) + dist2(*a.last().unwrap(), b[0]);
+    if opp_dir < same_dir {
+        b.reverse();
+    }
+    let mut loop_pts: Vec<[f64; 2]> = a.into_iter().chain(b.into_iter().rev()).collect();
+    loop_pts.dedup_by(|p, q| dist2(*p, *q) < 1e-4);
+    while loop_pts.len() > 2 && dist2(loop_pts[0], *loop_pts.last().unwrap()) < 1e-4 {
+        loop_pts.pop();
+    }
+    if signed_area2(&loop_pts) < 0.0 {
+        loop_pts.reverse();
+    }
+    format!("Polygon{{points: [{}]}}", pts(&loop_pts))
+}
+
+/// Normalize a closed 2D loop (and optional matching per-vertex handles) to counter-clockwise winding.
+fn normalize_closed_ccw(pts: &mut Vec<[f64; 2]>, handles: &mut Vec<[f64; 2]>) {
+    if pts.len() >= 3 && signed_area2(pts) < 0.0 {
+        pts.reverse();
+        if handles.len() == pts.len() {
+            handles.reverse();
+            for h in handles.iter_mut() {
+                h[0] = -h[0];
+            }
+        }
+    }
+}
+
+/// Cyclically rotate `pts` (and matching `handles`) to best align its starting vertex with `prev`.
+fn align_ring_start(prev: &[[f64; 2]], pts: &mut Vec<[f64; 2]>, handles: &mut Vec<[f64; 2]>) {
+    let n = pts.len();
+    if n < 3 || prev.len() != n {
+        return;
+    }
+    let best = (0..n)
+        .min_by(|&a, &b| {
+            let cost = |shift: usize| -> f64 {
+                (0..n)
+                    .map(|i| {
+                        let p = prev[i];
+                        let q = pts[(i + shift) % n];
+                        let dx = p[0] - q[0];
+                        let dy = p[1] - q[1];
+                        dx * dx + dy * dy
+                    })
+                    .sum()
+            };
+            cost(a).total_cmp(&cost(b))
+        })
+        .unwrap_or(0);
+    if best > 0 {
+        pts.rotate_left(best);
+        if handles.len() == n {
+            handles.rotate_left(best);
+        }
+    }
+}
+
+/// Build the closed 2D profile sketch (radius `x >= 0`, height `y >= 0`) for `Make::Lathe` and
+/// return any extra vertical shift `dz` (mm) needed when an outward floor extends below `y = 0`.
+///
+/// - When `!closed && wall.abs() >= 1e-4`: thickens the open profile by `wall` mm (`> 0` outward,
+///   `< 0` inward) into a watertight open-walled ribbon instead of closing solidly to the Z axis.
+///   Endpoints lying on `x = 0` remain sealed on the axis (e.g. a hollow vase with a solid floor).
+/// - Otherwise (`closed` or `wall == 0.0`): closes to the `x = 0` revolution axis with CCW
+///   outward winding, smooth analytical curves, and interior waist pinch protection.
+fn lathe_sketch_text(
+    mut raw: Vec<[f64; 2]>,
+    mut handles: Vec<[f64; 2]>,
+    smooth: bool,
+    closed: bool,
+    wall: f64,
+) -> (String, f64) {
+    let custom = has_custom_handles(&handles, smooth) && handles.len() == raw.len();
+    let curves = has_curves(raw.len(), &handles, smooth);
+    if closed {
+        if !custom {
+            raw.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6);
+            while raw.len() > 2 && (raw[0][0] - raw[raw.len() - 1][0]).hypot(raw[0][1] - raw[raw.len() - 1][1]) < 1e-6 {
+                raw.pop();
+            }
+        }
+        if signed_area2(&raw) < 0.0 {
+            raw.reverse();
+            if custom {
+                handles.reverse();
+            }
+        }
+        let sk = if curves && raw.len() >= 3 {
+            if custom && handles.len() == raw.len() {
+                spline_sketch_text(&raw, &handles, smooth)
+            } else {
+                let through: Vec<[f64; 2]> = raw[1..].iter().copied().chain(std::iter::once(raw[0])).collect();
+                format!("Path{{from: {} segs: [SplineTo{{points: [{}]}}]}}", pts(&raw[..1]), pts(&through))
+            }
+        } else {
+            format!("Polygon{{points: [{}]}}", pts(&raw))
+        };
+        return (sk, 0.0);
+    }
+    // Normalize open profiles bottom-to-top so outward normals (+R) and CCW winding are invariant
+    // to whether the user drew bottom-to-top or top-to-bottom.
+    if raw.len() >= 2 && raw[0][1] > raw[raw.len() - 1][1] {
+        raw.reverse();
+        if custom {
+            handles.reverse();
+        }
+    }
+    if !custom {
+        raw.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6);
+    }
+    if raw.len() < 2 {
+        return (format!("Polygon{{points: [{}]}}", pts(&raw)), 0.0);
+    }
+    // Hollow thin-walled lathe ribbon when `wall != 0`.
+    if wall.abs() >= 1e-4 {
+        let outward = wall > 0.0;
+        let mut t = wall.abs().max(0.2);
+        let start_on_axis = raw[0][0] <= 1e-4;
+        let end_on_axis = raw[raw.len() - 1][0] <= 1e-4;
+        if start_on_axis {
+            raw[0][0] = 0.0;
+        }
+        if end_on_axis {
+            let last = raw.len() - 1;
+            raw[last][0] = 0.0;
+        }
+        let base_pts: Vec<[f64; 2]> = if curves && raw.len() >= 3 {
+            let mut s = curve_with_handles(&raw, if custom { &handles } else { &[] }, smooth, false, 5);
+            s.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4);
+            s
+        } else {
+            raw.clone()
+        };
+        if !outward {
+            // Keep inward wall thickness clear of the Z axis at non-axis points.
+            let min_nonzero_r = base_pts
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !(i == 0 && start_on_axis) && !(i + 1 == base_pts.len() && end_on_axis))
+                .map(|(_, p)| p[0])
+                .fold(f64::MAX, f64::min);
+            if min_nonzero_r.is_finite() {
+                let cap = if min_nonzero_r > 0.35 { (min_nonzero_r - 0.25).max(0.05) } else { (min_nonzero_r * 0.5).max(0.02) };
+                t = t.min(cap);
+            }
+        }
+        let signed_t = if outward { t } else { -t };
+        let mut off: Vec<[f64; 2]> = if curves && raw.len() >= 3 {
+            (0..base_pts.len())
+                .map(|i| {
+                    let n = open_outward_normal(&base_pts, i);
+                    [base_pts[i][0] + signed_t * n[0], base_pts[i][1] + signed_t * n[1]]
+                })
+                .collect()
+        } else {
+            // Mitered offset for straight polylines.
+            let seg_n = |i: usize| -> [f64; 2] {
+                let d = [base_pts[i + 1][0] - base_pts[i][0], base_pts[i + 1][1] - base_pts[i][1]];
+                let l = d[0].hypot(d[1]).max(1e-9);
+                [d[1] / l, -d[0] / l]
+            };
+            let n_pts = base_pts.len();
+            (0..n_pts)
+                .map(|i| {
+                    if i == 0 {
+                        let n = seg_n(0);
+                        [base_pts[0][0] + signed_t * n[0], base_pts[0][1] + signed_t * n[1]]
+                    } else if i + 1 == n_pts {
+                        let n = seg_n(n_pts - 2);
+                        [base_pts[i][0] + signed_t * n[0], base_pts[i][1] + signed_t * n[1]]
+                    } else {
+                        let n0 = seg_n(i - 1);
+                        let n1 = seg_n(i);
+                        let b = [n0[0] + n1[0], n0[1] + n1[1]];
+                        let bl = b[0].hypot(b[1]);
+                        if bl > 1e-6 {
+                            let bu = [b[0] / bl, b[1] / bl];
+                            let cos_h = (n0[0] * bu[0] + n0[1] * bu[1]).max(0.33);
+                            let sc = (signed_t / cos_h).clamp(-3.0 * t, 3.0 * t);
+                            [base_pts[i][0] + sc * bu[0], base_pts[i][1] + sc * bu[1]]
+                        } else {
+                            [base_pts[i][0] + signed_t * n0[0], base_pts[i][1] + signed_t * n0[1]]
+                        }
+                    }
+                })
+                .collect()
+        };
+        if start_on_axis {
+            off[0][0] = 0.0;
+            if (off[0][1] - raw[0][1]).abs() < 0.25 * t {
+                off[0][1] = raw[0][1] - signed_t;
+            }
+        }
+        if end_on_axis {
+            let last = off.len() - 1;
+            off[last][0] = 0.0;
+            if (off[last][1] - raw[raw.len() - 1][1]).abs() < 0.25 * t {
+                off[last][1] = raw[raw.len() - 1][1] + signed_t;
+            }
+        }
+        for (i, p) in off.iter_mut().enumerate() {
+            let on_ax = (i == 0 && start_on_axis) || (i + 1 == base_pts.len() && end_on_axis);
+            let floor_x = if outward { 0.25 } else { (base_pts[i][0] * 0.35).clamp(0.02, 0.25) };
+            if !on_ax && p[0] < floor_x {
+                p[0] = floor_x;
+            }
+        }
+        off = clean_open_offset(&base_pts, off);
+        let min_y = raw.iter().chain(off.iter()).map(|p| p[1]).fold(0.0_f64, f64::min);
+        if min_y < 0.0 {
+            for p in &mut raw {
+                p[1] -= min_y;
+            }
+            for p in &mut off {
+                p[1] -= min_y;
+            }
+        }
+        let dist2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        if curves && raw.len() >= 3 && off.len() >= 2 {
+            let mut segs: Vec<String> = Vec::new();
+            let from = if outward {
+                let start = off[0];
+                if off.len() >= 3 {
+                    segs.push(format!("SplineTo{{points: [{}]}}", pts(&off[1..])));
+                } else {
+                    segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off[1][0]), mm(off[1][1])));
+                }
+                let raw_last = raw[raw.len() - 1];
+                if dist2(off[off.len() - 1], raw_last) > 1e-4 {
+                    segs.push(format!("LineTo{{to: [{}, {}]}}", mm(raw_last[0]), mm(raw_last[1])));
+                }
+                let mut raw_rev = raw.clone();
+                raw_rev.reverse();
+                let mut h_rev = handles.clone();
+                if custom {
+                    h_rev.reverse();
+                }
+                push_open_curve_segs(&mut segs, &raw_rev, &h_rev, smooth, custom, true);
+                if dist2(raw[0], start) > 1e-4 {
+                    segs.push(format!("LineTo{{to: [{}, {}]}}", mm(start[0]), mm(start[1])));
+                }
+                start
+            } else {
+                let start = raw[0];
+                push_open_curve_segs(&mut segs, &raw, &handles, smooth, custom, true);
+                let off_last = off[off.len() - 1];
+                if dist2(raw[raw.len() - 1], off_last) > 1e-4 {
+                    segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off_last[0]), mm(off_last[1])));
+                }
+                let mut off_rev = off.clone();
+                off_rev.reverse();
+                if off_rev.len() >= 3 {
+                    segs.push(format!("SplineTo{{points: [{}]}}", pts(&off_rev[1..])));
+                } else {
+                    segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off_rev[1][0]), mm(off_rev[1][1])));
+                }
+                if dist2(off[0], start) > 1e-4 {
+                    segs.push(format!("LineTo{{to: [{}, {}]}}", mm(start[0]), mm(start[1])));
+                }
+                start
+            };
+            return (format!("Path{{from: {} segs: [{}]}}", pts(&[from]), segs.join(" ")), min_y);
+        }
+        // Straight polyline ribbon: CCW polygon loop.
+        let mut loop_pts: Vec<[f64; 2]> = if outward {
+            off.iter().copied().chain(raw.iter().rev().copied()).collect()
+        } else {
+            raw.iter().copied().chain(off.iter().rev().copied()).collect()
+        };
+        loop_pts.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6);
+        while loop_pts.len() > 2 && dist2(loop_pts[0], loop_pts[loop_pts.len() - 1]) < 1e-6 {
+            loop_pts.pop();
+        }
+        return (format!("Polygon{{points: [{}]}}", pts(&loop_pts)), min_y);
+    }
+    if raw.len() >= 3 && (raw[0][0] > 0.05 || raw[raw.len() - 1][0] > 0.05) {
+        // Keep interior vertices slightly clear of the `x = 0` revolution axis so the closing
+        // axis segment never slices through a zero-radius waist.
+        const MIN_NECK_R: f64 = 0.25;
+        let last_i = raw.len() - 1;
+        for p in &mut raw[1..last_i] {
+            if p[0] < MIN_NECK_R {
+                p[0] = MIN_NECK_R;
+            }
+        }
+        if curves {
+            let sampled = curve_with_handles(&raw, if custom { &handles } else { &[] }, smooth, false, 12);
+            if sampled.len() > 6 {
+                let min_inner = sampled[2..sampled.len() - 2]
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f64::MAX, f64::min);
+                if min_inner < 0.15 {
+                    let bump = MIN_NECK_R - min_inner;
+                    for p in &mut raw[1..last_i] {
+                        p[0] += bump;
+                    }
+                }
+            }
+        }
+    }
+    if curves && raw.len() >= 3 {
+        if raw[0][0] < 1e-4 {
+            raw[0][0] = 0.0;
+        }
+        let last_i = raw.len() - 1;
+        if raw[last_i][0] < 1e-4 {
+            raw[last_i][0] = 0.0;
+        }
+        let first = raw[0];
+        let last = raw[last_i];
+        let mut segs: Vec<String> = Vec::new();
+        push_open_curve_segs(&mut segs, &raw, &handles, smooth, custom, true);
+        if last[0] > 1e-4 {
+            segs.push(format!("LineTo{{to: [0, {}]}}", mm(last[1])));
+        }
+        if (last[1] - first[1]).abs() > 1e-4 {
+            segs.push(format!("LineTo{{to: [0, {}]}}", mm(first[1])));
+        }
+        if first[0] > 1e-4 {
+            segs.push(format!("LineTo{{to: [{}, {}]}}", mm(first[0]), mm(first[1])));
+        }
+        return (format!("Path{{from: {} segs: [{}]}}", pts(&[first]), segs.join(" ")), 0.0);
+    }
+    let (first, last) = (raw[0], raw[raw.len() - 1]);
+    raw.push([0.0, last[1]]);
+    raw.insert(0, [0.0, first[1]]);
+    raw.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6);
+    while raw.len() > 2 && (raw[0][0] - raw[raw.len() - 1][0]).hypot(raw[0][1] - raw[raw.len() - 1][1]) < 1e-6 {
+        raw.pop();
+    }
+    (format!("Polygon{{points: [{}]}}", pts(&raw)), 0.0)
+}
+
+/// Convert a spline (on Floor, Front, Side, or an arbitrary tilted 3D View plane) into a
+/// `(radius >= 0, height >= 0)` profile and its Z-axis base origin in plate mm.
+///
+/// Lathes always revolve around the world `+Z` axis:
+/// - On vertical / tilted 3D workplanes (`|pl.v.z| >= 0.15`), profiles lying on either side of the
+///   workplane's Z axis (`u = 0`) revolve directly around that Z axis (`u = 0`, mirroring `-u`
+///   profiles cleanly); profiles crossing `u = 0` fall back to `min_u` so radii stay non-negative.
+/// - On tilted 3D planes (e.g. `View`), each 3D curve point `(X, Y, Z)` maps to its cylindrical
+///   `(hypot(X - ax, Y - ay), Z)` coordinates so the drawn 3D curve lies on the revolved surface.
+/// - On horizontal bed planes, the profile revolves around `+Z` through its leftmost point.
+fn lathe_profile_and_origin(s: &Spline) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, [f64; 3]) {
+    let (mut min_u, mut max_u) = s
+        .points
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])));
+    if s.has_curves() && s.points.len() >= 3 {
+        for p in curve_with_handles(&s.points, &s.handles, s.smooth, s.closed, 12) {
+            min_u = min_u.min(p[0]);
+            max_u = max_u.max(p[0]);
+        }
+    }
+    if let Some(pl) = s.plane.filter(|pl| pl.v[2].abs() >= 0.15) {
+        let (axis_u, mirror) = if min_u >= -1e-4 {
+            (0.0, false)
+        } else if max_u <= 1e-4 {
+            (0.0, true)
+        } else {
+            (min_u, false)
+        };
+        let axis_xy = pl.to_plate([axis_u, 0.0], s.z);
+        let mut raw: Vec<[f64; 2]> = if pl.v[2] > 0.999 {
+            s.points
+                .iter()
+                .map(|p| {
+                    let r = if mirror { (-p[0]).max(0.0) } else { (p[0] - axis_u).max(0.0) };
+                    [r, pl.origin[2] + p[1]]
+                })
+                .collect()
+        } else {
+            let (ax, ay) = (axis_xy[0], axis_xy[1]);
+            s.points
+                .iter()
+                .map(|p| {
+                    let q = pl.to_plate(*p, s.z);
+                    [(q[0] - ax).hypot(q[1] - ay), q[2]]
+                })
+                .collect()
+        };
+        let z0 = raw.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+        for p in &mut raw {
+            p[1] -= z0;
+        }
+        let handles = if mirror && s.has_custom_handles() {
+            s.handles.iter().map(|h| [-h[0], h[1]]).collect()
+        } else {
+            s.handles.clone()
+        };
+        return (raw, handles, [axis_xy[0], axis_xy[1], z0]);
+    }
+    let y0 = s.points.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+    let raw: Vec<[f64; 2]> = s.points.iter().map(|p| [(p[0] - min_u).max(0.0), p[1] - y0]).collect();
+    let axis_origin = match s.plane {
+        Some(pl) => pl.to_plate([min_u, y0], s.z),
+        None => [min_u, y0, s.z],
+    };
+    (raw, s.handles.clone(), axis_origin)
 }
 
 /// `points` scaled by `k` about `about`.
@@ -1392,8 +2070,7 @@ fn deg(v: f64) -> String {
     if v.abs() < 1e-9 { "0°".to_string() } else { format!("{v}°") }
 }
 
-fn place_on_plane(expr: &str, pl: SketchPlane) -> String {
-    let (at, rot) = pl.to_script_at_rotate();
+fn place_at_rotate(expr: &str, at: [f64; 3], rot: [f64; 3]) -> String {
     let mut opts = Vec::new();
     if at.iter().any(|v| v.abs() > 1e-4) {
         opts.push(format!("at: [{}, {}, {}]", mm(at[0]), mm(at[1]), mm(at[2])));
@@ -1408,12 +2085,139 @@ fn place_on_plane(expr: &str, pl: SketchPlane) -> String {
     }
 }
 
+fn place_on_plane(expr: &str, pl: SketchPlane) -> String {
+    let (at, rot) = pl.to_script_at_rotate();
+    place_at_rotate(expr, at, rot)
+}
+
 /// A shape's outline as the kernel draws it exactly, where its points only approximate it: a
 /// rectangle with round corners (its four corners, filleted: straight sides and true arcs) or a
 /// circle. Scaled by `k` about the points' middle (a taper's), then grown by `grow` mm (a wall's
 /// side; below 0: shrunk, a corner sharp once its rounding is used up). None for any other
 /// spline, whose points are its outline (a polygon, a star, a sharp rectangle: exact already),
 /// or a shape grown to nothing.
+/// Parse a text shape tag (`text <cx> <cy> <size> <mono> <turn> <escaped_text>`).
+pub fn parse_text_shape(shape: &str) -> Option<(String, f64, bool, [f64; 2], f64)> {
+    let rest = shape.strip_prefix("text ")?;
+    let mut iter = rest.splitn(6, ' ');
+    let cx: f64 = iter.next()?.parse().ok()?;
+    let cy: f64 = iter.next()?.parse().ok()?;
+    let size: f64 = iter.next()?.parse().ok()?;
+    let mono = match iter.next()? {
+        "1" | "mono" | "true" => true,
+        "0" | "sans" | "false" => false,
+        _ => return None,
+    };
+    let turn: f64 = iter.next()?.parse().ok()?;
+    let raw = iter.next().unwrap_or("");
+    if ![cx, cy, size, turn].iter().all(|v| v.is_finite()) || size <= 0.0 {
+        return None;
+    }
+    let mut text = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => text.push('\n'),
+                Some('\\') => text.push('\\'),
+                Some(other) => {
+                    text.push('\\');
+                    text.push(other);
+                }
+                None => text.push('\\'),
+            }
+        } else {
+            text.push(c);
+        }
+    }
+    Some((text, size, mono, [cx, cy], turn))
+}
+
+fn splash_string_lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Emit `m.text({text: ..., size: ..., depth: <height_expr>, ...})` positioned on `sp`'s plane,
+/// centre, `z`, and `turn`.
+fn text_extrude_expr(sp: &Spline, height_val: f64, height_expr: &str) -> Option<String> {
+    let (text, size, mono, center, turn) = parse_text_shape(sp.shape.as_deref()?)?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let font = if mono { "@mono" } else { "@sans" };
+    let z0 = if height_val < 0.0 { sp.z + height_val } else { sp.z };
+    let (at, rot) = if let Some(pl) = sp.plane {
+        let origin = pl.to_plate(center, z0);
+        let (sn, cs) = turn.to_radians().sin_cos();
+        let u = [
+            pl.u[0] * cs + pl.v[0] * sn,
+            pl.u[1] * cs + pl.v[1] * sn,
+            pl.u[2] * cs + pl.v[2] * sn,
+        ];
+        let v = [
+            -pl.u[0] * sn + pl.v[0] * cs,
+            -pl.u[1] * sn + pl.v[1] * cs,
+            -pl.u[2] * sn + pl.v[2] * cs,
+        ];
+        SketchPlane { origin, u, v, normal: pl.normal }.to_script_at_rotate()
+    } else {
+        ([center[0], z0, -center[1]], [0.0, turn, 0.0])
+    };
+    let mut opts = vec![
+        format!("text: {}", splash_string_lit(&text)),
+        format!("size: {}", mm(size)),
+        format!("depth: {height_expr}"),
+        "align: @center".to_string(),
+        format!("font: {font}"),
+        "plane: @xz".to_string(),
+    ];
+    if at.iter().any(|v| v.abs() > 1e-4) {
+        opts.push(format!("at: [{}, {}, {}]", mm(at[0]), mm(at[1]), mm(at[2])));
+    }
+    if rot.iter().any(|v| v.abs() > 1e-4) {
+        opts.push(format!("rotate: [{}, {}, {}]", deg(rot[0]), deg(rot[1]), deg(rot[2])));
+    }
+    Some(format!("m.text({{{}}})", opts.join(" ")))
+}
+
+/// Emit an exact B-rep Splash expression extruding closed spline `sp` from local height `z_start`
+/// by positive `height` mm (`height > 0`) in plate-origin script coordinates (Y up, Z front),
+/// including `sp.plane` placement and text support. Does not rely on `HELPERS`.
+pub fn extrude_brep_expr(sp: &Spline, z_start: f64, height: f64) -> Option<String> {
+    if !sp.closed || sp.points.len() < 3 || !height.is_finite() || height <= 1e-4 {
+        return None;
+    }
+    let mut sp2 = sp.clone();
+    sp2.z = z_start;
+    if let Some(text_expr) = text_extrude_expr(&sp2, height, &mm(height)) {
+        return Some(text_expr);
+    }
+    let mut pts_norm = sp2.points.clone();
+    let mut h_norm = sp2.handles.clone();
+    normalize_closed_ccw(&mut pts_norm, &mut h_norm);
+    sp2.points = pts_norm;
+    sp2.handles = h_norm;
+    let sk = exact_outline(&sp2, 1.0, 0.0, 0.0)
+        .unwrap_or_else(|| spline_sketch_text(&sp2.points, &sp2.handles, sp2.smooth));
+    let body = format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(height), mm(z_start));
+    Some(match sp2.plane {
+        Some(pl) => place_on_plane(&body, pl),
+        None => body,
+    })
+}
+
 fn exact_outline(sp: &Spline, k: f64, grow: f64, twist_deg: f64) -> Option<String> {
     let w: Vec<f64> = sp.shape.as_ref()?.split_whitespace().skip(1).map(|v| v.parse().ok()).collect::<Option<_>>()?;
     let kind = sp.shape.as_ref()?.split_whitespace().next()?;
@@ -1521,7 +2325,7 @@ impl Make {
     pub fn splines(&self) -> Vec<&str> {
         match self {
             Make::Loft { of, .. } => of.iter().map(String::as_str).collect(),
-            Make::Extrude { of: s, .. } | Make::Lathe(s) => vec![s.as_str()],
+            Make::Extrude { of: s, .. } | Make::Lathe { of: s, .. } => vec![s.as_str()],
             Make::ExtrudeRegion { .. } => Vec::new(),
             Make::Wall { of, rim, .. } => vec![of.as_str(), rim.as_str()],
             Make::Sweep { profile, path } => vec![profile.as_str(), path.as_str()],
@@ -1546,34 +2350,54 @@ impl Sketch {
             Make::Loft { of, .. } => {
                 let of = of.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 if of.len() < 2 {
-                    return Err("Loft: select two closed splines at least".into());
+                    return Err("Loft: select two splines at least".into());
                 }
-                if of.iter().any(|s| !s.closed) {
-                    return Err("Loft: its splines must be closed (click a spline's first point to close it)".into());
+                let all_closed = of.iter().all(|s| s.closed);
+                let all_open = of.iter().all(|s| !s.closed);
+                if !all_closed && !all_open {
+                    return Err("Loft: select either all closed splines or all open splines".into());
+                }
+                let min_pts = if all_closed { 3 } else { 2 };
+                if of.iter().any(|s| s.points.len() < min_pts) {
+                    return Err("Loft: each spline needs enough points".into());
                 }
                 let base_pl = of[0].plane_frame();
+                let base_plane = of[0].plane;
                 let mut heights: Vec<f64> = Vec::with_capacity(of.len());
                 for s in &of {
                     let pl = s.plane_frame();
                     let dot = base_pl.normal[0] * pl.normal[0]
                         + base_pl.normal[1] * pl.normal[1]
                         + base_pl.normal[2] * pl.normal[2];
-                    if dot < 0.999 {
+                    if dot.abs() < 0.999 {
                         return Err("Loft: its splines must lie on parallel planes".into());
                     }
-                    heights.push(base_pl.project_plate(s.point_3d([0.0, 0.0], 0.0)).1);
+                    let (_, h) = Self::loft_section_in_plane(s, base_plane);
+                    heights.push(h);
                 }
                 heights.sort_by(|a, b| a.total_cmp(b));
-                if heights.windows(2).any(|w| (w[0] - w[1]).abs() < 1e-6) {
-                    return Err("Loft: its splines must each be at another height along the plane normal".into());
+                let coplanar_open = all_open && of.len() == 2 && (heights[0] - heights[1]).abs() < 1e-4;
+                if !coplanar_open && heights.windows(2).any(|w| (w[0] - w[1]).abs() < 1e-4) {
+                    return Err("Loft: move one spline to a different height along the plane normal (or select two open splines to span a flat sheet)".into());
                 }
             }
             Make::Extrude { of: s, height: h, taper, twist, .. } => {
-                if !get(s)?.closed {
+                let sp = get(s)?;
+                if !sp.closed {
                     return Err("Extrude: the spline must be closed".into());
                 }
-                if !h.is_finite() || *h <= 0.0 {
-                    return Err("Extrude: the height must be above zero".into());
+                if let Some(sh) = sp.shape.as_deref() {
+                    if let Some((text, size, ..)) = parse_text_shape(sh) {
+                        if text.trim().is_empty() {
+                            return Err("Extrude: enter at least one character of text".into());
+                        }
+                        if size <= 0.0 {
+                            return Err("Extrude: text size must be above zero".into());
+                        }
+                    }
+                }
+                if !h.is_finite() || h.abs() < 0.05 {
+                    return Err("Extrude: the height must be non-zero".into());
                 }
                 if !taper.is_finite() || *taper <= 0.0 {
                     return Err("Extrude: the taper must be above zero".into());
@@ -1589,8 +2413,8 @@ impl Sketch {
                 if holes.iter().any(|h| h.len() < 3) {
                     return Err("Extrude: each hole needs at least three points".into());
                 }
-                if !height.is_finite() || *height <= 0.0 {
-                    return Err("Extrude: the height must be above zero".into());
+                if !height.is_finite() || height.abs() < 0.05 {
+                    return Err("Extrude: the height must be non-zero".into());
                 }
                 if !taper.is_finite() || *taper <= 0.0 {
                     return Err("Extrude: the taper must be above zero".into());
@@ -1600,14 +2424,16 @@ impl Sketch {
                 }
             }
             Make::Wall { of, height, thickness, .. } => {
-                if !get(of)?.closed {
-                    return Err("A wall stands on a closed spline".into());
+                let sp = get(of)?;
+                let min_pts = if sp.closed { 3 } else { 2 };
+                if sp.points.len() < min_pts {
+                    return Err("A sheet or wall needs at least two points".into());
                 }
-                if *height <= 0.0 || *thickness <= 0.0 {
-                    return Err("A wall needs a height and a thickness above zero".into());
+                if !height.is_finite() || height.abs() < 0.05 || !thickness.is_finite() || *thickness <= 0.0 {
+                    return Err("A sheet or wall needs a non-zero height and a thickness above zero".into());
                 }
             }
-            Make::Lathe(s) => {
+            Make::Lathe { of: s, .. } => {
                 if get(s)?.points.len() < 2 {
                     return Err("Lathe: the spline needs two points at least".into());
                 }
@@ -1624,13 +2450,15 @@ impl Sketch {
         Ok(())
     }
 
-    /// The off-axis 3D sketch plane of `make`, if its defining spline(s) lie on one.
+    /// The off-axis 3D sketch plane of `make`, if its defining spline(s) lie on one and its
+    /// builder emits local `@xz` geometry. (`Make::Lathe` builds in the `@xy` revolve plane and
+    /// applies [`place_lathe_on_plane`] directly inside [`Self::builder`].)
     fn solid_plane(&self, make: &Make) -> Option<SketchPlane> {
         match make {
             Make::Loft { of, .. } => of.first().and_then(|n| self.spline(n)).and_then(|s| s.plane),
-            Make::Extrude { of, .. } | Make::Wall { of, .. } | Make::Lathe(of) => self.spline(of).and_then(|s| s.plane),
+            Make::Extrude { of, .. } | Make::Wall { of, .. } => self.spline(of).and_then(|s| s.plane),
             Make::Sweep { path, .. } => self.spline(path).and_then(|s| s.plane),
-            Make::ExtrudeRegion { .. } => None,
+            Make::Lathe { .. } | Make::ExtrudeRegion { .. } => None,
         }
     }
 
@@ -1647,6 +2475,14 @@ impl Sketch {
                 let z = bp.project_plate([0.0, 0.0, s.z]).1;
                 (pts, z)
             }
+            (None, Some(sp)) => {
+                let pts: Vec<[f64; 2]> = s.points.iter().map(|&p| {
+                    let q = sp.to_plate(p, s.z);
+                    [q[0], q[1]]
+                }).collect();
+                let z = sp.to_plate([0.0, 0.0], s.z)[2];
+                (pts, z)
+            }
             _ => (s.points.clone(), s.z),
         }
     }
@@ -1656,43 +2492,63 @@ impl Sketch {
     fn builder(&self, make: &Make) -> String {
         match make {
             // Matching straight polygons keep crisp corners, matching smooth splines keep their
-            // exact control loops, and mixed shapes resample cleanly so any pair lofts together.
+            // exact control loops, mixed shapes resample cleanly, and open splines loft as sheets.
             Make::Loft { of, .. } => {
                 let base_plane = self.solid_plane(make);
-                let mut of: Vec<(&Spline, Vec<[f64; 2]>, f64)> = of
+                let mut of: Vec<(&Spline, Vec<[f64; 2]>, Vec<[f64; 2]>, f64)> = of
                     .iter()
                     .filter_map(|n| {
                         let s = self.spline(n)?;
-                        let (pts, z) = Self::loft_section_in_plane(s, base_plane);
-                        Some((s, pts, z))
+                        let (mut pts, z) = Self::loft_section_in_plane(s, base_plane);
+                        let mut handles = s.handles.clone();
+                        if s.closed {
+                            normalize_closed_ccw(&mut pts, &mut handles);
+                        }
+                        Some((s, pts, handles, z))
                     })
                     .collect();
-                of.sort_by(|a, b| a.2.total_cmp(&b.2));
-                let all_straight = !of.is_empty() && of.iter().all(|(s, _, _)| !s.has_curves());
+                of.sort_by(|a, b| a.3.total_cmp(&b.3));
+                let all_open = !of.is_empty() && of.iter().all(|(s, _, _, _)| !s.closed);
+                if all_open {
+                    if of.len() == 2 && (of[0].3 - of[1].3).abs() < 1e-4 {
+                        let sk = coplanar_open_loft_sketch(of[0].0, &of[0].1, of[1].0, &of[1].1);
+                        return format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(SHEET), mm(of[0].3));
+                    }
+                    let sections: Vec<String> = of
+                        .iter()
+                        .map(|(s, p, h, z)| {
+                            let sk = open_ribbon_sketch_text(p, h, s.smooth, SHEET);
+                            format!("Section{{sketch: {sk} at: {}}}", mm(*z))
+                        })
+                        .collect();
+                    return format!("m.brep.loft({{sections: [{}] plane: @xz}})", sections.join("\n    "));
+                }
+                // Align cyclic starting vertices across consecutive matching-count closed rings to
+                // prevent artificial 180° twist.
+                for i in 1..of.len() {
+                    let prev = of[i - 1].1.clone();
+                    let (_, ref mut cur_pts, ref mut cur_h, _) = of[i];
+                    align_ring_start(&prev, cur_pts, cur_h);
+                }
+                let all_straight = !of.is_empty() && of.iter().all(|(s, _, _, _)| !s.has_curves());
                 let straight_rings: Option<Vec<Vec<[f64; 2]>>> = if all_straight {
-                    let rings: Vec<Vec<[f64; 2]>> = of.iter().map(|(_, p, _)| dedup_ring(p)).collect();
+                    let rings: Vec<Vec<[f64; 2]>> = of.iter().map(|(_, p, _, _)| dedup_ring(p)).collect();
                     let n0 = rings[0].len();
                     (n0 >= 3 && rings.iter().all(|r| r.len() == n0)).then_some(rings)
                 } else {
                     None
                 };
-                let any_custom_handles = of.iter().any(|(s, _, _)| s.has_custom_handles());
+                let any_custom_handles = of.iter().any(|(s, _, _, _)| s.has_custom_handles());
                 let all_same_len = !of.is_empty()
                     && of[0].1.len() >= 3
-                    && of.iter().all(|(_, p, _)| p.len() == of[0].1.len());
-                // All-default smooth splines compile to a single closed SplineTo curve each
-                // (so even sections with different point counts loft directly).
+                    && of.iter().all(|(_, p, _, _)| p.len() == of[0].1.len());
                 let all_default_smooth = !of.is_empty()
                     && !any_custom_handles
-                    && of.iter().all(|(s, p, _)| s.smooth && p.len() >= 3);
-                // When every section has the exact same vertex count and at least one vertex is
-                // sharp (`scale = 0`), split every section at the union of sharp indices so each
-                // smooth run becomes one seamless `SplineTo` (or `LineTo` when straight) with
-                // crisp vertical creases and zero artificial G1-tangent vertical seams.
+                    && of.iter().all(|(s, p, _, _)| s.smooth && p.len() >= 3);
                 let union_sharp: Option<Vec<usize>> = if all_same_len {
                     let n = of[0].1.len();
                     let sharp: Vec<usize> = (0..n)
-                        .filter(|&i| of.iter().any(|(s, _, _)| vertex_handle(&s.handles, i, s.smooth)[1] < 1e-4))
+                        .filter(|&i| of.iter().any(|(s, _, h, _)| vertex_handle(h, i, s.smooth)[1] < 1e-4))
                         .collect();
                     (!sharp.is_empty()).then_some(sharp)
                 } else {
@@ -1701,20 +2557,20 @@ impl Sketch {
                 let sections: Vec<String> = if let Some(rings) = straight_rings {
                     of.iter()
                         .zip(&rings)
-                        .map(|((_, _, z), ring)| format!("Section{{sketch: Polygon{{points: [{}]}} at: {}}}", pts(ring), mm(*z)))
+                        .map(|((_, _, _, z), ring)| format!("Section{{sketch: Polygon{{points: [{}]}} at: {}}}", pts(ring), mm(*z)))
                         .collect()
                 } else if all_default_smooth {
                     of.iter()
-                        .map(|(_, p, z)| format!("Section{{sketch: {} at: {}}}", sketch_text(p, true), mm(*z)))
+                        .map(|(_, p, _, z)| format!("Section{{sketch: {} at: {}}}", sketch_text(p, true), mm(*z)))
                         .collect()
                 } else if let Some(sharp) = union_sharp {
                     of.iter()
-                        .map(|(s, p, z)| format!("Section{{sketch: {} at: {}}}", spline_loft_runs_text(p, &s.handles, s.smooth, &sharp), mm(*z)))
+                        .map(|(s, p, h, z)| format!("Section{{sketch: {} at: {}}}", spline_loft_runs_text(p, h, s.smooth, &sharp), mm(*z)))
                         .collect()
                 } else {
                     of.iter()
-                        .map(|(s, p, z)| {
-                            let ring = resample(&curve_with_handles(p, &s.handles, s.smooth, true, 12), LOFT_POINTS);
+                        .map(|(s, p, h, z)| {
+                            let ring = resample(&curve_with_handles(p, h, s.smooth, true, 12), LOFT_POINTS);
                             let through: Vec<[f64; 2]> = ring[1..].iter().copied().chain(std::iter::once(ring[0])).collect();
                             format!("Section{{sketch: Path{{from: {} segs: [SplineTo{{points: [{}]}}]}} at: {}}}", pts(&ring[..1]), pts(&through), mm(*z))
                         })
@@ -1722,29 +2578,44 @@ impl Sketch {
                 };
                 format!("m.brep.loft({{sections: [{}] plane: @xz}})", sections.join("\n    "))
             }
-            // the outline grown (outward) or shrunk (inward) by the thickness, less the other; the
-            // cutter a millimetre taller each way (no faces in common)
+            // Open spline sheet/wall: closed offset ribbon extruded (or lofted when tapered) along
+            // signed `height`. Closed spline sheet/wall: outer minus inner offset extrusion.
             Make::Wall { of: s, height, thickness, outward, sheet, taper, .. } => {
                 let t = if *sheet { SHEET } else { *thickness };
                 let Some(sp) = self.spline(s) else { return String::new() };
-                // (the kernel offsets no spline: the offset outline is written out, a smooth
-                // curve's as a smooth curve through its offset samples, a polygon's mitred)
-                // a shape the kernel draws exactly: its outline and its grown one exact too
+                let h = height.abs();
+                let z0 = if *height < 0.0 { sp.z + *height } else { sp.z };
+                let z1 = z0 + h;
+                if !sp.closed {
+                    let st = if *outward { t } else { -t };
+                    if (taper - 1.0).abs() < 1e-6 {
+                        let sk = open_ribbon_sketch_text(&sp.points, &sp.handles, sp.smooth, st);
+                        return format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(h), mm(z0));
+                    }
+                    let c = sp.centre();
+                    let base_sk = open_ribbon_sketch_text(&sp.points, &sp.handles, sp.smooth, st);
+                    let top_pts = scaled(&sp.points, c, *taper);
+                    let top_sk = open_ribbon_sketch_text(&top_pts, &sp.handles, sp.smooth, st * taper.max(0.2));
+                    let (s_lo, s_hi) = if *height < 0.0 { (top_sk, base_sk) } else { (base_sk, top_sk) };
+                    return format!("m.brep.loft({{sections: [Section{{sketch: {s_lo} at: {}}} Section{{sketch: {s_hi} at: {}}}] plane: @xz}})", mm(z0), mm(z1));
+                }
                 let d = if *outward { t } else { -t };
                 if let (Some(own), Some(grown)) = (exact_outline(sp, 1.0, 0.0, 0.0), exact_outline(sp, 1.0, d, 0.0)) {
                     let (outer, inner) = if *outward { (grown, own) } else { (own, grown) };
                     if (taper - 1.0).abs() < 1e-6 {
-                        return format!("m.brep.subtract(m.brep.extrude({{sketch: {outer} plane: @xz height: {} at: [0, {s}.z, 0]}}), m.brep.extrude({{sketch: {inner} plane: @xz height: {} at: [0, {s}.z - 1mm, 0]}}))", mm(*height), mm(height + 2.0));
+                        return format!("m.brep.subtract(m.brep.extrude({{sketch: {outer} plane: @xz height: {} at: [0, {}, 0]}}), m.brep.extrude({{sketch: {inner} plane: @xz height: {} at: [0, {}, 0]}}))", mm(h), mm(z0), mm(h + 2.0), mm(z0 - 1.0));
                     }
-                    // tapered: its sides scale (the wall's thickness with them), the cutter's
-                    // a millimetre past each end on the same slope
-                    let at = |k: f64| 1.0 + (taper - 1.0) * k;
-                    let side = |g: f64, z0: f64, k0: f64, z1: f64, k1: f64| -> Option<String> { Some(format!(
-                        "m.brep.loft({{sections: [Section{{sketch: {} at: {}}} Section{{sketch: {} at: {}}}] plane: @xz}})",
-                        exact_outline(sp, at(k0), g * at(k0), 0.0)?, mm(z0), exact_outline(sp, at(k1), g * at(k1), 0.0)?, mm(z1))) };
-                    let (z, h) = (sp.z, *height);
+                    let k_for_z = |z_at: f64| if *height < 0.0 { (sp.z - z_at) / h } else { (z_at - sp.z) / h };
+                    let at = |k: f64| (1.0 + (taper - 1.0) * k).max(0.05);
+                    let side = |g: f64, za: f64, zb: f64| -> Option<String> {
+                        let (ka, kb) = (k_for_z(za), k_for_z(zb));
+                        Some(format!(
+                            "m.brep.loft({{sections: [Section{{sketch: {} at: {}}} Section{{sketch: {} at: {}}}] plane: @xz}})",
+                            exact_outline(sp, at(ka), g * at(ka), 0.0)?, mm(za), exact_outline(sp, at(kb), g * at(kb), 0.0)?, mm(zb)
+                        ))
+                    };
                     let (go, gi) = if *outward { (t, 0.0) } else { (0.0, -t) };
-                    if let (Some(o), Some(i)) = (side(go, z, 0.0, z + h, 1.0), side(gi, z - 1.0, -1.0 / h, z + h + 1.0, 1.0 + 1.0 / h)) {
+                    if let (Some(o), Some(i)) = (side(go, z0, z1), side(gi, z0 - 1.0, z1 + 1.0)) {
                         return format!("m.brep.subtract({o}, {i})");
                     }
                 }
@@ -1756,37 +2627,40 @@ impl Sketch {
                     };
                     let grown = offset_sketch(&sp.points, &sp.handles, sp.smooth, if *outward { t } else { -t });
                     let (outer, inner) = if *outward { (grown, own) } else { (own, grown) };
-                    return format!("m.brep.subtract(m.brep.extrude({{sketch: {outer} plane: @xz height: {} at: [0, {s}.z, 0]}}), m.brep.extrude({{sketch: {inner} plane: @xz height: {} at: [0, {s}.z - 1mm, 0]}}))", mm(*height), mm(height + 2.0));
+                    return format!("m.brep.subtract(m.brep.extrude({{sketch: {outer} plane: @xz height: {} at: [0, {}, 0]}}), m.brep.extrude({{sketch: {inner} plane: @xz height: {} at: [0, {}, 0]}}))", mm(h), mm(z0), mm(h + 2.0), mm(z0 - 1.0));
                 }
-                // tapered: each side a loft from its outline to the same scaled about the middle;
-                // the cutter's reaching a millimetre past each end, scaled on the same slope
                 let c = sp.centre();
                 let curved = sp.has_curves();
                 let ring = if curved { resample(&curve_with_handles(&sp.points, &sp.handles, sp.smooth, true, 12), 96) } else { sp.points.clone() };
                 let grown = offset_points(&sp.points, &sp.handles, sp.smooth, if *outward { t } else { -t });
                 let (outer, inner) = if *outward { (grown, ring) } else { (ring, grown) };
-                let at = |k: f64| 1.0 + (taper - 1.0) * k;
-                let loft = |p: &[[f64; 2]], z0: f64, k0: f64, z1: f64, k1: f64| format!(
+                let k_for_z = |z_at: f64| if *height < 0.0 { (sp.z - z_at) / h } else { (z_at - sp.z) / h };
+                let at = |k: f64| (1.0 + (taper - 1.0) * k).max(0.05);
+                let loft = |p: &[[f64; 2]], za: f64, zb: f64| format!(
                     "m.brep.loft({{sections: [Section{{sketch: {} at: {}}} Section{{sketch: {} at: {}}}] plane: @xz}})",
-                    sketch_text(&scaled(p, c, at(k0)), curved), mm(z0), sketch_text(&scaled(p, c, at(k1)), curved), mm(z1));
-                let (z, h) = (sp.z, *height);
-                format!("m.brep.subtract({}, {})", loft(&outer, z, 0.0, z + h, 1.0), loft(&inner, z - 1.0, -1.0 / h, z + h + 1.0, 1.0 + 1.0 / h))
+                    sketch_text(&scaled(p, c, at(k_for_z(za))), curved), mm(za), sketch_text(&scaled(p, c, at(k_for_z(zb))), curved), mm(zb));
+                format!("m.brep.subtract({}, {})", loft(&outer, z0, z1), loft(&inner, z0 - 1.0, z1 + 1.0))
             }
-            // (its params and handles are written about it: [`Sketch::source`])
             // tapered or twisted: a loft from the base outline to the scaled/rotated top outline
-            Make::Extrude { of: s, taper, twist, .. } if (taper - 1.0).abs() > 1e-6 || twist.abs() > 1e-6 => {
+            // (ordered strictly bottom-to-top for both positive and negative signed heights)
+            Make::Extrude { of: s, height, taper, twist, .. } if (taper - 1.0).abs() > 1e-6 || twist.abs() > 1e-6 => {
                 let Some(sp) = self.spline(s) else { return String::new() };
-                // a shape the kernel draws exactly: both ends exact (round corners stay round)
-                if let (Some(foot), Some(top)) = (exact_outline(sp, 1.0, 0.0, 0.0), exact_outline(sp, *taper, 0.0, *twist)) {
-                    return format!("m.brep.loft({{sections: [Section{{sketch: {foot} at: {s}.z}} Section{{sketch: {top} at: {s}.z + HEIGHT}}] plane: @xz}})");
-                }
-                let base_sk = if sp.has_custom_handles() {
-                    spline_sketch_text(&sp.points, &sp.handles, sp.smooth)
+                let (foot, top) = if let (Some(f), Some(t)) = (exact_outline(sp, 1.0, 0.0, 0.0), exact_outline(sp, *taper, 0.0, *twist)) {
+                    (f, t)
                 } else {
-                    format!("outline({s})")
+                    let base_sk = if sp.has_custom_handles() {
+                        spline_sketch_text(&sp.points, &sp.handles, sp.smooth)
+                    } else {
+                        format!("outline({s})")
+                    };
+                    let top_pts = transformed(&sp.points, sp.centre(), *taper, *twist);
+                    (base_sk, spline_sketch_text(&top_pts, &sp.handles, sp.smooth))
                 };
-                let top = transformed(&sp.points, sp.centre(), *taper, *twist);
-                format!("m.brep.loft({{sections: [Section{{sketch: {base_sk} at: {s}.z}} Section{{sketch: {} at: {s}.z + HEIGHT}}] plane: @xz}})", spline_sketch_text(&top, &sp.handles, sp.smooth))
+                if *height < 0.0 {
+                    format!("m.brep.loft({{sections: [Section{{sketch: {top} at: BASE_Z}} Section{{sketch: {foot} at: BASE_Z + ABS_HEIGHT}}] plane: @xz}})")
+                } else {
+                    format!("m.brep.loft({{sections: [Section{{sketch: {foot} at: BASE_Z}} Section{{sketch: {top} at: BASE_Z + ABS_HEIGHT}}] plane: @xz}})")
+                }
             }
             // (a round-cornered rectangle or a circle extruded exactly: [`exact_outline`])
             Make::Extrude { of: s, .. } => {
@@ -1794,33 +2668,37 @@ impl Sketch {
                     exact_outline(sp, 1.0, 0.0, 0.0)
                         .or_else(|| sp.has_custom_handles().then(|| spline_sketch_text(&sp.points, &sp.handles, sp.smooth)))
                 });
-                format!("m.brep.extrude({{sketch: {} plane: @xz height: HEIGHT at: [0, {s}.z, 0]}})", exact.unwrap_or_else(|| format!("outline({s})")))
+                format!("m.brep.extrude({{sketch: {} plane: @xz height: ABS_HEIGHT at: [0, BASE_Z, 0]}})", exact.unwrap_or_else(|| format!("outline({s})")))
             }
-            Make::ExtrudeRegion { z, outer, holes, height, taper, twist, .. } => {
-                let z_s = if mm(*z) == "0" { "0mm".to_string() } else { mm(*z) };
+            Make::ExtrudeRegion { outer, holes, height, taper, twist, .. } => {
+                let h_abs = height.abs();
                 if (taper - 1.0).abs() > 1e-6 || twist.abs() > 1e-6 {
                     let c = points_centre(outer);
                     let outer_base = decompose_region_loop(outer, taper.min(1.0));
                     let outer_top = transform_region_outline(&outer_base, c, *taper, *twist);
+                    let (lo_sk, hi_sk) = if *height < 0.0 {
+                        (region_outline_text(&outer_top), region_outline_text(&outer_base))
+                    } else {
+                        (region_outline_text(&outer_base), region_outline_text(&outer_top))
+                    };
                     let outer_loft = format!(
-                        "m.brep.loft({{sections: [Section{{sketch: {} at: {z_s}}} Section{{sketch: {} at: {z_s} + HEIGHT}}] plane: @xz}})",
-                        region_outline_text(&outer_base),
-                        region_outline_text(&outer_top),
+                        "m.brep.loft({{sections: [Section{{sketch: {lo_sk} at: BASE_Z}} Section{{sketch: {hi_sk} at: BASE_Z + ABS_HEIGHT}}] plane: @xz}})"
                     );
                     if holes.is_empty() {
                         outer_loft
                     } else {
-                        let h_ref = height.max(0.2);
+                        let h_ref = h_abs.max(0.2);
                         let at = |k: f64| (1.0 + (taper - 1.0) * k).max(0.05);
+                        let (k_lo, k_hi) = if *height < 0.0 { (1.0 + 1.0 / h_ref, -1.0 / h_ref) } else { (-1.0 / h_ref, 1.0 + 1.0 / h_ref) };
                         let mut expr = outer_loft;
                         for hole in holes {
-                            let s_lo = at(-1.0 / h_ref);
-                            let s_hi = at(1.0 + 1.0 / h_ref);
+                            let s_lo = at(k_lo);
+                            let s_hi = at(k_hi);
                             let h_base = decompose_region_loop(hole, s_lo.min(s_hi));
-                            let h_lo = transform_region_outline(&h_base, c, s_lo, twist * (-1.0 / h_ref));
-                            let h_hi = transform_region_outline(&h_base, c, s_hi, twist * (1.0 + 1.0 / h_ref));
+                            let h_lo = transform_region_outline(&h_base, c, s_lo, twist * k_lo);
+                            let h_hi = transform_region_outline(&h_base, c, s_hi, twist * k_hi);
                             let cut = format!(
-                                "m.brep.loft({{sections: [Section{{sketch: {} at: {z_s} - 1mm}} Section{{sketch: {} at: {z_s} + HEIGHT + 1mm}}] plane: @xz}})",
+                                "m.brep.loft({{sections: [Section{{sketch: {} at: BASE_Z - 1mm}} Section{{sketch: {} at: BASE_Z + ABS_HEIGHT + 1mm}}] plane: @xz}})",
                                 region_outline_text(&h_lo),
                                 region_outline_text(&h_hi),
                             );
@@ -1830,44 +2708,27 @@ impl Sketch {
                     }
                 } else if holes.is_empty() {
                     let outline = decompose_region_loop(outer, 1.0);
-                    format!("m.brep.extrude({{sketch: {} plane: @xz height: HEIGHT at: [0, {z_s}, 0]}})", region_outline_text(&outline))
+                    format!("m.brep.extrude({{sketch: {} plane: @xz height: ABS_HEIGHT at: [0, BASE_Z, 0]}})", region_outline_text(&outline))
                 } else {
                     let mut shapes = Vec::with_capacity(1 + holes.len());
                     shapes.push(region_outline_text(&decompose_region_loop(outer, 1.0)));
                     for hole in holes {
                         shapes.push(region_outline_text(&decompose_region_loop(hole, 1.0)));
                     }
-                    format!("m.brep.extrude({{sketch: Sketch{{shapes: [{}]}} plane: @xz height: HEIGHT at: [0, {z_s}, 0]}})", shapes.join(" "))
+                    format!("m.brep.extrude({{sketch: Sketch{{shapes: [{}]}} plane: @xz height: ABS_HEIGHT at: [0, BASE_Z, 0]}})", shapes.join(" "))
                 }
             }
-            Make::Lathe(name) => {
+            Make::Lathe { of: name, wall } => {
                 let Some(s) = self.spline(name) else { return String::new() };
-                // the profile: across from the leftmost point (the axis), along Y up; open, it
-                // closes down the axis
-                let x0 = s.points.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
-                let y0 = s.points.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
-                let mut prof: Vec<[f64; 2]> = s.points.iter().map(|p| [p[0] - x0, p[1] - y0]).collect();
-                if !s.closed {
-                    let (first, last) = (prof[0], prof[prof.len() - 1]);
-                    prof.push([0.0, last[1]]);
-                    prof.insert(0, [0.0, first[1]]);
-                }
-                // (a point already on the axis is not doubled; nor is the first at the end)
-                prof.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6);
-                while prof.len() > 2 && (prof[0][0] - prof[prof.len() - 1][0]).hypot(prof[0][1] - prof[prof.len() - 1][1]) < 1e-6 {
-                    prof.pop();
-                }
-                let sketch = if s.has_curves() && s.closed {
-                    if s.has_custom_handles() && prof.len() == s.points.len() {
-                        spline_sketch_text(&prof, &s.handles, s.smooth)
-                    } else {
-                        let through: Vec<[f64; 2]> = prof[1..].iter().copied().chain(std::iter::once(prof[0])).collect();
-                        format!("Path{{from: {} segs: [SplineTo{{points: [{}]}}]}}", pts(&prof[..1]), pts(&through))
-                    }
-                } else {
-                    format!("Polygon{{points: [{}]}}", pts(&prof))
-                };
-                format!("m.brep.revolve({{sketch: {sketch} at: [{}, {}, {}]}})", mm(x0), mm(s.z), mm(-y0))
+                let (raw, handles, mut axis_origin) = lathe_profile_and_origin(s);
+                let (sketch, dz) = lathe_sketch_text(raw, handles, s.smooth, s.closed, *wall);
+                axis_origin[2] += dz;
+                format!(
+                    "m.brep.revolve({{sketch: {sketch} at: [{}, {}, {}]}})",
+                    mm(axis_origin[0]),
+                    mm(axis_origin[2]),
+                    mm(-axis_origin[1]),
+                )
             }
             Make::Sweep { profile, path } => {
                 let (Some(p), Some(path)) = (self.spline(profile), self.spline(path)) else { return String::new() };
@@ -1924,7 +2785,7 @@ impl Sketch {
                 Make::Loft { .. } => "loft".to_string(),
                 Make::Extrude { .. } => "extrude".to_string(),
                 Make::ExtrudeRegion { .. } => "region".to_string(),
-                Make::Lathe(_) => "lathe".to_string(),
+                Make::Lathe { .. } => "lathe".to_string(),
                 Make::Sweep { .. } => "sweep".to_string(),
                 Make::Wall { .. } => "wall".to_string(),
             };
@@ -1952,6 +2813,7 @@ impl Sketch {
                         format!(" {style} {taper}")
                     }
                 }
+                Make::Lathe { wall, .. } if wall.abs() >= 1e-4 => format!(" {}", mm(*wall)),
                 Make::Sweep { .. } => " profile-path".to_string(),
                 Make::Wall { height, thickness, outward, sheet, taper, .. } => format!(" {} {} {} {} {taper}", mm(*height), mm(*thickness), if *outward { "out" } else { "in" }, if *sheet { "sheet" } else { "solid" }),
                 _ => String::new(),
@@ -2006,37 +2868,49 @@ impl Sketch {
                 let edge = outer.iter().copied().fold([f64::MIN, 0.0], |a, p| if p[0] > a[0] { p } else { a });
                 let (lo, hi) = outer.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
                 let min_span = (hi[0] - lo[0]).min(hi[1] - lo[1]);
-                let most_top = (height * 0.4).min(min_span * taper * 0.4).max(0.1);
-                let most_bottom = (height * 0.4).min(min_span * 0.4).max(0.1);
+                let h_abs = height.abs();
+                let most_top = (h_abs * 0.4).min(min_span * taper * 0.4).max(0.1);
+                let most_bottom = (h_abs * 0.4).min(min_span * 0.4).max(0.1);
                 let (top, bottom) = (top.min(most_top), bottom.min(most_bottom));
                 let signed = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
                 let len = |v: f64| if mm(v) == "0" { "0mm".to_string() } else { mm(v) };
                 let z_s = len(*z);
-                out.push_str(&format!("let {n}_height = param({}, min: 0.2mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
+                out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
+                out.push_str(&format!("let {n}_h = if {n}_height < 0 {{ 0mm - {n}_height }} else {{ {n}_height }}\n"));
+                out.push_str(&format!("let {n}_z0 = if {n}_height < 0 {{ {z_s} + {n}_height }} else {{ {z_s} }}\n"));
                 out.push_str(&format!("let {n}_top = param({}, min: -{}, max: {}, label: \"Top bevel\", group: \"{n}\")\n", len(signed(top, *top_chamfer)), len(most_top), len(most_top)));
                 out.push_str(&format!("let {n}_bottom = param({}, min: -{}, max: {}, label: \"Bottom bevel\", group: \"{n}\")\n", len(signed(bottom, *bottom_chamfer)), len(most_bottom), len(most_bottom)));
-                out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("HEIGHT", &format!("{n}_height"))));
+                out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("ABS_HEIGHT", &format!("{n}_h")).replace("BASE_Z", &format!("{n}_z0"))));
                 out.push_str(&format!("let {n}_up = if {n}_top > 0 {{ m.brep.fillet({n}_body, {n}_top, {{edges: {{top: true}}}}) }} else {{ if {n}_top < 0 {{ m.brep.chamfer({n}_body, 0mm - {n}_top, {{edges: {{top: true}}}}) }} else {{ {n}_body }} }}\n"));
                 out.push_str(&format!("let {n}_done = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
                 let (cx, cy, ex, ey) = (mm(c[0]), mm(-c[1]), mm(edge[0]), mm(-edge[1]));
                 out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {z_s}, {cy}] to: [{cx}, {z_s} + {n}_height, {cy}]}})\n"));
-                out.push_str(&format!("let {n}_top_from = if {n}_top < 0 {{ {z_s} + {n}_height - {n}_top + 1mm }} else {{ {z_s} + {n}_height + 1mm }}\n"));
-                out.push_str(&format!("let {n}_bottom_from = if {n}_bottom < 0 {{ {z_s} + {n}_bottom - 1mm }} else {{ {z_s} - 1mm }}\n"));
-                out.push_str(&format!("handle({n}_top, Arrow{{from: [{ex}, {n}_top_from, {ey}] to: [{ex}, {z_s} + {n}_height - {n}_top, {ey}]}})\n"));
-                out.push_str(&format!("handle({n}_bottom, Arrow{{from: [{ex}, {n}_bottom_from, {ey}] to: [{ex}, {z_s} + {n}_bottom, {ey}]}})\n"));
+                out.push_str(&format!("let {n}_top_from = if {n}_top < 0 {{ {n}_z0 + {n}_h - {n}_top + 1mm }} else {{ {n}_z0 + {n}_h + 1mm }}\n"));
+                out.push_str(&format!("let {n}_bottom_from = if {n}_bottom < 0 {{ {n}_z0 + {n}_bottom - 1mm }} else {{ {n}_z0 - 1mm }}\n"));
+                out.push_str(&format!("handle({n}_top, Arrow{{from: [{ex}, {n}_top_from, {ey}] to: [{ex}, {n}_z0 + {n}_h - {n}_top, {ey}]}})\n"));
+                out.push_str(&format!("handle({n}_bottom, Arrow{{from: [{ex}, {n}_bottom_from, {ey}] to: [{ex}, {n}_z0 + {n}_bottom, {ey}]}})\n"));
                 out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
                 continue;
             }
             match (&solid.make, solid.make.splines().first().and_then(|s| self.spline(s))) {
                 // an extrusion: its height and bevels as params, each with a handle (from its
-                // middle up; down from the top and up from the bottom at its rightmost point)
+                // middle along signed height; down from the top and up from the bottom at its rightmost point)
                 (Make::Extrude { of: s, height, top, bottom, top_chamfer, bottom_chamfer, taper, .. }, Some(sp)) => {
+                    if let Some(text_expr) = text_extrude_expr(sp, *height, &format!("{n}_h")) {
+                        let c = sp.centre();
+                        out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
+                        out.push_str(&format!("let {n}_h = if {n}_height < 0 {{ 0mm - {n}_height }} else {{ {n}_height }}\n"));
+                        out.push_str(&format!("let {n}_done = {text_expr}\n"));
+                        if sp.plane.is_none() {
+                            let (cx, cy) = (mm(c[0]), mm(-c[1]));
+                            out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {s}.z, {cy}] to: [{cx}, {s}.z + {n}_height, {cy}]}})\n"));
+                        }
+                        out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
+                        continue;
+                    }
                     let c = sp.centre();
                     let edge = sp.points.iter().copied().fold([f64::MIN, 0.0], |a, p| if p[0] > a[0] { p } else { a });
                     let (lo, hi) = sp.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
-                    // each bevel at most 40 % of the height and of the shorter side at that end
-                    // (scaled by taper on the top): the top's and the bottom's fillets never meet
-                    // or overrun a narrowed tapered top (where the kernel's fillet fails, slowly)
                     let min_span = sp
                         .shape
                         .as_deref()
@@ -2052,19 +2926,18 @@ impl Sketch {
                             }
                         })
                         .unwrap_or_else(|| (hi[0] - lo[0]).min(hi[1] - lo[1]));
-                    let most_top = (height * 0.4).min(min_span * taper * 0.4).max(0.1);
-                    let most_bottom = (height * 0.4).min(min_span * 0.4).max(0.1);
+                    let h_abs = height.abs();
+                    let most_top = (h_abs * 0.4).min(min_span * taper * 0.4).max(0.1);
+                    let most_bottom = (h_abs * 0.4).min(min_span * 0.4).max(0.1);
                     let (top, bottom) = (&top.min(most_top), &bottom.min(most_bottom));
                     let signed = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
-                    out.push_str(&format!("let {n}_height = param({}, min: 0.2mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
-                    // (lengths with their unit, 0 as well: a bare number is a plain number to the
-                    // handles, its drag in metres against limits in millimetres; negative = chamfer)
+                    out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
+                    out.push_str(&format!("let {n}_h = if {n}_height < 0 {{ 0mm - {n}_height }} else {{ {n}_height }}\n"));
+                    out.push_str(&format!("let {n}_z0 = if {n}_height < 0 {{ {s}.z + {n}_height }} else {{ {s}.z }}\n"));
                     let len = |v: f64| if mm(v) == "0" { "0mm".to_string() } else { mm(v) };
                     out.push_str(&format!("let {n}_top = param({}, min: -{}, max: {}, label: \"Top bevel\", group: \"{n}\")\n", len(signed(*top, *top_chamfer)), len(most_top), len(most_top)));
                     out.push_str(&format!("let {n}_bottom = param({}, min: -{}, max: {}, label: \"Bottom bevel\", group: \"{n}\")\n", len(signed(*bottom, *bottom_chamfer)), len(most_bottom), len(most_bottom)));
-                    out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("HEIGHT", &format!("{n}_height"))));
-                    // (a bevel of 0 is none; positive fillets inward, negative chamfers outward;
-                    // the part is emitted by the solid's name, whichever step it ends at)
+                    out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("ABS_HEIGHT", &format!("{n}_h")).replace("BASE_Z", &format!("{n}_z0"))));
                     out.push_str(&format!("let {n}_up = if {n}_top > 0 {{ m.brep.fillet({n}_body, {n}_top, {{edges: {{top: true}}}}) }} else {{ if {n}_top < 0 {{ m.brep.chamfer({n}_body, 0mm - {n}_top, {{edges: {{top: true}}}}) }} else {{ {n}_body }} }}\n"));
                     if let Some(pl) = sp.plane {
                         out.push_str(&format!("let {n}_bot = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ {n}_up }} }}\n"));
@@ -2073,12 +2946,10 @@ impl Sketch {
                         out.push_str(&format!("let {n}_done = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
                         let (cx, cy, ex, ey) = (mm(c[0]), mm(-c[1]), mm(edge[0]), mm(-edge[1]));
                         out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {s}.z, {cy}] to: [{cx}, {s}.z + {n}_height, {cy}]}})\n"));
-                        // (the bevels' arrows stay oriented inward so positive drags fillet and opposite
-                        // drags past 0 chamfer, even when already chamfered)
-                        out.push_str(&format!("let {n}_top_from = if {n}_top < 0 {{ {s}.z + {n}_height - {n}_top + 1mm }} else {{ {s}.z + {n}_height + 1mm }}\n"));
-                        out.push_str(&format!("let {n}_bottom_from = if {n}_bottom < 0 {{ {s}.z + {n}_bottom - 1mm }} else {{ {s}.z - 1mm }}\n"));
-                        out.push_str(&format!("handle({n}_top, Arrow{{from: [{ex}, {n}_top_from, {ey}] to: [{ex}, {s}.z + {n}_height - {n}_top, {ey}]}})\n"));
-                        out.push_str(&format!("handle({n}_bottom, Arrow{{from: [{ex}, {n}_bottom_from, {ey}] to: [{ex}, {s}.z + {n}_bottom, {ey}]}})\n"));
+                        out.push_str(&format!("let {n}_top_from = if {n}_top < 0 {{ {n}_z0 + {n}_h - {n}_top + 1mm }} else {{ {n}_z0 + {n}_h + 1mm }}\n"));
+                        out.push_str(&format!("let {n}_bottom_from = if {n}_bottom < 0 {{ {n}_z0 + {n}_bottom - 1mm }} else {{ {n}_z0 - 1mm }}\n"));
+                        out.push_str(&format!("handle({n}_top, Arrow{{from: [{ex}, {n}_top_from, {ey}] to: [{ex}, {n}_z0 + {n}_h - {n}_top, {ey}]}})\n"));
+                        out.push_str(&format!("handle({n}_bottom, Arrow{{from: [{ex}, {n}_bottom_from, {ey}] to: [{ex}, {n}_z0 + {n}_bottom, {ey}]}})\n"));
                     }
                     out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
                 }
@@ -2239,7 +3110,8 @@ impl Sketch {
                             twist: rest.get(1).and_then(|t| t.parse().ok()).unwrap_or(0.0),
                         })
                     }
-                    ("lathe", [s]) => Some(Make::Lathe(s.to_string())),
+                    ("lathe", [s]) => Some(Make::Lathe { of: s.to_string(), wall: 0.0 }),
+                    ("lathe", [s, w]) => Some(Make::Lathe { of: s.to_string(), wall: num(w)? }),
                     ("wall", [of, rim, h, t, way, kind, rest @ ..]) => Some(Make::Wall { of: of.to_string(), rim: rim.to_string(), height: num(h)?, thickness: num(t)?, outward: *way == "out", sheet: *kind == "sheet", taper: rest.first().and_then(|t| t.parse().ok()).unwrap_or(1.0) }),
                     ("sweep", [profile, path, "profile-path"]) => Some(Make::Sweep { profile: profile.to_string(), path: path.to_string() }),
                     _ => None,
@@ -3067,7 +3939,17 @@ pub fn changes(instance: &str, file: &str, new: bool, renew: bool, sketch: &Sket
             out.push(place(PlaceArg::Print(!sheet)));
         }
         // an extrusion's or loft's height/bevels are the script's own: no value kept beside it
-        if matches!(s.make, Make::Extrude { .. } | Make::ExtrudeRegion { .. }) {
+        if let Make::Extrude { of, .. } = &s.make {
+            let is_text = sketch
+                .spline(of)
+                .and_then(|sp| sp.shape.as_deref())
+                .and_then(parse_text_shape)
+                .is_some();
+            let params: &[&str] = if is_text { &["height"] } else { &["height", "top", "bottom"] };
+            for p in params {
+                out.push(Change::Param { instance: instance.into(), name: format!("{}_{p}", s.name), value: None });
+            }
+        } else if matches!(s.make, Make::ExtrudeRegion { .. }) {
             for p in ["height", "top", "bottom"] {
                 out.push(Change::Param { instance: instance.into(), name: format!("{}_{p}", s.name), value: None });
             }

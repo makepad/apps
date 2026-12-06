@@ -311,10 +311,19 @@ fn pivot(part: &PlatePart) -> [f64; 3] {
 }
 
 /// Where a part turns and scales about: a sketch's solid about the middle of its splines (where
-/// they are drawn, at the part's bottom), any other part about its origin.
+/// they are drawn, at the part's bottom), any other part about its origin. Revolved Lathes and
+/// solids built on 3D sketch workplanes pivot about the bottom centre of their 3D bounding box so
+/// the gizmo sits directly on the solid's axis rather than in local 2D plane coordinates.
 pub(crate) fn pivot_in(state: &AppState, part: &PlatePart) -> [f64; 3] {
     let Some((instance, _, make)) = sketch_solid(state, part) else { return pivot(part) };
     let placed = placement(part);
+    if matches!(make, SketchMake::Lathe { .. }) {
+        return [
+            (part.min_mm[0] + part.max_mm[0]) * 0.5,
+            (part.min_mm[1] + part.max_mm[1]) * 0.5,
+            part.min_mm[2],
+        ];
+    }
     let pts: Vec<[f64; 2]> = if let SketchMake::ExtrudeRegion { z, ref outer, .. } = make {
         outer
             .iter()
@@ -322,8 +331,17 @@ pub(crate) fn pivot_in(state: &AppState, part: &PlatePart) -> [f64; 3] {
             .map(|p| [p[0], p[1]])
             .collect()
     } else {
-        state.plate.sketches.iter()
+        let matched: Vec<&SketchSpline> = state.plate.sketches.iter()
             .filter(|s| s.instance == instance && inputs(&make).contains(&s.name.as_str()))
+            .collect();
+        if matched.iter().any(|s| s.plane.is_some()) {
+            return [
+                (part.min_mm[0] + part.max_mm[0]) * 0.5,
+                (part.min_mm[1] + part.max_mm[1]) * 0.5,
+                part.min_mm[2],
+            ];
+        }
+        matched.into_iter()
             .flat_map(|s| s.points.iter().map(move |p| world_mm(pose_apply(&placed, mm_to_world([p[0], p[1], s.z])))))
             .map(|p| [p[0], p[1]])
             .collect()
@@ -345,7 +363,7 @@ pub(crate) fn sketch_solid(state: &AppState, part: &PlatePart) -> Option<(String
 pub(crate) fn inputs(make: &SketchMake) -> Vec<&str> {
     match make {
         SketchMake::Loft { of, .. } => of.iter().map(String::as_str).collect(),
-        SketchMake::Extrude { of, .. } | SketchMake::Wall { of, .. } | SketchMake::Lathe(of) => vec![of.as_str()],
+        SketchMake::Extrude { of, .. } | SketchMake::Wall { of, .. } | SketchMake::Lathe { of, .. } => vec![of.as_str()],
         SketchMake::ExtrudeRegion { .. } => Vec::new(),
         SketchMake::Sweep { profile, path } => vec![profile.as_str(), path.as_str()],
     }
@@ -426,12 +444,24 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
         if !scaled {
             return SketchSpline { z, plane: new_plane, ..s.clone() };
         }
+        if let Some(txt) = &s.text {
+            if (su - sv).abs() < 1e-4 * su {
+                let mut out = txt.clone();
+                out.center = [txt.center[0] * su, txt.center[1] * sv];
+                out.size = (txt.size * su).clamp(2.0, 400.0);
+                return SketchSpline { z, plane: new_plane, ..crate::tools::sketch::text_spline(s, out) };
+            }
+        }
         if let Some(shape) = s.shape {
             let round = shape.kind != ShapeKind::Rect;
             if !round || (su - sv).abs() < 1e-4 * su {
                 let mut out = shape;
                 out.center = [shape.center[0] * su, shape.center[1] * sv];
-                out.size = [shape.size[0] * su, shape.size[1] * sv];
+                out.size = if shape.kind == ShapeKind::Arc {
+                    [shape.size[0] * su, shape.size[1]]
+                } else {
+                    [shape.size[0] * su, shape.size[1] * sv]
+                };
                 out.corner = shape.corner * su.min(sv);
                 return SketchSpline { z, plane: new_plane, ..crate::tools::sketch::shaped(s, out) };
             }
@@ -441,6 +471,23 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
     }
     let at = |p: [f64; 2]| world_mm(pose_apply(pose, mm_to_world([p[0], p[1], s.z])));
     let z = at(s.points.first().copied().unwrap_or([0.0; 2]))[2];
+    if let Some(txt) = &s.text {
+        let axes = part_axes([0.0, 0.0, txt.turn]);
+        let (by, heading) = pose_scale_turn(pose, &axes);
+        let la = |j: usize| -> [f32; 3] { std::array::from_fn(|i| (0..3).map(|k| pose[i][k] * axes[k][j]).sum()) };
+        let (x, y) = (la(0), la(1));
+        let square = (x[0] * y[0] + x[1] * y[1] + x[2] * y[2]).abs() < 1e-4 * by[0] * by[1]
+            && x[2].abs() < 1e-4 * by[0].max(1e-6)
+            && y[2].abs() < 1e-4 * by[1].max(1e-6);
+        if square && (by[0] - by[1]).abs() < 1e-4 * by[0] {
+            let mut out = txt.clone();
+            let c = at(txt.center);
+            out.center = [c[0], c[1]];
+            out.size = (txt.size * by[0] as f64).clamp(2.0, 400.0);
+            out.turn = ((txt.turn + heading as f64) * 1000.0).round() / 1000.0;
+            return SketchSpline { z, ..crate::tools::sketch::text_spline(s, out) };
+        }
+    }
     if let Some(shape) = s.shape {
         let axes = part_axes([0.0, 0.0, shape.turn]);
         let (by, heading) = pose_scale_turn(pose, &axes);
@@ -455,7 +502,11 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
             let mut out = shape;
             let c = at(shape.center);
             out.center = [c[0], c[1]];
-            out.size = [shape.size[0] * by[0] as f64, shape.size[1] * by[1] as f64];
+            out.size = if shape.kind == ShapeKind::Arc {
+                [shape.size[0] * by[0] as f64, shape.size[1]]
+            } else {
+                [shape.size[0] * by[0] as f64, shape.size[1] * by[1] as f64]
+            };
             out.corner = shape.corner * by[0].min(by[1]) as f64;
             // `pose_scale_turn` returns the delta rotation about Z; add it to `shape.turn`.
             out.turn = ((shape.turn + heading as f64) * 1000.0).round() / 1000.0;
@@ -518,6 +569,9 @@ pub(crate) fn make_posed(make: &SketchMake, pose: &Pose) -> SketchMake {
         SketchMake::Wall { height, thickness, .. } => {
             *height *= up;
             *thickness *= across;
+        }
+        SketchMake::Lathe { wall, .. } if wall.abs() > 1e-6 => {
+            *wall *= across;
         }
         _ => {}
     }
@@ -666,9 +720,9 @@ pub(crate) fn shown_part(state: &AppState, part: &PlatePart) -> PlatePart {
     shown
 }
 
-/// `b` at a feature gesture's pose: its origin and its eight corners.
+/// `b` at a feature gesture's pose: its pivot and its eight corners.
 fn posed(b: &ObjectBox, g: Option<PlaceGesture>) -> ([f64; 3], [[f64; 3]; 8]) {
-    let o = b.origin;
+    let o = b.pivot();
     let corner = |i: usize| -> [f64; 3] { [if i & 1 == 0 { b.min[0] } else { b.max[0] }, if i & 2 == 0 { b.min[1] } else { b.max[1] }, if i & 4 == 0 { b.min[2] } else { b.max[2] }] };
     let at = |q: [f64; 3]| -> [f64; 3] {
         match g {
@@ -679,7 +733,29 @@ fn posed(b: &ObjectBox, g: Option<PlaceGesture>) -> ([f64; 3], [[f64; 3]; 8]) {
                 let (x, y) = (q[0] - o[0], q[1] - o[1]);
                 [o[0] + c * x - s * y, o[1] + s * x + c * y, q[2]]
             }
+            Some(PlaceGesture::Tilt(axis, t)) => {
+                let (s, c) = t.to_radians().sin_cos();
+                let d = [q[0] - o[0], q[1] - o[1], q[2] - o[2]];
+                if axis == 0 {
+                    [o[0] + d[0], o[1] + c * d[1] - s * d[2], o[2] + s * d[1] + c * d[2]]
+                } else {
+                    [o[0] + c * d[0] + s * d[2], o[1] + d[1], o[2] - s * d[0] + c * d[2]]
+                }
+            }
             Some(PlaceGesture::Scale(f)) => std::array::from_fn(|k| o[k] + (q[k] - o[k]) * f),
+            Some(PlaceGesture::ScaleAxes(local_by)) => {
+                let d = [q[0] - o[0], q[1] - o[1], q[2] - o[2]];
+                let mut acc = o;
+                for k in 0..3 {
+                    let ax = [b.axes[0][k] as f64, b.axes[1][k] as f64, b.axes[2][k] as f64];
+                    let proj = d[0] * ax[0] + d[1] * ax[1] + d[2] * ax[2];
+                    let f = local_by[b.scale_map[k] as usize];
+                    for r in 0..3 {
+                        acc[r] += ax[r] * proj * f;
+                    }
+                }
+                acc
+            }
         }
     };
     (at(o), std::array::from_fn(|i| at(corner(i))))
@@ -812,9 +888,9 @@ impl FabPartGizmo {
         handle.or_else(|| target.feature.as_ref().filter(|f| self.on_ghost(cx, state, f, p)).map(|_| Handle::Ghost))
     }
 
-    /// The handles about `base` (mm) for a box of `size` with its far corner at `corner`, and
-    /// the scale handles along a part's own `axes`.
-    fn build_shapes(&self, cx: &Cx, state: &AppState, base: [f64; 3], size: [f64; 3], corner: [f64; 3], with_z: bool, axes: Option<&[[f32; 3]; 3]>) -> Option<Shapes> {
+    /// The handles about `base` (mm) for a box of `size` with its far corner at `corner`, tilt
+    /// rings centered at `tilt_mid`, and per-axis scale handles along `axes`.
+    fn build_shapes(&self, cx: &Cx, state: &AppState, base: [f64; 3], tilt_mid: [f64; 3], size: [f64; 3], corner: [f64; 3], with_z: bool, axes: Option<&[[f32; 3]; 3]>) -> Option<Shapes> {
         let proj = self.projector(cx, state);
         let centre = proj.project(mm_to_world(base))?;
         let ppm = proj.points_per_meter_at(mm_to_world(base));
@@ -839,14 +915,13 @@ impl FabPartGizmo {
             let a = axes?;
             proj.project(mm_to_world(std::array::from_fn(|i| base[i] + a[i][k] as f64 * len_mm * 0.75)))
         });
-        // a part's tilt rings: upright through its middle, across X and across Y
-        let mid = [base[0], base[1], base[2] + size[2] * 0.5];
+        // tilt rings: upright through `tilt_mid`, across X and across Y
         let rv = (size[0].max(size[1]).max(size[2]) * 0.5 + 6.0).max(len_mm * 0.4);
         let tilt = std::array::from_fn(|k| if axes.is_none() { Vec::new() } else {
             (0..=64).filter_map(|i| {
                 let a = i as f64 / 64.0 * std::f64::consts::TAU;
                 let (u, w) = (rv * a.cos(), rv * a.sin());
-                proj.project(mm_to_world(if k == 0 { [mid[0], mid[1] + u, mid[2] + w] } else { [mid[0] + u, mid[1], mid[2] + w] }))
+                proj.project(mm_to_world(if k == 0 { [tilt_mid[0], tilt_mid[1] + u, tilt_mid[2] + w] } else { [tilt_mid[0] + u, tilt_mid[1], tilt_mid[2] + w] }))
             }).collect()
         });
         Some(Shapes { centre, x_tip, y_tip, z_tip, ring, tilt, scale, scale_axes })
@@ -871,8 +946,29 @@ impl FabPartGizmo {
     fn gesture(drag: &Drag) -> PlaceGesture {
         match drag.handle {
             Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost => PlaceGesture::Move(drag.offset),
-            Handle::Turn | Handle::Tilt(_) => PlaceGesture::Turn(drag.turn),
-            Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => PlaceGesture::Scale(drag.by[0]),
+            Handle::Turn => PlaceGesture::Turn(drag.turn),
+            Handle::Tilt(a) => PlaceGesture::Tilt(a, drag.turn),
+            Handle::Scale => PlaceGesture::Scale(drag.by[0]),
+            Handle::ScaleAxis(_) | Handle::ScalePlane(_) => {
+                let mut local = [1.0; 3];
+                if let Some(f) = &drag.feature {
+                    for k in 0..3 {
+                        local[f.scale_map[k] as usize] = drag.by[k];
+                    }
+                } else {
+                    local = drag.by;
+                }
+                PlaceGesture::ScaleAxes(local)
+            }
+        }
+    }
+
+    fn gesture_is_still(g: PlaceGesture) -> bool {
+        match g {
+            PlaceGesture::Move(d) => d == [0.0; 3],
+            PlaceGesture::Turn(t) | PlaceGesture::Tilt(_, t) => t == 0.0,
+            PlaceGesture::Scale(f) => (f - 1.0).abs() <= 1e-6,
+            PlaceGesture::ScaleAxes(s) => s.iter().all(|v| (*v - 1.0).abs() <= 1e-6),
         }
     }
 
@@ -942,12 +1038,12 @@ impl FabPartGizmo {
         }
     }
 
-    /// A feature's gizmo at its own origin (at the pose its drag or its rebuilding edit has).
+    /// A feature's gizmo at its own pivot (at the pose its drag or its rebuilding edit has).
     fn draw_feature(&mut self, cx: &mut Cx2d, state: &AppState, b: &ObjectBox) {
         let pose = self.feature_pose(state, b);
         let (origin, corners) = posed(b, pose);
         let size: [f64; 3] = std::array::from_fn(|k| b.max[k] - b.min[k]);
-        let Some(shapes) = self.build_shapes(cx, state, origin, size, corners[7], true, None) else { return };
+        let Some(shapes) = self.build_shapes(cx, state, origin, origin, size, corners[7], true, Some(&b.axes)) else { return };
         self.shapes = Some(shapes.clone());
         self.mode = state.ui.gizmo;
         if pose.is_some() {
@@ -955,22 +1051,39 @@ impl FabPartGizmo {
         }
         let c = shapes.centre;
         let drag = self.drag.clone().filter(|d| d.feature.is_some());
+        let dragging = drag.as_ref().map(|d| d.handle);
         let (mv, rt, sc) = groups(state.ui.gizmo);
-        if rt {
+        if rt && dragging.is_none_or(|h| h == Handle::Turn) {
             let col = self.colour(Handle::Turn, RING);
             for w in shapes.ring.windows(2) {
                 self.line(cx, w[0], w[1], 2.5, col);
             }
             self.dot(cx, c, 3.5, RING, false);
         }
-        if sc {
+        for (k, base) in [AXIS_X, AXIS_Y].into_iter().enumerate() {
+            let h = Handle::Tilt(k as u8);
+            if rt && dragging.is_none_or(|d| d == h) && !shapes.tilt[k].is_empty() {
+                let col = self.colour(h, [base[0], base[1], base[2], 0.85]);
+                for w in shapes.tilt[k].windows(2) {
+                    self.line(cx, w[0], w[1], 2.0, col);
+                }
+            }
+        }
+        if sc && dragging.is_none_or(is_scale) {
+            for (k, base) in [AXIS_X, AXIS_Y, AXIS_Z].into_iter().enumerate() {
+                if let Some(t) = shapes.scale_axes[k] {
+                    let col = self.colour(Handle::ScaleAxis(k as u8), base);
+                    self.line(cx, c, t, 2.0, [col[0], col[1], col[2], 0.8]);
+                    self.dot(cx, t, 5.5, col, true);
+                }
+            }
             if let Some(h) = shapes.scale {
                 let col = self.colour(Handle::Scale, SCALE);
                 self.line(cx, c, h, 1.5, [col[0], col[1], col[2], 0.6]);
                 self.dot(cx, h, 7.0, col, true);
             }
         }
-        if mv {
+        if mv && dragging.is_none_or(|h| is_move(h) || h == Handle::Ghost) {
             for (tip, h, base) in [(shapes.x_tip, Handle::MoveX, AXIS_X), (shapes.y_tip, Handle::MoveY, AXIS_Y), (shapes.z_tip, Handle::MoveZ, AXIS_Z)] {
                 if let Some(t) = tip {
                     let col = self.colour(h, base);
@@ -984,9 +1097,23 @@ impl FabPartGizmo {
             let text = match Self::gesture(&d) {
                 PlaceGesture::Move(m) => format!("{:+.2}  {:+.2}  {:+.2} mm", m[0], m[1], m[2]),
                 PlaceGesture::Turn(t) => format!("{t:+.1}°"),
+                PlaceGesture::Tilt(a, t) => format!("{} {:+.1}°", ["X", "Y"][a as usize], t),
                 PlaceGesture::Scale(f) => format!("{:.1} %", f * 100.0),
+                PlaceGesture::ScaleAxes(_) => match d.handle {
+                    Handle::ScaleAxis(a) => format!("{} {:.1} %", ["X", "Y", "Z"][a as usize], d.by[a as usize] * 100.0),
+                    Handle::ScalePlane(a) => {
+                        let k = if a == 0 { 1 } else { 0 };
+                        format!("{} {:.1} %", ["YZ", "XZ", "XY"][a as usize], d.by[k] * 100.0)
+                    }
+                    _ => format!("{:.1} × {:.1} × {:.1} %", d.by[0] * 100.0, d.by[1] * 100.0, d.by[2] * 100.0),
+                },
             };
             self.readout(cx, d.pointer, &text);
+        }
+        if self.modal && self.drag.is_some() {
+            if let Some(d) = &self.drag {
+                self.readout(cx, d.pointer + dvec2(0.0, 22.0), "X Y Z axis · Shift+X Y Z plane · click or Enter applies · Esc");
+            }
         }
     }
 }
@@ -997,7 +1124,7 @@ impl FabPartGizmo {
         if self.drag.is_some() { return; }
         let hover = match input.kind {
             ViewportInputKind::PointerMove { pos, buttons: 0, .. } => {
-                if super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos) {
+                if super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos) {
                     None
                 } else {
                     self.handle_at(cx, state, pos)
@@ -1129,6 +1256,7 @@ impl Widget for FabPartGizmo {
             if !fe.button.is_primary()
                 || fe.modifiers.control
                 || fe.modifiers.logo
+                || super::array::handle_at(state, self.area.rect(cx), self.pane, fe.abs)
                 || super::sketch::extrude_handle_at(state, self.area.rect(cx), self.pane, fe.abs)
                 || super::merge::handle_at(state, self.area.rect(cx), self.pane, fe.abs)
                 || self.handle_at(cx, state, fe.abs).is_none()
@@ -1139,7 +1267,7 @@ impl Widget for FabPartGizmo {
         if let Event::TouchUpdate(e) = event {
             if self.drag.is_none()
                 && (!e.touches.iter().any(|t| self.handle_at(cx, state, t.abs).is_some())
-                    || e.touches.iter().any(|t| super::sketch::extrude_handle_at(state, self.area.rect(cx), self.pane, t.abs) || super::merge::handle_at(state, self.area.rect(cx), self.pane, t.abs)))
+                    || e.touches.iter().any(|t| super::array::handle_at(state, self.area.rect(cx), self.pane, t.abs) || super::sketch::extrude_handle_at(state, self.area.rect(cx), self.pane, t.abs) || super::merge::handle_at(state, self.area.rect(cx), self.pane, t.abs)))
             {
                 return;
             }
@@ -1168,24 +1296,24 @@ impl FabPartGizmo {
         let ev = |abs: DVec2, forced: Option<Handle>, cancelled: bool| Ev { abs, modifiers: KeyModifiers::default(), cancelled, forced };
         match m {
             GizmoModal::Start(kind) => {
-                let t = target.filter(|t| t.feature.is_none())?;
+                let _t = target?;
                 if self.drag.is_some() {
                     return None;
                 }
                 let h = [Handle::MoveFree, Handle::Turn, Handle::Scale][kind.min(2) as usize];
-                let _ = t;
                 self.modal = true;
                 MODAL.store(true, std::sync::atomic::Ordering::Relaxed);
                 Some(Step::Down(ev(at(self)?, Some(h), false)))
             }
             GizmoModal::Axis { axis, plane } => {
                 let d = self.drag.clone().filter(|_| self.modal)?;
-                let sketch = state.plate.parts.get(d.part).is_some_and(|p| sketch_solid(state, p).is_some());
+                let is_feature = d.feature.is_some();
+                let sketch = !is_feature && state.plate.parts.get(d.part).is_some_and(|p| sketch_solid(state, p).is_some());
                 let h = match (d.handle, axis, plane) {
                     (h, ..) if is_move(h) => match (axis, plane) {
                         (0, false) | (1, true) => Handle::MoveX,
                         (1, false) | (0, true) => Handle::MoveY,
-                        (2, false) if state.modeling() => Handle::MoveZ,
+                        (2, false) if is_feature || state.modeling() => Handle::MoveZ,
                         _ => Handle::MoveFree,
                     },
                     (Handle::Turn | Handle::Tilt(_), 0 | 1, _) if !sketch => Handle::Tilt(axis),
@@ -1256,9 +1384,15 @@ impl FabPartGizmo {
                     _ => dvec2(1.0, 0.0),
                 };
                 if let Some(b) = feature {
-                    // A feature: about its own origin, from the box it has now.
-                    let o = b.origin;
-                    let start_z = self.height_at(cx, state, fe.abs, o).unwrap_or(o[2]);
+                    // A feature: about its own pivot, from the box it has now.
+                    let o = b.pivot();
+                    let start_z = if let Handle::Tilt(a) = handle {
+                        let Some(t) = tilt_angle(&self.projector(cx, state).ray(fe.abs), o, a) else { return };
+                        t
+                    } else {
+                        self.height_at(cx, state, fe.abs, o).unwrap_or(o[2])
+                    };
+                    let axes = b.axes;
                     self.settling = None;
                     self.drag = Some(Drag {
                         handle,
@@ -1274,13 +1408,13 @@ impl FabPartGizmo {
                         dropped: false,
                         rotate: 0.0,
                         scale: [1.0; 3],
-                        axes: part_axes([0.0; 3]),
+                        axes,
                         centre,
                         along,
                         offset: [0.0; 3],
                         turn: 0.0,
                         by: [1.0; 3],
-                        // each value from where it is: the origin, no turn, a factor of 1
+                        // each value from where it is: the pivot, no turn, a factor of 1
                         fine: match handle {
                             Handle::Turn | Handle::Tilt(_) => [Fine::new(0.0); 3],
                             Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => [Fine::new(1.0); 3],
@@ -1341,14 +1475,14 @@ impl FabPartGizmo {
             Step::Move(fe) if self.drag.as_ref().is_some_and(|d| d.feature.is_some()) => {
                 let Some(mut drag) = self.drag.clone() else { return };
                 let Some(f) = drag.feature.clone() else { return };
-                let o = f.origin;
+                let o = drag.pivot;
                 drag.pointer = fe.abs;
                 let mods = &fe.modifiers;
                 match drag.handle {
                     Handle::MoveX | Handle::MoveY | Handle::MoveFree | Handle::Ghost => {
                         if let Some(p) = self.plate_at(cx, state, fe.abs, o[2]) {
                             let d = [p[0] - drag.start_plate[0], p[1] - drag.start_plate[1]];
-                            // where its origin goes along each axis the handle moves, fine and snapped
+                            // where its pivot goes along each axis the handle moves, fine and snapped
                             let x = if drag.handle == Handle::MoveY { 0.0 } else { drag.fine[0].value(o[0] + d[0], mods, SNAP_MM) - o[0] };
                             let y = if drag.handle == Handle::MoveX { 0.0 } else { drag.fine[1].value(o[1] + d[1], mods, SNAP_MM) - o[1] };
                             drag.offset = [x, y, 0.0];
@@ -1359,24 +1493,48 @@ impl FabPartGizmo {
                             drag.offset = [0.0, 0.0, drag.fine[2].value(o[2] + h - drag.start_z, mods, SNAP_MM) - o[2]];
                         }
                     }
-                    Handle::Tilt(_) => {}
+                    Handle::Tilt(a) => {
+                        if let Some(t) = tilt_angle(&self.projector(cx, state).ray(fe.abs), o, a) {
+                            let mut d = t - drag.start_z;
+                            while d > 180.0 { d -= 360.0; }
+                            while d < -180.0 { d += 360.0; }
+                            drag.turn = drag.fine[0].value(d, mods, SNAP_DEG);
+                        }
+                    }
                     Handle::Turn => {
                         if let Some(b) = self.plate_at(cx, state, fe.abs, o[2]) {
                             let t = swept_deg(drag.start_plate, b, [o[0], o[1]]);
                             drag.turn = drag.fine[0].value(t, mods, SNAP_DEG);
                         }
                     }
-                    Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => {
+                    Handle::Scale => {
                         let d0 = (drag.start_screen - drag.centre).length().max(4.0);
                         let f = ((fe.abs - drag.centre).length() / d0).clamp(0.05, 20.0);
-                        drag.by = [drag.fine[2].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0); 3];
+                        drag.by = [drag.fine[0].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0); 3];
+                    }
+                    Handle::ScalePlane(a) => {
+                        let d0 = (drag.start_screen - drag.centre).length().max(4.0);
+                        let f = ((fe.abs - drag.centre).length() / d0).clamp(0.05, 20.0);
+                        for k in (0..3).filter(|k| *k != a as usize) {
+                            drag.by[k] = drag.fine[k].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0);
+                        }
+                    }
+                    Handle::ScaleAxis(a) => {
+                        let a = a as usize;
+                        let along = |p: DVec2| (p.x - drag.centre.x) * drag.along.x + (p.y - drag.centre.y) * drag.along.y;
+                        let f = if self.modal {
+                            ((fe.abs - drag.centre).length() / (drag.start_screen - drag.centre).length().max(4.0)).clamp(0.05, 20.0)
+                        } else {
+                            (along(fe.abs) / along(drag.start_screen).max(4.0)).clamp(0.05, 20.0)
+                        };
+                        drag.by[a] = drag.fine[a].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0);
                     }
                 }
                 let g = Self::gesture(&drag);
-                let still = [PlaceGesture::Move([0.0; 3]), PlaceGesture::Turn(0.0), PlaceGesture::Scale(1.0)].contains(&g);
+                let still = Self::gesture_is_still(g);
                 if drag.sent != Some(g) && (drag.sent.is_some() || !still) {
                     drag.sent = Some(g);
-                    cx.action(ParamAction::Place { object: drag.object.clone(), feature: f.object.clone(), gesture: g, done: false });
+                    cx.action(ParamAction::Place { object: drag.object.clone(), feature: f.object.clone(), gesture: g, pivot: Some(drag.pivot), done: false });
                 }
                 self.drag = Some(drag);
                 crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
@@ -1385,14 +1543,14 @@ impl FabPartGizmo {
                 let Some(drag) = self.drag.take() else { return };
                 let Some(f) = drag.feature.clone() else { return };
                 let g = Self::gesture(&drag);
-                let still = [PlaceGesture::Move([0.0; 3]), PlaceGesture::Turn(0.0), PlaceGesture::Scale(1.0)].contains(&g);
+                let still = Self::gesture_is_still(g);
                 if fe.cancelled || still {
                     // Back to the committed plate (only what was shown needs taking back).
                     if drag.sent.is_some() {
                         cx.action(ParamAction::Cancel { object: drag.object });
                     }
                 } else {
-                    cx.action(ParamAction::Place { object: drag.object, feature: f.object.clone(), gesture: g, done: true });
+                    cx.action(ParamAction::Place { object: drag.object, feature: f.object.clone(), gesture: g, pivot: Some(drag.pivot), done: true });
                     self.settling = Some(Settling { feature: f, gesture: g });
                 }
                 crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
@@ -1578,7 +1736,10 @@ impl FabPartGizmo {
         // the scale handles go along the part's own axes as it rests (a drag's stretch keeps them);
         // in Design view, parts can move freely along Z (including below 0), while Print keeps them on the plate.
         let axes = part_axes(part.turn);
-        let Some(mut shapes) = self.build_shapes(cx, state, pivot_in(state, &part), part.size(), part.max_mm, state.modeling(), Some(&axes)) else { return DrawStep::done() };
+        let base = pivot_in(state, &part);
+        let size = part.size();
+        let tilt_mid = [base[0], base[1], base[2] + size[2] * 0.5];
+        let Some(mut shapes) = self.build_shapes(cx, state, base, tilt_mid, size, part.max_mm, state.modeling(), Some(&axes)) else { return DrawStep::done() };
         if sketch_solid(state, rest).is_some() {
             shapes.tilt = [Vec::new(), Vec::new()];
         }
@@ -1693,4 +1854,145 @@ pub(crate) fn swept_deg(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
         t += 360.0;
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pivot_in_centers_on_3d_lathe_and_workplane_solids_not_local_plane_coords() {
+        let mut state = AppState::default();
+        let front = SketchPlane {
+            origin: [125.0, 125.0, 0.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        };
+        state.plate.sketches.push(SketchSpline {
+            instance: "sketch1".into(),
+            name: "spline1".into(),
+            z: 0.0,
+            points: vec![[12.0, 0.0], [5.0, 20.0], [15.0, 40.0]],
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: Some(front),
+            project: None,
+        });
+        state.plate.sketch_solids.push(("sketch1".into(), "lathe1".into(), SketchMake::Lathe { of: "spline1".into(), wall: 2.0 }));
+        let lathe_part = PlatePart {
+            object: "sketch1/lathe1".into(),
+            script: "sketch1".into(),
+            name: "lathe1".into(),
+            min_mm: [110.0, 110.0, 0.0],
+            max_mm: [140.0, 140.0, 40.0],
+            ..Default::default()
+        };
+        let p = pivot_in(&state, &lathe_part);
+        assert!(
+            (p[0] - 125.0).abs() < 1e-6 && (p[1] - 125.0).abs() < 1e-6 && p[2].abs() < 1e-6,
+            "lathe gizmo pivots at bottom center on Z axis (125, 125, 0), not local spline coords: {p:?}"
+        );
+
+        // Extrude on a 3D Front workplane also pivots at the 3D solid's bottom center, not local coords.
+        state.plate.sketch_solids.push((
+            "sketch1".into(),
+            "extrude1".into(),
+            SketchMake::Extrude {
+                of: "spline1".into(),
+                height: 20.0,
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer: false,
+                bottom_chamfer: false,
+                taper: 1.0,
+                twist: 0.0,
+            },
+        ));
+        let ex_part = PlatePart {
+            object: "sketch1/extrude1".into(),
+            script: "sketch1".into(),
+            name: "extrude1".into(),
+            min_mm: [130.0, 105.0, 0.0],
+            max_mm: [140.0, 125.0, 40.0],
+            ..Default::default()
+        };
+        let pe = pivot_in(&state, &ex_part);
+        assert!(
+            (pe[0] - 135.0).abs() < 1e-6 && (pe[1] - 115.0).abs() < 1e-6 && pe[2].abs() < 1e-6,
+            "3D-plane extrusion gizmo pivots at 3D solid bottom center: {pe:?}"
+        );
+    }
+
+    #[test]
+    fn off_origin_subobject_gizmo_centers_on_subobject_with_full_loc_rot_scale_handles() {
+        // Off-origin subobject (like a merged sketch cutter `op2` whose `origin` is at bed corner (0,0,0)).
+        let off = ObjectBox {
+            object: "merged/op2".into(),
+            min: [130.0, 110.0, 80.0],
+            max: [150.0, 130.0, 100.0],
+            origin: [0.0, 0.0, 0.0],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            scale_map: [0, 2, 1],
+        };
+        assert_eq!(off.pivot(), [140.0, 120.0, 90.0], "off-origin subobject pivots at its 3D bounding-box center");
+
+        // On-origin subobject keeps its own origin.
+        let on = ObjectBox {
+            object: "p/hole".into(),
+            min: [10.0, 20.0, 0.0],
+            max: [30.0, 40.0, 20.0],
+            origin: [20.0, 30.0, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(on.pivot(), [20.0, 30.0, 0.0], "in-bounds origin is preserved");
+
+        // Posed transform keeps the subobject pivot fixed for Turn, Tilt, Scale, and ScaleAxes.
+        for g in [
+            PlaceGesture::Turn(45.0),
+            PlaceGesture::Tilt(0, 30.0),
+            PlaceGesture::Tilt(1, -20.0),
+            PlaceGesture::Scale(1.5),
+            PlaceGesture::ScaleAxes([1.0, 2.0, 1.0]),
+        ] {
+            let (p, corners) = posed(&off, Some(g));
+            assert!((p[0] - 140.0).abs() < 1e-6 && (p[1] - 120.0).abs() < 1e-6 && (p[2] - 90.0).abs() < 1e-6, "{g:?} moved pivot: {p:?}");
+            let mid: [f64; 3] = std::array::from_fn(|k| corners.iter().map(|c| c[k]).sum::<f64>() / 8.0);
+            assert!((mid[0] - 140.0).abs() < 1e-6 && (mid[1] - 120.0).abs() < 1e-6 && (mid[2] - 90.0).abs() < 1e-6, "{g:?} drifted center: {mid:?}");
+        }
+
+        // Projecting pivot vs off-screen origin confirms the gizmo sits right on the subobject
+        // (and FabPartGizmo::wanted targets the focused subobject in default Select mode).
+        let mut state = AppState::default();
+        let pane = PaneId::PLATE_ZERO;
+        state.view.camera_mut(pane).eye = vec3(0.35, -0.35, 0.30);
+        state.view.camera_mut(pane).target = vec3(0.14, 0.12, 0.09);
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.plate.parts.push(PlatePart {
+            object: "merged/merged_done".into(),
+            script: "merged".into(),
+            name: "merged_done".into(),
+            element: Some(ElementId(1)),
+            ..Default::default()
+        });
+        state.apply_core(&ShellAction::SelectOnly(ElementId(1)));
+        state.params.parts = vec![std::sync::Arc::new(crate::params::PartParamsView {
+            object: "merged/merged_done".into(),
+            boxes: vec![off.clone()],
+            ..Default::default()
+        })];
+        state.params.focus = Some("merged/op2".into());
+        let wanted = FabPartGizmo::wanted(&state).expect("focused subobject activates transform gizmo");
+        assert_eq!(wanted.feature.as_ref().map(|b| b.pivot()), Some([140.0, 120.0, 90.0]));
+
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(900.0, 650.0) };
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let want_centre = proj.project(mm_to_world(off.pivot())).unwrap();
+        let corner_origin = proj.project(mm_to_world(off.origin)).unwrap();
+        assert!((want_centre - corner_origin).length() > 100.0, "subobject center is well separated from bed corner origin");
+    }
 }

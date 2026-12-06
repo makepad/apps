@@ -15,8 +15,8 @@ script_mod! {
     use mod.prelude.fab.*
     use mod.widgets.*
 
-    // A pill of the view pie: its name on the floating cards' ground, with their drop shadow,
-    // lit (the accent, black ink) while the pointer points at it (`hot`).
+    // A pill of the view pie: lighter border tone as fill with the darker float ground as outline
+    // at rest, lighting its outline in the accent color and its ink bright while aimed at (`hot`).
     let PiePill = View{
         width: #(PIE_PILL.x) height: #(PIE_PILL.y)
         align: Align{x: 0.5 y: 0.5}
@@ -32,8 +32,8 @@ script_mod! {
                 let sdf = Sdf2d.viewport(p)
                 sdf.clear(self.shadow_color * shade)
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius)
-                sdf.fill_keep(mix(self.color, fab.color_accent, self.hot))
-                sdf.stroke(self.border_color, 1.0)
+                sdf.fill_keep(self.border_color)
+                sdf.stroke(mix(self.color, fab.color_accent, self.hot), mix(1.0, 1.5, self.hot))
                 return sdf.result
             }
         }
@@ -41,7 +41,7 @@ script_mod! {
             text: ""
             draw_text +: {
                 hot: instance(0.0)
-                get_color: fn() { return mix(fab.color_text, fab.color_text_on_accent, self.hot) }
+                get_color: fn() { return mix(fab.color_text, fab.color_text_hover, self.hot) }
             }
         }
     }
@@ -53,7 +53,7 @@ script_mod! {
             visible: false
             width: #(PIE_HUB) height: #(PIE_HUB)
             show_bg: true
-            // (the pills' ground and shadow, round, a dot at the centre)
+            // (matching the pills' swapped fill/outline and shadow, round, a dot at the centre)
             draw_bg: mod.draw.FabFloatBg{
                 radius: uniform(#(PIE_HUB * 0.5 - 0.5))
                 pixel: fn() {
@@ -65,8 +65,8 @@ script_mod! {
                     sdf.clear(self.shadow_color * shade)
                     let r = self.rect_size.x * 0.5
                     sdf.circle(r, r, r - 1.0)
-                    sdf.fill_keep(self.color)
-                    sdf.stroke(self.border_color, 1.0)
+                    sdf.fill_keep(self.border_color)
+                    sdf.stroke(self.color, 1.0)
                     sdf.circle(r, r, 2.5)
                     sdf.fill(fab.color_text)
                     return sdf.result
@@ -147,7 +147,20 @@ impl FabViewPie {
                         *hot = aimed;
                         self.view.redraw(cx);
                     }
+                    e.handled.set(self.view.area());
+                    return true;
                 }
+                false
+            }
+            Event::Scroll(e) if self.pie.is_some() => {
+                e.handled_x.set(true);
+                e.handled_y.set(true);
+                true
+            }
+            Event::Pinch(_) if self.pie.is_some() => true,
+            Event::WindowLostFocus(_) | Event::Pause | Event::Background if self.pie.is_some() => {
+                self.pie = None;
+                self.view.redraw(cx);
                 false
             }
             Event::Actions(actions) if actions.iter().any(|a| matches!(a.downcast_ref::<StageAction>(), Some(StageAction::ViewPie))) => {
@@ -183,6 +196,7 @@ impl FabViewPie {
             }
             // a press takes the slot it is on (the dead zone: none), and closes the pie
             Event::MouseDown(e) if self.pie.is_some() => {
+                e.handled.set(self.view.area());
                 if let Some((centre, _)) = self.pie.take() {
                     if let Some(slot) = pie_hot(centre, e.abs) {
                         cx.action(pie_action(slot));
@@ -233,5 +247,137 @@ impl Widget for FabViewPie {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.sync(cx);
         self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::shell::tests::PartTest;
+    use makepad_widgets_core::makepad_platform::event::ScrollEvent;
+    use std::cell::Cell;
+
+    fn make_pie() -> PartTest {
+        let mut test = PartTest::new(|vm| {
+            crate::ui::script_mod_kit(vm);
+            script_mod(vm);
+            let value = vm.eval(script! {
+                use mod.widgets.*
+                FabViewPie{}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        test.root.borrow_mut::<FabViewPie>().unwrap().pane = Some(PaneId::PLATE_ZERO);
+        test.draw();
+        test
+    }
+
+    #[test]
+    fn view_pie_consumes_pointer_and_scroll_while_open_and_emits_front() {
+        let mut test = make_pie();
+        let rect = test.root.area().rect(&test.cx);
+        let centre = rect.pos + rect.size * 0.5;
+        let front_pos = centre + dvec2(-80.0, -80.0); // upper-left diagonal -> slot 7 (Front)
+        assert_eq!(pie_hot(centre, front_pos), Some(7));
+
+        let open_at = |test: &mut PartTest, at: DVec2| {
+            let mut state = test.state.borrow_mut();
+            let mut pie = test.root.borrow_mut::<FabViewPie>().unwrap();
+            let mv0 = Event::MouseMove(MouseMoveEvent {
+                abs: at,
+                window_id: WindowId(1, 1),
+                modifiers: KeyModifiers::default(),
+                time: 0.05,
+                handled: Cell::new(Area::Empty),
+                lock_delta: DVec2::default(),
+            });
+            assert!(!pie.take_event(&mut test.cx, &mv0, &mut state));
+            let open_ev = Event::Actions(vec![Box::new(StageAction::ViewPie)]);
+            pie.take_event(&mut test.cx, &open_ev, &mut state);
+            assert!(pie.pie.is_some(), "StageAction::ViewPie opens the pie at pointer");
+        };
+
+        // 1. Open pie, move pointer toward Front, verify MouseMove & Scroll are consumed while open,
+        //    and releasing Q emits ShellAction::PresetView(PresetView::Front).
+        open_at(&mut test, centre);
+        {
+            let mut state = test.state.borrow_mut();
+            let mut pie = test.root.borrow_mut::<FabViewPie>().unwrap();
+
+            let mv = Event::MouseMove(MouseMoveEvent {
+                abs: front_pos,
+                window_id: WindowId(1, 1),
+                modifiers: KeyModifiers::default(),
+                time: 0.1,
+                handled: Cell::new(Area::Empty),
+                lock_delta: DVec2::default(),
+            });
+            assert!(pie.take_event(&mut test.cx, &mv, &mut state), "MouseMove consumed while pie open");
+            assert_eq!(pie.pie.map(|(_, hot)| hot), Some(Some(7)));
+
+            let scroll = Event::Scroll(ScrollEvent {
+                window_id: WindowId(1, 1),
+                scroll: dvec2(-15.0, 10.0),
+                abs: front_pos,
+                modifiers: KeyModifiers::default(),
+                handled_x: Cell::new(false),
+                handled_y: Cell::new(false),
+                is_mouse: false,
+                phase: makepad_widgets_core::studio::ScrollPhase::Momentum,
+                time: 0.11,
+            });
+            assert!(pie.take_event(&mut test.cx, &scroll, &mut state), "Scroll consumed while pie open");
+            if let Event::Scroll(s) = &scroll {
+                assert!(s.handled_x.get() && s.handled_y.get());
+            }
+
+            let key_up = Event::KeyUp(KeyEvent {
+                key_code: KeyCode::KeyQ,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.12,
+            });
+            let actions = test.cx.capture_actions(|cx| {
+                pie.take_event(cx, &key_up, &mut state);
+            });
+            assert!(pie.pie.is_none(), "pie closed on KeyUp(Q)");
+            assert!(
+                actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::PresetView(PresetView::Front)))),
+                "releasing Q over Front emits PresetView::Front"
+            );
+        }
+
+        // 2. Clicking Front while pie is open consumes MouseDown, closes pie, and emits PresetView::Front.
+        open_at(&mut test, centre);
+        {
+            let mut state = test.state.borrow_mut();
+            let mut pie = test.root.borrow_mut::<FabViewPie>().unwrap();
+            let down = Event::MouseDown(MouseDownEvent {
+                button: MouseButton::PRIMARY,
+                abs: front_pos,
+                window_id: WindowId(1, 1),
+                modifiers: KeyModifiers::default(),
+                handled: Cell::new(Area::Empty),
+                time: 0.2,
+            });
+            let mut consumed = false;
+            let actions = test.cx.capture_actions(|cx| {
+                consumed = pie.take_event(cx, &down, &mut state);
+            });
+            assert!(consumed && pie.pie.is_none());
+            assert!(
+                actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::PresetView(PresetView::Front)))),
+                "clicking Front emits PresetView::Front"
+            );
+        }
+
+        // 3. Losing focus / pausing closes an open pie so it cannot stay stuck.
+        open_at(&mut test, centre);
+        {
+            let mut state = test.state.borrow_mut();
+            let mut pie = test.root.borrow_mut::<FabViewPie>().unwrap();
+            pie.take_event(&mut test.cx, &Event::Pause, &mut state);
+            assert!(pie.pie.is_none());
+        }
     }
 }

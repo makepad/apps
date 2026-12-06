@@ -939,6 +939,19 @@ fn bounds_overlap(a: &fab_plate::Bounds, b: &fab_plate::Bounds, eps: f64) -> boo
 /// Build one atomic undoable [`MergePlan`] uniting `objects` into a single exact B-rep solid
 /// (`mergeN.cad.splash`) with an interactive intersection seam (`merged_seam`).
 pub fn merge_plan(c: &Compiled, ev: &Evaluated, objects: &[String]) -> Result<MergePlan, String> {
+    compose_plan(c, ev, fab::api::ComposeOp::Combine, objects)
+}
+
+/// Build one atomic undoable [`MergePlan`] composing `objects` (`objects[0]` as target base `op1`,
+/// `objects[1..]` as `op2..`) with `op` (`Combine` = union, `Subtract` = difference, `Intersect` =
+/// intersection) into a single exact B-rep solid (`mergeN.cad.splash`) with an editable
+/// intersection seam (`merged_seam`) and selectable subobjects.
+pub fn compose_plan(
+    c: &Compiled,
+    ev: &Evaluated,
+    op: fab::api::ComposeOp,
+    objects: &[String],
+) -> Result<MergePlan, String> {
     // Deduplicate while preserving selection order.
     let mut unique: Vec<String> = Vec::new();
     for obj in objects {
@@ -1044,11 +1057,16 @@ pub fn merge_plan(c: &Compiled, ev: &Evaluated, objects: &[String]) -> Result<Me
         op_lets.push(format!("let op{} = {placed}\n", idx + 1));
     }
 
+    let bool_call = match op {
+        fab::api::ComposeOp::Combine => "union",
+        fab::api::ComposeOp::Subtract => "subtract",
+        fab::api::ComposeOp::Intersect => "intersect",
+    };
     let union_expr = if sources.len() == 2 {
-        "m.brep.union(op1, op2)".to_string()
+        format!("m.brep.{bool_call}(op1, op2)")
     } else {
         let rest: Vec<String> = (2..=sources.len()).map(|i| format!("op{i}")).collect();
-        format!("m.brep.union(op1, [{}])", rest.join(", "))
+        format!("m.brep.{bool_call}(op1, [{}])", rest.join(", "))
     };
 
     let mut script = String::from(fab_model::program::EMPTY);
@@ -1147,7 +1165,239 @@ pub fn merge_plan(c: &Compiled, ev: &Evaluated, objects: &[String]) -> Result<Me
         changes.push(place(PlaceArg::Color(Some(color))));
     }
 
-    let summary = format!("Merged {} objects into {merge_name}", sources.len());
+    let summary = match op {
+        fab::api::ComposeOp::Combine => format!("Merged {} objects into {merge_name}", sources.len()),
+        fab::api::ComposeOp::Subtract => format!("Subtracted {} into {merge_name}", sources.len() - 1),
+        fab::api::ComposeOp::Intersect => format!("Intersected {} objects into {merge_name}", sources.len()),
+    };
+    Ok(MergePlan {
+        changes,
+        instance: merge_name,
+        object_name: "merged".to_string(),
+        summary,
+    })
+}
+
+/// Build one atomic undoable [`MergePlan`] extruding closed spline `instance`/`spline_name` off
+/// (positive `height` -> default **Union**) or into (negative `height` -> default **Subtract**)
+/// the 3D surface of `target_obj`, producing an exact B-rep composed solid (`// Fab merge:`) with
+/// an editable intersection seam and switchable Combine/Subtract/Intersect subobjects.
+pub fn surface_extrude_plan(
+    c: &Compiled,
+    ev: &Evaluated,
+    instance: &str,
+    spline_name: &str,
+    target_obj: &str,
+    height: f64,
+) -> Result<MergePlan, String> {
+    if !height.is_finite() || height.abs() < 0.1 {
+        return Err("Surface extrusion height must be at least 0.1 mm.".into());
+    }
+    let Some((sk_file, mut sk, sk_renew)) = plate_edit::sketch_of(c, instance) else {
+        return Err(format!("Sketch '{instance}' is no longer in the model."));
+    };
+    let Some(sp) = sk.spline(spline_name).cloned() else {
+        return Err(format!("Spline '{spline_name}' is no longer in sketch '{instance}'."));
+    };
+    if !sp.closed || sp.points.len() < 3 {
+        return Err("Surface auto-boolean extrusion requires a closed shape or spline.".into());
+    }
+
+    let Some((target_inst, emitted)) = c.object(target_obj) else {
+        return Err(format!("Target object '{target_obj}' is no longer in the model."));
+    };
+    let Some(solid) = target_inst.script.program.solids.get(emitted.solid) else {
+        return Err(format!("Target object '{target_obj}' has no buildable solid."));
+    };
+    let Some(idx) = ev.plate.placed_parts().position(|p| p.object == target_obj) else {
+        return Err(format!("Target object '{target_obj}' is not placed on the plate."));
+    };
+    let Some(frame) = ev.placed_frame(idx).copied() else {
+        return Err(format!("Target object '{target_obj}' has no transform frame."));
+    };
+    let Some(part) = ev.plate.placed_part(idx) else {
+        return Err(format!("Target object '{target_obj}' has no geometry."));
+    };
+    let color = target_inst
+        .placed
+        .iter()
+        .find(|p| p.object == emitted.name)
+        .and_then(|p| p.color.clone());
+
+    let is_subtract = height < 0.0;
+    let depth = height.abs();
+    // Embed 0.2 mm into the surface on union (or start 0.2 mm outside on subtract) so B-rep
+    // booleans never hit degenerate coplanar skin faces.
+    let margin = 0.2;
+    let (z_start, h_total) = if is_subtract {
+        (sp.z + height, depth + margin)
+    } else {
+        (sp.z - margin, depth + margin)
+    };
+    let ext_expr = fab_model::sketch::extrude_brep_expr(&sp, z_start, h_total)
+        .ok_or_else(|| format!("Could not build B-rep extrusion for spline '{spline_name}'."))?;
+
+    let tb = part.bounds();
+    let mut lo = tb.min;
+    let mut hi = tb.max;
+    if !is_subtract {
+        for &p in &sp.points {
+            for dz in [0.0, height] {
+                let q = sp.point_3d(p, dz);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
+                }
+            }
+        }
+    }
+    let origin_plate = [
+        round_mm((lo[0] + hi[0]) * 0.5),
+        round_mm((lo[1] + hi[1]) * 0.5),
+        round_mm((lo[2] + hi[2]) * 0.5),
+    ];
+    let mut spans = [(hi[0] - lo[0]).abs(), (hi[1] - lo[1]).abs(), (hi[2] - lo[2]).abs()];
+    spans.sort_by(|a, b| a.total_cmp(b));
+    let max_bevel = round_mm((spans[1] * 0.5).max(spans[0] * 0.95).clamp(4.0, 200.0));
+
+    let inlined = inline_brep_operand(target_inst, &solid.id, 1)?;
+    let (at1, rot1, scale1) = decompose_model_place(&frame, origin_plate);
+    let op1_call = format!("{}()", inlined.fn_name);
+    let op1_placed = wrap_place(&op1_call, at1, rot1, scale1);
+    let op2_fn = format!("fn merge_op_2() {{\n    return {ext_expr}\n}}\n");
+    let op2_placed = wrap_place(
+        "merge_op_2()",
+        [-origin_plate[0], -origin_plate[2], origin_plate[1]],
+        [0.0; 3],
+        [1.0; 3],
+    );
+    let bool_expr = if is_subtract {
+        "m.brep.subtract(op1, op2)"
+    } else {
+        "m.brep.union(op1, op2)"
+    };
+
+    let mut script = String::from(fab_model::program::EMPTY);
+    script.push_str(&format!("{MARK} 0 round\n"));
+    if inlined.uses_sketch_helpers {
+        script.push_str(SKETCH_HELPERS);
+    }
+    for f in inlined.hoisted_fns {
+        script.push_str(&f);
+    }
+    script.push_str(&inlined.fn_code);
+    script.push_str(&op2_fn);
+    script.push_str(&format!("let op1 = {op1_placed}\n"));
+    script.push_str(&format!("let op2 = {op2_placed}\n"));
+    let max_s = fmt_mm(max_bevel);
+    script.push_str(&format!(
+        "let merged_seam = param(0mm, min: -{max_s}, max: {max_s}, label: \"Intersection bevel\", group: \"merged\")\n"
+    ));
+    script.push_str(&format!("let merged_body = {bool_expr}\n"));
+    script.push_str(
+        "let merged_done = if merged_seam > 0 { m.brep.fillet(merged_body, merged_seam, {edges: {seam: true}}) } else { if merged_seam < 0 { m.brep.chamfer(merged_body, 0mm - merged_seam, {edges: {seam: true}}) } else { m.brep.place(merged_body, {}) } }\n",
+    );
+    script.push_str("object(merged_done, name: \"merged\")\n");
+
+    let taken = |n: &str| c.instance(n).is_some() || c.instances.iter().any(|i| i.script.file == script_file(n));
+    let merge_name = (1..).map(|i| format!("merge{i}")).find(|n| !taken(n)).unwrap();
+    let merge_file = script_file(&merge_name);
+
+    let mut changes = Vec::new();
+    let target_is_sketch = plate_edit::sketch_of(c, &target_inst.name).is_some();
+    if !target_is_sketch {
+        changes.extend(plate_edit::delete_edits(c, &[target_obj.to_string()], false)?);
+    }
+    if target_is_sketch && target_inst.name == instance {
+        // Target solid and newly drawn surface spline live in the same sketch: update once.
+        let mut drop_splines: HashSet<String> = HashSet::new();
+        drop_splines.insert(spline_name.to_string());
+        for s in &sk.solids {
+            if s.name == emitted.name {
+                for sn in s.make.splines() {
+                    drop_splines.insert(sn.to_string());
+                }
+            }
+        }
+        sk.solids.retain(|s| s.name != emitted.name);
+        sk.tail = sk.filtered_tail(&sk.solids);
+        let kept_splines: HashSet<String> = sk
+            .solids
+            .iter()
+            .flat_map(|s| s.make.splines().into_iter().map(str::to_string))
+            .collect();
+        sk.splines.retain(|sp| !drop_splines.contains(&sp.name) || kept_splines.contains(&sp.name));
+        if sk.splines.is_empty() && sk.solids.is_empty() {
+            changes.push(Change::RemoveInstance { instance: instance.to_string() });
+        } else {
+            changes.extend(fab_model::sketch::changes(instance, &sk_file, false, sk_renew, &sk));
+        }
+    } else {
+        if let Some((t_file, mut t_sk, t_renew)) = plate_edit::sketch_of(c, &target_inst.name) {
+            let mut drop_splines: HashSet<String> = HashSet::new();
+            for s in &t_sk.solids {
+                if s.name == emitted.name {
+                    for sn in s.make.splines() {
+                        drop_splines.insert(sn.to_string());
+                    }
+                }
+            }
+            t_sk.solids.retain(|s| s.name != emitted.name);
+            t_sk.tail = t_sk.filtered_tail(&t_sk.solids);
+            let kept: HashSet<String> = t_sk
+                .solids
+                .iter()
+                .flat_map(|s| s.make.splines().into_iter().map(str::to_string))
+                .collect();
+            t_sk.splines.retain(|sp| !drop_splines.contains(&sp.name) || kept.contains(&sp.name));
+            if t_sk.splines.is_empty() && t_sk.solids.is_empty() {
+                changes.push(Change::RemoveInstance { instance: target_inst.name.clone() });
+            } else {
+                changes.extend(fab_model::sketch::changes(&target_inst.name, &t_file, false, t_renew, &t_sk));
+            }
+        }
+        // Remove the consumed surface spline if no other solid in `instance` references it.
+        let used_in_sk = sk
+            .solids
+            .iter()
+            .any(|s| s.make.splines().iter().any(|&n| n == spline_name));
+        if !used_in_sk {
+            sk.splines.retain(|sp| sp.name != spline_name);
+            if sk.splines.is_empty() && sk.solids.is_empty() {
+                changes.push(Change::RemoveInstance { instance: instance.to_string() });
+            } else {
+                changes.extend(fab_model::sketch::changes(instance, &sk_file, false, sk_renew, &sk));
+            }
+        }
+    }
+
+    changes.push(Change::AddInstance {
+        file: merge_file,
+        source: Some(script),
+        name: Some(merge_name.clone()),
+        at: Some([origin_plate[0], origin_plate[1]]),
+    });
+    let place = |arg| Change::Place {
+        instance: merge_name.clone(),
+        object: "merged".to_string(),
+        arg,
+    };
+    changes.extend([
+        place(PlaceArg::Drop(false)),
+        place(PlaceArg::At(Some([origin_plate[0], origin_plate[1]]))),
+        place(PlaceArg::Z(origin_plate[2])),
+        place(PlaceArg::Rotate([0.0; 3])),
+        place(PlaceArg::Scale([1.0; 3])),
+    ]);
+    if let Some(col) = color {
+        changes.push(place(PlaceArg::Color(Some(col))));
+    }
+
+    let summary = if is_subtract {
+        format!("Subtracted {spline_name} ({depth:.1} mm) from {}", part.name)
+    } else {
+        format!("Unioned {spline_name} (+{depth:.1} mm) onto {}", part.name)
+    };
     Ok(MergePlan {
         changes,
         instance: merge_name,
@@ -1665,6 +1915,7 @@ mod tests {
                 closed: c1.closed,
                 handles: c1.handles.clone(),
                 shape: c1.shape.as_deref().and_then(fab::api::SketchShape::from_text),
+                text: None,
                 plane: None,
                 project: None,
             },
@@ -1677,6 +1928,7 @@ mod tests {
                 closed: c2.closed,
                 handles: c2.handles.clone(),
                 shape: c2.shape.as_deref().and_then(fab::api::SketchShape::from_text),
+                text: None,
                 plane: None,
                 project: None,
             },
@@ -1864,5 +2116,163 @@ let merged_seam = param(0mm, min: -30mm, max: 30mm, label: "Intersection bevel",
         assert!(ev_c45.warnings.is_empty(), "upgraded 45mm chamfer warnings: {:?}", ev_c45.warnings);
         let v_c45 = placed_volume(&ev_c45, &obj);
         assert!(v_c45 > v_f35 + 50_000.0, "45mm chamfer adds substantial material: vf35={v_f35:.0} vc45={v_c45:.0}");
+    }
+
+    #[test]
+    fn compose_plan_supports_subtract_and_intersect_between_overlapping_objects() {
+        let (mut model, mut eval) = empty_model();
+        let (c, ev) = apply(
+            &mut model,
+            &mut eval,
+            "add overlapping box and cylinder",
+            &[
+                Change::AddInstance {
+                    file: "box1.cad.splash".into(),
+                    source: Some(preset_script("box1", "box")),
+                    name: Some("box1".into()),
+                    at: Some([175.0, 175.0]),
+                },
+                Change::AddInstance {
+                    file: "cyl1.cad.splash".into(),
+                    source: Some(preset_script("cyl1", "cylinder")),
+                    name: Some("cyl1".into()),
+                    at: Some([185.0, 175.0]),
+                },
+            ],
+        );
+        let v_box = placed_volume(&ev, "box1/box1");
+        let v_cyl = placed_volume(&ev, "cyl1/cyl1");
+
+        // 1. Subtract cyl1 from box1 (target = box1, tool = cyl1).
+        let sub_plan = compose_plan(
+            &c,
+            &ev,
+            fab::api::ComposeOp::Subtract,
+            &["box1/box1".into(), "cyl1/cyl1".into()],
+        )
+        .expect("subtract compose_plan");
+        let (_, ev_sub) = apply(&mut model, &mut eval, "compose subtract", &sub_plan.changes);
+        assert!(ev_sub.warnings.is_empty(), "subtract warnings: {:?}", ev_sub.warnings);
+        let merged_obj = format!("{}/merged_done", sub_plan.instance);
+        let v_sub = placed_volume(&ev_sub, &merged_obj);
+        assert!(
+            v_sub > 0.0 && v_sub < v_box * 0.95,
+            "subtracting overlapping cylinder removes volume from box: v_box={v_box:.0} v_sub={v_sub:.0}"
+        );
+
+        // Undo restores both separate objects cleanly.
+        let (_, c_back, ev_back) = model
+            .history(&mut eval, model.head(), HistoryAction::Undo, None)
+            .expect("undo subtract");
+        assert_eq!(ev_back.plate.placed_parts().count(), 2);
+
+        // 2. Intersect box1 and cyl1.
+        let int_plan = compose_plan(
+            &c_back,
+            &ev_back,
+            fab::api::ComposeOp::Intersect,
+            &["box1/box1".into(), "cyl1/cyl1".into()],
+        )
+        .expect("intersect compose_plan");
+        let (_, ev_int) = apply(&mut model, &mut eval, "compose intersect", &int_plan.changes);
+        assert!(ev_int.warnings.is_empty(), "intersect warnings: {:?}", ev_int.warnings);
+        let int_obj = format!("{}/merged_done", int_plan.instance);
+        let v_int = placed_volume(&ev_int, &int_obj);
+        assert!(
+            v_int > 0.0 && v_int < v_box.min(v_cyl),
+            "intersection volume is positive and strictly smaller than either operand: v_int={v_int:.0} v_box={v_box:.0} v_cyl={v_cyl:.0}"
+        );
+    }
+
+    #[test]
+    fn surface_extrude_plan_subtracts_down_and_unions_up_on_box_face() {
+        let (mut model, mut eval) = empty_model();
+        // 40×40×20 mm box placed at (150, 150) sitting on Z = 0..20.
+        let box_src = format!(
+            "{}let box1 = m.brep.box({{size: [40mm 20mm 40mm] at: [0mm 10mm 0mm]}})\nobject(box1)\n",
+            fab_model::program::EMPTY
+        );
+        let (_, _) = apply(
+            &mut model,
+            &mut eval,
+            "add box",
+            &[Change::AddInstance {
+                file: "box1.cad.splash".into(),
+                source: Some(box_src),
+                name: Some("box1".into()),
+                at: Some([150.0, 150.0]),
+            }],
+        );
+        // Circle of radius 8 mm drawn directly onto the box's top face (Z = 20 mm).
+        let circle = SketchShape {
+            kind: ShapeKind::Circle,
+            center: [150.0, 150.0],
+            size: [8.0, 8.0],
+            corner: 0.0,
+            sides: 0,
+            turn: 0.0,
+        };
+        let (pts, smooth) = circle.outline();
+        let sk = Sketch {
+            splines: vec![Spline {
+                name: "spline1".into(),
+                points: pts,
+                z: 20.0,
+                smooth,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some(circle.to_text()),
+                plane: None,
+                project: None,
+            }],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        let (c, ev) = apply(
+            &mut model,
+            &mut eval,
+            "add surface circle",
+            &sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk),
+        );
+        let v_box = placed_volume(&ev, "box1/box1");
+        assert!((v_box - 32_000.0).abs() < 100.0, "box volume ≈ 32000, got {v_box:.1}");
+
+        // 1. Extruding DOWNWARD (-10 mm) subtracts a cylindrical pocket (~2010 mm³) from the box.
+        let sub_plan = surface_extrude_plan(&c, &ev, "sketch1", "spline1", "box1/box1", -10.0)
+            .expect("downward surface_extrude_plan");
+        let (_, ev_sub) = apply(&mut model, &mut eval, "surface subtract", &sub_plan.changes);
+        assert!(ev_sub.warnings.is_empty(), "surface subtract warnings: {:?}", ev_sub.warnings);
+        let sub_obj = format!("{}/merged_done", sub_plan.instance);
+        let sub_part = ev_sub.plate.placed_parts().find(|p| p.object == sub_obj).unwrap();
+        assert_eq!(sub_part.mesh.open_edges(), 0, "subtracted surface pocket is watertight");
+        let v_sub = placed_volume(&ev_sub, &sub_obj);
+        let expected_cut = std::f64::consts::PI * 64.0 * 10.0;
+        assert!(
+            ((v_box - v_sub) - expected_cut).abs() < 120.0,
+            "downward extrude subtracted cylinder pocket: removed={:.1} expected≈{expected_cut:.1}",
+            v_box - v_sub
+        );
+
+        // Undo restores original box + 2D surface circle in one step.
+        let (_, c_back, ev_back) = model
+            .history(&mut eval, model.head(), HistoryAction::Undo, None)
+            .expect("undo surface subtract");
+        assert!(c_back.instance("box1").is_some() && c_back.instance("sketch1").is_some());
+
+        // 2. Extruding UPWARD (+10 mm) unions a cylindrical boss (+2010 mm³) onto the box.
+        let uni_plan = surface_extrude_plan(&c_back, &ev_back, "sketch1", "spline1", "box1/box1", 10.0)
+            .expect("upward surface_extrude_plan");
+        let (_, ev_uni) = apply(&mut model, &mut eval, "surface union", &uni_plan.changes);
+        assert!(ev_uni.warnings.is_empty(), "surface union warnings: {:?}", ev_uni.warnings);
+        let uni_obj = format!("{}/merged_done", uni_plan.instance);
+        let uni_part = ev_uni.plate.placed_parts().find(|p| p.object == uni_obj).unwrap();
+        assert_eq!(uni_part.mesh.open_edges(), 0, "unioned surface boss is watertight");
+        assert!((uni_part.bounds().max[2] - 30.0).abs() < 0.25, "boss reaches Z=30mm: {:?}", uni_part.bounds());
+        let v_uni = placed_volume(&ev_uni, &uni_obj);
+        assert!(
+            ((v_uni - v_box) - expected_cut).abs() < 120.0,
+            "upward extrude unioned cylinder boss: added={:.1} expected≈{expected_cut:.1}",
+            v_uni - v_box
+        );
     }
 }

@@ -108,7 +108,46 @@ pub fn views(model: &[PartParams], ev: &Evaluated) -> Vec<Arc<PartParamsView>> {
                         max[k] = max[k].max(q[k]);
                     }
                 }
-                Some(ObjectBox { object: o.clone(), min, max, origin: xf_point(m, [info.world[0][3], info.world[1][3], info.world[2][3]]) })
+                // Align the feature's 3 local placement axes (`scale[0..3]`) in plate space with
+                // display Red (+X), Green (+Y), Blue (+Z) so per-axis scale handles match the move
+                // arrows and map cleanly back to the corresponding local `scale` component.
+                let mut local_cols = [[0.0_f64; 3]; 3];
+                for j in 0..3 {
+                    let v = [
+                        m[0][0] * info.world[0][j] + m[0][1] * info.world[1][j] + m[0][2] * info.world[2][j],
+                        m[1][0] * info.world[0][j] + m[1][1] * info.world[1][j] + m[1][2] * info.world[2][j],
+                        m[2][0] * info.world[0][j] + m[2][1] * info.world[1][j] + m[2][2] * info.world[2][j],
+                    ];
+                    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    local_cols[j] = if len > 1e-9 {
+                        [v[0] / len, v[1] / len, v[2] / len]
+                    } else {
+                        [if j == 0 { 1.0 } else { 0.0 }, if j == 1 { 1.0 } else { 0.0 }, if j == 2 { 1.0 } else { 0.0 }]
+                    };
+                }
+                let mut used = [false; 3];
+                let mut axes = [[0.0_f32; 3]; 3];
+                let mut scale_map = [0u8; 3];
+                for display_k in 0..3 {
+                    let best_j = (0..3)
+                        .filter(|&j| !used[j])
+                        .max_by(|&a, &b| local_cols[a][display_k].abs().total_cmp(&local_cols[b][display_k].abs()))
+                        .unwrap_or(display_k);
+                    used[best_j] = true;
+                    let sign = if local_cols[best_j][display_k] < 0.0 { -1.0 } else { 1.0 };
+                    for r in 0..3 {
+                        axes[r][display_k] = (local_cols[best_j][r] * sign) as f32;
+                    }
+                    scale_map[display_k] = best_j as u8;
+                }
+                Some(ObjectBox {
+                    object: o.clone(),
+                    min,
+                    max,
+                    origin: xf_point(m, [info.world[0][3], info.world[1][3], info.world[2][3]]),
+                    axes,
+                    scale_map,
+                })
             })
             .collect();
         let params = pp

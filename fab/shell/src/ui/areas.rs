@@ -861,7 +861,7 @@ impl AreaTree {
 
     /// The tree's tabs, tab sets and splits into `map` as `how` shows them ([`present`]); the
     /// root's dock id. `room`: the width this node has, when the window is narrow.
-    fn put(&self, map: &mut DockMap, how: &Present, extra: &[(Editor, Editor, bool)], area_extra: Option<(AreaId, Editor, bool)>, room: Option<f64>, multiple_areas: bool) -> LiveId {
+    fn put(&self, map: &mut DockMap, how: &Present, extra: &[(Editor, Editor, bool)], area_extras: &[(AreaId, Editor, bool)], room: Option<f64>, multiple_areas: bool) -> LiveId {
         match self {
             AreaTree::Area { id, tabs, selected } => {
                 let mut out: Vec<LiveId> = Vec::new();
@@ -899,8 +899,15 @@ impl AreaTree {
                         }
                     }
                 }
-                if let Some((_, editor, forward)) = area_extra.filter(|(area, ..)| area == id) {
-                    let at = out.iter().position(|t| *t == Editor::Parts.tab()).map_or(out.len(), |k| k + 1);
+                for &(area, editor, forward) in area_extras {
+                    if area != *id {
+                        continue;
+                    }
+                    let at = match editor {
+                        Editor::Parts => out.iter().position(|t| *t == Editor::Plates.tab()).map_or(out.len(), |k| k + 1),
+                        Editor::Part => out.iter().position(|t| *t == Editor::Parts.tab()).map_or(out.len(), |k| k + 1),
+                        _ => out.len(),
+                    };
                     map.insert(editor.tab(), tab_item(editor, false));
                     out.insert(at, editor.tab());
                     front = if forward { Some(at) } else { front.map(|k| if at <= k { k + 1 } else { k }) };
@@ -912,8 +919,8 @@ impl AreaTree {
             }
             AreaTree::Split { id, axis, align, a, b } => {
                 let (align, room_a, room_b) = narrowed(*axis, *align, room);
-                let a = a.put(map, how, extra, area_extra, room_a, multiple_areas);
-                let b = b.put(map, how, extra, area_extra, room_b, multiple_areas);
+                let a = a.put(map, how, extra, area_extras, room_a, multiple_areas);
+                let b = b.put(map, how, extra, area_extras, room_b, multiple_areas);
                 map.insert(id.split_live_id(), DockItem::Splitter { axis: *axis, align, a, b });
                 id.split_live_id()
             }
@@ -980,8 +987,8 @@ pub fn present(tree: &AreaTree, how: &Present) -> DockMap {
 }
 
 impl Present<'_> {
-    /// Present the tree with an additional transient editor in one particular area.
-    pub fn with_area_extra(&self, tree: &AreaTree, area_extra: Option<(AreaId, Editor, bool)>) -> DockMap {
+    /// Present the tree with additional transient editors in specific areas.
+    pub fn with_area_extras(&self, tree: &AreaTree, area_extras: &[(AreaId, Editor, bool)]) -> DockMap {
         if let Some(editor) = self.page {
             let mut map = DockMap::new();
             map.insert(editor.tab(), tab_item(editor, false));
@@ -991,13 +998,21 @@ impl Present<'_> {
         let extra: Vec<(Editor, Editor, bool)> = self.extra.iter().copied().filter(|(_, editor, _)| tree.showing(*editor).is_none()).collect();
         let mut map = DockMap::new();
         let node = self.maximized.and_then(|area| tree.node(area)).filter(|node| matches!(node, AreaTree::Area { .. })).unwrap_or(tree);
-        let area_extra = area_extra.filter(|(_, editor, _)| tree.showing(*editor).is_none());
+        let area_extras: Vec<(AreaId, Editor, bool)> = area_extras.iter().copied().filter(|(_, editor, _)| tree.showing(*editor).is_none()).collect();
         let multiple_areas = matches!(tree, AreaTree::Split { .. });
-        let top = node.put(&mut map, self, &extra, area_extra, self.narrow, multiple_areas);
+        let top = node.put(&mut map, self, &extra, &area_extras, self.narrow, multiple_areas);
         if let Some(item) = map.remove(&top) {
             map.insert(live_id!(root), item);
         }
         map
+    }
+
+    /// Present the tree with an additional transient editor in one particular area.
+    pub fn with_area_extra(&self, tree: &AreaTree, area_extra: Option<(AreaId, Editor, bool)>) -> DockMap {
+        match area_extra {
+            Some(entry) => self.with_area_extras(tree, &[entry]),
+            None => self.with_area_extras(tree, &[]),
+        }
     }
 }
 

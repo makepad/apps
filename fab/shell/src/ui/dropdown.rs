@@ -32,11 +32,11 @@ script_mod! {
         width: Fit
         height: theme.prop_row_height
         flow: Right
-        // The Fit-height label is centred on its ink. The DrawVector chevron
-        // stays in a Fill-height, symmetrically padded slot, so y-align has no
-        // deferred shift to apply to it.
+        // The Fit-height label is centred on its ink. The SDF chevron fills its
+        // full-height slot and computes its own pixel-snapped optical centre at
+        // every button height, avoiding deferred turtle shifts.
         align: Align{x: 0.0 y: 0.5}
-        padding: Inset{left: 6 right: 3 top: 0 bottom: 0}
+        padding: Inset{left: 6 right: 5 top: 0 bottom: 0}
         spacing: fab.chevron_gap
         cursor: MouseCursor.Hand
         show_bg: true
@@ -50,11 +50,9 @@ script_mod! {
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius)
-                let fill = vec4(fab.color_button_hover.xyz, self.hover * 0.85 + self.down * 0.15)
+                let fill = vec4(fab.color_button_hover.xyz, fab.color_button_hover.w * (self.hover * 0.85 + self.down * 0.15))
                     .mix(vec4(fab.color_editor_alt.xyz, 0.4), self.disabled)
-                    .mix(fab.color_menu_row_hover, self.open)
-                sdf.fill_keep(fill)
-                sdf.stroke(vec4(fab.color_focus_ring.xyz, self.focus), 1.0)
+                sdf.fill(fill)
                 return sdf.result
             }
         }
@@ -119,13 +117,35 @@ script_mod! {
         chevron_slot := View{
             width: fab.chevron_size
             height: Fill
-            padding: Inset{top: 5 bottom: 5 left: 0 right: 0}
-            chevron := mod.widgets.FabIconMuted{
-                width: fab.chevron_size
-                height: fab.chevron_size
-                icon_walk: Walk{ width: fab.chevron_size height: fab.chevron_size }
-                draw_icon +: {
-                    svg: crate_resource("self://resources/icons/chevron_down.svg")
+            chevron := View{
+                width: Fill
+                height: Fill
+                show_bg: true
+                draw_bg +: {
+                    lit: instance(0.0)
+                    color_rest: uniform(fab.color_text_muted)
+                    color_lit: uniform(fab.color_text_hover)
+                    pixel: fn() {
+                        let dpi = self.draw_pass.dpi_factor
+                        let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos
+                        let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos
+                        let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                        // Pixel-snapped symmetric 45° chevron centred optically on mixed-case UI text.
+                        let rx = floor(2.5 * dpi) / dpi
+                        let dy_top = floor(rx * 0.5 * dpi) / dpi
+                        let dy_bot = rx - dy_top
+                        let cx = (floor((self.rect_pos.x + (lo.x + hi.x) * 0.5) * dpi) + 0.5) / dpi - self.rect_pos.x
+                        let cy = (floor((self.rect_pos.y + (lo.y + hi.y) * 0.5 + 0.25) * dpi) + 0.5) / dpi - self.rect_pos.y
+                        let p0 = vec2(cx - rx, cy - dy_top)
+                        let p1 = vec2(cx, cy + dy_bot)
+                        let p2 = vec2(cx + rx, cy - dy_top)
+                        sdf.move_to(p0.x, p0.y)
+                        sdf.line_to(p1.x, p1.y)
+                        sdf.line_to(p2.x, p2.y)
+                        let col = self.color_rest.mix(self.color_lit, self.lit)
+                        sdf.stroke(col, 0.5)
+                        return sdf.result
+                    }
                 }
             }
         }
@@ -164,6 +184,9 @@ pub struct FabDropdownButton {
     /// The label as last drawn (its accessible name).
     #[rust]
     label_text: String,
+    /// Whether the label/chevron is currently lit (`fab.color_text_hover`) for open/hover/down/focus.
+    #[rust]
+    lit: bool,
 }
 
 impl FabDropdownButton {
@@ -176,6 +199,10 @@ impl FabDropdownButton {
         }
     }
 
+    pub fn set_open(&mut self, cx: &mut Cx, open: bool) {
+        self.sync_open(cx, open);
+    }
+
     fn sync_open(&mut self, cx: &mut Cx, open: bool) {
         if self.open == open {
             return;
@@ -185,6 +212,42 @@ impl FabDropdownButton {
             self.view.animator_play(cx, ids!(open.on));
         } else {
             self.view.animator_play(cx, ids!(open.off));
+        }
+        self.sync_ink(cx);
+    }
+
+    fn sync_ink(&mut self, cx: &mut Cx) {
+        let want = self.open
+            || self.view.animator_in_state(cx, ids!(hover.on))
+            || self.view.animator_in_state(cx, ids!(down.on))
+            || self.view.animator_in_state(cx, ids!(focus.on))
+            || (!self.view.area().is_empty() && cx.has_key_focus(self.view.area()));
+        if self.lit == want {
+            return;
+        }
+        self.lit = want;
+        let mut lbl = self.view.widget(cx, ids!(label));
+        if lbl.borrow::<Label>().is_some() {
+            script_apply_eval!(cx, lbl, {
+                draw_text +: { color: if #(want) { mod.fab.color_text_hover } else { mod.fab.color_text } }
+            });
+            lbl.redraw(cx);
+        } else {
+            let mut word = lbl.widget(cx, ids!(word));
+            if word.borrow::<Label>().is_some() {
+                script_apply_eval!(cx, word, {
+                    draw_text +: { color: if #(want) { mod.fab.color_text_hover } else { mod.fab.color_text } }
+                });
+                word.redraw(cx);
+            }
+        }
+        let mut chev = self.view.widget(cx, ids!(chevron_slot.chevron));
+        if chev.borrow::<View>().is_some() {
+            let lit_val: f32 = if want { 1.0 } else { 0.0 };
+            script_apply_eval!(cx, chev, {
+                draw_bg +: { lit: #(lit_val) }
+            });
+            chev.redraw(cx);
         }
     }
 }
@@ -218,6 +281,7 @@ impl Widget for FabDropdownButton {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
+        self.sync_ink(cx);
         if let Event::MouseMove(e) = event {
             if self.menu_bar && self.bar_open && !self.open && self.view.visible
                 && self.view.area().clipped_rect(cx).contains(e.abs)
@@ -270,5 +334,59 @@ impl Widget for FabDropdownButton {
             self.label_text = text;
         }
         self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropdown_button_lights_label_without_blue_fill_when_open() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let (btn, text_rest, text_hot, chev_size) = cx.with_vm(|vm| {
+            let entry = makepad_widgets_core::desktop_style::DesktopStyle::Macos.sheet(true);
+            makepad_widgets_core::desktop_style::install(
+                vm,
+                fab_controls::theme::toned(makepad_widgets_core::desktop_style::StyleSheet::load(entry)),
+            );
+            makepad_widgets_core::script_mod_with(vm, makepad_widgets_core::WindowFamilies::default(), &[
+                makepad_widgets_fab::fab_mod,
+            ]);
+            fab_controls::theme::script_mod(vm);
+            crate::ui::script_mod_kit(vm);
+            let fab = vm.module(id!(fab));
+            let text_rest = Vec4f::script_from_value(vm, vm.value(fab, id!(color_text)));
+            let text_hot = Vec4f::script_from_value(vm, vm.value(fab, id!(color_text_hover)));
+            let chev_size = f64::script_from_value(vm, vm.value(fab, id!(chevron_size)));
+            let val = vm.eval(script! {
+                mod.widgets.FabDropdownButton{
+                    tag: @test_dd
+                    owner: @test_dd
+                    label +: { text: "Design" }
+                }
+            });
+            (WidgetRef::script_from_value(vm, val), text_rest, text_hot, chev_size)
+        });
+
+        assert_eq!(chev_size, 7.0, "compact dropdown chevron slot width");
+        let slot = btn.view(&cx, ids!(chevron_slot));
+        assert_eq!(slot.borrow().unwrap().layout.padding.top, 0.0, "chevron slot has no hardcoded vertical padding");
+        assert!(btn.view(&cx, ids!(chevron_slot.chevron)).borrow().is_some(), "self-centering chevron view exists");
+
+        let label_color = |cx: &Cx| btn.label(cx, ids!(label)).borrow().unwrap().draw_text.color;
+        assert_eq!(text_hot, Vec4f::from_u32(0xffffffff), "dark hover/focus ink is #ffffff");
+        assert_ne!(text_rest, text_hot, "resting label is subtly dimmed below #ffffff");
+        assert_eq!(label_color(&cx), text_rest, "resting dropdown label uses subtly dimmed color_text");
+        assert!(!btn.borrow::<FabDropdownButton>().unwrap().lit);
+
+        btn.borrow_mut::<FabDropdownButton>().unwrap().set_open(&mut cx, true);
+        assert_eq!(label_color(&cx), text_hot, "active/open dropdown label brightens to #ffffff");
+        assert!(btn.borrow::<FabDropdownButton>().unwrap().lit);
+
+        btn.borrow_mut::<FabDropdownButton>().unwrap().set_open(&mut cx, false);
+        assert_eq!(label_color(&cx), text_rest, "closed dropdown label returns to color_text");
+        assert!(!btn.borrow::<FabDropdownButton>().unwrap().lit);
     }
 }

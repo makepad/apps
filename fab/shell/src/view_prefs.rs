@@ -76,6 +76,7 @@ pub struct ViewPrefs {
     pub colours: Option<fab_plate::ColourMode>,
     pub shading: Option<Shading>,
     pub matcap: Option<crate::api::Matcap>,
+    pub matcap_file: Option<String>,
     pub overlays: Option<Overlays>,
     pub slice: bool,
     pub surface: bool,
@@ -106,6 +107,7 @@ impl ViewPrefs {
             colours: v("colours").and_then(fab_plate::ColourMode::from_key),
             shading: v("shading").and_then(Shading::from_key),
             matcap: v("matcap").and_then(crate::api::Matcap::from_key),
+            matcap_file: v("matcap_file").filter(|s| !s.is_empty()).map(str::to_string),
             overlays: v("overlays").map(parse_overlays),
             slice: v("slice") == Some("1"),
             surface: v("surface") == Some("1"),
@@ -697,9 +699,14 @@ pub fn save_shading(shading: Shading) {
     save("shading", shading.key());
 }
 
-/// Keeps the person's choice of Solid's matcap for the next start.
+/// Keeps the person's choice of matcap for the next start.
 pub fn save_matcap(matcap: crate::api::Matcap) {
     save("matcap", matcap.key());
+}
+
+/// Keeps the person's custom matcap image path for the next start.
+pub fn save_matcap_file(path: &str) {
+    save("matcap_file", path);
 }
 
 /// The overlays by the names the file gives them.

@@ -920,7 +920,15 @@ impl Widget for FabParamPanel {
             }
             return;
         }
-        let Some(pp) = Self::part(state).cloned() else {
+        let keep_focus_commit = state.params.input_active
+            || matches!(event, Event::Actions(_) | Event::KeyFocus(_) | Event::KeyFocusLost(_));
+        let Some(pp) = Self::part(state).cloned().or_else(|| {
+            keep_focus_commit
+                .then(|| self.shown_part.as_deref())
+                .flatten()
+                .and_then(|obj| state.params.parts.iter().find(|p| p.object == obj))
+                .cloned()
+        }) else {
             Self::set_input_active(cx, scope, false);
             return;
         };

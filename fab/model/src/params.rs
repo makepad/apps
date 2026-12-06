@@ -28,7 +28,7 @@
 use crate::eval::Evaluated;
 use crate::program::{self, part_id, split_id, Compiled, Instance, Script, UNIT};
 use crate::{Change, Edit};
-use makepad_csg_graph::{Op, Plane};
+use makepad_csg_graph::{BrepOp, HoleKind, MirrorPlane, Op, Plane};
 use makepad_model_script::lang::{edit, protos, Program, Solid};
 use makepad_script::syntax::quantity::{self, Measure, NamedValue, Reading};
 use makepad_script::syntax::{Kind as SKind, Node};
@@ -491,12 +491,22 @@ fn part_fields<'p>(p: &'p Program, s: &Solid) -> Vec<(String, &'p Node)> {
 
 /// The solid op under a solid's own placement.
 fn base_op<'a>(p: &'a Program, i: usize) -> &'a Op {
-    let node = p.graph.node(p.solids[i].node);
-    match &node.op {
-        // A part's own placement wraps its op (no part is itself a transform).
-        Op::Transform { source, .. } => &p.graph.node(*source).op,
-        op => op,
+    let mut node = p.graph.node(p.solids[i].node);
+    loop {
+        match &node.op {
+            // A part's own placement wraps its op (no part is itself a transform).
+            Op::Transform { source, .. } => node = p.graph.node(*source),
+            Op::Brep { op: BrepOp::Place { .. }, inputs } if p.solids[i].proto != "BrepPlace" => {
+                if let Some(&src) = inputs.first() {
+                    node = p.graph.node(src);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
     }
+    &node.op
 }
 
 fn plane_w(pl: Plane) -> V3 {
@@ -504,17 +514,131 @@ fn plane_w(pl: Plane) -> V3 {
     [w.x, w.y, w.z]
 }
 
+fn mirror_axis(plane: MirrorPlane) -> usize {
+    match plane {
+        MirrorPlane::Yz => 0,
+        MirrorPlane::Xz => 1,
+        MirrorPlane::Xy => 2,
+    }
+}
+
+fn dominant_axis(v: V3) -> usize {
+    let a = [v[0].abs(), v[1].abs(), v[2].abs()];
+    if a[0] >= a[1] && a[0] >= a[2] {
+        0
+    } else if a[1] >= a[2] {
+        1
+    } else {
+        2
+    }
+}
+
+/// Model-frame bounds mapped back into a solid's own frame using the inverse of `frame`.
+fn local_bounds(frame: &[[f64; 4]; 4], bounds: Option<(V3, V3)>) -> Option<(V3, V3)> {
+    let (lo, hi) = bounds?;
+    if *frame == IDENTITY {
+        return Some((lo, hi));
+    }
+    let a = |r: usize, c: usize| frame[r][c];
+    let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1))
+        - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
+        + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
+    if det.abs() < 1e-12 {
+        return Some((lo, hi));
+    }
+    let inv = [
+        [(a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1)) / det, (a(0, 2) * a(2, 1) - a(0, 1) * a(2, 2)) / det, (a(0, 1) * a(1, 2) - a(0, 2) * a(1, 1)) / det],
+        [(a(1, 2) * a(2, 0) - a(1, 0) * a(2, 2)) / det, (a(0, 0) * a(2, 2) - a(0, 2) * a(2, 0)) / det, (a(0, 2) * a(1, 0) - a(0, 0) * a(1, 2)) / det],
+        [(a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0)) / det, (a(0, 1) * a(2, 0) - a(0, 0) * a(2, 1)) / det, (a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0)) / det],
+    ];
+    let t = [frame[0][3], frame[1][3], frame[2][3]];
+    let mut out_lo = [f64::INFINITY; 3];
+    let mut out_hi = [f64::NEG_INFINITY; 3];
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..2 {
+                let d = [
+                    (if ix == 0 { lo[0] } else { hi[0] }) - t[0],
+                    (if iy == 0 { lo[1] } else { hi[1] }) - t[1],
+                    (if iz == 0 { lo[2] } else { hi[2] }) - t[2],
+                ];
+                let q = [
+                    inv[0][0] * d[0] + inv[0][1] * d[1] + inv[0][2] * d[2],
+                    inv[1][0] * d[0] + inv[1][1] * d[1] + inv[1][2] * d[2],
+                    inv[2][0] * d[0] + inv[2][1] * d[1] + inv[2][2] * d[2],
+                ];
+                for c in 0..3 {
+                    out_lo[c] = out_lo[c].min(q[c]);
+                    out_hi[c] = out_hi[c].max(q[c]);
+                }
+            }
+        }
+    }
+    Some((out_lo, out_hi))
+}
+
+fn hole_anchor(kind: HoleKind, diameter: f64, depth: Option<f64>, at: &[V3], dir: V3, field: &str, index: Option<usize>, bounds: Option<(V3, V3)>) -> Option<Anchor> {
+    let (lo, hi) = bounds.unwrap_or(([-10.0; 3], [10.0; 3]));
+    let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+    let p0 = at.first().copied().unwrap_or([mid[0], hi[1], mid[2]]);
+    let d = {
+        let u = unit(dir);
+        if dot(u, u) > 0.5 { u } else { [0.0, -1.0, 0.0] }
+    };
+    Some(match (field, index) {
+        ("diameter", None) => Anchor::Radius { center: p0, axis: d, radius: diameter * 0.5, rate: 0.5 },
+        ("depth", None) => {
+            let dep = depth.unwrap_or((hi[1] - lo[1]).max(5.0)).max(2.0);
+            Anchor::Linear { from: p0, to: add(p0, scale(d, dep)), rate: 1.0 }
+        }
+        ("bore_diameter", None) => {
+            let HoleKind::Counterbore { bore_diameter, .. } = kind else { return None };
+            Anchor::Radius { center: p0, axis: d, radius: bore_diameter * 0.5, rate: 0.5 }
+        }
+        ("bore_depth", None) => {
+            let HoleKind::Counterbore { bore_depth, .. } = kind else { return None };
+            Anchor::Linear { from: p0, to: add(p0, scale(d, bore_depth.max(1.0))), rate: 1.0 }
+        }
+        ("sink_diameter", None) => {
+            let HoleKind::Countersink { sink_diameter, .. } = kind else { return None };
+            Anchor::Radius { center: p0, axis: d, radius: sink_diameter * 0.5, rate: 0.5 }
+        }
+        _ => return None,
+    })
+}
+
 /// A field's handle in the solid's own frame (mm), from its built op.
-fn field_anchor(op: &Op, field: &str, index: Option<usize>) -> Option<Anchor> {
+fn field_anchor(op: &Op, field: &str, index: Option<usize>, bounds: Option<(V3, V3)>) -> Option<Anchor> {
     const Y: V3 = [0.0, 1.0, 0.0];
     const AXES: [V3; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let (lo, hi) = bounds.unwrap_or(([-10.0; 3], [10.0; 3]));
+    let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+    let corner = [hi[0], hi[1], mid[2]];
+    let diag = unit([1.0, 1.0, 0.0]);
     Some(match (op, field, index) {
-        (Op::Box { size, .. }, "size", Some(i)) if i < 3 => Anchor::Linear { from: [0.0; 3], to: scale(AXES[i], size[i] * 0.5), rate: 0.5 },
-        (Op::Cylinder { radius, .. }, "radius", None) => Anchor::Radius { center: [0.0; 3], axis: Y, radius: *radius, rate: 1.0 },
-        (Op::Cylinder { height, .. }, "height", None) => Anchor::Linear { from: [0.0; 3], to: [0.0, height * 0.5, 0.0], rate: 0.5 },
-        (Op::Sphere { radius, .. }, "radius", None) => Anchor::Radius { center: [0.0; 3], axis: Y, radius: *radius, rate: 1.0 },
-        (Op::Torus { radius, .. }, "radius", None) => Anchor::Radius { center: [0.0; 3], axis: Y, radius: *radius, rate: 1.0 },
-        (Op::Extrude { plane, height, both, .. }, "height", None) => {
+        (Op::Box { size, .. } | Op::Brep { op: BrepOp::Box { size }, .. }, "size", Some(i)) if i < 3 => Anchor::Linear { from: [0.0; 3], to: scale(AXES[i], size[i] * 0.5), rate: 0.5 },
+        (Op::Box { size, radius }, "radius", None) => {
+            let c = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
+            Anchor::Linear { from: c, to: add(c, scale(unit([1.0, 1.0, 1.0]), 4.0 + radius.max(0.0))), rate: 1.0 }
+        }
+        (Op::Cylinder { radius, top_radius, height, .. } | Op::Brep { op: BrepOp::Cylinder { radius, top_radius, height }, .. }, "radius", None) => {
+            let y = if (top_radius - radius).abs() > 1e-6 { -height * 0.5 } else { 0.0 };
+            Anchor::Radius { center: [0.0, y, 0.0], axis: Y, radius: *radius, rate: 1.0 }
+        }
+        (Op::Cylinder { top_radius, height, .. } | Op::Brep { op: BrepOp::Cylinder { top_radius, height, .. }, .. }, "top_radius", None) => {
+            if *top_radius > 0.5 {
+                Anchor::Radius { center: [0.0, height * 0.5, 0.0], axis: Y, radius: *top_radius, rate: 1.0 }
+            } else {
+                Anchor::Linear { from: [0.0, height * 0.5, 0.0], to: [4.0 + top_radius.max(0.0), height * 0.5, 0.0], rate: 1.0 }
+            }
+        }
+        (Op::Cylinder { height, .. } | Op::Brep { op: BrepOp::Cylinder { height, .. }, .. }, "height", None) => Anchor::Linear { from: [0.0; 3], to: [0.0, height * 0.5, 0.0], rate: 0.5 },
+        (Op::Sphere { radius, .. } | Op::Brep { op: BrepOp::Sphere { radius }, .. }, "radius", None) => Anchor::Radius { center: [0.0; 3], axis: Y, radius: *radius, rate: 1.0 },
+        (Op::Torus { radius, .. } | Op::Brep { op: BrepOp::Torus { radius, .. }, .. }, "radius", None) => Anchor::Radius { center: [0.0; 3], axis: Y, radius: *radius, rate: 1.0 },
+        (Op::Torus { radius, tube, .. } | Op::Brep { op: BrepOp::Torus { radius, tube }, .. }, "tube", None) => {
+            Anchor::Radius { center: [*radius, 0.0, 0.0], axis: [0.0, 0.0, 1.0], radius: *tube, rate: 1.0 }
+        }
+        (Op::Extrude { plane, height, both, .. } | Op::Brep { op: BrepOp::Extrude { plane, height, both, .. }, .. }, "height", None) => {
             let w = plane_w(*plane);
             let base = if *both { scale(w, -height * 0.5) } else { [0.0; 3] };
             Anchor::Linear { from: base, to: add(base, scale(w, *height)), rate: if *both { 0.5 } else { 1.0 } }
@@ -523,7 +647,58 @@ fn field_anchor(op: &Op, field: &str, index: Option<usize>) -> Option<Anchor> {
         (Op::Gear { plane, gear, .. }, "thickness", None) => Anchor::Linear { from: [0.0; 3], to: scale(plane_w(*plane), gear.thickness), rate: 1.0 },
         (Op::Gear { gear, .. }, "teeth", None) => Anchor::Count { at: [gear.module * (gear.teeth as f64 + 2.0) / 2.0, 0.0, 0.0], axis: [1.0, 0.0, 0.0] },
         (Op::Thread { length, .. }, "length", None) => Anchor::Linear { from: [0.0; 3], to: [0.0, *length, 0.0], rate: 1.0 },
-        (Op::Revolve { angle, .. }, "angle", None) => Anchor::Angle { center: [0.0; 3], axis: Y, from: [1.0, 0.0, 0.0], radius: 0.0, angle: *angle, rate: 1.0 },
+        (Op::Revolve { angle, .. } | Op::Brep { op: BrepOp::Revolve { angle, .. }, .. }, "angle", None) => Anchor::Angle { center: [0.0; 3], axis: Y, from: [1.0, 0.0, 0.0], radius: 0.0, angle: *angle, rate: 1.0 },
+        // Modify ops (both mesh/field and exact B-rep): direct 3D drag handles
+        (Op::Fillet { radius, .. } | Op::Brep { op: BrepOp::Fillet { radius, .. }, .. }, "radius", None) => {
+            Anchor::Linear { from: corner, to: add(corner, scale(diag, 4.0 + radius.max(0.0))), rate: 1.0 }
+        }
+        (Op::Chamfer { size, .. } | Op::Brep { op: BrepOp::Chamfer { size, .. }, .. }, "size", None) => {
+            Anchor::Linear { from: corner, to: add(corner, scale(diag, 4.0 + size.max(0.0))), rate: 1.0 }
+        }
+        (Op::Hole { kind, diameter, depth, at, dir, .. }, f, idx) => return hole_anchor(*kind, *diameter, *depth, at, *dir, f, idx, bounds),
+        (Op::Brep { op: BrepOp::Hole { kind, diameter, depth, at, dir, .. }, .. }, f, idx) => {
+            return hole_anchor(*kind, *diameter, *depth, at, dir.unwrap_or([0.0, -1.0, 0.0]), f, idx, bounds)
+        }
+        (Op::Mirror { plane, center, .. } | Op::Brep { op: BrepOp::Mirror { plane, center, .. }, .. }, "center", Some(k)) if k == mirror_axis(*plane) => {
+            let mut spot = mid;
+            spot[k] = center[k];
+            Anchor::Linear { from: spot, to: add(spot, scale(AXES[k], 8.0)), rate: 1.0 }
+        }
+        (Op::Split { center, normal, .. } | Op::Brep { op: BrepOp::Split { center, normal, .. }, .. }, "center", Some(k)) if k == dominant_axis(*normal) => {
+            Anchor::Linear { from: *center, to: add(*center, scale(AXES[k], 8.0)), rate: 1.0 }
+        }
+        (Op::Split { center, normal, pins, .. } | Op::Brep { op: BrepOp::Split { center, normal, pins, .. }, .. }, "pin", None) => {
+            let axis = {
+                let u = unit(*normal);
+                if dot(u, u) > 0.5 { u } else { Y }
+            };
+            Anchor::Radius { center: *center, axis, radius: pins.radius.unwrap_or(2.0).max(0.5), rate: 1.0 }
+        }
+        (Op::Split { center, normal, pins, .. } | Op::Brep { op: BrepOp::Split { center, normal, pins, .. }, .. }, "depth", None) => {
+            let axis = {
+                let u = unit(*normal);
+                if dot(u, u) > 0.5 { u } else { Y }
+            };
+            Anchor::Linear { from: *center, to: add(*center, scale(axis, pins.depth.unwrap_or(4.0).max(1.0))), rate: 1.0 }
+        }
+        (Op::Split { center, normal, .. } | Op::Brep { op: BrepOp::Split { center, normal, .. }, .. }, "pins", None) => {
+            let axis = if dominant_axis(*normal) == 0 { Y } else { AXES[0] };
+            Anchor::Count { at: add(*center, scale(axis, 8.0)), axis }
+        }
+        (Op::Shell { thickness, .. } | Op::Brep { op: BrepOp::Shell { thickness, .. }, .. }, "thickness", None) => {
+            let rim = [hi[0], hi[1], mid[2]];
+            Anchor::Linear { from: rim, to: add(rim, [4.0 + thickness.max(0.0), 0.0, 0.0]), rate: 1.0 }
+        }
+        (Op::Offset { distance, .. } | Op::Brep { op: BrepOp::Offset { distance }, .. }, "distance", None) => {
+            let side = [hi[0], mid[1], mid[2]];
+            let len = if *distance >= -2.0 { 4.0 + *distance } else { 2.0 };
+            Anchor::Linear { from: side, to: add(side, [len, 0.0, 0.0]), rate: 1.0 }
+        }
+        (Op::Brep { op: BrepOp::Pull { by, .. }, .. }, "by", None) => {
+            let top = [mid[0], hi[1], mid[2]];
+            let len = if *by >= -2.0 { 4.0 + *by } else { 2.0 };
+            Anchor::Linear { from: top, to: add(top, [0.0, len, 0.0]), rate: 1.0 }
+        }
         _ => return None,
     })
 }
@@ -694,6 +869,7 @@ fn instance_params(inst: &Instance, ev: &Evaluated, base: usize, rates: Option<&
         let Some(proto) = protos::proto(s.proto) else { continue };
         let fields = &fields_of[i];
         let frame = &ev.objects.get(base + i).map_or(IDENTITY, |o| o.world);
+        let bounds = local_bounds(frame, ev.objects.get(base + i).and_then(|o| o.bounds));
         let op = base_op(p, i);
         let choice_rows = matches!(proto.name, "Texture" | "Voronoi");
         // A part a script fn makes is set at its call: its fields are what the call passes.
@@ -793,12 +969,18 @@ fn instance_params(inst: &Instance, ev: &Evaluated, base: usize, rates: Option<&
                     None
                 } else if let ("at", Some(k)) = (name, index.filter(|k| *k < 3)) {
                     let parent = s.parent.and_then(|j| ev.objects.get(base + j)).map(|o| o.world).unwrap_or(*frame);
-                    let at = [frame[0][3], frame[1][3], frame[2][3]];
+                    let raw_at = [frame[0][3], frame[1][3], frame[2][3]];
+                    let at = match ev.objects.get(base + i).and_then(|o| o.bounds) {
+                        Some((lo, hi)) if (0..3).any(|c| raw_at[c] < lo[c] - 1.0 || raw_at[c] > hi[c] + 1.0) => {
+                            [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5]
+                        }
+                        _ => raw_at,
+                    };
                     let mut axes = vec![[0.0; 3]; 3];
                     axes[k] = xf_dir(&parent[..], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]][k]);
                     Some(Anchor::Point { at, axes })
                 } else {
-                    field_anchor(op, name, index).map(|a| a.transformed(&frame[..]))
+                    field_anchor(op, name, index, bounds).map(|a| a.transformed(&frame[..]))
                 };
                 all.push((
                     Param {
@@ -1414,7 +1596,7 @@ fn declared_anchor(s: &Script, fields_of: &[Vec<(String, &Node)>], ev: &Evaluate
                 _ => vec![(None, value)],
             };
             for (k, n) in items {
-                if uses_name(n, name) && field_anchor(base_op(p, i), fname, k).is_some() {
+                if uses_name(n, name) && field_anchor(base_op(p, i), fname, k, None).is_some() {
                     target = Some((i, fname.to_string(), k));
                     break;
                 }
@@ -1428,8 +1610,10 @@ fn declared_anchor(s: &Script, fields_of: &[Vec<(String, &Node)>], ev: &Evaluate
         }
     }
     let (i, field, index) = target?;
-    let frame = ev.objects.get(base + i)?.world;
-    let a0 = field_anchor(base_op(p, i), &field, index)?.transformed(&frame[..]);
+    let obj_info = ev.objects.get(base + i)?;
+    let frame = obj_info.world;
+    let bounds = local_bounds(&frame, obj_info.bounds);
+    let a0 = field_anchor(base_op(p, i), &field, index, bounds)?.transformed(&frame[..]);
     if let Some(old) = rates {
         return Some(a0.with_rate(old_rate(old)?));
     }
@@ -1438,7 +1622,7 @@ fn declared_anchor(s: &Script, fields_of: &[Vec<(String, &Node)>], ev: &Evaluate
     let h = if kind.is_length() { 0.001 / UNIT * 100.0 } else { 0.01 };
     let moved = compile_pinned(s, p.source(), Some((name, q.call.value + h))).ok()?;
     let mi = moved.program.solids.iter().position(|s| s.id == p.solids[i].id)?;
-    let a1 = field_anchor(base_op(&moved.program, mi), &field, index)?.transformed(&frame[..]);
+    let a1 = field_anchor(base_op(&moved.program, mi), &field, index, bounds)?.transformed(&frame[..]);
     let dir = match &a0 {
         Anchor::Linear { from, to, .. } => unit(sub(*to, *from)),
         _ => [0.0; 3],
@@ -1489,6 +1673,12 @@ pub fn edit(c: &Compiled, parts: &[PartParams], key: &str, value: &PValue) -> Re
     let Some(p) = parts.iter().flat_map(|pp| pp.params.iter()).find(|q| q.key == key) else {
         return placement_edit(c, key, value).unwrap_or_else(|| Err(format!("no parameter '{key}'")));
     };
+    // Whole-field placement writes (e.g. upgrading scalar `scale: 1.5` to per-axis `[1.5 1.5 2]`).
+    if matches!(value, PValue::Point(_)) && p.kind != Kind::Point {
+        if let Some(res) = placement_edit(c, key, value) {
+            return res;
+        }
+    }
     if p.derived {
         return Err(format!("'{}' is worked out from other parameters", p.label));
     }
@@ -1684,11 +1874,27 @@ fn element(p: &Program, n: &Node, kind: Kind, old: f64, new: f64) -> String {
 pub enum Gesture {
     /// Moved by this much (printer mm).
     Move(V3),
-    /// Turned about the printer's vertical through the feature's origin (degrees,
+    /// Turned about the printer's vertical (Z) through the pivot (degrees,
     /// counter-clockwise seen from above).
     Turn(f64),
-    /// Scaled about its origin.
+    /// Tilted about the printer's X (`axis == 0`) or Y (`axis == 1`) through the pivot (degrees).
+    Tilt(u8, f64),
+    /// Scaled uniformly about the pivot.
     Scale(f64),
+    /// Scaled along the feature's local `[x, y, z]` placement axes about the pivot.
+    ScaleAxes(V3),
+}
+
+/// Complete placement update computed by [`placed_about`]: the resulting `(at, rotate, scale)`
+/// in the solid's parent frame plus the exact placement `(key, value)` fields that changed
+/// (always 1 field for Move or origin-centered gestures; includes a compensating `at` field when
+/// rotating/scaling an off-origin feature about its own bounding-box pivot).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedEdit {
+    pub at: V3,
+    pub rotate: V3,
+    pub scale: V3,
+    pub fields: Vec<(String, PValue)>,
 }
 
 fn mat3_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
@@ -1710,12 +1916,19 @@ fn orthonormal(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|r| [x[r], y[r], z[r]])
 }
 
-/// The placement field gesture `g` on `feature` (`instance/solid`, a solid of plate part `part`)
-/// writes and its new value, as [`edit`] takes them: `solid.at` (mm, in the frame the solid is
-/// placed in), `solid.rotate` (degrees) or `solid.scale`. A feature turns and scales about its own
-/// origin, the point its `at` places, so a gesture changes that one field and nothing else: the
-/// part stays where it is.
-pub fn placed(c: &Compiled, ev: &Evaluated, part: usize, feature: &str, g: Gesture) -> Result<(String, PValue), String> {
+/// The placement fields gesture `g` on `feature` (`instance/solid`, a solid of plate part `part`)
+/// writes when applied about `pivot_plate` (plate mm; `None` pivots about the solid's own `at`
+/// origin). When `pivot_plate` differs from the solid's local origin (for instance, a merged
+/// sketch extrusion whose local origin sits at the bed corner), rotating or scaling automatically
+/// compensates `solid.at` so the feature rotates or scales in place around `pivot_plate`.
+pub fn placed_about(
+    c: &Compiled,
+    ev: &Evaluated,
+    part: usize,
+    feature: &str,
+    g: Gesture,
+    pivot_plate: Option<V3>,
+) -> Result<PlacedEdit, String> {
     let (name, id) = split_id(feature).ok_or_else(|| format!("'{feature}' is not a feature"))?;
     let inst = c.instance(name).ok_or_else(|| format!("no instance '{name}'"))?;
     let p = &inst.script.program;
@@ -1726,26 +1939,80 @@ pub fn placed(c: &Compiled, ev: &Evaluated, part: usize, feature: &str, g: Gestu
         Some(j) => ev.objects.iter().find(|o| o.name == part_id(name, &p.solids[j].id)).map(|o| o.world).ok_or_else(|| format!("'{}' has no frame", p.solids[j].id))?,
         None => IDENTITY,
     };
-    let l: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|k| (0..3).map(|m| plate[r][m] * parent[m][k]).sum()));
+    let parent_to_plate = crate::eval::affine_mul(plate, &[parent[0], parent[1], parent[2]]);
+    let l: [[f64; 3]; 3] = std::array::from_fn(|r| [parent_to_plate[r][0], parent_to_plate[r][1], parent_to_plate[r][2]]);
     let li = inverse3(&l).ok_or_else(|| format!("'{id}' is placed in a flat frame"))?;
-    let (at, rotate, factor) = crate::eval::own_placement(p, i).unwrap_or(([0.0; 3], [0.0; 3], [1.0; 3]));
+    let (at0, rot0, scale0) = crate::eval::own_placement(p, i).unwrap_or(([0.0; 3], [0.0; 3], [1.0; 3]));
+    let piv_parent = match pivot_plate {
+        Some(pp) => {
+            let bt = [parent_to_plate[0][3], parent_to_plate[1][3], parent_to_plate[2][3]];
+            let dp = sub(pp, bt);
+            std::array::from_fn(|r| dot(li[r], dp))
+        }
+        None => at0,
+    };
+    let d_origin = sub(at0, piv_parent);
     let key = |f: &str| part_id(name, &format!("{id}.{f}"));
     Ok(match g {
         Gesture::Move(d) => {
-            (key("at"), PValue::Point((0..3).map(|r| at[r] + (0..3).map(|k| li[r][k] * d[k]).sum::<f64>()).collect()))
+            let at1: V3 = std::array::from_fn(|r| at0[r] + (0..3).map(|k| li[r][k] * d[k]).sum::<f64>());
+            PlacedEdit {
+                at: at1,
+                rotate: rot0,
+                scale: scale0,
+                fields: vec![(key("at"), PValue::Point(at1.to_vec()))],
+            }
         }
-        Gesture::Turn(deg) => {
+        Gesture::Turn(deg) | Gesture::Tilt(_, deg) => {
             let (s, co) = deg.to_radians().sin_cos();
-            let turn = [[co, -s, 0.0], [s, co, 0.0], [0.0, 0.0, 1.0]];
-            let r = crate::eval::rotation_xyz(rotate);
-            let e = crate::eval::euler_xyz(&orthonormal(&mat3_mul(&li, &mat3_mul(&turn, &mat3_mul(&l, &r)))));
-            (key("rotate"), PValue::Point(e.to_vec()))
+            let q_plate = match g {
+                Gesture::Tilt(0, _) => [[1.0, 0.0, 0.0], [0.0, co, -s], [0.0, s, co]],
+                Gesture::Tilt(1, _) => [[co, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, co]],
+                _ => [[co, -s, 0.0], [s, co, 0.0], [0.0, 0.0, 1.0]],
+            };
+            let q_parent = orthonormal(&mat3_mul(&li, &mat3_mul(&q_plate, &l)));
+            let r0 = crate::eval::rotation_xyz(rot0);
+            let rot1 = crate::eval::euler_xyz(&orthonormal(&mat3_mul(&q_parent, &r0)));
+            let at1 = add(piv_parent, std::array::from_fn(|r| dot(q_parent[r], d_origin)));
+            let mut fields = vec![(key("rotate"), PValue::Point(rot1.to_vec()))];
+            if len(sub(at1, at0)) > 1e-6 {
+                fields.push((key("at"), PValue::Point(at1.to_vec())));
+            }
+            PlacedEdit { at: at1, rotate: rot1, scale: scale0, fields }
         }
-        Gesture::Scale(f) => {
-            let s = factor.map(|x| x * f);
-            (key("scale"), if s[0] == s[1] && s[1] == s[2] { PValue::Num(s[0]) } else { PValue::Point(s.to_vec()) })
+        Gesture::Scale(_) | Gesture::ScaleAxes(_) => {
+            let fvec = match g {
+                Gesture::Scale(f) => [f, f, f],
+                Gesture::ScaleAxes(fv) => fv,
+                _ => [1.0; 3],
+            };
+            let scale1 = [scale0[0] * fvec[0], scale0[1] * fvec[1], scale0[2] * fvec[2]];
+            let r0 = crate::eval::rotation_xyz(rot0);
+            let local_d: V3 = std::array::from_fn(|k| r0[0][k] * d_origin[0] + r0[1][k] * d_origin[1] + r0[2][k] * d_origin[2]);
+            let scaled_local = [local_d[0] * fvec[0], local_d[1] * fvec[1], local_d[2] * fvec[2]];
+            let at1 = add(piv_parent, std::array::from_fn(|r| dot(r0[r], scaled_local)));
+            let scale_val = if (scale1[0] - scale1[1]).abs() < 1e-9 && (scale1[1] - scale1[2]).abs() < 1e-9 {
+                PValue::Num(scale1[0])
+            } else {
+                PValue::Point(scale1.to_vec())
+            };
+            let mut fields = vec![(key("scale"), scale_val)];
+            if len(sub(at1, at0)) > 1e-6 {
+                fields.push((key("at"), PValue::Point(at1.to_vec())));
+            }
+            PlacedEdit { at: at1, rotate: rot0, scale: scale1, fields }
         }
     })
+}
+
+/// The placement field gesture `g` on `feature` (`instance/solid`, a solid of plate part `part`)
+/// writes and its new value, as [`edit`] takes them: `solid.at` (mm, in the frame the solid is
+/// placed in), `solid.rotate` (degrees) or `solid.scale`. A feature turns and scales about its own
+/// origin, the point its `at` places, so a gesture changes that one field and nothing else: the
+/// part stays where it is.
+pub fn placed(c: &Compiled, ev: &Evaluated, part: usize, feature: &str, g: Gesture) -> Result<(String, PValue), String> {
+    let mut edit = placed_about(c, ev, part, feature, g, None)?;
+    Ok(edit.fields.remove(0))
 }
 
 /// Clamp and round a numeric value to a parameter's range and kind.

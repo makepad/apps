@@ -443,6 +443,9 @@ pub fn extrude_mesh(
 }
 
 fn extract_base_loop(spline: &SketchSpline) -> Option<Vec<BasePt>> {
+    if spline.text.is_some() {
+        return None;
+    }
     let mut pts: Vec<BasePt> = if let Some(shape) = spline.shape {
         let (sn, cs) = shape.turn.to_radians().sin_cos();
         let place = |p: [f64; 2]| [
@@ -494,6 +497,9 @@ fn extract_base_loop(spline: &SketchSpline) -> Option<Vec<BasePt>> {
             }
             ShapeKind::Polygon | ShapeKind::Star => {
                 spline.points.iter().map(|&p| BasePt { p, sharp: true }).collect()
+            }
+            ShapeKind::Arc => {
+                return None;
             }
         }
     } else if spline.has_curves() {
@@ -735,6 +741,7 @@ mod tests {
             closed: true,
             handles: Vec::new(),
             shape: Some(shape),
+            text: None,
             plane: None,
             project: None,
         }
@@ -757,6 +764,7 @@ mod tests {
             closed: true,
             handles: Vec::new(),
             shape: None,
+            text: None,
             plane: None,
             project: None,
         }
@@ -810,6 +818,7 @@ mod tests {
             closed: true,
             handles: vec![[0.0, 1.7], [0.0, 0.0], [30.0, 1.0]],
             shape: None,
+            text: None,
             plane: None,
             project: None,
         };
@@ -840,6 +849,7 @@ mod tests {
                 closed: true,
                 handles: Vec::new(),
                 shape: Some(sh),
+                text: None,
                 plane: None,
                 project: None,
             };

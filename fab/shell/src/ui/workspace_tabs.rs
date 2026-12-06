@@ -57,7 +57,7 @@ script_mod! {
         ink: fab.color_text
         selected_ink: fab.color_text_active
         color_cue: fab.color_text_active
-        rename_input: mod.widgets.TextInput{
+        rename_input: mod.widgets.FabInput{
             a11y: {label: "Rename workspace"}
             padding: Inset{left: 6 right: 6 top: 1 bottom: 1}
             draw_text +: {text_style: theme.font_regular {font_size: theme.prop_font_size}}
@@ -444,7 +444,7 @@ impl Widget for FabWorkspaceTabs {
             let laid = self.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), &shown_name);
             f64::from(laid.size_in_lpxs.width * self.draw_text.font_scale)
         };
-        let more_w = (12.0 + name_w + 4.0 + GLYPH_W).ceil();
+        let more_w = (12.0 + name_w + 3.0 + 8.0 + 6.0).ceil();
         let max_scroll = (natural - self.room).max(0.0);
         // the shown tab comes into view when it changes
         if self.temp.as_ref().is_some_and(|t| t.id == self.current) {
@@ -518,11 +518,12 @@ impl Widget for FabWorkspaceTabs {
             self.face(cx, more, if lit { self.hover_face } else { self.well });
             self.draw_text.color = if lit { self.hover_ink } else { self.selected_ink };
             self.draw_text.draw_abs(cx, dvec2(more.pos.x + 12.0, more.pos.y + NAME_Y), &shown_name);
-            // a 10 pt chevron centred in the glyph's cell, on the row's middle as the `+`
-            let size = 10.0;
-            let cell = Rect { pos: dvec2(more.pos.x + more.size.x - GLYPH_W, more.pos.y), size: dvec2(GLYPH_W, TAB_H) };
+            // Compact 8 pt chevron optically centred beside the workspace name, matching dropdown buttons.
+            let size = 8.0;
             self.draw_chevron.color = if lit { self.hover_ink } else { self.ink };
-            self.draw_chevron.draw_abs(cx, Rect { pos: cell.pos + (cell.size - dvec2(size, size)) * 0.5, size: dvec2(size, size) });
+            let chev_x = more.pos.x + 12.0 + name_w + 3.0;
+            let chev_y = more.pos.y + (TAB_H - size) * 0.5 + 0.5;
+            self.draw_chevron.draw_abs(cx, Rect { pos: dvec2(chev_x, chev_y), size: dvec2(size, size) });
         } else {
             self.more_area = Area::Empty;
         }

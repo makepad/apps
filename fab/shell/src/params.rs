@@ -253,13 +253,46 @@ pub struct ParamView {
 }
 
 /// One object of a part with its box on the plate (highlights, edge snapping, picking a feature).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ObjectBox {
     pub object: String,
     pub min: V3,
     pub max: V3,
     /// Its own origin on the plate: where its `at` places it, what it turns and scales about.
     pub origin: V3,
+    /// Display-ordered unit axes (`col 0 = Red/X`, `col 1 = Green/Y`, `col 2 = Blue/Z`) of the
+    /// object's local placement frame on the plate, used for per-axis scale handles.
+    pub axes: [[f32; 3]; 3],
+    /// Maps each display axis (`0..3`) to the object's local `scale` component (`0..3`).
+    pub scale_map: [u8; 3],
+}
+
+impl Default for ObjectBox {
+    fn default() -> Self {
+        Self {
+            object: String::new(),
+            min: [0.0; 3],
+            max: [0.0; 3],
+            origin: [0.0; 3],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            scale_map: [0, 1, 2],
+        }
+    }
+}
+
+impl ObjectBox {
+    /// Center of this object's bounding box on the plate (mm).
+    pub fn center(&self) -> V3 {
+        [(self.min[0] + self.max[0]) * 0.5, (self.min[1] + self.max[1]) * 0.5, (self.min[2] + self.max[2]) * 0.5]
+    }
+
+    /// Pivot where this feature's Loc/Rot/Scale gizmo sits on the plate (mm): its own `origin`
+    /// when it lies on or inside the feature's bounds, otherwise the 3D center of its bounding box
+    /// (e.g. merged sketch extrusions whose local origin sits far away at the bed corner).
+    pub fn pivot(&self) -> V3 {
+        let inside = (0..3).all(|k| self.origin[k] >= self.min[k] - 1.0 && self.origin[k] <= self.max[k] + 1.0);
+        if inside { self.origin } else { self.center() }
+    }
 }
 
 /// A cage's wireframe on the plate: its points, its faces' edges by point index, and each
@@ -655,10 +688,11 @@ pub enum ParamAction {
     Cancel { object: String },
     /// The command at a pick ends (Esc): its handle goes, its value as committed.
     EndCommand,
-    /// A feature of part `object` (`feature`, its `instance/solid`) moved, turned or scaled by
-    /// the view's gizmo, from where the drag began: its placement in its script, shown live like
-    /// a value while `done` is false, one undo step when let go.
-    Place { object: String, feature: String, gesture: PlaceGesture, done: bool },
+    /// A feature of part `object` (`feature`, its `instance/solid`) moved, turned, tilted, or scaled
+    /// by the view's gizmo about `pivot` (plate mm; `None` uses the feature's own origin), from where
+    /// the drag began: its placement in its script, shown live while `done` is false, one undo step
+    /// when let go.
+    Place { object: String, feature: String, gesture: PlaceGesture, pivot: Option<V3>, done: bool },
 }
 
 /// What the view's gizmo does to a feature, on the plate.
@@ -666,10 +700,14 @@ pub enum ParamAction {
 pub enum PlaceGesture {
     /// Moved by this much (mm).
     Move(V3),
-    /// Turned about the vertical through its origin (degrees, counter-clockwise from above).
+    /// Turned about the vertical (Z) through its pivot (degrees, counter-clockwise from above).
     Turn(f64),
-    /// Scaled about its origin.
+    /// Tilted about the plate's X (`axis == 0`) or Y (`axis == 1`) through its pivot (degrees).
+    Tilt(u8, f64),
+    /// Scaled uniformly about its pivot.
     Scale(f64),
+    /// Scaled along the feature's local `[x, y, z]` placement axes about its pivot.
+    ScaleAxes(V3),
 }
 
 // ===========================================================================
@@ -1184,7 +1222,7 @@ mod tests {
         assert!((snap(13.37, snap_step(&p, 13.37, true)) - 13.4).abs() < 1e-9);
         assert_eq!(ticks_between(9.6, 12.2, 1.0), 3);
         let h = ParamHandle::Linear { from: [0.0, 0.0, 0.0], to: [0.0, 0.0, 10.0], rate: 1.0 };
-        let boxes = vec![ObjectBox { object: "lid".into(), min: [0.0, 0.0, 12.0], max: [5.0, 5.0, 14.0], origin: [2.5, 2.5, 13.0] }];
+        let boxes = vec![ObjectBox { object: "lid".into(), min: [0.0, 0.0, 12.0], max: [5.0, 5.0, 14.0], origin: [2.5, 2.5, 13.0], ..Default::default() }];
         assert_eq!(edge_snap(&h, 10.0, 11.7, &boxes, &[], 0.5), Some(12.0));
         assert_eq!(edge_snap(&h, 10.0, 11.0, &boxes, &[], 0.5), None);
         assert_eq!(edge_snap(&h, 10.0, 11.7, &boxes, &["lid".into()], 0.5), None);

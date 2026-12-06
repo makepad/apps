@@ -141,11 +141,29 @@ pub(crate) fn view_menu(state: &AppState) -> Vec<MenuItem> {
     .iter()
     .map(|(id, s)| MenuItem::new(*id, s.label()).radio(v.shading == *s))
     .chain(std::iter::once(MenuItem::sep()))
-    // Solid's matcaps, in a flyout (picking one shows Solid)
-    .chain(std::iter::once(MenuItem::new(live_id!(mc_menu), "Matcap").flyout(
-        [(live_id!(mc_off), Matcap::Off), (live_id!(mc_clay), Matcap::Clay), (live_id!(mc_chrome), Matcap::Chrome), (live_id!(mc_wax), Matcap::Wax), (live_id!(mc_jade), Matcap::Jade), (live_id!(mc_normals), Matcap::Normals)]
-            .iter().map(|(id, m)| MenuItem::new(*id, m.label()).radio(v.matcap == *m)).collect(),
-    )))
+    // Viewport matcaps, in a flyout
+    .chain(std::iter::once(MenuItem::new(live_id!(mc_menu), "Matcap").flyout({
+        let mut items: Vec<MenuItem> = [
+            (live_id!(mc_off), Matcap::Off),
+            (live_id!(mc_clay), Matcap::Clay),
+            (live_id!(mc_ceramic), Matcap::Ceramic),
+            (live_id!(mc_chrome), Matcap::Chrome),
+            (live_id!(mc_gold), Matcap::Gold),
+            (live_id!(mc_wax), Matcap::Wax),
+            (live_id!(mc_jade), Matcap::Jade),
+            (live_id!(mc_zebra), Matcap::Zebra),
+            (live_id!(mc_normals), Matcap::Normals),
+        ]
+        .iter()
+        .map(|(id, m)| MenuItem::new(*id, m.label()).radio(v.matcap == *m))
+        .collect();
+        if v.custom_matcap.is_some() {
+            items.push(MenuItem::new(live_id!(mc_custom), Matcap::Custom.label()).radio(v.matcap == Matcap::Custom));
+        }
+        items.push(MenuItem::sep());
+        items.push(MenuItem::new(live_id!(mc_load), "Load Matcap Image…"));
+        items
+    })))
     .chain(std::iter::once(MenuItem::sep()))
     // The render modes: the view's own switch shows the same choice.
     // Normal's look (kept on this machine), then Sliced and what it shows.
@@ -445,10 +463,19 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             _ if id == live_id!(sh_solid) => Some(ShellAction::SetShading(Shading::Solid)),
             _ if id == live_id!(mc_off) => Some(ShellAction::SetMatcap(Matcap::Off)),
             _ if id == live_id!(mc_clay) => Some(ShellAction::SetMatcap(Matcap::Clay)),
+            _ if id == live_id!(mc_ceramic) => Some(ShellAction::SetMatcap(Matcap::Ceramic)),
             _ if id == live_id!(mc_chrome) => Some(ShellAction::SetMatcap(Matcap::Chrome)),
+            _ if id == live_id!(mc_gold) => Some(ShellAction::SetMatcap(Matcap::Gold)),
             _ if id == live_id!(mc_wax) => Some(ShellAction::SetMatcap(Matcap::Wax)),
             _ if id == live_id!(mc_jade) => Some(ShellAction::SetMatcap(Matcap::Jade)),
+            _ if id == live_id!(mc_zebra) => Some(ShellAction::SetMatcap(Matcap::Zebra)),
             _ if id == live_id!(mc_normals) => Some(ShellAction::SetMatcap(Matcap::Normals)),
+            _ if id == live_id!(mc_custom) => Some(if state.view.custom_matcap.is_some() {
+                ShellAction::SetMatcap(Matcap::Custom)
+            } else {
+                ShellAction::LoadMatcapDialog
+            }),
+            _ if id == live_id!(mc_load) => Some(ShellAction::LoadMatcapDialog),
             _ if id == live_id!(dd_realtime) => Some(ShellAction::SetDragDetail(DragDetail::Realtime)),
             _ if id == live_id!(dd_halfway) => Some(ShellAction::SetDragDetail(DragDetail::Halfway)),
             _ if id == live_id!(dd_full) => Some(ShellAction::SetDragDetail(DragDetail::Full)),

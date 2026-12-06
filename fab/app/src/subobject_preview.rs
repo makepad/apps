@@ -152,6 +152,11 @@ pub struct WaitingSubobjectDrag {
     pub key: String,
     pub field: PlacementField,
     pub value: ParamValue,
+    /// Optional full `(at, rotate, scale)` target when a pivot-preserving transform modifies
+    /// both `rotate`/`scale` and a compensating `at` simultaneously.
+    pub full_place: Option<([f64; 3], [f64; 3], [f64; 3])>,
+    /// Pre-built multi-field script changes for fallback model-worker preview if split is rejected.
+    pub changes: Option<Vec<fab_model::Change>>,
 }
 
 /// Committed rest-pose cutter ghost cached so subtractive cutter drags transform rigidly on the
@@ -204,14 +209,13 @@ pub fn capture_cutter_ghost(
     })
 }
 
-/// Rigidly / affinely transform a committed cutter ghost on the UI thread (plate mm).
-pub fn transform_ghost(
+/// Rigidly / affinely transform a committed cutter ghost on the UI thread (plate mm) to an
+/// explicit `(at_mm, rotate_deg, scale)` target placement.
+pub fn transform_ghost_to(
     base: &CutterGhostBase,
     key: &str,
-    field: PlacementField,
-    val: &ParamValue,
+    to: ([f64; 3], [f64; 3], [f64; 3]),
 ) -> Option<Arc<GhostView>> {
-    let to = apply_placement_value(base.own_place, field, val)?;
     let delta = fab_model::eval::placement_delta_mm(&base.plate_frame, &IDENTITY3, base.own_place, to)?;
     let det = delta[0][0] * (delta[1][1] * delta[2][2] - delta[1][2] * delta[2][1])
         - delta[0][1] * (delta[1][0] * delta[2][2] - delta[1][2] * delta[2][0])
@@ -240,6 +244,17 @@ pub fn transform_ghost(
         bodies,
         fade_from: None,
     }))
+}
+
+/// Rigidly / affinely transform a committed cutter ghost on the UI thread (plate mm).
+pub fn transform_ghost(
+    base: &CutterGhostBase,
+    key: &str,
+    field: PlacementField,
+    val: &ParamValue,
+) -> Option<Arc<GhostView>> {
+    let to = apply_placement_value(base.own_place, field, val)?;
+    transform_ghost_to(base, key, to)
 }
 
 #[derive(Default)]

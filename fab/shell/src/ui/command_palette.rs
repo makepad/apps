@@ -24,6 +24,16 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("toggle ortho", "Toggle Orthographic", Some(Key::Ortho)),
     ("solid", "Shading: Solid", None),
     ("realtime", "Shading: Realtime", None),
+    ("matcap off", "Matcap: Off", None),
+    ("matcap clay", "Matcap: Clay", None),
+    ("matcap ceramic", "Matcap: Ceramic", None),
+    ("matcap chrome", "Matcap: Chrome", None),
+    ("matcap gold", "Matcap: Gold", None),
+    ("matcap wax", "Matcap: Red Wax", None),
+    ("matcap jade", "Matcap: Jade", None),
+    ("matcap zebra", "Matcap: Zebra Stripes", None),
+    ("matcap normals", "Matcap: Normals", None),
+    ("load matcap", "Matcap: Load Image…", None),
     ("hide selected", "Hide Selected", Some(Key::Hide)),
     ("isolate selected", "Isolate Selected", Some(Key::Isolate)),
     ("unhide all", "Unhide All", Some(Key::Unhide)),
@@ -62,6 +72,8 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("pull", "Pull the Picked Face", None),
     ("hole", "Drill a Hole at the Picked Face", None),
     ("shell", "Shell, Open at the Picked Faces", None),
+    ("offset", "Offset the Part's Surface", None),
+    ("mirror", "Mirror the Part Across a Plane", None),
     ("repeat last", "Repeat the Last Command on the Picks", None),
     ("drop to plate", "Drop to Plate", None),
     ("arrange plate", "Arrange Plate", None),
@@ -124,7 +136,7 @@ script_mod! {
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 sdf.box(1.0, 0.0, self.rect_size.x - 2.0, self.rect_size.y, fab.radius)
-                sdf.fill(vec4(fab.color_menu_row_hover.xyz, max(self.hover * 0.6, self.active)))
+                sdf.fill(vec4(fab.color_menu_row_hover.xyz, fab.color_menu_row_hover.w * max(self.hover, self.active)))
                 return sdf.result
             }
         }
@@ -172,26 +184,13 @@ script_mod! {
                             return sdf.result
                         }
                     }
-                    search := TextInput{
+                    search := mod.widgets.FabInput{
                         width: Fill
                         height: 26
                         empty_text: "Search commands…"
-                        draw_bg +: {
-                            color: fab.color_input
-                            border_radius: fab.radius
-                        }
                         draw_text +: {
-                            color: fab.color_text_input
-                            color_hover: fab.color_text_input
-                            color_focus: fab.color_text_input
-                            color_down: fab.color_text_input
-                            color_empty: fab.color_text_input_dim
-                            color_empty_hover: fab.color_text_input_dim
-                            color_empty_focus: fab.color_text_input_dim
-                            ink_centered: true
                             text_style: theme.font_regular{ font_size: fab.font_size_header }
                         }
-                        draw_cursor +: { color: fab.color_text_input }
                     }
                     rows := View{
                         width: Fill

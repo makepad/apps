@@ -44,8 +44,7 @@ script_mod! {
         editor_bar := mod.widgets.FabEditorBar{
             // what the slice shows: its toolpaths, or the parts as they print (none for a resin
             // printer's layers)
-            shows := View{
-                width: Fit height: Fit flow: Right align: Align{y: 0.5}
+            shows := mod.widgets.FabButtonGroup{
                 a11y: {role: "radio_group" label: "Sliced shows"}
                 mod.widgets.FabTip{ text: "The toolpaths, move by move"
                     show_paths := mod.widgets.FabSegmentTab{ text: "Toolpaths" }

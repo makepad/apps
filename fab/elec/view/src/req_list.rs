@@ -24,12 +24,25 @@ script_mod! {
         max_lines: 1 text_overflow: Ellipsis
         draw_text +: {text_style: theme.font_regular{font_size: 9}}
     }
-    let Press = Button{
+    let Press = ButtonFlatter{
         height: 23 padding: Inset{left: 5 right: 5}
         draw_text +: {text_style: theme.font_regular{font_size: 9}}
     }
-    let Pick = DropDown{width: Fill height: 24}
-    let Field = TextInput{width: Fill height: 24 is_multiline: false}
+    let Pick = PropDropDown{width: Fill height: 24}
+    let Field = TextInputFlat{
+        width: Fill height: 24 min_height: 0 is_multiline: false
+        padding: Inset{left: 6 right: 6 top: 0 bottom: 0}
+        draw_bg +: {
+            color: theme.prop_field color_hover: uniform(theme.prop_field_hover)
+            color_focus: uniform(theme.prop_field_hover) color_down: uniform(theme.prop_field_hover)
+            color_empty: uniform(theme.prop_field) color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+            border_size: 1.0 border_radius: theme.prop_radius
+            border_color: uniform(#x00000000) border_color_empty: uniform(#x00000000)
+            border_color_disabled: uniform(#x00000000)
+            border_color_hover: uniform(#xffffff20) border_color_focus: uniform(#xffffff20)
+            border_color_down: uniform(#xffffff20) border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+        }
+    }
     let Item = #(ReqItem::register_widget(vm))
     mod.widgets.ReqListBase = #(ReqList::register_widget(vm))
     mod.widgets.ReqList = set_type_default() do mod.widgets.ReqListBase{
@@ -53,8 +66,9 @@ script_mod! {
         req_brief_shown := Label{width: Fill height: Fit visible: false}
         req_brief_box := View{
             width: Fill height: Fit flow: Down spacing: 3 visible: false
-            req_brief_input := TextInput{
+            req_brief_input := Field{
                 width: Fill height: 84 is_multiline: true submit_on_enter: false
+                padding: Inset{left: 6 right: 6 top: 4 bottom: 4}
                 empty_text: "Your brief" a11y: {label: "Your brief"}
             }
             View{width: Fill height: Fit flow: Right{wrap: true} spacing: 4

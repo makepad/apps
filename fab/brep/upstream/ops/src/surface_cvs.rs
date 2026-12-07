@@ -10,20 +10,27 @@ use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::crv_fit::p1::approx_knots;
 use solidcore::nurbs::geom::Rectangle;
-use solidcore::nurbs::knots::{clamped_uniform, KnotVector, Side};
+use solidcore::nurbs::knots::{clamped_uniform, is_periodic, KnotVector, Side};
 use solidcore::nurbs::math::{CPoint, NOW};
+use solidcore::nurbs::net_check::check_net;
+pub use solidcore::nurbs::net_check::{
+    CreaseRun, GapLaw, GapOutlier, GapTrend, NearPair, NetFindings, RunGap,
+};
+pub use solidcore::nurbs::srf_basic::Direction;
 use solidcore::nurbs::srf_basic::{
-    falloff_weight as kernel_falloff, Direction, FalloffShape, Surface as NurbSurface,
+    falloff_weight as kernel_falloff, FalloffShape, Surface as NurbSurface,
 };
 use solidcore::nurbs::srf_deviation::certified_distance;
 use solidcore::nurbs::srf_match::{match_boundary, match_plane as kernel_match_plane};
 pub use solidcore::nurbs::srf_match::{MatchOrder, MatchRows, SeamBounds};
 pub use solidcore::nurbs::srf_seam::SeamMismatch;
 use solidcore::nurbs::srf_seam::{seam_twins, Seam};
+use solidcore::nurbs::srf_tool::p3::remove_all_knots;
 use solidcore::SolidError;
 use solidcore::Vec3;
 use solidcore_record::brep::{
-    knot_domain, Brep, Curve, Curve2, Face, Loop, Natural, OrientedEdge, Surface, MAX_SPLINE_DEGREE,
+    knot_domain, Brep, Curve, Curve2, Face, Loop, Natural, OrientedEdge, Shell, Surface,
+    MAX_SPLINE_DEGREE,
 };
 
 use std::borrow::Cow;
@@ -46,7 +53,8 @@ use solidcore::surface::side::BoxSide;
 pub const REBUILD_MAX_SAMPLES: usize = 1 << 20;
 
 /// A sheet's control net: `rows` points along u by `cols` along v, `points[i * cols + j]` the
-/// point of the i-th u index and the j-th v index.
+/// point of the i-th u index and the j-th v index; with the knots and degrees that place the
+/// surface on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Net {
     /// Control points along u.
@@ -62,6 +70,19 @@ pub struct Net {
     /// `net_ties`): a closed surface's seam twins, a pole's row. An edit of any member moves
     /// all of its group.
     pub ties: Vec<Vec<(usize, usize)>>,
+    /// The degrees along u and v.
+    pub degree: [usize; 2],
+    /// The knot vectors along u and v, each `count + degree + 1` long.
+    pub knots: [Vec<f64>; 2],
+    /// Whether each knot vector is clamped: its first and last `degree + 1` knots each one
+    /// value, so the net's first and last lines that way are the surface's boundary curves.
+    pub clamped: [bool; 2],
+    /// Whether each knot vector is a periodic one (the kernel's `is_periodic`: unclamped, its
+    /// knots one period apart at both ends).
+    pub periodic: [bool; 2],
+    /// The surface's natural parameter box, `[[u0, u1], [v0, v1]]`: `[knots[degree],
+    /// knots[count]]` each way.
+    pub domain: [[f64; 2]; 2],
 }
 
 /// `sheet` ready for a control-net edit: a one-face sheet on a spline surface as it is,
@@ -138,12 +159,348 @@ fn net_of(surface: &NurbSurface, tol: f64) -> Result<Net> {
     if net.u_count == 0 || net.v_count == 0 {
         return Err(Error::Argument);
     }
+    let (p, q) = surface.degrees();
+    let (u, v) = (surface.u_knots(), surface.v_knots());
+    let range = |knots: &[f64], count: usize| match knot_domain(knots, count) {
+        Natural::Range(a, b) => Ok([a, b]),
+        Natural::Periodic => Err(Error::Argument),
+    };
     Ok(Net {
         rows: net.u_count,
         cols: net.v_count,
         points: net.points.iter().map(|p| [p.x, p.y, p.z]).collect(),
         weights: net.weights,
         ties,
+        degree: [p, q],
+        knots: [u.to_vec(), v.to_vec()],
+        clamped: [clamped(u, p), clamped(v, q)],
+        periodic: [is_periodic(u, p), is_periodic(v, q)],
+        domain: [range(u, net.u_count)?, range(v, net.v_count)?],
+    })
+}
+
+/// A face's control net as it is read for display ([`face_surface_net`]): the net of the
+/// B-spline surface the face lies on, whole, however the face is trimmed on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceNet {
+    /// The surface's net, knots and degrees, its ties within the record's tolerance.
+    pub net: Net,
+    /// Whether the surface is rational (`Surface::RationalSpline`): then [`Net::weights`]
+    /// holds a weight for each point.
+    pub rational: bool,
+    /// Whether the face is less than its surface's whole natural box (another domain, holes,
+    /// or a boundary off the box's sides, as [`untrimmed`] decides): a net edit
+    /// ([`move_face_cvs`]) refuses it, though its net reads.
+    pub trimmed: bool,
+    /// Whether the face's normal in its shell is its surface's natural normal (`∂S/∂u ×
+    /// ∂S/∂v`): the first shell use's `forward`; `None` for a face no shell uses.
+    pub same_sense: Option<bool>,
+}
+
+/// Why a face's control net is not read ([`face_surface_net`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetRefusal {
+    /// The face is past the record's list of `faces`.
+    NoFace {
+        /// The face asked for.
+        face: usize,
+        /// How many faces the record has.
+        faces: usize,
+    },
+    /// The face's geometry is not a B-spline surface of its own: a plane, an analytic surface
+    /// (with its NURBS form or without), a blend or sweep by its definition. `kind` names the
+    /// surface as the record does (`plane`, `cylinder`, `blend`, ...).
+    NotSpline {
+        /// The record's kind of surface.
+        kind: &'static str,
+    },
+    /// The net has more points than the caller takes.
+    TooLarge {
+        /// The net's points, rows times columns.
+        count: usize,
+        /// The most the caller takes.
+        max: usize,
+    },
+    /// The record's knots or points do not make a surface the kernel reads (knots that do not
+    /// fit the net, an empty net, a tolerance it refuses).
+    Unreadable,
+    /// The face is trimmed on its surface ([`FaceNet::trimmed`]): a net edit takes untrimmed
+    /// faces only ([`FaceNet::edit_refusal`]).
+    Trimmed,
+    /// A knot vector is periodic ([`Net::periodic`]): a net edit takes clamped nets only.
+    Periodic,
+    /// A knot vector is not clamped ([`Net::clamped`]), so the net's outer lines are not the
+    /// surface's boundary curves: a net edit takes clamped nets only.
+    Unclamped,
+}
+
+impl FaceNet {
+    /// Why a net edit ([`move_face_cvs`], [`move_face_net`]) does not take this face as it is,
+    /// or `None` when it does: a trimmed face, then periodic knots, then unclamped ones.
+    #[must_use]
+    pub fn edit_refusal(&self) -> Option<NetRefusal> {
+        if self.trimmed {
+            Some(NetRefusal::Trimmed)
+        } else if self.net.periodic.contains(&true) {
+            Some(NetRefusal::Periodic)
+        } else if self.net.clamped.contains(&false) {
+            Some(NetRefusal::Unclamped)
+        } else {
+            None
+        }
+    }
+}
+
+/// The name a record gives `surface`'s kind, for [`NetRefusal::NotSpline`].
+fn surface_kind(surface: &Surface) -> &'static str {
+    match surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } => "plane",
+        Surface::Cylinder { .. } => "cylinder",
+        Surface::Cone { .. } => "cone",
+        Surface::Sphere { .. } => "sphere",
+        Surface::Torus { .. } => "torus",
+        Surface::BallPatch { .. } => "ball_patch",
+        Surface::Spline { .. } => "spline",
+        Surface::RationalSpline { .. } => "rational_spline",
+        Surface::PlacedRevolution { .. } => "revolution",
+        Surface::Blend { .. } => "blend",
+        Surface::Sweep { .. } => "sweep",
+    }
+}
+
+/// The control net of the B-spline surface face `face` of the body record `body` lies on, for a
+/// client to draw: its points, weights, knots, degrees and own ties ([`Net`]), whether the face
+/// is trimmed on it and which way the face faces. A trimmed face reads too: the net is its
+/// whole surface's (an edit of it is [`move_face_cvs`]'s, which takes untrimmed faces only). A
+/// face on another surface is refused by its kind, not converted as [`face_net`] converts it:
+/// its exact NURBS form is the kernel's working form, not a net the face was modelled with. At
+/// most `max_points` points are read.
+///
+/// # Errors
+/// [`NetRefusal`]: a face past the list, one not on a B-spline surface of its own, a net of more
+/// than `max_points` points, or a surface the kernel does not read.
+pub fn face_surface_net(
+    body: &Brep,
+    face: usize,
+    max_points: usize,
+) -> std::result::Result<FaceNet, NetRefusal> {
+    face_spline(body, face, max_points).map(|(read, _)| read)
+}
+
+/// The face record `face` of `body` and the knots and net of the B-spline surface of its own it
+/// lies on, refused as [`face_surface_net`] refuses.
+#[allow(clippy::type_complexity)]
+fn face_record_net(
+    body: &Brep,
+    face: usize,
+) -> std::result::Result<(&Face, &[f64], &[f64], RecordNet<'_>), NetRefusal> {
+    let f = body.faces.get(face).ok_or(NetRefusal::NoFace {
+        face,
+        faces: body.faces.len(),
+    })?;
+    match (&f.surface, &f.nurbs) {
+        (
+            Surface::Spline {
+                u_knots,
+                v_knots,
+                points,
+            },
+            None,
+        ) => Ok((f, u_knots, v_knots, RecordNet::Plain(points))),
+        (
+            Surface::RationalSpline {
+                u_knots,
+                v_knots,
+                homogeneous,
+            },
+            None,
+        ) => Ok((f, u_knots, v_knots, RecordNet::Rational(homogeneous))),
+        (s, _) => Err(NetRefusal::NotSpline {
+            kind: surface_kind(s),
+        }),
+    }
+}
+
+/// [`face_surface_net`]'s net, with the kernel's surface it was read from.
+fn face_spline(
+    body: &Brep,
+    face: usize,
+    max_points: usize,
+) -> std::result::Result<(FaceNet, NurbSurface), NetRefusal> {
+    let (f, u, v, net) = face_record_net(body, face)?;
+    let count = net
+        .rows()
+        .checked_mul(net.cols())
+        .ok_or(NetRefusal::TooLarge {
+            count: usize::MAX,
+            max: max_points,
+        })?;
+    if count > max_points {
+        return Err(NetRefusal::TooLarge {
+            count,
+            max: max_points,
+        });
+    }
+    let rational = net.is_rational();
+    let surface = kernel_surface(u, v, net).map_err(|_| NetRefusal::Unreadable)?;
+    let read = net_of(&surface, body.tolerance).map_err(|_| NetRefusal::Unreadable)?;
+    let trimmed = match untrimmed_face(f) {
+        Ok(_) => false,
+        Err(Error::Unsupported(_)) => true,
+        Err(_) => return Err(NetRefusal::Unreadable),
+    };
+    let same_sense = body.shells.iter().find_map(|s| match s {
+        Shell::Faces { faces, .. } => faces
+            .iter()
+            .find(|u| usize::try_from(u.face).is_ok_and(|i| i == face))
+            .map(|u| u.forward),
+        _ => None,
+    });
+    Ok((
+        FaceNet {
+            net: read,
+            rational,
+            trimmed,
+            same_sense,
+        },
+        surface,
+    ))
+}
+
+/// Why a net's knots were not checked for removal ([`KnotCheck::Skipped`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnotSkip {
+    /// The surface is rational: the kernel's certified bound takes polynomial surfaces only.
+    Rational,
+    /// A knot vector is not clamped (or is periodic): the certified bound takes clamped ones.
+    Unclamped,
+    /// The tolerance is not a positive number.
+    Tolerance,
+    /// The kernel's removal went past the tolerance once its rounding was counted (its certified
+    /// bound is larger than the tolerance), so no removal is claimed.
+    PastTolerance,
+    /// The kernel refused the removal or the bound.
+    Failed,
+}
+
+/// A knot value removed from a knot vector, and how many times.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemovedKnot {
+    /// The knot's value.
+    pub value: f64,
+    /// How many times it is removed (at most its multiplicity).
+    pub times: usize,
+}
+
+/// Which knots of a net can be removed within a tolerance ([`face_net_check`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum KnotCheck {
+    /// The kernel removes these knots (u, then v) and the surface stays within `bound` of
+    /// itself everywhere.
+    Removable {
+        /// The knots removed from the u and the v knot vector.
+        removed: [Vec<RemovedKnot>; 2],
+        /// The control points along u and v after the removal.
+        count: [usize; 2],
+        /// The kernel's certified bound of how far the reduced surface is from the surface at
+        /// any parameter ([`certified_distance`]), within the tolerance.
+        bound: f64,
+    },
+    /// No knot can be removed within the tolerance.
+    NoneRemovable,
+    /// The knots were not checked, and why.
+    Skipped(KnotSkip),
+}
+
+/// The findings on a face's control net ([`face_net_check`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetCheck {
+    /// The net, as [`face_surface_net`] reads it.
+    pub net: FaceNet,
+    /// The kernel's findings on the net: nearly coincident points and uneven crease runs.
+    pub findings: NetFindings,
+    /// The knots that can be removed within the tolerance.
+    pub knots: KnotCheck,
+}
+
+/// The knots of `before` that `after` (the same vector with knots removed) no longer holds as
+/// often, each value once, ascending.
+fn removed_knots(before: &[f64], after: &[f64]) -> Vec<RemovedKnot> {
+    let count = |knots: &[f64], k: f64| knots.iter().filter(|&&x| x == k).count();
+    let mut out: Vec<RemovedKnot> = Vec::new();
+    for &k in before {
+        if out.last().is_some_and(|r| r.value == k) {
+            continue;
+        }
+        let times = count(before, k).saturating_sub(count(after, k));
+        if times > 0 {
+            out.push(RemovedKnot { value: k, times });
+        }
+    }
+    out
+}
+
+/// Which knots of `s` can be removed within `tol`: the kernel removes every knot it can, the
+/// smallest error first ([`remove_all_knots`], with its own running bound), then certifies how
+/// far the reduced surface is from `s` ([`certified_distance`]); the removal is claimed only
+/// when that bound is within `tol`.
+fn knot_check(s: &NurbSurface, rational: bool, clamped: [bool; 2], tol: f64) -> KnotCheck {
+    if !(tol.is_finite() && tol > 0.0) {
+        return KnotCheck::Skipped(KnotSkip::Tolerance);
+    }
+    if rational {
+        return KnotCheck::Skipped(KnotSkip::Rational);
+    }
+    if clamped.contains(&false) {
+        return KnotCheck::Skipped(KnotSkip::Unclamped);
+    }
+    let Ok(reduced) = remove_all_knots(s, tol, Direction::UV) else {
+        return KnotCheck::Skipped(KnotSkip::Failed);
+    };
+    let dims = |x: &NurbSurface| [x.n().saturating_add(1), x.m().saturating_add(1)];
+    let count = dims(&reduced);
+    if count == dims(s) {
+        return KnotCheck::NoneRemovable;
+    }
+    let Ok(bound) = certified_distance(s, &reduced) else {
+        return KnotCheck::Skipped(KnotSkip::Failed);
+    };
+    if bound.is_nan() || bound > tol {
+        return KnotCheck::Skipped(KnotSkip::PastTolerance);
+    }
+    KnotCheck::Removable {
+        removed: [
+            removed_knots(s.u_knots(), reduced.u_knots()),
+            removed_knots(s.v_knots(), reduced.v_knots()),
+        ],
+        count,
+        bound,
+    }
+}
+
+/// The findings on the control net of the B-spline surface face `face` of `body` lies on, for a
+/// client's hints: the kernel's nearly coincident points and uneven crease runs
+/// ([`check_net`], the net's ties and the record's tolerance telling which points are one), and
+/// the knots the kernel removes within `tol` with its certified bound ([`knot_check`]). The net
+/// is read as [`face_surface_net`] reads it (a trimmed face's whole surface), at most
+/// `max_points` points. Read-only.
+///
+/// # Errors
+/// As [`face_surface_net`]; [`NetRefusal::Unreadable`] for a net the kernel's check refuses.
+pub fn face_net_check(
+    body: &Brep,
+    face: usize,
+    max_points: usize,
+    tol: f64,
+) -> std::result::Result<NetCheck, NetRefusal> {
+    let (net, surface) = face_spline(body, face, max_points)?;
+    let findings =
+        check_net(&surface, &net.net.ties, body.tolerance).map_err(|_| NetRefusal::Unreadable)?;
+    let knots = knot_check(&surface, net.rational, net.net.clamped, tol);
+    Ok(NetCheck {
+        net,
+        findings,
+        knots,
     })
 }
 

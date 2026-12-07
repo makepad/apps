@@ -1,17 +1,17 @@
 Solidsync-Patch: 0012 fast-trim-image-unbounded
-Crate: upstream/kernel
+Crate: upstream/kernel-core
 What: S5 skips the fitted trim-image gap bound in Fast only when the 3D edge spans the trim floor, at both entries of the bound: `trim_image_gap_bound_within` and, since `faa0d7aaf1`, `trim_image_gap_bound_within_any`, which the trim-deviation callers now use. An edited trim keeps its tolerance, a raised trim adds no bound to the maximum, and the curve-class calculation makes no tube.
-Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: Fast may skip the fitted trim-image gap bound on a trim spanning the modelling floor. Smaller trims retain the fit proof.
 Guard: makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
-Files: src/query/curve_surface_gap.rs base=f20559f6166ebc73fc3146c3b7a60f4a2f036070b3d9e95c18e0aba56fbb1d8d result=5914f76fcc4c2a443dd94465fb3553b28330bb37a8adc839d2d5632fa1c77a5d
+Files: src/query/curve_surface_gap.rs base=b8d01fdcf2edf6a86b230361e87174bcadcbaebe6949f4e2ee0a18952d819c22 result=19ac2a842705c4773245d9e0ed6a7c452c051cf2b3eb4f797666577e954741bb
 ---
 diff --git a/src/query/curve_surface_gap.rs b/src/query/curve_surface_gap.rs
-index e3b5ee2..8442d45 100644
+index e82ffbb25f..50807fdc4b 100644
 --- a/src/query/curve_surface_gap.rs
 +++ b/src/query/curve_surface_gap.rs
-@@ -6410,6 +6410,11 @@ pub fn trim_image_gap_bound_within(
+@@ -7491,6 +7491,11 @@ pub fn trim_image_gap_bound_within(
      [enough, over]: [f64; 2],
      budget: Option<usize>,
  ) -> Result<Option<f64>> {
@@ -23,7 +23,7 @@ index e3b5ee2..8442d45 100644
      trim_gap_bound_with(
          k,
          surface,
-@@ -6441,6 +6446,11 @@ pub(crate) fn trim_image_gap_bound_within_any(
+@@ -7522,6 +7527,11 @@ pub(crate) fn trim_image_gap_bound_within_any(
      [enough, over]: [f64; 2],
      budget: Option<usize>,
  ) -> Result<Option<f64>> {

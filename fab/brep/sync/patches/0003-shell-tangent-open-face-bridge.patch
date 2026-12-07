@@ -1,25 +1,17 @@
 Solidsync-Patch: 0003 shell-tangent-open-face-bridge
-Crate: upstream/kernel
+Crate: upstream/offset
 What: a shell closes where a round runs tangent onto its open face
-Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: Pair an inset round with the mapped use of the copied open face so the shell closes along its tangent rim.
 Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds
 Upstreamable: yes: pairs an inset shell's offset and copied face uses across a tangent open-face edge
-Files: src/kernel/fixes/shell_tangent_open_face_bridge.md base=- result=9069b8788a85e7925e1de17fa1b4deb8dde9f8b5df60d8771025ff0ff0153f62
-Files: src/offset/offset_executive/p1.rs base=a5fc035dd73f4020483a6a3209f1d5709850d252912944e2a3f15261e615ab55 result=a58c299fd7483a86716ffcdfd0280e1c6ad99485521abbb15b6e4dd7b7e9a6c5
+Files: src/offset/offset_executive/p1.rs base=cfecf36883606df1a1f25ab42033b052bf82bbed2797dd0c489fce3c1fe12c2f result=8cbf64145d017c5e482a4da151c39221ed9d69648d6a49dcb5948e0800496335
 ---
-diff --git b/src/kernel/fixes/shell_tangent_open_face_bridge.md b/src/kernel/fixes/shell_tangent_open_face_bridge.md
-new file mode 100644
-index 0000000..e291831
---- /dev/null
-+++ b/src/kernel/fixes/shell_tangent_open_face_bridge.md
-@@ -0,0 +1 @@
-+`SmOffsetExecutive::BuildOffsetOfEdgeuses` pairs the mapped uses of an inset wall and a copied open face across a tangent edge. The open face maps from the opposite face use to the one its inset neighbour maps from. When the radial partner has no mapped offset, its mate supplies the copied face's mapped use. This lets `EdgeuseOffset` close the gap with the ruled strip from the inner round's edge to the rim of the open face (not upstream; Fab's patch 0003).
 diff --git a/src/offset/offset_executive/p1.rs b/src/offset/offset_executive/p1.rs
-index bff2d0b..d1e8529 100644
+index fda2b31cd9..71c769cbc8 100644
 --- a/src/offset/offset_executive/p1.rs
 +++ b/src/offset/offset_executive/p1.rs
-@@ -1535,6 +1535,12 @@ impl OffsetExecutive {
+@@ -1992,6 +1992,12 @@ impl OffsetExecutive {
          offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
          offset_curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
      ) -> Result<()> {
@@ -32,7 +24,7 @@ index bff2d0b..d1e8529 100644
          let Some((edge, synchronized)) = self.prepare_offset_edgeuses(
              kernel,
              original,
-@@ -1685,6 +1691,39 @@ impl OffsetExecutive {
+@@ -2171,6 +2177,39 @@ impl OffsetExecutive {
              .with_tangency_tol_radians(self.tangency_tol_radians)
      }
  

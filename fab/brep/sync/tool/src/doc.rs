@@ -28,7 +28,8 @@ fn rule_table(t: &Table) -> String {
         format!("At least {} file per pattern", t.expect.s3_each_pattern_min));
     row("S4", "Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform.", "Each entry matches once".into());
     for r in &t.literals {
-        row(&r.id, &format!("Replace literal text in `{}/{}` after the source cuts.", r.upstream, r.file), format!("Exactly {} match(es) of ``{}`` → ``{}``", r.expected, r.find, r.replace));
+        let phase = if r.before_strip { "in a test-only file before the source cuts" } else { "after the source cuts" };
+        row(&r.id, &format!("Replace literal text in `{}/{}` {phase}.", r.upstream, r.file), format!("Exactly {} match(es) of ``{}`` → ``{}``", r.expected, r.find, r.replace));
     }
     row("M1", "Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings.",
         format!("One manifest per crate, {} dependency mappings", t.dependencies.len()));

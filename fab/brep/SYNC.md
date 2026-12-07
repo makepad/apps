@@ -3,12 +3,14 @@
 From the repository root, run the tool against a pack of upstream solidcore pins.
 <!-- solidsync pin: begin -->
 
-The kernel pin is `5bc7fcb3fd08198aded492790acdef145074e582` (2026-11-29). The first was `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
+The kernel pin is `643b185a3f785f4c4a860adfb9b38850d3d722bc` (2026-12-07). The first was `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
 
 <!-- solidsync pin: end -->
-The same pin supplies `upstream/kernel` (solidcore), `upstream/record` (solidcore-record),
-`upstream/convert` (solidcore-convert), `upstream/ops` (solidcore-ops) and
-`upstream/step` (solidcore-step).
+The public `solidcore` facade lives in `upstream/kernel`. It re-exports the
+implementation from `upstream/kernel-core` and the sweep, blend and offset layers.
+Their local path dependencies include the failure types and the CAD values,
+geometry and NURBS crates. The same pin supplies record, convert, ops, STEP and
+the IGES reader from `crates/kernel-solidcore`.
 
 ```sh
 makepad run --unattended makepad-solidsync -- sync --dry-run --pin <full-sha> --pack <dir>
@@ -31,6 +33,18 @@ shared helper needs an excluded capability, the whole module needs an entry in
 `sync/skip.txt`. Other test-gated items with denied tokens leave individually.
 A denied token in a test-gated statement or macro argument stops the sync at the
 original location. The run also stops if a denied token survives under `src/`.
+
+When a test module mixes portable helpers with fixture I/O, a `fixture` entry in
+`skip.txt` can name one helper and the denied token in its body. The helper must
+resolve uniquely in test-only code. Record its callers and unused imports with
+the normal removal and orphan checks. For the screw-thread tests this preserves
+the in-memory comparisons while excluding calls that read the upstream CSVs.
+
+A literal with `before_strip = true` applies only to a Rust file reached entirely
+through test modules. S1 then checks the rewritten source. At this pin these
+rules remove the thread oracle's optional coverage-file write from the comparison
+and route ops tests through the same all-fixes preset as the upstream rig.
+The watched functions in the rules record the source of that equivalence.
 
 S2 follows module declarations, including literal `#[path]` and inline module directories.
 A file loses its place in the tree when every route to it goes through a removed declaration.
@@ -89,6 +103,11 @@ spade shim leads to `makepad-csg-boolean`, which is independent of the kernel. T
 provides the derives for the in-memory types. The generated library enables its unit tests and
 disables doctests. Both production and test configurations must build warning-free when the
 kernel is installed.
+
+The sweep, blend and offset test suites use the kernel's `test-support` feature
+via dev-dependencies. M1 validates these feature requests separately from the
+production dependency on the same crate. S1 checks helpers reachable through
+`cfg(any(test, feature = "test-support"))` as production code.
 
 F1 requires exactly one crate-level `#![forbid(unsafe_code)]`. I1 counts the serde helpers and
 thiserror forms in all kept library code, including the tests. I2 counts capability sites in
@@ -219,7 +238,9 @@ db12878e8b then moved the copy into this repository, beside Fab, and the sync re
 
 <!-- solidsync watch: begin -->
 
-When updating solidcore from `5bc7fcb3fd08198aded492790acdef145074e582`, compare `model/src/tess.rs` with `solidcore/crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and `solidcore/crates/solidcore-tess/src/mesher/edges.rs::split_segments`. From `faa0d7aaf1` to `5bc7fcb3fd` `split_thin_loops` is unchanged and `split_segments` is unchanged.
+When updating solidcore from `643b185a3f785f4c4a860adfb9b38850d3d722bc`, compare `model/src/tess.rs` with `solidcore/crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and `solidcore/crates/solidcore-tess/src/mesher/edges.rs::split_segments`. From `5bc7fcb3fd` to `643b185a3f` `split_thin_loops` is unchanged and `split_segments` is unchanged.
+
+When updating solidcore from `643b185a3f785f4c4a860adfb9b38850d3d722bc`, compare `sync/rules.toml` with `solidcore/crates/solidcore/tests/support/solidcraft_fixes.rs::solidcraft_fixes`, `solidcore/crates/solidcore/tests/support/solidcraft_fixes.rs::solidcraft_fix_names`, `solidcore/crates/solidcore-ops/src/test_corpus.rs::rig_fixes` and `solidcore/crates/solidcore-ops/src/offset/tests.rs::all_fixes`. From `5bc7fcb3fd` to `643b185a3f` `solidcraft_fixes` is unchanged, `solidcraft_fix_names` is unchanged, `rig_fixes` is unchanged and `all_fixes` is unchanged.
 
 <!-- solidsync watch: end -->
 
@@ -232,9 +253,10 @@ omits the node cap, and fails tessellation with the face ID if its loop still ca
 
 | Patch | What | Why | Upstreamable | Guard |
 |---|---|---|---|---|
-| 0001 `makepad-hooks` | a poll observer on `CancelToken` | Fab checks the guarded worker stack and gives way to previews at kernel cancellation polls. | yes: a poll observer on CancelToken | makepad-csg-brep-model/corpus::stack_limit_and_cancel_are_errors; makepad-csg-brep/lib::poll_observer_runs_once_per_public_poll |
+| 0001 `makepad-hooks` | a poll observer on `CancelToken` | Fab checks the guarded worker stack and gives way to previews at kernel cancellation polls. | yes: a poll observer on CancelToken | makepad-csg-brep-model/corpus::stack_limit_and_cancel_are_errors; makepad-csg-brep-kernel-core/lib::poll_observer_runs_once_per_public_poll |
+| 0002 `shell-tangent-open-face-flag` | Adds the kernel fix flag used by patch 0003 to close a shell along its tangent open face. | Pair an inset round with the mapped use of the copied open face so the shell closes along its tangent rim. | yes: pairs an inset shell's offset and copied face uses across a tangent open-face edge | makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds |
 | 0003 `shell-tangent-open-face-bridge` | a shell closes where a round runs tangent onto its open face | Pair an inset round with the mapped use of the copied open face so the shell closes along its tangent rim. | yes: pairs an inset shell's offset and copied face uses across a tangent open-face edge | makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds |
-| 0006 `face-copy-trim-bound-memo` | memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches` | Memoize the face-copy trim deviation bound by its exact inputs and entry evaluation flags, so a shell's successive Booleans stop recomputing it on identical inputs (performance only: bodies, trims and meshes are bit-for-bit unchanged). | yes: a sibling of #22467's TrimBoundMemo for the WR-450 face-copy bound, off with memoize_curve_caches | makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep/lib::face_copy_bound_reuses_only_identical_inputs |
+| 0006 `face-copy-trim-bound-memo` | Memoizes the face-copy trim deviation bound in a per-kernel CopyTrimMemo keyed by the exact input words and entry evaluation flags. The trim-move path uses upstream’s certificate store. | Memoize the face-copy trim deviation bound by its exact inputs and entry evaluation flags, so a shell's successive Booleans stop recomputing it on identical inputs (performance only: bodies, trims and meshes are bit-for-bit unchanged). | yes: the WR-450 face-copy bound reuses identical inputs and honors memoize_curve_caches. | makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep-kernel-core/lib::face_copy_bound_reuses_only_identical_inputs |
 | 0007 `step-read-polls-cancel` | Adds `read_solids_until`, which polls the kernel cancellation token before each item and each shell face. | A cancelled STEP import must release the model worker while decoding a large solid. | yes: callers can interrupt STEP topology at item and face boundaries using the kernel cancellation token. | makepad-csg-brep-model/corpus::step_read_stops_when_cancelled |
 | 0008 `fast-shortcuts` | Adds per-kernel Fast flags, four shared gate counters and a trim floor of 10,000 zone tolerances. New kernels use Exact. The boolean's `cache_kernel` copies the flags onto upstream's `metadata_view`; the assignment stays there, so optional proof views (`optional_proof_view`) start in Exact. | Share four per-kernel modelling gate counts and require the trim-image shortcut to span the configured number of zone tolerances. New kernels use Exact. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
 | 0009 `fast-line-solve-keeps-guesses` | S1 lets the line solver keep its guesses when Fast skips certification. | When Fast skips the line certificate, the existing line solver keeps its leaf guesses. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
@@ -244,6 +266,10 @@ omits the node cap, and fails tessellation with the face ID if its loop still ca
 | 0014 `line-solve-seam-memo` | `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs. | Performance only. The line solver in surface/surface/p1.rs keeps repeated seam answers. Bodies, trims and meshes are bit for bit unchanged. | yes: a per-solve memo of a pure predicate, off with memoize_curve_caches | makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep-model/corpus::a_rounded_shell_matches_with_the_seam_memo_verified |
 | 0015 `read-only-face-point-class` | The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim. | WR-647 reaches the read-only face point classification while shelling a box cut by a three-circle loft. Resolve the face and classify on its prepared B-rep. | yes: a read-only twin of sm_ComputeFacePointClass on upstream's prepared classification; the head's diff does not touch the lines it edits | makepad-csg-brep-model/corpus::a_box_less_a_three_circle_loft_shells_open_at_its_floor |
 | 0016 `step-schema-variants` | Adds `StepSchema` (`Ap242`, `Ap214`, `Ap203Ed2`) and `Header::schema`, AP242 by default. The product writer takes its `FILE_SCHEMA`, application context and protocol definition from it, and writes no colours or layers for AP203 edition 2. | Fab exports exact assemblies for CAD systems that read AP214 or AP203 edition 2 and not AP242. | yes: the header picks the application protocol; the default output is unchanged byte for byte. | makepad-csg-brep-step/lib::schema_variants_write_their_headers; makepad-csg-brep-model/lib::step_export_round_trip_ap242_ap214_ap203 |
+| 0017 `thread-oracle-coverage` | Checks thread catalogue and limits table coverage in memory and removes test helpers used only by the omitted CSV comparisons. | The thread families' upstream comparisons pin row counts and unique keys independently of their external CSV data. Keep those guarantees and check that every catalogue key has a tap drill row. | no: Fab keeps the in-memory coverage checks when its sync omits the upstream CSV fixtures. | makepad-csg-brep-kernel-core/lib::generated_thread_tables_cover_the_registered_rows |
+| 0018 `sweep-profile-macros` | Call the kernel's exported profiling macros directly in the sweep layer. | The layer uses the profile module alias only in macro paths. Relax reports that import as unused after expansion. | yes: the kernel exports the macros at its crate root with either profile setting. | makepad-csg-brep-sweep/lib::consuming_sweeps_copy_then_run_or_defer |
+| 0019 `blend-profile-macros` | Call the kernel's exported profiling macros directly in the blend layer. | The layer uses the profile module alias only in macro paths. Relax reports that import as unused after expansion. | yes: the kernel exports the macros at its crate root with either profile setting. | makepad-csg-brep-blend/lib::single_box_edge_fillet_is_a_closed_manifold_solid |
+| 0020 `offset-profile-macros` | Call the kernel's exported profiling macros directly in the offset layer. | The layer uses the profile module alias only in macro paths. Relax reports that import as unused after expansion. | yes: the kernel exports the macros at its crate root with either profile setting. | makepad-csg-brep-offset/lib::shell_manifold_query_precedes_strict_distance_guard_and_retains_input |
 
 <!-- solidsync patches: end -->
 
@@ -271,22 +297,14 @@ calls Fab's poll observer once per public poll on them too (`is_cancelled` and `
 unit test `poll_observer_runs_once_per_public_poll` counts the calls on ordinary, joined and
 observed tokens.
 
-### Known upstream failures at the pin
+### Lofted tunnel shell regression
 
-Fab carries no fix for these: a fix would change Exact's bodies, and upstream's own fix is pending.
-Each one comes back with the sync that un-ignores its upstream test.
-
-- **A box with a lofted tunnel, shelled 1 mm inward, open at its side or at its floor.**
-  - **What fails.** Fast and Exact build the same closed shell of the right shape (14 faces, 30 edges, 20 vertices). It fails the kernel's full check with `SmFace::Test #36 Face Near missing Seam: Face Surface Seam has suspicious Edge near seam`. The inner offset loft is a B-spline surface with its seam along U, and the seam edge ends just off the vertex beside the seam.
-  - **Open at the side.** The seam edge misses the vertex on the inner floor by 4.33e-9 of the loft's turn, which is 3.58e-7 mm. This is the case upstream's comment names.
-  - **Open at the floor.** The seam edge misses the vertex on the inner side wall by -1.07e-8 of a turn, which is 7.32e-7 mm. Its trim ends at V = 0.999999989250789. Upstream's comment does not name this case.
-  - **Upstream.** Upstream ignores `a_box_with_a_lofted_tunnel_shelled_passes_the_full_check` (`solidcore-ops/src/offset/tests.rs`) "until #17608 is fixed", so the sync drops it. The active tests on the same fixture check counts, one manifold shell, Level 0 validity and outward volume, and they pass.
-  - **Before the sync**, the kernel refused both shells.
-  <!-- solidsync known solidcore/crates/solidcore-ops::offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check: begin -->
-
-  - **At `5bc7fcb3fd`** upstream still ignores `offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check` for #17608.
-
-  <!-- solidsync known solidcore/crates/solidcore-ops::offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check: end -->
+At `5bc7fcb3fd`, upstream ignored the full-check regression for #17608. The
+shell closed, but the offset loft's seam ended just outside the vertex tolerance.
+At `643b185a3f`, upstream enabled
+`offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check`.
+The ops library gate exercises seven combinations of floor, top or side opening
+and wall thickness, and checks each shell at all validation levels.
 
 ### For upstream: restarts in `with_face_caches` (measured, not sent)
 
@@ -321,9 +339,9 @@ or drop strips on a large curved face.
 
 Before a sync lands, its suites run once per platform under the JIT (`devhub test` without
 `--live`), each run stating its platform: Linux, macOS and Windows (`--needs os=...`). The
-batch is the five upstream suites (`makepad-csg-brep`, `makepad-csg-brep-record`,
-`makepad-csg-brep-convert`, `makepad-csg-brep-ops`, `makepad-csg-brep-step`),
-`makepad-csg-brep-model` (lib and corpus) and `fab-model`. A red test is rerun with
+batch in `sync/upstream.toml` includes the facade and each split implementation
+crate, record, convert, ops, STEP and import, plus the model library, its corpus
+and `fab-model`. The sync tool has a separate once-per-run gate. A red test is rerun with
 `--native "platform spread baseline"` only to tell a JIT miss from a platform difference.
 A test red on one platform only, and red there natively too, is a platform difference.
 
@@ -345,20 +363,26 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 
 | Rule | Operation | Expectation |
 |---|---|---|
-| C1 | Archive the configured root files and crate copy sets. Reject symlinks and compare archive paths to the pinned tree. | At least 1 file per copy path across 6 configured crate(s) |
+| C1 | Archive the configured root files and crate copy sets. Reject symlinks and compare archive paths to the pinned tree. | At least 1 file per copy path across 14 configured crate(s) |
 | C2 | Reject the configured directory names, paths and media extensions. | 0 denied paths |
 | C3 | Resolve the crate license and require the legal files in the stage. | Apache-2.0 or MIT OR Apache-2.0 |
 | B1 | Check the build script, its inputs and its generated include. | One consumer of `upstream_fixes.rs` and the reviewed script hash `03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949` |
 | D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied |
-| S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 68 configured caller(s) each matched once, zero surviving denied tokens |
-| O1 | Remove reviewed items and import names left unused by earlier removals. | 59 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
+| S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 153 configured caller(s) each matched once, zero surviving denied tokens |
+| O1 | Remove reviewed items and import names left unused by earlier removals. | 184 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
 | S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
 | S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
 | S4 | Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform. | Each entry matches once |
 | D3 | Replace literal text in `solidcore/crates/solidcore-record/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``([`native`])`` → ``(`native`)`` |
-| M1 | Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings. | One manifest per crate, 10 dependency mappings |
+| D3 | Replace literal text in `solidcore/crates/solidcore-kernel/src/hlr/tests.rs` after the source cuts. | Exactly 1 match(es) of ``cube and a box`` → ``cube and a second cuboid`` |
+| D3 | Replace literal text in `solidcore/crates/solidcore-kernel/src/threads/tests/tap_drills.rs` after the source cuts. | Exactly 1 match(es) of ``drill #7 (.`` → ``drill #7 (0.`` |
+| D3 | Replace literal text in `solidcore/crates/solidcore-kernel/src/threads/trapezoidal.rs` after the source cuts. | Exactly 1 match(es) of ``(229.88, 231.11), the others as they are; no test can tell a value inside from`` → ``(229.88, 231.11), with the other constants fixed; no test distinguishes an interior value from the nominal`` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-kernel/src/threads/tests/common.rs` in a test-only file before the source cuts. | Exactly 1 match(es) of ``note_coverage(table, produced, &by_key, how);`` → ```` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/offset/tests.rs` in a test-only file before the source cuts. | Exactly 12 match(es) of ``crate::test_corpus::rig_fixes();`` → ``all_fixes();`` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/noisy_round_tests.rs` in a test-only file before the source cuts. | Exactly 1 match(es) of ``crate::test_corpus::solidcraft_fixes::solidcraft_fix_names()`` → ``solidcore::kernel::UpstreamFixes::NAMES.iter().copied()`` |
+| M1 | Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings. | One manifest per crate, 18 dependency mappings |
 | F1 | Check the crate-level prohibition on unsafe code. | Exactly one per library |
-| I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 19 reviewed kinds |
+| I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 22 reviewed kinds |
 | I2 | Count production capability sites before and after the queue. Check the patches' increase against the installed pin. | Only the 4 reviewed kinds |
 | A1 | Append the attribution section. Refuse a heading already present upstream. | 1 section per crate from `sync/attribution.md` |
 | T1 | After patches and I2, replace top-level inline `#[cfg(test)]` modules with `#[path]` declarations. Keep local roots, existing path attributes, nonstandard brace spacing and bodies with outlined children, path attributes, location macros or includes inline. | One collision-checked `<stem>_tests.rs` or `<stem>__<name>.rs` sibling per hoist. Patch refresh restores the exact inline bytes before checking its result hash. |
@@ -366,6 +390,6 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 | C1/M1/N1 | Stage the local manifest and library root. Validate the package and mapped path dependencies and keep both files byte-identical. | makepad-csg-brep-import from `sync/local/import` |
 | S1/S2 | A subset skip removes the declared test module and its unreachable files. | Each subset skip in `makepad-csg-brep-import` matches one cfg(test) module |
 | C3/A1 | Copy the listed upstream root legal files. Create the attribution file when absent. | makepad-csg-brep-import: LICENSE-MIT, LICENSE-APACHE, NOTICE |
-| O1 | Remove the public item of a private module after checking for uses throughout the crate. | `crates/kernel::iges_in::iges_import` has zero surviving uses |
+| O1 | Remove the public item of a private module after checking for uses throughout the crate. | `crates/kernel-solidcore::iges_in::iges_import` has zero surviving uses |
 
 <!-- solidsync doc: end -->

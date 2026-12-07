@@ -245,9 +245,11 @@ impl History {
     /// Compose with the history of the operation that made operand `k`: origins on operand `k`
     /// become that operation's origins, its operands (none, for a body made from a sketch)
     /// taking `k`'s place in the operand list; a meeting's side becomes the origins of the faces
-    /// it names (several where that operation merged faces). Fails, without changing `self`,
-    /// where a lineage cannot be expressed (an offset of a face that operation generated or
-    /// merged, a blend of an edge it generated, a meeting with a face it made from nothing).
+    /// it names (several where that operation merged faces); a blend of an edge that operation
+    /// joined from pieces of its operands' edges becomes a blend of each piece. Fails, without
+    /// changing `self`, where a lineage cannot be expressed (an offset of a face that operation
+    /// generated or merged, a blend of an edge it generated, a meeting with a face it made from
+    /// nothing).
     pub fn substitute(&mut self, k: usize, inner: &History) -> Result<()> {
         if k >= self.operands {
             return Err(failed("no such operand"));
@@ -292,17 +294,24 @@ impl History {
                         )),
                     }
                 }
+                // A blend of an edge that comes whole from edges of the inner operation's
+                // operands (one, or the pieces it joined into one) is a blend of each of them.
                 FaceOrigin::Edge { operand, edge } if operand == k => {
-                    match inner_edge(edge)?.origins.as_slice() {
-                        [EdgeOrigin::Edge { operand, edge }] => Ok((
-                            vec![FaceOrigin::Edge {
+                    let pieces: Vec<FaceOrigin> = inner_edge(edge)?
+                        .origins
+                        .iter()
+                        .map_while(|o| match o {
+                            EdgeOrigin::Edge { operand, edge } => Some(FaceOrigin::Edge {
                                 operand: lifted(*operand),
                                 edge: *edge,
-                            }],
-                            None,
-                        )),
-                        _ => Err(failed("a blend of an edge the inner operation generated")),
+                            }),
+                            EdgeOrigin::Meet { .. } => None,
+                        })
+                        .collect();
+                    if pieces.is_empty() || pieces.len() != inner_edge(edge)?.origins.len() {
+                        return Err(failed("a blend of an edge the inner operation generated"));
                     }
+                    Ok((pieces, None))
                 }
                 other => Ok((vec![other.map_operand(outer)], None)),
             }
@@ -491,3 +500,8 @@ pub fn mark_shared_split(faces: &mut [FaceProv]) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "history_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

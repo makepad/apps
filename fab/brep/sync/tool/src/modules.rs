@@ -524,7 +524,7 @@ pub(crate) mod tests {
             ("src/orphan.txt", "hold"), ("src/generated.rs", ""),
         ] { tree.insert(path(name), text.as_bytes().to_vec()); }
         let mut rules = sample_rules();
-        rules.literals.push(crate::table::Literal { id: "L".into(), upstream: krate.into(),
+        rules.literals.push(crate::table::Literal { before_strip: false, id: "L".into(), upstream: krate.into(),
             file: "src/orphan.txt".into(), find: "hold".into(), replace: "held".into(), expected: 1 });
         let old = "sample old module const S includes shared.txt at line 1";
         let skips = parse_skips(old).unwrap();

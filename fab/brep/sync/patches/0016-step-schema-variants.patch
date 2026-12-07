@@ -1,15 +1,15 @@
 Solidsync-Patch: 0016 step-schema-variants
 Crate: upstream/step
 What: Adds `StepSchema` (`Ap242`, `Ap214`, `Ap203Ed2`) and `Header::schema`, AP242 by default. The product writer takes its `FILE_SCHEMA`, application context and protocol definition from it, and writes no colours or layers for AP203 edition 2.
-Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: Fab exports exact assemblies for CAD systems that read AP214 or AP203 edition 2 and not AP242.
 Guard: makepad-csg-brep-step/lib::schema_variants_write_their_headers; makepad-csg-brep-model/lib::step_export_round_trip_ap242_ap214_ap203
 Upstreamable: yes: the header picks the application protocol; the default output is unchanged byte for byte.
 Files: src/write.rs base=106093f277c63360406220d8771c49229d9234f9da229f54906f7216ce513e6f result=5393a42e1d405f3b24a7e43a21cd1353ece0c110a41f6c826debacccde5d35fd
-Files: src/write/product.rs base=d422c4ae1507ff8263583d3aa5d809c29239650c91757eadf309ef04d14f64ca result=0c81b33f4db8b0671e87dbc106558701c1c62ee61710f99d9776e3ec3d15c000
+Files: src/write/product.rs base=30a83bcdc2e65336e5628ea1568a48b4d5c17b164dc3ac1aa4df3e335d28099c result=ccfbbb906780079dbc9fd43474e8f74c1f2fa332d8b28d766caa693177eae8e4
 ---
 diff --git a/src/write.rs b/src/write.rs
-index 15afe543..07034e72 100644
+index 15afe54398..07034e72ae 100644
 --- a/src/write.rs
 +++ b/src/write.rs
 @@ -15,6 +15,8 @@ use crate::p21::Param;
@@ -22,7 +22,7 @@ index 15afe543..07034e72 100644
  /// and three exponent digits (24 in all).
  const REAL_MAX: usize = 32;
 diff --git a/src/write/product.rs b/src/write/product.rs
-index 6fd29ca5..dfb438d1 100644
+index 0803e3403c..e3d0387a56 100644
 --- a/src/write/product.rs
 +++ b/src/write/product.rs
 @@ -75,9 +75,61 @@ pub struct Exported {
@@ -97,7 +97,7 @@ index 6fd29ca5..dfb438d1 100644
  ///
  /// # Errors
  ///
-@@ -262,11 +315,11 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
+@@ -277,11 +330,11 @@ pub fn products_with_face_names(
      let uncertainty = reached.iter().flat_map(|(_, p)| &p.bodies).map(|b| accuracy(b.record)).fold(MIN_UNCERTAINTY, f64::max);
  
      let mut w = Writer::new();
@@ -114,7 +114,7 @@ index 6fd29ca5..dfb438d1 100644
      let pctx = w.add_distinct("PRODUCT_CONTEXT", &[s(""), r(app), s("mechanical")]);
      let pdctx = w.add_distinct("PRODUCT_DEFINITION_CONTEXT", &[s("part definition"), r(app), s("design")]);
      let mm = w.add_complex(&[
-@@ -345,20 +398,20 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
+@@ -360,20 +413,20 @@ pub fn products_with_face_names(
                  return Err(ExportError::NotFinite { name: b.name.clone() });
              }
              let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).collect();
@@ -138,7 +138,7 @@ index 6fd29ca5..dfb438d1 100644
                  if let Some(&face) = written.faces.get(*index).filter(|id| **id != 0) {
                      styled.push(style(&mut w, face, c));
                  }
-@@ -444,7 +497,7 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
+@@ -459,7 +512,7 @@ pub fn products_with_face_names(
          string(&header.preprocessor_version),
          string(&header.originating_system)
      );
@@ -147,7 +147,7 @@ index 6fd29ca5..dfb438d1 100644
      text.push_str(&w.data());
      text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
      Ok(Exported { text, face_ids })
-@@ -631,6 +684,54 @@ mod tests {
+@@ -655,6 +708,54 @@ mod tests {
          }
      }
  
@@ -202,7 +202,7 @@ index 6fd29ca5..dfb438d1 100644
      /// A solidcore box and a cut cylinder written in one call: one part with two named solids,
      /// AP242, and the errors for nothing to write.
      #[test]
-@@ -730,6 +831,7 @@ mod tests {
+@@ -754,6 +855,7 @@ mod tests {
              description: "d".into(),
              preprocessor_version: "p".into(),
              originating_system: "s".into(),

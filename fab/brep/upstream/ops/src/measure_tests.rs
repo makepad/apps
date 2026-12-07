@@ -7,6 +7,21 @@
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
     }
 
+    /// Two stretches of one line overlap by their common length, whichever way each axis runs;
+    /// off the line, tilted or apart, by nothing.
+    #[test]
+    fn coaxial_stretches_overlap_by_their_common_length() {
+        let a = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], (-10.0, 0.0));
+        let b = ([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 12.0));
+        assert!((coaxial_overlap(a, b, 1e-6, 1e-9) - 7.0).abs() < 1e-9);
+        let off = ([1.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 12.0));
+        let tilted = ([0.0, 0.0, 5.0], [0.01, 0.0, -1.0], (2.0, 12.0));
+        let apart = ([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 4.0));
+        for other in [off, tilted, apart] {
+            assert_eq!(coaxial_overlap(a, other, 1e-6, 1e-9), 0.0);
+        }
+    }
+
     /// The selected walls of nested cylinders are 35 - 20 = 15 apart, even though their
     /// solids overlap. Preparing their common measurement B-rep must preserve both orders.
     #[test]
@@ -428,6 +443,40 @@
                 .face_normal_at_point(&order, 0, [f64::NAN, 0., 0.])
                 .is_err());
         }
+    }
+
+    /// Principal curvatures are signed convex positive against the outward normal: a
+    /// cylinder of radius 5 reads (1/5, 0) on its side, a bore of radius 5 through a block
+    /// (0, -1/5), a torus R20 r5 (1/5, 1/25) on its outer side and the saddle (1/5, -1/15) on
+    /// its inner side; a plane (0, 0). Off every face, none.
+    #[test]
+    fn principal_curvatures_are_convex_positive_against_the_outward_normal() {
+        all_fixes();
+        let at = |b: &Body, p: [f64; 3]| -> Vec<[f64; 2]> {
+            let order = kernel_order(b);
+            (0..order.faces.len())
+                .filter_map(|f| b.face_principal_curvatures_at(&order, f, p).unwrap())
+                .map(|pr| [pr.k1, pr.k2])
+                .collect()
+        };
+        let near = |got: Vec<[f64; 2]>, want: [f64; 2]| {
+            assert_eq!(got.len(), 1, "{got:?} for {want:?}");
+            for (g, w) in got[0].into_iter().zip(want) {
+                assert!((g - w).abs() < 1e-12, "{got:?} for {want:?}");
+            }
+        };
+        let rod = || crate::make_cylinder([0.0, 0.0, -20.0], 5.0, 40.0).unwrap();
+        near(at(&rod(), [5.0, 0.0, 0.0]), [0.2, 0.0]);
+        let block = make_box([-10.0, -10.0, -10.0], [20.0, 20.0, 20.0]).unwrap();
+        let bored = crate::boolean::boolean(block, rod(), crate::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        near(at(&bored, [0.0, 5.0, 0.0]), [0.0, -0.2]);
+        near(at(&bored, [7.0, 7.0, 10.0]), [0.0, 0.0]);
+        let ring = crate::make_torus([0.0, 0.0, 0.0], 20.0, 5.0).unwrap();
+        near(at(&ring, [25.0, 0.0, 0.0]), [0.2, 1.0 / 25.0]);
+        near(at(&ring, [-15.0, 0.0, 0.0]), [0.2, -1.0 / 15.0]);
+        assert!(at(&ring, [26.0, 0.0, 0.0]).is_empty());
     }
 
     /// A merged inner cube leaves six material/material partitions. Put them first in
@@ -903,6 +952,55 @@
         assert_eq!(lengths, [4, 4, 4]);
     }
 
+    #[test]
+    fn a_prepared_flat_spline_face_normal_does_not_snapshot_the_body() {
+        use solidcore_record::brep::Surface;
+
+        all_fixes();
+        let (mut record, _) = make_box([0.0; 3], [1.0, 2.0, 3.0])
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let top = record
+            .faces
+            .iter()
+            .position(|f| {
+                matches!(f.surface, Surface::Plane { origin, u_axis, v_axis }
+                    if origin[2] == 3.0 && u_axis[2] == 0.0 && v_axis[2] == 0.0)
+            })
+            .unwrap();
+        let face = &mut record.faces[top];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            panic!("the box top is a plane");
+        };
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let at = |u: f64, v: f64| [0, 1, 2].map(|i| origin[i] + u * u_axis[i] + v * v_axis[i]);
+        face.surface = Surface::Spline {
+            u_knots: vec![u0, u0, u1, u1],
+            v_knots: vec![v0, v0, v1, v1],
+            points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
+        };
+        face.nurbs = None;
+        let (b, order) = Body::from_record(&record, true).unwrap();
+
+        // A snapshot is refused while any surface owner is cleared. Use another face so
+        // the queried face, including its existing UV trims, is exactly as imported.
+        let other = order.faces[usize::from(top == 0)];
+        b.lock().begin_surface_owner_cleared(other);
+        let normal = b.face_plane_normal(&order, top);
+        b.lock().end_surface_owner_cleared(other);
+
+        let n = normal.unwrap().expect("the bilinear box top is planar");
+        for (actual, expected) in n.value.into_iter().zip([0.0, 0.0, 1.0]) {
+            assert!((actual - expected).abs() <= n.bound + 1e-15, "{n:?}");
+        }
+    }
+
     /// A cylinder r 2, h 5 and a ball r 3: the side's area 2πrh and centroid on the axis at mid
     /// height, a cap's area πr² and its normal ∓z, the rims' length 2πr with their middles on
     /// the rim circles, a seam's length h; the ball's area 4πr², not planar.
@@ -1049,6 +1147,73 @@
         ));
     }
 
+    #[test]
+    fn trimmed_face_spans_keep_both_sides_of_a_round_hole() {
+        all_fixes();
+        let plate = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 1.0]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -1.0], 2.0, 3.0).unwrap();
+        let body = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let order = kernel_order(&body);
+        let top = (0..order.faces.len())
+            .find(|&i| {
+                body.face_square_level(&order, i, [0.0, 0.0, 1.0], [0.0; 3])
+                    .unwrap()
+                    .is_some_and(|level| (level.level - 1.0).abs() < 1e-10)
+            })
+            .unwrap();
+        body.with_trimmed_face(&order, top, |face| {
+            let [[umin, umax], _] = face.uv_bounds();
+            let u = umin.midpoint(umax);
+            let spans = face.v_spans(u).unwrap();
+            let [[low, near_hole], [far_hole, high]] = spans.as_slice() else {
+                panic!("expected two spans, got {spans:?}");
+            };
+            for v in [*near_hole, *far_hole] {
+                let s = face.sample([u, v]).unwrap();
+                assert!((s.point[0] * s.point[0] + s.point[1] * s.point[1] - 4.0).abs() < 4e-6);
+                assert!((s.point[2] - 1.0).abs() < 1e-9);
+                assert!((s.jacobian - 1.0).abs() < 1e-9);
+                assert!(s.normal[2] > 1.0 - 1e-9);
+            }
+            assert!((*near_hole - *low - 3.0).abs() < 1e-6);
+            assert!((*high - *far_hole - 3.0).abs() < 1e-6);
+            assert!(!face.boundary_samples(3).unwrap().is_empty());
+        })
+        .unwrap()
+        .unwrap();
+    }
+
+    #[test]
+    fn trimmed_face_samples_curvature_and_outward_normal_on_a_cylinder() {
+        all_fixes();
+        let body = crate::make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+        let order = kernel_order(&body);
+        let side = (0..order.faces.len())
+            .find(|&i| body.face_plane_normal(&order, i).unwrap().is_none())
+            .unwrap();
+        body.with_trimmed_face(&order, side, |face| {
+            let [[umin, umax], _] = face.uv_bounds();
+            for fraction in [0.2, 0.4, 0.6] {
+                let u = umin + fraction * (umax - umin);
+                let spans = face.v_spans(u).unwrap();
+                let [[lo, hi]] = spans.as_slice() else {
+                    panic!("expected a single span, got {spans:?}");
+                };
+                let s = face.sample([u, lo.midpoint(*hi)]).unwrap();
+                assert!((s.point[0] * s.point[0] + s.point[1] * s.point[1] - 36.0).abs() < 1.2e-8);
+                assert!((s.point[2] - 2.0).abs() < 1e-9);
+                assert!((s.normal[0] - s.point[0] / 6.0).abs() < 1e-9);
+                assert!((s.normal[1] - s.point[1] / 6.0).abs() < 1e-9);
+                assert!(s.normal[2].abs() < 1e-9);
+                assert!(s.jacobian > 0.0);
+            }
+        })
+        .unwrap()
+        .unwrap();
+    }
+
     /// The partition of two merged boxes: its plane normal refused (no side faces out), as
     /// [`Body::face_normal_at_edge`] refuses it, while the outer box's faces have theirs.
     #[test]
@@ -1086,6 +1251,65 @@
         assert_eq!(b.face_plane_normal(&o, 6), Err(Error::Argument));
         assert_eq!(b.edge_length(&o, 12, 1e-8), Err(Error::Argument));
         assert_eq!(b.edge_middle(&o, 12), Err(Error::Argument));
+    }
+
+    /// Each edge of a box is as far from a box beside it as its middle is: the gap, plus the box's
+    /// width for the edges on its far side. Nothing within a reach shorter than the gap; an edge
+    /// past the list is the caller's error.
+    #[test]
+    fn an_edge_middle_distance_is_the_exact_distance_from_its_middle() {
+        all_fixes();
+        let near = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let beside = make_box([20.0, 0.0, 0.0], [30.0, 10.0, 10.0]).unwrap();
+        let (o, bo) = (kernel_order(&near), kernel_order(&beside));
+        assert_eq!(o.edges.len(), 12);
+        let mut distances = Vec::new();
+        for e in 0..12 {
+            let m = near.edge_middle(&o, e).unwrap();
+            let d = near
+                .edge_middle_distance(&o, e, &beside, &bo, 100.0)
+                .unwrap()
+                .unwrap();
+            assert!((d - (20.0 - m[0])).abs() < 1e-9, "edge {e}: {d} from {m:?}");
+            distances.push(d);
+        }
+        distances.sort_by(f64::total_cmp);
+        assert!((distances[0] - 10.0).abs() < 1e-9, "{distances:?}");
+        assert!((distances[11] - 20.0).abs() < 1e-9, "{distances:?}");
+        for e in 0..12 {
+            assert_eq!(
+                near.edge_middle_distance(&o, e, &beside, &bo, 5.0),
+                Ok(None)
+            );
+        }
+        let past = near.edge_middle_distance(&o, 12, &beside, &bo, 100.0);
+        assert_eq!(past, Err(Error::Argument));
+    }
+
+    /// With no reach, an edge far from a unit box still has its nearest face's distance: a box
+    /// 1000 mm along x is 999 to 1000 mm from it, where a reach of 100 times the box finds none.
+    #[test]
+    fn an_edge_middle_nearest_distance_answers_however_far_the_edge_lies() {
+        all_fixes();
+        let unit = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let far = make_box([1000.0, 0.0, 0.0], [1001.0, 1.0, 1.0]).unwrap();
+        let (uo, fo) = (kernel_order(&unit), kernel_order(&far));
+        // a unit box's reach as the kernel's nearest_face takes it: its diagonal times 100
+        let reach = 173.2;
+        for e in 0..12 {
+            let m = far.edge_middle(&fo, e).unwrap();
+            let d = far
+                .edge_middle_nearest_distance(&fo, e, &unit, &uo)
+                .unwrap()
+                .unwrap();
+            assert!((d - (m[0] - 1.0)).abs() < 1e-9, "edge {e}: {d} from {m:?}");
+            assert_eq!(
+                far.edge_middle_distance(&fo, e, &unit, &uo, reach),
+                Ok(None)
+            );
+        }
+        let past = far.edge_middle_nearest_distance(&fo, 12, &unit, &uo);
+        assert_eq!(past, Err(Error::Argument));
     }
 
     /// An L-block (the boxes [0,2]×[0,1]×[0,1] and [0,1]×[1,2]×[0,1]): volume 3, centroid

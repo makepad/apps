@@ -1,6 +1,36 @@
 
     use super::*;
 
+    /// The calls answered by cad-geom refuse in ops' own words, as they did before.
+    #[test]
+    fn cad_geom_refusals_read_as_ops_refusals() {
+        assert_eq!(cad_geom::Refused.to_string(), Error::Argument.to_string());
+        assert_eq!(translation([f64::NAN, 0.0, 0.0]), Err(Error::Argument));
+        assert_eq!(
+            translation_between([f64::MAX, 0.0, 0.0], [-f64::MAX, 0.0, 0.0]),
+            Err(Error::Argument)
+        );
+        let big = [[f64::MAX; 4]; 4];
+        assert_eq!(then(&big, &big), Err(Error::Argument));
+    }
+
+    #[test]
+    fn direction_cosine_uses_unit_directions() {
+        assert_eq!(
+            direction_cosine([0.0, 0.0, 2.0], [0.0, 0.0, 3.0]),
+            Some(1.0)
+        );
+        assert_eq!(
+            direction_cosine([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]),
+            Some(-1.0)
+        );
+        assert_eq!(direction_cosine([0.0; 3], [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            direction_cosine([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            None
+        );
+    }
+
     /// A frame's axes along a direction: `y` keeps the part of `v` square to `d`, `x = y × d`;
     /// a `v` along `d` or a `d` of no length is refused.
     #[test]
@@ -635,6 +665,40 @@
             [0.0, 0.0, -1.0],
             1e-6
         ));
+    }
+
+    /// The entry is the kernel's: the distance to the padded box (pad 1e-4 here), 0 from
+    /// inside, `None` where the ray misses, conservative on non-finite inputs.
+    #[test]
+    fn ray_box_entry_is_the_distance_to_the_padded_box() {
+        let (min, max) = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let entry = ray_box_entry(min, max, [5.0, 5.0, 50.0], [0.0, 0.0, -3.0], 1e-6);
+        assert!(
+            entry.is_some_and(|t| (t - (40.0 - 1e-4)).abs() < 1e-9),
+            "{entry:?}"
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [5.0, 5.0, 5.0], [1.0, 0.0, 0.0], 1e-6),
+            Some(0.0)
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [5.0, 5.0, 50.0], [0.0, 0.0, 1.0], 1e-6),
+            None
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [25.0, 5.0, 50.0], [0.0, 0.0, -1.0], 1e-6),
+            None
+        );
+        assert_eq!(
+            ray_box_entry(
+                [f64::NAN, 0.0, 0.0],
+                max,
+                [5.0, 5.0, 50.0],
+                [0.0, 0.0, -1.0],
+                1e-6
+            ),
+            Some(0.0)
+        );
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

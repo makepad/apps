@@ -85,6 +85,60 @@ ENDSEC;END-ISO-10303-21;",
         format!("ISO-10303-21;DATA;{data}ENDSEC;END-ISO-10303-21;")
     }
 
+    #[test]
+    fn omitted_fill_area_style_name_preserves_the_fill_styles() {
+        let text = data("#1=FILL_AREA_STYLE(/* unnamed */, (#2,#3));");
+        let explicit = parse(&data("#1=FILL_AREA_STYLE('',(#2,#3));")).unwrap();
+        let expected = explicit.get(1).unwrap().params();
+        assert_eq!(parse(&text).unwrap().get(1).unwrap().params(), expected);
+        assert_eq!(
+            parse_limited(
+                &text,
+                None,
+                Limits {
+                    params: 3,
+                    ..LIMITS
+                }
+            )
+            .unwrap_err(),
+            Error::TooManyParams { limit: 3 }
+        );
+        for invalid in [
+            "#1=CARTESIAN_POINT(,(0.,0.,0.));",
+            "#1=FILL_AREA_STYLE(,);",
+            "#1=FILL_AREA_STYLE(,#2);",
+            "#1=FILL_AREA_STYLE(,(,#2));",
+        ] {
+            assert!(parse(&data(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn optional_sections_ignore_embedded_endsec() {
+        let text = concat!(
+            "ISO-10303-21;",
+            "ANCHOR;<name>=('it''s ENDSEC; inside a string');",
+            "/* ENDSEC; in a comment */ ENDSEC /* gap */ ;",
+            "REFERENCE;#2=<https://example.invalid/ENDSEC;resource>;endsec ;",
+            "DATA;#1=A();ENDSEC;END-ISO-10303-21;",
+        );
+        let ex = parse(text).unwrap();
+        assert_eq!(ex.entities.len(), 1);
+        assert_eq!(ex.get(1).unwrap().name(), "A");
+    }
+
+    #[test]
+    fn optional_section_requires_a_real_terminator() {
+        for text in [
+            "ISO-10303-21;ANCHOR;<name>='ENDSEC;';",
+            "ISO-10303-21;REFERENCE;#1=<ENDSEC;>;",
+            "ISO-10303-21;ANCHOR;/* ENDSEC; */",
+            "ISO-10303-21;ANCHOR;NOT_ENDSEC;",
+        ] {
+            assert!(matches!(parse(text), Err(Error::Syntax { .. })), "{text}");
+        }
+    }
+
     /// #11650: the header is metadata, so a malformed record in it must not stop the import.
     #[test]
     fn a_malformed_header_record_is_skipped() {
@@ -159,6 +213,40 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         assert_eq!(name(5).as_deref(), Some("FACE_BOUND"));
         // A name outside the table is kept as written.
         assert_eq!(name(3).as_deref(), Some("SOME_SHRT"));
+    }
+
+    #[test]
+    fn an_apostrophe_the_writer_did_not_double_stays_in_the_text() {
+        // Some writers put names like `Brut d'usinage` in strings without doubling the quote
+        // (#21177). A lone quote that is not followed by `,` or `)` is part of the text.
+        let ex = parse(
+            "ISO-10303-21;HEADER;
+FILE_NAME('Brut d'usinage.STEP','',(''),(''),'','','');
+ENDSEC;DATA;
+#1=PRODUCT('Brut d'usinage','l' atelier','',(#3));
+#2=A('d''usinage','it''s' , 'x' /* c */ ,'q''');
+#3=B('a'b'c' );
+#4=DOCUMENT_FILE('D\\X2\\00e9\\X0\\faut_Brut d'usinage_.STEP','',$);
+ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        let s = |id: u64, k: usize| ex.get(id).and_then(|e| e.params()[k].as_str());
+        assert_eq!(ex.header.file_name, "Brut d'usinage.STEP");
+        assert_eq!(s(1, 0), Some("Brut d'usinage"));
+        assert_eq!(
+            s(1, 1),
+            Some("l' atelier"),
+            "a blank after the quote is still text"
+        );
+        assert_eq!(s(1, 2), Some(""));
+        // Doubled quotes, blanks and comments before the comma read as before.
+        assert_eq!(s(2, 0), Some("d'usinage"));
+        assert_eq!(s(2, 1), Some("it's"));
+        assert_eq!(s(2, 2), Some("x"));
+        assert_eq!(s(2, 3), Some("q'"));
+        assert_eq!(s(3, 0), Some("a'b'c"));
+        assert_eq!(s(4, 0), Some("Défaut_Brut d'usinage_.STEP"));
+        assert_eq!(ex.get(4).map(|e| e.params().len()), Some(3));
     }
 
     #[test]
@@ -270,6 +358,46 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
     }
 
     #[test]
+    fn compact_numeric_lists_keep_absolute_and_memory_limits() {
+        let mut text = data(&format!(
+            "#1=IFCCARTESIANPOINTLIST3D(({}(0,0,0)));",
+            "(0,0,0),".repeat(2047)
+        ));
+        text.insert(0, '\u{feff}');
+        assert!(matches!(parse(&text), Err(Error::TooManyParams { .. })));
+        let parsed = parse_compact_with(&text, None).unwrap();
+        assert_eq!(
+            parsed.source_bytes,
+            text.len(),
+            "includes the byte order mark"
+        );
+        let params = parsed.entities.get(&1).unwrap().params();
+        assert!(matches!(params.first(), Some(Param::List(points)) if points.len() == 2048));
+        let limits = Limits {
+            bytes_per_param: 2,
+            params: 2048,
+            ..LIMITS
+        };
+        assert_eq!(
+            parse_limited(&text, None, limits).unwrap_err(),
+            Error::TooManyParams { limit: 2048 }
+        );
+        let needed = text.len() * PEAK_PER_BYTE * 2;
+        let limits = Limits {
+            bytes_per_param: 2,
+            memory: needed - 1,
+            ..LIMITS
+        };
+        assert_eq!(
+            parse_limited(&text, None, limits).unwrap_err(),
+            Error::NeedsMemory {
+                needed,
+                available: needed - 1
+            }
+        );
+    }
+
+    #[test]
     fn records_are_counted_against_the_limit() {
         // Empty parts of complex instances hold no parameter but each is a record.
         let t = data("#1=(A()B()C());");
@@ -333,6 +461,7 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
                 entities: min(4 * MAX_BYTES / BYTES_PER_RECORD, MAX_COUNT),
                 records: min(4 * MAX_BYTES / BYTES_PER_RECORD, MAX_COUNT),
                 params: min(4 * MAX_BYTES / BYTES_PER_PARAM, MAX_COUNT),
+                bytes_per_param: BYTES_PER_PARAM,
                 memory: usize::MAX,
             }
         );
@@ -360,6 +489,45 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
 
     
 
+    struct DuplicateProgress {
+        reports: Cell<usize>,
+        cancel_after_first_report: bool,
+    }
+
+    impl Progress for DuplicateProgress {
+        fn cancelled(&self) -> bool {
+            self.cancel_after_first_report && self.reports.get() > 0
+        }
+
+        fn progress(&self, stage: &'static str, done: usize, total: usize) {
+            assert_eq!(stage, "reading");
+            assert!(done <= total);
+            self.reports.set(self.reports.get() + 1);
+        }
+    }
+
+    #[test]
+    fn repeated_instances_still_report_progress_and_allow_cancellation() {
+        let text = data(&"#1=A('repeated instance with enough bytes');".repeat(9000));
+        let watch = DuplicateProgress {
+            reports: Cell::new(0),
+            cancel_after_first_report: false,
+        };
+        let ex = parse_with(&text, Some(&watch)).unwrap();
+        assert_eq!(ex.entities.len(), 1);
+        assert_eq!(ex.duplicates.len(), 8999);
+        assert_eq!(watch.reports.get(), 3);
+        let watch = DuplicateProgress {
+            reports: Cell::new(0),
+            cancel_after_first_report: true,
+        };
+        assert!(matches!(
+            parse_with(&text, Some(&watch)),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(watch.reports.get(), 1);
+    }
+
     #[test]
     fn duplicate_instances_count_against_the_entity_limit() {
         let limits = Limits {
@@ -370,6 +538,25 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         assert_eq!(
             parse_limited(&data("#1=A();#1=A();#1=A();"), None, limits).unwrap_err(),
             Error::TooManyEntities { limit: 2 }
+        );
+    }
+
+    #[test]
+    fn duplicate_instances_do_not_suppress_cancellation() {
+        struct Watch(Cell<bool>);
+        impl Progress for Watch {
+            fn cancelled(&self) -> bool {
+                self.0.get()
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {
+                self.0.set(true);
+            }
+        }
+        let text = data(&"#1=IFCCARTESIANPOINT((0.,0.,0.));\n".repeat(4097));
+        let watch = Watch(Cell::new(false));
+        assert_eq!(
+            parse_with(&text, Some(&watch)).unwrap_err(),
+            Error::Cancelled
         );
     }
 

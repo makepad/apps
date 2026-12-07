@@ -299,7 +299,7 @@ fn manifest_fields(tree: &Tree, path: &str) -> Result<BTreeMap<String, Value>, S
     let Some(data) = tree.get(path) else { return Ok(fields); };
     for row in config::document(path, std::str::from_utf8(data).map_err(|e| e.to_string())?, true)? {
         for (name, (_, val)) in row.fields {
-            if row.name == "features" || row.name == "dependencies" || row.name == "package" && name == "edition" {
+            if matches!(row.name.as_str(), "features" | "dependencies" | "dev-dependencies") || row.name == "package" && name == "edition" {
                 fields.insert(format!("{}.{name}", row.name), val);
             }
         }
@@ -307,20 +307,25 @@ fn manifest_fields(tree: &Tree, path: &str) -> Result<BTreeMap<String, Value>, S
     Ok(fields)
 }
 
-pub fn summarize(dir: &Path, dest: &Path, table: &Table, before: &Tree, after: &Tree,
+pub fn fix_flags(table: &Table, tree: &Tree) -> Result<BTreeSet<String>, String> {
+    let owner = table.crates.iter().find(|c| table.build.producer.starts_with(&format!("{}/", c.upstream)))
+        .ok_or("B1: producer outside copied crates")?;
+    let (dir, suffix) = table.build.inputs.rsplit_once("/*").ok_or("invalid B1 input pattern")?;
+    let prefix = format!("{}/{dir}/", owner.dest);
+    Ok(tree.keys().filter_map(|path| path.strip_prefix(&prefix)?.strip_suffix(suffix))
+        .filter(|name| !name.contains('/')).map(str::to_owned).collect())
+}
+
+pub fn summarize(dir: &Path, dest: &Path, table: &Table, before: &Tree, after: &Tree, before_flags: &BTreeSet<String>,
     previous: Option<&Pin>, pin: &Pin, report: &Report) -> Result<String, String> {
     let stats = scan(dir, dest, before, after, table)?;
     let mut summary = format!("sync {} {} {}\n", pin.commit, pin.date, pin.subject);
     for (c, s) in table.crates.iter().zip(stats) {
         writeln!(summary, "{}: files +{} -{} changed {}, lines +{} -{}", c.dest, s.add, s.remove, s.change, s.plus, s.minus).unwrap();
         if table.build.producer.starts_with(&format!("{}/", c.upstream)) {
-            let (dir, suffix) = table.build.inputs.rsplit_once("/*").ok_or("invalid B1 input pattern")?;
-            let prefix = format!("{}/{dir}/", c.dest);
-            let flags = |t: &Tree| t.keys().filter_map(|p| p.strip_prefix(&prefix)?.strip_suffix(suffix))
-                .filter(|s| !s.contains('/')).map(str::to_owned).collect::<BTreeSet<_>>();
-            let (a, b) = (flags(before), flags(after));
-            writeln!(summary, "  UpstreamFixes new: {}", names_or_none(b.difference(&a))).unwrap();
-            writeln!(summary, "  UpstreamFixes retired: {}", names_or_none(a.difference(&b))).unwrap();
+            let after_flags = fix_flags(table, after)?;
+            writeln!(summary, "  UpstreamFixes new: {}", names_or_none(after_flags.difference(before_flags))).unwrap();
+            writeln!(summary, "  UpstreamFixes retired: {}", names_or_none(before_flags.difference(&after_flags))).unwrap();
         }
         let path = format!("{}/Cargo.toml", c.dest);
         let (a, b) = (manifest_fields(before, &path)?, manifest_fields(after, &path)?);
@@ -330,7 +335,7 @@ pub fn summarize(dir: &Path, dest: &Path, table: &Table, before: &Tree, after: &
                 writeln!(summary, "  Cargo.toml {k}: {} -> {}", toml(a.get(k)), toml(b.get(k))).unwrap(); n += 1;
             }
         }
-        if n == 0 { summary.push_str("  Cargo.toml dependencies, features and edition unchanged\n"); }
+        if n == 0 { summary.push_str("  Cargo.toml dependencies, dev-dependencies, features and edition unchanged\n"); }
     }
     for (rule, count) in &report.rules { writeln!(summary, "{rule}: {count}").unwrap(); }
     writeln!(summary, "patches applied: {}\npatches refreshed: {}", names_or_none(report.applied.iter()), names_or_none(report.refreshed.iter())).unwrap();

@@ -255,6 +255,21 @@
     }
 
     #[test]
+    fn uncertainty_of_another_dimension_does_not_set_distance_tolerance() {
+        let data = format!(
+            "{MM}#20=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-04),#1,'distance','');\
+             #21=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#2,'angle','');\
+             #22=UNCERTAINTY_MEASURE_WITH_UNIT(SOLID_ANGLE_MEASURE(0.2),#3,'solid angle','');"
+        );
+        assert_eq!(
+            ctx(&data, "#1,#2,#3", "#20,#21,#22").uncertainty,
+            Some(1e-4)
+        );
+        assert_eq!(ctx(&data, "#1,#2,#3", "#21,#22").uncertainty, None);
+        assert_eq!(ctx(&data, "#1,#2,#3", "#21,#20").uncertainty, Some(1e-4));
+    }
+
+    #[test]
     fn uncertainty_zero_negative_or_infinite_is_none() {
         for v in ["0.", "-1.E-04", "1.E300"] {
             // In exametres (1e21 mm): 0, negative, and 1e300 * 1e21 mm, which is infinite.

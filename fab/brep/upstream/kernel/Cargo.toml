@@ -13,17 +13,21 @@ test = true
 doctest = false
 
 [dependencies]
+solidcore-blend = { package = "makepad-csg-brep-blend", path = "../blend" }
+solidcore-kernel = { package = "makepad-csg-brep-kernel-core", path = "../kernel-core" }
+solidcore-offset = { package = "makepad-csg-brep-offset", path = "../offset" }
+solidcore-sweep = { package = "makepad-csg-brep-sweep", path = "../sweep" }
+
+[dev-dependencies]
 serde = { package = "makepad-solidsync-serde", path = "../../sync/shims/serde" }
-spade = { package = "makepad-solidsync-spade", path = "../../sync/shims/spade" }
-thiserror = { package = "makepad-solidsync-thiserror", path = "../../sync/shims/thiserror" }
 
 [features]
-profile = []
+profile = ["solidcore-kernel/profile", "solidcore-sweep/profile", "solidcore-offset/profile", "solidcore-blend/profile"]
 
 [package.metadata.relax]
 app-scope = false
 
 [package.metadata.source]
-pin = "5bc7fcb3fd08198aded492790acdef145074e582"
+pin = "643b185a3f785f4c4a860adfb9b38850d3d722bc"
 path = "solidcore/crates/solidcore"
 # Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.

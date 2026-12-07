@@ -221,6 +221,38 @@
     }
 
     #[test]
+    fn exported_face_names_follow_record_faces_and_keep_body_names() {
+        let mut record = box_record();
+        let solidcore_record::brep::Shell::Faces { faces, .. } = &mut record.shells[0] else { panic!("box shell") };
+        faces.reverse();
+        let list = [
+            ExportProduct {
+                name: "Root".into(),
+                bodies: vec![body("Air", &record), body("Steel", &record)],
+                children: vec![(1, IDENTITY, String::new())],
+            },
+            ExportProduct { name: "Insert".into(), bodies: vec![body("Magnet", &record)], children: vec![] },
+        ];
+        let header = Header::default();
+        let original = products_with_face_ids(&list, 0, &header).unwrap();
+        let written = products_with_face_names(&list, 0, &header, |product, body, face| match (product, body, face) {
+            (0, 0, 2 | 4) => "outer".into(),
+            (1, 0, 1) => "probe's face".into(),
+            _ => String::new(),
+        })
+        .unwrap();
+        let ids = &original.face_ids;
+        let mut expected = original.text;
+        for (id, encoded) in [(ids[0][0][2], "outer"), (ids[0][0][4], "outer"), (ids[1][0][1], "probe''s face")] {
+            let prefix = format!("#{id}=ADVANCED_FACE(''");
+            assert!(expected.contains(&prefix));
+            expected = expected.replace(&prefix, &format!("#{id}=ADVANCED_FACE('{encoded}'"));
+        }
+        assert_eq!(written.face_ids, *ids);
+        assert_eq!(written.text, expected);
+    }
+
+    #[test]
     fn face_ids_keep_product_body_and_record_order() {
         let mut record = box_record();
         let solidcore_record::brep::Shell::Faces { faces, .. } = &mut record.shells[0] else { panic!("box shell") };

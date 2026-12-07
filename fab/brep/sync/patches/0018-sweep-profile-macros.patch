@@ -1,0 +1,77 @@
+Solidsync-Patch: 0018 sweep-profile-macros
+Crate: upstream/sweep
+What: Call the kernel's exported profiling macros directly in the sweep layer.
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Why: The layer uses the profile module alias only in macro paths. Relax reports that import as unused after expansion.
+Guard: makepad-csg-brep-sweep/lib::consuming_sweeps_copy_then_run_or_defer
+Upstreamable: yes: the kernel exports the macros at its crate root with either profile setting.
+Files: src/lib.rs base=36bf59388f0f81f84740961d5fb5c3716ea0b150f97c6e26777ffd0395ffdd98 result=7e9db076dc2a9e3cab8dc555b1cf534003853cee0b251fedbb99d61fa92d65b1
+Files: src/sweep/api_brep.rs base=75e190393a5f7ecb167ca2614cdbd697da886706fd307422805f78837c4f77c6 result=2d217ef2de7e9517572eb2003d685f9c10aba68d1d1be80ef7655ea8c69e3420
+Files: src/sweep/api_surfaces.rs base=edf58dd6a028aa7c05957410e53f1e2e072e6af3798e1b8a026ae0a8c652465f result=b700bf2ce5967df32418bed8b4e7fdc95b9784762ac9303338102495dc8b6b42
+---
+diff --git a/src/lib.rs b/src/lib.rs
+index f86a4f7..78b123f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -14,7 +14,7 @@ pub mod prism;
+ pub mod sweep;
+ 
+ pub(crate) use solidcore_kernel::{
+-    blend, curve, error, eval, geom, kernel, math, nurbs, primitive, profile, query, surface,
++    blend, curve, error, eval, geom, kernel, math, nurbs, primitive, query, surface,
+     topology, Brep, FaceId, Kernel, Result, SolidError,
+ };
+ #[cfg(test)]
+diff --git a/src/sweep/api_brep.rs b/src/sweep/api_brep.rs
+index 95846f3..fb8a434 100644
+--- a/src/sweep/api_brep.rs
++++ b/src/sweep/api_brep.rs
+@@ -209,7 +209,7 @@ pub fn create_linear_sweep(
+     sweep_dist: f64,
+     cap_ends: bool,
+ ) -> Result<Brep> {
+-    crate::profile::profile_scope!(k, "sweep::linear");
++    solidcore_kernel::profile_scope!(k, "sweep::linear");
+     // Sweep copies of the inputs: CreateLinearSweep consumes the curves.
+     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
+ 
+@@ -281,7 +281,7 @@ fn rotational_sweep(
+     cap_ends: bool,
+     feature_scale: Option<f64>,
+ ) -> Result<Brep> {
+-    crate::profile::profile_scope!(k, "sweep::rotational");
++    solidcore_kernel::profile_scope!(k, "sweep::rotational");
+     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
+     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
+ 
+@@ -378,7 +378,7 @@ pub fn create_pipe_sweep(
+     path_curve: Option<&Curve>,
+     cap_ends: bool,
+ ) -> Result<Brep> {
+-    crate::profile::profile_scope!(k, "sweep::pipe");
++    solidcore_kernel::profile_scope!(k, "sweep::pipe");
+     let Some(path_curve) = path_curve else {
+         return Err(SolidError::invalid_input(OP_PIPE, "no path curve"));
+     };
+@@ -541,7 +541,7 @@ pub fn create_curve_sweep(
+     scale_curve: Option<&Curve>,
+     options: Option<&SweepOptions>,
+ ) -> Result<CurveSweep> {
+-    crate::profile::profile_scope!(k, "sweep::curve");
++    solidcore_kernel::profile_scope!(k, "sweep::curve");
+     let Some(path_curve) = path_curve.filter(|_| !profile_curves.is_empty()) else {
+         return Err(SolidError::invalid_input(
+             OP_CURVE_SWEEP,
+diff --git a/src/sweep/api_surfaces.rs b/src/sweep/api_surfaces.rs
+index a567699..025755b 100644
+--- a/src/sweep/api_surfaces.rs
++++ b/src/sweep/api_surfaces.rs
+@@ -543,7 +543,7 @@ pub fn create_surface_revolution(
+ /// `InvalidInput` for fewer than two profiles; those of
+ /// [`BSplineSurface::create_skinned_surface`].
+ pub fn create_skin(k: &Kernel, profiles: &[BSplineCurve]) -> Result<BSplineSurface> {
+-    crate::profile::profile_scope!(k, "sweep::skin");
++    solidcore_kernel::profile_scope!(k, "sweep::skin");
+     if profiles.len() < 2 {
+         return Err(SolidError::invalid_input(
+             OP_SKIN,

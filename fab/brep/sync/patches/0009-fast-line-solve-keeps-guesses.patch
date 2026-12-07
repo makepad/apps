@@ -1,17 +1,17 @@
 Solidsync-Patch: 0009 fast-line-solve-keeps-guesses
-Crate: upstream/kernel
+Crate: upstream/kernel-core
 What: S1 lets the line solver keep its guesses when Fast skips certification.
-Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: When Fast skips the line certificate, the existing line solver keeps its leaf guesses.
 Guard: makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
-Files: src/surface/surface/certified_line.rs base=80982abd7283be7398f8223fd50136518b60bdec2a3ab7241c7f507336f4f1f1 result=7e7ad390d4a514729b3fe272cafc99075786b3abeabf6ac9a7188694e7736e92
+Files: src/surface/surface/certified_line.rs base=a74b8c319b20385784ba1a087cc65b8f9bedb6c4d4d9f375fe318f0b8cfc0f00 result=80f6e2b1e696268cf90e91db2f0251e358709e25170db27f08263fddee53d4fa
 ---
 diff --git a/src/surface/surface/certified_line.rs b/src/surface/surface/certified_line.rs
-index 11ae4ad..ca5531f 100644
+index 86d6b8d082..27da8e2bc3 100644
 --- a/src/surface/surface/certified_line.rs
 +++ b/src/surface/surface/certified_line.rs
-@@ -610,6 +610,10 @@ impl LineNet {
+@@ -681,6 +681,10 @@ impl LineNet {
      ///
      /// Those of making a missing NURB.
      pub(crate) fn of(k: &Kernel, surface: &Surface) -> Result<Option<Self>> {

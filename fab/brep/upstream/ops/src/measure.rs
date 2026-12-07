@@ -3,6 +3,10 @@
 //! application's picks compare, and each face's area, centroid and plane normal and each edge's
 //! length and middle. Every number is the kernel's; ops converts and compares.
 
+// ops' own checks here still report a kernel status (`Error::Status`, RFC 0024 §6.2: each
+// becomes `Argument` or a named cause when the status goes)
+#![allow(deprecated)]
+
 use solidcore::curve::from_parameters;
 use solidcore::error::EntityRef;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
@@ -26,7 +30,7 @@ use solidcore::query::api_queries::{
     self as q, brep_bounding_box, brep_is_manifold_solid, brep_material_census,
     edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
 };
-use solidcore::query::brep::{BrepClassifier, BrepQuery, LiveBrepObjects, Ray};
+use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
 use solidcore::query::face::p1 as face_p1;
 use solidcore::query::face_normal_angle::normal_angle_interval;
 use solidcore::topology::brep::mirror::transform_matrix;
@@ -44,12 +48,12 @@ use solidcore::topology::{Brep, BrepId, EdgeId, FaceId, FaceuseId, RegionId, Ver
 use solidcore::{Kernel, Point3, Vec3};
 
 use crate::blend::middle;
-use crate::body::Body;
+use crate::body::{Body, RayCache};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{
-    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body, Answer,
-    Note,
+    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body,
+    with_body_rays, Answer, Note,
 };
 use crate::split::copies_of;
 use crate::{Error, Result};
@@ -64,6 +68,7 @@ impl Answer for Vec<Vec<Option<f64>>> {}
 impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
+impl Answer for Vec<(usize, [f64; 3])> {}
 impl Answer for Vec<solidcore::query::FaceLineHit> {}
 
 /// A kernel measure that has a read-only form, under one lock of the body
@@ -111,6 +116,46 @@ pub struct SquareFaceLevel {
     pub level: f64,
     /// The face's own tolerance: levels closer than this are the same level on the face.
     pub tolerance: f64,
+}
+
+/// A face's surface and trims for the duration of a single measure.
+pub struct TrimmedFace<'a>(face_p4::TrimmedFace<'a>);
+
+/// One point and outward normal, with the area scale in the face's parameters.
+pub struct FaceSurfaceSample {
+    /// The point on the surface.
+    pub point: [f64; 3],
+    /// The outward unit normal.
+    pub normal: [f64; 3],
+    /// The surface area scale.
+    pub jacobian: f64,
+}
+
+impl TrimmedFace<'_> {
+    /// Parameter ranges in u, v order.
+    pub fn uv_bounds(&self) -> [[f64; 2]; 2] {
+        self.0.uv_bounds()
+    }
+
+    /// The spans of this iso-u line inside the face, when the kernel can classify them.
+    pub fn v_spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>> {
+        self.0.v_spans(u).ok()
+    }
+
+    /// The position, normal, and area scale where the kernel can evaluate the parameters.
+    pub fn sample(&self, uv: [f64; 2]) -> Option<FaceSurfaceSample> {
+        let sample = self.0.sample(uv).ok()?;
+        Some(FaceSurfaceSample {
+            point: array(sample.point),
+            normal: array(sample.normal),
+            jacobian: sample.jacobian,
+        })
+    }
+
+    /// Points on the face's trims, in its parameters, when the kernel can evaluate them.
+    pub fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>> {
+        self.0.boundary_samples(samples_per_curve).ok()
+    }
 }
 
 fn array(v: Vec3) -> [f64; 3] {
@@ -523,6 +568,25 @@ pub struct RayHit {
     pub distance: f64,
 }
 
+/// The record entity the kernel's `entity` a ray met stands for in `order`
+/// ([`Body::fire_ray`], [`Body::fire_rays`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an entity `order` does not hold, or one that is no face, edge or
+/// vertex.
+fn ray_entity(order: &Order, entity: EntityRef) -> Result<RayEntity> {
+    /// Where kernel entity `id` stands in the record's `list`.
+    fn at<T: PartialEq>(list: &[T], id: &T) -> Result<usize> {
+        list.iter().position(|x| x == id).ok_or(Error::Argument)
+    }
+    match entity {
+        EntityRef::Face(f) => Ok(RayEntity::Face(at(&order.faces, &f)?)),
+        EntityRef::Edge(e) => Ok(RayEntity::Edge(at(&order.edges, &e)?)),
+        EntityRef::Vertex(v) => Ok(RayEntity::Vertex(at(&order.vertices, &v)?)),
+        _ => Err(Error::Argument),
+    }
+}
+
 /// A face's area and the centroid of that area ([`Body::face_centroid`]), from one
 /// integration. **Estimated, not proved** ([`MassPropertiesEstimate`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -556,6 +620,25 @@ pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance> {
 /// The centre of the tight 3D box around the finite input points.
 pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
     Extent3d::point_bounds_center(points.into_iter().map(Vec3::from_array)).map(Vec3::to_array)
+}
+
+/// The least-squares plane through `points` within `tol`: a point on it and its normal, `None`
+/// for a set that is a point or a line.
+///
+/// # Errors
+/// The kernel's refusal of the point set.
+pub fn best_fit_plane(points: &[[f64; 3]], tol: f64) -> Result<Option<([f64; 3], [f64; 3])>> {
+    use solidcore::geom::geom_utility::p1::PointSetType;
+    let kernel: Vec<Point3> = points
+        .iter()
+        .map(|p| Point3::new(p[0], p[1], p[2]))
+        .collect();
+    let raw = solidcore::geom::geom_utility::p2::best_fit_plane_to_points(&kernel, tol)
+        .map_err(status)?;
+    Ok(
+        matches!(raw.set_type, PointSetType::Planar | PointSetType::Scattered)
+            .then(|| (raw.point.to_array(), raw.normal.to_array())),
+    )
 }
 
 /// The finite point where the line meets a plane.
@@ -784,6 +867,47 @@ pub fn turn_to_parallel(
 #[must_use]
 pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool) -> bool {
     solidcore::query::edge_turn::directions_aligned(Vec3::from(a), Vec3::from(b), min_cos, unsigned)
+}
+
+/// How far two stretches of one line overlap: each of `a` and `b` is an axis (origin, direction)
+/// and a span along it from its origin; 0 unless the axes are one line within `dist_tol` and
+/// `turn_tol` (`query::edge_turn::coaxial_overlap`).
+#[must_use]
+pub fn coaxial_overlap(
+    a: ([f64; 3], [f64; 3], (f64, f64)),
+    b: ([f64; 3], [f64; 3], (f64, f64)),
+    dist_tol: f64,
+    turn_tol: f64,
+) -> f64 {
+    let axis =
+        |(o, d, span): ([f64; 3], [f64; 3], (f64, f64))| (Vec3::from(o), Vec3::from(d), span);
+    solidcore::query::edge_turn::coaxial_overlap(axis(a), axis(b), dist_tol, turn_tol)
+}
+
+/// The angle in degrees, from 0 to 180, between two directions (their lengths do not matter),
+/// exact for the tiny angles a leaning hole's axis makes with its face's normal
+/// (`query::edge_turn::angle_between_deg`).
+#[must_use]
+pub fn angle_between_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::angle_between_deg(Vec3::from(a), Vec3::from(b))
+}
+
+/// How far point `p` lies from the line through `origin` along the direction `dir`
+/// (`query::edge_turn::distance_to_line`).
+#[must_use]
+pub fn distance_to_line(origin: [f64; 3], dir: [f64; 3], p: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::distance_to_line(
+        Vec3::from(origin),
+        Vec3::from(dir),
+        Vec3::from(p),
+    )
+}
+
+/// The radius of a cone of half angle `half_angle` (radians) at `from_apex` along its axis from
+/// the apex (`query::edge_turn::cone_radius`).
+#[must_use]
+pub fn cone_radius(from_apex: f64, half_angle: f64) -> f64 {
+    solidcore::query::edge_turn::cone_radius(from_apex, half_angle)
 }
 
 /// How far a frame's origin and Z axis moved between two column-major 4×4 transforms:
@@ -1521,6 +1645,14 @@ impl Body {
     /// this names the edge or vertex a ray passes through, as a pick needs. Both take the ray
     /// as [`Ray::new`] makes it.
     ///
+    /// The search structure the solve walks (the B-rep cache) is made by the first ray fired at
+    /// the body and kept with it for the next (#24499): a pick of one ray a call
+    /// no longer makes it again each call. It is used again only while the body is as it was
+    /// made from: a ray whose solve made UV trims or raised tolerances has the next ray make it
+    /// again, and any other change of the body drops it. Each call is otherwise as before: the
+    /// body's snapshot is taken first and put back when the ray fails, and a failure is
+    /// reported as any call's is.
+    ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
     /// as [`Ray::new`] refuses them) or a hit the conversion's [`Order`] does not hold; the
@@ -1532,16 +1664,12 @@ impl Body {
         origin: [f64; 3],
         direction: [f64; 3],
     ) -> Result<Option<RayHit>> {
-        /// Where kernel entity `id` stands in the record's `list`.
-        fn at<T: PartialEq>(list: &[T], id: &T) -> Result<usize> {
-            list.iter().position(|x| x == id).ok_or(Error::Argument)
-        }
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body("fire_ray", self, |k, b| {
+        let hit = with_body_rays("fire_ray", self, |k, b, kept| {
             let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
             let query = BrepQuery::of_brep(b);
             let identity = query.effective_identity();
-            let cache = query.cache(k, b)?;
+            let cache = RayCache::kept(kept, k, b, identity.keys)?;
             let fired = solidcore::topology::brep::p2::ray_fire(
                 k,
                 b,
@@ -1563,13 +1691,33 @@ impl Body {
         let Some((entity, distance)) = hit else {
             return Ok(None);
         };
-        let entity = match entity {
-            EntityRef::Face(f) => RayEntity::Face(at(&order.faces, &f)?),
-            EntityRef::Edge(e) => RayEntity::Edge(at(&order.edges, &e)?),
-            EntityRef::Vertex(v) => RayEntity::Vertex(at(&order.vertices, &v)?),
-            _ => return Err(Error::Argument),
-        };
-        Ok(Some(RayHit { entity, distance }))
+        Ok(Some(RayHit {
+            entity: ray_entity(order, entity)?,
+            distance,
+        }))
+    }
+
+    /// [`Body::fire_ray`] for each of `rays` (`(origin, direction)`), in order: each ray is fired
+    /// as [`Body::fire_ray`] fires it alone, one call a ray, so each answer, each rollback of a
+    /// ray that fails and each report of its failure are that call's. The search structure the
+    /// rays' solves walk is the one the body keeps: made by the first ray fired at the body, and
+    /// again only after a ray's solve changed what it reads, not once a ray (#24499).
+    ///
+    /// # Errors
+    /// [`Error::Cancelled`] once a ray's call is cancelled: the rays after it are not fired.
+    pub fn fire_rays(
+        &self,
+        order: &Order,
+        rays: &[([f64; 3], [f64; 3])],
+    ) -> Result<Vec<Result<Option<RayHit>>>> {
+        let mut fired = Vec::new();
+        for &(origin, direction) in rays {
+            match self.fire_ray(order, origin, direction) {
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                one => fired.push(one),
+            }
+        }
+        Ok(fired)
     }
 
     /// The distance from each of `points` to record face `face` as it is trimmed
@@ -1999,6 +2147,109 @@ impl Body {
         })?
     }
 
+    /// Where each of record edges `edges` has its crease turn over, from convex to concave, its
+    /// faces parting by more than `smooth` radians on either side (the kernel's
+    /// [`solidcore::query::tangent_edge::crease_turns`]): two tubes mitred, tangent at two points
+    /// of the mitre's ellipse. Each turn as its record edge's index and its point, in the order
+    /// of `edges`. An edge the kernel cannot decide gives none, and stays whole for the caller.
+    /// Only `edges` are looked at: each costs its samples' enclosures, so a caller passes the
+    /// edges whose crease can turn over, not every edge of a large body.
+    ///
+    /// # Errors
+    /// A cancel, or the work budget spent; [`Error::Argument`] for an order that does not
+    /// number this body or an edge index past it.
+    pub fn crease_turns(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        smooth: f64,
+    ) -> Result<Vec<(usize, [f64; 3])>> {
+        let edges = edges
+            .iter()
+            .map(|&i| order::edge(order, i).map(|e| (i, e)))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("crease_turns", self, |k, b| {
+            let mut out = Vec::new();
+            for (i, e) in edges {
+                match solidcore::query::tangent_edge::crease_turns(k, b, e, smooth) {
+                    Ok(turns) => out.extend(turns.into_iter().map(|(_, p)| (i, [p.x, p.y, p.z]))),
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Err(_) => {}
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// The record vertices where a crease closes (the kernel's
+    /// [`solidcore::query::edge_turn::crease_closings`], faces within `angle` radians of tangent
+    /// there): two edges between faces that touch at the vertex but cross along the edges, as
+    /// the halves of a mitre's ellipse between two tubes meet where the tubes are tangent.
+    /// Sorted.
+    ///
+    /// # Errors
+    /// The kernel's, for an `angle` not in `(0, pi / 2)`; a cancel.
+    pub fn crease_closings(&self, order: &Order, angle: f64) -> Result<Vec<usize>> {
+        with_body("crease_closings", self, |k, b| {
+            let found = solidcore::query::edge_turn::crease_closings(k, b, angle)?;
+            Ok(order
+                .vertices
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| found.contains(v))
+                .map(|(i, _)| i)
+                .collect())
+        })
+    }
+
+    /// The principal curvatures of trimmed record face `face` at `p`, or `None` off that face
+    /// (the band of [`Body::face_normal_at_point`]) and where the kernel has none there (a
+    /// pole, an apex, a degenerate point): the kernel's
+    /// [`solidcore::query::continuity::principal_curvatures_on_use`] on the face's outer use,
+    /// signed convex positive against its outward normal, the material-side sense of
+    /// [`Body::face_normal_at_point`]
+    /// (`k1 >= k2`, 1/mm). A solid cylinder's side of radius `r` reads `(1/r, 0)`, a bore's
+    /// `(0, -1/r)`, the inner side of a torus one of each sign.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an invalid face index or non-finite point;
+    /// [`Error::Unsupported`] for a face with material on both sides; the kernel's error.
+    pub fn face_principal_curvatures_at(
+        &self,
+        order: &Order,
+        face: usize,
+        p: [f64; 3],
+    ) -> Result<Option<crate::continuity::Principal>> {
+        let (f, p) = (order::face(order, face)?, point(p)?);
+        with_body("face_principal_curvatures_at", self, |k, b| {
+            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            let within = match face_point_tol(k, b, f, tol) {
+                Ok(within) => within,
+                Err(e) => return Ok(Err(e)),
+            };
+            if q::face_parameters_at_point(k, b, f, p, within)?.is_none() {
+                return Ok(Ok(None));
+            }
+            let outer = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            let Some(pr) =
+                solidcore::query::continuity::principal_curvatures_on_use(k, b, f, outer, p)?
+            else {
+                return Ok(Ok(None));
+            };
+            Ok(Ok(Some(crate::continuity::Principal {
+                k1: pr.k1,
+                k2: pr.k2,
+                gaussian: pr.gaussian,
+                mean: pr.mean,
+                d1: array(pr.d1),
+                d2: array(pr.d2),
+            })))
+        })?
+    }
+
     /// Classify all `points` and resolve boundary faces and outward normals in one
     /// rollback scope. A single mutable B-rep query classifies the whole batch without
     /// another body copy. Face boxes are built once and exclude distant faces before
@@ -2110,6 +2361,33 @@ impl Body {
         })?
     }
 
+    /// The point of record face `face`'s surface nearest `p`, when `p` lies within `tolerance` of
+    /// that surface inside the face's outer boundary or on it, else `None`: [`Body::point_on_face`]
+    /// against the outer trim loop alone (`query::face::p1::point_within_face_outline`), so a point
+    /// over an opening in the face (the mouth of a bore) passes and one past the face's edge does
+    /// not.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, a coordinate that is not finite or a
+    /// tolerance that is not finite and positive; the kernel's error.
+    pub fn point_within_face_outline(
+        &self,
+        order: &Order,
+        face: usize,
+        p: [f64; 3],
+        tolerance: f64,
+    ) -> Result<Option<[f64; 3]>> {
+        let f = order::face(order, face)?;
+        let p = point(p)?;
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return Err(Error::Argument);
+        }
+        with_body("point_within_face_outline", self, |k, b| {
+            face_p1::point_within_face_outline(k, b, f, p, tolerance)
+                .map(|n| Ok(n.map(|n| [n.x, n.y, n.z])))
+        })?
+    }
+
     /// The area of record face `face` and the centroid of that area
     /// (`SmApiFaceComputeCentroid`, one integration of the area and its first moments) at
     /// `relative_accuracy`, as the kernel's contract takes it (ops passes it on as given).
@@ -2148,6 +2426,8 @@ impl Body {
     /// when its control net's box is that flat). The normal is the one
     /// [`Body::face_normal_at_edge`] gives at the first edge the kernel lists for the face: the
     /// sense of its use that faces out of its material, or for a sheet its upward use.
+    /// An existing trim can be read directly. If evaluating the edge needs to prepare the
+    /// B-rep, that edit runs under rollback.
     ///
     /// # Errors
     /// [`Error::Argument`] for an index past the faces; [`Error::Unsupported`] for a planar face
@@ -2156,28 +2436,15 @@ impl Body {
     /// (a face without a surface, a refused certification).
     pub fn face_plane_normal(&self, order: &Order, face: usize) -> Result<Option<Normal>> {
         let f = order::face(order, face)?;
-        let n = with_body("face_plane_normal", self, |k, b| {
-            let planar = {
-                let surface = face::surface(b, f)?
-                    .ok_or_else(|| solidcore::SolidError::null_pointer("ops::face_plane_normal"))?;
-                surface.is_planar(k, face::tolerance(b, f)?)?.is_planar
-            };
-            if !planar {
-                return Ok(Ok(None));
-            }
-            let Some(&e) = face::edges(b, f, None, false, None)?.first() else {
-                return Ok(Err(Error::Unsupported("a planar face with no edge")));
-            };
-            let fu = match outer_faceuse(b, f)? {
-                Ok(fu) => fu,
-                Err(e) => return Ok(Err(e)),
-            };
-            face_normal_at_edge(k, b, e, f, fu).map(|n| Ok(Some(n)))
-        })??;
-        Ok(n.map(|n| Normal {
-            value: array(n.normal.value),
-            bound: n.normal.bound,
-        }))
+        read_else_edit(
+            "face_plane_normal",
+            self,
+            |k, b| match plane_normal(k, LazyBrep::Prepared(b), f) {
+                Err(solidcore::SolidError::PreparationRequired { .. }) => Ok(None),
+                answer => answer.map(Some),
+            },
+            |k, b| plane_normal(k, b.into(), f),
+        )?
     }
 
     /// Outward normals and estimated areas of this body's planar faces, in record-face order.
@@ -2335,6 +2602,30 @@ impl Body {
         Ok(array(v))
     }
 
+    /// Read a single record face's surface and trims under one lock of the B-rep. The callback
+    /// must make its queries through the supplied face and must not reenter the kernel. Missing
+    /// UV trims needed for the measure are made on the B-rep under the same lock.
+    ///
+    /// # Errors
+    /// An invalid face index, inability to prepare the face, or the kernel's failure.
+    pub fn with_trimmed_face<R>(
+        &self,
+        order: &Order,
+        face: usize,
+        measure: impl FnOnce(&mut TrimmedFace<'_>) -> R,
+    ) -> Result<Option<R>> {
+        let f = order::face(order, face)?;
+        with_body("trimmed_face", self, |k, b| {
+            let Ok(outward) = outer_faceuse(b, f)? else {
+                return Ok(None);
+            };
+            let mut face = TrimmedFace(face_p4::TrimmedFace::new(k, b, f, outward)?);
+            let measured = measure(&mut face);
+            k.check_cancelled("trimmed_face")?;
+            Ok(Some(measured))
+        })
+    }
+
     /// The length of record edge `edge` (`SmApiEdgeComputeLength`) at `relative_accuracy`, as
     /// the kernel's contract takes it (ops passes it on as given).
     ///
@@ -2374,6 +2665,68 @@ impl Body {
             return Err(Error::Status(crate::error::INVALID_INPUT));
         }
         Ok(p)
+    }
+
+    /// How far the middle of record edge `edge` ([`Body::edge_middle`]) lies from `other`: the
+    /// least distance from that point to `other`'s record faces as they are trimmed
+    /// ([`Body::face_distances_within`]). `None` where no face of `other` comes within `reach` of
+    /// it. For a caller that tells edges apart by how near they lie to another body. Both bodies
+    /// are only read.
+    ///
+    /// # Errors
+    /// As [`Body::edge_middle`] on `self` and [`Body::face_distances_within`] on `other`.
+    pub fn edge_middle_distance(
+        &self,
+        order: &Order,
+        edge: usize,
+        other: &Body,
+        other_order: &Order,
+        reach: f64,
+    ) -> Result<Option<f64>> {
+        let middle = self.edge_middle(order, edge)?;
+        let nearest = other.least_face_distance(other_order, middle, reach)?;
+        Ok(nearest.filter(|d| *d <= reach))
+    }
+
+    /// [`Body::edge_middle_distance`] with no reach: the distance from the middle of record edge
+    /// `edge` to `other`'s nearest face, however far it lies: every face of `other` is solved on
+    /// ([`Body::face_distances`], one kernel call per face). `None` only where the kernel answers
+    /// no face. Both bodies are only read.
+    ///
+    /// # Errors
+    /// As [`Body::edge_middle`] on `self` and [`Body::face_distances`] on `other`.
+    pub fn edge_middle_nearest_distance(
+        &self,
+        order: &Order,
+        edge: usize,
+        other: &Body,
+        other_order: &Order,
+    ) -> Result<Option<f64>> {
+        let middle = self.edge_middle(order, edge)?;
+        let mut least: Option<f64> = None;
+        for face in 0..other_order.faces.len() {
+            let row = other.face_distances(other_order, face, &[middle])?;
+            let here = row.first().copied().flatten();
+            least = least.into_iter().chain(here).min_by(f64::total_cmp);
+        }
+        Ok(least)
+    }
+
+    /// The least distance from `point` to the record faces the kernel answers within `reach`
+    /// ([`Body::face_distances_within`]): a face whose box comes within `reach` may answer from
+    /// past it.
+    fn least_face_distance(
+        &self,
+        order: &Order,
+        point: [f64; 3],
+        reach: f64,
+    ) -> Result<Option<f64>> {
+        let rows = self.face_distances_within(order, &[point], reach)?;
+        let least = rows
+            .iter()
+            .filter_map(|row| row.first().copied().flatten())
+            .min_by(f64::total_cmp);
+        Ok(least)
     }
 
     /// `count` points of record edge `edge`'s curve inside the edge, never at its ends: the
@@ -2538,6 +2891,31 @@ fn rim_edges(b: &Brep, set: &[FaceId]) -> solidcore::Result<Result<Vec<EdgeId>>>
     Ok(Ok(rims))
 }
 
+fn plane_normal(
+    k: &Kernel,
+    mut brep: LazyBrep<'_>,
+    f: FaceId,
+) -> solidcore::Result<Result<Option<Normal>>> {
+    let b = brep.get();
+    let surface = face::surface(b, f)?
+        .ok_or_else(|| solidcore::SolidError::null_pointer("ops::face_plane_normal"))?;
+    if !surface.is_planar(k, face::tolerance(b, f)?)?.is_planar {
+        return Ok(Ok(None));
+    }
+    let Some(&e) = face::edges(b, f, None, false, None)?.first() else {
+        return Ok(Err(Error::Unsupported("a planar face with no edge")));
+    };
+    let fu = match outer_faceuse(b, f)? {
+        Ok(fu) => fu,
+        Err(e) => return Ok(Err(e)),
+    };
+    let n = q::face_normal_at_edge_in(k, &mut brep, e, f, fu)?.normal;
+    Ok(Ok(Some(Normal {
+        value: array(n.value),
+        bound: n.bound,
+    })))
+}
+
 pub(crate) fn outer_faceuse(b: &Brep, f: FaceId) -> solidcore::Result<Result<FaceuseId>> {
     let (Some(x), Some(y)) = face_p2::faceuses(b, f)? else {
         return Ok(Err(Error::Argument));
@@ -2575,7 +2953,7 @@ fn face_point_tol(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<f64> {
 /// Membership precedes material-side selection: an unrelated partition has no normal
 /// to request and must not refuse a query on another face. Membership is tested at
 /// [`face_point_tol`], so a point classification puts on `f` is found on `f`.
-fn face_normal_in_body(
+pub(crate) fn face_normal_in_body(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
@@ -3199,6 +3577,28 @@ pub fn point_along_line(
 pub fn distance_across_surface(point_: [f64; 3], foot: [f64; 3], q: [f64; 3]) -> Option<f64> {
     let (p, f, q) = (point(point_).ok()?, point(foot).ok()?, point(q).ok()?);
     Some(solidcore::query::distance_across_surface(p, f, q))
+}
+
+/// Whether two record cylinders can touch: have parallel normals at a common point (the
+/// kernel's [`solidcore::query::edge_turn::cylinders_touch`]). Where they cannot, no crease
+/// between them turns over ([`Body::crease_turns`]). `None` where either surface is not a
+/// cylinder, or its frame or radius is not usable.
+#[must_use]
+pub fn cylinders_touch(
+    a: &solidcore_record::brep::Surface,
+    b: &solidcore_record::brep::Surface,
+) -> Option<bool> {
+    use solidcore_record::brep::Surface;
+    let cylinder = |s: &Surface| match s {
+        Surface::Cylinder { frame, radius } => Some((
+            Vec3::from_array(frame.origin),
+            Vec3::from_array(frame.x_axis),
+            Vec3::from_array(frame.y_axis),
+            *radius,
+        )),
+        _ => None,
+    };
+    solidcore::query::edge_turn::cylinders_touch(cylinder(a)?, cylinder(b)?)
 }
 
 /// Each entry of `list` with its first place in it: the index a search of the list from the

@@ -1,17 +1,24 @@
 //! A mid-sheet's plane geometry for an application ([`solidcore::surface::mid_sheet`]): whether
 //! points lie inside a thin wall (a face no wider than the wall is its rim), a planar polygon's
-//! area, a point dropped onto a plane, and a point's coordinates in a plane frame and back. Ops
-//! converts the arrays; the kernel computes.
+//! area, a point dropped onto a plane, a point's coordinates in a plane frame and back, and what
+//! is left of planar regions with their narrow parts worn away. Ops converts the arrays and
+//! sequences the region booleans; the kernel computes.
 
 use solidcore::surface::face_pair::OutwardPlane as KernelPlane;
 use solidcore::surface::mid_sheet::{
-    from_frame as kernel_from_frame, in_frame as kernel_in_frame, onto_plane as kernel_onto_plane,
+    eroding_copies as kernel_eroding_copies, from_frame as kernel_from_frame,
+    in_frame as kernel_in_frame, onto_plane as kernel_onto_plane,
     polygon_area as kernel_polygon_area, wall_holds as kernel_wall_holds, Frame as KernelFrame,
     Wall as KernelWall,
 };
 use solidcore::Vec3;
 
+use solidcore_convert as convert;
+use solidcore_record::Region2;
+
+use crate::boolean::BooleanOp;
 use crate::face_pair::OutwardPlane;
+use crate::prism::planar_regions_boolean;
 use crate::session::{run, Answer};
 use crate::Result;
 
@@ -27,6 +34,13 @@ pub enum Wall {
         face: OutwardPlane,
         /// The distance to the other face (positive).
         thickness: f64,
+    },
+    /// The wedge behind both faces of a drafted wall (each outward normal points out of it).
+    Drafted {
+        /// The wall's first face.
+        first: OutwardPlane,
+        /// The wall's second face.
+        second: OutwardPlane,
     },
     /// The shell between two radii about one axis.
     Round {
@@ -87,6 +101,10 @@ pub fn wall_holds(wall: &Wall, points: &[[f64; 3]], slack: f64) -> Result<bool> 
             face: plane(&face),
             thickness,
         },
+        Wall::Drafted { first, second } => KernelWall::Drafted {
+            first: plane(&first),
+            second: plane(&second),
+        },
         Wall::Round {
             axis_point,
             axis,
@@ -104,6 +122,48 @@ pub fn wall_holds(wall: &Wall, points: &[[f64; 3]], slack: f64) -> Result<bool> 
         kernel_wall_holds(&wall, &points, slack)
     })
 }
+
+/// What is left of `regions` with their narrow parts worn away: what nine copies of them share,
+/// the regions themselves and eight moved half of `width` (mm) in directions 45° apart
+/// ([`solidcore::surface::mid_sheet::eroding_copies`]), by exact region booleans at `tolerance`
+/// ([`planar_regions_boolean`]). Never empty when a part is wider than `width`; empty when every
+/// part is a straight strip no wider than about 0.92 × `width`. A narrow part that bends or
+/// branches may leave some area: the answer errs toward keeping. Empty for no regions.
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a `width` that is not finite or not positive;
+/// as [`planar_regions_boolean`] for the regions and `tolerance`.
+pub fn eroded(regions: &[Region2], width: f64, tolerance: f64) -> Result<Vec<Region2>> {
+    if regions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kernel: Vec<_> = regions.iter().map(convert::region2).collect();
+    let copies = run("mid_sheet::eroded", |_| {
+        Ok(Copies(
+            kernel_eroding_copies(&kernel, width)?
+                .iter()
+                .map(|c| c.iter().map(convert::record_region2).collect())
+                .collect(),
+        ))
+    })?
+    .0;
+    let mut common: Option<Vec<Region2>> = None;
+    for copy in copies {
+        let next = match common {
+            None => copy,
+            Some(c) => planar_regions_boolean(&c, &copy, BooleanOp::Intersect, tolerance)?,
+        };
+        if next.is_empty() {
+            return Ok(next);
+        }
+        common = Some(next);
+    }
+    Ok(common.unwrap_or_default())
+}
+
+/// The moved copies, as the kernel gives them.
+struct Copies(Vec<Vec<Region2>>);
+impl Answer for Copies {}
 
 /// The area of the planar polygon through `corners` in order; zero for fewer than three.
 ///

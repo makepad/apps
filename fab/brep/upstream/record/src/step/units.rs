@@ -131,7 +131,7 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
 /// plane angle factor sets that unit; a later one wins. Each `UNCERTAINTY_MEASURE_WITH_UNIT` that
 /// `GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT` lists sets the uncertainty to its value times the factor
 /// of its unit (the context's length unit when that cannot be read), or clears it when the
-/// product is not finite and positive; the last one wins.
+/// product is not finite and positive. Resolved non-length units are skipped; the last applicable uncertainty wins.
 pub fn context(ex: &Exchange, id: u64) -> Context {
     let mut c = Context::default();
     let Some(e) = ex.get(id) else { return c };
@@ -157,14 +157,18 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
             if let Some(m) = ex.get(uid)
                 && let Some(v) = m.params().first().and_then(Param::as_f64)
             {
-                let f = m
+                let f = match m
                     .params()
                     .get(1)
                     .and_then(Param::as_ref_id)
                     .and_then(|x| unit_factor(ex, x))
-                    .map(|x| x.1);
-                c.uncertainty =
-                    Some(v * f.unwrap_or(c.units.len)).filter(|t| t.is_finite() && *t > 0.0);
+                {
+                    Some((UnitKind::Length, factor)) => factor,
+                    // Other dimensions cannot describe a distance tolerance.
+                    Some(_) => continue,
+                    None => c.units.len,
+                };
+                c.uncertainty = Some(v * f).filter(|t| t.is_finite() && *t > 0.0);
             }
         }
     }

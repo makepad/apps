@@ -1,17 +1,17 @@
 Solidsync-Patch: 0008 fast-shortcuts
-Crate: upstream/kernel
+Crate: upstream/kernel-core
 What: Adds per-kernel Fast flags, four shared gate counters and a trim floor of 10,000 zone tolerances. New kernels use Exact. The boolean's `cache_kernel` copies the flags onto upstream's `metadata_view`; the assignment stays there, so optional proof views (`optional_proof_view`) start in Exact.
-Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: Share four per-kernel modelling gate counts and require the trim-image shortcut to span the configured number of zone tolerances. New kernels use Exact.
 Guard: makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
-Files: src/boolean/merge/p4/kernel_adapter.rs base=4b27ce723bb6304f4ed531d175d46abbf60d3d32f9a87ab5249c308cb61f42d0 result=2c48e551e977506fc42d1e5cbb76589e2a4ff7f1bccb6c3ed6359702d08a890d
-Files: src/kernel.rs base=bcfd42078d0c7fcb2b6175190fd2490175efaa7069a4a1498a65aca46da93170 result=cd41bc30381ce78d6eecd883d98aa7756faec26a8280c43c16d387f3bd231275
-Files: src/lib.rs base=507eb306ec85af31575e4208fe91214c0bdbcce41136d401b1d5e802d91f1ab4 result=74aa46a45af6d13028109f8725254549dda2f95d29a21dac088d20b54f92ea69
+Files: src/boolean/merge/p4/kernel_adapter.rs base=4c555d2f1406734b57a57966eb71e902afccf83b4d0d41d80514eb6c584f46a2 result=7855202909610618f99aa33d61ee50a70a5bdd092e5dacbd3ff907b6665e8f24
+Files: src/kernel.rs base=c536d9579fc066bdb3eba1b5e62ff8b66871df1d2868719e66127426fc2ae3b2 result=1dd1a5c933191f6a1ac8085d730a3b2855a3d49e22d3b64793ddab5630b73942
+Files: src/lib.rs base=d0fbcf1ac28ea66f1751f0a53561371eeae5a4cc50d49732008cff6dc4184f88 result=e69e52e0dc34b6259f1b4e6fd2ec9eb149b27dc8db5b4ed6c2344cb6a56bad32
 Files: src/makepad_fast.rs base=- result=920ed5c06e01814d2cbd28689acf58912b7bb61b2cd9e6801afe8fdbc907f56d
 ---
 diff --git a/src/boolean/merge/p4/kernel_adapter.rs b/src/boolean/merge/p4/kernel_adapter.rs
-index 9f3dd83..dec1667 100644
+index 44f23b2e52..d0e4e61fbe 100644
 --- a/src/boolean/merge/p4/kernel_adapter.rs
 +++ b/src/boolean/merge/p4/kernel_adapter.rs
 @@ -58,7 +58,9 @@ fn key(namespace: u32, other: bool, kind: u64, index: u32) -> ObjectKey {
@@ -26,35 +26,35 @@ index 9f3dd83..dec1667 100644
  
  fn cache_kernels(k: &Kernel, other: Option<&Kernel>, context: &Context) -> [Kernel; 2] {
 diff --git a/src/kernel.rs b/src/kernel.rs
-index e9df0d8..c6b22a5 100644
+index 9f7a151131..47f89b958b 100644
 --- a/src/kernel.rs
 +++ b/src/kernel.rs
-@@ -141,6 +141,7 @@ pub struct Caches {
+@@ -140,6 +140,7 @@ pub struct Caches {
      /// `&Kernel` it takes, and in an [`Arc`] so kernels may share it ([`SharedMemos`]): a
      /// hit is what the analysis computes, on any kernel.
      pub(crate) curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
 +    pub(crate) fast: crate::makepad_fast::State,
-     /// Not upstream (#22467): exact-input memo of trim-image gap outcomes
-     /// (`query::curve_surface_gap::TrimBoundMemo`), keyed by the pair's data and bound
-     /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
-@@ -194,6 +195,7 @@ impl Default for Caches {
+     /// Not upstream: exact-input memo of face-copy trim deviation bounds
+     /// (`query::curve_surface_gap::copy_trim_gap_bound`), keyed bit for bit by the edge curve,
+     /// trim, surface, bound parameters and their entry evaluation flags, so successive Booleans
+@@ -224,6 +225,7 @@ impl Default for Caches {
      fn default() -> Self {
          Self {
              curve_analysis: Arc::default(),
 +            fast: crate::makepad_fast::State::default(),
-             trim_move_bounds: Arc::default(),
              trim_copy_bounds: RefCell::default(),
              fit_gap_memo: Arc::default(),
-@@ -214,6 +216,7 @@ impl Caches {
-             hold_trim_raise: self.hold_trim_raise,
-             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
-             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
+             uv_drop_memo: Arc::default(),
+@@ -253,6 +255,7 @@ impl Caches {
+             close_trim_proofs_at_largest_gap: Cell::new(
+                 self.close_trim_proofs_at_largest_gap.get(),
+             ),
 +            fast: self.fast.clone(),
              ..Self::default()
          };
      }
 diff --git a/src/lib.rs b/src/lib.rs
-index 88987af..b5544a5 100644
+index 4b05f3d4a4..05a847d7b3 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -42,6 +42,7 @@
@@ -64,10 +64,10 @@ index 88987af..b5544a5 100644
 +pub mod makepad_fast;
  pub mod makepad_hooks;
  pub mod math;
- pub mod mesh_reconstruction;
+ pub mod topology;
 diff --git b/src/makepad_fast.rs b/src/makepad_fast.rs
 new file mode 100644
-index 0000000..5946b23
+index 0000000000..5946b23453
 --- /dev/null
 +++ b/src/makepad_fast.rs
 @@ -0,0 +1,113 @@

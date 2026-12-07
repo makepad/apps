@@ -252,7 +252,14 @@ fn listed(flags: &[bool], want: bool) -> Vec<usize> {
 
 /// The far end of an extension `long` of `original` (record `before`, order `border`): the
 /// boundary edges of `long` that the middle of no boundary edge of `original` lies on (within
-/// `accept`). An edge `original` keeps, lengthened or not, holds that middle.
+/// `accept`), less the sides. An edge `original` keeps, lengthened or not, holds that middle.
+///
+/// A side runs out from a corner of `original`'s boundary to the far end: a law strip's end
+/// ruling, or a natural extension's side run square to its edge, neither holding a middle. So an
+/// edge through a corner is a side when one of its ends is a vertex of an edge that is plainly
+/// far, through no middle and no corner. Elsewhere it stays far: the far meridian of a sphere's
+/// lune runs from pole to pole, and a cone patch's far ruling leaves its apex for the continued
+/// rim, which holds a middle.
 fn far_edges(
     long: &Body,
     original: &Body,
@@ -261,26 +268,45 @@ fn far_edges(
     accept: f64,
 ) -> Result<Vec<EdgeId>> {
     let mut middles = Vec::new();
+    let mut corners: Vec<[f64; 3]> = Vec::new();
     for (i, e) in before.edges.iter().enumerate() {
         if e.uses.len() == 1 {
             middles.push(original.edge_middle(border, i)?);
+            for v in e.vertices {
+                if let Some(p) = before.vertices.get(v as usize).map(|x| x.point) {
+                    if !corners.contains(&p) {
+                        corners.push(p);
+                    }
+                }
+            }
         }
     }
     let (record, order) = long.to_record()?;
-    let mut far = Vec::new();
-    for (i, e) in record.edges.iter().enumerate() {
-        if e.uses.len() != 1 {
-            continue;
-        }
-        let mut continues = false;
-        for &m in &middles {
+    let on = |i: usize, points: &[[f64; 3]]| -> Result<bool> {
+        for &m in points {
             let nearest = long.edge_closest_point(&order, i, m)?;
             if nearest.is_some_and(|n| n.distance <= accept) {
-                continues = true;
-                break;
+                return Ok(true);
             }
         }
-        if !continues {
+        Ok(false)
+    };
+    // The boundary edges holding no middle, each with whether it passes through a corner.
+    let mut open = Vec::new();
+    for (i, e) in record.edges.iter().enumerate() {
+        if e.uses.len() == 1 && !on(i, &middles)? {
+            open.push((i, e.vertices, on(i, &corners)?));
+        }
+    }
+    let plainly: Vec<u32> = open
+        .iter()
+        .filter(|(_, _, corner)| !corner)
+        .flat_map(|(_, v, _)| *v)
+        .collect();
+    let mut far = Vec::new();
+    for (i, vertices, corner) in open {
+        let side = corner && vertices.iter().any(|v| plainly.contains(v));
+        if !side {
             far.push(order::edge(&order, i)?);
         }
     }

@@ -7,7 +7,9 @@
 //! tolerances and passes on its refusals.
 
 pub use solidcore::nurbs::network::sources::SourceRefusal;
-pub use solidcore::nurbs::network::{Continuity, CurveId, Family, Fitted, NetworkSurfaceRefusal};
+pub use solidcore::nurbs::network::{
+    Continuity, CurveId, Family, Fitted, NetworkSurfaceRefusal, MAX_STRENGTH, MIN_STRENGTH,
+};
 
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
@@ -133,6 +135,10 @@ pub enum BoundaryCurve {
         pieces: Vec<EdgePiece>,
         /// The continuity with the faces beside them.
         continuity: Continuity,
+        /// The tangent strength with G1 or G2: a factor on the length of the surface's tangent
+        /// across the chain, 1 for the kernel's own, from [`MIN_STRENGTH`] to [`MAX_STRENGTH`]
+        /// (`solidcore::nurbs::network::Condition::strength`).
+        strength: f64,
     },
     /// A side collapsed to a point (a three-sided patch).
     Point([f64; 3]),
@@ -190,7 +196,11 @@ fn net_curve<'k>(
             let pts: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
             Box::new(sourced!(sources::Polyline::new(&pts)?, at))
         }
-        BoundaryCurve::Edges { pieces, continuity } => {
+        BoundaryCurve::Edges {
+            pieces,
+            continuity,
+            strength,
+        } => {
             let mut chain = Vec::new();
             let mut sides = Vec::new();
             for e in pieces {
@@ -214,7 +224,11 @@ fn net_curve<'k>(
             }
             if *continuity != Continuity::G0 {
                 let faces = sourced!(sources::EdgeFaces::new(k, sides)?, at);
-                condition = Some((*continuity, Box::new(faces) as Box<dyn net::CrossFace + 'k>));
+                condition = Some(net::Condition {
+                    continuity: *continuity,
+                    face: Box::new(faces) as Box<dyn net::CrossFace + 'k>,
+                    strength: *strength,
+                });
             }
             Box::new(sourced!(
                 sources::CurveChain::new(k, chain, sources::Measure::Sampled, false)?,
@@ -251,7 +265,7 @@ pub fn boundary_surface(
             }
         }
         let [nu, nv] = nets;
-        match net::network_surface(nu, nv, net::Tolerances { cross, fit })? {
+        match net::network_surface(k, nu, nv, net::Tolerances { cross, fit })? {
             Ok(s) => {
                 Ok(record_surface(spline_record(&s)?).map_err(|e| Error::Record(e.0.to_owned())))
             }

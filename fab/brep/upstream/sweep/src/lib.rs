@@ -14,8 +14,9 @@ pub mod prism;
 pub mod sweep;
 
 pub(crate) use solidcore_kernel::{
-    blend, curve, error, eval, geom, kernel, math, nurbs, primitive, profile, query, surface,
+    blend, curve, error, eval, geom, kernel, math, nurbs, primitive, query, surface,
     topology, Brep, FaceId, Kernel, Result, SolidError,
 };
 #[cfg(test)]
 pub(crate) use solidcore_kernel::{boolean, mass, CancelToken};
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0018.

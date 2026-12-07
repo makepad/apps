@@ -213,7 +213,7 @@ impl FilletSession<'_> {
     /// Those of the surface equality, the split, the knot search, the trims, the shrink and
     /// the curve replacement.
     pub(super) fn split_fillet_faces_at_radius_corners(&mut self, k: &mut Kernel) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::split_at_radius_corners");
+        solidcore_kernel::profile_scope!(k, "blend::session::split_at_radius_corners");
         let noted = std::mem::take(&mut self.objects.radius_corner_surfaces);
         if noted.is_empty() {
             return Ok(());
@@ -906,3 +906,4 @@ fn replace_iso_crv_on_surf(
     }
     crate::topology::brep::p2::replace_curve(k, b, e, iso_curve, stores)
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0019.

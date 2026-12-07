@@ -543,7 +543,7 @@ pub fn create_surface_revolution(
 /// `InvalidInput` for fewer than two profiles; those of
 /// [`BSplineSurface::create_skinned_surface`].
 pub fn create_skin(k: &Kernel, profiles: &[BSplineCurve]) -> Result<BSplineSurface> {
-    crate::profile::profile_scope!(k, "sweep::skin");
+    solidcore_kernel::profile_scope!(k, "sweep::skin");
     if profiles.len() < 2 {
         return Err(SolidError::invalid_input(
             OP_SKIN,
@@ -572,4 +572,4 @@ pub fn create_skin(k: &Kernel, profiles: &[BSplineCurve]) -> Result<BSplineSurfa
 #[cfg(test)]
 #[path = "api_surfaces_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0018, T1.

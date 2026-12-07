@@ -679,7 +679,7 @@ impl FilletSession<'_> {
     /// # Errors
     /// Original mapping/insertion errors or a genuine missing live capability.
     pub fn insert_fillet_intersection_topology(&mut self, k: &mut Kernel) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::insert_intersection_topology");
+        solidcore_kernel::profile_scope!(k, "blend::session::insert_intersection_topology");
         let editing = self.objects.target.editing_enabled();
         self.objects.target.set_editing_enabled(true);
         let result = (|| {
@@ -781,4 +781,4 @@ fn uv_on_face(
 #[cfg(test)]
 #[path = "live_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0019, T1.

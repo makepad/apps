@@ -301,7 +301,7 @@ impl FilletSession<'_> {
     /// Missing executive objects, the corners' insertion, the merge, the mark lock,
     /// and the manifold, topology-removal and deletion edits.
     pub(super) fn do_piecewise_merge(&mut self, k: &mut Kernel) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::piecewise_merge");
+        solidcore_kernel::profile_scope!(k, "blend::session::piecewise_merge");
         let manifold_solid = p2::is_manifold_solid(self.objects.target)?;
         // the current topological edges and vertices remain after the fillets
         let original_edges = p1::topological_edges(k, self.objects.target)?;
@@ -713,4 +713,4 @@ impl FilletSession<'_> {
 #[cfg(test)]
 #[path = "piecewise_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0019, T1.

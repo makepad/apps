@@ -970,7 +970,7 @@ impl FilletSession<'_> {
     /// (a station of a definition) takes S. [`Self::do_filleting`], called on its own after
     /// [`Self::create_corners`] as solidcore-ops does, opens the same scope.
     pub fn do_fillet(&mut self, k: &mut Kernel) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::do_fillet");
+        solidcore_kernel::profile_scope!(k, "blend::session::do_fillet");
         if self.finish_separate_ends(k)? {
             return Ok(());
         }
@@ -1222,7 +1222,7 @@ impl FilletSession<'_> {
         k: &mut Kernel,
         mut error_out: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::filleting");
+        solidcore_kernel::profile_scope!(k, "blend::session::filleting");
         self.sync_self_intersection_handler();
         // solidcore-native (WR-697 addendum; the fork refuses this only in its capi): a
         // setback set on a made corner (SetSetBackDist) that builds none (neither the
@@ -1373,7 +1373,7 @@ impl FilletSession<'_> {
     }
 
     fn merge_fillet(&mut self, k: &mut Kernel) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::merge");
+        solidcore_kernel::profile_scope!(k, "blend::session::merge");
         self.executive
             .intersector
             .set_primary_brep(Some(FilletObject::Body(FilletBody::Target)));
@@ -1488,4 +1488,4 @@ mod pre_edit_tests;
 #[cfg(test)]
 #[path = "finish__ball_fit_tests.rs"]
 mod ball_fit_tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0019, T1.

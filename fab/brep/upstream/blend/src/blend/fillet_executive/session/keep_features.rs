@@ -692,7 +692,7 @@ impl FilletSession<'_> {
     /// ([`KeepStop`]); a face or edge read without its geometry,
     /// [`BlendFailure::OverflowInputMissing`]; those of the steps.
     pub(super) fn keep_features_in_bands(&mut self, k: &mut Kernel) -> Result<bool> {
-        crate::profile::profile_scope!(k, "blend::session::keep_features");
+        solidcore_kernel::profile_scope!(k, "blend::session::keep_features");
         // a snapshot, not a clone: the target put back must still own its geometry
         // (#2715; a clone's surfaces have no owner, so the caller's body would save none)
         let saved = self.objects.target.snapshot()?;
@@ -1402,3 +1402,4 @@ impl FilletSession<'_> {
         });
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0019.

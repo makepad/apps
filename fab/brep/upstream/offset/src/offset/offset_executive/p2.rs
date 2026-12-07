@@ -3773,7 +3773,7 @@ pub fn api_shell_brep_full(
     copy: &ShellCopyIdentities<'_>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
-    crate::profile::profile_scope!(kernel, "offset::shell");
+    solidcore_kernel::profile_scope!(kernel, "offset::shell");
     let original = given(original, OP_API_SHELL, SM_ERR_INVALID_INPUT)?;
     validate_shell_faces(original, faces)?;
 
@@ -3870,7 +3870,7 @@ pub fn api_offset_brep_full(
     options: OffsetOptions,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
-    crate::profile::profile_scope!(kernel, "offset::offset");
+    solidcore_kernel::profile_scope!(kernel, "offset::offset");
     let original = given(original, OP_API_OFFSET, SM_ERR_INVALID_INPUT)?;
     let mut result = offset_brep(kernel, original, options, notifications)?;
     // (not upstream: the port's cached topology, true again for the caller)
@@ -5063,4 +5063,4 @@ fn order_edgeuses_by_brep(brep: &Brep, edgeuses: &[EdgeuseId]) -> Result<Vec<Edg
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, patch 0020, T1.

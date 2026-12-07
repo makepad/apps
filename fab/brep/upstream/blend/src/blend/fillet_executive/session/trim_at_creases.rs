@@ -2071,7 +2071,7 @@ impl FilletSession<'_> {
     /// [`BlendFailure::OverflowInputMissing`]; those of the steps.
     #[allow(clippy::too_many_lines)] // one fork routine
     pub(super) fn trim_at_creases(&mut self, k: &mut Kernel) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::trim_at_creases");
+        solidcore_kernel::profile_scope!(k, "blend::session::trim_at_creases");
         if self.objects.intermediate.is_none() {
             return Err(null_defect(INTERMEDIATE));
         }
@@ -3326,4 +3326,4 @@ pub(super) fn with_target_env_of<R>(
 #[cfg(test)]
 #[path = "trim_at_creases_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0019, T1.

@@ -2373,7 +2373,7 @@ impl<'target> FilletSession<'target> {
         continuity: u32,
         thumbweight: f64,
     ) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::prepare");
+        solidcore_kernel::profile_scope!(k, "blend::session::prepare");
         if edges.is_empty() {
             return Err(SolidError::blend(
                 OP,
@@ -2519,7 +2519,7 @@ impl<'target> FilletSession<'target> {
         continuity: u32,
         thumbweight: f64,
     ) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::prepare");
+        solidcore_kernel::profile_scope!(k, "blend::session::prepare");
         if edges.is_empty() {
             return Err(SolidError::blend(
                 OP,
@@ -2646,7 +2646,7 @@ impl<'target> FilletSession<'target> {
         xsect_type: u32,
         continuity: u32,
     ) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::prepare");
+        solidcore_kernel::profile_scope!(k, "blend::session::prepare");
         if edges.is_empty() {
             return Err(SolidError::blend(
                 OP,
@@ -2678,7 +2678,7 @@ impl<'target> FilletSession<'target> {
         xsect_type: u32,
         continuity: u32,
     ) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::prepare");
+        solidcore_kernel::profile_scope!(k, "blend::session::prepare");
         if edges.is_empty() {
             return Err(SolidError::blend(
                 OP,
@@ -2752,7 +2752,7 @@ impl<'target> FilletSession<'target> {
         k: &Kernel,
         error_info: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
-        crate::profile::profile_scope!(k, "blend::session::create_corners");
+        solidcore_kernel::profile_scope!(k, "blend::session::create_corners");
         // solvers loaded since the last sync (`SetFilletParameters`) read the handler
         // during the corners' traces
         self.sync_self_intersection_handler();
@@ -11155,4 +11155,4 @@ mod attribute_seed_tests;
 #[cfg(test)]
 #[path = "session__rails_fit_seam_tests.rs"]
 mod rails_fit_seam_tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0019, T1.

@@ -209,7 +209,7 @@ pub fn create_linear_sweep(
     sweep_dist: f64,
     cap_ends: bool,
 ) -> Result<Brep> {
-    crate::profile::profile_scope!(k, "sweep::linear");
+    solidcore_kernel::profile_scope!(k, "sweep::linear");
     // Sweep copies of the inputs: CreateLinearSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
 
@@ -281,7 +281,7 @@ fn rotational_sweep(
     cap_ends: bool,
     feature_scale: Option<f64>,
 ) -> Result<Brep> {
-    crate::profile::profile_scope!(k, "sweep::rotational");
+    solidcore_kernel::profile_scope!(k, "sweep::rotational");
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
 
@@ -378,7 +378,7 @@ pub fn create_pipe_sweep(
     path_curve: Option<&Curve>,
     cap_ends: bool,
 ) -> Result<Brep> {
-    crate::profile::profile_scope!(k, "sweep::pipe");
+    solidcore_kernel::profile_scope!(k, "sweep::pipe");
     let Some(path_curve) = path_curve else {
         return Err(SolidError::invalid_input(OP_PIPE, "no path curve"));
     };
@@ -541,7 +541,7 @@ pub fn create_curve_sweep(
     scale_curve: Option<&Curve>,
     options: Option<&SweepOptions>,
 ) -> Result<CurveSweep> {
-    crate::profile::profile_scope!(k, "sweep::curve");
+    solidcore_kernel::profile_scope!(k, "sweep::curve");
     let Some(path_curve) = path_curve.filter(|_| !profile_curves.is_empty()) else {
         return Err(SolidError::invalid_input(
             OP_CURVE_SWEEP,
@@ -1355,4 +1355,4 @@ fn sweep_curves(
 #[cfg(test)]
 #[path = "api_brep_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0018, T1.

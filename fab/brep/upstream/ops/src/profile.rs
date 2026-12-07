@@ -1,6 +1,7 @@
-//! Planar profiles: line families clipped to a region (`solidcore::prism::profile::line_family`).
-//! Validate the stored families, convert inputs field by field, and ask the kernel for
-//! complete bounded marks. Named patterns and PAT parsing stay in the app.
+//! Planar profiles: line families clipped to a region (`solidcore::prism::profile::line_family`),
+//! and a segment's Bézier spans ([`seg_spans`]). Validate the stored families, convert inputs
+//! field by field, and ask the kernel for complete bounded marks. Named patterns and PAT parsing
+//! stay in the app.
 use solidcore::prism::profile::line_family as kernel;
 use solidcore_convert as convert;
 use solidcore_record::profile::line_family::{Invalid, LineFamily};
@@ -84,3 +85,17 @@ pub fn dot_region(at: Vec2, width: f64) -> Option<Region2> {
         .as_ref()
         .map(convert::record_region2)
 }
+
+/// A segment's homogeneous Bézier spans `(x w, y w, w)`, in the direction it runs: a line one
+/// span of degree 1, an arc rational quadratics of at most a quarter turn each, the others their
+/// own control points (`solidcore::prism::profile::Seg2::spans`). `None` for a malformed segment
+/// (an arc past two turns, a Bézier of no degree).
+#[must_use]
+pub fn seg_spans(seg: &Seg2) -> Option<Vec<Vec<[f64; 3]>>> {
+    convert::seg2(seg).spans()
+}
+
+#[cfg(test)]
+#[path = "profile_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -1,0 +1,202 @@
+Solidsync-Patch: 0017 thread-oracle-coverage
+Crate: upstream/kernel-core
+What: Checks thread catalogue and limits table coverage in memory and removes test helpers used only by the omitted CSV comparisons.
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Why: The thread families' upstream comparisons pin row counts and unique keys independently of their external CSV data. Keep those guarantees and check that every catalogue key has a tap drill row.
+Guard: makepad-csg-brep-kernel-core/lib::generated_thread_tables_cover_the_registered_rows
+Upstreamable: no: Fab keeps the in-memory coverage checks when its sync omits the upstream CSV fixtures.
+Files: src/threads/knuckle/oracle.rs base=1189416b129e235c4e80b1c04162241335bb913659d39ed85d5c6233203ea826 result=c93135e6f5f4fdbea3e7166e58ec716f6bf428c312a221e04ba000db648666b1
+Files: src/threads/metric/oracle.rs base=c57e2055ac95f9e04ab03d4121d1c278ea1dbd0028be5d502cecb2dc826aec30 result=8dd8f56cc0eaf5cfeacbaa05bd66bc7a7a9ea1808e90aaa00d9778a1ad115036
+Files: src/threads/tests/catalogue.rs base=c9e3c886e9f566fecb5eea36c9c5dd2e59eca16d0b4ecb5c391002865ce4c27d result=eeb7e9277b20ab7cf2dc1451039487349bf9da5ba62a3fa72a371b5961351ffc
+Files: src/threads/tests/harness.rs base=891c3fe6f23cf42d9461b8befd8ce285c51f81a64069dcc1171f7734a95701d7 result=4001f9e633d70566bc1f190bfe97af305d410bfe1ed4f5f1c85be5c426843e04
+Files: src/threads/tests/metric.rs base=7ab0c05e4456350d78cbd012ebd4ee33a64f1dad45393f11eb35be76a6b263a3 result=91c84795c784261c93f8f0a49ea7ffa100797d8eac0689bdb453af1d695a36c3
+Files: src/threads/tests/trapezoidal.rs base=ae92dedb24934d1d72b65eee68a88e08cd5d51be2c5c70610daf47aaa9cf5e35 result=0d7c41bc012b133df0d2cf4547c8edaeaa701bb7b4d41822ce4bb33f7d0589f4
+---
+diff --git a/src/threads/knuckle/oracle.rs b/src/threads/knuckle/oracle.rs
+index d9d00e1fc9..6ec94772f2 100644
+--- a/src/threads/knuckle/oracle.rs
++++ b/src/threads/knuckle/oracle.rs
+@@ -3,10 +3,10 @@
+ //!
+ //! Built for the tests only: what is here exists only because of how the database wrote its files (the precision
+ //! the collection stored the pitch with, its ids). A program that uses the library has no need of it. The sizes the
+-//! catalogue holds out live in the family module ([`HELD_OUT_OF_THE_CATALOGUE`], [`in_catalogue`]), since the
+-//! catalogue module leaves them out too; they are named here as well.
++//! catalogue holds out live in the family module ([`super::HELD_OUT_OF_THE_CATALOGUE`],
++//! [`in_catalogue`]), since the catalogue module leaves them out too.
+ 
+-pub(crate) use super::{in_catalogue, HELD_OUT_OF_THE_CATALOGUE};
++pub(crate) use super::in_catalogue;
+ use super::{
+     Series, Thread, MAJOR_INTERNAL_FACTOR, MINOR_INTERNAL_FACTOR, PITCH_DIAMETER_FACTOR,
+     ROOT_DIAMETER_FACTOR,
+@@ -84,7 +84,7 @@ pub fn catalogue_dimensions(t: Thread) -> crate::Result<CatalogueDimensions> {
+ }
+ 
+ /// The knuckle rows of `catalogue/threads.csv`, in its order (by ascending diameter): every thread of both series
+-/// but [`HELD_OUT_OF_THE_CATALOGUE`]. Key: `item|designation`.
++/// but [`super::HELD_OUT_OF_THE_CATALOGUE`]. Key: `item|designation`.
+ pub fn catalogue_rows() -> crate::Result<Vec<Row>> {
+     let mut rows = Vec::new();
+     for t in super::all_threads()
+diff --git a/src/threads/metric/oracle.rs b/src/threads/metric/oracle.rs
+index c3a85eeb27..6feda0db16 100644
+--- a/src/threads/metric/oracle.rs
++++ b/src/threads/metric/oracle.rs
+@@ -5,7 +5,7 @@
+ //! order its collection holds the sizes in, its spelling of an MJ designation, its ids, the order it lists the
+ //! classes in, and its note on a row). A program that uses the library has no need of it.
+ 
+-use super::iso965::{self, Position, Tolerance};
++use super::iso965::{self, Position};
+ use super::{
+     class, mm_text, Class, ClassLimits, Profile, Series, Thread, ISO_COARSE_MAX, K_MINOR_EXTERNAL,
+     K_MINOR_INTERNAL, K_MJ_MINOR_INTERNAL, K_MJ_ROOT, K_PITCH, MJ_ROOT_RADIUS,
+@@ -392,7 +392,3 @@ pub fn catalogue_rows() -> crate::Result<Vec<Row>> {
+     Ok(rows)
+ }
+ 
+-/// The tolerance kinds of a table row as `all/tables-all.csv` writes their columns: `TD2 grade 4`, `Td grade 6`.
+-pub fn column(t: Tolerance, grade: u8) -> String {
+-    format!("{} grade {grade}", t.symbol())
+-}
+diff --git a/src/threads/tests/catalogue.rs b/src/threads/tests/catalogue.rs
+index bd61581e8c..77f83045d3 100644
+--- a/src/threads/tests/catalogue.rs
++++ b/src/threads/tests/catalogue.rs
+@@ -18,7 +18,7 @@ use crate::threads::{
+     unj, whitworth, Side, ThreadFailure,
+ };
+ use common::{
+-    failure, Table, HOSTILE_F64, HOSTILE_TEXT, HOSTILE_U64,
++    failure, HOSTILE_F64, HOSTILE_TEXT, HOSTILE_U64,
+ };
+ 
+ 
+@@ -44,14 +44,6 @@ use common::{
+ 
+ 
+ 
+-/// One part of the comparison: the rows it takes (by the file's cells), the columns it compares and the columns it
+-/// names with a reason. Every other column is compared in another part.
+-struct Part {
+-    name: &'static str,
+-    selects: fn(&Table, &[String]) -> bool,
+-    compares: &'static [&'static str],
+-    names: &'static [(&'static str, &'static str)],
+-}
+ 
+ 
+ 
+diff --git a/src/threads/tests/harness.rs b/src/threads/tests/harness.rs
+index 9dfb17b1ad..e9f69faa74 100644
+--- a/src/threads/tests/harness.rs
++++ b/src/threads/tests/harness.rs
+@@ -1,6 +1,6 @@
+-//! Tests of the oracle harness itself (the module `common`): the csv reader, `compare` failing on every kind of
+-//! difference, and the copies in `tests/data/threads` being the database's files unchanged. Without these, a fault
+-//! in `compare` (a `same` that always says yes) would let every family's oracle test pass on nothing.
++//! In-memory checks of the thread oracle. The CSV parser reads sample strings, and the
++//! comparator checks row order, keys and cell values. The generated tables also retain the
++//! upstream row counts, with a matching tap drill row for each catalogue entry.
+ 
+ use super::common;
+ 
+@@ -8,6 +8,56 @@ use crate::threads::oracle::{Cell, Row};
+ use crate::threads::Provenance;
+ use common::{compare, parse_csv, Comparison, Covered, Table};
+ 
++/// Upstream's thread-family comparisons fix the number of records in each table and
++/// require a unique key for every record. These properties also hold without CSV input.
++#[test]
++fn generated_thread_tables_cover_the_registered_rows() {
++    use crate::threads::{
++        acme, buttress, catalogue, hose, metric, pipe, sti, tap_drills, trapezoidal, unified, unj,
++        whitworth,
++    };
++    use std::collections::HashSet;
++
++    fn check_rows(name: &str, rows: Vec<Row>, expected: usize) {
++        assert_eq!(rows.len(), expected, "{name} row count");
++        let mut keys = HashSet::new();
++        for row in &rows {
++            assert!(keys.insert(&row.key), "{name} repeats {}", row.key);
++        }
++    }
++
++    check_rows("acme", acme::oracle::limits_file_rows().unwrap(), 386);
++    check_rows("buttress", buttress::oracle::limits_file_rows().unwrap(), 1428);
++    check_rows("hose", hose::oracle::limits_file_rows().unwrap(), 36);
++    check_rows("metric", metric::oracle::limits_file_rows().unwrap(), 9298);
++    check_rows("pipe G", pipe::oracle::limits_g_rows().unwrap(), 72);
++    check_rows("pipe R", pipe::oracle::limits_r_rows().unwrap(), 45);
++    check_rows("pipe NPT", pipe::oracle::limits_npt_rows().unwrap(), 72);
++    check_rows("pipe straight", pipe::oracle::limits_straight_rows().unwrap(), 93);
++    check_rows("STI", sti::oracle::limits_file_rows().unwrap(), 104);
++    check_rows("trapezoidal", trapezoidal::oracle::limits_file_rows().unwrap(), 520);
++    check_rows("unified", unified::oracle::limits_file_rows().unwrap(), 2024);
++    check_rows("UNJ", unj::oracle::limits_file_rows().unwrap(), 442);
++    check_rows("Whitworth", whitworth::oracle::limits_file_rows().unwrap(), 328);
++    check_rows("ISO tap drills", tap_drills::oracle::iso_file_rows().unwrap(), 198);
++    check_rows("unified tap drills", tap_drills::oracle::unified_file_rows().unwrap(), 719);
++
++    let catalogue = catalogue::oracle::catalogue_rows().unwrap();
++    let drills = tap_drills::oracle::catalogue_rows().unwrap();
++    let drill_keys: HashSet<_> = drills.iter().map(|row| &row.key).collect();
++    for row in &catalogue {
++        let Some(Cell::Text(item)) = row.get("item") else {
++            panic!("missing item in {}", row.key);
++        };
++        let designation = catalogue::oracle::designation_of(row);
++        assert_eq!(row.key, format!("{item}|{designation}"));
++        assert!(drill_keys.contains(&row.key), "missing drill row for {}", row.key);
++    }
++    // The upstream comparison checks drills for 1844 rows and names the collected drills for 332.
++    check_rows("catalogue", catalogue, 1844 + 332);
++    check_rows("catalogue tap drills", drills, 1844 + 332);
++}
++
+ #[test]
+ fn csv_reader_handles_quotes_and_the_byte_order_mark() {
+     let text = "\u{feff}a,b,c\r\n1,\"x, y\",\"say \"\"hi\"\"\"\r\n2,\"two\nlines\",\r\n";
+diff --git a/src/threads/tests/metric.rs b/src/threads/tests/metric.rs
+index acebff2c93..1bfdbc15c0 100644
+--- a/src/threads/tests/metric.rs
++++ b/src/threads/tests/metric.rs
+@@ -35,13 +35,6 @@ use crate::threads::{Side, ThreadFailure};
+ 
+ 
+ 
+-fn num(v: &str) -> Option<f64> {
+-    if v == "None" || v.is_empty() {
+-        None
+-    } else {
+-        Some(v.parse().unwrap())
+-    }
+-}
+ 
+ 
+ 
+diff --git a/src/threads/tests/trapezoidal.rs b/src/threads/tests/trapezoidal.rs
+index 4ec49a2e16..6734ed22d0 100644
+--- a/src/threads/tests/trapezoidal.rs
++++ b/src/threads/tests/trapezoidal.rs
+@@ -4,8 +4,6 @@
+ //! database read them, that the limits file holds the plan's threads only, and hostile input to every public
+ //! function.
+ 
+-use std::collections::HashMap;
+-
+ use super::common::{
+     failure, HOSTILE_F64, HOSTILE_TEXT, HOSTILE_U64,
+ };
+@@ -58,9 +56,6 @@ fn limits_file_counts() {
+ 
+ 
+ 
+-fn num(row: &HashMap<String, String>, k: &str) -> Option<f64> {
+-    row.get(k).and_then(|v| v.parse::<f64>().ok())
+-}
+ 
+ 
+ 

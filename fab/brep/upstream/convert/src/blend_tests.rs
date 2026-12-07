@@ -42,6 +42,7 @@
             kind: r::SupportKindRecord::Plane,
             form,
             revolution: None,
+            plane: None,
         };
         let d = r::BlendDefinition::Procedural(Box::new(r::BlendDefinitionRecord {
             supports: [plane.clone(), plane],
@@ -93,11 +94,13 @@
                     kind: r::SupportKindRecord::Cylinder,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
                 r::SupportRecord::Nurbs {
                     kind: r::SupportKindRecord::Free,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
             ],
             sides: [1., -1.],
@@ -131,6 +134,7 @@
                     kind: r::SupportKindRecord::Plane,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
             ],
             radius: r::RadiusRecord::Constant { offsets: [2., 3.] },
@@ -144,11 +148,13 @@
                     kind: r::SupportKindRecord::Plane,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
                 r::SupportRecord::Nurbs {
                     kind: r::SupportKindRecord::Cylinder,
                     form,
                     revolution: None,
+                    plane: None,
                 },
             ],
             radius: 0.3,

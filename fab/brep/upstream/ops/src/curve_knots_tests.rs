@@ -3,6 +3,14 @@
     use crate::curve::cv_curve;
     use solidcore::nurbs::knots::Side;
 
+    fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+
+    fn norm(a: [f64; 3]) -> f64 {
+        (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+    }
+
     /// Six control points no cubic with fewer knots passes through.
     const WAVE: [[f64; 3]; 6] = [
         [0.0, 0.0, 0.0],
@@ -227,10 +235,104 @@
             let r2 = p[0] * p[0] + p[1] * p[1];
             assert!((r2 - 100.0).abs() < 1e-9, "r² = {r2}");
         }
-        // a rational curve's removal and lowering wait for a certified rational bound
+        // a rational curve's lowering waits for a certified rational bound
         assert_eq!(set_degree(&cubic, 2, 1.0), Err(Error::Argument));
+        // a knot inserted in it comes out again: the same arc on its three points, the bound
+        // the rational one (rounding on a curve of size 10)
         let more = insert_knot(&arc, 0.5).unwrap();
-        assert_eq!(remove_knot(&more, 0.5, 1.0), Err(Error::Argument));
+        assert_eq!(parts(&more).1, 4);
+        let (back, bound) = remove_knot(&more, 0.5, 1e-9).unwrap();
+        assert!(matches!(back, Curve::RationalSpline { .. }));
+        assert_eq!(parts(&back).1, 3);
+        assert!(bound <= 1e-9, "{bound}");
+        same_shape(&arc, &back, 1e-12);
+    }
+
+    /// A smooth curve put into Bezier form (each inner knot inserted until held three times) loses
+    /// every copy again under `without_smooth_joints`: the same six control points, every point
+    /// within the tolerance (sampled at 1001 parameters), the bound returned within it. As a
+    /// rational curve (weights not all one) the same. A joint where the curve turns a corner keeps
+    /// all its copies.
+    #[test]
+    fn smooth_joints_come_out_and_a_corner_stays() {
+        let w = [1.0, 2.0, 0.5, 1.5, 1.0, 1.0];
+        let plain = cv_curve(&WAVE, 3).unwrap();
+        let Curve::Spline { knots, .. } = &plain else {
+            panic!("a spline")
+        };
+        let rational = Curve::RationalSpline {
+            knots: knots.clone(),
+            homogeneous: WAVE
+                .iter()
+                .zip(w)
+                .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, w])
+                .collect(),
+        };
+        for c in [plain, rational] {
+            let inner: Vec<f64> = parts(&c)
+                .0
+                .iter()
+                .copied()
+                .filter(|k| *k > 0.0 && *k < 1.0)
+                .collect();
+            let mut bezier = c.clone();
+            for t in &inner {
+                bezier = insert_knot(&insert_knot(&bezier, *t).unwrap(), *t).unwrap();
+            }
+            assert_eq!(parts(&bezier).1, 3 * (inner.len() + 1) + 1, "Bezier form");
+            let (fewer, bound) = without_smooth_joints(&bezier, 1e-9).unwrap();
+            assert_eq!(parts(&fewer).1, 6, "{fewer:?}");
+            assert!(bound <= 1e-9, "{bound}");
+            for i in 0..=1000 {
+                let t = f64::from(i) / 1000.0;
+                assert!(norm(sub(at(&c, t), at(&fewer, t))) <= 1e-9, "at {t}");
+            }
+        }
+        // a corner: two lines' worth of a cubic meeting at a right angle at t = 0.5
+        let corner = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [3.0, 1.0, 0.0],
+                [3.0, 2.0, 0.0],
+                [3.0, 3.0, 0.0],
+            ],
+        };
+        let (kept, bound) = without_smooth_joints(&corner, 1e-9).unwrap();
+        assert_eq!(parts(&kept).1, 7);
+        assert_eq!(bound, 0.0);
+    }
+
+    /// A rational cubic whose middle weight is not one, its interior knot taken out: the move is
+    /// real, and its certified bound is never below the distance between the two curves at the
+    /// same parameter, sampled at 1001 parameters; a tolerance below the bound keeps the knot.
+    #[test]
+    fn a_rational_removal_is_bounded_by_its_certificate() {
+        let w = [1.0, 2.0, 0.5, 1.5, 1.0, 1.0];
+        let curve = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.4, 0.7, 1.0, 1.0, 1.0, 1.0],
+            homogeneous: WAVE
+                .iter()
+                .zip(w)
+                .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, w])
+                .collect(),
+        };
+        let (fewer, bound) = remove_knot(&curve, 0.4, 100.0).unwrap();
+        assert_eq!(parts(&fewer).1, 5);
+        let mut largest = 0.0_f64;
+        for i in 0..=1000 {
+            let t = f64::from(i) / 1000.0;
+            largest = largest.max(norm(sub(at(&curve, t), at(&fewer, t))));
+        }
+        assert!(largest > 1e-3, "the removal moves the curve: {largest}");
+        assert!(largest <= bound, "sampled {largest} past the bound {bound}");
+        assert!(matches!(
+            remove_knot(&curve, 0.4, 0.5 * bound),
+            Err(Error::PastTolerance { .. })
+        ));
     }
 
     #[test]
@@ -364,6 +466,323 @@
             points: WAVE.to_vec(),
         };
         assert_eq!(joints(&short, [0.0, 1.0]), Err(Error::Argument));
+    }
+
+    /// A clamped cubic chain of Bezier pieces over `[t0, t1]` through `m` samples of a curve: knots
+    /// of multiplicity 3 at the joints, a Hermite fit of each piece, as a fine trace is held.
+    fn chain(
+        m: usize,
+        [t0, t1]: [f64; 2],
+        f: impl Fn(f64) -> [f64; 3],
+        df: impl Fn(f64) -> [f64; 3],
+    ) -> Curve {
+        let h = (t1 - t0) / (m - 1) as f64;
+        let mut knots = vec![t0; 4];
+        let mut points = Vec::new();
+        for k in 0..m - 1 {
+            let (a, z) = (t0 + k as f64 * h, t0 + (k + 1) as f64 * h);
+            let (p0, p1, d0, d1) = (f(a), f(z), df(a), df(z));
+            if k == 0 {
+                points.push(p0);
+            }
+            points.push([0, 1, 2].map(|c| p0[c] + d0[c] * h / 3.0));
+            points.push([0, 1, 2].map(|c| p1[c] - d1[c] * h / 3.0));
+            points.push(p1);
+            if k + 1 < m - 1 {
+                knots.extend([z; 3]);
+            }
+        }
+        knots.extend([t1; 4]);
+        Curve::Spline { knots, points }
+    }
+
+    fn helix(t: f64) -> [f64; 3] {
+        let a = 6.0 * std::f64::consts::PI * t;
+        [3.0 * a.cos(), 3.0 * a.sin(), 20.0 * t]
+    }
+
+    fn dhelix(t: f64) -> [f64; 3] {
+        let a = 6.0 * std::f64::consts::PI * t;
+        let w = 6.0 * std::f64::consts::PI;
+        [-3.0 * w * a.sin(), 3.0 * w * a.cos(), 20.0]
+    }
+
+    /// The count of control points and the knots of a spline of any size.
+    fn count_of(c: &Curve) -> usize {
+        match c {
+            Curve::Spline { points, .. } => points.len(),
+            _ => panic!("a spline: {c:?}"),
+        }
+    }
+
+    /// The point of the spline `c` (of any size) at `t`.
+    fn long_at(c: &Curve, t: f64) -> [f64; 3] {
+        let Curve::Spline { knots, points } = c else {
+            panic!("a spline: {c:?}")
+        };
+        let p = long_nurb_of(knots, points)
+            .unwrap()
+            .eval(t, Side::Left)
+            .unwrap();
+        [p.x, p.y, p.z]
+    }
+
+    /// The largest distance of two splines sampled across `[a, z]`.
+    fn gap(x: &Curve, y: &Curve, [a, z]: [f64; 2]) -> f64 {
+        (0..=4000)
+            .map(|i| {
+                let t = a + (z - a) * f64::from(i) / 4000.0;
+                norm(sub(long_at(x, t), long_at(y, t)))
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// 1400 pieces: 4201 points, past the 4096 the record holds, brought down to the cap by knot
+    /// removal. The sum of the certified bounds is within the budget and bounds the real gap.
+    #[test]
+    fn a_long_chain_comes_down_to_the_cap_within_its_budget() {
+        let c = chain(1401, [0.0, 1.0], helix, dhelix);
+        assert_eq!(count_of(&c), 4201);
+        let budget = 2e-3;
+        let (reduced, bound) = reduce_to_points(&c, 4096, budget, &[]).unwrap();
+        assert!(count_of(&reduced) <= 4096, "{}", count_of(&reduced));
+        assert!(
+            bound > 0.0 && bound <= budget,
+            "bound {bound} budget {budget}"
+        );
+        let real = gap(&c, &reduced, [0.0, 1.0]);
+        assert!(real <= bound, "real {real} bound {bound}");
+        assert!(check_curve(&reduced, &mut Budget::input()).is_ok());
+        // the ends do not move
+        for t in [0.0, 1.0] {
+            assert_eq!(long_at(&c, t), long_at(&reduced, t));
+        }
+    }
+
+    /// Knots inserted exactly add points and no shape: taking them out costs nothing, so a curve
+    /// that reduces to the cap alone reduces to it with a thousand of them added, however many
+    /// knots there are to try.
+    #[test]
+    fn exact_extra_knots_do_not_make_a_reducible_curve_refused() {
+        let m = 3000usize;
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..m - 3).map(|i| i as f64));
+        knots.extend([(m - 3) as f64; 4]);
+        let points: Vec<[f64; 3]> = (0..m)
+            .map(|i| {
+                let amp = if i < 2500 { 1.0 } else { 0.5 };
+                [i as f64 * 0.3, if i % 2 == 0 { amp } else { -amp }, 0.0]
+            })
+            .collect();
+        let base = Curve::Spline { knots, points };
+        // the budget is the cheapest single removal of the base curve, and a hundredth over
+        let cheapest = (1..m - 3)
+            .filter_map(|i| remove_knot(&base, i as f64, f64::MAX).ok().map(|(_, b)| b))
+            .fold(f64::MAX, f64::min);
+        let budget = cheapest * 1.01;
+        assert!(reduce_to_points(&base, m - 1, budget, &[]).is_ok());
+        let mut padded = base.clone();
+        for i in 0..1023 {
+            padded = insert_knot(&padded, f64::from(i) + 0.5).unwrap();
+        }
+        assert_eq!(count_of(&padded), m + 1023);
+        let (reduced, bound) = reduce_to_points(&padded, m - 1, budget, &[]).unwrap();
+        assert_eq!(count_of(&reduced), m - 1);
+        assert!(bound <= budget, "bound {bound} budget {budget}");
+    }
+
+    /// The work grows a little faster than the number of points, not as its square: a trace of
+    /// 50401 points (16800 pieces) comes down to the record's cap well inside a few seconds.
+    #[test]
+    fn a_very_long_chain_comes_down_in_time() {
+        let pieces = if cfg!(debug_assertions) { 2801 } else { 16801 };
+        let c = chain(pieces, [0.0, 1.0], helix, dhelix);
+        let budget = 2e-3;
+        let started = std::time::Instant::now();
+        let (reduced, bound) = reduce_to_points(&c, 4096, budget, &[0.0, 1.0]).unwrap();
+        let took = started.elapsed();
+        assert!(count_of(&reduced) <= 4096 && bound <= budget);
+        assert!(gap(&c, &reduced, [0.0, 1.0]) <= bound);
+        // a quadratic reduction took 3 minutes here; this has 10 times the room of what it needs
+        if !cfg!(debug_assertions) {
+            assert!(took.as_secs_f64() < 5.0, "{took:?}");
+        }
+    }
+
+    /// A budget too small for the cap is refused in about the time the cap is reached in: the
+    /// refusal makes the same removals and one certified comparison, and tries nothing more. The
+    /// least of three runs of each, taken in turn, so a busy machine slows both alike.
+    #[test]
+    fn a_refusal_takes_about_as_long_as_a_reduction() {
+        let pieces = if cfg!(debug_assertions) { 2801 } else { 16801 };
+        let c = chain(pieces, [0.0, 1.0], helix, dhelix);
+        let (mut reached, mut refused) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let done = reduce_to_points(&c, 4096, 2e-3, &[0.0, 1.0]);
+            reached = reached.min(started.elapsed().as_secs_f64());
+            assert!(done.is_ok(), "{done:?}");
+            let started = std::time::Instant::now();
+            let done = reduce_to_points(&c, 4096, 1e-10, &[0.0, 1.0]);
+            refused = refused.min(started.elapsed().as_secs_f64());
+            assert!(
+                matches!(done, Err(Error::PastTolerance { bound }) if bound > 1e-10),
+                "{done:?}"
+            );
+        }
+        assert!(
+            refused < 2.0 * reached,
+            "refused in {refused} s, reached in {reached} s"
+        );
+    }
+
+    /// The kernel's own function takes no budget that is not a number, finite and positive, as
+    /// an error and not a loop.
+    #[test]
+    fn the_kernels_reduction_refuses_a_budget_that_is_not_a_usable_number() {
+        let Curve::Spline { knots, points } = chain(301, [0.0, 1.0], helix, dhelix) else {
+            panic!("a chain is a spline");
+        };
+        let nurb = long_nurb_of(&knots, &points).unwrap();
+        for budget in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let r = solidcore::nurbs::crv_reduce::reduce_to_points(nurb.clone(), 600, budget, &[]);
+            assert!(r.is_err(), "{budget}");
+        }
+    }
+
+    #[test]
+    fn a_spline_within_the_cap_is_returned_as_it_is() {
+        let c = cv_curve(&WAVE, 3).unwrap();
+        assert_eq!(reduce_to_points(&c, 4096, 1e-3, &[]), Ok((c, 0.0)));
+    }
+
+    /// A budget that is not finite, is zero or negative, or is too small to divide (subnormal) is
+    /// refused at once: nothing loops on it, and no number not a number lets a removal through.
+    #[test]
+    fn a_budget_that_is_not_a_usable_number_is_refused_without_a_loop() {
+        let c = chain(301, [0.0, 1.0], helix, dhelix);
+        for budget in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -1e-3,
+            1e-322,
+            f64::MIN_POSITIVE / 2.0,
+        ] {
+            assert_eq!(
+                reduce_to_points(&c, 600, budget, &[]),
+                Err(Error::Argument),
+                "{budget}"
+            );
+        }
+        // a cap that cannot be reached ends in the refusal too, with a small usable budget
+        let tiny = reduce_to_points(&c, 100, 1e-300, &[]);
+        assert!(matches!(tiny, Err(Error::PastTolerance { .. })), "{tiny:?}");
+    }
+
+    /// A corner (a joint held as many times as the degree, its sides at an angle) is kept whatever
+    /// the budget: the pieces next to it are so short that taking the knot out moves the curve
+    /// less than the budget, and the curve would be smooth there.
+    #[test]
+    fn a_corner_is_kept() {
+        for angle in [60.0_f64, 90.0, 120.0] {
+            let turn = angle.to_radians();
+            // two straight arms of 100 cubic pieces each, meeting at (0.5, 0, 0) at 0.5
+            let end = [0.5 + 0.5 * turn.cos(), 0.5 * turn.sin(), 0.0];
+            let (mut knots, mut points) = (vec![0.0; 4], vec![[0.0; 3]]);
+            let corner = [0.5, 0.0, 0.0];
+            for (from, to, lo) in [([0.0; 3], corner, 0.0), (corner, end, 0.5)] {
+                for k in 0..100 {
+                    let at = |x: f64| [0, 1, 2].map(|c| from[c] + (to[c] - from[c]) * x);
+                    let x = |q: f64| (f64::from(k) + q) / 100.0;
+                    points.extend([at(x(1.0 / 3.0)), at(x(2.0 / 3.0)), at(x(1.0))]);
+                    if k < 99 || lo == 0.0 {
+                        knots.extend([lo + 0.5 * x(1.0); 3]);
+                    }
+                }
+            }
+            knots.extend([1.0; 4]);
+            let c = Curve::Spline { knots, points };
+            assert_eq!(count_of(&c), 601);
+            let (reduced, bound) = reduce_to_points(&c, 400, 1e-2, &[]).unwrap();
+            let Curve::Spline { knots, .. } = &reduced else {
+                panic!("a spline")
+            };
+            assert_eq!(multiplicity(knots, 0.5), 3, "{angle} degrees: {bound}");
+            assert!(count_of(&reduced) <= 400);
+        }
+    }
+
+    /// A curve whose knot domain is wider than the part of it an edge uses: the points at the
+    /// edge's two ends (`keep`) stay where they were, the reduction taking the knots out that
+    /// leave them be.
+    #[test]
+    fn the_points_to_keep_do_not_move() {
+        let (f, df) = (
+            |t: f64| helix((t + 0.2) / 1.4),
+            |t: f64| dhelix((t + 0.2) / 1.4).map(|x| x / 1.4),
+        );
+        let c = chain(1401, [-0.2, 1.2], f, df);
+        let budget = 4e-3;
+        let (reduced, bound) = reduce_to_points(&c, 4096, budget, &[0.0, 1.0]).unwrap();
+        assert!(count_of(&reduced) <= 4096 && bound <= budget);
+        for t in [-0.2, 0.0, 1.0, 1.2] {
+            let moved = norm(sub(long_at(&c, t), long_at(&reduced, t)));
+            assert!(moved <= 1e-9 * budget + 1e-12, "at {t}: {moved}");
+        }
+        assert!(gap(&c, &reduced, [-0.2, 1.2]) <= bound);
+    }
+
+    /// A rational spline over the cap is refused, as the kernel certifies no bound for it; so is
+    /// a cap its degree cannot hold, one the record does not hold, and a spline not clamped.
+    #[test]
+    fn what_cannot_be_reduced_is_refused() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [10.0, 0.0, 0.0, 1.0],
+                [10.0 * w, 10.0 * w, 0.0, w],
+                [0.0, 10.0, 0.0, 1.0],
+            ],
+        };
+        assert_eq!(reduce_to_points(&arc, 2, 1.0, &[]), Err(Error::Argument));
+        let c = chain(1401, [0.0, 1.0], helix, dhelix);
+        assert_eq!(reduce_to_points(&c, 3, 1.0, &[]), Err(Error::Argument));
+        assert_eq!(reduce_to_points(&c, 4097, 1.0, &[]), Err(Error::Argument));
+        assert_eq!(
+            reduce_to_points(&c, 4096, 1.0, &[f64::NAN]),
+            Err(Error::Argument)
+        );
+        let Curve::Spline { knots, mut points } = c else {
+            panic!("a spline")
+        };
+        let mut open = knots.clone();
+        open[0] = -1.0;
+        let open = Curve::Spline {
+            knots: open,
+            points: points.clone(),
+        };
+        assert_eq!(
+            reduce_to_points(&open, 4096, 1.0, &[]),
+            Err(Error::Argument)
+        );
+        points[7][0] = f64::NAN;
+        let nan = Curve::Spline { knots, points };
+        assert_eq!(reduce_to_points(&nan, 4096, 1.0, &[]), Err(Error::Argument));
+    }
+
+    /// The cap is not reached within a budget too small for it: refused with the certified distance
+    /// of the curve that reaches it, past the budget.
+    #[test]
+    fn a_budget_too_small_for_the_cap_is_refused_with_its_bound() {
+        let c = chain(301, [0.0, 1.0], helix, dhelix);
+        let budget = 1e-12;
+        match reduce_to_points(&c, 100, budget, &[]) {
+            Err(Error::PastTolerance { bound }) => assert!(bound > budget, "{bound}"),
+            other => panic!("{other:?}"),
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

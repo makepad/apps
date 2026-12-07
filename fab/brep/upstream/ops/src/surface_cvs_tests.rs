@@ -374,4 +374,195 @@
         );
     }
 
+    /// A ruled sheet between two cubic Béziers reads as a 4 by 2 net (or 2 by 4: the kernel
+    /// picks which way u runs): degree 3 along the curves on the knots 0, 0, 0, 0, 1, 1, 1, 1
+    /// and degree 1 across them on 0, 0, 1, 1, both clamped, neither periodic, on the box
+    /// [0, 1] x [0, 1]; one face, untrimmed, polynomial, used by its shell.
+    #[test]
+    fn a_ruled_sheets_face_net_reports_its_knots_and_degrees() {
+        let s = sheet();
+        let read = face_surface_net(&s, 0, 1000).unwrap();
+        let net = &read.net;
+        let along_u = net.rows == 4;
+        assert_eq!(
+            (net.rows, net.cols),
+            if along_u { (4, 2) } else { (2, 4) },
+            "{net:?}"
+        );
+        let (cubic, linear) = (
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        if along_u {
+            assert_eq!(net.degree, [3, 1]);
+            assert_eq!(net.knots, [cubic, linear]);
+        } else {
+            assert_eq!(net.degree, [1, 3]);
+            assert_eq!(net.knots, [linear, cubic]);
+        }
+        assert_eq!(net.clamped, [true, true]);
+        assert_eq!(net.periodic, [false, false]);
+        assert_eq!(net.domain, [[0.0, 1.0], [0.0, 1.0]]);
+        assert!(net.weights.is_empty() && net.ties.is_empty(), "{net:?}");
+        assert!(!read.rational && !read.trimmed, "{read:?}");
+        assert!(read.same_sense.is_some(), "its shell uses it");
+        // the same net the edits read
+        let edit = control_net(&s).unwrap();
+        assert_eq!(*net, edit);
+    }
+
+    /// A trimmed face's net reads (its whole surface's), flagged trimmed; a face on a plane is
+    /// refused by its kind, a net past the cap by its size, a face past the list by its index;
+    /// a surface on periodic knots says so.
+    #[test]
+    fn a_face_net_reads_trimmed_faces_and_refuses_by_kind_and_size() {
+        let mut smaller = sheet();
+        smaller.faces[0].domain[0][1] *= 0.5;
+        let read = face_surface_net(&smaller, 0, 1000).unwrap();
+        assert!(read.trimmed);
+        assert_eq!(read.edit_refusal(), Some(NetRefusal::Trimmed));
+        assert_eq!(
+            face_surface_net(&sheet(), 0, 1000).unwrap().edit_refusal(),
+            None
+        );
+        assert_eq!(read.net, face_surface_net(&sheet(), 0, 1000).unwrap().net);
+        assert_eq!(
+            face_surface_net(&sheet(), 0, 7),
+            Err(NetRefusal::TooLarge { count: 8, max: 7 })
+        );
+        assert_eq!(
+            face_surface_net(&sheet(), 1, 1000),
+            Err(NetRefusal::NoFace { face: 1, faces: 1 })
+        );
+        let cube = crate::make_box([0.0; 3], [1.0, 2.0, 3.0])
+            .unwrap()
+            .to_record()
+            .unwrap()
+            .0;
+        assert_eq!(
+            face_surface_net(&cube, 0, 1000),
+            Err(NetRefusal::NotSpline { kind: "plane" })
+        );
+        let mut unclamped = bicubic();
+        let Surface::Spline { u_knots, .. } = &mut unclamped.faces[0].surface else {
+            panic!("a spline sheet")
+        };
+        *u_knots = vec![-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0];
+        let read = face_surface_net(&unclamped, 0, 1000).unwrap();
+        assert_eq!(read.edit_refusal(), Some(NetRefusal::Periodic));
+        let net = read.net;
+        assert_eq!(
+            (net.clamped, net.periodic, net.domain),
+            ([false, true], [true, false], [[0.0, 1.0], [0.0, 1.0]])
+        );
+    }
+
+    /// The bicubic's net with the knot 0.5 inserted once along u (Boehm's insertion into a
+    /// cubic Bézier: every new point halfway between two old ones, *The NURBS Book* §5.2):
+    /// five rows on the u knots 0, 0, 0, 0, 0.5, 1, 1, 1, 1, the same surface exactly.
+    fn bicubic_refined() -> Brep {
+        let mut s = bicubic();
+        let Surface::Spline {
+            u_knots, points, ..
+        } = &mut s.faces[0].surface
+        else {
+            panic!("a spline sheet")
+        };
+        let half = |a: [f64; 3], b: [f64; 3]| {
+            [
+                0.5 * (a[0] + b[0]),
+                0.5 * (a[1] + b[1]),
+                0.5 * (a[2] + b[2]),
+            ]
+        };
+        let p = points.clone();
+        let cols = p[0].len();
+        let row = |f: &dyn Fn(usize) -> [f64; 3]| (0..cols).map(f).collect::<Vec<[f64; 3]>>();
+        *points = vec![
+            row(&|j| p[0][j]),
+            row(&|j| half(p[0][j], p[1][j])),
+            row(&|j| half(p[1][j], p[2][j])),
+            row(&|j| half(p[2][j], p[3][j])),
+            row(&|j| p[3][j]),
+        ];
+        *u_knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        s
+    }
+
+    /// A smooth net has nothing to say: no near points, no creases, no knot to remove (the
+    /// bicubic has none inside).
+    #[test]
+    fn a_smooth_bicubic_checks_clean() {
+        let check = face_net_check(&bicubic(), 0, 1000, 0.2).unwrap();
+        assert!(
+            check.findings.near.is_empty() && check.findings.creases.is_empty(),
+            "{check:?}"
+        );
+        assert_eq!(check.knots, KnotCheck::NoneRemovable);
+        assert!(check.findings.spacing > 0.0);
+    }
+
+    /// The bicubic with a knot inserted is over-specified: the kernel removes the inserted knot
+    /// again, back to 4 by 4 points, within rounding of the surface (its certified bound), and
+    /// at either preset tolerance.
+    #[test]
+    fn an_inserted_knot_is_removable_within_the_tolerance() {
+        let s = bicubic_refined();
+        let read = face_surface_net(&s, 0, 1000).unwrap();
+        assert_eq!((read.net.rows, read.net.cols), (5, 4));
+        assert!(!read.trimmed, "{read:?}");
+        for tol in [0.2, 0.05] {
+            let check = face_net_check(&s, 0, 1000, tol).unwrap();
+            let KnotCheck::Removable {
+                removed,
+                count,
+                bound,
+            } = check.knots
+            else {
+                panic!("removable at {tol}: {check:?}")
+            };
+            assert_eq!(count, [4, 4]);
+            assert_eq!(
+                removed,
+                [
+                    vec![RemovedKnot {
+                        value: 0.5,
+                        times: 1
+                    }],
+                    vec![]
+                ]
+            );
+            assert!((0.0..1e-9).contains(&bound), "{bound}");
+        }
+        // a tolerance that is no positive number checks no knots, and says so
+        for tol in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                face_net_check(&s, 0, 1000, tol).unwrap().knots,
+                KnotCheck::Skipped(KnotSkip::Tolerance)
+            );
+        }
+        // refusals as the net's read
+        assert_eq!(
+            face_net_check(&s, 0, 19, 0.2),
+            Err(NetRefusal::TooLarge { count: 20, max: 19 })
+        );
+        assert_eq!(
+            face_net_check(&s, 3, 1000, 0.2),
+            Err(NetRefusal::NoFace { face: 3, faces: 1 })
+        );
+    }
+
+    /// A knot whose removal moves the surface past the tolerance stays: the bent bicubic refined
+    /// and then one inner point moved by 1 is no longer a cubic Bézier within 0.05.
+    #[test]
+    fn a_needed_knot_is_not_removable() {
+        let mut s = bicubic_refined();
+        let Surface::Spline { points, .. } = &mut s.faces[0].surface else {
+            panic!("a spline sheet")
+        };
+        points[2][1][2] += 1.0;
+        let check = face_net_check(&s, 0, 1000, 0.05).unwrap();
+        assert_eq!(check.knots, KnotCheck::NoneRemovable, "{check:?}");
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -49,6 +49,15 @@ fn locate<'a>(rule: &'a Orphan, files: &BTreeMap<&'a str, File<'_>>, graph: &Gra
             if contains(&file.cuts, s.toks[keyword].lo as usize) { continue; }
             let local = s.item_path(keyword);
             if !file.modules.iter().any(|m| qualify(m, &local) == rule.item) { continue; }
+            let end = s.item(head, s.limit(start)).map_err(|e| format!("{}: {e}", rule.label()))?
+                .ok_or_else(|| format!("{}: unrecognised item", rule.label()))?;
+            if let (T::KwUse, Some(name)) = (kind, rule.name.as_deref()) {
+                // A module import and a grouped use from it share their item path.
+                // Look for its bound leaf with the same walker that cuts it.
+                let mut present = false;
+                prune_use(s, keyword + 1..end - 1, &mut |leaf| { present |= leaf == name; false }, &mut Vec::new());
+                if !present { continue; }
+            }
             if found.is_some() || file.modules.len() != 1 {
                 return Err(format!("{}: ambiguous item at {path}:{}", rule.label(), s.line(keyword)));
             }
@@ -70,8 +79,6 @@ fn locate<'a>(rule: &'a Orphan, files: &BTreeMap<&'a str, File<'_>>, graph: &Gra
                     _ => "",
                 }
             };
-            let end = s.item(head, s.limit(start)).map_err(|e| format!("{}: {e}", rule.label()))?
-                .ok_or_else(|| format!("{}: unrecognised item", rule.label()))?;
             found = Some(Target { rule, file: path, keyword, public, scope: scope.into(),
                 span: s.toks[start].lo as usize..s.end(end) });
         }
@@ -100,7 +107,7 @@ fn in_private_module(module: &str, files: &BTreeMap<&str, File<'_>>, graph: &Gra
 // Return whether every leaf of this use tree goes. Only emit cuts at
 // boundaries with surviving siblings, so nested groups and adjacent
 // entries cannot leave an empty path or claim the same comma twice.
-fn prune_use(s: &Source<'_>, tokens: Range<usize>, names: &mut BTreeMap<&str, usize>,
+fn prune_use(s: &Source<'_>, tokens: Range<usize>, remove: &mut impl FnMut(&str) -> bool,
     cuts: &mut Vec<Range<usize>>) -> bool
 {
     let mut i = tokens.start;
@@ -114,8 +121,7 @@ fn prune_use(s: &Source<'_>, tokens: Range<usize>, names: &mut BTreeMap<&str, us
                 open = s.parent[open];
             }
         }
-        if let Some(count) = names.get_mut(leaf) { *count += 1; return true; }
-        return false;
+        return remove(leaf);
     }
     let close = s.mate[i];
     let mut child = i + 1;
@@ -124,7 +130,7 @@ fn prune_use(s: &Source<'_>, tokens: Range<usize>, names: &mut BTreeMap<&str, us
     while child < close {
         let mut end = child;
         while end < close && s.kind(end) != T::Comma { end = s.after(end); }
-        if prune_use(s, child..end, names, cuts) {
+        if prune_use(s, child..end, remove, cuts) {
             if let Some(last) = runs.last_mut().filter(|r| r.end + 1 == child) {
                 last.end = end;
             } else { runs.push(child..end); }
@@ -229,9 +235,15 @@ pub(crate) fn remove<'a>(rules: &[&'a Orphan], files: &BTreeMap<&'a str, File<'_
                 if s.parent[start] != s.parent[keyword] || !s.item_boundary(start) || s.in_macro(start) { continue; }
                 let head = s.after_attrs(start);
                 if s.kind(head) != T::KwImpl || s.word(head + 1) != trait_name || s.kind(head + 2) != T::KwFor
-                    || s.word(head + 3) != type_name || s.kind(head + 4) != T::OpenBrace
+                    || s.word(head + 3) != type_name
                     || contains(&file.cuts, s.toks[head].lo as usize) { continue; }
-                implementations.push(s.toks[start].lo as usize..s.end(s.mate[head + 4] + 1));
+                let mut body = head + 4;
+                if s.kind(body) == T::Lt && s.text(body + 1) == "'_" && s.kind(body + 2) == T::Gt {
+                    body += 3;
+                }
+                if s.kind(body) == T::OpenBrace {
+                    implementations.push(s.toks[start].lo as usize..s.end(s.mate[body] + 1));
+                }
             }
             if implementations.len() != 1 {
                 stops.push(Stop::rule("O1", format!("{}: expected one impl {trait_name} for {type_name}, found {}", first.rule.label(), implementations.len()), None));
@@ -252,7 +264,9 @@ pub(crate) fn remove<'a>(rules: &[&'a Orphan], files: &BTreeMap<&'a str, File<'_
             }
             let s = &file.source;
             let semi = s.toks.partition_point(|t| (t.hi as usize) < first.span.end);
-            whole = prune_use(s, keyword + 1..semi, &mut names, pending);
+            whole = prune_use(s, keyword + 1..semi, &mut |leaf| {
+                if let Some(count) = names.get_mut(leaf) { *count += 1; true } else { false }
+            }, pending);
             for (name, count) in names {
                 if count != 1 {
                     let rule = entries.iter().map(|&i| targets[i].rule).find(|r| r.name.as_deref() == Some(name)).unwrap();
@@ -299,13 +313,19 @@ pub(crate) fn remove<'a>(rules: &[&'a Orphan], files: &BTreeMap<&'a str, File<'_
         let mut count = 0;
         // A bare name matching a declared constant or constructor can be a pattern instead of a binding.
         let value_name = matches!(files[target.file].source.kind(target.keyword), T::KwFn | T::KwUse);
+        let binding = qualify(parent_path(&rule.item), name);
         let mut kept = false;
         'search: for (&path, file) in files.iter() {
             if graph.deleted.contains(path) || !file.modules.iter().any(|m| within(m, &target.scope) || within(&target.scope, m)) { continue; }
             let s = &file.source;
             let mut bindings = Vec::new();
             for (i, tok) in s.toks.iter().enumerate() {
-                if tok.kind.is_ident_like() && s.word(i) == name && !contains(cuts.get(path).unwrap_or(&file.cuts), tok.lo as usize)
+                // In `use super::common::{self, other}` the group prefix names
+                // the parent's module. It is not a user of the local self binding.
+                let pos = tok.lo as usize;
+                if tok.kind.is_ident_like() && s.word(i) == name && !contains(cuts.get(path).unwrap_or(&file.cuts), pos)
+                    && !(rule.name.is_some() && path == target.file && target.span.contains(&pos)
+                        && s.kind(i + 1) == T::PathSep && !s.reference(i, &file.modules[0]).contains(&binding))
                     && token_scopes(s, i, &file.modules, module_names)
                         .any(|(_, scope)| visible_scopes(&scope).any(|m| m == target.scope))
                 {

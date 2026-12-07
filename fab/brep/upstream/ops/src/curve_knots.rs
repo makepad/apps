@@ -12,7 +12,8 @@
 
 use solidcore::error::nurbs::NurbsFailure;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
-use solidcore::nurbs::crv_deviation::certified_distance;
+use solidcore::nurbs::crv_deviation::{certified_distance, certified_rational_distance_by_span};
+use solidcore::nurbs::crv_reduce::{reduce_to_points as reduce_to_points_of, Reduction};
 use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore_record::brep::{check_curve, Budget, Curve, Natural, MAX_SPLINE_DEGREE};
 
@@ -97,17 +98,22 @@ pub fn halve_spans(curve: &Curve) -> Result<Curve> {
 
 /// `curve` with one copy of its interior knot `t` removed (The NURBS Book, A5.8; a knot of
 /// multiplicity `m` keeps `m - 1`), and the kernel's certified bound of how far the result is
-/// from `curve` ([`solidcore::nurbs::crv_deviation::certified_distance`], measured against
-/// the curve as it was, never the removal's own estimate), kept when within `tol`.
+/// from `curve` (measured against the curve as it was, never the removal's own estimate), kept
+/// when within `tol`. A spline's bound is
+/// [`solidcore::nurbs::crv_deviation::certified_distance`]; a rational spline's is the largest
+/// span bound of [`solidcore::nurbs::crv_deviation::certified_rational_distance_by_span`], which
+/// bounds the curves' own points (the homogeneous ones divided by their weights) and needs every
+/// weight positive: a removal that leaves a weight that is not is refused.
 ///
 /// # Errors
-/// [`Error::Argument`] for a curve that is not a valid clamped spline (a rational spline, whose
-/// bound the kernel does not certify yet, and a closed periodic one are refused), a `t` that is
-/// not one of its interior knots, or a `tol` not finite or negative;
-/// [`Error::PastTolerance`] with the bound when it is past `tol`; the kernel's status otherwise.
+/// [`Error::Argument`] for a curve that is not a valid clamped spline or rational spline (a
+/// closed periodic one is refused), a `t` that is not one of its interior knots, or a `tol` not
+/// finite or negative; [`Error::PastTolerance`] with the bound when it is past `tol`;
+/// [`Error::Refused`] for a rational removal that leaves a weight that is not positive; the
+/// kernel's status otherwise.
 pub fn remove_knot(curve: &Curve, t: f64, tol: f64) -> Result<(Curve, f64)> {
     let nurb = nurb_of(curve)?;
-    if !matches!(curve, Curve::Spline { .. })
+    if !matches!(curve, Curve::Spline { .. } | Curve::RationalSpline { .. })
         || !interior(curve, t)
         || multiplicity(nurb.knots(), t) == 0
         || !tol.is_finite()
@@ -116,13 +122,151 @@ pub fn remove_knot(curve: &Curve, t: f64, tol: f64) -> Result<(Curve, f64)> {
         return Err(Error::Argument);
     }
     run("curve_knots::remove_knot", |_| {
-        // removed whatever it moves; the certified bound decides
-        let removal = nurb.remove_knot(t, 1, f64::MAX)?;
-        if removal.removed == 0 {
-            return Ok(Err(Error::NoEffect));
-        }
-        within(&nurb, &removal.curve, tol)
+        Ok(remove_one(&nurb, t)?.and_then(|(c, bound)| {
+            if bound <= tol {
+                record_of(&c).map(|c| (c, bound))
+            } else {
+                Err(Error::PastTolerance { bound })
+            }
+        }))
     })?
+}
+
+/// `nurb` with one copy of its interior knot `t` removed, whatever it moves, and the kernel's
+/// certified bound of the move against `nurb` as it is ([`certified_distance`], or for a rational
+/// curve the largest span bound of [`certified_rational_distance_by_span`]); [`Error::NoEffect`]
+/// when the kernel removes nothing, [`Error::Refused`] with [`WEIGHT_NOT_POSITIVE`] when a
+/// rational removal leaves a weight that is not positive (the rational bound needs them all
+/// positive, and such a curve leaves its control points' hull).
+fn remove_one(nurb: &NurbCurve, t: f64) -> solidcore::Result<Result<(NurbCurve, f64)>> {
+    let removal = nurb.remove_knot(t, 1, f64::MAX)?;
+    if removal.removed == 0 {
+        return Ok(Err(Error::NoEffect));
+    }
+    if !nurb.is_rational() {
+        let bound = certified_distance(nurb, &removal.curve)?;
+        return Ok(Ok((removal.curve, bound)));
+    }
+    if !removal.curve.cpts().iter().all(|p| p.w > 0.0) {
+        return Ok(Err(Error::Refused {
+            operation: "curve_knots::remove_knot",
+            reason: WEIGHT_NOT_POSITIVE,
+        }));
+    }
+    let bound = certified_rational_distance_by_span(nurb, &removal.curve)?
+        .iter()
+        .map(|s| s.bound)
+        .fold(0.0_f64, f64::max);
+    Ok(Ok((removal.curve, bound)))
+}
+
+/// `curve` (a clamped spline or rational spline) with the joints it does not need taken out, and
+/// the largest of the certified bounds it moved by (0 where it moved nowhere): the kernel's
+/// [`solidcore::nurbs::crv_reduce::without_smooth_joints`], which takes copies of each joint's knot
+/// out one at a time, each removal certified on the stretch of the curve it can move, while every
+/// point stays within `tol` of where it was.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid clamped spline or rational spline, or a
+/// `tol` not finite or negative; the kernel's status otherwise. A removal past `tol`, one that
+/// leaves a weight that is not positive, or one the kernel refuses or cannot bound ends that
+/// joint's removals: it is not an error.
+pub fn without_smooth_joints(curve: &Curve, tol: f64) -> Result<(Curve, f64)> {
+    let nurb = nurb_of(curve)?;
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(Error::Argument);
+    }
+    run("curve_knots::without_smooth_joints", |_| {
+        let (out, moved) = solidcore::nurbs::crv_reduce::without_smooth_joints(&nurb, tol)?;
+        Ok(record_of(&out).map(|c| (c, moved)))
+    })?
+}
+
+/// Why [`remove_knot`] refuses a rational removal: it leaves a weight that is not positive.
+pub const WEIGHT_NOT_POSITIVE: &str = "the removal leaves a weight that is not positive";
+
+/// Why [`reduce_to_points`] refuses a curve that runs out of knots to take out before it reaches
+/// its cap.
+pub const TOO_FEW_KNOTS: &str = "too few of its knots can be taken out (a corner's, and those whose removal would move a point held, stay)";
+
+/// `curve`, a clamped spline with any number of control points, with knots taken out until it has
+/// at most `cap`, and the kernel's certified distance of the result from `curve` (the largest
+/// distance between them, over the whole curve), kept within `budget`. A curve with at most `cap`
+/// points is returned as it is, bound 0.
+///
+/// A knot is left in where the curve has a corner (a knot held as many times as the degree whose
+/// two sides meet at more than a tiny angle) and where taking it out would move the curve at one
+/// of `keep`, or at the ends of its domain, by more than rounding: those points stay where they are.
+/// Knots are taken out greedily, the one whose removal moves the curve least first, and the
+/// result is checked against `budget` once.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a clamped spline (a rational one is refused: the
+/// kernel does not certify its bound), a `cap` the degree does not allow or the record does not
+/// hold, a `budget` that is not finite or is not positive and normal, or a `keep` not finite;
+/// [`Error::PastTolerance`] with the certified distance of the curve with all the removals made,
+/// past `budget`, when that curve reaches `cap`; [`Error::Refused`] with [`TOO_FEW_KNOTS`] when no
+/// knot is left to take out before `cap` is reached.
+pub fn reduce_to_points(
+    curve: &Curve,
+    cap: usize,
+    budget: f64,
+    keep: &[f64],
+) -> Result<(Curve, f64)> {
+    let Curve::Spline { knots, points } = curve else {
+        return Err(Error::Argument);
+    };
+    if !budget.is_finite() || budget < f64::MIN_POSITIVE || !keep.iter().all(|t| t.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let nurb = long_nurb_of(knots, points)?;
+    if cap > 4096 || cap <= nurb.degree() {
+        return Err(Error::Argument);
+    }
+    if nurb.cpts().len() <= cap {
+        return Ok((curve.clone(), 0.0));
+    }
+    run("curve_knots::reduce_to_points", |_| {
+        Ok(match reduce_to_points_of(nurb, cap, budget, keep)? {
+            Reduction::Reached { curve, bound } => record_of(&curve).map(|c| (c, bound)),
+            Reduction::PastBudget { bound } => Err(Error::PastTolerance { bound }),
+            Reduction::TooFewKnots { .. } => Err(Error::Refused {
+                operation: "curve_knots::reduce_to_points",
+                reason: TOO_FEW_KNOTS,
+            }),
+        })
+    })?
+}
+
+/// The kernel's curve of a clamped spline of any size, valid as the record takes a spline but for
+/// the number of its control points.
+fn long_nurb_of(knots: &[f64], points: &[[f64; 3]]) -> Result<NurbCurve> {
+    let degree = knots
+        .len()
+        .checked_sub(points.len() + 1)
+        .ok_or(Error::Argument)?;
+    let n = points.len();
+    let flat =
+        |ends: Option<&[f64]>| ends.is_some_and(|e| e.windows(2).all(|w| w.first() == w.get(1)));
+    let valid = (1..=MAX_SPLINE_DEGREE).contains(&degree)
+        && n > degree
+        && knots.iter().all(|k| k.is_finite())
+        && knots.windows(2).all(|w| w.first() <= w.get(1))
+        && points
+            .iter()
+            .flatten()
+            .all(|x| x.is_finite() && x.abs() <= 1e12)
+        && flat(knots.get(..=degree))
+        && flat(knots.get(n..))
+        && knots.get(degree) < knots.get(n);
+    if !valid {
+        return Err(Error::Argument);
+    }
+    let pw: Vec<CPoint> = points
+        .iter()
+        .map(|&[x, y, z]| CPoint::new(x, y, z, NOW))
+        .collect();
+    NurbCurve::new(pw, degree, knots.to_vec()).map_err(|_| Error::Argument)
 }
 
 /// `curve` of degree `degree`, and the kernel's certified bound of how far it is from `curve`
@@ -319,6 +463,8 @@ fn multiplicity(knots: &[f64], t: f64) -> usize {
 }
 
 #[cfg(test)]
+// the oracles are closed forms, not ops geometry
+#[allow(clippy::disallowed_methods)]
 #[path = "curve_knots_tests.rs"]
 mod tests;
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

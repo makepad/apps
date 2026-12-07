@@ -132,7 +132,11 @@
     }
 
     fn edges(pieces: Vec<EdgePiece>, continuity: Continuity) -> BoundaryCurve {
-        BoundaryCurve::Edges { pieces, continuity }
+        BoundaryCurve::Edges {
+            pieces,
+            continuity,
+            strength: 1.0,
+        }
     }
 
     fn edge(curve: Curve, interval: [f64; 2], beside: Option<Beside>) -> EdgePiece {
@@ -198,6 +202,53 @@
         assert_eq!(
             boundary_surface(&[bare, far], &[], 0.01, 1e-4),
             Err(Error::Argument)
+        );
+    }
+
+    /// A G1 edge's tangent strength reaches the kernel (#24168): the edge along x on the plane
+    /// z = 0 (the face on y < 0, its loop running the edge against the chain), the far line at
+    /// (y, z) = (10, 5). Across two curves the section is the quadratic with the edge's value
+    /// and tangent and the far line's value; the tangent is `σ` times the step's length along
+    /// +y, `σ √125`, so at mid-section `y = σ √125 / 4 + 10 / 4` (and `z = 5 / 4`). Lines and a
+    /// constant tangent lie in the fitting space: exact to rounding. A strength out of range is
+    /// the kernel's refusal, passed on.
+    #[test]
+    fn a_tangent_strength_reaches_the_kernel() {
+        let plane = Beside {
+            surface: Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            domain: [[0.0, 10.0], [-10.0, 0.0]],
+            along: false,
+        };
+        let edge = |strength: f64| BoundaryCurve::Edges {
+            pieces: vec![edge(
+                line([0.0; 3], [10.0, 0.0, 0.0]),
+                [0.0, 1.0],
+                Some(plane.clone()),
+            )],
+            continuity: Continuity::G1,
+            strength,
+        };
+        let far = || points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]);
+        for sigma in [0.5, 1.0, 2.0] {
+            let s = boundary_surface(&[edge(sigma), far()], &[], 0.01, 1e-4).unwrap();
+            let mid = grid(&s, 2)[4];
+            let want = sigma * 125.0_f64.sqrt() / 4.0 + 2.5;
+            assert!(
+                (mid.y - want).abs() < 1e-9 && (mid.z - 1.25).abs() < 1e-9,
+                "σ = {sigma}: {mid:?}, want y = {want}"
+            );
+        }
+        let r = boundary_surface(&[edge(5.0), far()], &[], 0.01, 1e-4);
+        assert_eq!(
+            r,
+            Err(Error::Boundary(NetworkSurfaceRefusal::StrengthOutOfRange {
+                curve: U0,
+                strength: 5.0
+            }))
         );
     }
 
@@ -283,7 +334,8 @@
             ),
             "{r:?}"
         );
-        // a plane whose axes are not square: the kernel's plane cannot hold it
+        // a plane whose axes are not square: read as its bilinear spline (the same plane), the
+        // edge's face no longer refused, so the surface builds
         let skew = Beside {
             surface: Surface::Plane {
                 origin: [0.0; 3],
@@ -309,16 +361,7 @@
             0.01,
             1e-4,
         );
-        assert!(
-            matches!(
-                r,
-                Err(Error::BoundarySource {
-                    curve: U0,
-                    problem: SourceRefusal::FaceRefused(_)
-                })
-            ),
-            "{r:?}"
-        );
+        assert!(r.is_ok(), "{r:?}");
         let n = sources::MAX_CHAIN_CURVES + 1;
         let step = 10.0 / n as f64;
         let many = (0..n)

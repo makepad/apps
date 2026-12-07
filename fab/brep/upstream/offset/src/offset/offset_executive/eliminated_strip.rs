@@ -1,0 +1,203 @@
+//! Not upstream: a plane strip between two plane faces (a chamfer) whose inset is empty,
+//! taken out of the offset with its two neighbours' offsets mated across it.
+//!
+//! Upstream: none (solidcore-native).
+//!
+//! | Rust | Upstream |
+//! |------|----------|
+//! | [`rails`] | none |
+//!
+//! **The event.** A plane face P of one loop of four edges, each shared with one other face,
+//! has two opposite edges (its rails) on plane faces N1 and N2, both convex, the three planes
+//! parallel to one direction: a chamfer between N1 and N2. Inset by d, P' is bounded by the lines L1 = P' ∩ N1' and
+//! L2 = P' ∩ N2', parallel to the rails, and holds the points of its plane between them.
+//! Each line moves towards the other at a constant rate, so at one distance they meet and
+//! past it they have changed sides: no point of P' lies between them, whatever the strip's
+//! ends do, and P' is empty. In the section across the strip this is the edge event of the
+//! straight skeleton's wavefront (Aichholzer et al. 1995: "an edge shrinks to zero, making
+//! its neighboring edges adjacent now"), an edge of a polyhedron's wavefront between two
+//! face planes shrinking to nothing (Barequet et al. 2008): past it N1' and N2' meet each
+//! other directly along N1' ∩ N2', as they would had the edge between N1 and N2 never been
+//! chamfered.
+//!
+//! **How it is decided**, from the three planes alone, before anything is built. The planes
+//! are parallel to the rail, so with unit outward normals n = a n1 + b n2, and the strip is
+//! a chamfer of the wedge of N1 and N2 only where a > 0 and b > 0: n between n1 and n2, the
+//! ridge N1 ∩ N2 outside P. (A base between two flanks that lean towards each other has
+//! a < 0 and b < 0: the flanks' ridge is on the far side of the body, the base's inset is
+//! not what closes, and it is no such strip.) Only with a and b positive does the half-space
+//! of P' hold the wedge of N1' and N2' once their ridge is in it. Every point r of
+//! the ridge N1' ∩ N2' then has n · r = a (n1 · o1 - d) + b (n2 · o2 - d) (o1, o2 points of
+//! N1 and N2), and the ridge stands
+//! `h(d) = a n1 · (o1 - o) + b n2 · (o2 - o) - d (a + b - 1)` outside P' (o a point of P):
+//! linear in d, and the same all along the ridge. Where h(d) <= 0 the ridge is on P' or on
+//! its material side, L1 and L2 have met or changed sides, and P' is empty. The strip is
+//! eliminated where h(d) is at most the body's tolerance: left out up to there, the cavity
+//! passes P' by at most the tolerance, at the ridge. (The distance of L1 from N2' does not
+//! bound that: between neighbours nearly parallel to each other the ridge is far from P'
+//! while L1 is still close to N2'.) The rails are convex where each lies inside the other
+//! neighbour's material half-space at d = 0: a point x of P ∩ N1 has `n2 · (x - o2) < 0`,
+//! and the same with N1 and N2 exchanged.
+//!
+//! N1 and N2 must not be parallel within the tangency tolerance: between parallel walls
+//! (a rib's top) N1' ∩ N2' does not exist, and that event is the walls meeting across the
+//! rib, not this one.
+//!
+//! **What is built.** The face joins the executive's collapsed faces: it gets no offset
+//! face, its rails' offsets on N1' and N2' are mated across it and its end edges squeezed
+//! out, as for a round inset by its radius or more.
+//!
+//! Deviations: none (no upstream counterpart). No recursion.
+//!
+//! References: O. Aichholzer, F. Aurenhammer, D. Alberts, B. Gärtner, "A novel type of
+//! skeleton for polygons", J. UCS 1(12) (1995) 752–761; G. Barequet, D. Eppstein,
+//! M. T. Goodrich, A. Vaxman, "Straight skeletons of three-dimensional polyhedra",
+//! Proc. ESA 2008, LNCS 5193, 148–160.
+
+use super::consumed::{plane, Plane};
+use crate::error::Result;
+use crate::kernel::Kernel;
+use crate::math::det;
+use crate::nurbs::math::gamma;
+use crate::topology::edge;
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
+use crate::topology::face::p2 as face2;
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
+
+/// Where the rail of `p` on `near` stands from `far`: the signed distance of the line
+/// P ∩ `near` from `far`'s plane, negative on its material side. `None` where P and `near`
+/// are parallel or the value is not finite.
+fn rail_from(p: Plane, near: Plane, far: Plane) -> Option<f64> {
+    let c = p.normal.dot(near.normal);
+    let along = near.normal - p.normal * c;
+    let across = 1.0 - c * c;
+    if across.is_nan() || across <= 0.0 {
+        return None;
+    }
+    // a point of P ∩ `near`: P's origin moved within P onto `near`
+    let x = p.origin + along * (near.normal.dot(near.origin - p.origin) / across);
+    let value = far.normal.dot(x - far.origin);
+    value.is_finite().then_some(value)
+}
+
+/// `h(d)` of the module notes: how far the ridge N1' ∩ N2' of the insets by `d` of `n1` and
+/// `n2` stands outside the inset of `p`, negative on its material side. `None` where N1 and
+/// N2 are parallel, where the normal of `p` is not strictly between theirs (a or b not
+/// positive: `p` is no chamfer of their wedge), or the value is not finite.
+fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
+    let g = n1.normal.dot(n2.normal);
+    let across = 1.0 - g * g;
+    if across.is_nan() || across <= 0.0 {
+        return None;
+    }
+    let (c1, c2) = (p.normal.dot(n1.normal), p.normal.dot(n2.normal));
+    // n = a n1 + b n2
+    let a = (c1 - g * c2) / across;
+    let b = (c2 - g * c1) / across;
+    if a.is_nan() || b.is_nan() || a <= 0.0 || b <= 0.0 {
+        return None;
+    }
+    let value = a * n1.normal.dot(n1.origin - p.origin) + b * n2.normal.dot(n2.origin - p.origin)
+        - d * (a + b - 1.0);
+    value.is_finite().then_some(value)
+}
+
+/// The face beyond edge use `u` of face `p`, where its edge lies on `p` and that one other
+/// face only.
+fn neighbour(b: &Brep, p: FaceId, u: EdgeuseId) -> Result<Option<(EdgeId, FaceId)>> {
+    let Some(e) = eu::edge(b, u)? else {
+        return Ok(None);
+    };
+    let faces = edge::faces(b, e, None)?;
+    let [f, g] = faces.as_slice() else {
+        return Ok(None);
+    };
+    let n = if *f == p { *g } else { *f };
+    Ok((n != p && (*f == p || *g == p)).then_some((e, n)))
+}
+
+/// The two rails of original face `p` where its inset by `d` is empty between them (the
+/// module notes), `tan_tol_deg` the tangency tolerance and `unmoved` the faces the offset
+/// leaves in place. `None` for any other face.
+///
+/// # Errors
+///
+/// Those of the topology queries and the tangency test.
+pub(super) fn rails(
+    k: &Kernel,
+    b: &mut Brep,
+    p: FaceId,
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<[EdgeId; 2]>> {
+    let Some(strip) = plane(b, p)? else {
+        return Ok(None);
+    };
+    // the face is on the body's outside: `plane` gives its normal out of the material
+    let Some(fu) = face2::outer_faceuse(b, p)? else {
+        return Ok(None);
+    };
+    let outside = match (b.faceuse(fu)?.shell, b.infinite_region()) {
+        (Some(shell), Some(infinite)) => b.shell(shell)?.region == Some(infinite),
+        _ => false,
+    };
+    if !outside {
+        return Ok(None);
+    }
+    let loopuses = b.faceuse(fu)?.loopuses.clone();
+    let [lu] = loopuses.as_slice() else {
+        return Ok(None);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let [u0, u1, u2, u3] = uses.as_slice() else {
+        return Ok(None);
+    };
+    // every edge is shared with one other face: no open edge to leave the offset open at
+    for &u in &uses {
+        if neighbour(b, p, u)?.is_none() {
+            return Ok(None);
+        }
+    }
+    let tolerance = b.tolerance();
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    for (ua, ub) in [(*u0, *u2), (*u1, *u3)] {
+        let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
+            continue;
+        };
+        if e1 == e2 || f1 == f2 || unmoved.contains(&f1) || unmoved.contains(&f2) {
+            continue;
+        }
+        let (Some(n1), Some(n2)) = (plane(b, f1)?, plane(b, f2)?) else {
+            continue;
+        };
+        // the three planes are parallel to one direction, and N1' and N2' meet
+        if strip.normal.dot(n1.normal.cross(n2.normal)).abs() > gamma(64)
+            || n1.normal.cross(n2.normal).length() <= parallel
+        {
+            continue;
+        }
+        if eu2::is_tangent_sector(k, b, ua, tan_tol_deg, false, true)?
+            || eu2::is_tangent_sector(k, b, ub, tan_tol_deg, false, true)?
+        {
+            continue;
+        }
+        let (Some(rail_1), Some(rail_2), Some(ridge)) = (
+            rail_from(strip, n1, n2),
+            rail_from(strip, n2, n1),
+            ridge_outside(strip, n1, n2, d),
+        ) else {
+            continue;
+        };
+        // both rails convex, and the neighbours' ridge on the strip's inset or inside it
+        if rail_1 < -tolerance && rail_2 < -tolerance && ridge <= tolerance {
+            return Ok(Some([e1, e2]));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+#[path = "eliminated_strip_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

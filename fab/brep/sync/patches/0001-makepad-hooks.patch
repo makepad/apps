@@ -1,19 +1,19 @@
 Solidsync-Patch: 0001 makepad-hooks
-Crate: upstream/kernel
+Crate: upstream/kernel-core
 What: a poll observer on `CancelToken`
-Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: Fab checks the guarded worker stack and gives way to previews at kernel cancellation polls.
-Guard: makepad-csg-brep-model/corpus::stack_limit_and_cancel_are_errors; makepad-csg-brep/lib::poll_observer_runs_once_per_public_poll
+Guard: makepad-csg-brep-model/corpus::stack_limit_and_cancel_are_errors; makepad-csg-brep-kernel-core/lib::poll_observer_runs_once_per_public_poll
 Upstreamable: yes: a poll observer on CancelToken
-Files: src/kernel.rs base=1a014393bafaf479a85b7dbde8479c74610d3bfe3fdccfb13263e47a30c6fd7f result=bb36f9d5ef00b6f77dd09c139894c77f54c09f78dd2e68733b9b3abadde250bd
-Files: src/lib.rs base=8e8765d1f2441b412899858cad2b3a9b975084fe8ca85a33bb034a7d3b763ed9 result=507eb306ec85af31575e4208fe91214c0bdbcce41136d401b1d5e802d91f1ab4
+Files: src/kernel.rs base=48bed8f3ae6f4c860d822e95e7de90e14abe589f76db06b948710ee06da737fa result=cf85cffe7512c9103d7a168cb24b554b354ac7537c3c045b4da90c3905edbb7e
+Files: src/lib.rs base=ba831a345c54dada8dfcc7cb0f329dafc99a305888ddea689bf285a254370978 result=d0fbcf1ac28ea66f1751f0a53561371eeae5a4cc50d49732008cff6dc4184f88
 Files: src/makepad_hooks.rs base=- result=b1fc5ef5c0f81b8e8364e55de6cce82adc8e59a6b9b370a78a9c7c3f8a5303eb
 ---
 diff --git a/src/kernel.rs b/src/kernel.rs
-index 2fa44e5..9cac87f 100644
+index ba0ff09718..f4d2e7ba67 100644
 --- a/src/kernel.rs
 +++ b/src/kernel.rs
-@@ -1495,11 +1495,17 @@ impl CancelToken {
+@@ -1639,11 +1639,17 @@ impl CancelToken {
      #[must_use]
      #[inline]
      pub fn is_cancelled(&self) -> bool {
@@ -32,7 +32,7 @@ index 2fa44e5..9cac87f 100644
          counted || also || self.flag.load(Ordering::Relaxed)
      }
  
-@@ -1514,6 +1520,7 @@ impl CancelToken {
+@@ -1658,6 +1664,7 @@ impl CancelToken {
      #[inline]
      pub fn check(&self, operation: &'static str) -> crate::Result<()> {
          if self.proof_observer.is_some() {
@@ -41,7 +41,7 @@ index 2fa44e5..9cac87f 100644
          }
          if self.is_cancelled() {
 diff --git a/src/lib.rs b/src/lib.rs
-index 5f0b69a..88987af 100644
+index b7f23516be..4b05f3d4a4 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -42,6 +42,7 @@
@@ -50,11 +50,11 @@ index 5f0b69a..88987af 100644
  pub mod limits;
 +pub mod makepad_hooks;
  pub mod math;
- pub mod mesh_reconstruction;
  pub mod topology;
+ 
 diff --git b/src/makepad_hooks.rs b/src/makepad_hooks.rs
 new file mode 100644
-index 0000000..fd08d0b
+index 0000000000..fd08d0b2ca
 --- /dev/null
 +++ b/src/makepad_hooks.rs
 @@ -0,0 +1,56 @@

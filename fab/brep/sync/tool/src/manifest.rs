@@ -104,18 +104,25 @@ fn dep_lines(row: &Row, workspace: Option<&Row>, spec: &CrateSpec, table: &Table
         let defaults = attrs.remove("default-features").unwrap_or(Value::Bool(true));
         let features = attrs.remove("features").unwrap_or_else(|| Value::Strings(Vec::new()));
         let Value::Strings(mut features) = features else { return Err(format!("M1 {name}: invalid features")); };
-        let mut wanted = map.features.clone();
+        let mut wanted = if dev { map.dev_features.as_ref().unwrap_or(&map.features) } else { &map.features }.clone();
         wanted.sort();
         features.sort();
-        let expected_version = (!map.version.is_empty()).then(|| Value::Text(map.version.clone()));
+        let path_only = !dev && spec.path_only_dependencies.contains(&name);
+        let expected_version = (!path_only && !map.version.is_empty()).then(|| Value::Text(map.version.clone()));
         if !attrs.is_empty() || version != expected_version || path != map.path.clone().map(Value::Text)
             || defaults != Value::Bool(map.default_features) || features != wanted {
-            return Err(format!("M1 {name}: unexpected dependency specification: version {version:?}, path {path:?}, \
-                default-features {defaults:?}, features {features:?}, extra keys {:?}", attrs.keys()));
+            return Err(format!("M1 {} [{}] {name}: unexpected dependency specification: version {version:?}, path {path:?}, \
+                default-features {defaults:?}, features {features:?}, extra keys {:?}", spec.upstream, row.name, attrs.keys()));
         }
-        if dev { continue; }
         let Some((package, dest)) = dependency_target(table, &name)? else { continue; };
-        writeln!(lines, "{name} = {{ package = {package:?}, path = {:?} }}", relative(&spec.dest, &dest)).unwrap();
+        write!(lines, "{name} = {{ package = {package:?}, path = {:?}", relative(&spec.dest, &dest)).unwrap();
+        // Sibling manifests expose the same features. The shims implement only
+        // the checked upstream configuration and have no corresponding switches.
+        if matches!(map.target, DepTarget::Sibling(_)) {
+            if !map.default_features { lines.push_str(", default-features = false"); }
+            if !features.is_empty() { write!(lines, ", features = {features:?}").unwrap(); }
+        }
+        lines.push_str(" }\n");
     }
     Ok(lines)
 }
@@ -199,6 +206,7 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
     let section = |name| workspace.iter().find(|r| r.name == name && !r.array);
     let mut package = BTreeMap::new();
     let mut deps = String::new();
+    let mut dev_deps = String::new();
     let mut features = String::new();
     let mut seen = BTreeSet::new();
     let mut local_lints = Vec::new();
@@ -230,7 +238,7 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
             ("dependencies" | "dev-dependencies", false) => {
                 let dev = row.name == "dev-dependencies";
                 let output = dep_lines(&row, section("workspace.dependencies"), spec, table, dev)?;
-                if !dev { deps = output; }
+                if dev { dev_deps = output; } else { deps = output; }
             }
             ("lints", false) => {
                 if !row.boolean("workspace")? { return Err(format!("{}: expected workspace lints", row.location)); }
@@ -272,6 +280,7 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
     }
     out.push_str("publish = false\n\n[lib]\ntest = true\ndoctest = false\n");
     if seen.contains("dependencies") { write!(out, "\n[dependencies]\n{deps}").unwrap(); }
+    if !dev_deps.is_empty() { write!(out, "\n[dev-dependencies]\n{dev_deps}").unwrap(); }
     if seen.contains("features") { write!(out, "\n[features]\n{features}").unwrap(); }
     out.push_str("\n[package.metadata.relax]\napp-scope = false\n");
     writeln!(out, "\n[package.metadata.source]\npin = {pin:?}\npath = {:?}", spec.upstream).unwrap();
@@ -345,7 +354,7 @@ mod tests {
         spec.dependencies.push("dep".into());
         rules.dependencies.insert("dep".into(), DepMap {
             target: DepTarget::Shim { package: "shim-dep".into(), shim: "dep".into() }, path: None,
-            version: "1".into(), default_features: false, features: vec!["a".into()],
+            version: "1".into(), default_features: false, features: vec!["a".into()], dev_features: None,
         });
         let workspace = "[workspace.package]\nedition = \"2021\"\nlicense = \"Apache-2.0\"\nrust-version = \"1.85\"\n";
         let manifest = "[package]\nname = \"sample\"\nversion = \"1.0.1\"\nedition = \"2024\"\nlicense.workspace = true\n\
@@ -379,5 +388,39 @@ mod tests {
         assert!(!result.contains("[lints"), "copied the upstream lint tables");
         tree.insert("sample/Cargo.toml".into(), local.replace("deny", "allow").into_bytes());
         assert!(generate(&tree, &rules.crates[0], &rules, "pin").is_err(), "accepted a changed local lint");
+    }
+
+    #[test]
+    fn sibling_version_and_test_features_are_checked_on_their_own_edges() {
+        let mut rules = sample_rules();
+        let mut sibling = sample_rules().crates.remove(0);
+        sibling.upstream = "core".into();
+        sibling.dest = "kernel-core".into();
+        sibling.package = "local-core".into();
+        rules.crates.push(sibling);
+        let spec = &mut rules.crates[0];
+        spec.sections.extend(["dependencies".into(), "dev-dependencies".into()]);
+        spec.dependencies.push("core".into());
+        spec.dev_dependencies.push("core".into());
+        spec.path_only_dependencies.push("core".into());
+        rules.dependencies.insert("core".into(), DepMap {
+            target: DepTarget::Sibling("core".into()), path: Some("../core".into()),
+            version: "1".into(), default_features: true, features: Vec::new(), dev_features: Some(vec!["test-support".into()]),
+        });
+        let manifest = "[package]\nname = \"sample\"\nversion = \"1\"\nedition = \"2021\"\nrust-version = \"1.85\"\nlicense = \"Apache-2.0\"\n\
+            [dependencies]\ncore = { path = \"../core\" }\n\
+            [dev-dependencies]\ncore = { version = \"1\", path = \"../core\", features = [\"test-support\"] }\n";
+        let mut tree = Tree::from([("Cargo.toml".into(), Vec::new()),
+            ("LICENSE".into(), Vec::new()), ("NOTICE".into(), Vec::new()),
+            ("sample/Cargo.toml".into(), manifest.as_bytes().to_vec())]);
+        let output = generate(&tree, &rules.crates[0], &rules, "pin").unwrap();
+        assert!(output.contains("[dependencies]\ncore = { package = \"local-core\", path = \"../kernel-core\" }\n"));
+        assert!(output.contains("[dev-dependencies]\ncore = { package = \"local-core\", path = \"../kernel-core\", features = [\"test-support\"] }\n"));
+        for (old, new) in [("path = \"../core\" }", "path = \"../core\", version = \"1\" }"),
+            ("version = \"1\", path", "path"), ("version = \"1\", path", "version = \"2\", path"),
+            (", features = [\"test-support\"]", ""), ("path = \"../core\" }", "path = \"../core\", features = [\"test-support\"] }")] {
+            tree.insert("sample/Cargo.toml".into(), manifest.replace(old, new).into_bytes());
+            assert!(generate(&tree, &rules.crates[0], &rules, "pin").is_err(), "accepted {old:?} -> {new:?}");
+        }
     }
 }

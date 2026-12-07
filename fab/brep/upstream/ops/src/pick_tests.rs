@@ -1,6 +1,6 @@
 
     use super::*;
-    use crate::make_box;
+    use crate::{make_box, make_cylinder};
 
     /// The rule on plain numbers: entities at 0, 1 and 3 on a line, the points' x their place.
     #[test]
@@ -30,6 +30,38 @@
             nearest(3, &pts(&[0.9]), 0.5, 1e-6, skip).unwrap(),
             Err(Miss::None(0))
         );
+        // a distance whose solve answers with a kernel status passes its entity over (the
+        // capi skips any status other than success); any other kernel error fails the pick
+        let failing = |e: fn() -> solidcore::SolidError| {
+            move |x: usize, p: Point3| {
+                answer(if x == 0 {
+                    Err(e())
+                } else {
+                    Ok((at[x] - p.x).abs())
+                })
+            }
+        };
+        let status = || {
+            solidcore::error::Failure::new(
+                "test::q",
+                solidcore::error::boolean::BooleanFailure::TreeBooleanFailed,
+            )
+            .into_error()
+        };
+        assert_eq!(
+            nearest(3, &pts(&[0.1]), 1.0, 1e-6, failing(status)).unwrap(),
+            Ok(vec![1])
+        );
+        let invalid = || solidcore::SolidError::invalid_input("test::q", "owner");
+        assert!(matches!(
+            nearest(3, &pts(&[0.1]), 1.0, 1e-6, failing(invalid)),
+            Err(solidcore::SolidError::InvalidInput { .. })
+        ));
+        let unported = || solidcore::SolidError::unported("Sm::X", "u");
+        assert!(matches!(
+            nearest(3, &pts(&[0.1]), 1.0, 1e-6, failing(unported)),
+            Err(solidcore::SolidError::Unported { .. })
+        ));
     }
 
     /// On a 10 x 20 x 30 box: an edge's middle picks that edge (its closest point is the point,
@@ -173,6 +205,94 @@
         );
         assert_eq!(
             vertices(&b, &[[0.0, f64::INFINITY, 0.0]], 0.1),
+            Err(Error::Argument)
+        );
+    }
+
+    /// On a cylinder r 5 about z (z 0 to 10), a pick on its top rim at [0, 5, 10]: swept along z
+    /// the cylinder is run along, so the top ends the sweep; slanted along [0, 1, 1] neither is,
+    /// and a plane and a cylinder meeting square at the rim leave no face to choose, as two
+    /// planes at an angle do (it was no edge pick when only flat faces could be both).
+    #[test]
+    fn an_edge_pick_between_a_plane_and_a_curved_face_at_an_angle_is_both() {
+        let body = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+        let (record, order) = body.to_record().unwrap();
+        let top = (0..record.faces.len())
+            .find(|&f| {
+                body.point_on_face(&order, f, [0.0, 0.0, 10.0], 1e-6)
+                    .unwrap()
+                    .is_some()
+            })
+            .unwrap();
+        let rim = [0.0, 5.0, 10.0];
+        assert_eq!(
+            edge_end(&record, rim, [0.0, 0.0, 1.0], 1.0).unwrap(),
+            EdgeEnd::Face(top)
+        );
+        assert_eq!(
+            edge_end(&record, rim, [0.0, 1.0, 1.0], 1.0).unwrap(),
+            EdgeEnd::Both
+        );
+    }
+
+    /// On a 10 x 20 x 30 box swept along z: a pick on a top edge (between the top and a side the
+    /// sweep runs along) and one on a top corner take the top face, the one face there that ends
+    /// the sweep; along x both faces at the edge are run along, so it is no edge pick; slanted,
+    /// neither is, and the two square planes meet at an angle. A pick on the top's middle is
+    /// farther than the tolerance from every edge, and one half way between two edges is none of
+    /// them.
+    #[test]
+    fn an_edge_pick_for_an_extrusion_takes_the_face_that_ends_it() {
+        let body = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        let (record, order) = body.to_record().unwrap();
+        let top_point = [5.0, 10.0, 30.0];
+        let top = (0..record.faces.len())
+            .find(|&f| {
+                body.point_on_face(&order, f, top_point, 1e-6)
+                    .unwrap()
+                    .is_some()
+            })
+            .unwrap();
+        let z = [0.0, 0.0, 1.0];
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], z, 1.0).unwrap(),
+            EdgeEnd::Face(top)
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.01, 29.99], z, 1.0).unwrap(),
+            EdgeEnd::Face(top)
+        );
+        assert_eq!(
+            edge_end(&record, [0.0, 0.0, 30.0], z, 1.0).unwrap(),
+            EdgeEnd::Face(top)
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], [1.0, 0.0, 0.0], 1.0).unwrap(),
+            EdgeEnd::NotEdge
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], [0.0, 1.0, 1.0], 1.0).unwrap(),
+            EdgeEnd::Both
+        );
+        assert_eq!(
+            edge_end(&record, top_point, z, 1.0).unwrap(),
+            EdgeEnd::NotEdge
+        );
+        // 5 from the edges at x 0 and 10, 10 from those at y 0 and 20: not clearly nearer
+        assert_eq!(
+            edge_end(&record, top_point, z, 6.0).unwrap(),
+            EdgeEnd::NotEdge
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], [0.0; 3], 1.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, f64::NAN, 30.0], z, 1.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], z, 0.0),
             Err(Error::Argument)
         );
     }

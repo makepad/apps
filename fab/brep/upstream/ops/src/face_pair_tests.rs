@@ -94,4 +94,52 @@
         assert!(facing_planes(&low, &at([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])).is_err());
     }
 
+    #[test]
+    fn a_drafted_wall_pairs_through_ops() {
+        // The bottom z = 0 facing down; the top through (0, 0, 2) facing up and back along x,
+        // tilted 4 degrees about y: (-sin 4, 0, cos 4), sin 4 = 0.0697564737441253,
+        // cos 4 = 0.9975640502598242 (literal: ops computes no geometry, not even in tests).
+        let (s4, c4) = (0.069_756_473_744_125_3, 0.997_564_050_259_824_2);
+        let top = at([0.0, 0.0, 2.0], [-s4, 0.0, c4]);
+        let bottom = at([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        let d = drafted_planes(&top, &bottom).unwrap().unwrap();
+        assert!((d.draft_degrees - 4.0).abs() < 1e-9, "{d:?}");
+        // At the origin the bisector's normal chord meets the bottom at 0 and the top a little
+        // above 2: positive, about 2.
+        let t = drafted_thickness(&top, &bottom, &[[0.0, 0.0, 1.0]]).unwrap();
+        assert!(t[0] > 1.99 && t[0] < 2.01, "{t:?}");
+        assert!(drafted_thickness(&top, &bottom, &[[f64::NAN, 0.0, 0.0]]).is_err());
+        // Past the kernel's limit, refused before the batch is converted.
+        let over = vec![[0.0, 0.0, 1.0]; solidcore::surface::mid_sheet::MAX_POINTS + 1];
+        assert_eq!(
+            drafted_thickness(&top, &bottom, &over),
+            Err(crate::Error::Argument)
+        );
+        // Parallel: no draft, and no thickness to read.
+        let flat_top = at([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        assert_eq!(drafted_planes(&flat_top, &bottom).unwrap(), None);
+        assert!(drafted_thickness(&flat_top, &bottom, &[[0.0, 0.0, 1.0]]).is_err());
+        let moved = inset(&at([0.0, 0.0, 2.0], [0.0, 0.0, 4.0]), 0.5).unwrap();
+        assert_eq!(moved, at([0.0, 0.0, 1.5], [0.0, 0.0, 1.0]));
+        // The thickness grows 2 tan 2 = 0.0698416... mm per mm (literal), square to y, along
+        // which the planes meet; moving that way from the origin's bisector point adds as much.
+        let g = drafted_thickness_gradient(&top, &bottom).unwrap();
+        let len = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).abs();
+        assert!(
+            (len - 0.069_841_6_f64 * 0.069_841_6).abs() < 1e-8 && g[1].abs() < 1e-15,
+            "{g:?}"
+        );
+        let along =
+            drafted_thickness(&top, &bottom, &[[0.0, 0.0, 1.0], [g[0], g[1], 1.0 + g[2]]]).unwrap();
+        assert!((along[1] - along[0] - len).abs() < 1e-9, "{along:?} {len}");
+        assert!(drafted_thickness_gradient(&flat_top, &bottom).is_err());
+        // The contact offset: 3 mm at 6 degrees (0.104719755 rad) over 2.
+        let off = drafted_contact_offset(3.0, 6.0).unwrap();
+        assert!(
+            (off - 3.0 * 0.104_719_755_119_66 * 0.5).abs() < 1e-12,
+            "{off}"
+        );
+        assert!(drafted_contact_offset(f64::NAN, 1.0).is_err());
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

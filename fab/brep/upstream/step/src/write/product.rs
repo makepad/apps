@@ -266,6 +266,21 @@ pub fn products(products: &[ExportProduct], root: usize, header: &Header) -> Res
 ///
 /// As [`products`].
 pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &Header) -> Result<Exported> {
+    products_with_face_names(products, root, header, |_, _, _| String::new())
+}
+
+/// Write AP242 products, naming each ADVANCED_FACE from its product, body and record face index.
+/// An empty string leaves a face unnamed. Several faces can have the same name.
+///
+/// # Errors
+///
+/// As [`products`].
+pub fn products_with_face_names(
+    products: &[ExportProduct],
+    root: usize,
+    header: &Header,
+    face_name: impl Fn(usize, usize, usize) -> String,
+) -> Result<Exported> {
     if products.is_empty() || root >= products.len() {
         return Err(ExportError::Nothing);
     }
@@ -390,9 +405,9 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
         // position), and a file whose bodies are all as accurate is written as it was.
         let (mut solid_runs, mut sheet_runs): (Vec<(u64, Vec<u64>)>, Vec<(u64, Vec<u64>)>) = (Vec::new(), Vec::new());
         let mut product_faces = Vec::new();
-        for b in &p.bodies {
+        for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
-            let written = topology::brep(&mut GeomWriter::new(&mut w), b.record, &b.name)
+            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi))
                 .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
@@ -622,10 +637,19 @@ pub fn bodies(bodies: Vec<ExportBody<'_>>, header: &Header) -> Result<String> {
 ///
 /// As [`products`].
 pub fn bodies_with_face_ids(bodies: Vec<ExportBody<'_>>, header: &Header) -> Result<Exported> {
+    bodies_with_face_names(bodies, header, |_, _| String::new())
+}
+
+/// Write a flat STEP product with names for the supplied record faces and return their entity IDs.
+///
+/// # Errors
+///
+/// As [`products`].
+pub fn bodies_with_face_names(bodies: Vec<ExportBody<'_>>, header: &Header, face_name: impl Fn(usize, usize) -> String) -> Result<Exported> {
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
     let p = ExportProduct { name, bodies, children: Vec::new() };
-    products_with_face_ids(&[p], 0, header)
+    products_with_face_names(&[p], 0, header, |_, body, face| face_name(body, face))
 }
 
 /// `name` without every trailing `suffix`, compared without regard to ASCII case.

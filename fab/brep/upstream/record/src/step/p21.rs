@@ -24,10 +24,11 @@
 //! capped ([`MAX_PARAMS`]), so is the record count ([`MAX_RECORDS`]), and a repeated id counts
 //! against [`MAX_ENTITIES`]; a number with no digit and an integer beyond i64 are refused; a
 //! leading byte order mark is skipped; `\S\` before a UTF-8 character is kept as written.
+//! Progress counts repeated instances too, so duplicate identifiers cannot suppress cancellation.
 //!
-//! Limit: an ANCHOR, REFERENCE or SIGNATURE section (edition 3) is skipped to the first `ENDSEC;`
-//! in the raw text, so one inside a string in such a section ends the skip early and the rest is
-//! read as sections. No corpus file has these sections.
+//! Limit: ANCHOR, REFERENCE and SIGNATURE sections (edition 3) are skipped without resolving
+//! references or interpreting metadata. The section terminator must be outside quoted data,
+//! resource identifiers and comments.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -77,9 +78,9 @@ pub const MAX_RECORDS: usize = min(MAX_BYTES / BYTES_PER_RECORD, MAX_COUNT);
 /// [`BYTES_PER_PARAM`] bytes of [`MAX_BYTES`].
 ///
 /// [`MAX_BYTES`] alone does not bound memory: `$,` is two bytes and its [`Param`] 48 (on a
-/// 64-bit target), so a hostile text could ask for 24 times its size. A parse also holds its
-/// counts to the same density of its own text, so the memory a text of any content can make the
-/// parse hold stays under [`PEAK_PER_BYTE`] times its size.
+/// 64-bit target), so a hostile text could ask for 24 times its size. The default parse also
+/// holds its counts to the same density of its own text. [`parse_compact_with`] permits denser
+/// aggregates with twice the memory estimate, retaining this absolute count limit.
 pub const MAX_PARAMS: usize = min(MAX_BYTES / BYTES_PER_PARAM, MAX_COUNT);
 
 /// Most memory reading a STEP text takes, for each byte of the text: the text, its parse and the
@@ -105,6 +106,7 @@ struct Limits {
     entities: usize,
     records: usize,
     params: usize,
+    bytes_per_param: usize,
     memory: usize,
 }
 
@@ -113,6 +115,7 @@ const LIMITS: Limits = Limits {
     entities: MAX_ENTITIES,
     records: MAX_RECORDS,
     params: MAX_PARAMS,
+    bytes_per_param: BYTES_PER_PARAM,
     memory: usize::MAX,
 };
 
@@ -133,6 +136,7 @@ impl Limits {
             entities: min(bytes / BYTES_PER_RECORD, MAX_COUNT),
             records: min(bytes / BYTES_PER_RECORD, MAX_COUNT),
             params: min(bytes / BYTES_PER_PARAM, MAX_COUNT),
+            bytes_per_param: BYTES_PER_PARAM,
             memory: usize::MAX,
         }
     }
@@ -144,7 +148,7 @@ impl Limits {
         Self {
             entities: min(self.entities, own.entities),
             records: min(self.records, own.records),
-            params: min(self.params, own.params),
+            params: min(self.params, min(len / self.bytes_per_param, MAX_COUNT)),
             ..self
         }
     }
@@ -506,6 +510,53 @@ impl Lexer<'_> {
             self.fail(&format!("expected `{}`", c as char))
         }
     }
+    /// Skip an optional metadata section without interpreting its contents.
+    /// A terminator inside a string, comment or resource identifier is data.
+    fn skip_section(&mut self) -> Result<(), Error> {
+        loop {
+            self.ws()?;
+            let Some(c) = self.peek() else {
+                return self.fail("unterminated section");
+            };
+            match c {
+                b'\'' | b'"' | b'<' => {
+                    let end = if c == b'<' { b'>' } else { c };
+                    self.i += 1;
+                    loop {
+                        let Some(next) = self.peek() else {
+                            return self.fail("unterminated section");
+                        };
+                        self.i += 1;
+                        if next == end {
+                            if c == b'\'' && self.peek() == Some(end) {
+                                self.i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                c if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'!') => {
+                    let start = self.i;
+                    while self.peek().is_some_and(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'!')
+                    }) {
+                        self.i += 1;
+                    }
+                    if self
+                        .s
+                        .get(start..self.i)
+                        .is_some_and(|word| word.eq_ignore_ascii_case(b"ENDSEC"))
+                        && self.eat(b';')?
+                    {
+                        return Ok(());
+                    }
+                }
+                _ => self.i += 1,
+            }
+        }
+    }
+
     fn keyword(&mut self) -> Result<String, Error> {
         self.ws()?;
         let st = self.i;
@@ -574,14 +625,21 @@ impl Lexer<'_> {
         loop {
             match self.peek() {
                 None => return self.fail("unterminated string"),
+                Some(b'\'') if self.s.get(self.i + 1) == Some(&b'\'') => {
+                    raw.push(b'\'');
+                    self.i += 2;
+                }
+                // A lone quote ends the string only where a string can end: before `,` or `)`
+                // (after blanks and comments) or at the end of the input. Anywhere else it is an
+                // apostrophe the writer did not double (`'Brut d'usinage'`, #21177), kept as
+                // text. A well-formed file never has a lone quote there, so it reads the same.
+                Some(b'\'') if !self.string_may_end_at(self.i + 1) => {
+                    raw.push(b'\'');
+                    self.i += 1;
+                }
                 Some(b'\'') => {
-                    if self.s.get(self.i + 1) == Some(&b'\'') {
-                        raw.push(b'\'');
-                        self.i += 2;
-                    } else {
-                        self.i += 1;
-                        break;
-                    }
+                    self.i += 1;
+                    break;
                 }
                 Some(b'\n' | b'\r') => self.i += 1,
                 Some(c) => {
@@ -592,16 +650,38 @@ impl Lexer<'_> {
         }
         Ok(decode_string(&raw))
     }
-    fn param(&mut self, depth: usize) -> Result<Param, Error> {
-        if depth > MAX_DEPTH {
-            return self.fail("parameters nested too deeply");
+    /// Whether the next byte at or after `j`, past blanks and `/* */` comments, can follow a
+    /// string: `,`, `)` or the end of the input. Reads ahead without moving.
+    fn string_may_end_at(&self, mut j: usize) -> bool {
+        loop {
+            match self.s.get(j) {
+                None | Some(b',' | b')') => return true,
+                Some(c) if c.is_ascii_whitespace() => j += 1,
+                Some(b'/') if self.s.get(j + 1) == Some(&b'*') => {
+                    let rest = self.s.get(j + 2..).unwrap_or(&[]);
+                    match rest.windows(2).position(|w| w == b"*/") {
+                        Some(p) => j += p + 4,
+                        None => return true,
+                    }
+                }
+                Some(_) => return false,
+            }
         }
+    }
+    fn count_param(&mut self) -> Result<(), Error> {
         if self.params >= self.max_params {
             return Err(Error::TooManyParams {
                 limit: self.max_params,
             });
         }
         self.params += 1;
+        Ok(())
+    }
+    fn param(&mut self, depth: usize) -> Result<Param, Error> {
+        if depth > MAX_DEPTH {
+            return self.fail("parameters nested too deeply");
+        }
+        self.count_param()?;
         self.ws()?;
         let Some(c) = self.peek() else {
             return self.fail("unexpected end of file");
@@ -693,10 +773,20 @@ impl Lexer<'_> {
         self.records += 1;
         let name = long_name(self.keyword()?);
         self.expect(b'(')?;
-        Ok(Record {
-            name,
-            params: self.list_rest(1)?,
-        })
+        let params = if name == "FILL_AREA_STYLE" && self.eat(b',')? {
+            // KOMPAS-3D can leave the name blank before the fill styles aggregate.
+            self.count_param()?;
+            self.ws()?;
+            if self.peek() != Some(b'(') {
+                return self.fail("expected fill styles list");
+            }
+            let styles = self.param(1)?;
+            self.expect(b')')?;
+            vec![Param::Str(String::new()), styles]
+        } else {
+            self.list_rest(1)?
+        };
+        Ok(Record { name, params })
     }
 }
 
@@ -869,6 +959,20 @@ pub fn parse_with(text: &str, watch: Option<&dyn Progress>) -> Result<Exchange, 
     parse_limited(text, watch, LIMITS)
 }
 
+/// [`parse_with`] for compact numeric aggregates, such as IFC coordinate and index lists.
+/// Allows one parameter per two text bytes instead of four, without raising [`MAX_PARAMS`],
+/// the other absolute limits or the nesting limit. The memory estimate is doubled.
+pub fn parse_compact_with(text: &str, watch: Option<&dyn Progress>) -> Result<Exchange, Error> {
+    parse_limited(
+        text,
+        watch,
+        Limits {
+            bytes_per_param: 2,
+            ..LIMITS
+        },
+    )
+}
+
 /// [`parse_with`] reading a text of up to `max_bytes` (never less than [`MAX_BYTES`]); the
 /// entity, record and parameter limits grow in proportion. For a caller whose user raised the
 /// largest file to open (#13329).
@@ -901,7 +1005,11 @@ pub fn parse_with_budget(
 /// naming [`PEAK_PER_BYTE`] times `len`, when it doesn't. A caller can ask this before it reads
 /// the file, to warn that it may need more memory than there is.
 pub fn check_memory(len: usize, memory: usize) -> Result<(), Error> {
-    let needed = len.saturating_mul(PEAK_PER_BYTE);
+    check_memory_at(len, memory, PEAK_PER_BYTE)
+}
+
+fn check_memory_at(len: usize, memory: usize, peak_per_byte: usize) -> Result<(), Error> {
+    let needed = len.saturating_mul(peak_per_byte);
     if needed > memory {
         return Err(Error::NeedsMemory {
             needed,
@@ -925,8 +1033,9 @@ fn parse_limited(
             limit: limits.bytes,
         });
     }
-    check_memory(text.len(), limits.memory)?;
-    let limits = limits.for_text(text.len());
+    let peak_per_byte = PEAK_PER_BYTE * (BYTES_PER_PARAM / limits.bytes_per_param);
+    check_memory_at(source_bytes, limits.memory, peak_per_byte)?;
+    let limits = limits.for_text(source_bytes);
     // Some writers start the file with a UTF-8 byte order mark.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lx = Lexer {
@@ -1095,7 +1204,9 @@ fn parse_limited(
                         vec![lx.record()?]
                     };
                     lx.expect(b';')?;
-                    if ex.entities.len().is_multiple_of(4096)
+                    // A duplicate's records were read too, so it counts as an instance.
+                    let instances = ex.entities.len() + ex.duplicates.len();
+                    if instances.is_multiple_of(4096)
                         && let Some(w) = watch
                     {
                         if w.cancelled() {
@@ -1103,8 +1214,7 @@ fn parse_limited(
                         }
                         w.progress("reading", lx.i, lx.s.len());
                     }
-                    // A duplicate's records were read too, so it counts as an instance.
-                    if ex.entities.len() + ex.duplicates.len() >= limits.entities {
+                    if instances >= limits.entities {
                         return Err(Error::TooManyEntities {
                             limit: limits.entities,
                         });
@@ -1123,15 +1233,8 @@ fn parse_limited(
                 lx.expect(b';')?;
                 return Ok(ex);
             }
-            // ANCHOR / REFERENCE / SIGNATURE sections (Part 21 edition 3): skip to the first
-            // `ENDSEC;` in the raw text (the limit in the module documentation).
-            "ANCHOR" | "REFERENCE" | "SIGNATURE" => {
-                let rest = lx.s.get(lx.i..).unwrap_or(&[]);
-                match rest.windows(7).position(|w| w == b"ENDSEC;") {
-                    Some(p) => lx.i += p + 7,
-                    None => return lx.fail("unterminated section"),
-                }
-            }
+            // Optional Part 21 edition 3 metadata is skipped, not resolved.
+            "ANCHOR" | "REFERENCE" | "SIGNATURE" => lx.skip_section()?,
             _ => return lx.fail(&format!("unexpected `{kw}`")),
         }
     }

@@ -13,6 +13,7 @@ test = true
 doctest = false
 
 [dependencies]
+cad-values = { package = "makepad-csg-brep-cad-values", path = "../cad-values" }
 serde = { package = "makepad-solidsync-serde", path = "../../sync/shims/serde" }
 thiserror = { package = "makepad-solidsync-thiserror", path = "../../sync/shims/thiserror" }
 
@@ -20,6 +21,6 @@ thiserror = { package = "makepad-solidsync-thiserror", path = "../../sync/shims/
 app-scope = false
 
 [package.metadata.source]
-pin = "5bc7fcb3fd08198aded492790acdef145074e582"
+pin = "643b185a3f785f4c4a860adfb9b38850d3d722bc"
 path = "solidcore/crates/solidcore-record"
 # Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.

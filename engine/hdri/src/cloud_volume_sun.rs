@@ -28,6 +28,9 @@
 //! - **tau_up** ([`TauUpGrid`]): an unleaned coarse grid, a vertical running sum, for the dome's attenuation.
 //! - **Held** ([`SunDepthGrid::shared`] with `held`): only the coarse level is filled (the same law); the fine level
 //!   is used when a released bake left it for the same key (a light-only drag), and is filled on release.
+//! - **Deferred** ([`SunPlan`], `SunFill::Deferred`): a bake whose clouds go to the GPU in the export mode, where the
+//!   type's shader marches its own sun and reads none of the grid (the Stratocumulus, Altocumulus and Cumulus decks'),
+//!   fills neither level; the GPU gets the sun's frame alone, and a CPU read fills the grid first, as the bake would have.
 //! - **Caches**: levels and tau_up grids are kept process-wide by key (the sun, the caller's shape key, Cover, seed and
 //!   the grid's own geometry; tau_up without the sun), what live maps hold plus the newest of the rest by their bytes
 //!   (SUN_LEVEL_BUDGET and TAU_UP_BUDGET: about the last 14 Stratocumulus presets' light grids, down to about 4 of
@@ -411,14 +414,21 @@ impl SunDepthGrid {
     /// `cover`, `seed` and the grid's geometry. The coarse level is looked up or filled; the fine one too unless
     /// `held`, and while held it is used when a released bake left it.
     pub fn shared(spec: &SunGridSpec, shape: u64, cover: f32, seed: u32, extinction: Extinction, clear: Option<ClearSpan>, held: bool, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<SunDepthGrid, Cancelled> {
-        let key = |fine: bool| level_key(spec, fine, shape, cover, seed);
+        let coarse = Self::shared_level(spec, false, shape, cover, seed, extinction, clear, cancelled, run)?;
+        let fine = if held { kept_by_key(&SUN_LEVELS, level_key(spec, true, shape, cover, seed)) } else { Some(Self::shared_level(spec, true, shape, cover, seed, extinction, clear, cancelled, run)?) };
+        Ok(Self::from_levels(spec, coarse, fine))
+    }
+
+    /// The level of `spec` (`fine` or the coarse one) from the process-wide cache under `shared`'s key, filled from
+    /// `extinction` where it is not kept.
+    #[allow(clippy::too_many_arguments)] // `shared`'s key fields and its fill's inputs
+    fn shared_level(spec: &SunGridSpec, fine: bool, shape: u64, cover: f32, seed: u32, extinction: Extinction, clear: Option<ClearSpan>, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<Arc<SunLevel>, Cancelled> {
+        let key = level_key(spec, fine, shape, cover, seed);
         let built = |level: &SunLevel, ms: f64| {
             format!("{:.0} m level built in {:.0} ms ({:.1} MB, {} density reads)", level.across_m, ms, level.bytes() as f64 / 1.0e6, level.samples)
         };
-        let keyed = |fine: bool| Self::level(spec, fine, extinction, clear, cancelled, run).map(|level| SunLevel { key: key(fine), ..level });
-        let coarse = shared_by_bytes(&SUN_LEVELS, key(false), &|| keyed(false), "sun-depth grid", &built, SUN_LEVEL_BUDGET, SunLevel::bytes)?;
-        let fine = if held { kept_by_key(&SUN_LEVELS, key(true)) } else { Some(shared_by_bytes(&SUN_LEVELS, key(true), &|| keyed(true), "sun-depth grid", &built, SUN_LEVEL_BUDGET, SunLevel::bytes)?) };
-        Ok(Self::from_levels(spec, coarse, fine))
+        let keyed = || Self::level(spec, fine, extinction, clear, cancelled, run).map(|level| SunLevel { key, ..level });
+        shared_by_bytes(&SUN_LEVELS, key, &keyed, "sun-depth grid", &built, SUN_LEVEL_BUDGET, SunLevel::bytes)
     }
 
     fn level(spec: &SunGridSpec, fine: bool, extinction: Extinction, clear: Option<ClearSpan>, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<SunLevel, Cancelled> {
@@ -432,7 +442,13 @@ impl SunDepthGrid {
     }
 
     fn from_levels(spec: &SunGridSpec, coarse: Arc<SunLevel>, fine: Option<Arc<SunLevel>>) -> SunDepthGrid {
-        SunDepthGrid { frame: SunFrame::new(spec.sun), base_m: spec.base_m, top_m: spec.top_m, coarse, fine, blend_m: BLEND_CELLS * COARSE_CELLS * spec.cell_m, reach_m: NEAR_CELLS * spec.cell_m, body: spec.body_extinction.max(1.0e-9) }
+        let (blend_m, reach_m, body) = Self::reach_of(spec);
+        SunDepthGrid { frame: SunFrame::new(spec.sun), base_m: spec.base_m, top_m: spec.top_m, coarse, fine, blend_m, reach_m, body }
+    }
+
+    /// The fine level's blend into the coarse, the near part's reach and the body's extinction of a grid of `spec`.
+    fn reach_of(spec: &SunGridSpec) -> (f32, f32, f32) {
+        (BLEND_CELLS * COARSE_CELLS * spec.cell_m, NEAR_CELLS * spec.cell_m, spec.body_extinction.max(1.0e-9))
     }
 
     /// The sun's optical depth at `p` ([`SunTau`]): the near part marched live through `extinction` along the sun, the
@@ -555,16 +571,7 @@ impl SunDepthGrid {
     /// constants, so the shader's `sun_tau`, `grid_tau` and `far` mirror these. The shader's literal loop takes
     /// MORE_STEPS + 1 passes.
     pub(crate) fn gpu_layout(&self, out: &mut crate::cloud_volume_gpu::UploadBuilder) {
-        const _: () = assert!(MORE_STEPS == 6, "the shader's sun_tau loop is literal: 7 passes");
-        let f = &self.frame;
-        out.uniform("sun_l", [f.l.x, f.l.y, f.l.z, f.sin_e]);
-        out.uniform("sun_h", [f.h.x, f.h.y, f.h.z, f.cos_e]);
-        out.uniform("sun_v", [f.v.x, f.v.y, f.v.z, 0.0]);
-        out.uniform("sun_w", [f.w.x, f.w.y, f.w.z, 0.0]);
-        out.uniform("sun_g", [self.blend_m, self.reach_m, self.body, self.fine.is_some() as u32 as f32]);
-        out.uniform("sun_shell", [self.base_m, self.top_m, 0.0, 0.0]);
-        out.uniform("k_sun", [FRINGE_SHARE, DEEP_BODIES, BESIDE_SHARE, STEP_WHILE_NEAR]);
-        out.uniform("k_sun2", [STEP_SPREAD, AIR_EASE, MIN_READ_T, MORE_STEPS as f32]);
+        frame_layout(&self.frame, [self.blend_m, self.reach_m, self.body], self.fine.is_some(), self.base_m, self.top_m, out);
         self.coarse.gpu_layout(out, "coarse_a", "coarse_b");
         match &self.fine {
             Some(fine) => fine.gpu_layout(out, "fine_a", "fine_b"),
@@ -582,6 +589,98 @@ impl SunDepthGrid {
         crate::cloud_volume_gpu::key_of(&[self.coarse.key, self.fine.as_ref().map_or(0, |f| f.key), self.fine.is_some() as u64])
     }
 }
+
+/// A grid's uniforms that are not its levels' (`SunDepthGrid::gpu_layout`): the sun's frame `f`, the blend, the near
+/// part's reach and the body (`reach`), whether the fine level goes with them, the shell, and the hybrid's constants.
+fn frame_layout(f: &SunFrame, reach: [f32; 3], fine: bool, base_m: f32, top_m: f32, out: &mut crate::cloud_volume_gpu::UploadBuilder) {
+    const _: () = assert!(MORE_STEPS == 6, "the shader's sun_tau loop is literal: 7 passes");
+    out.uniform("sun_l", [f.l.x, f.l.y, f.l.z, f.sin_e]);
+    out.uniform("sun_h", [f.h.x, f.h.y, f.h.z, f.cos_e]);
+    out.uniform("sun_v", [f.v.x, f.v.y, f.v.z, 0.0]);
+    out.uniform("sun_w", [f.w.x, f.w.y, f.w.z, 0.0]);
+    out.uniform("sun_g", [reach[0], reach[1], reach[2], fine as u32 as f32]);
+    out.uniform("sun_shell", [base_m, top_m, 0.0, 0.0]);
+    out.uniform("k_sun", [FRINGE_SHARE, DEEP_BODIES, BESIDE_SHARE, STEP_WHILE_NEAR]);
+    out.uniform("k_sun2", [STEP_SPREAD, AIR_EASE, MIN_READ_T, MORE_STEPS as f32]);
+}
+
+/// How a bake fills a marched volume's sun-depth grid (`CloudVolume::build_for`; cloud volumes design §12.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SunFill {
+    /// Both levels: a released bake's, a refinement's, an export's ([`SunDepthGrid::shared`]).
+    Whole,
+    /// The coarse level, and the fine one a released bake left for the same key: a held bake's (`shared` while held;
+    /// design §12.1, held shows the same clouds).
+    Held,
+    /// Neither until a CPU read needs them ([`SunPlan`]): the bake's clouds go to the GPU in the export mode, whose shader
+    /// for the volume's type marches its own sun through the layer and reads none of the grid. A CPU march fills it
+    /// first, as `Whole` would have, or `held` as `Held` would have at the build.
+    Deferred { held: bool },
+}
+
+/// A sun-depth grid its bake left unfilled ([`SunFill::Deferred`]): how [`SunDepthGrid::shared`] would have filled it at
+/// the build ([`Self::fill`]), and meanwhile what the export shaders that march their own sun read of it (the sun's
+/// frame, [`Self::gpu_layout`]) and the keys it gives the volume's records ([`Self::has_fine`]). A held plan takes the
+/// fine level a released bake left at its build, as a held `shared` does, and fills only the coarse one.
+pub struct SunPlan {
+    spec: SunGridSpec,
+    shape: u64,
+    cover: f32,
+    seed: u32,
+    held: bool,
+    /// A held plan's fine level, the one a released bake left (`shared` while held takes it so).
+    fine: Option<Arc<SunLevel>>,
+}
+
+impl SunPlan {
+    /// The plan of `spec`, `shape`, `cover` and `seed` (`shared`'s key fields): nothing is filled, and while `held` the
+    /// fine level a released bake left is looked up.
+    pub fn new(spec: &SunGridSpec, shape: u64, cover: f32, seed: u32, held: bool) -> SunPlan {
+        let fine = if held { kept_by_key(&SUN_LEVELS, level_key(spec, true, shape, cover, seed)) } else { None };
+        SunPlan { spec: *spec, shape, cover, seed, held, fine }
+    }
+
+    /// The grid `shared` makes of it, filled from `extinction` (a ray `clear` says meets no cloud left at 0 unread): its
+    /// coarse level looked up or filled, and its fine one too, or while held the one the plan found.
+    pub fn fill(&self, extinction: Extinction, clear: Option<ClearSpan>, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<SunDepthGrid, Cancelled> {
+        let (spec, shape, cover, seed) = (&self.spec, self.shape, self.cover, self.seed);
+        let coarse = SunDepthGrid::shared_level(spec, false, shape, cover, seed, extinction, clear, cancelled, run)?;
+        let fine = if self.held { self.fine.clone() } else { Some(SunDepthGrid::shared_level(spec, true, shape, cover, seed, extinction, clear, cancelled, run)?) };
+        Ok(SunDepthGrid::from_levels(spec, coarse, fine))
+    }
+
+    /// Toward the sun as its grid will take it (`SunDepthGrid::light_dir`).
+    pub fn light_dir(&self) -> Vec3f {
+        SunFrame::new(self.spec.sun).l
+    }
+
+    /// Whether its grid will have the fine level (`SunDepthGrid::has_fine`): not held, or held with one found.
+    pub fn has_fine(&self) -> bool {
+        !self.held || self.fine.is_some()
+    }
+
+    /// What the GPU export reads of it (design §12.3): the sun's frame, the shell and the hybrid's constants as its grid
+    /// would write them (`SunDepthGrid::gpu_layout`), and no level. The export shaders of the types whose bakes leave
+    /// the grid unfilled read the frame alone (the decks' own sun march, `tbsun`).
+    pub(crate) fn gpu_layout(&self, out: &mut crate::cloud_volume_gpu::UploadBuilder) {
+        let (blend_m, reach_m, body) = SunDepthGrid::reach_of(&self.spec);
+        frame_layout(&SunFrame::new(self.spec.sun), [blend_m, reach_m, body], false, self.spec.base_m, self.spec.top_m, out);
+        for name in ["coarse_a", "coarse_b", "fine_a", "fine_b"] {
+            out.uniform(name, [0.0; 4]);
+        }
+    }
+
+    /// The key of its GPU copy: its levels' keys as its grid's would be, marked as the frame alone, so it is never taken
+    /// for a filled grid's copy (nor that for it).
+    pub(crate) fn gpu_key(&self) -> u64 {
+        let (spec, shape, cover, seed) = (&self.spec, self.shape, self.cover, self.seed);
+        let fine = if self.held { self.fine.as_ref().map_or(0, |f| f.key) } else { level_key(spec, true, shape, cover, seed) };
+        crate::cloud_volume_gpu::key_of(&[FRAME_ONLY_KEY, level_key(spec, false, shape, cover, seed), fine, self.has_fine() as u64])
+    }
+}
+
+/// The mark of a GPU copy of a grid's frame alone (`SunPlan::gpu_key`).
+const FRAME_ONLY_KEY: u64 = 0x6672_616d_655f_6f6e;
 
 /// The optical depth straight up from a point to the top of the shell (design §2.3, §12.1 item 5): an unleaned coarse
 /// grid, TAU_UP_CELL_M across, a level every TAU_UP_LEVEL_M, filled as a running sum down each column, read with
@@ -1115,7 +1214,7 @@ mod tests {
             layer.cover = Some(0.5);
             for azimuth in [200.0f32, 65.0] {
                 for elevation in [9.0f32, 30.0, 60.0] {
-                    let spec = VolumeSpec { layer: &layer, genus: CloudGenus::Cumulus, cover: 0.5, map_seed: 1, downwind: downwind(30.0), sun_dir: dir_from_az_el(azimuth, elevation), march_steps: 48 };
+                    let spec = VolumeSpec { layer: &layer, genus: CloudGenus::Cumulus, cover: 0.5, map_seed: 1, downwind: downwind(30.0), sun_dir: dir_from_az_el(azimuth, elevation), march_steps: 48, bright_layer: false };
                     let volume = CloudVolume::build(&spec, false, &|| false, &four_threads).unwrap().expect("a Cumulus volume");
                     let shape = volume.shape();
                     let extinction = |p: Vec3f| shape.extinction(p);

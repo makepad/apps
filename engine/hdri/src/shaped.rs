@@ -44,24 +44,9 @@ use super::paint_raster::PaintRaster;
 use super::pattern::PatternLight;
 use std::sync::Arc;
 
-/// The narrowest soft edge, in tangent units or radians (about 0.006°). It
-/// is studio.rs's MIN_EDGE, so a hard shaped light is as hard as a hard rect.
-pub const EDGE_MIN: f32 = 1.0e-4;
-
-/// With hotspot 1 a light's edge is e^-4 (about 2 %) of its centre, as in studio.rs.
-const HOTSPOT_FALLOFF: f32 = 4.0;
-
-/// What a shaped light does at one direction.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ShapeSample {
-    /// How much of the shape covers the direction, 0..1: what a scrim's cloth
-    /// hides, and how far a stroke or scrim flag (Multiply) scales what is behind.
-    pub mask: f32,
-    /// The weight that multiplies the light's colour: the mask shaped by the
-    /// hotspot (and, for strokes and scrims, by their own falloff). A polygon
-    /// flag covers by it, hotspot and all, as A3's flags do.
-    pub emit: f32,
-}
+pub use makepad_hdri_studio::{ScrimLight, ShapeSample, LAMP_DISTANCE};
+pub const EDGE_MIN: f32 = makepad_hdri_studio::MIN_EDGE;
+use makepad_hdri_studio::HOTSPOT_FALLOFF;
 
 /// One light the shape core draws.
 #[derive(Clone, Debug)]
@@ -69,8 +54,6 @@ pub struct ShapedLight {
     kind: ShapedKind,
     cull: CullCone,
     blend: Blend,
-    /// A scrim hides what is behind it; the other shapes add, as A3's lights do.
-    occludes: bool,
     /// P1: how far a picture's Penumbra widens the soft edge inward, as a
     /// share of the shape's own depth (`with_inset`, `depth`); 0 draws the
     /// bare shape. `compose` and `hide` draw with it, `sample` without.
@@ -122,7 +105,8 @@ impl ShapedLight {
                 (ShapedKind::Stroke(stroke), cull)
             }
             LightShape::Scrim => {
-                let scrim = ScrimLight::new(light);
+                let (hx, hy) = half_extents(light);
+                let scrim = ScrimLight::new(face_frame(light), vec2f(hx, hy), light.corner, light.softness, light.scrim.clone().unwrap_or_default());
                 let cull = scrim.cull();
                 (ShapedKind::Scrim(scrim), cull)
             }
@@ -138,8 +122,7 @@ impl ShapedLight {
             }
             _ => return None,
         };
-        let occludes = matches!(kind, ShapedKind::Scrim(_));
-        Some(ShapedLight { kind, cull, blend: light.blend(), occludes, inset: 0.0 })
+        Some(ShapedLight { kind, cull, blend: light.blend(), inset: 0.0 })
     }
 
     /// The light with its soft edge widened inward by `inset` of its depth
@@ -149,6 +132,27 @@ impl ShapedLight {
     /// outside, one smoothstep, so the light's reach and its cull stay. A
     /// polygon's distance then reaches as deep as its ramp starts
     /// (`FillLight::widened`); at 0 it is the bare shape, untouched.
+    /// The light with its level times `gain` (`Studio::new_with`'s lamps, lifted with the night's sky past what clamp()
+    /// holds of their EV): the colours it keeps of its own, a stroke's ramp and a paint layer's strokes and pixels; the
+    /// rest take the light's colour from its caller.
+    pub fn lifted(mut self, gain: f32) -> ShapedLight {
+        let lift = |ramp: &mut Option<Vec<Vec3f>>| ramp.iter_mut().flatten().for_each(|c| *c = *c * gain);
+        match &mut self.kind {
+            ShapedKind::Stroke(stroke) => lift(&mut stroke.ramp),
+            ShapedKind::Paint(paint) => {
+                for piece in &mut paint.pieces {
+                    piece.color = piece.color * gain;
+                    lift(&mut piece.stroke.ramp);
+                }
+                if let Some(pixels) = paint.pixels.as_mut() {
+                    pixels.scale *= gain;
+                }
+            }
+            ShapedKind::Fill(_) | ShapedKind::Scrim(_) | ShapedKind::Pattern(_) => {}
+        }
+        self
+    }
+
     pub fn with_inset(self, inset: f32) -> ShapedLight {
         let kind = match self.kind {
             ShapedKind::Fill(fill) if inset > 0.0 => ShapedKind::Fill(fill.widened(inset)),
@@ -165,7 +169,7 @@ impl ShapedLight {
         match &self.kind {
             ShapedKind::Fill(fill) => fill.depth,
             ShapedKind::Stroke(stroke) => stroke.half_width,
-            ShapedKind::Scrim(scrim) => scrim.short,
+            ShapedKind::Scrim(scrim) => scrim.depth(),
             ShapedKind::Paint(paint) => paint.depth,
             ShapedKind::Pattern(pattern) => pattern.depth(),
         }
@@ -225,17 +229,12 @@ impl ShapedLight {
                 let (s, t) = stroke.sample_at(dir, self.inset);
                 (s, stroke.color_at(t, color), s.mask)
             }
-            ShapedKind::Scrim(scrim) => {
-                let s = scrim.sample(dir, self.inset);
-                (s, color, s.mask)
-            }
+            ShapedKind::Scrim(scrim) => return scrim.compose(dir, acc, color, self.blend, self.inset),
             ShapedKind::Paint(_) | ShapedKind::Pattern(_) => return acc,
         };
         match self.blend {
             // studio.rs's rule: where the shape covers, what is behind is scaled by the colour.
             Blend::Multiply => acc * (Vec3f::all(1.0) + (color - Vec3f::all(1.0)) * flag),
-            // Cloth in front of what is behind it: it hides that, then glows.
-            Blend::Add if self.occludes => acc * (1.0 - s.mask) + color * s.emit,
             Blend::Add => acc + color * s.emit,
         }
     }
@@ -251,10 +250,10 @@ impl ShapedLight {
     /// (`color_at`), not from the colour it is handed, so composed in black
     /// it would stay in the keyless copy and the engine would light it twice.
     pub fn hide(&self, dir: Vec3f, acc: Vec3f) -> Vec3f {
-        if !self.hides_behind() || !self.cull.contains(dir) {
-            return acc;
+        match &self.kind {
+            ShapedKind::Scrim(scrim) => scrim.hide(dir, acc, self.blend, self.inset),
+            _ => acc,
         }
-        acc * (1.0 - self.sample_inset(dir, self.inset).mask)
     }
 
     /// Whether this is an Add light that hides what is behind it (a scrim):
@@ -262,7 +261,7 @@ impl ShapedLight {
     /// by `hide`'s factor, so `studio::key_emission` takes it as it takes a
     /// flag (and as it takes a window filled with sky, which its gobo makes).
     pub fn hides_behind(&self) -> bool {
-        self.occludes && self.blend == Blend::Add
+        matches!(self.kind, ShapedKind::Scrim(_)) && self.blend == Blend::Add
     }
 
     /// A stroke's cones round its centre line, `(axis, cos_radius,
@@ -464,7 +463,7 @@ struct StrokeLight {
 
 /// How far out a glow reaches, in its own reach: e^-6 (a quarter percent)
 /// there, and faded to nothing over the last third.
-const GLOW_CUT: f32 = 6.0;
+pub(crate) const GLOW_CUT: f32 = 6.0;
 
 /// What places a stroke and how far from its centre line it draws: shared by
 /// its drawing (`StrokeLight`) and the box its extras are laid in
@@ -928,112 +927,6 @@ fn stroke_centre_line(s: &StrokeParams) -> Vec<Vec3f> {
         }
     }
     out
-}
-
-/// How far behind a scrim's cloth its lamp stands, in the cloth's half sizes
-/// per unit of `ScrimParams::source_size`: the lamp's pool then falls to half
-/// where the Gaussian of sigma `source_size` the scrim glowed with before did
-/// (1.1774 sigma: sqrt(2 ln 2) / sqrt(2^(2/3) - 1)), so a scrim keeps its
-/// spread. At the default 0.5 the lamp is 0.768 half sizes back; a
-/// photographed backlit scrim's falloff puts it 0.78 back (the lighting
-/// survey, sheet 01), and the two profiles differ by under 0.009 of the peak.
-const LAMP_DISTANCE: f32 = 1.536_245;
-
-/// A scrim: a rounded rect of cloth, glowing where the lamp behind it shines
-/// through, with an optional dark frame.
-#[derive(Clone, Debug)]
-struct ScrimLight {
-    frame: LightFrame,
-    /// Half extents tan(w/2), tan(h/2).
-    half: Vec2f,
-    /// The shorter of them: the depth the Softness (and a picture's
-    /// Penumbra) takes, as a rect's.
-    short: f32,
-    /// Corner radius, tangent units (studio.rs's rect rounding).
-    round: f32,
-    /// Half the soft band, tangent units.
-    edge: f32,
-    /// The frame's width, tangent units.
-    frame_w: f32,
-    /// Half the band of the frame's inner edge, where the cloth starts.
-    inner_edge: f32,
-    /// 1 / d², d the lamp's distance behind the cloth in unit-box units
-    /// (LAMP_DISTANCE × source_size).
-    inv_lamp2: f32,
-}
-
-impl ScrimLight {
-    /// `light` is held by clamp() (`ShapedLight::new`), its scrim block too,
-    /// so its ranges and defaults are written once (L:71).
-    fn new(light: &LightParams) -> ScrimLight {
-        let scrim = light.scrim.clone().unwrap_or_default();
-        let (hx, hy) = half_extents(light);
-        let short = hx.min(hy);
-        let lamp = LAMP_DISTANCE * scrim.source_size;
-        let frame_w = scrim.frame * short;
-        let inv_lamp2 = 1.0 / (lamp * lamp);
-        // A rect's inside depth is its shorter half extent, as in studio.rs.
-        let edge = 0.5 * (light.softness * short).max(EDGE_MIN);
-        // D9 (L:70): the cloth meets a rigid frame, so the frame's inner edge
-        // is a quarter of its width, never softer than the outline: a frame
-        // thinner than the outline's soft band (0.1 of the shorter half size
-        // each way at the default softness) still reads as a border, dark
-        // across its width with the cloth glowing right inside it, where the
-        // outline's own band made it a dark gradient. Just past no frame the
-        // band hands over from the outline's own, falling three times as fast
-        // as the frame grows, so the Frame slider's first steps do not jump.
-        let inner_edge = (0.25 * frame_w).max(edge - 3.0 * frame_w).min(edge).max(0.5 * EDGE_MIN);
-        ScrimLight {
-            frame: face_frame(light),
-            half: vec2f(hx, hy),
-            short,
-            round: light.corner * short,
-            edge,
-            frame_w,
-            inner_edge,
-            inv_lamp2,
-        }
-    }
-
-    fn cull(&self) -> CullCone {
-        // The corner of the box is the farthest point from the centre.
-        CullCone::new(self.frame.center, self.frame.cone_radius(self.half.x.hypot(self.half.y) + self.edge))
-    }
-
-    /// Mask and emission at `dir`. `inset` widens both of its edges inward
-    /// by that share of the depth: the outline's, where the cloth ends, and
-    /// the frame's inner one, where it starts to glow (a picture's Penumbra
-    /// fades the whole light, as its alpha does).
-    fn sample(&self, dir: Vec3f, inset: f32) -> ShapeSample {
-        let Some(t) = project(&self.frame, dir) else {
-            return ShapeSample::default();
-        };
-        // iq's rounded box, as studio.rs draws a rect.
-        let qx = t.x.abs() - self.half.x + self.round;
-        let qy = t.y.abs() - self.half.y + self.round;
-        let (ox, oy) = (qx.max(0.0), qy.max(0.0));
-        let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - self.round;
-        let inset = inset * self.short;
-        let mask = 1.0 - smoothstep(-self.edge - inset, self.edge, d);
-        if !(mask > 0.0) {
-            return ShapeSample::default();
-        }
-        // The cloth inside the frame glows; the frame itself is dark.
-        let cloth = 1.0 - smoothstep(-self.inner_edge - inset, self.inner_edge, d + self.frame_w);
-        // A diffusing cloth is as bright as the light falling on it: the
-        // irradiance of the lamp d behind it, I cos θ / r² = (I / d²)(1 +
-        // (r/d)²)^-1.5 at r from the point in front of the lamp, 1 there. It
-        // falls off as a photographed backlit scrim does, with no floor, where
-        // a Gaussian of the same spread left its edge at 0.14 of the middle
-        // and the photo's is at 0.23 (sheet 01). Measured in the light's unit
-        // box, as the Gaussian was, so a long scrim's pool stays as long as
-        // its cloth.
-        let ux = t.x / self.half.x;
-        let uy = t.y / self.half.y;
-        let k = 1.0 + (ux * ux + uy * uy) * self.inv_lamp2;
-        let glow = 1.0 / (k * k.sqrt());
-        ShapeSample { mask, emit: cloth * glow }
-    }
 }
 
 /// The sign that turns the frame's `right` into the box's +x, which points to

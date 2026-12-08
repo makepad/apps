@@ -1680,7 +1680,7 @@ mod tests {
     /// area).
     fn mean_coverage(c: &LightParams, pad: f32, n: usize, width: usize) -> f64 {
         let black = LightParams { caster: Some(CasterParams { strength: 1.0, tint: [0.0; 3], ..c.caster_params() }), ..c.clone() };
-        let studio = Studio::new_with(&StudioParams::default(), &[black], &crate::ImageSet::default(), false, width, &serial_rows);
+        let studio = Studio::new_with(&StudioParams::default(), &[black], &crate::ImageSet::default(), false, 1.0, width, &serial_rows);
         let (frame, sx, half) = face_axes(&caster_flag(c));
         let ext = vec2f(half.x + pad, half.y + pad);
         let mut sum = 0.0f64;

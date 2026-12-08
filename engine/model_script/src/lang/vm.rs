@@ -583,6 +583,16 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
         }
         made_here(vm, edge.into())
     });
+    // `m.constrained_sketch({points: {..} constraints: [..]})`: the record as a ConstrainedSketch,
+    // its fields and where it was written kept.
+    vm.add_method(module, id_lut!(constrained_sketch), script_args!(spec = NIL), |vm, args| {
+        let spec = arg(vm, args, id_lut!(spec));
+        let Some(record) = spec.as_object().filter(|_| p_is_options(vm.bx.heap_ref(), spec)) else {
+            return script_err_invalid_args!(vm.trap(), "m.constrained_sketch takes one record: m.constrained_sketch({{points: {{..}} lines: [..] constraints: [..]}})");
+        };
+        vm.bx.heap_mut().set_value_def(record, id_lut!(__proto).into(), ScriptValue::from_id(id_lut!(ConstrainedSketch)));
+        spec
+    });
     let methods = face_methods(vm);
     let segment_side = vm.bx.heap_ref().value(methods, id_lut!(segment_side).into(), NoTrap);
     let method_fns: Vec<(LiveId, ScriptValue)> = ["face", "corner", "side", "inner"].iter().map(|m| (lut_id(m), vm.bx.heap_ref().value(methods, lut_id(m).into(), NoTrap))).collect();

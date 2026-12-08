@@ -503,7 +503,7 @@ pub fn cpu_entries_at(volume: &crate::cloud_volume_cumulus::CloudVolume, width: 
         for t in 0..threads.max(1) {
             let out = &out;
             scope.spawn(move || {
-                let mut marches = vec![VolumeMarch::CLEAR; cuts.len() + 1];
+                let mut marches = vec![VolumeMarch::CLEAR; volume.segments(cuts)];
                 let mut i = t;
                 while i < texels {
                     let (x, y) = at[i];

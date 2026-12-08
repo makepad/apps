@@ -625,13 +625,18 @@ script_mod! {
                     a11y: {label: "Show part"}
                     draw_icon +: {svg: crate_resource("self://resources/icons/eye_off.svg")}
                 }
-                warn := View{
-                    visible: false
-                    width: 14
-                    height: 14
-                    FabIconSmall{
-                        icon_walk: Walk{ width: 14 height: 14 }
-                        draw_icon +: { color: fab.color_warning svg: crate_resource("self://resources/icons/warning.svg") }
+                // Its tip says what is wrong (`RowDisplay::warn_tip`).
+                warn_tip := FabTip{
+                    warn := View{
+                        visible: false
+                        width: 14
+                        height: 14
+                        // (a cursor of its own claims the pointer, which the tip around it needs)
+                        cursor: MouseCursor.Default
+                        FabIconSmall{
+                            icon_walk: Walk{ width: 14 height: 14 }
+                            draw_icon +: { color: fab.color_warning svg: crate_resource("self://resources/icons/warning.svg") }
+                        }
                     }
                 }
             }
@@ -909,6 +914,8 @@ struct RowDisplay {
     /// The engine pill's word and tooltip (bodies built by different engines: "Mixed").
     engine: &'static str,
     engine_tip: &'static str,
+    /// The warning icon's tooltip, when `issue`.
+    warn_tip: &'static str,
     rect: Option<Rect>,
     /// The row as drawn, which its node stands where it shows ([`Widget::semantics_part_area`]).
     area: Area,
@@ -1231,7 +1238,7 @@ impl Widget for FabPartsPanel {
             makepad_platform::a11y::set_string(&mut node.name, &row.name);
             let mut description = shown.size.clone();
             if row.is_part() && row.kind != RowKind::Script && linked(&self.tree, row) { description.push_str(", linked instance"); }
-            if shown.issue { description.push_str(", has printability issues"); }
+            if shown.issue { description.push_str(if shown.warn_tip == PlatePart::REANCHOR_NOTICE { ", sculpt anchor needs reattachment" } else { ", has printability issues" }); }
             if shown.excluded { description.push_str(", excluded from print"); }
             makepad_platform::a11y::set_string(&mut node.description, &description);
             node.states = a11y_tree::States::FOCUSABLE;
@@ -1498,10 +1505,15 @@ impl Widget for FabPartsPanel {
                 let p = &parts[row.rename];
                 let [r, g, b] = crate::ui::popover::display_rgb([p.color[0], p.color[1], p.color[2]]);
                 let mixed = row.parts.iter().any(|i| parts[*i].engine != p.engine);
+                // Clay that lost its face is said on its part's row, like a part that cannot print.
+                let reanchor = row.parts.iter().any(|i| parts[*i].needs_reanchor());
+                let unprintable = row.parts.iter().any(|i| parts[*i].blocking || !parts[*i].issues.is_empty());
                 RowDisplay {
                     size: row.detail_text(&state.plate),
                     selected: false,
-                    issue: show_issues && row.parts.iter().any(|i| parts[*i].blocking || !parts[*i].issues.is_empty()),
+                    // Printability issues hide while modelling; clay that lost its face shows in every mode.
+                    issue: (show_issues && unprintable) || reanchor,
+                    warn_tip: if reanchor { PlatePart::REANCHOR_NOTICE } else { "Has printability issues" },
                     excluded: row.excluded(&state.plate),
                     eye: row.eye_state(&state.plate),
                     color: [r, g, b, 1.0],
@@ -1514,7 +1526,7 @@ impl Widget for FabPartsPanel {
                 }
             }).collect();
             self.view.view(cx, ids!(empty)).set_visible(cx, self.tree.is_empty());
-            let issues = if show_issues { parts.iter().filter(|p| p.blocking || !p.issues.is_empty()).count() } else { 0 };
+            let issues = parts.iter().filter(|p| (show_issues && (p.blocking || !p.issues.is_empty())) || p.needs_reanchor()).count();
             let mut totals = format!("{} part{}", parts.len(), if parts.len() == 1 { "" } else { "s" });
             if issues > 0 { totals.push_str(&format!(" · {issues} with issues")); }
             if !state.plate.machine.is_empty() { totals.push_str(&format!(" · {}", state.plate.machine)); }
@@ -1661,6 +1673,9 @@ impl Widget for FabPartsPanel {
                 item.label(cx, ids!(text.name)).set_text(cx, &row.name);
                 item.label(cx, ids!(text.size)).set_text(cx, &shown.size);
                 item.view(cx, ids!(warn)).set_visible(cx, shown.issue);
+                if let Some(mut tip) = item.widget(cx, ids!(warn_tip)).borrow_mut::<makepad_widgets_core::tip::Tip>() {
+                    if tip.text != shown.warn_tip { tip.text = shown.warn_tip.to_string(); }
+                }
                 item.widget(cx, ids!(eye)).set_visible(cx, shown.eye == Some(true));
                 item.widget(cx, ids!(eye_off)).set_visible(cx, shown.eye == Some(false));
                 let renaming = self.rename.as_ref().is_some_and(|(key, _, _)| *key == row.key);
@@ -2738,6 +2753,9 @@ impl Widget for FabPartPanel {
                 let mut issues = if modeling { Vec::new() } else { p.issues.clone() };
                 if !modeling && p.blocking && issues.is_empty() {
                     issues.push("Off the printable volume or out of a nozzle's reach.".into());
+                }
+                if p.needs_reanchor() {
+                    issues.push(format!("{}: the face its sculpted clay was on was split or is gone, and the clay stays where it was.", PlatePart::REANCHOR_NOTICE));
                 }
                 v.widget(cx, ids!(body.issues)).set_visible(cx, !issues.is_empty());
                 v.label(cx, ids!(body.issues.list)).set_text(cx, &issues.join("\n"));

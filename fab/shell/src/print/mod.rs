@@ -1203,7 +1203,8 @@ pub struct PrintState {
     /// The overhang shown last instead: the Slice panel's overhang row it is on.
     pub picked_overhang: Option<support_list::Picked>,
     pub printability: Arc<fab_printability::Report>,
-    pub overhangs: bool,
+    /// What the plate view shades its parts by (their overhangs, their thin walls).
+    pub overlay: fab_printability::SurfaceOverlay,
     /// Sliced shows the printed surface instead of the toolpaths: the slice's outside walls and
     /// surfaces in their filament, up to the layer slider's layer (that layer whole), for every
     /// kind of part. The parts themselves are not drawn under it.
@@ -2082,7 +2083,8 @@ pub enum PrintAction {
     ResetVirtual(EditOwner, String),
     /// Whole plate (false) or the ticked test prints (true): what the Slicer shows, slices and prints.
     TestMode(bool),
-    Overhangs(bool),
+    /// Shade the plate's parts by this (None: as they are).
+    SurfaceOverlay(fab_printability::SurfaceOverlay),
     /// Sliced: the printed surface (true) or the toolpaths.
     PrintedSurface(bool),
     Markers(bool),
@@ -2298,9 +2300,9 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
             state.finish = *on;
             crate::view_prefs::save_surface(*on);
         }
-        PrintAction::Overhangs(on) => {
-            state.overhangs = *on;
-            if *on { p.active = false; p.playing = false; }
+        PrintAction::SurfaceOverlay(overlay) => {
+            state.overlay = *overlay;
+            if *overlay != fab_printability::SurfaceOverlay::None { p.active = false; p.playing = false; }
         }
         PrintAction::Preview(on) => {
             p.active = *on;

@@ -1,0 +1,45 @@
+Solidsync-Patch: 0020 offset-profile-macros
+Crate: upstream/offset
+What: Call the kernel's exported profiling macros directly in the offset layer.
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Why: The layer uses the profile module alias only in macro paths. Relax reports that import as unused after expansion.
+Guard: makepad-csg-brep-offset/lib::shell_manifold_query_precedes_strict_distance_guard_and_retains_input
+Upstreamable: yes: the kernel exports the macros at its crate root with either profile setting.
+Files: src/lib.rs base=911667ecb863dd5e97b409755bf4d10c1bde3574de30ccfa86d04a36ec098de1 result=09640ee16daed936924fcb75deeb2681324806664cbb39c714b4fb84ed27ca65
+Files: src/offset/offset_executive/p2.rs base=042b53be3a38e0bb33fc83dc5158dac6f16a4a7cdc4488c78d6003fb0edff971 result=1d24fd8ddfe2727d41bc5460ebfab406e2af3a2eabdb2ed1c8247919a388a45e
+---
+diff --git a/src/lib.rs b/src/lib.rs
+index 2705c44..f93e816 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -14,7 +14,7 @@ pub mod topology;
+ 
+ pub(crate) use solidcore_blend::blend;
+ pub(crate) use solidcore_kernel::{
+-    boolean, curve, error, geom, heal, intersect, kernel, mass, math, nurbs, primitive, profile,
++    boolean, curve, error, geom, heal, intersect, kernel, mass, math, nurbs, primitive,
+     query, surface, Result, SolidError,
+ };
+ pub(crate) use solidcore_sweep::sweep;
+diff --git a/src/offset/offset_executive/p2.rs b/src/offset/offset_executive/p2.rs
+index bd588eb..288dfbe 100644
+--- a/src/offset/offset_executive/p2.rs
++++ b/src/offset/offset_executive/p2.rs
+@@ -3773,7 +3773,7 @@ pub fn api_shell_brep_full(
+     copy: &ShellCopyIdentities<'_>,
+     notifications: &mut OffsetNotifications<'_>,
+ ) -> Result<Brep> {
+-    crate::profile::profile_scope!(kernel, "offset::shell");
++    solidcore_kernel::profile_scope!(kernel, "offset::shell");
+     let original = given(original, OP_API_SHELL, SM_ERR_INVALID_INPUT)?;
+     validate_shell_faces(original, faces)?;
+ 
+@@ -3870,7 +3870,7 @@ pub fn api_offset_brep_full(
+     options: OffsetOptions,
+     notifications: &mut OffsetNotifications<'_>,
+ ) -> Result<Brep> {
+-    crate::profile::profile_scope!(kernel, "offset::offset");
++    solidcore_kernel::profile_scope!(kernel, "offset::offset");
+     let original = given(original, OP_API_OFFSET, SM_ERR_INVALID_INPUT)?;
+     let mut result = offset_brep(kernel, original, options, notifications)?;
+     // (not upstream: the port's cached topology, true again for the caller)

@@ -142,6 +142,7 @@ pub struct ElementLut {
     table_rows: usize,
     /// What the atlas in the texture was packed of.
     atlas: Option<AtlasKey>,
+    paint_layout: Vec<super::paint::PackedEntry>,
     /// Each painted element and its volume's header texel, from that pack.
     painted: Vec<(usize, f32)>,
     /// The shared view key, SDF revision and paint revision of the data on the GPU.
@@ -162,6 +163,7 @@ impl Default for ElementLut {
             height: 0,
             table_rows: 0,
             atlas: None,
+            paint_layout: Vec::new(),
             painted: Vec::new(),
             built: None,
             casters: 0,
@@ -239,14 +241,37 @@ impl ElementLut {
         // (`PaintLayer::pack_onto`). Its own data when its size holds (its pages already in), else
         // new, reserved whole.
         let same = fits && self.texture.is_some() && self.width == width && self.height == table_rows + texels / width;
-        let mut data = match self.texture.as_ref().filter(|_| same) {
-            Some(t) => {
-                let mut d = t.take_vec_f32(cx);
-                d.clear();
-                d
+        let layout = if fits { paint.lut_layout(state, table / 4) } else { Vec::new() };
+        // A live dab keeps the element/header bindings. Validate their addresses and payload
+        // generations before patching, including when a worker skipped an intermediate frame.
+        let same_overlay = self.atlas.is_some_and(|old| old.3 == atlas.3 &&
+            (atlas.3.is_none() || (old.0 == atlas.0 && old.2 == atlas.2)));
+        if same && same_overlay && self.coarser.is_empty() && self.table_rows == table_rows {
+            let t = self.texture.clone().unwrap();
+            let TextureFormat::VecRGBAf32 { data: Some(data), .. } = t.get_format(cx) else { unreachable!("element texture format") };
+            if let Some(mut changed) = paint.patch_lut(state, data, &self.paint_layout, &layout) {
+                if self.built.is_none_or(|old| old.0 != key.0 || old.1 != key.1) {
+                    self.write_table(&mut data[..table], state, pane, sdf);
+                    changed.start = 0;
+                    changed.end = changed.end.max(table/4);
+                }
+                if !changed.is_empty() {
+                    let row = changed.start / width;
+                    let rows = changed.end.div_ceil(width) - row;
+                    let rect = RectUsize::new(PointUsize::new(0, row), SizeUsize::new(width, rows));
+                    let data = t.take_vec_f32(cx);
+                    t.put_back_vec_f32(cx, data, Some(rect));
+                }
+                self.paint_layout = layout;
+                self.built = Some(key);
+                self.atlas = Some(atlas);
+                paint.bind(self.texture.clone(), width as f32, self.height as f32);
+                return LutSync::All;
             }
-            None => Vec::with_capacity(table + if fits { texels * 4 } else { 0 }),
-        };
+        }
+        // A structural change can move a header or an entire volume. Build the new layout
+        // once; if the allocation still fits, only its differing row span needs uploading.
+        let mut data = Vec::with_capacity(table + if fits { texels * 4 } else { 0 });
         data.resize(table, 0.0);
         let (pack, height) = if fits {
             let pack = paint.pack_onto(state, data, 0, width, None);
@@ -287,12 +312,17 @@ impl ElementLut {
             ));
         } else {
             let t = self.texture.as_ref().unwrap();
-            if !same {
-                // (a coarser atlas of the texture's size: its data was not taken)
+            let TextureFormat::VecRGBAf32 { data: Some(previous), .. } = t.get_format(cx) else { unreachable!("element texture format") };
+            let mut rows = previous.chunks_exact(width * 4).zip(data.chunks_exact(width * 4)).enumerate()
+                .filter_map(|(i, (a, b))| (a != b).then_some(i));
+            if let Some(first) = rows.next() {
+                let last = rows.next_back().unwrap_or(first);
+                let rect = RectUsize::new(PointUsize::new(0, first), SizeUsize::new(width, last - first + 1));
                 drop(t.take_vec_f32(cx));
+                t.put_back_vec_f32(cx, data, Some(rect));
             }
-            t.put_back_vec_f32(cx, data, None);
         }
+        self.paint_layout = layout;
         self.width = width;
         self.height = height;
         self.table_rows = table_rows;

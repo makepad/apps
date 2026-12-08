@@ -398,6 +398,8 @@ struct Rays {
     strength: f32,
     collar: f32,
     seed: u32,
+    /// How much its rays crowd into a few sectors round it and leave others bare (0: all round, the Moon's four).
+    uneven: f32,
 }
 
 /// What the face is built from, prepared once.
@@ -406,6 +408,10 @@ struct Prepared {
     /// The named craters' centres, angular radii and freshness.
     named: Vec<(V3, f32, f32)>,
     rays: Vec<Rays>,
+    /// What the noise and the crater field are seeded by (0: the Moon's own face), and the crater field's share of
+    /// occupied cells against CRATER_OCCUPANCY's (1: the Moon's).
+    seed: u32,
+    craters: f32,
 }
 
 impl Prepared {
@@ -415,7 +421,7 @@ impl Prepared {
             .map(|m| {
                 let (c, r) = (selenographic(m.lat, m.lon), chord_km(0.5 * m.km));
                 let hold = 1.0 - smoothstep(0.1, 0.2, r);
-                let shift = (warp_at(c, 0.0) * WARP + fine_warp_at(c, 0.0) * WARP_FINE) * hold;
+                let shift = (warp_at(c, 0.0, 0) * WARP + fine_warp_at(c, 0.0, 0) * WARP_FINE) * hold;
                 Patch { c, r, shift, soft: m.soft, tone: m.tone, rim_tone: m.rim_tone, color: m.color }
             })
             .collect();
@@ -437,11 +443,138 @@ impl Prepared {
                     strength: r.strength,
                     collar: r.collar,
                     seed: hash_u32(0x5241_5953 ^ i as u32),
+                    uneven: 0.0,
                 }
             })
             .collect();
         let named = NAMED.iter().map(|c| (selenographic(c.lat, c.lon), chord_km(0.5 * c.km), c.fresh)).collect();
-        Prepared { patches, named, rays }
+        Prepared { patches, named, rays, seed: 0, craters: 1.0 }
+    }
+
+    /// A seeded moon's layout (a rocky moon in the sky's bodies), built as the Moon's is: flooded basins with sharp
+    /// coasts, an irregular ocean and smaller irregular maria as chains of patches with lobed coasts, dark-floored
+    /// craters, crowding toward `near` (unit; a tidally locked moon's maria face its planet, here the viewer) as the
+    /// Moon's do; large craters anywhere, most worn and a few fresh; and `rays` ray craters. `maria` scales how many
+    /// basins and maria (0 none), `craters` the crater field's occupancy.
+    fn seeded(seed: u32, near: V3, maria: f32, craters: f32, rays: f32) -> Prepared {
+        let key = hash_u32(seed ^ 0x4d4f_4f4e);
+        let n = std::cell::Cell::new(0u32);
+        let u = || {
+            n.set(n.get().wrapping_add(1));
+            unit(hash_u32(key ^ n.get().wrapping_mul(0x9e37_79b9)))
+        };
+        // a direction: three uniforms' sums per axis, nearly round, so the directions spread over the sphere with no pole
+        let dir = || {
+            let mut v = V3::default();
+            for _ in 0..3 {
+                v += V3::new(u() - 0.5, u() - 0.5, u() - 0.5);
+            }
+            v.normalize()
+        };
+        let mut patches: Vec<Patch> = Vec::new();
+        let make = |c: V3, km: f32, soft: f32, tone: f32, rim_tone: f32, color: f32| {
+            let r = chord_km(0.5 * km);
+            let hold = 1.0 - smoothstep(0.1, 0.2, r);
+            let shift = (warp_at(c, 0.0, seed) * WARP + fine_warp_at(c, 0.0, seed) * WARP_FINE) * hold;
+            Patch { c, r, shift, soft, tone, rim_tone, color }
+        };
+        let mut named: Vec<(V3, f32, f32)> = Vec::new();
+        if maria > 0.0 {
+            // the ocean: a chain of wide soft patches along a bending arc on the near side
+            if u() < 0.9 * maria.min(1.0) {
+                let mut c = (near * 1.2 + dir() * 0.9).normalize();
+                let mut heading = dir().cross(c).normalize();
+                let count = 6 + (u() * 5.0) as usize;
+                for _ in 0..count {
+                    let km = 560.0 + 420.0 * u();
+                    patches.push(make(c, km, 0.35 + 0.15 * u(), 0.32 + 0.12 * u(), 0.0, 0.6 + 0.4 * u()));
+                    // (bent back toward the near side's middle when it strays past 50 degrees from it)
+                    let back = if c.dot(near) < 0.64 { near * 1.5 } else { V3::default() };
+                    let bend = heading + dir() * 0.5 + back;
+                    heading = (bend - c * bend.dot(c)).normalize();
+                    c = (c + heading * (0.22 + 0.14 * u())).normalize();
+                }
+            }
+            // the basins: round, their coasts sharp, from a few hundred km to a thousand
+            let basins = ((4.0 + 4.0 * u()) * maria).round() as usize;
+            // (most of them against a mare already laid, so the maria join into wide plains as the Moon's do)
+            for _ in 0..basins {
+                let km = 320.0 + 850.0 * u() * u();
+                let c = match patches.len() {
+                    0 => (near + dir() * 0.75).normalize(),
+                    n if u() < 0.75 => {
+                        let by = &patches[((u() * n as f32) as usize).min(n - 1)];
+                        let side = dir();
+                        let side = (side - by.c * side.dot(by.c)).normalize();
+                        let c = (by.c + side * (0.85 * (by.r + chord_km(0.5 * km)))).normalize();
+                        if c.dot(near) > 0.45 { c } else { (near + dir() * 0.6).normalize() }
+                    }
+                    _ => (near + dir() * 0.75).normalize(),
+                };
+                let tone = 0.38 + 0.18 * u();
+                let rim = if u() < 0.3 { tone * 0.88 } else { tone };
+                patches.push(make(c, km, 0.08 + 0.12 * u(), tone, rim, 0.5 * u()));
+            }
+            // irregular maria: two or three patches each, their coasts lobed
+            let chains = ((3.0 + 3.0 * u()) * maria).round() as usize;
+            for _ in 0..chains {
+                let mut c = (near * 1.2 + dir()).normalize();
+                let heading = dir();
+                for _ in 0..2 + (u() * 2.0) as usize {
+                    patches.push(make(c, 260.0 + 280.0 * u(), 0.3 + 0.15 * u(), 0.42 + 0.2 * u(), 0.0, 0.3 + 0.5 * u()));
+                    c = (c + heading.cross(c).normalize() * (0.14 + 0.1 * u())).normalize();
+                }
+            }
+            // dark-floored craters (Plato's, Grimaldi's kind)
+            let dark = ((2.0 + 3.0 * u()) * maria).round() as usize;
+            for _ in 0..dark {
+                let c = (near * 0.6 + dir()).normalize();
+                let km = 100.0 + 70.0 * u();
+                patches.push(make(c, km * 0.92, 0.1 + 0.05 * u(), 0.42 + 0.13 * u(), 0.0, 0.2 + 0.2 * u()));
+                named.push((c, chord_km(0.5 * km), 0.15 + 0.2 * u()));
+            }
+        }
+        // the patches' rim tones left at 0 are their own tone
+        for p in &mut patches {
+            if p.rim_tone == 0.0 {
+                p.rim_tone = p.tone;
+            }
+        }
+        // large craters anywhere: walled plains and ringed giants, most worn, a few fresh
+        let large = (40.0 + 30.0 * u()) as usize;
+        for _ in 0..large {
+            let km = 60.0 + 190.0 * u().powf(2.5);
+            named.push((dir(), chord_km(0.5 * km), u().powi(3)));
+        }
+        // the ray craters: the first Tycho's size, the rest smaller
+        let mut ray_list = Vec::new();
+        for i in 0..rays.round().max(0.0) as usize {
+            // (the first in the highlands of the near side, as Tycho is)
+            let c = if i == 0 { (near * 2.0 + dir()).normalize() } else { dir() };
+            let east = V3::new(0.0, 1.0, 0.0).cross(c);
+            let east = if east.length() > 1.0e-3 { east.normalize() } else { V3::new(1.0, 0.0, 0.0) };
+            let north = c.cross(east);
+            let (km, reach_km, count, strength, collar) = if i == 0 {
+                (70.0 + 25.0 * u(), 1200.0 + 600.0 * u(), 180 + (u() * 50.0) as u32, 0.8 + 0.2 * u(), 0.15)
+            } else {
+                (25.0 + 40.0 * u(), 250.0 + 500.0 * u(), 90 + (u() * 100.0) as u32, 0.5 + 0.2 * u(), 0.0)
+            };
+            named.push((c, chord_km(0.5 * km), 0.95 + 0.05 * u()));
+            ray_list.push(Rays {
+                c,
+                east,
+                north,
+                radius_km: 0.5 * km,
+                reach_km,
+                cos_reach: (reach_km / R_MOON_KM).cos(),
+                rays: count,
+                strength,
+                collar,
+                seed: hash_u32(seed ^ 0x5241_5953 ^ (i as u32).wrapping_mul(0x9e37_79b9)),
+                uneven: 0.85,
+            });
+        }
+        Prepared { patches, named, rays: ray_list, seed, craters }
     }
 }
 
@@ -454,12 +587,12 @@ struct Surface {
 }
 
 /// The bend of the maria's outlines at `p` (`maria`): at a few hundred km, and at a few tens.
-fn warp_at(p: V3, footprint: f32) -> V3 {
-    V3::new(fbm(p, 2.6, 3, 0.5, 11, footprint), fbm(p, 2.6, 3, 0.5, 12, footprint), fbm(p, 2.6, 3, 0.5, 13, footprint))
+fn warp_at(p: V3, footprint: f32, seed: u32) -> V3 {
+    V3::new(fbm(p, 2.6, 3, 0.5, seed.wrapping_add(11), footprint), fbm(p, 2.6, 3, 0.5, seed.wrapping_add(12), footprint), fbm(p, 2.6, 3, 0.5, seed.wrapping_add(13), footprint))
 }
 
-fn fine_warp_at(p: V3, footprint: f32) -> V3 {
-    V3::new(fbm(p, 9.0, 2, 0.5, 14, footprint), fbm(p, 9.0, 2, 0.5, 15, footprint), fbm(p, 9.0, 2, 0.5, 16, footprint))
+fn fine_warp_at(p: V3, footprint: f32, seed: u32) -> V3 {
+    V3::new(fbm(p, 9.0, 2, 0.5, seed.wrapping_add(14), footprint), fbm(p, 9.0, 2, 0.5, seed.wrapping_add(15), footprint), fbm(p, 9.0, 2, 0.5, seed.wrapping_add(16), footprint))
 }
 
 /// The maria at `p`, filtered over `footprint`: how much is mare (0..1), its tone and colour index, and how far `p`
@@ -468,8 +601,8 @@ fn maria(prep: &Prepared, p: V3, footprint: f32) -> (f32, f32, f32, f32) {
     // The basins' outlines bent at the scale of a few hundred km and again at a few tens, so no patch stays a circle
     // and the chains' circles do not show. The bend would move a small patch (a dark crater floor, Vaporum) off the
     // gazetteer's place by most of its size: its middle is held there (`Patch::shift`) and only its outline bends.
-    let warp = warp_at(p, footprint);
-    let fine = fine_warp_at(p, footprint);
+    let warp = warp_at(p, footprint, prep.seed);
+    let fine = fine_warp_at(p, footprint, prep.seed);
     let bent = p + warp * WARP + fine * WARP_FINE;
     // The depression the patches make (a soft union), and the tones weighed by how deep each patch is there.
     let (mut out, mut tone, mut color, mut weight) = (1.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -497,15 +630,15 @@ fn maria(prep: &Prepared, p: V3, footprint: f32) -> (f32, f32, f32, f32) {
     // The flood: the highlands' roughness at several scales added to the depression, the mare where the sum passes
     // the flood level (a little under half: a patch's mare reaches a little past its gazetteer diameter). Its coast is
     // sharp, with a fringe of mixed soil grading out past it over a few tens of km.
-    let rough = fbm(p, 2.5, 8, 0.6, 21, footprint);
+    let rough = fbm(p, 2.5, 8, 0.6, prep.seed.wrapping_add(21), footprint);
     let level = depression + 0.65 * rough;
     let mare = 0.7 * smoothstep(0.37, 0.47, level) + 0.3 * smoothstep(0.2, 0.55, level);
     let (tone, color) = (tone / weight, color / weight);
     // Lava flows: lobes of a slightly different tone over a few hundred km, and the fine mottling of the mare's surface.
-    let broad = fbm(p, 3.5, 3, 0.5, 35, footprint);
-    let flows = fbm(p + warp * 0.08, 9.0, 4, 0.55, 31, footprint);
+    let broad = fbm(p, 3.5, 3, 0.5, prep.seed.wrapping_add(35), footprint);
+    let flows = fbm(p + warp * 0.08, 9.0, 4, 0.55, prep.seed.wrapping_add(31), footprint);
     let flow_units = smoothstep(-0.12, 0.12, flows) * 2.0 - 1.0;
-    let mottle = fbm(p, 40.0, 3, 0.6, 33, footprint);
+    let mottle = fbm(p, 40.0, 3, 0.6, prep.seed.wrapping_add(33), footprint);
     // Near its coast a mare is a little lighter, its thin basalt mixed with the highlands' ejecta.
     let shore = 1.0 - smoothstep(0.42, 0.75, level);
     let tone = tone * (1.0 + 0.14 * broad + 0.09 * flow_units + 0.05 * mottle + 0.08 * shore);
@@ -515,10 +648,10 @@ fn maria(prep: &Prepared, p: V3, footprint: f32) -> (f32, f32, f32, f32) {
 
 /// The highlands' albedo at `p` before their craters: mottled at several hundred km, at a hundred and at a few tens,
 /// and darker toward the maria, `edge_km` past the nearest one's edge (NEAR_MARE_DARK, NEAR_MARE_KM).
-fn highlands(p: V3, edge_km: f32, footprint: f32) -> f32 {
-    let large = fbm(p, 2.6, 3, 0.55, 41, footprint);
-    let middle = fbm(p, 8.0, 3, 0.55, 42, footprint);
-    let fine = fbm(p, 19.0, 4, 0.6, 43, footprint);
+fn highlands(p: V3, edge_km: f32, footprint: f32, seed: u32) -> f32 {
+    let large = fbm(p, 2.6, 3, 0.55, seed.wrapping_add(41), footprint);
+    let middle = fbm(p, 8.0, 3, 0.55, seed.wrapping_add(42), footprint);
+    let fine = fbm(p, 19.0, 4, 0.6, seed.wrapping_add(43), footprint);
     let near = (-edge_km.max(0.0) / NEAR_MARE_KM).exp();
     HIGHLAND * (1.0 + 0.22 * large) * (1.0 + 0.12 * middle) * (1.0 + 0.06 * fine) * (1.0 - NEAR_MARE_DARK * near)
 }
@@ -553,8 +686,12 @@ fn crater_profile(t: f32, floor: f32, rim: f32, peak: f32) -> (f32, f32) {
 /// share of it that stands above the maria (`stands`): adds its slope to `slope`, faded as the footprint reaches its
 /// walls, and returns its albedo factor (a fresh crater bright inside and in a halo of ejecta, a worn one's floor a
 /// little darker and its rim a little brighter; under a footprint its spot spreads over it, its light kept).
-fn crater(p: V3, c: V3, d: f32, r: f32, fresh: f32, footprint: f32, stands: f32, slope: &mut V3) -> f32 {
-    let t = d / r;
+fn crater(p: V3, c: V3, d: f32, r: f32, fresh: f32, footprint: f32, stands: f32, slope: &mut V3, lit: Option<&mut Lit>) -> f32 {
+    // A body's crater is not a circle: its rim runs in and out a little round it (`Lit::rims`).
+    let t = match &lit {
+        Some(lit) if lit.rims => d / (r * rim_wobble(p, c, d)),
+        _ => d / r,
+    };
     let km = 2.0 * r * R_MOON_KM;
     // Pike (1977): a simple bowl to 15 km, flat-floored and peaked above; depth and rim for the diameter, a worn
     // crater shallower and lower.
@@ -570,9 +707,23 @@ fn crater(p: V3, c: V3, d: f32, r: f32, fresh: f32, footprint: f32, stands: f32,
     let rim = rim_km / depth_km;
     let lod = smoothstep(0.7, 1.6, r * (1.0 - 0.5 * floor) / footprint.max(1.0e-9));
     if lod > 0.0 && d > 1.0e-7 {
-        let (_, dh) = crater_profile(t, floor, rim, peak);
+        let (h, dh) = crater_profile(t, floor, rim, peak);
         let away = (p * p.dot(c) - c).normalize();
-        *slope += away * (dh * depth / r * lod * stands);
+        match lit {
+            None => *slope += away * (dh * depth / r * lod * stands),
+            Some(lit) => {
+                // A body's face is worked out per lookup with no pyramid to filter it: a crater's relief and its shadow
+                // come in only from about four texels in radius, so in grazing light near the terminator, where a slope
+                // turns a facet from lit to dark, no wall is narrower than the texels that show it.
+                let (relief, cast) = (smoothstep(2.0, 4.0, r / footprint.max(1.0e-9)), smoothstep(2.5, 5.0, r / footprint.max(1.0e-9)));
+                *slope += away * (dh * depth / r * relief * stands);
+                lit.height += h * depth * relief * stands;
+                if let (Some(sun), true) = (lit.sun, cast > 0.0) {
+                    let steep = (dh * depth / r).abs();
+                    lit.shade = lit.shade.min(crater_shadow(p, c, t, r, depth, rim - h, steep, footprint, sun, lit.sun_radius, cast * stands));
+                }
+            }
+        }
     }
     let spread = r.max(0.7 * footprint);
     let dim = (r / spread) * (r / spread);
@@ -585,18 +736,87 @@ fn crater(p: V3, c: V3, d: f32, r: f32, fresh: f32, footprint: f32, stands: f32,
     1.0 + bright * dim * stands
 }
 
+/// How far a body's crater rim runs out (over 1) or in at the point `p` `d` from its centre `c`: three harmonics of the
+/// azimuth round it, their phases and strengths fixed by its centre (a few percent: a crater's outline is a rough,
+/// somewhat polygonal circle, never a stamp).
+fn rim_wobble(p: V3, c: V3, d: f32) -> f32 {
+    if !(d > 1.0e-7) {
+        return 1.0;
+    }
+    let h = hash3_u32((c.x * 1.0e5) as i32, (c.y * 1.0e5) as i32, (c.z * 1.0e5) as i32, 0x5249_4d53);
+    let east = V3::new(0.0, 1.0, 0.0).cross(c);
+    let east = if east.length() > 1.0e-3 { east.normalize() } else { V3::new(1.0, 0.0, 0.0) };
+    let north = c.cross(east);
+    let o = p - c;
+    let az = o.dot(north).atan2(o.dot(east));
+    let mut w = 0.0f32;
+    for (k, n) in [(0u32, 2.0f32), (1, 3.0), (2, 5.0)] {
+        let hk = hash_u32(h ^ k.wrapping_mul(0x9e37_79b9));
+        w += (0.015 + 0.035 * unit(hk)) * (2.0 / n) * (n * az + TAU * unit(hash_u32(hk ^ 0x1))).sin();
+    }
+    1.0 + w
+}
+
+/// The share of the sun a crater `c` of radius `r` and `depth` leaves at `p` (`t` radii from its centre, `above` its
+/// rim's height over p in depths): the sun stands sin e over the crater's horizon, and along its azimuth the ray from
+/// p must clear the sunward rim (inside the bowl) or the near rim (outside, down-sun), over the run `ell` (radii) to
+/// it. Its edge soft over the sun's width at that run and over what the lookup's footprint spans of the ray's rise and
+/// of the ground's height (`steep`, its slope there); `weight` the crater's own (its level of detail and how much of
+/// it stands above the maria).
+fn crater_shadow(p: V3, c: V3, t: f32, r: f32, depth: f32, above: f32, steep: f32, footprint: f32, sun: V3, sun_radius: f32, weight: f32) -> f32 {
+    let sin_e = c.dot(sun);
+    let sa = sun - c * sin_e;
+    let la = sa.length();
+    if !(sin_e > 1.0e-4) || !(la > 1.0e-6) {
+        return 1.0;
+    }
+    let a = sa * (1.0 / la);
+    let b = c.cross(a);
+    let o = p - c;
+    let (x, y) = (o.dot(a) / r, o.dot(b) / r);
+    if !(y.abs() < 1.0) {
+        return 1.0;
+    }
+    let yy = (1.0 - y * y).max(0.0).sqrt();
+    let inside = t < 1.0;
+    let ell = if inside { yy - x } else { -yy - x };
+    if !(ell > 0.0) || !(inside || x < 0.0) {
+        return 1.0;
+    }
+    let need = above * depth;
+    let have = ell * r * (sin_e / la);
+    // (over a footprint the ray's rise changes by tan e a radius and the ground under it by its steepness: the edge is
+    // spread over what one lookup spans, so it is smooth and never steps)
+    let pen = ell * r * sun_radius + 0.6 * footprint * (sin_e / la + steep);
+    // (the shadow is the crater's out to its reach only: faded over the last fifth, so it never ends on a hard circle;
+    // (and its sides, where the ray from p passes the rim's very edge, fade out rather than end on a line)
+    let reach = (1.0 - smoothstep(0.8 * CRATER_REACH, CRATER_REACH, t)) * (1.0 - smoothstep(0.8, 1.0, y.abs()));
+    1.0 - weight * reach * (1.0 - smoothstep(-pen, pen, have - need))
+}
+
+/// What a body's crater field adds beside the albedo and the slope (`RockyFace`): whether its rims run in and out, the
+/// sun (the body frame) and its angular radius for the craters' shadows, and what they sum to: the relief's height
+/// (radii) and the share of the sun the craters leave.
+struct Lit {
+    rims: bool,
+    sun: Option<V3>,
+    sun_radius: f32,
+    height: f32,
+    shade: f32,
+}
+
 /// A number in [0, 1) fixed by a crater's centre.
 fn hash_frac(c: V3) -> f32 {
     unit(hash3_u32((c.x * 1.0e5) as i32, (c.y * 1.0e5) as i32, (c.z * 1.0e5) as i32, 0x5745_4152))
 }
 
 /// The named craters at `p`: their slopes added to `slope`, their albedo factor returned.
-fn named_craters(prep: &Prepared, p: V3, footprint: f32, slope: &mut V3) -> f32 {
+fn named_craters(prep: &Prepared, p: V3, footprint: f32, slope: &mut V3, mut lit: Option<&mut Lit>) -> f32 {
     let mut albedo = 1.0f32;
     for &(c, r, fresh) in &prep.named {
         let d = (p - c).length();
         if d < CRATER_REACH * r {
-            albedo *= crater(p, c, d, r, fresh, footprint, 1.0, slope);
+            albedo *= crater(p, c, d, r, fresh, footprint, 1.0, slope, lit.as_deref_mut());
         }
     }
     albedo
@@ -604,7 +824,7 @@ fn named_craters(prep: &Prepared, p: V3, footprint: f32, slope: &mut V3) -> f32 
 
 /// The random crater field at `p`: adds each crater's slope (times `relief`, which the maria take down for the
 /// craters older than them) to `slope`, and returns its albedo factor.
-fn craters(p: V3, footprint: f32, mare: f32, slope: &mut V3) -> f32 {
+fn craters(prep: &Prepared, p: V3, footprint: f32, mare: f32, slope: &mut V3, mut lit: Option<&mut Lit>) -> f32 {
     let mut albedo = 1.0f32;
     for k in 0..CRATER_OCTAVES {
         let radius_km = CRATER_R0_KM / (1u32 << k) as f32;
@@ -615,8 +835,8 @@ fn craters(p: V3, footprint: f32, mare: f32, slope: &mut V3) -> f32 {
         }
         let cell = CRATER_CELL * r0;
         let (cx, cy, cz) = ((p.x / cell).floor() as i32, (p.y / cell).floor() as i32, (p.z / cell).floor() as i32);
-        let seed = 0x4352_4154 ^ k.wrapping_mul(0x9e37_79b9);
-        let occupancy = (CRATER_OCCUPANCY * 1.5f32.powi(k as i32)).min(1.0);
+        let seed = 0x4352_4154 ^ k.wrapping_mul(0x9e37_79b9) ^ prep.seed.wrapping_mul(0x85eb_ca6b);
+        let occupancy = (CRATER_OCCUPANCY * prep.craters * 1.5f32.powi(k as i32)).min(1.0);
         for dz in -1..=1 {
             for dy in -1..=1 {
                 for dx in -1..=1 {
@@ -648,7 +868,7 @@ fn craters(p: V3, footprint: f32, mare: f32, slope: &mut V3) -> f32 {
                     if stands <= 0.0 {
                         continue;
                     }
-                    albedo *= crater(p, c, d, r, fresh, footprint, stands, slope);
+                    albedo *= crater(p, c, d, r, fresh, footprint, stands, slope, lit.as_deref_mut());
                 }
             }
         }
@@ -704,7 +924,13 @@ fn rays(prep: &Prepared, p: V3, footprint: f32) -> (f32, f32) {
             if rho > len {
                 continue;
             }
-            let bright = 0.25 + 0.45 * u4 * u4;
+            let mut bright = 0.25 + 0.45 * u4 * u4;
+            if rc.uneven > 0.0 {
+                // a body's ray crater throws its rays in a few lobes, as an oblique impact does
+                let (p1, p2) = (TAU * unit(hash_u32(rc.seed ^ 0x7)), TAU * unit(hash_u32(rc.seed ^ 0x8)));
+                let lobes = 0.6 * (2.0 * ray_az + p1).sin() + 0.4 * (3.0 * ray_az + p2).sin();
+                bright *= 1.0 - rc.uneven * (1.0 - smoothstep(-0.3, 0.5, lobes));
+            }
             let width = (2.0 + 5.0 * u3) * (1.0 + rho / 700.0);
             let w = width.max(footprint_km);
             let across = rho * da.sin();
@@ -720,18 +946,53 @@ fn rays(prep: &Prepared, p: V3, footprint: f32) -> (f32, f32) {
 }
 
 /// The surface at the unit point `p`, filtered over `footprint` (an arc of the unit sphere).
-fn surface(prep: &Prepared, p: V3, footprint: f32) -> Surface {
+fn surface(prep: &Prepared, p: V3, footprint: f32, mut lit: Option<&mut Lit>) -> Surface {
     let (mare, mare_tone, mare_color, edge_km) = maria(prep, p, footprint);
-    let land = highlands(p, edge_km, footprint);
+    let land = highlands(p, edge_km, footprint, prep.seed);
     let mut albedo = land + (mare_tone - land) * mare;
     let color = mare_color * mare;
     let mut slope = V3::default();
-    albedo *= craters(p, footprint, mare, &mut slope);
-    albedo *= named_craters(prep, p, footprint, &mut slope);
+    albedo *= craters(prep, p, footprint, mare, &mut slope, lit.as_deref_mut());
+    albedo *= named_craters(prep, p, footprint, &mut slope, lit);
     let (ray, collar) = rays(prep, p, footprint);
     albedo += (RAY_ALBEDO - albedo).max(0.0) * (0.7 * ray).min(0.85);
     albedo *= 1.0 - collar.min(0.6);
     Surface { albedo, color, slope }
+}
+
+/// A rocky moon's face (a rocky moon in the sky's bodies, bodies.rs): the Moon's recipe ([`surface`]) on a seeded
+/// layout ([`Prepared::seeded`]), worked out at each lookup over its own footprint (so it holds from a moon a few
+/// texels across to one filling a wide view, with nothing baked), its craters' rims run in and out a little, and, when
+/// the sun is given, the craters' own shadows and the relief's height for the peaks still lit past the terminator.
+pub(crate) struct RockyFace {
+    prep: Prepared,
+}
+
+/// A rocky moon's face at a point (`RockyFace::at`): its albedo against the highlands' 1 and its colour index
+/// (COLOR_AXIS), the relief's slope (a tangent vector, radii a radius) and height (radii), and the share of the sun its
+/// craters leave there.
+pub(crate) struct RockyPoint {
+    pub(crate) albedo: f32,
+    pub(crate) color: f32,
+    pub(crate) slope: [f32; 3],
+    pub(crate) height: f32,
+    pub(crate) shade: f32,
+}
+
+impl RockyFace {
+    /// The face of `seed`, its maria crowding toward `near` (the body frame), `maria`, `craters` and `rays` as
+    /// `Prepared::seeded` takes them.
+    pub(crate) fn new(seed: u32, near: [f32; 3], maria: f32, craters: f32, rays: f32) -> RockyFace {
+        RockyFace { prep: Prepared::seeded(seed, V3::new(near[0], near[1], near[2]).normalize(), maria, craters, rays) }
+    }
+
+    /// The face at the unit point `p` (the body frame) for a lookup `footprint` wide (an arc of the unit sphere), the
+    /// sun along `sun` (unit, the body frame; None: no shadows) `sun_radius` radians wide.
+    pub(crate) fn at(&self, p: [f32; 3], footprint: f32, sun: Option<[f32; 3]>, sun_radius: f32) -> RockyPoint {
+        let mut lit = Lit { rims: true, sun: sun.map(|s| V3::new(s[0], s[1], s[2])), sun_radius, height: 0.0, shade: 1.0 };
+        let s = surface(&self.prep, V3::new(p[0], p[1], p[2]), footprint, Some(&mut lit));
+        RockyPoint { albedo: s.albedo, color: s.color, slope: [s.slope.x, s.slope.y, s.slope.z], height: lit.height, shade: lit.shade }
+    }
 }
 
 /// The local east and north on the sphere at the unit point (x, y, z) of the body frame (x east, y north, z toward the
@@ -787,7 +1048,7 @@ impl MoonFace {
                     // The texel's arc on the sphere: its width across the disc, stretched by 1 / z toward the limb
                     // along the radius (the geometric mean of the two).
                     let footprint = texel / z.max(0.05).sqrt();
-                    let s = surface(&prep, V3::new(x, y, z), footprint);
+                    let s = surface(&prep, V3::new(x, y, z), footprint, None);
                     let (e, nn) = tangents(x, y, z);
                     [s.albedo, s.albedo * s.color, s.slope.dot(e), s.slope.dot(nn)]
                 })

@@ -1,5 +1,6 @@
 //! Device models, one bank per type. `build` turns a `SimCircuit`'s instance lists into banks in
-//! the order their setups depend on (L before K, sources before F, H and B).
+//! the order their setups depend on (L before K, sources before F, H and B), the banks that fold
+//! (`Tier::Fixed`, `Tier::Timed`) before those that iterate.
 
 pub mod behav;
 pub mod bjt;
@@ -56,6 +57,12 @@ pub fn build(c: &SimCircuit) -> Result<Vec<Box<dyn Bank>>, String> {
     if !d.ctl.is_empty() {
         banks.push(Box::new(source::CtlBank::new(d.ctl.clone())));
     }
+    // A GPIO claims no unknown, so its place leaves the numbering as it is. A pad at rest is
+    // folded (`Tier::Fixed`): it comes after every bank that folds and before every bank that
+    // iterates, so a tiered load sums each slot in a whole load's order (`crate::tiers`).
+    if !d.gpio.is_empty() {
+        banks.push(Box::new(gpio::GpioBank::new(d.gpio.clone())));
+    }
     if !d.b.is_empty() {
         let mut bank = behav::BBank::new(d.b.clone());
         bank.bypass = c.opts.bypass;
@@ -69,9 +76,6 @@ pub fn build(c: &SimCircuit) -> Result<Vec<Box<dyn Bank>>, String> {
             models.push(sw::SwModel::from_card(m));
         }
         banks.push(Box::new(sw::SwBank::new(d.sw.clone(), models)));
-    }
-    if !d.gpio.is_empty() {
-        banks.push(Box::new(gpio::GpioBank::new(d.gpio.clone())));
     }
     if !d.cell.is_empty() {
         let mut models = Vec::new();

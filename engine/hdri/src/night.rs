@@ -82,6 +82,20 @@
 //! **A town's glow** (light pollution): the light a town sends up, scattered once
 //! by the air and the haze toward the viewer (Garstang 1986), tabulated over the
 //! elevation and the azimuth from the town once per map.
+//!
+//! **Open space** (plan hdri-space, `SkyParams::open_space`): the stars, the Milky Way and the nebulas are drawn
+//! whatever the sun's height, at their own level instead of the night's lift (the star grain's `bright_ev` for the
+//! stars, its `grain_ev` for the band and the nebulas, the light of stars too faint to resolve), with no
+//! glow, no moonlit air, no town and no aurora (there is no air), and down to the nadir unless a floor is on.
+//!
+//! **The star grain** (`NightParams::star_grain`): a second, dense field of faint sharp stars on its own finer grid,
+//! each jittered over its whole cell (the middle half of a cell, on a grid this fine, laid the stars out as a visible
+//! lattice), and the field's own stars drawn sharper. A star narrower than the lookup is spread over its texel, its
+//! light kept, as far as the 3x3x3 gather reaches. With it the deep sky in open space takes a wide-field photograph's
+//! statistics (`space_density`): the faint stars' counts rising steeply toward the faint end, a photograph's colours, a
+//! density that thickens along a band and thins away from it in clumps and voids, loose clusters, dark rifts along the
+//! band that dim and redden what lies behind, the soft glow of the stars too faint to resolve, and the bright stars'
+//! little bloom; under air the grain is an even field of faint stars under the night's own.
 
 use makepad_draw::*;
 use super::atmosphere::{Atmosphere, SUN_IRRADIANCE};
@@ -89,10 +103,11 @@ use super::aurora::{Aurora, AURORA_BARE_TEXEL};
 use super::moon_face::{self, MoonFace};
 use super::milky_way::MilkyWay;
 use super::nebulas::Nebulas;
-use super::noise::{hash01, hash_u32};
+use super::space_nebula::SpaceNebula;
+use super::noise::{fbm3_frac_full, hash01, hash_u32, octaves_for, warp3};
 use super::spectrum;
 use super::studio::{kelvin_to_rgb, light_frame, project, LightFrame};
-use super::{dome_look, AtmosphereParams, EnvSun, LightPollutionParams, NebulaParams, NightParams, SunDiscParams, SunMode, SunParams, DOME_COLUMNS, DOME_ROWS};
+use super::{dome_look, AtmosphereParams, EnvSun, LightPollutionParams, NebulaParams, NightParams, StarGrainParams, SunDiscParams, SunMode, SunParams, DOME_COLUMNS, DOME_ROWS};
 use crate::sky::luminance;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::sync::Arc;
@@ -130,15 +145,45 @@ pub fn star_hours(sun: &SunParams) -> f32 {
 }
 
 /// EV the night layers are lifted by once the sun is 12 degrees down (see the module notes).
-const NIGHT_ADAPTATION_EV: f32 = 10.0;
+pub(crate) const NIGHT_ADAPTATION_EV: f32 = 10.0;
 
 /// The night's adaptation for the sun along `sun_dir` (the map's frame): 1 with the sun up, rising smoothly as it
 /// sinks (NIGHT_ADAPTATION_EV x smoothstep(0, 12, depression) in EV) to 2^NIGHT_ADAPTATION_EV once it is 12 degrees
 /// down. The night layers are lifted by it ([`NightSky::new_par`]), and so is everything the sun lights
 /// (`Atmosphere::lifted`, which the Env's sky is built with), so twilight keeps its real ratio to the night.
+///
+/// **One unit for the night** (the owner's main session, 2026-11-19): the map's unit stays this adapted one, and every
+/// absolute lamp composed with a twilight or night sky (a room's lamps beside its windows, the skyline's lit windows,
+/// the building kit's and the office's lamps) is multiplied by the same factor, so a lamp keeps its physical ratio to
+/// the sky at every sun depth. Callers that hold an elevation read [`adaptation_at`], the same function; [`adaptation_ev`]
+/// is its log2, in EV.
+///
+/// The callers: the Env's sky and everything it lights (lib.rs, `Atmosphere::lifted`), the night layers (here), the
+/// skyline's lamps (`SkylineLight::adaptation`, the app's `skyline_strip::lamp_gain`) and a studio's lamps where it
+/// looks out at a sky (a hybrid room, a window filled with sky: lib.rs, `Env::new_for_bake_par`, a gain on each lamp's
+/// level after clamp() holds its EV, `Studio::new_with`) and a road's street lamps (floor.rs `LAMP_INTENSITY`, set in the
+/// full night's unit, by twilight times this over the full night's: lib.rs `Env`, `with_lamps_lit`). Not yet: the lights
+/// hung against the sky in Sky mode (a softbox
+/// or panel over a night sky stays in the unadapted unit; no preset hangs one at night), and the building kit's and
+/// the office's lamps on their branches.
 pub fn adaptation(sun_dir: Vec3f) -> f32 {
-    let sun_elevation_deg = sun_dir.y.clamp(-1.0, 1.0).asin().to_degrees();
-    2.0f32.powf(NIGHT_ADAPTATION_EV * smoothstep(0.0, 12.0, -sun_elevation_deg))
+    adaptation_at(sun_dir.y.clamp(-1.0, 1.0).asin().to_degrees())
+}
+
+/// [`adaptation`] for the true sun `sun_elevation_deg` degrees up (negative below the horizon): 1 with the sun up,
+/// 2^(10 smoothstep(0, 12, depression)) as it sinks: x49 at -6.5 degrees, x1024 from -12.
+pub fn adaptation_at(sun_elevation_deg: f32) -> f32 {
+    2.0f32.powf(adaptation_ev_at(sun_elevation_deg))
+}
+
+/// [`adaptation`]'s log2, in EV: 0 with the sun up, 10 smoothstep(0, 12, depression) as it sinks, 10 from -12 degrees.
+pub fn adaptation_ev(sun_dir: Vec3f) -> f32 {
+    adaptation_ev_at(sun_dir.y.clamp(-1.0, 1.0).asin().to_degrees())
+}
+
+/// [`adaptation_at`]'s log2, in EV.
+pub fn adaptation_ev_at(sun_elevation_deg: f32) -> f32 {
+    NIGHT_ADAPTATION_EV * smoothstep(0.0, 12.0, -sun_elevation_deg)
 }
 
 // ---- Stars ----
@@ -188,7 +233,7 @@ pub(super) fn mag_arcsec2_to_radiance(mu: f32) -> f32 {
 
 /// cd/m² per unadapted engine unit, from the SQM conversion on the same anchor: about 6303 (the sun's 20 units of
 /// irradiance are then about 126 klx). Plan hdri-7 (the aurora's lines, `spectrum::line_xyz_per_rayleigh`).
-pub(super) fn cd_m2_per_engine_unit() -> f32 {
+pub fn cd_m2_per_engine_unit() -> f32 {
     SQM_CD_M2 / mag_arcsec2_to_radiance(0.0)
 }
 /// A star is two parts, both of a fixed angular size:
@@ -208,6 +253,75 @@ const GAUSS_MASS: f32 = 0.938_900_5;
 const STAR_COLORS: usize = 16;
 /// Stars look paler than their blackbody colour; this share of it is kept.
 const STAR_SATURATION: f32 = 0.6;
+
+/// With the star grain on, the field's own stars are drawn sharper: a core and a soft edge, no rays.
+const SHARP_SIGMA_CORE: f32 = 0.02 * PI / 180.0;
+const SHARP_SIGMA_HALO: f32 = 0.03 * PI / 180.0;
+const SHARP_CORE_SHARE: f32 = 0.7;
+/// The widest a star of the field may be spread over a lookup and still lie within its 3x3x3 gather: the middle-half
+/// jitter keeps a star within half a cell of the shell, so 3 sigma stay under half a cell.
+const SHARP_SIGMA_MOST: f32 = 0.5 / (3.0 * STAR_GRID);
+/// The star grain: cells per unit (a cell about 0.32 degrees), each holding at most one star jittered over the whole
+/// cell, about 4 pi GRAIN_GRID² = 412 000 shell cells; the stars' sharp core and edge; the widest spread (a whole-cell
+/// jitter keeps a star within half a cell of the shell, so 3 sigma stay under half a cell, about 0.053 degrees).
+const GRAIN_GRID: f32 = 181.0;
+const GRAIN_SIGMA_CORE: f32 = 0.015 * PI / 180.0;
+const GRAIN_SIGMA_HALO: f32 = 0.025 * PI / 180.0;
+const GRAIN_CORE_SHARE: f32 = 0.9;
+const GRAIN_SIGMA_MOST: f32 = 0.5 / (3.0 * GRAIN_GRID);
+/// The grain's cells hold a star with GRAIN_KEEP_MEAN x density x the field's density where it is (`space_density`,
+/// 1 on the sky's mean), at most GRAIN_KEEP_MOST: a third of the cells on the mean, so the stars fall as chance has
+/// them (one star in every cell lays them out as evenly as a screen's noise) and a dense band can still double them.
+const GRAIN_KEEP_MEAN: f32 = 0.45;
+const GRAIN_KEEP_MOST: f32 = 0.95;
+/// The grain's magnitudes: counts grow 10^0.35 a magnitude, as faint field stars' do (Bahcall & Soneira 1980, from
+/// magnitude 8 to 16), so a cell's hash h in (GRAIN_HASH_FLOOR, 1] is a flux of h^-GRAIN_FLUX_POWER faintest stars
+/// (0.4 / 0.35): over nine magnitudes, a few hundred bright among a hundred thousand faint. The faintest are set
+/// GRAIN_FAINT under the grain's level, so they sink into the dark as a photograph's do.
+const GRAIN_FLUX_POWER: f32 = 1.14;
+const GRAIN_HASH_FLOOR: f32 = 5.0e-4;
+const GRAIN_FAINT: f32 = 0.5;
+/// In space the stars take a photograph's colours, this share of their black body's (the naked eye's STAR_SATURATION
+/// is paler): blue-white, white, yellow, orange and a few red.
+const SPACE_STAR_SATURATION: f32 = 0.85;
+/// The space field's density (`space_density`): a band round the galactic equator (BAND_SIN wide in the sine of the
+/// latitude, its course bent by BAND_BEND), over BAND_FLOOR of its peak away from it; clumps and voids, a log-normal of
+/// CLUMP over a slow noise (features about 20 degrees); the whole scaled to 1 on the sky's mean (DENSITY_NORM, the
+/// band's mean 0.38 times the log-normal's 1.2).
+const BAND_SIN: f32 = 0.2;
+const BAND_BEND: f32 = 0.12;
+const BAND_FLOOR: f32 = 0.25;
+const CLUMP: f32 = 5.0;
+const DENSITY_NORM: f32 = 2.18;
+/// Loose clusters: a coarse grid of CLUSTER_GRID cells a unit (a cell about 9.5 degrees), each holding a cluster with
+/// CLUSTER_SHARE (more along the band) at a point anywhere in the cell, kept where that point lies within half a cell of
+/// the sphere (so they fall on the sky evenly at random, with no lattice, and the 3x3x3 gather round a look holds every
+/// one that reaches it), CLUSTER_RADIUS degrees in radius and its density CLUSTER_BOOST over the field's at its middle,
+/// falling as a Gaussian.
+const CLUSTER_GRID: f32 = 6.0;
+const CLUSTER_SHARE: f32 = 0.43;
+const CLUSTER_RADIUS: (f32, f32) = (0.3, 1.6);
+const CLUSTER_BOOST: (f32, f32) = (2.0, 7.0);
+/// The dust along the band (`space_density`): dark rifts whose optical depth is a log-normal of a warped noise,
+/// RIFT_TAU at its mean, within RIFT_SIN of the band's course; they dim and redden what lies behind as interstellar dust
+/// does (RIFT_EXTINCTION per channel over V, R_V 3.1).
+const RIFT_TAU: f32 = 1.4;
+const RIFT_SIN: f32 = 0.16;
+const RIFT_EXTINCTION: Vec3f = vec3f(0.78, 1.0, 1.30);
+/// The light of the stars too faint to resolve, a soft glow that follows the density: SPACE_GLOW faintest stars' light
+/// per steradian on the sky's mean, with the colour of an old population (a little warm).
+const SPACE_GLOW: f32 = 4.0e4;
+const SPACE_GLOW_RGB: Vec3f = vec3f(1.06, 1.0, 0.9);
+/// The field's stars in space carry a little bloom: a soft Moffat halo (beta 2.5, its width BLOOM_ALPHA, cut at
+/// BLOOM_REACH degrees) with BLOOM_SHARE of the light, so the bright stars stand out with a soft glow, no rays.
+const BLOOM_ALPHA: f32 = 0.025 * PI / 180.0;
+const BLOOM_REACH: f32 = 0.4 * PI / 180.0;
+const BLOOM_SHARE: f32 = 0.04;
+/// Over how much (sine) the stars fade in above a floor's horizon in open space (no air dims them there): about a
+/// 4K texel.
+const SPACE_HORIZON_SOFT: f32 = 1.5e-3;
+/// The grain's own hash stream (it never re-rolls the field's stars).
+const GRAIN_SALT: u32 = 0x4752_4149;
 
 // ---- Moon ----
 
@@ -323,27 +437,135 @@ const GLOW_ROWS: usize = 512;
 // ---- A town's glow ----
 
 /// The town's dome is tabulated over the elevation (squared scale, rows) and the azimuth away from the town
-/// (squared scale, columns), single scattering along each view ray in DOME_STEPS steps out to where the ray leaves the
-/// scattering air, fine where it passes the town and growing away from there (`town_scatter`). Over the dome's looks
-/// that is within 1.3 % of a march of 4096 steps at every haze, town size and distance (0.7 % for a town of 100 000 in
-/// clear air), where 64 steps out to 300 km were up to 11 % off within 30 km of the town and about 60 % at 300 km.
+/// (squared scale, columns), along each view ray in DOME_STEPS steps out to where the ray leaves the scattering air,
+/// fine where it passes the town and growing away from there (`town_scatter`): at each step the town's light scattered
+/// once (its even disc, `TownAir::first`) and twice (`SecondLight`).
 const DOME_ROWS_N: usize = 32;
 const DOME_COLUMNS_N: usize = 48;
 const DOME_STEPS: usize = 96;
 /// Light is scattered only below this height (the air above holds a thousandth of it).
 const DOME_TOP_M: f32 = 40_000.0;
 /// The town's lit area: a disc of this radius at Strength 1 (a town of 100 000), growing as the square root of the
-/// people (the same density), held to TOWN_RADIUS_RANGE_M. Its light leaves from the centre and six points round it
-/// at TOWN_RING of the radius, each soft over TOWN_SOFT of the radius, so a view along the ground over it stays finite.
+/// people (the same density), held to TOWN_RADIUS_RANGE_M; a city's own radius (`LightPollutionParams::radius_km`)
+/// spreads its people over that disc instead, so a dense core is denser. Its light leaves the disc evenly; the town's
+/// haze (`URBAN_HAZE`) thins out over TOWN_SOFT of the radius round its edge.
 const TOWN_RADIUS_M: f32 = 3_000.0;
 const TOWN_RADIUS_RANGE_M: (f32, f32) = (1_000.0, 20_000.0);
-const TOWN_RING: f32 = 0.6;
 const TOWN_SOFT: f32 = 0.5;
+/// The even disc's light at a point (`TownAir::first`): rings round the point's foot, one for each of DOME_RINGS angles
+/// from the vertical across those the disc fills, each ring's arc inside the disc exactly (`ring_in_disc`). Seven soft
+/// lamps read the zenith inside a town of 4 km 0.67 to 0.75 of an even disc's, 61 of them still 0.95. The light scattered
+/// twice is smooth over its table's directions, which take SECOND_RINGS.
+const DOME_RINGS: usize = 16;
+const SECOND_RINGS: usize = 12;
+/// Urban aerosol: the haze over a town's lit disc is 1 + URBAN_HAZE times the country's round it, with the haze's
+/// albedo, lobe and scale height: at Haze 1 an optical depth of 0.28 at 550 nm against 0.07 outside (a city's is about
+/// 0.2 to 0.4, its night air humid under a shallow boundary layer, a visibility of 10 to 15 km). Over a core it scatters
+/// the town's own light back down. It thickens the air over the disc alone: in the air round it as on the light's way
+/// to there, only the part of that way over the disc (`TownAir::urban_share`).
+const URBAN_HAZE: f32 = 3.0;
+/// The town's light scattered twice (`SecondLight`): the light scattered once arriving at a point is tabled over the
+/// point's height over the town's plane (SECOND_HEIGHTS rows, squared to SECOND_TOP_M), its distance from the town's
+/// centre (SECOND_RHOS columns over rho / (rho + R) to SECOND_RHO_T_MAX, then SECOND_FAR in the log of the distance out
+/// to SECOND_FAR_M, past the farthest air a town 300 km off lights) and the direction it arrives from (SECOND_POLAR
+/// cosines over the sphere times SECOND_AZIMUTHS azimuths over the half turn the town's plane mirrors), each a march of
+/// SECOND_STEPS steps; scattered again toward each direction by the air's and the haze's phase (normalised over the
+/// table's directions, so the haze's narrow lobe keeps its energy), each per unit of its medium, which the dome takes at
+/// the point's own height over the curved ground. Held to a Monte Carlo of every order through the same medium (the
+/// town's haze over its disc alone, a flat ground; 16 seeds of 100 000 paths, the next event to the disc taken by area
+/// and by solid angle under the balance heuristic): the light scattered once within 0.1 % over a core, 0.5 to 0.8 % low
+/// 8 to 50 km off (the same integral by quadrature agrees), the light scattered twice 1.5 % over it over a core, 8 % low
+/// 8 km off, 9 % 20 km off (45 degrees) and 5 % 50 km off (10 degrees), every order's sky within 0.5 % over a core and
+/// 3, 6 and 1 % low 8, 20 and 50 km off. Those are this grid's, whose errors partly offset: over a core its heights and
+/// its polar cosines each read the light scattered twice about 4 % high and its marches' steps about 3 % low (four
+/// times the steps: +3 %, +4 % 20 km off); with the rings, heights, distances, cosines and azimuths all refined it
+/// reads 2 % low over a core and 6 to 7 % low 8, 20 and 50 km off, before the steps' 3 to 4 %, a remainder of a few
+/// per cent whose cause is not named. The light scattered twice arrives at a point far from the town from a narrow
+/// fan of azimuths (the town's disc): with 8 azimuths over the half turn it was 27 % low 20 km off and 37 % low 50 km
+/// off, with 16 within 12 % and 8 %. Toward a town 20 km off at 15 degrees it is 18 % low (every order 6 %): it
+/// arrives there within a few degrees of level, where the nearest of the table's polar cosines lie 6 degrees off (20
+/// cosines raise it 36 %, finer distances lower it 10 %, all finer leave it 5 % low). The earlier reference's next
+/// event took a point of the disc by area alone, whose 1/r^2 near the ground made the light scattered twice heavy-tailed
+/// (a seed spread 37 %, one 2.5 times the median): its median of six seeds read the second order 12 % low over a core,
+/// most of the 15 to 20 % excess round 3 found there, the rest the rings' midpoints (`TownAir::first`); and a flat
+/// ground lights a town 50 km off 5.6 % more than the dome's curved one, its 10 % deficit there (round 5's S1 of the
+/// owner's lane, 2026-11-22).
+const SECOND_HEIGHTS: usize = 12;
+const SECOND_TOP_M: f32 = 30_000.0;
+const SECOND_RHOS: usize = 16;
+const SECOND_RHO_T_MAX: f32 = 0.99;
+const SECOND_FAR: usize = 6;
+const SECOND_FAR_M: f32 = 1_100_000.0;
+const SECOND_POLAR: usize = 10;
+const SECOND_AZIMUTHS: usize = 16;
+const SECOND_STEPS: usize = 16;
+/// The third and later orders of the town's light (`SecondLight::higher`): the third is tabled as the second is, from
+/// the light scattered twice arriving at each point from every direction; in the Monte Carlo of the same medium each
+/// later order is a share of the one before it no larger than the third's of the second's (0.25 to 0.28 within 50 km,
+/// 0.4 20 km off at 45 degrees; the fourth and later 0.25 to 0.35 of the third), so the series is closed with that share at each point,
+/// r the third order's fluence over the second's there, in each channel (blue's own series is the longer: its air
+/// scatters about twice as much): the third's table over 1 - r. Over the series the share cannot reach 1 (each order
+/// is a part of the light still in the air), but this pointwise ratio can, where the light scattered once hardly
+/// reaches (high and far columns: with a clear air about a twelfth of the points in green and a quarter in blue reach
+/// this bound, more in thick air). Those points light the sky a viewer sees very little: a bound of 0.5 in place of
+/// 0.9 moves the sky by under 0.1 % within 20 km and blue by 1.4 % 50 km off; one ratio from the luminance for all
+/// three channels would cut blue's longer series by 1 to 4 % within 20 km and 4.5 % 50 km off (round 3's review of the
+/// owner's lane P2, 2026-11-20).
+const HIGHER_RATIO_MAX: f32 = 0.9;
+/// The town's tables' resolutions (the dome's rows and columns, its view rays' steps and rings, and the light scattered
+/// twice's heights, distances, directions, steps and rings): DOME_FULL a released bake's and an export's, DOME_HELD a
+/// held drag's (the owner's lane P3: a drag of Size, Distance, Air or Haze rebuilt the full ones on every step, about
+/// 2.2 s serial), as the floor's held drags take a coarse mirror and the release the full one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DomeGrid {
+    rows: usize,
+    columns: usize,
+    steps: usize,
+    rings: usize,
+    heights: usize,
+    rhos: usize,
+    far: usize,
+    polar: usize,
+    azimuths: usize,
+    second_steps: usize,
+    second_rings: usize,
+}
+
+impl DomeGrid {
+    /// The light scattered twice's columns: `rhos` over rho / (rho + R) to SECOND_RHO_T_MAX, then `far` more, even in
+    /// the log of the distance from there out to SECOND_FAR_M (or twice the near ones' last), so a small town far off
+    /// reads the light scattered twice round the viewer where the viewer is, not held at the near columns' edge.
+    fn columns2(&self) -> usize {
+        self.rhos + self.far
+    }
+
+    /// The table's directions: `polar` cosines' midpoints over the sphere and `azimuths` over the half turn.
+    fn dirs(&self) -> usize {
+        self.polar * self.azimuths
+    }
+}
+
+const DOME_FULL: DomeGrid = DomeGrid {
+    rows: DOME_ROWS_N,
+    columns: DOME_COLUMNS_N,
+    steps: DOME_STEPS,
+    rings: DOME_RINGS,
+    heights: SECOND_HEIGHTS,
+    rhos: SECOND_RHOS,
+    far: SECOND_FAR,
+    polar: SECOND_POLAR,
+    azimuths: SECOND_AZIMUTHS,
+    second_steps: SECOND_STEPS,
+    second_rings: SECOND_RINGS,
+};
+/// Half the full grid's every way and its view rays' steps, the light scattered twice's directions under a third: about
+/// 1/30 of the full tables' work.
+const DOME_HELD: DomeGrid = DomeGrid { rows: 16, columns: 24, steps: 48, rings: 8, heights: 6, rhos: 8, far: 3, polar: 6, azimuths: 8, second_steps: 8, second_rings: 6 };
 /// The houses and trees round the lamps take the light they send within a few degrees of level (Garstang's F term
 /// peaks there): what leaves under this elevation sine (about 6 degrees) fades out toward level.
 const TOWN_OBSTRUCTION_SIN: f32 = 0.1;
-/// The lamps' colours as they look (their spectra's Rec.709 renditions are far more saturated than photographs of a
-/// town's dome show): high-pressure sodium at about 2100 K, white LED at 4000 K.
+/// The older look's lamps (`town_light_rgb` with no LED temperature): colours on the blackbody's line, high-pressure
+/// sodium at about 2100 K, white LED at 4000 K.
 const SODIUM_KELVIN: f32 = 2100.0;
 const LED_KELVIN: f32 = 4000.0;
 /// Garstang's (1986) upward light of a town: 2 G (1 - F) cos psi + 0.554 F psi^4 at the zenith angle psi, the ground's
@@ -368,6 +590,11 @@ const DOME_MIE_ALBEDO: f32 = 0.9;
 const DOME_MIE_G: f32 = 0.7;
 /// The viewer's height above the ground, as the atmosphere's.
 const DOME_VIEWER_M: f32 = 200.0;
+/// A town's light under a cloud base (`TownDome::below`): the angles from the vertical each point's integral takes over
+/// the ground its town's disc can fill, and the points of its table over the distance from the town's centre
+/// (`TownBelow`); once per cloud layer and map.
+const BELOW_ANGLES: usize = 128;
+const BELOW_TABLE: usize = 256;
 
 /// Stars, moon and glow for one sun position, prepared once per map.
 #[derive(Clone, Debug)]
@@ -418,6 +645,38 @@ pub struct NightSky {
     /// into the ground below it. Below level from a viewer height over the planet's ground (`Atmosphere::horizon_dip`),
     /// else 0.
     horizon_sin: f32,
+    /// The star grain; Some when its block draws (plan hdri-space). The field's stars are then drawn sharper.
+    grain: Option<StarGrain>,
+    /// Over how much (sine) the stars and the deep sky fade in above the horizon: 0.03 under air, which dims them
+    /// there; a texel's worth in open space, where a floor's horizon cuts them.
+    horizon_soft: f32,
+    /// The space nebula and its galaxies: Some in open space when its block draws (plan hdri-space).
+    space: Option<SpaceNebula>,
+}
+
+/// A sky in open space (`SkyParams::open_space`, plan hdri-space), as its night layers draw it: `floor` says whether a
+/// floor is on, which alone cuts the sky at the horizon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenSpace {
+    pub floor: bool,
+}
+
+/// The star grain (`StarGrainParams`), prepared once per map.
+#[derive(Clone, Copy, Debug)]
+struct StarGrain {
+    /// A shell cell holds a star when its roll is under this times the field's density where it is.
+    keep: f32,
+    /// Irradiance of the faintest star at the grain's own level, Star brightness included.
+    gain: f32,
+    seed: u32,
+    /// The galactic pole in star space: the band runs where a star's dot with it is near zero.
+    pole: Vec3f,
+    /// The stars' colours, the field's and the grain's alike: in space a photograph's (SPACE_STAR_SATURATION), under
+    /// air the naked eye's.
+    colors: [Vec3f; STAR_COLORS],
+    /// Open space: the field takes a wide-field photograph's statistics (`space_density`) and its stars their bloom.
+    /// Under air the grain is an even field under the night's own Milky Way and dusts, which already thicken and dim it.
+    space: bool,
 }
 
 /// One star of the field, in star space.
@@ -429,6 +688,22 @@ struct Star {
     flux: f32,
     /// Luminance-1 colour.
     color: Vec3f,
+    /// Its depth among the space nebula's layers (`depth_of`); 0 without it.
+    depth: usize,
+}
+
+/// A star's depth group among the space nebula's layers from a hash in [0, 1): half behind every cloud, a quarter
+/// between the back and middle layers, 15 % between the middle and front ones, a tenth in front.
+fn depth_of(h: f32) -> usize {
+    if h < 0.5 {
+        0
+    } else if h < 0.75 {
+        1
+    } else if h < 0.9 {
+        2
+    } else {
+        3
+    }
 }
 
 /// The natural night glow (see the module notes), adaptation, strength and colour included.
@@ -497,17 +772,66 @@ impl std::fmt::Debug for MoonAir {
     }
 }
 
+/// A town's light on a level cloud base (`NightSky::town_below`): a white base's radiance where it stands from the
+/// town, tabled over its ground distance rho from the town's centre at t = rho / (rho + the disc's radius + the base's
+/// height), so the table runs to any distance and is finest round the disc's edge. Built once per cloud layer and map;
+/// a look is a square root and one interpolation.
+#[derive(Clone, Debug)]
+pub struct TownBelow {
+    /// The town's centre, metres east (+x) and south (+z) of the viewer, and the base's height.
+    centre: Vec2f,
+    height: f32,
+    /// The disc's radius plus the base's height: rho at the table's middle.
+    reach: f32,
+    table: Vec<Vec3f>,
+}
+
+impl TownBelow {
+    /// The light on the base where the view along unit `d` (above the horizon) meets it.
+    pub fn along(&self, d: Vec3f) -> Vec3f {
+        let reach = self.height / d.y.max(1.0e-3);
+        self.at(vec2f(d.x * reach, d.z * reach))
+    }
+
+    /// The light on the base over the ground point `xz_m` (metres east and south of the viewer).
+    pub fn at(&self, xz_m: Vec2f) -> Vec3f {
+        let (x, z) = (xz_m.x - self.centre.x, xz_m.y - self.centre.y);
+        let rho = (x * x + z * z).sqrt();
+        let f = rho / (rho + self.reach) * (BELOW_TABLE - 1) as f32;
+        if !(f < (BELOW_TABLE - 1) as f32) {
+            return Vec3f::default();
+        }
+        let k = f as usize;
+        let w = f - k as f32;
+        self.table[k] + (self.table[k + 1] - self.table[k]) * w
+    }
+
+    /// The same light times `k` (what the clouds under the base pass of it).
+    pub fn scaled(mut self, k: f32) -> TownBelow {
+        for v in &mut self.table {
+            *v = *v * k;
+        }
+        self
+    }
+}
+
 /// A town's glow, tabulated (see `TownDome::new`).
 #[derive(Clone, Debug)]
 struct TownDome {
     /// Unit horizontal direction toward the town, (x, z).
     toward: Vec2f,
-    /// The natural log of the radiance for the town's unit light, DOME_ROWS_N x DOME_COLUMNS_N, rows over the
+    /// The natural log of the radiance for the town's unit light, `grid`'s rows x columns (DOME_FULL's 32 x 48, DOME_HELD's
+    /// 16 x 24), rows over the
     /// elevation (squared from the horizon), columns over the azimuth away from the town (squared from it). The dome
     /// falls off about exponentially, so it is interpolated in logs: linear between rows its core showed rings.
     table: Vec<Vec3f>,
     /// The lamps' colour times the town's light, adaptation included.
     gain: Vec3f,
+    /// The town's distance, metres, and its air (`town_scatter`'s: its disc's radius in), for its light on a cloud's base.
+    distance: f32,
+    air: TownAir,
+    /// The table's rows and columns (DOME_FULL's, or DOME_HELD's in a held bake).
+    grid: DomeGrid,
 }
 
 #[derive(Clone, Debug)]
@@ -550,19 +874,38 @@ impl NightSky {
         let air = AtmosphereParams::default();
         let sun_dir = if sun_dir.is_finite() && sun_dir.length() > 1.0e-6 { sun_dir } else { vec3f(0.0, -1.0, 0.0) };
         let atmo = Atmosphere::new(sun_dir, &air, &SunDiscParams::default());
-        NightSky::new_par(p, seed, &atmo, &air, star_hours, latitude, &super::caster::serial_rows).expect("a serial runner runs every job")
+        NightSky::new_par(p, seed, &atmo, &air, star_hours, latitude, false, &super::caster::serial_rows).expect("a serial runner runs every job")
     }
 
     /// `new` in the scene's air: `atmo` is the sun's atmosphere (its direction is the sun's, its transmittance dims
     /// everything from beyond the air) and `air` the parameters it was built from (the moonlit air is built from them,
     /// the moon as its sun). The aurora's footprints are built over `run` (Task 4c's fix round: a held drag of its
-    /// Height, Width or Folds builds them on every step); None when the runner skipped a job (an overtaken job's).
-    pub fn new_par(p: &NightParams, seed: u32, atmo: &Atmosphere, air: &AtmosphereParams, star_hours: f32, latitude: f32, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<NightSky> {
+    /// Height, Width or Folds builds them on every step); None when the runner skipped a job (an overtaken job's). A
+    /// `held` bake (a drag's step) builds a town's tables coarse (DOME_HELD), a released one the full ones.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_par(p: &NightParams, seed: u32, atmo: &Atmosphere, air: &AtmosphereParams, star_hours: f32, latitude: f32, held: bool, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<NightSky> {
+        NightSky::new_space_par(p, seed, atmo, air, star_hours, latitude, held, None, run)
+    }
+
+    /// [`Self::new_par`] in open space when `space` says so (plan hdri-space): the night factor is 1 whatever the sun's
+    /// height, the stars are lifted to the star grain's `bright_ev` and the band and the nebulas to its `grain_ev` (its
+    /// defaults without the block) instead of the night's adaptation, the moon stays at its real level, nothing of the air draws (glow, moonlit air, town, aurora), and the
+    /// stars go down to the nadir unless a floor is on. None is `new_par`'s night, bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_space_par(p: &NightParams, seed: u32, atmo: &Atmosphere, air: &AtmosphereParams, star_hours: f32, latitude: f32, held: bool, space: Option<OpenSpace>, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<NightSky> {
         let p = &p.clamped();
         let sun_dir = atmo.sun_dir();
         let sun_elevation_deg = sun_dir.y.clamp(-1.0, 1.0).asin().to_degrees();
-        let night_factor = smoothstep(0.0, 12.0, -sun_elevation_deg);
-        let lift = adaptation(sun_dir);
+        let grain_block = p.star_grain_drawn();
+        let night_factor = if space.is_some() { 1.0 } else { smoothstep(0.0, 12.0, -sun_elevation_deg) };
+        // In space the moon stays at its real level and the deep sky takes its own: the stars the grain's bright level,
+        // the band and the nebulas (light of the stars too faint to resolve) the grain's own.
+        let lift = if space.is_some() { 1.0 } else { adaptation(sun_dir) };
+        let grain_levels = grain_block.map_or_else(|| { let d = StarGrainParams::default(); (d.bright_ev, d.grain_ev) }, |g| (g.bright_ev, g.grain_ev));
+        let (deep_lift, diffuse_lift) = match space {
+            Some(_) => (2.0f32.powf(grain_levels.0), 2.0f32.powf(grain_levels.1)),
+            None => (lift, lift),
+        };
 
         let hours = sane(star_hours, 0.0, 24.0);
         let latitude = sane(latitude, -90.0, 90.0);
@@ -596,18 +939,35 @@ impl NightSky {
 
         let star_keep = p.stars * STAR_KEEP_MAX;
         let star_e0 = SUN_IRRADIANCE * 10.0f32.powf(0.4 * SUN_MAGNITUDE);
-        let star_gain = star_e0 * 10.0f32.powf(-0.4 * STAR_MAG_LIMIT) * p.star_brightness * lift;
-        let mut star_colors = [Vec3f::default(); STAR_COLORS];
-        for (i, color) in star_colors.iter_mut().enumerate() {
-            // Equal shares of the naked-eye sky's B-V spread, each at its temperature.
-            let kelvin = bv_kelvin(bv_quantile((i as f32 + 0.5) / STAR_COLORS as f32));
-            let white = Vec3f::all(1.0);
-            let c = white + (kelvin_to_rgb(kelvin) - white) * STAR_SATURATION;
-            *color = c / luminance(c);
-        }
+        let star_gain = star_e0 * 10.0f32.powf(-0.4 * STAR_MAG_LIMIT) * p.star_brightness * deep_lift;
+        // The grain in open space at its own level (a look level set beside a space map); under air it keeps its place
+        // under the field's stars (grain_ev - bright_ev) at the night's lift, so it fades in with them and never
+        // outshines them.
+        // Equal shares of the naked-eye sky's B-V spread, each at its temperature, `saturation` of its black body.
+        let colors = |saturation: f32| -> [Vec3f; STAR_COLORS] {
+            std::array::from_fn(|i| {
+                let kelvin = bv_kelvin(bv_quantile((i as f32 + 0.5) / STAR_COLORS as f32));
+                let white = Vec3f::all(1.0);
+                let c = white + (kelvin_to_rgb(kelvin) - white) * saturation;
+                c / luminance(c)
+            })
+        };
+        let grain = grain_block.filter(|g| g.density > 0.0 && p.star_brightness > 0.0).map(|g| StarGrain {
+            keep: g.density * GRAIN_KEEP_MEAN,
+            gain: star_e0
+                * 10.0f32.powf(-0.4 * STAR_MAG_LIMIT)
+                * p.star_brightness
+                * GRAIN_FAINT
+                * if space.is_some() { 2.0f32.powf(g.grain_ev) } else { lift * 2.0f32.powf(g.grain_ev - g.bright_ev) },
+            seed: hash_u32(seed ^ GRAIN_SALT),
+            pole: gal_pole,
+            colors: colors(if space.is_some() { SPACE_STAR_SATURATION } else { STAR_SATURATION }),
+            space: space.is_some(),
+        });
+        let star_colors = colors(STAR_SATURATION);
 
         let extinction = extinction_table(atmo);
-        let airglow = Airglow::new(p, lift, &extinction, night_factor > 0.0);
+        let airglow = Airglow::new(p, lift, &extinction, night_factor > 0.0 && space.is_none());
 
         let mut moon_toa = Vec3f::default();
         let moon = if p.moon {
@@ -653,27 +1013,27 @@ impl NightSky {
             None
         };
         let moon_air = match &moon {
-            Some(m) if night_factor > 0.0 && m.dir.y > MOON_AIR_MIN_SIN && moon_toa.max_elem() > 0.0 => {
+            Some(m) if night_factor > 0.0 && space.is_none() && m.dir.y > MOON_AIR_MIN_SIN && moon_toa.max_elem() > 0.0 => {
                 let hidden = SunDiscParams { visible: false, ..SunDiscParams::default() };
                 Some(Arc::new(MoonAir { atmo: Atmosphere::new(m.dir, air, &hidden), scale: moon_toa / SUN_IRRADIANCE }))
             }
             _ => None,
         };
-        let town = match p.light_pollution_drawn().filter(|_| night_factor > 0.0) {
-            Some(lp) => Some(TownDome::new(lp, air, lift, run)?),
+        let town = match p.light_pollution_drawn().filter(|_| night_factor > 0.0 && space.is_none()) {
+            Some(lp) => Some(TownDome::new(lp, air, lift, if held { DOME_HELD } else { DOME_FULL }, run)?),
             None => None,
         };
 
         // Plan hdri-7 §2: the band shows from astronomical twilight on, lifted as the stars are.
-        let astro = smoothstep(ASTRO_FADE_DEG.0, ASTRO_FADE_DEG.1, -sun_elevation_deg);
+        let astro = if space.is_some() { 1.0 } else { smoothstep(ASTRO_FADE_DEG.0, ASTRO_FADE_DEG.1, -sun_elevation_deg) };
         // Task 3b: the nebulas' Realism sets the whole deep sky's look, the band's too; read from their block whether it
         // draws or not (an off block keeps the look it was set to), its default without one.
         let realism = p.nebulas.as_ref().map_or(NebulaParams::default().realism, |n| n.realism);
-        let milky_way = mw.map(|m| MilkyWay::new(m, seed, gal_axes, m.strength * lift * astro, realism));
+        let milky_way = mw.map(|m| MilkyWay::new(m, seed, gal_axes, m.strength * diffuse_lift * astro, realism));
         // Plan hdri-7 §3: the nebulas likewise, along the band when it draws; their stars lifted as the field's are.
-        let nebulas = p.nebulas_drawn().map(|n| Nebulas::new(n, mw.map(|_| gal_axes), lift * astro, star_gain * astro, &star_colors));
+        let nebulas = p.nebulas_drawn().map(|n| Nebulas::new(n, mw.map(|_| gal_axes), diffuse_lift * astro, star_gain * astro, &star_colors));
         // Plan hdri-7 §4: the aurora fades with the night as the stars do; built only when it draws and the sun is down.
-        let aurora_layer = match p.aurora_drawn().filter(|_| night_factor > 0.0) {
+        let aurora_layer = match p.aurora_drawn().filter(|_| night_factor > 0.0 && space.is_none()) {
             Some(a) => Some(Aurora::new_par(a, a.strength * lift * night_factor, run)?),
             None => None,
         };
@@ -701,11 +1061,21 @@ impl NightSky {
             milky_way,
             nebulas,
             aurora_layer,
-            horizon_sin: match atmo.horizon_dip() {
-                dip if dip > 0.0 => -dip.sin(),
+            // (in open space with no floor nothing is cut: every direction is over a horizon below the nadir)
+            horizon_sin: match (space, atmo.horizon_dip()) {
+                (Some(OpenSpace { floor: false }), _) => -2.0,
+                (_, dip) if dip > 0.0 => -dip.sin(),
                 _ => 0.0,
             },
+            grain,
+            horizon_soft: if space.is_some() { SPACE_HORIZON_SOFT } else { 0.03 },
+            space: None,
         };
+        // the space nebula, its clouds placed through the star sphere's rows as the stars are
+        if let (Some(_), Some(block)) = (space, p.space_nebula_drawn()) {
+            let to_star = |d: Vec3f| sky.to_star(d);
+            sky.space = Some(SpaceNebula::new(block, &to_star));
+        }
         let (ambient, sky_irradiance) = sky.integrate_glow();
         let moon_direct = sky.moon.as_ref().map_or(Vec3f::default(), |m| m.irradiance * m.dir.y.max(0.0));
         sky.ambient = ambient;
@@ -736,29 +1106,66 @@ impl NightSky {
         if field.max_elem() <= 0.0 {
             return field;
         }
-        field * self.transmittance(dir.y) * (self.night_factor * smoothstep(0.0, 0.03, dir.y - self.horizon_sin))
+        field * self.transmittance(dir.y) * (self.night_factor * smoothstep(0.0, self.horizon_soft, dir.y - self.horizon_sin))
     }
 
     /// What rides with the points (`Env::sky_layers`' `points`): the stars and, with the Milky Way or the nebulas drawn,
     /// the band and the clouds of gas, the stars behind both dusts and the band behind the clouds'. `self.stars(dir)` bit
     /// for bit when neither draws. `texel`: the lookup's texel in radians (0: exact, the finest detail). Plan hdri-7 D9.
     pub fn deep_sky(&self, dir: Vec3f, texel: f32) -> Vec3f {
-        if self.milky_way.is_none() && self.nebulas.is_none() {
+        if self.milky_way.is_none() && self.nebulas.is_none() && self.grain.is_none() && self.space.is_none() {
             return self.stars(dir);
         }
         if self.night_factor <= 0.0 || !(dir.y > self.horizon_sin) {
             return Vec3f::default();
         }
         let s = self.to_star(dir);
-        let field = if self.star_keep > 0.0 && self.star_gain > 0.0 { self.star_field(s) } else { Vec3f::default() };
+        if let Some(nebula) = &self.space {
+            return self.space_sky(nebula, dir, s, texel);
+        }
+        let mut field = if self.star_keep > 0.0 && self.star_gain > 0.0 { self.star_field_at(s, texel) } else { Vec3f::default() };
+        // the grain behind the dusts as the field is: in space its stars as dense as the field is where they are, the
+        // light of those too faint to resolve with them, and the band's rifts in front of both and of the field's stars;
+        // under air an even field (the night's Milky Way and dusts thicken and dim it there)
+        if let Some(grain) = &self.grain {
+            let (density, smooth, rift) = if grain.space { self.space_density(grain, s, texel) } else { (1.0, 0.0, Vec3f::all(1.0)) };
+            let g = self.grain_field(grain, s, texel, density);
+            field = (field + g[0] + g[1] + g[2] + g[3] + SPACE_GLOW_RGB * (grain.gain * SPACE_GLOW * smooth)) * rift;
+        }
         let band = self.milky_way.as_ref().map_or(Vec3f::default(), |m| m.at(s, texel).0);
         let (gas, veil) = self.nebulas.as_ref().map_or((Vec3f::default(), 1.0), |n| n.at(s, texel));
         // Only a lookup a star reaches pays for the dust in front of it.
         let dust = if field.max_elem() > 0.0 { self.dust_before_stars(s) } else { 1.0 };
         // The stars as `stars` writes them (so a dust of 1 and no band are `stars`, bit for bit), behind both dusts.
-        let (extinction, horizon) = (self.transmittance(dir.y), smoothstep(0.0, 0.03, dir.y - self.horizon_sin));
+        let (extinction, horizon) = (self.transmittance(dir.y), smoothstep(0.0, self.horizon_soft, dir.y - self.horizon_sin));
         let stars = field * extinction * (self.night_factor * horizon);
         stars * dust + (band * veil + gas) * extinction * horizon
+    }
+
+    /// `deep_sky` with the space nebula: the stars (the field's and the grain's, the faint stars' glow with the farthest)
+    /// by depth, dimmed by the band's rifts and the night's dusts, laid between the nebula's layers with its galaxies
+    /// (dimmed alike) and the Milky Way and the night's nebulas behind all (`SpaceNebula::compose`).
+    fn space_sky(&self, nebula: &SpaceNebula, dir: Vec3f, s: Vec3f, texel: f32) -> Vec3f {
+        let mut groups = if self.star_keep > 0.0 && self.star_gain > 0.0 { self.star_groups(s, texel) } else { [Vec3f::default(); 4] };
+        let mut rift = Vec3f::all(1.0);
+        if let Some(grain) = &self.grain {
+            let (density, smooth, through) = self.space_density(grain, s, texel);
+            let g = self.grain_field(grain, s, texel, density);
+            for (group, grain) in groups.iter_mut().zip(g) {
+                *group += grain;
+            }
+            groups[0] += SPACE_GLOW_RGB * (grain.gain * SPACE_GLOW * smooth);
+            rift = through;
+        }
+        let dust = self.dust_before_stars(s);
+        let mut groups = groups.map(|g| g * rift * dust);
+        // (the Milky Way's band and the night's nebulas lie behind the space nebula, the farthest stars with them; at
+        // their own level, which the night's factor does not scale)
+        let band = self.milky_way.as_ref().map_or(Vec3f::default(), |m| m.at(s, texel).0);
+        let (gas, veil) = self.nebulas.as_ref().map_or((Vec3f::default(), 1.0), |n| n.at(s, texel));
+        groups[0] += (band * veil + gas) * (1.0 / self.night_factor);
+        let (extinction, horizon) = (self.transmittance(dir.y), smoothstep(0.0, self.horizon_soft, dir.y - self.horizon_sin));
+        nebula.compose(s, texel, groups, rift * dust) * extinction * (self.night_factor * horizon)
     }
 
     /// The share of a star's light at star-space `s` the dusts let through, the Milky Way's and the nebulas' (1 without
@@ -855,10 +1262,33 @@ impl NightSky {
         self.air(dir, dir.y.max(0.0)) * (self.night_factor * fade)
     }
 
+    /// Whether a town's glow is drawn, which lights the clouds' undersides from below (`town_below`).
+    pub fn has_town(&self) -> bool {
+        self.town.is_some()
+    }
+
+    /// A town's light on a cloud base `height_m` over the ground, as a white base lit by it shines where it stands from
+    /// the town (`TownDome::below`), by the night factor. None without a town's glow (`has_town`).
+    pub fn town_below(&self, height_m: f32) -> Option<TownBelow> {
+        self.town.as_ref().map(|t| t.below(height_m, self.night_factor))
+    }
+
     /// The air's transmittance from the viewer to space at elevation sine `y` (the horizon's below it): what dims
     /// and reddens everything from beyond the air.
     fn transmittance(&self, y: f32) -> Vec3f {
         extinction_at(&self.extinction, y)
+    }
+
+    /// What the air passes of the light from beyond it along `dir` (the sky's bodies, plan hdri-space), as the stars are
+    /// dimmed.
+    pub fn transmittance_toward(&self, dir: Vec3f) -> Vec3f {
+        self.transmittance(dir.y)
+    }
+
+    /// Whether `dir` looks over the horizon the night draws down to (`horizon_sin`; every direction in open space with
+    /// no floor): where the stars and the sky's bodies show.
+    pub fn over_ground(&self, dir: Vec3f) -> bool {
+        dir.y > self.horizon_sin
     }
 
     /// The night air's light at the horizon along `dir`'s azimuth (the airglow there and the moonlit air, as
@@ -978,27 +1408,176 @@ impl NightSky {
     /// 3x3x3 grid cells around the cell `s` falls in (see the module notes on why
     /// that block always holds every star within reach).
     fn star_field(&self, s: Vec3f) -> Vec3f {
+        self.star_field_at(s, 0.0)
+    }
+
+    /// [`Self::star_field`] for a lookup `texel` wide (radians). With the grain on, the stars are the sharper ones,
+    /// each spread over the lookup's texel as far as the gather reaches (`sharp_kernel`); without it the texel changes
+    /// nothing.
+    fn star_field_at(&self, s: Vec3f, texel: f32) -> Vec3f {
+        let g = self.star_groups(s, texel);
+        if self.space.is_some() { g[0] + g[1] + g[2] + g[3] } else { g[0] }
+    }
+
+    /// [`Self::star_field_at`] by depth (`depth_of`): with the space nebula each star joins the group its cell's hash
+    /// puts it in, far to near; without it every star is in the first.
+    fn star_groups(&self, s: Vec3f, texel: f32) -> [Vec3f; 4] {
+        let sharp = self.grain.as_ref().map(|_| SharpKernel::new(SHARP_SIGMA_CORE, SHARP_SIGMA_HALO, SHARP_CORE_SHARE, SHARP_SIGMA_MOST, texel));
+        // (in space a star carries a little bloom: its reach the bloom's)
+        let bloom_share = if self.grain.is_some_and(|g| g.space) { BLOOM_SHARE } else { 0.0 };
+        let reach2 = sharp.as_ref().map_or(STAR_REACH2, |k| if bloom_share > 0.0 { k.reach2.max(BLOOM_REACH * BLOOM_REACH) } else { k.reach2 });
         let base = [
             (s.x * STAR_GRID).floor() as i32,
             (s.y * STAR_GRID).floor() as i32,
             (s.z * STAR_GRID).floor() as i32,
         ];
-        let mut sum = Vec3f::default();
+        let mut sum = [Vec3f::default(); 4];
         for dz in -1..=1 {
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     let Some(star) = self.star_in_cell([base[0] + dx, base[1] + dy, base[2] + dz]) else { continue };
+                    let sum = &mut sum[star.depth];
                     // The perpendicular distance, sin of the angle to the star: the
                     // shader's length(cross(sd, star)).
                     let d2 = Vec3f::cross(s, star.dir).length_squared();
-                    if !(d2 < STAR_REACH2) {
-                        continue;
+                    match &sharp {
+                        Some(kernel) => {
+                            if d2 < reach2 {
+                                let glow = if bloom_share > 0.0 { bloom_share * bloom(d2) } else { 0.0 };
+                                *sum += star.color * (star.flux * ((1.0 - bloom_share) * kernel.at(d2) + glow));
+                            }
+                        }
+                        None => {
+                            if !(d2 < STAR_REACH2) {
+                                continue;
+                            }
+                            *sum += star.color * (star.flux * star_kernel(d2));
+                        }
                     }
-                    sum += star.color * (star.flux * star_kernel(d2));
                 }
             }
         }
         sum
+    }
+
+    /// The star grain round unit star-space direction `s` for a lookup `texel` wide: the 3x3x3 cells of its finer grid
+    /// round the cell `s` falls in. A cell no star of which can reach `s` is passed over before any hash: its middle
+    /// more than half a cell plus its half diagonal off the sphere, or farther from `s` on the sphere than the kernel's
+    /// reach plus the shell's half width and the half diagonal. So about two in five of the 27 are hashed; a kept
+    /// cell's star is jittered over the whole cell (no lattice), its magnitude drawn from the faint stars' counts and its
+    /// colour as the field's. A cell holds a star as often as the field's `density` at `s` says; a star whose roll lies
+    /// near that share fades in over it, so the density's slow change across a star's few texels never cuts it.
+    /// The stars come by depth as `star_groups`' do.
+    fn grain_field(&self, grain: &StarGrain, s: Vec3f, texel: f32, density: f32) -> [Vec3f; 4] {
+        let mut sum = [Vec3f::default(); 4];
+        let keep = (grain.keep * density).min(GRAIN_KEEP_MOST);
+        if !(keep > 0.0) {
+            return sum;
+        }
+        let kernel = SharpKernel::new(GRAIN_SIGMA_CORE, GRAIN_SIGMA_HALO, GRAIN_CORE_SHARE, GRAIN_SIGMA_MOST, texel);
+        let base = [(s.x * GRAIN_GRID).floor() as i32, (s.y * GRAIN_GRID).floor() as i32, (s.z * GRAIN_GRID).floor() as i32];
+        let (near2, far2) = ((GRAIN_GRID - 1.4) * (GRAIN_GRID - 1.4), (GRAIN_GRID + 1.4) * (GRAIN_GRID + 1.4));
+        // A star p on the shell (|p| - GRAIN_GRID within STAR_SHELL) at angle a from s, sin a under the kernel's reach,
+        // lies within (GRAIN_GRID + STAR_SHELL) a + STAR_SHELL of s x GRAIN_GRID, and its cell's middle within half a
+        // diagonal more (a little added for the rounding).
+        let angle = kernel.reach2.max(0.0).sqrt().min(1.0).asin();
+        let lateral = (GRAIN_GRID + STAR_SHELL) * angle + STAR_SHELL + 0.5 * 3f32.sqrt() + 0.01;
+        let lateral2 = lateral * lateral;
+        let at = s * GRAIN_GRID;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let c = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    let middle = vec3f(c[0] as f32 + 0.5, c[1] as f32 + 0.5, c[2] as f32 + 0.5);
+                    let m = middle.length_squared();
+                    if !(m >= near2 && m <= far2) || !((middle - at).length_squared() <= lateral2) {
+                        continue;
+                    }
+                    let hash = |stream: u32| hash01(c[0], c[1], c[2], grain.seed.wrapping_add(stream));
+                    let roll = hash(0);
+                    if roll >= keep {
+                        continue;
+                    }
+                    let p = vec3f(c[0] as f32 + hash(1), c[1] as f32 + hash(2), c[2] as f32 + hash(3));
+                    let r = p.length();
+                    if !((r - GRAIN_GRID).abs() <= STAR_SHELL) {
+                        continue;
+                    }
+                    let d2 = Vec3f::cross(s, p / r).length_squared();
+                    if !(d2 < kernel.reach2) {
+                        continue;
+                    }
+                    let h = hash(4).max(GRAIN_HASH_FLOOR);
+                    let i = (hash(5) * STAR_COLORS as f32) as usize;
+                    let fade = 1.0 - smoothstep(0.9 * keep, keep, roll);
+                    let depth = if self.space.is_some() { depth_of(hash(6)) } else { 0 };
+                    sum[depth] += grain.colors[i.min(STAR_COLORS - 1)] * (grain.gain * fade * h.powf(-GRAIN_FLUX_POWER) * kernel.at(d2));
+                }
+            }
+        }
+        sum
+    }
+
+    /// The space field's density at star-space `s` (1 on the sky's mean), the same without its clusters (the faint
+    /// stars' glow follows that: a loose cluster is a knot of stars, not a glow), and what its rifts let through, per channel,
+    /// for a lookup `texel` wide: the band (its course bent by a slow noise) over a floor, a log-normal of clumps and
+    /// voids, and the loose clusters of the coarse grid's 3x3x3 cells round `s` (a cell no cluster of which can reach
+    /// `s` passed over before its hash); the rifts a log-normal of a warped noise near the band's course. The noises
+    /// keep the octaves the texel shows.
+    fn space_density(&self, grain: &StarGrain, s: Vec3f, texel: f32) -> (f32, f32, Vec3f) {
+        let seed = grain.seed;
+        let bend = fbm3_frac_full(s.x * 1.5 + 3.1, s.y * 1.5, s.z * 1.5, 2.0, 2.0, seed ^ 11) - 0.5;
+        let b = grain.pole.dot(s) + 2.0 * BAND_BEND * bend;
+        let along = (-(b / BAND_SIN) * (b / BAND_SIN)).exp();
+        let band = BAND_FLOOR + (1.0 - BAND_FLOOR) * along;
+        let clumps = (CLUMP * (fbm3_frac_full(s.x * 3.0, s.y * 3.0 + 7.7, s.z * 3.0, octaves_for(0.33, texel, 4.0), 4.0, seed ^ 12) - 0.5)).exp();
+        let smooth = DENSITY_NORM * band * clumps;
+        let mut density = smooth;
+        // the clusters: each its own radius and boost, more of them near the band
+        let base = [(s.x * CLUSTER_GRID).floor() as i32, (s.y * CLUSTER_GRID).floor() as i32, (s.z * CLUSTER_GRID).floor() as i32];
+        let at = s * CLUSTER_GRID;
+        // (a cell's point within its half diagonal of its middle, the point's projection within half a cell of it, and the
+        // cluster's reach)
+        let reach = 0.5 * 3f32.sqrt() + 0.5 + 3.0 * CLUSTER_RADIUS.1.to_radians() * CLUSTER_GRID;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let c = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    let middle = vec3f(c[0] as f32 + 0.5, c[1] as f32 + 0.5, c[2] as f32 + 0.5);
+                    if !((middle.length() - CLUSTER_GRID).abs() <= 0.5 + 0.5 * 3f32.sqrt()) || !((middle - at).length() <= reach) {
+                        continue;
+                    }
+                    let hash = |stream: u32| hash01(c[0], c[1], c[2], seed.wrapping_add(0x434c_0000 + stream));
+                    let point = vec3f(c[0] as f32 + hash(1), c[1] as f32 + hash(2), c[2] as f32 + hash(3));
+                    let r = point.length();
+                    if !((r - CLUSTER_GRID).abs() <= 0.5) {
+                        continue;
+                    }
+                    let centre = point / r;
+                    if hash(0) >= CLUSTER_SHARE * (0.4 + 1.6 * (-(grain.pole.dot(centre) / BAND_SIN).powi(2)).exp()) {
+                        continue;
+                    }
+                    let radius = (CLUSTER_RADIUS.0 + (CLUSTER_RADIUS.1 - CLUSTER_RADIUS.0) * hash(4) * hash(4)).to_radians();
+                    let d2 = Vec3f::cross(s, centre).length_squared();
+                    if s.dot(centre) > 0.0 && d2 < 9.0 * radius * radius {
+                        let boost = CLUSTER_BOOST.0 + (CLUSTER_BOOST.1 - CLUSTER_BOOST.0) * hash(5);
+                        density += DENSITY_NORM * boost * (-d2 / (radius * radius)).exp();
+                    }
+                }
+            }
+        }
+        // the rifts along the band: dark lanes of a warped noise, thick only near its course
+        let near = (-(b / RIFT_SIN) * (b / RIFT_SIN)).exp();
+        let rift = if near > 0.01 {
+            let q = warp3([s.x * 4.0, s.y * 4.0, s.z * 4.0], 0.35, 3, seed ^ 13, 1.0);
+            let n = fbm3_frac_full(q[0], q[1], q[2], octaves_for(0.25, texel, 6.0), 6.0, seed ^ 14);
+            let tau = RIFT_TAU * near * (7.0 * (n - 0.58)).exp();
+            let tau = tau * smoothstep(0.05, 0.4, tau);
+            vec3f((-tau * RIFT_EXTINCTION.x).exp(), (-tau * RIFT_EXTINCTION.y).exp(), (-tau * RIFT_EXTINCTION.z).exp())
+        } else {
+            Vec3f::all(1.0)
+        };
+        (density, smooth, rift)
     }
 
     /// The star in grid cell `c`, or None for an empty cell. Streams 0..6 of the
@@ -1031,7 +1610,9 @@ impl NightSky {
         // Magnitude LIMIT + 2·log10(h): the flux is h^-0.8 faintest stars.
         let h = self.cell_hash(c, 4).max(STAR_HASH_FLOOR);
         let i = (self.cell_hash(c, 5) * STAR_COLORS as f32) as usize;
-        Some(Star { dir, flux: self.star_gain * h.powf(-0.8), color: self.star_colors[i.min(STAR_COLORS - 1)] })
+        let colors = self.grain.as_ref().map_or(&self.star_colors, |g| &g.colors);
+        let depth = if self.space.is_some() { depth_of(self.cell_hash(c, 6)) } else { 0 };
+        Some(Star { dir, flux: self.star_gain * h.powf(-0.8), color: colors[i.min(STAR_COLORS - 1)], depth })
     }
 
     /// A uniform value in [0, 1) for a cell and a stream index, from the seeded hash.
@@ -1120,6 +1701,42 @@ fn night_rows(hours: f32, latitude: f32, turn_deg: f32, tilt_deg: f32) -> [Vec3f
 pub(super) fn star_kernel(d2: f32) -> f32 {
     STAR_CORE_SHARE * windowed_gaussian(d2, STAR_SIGMA_CORE)
         + (1.0 - STAR_CORE_SHARE) * windowed_gaussian(d2, STAR_SIGMA_HALO)
+}
+
+/// A sharp star (the grain's, or the field's with the grain on): a core and an edge, each widened to cover half the
+/// lookup's texel (so a star narrower than the texel keeps its light there instead of falling between texel centres),
+/// no wider than `most` (what the grid's gather reaches), unit mass.
+struct SharpKernel {
+    core: f32,
+    halo: f32,
+    core_share: f32,
+    reach2: f32,
+}
+
+impl SharpKernel {
+    fn new(core: f32, halo: f32, core_share: f32, most: f32, texel: f32) -> SharpKernel {
+        let spread = 0.25 * texel.max(0.0) * texel.max(0.0);
+        let widen = |sigma: f32| (sigma * sigma + spread).sqrt().min(most);
+        let (core, halo) = (widen(core), widen(halo));
+        SharpKernel { core, halo, core_share, reach2: 9.0 * halo * halo }
+    }
+
+    fn at(&self, d2: f32) -> f32 {
+        self.core_share * windowed_gaussian(d2, self.core) + (1.0 - self.core_share) * windowed_gaussian(d2, self.halo)
+    }
+}
+
+/// A space star's bloom at squared distance `d2` (sin²): a Moffat profile of width BLOOM_ALPHA and beta 2.5, its long
+/// soft wings lowered to meet zero at BLOOM_REACH (the mass that loses is a thousandth), unit mass.
+fn bloom(d2: f32) -> f32 {
+    const BETA: f32 = 2.5;
+    let a2 = BLOOM_ALPHA * BLOOM_ALPHA;
+    let at = |d2: f32| (1.0 + d2 / a2).powf(-BETA);
+    let edge = at(BLOOM_REACH * BLOOM_REACH);
+    if !(d2 < BLOOM_REACH * BLOOM_REACH) {
+        return 0.0;
+    }
+    (at(d2) - edge) * (BETA - 1.0) / (PI * a2)
 }
 
 /// A Gaussian cut at 3 sigma, lowered to meet zero there, and normalised to unit mass.
@@ -1409,7 +2026,7 @@ fn earthshine(phase_deg: f32) -> f32 {
 /// The face's Lommel-Seeliger share at phase angle `phase_deg` (see FACE_FIT_N): the least-squares fit of
 /// a x Lommel-Seeliger + b x Lambert to the Hapke face (`hapke_face`) over the lit cells of a FACE_FIT_N x FACE_FIT_N
 /// grid of the disc, a / (a + b), held to 0..1. About 0.1 ms.
-fn lunar_lambert_share(phase_deg: f32) -> f32 {
+pub(crate) fn lunar_lambert_share(phase_deg: f32) -> f32 {
     let (sin_g, cos_g) = phase_deg.abs().min(180.0).to_radians().sin_cos();
     // The viewer along +z, the sun in the x-z plane: a surface point (x, y, cos e) faces the sun by x sin g + cos e cos g.
     let (mut ss, mut sl, mut ll, mut hs, mut hl) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -1522,45 +2139,142 @@ fn bv_kelvin(bv: f32) -> f32 {
 }
 
 impl TownDome {
-    /// The dome of the town `lp` (as clamp() holds it) through the air `air`, lifted by `lift`, its rows built over
-    /// `run` (about 1 M scattering steps in all: about a tenth of a second on one core); None when the runner skipped
-    /// a row (an overtaken job's).
-    fn new(lp: &LightPollutionParams, air: &AtmosphereParams, lift: f32, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<TownDome> {
+    /// The dome of the town `lp` (as clamp() holds it) through the air `air`, lifted by `lift`, its light scattered
+    /// twice tabled first (`SecondLight`), its rows and that table's built over `run` on `grid`; None when the runner
+    /// skipped a row (an overtaken job's).
+    fn new(lp: &LightPollutionParams, air: &AtmosphereParams, lift: f32, grid: DomeGrid, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<TownDome> {
         let air = air.clamped();
         let distance = lp.distance_km * 1000.0;
-        let radius = (TOWN_RADIUS_M * lp.strength.sqrt()).clamp(TOWN_RADIUS_RANGE_M.0, TOWN_RADIUS_RANGE_M.1);
-        let rows: Vec<std::sync::OnceLock<Vec<Vec3f>>> = (0..DOME_ROWS_N).map(|_| std::sync::OnceLock::new()).collect();
-        run(DOME_ROWS_N, &|j| {
-            let v = j as f32 / (DOME_ROWS_N - 1) as f32;
-            let (sin_e, cos_e) = (v * v * FRAC_PI_2).sin_cos();
-            let row = (0..DOME_COLUMNS_N)
-                .map(|i| {
-                    let u = i as f32 / (DOME_COLUMNS_N - 1) as f32;
-                    let (sin_a, cos_a) = (u * u * PI).sin_cos();
-                    town_scatter(vec3f(cos_e * cos_a, sin_e, cos_e * sin_a), distance, radius, air.air, air.haze)
-                })
-                .collect();
-            let _ = rows[j].set(row);
-        });
-        let mut table = Vec::with_capacity(DOME_ROWS_N * DOME_COLUMNS_N);
-        for row in rows {
-            table.extend(row.into_inner()?.into_iter().map(|c| vec3f(c.x.max(1.0e-30).ln(), c.y.max(1.0e-30).ln(), c.z.max(1.0e-30).ln())));
-        }
-        // Walker's law at the reference town through a clear sky fixes the town's light.
+        let town_air = TownAir::new(air.air, air.haze, town_radius_m(lp));
+        // The table is the town's light per unit, a function of its distance, its radius and the air alone, and the light
+        // scattered twice in it (`SecondLight`) of its radius and the air alone: the last of each is kept per grid, so a
+        // bake that changes anything else (the sun, the clouds, the town's strength with its radius set, its lamps) reads
+        // them back, and one that moves the town's distance builds the dome's rows alone. A held bake reads a released
+        // bake's full table first when it matches (no work, and the better picture), so a drag of anything else keeps
+        // the full table and its release builds nothing; it builds coarse tables only for what changed (the review of
+        // the owner's lane P3). A released bake never reads a coarse one.
+        type KeptSecond = Option<([u32; 3], std::sync::Arc<SecondLight>)>;
+        static LAST_SECOND: std::sync::Mutex<[KeptSecond; 2]> = std::sync::Mutex::new([None, None]);
+        let second_key = [town_air.radius.to_bits(), air.air.to_bits(), air.haze.to_bits()];
+        type Kept = Option<([u32; 4], Vec<Vec3f>)>;
+        static LAST: std::sync::Mutex<[Kept; 2]> = std::sync::Mutex::new([None, None]);
+        let key = [distance.to_bits(), second_key[0], second_key[1], second_key[2]];
+        let slot = |grid: DomeGrid| (grid == DOME_HELD) as usize;
+        let readable: &[DomeGrid] = if grid == DOME_HELD { &[DOME_FULL, DOME_HELD] } else { &[DOME_FULL] };
+        let kept = {
+            let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            readable.iter().find_map(|&g| last[slot(g)].as_ref().filter(|(k, _)| *k == key).map(|(_, table)| (g, table.clone())))
+        };
+        let (grid, table) = match kept {
+            Some(kept) => kept,
+            None => {
+                let kept_second = LAST_SECOND.lock().unwrap_or_else(|e| e.into_inner())[slot(grid)].as_ref().filter(|(k, _)| *k == second_key).map(|(_, second)| second.clone());
+                let second = match kept_second {
+                    Some(second) => second,
+                    None => {
+                        let second = std::sync::Arc::new(SecondLight::new(&town_air, grid, run)?);
+                        LAST_SECOND.lock().unwrap_or_else(|e| e.into_inner())[slot(grid)] = Some((second_key, second.clone()));
+                        second
+                    }
+                };
+                let table = TownDome::table(distance, &town_air, &second, run)?;
+                LAST.lock().unwrap_or_else(|e| e.into_inner())[slot(grid)] = Some((key, table.clone()));
+                (grid, table)
+            }
+        };
+        // Walker's law at the reference town through a clear sky fixes the town's light (its sky there scattered once and
+        // twice, as Walker's measured skies were by every order): measured once a process, over `run`, by the first bake
+        // that needs it (two at once both measure it, the same; neither waits on the other).
         let natural = luminance(vec3f(DEFAULT_GLOW_COLOR[0], DEFAULT_GLOW_COLOR[1], DEFAULT_GLOW_COLOR[2])) * GLOW_SCALE;
-        let at_45 = vec3f(FRAC_PI_4.cos(), FRAC_PI_4.sin(), 0.0);
-        let reference = luminance(town_scatter(at_45, TOWN_REF_KM * 1000.0, TOWN_RADIUS_M, 1.0, 1.0));
+        static REFERENCE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let reference = match REFERENCE.get() {
+            Some(reference) => *reference,
+            None => {
+                let air = TownAir::new(1.0, 1.0, TOWN_RADIUS_M);
+                let second = SecondLight::new(&air, DOME_FULL, run)?;
+                let at_45 = vec3f(FRAC_PI_4.cos(), FRAC_PI_4.sin(), 0.0);
+                let reference = luminance(town_scatter(at_45, TOWN_REF_KM * 1000.0, &air, &second));
+                *REFERENCE.get_or_init(|| reference)
+            }
+        };
         let walker = WALKER * TOWN_PEOPLE_PER_STRENGTH * TOWN_REF_KM.powf(-2.5) * natural;
         let light = lp.strength * walker / reference.max(1.0e-30);
-        let lamp = |kelvin: f32| {
-            let c = kelvin_to_rgb(kelvin);
-            c / luminance(c).max(1.0e-9)
-        };
-        let (sodium, led) = (lamp(SODIUM_KELVIN), lamp(LED_KELVIN));
-        let gain = (sodium + (led - sodium) * lp.lamps) * (light * lift);
+        let gain = town_light_rgb(lp) * (light * lift);
         let (s, c) = lp.azimuth_deg.to_radians().sin_cos();
         // dir_from_az_el's frame: x east, -z north.
-        Some(TownDome { toward: vec2f(s, -c), table, gain })
+        Some(TownDome { toward: vec2f(s, -c), table, gain, distance, air: town_air, grid })
+    }
+
+    /// The dome's table (`TownDome::table`'s field) for a town `distance` metres off in the air `air`, its light scattered
+    /// twice `second`: the dome's rows over `run` on `second`'s grid (DOME_FULL's about 3.5 M ring steps; the light
+    /// scattered twice about 4.5 M); None when the runner skipped a row (an overtaken job's).
+    fn table(distance: f32, town_air: &TownAir, second: &SecondLight, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<Vec<Vec3f>> {
+        let grid = second.grid;
+        // one view ray a job (DOME_FULL's 1536), not a row of 48 a job: the rows' 32 jobs left a loaded pool waiting on
+        // its slowest (round 5's S2)
+        let cells: Vec<std::sync::OnceLock<Vec3f>> = (0..grid.rows * grid.columns).map(|_| std::sync::OnceLock::new()).collect();
+        run(cells.len(), &|n| {
+            let (j, i) = (n / grid.columns, n % grid.columns);
+            let v = j as f32 / (grid.rows - 1) as f32;
+            let (sin_e, cos_e) = (v * v * FRAC_PI_2).sin_cos();
+            let u = i as f32 / (grid.columns - 1) as f32;
+            let (sin_a, cos_a) = (u * u * PI).sin_cos();
+            let c = town_scatter(vec3f(cos_e * cos_a, sin_e, cos_e * sin_a), distance, town_air, second);
+            let _ = cells[n].set(vec3f(c.x.max(1.0e-30).ln(), c.y.max(1.0e-30).ln(), c.z.max(1.0e-30).ln()));
+        });
+        cells.into_iter().map(|cell| cell.into_inner()).collect()
+    }
+
+    /// The town's light on the underside of a level cloud base `height_m` over the ground, times `scale`, as the
+    /// radiance of a white base lit by it (its irradiance over pi), tabled by where the base's point stands from the
+    /// town's centre (`TownBelow`): straight over the town an overcast night is many times a clear one, since the
+    /// lamps' upward light comes back off the cloud instead of being scattered thinly by the clear air, and the deck
+    /// over a town on the horizon glows over the town, not over the viewer. The town's light leaves its disc evenly with
+    /// Garstang's spread (`lamp_emission`), each ray through the air below the base. Looking down from the point at
+    /// angle a from the vertical, the ground at h tan(a) round it sends i(a) sin(a) da df (its intensity per area i,
+    /// the distance's square and both cosines folded) over the share of that ring the disc fills (`ring_in_disc`,
+    /// exact), so the integral runs over a alone, across the angles the disc can fill: BELOW_ANGLES of them at any
+    /// distance, size and height.
+    fn below(&self, height_m: f32, scale: f32) -> TownBelow {
+        let h = height_m.max(1.0);
+        let radius = self.air.radius;
+        // (the air below the base per metre of a path from the ground, its haze thickened where the path runs over the
+        // town's disc, `TownAir::urban_share`)
+        let below = self.air.below_per_m(h);
+        // the town's light (the dome's `gain`, its intensity) spread over its disc, as irradiance over pi
+        let gain = self.gain * (scale / (PI * PI * radius * radius));
+        let reach = radius + h;
+        let table = (0..BELOW_TABLE)
+            .map(|k| {
+                let t = k as f32 / (BELOW_TABLE - 1) as f32;
+                if t >= 1.0 {
+                    return Vec3f::default();
+                }
+                let rho = reach * t / (1.0 - t);
+                let (a0, a1) = (((rho - radius).max(0.0) / h).atan(), ((rho + radius) / h).atan());
+                let da = (a1 - a0) / BELOW_ANGLES as f32;
+                let mut sum = Vec3f::default();
+                for j in 0..BELOW_ANGLES {
+                    let a = a0 + (j as f32 + 0.5) * da;
+                    let (sin_a, cos_a) = a.sin_cos();
+                    let inside = ring_in_disc(h * sin_a / cos_a, rho, radius);
+                    if !(inside > 0.0) {
+                        continue;
+                    }
+                    // the air below the base along the ray, over a straight path from the ground: the same over the arc
+                    // with the point over the town, else its mean over the arc's GAUSS3 nodes (`TownAir::first`)
+                    let (g, length) = (h * sin_a / cos_a, h / cos_a);
+                    let through = if rho <= radius {
+                        TownAir::through_below(below, length, 1.0)
+                    } else {
+                        GAUSS3.iter().fold(Vec3f::default(), |mean, &(x, w)| mean + TownAir::through_below(below, length, self.air.urban_share(g, rho, (x * PI * inside).cos(), h)) * w)
+                    };
+                    sum += through * (lamp_emission(cos_a) * sin_a * da * TAU * inside);
+                }
+                sum * gain
+            })
+            .collect();
+        TownBelow { centre: self.toward * self.distance, height: h, reach, table }
     }
 
     /// The town's glow along `dir`'s azimuth at elevation sine `y` (>= 0).
@@ -1569,11 +2283,12 @@ impl TownDome {
         let elevation = y.atan2(horizontal);
         let cos_a = if horizontal > 1.0e-6 { (dir.x * self.toward.x + dir.z * self.toward.y) / horizontal } else { 1.0 };
         let away = cos_a.clamp(-1.0, 1.0).acos();
-        let rv = (elevation.max(0.0) / FRAC_PI_2).min(1.0).sqrt() * (DOME_ROWS_N - 1) as f32;
-        let cu = (away / PI).min(1.0).sqrt() * (DOME_COLUMNS_N - 1) as f32;
-        let (j, i) = ((rv as usize).min(DOME_ROWS_N - 2), (cu as usize).min(DOME_COLUMNS_N - 2));
+        let (rows, columns) = (self.grid.rows, self.grid.columns);
+        let rv = (elevation.max(0.0) / FRAC_PI_2).min(1.0).sqrt() * (rows - 1) as f32;
+        let cu = (away / PI).min(1.0).sqrt() * (columns - 1) as f32;
+        let (j, i) = ((rv as usize).min(rows - 2), (cu as usize).min(columns - 2));
         let (fj, fi) = (rv - j as f32, cu - i as f32);
-        let t = |j: usize, i: usize| self.table[j * DOME_COLUMNS_N + i];
+        let t = |j: usize, i: usize| self.table[j * columns + i];
         let low = t(j, i) + (t(j, i + 1) - t(j, i)) * fi;
         let high = t(j + 1, i) + (t(j + 1, i + 1) - t(j + 1, i)) * fi;
         let l = low + (high - low) * fj;
@@ -1581,35 +2296,611 @@ impl TownDome {
     }
 }
 
-/// A town's light scattered once toward the viewer along unit `view` (in a frame with the town `distance` metres
-/// away along +x, lit over `radius` metres), per unit of its light, in the air of `air` and `haze` (the atmosphere's controls): Garstang's
-/// (1986) single-scattering model on a curved Earth. The view ray is marched; at each step the town's upward light
-/// (`TOWN_*`) reaches the air there through the air below, is scattered by the air (Rayleigh) and the haze (a
-/// Henyey-Greenstein lobe), and comes back through the air in front.
-fn town_scatter(view: Vec3f, distance: f32, radius: f32, air: f32, haze: f32) -> Vec3f {
+/// The share of a ring of radius `g` whose centre lies `rho` from a disc's centre that falls inside the disc of radius
+/// `radius` (its arc inside over its whole circumference), exactly.
+fn ring_in_disc(g: f32, rho: f32, radius: f32) -> f32 {
+    if rho + g <= radius {
+        1.0
+    } else if g >= rho + radius || rho >= g + radius {
+        0.0
+    } else {
+        ((g * g + rho * rho - radius * radius) / (2.0 * g * rho)).clamp(-1.0, 1.0).acos() / PI
+    }
+}
+
+/// The colour of the town `lp`'s light (as clamp() holds it), at luminance 1. With its LED's colour temperature set
+/// (`led_kelvin`), a spectrum mix: the white LED's spectrum at that temperature (spectrum.rs `led`, its standard
+/// phosphors) and high-pressure sodium's (`sodium_high_pressure`), each at its share of the light (`lamps` white), summed
+/// and taken to colour once, so the sodium's clipped blue is not counted against the LED's. In this model's three
+/// channels it lies within 3 % of the two colours' own mix: what moves the sky is the share and the temperature, a
+/// 2020s city's a tenth sodium and white at 3500 K (`LightPollutionParams::default`). None: the older look, the
+/// lamps' colours on the blackbody's line (SODIUM_KELVIN, LED_KELVIN) mixed by `lamps`.
+pub fn town_light_rgb(lp: &LightPollutionParams) -> Vec3f {
+    match lp.led_kelvin {
+        Some(kelvin) => {
+            let (white, sodium) = (crate::spectrum::led(kelvin, crate::spectrum::LED_QUALITY_DEFAULT), crate::spectrum::sodium_high_pressure());
+            let unit = |s: &crate::spectrum::Spectrum| 1.0 / crate::spectrum::xyz(s)[1].max(1.0e-12);
+            let (w, n) = (lp.lamps * unit(&white), (1.0 - lp.lamps) * unit(&sodium));
+            let mix: crate::spectrum::Spectrum = std::array::from_fn(|i| w * white[i] + n * sodium[i]);
+            crate::spectrum::spectrum_rgb(&mix)
+        }
+        None => {
+            let lamp = |kelvin: f32| {
+                let c = kelvin_to_rgb(kelvin);
+                c / luminance(c).max(1.0e-9)
+            };
+            let (sodium, led) = (lamp(SODIUM_KELVIN), lamp(LED_KELVIN));
+            sodium + (led - sodium) * lp.lamps
+        }
+    }
+}
+
+/// The lit disc's radius of the town `lp` (as clamp() holds it), metres: its own `radius_km`, else a town's, TOWN_RADIUS_M
+/// at Strength 1 growing as the square root of the people, held to TOWN_RADIUS_RANGE_M.
+fn town_radius_m(lp: &LightPollutionParams) -> f32 {
+    match lp.radius_km {
+        Some(km) => km * 1000.0,
+        None => (TOWN_RADIUS_M * lp.strength.sqrt()).clamp(TOWN_RADIUS_RANGE_M.0, TOWN_RADIUS_RANGE_M.1),
+    }
+}
+
+/// The lit disc's radius of the town `lp` (as clamp() holds it), km, as its glow is drawn (`town_radius_m`): its own
+/// `radius_km`, else a town's own, 3 km at Strength 1 growing as the square root of the people, 1 to 20 km. What the
+/// inspector's Radius shows until it is moved.
+pub fn town_radius_km(lp: &LightPollutionParams) -> f32 {
+    town_radius_m(lp) / 1000.0
+}
+
+/// A lamp's upward light at `cos_psi` from its ground's up (> 0): Garstang's law, faded toward level by what stands
+/// round the lamps (TOWN_OBSTRUCTION_SIN).
+fn lamp_emission(cos_psi: f32) -> f32 {
+    lamp_emission_at(cos_psi.min(1.0).acos(), cos_psi)
+}
+
+/// `lamp_emission` at the angle `psi` from the ground's up, its cosine `cos_psi` given too (`TownAir::first`'s rings know
+/// both).
+fn lamp_emission_at(psi: f32, cos_psi: f32) -> f32 {
+    (2.0 * TOWN_GROUND_REFLECTANCE * (1.0 - TOWN_DIRECT_SHARE) * cos_psi + 0.554 * TOWN_DIRECT_SHARE * psi.powi(4)) * smoothstep(0.0, TOWN_OBSTRUCTION_SIN, cos_psi)
+}
+
+/// A point whose foot stands this many of the disc's radii from its centre or farther reads the disc's rings as a chord,
+/// at half its rings and no fewer than TOWN_CHORD_RINGS_MIN (`TownAir::first`).
+const TOWN_CHORD_FOOT: f32 = 2.0;
+const TOWN_CHORD_RINGS_MIN: usize = 4;
+
+/// Gauss-Legendre's three nodes and weights on [0, 1]: the haze's phase over each half of a ring's arc.
+const GAUSS3: [(f32, f32); 3] = [(0.112_701_67, 0.277_777_8), (0.5, 0.444_444_45), (0.887_298_3, 0.277_777_8)];
+
+/// Gauss-Legendre's rule of `n` nodes on [0, 1], (node, weight) with the weights summing to 1: the even disc's rings
+/// (`TownAir::first`). The rules of up to GAUSS_KEPT nodes (every grid's rings and their pieces) are made once a
+/// process; a larger one is made for its call.
+fn gauss_legendre(n: usize) -> std::borrow::Cow<'static, [(f32, f32)]> {
+    static KEPT: std::sync::OnceLock<Vec<Vec<(f32, f32)>>> = std::sync::OnceLock::new();
+    if n <= GAUSS_KEPT {
+        std::borrow::Cow::Borrowed(&KEPT.get_or_init(|| (0..=GAUSS_KEPT).map(gauss_legendre_rule).collect())[n])
+    } else {
+        std::borrow::Cow::Owned(gauss_legendre_rule(n))
+    }
+}
+
+const GAUSS_KEPT: usize = 64;
+
+/// `gauss_legendre`'s rule: the Legendre polynomial's roots by Newton's method from Chebyshev's guesses, in f64.
+fn gauss_legendre_rule(n: usize) -> Vec<(f32, f32)> {
+    (0..n)
+        .map(|i| {
+            let mut x = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+            let mut dp = 1.0;
+            for _ in 0..64 {
+                // P_n(x) (p1) and P_n-1(x) (p0) by the recurrence, and P_n'(x)
+                let (mut p0, mut p1) = (1.0f64, x);
+                for k in 2..=n {
+                    let k = k as f64;
+                    (p0, p1) = (p1, ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k);
+                }
+                dp = n as f64 * (x * p1 - p0) / (x * x - 1.0);
+                let step = p1 / dp;
+                x -= step;
+                if step.abs() < 1.0e-15 {
+                    break;
+                }
+            }
+            // from [-1, 1] to [0, 1], the nodes ascending
+            ((0.5 * (1.0 - x)) as f32, (1.0 / ((1.0 - x * x) * dp * dp)) as f32)
+        })
+        .collect()
+}
+
+/// A town's air (`town_scatter`'s, `SecondLight`'s, `TownDome::below`'s): the air's Rayleigh and the haze's extinction at
+/// the ground per metre, the haze thickened over the town's disc of `radius` metres (`URBAN_HAZE`).
+#[derive(Clone, Copy, Debug)]
+struct TownAir {
+    rayleigh: Vec3f,
+    mie: Vec3f,
+    radius: f32,
+}
+
+impl TownAir {
+    fn new(air: f32, haze: f32, radius: f32) -> TownAir {
+        TownAir { rayleigh: DOME_RAYLEIGH * air, mie: DOME_MIE_ANGSTROM * (DOME_MIE_550 * haze), radius }
+    }
+
+    /// The haze's thickening `rho` metres from the town's centre: 1 + URBAN_HAZE over the disc, 1 beyond its soft edge.
+    fn urban(&self, rho: f32) -> f32 {
+        let r = self.radius;
+        1.0 + URBAN_HAZE * (1.0 - smoothstep(r * (1.0 - 0.5 * TOWN_SOFT), r * (1.0 + 0.5 * TOWN_SOFT), rho))
+    }
+
+    /// The air below height `h` (m) per metre of a straight path up to there from the ground: (the air's, the country's
+    /// haze), the town's thickening of the haze apart (`urban_share`).
+    fn below_per_m(&self, h: f32) -> (Vec3f, Vec3f) {
+        let h = h.max(1.0);
+        let column = |beta: Vec3f, scale: f32| beta * (scale * (1.0 - (-h / scale).exp()) / h);
+        (column(self.rayleigh, DOME_RAYLEIGH_H), column(self.mie, DOME_MIE_H))
+    }
+
+    /// The share of the haze on a straight path from the ground at `g` from a point's foot (`rho` from the town's
+    /// centre), `c` the cosine of its way round the foot from the centre's, up to the point `h_air` over its ground,
+    /// that lies over the town's disc: the haze thickened there (`urban`) only over the disc, not along the whole path.
+    /// The path leaves the disc where it crosses the disc's edge (all of it is over the disc when the foot is, the disc
+    /// being convex), and the haze along it falls with its height, which rises evenly from the ground to `h_air`.
+    fn urban_share(&self, g: f32, rho: f32, c: f32, h_air: f32) -> f32 {
+        let radius = self.radius;
+        if rho <= radius {
+            return 1.0;
+        }
+        // the ground point S = foot + g (c e1 + s e2) from the centre (inside the disc), the way from S to the foot of
+        // length g: S + t (foot - S) leaves the disc at the larger root of g² t² + 2 b t + |S|² - R² = 0
+        let inside = (g * g - 2.0 * g * rho * c + rho * rho - radius * radius).min(0.0);
+        let b = rho * g * c - g * g;
+        let t = ((-b + (b * b - g * g * inside).max(0.0).sqrt()) / (g * g).max(1.0e-6)).clamp(0.0, 1.0);
+        let k = h_air.max(0.0) / DOME_MIE_H;
+        if k < 1.0e-3 {
+            t
+        } else {
+            (1.0 - (-k * t).exp()) / (1.0 - (-k).exp())
+        }
+    }
+
+    /// The light through the air below a point along a path `length` metres from the ground, `below` that air per metre
+    /// (`below_per_m`), its haze thickened over the town by `share` of it (`urban_share`).
+    fn through_below(below: (Vec3f, Vec3f), length: f32, share: f32) -> Vec3f {
+        let tau = (below.0 + below.1 * (1.0 + URBAN_HAZE * share)) * length;
+        vec3f((-tau.x).exp(), (-tau.y).exp(), (-tau.z).exp())
+    }
+
+    /// The air's and the haze's scattering per metre at height `h_air` (above the ground there), `rho` from the town's
+    /// centre: (Rayleigh, haze), the haze's albedo in.
+    fn scattering(&self, h_air: f32, rho: f32) -> (Vec3f, Vec3f) {
+        (self.rayleigh * (-h_air / DOME_RAYLEIGH_H).exp(), self.mie * (self.urban(rho) * DOME_MIE_ALBEDO * (-h_air / DOME_MIE_H).exp()))
+    }
+
+    /// The town's even disc's light scattered once at a point toward unit `out` (the way the light leaves), per metre and
+    /// per unit of the town's light (its intensity `lamp_emission` spread over the disc's area), over `rings` rings: the point `h` metres
+    /// over the town's plane (whose up is `up`), its foot `rho` from the centre, `e1` the unit way from the foot to the
+    /// centre in the plane (any for a foot on the centre) and `e2` = up x e1; `h_air` its height over the ground under it
+    /// (the air's). Looking down from the point at angle a from the vertical, the ring of the plane at h tan(a) round the
+    /// foot sends its light from the share of it the disc fills (`ring_in_disc`), an arc centred on e1: per unit of a,
+    /// tan(a) times the arc's angle, through the air below. Rayleigh's phase over the arc is closed in its moments, the
+    /// haze's by GAUSS3 over each half.
+    ///
+    /// The rings stand at Gauss-Legendre's nodes over the angles (`gauss_legendre`), the range cut where a ring leaves the
+    /// disc's full inside (a foot over the disc: g = R - rho, the share's kink) and where the lamps' light starts to
+    /// fade toward level (TOWN_OBSTRUCTION_SIN), each piece at least a quarter of the rings and the rest by its share
+    /// of the angles. The integrand rises to the lamps' near-level light (Garstang's psi^4 term times tan a) and falls to
+    /// nothing at level (the obstruction's fade); even midpoints over that hump read it 2 to 5 % high within 200 m of the
+    /// ground with 12 rings, so the light scattered once at the second order's low points was that much high and a
+    /// view's light scattered once over a core 2 % (zenith) to 4 % (45 degrees) high against the same integral by
+    /// quadrature. Over feet from the centre to twice the radius (a town of 4 km), heights of 2 m to 3 km and the light
+    /// leaving every way (level the hardest: the haze's forward lobe meets the near-level rings), these nodes read it
+    /// within 0.9 % with 12 rings (0.15 % on average), 0.6 % with 16 (0.04 %), 5 % with 8 (0.8 %) and 9 % with the
+    /// held grid's 6 (1.7 %). Cut at the kink alone, by the angles' share, one or two nodes held both the hump and the
+    /// share's fall near the disc's edge, and none stood at the fade: the light leaving level read up to 28 % high with
+    /// 12 or 16 rings (1.2 and 0.6 % on average) and 31 % with 6 (6 %), a town's sky low over its own houses 2 to 7 %
+    /// high (round 5 of the owner's lane, 2026-11-22).
+    ///
+    /// A foot TOWN_CHORD_FOOT radii or more from the centre sees the disc as a chord of rings whose share of it vanishes
+    /// as a square root at both ends of the angles: there the rings stand even in t for a = (a0 + a1) / 2 - (a1 - a0) / 2
+    /// cos t, where that share is smooth, and half of them read it within 0.03 % (6) to 0.2 % (4), where Gauss-Legendre's
+    /// 12 read it 0.03 % high. Most of the light scattered twice's marches and a far town's view rays stand there: with
+    /// the phases made once a table and a full ring's arc once a call, the town's tables take a fifth to two fifths
+    /// less work (serial, 4 to 20 km towns), their values within 0.2 % (round 5's S2 of the owner's lane).
+    #[allow(clippy::too_many_arguments)]
+    fn first(&self, rings: usize, h_air: f32, h: f32, rho: f32, e1: Vec3f, e2: Vec3f, up: Vec3f, out: Vec3f) -> Vec3f {
+        if !(h > 0.0) {
+            return Vec3f::default();
+        }
+        let radius = self.radius;
+        let (a0, a1) = (((rho - radius).max(0.0) / h).atan(), ((rho + radius) / h).atan());
+        let (k_r, k_m) = self.scattering(h_air, rho);
+        // (the air below per metre of a path from the ground up to the point, times each ring's path, h / cos(a); the
+        // town's haze on it where it runs over the disc, `urban_share`)
+        let below = self.below_per_m(h_air);
+        let (ua, ub, uc) = (up.dot(out), e1.dot(out), e2.dot(out));
+        // A ring wholly inside the disc (most of a point over it) spans the half-angle pi: its arc's sines and GAUSS3's
+        // nodes on it are the same for every such ring, so they are taken once a call (round 5's S2).
+        let arc = |phi0: f32| ((phi0.sin(), (2.0 * phi0).sin()), GAUSS3.map(|(x, _)| (x * phi0).sin_cos()));
+        // (only a foot over the disc has full rings; elsewhere the arc is never read)
+        let full = if rho <= radius { arc(PI) } else { ((0.0, 0.0), [(0.0, 1.0); 3]) };
+        // the ring at angle a from the vertical, `da` of the angles
+        let ring = |a: f32, da: f32| -> Vec3f {
+            let (sin_a, cos_a) = a.sin_cos();
+            let share = ring_in_disc(h * sin_a / cos_a, rho, radius);
+            if !(share > 0.0) {
+                return Vec3f::default();
+            }
+            let emitted = lamp_emission_at(a, cos_a);
+            if !(emitted > 0.0) {
+                return Vec3f::default();
+            }
+            let phi0 = PI * share;
+            // the light's way u = cos(a) up - sin(a) (cos(f) e1 + sin(f) e2) over the arc |f| < phi0; cos(theta) = u . out
+            let (p, q, r) = (cos_a * ua, -sin_a * ub, -sin_a * uc);
+            let ((sin_phi0, sin_2phi0), nodes) = if share >= 1.0 { full } else { arc(phi0) };
+            let (mean_cos, mean_cos2, mean_sin2) =
+                if phi0 > 1.0e-4 { (sin_phi0 / phi0, 0.5 + sin_2phi0 / (4.0 * phi0), 0.5 - sin_2phi0 / (4.0 * phi0)) } else { (1.0, 1.0, 0.0) };
+            let mean_square = p * p + 2.0 * p * q * mean_cos + q * q * mean_cos2 + r * r * mean_sin2;
+            let phase_r = 3.0 / (16.0 * PI) * (1.0 + mean_square);
+            let (g, length) = (h * sin_a / cos_a, h / cos_a);
+            // the light through the air below: one over the arc with the foot over the town, else each GAUSS3 node's (its
+            // path's share over the disc), the haze's phase taken with its node's and the air's with their mean
+            let (mean_through, haze_lit) = if rho <= radius {
+                let through = TownAir::through_below(below, length, 1.0);
+                let mut phase_m = 0.0;
+                for ((_, w), (sf, cf)) in GAUSS3.into_iter().zip(nodes) {
+                    let base = p + q * cf;
+                    phase_m += 0.5 * w * (henyey_greenstein(base + r * sf, DOME_MIE_G) + henyey_greenstein(base - r * sf, DOME_MIE_G));
+                }
+                (through, through * phase_m)
+            } else {
+                let (mut mean, mut lit) = (Vec3f::default(), Vec3f::default());
+                for ((_, w), (sf, cf)) in GAUSS3.into_iter().zip(nodes) {
+                    let base = p + q * cf;
+                    let through = TownAir::through_below(below, length, self.urban_share(g, rho, cf, h_air));
+                    mean += through * w;
+                    lit += through * (0.5 * w * (henyey_greenstein(base + r * sf, DOME_MIE_G) + henyey_greenstein(base - r * sf, DOME_MIE_G)));
+                }
+                (mean, lit)
+            };
+            let scatter = k_r * mean_through * phase_r + k_m * haze_lit;
+            scatter * (emitted * (sin_a / cos_a) * da * 2.0 * phi0)
+        };
+        let mut sum = Vec3f::default();
+        if rho >= TOWN_CHORD_FOOT * radius {
+            let n = rings.div_ceil(2).max(TOWN_CHORD_RINGS_MIN).min(rings);
+            let (middle, half, dt) = (0.5 * (a0 + a1), 0.5 * (a1 - a0), PI / n as f32);
+            for j in 0..n {
+                let (sin_t, cos_t) = ((j as f32 + 0.5) * dt).sin_cos();
+                sum += ring(middle - half * cos_t, half * sin_t * dt);
+            }
+        } else {
+            // The pieces, each smooth: cut where a ring leaves the disc's full inside (a foot over the disc) and where
+            // the lamps' light starts to fade toward level (TOWN_OBSTRUCTION_SIN), inside (a0, a1).
+            let cut = if rho < radius { ((radius - rho) / h).atan() } else { a0 };
+            let fade = TOWN_OBSTRUCTION_SIN.acos();
+            let (mut edges, mut pieces) = ([a0, a1, a1, a1], 1);
+            for b in [cut.min(fade), cut.max(fade)] {
+                if rings > pieces && b > edges[pieces - 1] && b < a1 {
+                    edges[pieces] = b;
+                    pieces += 1;
+                }
+            }
+            edges[pieces] = a1;
+            // each piece at least `least` rings (a quarter of them), the rest by its share of the angles, the remainders
+            // to the largest parts
+            let least = (rings / 4).max(1).min(rings / pieces);
+            let free = (rings - least * pieces) as f32;
+            let mut counts = [least; 3];
+            let mut parts = [0.0f32; 3];
+            for i in 0..pieces {
+                let part = free * (edges[i + 1] - edges[i]) / (a1 - a0);
+                counts[i] += part as usize;
+                parts[i] = part - part.floor();
+            }
+            for _ in counts[..pieces].iter().sum::<usize>()..rings {
+                let mut best = 0;
+                for i in 1..pieces {
+                    if parts[i] > parts[best] {
+                        best = i;
+                    }
+                }
+                counts[best] += 1;
+                parts[best] = -1.0;
+            }
+            for i in 0..pieces {
+                let (lo, hi) = (edges[i], edges[i + 1]);
+                for &(x, w) in gauss_legendre(counts[i]).iter() {
+                    sum += ring(lo + (hi - lo) * x, (hi - lo) * w);
+                }
+            }
+        }
+        sum * (1.0 / (PI * radius * radius))
+    }
+}
+
+/// The town's light scattered twice, at a point toward a direction (see SECOND_HEIGHTS), per metre and per unit of the
+/// town's light, in the town's own flat frame (its centre at the origin, a point's foot along +x): per unit of each
+/// medium's scattering at the point (the air's, the haze's), which the caller takes at the point's own air.
+#[derive(Clone, Debug)]
+struct SecondLight {
+    /// `grid`'s heights x columns2() x polar x azimuths, the azimuth fastest: (the air's phase, the
+    /// haze's) over the light scattered once arriving there.
+    table: Vec<(Vec3f, Vec3f)>,
+    /// The light scattered three times and more, laid out as `table` (`SecondLight::new`; empty while it is built).
+    higher: Vec<(Vec3f, Vec3f)>,
+    radius: f32,
+    /// The near columns' last distance (SECOND_RHO_T_MAX's) and the far columns' (`second_reach`), metres.
+    edge: f32,
+    far: f32,
+    /// Its resolution (DOME_FULL's, or DOME_HELD's in a held bake), the dome's built on it too.
+    grid: DomeGrid,
+}
+
+/// The near columns' last distance and the far columns' for a town of `radius` metres (`SecondLight::edge`, `far`).
+fn second_reach(radius: f32) -> (f32, f32) {
+    let edge = radius * SECOND_RHO_T_MAX / (1.0 - SECOND_RHO_T_MAX);
+    (edge, SECOND_FAR_M.max(2.0 * edge))
+}
+
+/// The table's directions: the polar cosine's midpoints over the sphere and the azimuths' over the half turn from +x
+/// (away from the town's centre) toward +z, as a unit vector.
+fn second_dir(grid: &DomeGrid, j: usize, l: usize) -> Vec3f {
+    let c = -1.0 + 2.0 * (j as f32 + 0.5) / grid.polar as f32;
+    let s = (1.0 - c * c).max(0.0).sqrt();
+    let (sp, cp) = (PI * (l as f32 + 0.5) / grid.azimuths as f32).sin_cos();
+    vec3f(s * cp, c, s * sp)
+}
+
+/// The point of `grid`'s row `i` (height) and column `k` (distance from the centre, of `columns2`), metres.
+fn second_point(grid: &DomeGrid, i: usize, k: usize, radius: f32) -> (f32, f32) {
+    let t = i as f32 / (grid.heights - 1) as f32;
+    let rho = if k < grid.rhos {
+        let u = SECOND_RHO_T_MAX * k as f32 / (grid.rhos - 1) as f32;
+        radius * u / (1.0 - u)
+    } else {
+        let (edge, far) = second_reach(radius);
+        edge * (far / edge).powf((k + 1 - grid.rhos) as f32 / grid.far as f32)
+    };
+    (SECOND_TOP_M * t * t, rho)
+}
+
+impl SecondLight {
+    /// The table for the town's air `air` (its disc's radius in) on `grid`, its points built over `run`; None when the
+    /// runner skipped one (an overtaken job's).
+    ///
+    /// Each pass hands the runner its points one by one (heights x columns2(), DOME_FULL's 264), not its heights (12):
+    /// a row of 22 points was a long job and the 12 of them left a larger pool's threads idle and a loaded one waiting
+    /// on its slowest row (round 5's S2 of the owner's lane).
+    fn new(air: &TownAir, grid: DomeGrid, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<SecondLight> {
+        let (n_dirs, columns) = (grid.dirs(), grid.columns2());
+        let points = grid.heights * columns;
+        let dirs: Vec<Vec3f> = (0..grid.polar).flat_map(|j| (0..grid.azimuths).map(move |l| second_dir(&grid, j, l))).collect();
+        // each direction stands for itself and its mirror (z to -z), of the same light by the town's symmetry
+        let d_omega = 4.0 * PI / (2 * n_dirs) as f32;
+        let mirror = |d: Vec3f| vec3f(d.x, d.y, -d.z);
+        // Each medium's phase from every table direction and its mirror toward every way out, over its sum across the
+        // table's whole sphere for that way out (normalised, so the haze's narrow lobe keeps its energy): way out o's
+        // weights at o * n_dirs. Made once a table, so scattering a point's light is a product with them, where the
+        // phases were taken anew at every point of both passes: the build of the light scattered twice and more 13 %
+        // faster serial, 22 % on 12 threads (round 5's S2 of the owner's lane).
+        let phases: Vec<(f32, f32)> = dirs
+            .iter()
+            .flat_map(|&out| {
+                let phase = |w: Vec3f| {
+                    let c = -w.dot(out);
+                    (3.0 / (16.0 * PI) * (1.0 + c * c), henyey_greenstein(c, DOME_MIE_G))
+                };
+                let both: Vec<(f32, f32)> = dirs
+                    .iter()
+                    .map(|&w| {
+                        let (a, b) = (phase(w), phase(mirror(w)));
+                        (a.0 + b.0, a.1 + b.1)
+                    })
+                    .collect();
+                let (nr, nm) = both.iter().fold((0.0, 0.0), |(r, m), &(a, b)| (r + a, m + b));
+                both.into_iter().map(move |(a, b)| (a / nr, b / nm))
+            })
+            .collect();
+        // the light arriving at a point from each table direction, scattered toward each way out by each medium's phase
+        // (normalised): the point's entries of the table
+        let scatter = |arriving: &[Vec3f]| -> Vec<(Vec3f, Vec3f)> {
+            phases
+                .chunks_exact(n_dirs)
+                .map(|weights| {
+                    arriving.iter().zip(weights).fold((Vec3f::default(), Vec3f::default()), |(sr, sm), (&a, &(pr, pm))| (sr + a * pr, sm + a * pm))
+                })
+                .collect()
+        };
+        let fluence = |arriving: &[Vec3f]| arriving.iter().fold(Vec3f::default(), |f, &a| f + a) * (2.0 * d_omega);
+        // One order's table over `run`: at each point the light of the order before arriving from each table direction
+        // (`along`, looking along it) scattered toward each way out, and with `fluences` its fluence there (each
+        // direction and its mirror), which only the third order's pass needs; None when the runner skipped a point.
+        type Point = (Vec<(Vec3f, Vec3f)>, Vec3f);
+        let pass = |along: &(dyn Fn(Vec3f, Vec3f) -> Vec3f + Sync), fluences: bool| -> Option<(Vec<(Vec3f, Vec3f)>, Vec<Vec3f>)> {
+            let cells: Vec<std::sync::OnceLock<Point>> = (0..points).map(|_| std::sync::OnceLock::new()).collect();
+            run(points, &|n| {
+                let (h, rho) = second_point(&grid, n / columns, n % columns, air.radius);
+                let p = vec3f(rho, h + 1.0, 0.0);
+                let arriving: Vec<Vec3f> = dirs.iter().map(|&w| along(p, w)).collect();
+                let kept = if fluences { fluence(&arriving) } else { Vec3f::default() };
+                let _ = cells[n].set((scatter(&arriving), kept));
+            });
+            let (mut table, mut kept) = (Vec::with_capacity(points * n_dirs), Vec::with_capacity(if fluences { points } else { 0 }));
+            for cell in cells {
+                let (entries, fluence) = cell.into_inner()?;
+                table.extend(entries);
+                if fluences {
+                    kept.push(fluence);
+                }
+            }
+            Some((table, kept))
+        };
+        // the light scattered once arriving at each point
+        let (table, _) = pass(&|p, w| first_along(air, &grid, p, w), false)?;
+        let (edge, far) = second_reach(air.radius);
+        let mut second = SecondLight { table, higher: Vec::new(), radius: air.radius, edge, far, grid };
+        // The third and later orders (`HIGHER_RATIO_MAX`): the light scattered twice arriving at each point from every
+        // direction (`second_along`) scattered again is the third order's table, as the light scattered once made the
+        // second's; the third order arriving there from every direction over the second's (their fluences) is the share
+        // each later order keeps of the one before, so the rest of the series is the third's over 1 - r.
+        let (third_table, fluence_twice) = pass(&|p, w| second_along(air, &second, p, w), true)?;
+        let third = SecondLight { table: third_table, higher: Vec::new(), radius: air.radius, edge, far, grid };
+        let higher_cells: Vec<std::sync::OnceLock<Vec3f>> = (0..points).map(|_| std::sync::OnceLock::new()).collect();
+        run(points, &|n| {
+            let (h, rho) = second_point(&grid, n / columns, n % columns, air.radius);
+            let p = vec3f(rho, h + 1.0, 0.0);
+            let thrice = dirs.iter().fold(Vec3f::default(), |f, &w| f + second_along(air, &third, p, w)) * (2.0 * d_omega);
+            let twice = fluence_twice[n];
+            let rest = |thrice: f32, twice: f32| 1.0 / (1.0 - if twice > 0.0 { (thrice / twice).clamp(0.0, HIGHER_RATIO_MAX) } else { 0.0 });
+            let _ = higher_cells[n].set(vec3f(rest(thrice.x, twice.x), rest(thrice.y, twice.y), rest(thrice.z, twice.z)));
+        });
+        second.higher.reserve(points * n_dirs);
+        for (n, cell) in higher_cells.into_iter().enumerate() {
+            let series = cell.into_inner()?;
+            second.higher.extend(third.table[n * n_dirs..(n + 1) * n_dirs].iter().map(|&(r, m)| (r * series, m * series)));
+        }
+        Some(second)
+    }
+
+    /// The table's cell round a point `h` metres over the town's plane, `rho` from its centre: (row, its weight to the
+    /// next, column, its weight to the next), held at the grid's edges.
+    fn cell(&self, h: f32, rho: f32) -> (usize, f32, usize, f32) {
+        let grid = &self.grid;
+        let (i, fi) = second_grid((h / SECOND_TOP_M).sqrt() * (grid.heights - 1) as f32, grid.heights);
+        let rho = rho.max(0.0);
+        let column = if rho <= self.edge {
+            rho / (rho + self.radius) / SECOND_RHO_T_MAX * (grid.rhos - 1) as f32
+        } else {
+            (grid.rhos - 1) as f32 + (rho / self.edge).ln() / (self.far / self.edge).ln() * grid.far as f32
+        };
+        let (k, fk) = second_grid(column, grid.columns2());
+        (i, fi, k, fk)
+    }
+
+    /// The light scattered twice and more (`higher`) at height `h` (m) over the town's plane, `rho` from the town's centre, toward unit `out`
+    /// given in the town's frame at the point (x away from the centre, y up, z across), per unit of the air's and the
+    /// haze's scattering there: bilinear over the height and the distance, and over the direction's polar cosine and
+    /// azimuth, held at the grid's edges. Nothing below the town's plane, where the light scattered once does not reach
+    /// either (a far town's, under the curve of the Earth).
+    fn at(&self, h: f32, rho: f32, out: Vec3f) -> (Vec3f, Vec3f) {
+        if !(h > 0.0) {
+            return (Vec3f::default(), Vec3f::default());
+        }
+        let (i, fi, k, fk) = self.cell(h, rho);
+        let grid = &self.grid;
+        let (j, fj) = second_grid((out.y + 1.0) * 0.5 * grid.polar as f32 - 0.5, grid.polar);
+        let (l, fl) = second_grid(out.z.abs().atan2(out.x) / PI * grid.azimuths as f32 - 0.5, grid.azimuths);
+        let (n_dirs, columns, azimuths) = (grid.dirs(), grid.columns2(), grid.azimuths);
+        let lerp = |a: (Vec3f, Vec3f), b: (Vec3f, Vec3f), f: f32| (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+        let read = |table: &[(Vec3f, Vec3f)]| {
+            let cell = |i: usize, k: usize| {
+                let base = (i * columns + k) * n_dirs;
+                let t = |j: usize, l: usize| table[base + j * azimuths + l];
+                lerp(lerp(t(j, l), t(j, l + 1), fl), lerp(t(j + 1, l), t(j + 1, l + 1), fl), fj)
+            };
+            lerp(lerp(cell(i, k), cell(i, k + 1), fk), lerp(cell(i + 1, k), cell(i + 1, k + 1), fk), fi)
+        };
+        let twice = read(&self.table);
+        if self.higher.is_empty() {
+            return twice;
+        }
+        let more = read(&self.higher);
+        (twice.0 + more.0, twice.1 + more.1)
+    }
+}
+
+/// A place `x` on a grid of `n` points: (the point below, the weight to the next), held at the grid's edges.
+fn second_grid(x: f32, n: usize) -> (usize, f32) {
+    let x = x.clamp(0.0, (n - 1) as f32);
+    let i = (x as usize).min(n - 2);
+    (i, x - i as f32)
+}
+
+/// How far a march from `p` (the town's flat frame, y up) along unit `w` runs before the ground or the top of the
+/// scattering air, metres.
+fn along_reach(p: Vec3f, w: Vec3f) -> f32 {
+    if w.y > 1.0e-4 {
+        ((DOME_TOP_M - p.y) / w.y).min(400_000.0)
+    } else if w.y < -1.0e-4 {
+        p.y / -w.y
+    } else {
+        400_000.0
+    }
+}
+
+/// The town's light scattered twice arriving at `p` (the town's flat frame, metres, y up) from unit `w` (looking along
+/// it), marched as `first_along` marches the light scattered once: at each step the light scattered twice there toward
+/// p (`second`'s table, at the step's own air), through the air in front.
+fn second_along(air: &TownAir, second: &SecondLight, p: Vec3f, w: Vec3f) -> Vec3f {
+    let reach = along_reach(p, w);
+    let steps = second.grid.second_steps;
+    let mut tau = Vec3f::default();
+    let mut sum = Vec3f::default();
+    let mut s0 = 0.0;
+    for k in 0..steps {
+        let t = (k + 1) as f32 / steps as f32;
+        let s1 = reach * t * t;
+        let (s, ds) = (0.5 * (s0 + s1), s1 - s0);
+        let x = p + w * s;
+        let h = x.y.max(0.0);
+        let rho = (x.x * x.x + x.z * x.z).sqrt();
+        let ext = air.rayleigh * (-h / DOME_RAYLEIGH_H).exp() + air.mie * ((-h / DOME_MIE_H).exp() * air.urban(rho));
+        let to_middle = tau + ext * (0.5 * ds);
+        if h > 0.0 {
+            // the way the light leaves x (toward p, along -w) in the table's frame at x: away from the centre, up, across
+            let (ax, az) = if rho > 1.0e-3 { (x.x / rho, x.z / rho) } else { (1.0, 0.0) };
+            let local = vec3f(-(w.x * ax + w.z * az), -w.y, -(w.z * ax - w.x * az));
+            let (k_r, k_m) = air.scattering(h, rho);
+            let (tr, tm) = second.at(h, rho, local);
+            let through = vec3f((-to_middle.x).exp(), (-to_middle.y).exp(), (-to_middle.z).exp());
+            sum += (k_r * tr + k_m * tm) * through * ds;
+        }
+        tau += ext * ds;
+        s0 = s1;
+    }
+    sum
+}
+
+/// The town's light scattered once arriving at `p` (the town's flat frame, metres, y up) from unit `w` (looking along
+/// it): `grid`'s steps out to the ground or the top of the scattering air, squared from p.
+fn first_along(air: &TownAir, grid: &DomeGrid, p: Vec3f, w: Vec3f) -> Vec3f {
+    let reach = along_reach(p, w);
+    let up = vec3f(0.0, 1.0, 0.0);
+    let mut tau = Vec3f::default();
+    let mut sum = Vec3f::default();
+    let mut s0 = 0.0;
+    for k in 0..grid.second_steps {
+        let t = (k + 1) as f32 / grid.second_steps as f32;
+        let s1 = reach * t * t;
+        let (s, ds) = (0.5 * (s0 + s1), s1 - s0);
+        let x = p + w * s;
+        let h = x.y.max(0.0);
+        let rho = (x.x * x.x + x.z * x.z).sqrt();
+        let ext = air.rayleigh * (-h / DOME_RAYLEIGH_H).exp() + air.mie * ((-h / DOME_MIE_H).exp() * air.urban(rho));
+        // the air in front to the step's middle
+        let to_middle = tau + ext * (0.5 * ds);
+        if h > 0.0 {
+            let (e1, e2) = if rho > 1.0e-3 { (vec3f(-x.x / rho, 0.0, -x.z / rho), vec3f(x.z / rho, 0.0, -x.x / rho)) } else { (vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0)) };
+            let through = vec3f((-to_middle.x).exp(), (-to_middle.y).exp(), (-to_middle.z).exp());
+            sum += air.first(grid.second_rings, h, h, rho, e1, e2, up, -w) * through * ds;
+        }
+        tau += ext * ds;
+        s0 = s1;
+    }
+    sum
+}
+
+/// A town's light scattered toward the viewer along unit `view` (in a frame with the town `distance` metres away along
+/// +x, its air `air`), per unit of its light: Garstang's (1986) model on a curved Earth, the town an even disc, its haze
+/// thickened over the town, with the light scattered twice and the orders after it (`SecondLight::higher`). The view ray is marched; at each step the town's light
+/// scattered once there (`TownAir::first`) and twice (`second`) comes back through the air in front.
+fn town_scatter(view: Vec3f, distance: f32, air: &TownAir, second: &SecondLight) -> Vec3f {
     let earth = EARTH_RADIUS_KM * 1000.0;
-    let rayleigh = DOME_RAYLEIGH * air;
-    let mie = DOME_MIE_ANGSTROM * (DOME_MIE_550 * haze);
     // The town's ground lies below the viewer's tangent plane by d² / 2R; its up leans away from the viewer.
     let town = vec3f(distance, -DOME_VIEWER_M - distance * distance / (2.0 * earth), 0.0);
     let town_up = vec3f(distance / earth, 1.0, 0.0).normalize();
-    let ring = radius * TOWN_RING;
-    let lamps: [Vec3f; 7] = std::array::from_fn(|i| {
-        if i == 0 {
-            town
-        } else {
-            let (s, c) = (i as f32 * TAU / 6.0).sin_cos();
-            town + vec3f(c * ring, 0.0, s * ring)
-        }
-    });
-    let soft2 = (radius * TOWN_SOFT).powi(2);
     // Heights above the curved ground of a point in the viewer's frame (the viewer at its height).
     let height = |p: Vec3f| p.y + DOME_VIEWER_M + (p.x * p.x + p.z * p.z) / (2.0 * earth);
-    // An exponential layer's optical depth along a straight path of `length` from the ground to height `h`.
-    let column = |beta: Vec3f, scale: f32, h: f32, length: f32| {
-        let h = h.max(1.0);
-        beta * (length * scale * (1.0 - (-h / scale).exp()) / h)
-    };
     // The ray leaves the scattering air (DOME_TOP_M over the curved ground) at `reach`: height(view s) = DOME_TOP_M
     // solved for s, in the form that keeps its precision straight up. It covers the town and all the air beyond it
     // that scatters, about 710 km out along a level ray.
@@ -1622,52 +2913,56 @@ fn town_scatter(view: Vec3f, distance: f32, radius: f32, air: f32, haze: f32) ->
     let near = town.dot(view).clamp(0.0, reach);
     let pass = (town - view * near).length().max(1.0);
     let (t0, t1) = (-(near / pass).asinh(), ((reach - near) / pass).asinh());
-    let step_end = |k: usize| (near + pass * (t0 + (t1 - t0) * (k as f32 / DOME_STEPS as f32)).sinh()).clamp(0.0, reach);
-    let density = |h: f32| (h, (-h / DOME_RAYLEIGH_H).exp(), (-h / DOME_MIE_H).exp());
+    let grid = &second.grid;
+    let step_end = |k: usize| (near + pass * (t0 + (t1 - t0) * (k as f32 / grid.steps as f32)).sinh()).clamp(0.0, reach);
+    // where a point stands over the town: its height over the town's plane, its foot's distance from the centre and the
+    // town's frame there (e1 toward the centre, e2 = up x e1)
+    let side = vec3f(0.0, 0.0, 1.0);
+    let over_town = |p: Vec3f| {
+        let q = p - town;
+        let h = q.dot(town_up);
+        let foot = q - town_up * h;
+        let rho = foot.length();
+        let e1 = if rho > 1.0e-3 { foot * (-1.0 / rho) } else { Vec3f::cross(side, town_up).normalize() };
+        (h, rho, e1, Vec3f::cross(town_up, e1))
+    };
+    // the light leaves toward the viewer
+    let out = -view;
     let mut tau = Vec3f::default();
     let mut sum = Vec3f::default();
-    let (mut s0, mut start) = (0.0, density(DOME_VIEWER_M));
-    for k in 0..DOME_STEPS {
+    let mut s0 = 0.0;
+    let (mut h_start, mut rho_start) = (DOME_VIEWER_M, over_town(Vec3f::default()).1);
+    for k in 0..grid.steps {
         let s1 = step_end(k + 1);
         let (s, ds) = (0.5 * (s0 + s1), s1 - s0);
         let p = view * s;
-        let h = height(p);
-        if h > DOME_TOP_M {
+        let h_air = height(p);
+        if h_air > DOME_TOP_M {
             break;
         }
-        let (middle, end) = (density(h), density(height(view * s1)));
-        let (_, n_r, n_m) = middle;
+        let (h, rho, e1, e2) = over_town(p);
+        let p1 = view * s1;
+        let (h_end, rho_end) = (height(p1), over_town(p1).1);
         // The air in front, to the step's middle: each half step's as the layers' exponentials averaged over its
-        // heights, exact for a straight piece, so the long steps far from the town keep the air in front right.
-        let piece = |a: (f32, f32, f32), b: (f32, f32, f32)| {
-            (rayleigh * mean_density(a.1, b.1, a.0, b.0, DOME_RAYLEIGH_H) + mie * mean_density(a.2, b.2, a.0, b.0, DOME_MIE_H)) * (0.5 * ds)
+        // heights, exact for a straight piece, so the long steps far from the town keep the air in front right; the haze
+        // thickened by the town where the half step stands.
+        let piece = |a: f32, b: f32, rho_a: f32, rho_b: f32| {
+            let (na, nb) = ((-a / DOME_RAYLEIGH_H).exp(), (-b / DOME_RAYLEIGH_H).exp());
+            let (ma, mb) = ((-a / DOME_MIE_H).exp(), (-b / DOME_MIE_H).exp());
+            let haze = mean_density(ma, mb, a, b, DOME_MIE_H) * air.urban(0.5 * (rho_a + rho_b));
+            (air.rayleigh * mean_density(na, nb, a, b, DOME_RAYLEIGH_H) + air.mie * haze) * (0.5 * ds)
         };
-        tau += piece(start, middle);
-        // The air below the step per metre of the path up from a lamp: `column` is linear in the length, and its
-        // exponential is the step's alone, so it is taken once here and not for each lamp.
-        let below_per_m = column(rayleigh, DOME_RAYLEIGH_H, h, 1.0) + column(mie, DOME_MIE_H, h, 1.0);
-        for lamp in &lamps {
-            let to = p - *lamp;
-            let r2 = to.length_squared();
-            let r = r2.sqrt();
-            let up = to / r.max(1.0);
-            let cos_psi = up.dot(town_up);
-            if !(cos_psi > 0.0) {
-                continue;
-            }
-            let psi = cos_psi.min(1.0).acos();
-            let emitted = (2.0 * TOWN_GROUND_REFLECTANCE * (1.0 - TOWN_DIRECT_SHARE) * cos_psi + 0.554 * TOWN_DIRECT_SHARE * psi.powi(4))
-                * smoothstep(0.0, TOWN_OBSTRUCTION_SIN, cos_psi);
-            let below = below_per_m * r;
-            let cos_theta = -up.dot(view);
-            let phase_r = 3.0 / (16.0 * PI) * (1.0 + cos_theta * cos_theta);
-            let phase_m = henyey_greenstein(cos_theta, DOME_MIE_G);
-            let scatter = rayleigh * (n_r * phase_r) + mie * (n_m * DOME_MIE_ALBEDO * phase_m);
-            let through = vec3f((-(tau.x + below.x)).exp(), (-(tau.y + below.y)).exp(), (-(tau.z + below.z)).exp());
-            sum += scatter * through * (emitted / (7.0 * (r2 + soft2)) * ds);
-        }
-        tau += piece(middle, end);
-        (s0, start) = (s1, end);
+        tau += piece(h_start, h_air, rho_start, rho);
+        let through = vec3f((-tau.x).exp(), (-tau.y).exp(), (-tau.z).exp());
+        // the way out in the town's frame at the point: x away from the centre, y up, z across
+        let local = vec3f(-out.dot(e1), out.dot(town_up), out.dot(e2));
+        let once = air.first(grid.rings, h_air, h, rho, e1, e2, town_up, out);
+        // the light scattered twice, tabled where the point stands over the town's plane, scattered by its own air
+        let (k_r, k_m) = air.scattering(h_air, rho);
+        let (twice_r, twice_m) = second.at(h, rho, local);
+        sum += (once + k_r * twice_r + k_m * twice_m) * through * ds;
+        tau += piece(h_air, h_end, rho, rho_end);
+        (s0, h_start, rho_start) = (s1, h_end, rho_end);
     }
     sum
 }
@@ -1983,7 +3278,7 @@ mod tests {
         // Haze dims the glow near the horizon against the zenith.
         let sun = dir_from_az_el(200.0, -30.0);
         let hazy_air = AtmosphereParams { haze: 4.0, ..AtmosphereParams::default() };
-        let hazy = NightSky::new_par(&p, 7, &Atmosphere::new(sun, &hazy_air, &SunDiscParams::default()), &hazy_air, 22.0, 45.0, &super::super::caster::serial_rows).unwrap();
+        let hazy = NightSky::new_par(&p, 7, &Atmosphere::new(sun, &hazy_air, &SunDiscParams::default()), &hazy_air, 22.0, 45.0, false, &super::super::caster::serial_rows).unwrap();
         let ratio = |n: &NightSky| luminance(n.glow(dir_from_az_el(0.0, 5.0))) / luminance(n.glow(vec3f(0.0, 1.0, 0.0)));
         assert!(ratio(&hazy) < ratio(&night), "hazy {}, clear {}", ratio(&hazy), ratio(&night));
     }

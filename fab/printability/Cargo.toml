@@ -11,3 +11,5 @@ makepad-fab-slicer = { path = "../slicer" }
 makepad-fab-toolpath = { path = "../toolpath" }
 makepad-fab-gcode = { path = "../gcode" }
 makepad-fab-settings = { path = "../settings" }
+makepad-csg-math = { path = "../../../../libs/csg/csg_math" }
+makepad-csg-mesh = { path = "../../../../libs/csg/csg_mesh" }

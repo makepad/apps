@@ -224,6 +224,43 @@ impl<const N: usize> SummedArea<N> {
         out
     }
 
+    /// `box_mean` over a picture whose left and right edges meet (an
+    /// equirect's seam): the part of the box past one edge is read from the
+    /// other, so a box across the seam sees what lies there, not the held
+    /// edge texels. `rx` is held to half the width (the whole turn), `x` is
+    /// taken round the turn. A box clear of the seam is `box_mean`'s, the same
+    /// sums in the same order.
+    pub(crate) fn box_mean_wrapped(&self, x: f64, y: f64, rx: f64, ry: f64) -> [f64; N] {
+        let (w, h) = (self.width as f64, self.height as f64);
+        let rx = rx.max(0.5).min(0.5 * w);
+        let ry = ry.max(0.5);
+        // (a NaN centre held at the near edge, as `box_mean` holds it)
+        let x = if x.is_finite() { x.rem_euclid(w) } else { 0.0 };
+        let y = y.max(-ry).min(h + ry);
+        // the integral over columns lo..hi between the box's rows
+        let span = |lo: f64, hi: f64| {
+            let (a, b, c, d) = (self.integral(hi, y + ry), self.integral(lo, y + ry), self.integral(hi, y - ry), self.integral(lo, y - ry));
+            let mut out = [0.0f64; N];
+            for k in 0..N {
+                out[k] = a[k] - b[k] - c[k] + d[k];
+            }
+            out
+        };
+        let (lo, hi) = (x - rx, x + rx);
+        let (s, extra) = if lo < 0.0 {
+            (span(0.0, hi), Some(span(lo + w, w)))
+        } else if hi > w {
+            (span(lo, w), Some(span(0.0, hi - w)))
+        } else {
+            (span(lo, hi), None)
+        };
+        let mut out = [0.0f64; N];
+        for k in 0..N {
+            out[k] = (s[k] + extra.map_or(0.0, |e| e[k])) / (4.0 * rx * ry);
+        }
+        out
+    }
+
     /// The picture's width and height, in texels.
     pub(crate) fn width(&self) -> usize {
         self.width

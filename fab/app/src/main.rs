@@ -707,6 +707,10 @@ pub struct App {
     sketch_job: Option<u64>,
     /// The colour or brush edit on the worker: its refusal appears in the plate view.
     paint_job: Option<u64>,
+    /// The pitch switch whose replay is out on the GPU route (planned by the model's host, run
+    /// by the views): the bed, part, and pitch. What comes back for any other is dropped.
+    #[rust]
+    clay_pitch_asked: Option<(u64, String, f32)>,
     /// A print settings box's setting taken out on the worker: its refusal appears in the plate view.
     #[rust]
     reset_job: Option<u64>,
@@ -899,7 +903,7 @@ impl App {
             _ => {}
         }
         if let ShellAction::OpenDemo(key) = action {
-            self.open_demo(key);
+            self.open_demo(cx, key);
             self.show_demo_electronics(cx, key);
             return true;
         }
@@ -943,7 +947,7 @@ impl App {
         }
         if let ShellAction::ImportFile(path) = action {
             if fab_ai::import::is_mesh_file(path) {
-                self.import_file(path.clone(), false);
+                self.import_file(cx, path.clone(), false);
                 return true;
             }
             return self.dispatch(cx, &ShellAction::OpenFile(path.clone()));
@@ -970,7 +974,7 @@ impl App {
                 self.unpick_box(cx);
             }
         }
-        if let Some(done) = self.plate_action(action) {
+        if let Some(done) = self.plate_action(cx, action) {
             return done;
         }
         if let ShellAction::ViewportFrame(frame) = action {
@@ -995,11 +999,11 @@ impl App {
                 return true;
             }
             if fab_ai::import::is_mesh_file(path) {
-                self.import_file(path.clone(), true);
+                self.import_file(cx, path.clone(), true);
                 return true;
             }
             if fab_model::project::is_project(path) {
-                self.open_project(path.clone(), None);
+                self.open_project(cx, path.clone(), None);
                 return true;
             }
             // A picture prints in full colour (Parts > Add > Colour picture…, or dropped); the AI
@@ -1023,8 +1027,12 @@ impl App {
         let sources_before = self.state.model_sources.bits();
         let old_colours = self.state.view.colours;
         let old_modeling = self.state.modeling();
+        let old_overlay = self.state.print.overlay;
         let core_changed = self.state.apply_core(action);
         self.sync_modeling_plate_state(cx, old_modeling);
+        if self.state.print.overlay != old_overlay {
+            if let Some(host) = &mut self.host { host.overlay(self.state.print.overlay); }
+        }
         if self.state.view.colours != old_colours {
             if let Some(host) = &mut self.host { host.colour_mode(self.state.view.colours, self.state.print.target_printer().is_some()); }
             for widget in self.ui.widgets(cx, &[ids!(viewport)]).iter() {
@@ -1146,7 +1154,7 @@ impl App {
             }
             if ev.blocking_issues() > 0 {
                 if let Some(host) = &mut self.host {
-                    host.overhangs(self.state.print.overhangs);
+                    host.overlay(self.state.print.overlay);
                 }
             }
         }
@@ -1540,6 +1548,7 @@ impl App {
             "import" => Action(ShellAction::ImportDialog),
             "plates" | "browse plates" => Action(ShellAction::ShowPlates),
             "reload plate" => {
+                self.cancel_clay_pitch(cx);
                 if let Some(host) = &mut self.host {
                     self.framed = false;
                     host.reload();
@@ -1573,6 +1582,14 @@ impl App {
             }
             "export stl" | "stl" => {
                 self.export("stl");
+                Handled
+            }
+            "export step" | "step" => {
+                self.export("step");
+                Handled
+            }
+            "export obj" | "obj" => {
+                self.export("obj");
                 Handled
             }
             "export 3mf" | "3mf" | "export" => {
@@ -1672,8 +1689,10 @@ impl App {
                 cx.action(StageAction::Zones(!self.state.ui.show_zones));
                 Handled
             }
-            "toggle overhangs" => {
-                cx.action(fab::print::PrintAction::Overhangs(!self.state.print.overhangs));
+            toggled @ ("toggle overhangs" | "toggle thin walls") => {
+                use fab_printability::SurfaceOverlay;
+                let overlay = if toggled == "toggle overhangs" { SurfaceOverlay::Overhangs } else { SurfaceOverlay::ThinWalls };
+                cx.action(fab::print::PrintAction::SurfaceOverlay(if self.state.print.overlay == overlay { SurfaceOverlay::None } else { overlay }));
                 Handled
             }
             "export print" | "export gcode" => {
@@ -1898,6 +1917,9 @@ impl App {
                 KeyCode::KeyC => Some(StageAction::SculptOp(StrokeOp::Crease)),
                 KeyCode::KeyS => Some(StageAction::SculptOp(StrokeOp::Smooth)),
                 KeyCode::KeyF => Some(StageAction::SculptOp(StrokeOp::Flatten)),
+                KeyCode::KeyP => Some(StageAction::SculptOp(StrokeOp::Spraypaint { slot: 0 })),
+                KeyCode::KeyG => Some(StageAction::SculptOp(StrokeOp::Grab)),
+                KeyCode::KeyE => Some(StageAction::SculptOp(StrokeOp::SurfaceFollow)),
                 KeyCode::LBracket => Some(StageAction::SculptRadius(st.sculpt_radius / 1.25)),
                 KeyCode::RBracket => Some(StageAction::SculptRadius(st.sculpt_radius * 1.25)),
                 _ => None,
@@ -2181,7 +2203,7 @@ impl App {
             return;
         }
         match path {
-            Some(p) if p.ends_with(".fab.splash") || p.ends_with(".cad.splash") => { self.open_project(std::path::PathBuf::from(p), None); }
+            Some(p) if p.ends_with(".fab.splash") || p.ends_with(".cad.splash") => { self.open_project(cx, std::path::PathBuf::from(p), None); }
             Some(p) if fab_ai::import::is_mesh_file(std::path::Path::new(&p)) || img2mesh::is_picture(std::path::Path::new(&p)) => {
                 cx.action(ShellAction::OpenFile(std::path::PathBuf::from(p)));
             }
@@ -2383,12 +2405,13 @@ impl App {
         self.ui.redraw(cx);
     }
 
-    fn import_file(&mut self, path: std::path::PathBuf, new_plate: bool) {
+    fn import_file(&mut self, cx: &mut Cx, path: std::path::PathBuf, new_plate: bool) {
         // Only opening a new plate imports and selects its presets.
         if new_plate && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("3mf")) {
             self.printing.import_profiles(path.clone(), true);
         }
         if new_plate {
+            self.cancel_clay_pitch(cx);
             self.send_typing();
             self.demo_card = None;
         }
@@ -2397,12 +2420,12 @@ impl App {
 
     /// The plate list's actions: a plate put on the bed, copied, renamed, taken off the list or
     /// moved to the trash. None: not one of them.
-    fn plate_action(&mut self, action: &ShellAction) -> Option<bool> {
+    fn plate_action(&mut self, cx: &mut Cx, action: &ShellAction) -> Option<bool> {
         if matches!(action, ShellAction::OpenPlate(_) | ShellAction::RemovePlate(_) | ShellAction::DeletePlate(_)) {
             self.send_typing();
         }
         if matches!(action, ShellAction::OpenPlate(_)) {
-            self.bed_asked();
+            self.bed_asked(cx);
         }
         let host = self.host.as_mut()?;
         match action {
@@ -2427,16 +2450,27 @@ impl App {
         Some(true)
     }
 
+    fn cancel_clay_pitch(&mut self, cx: &mut Cx) {
+        if let Some((_, object, _)) = self.clay_pitch_asked.take() {
+            fab::viewport::clay::cancel_pitch_replay(&self.state, cx, &object);
+        }
+    }
+
+    fn expects_clay_pitch(&self, bed: u64, object: &str, pitch_mm: f32) -> bool {
+        bed == self.status.switched && self.clay_pitch_asked.as_ref().is_some_and(|(b, o, p)| *b == bed && o == object && *p == pitch_mm)
+    }
+
     /// Something else is asked for the bed (a plate, a demo, a file, a new plate): the switch is
     /// timed from here, and the demo a start with nothing to open would show is not wanted (the
     /// plate the last run left may have given way to it).
-    fn bed_asked(&mut self) {
+    fn bed_asked(&mut self, cx: &mut Cx) {
+        self.cancel_clay_pitch(cx);
         switch_watch::asked();
         self.demo_pending = false;
     }
 
-    fn open_project(&mut self, path: std::path::PathBuf, name: Option<String>) -> Option<u64> {
-        self.bed_asked();
+    fn open_project(&mut self, cx: &mut Cx, path: std::path::PathBuf, name: Option<String>) -> Option<u64> {
+        self.bed_asked(cx);
         self.send_typing();
         self.demo_card = None;
         self.host.as_mut().map(|host| host.open(path, name))
@@ -2512,6 +2546,7 @@ impl App {
 
     /// `presses` presses of Undo (or Redo), in the shared order.
     fn press_history(&mut self, cx: &mut Cx, undo: bool, presses: usize) {
+        self.cancel_clay_pitch(cx);
         for _ in 0..presses {
             self.undo_order.press(undo);
         }
@@ -2520,6 +2555,7 @@ impl App {
 
     /// One undo or redo press, queued in the shared order whichever pane has the focus.
     fn history_step(&mut self, cx: &mut Cx, undo: bool) {
+        self.cancel_clay_pitch(cx);
         // While the Object Array tool is open, Undo/Redo steps through the in-flow array option
         // and spacing adjustments without disturbing the underlying model's history.
         if fab::tools::array::active() {
@@ -2745,6 +2781,7 @@ impl App {
         // Another document is on the bed: the one it replaced keeps how it was looked at, and one
         // looked at before shows so again (else it is framed).
         if done.status.switched != self.status.switched {
+            self.cancel_clay_pitch(cx);
             if let Some(fetch) = &mut self.part_models {
                 fetch.close_board();
             }
@@ -2910,7 +2947,7 @@ impl App {
             self.demo_pending = false;
             // nothing came back (the plate list, sent first, names nothing on the bed)
             if self.status.solids == 0 && self.state.plates.on_bed.is_none() {
-                self.open_demo("demo");
+                self.open_demo(cx, "demo");
             }
         }
         let committed = self.source_commits.remove(&done.id);
@@ -3219,6 +3256,17 @@ impl App {
             if let Some(focus) = self.state.params.focus.clone() {
                 if let Some(obj) = self.part_object_for_feature(&focus) {
                     self.prewarm_subobject_split(&obj, &focus);
+                }
+            }
+            // Clay transferred across an edit of its body: a view with that part's clay live (a
+            // sculpt in progress) replays it itself, to show it before the model's replay comes
+            // (`HostAction::ClayTier3Ready`). Its chunks are keyed as the view's field is: by
+            // the part's distance, a stretched part's own.
+            for job in &ev.pending_clay_tier3 {
+                let field = ev.plate.placed_parts().position(|p| p.object == job.part_object).and_then(|i| ev.placed_field(i)).filter(|f| f.key == job.tier2_shape_key);
+                if let Some(field) = field {
+                    let tier3 = fab::viewport::clay::Tier3Job { object: job.part_object.clone(), tier2_key: *field.distance().1, mesh: job.mesh.clone(), strokes: job.strokes.clone(), plan: job.plan.clone() };
+                    fab::viewport::clay::enqueue_tier3(&self.state, cx, tier3);
                 }
             }
             if self.place_boards() {
@@ -5868,8 +5916,8 @@ impl App {
             cx.redraw_all();
             return changed;
         }
-        if let fab::print::PrintAction::Overhangs(on) = a {
-            if let Some(host) = &mut self.host { host.overhangs(*on); }
+        if let fab::print::PrintAction::SurfaceOverlay(overlay) = a {
+            if let Some(host) = &mut self.host { host.overlay(*overlay); }
         }
         if let fab::print::PrintAction::SelectIssue(index) = a {
             if let Some(issue) = self.state.print.report().issues.get(*index) {
@@ -6009,7 +6057,7 @@ impl App {
     /// workspace returns to its own layout and mode (one step its menu's "Undo layout change"
     /// takes back).
     fn new_plate(&mut self, cx: &mut Cx) {
-        self.bed_asked();
+        self.bed_asked(cx);
         self.send_typing();
         self.model_command("new", &[], false);
         // a fresh layout has no Program beside the plate (its toggle off, its width kept)
@@ -6027,12 +6075,12 @@ impl App {
     }
 
     /// A demo plate, by key ([`demo_part::DEMOS`]).
-    fn open_demo(&mut self, key: &str) {
+    fn open_demo(&mut self, cx: &mut Cx, key: &str) {
         let Some(demo) = demo_part::demo(key) else {
             log!("fab: no demo {key}");
             return;
         };
-        self.bed_asked();
+        self.bed_asked(cx);
         self.send_typing();
         if let Some(host) = &mut self.host {
             let id = host.demo(demo);
@@ -7100,13 +7148,13 @@ impl App {
             _ => {
                 let Some(ev) = self.plate.clone() else { return };
                 let paints_tray = matches!(a, PartAction::AssignTray { paint, .. } if !paint.is_empty());
-                if paints_tray || matches!(a, PartAction::SetPaintColor { .. } | PartAction::PaintStroke { .. } | PartAction::SculptStroke { .. } | PartAction::PaintFill { .. } | PartAction::PaintFlood { .. } | PartAction::PaintPattern { .. } | PartAction::Study { .. } | PartAction::ResetAreaSetting { .. }) {
+                if paints_tray || matches!(a, PartAction::SetPaintColor { .. } | PartAction::PaintStroke { .. } | PartAction::SculptStroke { .. } | PartAction::SetClayPitch { .. } | PartAction::PaintFill { .. } | PartAction::PaintFlood { .. } | PartAction::PaintPattern { .. } | PartAction::Study { .. } | PartAction::ResetAreaSetting { .. }) {
                     let frame = match a {
                         PartAction::PaintStroke { object, .. } | PartAction::SculptStroke { object, .. } | PartAction::PaintFlood { object, .. } | PartAction::PaintPattern { object, .. } | PartAction::Study { object, .. } => ev.plate.placed_parts().position(|p| p.object == *object).and_then(|i| ev.placed_frame(i)).copied(),
                         _ => None,
                     };
                     if let Some(host) = &mut self.host {
-                        let job = host.paint_edit(a.clone(), frame);
+                        let job = host.paint_edit(self.status.switched, a.clone(), frame);
                         match a {
                             PartAction::Study { .. } => self.study_job = Some(job),
                             PartAction::SculptStroke { .. } => self.sculpt_jobs.push_back(job),
@@ -7651,17 +7699,48 @@ impl MatchEvent for App {
                 }
                 cx.redraw_all();
             }
+            if let Some(a) = action.downcast_ref::<fab::viewport::clay::ClayPitchAction>() {
+                use fab::viewport::clay::ClayPitchAction;
+                let (bed, object, pitch_mm) = match a {
+                    ClayPitchAction::Ready { bed, ready } => (*bed, &ready.object, ready.pitch_mm),
+                    ClayPitchAction::Cpu { bed, object, pitch_mm } => (*bed, object, *pitch_mm),
+                };
+                // The switch still asked for: the model takes the GPU's island, or bakes.
+                if self.expects_clay_pitch(bed, object, pitch_mm) {
+                    self.clay_pitch_asked = None;
+                    match (a, self.host.as_mut()) {
+                        (ClayPitchAction::Ready { ready, .. }, Some(host)) => self.paint_job = Some(host.clay_pitch_ready(bed, ready.clone())),
+                        _ => self.part_action(cx, &PartAction::SetClayPitch { object: object.clone(), pitch_mm }),
+                    }
+                }
+            }
             if let Some(a) = action.downcast_ref::<StageAction>() {
                 fab::ui::stage::apply(&mut self.state, a);
                 if matches!(a, StageAction::Gizmo(m) if *m != GizmoMode::Shape) && self.pending_modify.take().is_some() {
                     fab::tools::session::with(|s| s.hint = String::new());
+                }
+                if let StageAction::SculptPitch(_) = a {
+                    self.cancel_clay_pitch(cx);
+                    // A part that has clay is baked again at the pitch picked: one undo step.
+                    let pitch_mm = self.state.ui.sculpt_pitch;
+                    if let Some((object, _)) = fab::tools::sculpt::selected_clay(&self.state).filter(|(_, now)| *now != pitch_mm) {
+                        // Its log is replayed on the GPU when the device and the base allow
+                        // (planned off this thread); else the model bakes it.
+                        match self.host.as_mut().filter(|_| fab::viewport::clay::pitch_replay_supported(&self.state, cx, &object)) {
+                            Some(host) => {
+                                host.clay_pitch_plan(self.status.switched, object.clone(), pitch_mm);
+                                self.clay_pitch_asked = Some((self.status.switched, object, pitch_mm));
+                            }
+                            None => self.part_action(cx, &PartAction::SetClayPitch { object, pitch_mm }),
+                        }
+                    }
                 }
                 if let StageAction::Zones(on) = a {
                     // The overlay is part of the plate's scene: rebuild it.
                     plate_scene::SHOW_ZONES.store(*on, std::sync::atomic::Ordering::Relaxed);
                     self.bed_scene = None;
                     if let Some(host) = &mut self.host {
-                        host.overhangs(self.state.print.overhangs);
+                        host.overlay(self.state.print.overlay);
                     }
                 }
                 if matches!(a, StageAction::PaintRadius(_) | StageAction::PaintAngle(_) | StageAction::SculptRadius(_) | StageAction::SculptStrength(_)) {
@@ -7968,6 +8047,28 @@ impl MatchEvent for App {
                     HostAction::GrownSettled(settled) => {
                         if let Some(host) = self.host.as_mut() {
                             host.grown_settled(settled.clone());
+                        }
+                    }
+                    HostAction::ClayTier3Ready(ready) => {
+                        if let Some(host) = self.host.as_mut() {
+                            host.clay_tier3_ready(ready.clone());
+                        }
+                    }
+                    HostAction::ClayPitchPlanned { bed, replay } => {
+                        // The plan of the switch still asked for goes to the views' GPU; one
+                        // it refuses is baked by the model.
+                        if let Some(replay) = replay.lock().unwrap().take().filter(|r| self.expects_clay_pitch(*bed, &r.object, r.pitch_mm)) {
+                            let (object, pitch_mm) = (replay.object.clone(), replay.pitch_mm);
+                            if !fab::viewport::clay::enqueue_pitch_replay(&self.state, cx, *bed, *replay) {
+                                self.clay_pitch_asked = None;
+                                self.part_action(cx, &PartAction::SetClayPitch { object, pitch_mm });
+                            }
+                        }
+                    }
+                    HostAction::ClayPitchCpu { bed, object, pitch_mm } => {
+                        if self.expects_clay_pitch(*bed, object, *pitch_mm) {
+                            self.clay_pitch_asked = None;
+                            self.part_action(cx, &PartAction::SetClayPitch { object: object.clone(), pitch_mm: *pitch_mm });
                         }
                     }
                     HostAction::DocsLanded { bed, docs, all } => {
@@ -8401,6 +8502,9 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if matches!(event, Event::Signal) {
+            fab::viewport::clay::pump_gpu(&self.state, cx);
+        }
         // A rebound shortcut (the Keymap reference): its press is handled as the action's own
         // chord, and the chord it was moved off answers no more. Not while typing, nor while the
         // reference listens for a new chord.
@@ -8661,7 +8765,7 @@ impl AppMain for App {
             self.send_typing();
             self.elec_sync();
             if self.held_snapshots.iter().any(|r| matches!(r, snapshot_service::Request::Open(..))) {
-                self.bed_asked();
+                self.bed_asked(cx);
                 self.demo_card = None;
             }
             if let Some(host) = &mut self.host {
@@ -8807,7 +8911,7 @@ impl AppMain for App {
             fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_journal)]);
         }
         if let Some((file, name)) = self.journal_browser.project_to_open() {
-            let job = self.open_project(file, Some(name));
+            let job = self.open_project(cx, file, Some(name));
             self.journal_browser.opening(job, &mut self.state.journal, &mut self.calls);
         }
         if let Some(text) = self.journal_browser.take_clipboard() { cx.copy_to_clipboard(&text); }
@@ -9333,7 +9437,7 @@ impl App {
         }
         // Another document for the bed: what the person typed or is dragging lands on this one first.
         if switches_bed(&tool, &args) {
-            self.bed_asked();
+            self.bed_asked(cx);
             self.send_typing();
             if self.gesture_live() {
                 self.calls.pending.insert(id, tool.clone());
@@ -9691,7 +9795,7 @@ impl ChatHost for App {
             let made = model_host::documents_dir().canonicalize();
             if let (Ok(path), Ok(made)) = (path, made) {
                 if path.starts_with(&made) && path != made {
-                    self.open_project(path, None);
+                    self.open_project(cx, path, None);
                     return;
                 }
             }

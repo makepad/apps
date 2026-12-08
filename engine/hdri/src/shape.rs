@@ -61,57 +61,8 @@ pub struct StrokeHit {
 
 // ---- the per-light cull --------------------------------------------------------
 
-/// A light's angular bound: every direction the light can touch lies within
-/// the cone. One dot product rejects the rest of the sphere.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CullCone {
-    pub axis: Vec3f,
-    /// cos of the cone's half angle; below -1 lets every direction through.
-    pub cos_max: f32,
-}
-
-impl CullCone {
-    /// Lets every direction through.
-    pub const ALL: CullCone = CullCone { axis: Vec3f { x: 0.0, y: 1.0, z: 0.0 }, cos_max: -2.0 };
-
-    /// Every direction within `radius` radians of `axis`.
-    pub fn new(axis: Vec3f, radius: f32) -> CullCone {
-        // Written negated so a NaN radius lets everything through.
-        if !(radius < std::f32::consts::PI) || axis.length_squared() < 1.0e-12 {
-            return CullCone::ALL;
-        }
-        // A hair of slack: the cone must never cut a pixel the shape reaches.
-        CullCone { axis: axis.normalize(), cos_max: (radius.max(0.0) + 1.0e-4).cos() }
-    }
-
-    /// The cone round the mean of `dirs` that holds all of them, widened by
-    /// `margin` radians. Directions spread all round the sphere have no
-    /// useful mean, and give `ALL`.
-    pub fn around(dirs: &[Vec3f], margin: f32) -> CullCone {
-        let mut sum = Vec3f::default();
-        for d in dirs {
-            sum += *d;
-        }
-        if dirs.is_empty() || sum.length() < 1.0e-3 * dirs.len() as f32 {
-            return CullCone::ALL;
-        }
-        let axis = sum.normalize();
-        let widest = dirs.iter().fold(0.0f32, |w, d| w.max(angle_between(axis, *d)));
-        CullCone::new(axis, widest + margin)
-    }
-
-    #[inline]
-    pub fn contains(&self, dir: Vec3f) -> bool {
-        dir.dot(self.axis) >= self.cos_max
-    }
-}
-
-/// The angle between two unit vectors, as atan2 of its sine and cosine:
-/// accurate for tiny angles, where acos of the dot product is not.
-#[inline]
-fn angle_between(a: Vec3f, b: Vec3f) -> f32 {
-    Vec3f::cross(a, b).length().atan2(a.dot(b))
-}
+pub use makepad_hdri_studio::CullCone;
+use makepad_hdri_studio::angle_between;
 
 /// A usable reach: finite and positive, since the bins pad by it.
 fn sanitize_reach(reach: f32) -> f32 {

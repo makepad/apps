@@ -126,9 +126,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use super::params::{LightParams, PatternParams, PatternSource, SpaceParams, PATTERN_COUNT_MAX, SPACE_NEAR_M, SPACE_SIZE_RANGE_M};
-use super::room::Housing;
+use super::room::{Housing, BELL_PROFILE};
 use super::shape::CullCone;
-use super::shaped::{box_x_sign, ShapeSample};
+use super::shaped::{box_x_sign, ShapeSample, GLOW_CUT};
 use super::space::{space_frame, space_half, to_3d};
 use super::studio::{project, LightFrame};
 use super::{Blend, CASTER_REFERENCE_WIDTH};
@@ -144,6 +144,13 @@ pub const RASTER_MAX_SIDE: usize = 8192;
 pub const RASTER_MAX_TEXELS: usize = 1 << 22;
 /// The fewest texels along a raster's longer side.
 const RASTER_MIN_SIDE: usize = 16;
+/// A round fitting's raster (`domed`) holds at least this many texels across its tube: at the map's own texel a 0.17 m
+/// tube seen from 6 m was four texels across, and the key read from it (the Hangars' high-bays) took 0.945 of the light
+/// the map draws of it at 1024 wide, 0.99 at 4096.
+const ROUND_TUBE_TEXELS: f32 = 16.0;
+/// A round fitting's lamp (`generate_svg`) is drawn as a line this share of its tube long: its round caps are the
+/// disc (a line of no length is no line to the SVG's walk).
+const ROUND_LAMP_LINE: f32 = 0.01;
 /// The bytes of rasters no map holds any longer that are kept across builds,
 /// the most recently used first (`kept_raster`; the rasters a map being
 /// built or shown holds are kept besides, at no cost).
@@ -194,6 +201,45 @@ const NEON_UNEVEN_PERIOD: f32 = 6.0;
 /// What an LED tube's end cap keeps of its light, and the cap's length in tube widths.
 const LED_CAP_LEFT: f32 = 0.1;
 const LED_CAP_TUBES: f32 = 0.75;
+/// A round fitting's lit face (`round_emit`), in its radius: the lamp in its middle and how far it stands over the
+/// reflector round it (the lamp ROUND_CORE_LIFT + 1 times the reflector's light), the reflector even out to
+/// ROUND_EVEN and falling off past it ROUND_FALL wide, and the rim the lit face fades out over.
+const ROUND_CORE: f32 = 0.2;
+const ROUND_CORE_LIFT: f32 = 3.0;
+const ROUND_EVEN: f32 = 0.35;
+const ROUND_FALL: f32 = 0.4;
+const ROUND_RIM: f32 = 0.12;
+/// A round fitting's face as the camera sees it (round 5, M3; `RoundFaces`): its lamp a ball ROUND_CORE of the face's
+/// radius across, standing ROUND_LAMP_DEPTH of that radius up inside the bell over its mouth, so past about 60 degrees
+/// off the axis the bell's lip hides it, as a real high-bay's hides its lamp past its cut-off.
+const ROUND_LAMP_DEPTH: f32 = 0.7;
+/// The reflector's bowl over the mouth (`RoundFaces::on_bowl`), its depth over its middle in the mouth's radius: deeper
+/// than the lamp stands, so the lamp hangs inside it.
+const ROUND_BOWL_DEPTH: f32 = 1.0;
+/// The reflector's zones (`RoundFaces`): the widest throws its lamp's images where the beam has fallen to
+/// ROUND_ZONE_LAST of its middle's, the zones between in turn from the middle out, and each spreads them
+/// ROUND_ZONE_SPREAD of that widest way's sine round its own way (a hammered reflector's facets), and no further.
+const ROUND_ZONE_LAST: f32 = 0.1;
+const ROUND_ZONE_SPREAD: f32 = 0.18;
+/// How near the axis (a sine) the reflector's zones' spread widens to fill the bowl (`RoundFaces::spread_at`).
+const ROUND_AXIS_FILL: f32 = 0.4;
+/// The views off the axis `RoundFaces` keeps its zones' light for (sines 0..=1), and the grid each is summed on.
+const ROUND_VIEWS: usize = 33;
+const ROUND_VIEW_GRID: usize = 64;
+/// How far a round fitting's bloom (`LightParams::glow`) reaches, in its reach: e^-6 (as a stroke's halo).
+const ROUND_GLOW_CUT: f32 = 6.0;
+/// The cells each way of a round fitting's face's picture (`FaceImage`), drawn once a build as the camera sees it: at
+/// least ROUND_IMAGE_CELLS, and more where that would make a cell wider than the build's map texel allows
+/// (ROUND_IMAGE_TEXEL_CELLS a texel), so the lamp, some 10^5 times the median, is not drawn as its cells' squares where
+/// a photograph's exposure clips it; at most ROUND_IMAGE_CELLS_MOST (logged, its cells widened).
+const ROUND_IMAGE_CELLS: usize = 64;
+const ROUND_IMAGE_TEXEL_CELLS: f32 = 2.0;
+const ROUND_IMAGE_CELLS_MOST: usize = 768;
+/// The looks each way a cell of a round fitting's picture is drawn with (`RoundFaces::exact`): (place, weight) in the
+/// footprint's half sides.
+const ROUND_CELL_LOOKS: [(f32, f32); 2] = [(-0.5, 0.5), (0.5, 0.5)];
+/// The most looks each way a map texel reads a round fitting's picture with (`RoundFaces::face`).
+const ROUND_IMAGE_LOOKS: usize = 16;
 /// A mount's and a connector's reach along the tube, in tube widths each way.
 const MOUNT_TUBES: f32 = 1.0;
 
@@ -349,6 +395,26 @@ pub fn fit_face(light: &mut LightParams) {
 const HOUSING_END_TUBES: f32 = 0.5;
 const HOUSING_SIDE_TUBES: f32 = 0.35;
 const HOUSING_DEPTH_TUBES: f32 = 0.6;
+/// A round fitting's dome (`domed`, a bell: room.rs `ray_to_bell`): its rim's radius round its lamp's face (a disc a
+/// tube across), in tubes (the reflector's lit face reaches all but its lip: a 0.44 m face in a 0.55 m bell), its
+/// height behind the face, a share of that radius, and the white enamel inside it, round its light.
+const DOME_RIM_TUBES: f32 = 0.625;
+const DOME_HEIGHT: f32 = 1.75;
+const DOME_INSIDE: f32 = 0.7;
+
+/// Whether `pattern`'s housed bars are round fittings (a high-bay, `PatternParams::round`): each a round-ended light in
+/// a dome (`Housing::dome`) where a linear fitting is a light in a box.
+pub fn domed(pattern: &PatternParams) -> bool {
+    pattern.housing.is_some() && pattern.source() == PatternSource::Bars && pattern.round == Some(true)
+}
+
+/// A drawn picture's housing (a lit sign's box): its rim round the face and
+/// its depth behind it, metres.
+const DRAWN_HOUSING_RIM_M: f32 = 0.02;
+const DRAWN_HOUSING_DEPTH_M: f32 = 0.06;
+/// What a drawn picture's box shows of the room's light on its front, under the picture: a sign's face is a
+/// diffuser lit from inside, its own light far over what it reflects, so the box's grey must not pale its colours.
+const DRAWN_FACE_ALBEDO: f32 = 0.12;
 
 /// The housings of `pattern`'s tubes on the face `space` (`PatternParams::housing`;
 /// none without it): one box round each line a generator lays, its front
@@ -356,13 +422,19 @@ const HOUSING_DEPTH_TUBES: f32 = 0.6;
 /// box lies along it, reaching HOUSING_END_TUBES past its ends; any other
 /// line's (a hexagon, a chevron, a frame) is its box on the face's own axes
 /// grown by half a tube. Each is as wide as the tube and HOUSING_SIDE_TUBES
-/// either side and HOUSING_DEPTH_TUBES deep. A drawn SVG's tubes have none
-/// yet. Per build, a box per line.
+/// either side and HOUSING_DEPTH_TUBES deep. A drawn SVG is one picture: one
+/// box behind its whole face, DRAWN_HOUSING_RIM_M wider each side and
+/// DRAWN_HOUSING_DEPTH_M deep (a lit sign's body). Per build, a box per line.
 pub fn housings(pattern: &PatternParams, space: &SpaceParams) -> Vec<Housing> {
     let p = pattern.clamped();
-    let Some(albedo) = p.housing else { return Vec::new() };
+    let Some(grey) = p.housing else { return Vec::new() };
+    let albedo = p.housing_color.map_or(Vec3f::all(grey), |[r, g, b]| vec3f(r, g, b));
     if p.source() == PatternSource::Svg {
-        return Vec::new();
+        let frame = space_frame(space);
+        let front = frame.front();
+        let middle = frame.center * space.distance().max(SPACE_NEAR_M);
+        let half = vec3f(0.5 * space.width_m + DRAWN_HOUSING_RIM_M, 0.5 * space.height_m + DRAWN_HOUSING_RIM_M, 0.5 * DRAWN_HOUSING_DEPTH_M);
+        return vec![Housing { centre: middle - front * (0.5 * DRAWN_HOUSING_DEPTH_M), axes: [frame.right, frame.up, front], half, albedo, face: DRAWN_FACE_ALBEDO, dome: false }];
     }
     let Some([w, h]) = natural_size_m(&p) else { return Vec::new() };
     let k = space.width_m / w.max(1.0e-6);
@@ -372,6 +444,7 @@ pub fn housings(pattern: &PatternParams, space: &SpaceParams) -> Vec<Housing> {
     let sx = box_x_sign();
     let tube = p.tube_m * k;
     let depth = HOUSING_DEPTH_TUBES * tube;
+    let dome = domed(&p);
     // A point of the generator's drawing (metres, y down) on the face, as `PatternLight::for_each_texel` lays it.
     let on_face = |q: [f32; 2]| middle + frame.right * (sx * (q[0] - 0.5 * w) * k) + frame.up * ((0.5 * h - q[1]) * k);
     let mut out = Vec::new();
@@ -392,9 +465,16 @@ pub fn housings(pattern: &PatternParams, space: &SpaceParams) -> Vec<Housing> {
                 hi[i] = hi[i].max(r.dot(*axis));
             }
         }
-        let centre = middle + along * (0.5 * (lo[0] + hi[0])) + across * (0.5 * (lo[1] + hi[1])) - front * (0.5 * depth);
+        let mid = middle + along * (0.5 * (lo[0] + hi[0])) + across * (0.5 * (lo[1] + hi[1]));
+        if dome {
+            // (round: its rim round its lamp's face, a disc a tube across: `generate_svg`)
+            let r = DOME_RIM_TUBES * tube;
+            out.push(Housing { centre: mid - front * (0.5 * DOME_HEIGHT * r), axes: [along, across, front], half: vec3f(r, r, 0.5 * DOME_HEIGHT * r), albedo, face: DOME_INSIDE, dome: true });
+            continue;
+        }
+        let centre = mid - front * (0.5 * depth);
         let half = vec3f(0.5 * (hi[0] - lo[0]) + grow, 0.5 * (hi[1] - lo[1]) + (0.5 + HOUSING_SIDE_TUBES) * tube, 0.5 * depth);
-        out.push(Housing { centre, axes: [along, across, front], half, albedo });
+        out.push(Housing { centre, axes: [along, across, front], half, albedo, face: grey, dome: false });
     }
     out
 }
@@ -534,12 +614,25 @@ fn generator_lines(p: &PatternParams) -> Vec<(Vec<[f32; 2]>, bool)> {
 /// one white path of round-capped, round-joined tubes `tube_m` wide, in
 /// millimetres, its root width and height its natural size in mm
 /// (`natural_size_m`), so it can be saved and loaded again as it is.
+/// A round fitting's (`domed`) light is a round lamp `tube_m` across in the
+/// middle of its bar (its dome sized from that face, DOME_RIM_TUBES of a
+/// tube round it: `housings`): a line ROUND_LAMP_LINE of a tube long there,
+/// its caps the disc.
 pub fn generate_svg(p: &PatternParams) -> String {
     let p = p.clamped();
     let [w, h] = natural_size_m(&p).unwrap_or([1.0, 1.0]);
     let mm = |v: f32| v * 1000.0;
     let mut d = String::new();
+    let round = domed(&p);
     for (pts, closed) in generator_lines(&p) {
+        let pts = if round && !closed && pts.len() == 2 {
+            let (a, b) = (pts[0], pts[1]);
+            let (mid, dx, dy) = ([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])], b[0] - a[0], b[1] - a[1]);
+            let k = 0.5 * ROUND_LAMP_LINE * p.tube_m / (dx * dx + dy * dy).sqrt().max(1.0e-9);
+            vec![[mid[0] - dx * k, mid[1] - dy * k], [mid[0] + dx * k, mid[1] + dy * k]]
+        } else {
+            pts
+        };
         for (k, pt) in pts.iter().enumerate() {
             d.push_str(&format!("{}{:.2} {:.2} ", if k == 0 { "M" } else { "L" }, mm(pt[0]), mm(pt[1])));
         }
@@ -1412,6 +1505,25 @@ pub struct PatternRaster {
     crisp: Option<Crisp>,
 }
 
+/// A drawing of filled shapes read back as their cover, for a surface that is
+/// painted rather than lit (the room's stencilled marks): rastered once by the
+/// pattern lights' own fill rasteriser and read filtered over a footprint as
+/// their picture is (`PatternRaster::filtered`).
+#[derive(Debug)]
+pub(crate) struct Stencil(PatternRaster);
+
+impl Stencil {
+    /// `svg` (fills only) over `wf` x `hf` texels.
+    pub(crate) fn new(svg: &str, wf: f32, hf: f32) -> Stencil {
+        Stencil(PatternRaster::build(svg, &PatternParams::default(), (wf, hf), (wf, hf), 1.0))
+    }
+
+    /// The cover (0..1) box-filtered over a footprint `fu` x `fv` texels round (u, v), texels from the top left.
+    pub(crate) fn cover(&self, u: f32, v: f32, fu: f32, fv: f32) -> f32 {
+        self.0.filtered(u, v, fu, fv)[3]
+    }
+}
+
 /// What shapes the tubes (`PatternParams`' look and mounts), in raster texels.
 #[derive(Clone, Copy, Debug)]
 struct Look {
@@ -1421,6 +1533,8 @@ struct Look {
     corner_dim: f32,
     /// The tubes sit in housings (`PatternParams::housing`): their light ends square at their lines' ends.
     housed: bool,
+    /// Round fittings (`domed`): each light a round lamp, lit whole (no tube's end caps).
+    round: bool,
 }
 
 /// A tube's cross-section through the look, box-filtered over one texel
@@ -1444,6 +1558,52 @@ fn tube_emit(u: f32, l: f32) -> f32 {
     neon + (led - neon) * l
 }
 
+/// A round fitting's (`domed`) lit face `u` of its radius out from its middle, unfiltered: a lamp in a reflector seen
+/// from under it, as a metal-halide high-bay is (Wikimedia Commons, MetalHalideHighBay.jpg, public domain, measured
+/// radially: the bowl even out to about a third of its radius, then falling to about a seventh at its rim). The lamp
+/// in the middle, ROUND_CORE of the radius, stands ROUND_CORE_LIFT over the reflector round it; the reflector is
+/// even to ROUND_EVEN and falls off past it as a Gaussian ROUND_FALL wide; the lit face ends at its rim over the last
+/// ROUND_RIM. Its mean over the disc is about 0.625 of its middle's reflector (the light's 1).
+fn round_emit(u: f32) -> f32 {
+    if u >= 1.0 {
+        return 0.0;
+    }
+    let lamp = ROUND_CORE_LIFT * (1.0 - step01(ROUND_CORE - 0.06, ROUND_CORE + 0.06, u));
+    round_reflector(u) + lamp * (1.0 - step01(1.0 - ROUND_RIM, 1.0, u))
+}
+
+/// The reflector's part of a round fitting's face seen along its axis (`round_emit` without its lamp): even to
+/// ROUND_EVEN, falling past it ROUND_FALL wide, its lit face ending over the last ROUND_RIM.
+fn round_reflector(u: f32) -> f32 {
+    if u >= 1.0 {
+        return 0.0;
+    }
+    let reflector = if u <= ROUND_EVEN { 1.0 } else { (-((u - ROUND_EVEN) / ROUND_FALL).powi(2)).exp() };
+    reflector * (1.0 - step01(1.0 - ROUND_RIM, 1.0, u))
+}
+
+/// The looks over a texel a round fitting's face is the mean of (`round_mean`), each way: (place, weight) in the
+/// footprint's half sides; a box (the raster's texel) and a tent twice as wide (the exact drawing's footprint, as its
+/// tubes are filtered).
+const ROUND_BOX: [(f32, f32); 4] = [(-0.75, 0.25), (-0.25, 0.25), (0.25, 0.25), (0.75, 0.25)];
+const ROUND_TENT: [(f32, f32); 4] = [(-1.5, 0.125), (-0.5, 0.375), (0.5, 0.375), (1.5, 0.125)];
+
+/// A round fitting's face (`round_emit`) over a footprint round `p` of half sides `a` and `b` (both in the units
+/// `seg` and `half` are in), its looks set and weighted by `taps` each way. Its line is a point, so its light is a
+/// disc's: filtered across one way only, as a straight tube's is, its middle fifth (the lamp, four times the reflector
+/// round it) would be smeared along the other way too and drawn brighter than it is (13 % of the face's light at the
+/// 1024 the generated keys are measured at); a mean over the footprint keeps the disc's light.
+fn round_mean(seg: &Seg, p: [f32; 2], a: [f32; 2], b: [f32; 2], half: f32, taps: [(f32, f32); 4]) -> f32 {
+    let mut sum = 0.0;
+    for (v, wv) in taps {
+        for (u, wu) in taps {
+            let q = [p[0] + a[0] * u + b[0] * v, p[1] + a[1] * u + b[1] * v];
+            sum += wu * wv * round_emit(segment_distance(seg, q).0 / half.max(1.0e-6));
+        }
+    }
+    sum
+}
+
 /// A tube's cover `u` half widths off its centre line, for the look `l`, unfiltered.
 fn tube_body(u: f32, l: f32) -> f32 {
     let body_edge = 0.06 + 0.14 * (1.0 - l);
@@ -1451,6 +1611,8 @@ fn tube_body(u: f32, l: f32) -> f32 {
 }
 
 impl Profile {
+    /// A round fitting's lamp (`Look::round`) reads only its cover from here: its light is its face's mean over the
+    /// texel (`round_mean`).
     fn new(half: f32, look: f32) -> Profile {
         let l = look.max(0.0).min(1.0);
         let reach = reach_halves(look) * half + 0.5;
@@ -1561,7 +1723,7 @@ impl Seg {
             // In a housing the light ends square at the line's ends, over a texel; past them are its end plates.
             let s_line = self.s0 + t * self.len;
             f *= step01(-0.5, 0.5, s_line.min(self.total - s_line));
-        } else if self.open && look.look > 0.0 {
+        } else if self.open && look.look > 0.0 && !look.round {
             // Past an open end (t outside the piece) is the cap's own end.
             let from_end = if t < 0.0 && self.s0 == 0.0 {
                 0.0
@@ -1705,7 +1867,8 @@ impl PatternRaster {
             mount_px: pattern.mount_spacing_m * px_per_m,
             mount_dim: pattern.mount_dim,
             corner_dim: pattern.corner_dim,
-            housed: pattern.housing.is_some(),
+            housed: pattern.housing.is_some() && !domed(pattern),
+            round: domed(pattern),
         };
         // Only the face is drawn: the viewBox is the viewport.
         let (draw_w, draw_h) = ((wf.ceil() as usize).min(w), (hf.ceil() as usize).min(h));
@@ -1828,6 +1991,13 @@ fn draw_stroke(img: &mut [[f32; 4]], stride: usize, [wx0, wy0, wx1, wy1]: [usize
         for i in touched.drain(..) {
             let (d, k, t) = best[i];
             let (e, cover) = profile.at(d);
+            // (a round fitting's face is a disc: its light the mean over the texel, `round_mean`)
+            let e = if look.round {
+                let (x, y) = ((bx0 + i % bw) as f32, (by0 + i / bw) as f32);
+                round_mean(&segs[k as usize], [x + 0.5, y + 0.5], [0.5, 0.0], [0.0, 0.5], half, ROUND_BOX)
+            } else {
+                e
+            };
             let e = e * segs[k as usize].along(t, half, look);
             let s = &mut sum[i];
             s[0] += e;
@@ -1995,6 +2165,8 @@ struct TubeSums {
 }
 
 impl TubeSums {
+    /// A round fitting's lamp (`Look::round`) reads only its cover from here: its light is its face's mean over the
+    /// footprint (`round_mean`).
     fn new(look: f32) -> TubeSums {
         let l = look.max(0.0).min(1.0);
         let end = reach_halves(look) as f64;
@@ -2182,7 +2354,8 @@ impl Crisp {
             mount_px: pattern.mount_spacing_m * wa / metres_wide.max(1.0e-6),
             mount_dim: pattern.mount_dim,
             corner_dim: pattern.corner_dim,
-            housed: pattern.housing.is_some(),
+            housed: pattern.housing.is_some() && !domed(pattern),
+            round: domed(pattern),
         };
         // The same in raster texels, for tubes drawn into a picture.
         let texel_look = Look { mount_px: look.mount_px / scale, ..look };
@@ -2456,6 +2629,12 @@ impl Crisp {
         let mut settle = |best: &mut Option<(f32, usize, f32, f32, f32)>| {
             if let Some((d, k, t, w1, w2)) = best.take() {
                 let (e, cover) = self.sums.filtered(d / half, w1 / half, w2 / half);
+                // (a round fitting's face is a disc: its light the mean over the footprint's tent, `round_mean`)
+                let e = if self.look.round {
+                    round_mean(&self.segs[k], p, [0.5 * a[0], 0.5 * a[1]], [0.5 * b[0], 0.5 * b[1]], half, ROUND_TENT)
+                } else {
+                    e
+                };
                 let e = e * self.segs[k].along(t, half, &self.look);
                 e_sum += e;
                 cover_sum += cover;
@@ -2546,6 +2725,23 @@ pub struct PatternLight {
     depth: f32,
     /// Its tubes' housings (`housings`), which a room draws.
     housings: Vec<Housing>,
+    /// Its bloom (`LightParams::glow`, lit with Add, not the key): a halo round the face as the camera's lens and the
+    /// air round a bright fitting show it, radial about the face's middle; never rays or a flare. None: no glow.
+    glow: Option<PatternGlow>,
+    /// A round fitting's faces as the camera sees them (`RoundFaces`): None for any other pattern, whose face is its
+    /// drawing through the light's beam.
+    round: Option<RoundFaces>,
+}
+
+/// A pattern light's bloom (`PatternLight::glow`): the halo's light as a share of the face's mean (`strength`), how
+/// far out from the face it falls to a third (`reach`, radians), the face's own angular radius it starts from, and
+/// the face's picture's mean over its whole face (RGB, the light's colour times it is the face's mean radiance).
+#[derive(Clone, Copy, Debug)]
+struct PatternGlow {
+    strength: f32,
+    reach: f32,
+    radius: f32,
+    mean: Vec3f,
 }
 
 impl PatternLight {
@@ -2564,8 +2760,11 @@ impl PatternLight {
         let half = space_half(space);
         let texel = std::f32::consts::TAU / width.max(2) as f32;
         // Rastered for a map no narrower than the reference width (the module's notes).
-        let ((wf, hf), (wa, ha)) = raster_size(space, std::f32::consts::TAU / width.max(CASTER_REFERENCE_WIDTH) as f32, &light.name);
         let metres_wide = natural_size_m(&pattern).map_or(space.width_m, |[w, _]| w);
+        // (a round fitting's light is a small round-ended face: its raster holds ROUND_TUBE_TEXELS across its tube, so
+        // the key and the room, which read the raster, take its whole light at any map width)
+        let finest = domed(&pattern).then(|| pattern.tube_m * space.width_m / metres_wide.max(1.0e-6) / ROUND_TUBE_TEXELS);
+        let ((wf, hf), (wa, ha)) = raster_size(space, std::f32::consts::TAU / width.max(CASTER_REFERENCE_WIDTH) as f32, finest, &light.name);
         // The raster's key: the own drawing's hash (taken when it was loaded), else the numbers the
         // generator writes its SVG from, so neither is written nor hashed again while it is kept.
         let mut hasher = DefaultHasher::new();
@@ -2582,7 +2781,7 @@ impl PatternLight {
         for v in [pattern.look, pattern.mount_spacing_m, pattern.mount_dim, pattern.corner_dim, wf, hf, wa, ha, if pattern.mount_spacing_m > 0.0 { metres_wide } else { 0.0 }] {
             v.to_bits().hash(&mut hasher);
         }
-        pattern.housing.is_some().hash(&mut hasher);
+        (pattern.housing.is_some(), domed(&pattern)).hash(&mut hasher);
         let raster = kept_raster(hasher.finish(), || match source {
             PatternSource::Svg => PatternRaster::build(&pattern.svg, &pattern, (wf, hf), (wa, ha), metres_wide),
             _ => PatternRaster::build(&generate_svg(&pattern), &pattern, (wf, hf), (wa, ha), metres_wide),
@@ -2593,21 +2792,51 @@ impl PatternLight {
         let cos = frame.cover_cos(half).max(-1.0).min(1.0);
         let d = space.distance().max(SPACE_NEAR_M);
         let scale = space.width_m / metres_wide.max(1.0e-6);
+        let housings = housings(&pattern, space);
+        let round = if domed(&pattern) { RoundFaces::new(&housings, light, space, texel) } else { None };
+        // (a halo of a light lit with Add: its mean over the face, the share of the picture's level-0 texels lit; the
+        // key draws none, its light being its face's, `studio::pattern_key_emission`; a round fitting draws its own
+        // round each lamp, `RoundFaces`)
+        let glow = light.glow.as_ref().filter(|g| round.is_none() && g.strength > 0.0 && light.blend() == Blend::Add && !light.key).map(|g| {
+            let g = g.clamped();
+            let mut sum = Vec3f::default();
+            raster.for_each_lit(|_, _, t| sum += vec3f(t[0], t[1], t[2]));
+            let texels = (raster.wf.ceil() * raster.hf.ceil()).max(1.0);
+            PatternGlow { strength: g.strength, reach: g.reach_deg.to_radians(), radius: cos.acos(), mean: sum / texels }
+        });
+        let reach = cos.acos() + glow.map_or(0.0, |g| GLOW_CUT * g.reach);
         Some(PatternLight {
             frame,
             half,
             sx: box_x_sign(),
             raster,
             texel,
-            cull: CullCone::new(frame.center, cos.acos()),
+            cull: CullCone::new(frame.center, reach),
             blend: light.blend(),
             depth: 0.5 * pattern.tube_m * scale / d,
-            housings: housings(&pattern, space),
+            round,
+            housings,
+            glow,
         })
     }
 
     pub fn cull(&self) -> CullCone {
         self.cull
+    }
+
+    /// Whether its face is drawn as the camera sees it, its beam and all (round fittings, `RoundFaces`): the light's
+    /// own beam is not laid over it again.
+    pub fn beams_itself(&self) -> bool {
+        self.round.is_some()
+    }
+
+    /// A round fitting's faces as the map draws them, summed over the sky for the key (`RoundFaces::over_sky`): `f`
+    /// takes each look's direction, the face's light there (white, the light's 1) and its solid angle. Nothing for
+    /// any other pattern (its key is its raster's, through the light's beam).
+    pub fn over_round_faces(&self, f: impl FnMut(Vec3f, f32, f32)) {
+        if let Some(round) = &self.round {
+            round.over_sky(f);
+        }
     }
 
     pub fn depth(&self) -> f32 {
@@ -2624,6 +2853,18 @@ impl PatternLight {
         let n = self.frame.face?;
         let t = project(&self.frame, dir)?;
         let alpha = if texel > 0.0 { texel } else { self.texel };
+        if let Some(round) = &self.round {
+            // (the texel's sides on the sky: along its row, alpha cos elevation, and along its column)
+            let east = Vec3f::cross(vec3f(0.0, 1.0, 0.0), dir);
+            let flat = east.length();
+            let (w1, w2) = if flat > 1.0e-6 {
+                (east * alpha, Vec3f::cross(dir, east / flat) * alpha)
+            } else {
+                let side = Vec3f::cross(dir, vec3f(1.0, 0.0, 0.0)).normalize();
+                (side * alpha, Vec3f::cross(dir, side) * alpha)
+            };
+            return round.face(dir, w1, w2);
+        }
         // The texel's two sides on the sky: along the row (its width there,
         // alpha cos elevation) and along the column; through the hit's
         // Jacobian onto the plane.
@@ -2671,6 +2912,10 @@ impl PatternLight {
     /// the colour times the picture; Multiply scales what is behind by the
     /// colour times the picture's tint as far as it covers, as a flag does.
     pub fn compose(&self, dir: Vec3f, acc: Vec3f, color: Vec3f, texel: f32) -> Vec3f {
+        let acc = match &self.glow {
+            Some(glow) => acc + self.halo(glow, dir, color),
+            None => acc,
+        };
         let Some(t) = self.lookup(dir, texel) else { return acc };
         let rgb = vec3f(t[0], t[1], t[2]);
         match self.blend {
@@ -2684,6 +2929,20 @@ impl PatternLight {
                 acc * (Vec3f::all(1.0) + (color * tint - Vec3f::all(1.0)) * a)
             }
         }
+    }
+
+    /// The bloom along `dir` (`PatternGlow`) in the colour `color`: the face's mean radiance times its strength,
+    /// e^(-x / reach) with x the angle out past the face's radius from its middle (flat over the face itself, where
+    /// the face draws over it), faded to nothing by GLOW_CUT reaches.
+    fn halo(&self, glow: &PatternGlow, dir: Vec3f, color: Vec3f) -> Vec3f {
+        let x = (dir.dot(self.frame.center).clamp(-1.0, 1.0).acos() - glow.radius).max(0.0);
+        let cut = GLOW_CUT * glow.reach;
+        if !(x < cut) {
+            return Vec3f::default();
+        }
+        let fade = 1.0 - smoothstep(0.67 * cut, cut, x);
+        let k = glow.strength * (-x / glow.reach).exp() * fade;
+        vec3f(color.x * glow.mean.x, color.y * glow.mean.y, color.z * glow.mean.z) * k
     }
 
     /// Each lit texel of the face at full resolution: its point in the face's
@@ -2712,14 +2971,414 @@ impl PatternLight {
     }
 }
 
+/// A row's round fittings' faces as the camera sees them (round 5, M3, the owner's decision: "a high-bay seen from the
+/// side is dark round its lamp: the lamp is a small bright source, the reflector shows the lamp's specular images and
+/// the rest of it is dim; only on the beam's axis does the whole reflector glow"). Along its axis a face is
+/// `round_emit` as before: the lamp in its middle, four times the reflector round it. Off its axis:
+/// - the lamp is a ball (ROUND_CORE of the face's radius) ROUND_LAMP_DEPTH up in the bell, as bright from any side
+///   (diffuse), seen through the bell's mouth (its lip, `BELL_PROFILE`) where it stands in it (the lip hides it past
+///   about 60 degrees); the reflector is the bell's inside, out to that lip;
+/// - the reflector is zones round its middle, each throwing the lamp's images across the axis, the middle's along it
+///   and the rim's where the beam has fallen to ROUND_ZONE_LAST, each spread ROUND_ZONE_SPREAD of that: the camera
+///   sees lit only the zones that throw toward it, a crescent on the bowl's far side that moves out to the rim as the
+///   view leaves the axis, the rest of the bowl dim. Their light toward the camera is the beam's, cos^k of the
+///   reflector's along the axis (its sums per view, `views`), so what the face sends each way is the beam's that
+///   lights the room;
+/// - a little bloom per light (`LightParams::glow`, the owner's rule: no lens effects, a little bloom per light): a
+///   halo round the lamp and the crescent, falling as e^(-x / reach) out from the lamp, its light `strength` of
+///   theirs.
+/// The room's pools read the pattern's raster (its face along the axis through the light's cone), as before.
+#[derive(Clone, Debug)]
+struct RoundFaces {
+    /// Each fitting's mouth: its middle (the camera's frame, metres) and its axes along, across and out of it (down).
+    mouths: Vec<[Vec3f; 4]>,
+    /// The bell's mouth's radius (its lip, `BELL_PROFILE`), metres: the reflector's bowl and what the face covers.
+    radius: f32,
+    /// The lit face's radius (the raster's face, a tube across), metres: the lamp's size and depth, and the light the
+    /// face sends along its axis.
+    face: f32,
+    /// The beam's exponent (`space::beam_exponent`).
+    k: f32,
+    /// The sine off the axis the reflector's zone at its radius would throw its images to (its last lit zone, inside the
+    /// rim's fade, throws them where the beam falls to ROUND_ZONE_LAST), and each zone's spread (sines).
+    widest: f32,
+    spread: f32,
+    /// The reflector's light along its axis (round_reflector summed over the face, its radius 1), and what its zones
+    /// send toward a view whose sine off the axis is i / (ROUND_VIEWS - 1), before the beam's share is laid on.
+    along: f32,
+    views: Vec<f32>,
+    /// The bloom's strength and reach (radians), None without one.
+    glow: Option<(f32, f32)>,
+    /// Each fitting's face as the camera sees it, drawn once (`exact`) into a picture round its direction, which the
+    /// map's texels read box-filtered over their footprints and the key sums (`FaceImage`).
+    images: Vec<FaceImage>,
+}
+
+/// A round fitting's face as the camera sees it, drawn once into a picture on the plane square to its direction
+/// (`RoundFaces::exact`, each cell over its own footprint), its sides east and north (`e1`, `e2`) so a map texel's
+/// footprint lies square on it. A map texel reads it as the mean of looks over its footprint no further apart than
+/// half a cell, so whatever the map's width the light it draws is the picture's (the key's, `RoundFaces::over_sky`):
+/// drawn exactly at each texel, a face a texel or less across (a lamp tens of metres off) was hit or missed by the
+/// texel's 4 x 4 looks, and the Hangars' key rows drew 1.12 of their key at 1024.
+#[derive(Clone, Debug)]
+struct FaceImage {
+    axis: Vec3f,
+    e1: Vec3f,
+    e2: Vec3f,
+    /// Its half extent on the plane (tangents) and its cell there.
+    half: f32,
+    cell: f32,
+    /// Its cells each way, and their n² (light, cover), row by row along `e2`.
+    n: usize,
+    cells: Vec<[f32; 2]>,
+}
+
+impl FaceImage {
+    /// The picture's (light, cover) at the plane point (x, y) (tangents), bilinear; 0 off it.
+    fn at(&self, x: f32, y: f32) -> [f32; 2] {
+        let n = self.n;
+        let (u, v) = ((x + self.half) / self.cell - 0.5, (y + self.half) / self.cell - 0.5);
+        let (i0, j0) = (u.floor(), v.floor());
+        let (fu, fv) = (u - i0, v - j0);
+        let get = |i: f32, j: f32| -> [f32; 2] {
+            if i < 0.0 || j < 0.0 || i >= n as f32 || j >= n as f32 {
+                [0.0; 2]
+            } else {
+                self.cells[j as usize * n + i as usize]
+            }
+        };
+        let (a, b, c, d) = (get(i0, j0), get(i0 + 1.0, j0), get(i0, j0 + 1.0), get(i0 + 1.0, j0 + 1.0));
+        std::array::from_fn(|k| (a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv) + (c[k] * (1.0 - fu) + d[k] * fu) * fv)
+    }
+}
+
+impl RoundFaces {
+    fn new(housings: &[Housing], light: &LightParams, space: &SpaceParams, texel: f32) -> Option<RoundFaces> {
+        let first = housings.iter().find(|h| h.dome)?;
+        let face = first.half.x / (2.0 * DOME_RIM_TUBES);
+        let radius = BELL_PROFILE[0].1 * first.half.x;
+        let mouths: Vec<[Vec3f; 4]> = housings.iter().filter(|h| h.dome).map(|h| [h.centre + h.axes[2] * h.half.z, h.axes[0], h.axes[1], h.axes[2]]).collect();
+        let k = super::space::beam_exponent(space.beam);
+        // (the widest zone's way: where cos^k falls to ROUND_ZONE_LAST; a diffuse face's reaches the horizon)
+        // (laid out to the lit face's rim, `1 - ROUND_RIM` of its radius, so the last zones the camera sees near
+        // the horizon stand inside the face, not on its fading rim)
+        let widest = if k > 0.0 { (1.0 - ROUND_ZONE_LAST.powf(2.0 / k)).max(0.0).sqrt() } else { 1.0 } / (1.0 - ROUND_RIM);
+        let spread = ROUND_ZONE_SPREAD * widest.max(0.05);
+        // (the face's grid, its radius 1: a zone's weight `w` summed over it)
+        let over_face = |w: &dyn Fn(f32, f32) -> f32| {
+            let n = ROUND_VIEW_GRID;
+            let mut sum = 0.0f64;
+            for j in 0..n {
+                for i in 0..n {
+                    let (x, y) = (2.0 * (i as f32 + 0.5) / n as f32 - 1.0, 2.0 * (j as f32 + 0.5) / n as f32 - 1.0);
+                    let u = (x * x + y * y).sqrt();
+                    if u < 1.0 {
+                        sum += (round_reflector(u) * w(x, y)) as f64;
+                    }
+                }
+            }
+            (sum * 4.0 / (n * n) as f64) as f32
+        };
+        let along = over_face(&|_, _| 1.0);
+        // (each view's sum as `exact` draws it: over the mouth (its rim's fade), the reflector and its zones where the
+        // look through each point meets the bowl (`bowl_at`), for a lamp metres off, so the looks are parallel)
+        let views = (0..ROUND_VIEWS)
+            .map(|i| {
+                let s = i as f32 / (ROUND_VIEWS - 1) as f32;
+                let c = (1.0 - s * s).max(0.0).sqrt();
+                let spread_s = Self::spread_at(widest, spread, s);
+                let n = ROUND_VIEW_GRID;
+                let mut sum = 0.0f64;
+                for j in 0..n {
+                    for i in 0..n {
+                        let (x, y) = (2.0 * (i as f32 + 0.5) / n as f32 - 1.0, 2.0 * (j as f32 + 0.5) / n as f32 - 1.0);
+                        let u = (x * x + y * y).sqrt();
+                        if u < 1.0 {
+                            let (hx, hy) = if c > 1.0e-4 { Self::bowl_at(x, y, -s / c, 0.0, 1.0) } else { (x, y) };
+                            let mouth = 1.0 - step01(1.0 - ROUND_RIM, 1.0, u);
+                            sum += (mouth * round_reflector((hx * hx + hy * hy).sqrt()) * Self::zone(hx, hy, s, 0.0, widest, spread_s)) as f64;
+                        }
+                    }
+                }
+                (sum * 4.0 / (n * n) as f64) as f32
+            })
+            .collect();
+        let glow = light.glow.as_ref().map(|g| g.clamped()).filter(|g| g.strength > 0.0).map(|g| (g.strength, g.reach_deg.to_radians()));
+        let mut faces = RoundFaces { mouths, radius, face, k, widest, spread, along, views, glow, images: Vec::new() };
+        faces.images = faces.mouths.iter().filter_map(|mouth| faces.image(mouth, texel, &light.name)).collect();
+        Some(faces)
+    }
+
+    /// Fitting `mouth`'s face drawn into its picture (`FaceImage`): wide enough for its rim, its lamp seen past the
+    /// rim's plane and its bloom; each cell `exact` over its own footprint on the sky, the cells no wider than the
+    /// build's map texel `texel` allows (ROUND_IMAGE_TEXEL_CELLS).
+    fn image(&self, mouth: &[Vec3f; 4], texel: f32, name: &str) -> Option<FaceImage> {
+        let [c, _, _, out] = *mouth;
+        let r = self.radius;
+        let dist = c.length();
+        if !(dist > 1.0e-3) {
+            return None;
+        }
+        let axis = c / dist;
+        let cos_v = (-axis.dot(out)).max(0.05);
+        let bloom = self.glow.map_or(0.0, |(_, reach)| ROUND_GLOW_CUT * reach * dist);
+        let half = 1.1 * (r + ROUND_LAMP_DEPTH * self.face + bloom) / dist / cos_v.sqrt();
+        let up = vec3f(0.0, 1.0, 0.0);
+        let side = Vec3f::cross(up, axis);
+        let e1 = if side.length() > 1.0e-4 { side.normalize() } else { Vec3f::cross(axis, vec3f(1.0, 0.0, 0.0)).normalize() };
+        let e2 = Vec3f::cross(axis, e1);
+        let wanted = (2.0 * half * ROUND_IMAGE_TEXEL_CELLS / texel.max(1.0e-6)).ceil();
+        let n = (wanted.max(0.0) as usize).max(ROUND_IMAGE_CELLS);
+        if n > ROUND_IMAGE_CELLS_MOST {
+            log!("hdri pattern: '{name}' would take {n} x {n} cells for a round fitting's face; drawn at {m} x {m}, its cells wider than the map's texel asks", m = ROUND_IMAGE_CELLS_MOST);
+        }
+        let n = n.min(ROUND_IMAGE_CELLS_MOST);
+        let cell = 2.0 * half / n as f32;
+        let mut cells = Vec::with_capacity(n * n);
+        for j in 0..n {
+            let y = -half + (j as f32 + 0.5) * cell;
+            for i in 0..n {
+                let x = -half + (i as f32 + 0.5) * cell;
+                let v = axis + e1 * x + e2 * y;
+                let len = v.length();
+                let dir = v / len;
+                // (the cell's sides on the sky)
+                let w1 = (e1 - dir * dir.dot(e1)) * (cell / len);
+                let w2 = (e2 - dir * dir.dot(e2)) * (cell / len);
+                cells.push(self.exact(std::slice::from_ref(mouth), dir, w1, w2).map_or([0.0; 2], |t| [t[0], t[3]]));
+            }
+        }
+        Some(FaceImage { axis, e1, e2, half, cell, n, cells })
+    }
+
+    /// How much of the lamp's images the reflector's zone at (x, y) (in the face's radius) throws toward a view whose
+    /// way in the mouth's plane is (vx, vy) (its sine off the axis, toward the camera): a zone throws across the axis,
+    /// to the sine `widest` times its own distance out, spread `spread` round it.
+    fn zone(x: f32, y: f32, vx: f32, vy: f32, widest: f32, spread: f32) -> f32 {
+        let (dx, dy) = (-x * widest - vx, -y * widest - vy);
+        // (a facet's spread is bounded: past it the zone mirrors the dark hall, so the bowl round the crescent is dim,
+        // not a long tail that a lamp thousands of times the floor's light would still lift over it)
+        let d2 = (dx * dx + dy * dy) / (spread * spread);
+        if d2 < 1.0 {
+            (1.0 - d2) * (1.0 - d2)
+        } else {
+            0.0
+        }
+    }
+
+    /// Where a look through the mouth's point (px, py) (metres, along and across) meets the reflector's bowl: a
+    /// paraboloid from the mouth's rim (radius `r`) up to ROUND_BOWL_DEPTH of `r` over its middle, round the lamp. Its
+    /// (along, across) there, metres: what the zones are laid out over, so a lit zone on the far wall is drawn where the
+    /// far wall is seen, between the far rim and the lamp.
+    fn on_bowl(px: f32, py: f32, look: Vec3f, along: Vec3f, across: Vec3f, out: Vec3f, r: f32) -> (f32, f32) {
+        let wz = -look.dot(out);
+        if !(wz > 1.0e-4) {
+            return (px, py);
+        }
+        Self::bowl_at(px, py, look.dot(along) / wz, look.dot(across) / wz, r)
+    }
+
+    /// `on_bowl` for a look through (px, py) whose way is (a, b) along and across per unit up the axis.
+    fn bowl_at(px: f32, py: f32, a: f32, b: f32, r: f32) -> (f32, f32) {
+        let depth = ROUND_BOWL_DEPTH * r;
+        // (z up from the mouth: z = depth (1 - (x^2 + y^2) / r^2) along x = px + a z, y = py + b z)
+        let k = depth / (r * r);
+        let qa = k * (a * a + b * b);
+        let qb = 1.0 + 2.0 * k * (px * a + py * b);
+        let qc = k * (px * px + py * py) - depth;
+        let z = if qa > 1.0e-9 {
+            let disc = (qb * qb - 4.0 * qa * qc).max(0.0);
+            (-qb + disc.sqrt()) / (2.0 * qa)
+        } else if qb.abs() > 1.0e-9 {
+            -qc / qb
+        } else {
+            0.0
+        };
+        let z = z.max(0.0).min(depth);
+        (px + a * z, py + b * z)
+    }
+
+    /// Each zone's spread toward a view `s` (sine) off the axis: `spread`, widening toward the axis to more than the
+    /// widest zone's way within half ROUND_AXIS_FILL of it (about 12 degrees), back to `spread` at ROUND_AXIS_FILL, so
+    /// along the beam's axis the whole reflector glows (its zones' images there all reach the eye) and off it only a
+    /// crescent does.
+    fn spread_at(widest: f32, spread: f32, s: f32) -> f32 {
+        let fill = 1.0 - step01(0.5 * ROUND_AXIS_FILL, ROUND_AXIS_FILL, s);
+        spread + (1.2 * widest - spread).max(0.0) * fill
+    }
+
+    /// The zones' light toward a view `s` (sine) off the axis, from `views`.
+    fn view_sum(&self, s: f32) -> f32 {
+        let p = s.max(0.0).min(1.0) * (ROUND_VIEWS - 1) as f32;
+        let i = (p as usize).min(ROUND_VIEWS - 2);
+        let f = p - i as f32;
+        self.views[i] + (self.views[i + 1] - self.views[i]) * f
+    }
+
+    /// Each fitting's face as the map draws it (its picture, `FaceImage`), summed over the sky: `f` takes each cell's
+    /// direction, the face's light there and the cell's solid angle (the picture's plane square to the fitting's
+    /// direction). What the key carries of the light the map draws (studio.rs `pattern_key_emission`), whatever the
+    /// map's width; once per bake.
+    fn over_sky(&self, mut f: impl FnMut(Vec3f, f32, f32)) {
+        for image in &self.images {
+            let (n, cells, cell) = (image.n, &image.cells, image.cell);
+            for j in 0..n {
+                let y = -image.half + (j as f32 + 0.5) * cell;
+                for i in 0..n {
+                    let e = cells[j * n + i][0];
+                    if e > 0.0 {
+                        let x = -image.half + (i as f32 + 0.5) * cell;
+                        let dir = (image.axis + image.e1 * x + image.e2 * y).normalize();
+                        f(dir, e, cell * cell / (1.0 + x * x + y * y).powf(1.5));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The faces along `dir` (the camera's frame, unit) as a map texel whose sides on the sky are `w1` and `w2` reads
+    /// them: the mean over that footprint of each fitting's picture (`FaceImage`), its looks no further apart than half
+    /// a cell (4 to ROUND_IMAGE_LOOKS each way). RGBA as the raster's (white light, its cover the mouth's); None where
+    /// no picture reaches.
+    fn face(&self, dir: Vec3f, w1: Vec3f, w2: Vec3f) -> Option<[f32; 4]> {
+        let (mut e, mut cover) = (0.0f32, 0.0f32);
+        for image in &self.images {
+            let da = dir.dot(image.axis);
+            if !(da > 1.0e-3) {
+                continue;
+            }
+            let (x, y) = (dir.dot(image.e1) / da, dir.dot(image.e2) / da);
+            // (the footprint's sides on the picture's plane)
+            let side = |w: Vec3f| ((w.dot(image.e1) - x * w.dot(image.axis)) / da, (w.dot(image.e2) - y * w.dot(image.axis)) / da);
+            let (a, b) = (side(w1), side(w2));
+            let reach = a.0.abs() + b.0.abs() + a.1.abs() + b.1.abs();
+            if x.abs() > image.half + reach || y.abs() > image.half + reach {
+                continue;
+            }
+            // (looks no further apart than half the picture's cell, at least 4 and at most ROUND_IMAGE_LOOKS each way: the
+            // picture's light over the footprint, whatever its size against the cell)
+            let side = a.0.hypot(a.1).max(b.0.hypot(b.1));
+            let m = ((2.0 * side / image.cell).ceil() as usize).clamp(4, ROUND_IMAGE_LOOKS);
+            let w = 1.0 / (m * m) as f32;
+            for j in 0..m {
+                let tv = (j as f32 + 0.5) / m as f32 - 0.5;
+                for i in 0..m {
+                    let tu = (i as f32 + 0.5) / m as f32 - 0.5;
+                    let p = image.at(x + a.0 * tu + b.0 * tv, y + a.1 * tu + b.1 * tv);
+                    e += w * p[0];
+                    cover += w * p[1];
+                }
+            }
+        }
+        (e > 0.0 || cover > 0.0).then_some([e, e, e, cover.min(1.0)])
+    }
+
+    /// The faces along `dir` (the camera's frame, unit) drawn exactly over a footprint whose sides on the sky are `w1`
+    /// and `w2`, as the mean of 2 x 2 looks over it: RGBA as the raster's (white light, its cover the mouth's); None
+    /// where no face nor bloom reaches. What each cell of a fitting's picture holds (`image`), of its own fitting
+    /// (`mouths`): a cell is a small part of the face, so 2 x 2 looks hold it (ROUND_CELL_LOOKS).
+    fn exact(&self, mouths: &[[Vec3f; 4]], dir: Vec3f, w1: Vec3f, w2: Vec3f) -> Option<[f32; 4]> {
+        let r = self.radius;
+        let lamp_r = ROUND_CORE * self.face;
+        let lamp_e = 1.0 + ROUND_CORE_LIFT;
+        // (the reflector's light over the bowl's whole mouth sends what the lit face's does along its axis)
+        let to_face = (self.face / r).powi(2);
+        let (mut e, mut cover) = (0.0f32, 0.0f32);
+        for &[c, along, across, out] in mouths {
+            let dn = dir.dot(out);
+            if !(dn < -1.0e-4) {
+                continue;
+            }
+            let t = c.dot(out) / dn;
+            if !(t > 0.0) {
+                continue;
+            }
+            let cos_v = -dn;
+            let q = dir * t - c;
+            let (x, y) = (q.dot(along), q.dot(across));
+            let lamp = c - out * (ROUND_LAMP_DEPTH * self.face);
+            let slant = 1.0 / cos_v.max(0.05);
+            let bloom = self.glow.map_or(0.0, |(_, reach)| ROUND_GLOW_CUT * reach * lamp.length() * slant);
+            // (the footprint's sides on the mouth's plane)
+            let on_plane = |w: Vec3f| {
+                let dp = (w - dir * (w.dot(out) / dn)) * t;
+                (dp.dot(along), dp.dot(across))
+            };
+            let (a, b) = (on_plane(w1), on_plane(w2));
+            let half = a.0.hypot(a.1).max(b.0.hypot(b.1));
+            let far = r + 2.0 * half + bloom + ROUND_LAMP_DEPTH * self.face * (1.0 - cos_v * cos_v).max(0.0).sqrt() * slant;
+            if x * x + y * y > far * far {
+                continue;
+            }
+            // (the camera's way in the mouth's plane: its sine off the axis, toward the camera)
+            let (vx, vy) = (-dir.dot(along), -dir.dot(across));
+            let s = (vx * vx + vy * vy).sqrt();
+            let beam = super::space::beam_factor(self.k, cos_v);
+            let lit = beam * self.along * to_face / self.view_sum(s).max(1.0e-6);
+            let spread = Self::spread_at(self.widest, self.spread, s);
+            // (the ball's edge ramped over a quarter of the footprint, its middle drawn in so the ramp keeps the disc's
+            // area: a ramp e wide each way round radius r covers pi (r^2 + e^2 / 3))
+            let edge = (0.25 * w1.length().max(w2.length()) * lamp.length()).min(0.5 * lamp_r);
+            let ball_r = (lamp_r * lamp_r - edge * edge / 3.0).max(0.0).sqrt();
+            let mut sum = 0.0;
+            let mut seen = 0.0;
+            for (tv, wv) in ROUND_CELL_LOOKS {
+                for (tu, wu) in ROUND_CELL_LOOKS {
+                    let (px, py) = (x + 0.5 * (a.0 * tu + b.0 * tv), y + 0.5 * (a.1 * tu + b.1 * tv));
+                    let u = (px * px + py * py).sqrt() / r;
+                    if !(u < 1.0) {
+                        continue;
+                    }
+                    let mouth = 1.0 - step01(1.0 - ROUND_RIM, 1.0, u);
+                    // (the lamp along the look through this point of the mouth)
+                    let look = (c + along * px + across * py).normalize();
+                    let off = (lamp - look * lamp.dot(look)).length();
+                    let ball = ((ball_r + edge - off) / (2.0 * edge).max(1.0e-9)).max(0.0).min(1.0);
+                    // (the reflector where the look meets it: a bowl up from the mouth round the lamp, so its lit zones on
+                    // the far wall stand between the far rim and the lamp, as a real reflector's do, not on the mouth)
+                    let (hx, hy) = Self::on_bowl(px, py, look, along, across, out, r);
+                    let images = (round_reflector((hx * hx + hy * hy).sqrt() / r) * Self::zone(hx / r, hy / r, vx, vy, self.widest, spread) * lit).min(lamp_e);
+                    sum += wu * wv * mouth * (ball * lamp_e + (1.0 - ball) * images);
+                    seen += wu * wv * mouth;
+                }
+            }
+            e += sum;
+            cover += seen;
+            if let Some((strength, reach)) = self.glow {
+                // (what the lamp and the crescent send toward the camera: radiance times the area the camera sees, the ball's
+                // whole, the face's at its slant)
+                let lamp_dir = lamp.normalize();
+                let at = lamp_dir * (c.dot(out) / lamp_dir.dot(out)) - c;
+                let lamp_seen = 1.0 - step01(1.0 - ROUND_RIM, 1.0, (at.dot(along).powi(2) + at.dot(across).powi(2)).sqrt() / r);
+                let lamp_light = lamp_e * std::f32::consts::PI * lamp_r * lamp_r * lamp_seen;
+                let images_light = beam * self.along * self.face * self.face;
+                let total = lamp_light + images_light * cos_v;
+                if total > 0.0 {
+                    let w = s.max(1.0e-6);
+                    let crescent = c + (along * (-vx / w) + across * (-vy / w)) * (r * (s / self.widest.max(1.0e-3)).min(1.0));
+                    let middle = (lamp * lamp_light + crescent * images_light) / (lamp_light + images_light);
+                    let rho = reach * middle.length();
+                    let x = ((middle - dir * middle.dot(dir)).length() - lamp_r).max(0.0);
+                    if x < ROUND_GLOW_CUT * rho {
+                        let fade = 1.0 - step01(0.67 * ROUND_GLOW_CUT * rho, ROUND_GLOW_CUT * rho, x);
+                        e += strength * total / (std::f32::consts::TAU * (lamp_r * rho + rho * rho)) * (-x / rho).exp() * fade;
+                    }
+                }
+            }
+        }
+        (e > 0.0 || cover > 0.0).then_some([e, e, e, cover.min(1.0)])
+    }
+}
+
 /// The raster's size over the face, texels (fractional: the face's own
 /// extent), for a map texel `texel` radians tall: a face texel no larger
 /// than that texel seen at the face's nearest point, the longer side rounded
 /// up to a power of two (`RASTER_MIN_SIDE` at least), held within
 /// `RASTER_MAX_SIDE` and `RASTER_MAX_TEXELS` by halving, which it logs once
 /// (the tubes are still drawn exactly, `Crisp`). Then the size it would
-/// take unheld, the exact tubes' units.
-fn raster_size(space: &SpaceParams, texel: f32, name: &str) -> ((f32, f32), (f32, f32)) {
+/// take unheld, the exact tubes' units. A face texel is at most `finest`
+/// metres where that is given (a round fitting's, `ROUND_TUBE_TEXELS`).
+fn raster_size(space: &SpaceParams, texel: f32, finest: Option<f32>, name: &str) -> ((f32, f32), (f32, f32)) {
     let frame = space_frame(space);
     let d = space.distance().max(SPACE_NEAR_M);
     let middle = frame.center * d;
@@ -2728,7 +3387,7 @@ fn raster_size(space: &SpaceParams, texel: f32, name: &str) -> ((f32, f32), (f32
     let x = to_camera.dot(frame.right).max(-hw).min(hw);
     let y = to_camera.dot(frame.up).max(-hh).min(hh);
     let nearest = (middle + frame.right * x + frame.up * y).length().max(SPACE_NEAR_M);
-    let texel_m = (texel * nearest).max(1.0e-6);
+    let texel_m = finest.map_or(texel * nearest, |f| f.min(texel * nearest)).max(1.0e-6);
     let (need_w, need_h) = ((space.width_m / texel_m).max(1.0), (space.height_m / texel_m).max(1.0));
     let long = need_w.max(need_h);
     let mut side = (long.ceil() as usize).next_power_of_two().max(RASTER_MIN_SIDE) as f32;

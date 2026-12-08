@@ -17,7 +17,8 @@ mod stack;
 pub mod step;
 pub mod tess;
 
-pub use engine::{draft_mesh_recipe, engine_for, probe_recipe};
+pub use engine::{draft_mesh_recipe, engine_for, evaluated_body, probe_recipe, resolve_durable_face, EvaluatedBody, FeatureMap};
+pub use makepad_csg_graph::edges::{DurableFaceRef, FaceResolve, FeatureRef, RigidFaceFrame};
 pub use guard::{guarded, stack_size, BrepError, CancelToken};
 pub use ops::{new_kernel, Body, Modelling};
 pub use tess::{tessellate, TessMesh, TessOptions};

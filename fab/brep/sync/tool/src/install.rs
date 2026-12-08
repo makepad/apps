@@ -81,7 +81,9 @@ fn units(crates: &[CrateSpec], metadata: bool) -> Vec<Unit> {
     for c in crates {
         for name in ["src", "Cargo.toml", "ATTRIBUTION.md", "build.rs"].into_iter()
             .chain(c.legal_names().filter(|name| *name != "ATTRIBUTION.md")) {
-            if name == "build.rs" && !c.copy.iter().any(|p| p == name) { continue; }
+            // Cargo automatically executes build.rs. Include it in snapshots even
+            // when absent at the new pin so a moved producer is removed and
+            // verification catches a stray script in any installed crate.
             result.push(Unit { path: format!("{}/{name}", c.dest), directory: name == "src" });
         }
     }
@@ -322,6 +324,7 @@ mod tests {
         let table = crate::modules::tests::sample_rules();
         files::write(&dest, "dest/ci.toml", b"ours").unwrap();
         files::write(&dest, "dest/src/old.rs", b"old").unwrap();
+        files::write(&dest, "dest/build.rs", b"old producer").unwrap();
         files::write(&dest, "dest/NOTICE", b"same").unwrap();
         let before = snapshot(&dest, &table.crates, true).unwrap();
         let mut after = fixture();
@@ -337,6 +340,7 @@ mod tests {
         fs::write(dest.join("dest/NOTICE"), b"same").unwrap();
         assert_eq!(resume(&dir, &dest, &table.crates).unwrap(), "report");
         assert_eq!(snapshot(&dest, &table.crates, true).unwrap(), after);
+        assert!(!dest.join("dest/build.rs").exists());
         assert_eq!(fs::read(dest.join("dest/ci.toml")).unwrap(), b"ours");
         assert!(!dir.join(JOURNAL).exists());
     }

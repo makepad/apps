@@ -13,6 +13,14 @@ carry = "target/solidsync/carry"
 platforms = ["linux", "macos", "windows"]
 gates = [
     "makepad-csg-brep --lib",
+    "makepad-csg-brep-kernel-core --lib",
+    "makepad-csg-brep-sweep --lib",
+    "makepad-csg-brep-blend --lib",
+    "makepad-csg-brep-offset --lib",
+    "makepad-csg-brep-failure --lib",
+    "makepad-csg-brep-cad-geom --lib",
+    "makepad-csg-brep-cad-nurbs --lib",
+    "makepad-csg-brep-cad-values --lib",
     "makepad-csg-brep-record --lib",
     "makepad-csg-brep-convert --lib",
     "makepad-csg-brep-ops --lib",

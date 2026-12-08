@@ -668,6 +668,12 @@ impl Styled {
         self.palette[paint as usize] * shade
     }
 
+    /// How far its surround and a door's handles stand into the room from
+    /// the wall's room face, metres; None without any (`parts` meets nothing).
+    pub fn stands_in(&self) -> Option<f32> {
+        (!self.solids.is_empty()).then_some(-self.lo.z)
+    }
+
     /// `p` (the window's frame) lies in its rectangle, on the wall's room
     /// face or in the wall's depth: in its opening, or on the wall an arched
     /// head leaves in the rectangle's corners (which lies in the opening's

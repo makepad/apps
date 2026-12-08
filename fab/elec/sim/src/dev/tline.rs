@@ -144,6 +144,8 @@ pub struct TBank {
     br: Vec<[Unk; 2]>,
     slots: Vec<u32>,
     rec: Vec<Record>,
+    /// Moves with every set state (a hand-over's waves) (`Bank::state_gen`).
+    state_gen: u64,
 }
 
 impl TBank {
@@ -162,7 +164,7 @@ impl TBank {
             line.push(Line { z0, td, a: (-o.len * o.r / z0).exp(), dc: [a.re, b.re, c.re, a.re], exact });
         }
         let n = inst.len();
-        Ok(TBank { inst, line, br: Vec::new(), slots: Vec::new(), rec: vec![Record::default(); n] })
+        Ok(TBank { inst, line, br: Vec::new(), slots: Vec::new(), rec: vec![Record::default(); n], state_gen: 0 })
     }
     fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
         for k in insts {
@@ -314,6 +316,13 @@ impl Bank for TBank {
             w: w1.iter().zip(w2).map(|(a, b)| [*a, *b]).collect(),
             corners: corners.iter().copied().collect(),
         };
+        self.state_gen = self.state_gen.wrapping_add(1);
+    }
+    fn state_gen(&self) -> u64 {
+        self.state_gen
+    }
+    fn has_ac_stamp(&self) -> bool {
+        true
     }
     fn ac_stamp(&self, w: f64, vals: &mut [C64]) {
         for (k, o) in self.inst.iter().enumerate() {

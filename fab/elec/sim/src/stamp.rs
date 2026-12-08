@@ -11,6 +11,7 @@
 
 use crate::circuit::{NodeInfo, PinEdge, PinMode, Retuned, Source};
 use crate::num::C64;
+use crate::schur::LocalStamps;
 use std::collections::HashMap;
 
 pub type Unk = u32;
@@ -179,6 +180,14 @@ impl EvalCx {
     pub fn agrees(&self, fresh: f64, line: f64, abs: f64) -> bool {
         fresh.is_finite() && line.is_finite() && (fresh - line).abs() <= self.reltol * fresh.abs().max(line.abs()) + abs
     }
+    /// Fast's direct step's device test (`Bank::affine_guard`): `agrees` within a tenth of its
+    /// tolerance, as the bypass band is a tenth of Newton's. A direct step keeps one line across
+    /// many steps, so its error would sit at the edge of Newton's test on every one of them where
+    /// a Newton solve's, from a line made one step back, lies well inside it.
+    #[inline]
+    pub fn agrees_closely(&self, fresh: f64, line: f64, abs: f64) -> bool {
+        fresh.is_finite() && line.is_finite() && (fresh - line).abs() <= 0.1 * (self.reltol * fresh.abs().max(line.abs()) + abs)
+    }
 }
 
 /// How often an instance's evaluation can change, which decides when a transient Newton iteration
@@ -283,9 +292,25 @@ pub trait Bank: Send + BankClone {
         false
     }
     /// Instance `i`'s tier (`Tier`); a bank that does not know answers `Iterate`, which is always
-    /// right. The answer may change only through a value edit on that instance.
+    /// right. The answer may change only through a value edit on that instance, or through the
+    /// bank's own state when it says so with `take_tier_dirty` (a GPIO's edge ends at an accepted
+    /// point).
     fn tier(&self, _i: usize) -> Tier {
         Tier::Iterate
+    }
+    /// Whether an instance's `tier` changed since the last call, other than through a value edit
+    /// made by the solver (a GPIO starting or finishing its edge's ramp, a state set directly on
+    /// the bank); clears the flag. The solver drops its tier plan then (`Solver::load`), so a pad
+    /// that came to rest is folded again and one that started an edge iterates.
+    fn take_tier_dirty(&mut self) -> bool {
+        false
+    }
+    /// A count that moves whenever the bank's state changes outside an evaluation (`set_state`,
+    /// `set_param`, `pin_write`, a switch's flip or a GPIO's change in `accept`, a boundary's
+    /// echo gain), so a solver's fast path can tell that its banks were changed directly
+    /// (`Solver::banks`). Banks without such state answer 0.
+    fn state_gen(&self) -> u64 {
+        0
     }
     /// A time step was accepted at `x`.
     fn accept(&mut self, _x: &[f64], _cx: &EvalCx) {}
@@ -347,6 +372,11 @@ pub trait Bank: Send + BankClone {
     /// `G + jwC` cannot say at angular frequency `w`: a delay's `exp(-jw td)`, a line's hyperbolic
     /// two-port. Banks without such terms add nothing.
     fn ac_stamp(&self, _w: f64, _vals: &mut [C64]) {}
+    /// Whether `ac_stamp` can add anything: false for a bank that keeps the default, whose AC
+    /// matrix is then `G + jwC` alone.
+    fn has_ac_stamp(&self) -> bool {
+        false
+    }
     /// The longest time step this bank can follow (a delay line reads its own past, which is known
     /// only that far back); infinite by default.
     fn max_step(&self) -> f64 {
@@ -386,6 +416,73 @@ pub trait Bank: Send + BankClone {
     /// Newton takes its confirming iteration.
     fn settle(&mut self, _x: &[f64], _cx: &EvalCx) -> bool {
         false
+    }
+    /// Fast's direct step (`Solver::try_direct_solve`), asked once when the solver takes its
+    /// snapshot right after a converged transient solve: whether every listed iterating instance
+    /// stands on a line the snapshot may keep across steps, its stamps a function of nothing but
+    /// `x` (no time, no branch step), so that `affine_guard` can judge a later point against it.
+    /// The line is the one the solver's last factored matrix holds (a device that `settle`
+    /// evaluated afresh since keeps that matrix's line for this). False by default, which is
+    /// always right: a bank that does not know never lets a direct step past it.
+    fn affine_snapshot_ok(&self, _insts: &[u32], _cx: &EvalCx) -> bool {
+        false
+    }
+    /// Fast's direct step: whether, at the trial solution `x` solved on the snapshot's frozen
+    /// system, every listed iterating instance agrees with the line the snapshot holds for it, by
+    /// the test Fast's single pass accepts a point with (`Bank::settle`: inside the bypass band,
+    /// or evaluated afresh and agreeing) held to a tenth of its tolerance
+    /// (`EvalCx::agrees_closely`), and no limiter would act. It must not change the bank
+    /// (`&self`). False by default.
+    fn affine_guard(&self, _x: &[f64], _insts: &[u32], _cx: &EvalCx) -> bool {
+        false
+    }
+    /// Fast's direct step, for an iterating bank whose stamps (`g`, `c`) hold while its currents
+    /// and charges move with time (a boundary voltage with echoes): adds only the listed
+    /// instances' time-varying, `x`-free terms at `cx.t` to `rhs` and `q`, none of `G x` or `C x`.
+    fn affine_timed_rhs(&self, _insts: &[u32], _cx: &EvalCx, _rhs: &mut [f64], _q: &mut [f64]) {}
+    /// Whether `affine_timed_rhs` adds anything for this bank's iterating instances.
+    fn has_affine_timed_rhs(&self) -> bool {
+        false
+    }
+    /// Fast's Schur step (`Solver::try_schur_solve`): whether this bank's instances can join the
+    /// dense inner Newton's devices (`D_N`, `crate::schur`). False by default.
+    fn supports_schur(&self) -> bool {
+        false
+    }
+    /// Whether instance `inst` moves enough to belong in `D_N` when not every candidate fits there:
+    /// a transistor in deep cutoff stays in the linear rest, guarded there (`affine_guard`).
+    fn schur_active(&self, _inst: usize, _cx: &EvalCx) -> bool {
+        true
+    }
+    /// Appends only the unknowns instance `inst` touches nonlinearly inside `D_N` (constant linear
+    /// series resistances stay in `A_base`). Defaults to `inst_unks`.
+    fn schur_unks(&self, inst: usize, out: &mut Vec<Unk>) {
+        self.inst_unks(inst, out);
+    }
+    /// Called after a Schur step commits the reconstructed full `x`, so banks whose `schur_unks`
+    /// omits linear external pins can keep their cached terminal voltages consistent with `x`.
+    fn schur_sync(&mut self, _inst: usize, _x: &[f64]) {}
+    /// Called when a Schur step was turned back at `x` with `insts` (this bank's share of `D_L`,
+    /// each on its factored line): marks those whose line misses at `x` active (`schur_active`),
+    /// so the next snapshot holds them in `D_N`. Nothing by default.
+    fn schur_heat(&mut self, _x: &[f64], _insts: &[u32], _cx: &EvalCx) {}
+    /// Stamps instance `inst`'s part of the solver's last factored matrix at `x` into the local
+    /// system: the line its last load stamped (as `affine_guard` judges against), not a fresh
+    /// evaluation, so the Schur snapshot's `J_0` is the factored block itself. Changes nothing.
+    fn schur_snapshot_inst(&self, _inst: usize, _x: &[f64], _st: &mut LocalStamps) {
+        unreachable!("bank does not support Schur local evaluation");
+    }
+    /// Evaluates instance `inst` directly into `LocalStamps` at `x` (reading only unknowns in `N`),
+    /// with the same limiting as a load and updating the instance's iteration history as a load
+    /// would; never bypassed.
+    fn eval_schur_inst(&mut self, _inst: usize, _x: &[f64], _cx: &EvalCx, _st: &mut LocalStamps) {
+        unreachable!("bank does not support Schur local evaluation");
+    }
+    /// Appends what `eval_schur_inst` may change on instance `inst`, for `schur_restore`.
+    fn schur_save(&self, _inst: usize, _out: &mut Vec<f64>) {}
+    /// Puts back what `schur_save` appended for instance `inst`; returns the values it read.
+    fn schur_restore(&mut self, _inst: usize, _saved: &[f64]) -> usize {
+        0
     }
     /// The first instance that cannot run in a transient though it can at DC and in AC (a lossy
     /// line the transient has no exact form for), and why; `None` by default.

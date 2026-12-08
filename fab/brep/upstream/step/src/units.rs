@@ -10,8 +10,8 @@ use crate::read::Units;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Context {
     pub units: Units,
-    /// The context's distance uncertainty in millimetres (the last UNCERTAINTY_MEASURE_WITH_UNIT
-    /// it lists), if any.
+    /// The context's distance uncertainty in millimetres (the last applicable
+    /// UNCERTAINTY_MEASURE_WITH_UNIT it lists), if any.
     pub uncertainty: Option<f64>,
 }
 
@@ -100,10 +100,20 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
             if let Some(m) = ex.get(uid)
                 && let Some(v) = m.params().first().and_then(Param::as_f64)
             {
-                let f = m.params().get(1).and_then(Param::as_ref_id).and_then(|x| unit_factor(ex, x)).map(|x| x.1);
-                c.uncertainty = Some(v * f.unwrap_or(c.units.len)).filter(|t| t.is_finite() && *t > 0.0);
+                let f = match m.params().get(1).and_then(Param::as_ref_id).and_then(|x| unit_factor(ex, x)) {
+                    Some((UnitKind::Length, factor)) => factor,
+                    // Other dimensions cannot describe a distance tolerance.
+                    Some(_) => continue,
+                    None => c.units.len,
+                };
+                c.uncertainty = Some(v * f).filter(|t| t.is_finite() && *t > 0.0);
             }
         }
     }
     c
 }
+
+#[cfg(test)]
+#[path = "units_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

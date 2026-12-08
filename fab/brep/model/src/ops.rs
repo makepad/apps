@@ -6,9 +6,10 @@
 
 use crate::guard::BrepError;
 use crate::profile::{sketch_curves, Frame};
+use makepad_csg_brep::blend::chain_seams::seams_back;
 use makepad_csg_brep::blend::blend_corner::{
     crossing_ends::{plan as crossing_end_plan, CrossingEndPlan},
-    rollover::{chain_off_seams, concave_chain_ends, has_end_arc, is_concave_chain, seams_back},
+    rollover::{chain_off_seams, concave_chain_ends, has_end_arc, is_concave_chain},
     separate_ends::{plan as separate_end_plan, SectionKind, SeparateEndPlan},
     BlendChamferCorner, BlendCornerEvent, BlendTurn, TurnChoice,
 };

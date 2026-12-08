@@ -1,4 +1,4 @@
-use crate::{overlaps, Footprint, Issue, Materials, ObjectStats, Overlaps, Report, Severity};
+use crate::{overlaps, thickness, Footprint, Issue, Materials, ObjectStats, Overlaps, Report, Severity, ThicknessConfig, ThinPatch};
 use fab_plate::{machine::{self, Machine}, Bounds, Part, PartMesh, Plate};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -722,17 +722,23 @@ pub struct PartAnalysis {
     stats: ObjectStats,
     issues: Vec<Issue>,
     overhang: Vec<u8>,
+    /// One thickness degree per triangle, and its thin patches (their `part` not yet said).
+    thickness: Vec<u8>,
+    thin_patches: Vec<ThinPatch>,
 }
 
 /// [`analyse_plate`] from its parts' analyses (one per plate part, in order).
 pub fn combine_plate<'a>(machine: &Machine, plate: &Plate, materials: &Materials, parts: impl Iterator<Item = &'a PartAnalysis>) -> Report {
-    let mut report = Report { overhang_limit: materials.overhang_angle_deg, ..Report::default() };
+    let mut report = Report { overhang_limit: materials.overhang_angle_deg, thickness_config: ThicknessConfig::for_line_width(materials.line_width), ..Report::default() };
     material_issues(machine, plate, materials, &mut report);
-    for a in parts {
+    for (part_index, a) in parts.enumerate() {
         report.issues.extend(a.issues.iter().cloned());
         report.objects.push(a.stats.clone());
         report.overhang.push(a.overhang.clone());
+        report.thickness.push(a.thickness.clone());
+        report.thin_patches.extend(a.thin_patches.iter().map(|patch| ThinPatch { part: part_index, ..patch.clone() }));
     }
+    report.thin_patches.sort_by(|a, b| a.min_mm.total_cmp(&b.min_mm).then(b.area_mm2.total_cmp(&a.area_mm2)));
     merge_objects(&mut report);
     report.sort();
     report
@@ -752,17 +758,12 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
     {
         let mesh = &p.mesh;
         let bounds = p.bounds();
-        let mut stats = ObjectStats { object: p.object.clone(), reaching_nozzles: if bounds.is_empty() { Vec::new() } else { machine.nozzles_reaching(&bounds) }, max_height_per_nozzle: vec![0.0; machine.nozzles.len()], ..Default::default() };
+        let mut stats = ObjectStats { object: p.object.clone(), bounds, reaching_nozzles: if bounds.is_empty() { Vec::new() } else { machine.nozzles_reaching(&bounds) }, max_height_per_nozzle: vec![0.0; machine.nozzles.len()], ..Default::default() };
         if let Some(n) = p.nozzle.or(materials.filament(p.filament).nozzle) {
             if let Some(z) = stats.max_height_per_nozzle.get_mut(n) { *z = if bounds.is_empty() { 0.0 } else { bounds.max[2] }; }
         }
         let ids = welded(mesh, stop)?;
         let mut degrees = vec![0; mesh.triangles.len()];
-        // A closed triangular mesh has three half-edges per face, paired.
-        // Reserve that existing adjacency table once instead of rehashing it
-        // repeatedly while the same geometry is analysed after every edit.
-        let mut edge_counts: HashMap<u64, usize> = HashMap::with_capacity(mesh.triangles.len().saturating_mul(3) / 2);
-        let (mut surface_area, mut volume) = (0.0, 0.0);
         for (i, t) in mesh.triangles.iter().enumerate() {
             if stopped(i, stop) {
                 return None;
@@ -773,12 +774,6 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
             let n = [u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]];
             let len = n.iter().map(|x| x*x).sum::<f64>().sqrt();
             if len <= 1e-12 { continue; }
-            surface_area += len * 0.5;
-            volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0;
-            for k in 0..3 {
-                let (a, b) = (ids[t[k] as usize], ids[t[(k + 1) % 3] as usize]);
-                *edge_counts.entry(edge_key(a, b)).or_default() += 1;
-            }
             // The surface normal at the facet's centre: the field's gradient.
             let nz = match exact {
                 Some(f) => {
@@ -801,25 +796,72 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
             degrees[i] = degree;
             stats.overhang_area_mm2[degree as usize] += len * 0.5;
         }
-        let open_edges = edge_counts.values().filter(|&&count| count == 1).count();
-        let nonmanifold_edges = edge_counts.values().filter(|&&count| count > 2).count();
-        for (kind, count, label) in [("open_edges", open_edges, "open edges"), ("nonmanifold_edges", nonmanifold_edges, "nonmanifold edges")] {
-            if count > 0 {
-                let mut issue = Issue::new(kind, Severity::Warning, Some(&p.object), bounds.center(), Footprint::of_bounds(bounds), count as f64,
-                    format!("Mesh has {count} {label}"), "Make printable closes holes and repairs the mesh before slicing.");
-                issue.fix = Some("make_printable");
-                issues.push(issue);
+        // Topology over the welded vertices (triangle `i` stays triangle `i`): a seam's doubled
+        // vertices are one, so only a real hole is an open edge. A part with no facets (a field
+        // alone) has no mesh to check.
+        let cfg = ThicknessConfig::for_line_width(materials.line_width);
+        let mut thickness = vec![0; mesh.triangles.len()];
+        let mut thin_patches = Vec::new();
+        let (mut open_edges, mut nonmanifold_edges) = (0, 0);
+        if !mesh.triangles.is_empty() {
+            if stop() {
+                return None;
             }
-        }
-        // A cheap sheet estimate alongside the existing triangle pass, not a ray cast:
-        // twice volume/area approaches thickness for a broad thin closed shell.
-        if open_edges == 0 && nonmanifold_edges == 0 && surface_area > 0.0 {
-            let thickness = 2.0 * volume.abs() / surface_area;
-            if thickness > 0.0 && thickness < 0.8 {
-                let mut issue = Issue::new("thin_feature", Severity::Warning, Some(&p.object), bounds.center(), Footprint::of_bounds(bounds), thickness,
-                    format!("Mesh is about {thickness:.2} mm thick"), "Make printable strengthens thin mesh features.");
-                issue.fix = Some("make_printable");
-                issues.push(issue);
+            let tri = thickness::welded_mesh(mesh.positions.iter().copied(), &ids, mesh.triangles.iter().copied());
+            let topology = makepad_csg_mesh::validate_mesh(&tri);
+            if stop() {
+                return None;
+            }
+            (open_edges, nonmanifold_edges) = (topology.boundary_edges, topology.non_manifold_edges);
+            stats.open_edges = open_edges;
+            stats.nonmanifold_edges = nonmanifold_edges;
+            stats.volume_mm3 = topology.volume;
+            stats.surface_area_mm2 = topology.surface_area;
+            stats.euler = topology.euler;
+            stats.genus = topology.shells.iter().map(|s| s.genus).sum::<Option<i64>>().filter(|_| !topology.shells.is_empty());
+            stats.non_manifold_vertices = topology.non_manifold_vertices;
+            stats.flipped_edges = topology.flipped_edges;
+            stats.is_watertight = topology.is_watertight;
+            stats.is_outward = topology.is_outward_oriented;
+            let inverted = topology.shells.iter().any(|s| s.is_closed && !s.outward_oriented);
+            let found = [
+                ("open_edges", Severity::Warning, open_edges, format!("Mesh has {open_edges} open edges")),
+                ("nonmanifold_edges", Severity::Warning, nonmanifold_edges, format!("Mesh has {nonmanifold_edges} nonmanifold edges")),
+                ("nonmanifold_vertices", Severity::Error, topology.non_manifold_vertices, format!("Mesh has {} pinched vertices, where surfaces meet in a single point", topology.non_manifold_vertices)),
+                ("flipped_normals", Severity::Error, topology.flipped_edges.max(inverted as usize),
+                    if topology.flipped_edges > 0 { format!("Mesh has {} edges where its faces are wound against each other", topology.flipped_edges) } else { "Mesh has a shell facing inside out".to_string() }),
+            ];
+            for (kind, severity, count, message) in found {
+                if count > 0 {
+                    let mut issue = Issue::new(kind, severity, Some(&p.object), bounds.center(), Footprint::of_bounds(bounds), count as f64,
+                        message, "Make printable closes holes and repairs the mesh before slicing.");
+                    issue.fix = Some("make_printable");
+                    issues.push(issue);
+                }
+            }
+            // Each ray must start on a valid face and point into the solid.
+            if open_edges == 0 && nonmanifold_edges == 0 && topology.flipped_edges == 0 && !inverted
+                && topology.non_finite_vertices == 0 && topology.invalid_index_triangles == 0
+            {
+                let bvh = makepad_csg_mesh::bvh::Bvh::build(&tri);
+                if stop() {
+                    return None;
+                }
+                let map = thickness::analyze_stoppable(0, &tri, &bvh, cfg, true, stop)?;
+                stats.min_wall_mm = map.min_mm;
+                stats.min_wall_at = map.min_at;
+                stats.thin_area_mm2 = map.patches.iter().map(|patch| patch.area_mm2).sum();
+                if let Some(thinnest) = map.patches.first() {
+                    let at = map.min_at.filter(|_| map.min_mm == Some(thinnest.min_mm)).unwrap_or(thinnest.center);
+                    let mut issue = Issue::new("thin_feature", Severity::Warning, Some(&p.object), at, Footprint::square(at, 10.0 * cfg.warn_mm), thinnest.min_mm,
+                        format!("Wall {:.2} mm thick, under {:.2} mm ({:.1} mm² in {} place{})", thinnest.min_mm, cfg.warn_mm, stats.thin_area_mm2, map.patches.len(), if map.patches.len() == 1 { "" } else { "s" }),
+                        "Make printable strengthens thin mesh features.");
+                    issue.fix = Some("make_printable");
+                    issue.area_mm2 = stats.thin_area_mm2;
+                    issues.push(issue);
+                }
+                thickness = map.degrees;
+                thin_patches = map.patches;
             }
         }
         let patches = flood_patches(mesh, &ids, &degrees, stop)?;
@@ -913,7 +955,7 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
             }
         }
         issues.extend(islands(p, materials, stop)?);
-        Some(PartAnalysis { stats, issues, overhang: degrees })
+        Some(PartAnalysis { stats, issues, overhang: degrees, thickness, thin_patches })
     }
 }
 
@@ -1035,6 +1077,21 @@ fn merge_objects(report: &mut Report) {
             for d in 0..6 { o.overhang_area_mm2[d] += s.overhang_area_mm2[d]; }
             for (z, v) in o.max_height_per_nozzle.iter_mut().zip(s.max_height_per_nozzle) { *z = z.max(v); }
             o.reaching_nozzles.retain(|n| s.reaching_nozzles.contains(n));
+            o.open_edges += s.open_edges;
+            o.nonmanifold_edges += s.nonmanifold_edges;
+            o.volume_mm3 += s.volume_mm3;
+            o.surface_area_mm2 += s.surface_area_mm2;
+            o.bounds = o.bounds.union(&s.bounds);
+            o.euler += s.euler;
+            o.genus = o.genus.zip(s.genus).map(|(a, b)| a + b);
+            o.non_manifold_vertices += s.non_manifold_vertices;
+            o.flipped_edges += s.flipped_edges;
+            o.is_watertight &= s.is_watertight;
+            o.is_outward &= s.is_outward;
+            if s.min_wall_mm.is_some_and(|t| o.min_wall_mm.is_none_or(|least| t < least)) {
+                (o.min_wall_mm, o.min_wall_at) = (s.min_wall_mm, s.min_wall_at);
+            }
+            o.thin_area_mm2 += s.thin_area_mm2;
         } else {
             indices.insert(s.object.clone(), objects.len());
             objects.push(s);

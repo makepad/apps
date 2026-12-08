@@ -28,7 +28,8 @@ fn rule_table(t: &Table) -> String {
         format!("At least {} file per pattern", t.expect.s3_each_pattern_min));
     row("S4", "Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform.", "Each entry matches once".into());
     for r in &t.literals {
-        row(&r.id, &format!("Replace literal text in `{}/{}` after the source cuts.", r.upstream, r.file), format!("Exactly {} match(es) of ``{}`` → ``{}``", r.expected, r.find, r.replace));
+        let phase = if r.before_strip { "in a test-only file before the source cuts" } else { "after the source cuts" };
+        row(&r.id, &format!("Replace literal text in `{}/{}` {phase}.", r.upstream, r.file), format!("Exactly {} match(es) of ``{}`` → ``{}``", r.expected, r.find, r.replace));
     }
     row("M1", "Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings.",
         format!("One manifest per crate, {} dependency mappings", t.dependencies.len()));
@@ -39,6 +40,8 @@ fn rule_table(t: &Table) -> String {
         format!("Only the {} reviewed kinds", t.inventory.i2.len()));
     row("A1", "Append the attribution section. Refuse a heading already present upstream.",
         format!("{} section per crate from `{}`", t.expect.a1_per_crate, t.attribution_section));
+    row("T1", "After patches and I2, replace top-level inline `#[cfg(test)]` modules with `#[path]` declarations. Keep local roots, existing path attributes, nonstandard brace spacing and bodies with outlined children, path attributes, location macros or includes inline.",
+        "One collision-checked `<stem>_tests.rs` or `<stem>__<name>.rs` sibling per hoist. Patch refresh restores the exact inline bytes before checking its result hash.".into());
     row("N1", "Append a language-appropriate last-line notice naming the rules and patches that changed the bytes.",
         "One per changed, surviving file".into());
     for spec in &t.crates {

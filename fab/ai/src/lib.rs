@@ -20,6 +20,7 @@ use fab_plate::{stl, threemf};
 use fab_elec_design::action::{self, ActionDef, FieldKind, Risk as ActionRisk};
 use makepad_ai_services::wire::{Risk, ServiceManifest, ToolDef};
 use makepad_model::json::Value;
+use makepad_model_script::lang::SketchDiag;
 use out::{arr, flag, int, mm, mm2, mm3, n, name, obj, opt, s, S};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,9 @@ pub use import::NewPart;
 pub mod fit;
 pub mod inspect;
 pub mod interference;
+pub mod spatial;
+pub mod summary;
+pub mod verify;
 pub mod layer_overhangs;
 pub mod mass;
 pub mod mech;
@@ -108,7 +112,7 @@ pub fn manifest() -> ServiceManifest {
     let board_required: Vec<_> = board.fields.iter().filter(|field| field.required).map(|field| field.name).collect();
     const SCRIPT_PROP: &str = r#""script":{"type":"string","description":"The object script's file (name.cad.splash); default: the project's only script."}"#;
     let apply_props = format!(
-        r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"edits":{{"type":"string","description":"Splash statements, each one edit of the script: set(site, value) (a site as fab.params keys it, instance/ optional: a param, part.field, a literal vector whole or one element part.field.i), field(part, name, value), unset(part, name), replace(part, code) (or a top-level let of a plain value: replace(width, param(30mm, min: 20mm, max: 40mm)) makes it a slider), operand(part, cutter), remove(part), rename(part, new_name), rollback(part, to: step) to end the part at that step and keep its name, after(part) followed by let part = code(part, ..) (the code becomes part, right after part's statement, so the part keeps its name, placement and settings; what part was is renamed by its kind, part_union, and the code and later part.face names read that: a fillet or chamfer on a body), otherwise after(name) puts added statements in order after that name's let or fn until the next before or after, unobject(part); any other statement (let lid = m.box({{...}}), object(lid)) is added to the script. All or nothing."}},"dry_run":{{"type":"boolean","description":"Build the edits and report what they would do without committing them."}}"#
+        r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"edits":{{"type":"string","description":"Splash statements, each one edit of the script: set(site, value) (a site as fab.params keys it, instance/ optional: a param, part.field, a literal vector whole or one element part.field.i), field(part, name, value), unset(part, name), replace(part, code) (or a top-level let of a plain value: replace(width, param(30mm, min: 20mm, max: 40mm)) makes it a slider), operand(part, cutter), remove(part), rename(part, new_name), rollback(part, to: step) to end the part at that step and keep its name, after(part) followed by let part = code(part, ..) (the code becomes part, right after part's statement, so the part keeps its name, placement and settings; what part was is renamed by its kind, part_union, and the code and later part.face names read that: a fillet or chamfer on a body), otherwise after(name) puts added statements in order after that name's let or fn until the next before or after, unobject(part); any other statement (let lid = m.box({{...}}), object(lid)) is added to the script. All or nothing."}},"dry_run":{{"type":"boolean","description":"Build the edits and report what they would do without committing them."}},"verify":{{"type":"boolean","description":"Also answer `verify`: what this edit did to the build's blockers at fab.verify's default thresholds: pass, the issues it resolved, the ones it introduced, and what is left (remaining_errors, remaining_warnings, remaining_top)."}}"#
     );
     let program_props = format!(r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"source":{{"type":"string","description":"The whole object script, Splash (use mod.model.*, use mod.fab.*, let m = mod.model first; object(part) for each object it puts on the plate). A new file is placed on the plate."}}"#);
     let fill_props = format!(r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"region":{{"type":"string","description":"Splash: a feature's name (holes), the object's name, or a region solid (m.box({{size: [20mm 20mm 20mm] at: [0 30mm 0]}})). Leave it out with seed for a smooth-region flood."}},"seed":{{"type":"array","items":{{"type":"number"}},"description":"A smooth-region flood instead of a region: a point on the part's surface [x y z] in mm, model frame (fab.measure / fab.inspect give surfaces). The fill spreads over the surface from it while neighbouring normals stay within angle, so it stops at creases and edges; it is recomputed on the current shape after edits."}},"angle":{{"type":"number","description":"The flood's maximum angle between neighbouring normals, degrees (default 30)."}},"albedo":{{"type":"array","items":{{"type":"number"}},"description":"The design colour [r g b], 0..1 linear."}},"color":{{"type":"string","description":"The project print colour it prints as (color(\"Blue\")); default: a colour of its own named after the albedo."}},"dry_run":{{"type":"boolean"}}"#);
@@ -120,8 +124,20 @@ pub fn manifest() -> ServiceManifest {
         .with_tool(ToolDef::new("import", "Import a mesh file as editable parts on this plate, or on a new plate.", schema(r#""path":{"type":"string"},"new_plate":{"type":"boolean","default":false}"#, &["path"]), Risk::Act))
         .with_tool(ToolDef::new(
             "inspect",
-            "The current head (pass it as `expected`), the project (its text: scripts placed and how each object prints), each script (its Splash source, its solids' ids, the objects it emits and its instances), `volumes`: each print settings volume (name, shape, target, grow, box, values), the plate: each placement's print flag, size, bed position, volume, print colour, tool (filament number), nozzle and placement issues, and the palette: each print colour by name with the parts, paint and fill or stroke statements that use it.",
-            schema(r#""program":{"type":"boolean","description":"Include the scripts' sources (default true)."},"read_volumes":{"type":"boolean","description":"Also `volumes_read`: what the current slice actually prints inside each print settings volume: its layers, area, walls and infill, grams and seconds, what it added against the slice before it, what's inside it by feature, and `changed_nothing` when it did nothing. With no slice of this plate made, it waits for one."}"#, &[]),
+            "For the plate as built, call fab.summary first: it is bounded, this is not. The current head (pass it as `expected`), the project (its text: scripts placed and how each object prints), each script (its Splash source, its solids' ids, the objects it emits and its instances), `volumes`: each print settings volume (name, shape, target, grow, box, values), the plate: each placement's print flag, size, bed position, volume, print colour, tool (filament number), nozzle and placement issues, and the palette: each print colour by name with the parts, paint and fill or stroke statements that use it.",
+            schema(r#""program":{"type":"boolean","description":"Include the scripts' sources (default true)."},"read_volumes":{"type":"boolean","description":"Also `volumes_read`: what the current slice actually prints inside each print settings volume: its layers, area, walls and infill, grams and seconds, what it added against the slice before it, what's inside it by feature, and `changed_nothing` when it did nothing. With no slice of this plate made, it waits for one."},"compact":{"type":"boolean","description":"Answer only the head, name, undo state and fab.summary's briefing (about 3 KB) instead of the project and script texts."}"#, &[]),
+            Risk::Read,
+        ))
+        .with_tool(ToolDef::new(
+            "summary",
+            "Start here: the plate in one answer that never passes its byte budget. head, ok, the part count, the m.expect counts, then what blocks the build (errors first, each with code, part, where in model mm and a fix), each part's model box (min, max, size, Y up, mm), engine, volume, mesh soundness, thinnest wall, steepest overhang and bed contact, the constrained sketches, the gaps and overlaps between parts, and the feature tree by depth. What does not fit is left out whole, each section keeping its first items, and counted in `truncation`. Prefer it to fab.inspect unless you need the script text.",
+            schema(r#""budget_bytes":{"type":"integer","minimum":1024,"maximum":32768,"description":"The answer's hard size limit in bytes (default 4096)."},"format":{"type":"string","enum":["splash","json"],"description":"splash (default, fewest tokens: fields at their default are left out) or json (every field)."},"object":{"type":"string","description":"One part (instance/solid) or instance: the answer is of it and the parts near it."},"clearance_mm":{"type":"number","minimum":0,"description":"The widest gap between two parts to list (default 5)."},"include_tree":{"type":"boolean","description":"The feature tree (default true)."},"include_dfm":{"type":"boolean","description":"Walls, overhangs, bed contact and the printing blockers (default true)."},"include_sketches":{"type":"boolean","description":"The constrained sketches (default true)."}"#, &[]),
+            Risk::Read,
+        ))
+        .with_tool(ToolDef::new(
+            "verify",
+            "Check the build without slicing it: `check: @pass` with no errors, else `@fail`, the counts, and the issues, errors first, each with severity, code, part, detail, where (model mm) and a fix. Errors: a failing m.expect, a conflicting sketch, an open, non-manifold, inside-out or self-intersecting mesh, a wall under a line width, parts that overlap, a part off the bed. Warnings: a wall under min_wall_mm, an overhang past max_overhang_deg, a gap under min_clearance_mm, an under-constrained sketch. fab.apply {verify: true} answers the same as a difference, in the edit's own answer.",
+            schema(r#""min_wall_mm":{"type":"number","minimum":0,"description":"Walls thinner than this warn (default 0.8)."},"min_clearance_mm":{"type":"number","minimum":0,"description":"Separate parts nearer than this warn (default 0.25)."},"max_overhang_deg":{"type":"number","minimum":0,"maximum":90,"description":"Overhangs steeper than this many degrees from vertical warn (default 55)."},"require_watertight":{"type":"boolean","description":"An open or inside-out mesh is an error (default true)."},"require_well_constrained":{"type":"boolean","description":"An under-constrained sketch is an error (default false: a warning)."},"check_self_intersections":{"type":"boolean","description":"Search each mesh for faces that cut through each other (default true)."},"max_items":{"type":"integer","minimum":1,"description":"The issues listed (default 20); `more` counts the rest."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -251,6 +267,12 @@ pub fn manifest() -> ServiceManifest {
             Risk::Act,
         ))
         .with_tool(ToolDef::new(
+            "sketch_check",
+            "Each constrained sketch (ConstrainedSketch{..}, m.constrained_sketch({..})) a solid of the built plate takes, as its constraints solved: `status` (@well_constrained, @under_constrained, @over_constrained_redundant, @over_constrained_conflicting), `dof` (degrees of freedom left), `residual` (mm), what it holds, `conflicts` (each dependent set by the constraints' labels, c3:length(bottom)=40mm being the fourth written, with how far they disagree in mm), `free_points` (each point that can still move: where it is in mm, its dof and the unit `axes` it moves along) and `driven` (each driven dimension's measured mm or degrees). Add constraints or dimensions until dof is 0. Contradicting constraints fail fab.apply and fab.script with the same labels.",
+            schema(r#""name":{"type":"string","description":"One sketch by its name (its `name`, else the let it is the value of)."},"script":{"type":"string","description":"One script file (fab.inspect lists them), placed or not; left out: every placed script."}"#, &[]),
+            Risk::Read,
+        ))
+        .with_tool(ToolDef::new(
             "exact",
             "An exact (m.brep) body's true volume, area, centroid and bounds, and its exact sharp edges and faces with ids, kinds, positions, radii and normals; each face's names as the script writes them (body.top, r.face(m.edge(a, b))) and each edge's selector (m.edge(a, b)) for fillet, chamfer and shell. An error for a solid that went through the mesh.",
             schema(r#""object":{"type":"string","description":"A solid id, instance/solid (fab.inspect lists them)."}"#, &["object"]),
@@ -300,8 +322,8 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             interference::TOOL,
-            "Whether a jointed object's parts collide anywhere in their travel: every pair of its parts at rest, then with each joint at each end of its travel (its limits, else where fab.joints finds its parts touch; a free turn at quarter turns), the others at rest. Each overlap: the two parts, depth (mm), at (where they overlap deepest, model frame with the pose applied) and pose (\"rest\", \"lid at 90°\"). A joint's own two parts, a part and what it is bonded to are left out (skipped, with why): fab.joints checks a joint's own parts. Leads with check: @pass, @fail on any overlap, @not_checked (with why) when nothing moves. Run it after an edit to an object with joints.",
-            schema(r#""object":{"type":"string","description":"The jointed object (its instance); default: every one."}"#, &[]),
+            "Check a jointed object's parts at rest and at each joint's travel limits (a free turn at quarter turns). Reports each collision's depth, model-frame position and pose. Skips bonds and the joint's own pair, which fab.joints checks. With static:true, or on an unjointed multi-part plate, measure placed pairs within max_gap_mm. Reports signed gaps, estimated penetration, closest points and relative direction in the Y-up model frame. Leads with @fail for overlaps, @pass for clear or touching pairs, or @not_checked when there is no assembly to check.",
+            schema(r#""object":{"type":"string","description":"Instance or placed part id. Static mode includes pairs involving the selection."},"static":{"type":"boolean","description":"Check the placed assembly even if it has joints."},"max_gap_mm":{"type":"number","minimum":0,"default":5,"description":"Farthest static clearance to report, in mm."},"touch_tol_mm":{"type":"number","minimum":0,"default":0.05,"description":"Static contact tolerance, in mm."},"include_same_object":{"type":"boolean","description":"Include fused pairs and bodies of the same object in static mode."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -491,8 +513,8 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "export",
-            "Export the plate for printing: STL (one mesh) or 3MF (one object per part, with its filament and colour). Default path: next to the project, else the Fab documents folder.",
-            schema(r#""format":{"type":"string","enum":["stl","3mf"]},"path":{"type":"string"}"#, &["format"]),
+            "Export the plate: STL (one mesh), 3MF (one object per part, with its filament and colour), OBJ (one object per part, with an .mtl of the parts' colours beside it) or STEP (the exact B-rep parts as an assembly, a product per part; mesh and distance-field parts are listed in `skipped_non_brep`, never faceted). A mesh export answers each part's `validation` (watertight, euler, open_edges, non_manifold_edges, non_manifold_vertices, flipped_edges, outward_oriented, self_intersections, min_wall_mm); with `strict`, a part that is open, non-manifold or self-intersecting stops the export and nothing is written: the answer lists the defects with witnesses in plate mm. Default path: next to the project, else the Fab documents folder.",
+            schema(r#""format":{"type":"string","enum":["stl","3mf","step","obj"]},"path":{"type":"string","description":"The file to write; its extension follows the format (a STEP path may end in .stp)."},"schema":{"type":"string","enum":["ap242","ap214","ap203ed2"],"description":"STEP only: the application protocol, default ap242. ap203ed2 writes no colours."},"frame":{"type":"string","enum":["plate","model"],"description":"STEP only: model (default) writes each part where its script builds it, Y up; plate writes it as laid out on the bed, Z up, like STL, 3MF and OBJ."},"object":{"type":"string","description":"Only this plate part (instance/object, or its object or display name); left out, every part."},"strict":{"type":"boolean","description":"Mesh formats: refuse to write a part that is open, non-manifold or self-intersecting (default false: write and report)."},"mtl":{"type":"boolean","description":"OBJ only: write the .mtl beside the file (default true)."}"#, &["format"]),
             Risk::Request,
         ));
     with_elec_tools(manifest)
@@ -1108,6 +1130,9 @@ pub struct Session {
     orient_was: Option<tubes::OrientWas>,
     /// The head `fab.strengthen` last left: undoing it takes back what the lists would say of it.
     strength_head: Option<Head>,
+    /// The last verify pass, with the head and the thresholds it is of: an edit that asks for
+    /// its verify takes its "before" from here.
+    last_verify: Option<(String, verify::VerifyThresholds, verify::VerifyReport)>,
     /// The joint checks of `last` (by content hash and instance).
     joint_checks: Option<([u8; 32], String, Arc<Vec<makepad_csg_mech::JointCheck>>)>,
     /// The current call's author. Outside a call, direct edits belong to the person.
@@ -1716,6 +1741,48 @@ fn steps_value(c: &Compiled, ev: &Evaluated) -> S {
     }))
 }
 
+fn sketch_status(d: &SketchDiag) -> S {
+    use makepad_csg_cad::constrain::ConstraintStatus::*;
+    name(match d.status {
+        UnderConstrained { .. } => "under_constrained",
+        WellConstrained => "well_constrained",
+        OverConstrainedRedundant { .. } => "over_constrained_redundant",
+        OverConstrainedConflicting { .. } => "over_constrained_conflicting",
+    })
+}
+
+/// One constrained sketch's report for fab.sketch_check: lengths in mm, angles in degrees.
+fn sketch_value(file: &str, d: &SketchDiag) -> S {
+    use makepad_csg_cad::constrain::ConflictKind;
+    let exact = |x: f64| if x.is_finite() { S::Num(x) } else { S::Nil };
+    obj(vec![
+        ("name", s(&d.name)),
+        ("script", s(file)),
+        ("status", sketch_status(d)),
+        ("dof", int(d.dof)),
+        ("residual", exact(d.residual)),
+        ("entities", out::line(obj(vec![("points", int(d.entities.points)), ("lines", int(d.entities.lines)), ("circles", int(d.entities.circles)), ("arcs", int(d.entities.arcs)), ("construction", int(d.entities.construction))]))),
+        ("constraints", int(d.constraints)),
+        ("redundant", int(d.redundant_count)),
+        ("conflicts", arr(d.conflicts.iter().map(|g| obj(vec![
+            ("kind", name(match g.kind {
+                ConflictKind::Redundant => "redundant",
+                ConflictKind::Conflicting => "conflicting",
+                ConflictKind::GeometricallyImpossible => "impossible",
+            })),
+            ("labels", arr(g.labels.iter().map(s))),
+            ("inconsistency", n(g.inconsistency)),
+        ])))),
+        ("free_points", arr(d.under_constrained_points.iter().map(|p| out::line(obj(vec![
+            ("name", s(&p.name)),
+            ("at", arr(p.at_mm.iter().map(|x| n(*x)))),
+            ("dof", int(p.dof)),
+            ("axes", arr(p.axes.iter().take(p.dof as usize).map(|a| arr(a.iter().map(|x| n(*x)))))),
+        ]))))),
+        ("driven", arr(d.driven.iter().map(|(label, value)| out::line(obj(vec![("label", s(label)), ("value", n(*value))]))))),
+    ])
+}
+
 /// The scripts as the AI reads them: file, the objects each emits, its base instances,
 /// their linked clone ids and (`source`) its text and solids.
 pub fn scripts_value(model: &FabModel, source: bool) -> S {
@@ -1728,6 +1795,16 @@ pub fn scripts_value(model: &FabModel, source: bool) -> S {
         match model.compile_script(file) {
             Ok(sc) => {
                 f.push(("objects", arr(sc.objects.iter().map(|o| s(&o.name)))));
+                // Its constrained sketches in short; fab.sketch_check says the rest.
+                if !sc.program.sketches.is_empty() {
+                    f.push(("sketches", arr(sc.program.sketches.iter().map(|d| {
+                        let mut row = vec![("name", s(&d.name)), ("status", sketch_status(d)), ("dof", int(d.dof)), ("constraints", int(d.constraints))];
+                        if !d.under_constrained_points.is_empty() {
+                            row.push(("free_points", arr(d.under_constrained_points.iter().map(|p| s(&p.name)))));
+                        }
+                        out::line(obj(row))
+                    }))));
+                }
                 if source {
                     f.push(("source", s(text)));
                     f.push(("solids", script_solids(&sc)));
@@ -1752,6 +1829,23 @@ pub fn project_name(path: &Path) -> String {
 
 /// A photo tile's width when none is given (mm).
 pub const PICTURE_WIDTH_MM: f64 = 100.0;
+
+/// A plate part's mesh for the export certificate: its vertices welded where they coincide, so
+/// an edge two facets share is one edge. An index outside the part's vertices stays invalid
+/// (`u32::MAX`), so the certificate counts its triangle.
+fn export_mesh(mesh: &fab_plate::PartMesh) -> makepad_csg_mesh::TriMesh {
+    let mut ids: HashMap<[u64; 3], u32> = HashMap::with_capacity(mesh.positions.len());
+    let mut tri = makepad_csg_mesh::TriMesh::new();
+    let map: Vec<u32> = mesh.positions.iter().map(|p| {
+        let key = p.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        *ids.entry(key).or_insert_with(|| {
+            tri.vertices.push(makepad_csg_math::dvec3(p[0], p[1], p[2]));
+            (tri.vertices.len() - 1) as u32
+        })
+    }).collect();
+    tri.triangles = mesh.triangles.iter().map(|t| t.map(|v| map.get(v as usize).copied().unwrap_or(u32::MAX))).collect();
+    tri
+}
 
 fn safe_stem(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
@@ -1936,7 +2030,7 @@ impl Session {
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
         let mut model = FabModel::new("Untitled");
         model.set_modelling(modelling);
-        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model, eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, on_model_open: None, switched: 0, kept: Vec::new(), built_of: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
+        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model, eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, on_model_open: None, switched: 0, kept: Vec::new(), built_of: None, print_setup: None, support_memo: Default::default(), slices: None, last_verify: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
     }
 
     /// The accepted build's meshes stay in this session's evaluator; the bed's also tells the
@@ -2621,6 +2715,222 @@ impl Session {
     /// Evaluate the current project (after opening one).
     /// `ev` with its field parts meshed, for what reads triangles (an export, the weave's
     /// mesh slice): evaluated once more, this plate only.
+    /// fab.export: the plate (or one part of it) as STL, 3MF, OBJ with its MTL, or STEP.
+    fn export_tool(&mut self, args: &Value, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
+        let Some(ev) = self.last.clone() else { return Reply::err("nothing to export yet") };
+        if ev.plate.parts.is_empty() {
+            return Reply::err("the plate is empty");
+        }
+        let format = match str_arg(args, "format") {
+            Some(f @ ("stl" | "3mf" | "step" | "obj")) => f,
+            _ => return Reply::err("'format' must be stl, 3mf, step or obj"),
+        };
+        let object = str_arg(args, "object");
+        let path = match str_arg(args, "path") {
+            Some(p) => {
+                let p = PathBuf::from(p);
+                let stp = format == "step" && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("stp"));
+                if stp { p } else { p.with_extension(format) }
+            }
+            None => {
+                let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.documents.clone());
+                dir.join(format!("{}.{format}", safe_stem(&self.model.name)))
+            }
+        };
+        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if format == "step" {
+            // The exact bodies are the engine's own: no part is meshed for a STEP export.
+            let schema = match str_arg(args, "schema") {
+                None | Some("ap242") => makepad_csg_graph::StepSchema::Ap242,
+                Some("ap214") => makepad_csg_graph::StepSchema::Ap214,
+                Some("ap203ed2") => makepad_csg_graph::StepSchema::Ap203Ed2,
+                _ => return Reply::err("'schema' must be ap242, ap214 or ap203ed2"),
+            };
+            let frame = match str_arg(args, "frame") {
+                None | Some("model") => fab_model::eval::ExportFrame::Model,
+                Some("plate") => fab_model::eval::ExportFrame::Plate,
+                _ => return Reply::err("'frame' must be plate or model"),
+            };
+            let Some(compiled) = self.compiled.clone() else { return Reply::err("nothing to export yet") };
+            let written = match self.eval.export_step(&compiled, &ev, object, frame, schema, &file_name, cancelled) {
+                Ok(written) => written,
+                Err(e) => return Reply::err(e),
+            };
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            return match write_atomic(&path, written.text.as_bytes()) {
+                Ok(()) => {
+                    let mut fields = vec![
+                        ("exported", s(path.display().to_string())),
+                        ("bytes", int(written.text.len())),
+                        ("format", name("step")),
+                        ("schema", name(str_arg(args, "schema").unwrap_or("ap242"))),
+                        ("frame", name(if frame == fab_model::eval::ExportFrame::Plate { "plate" } else { "model" })),
+                        ("parts", arr(written.exported_parts.iter().map(s))),
+                    ];
+                    if !written.skipped_non_brep.is_empty() {
+                        fields.push(("skipped_non_brep", arr(written.skipped_non_brep.iter().map(s))));
+                        fields.push(("warning", s("the skipped parts are meshes or distance fields, which STEP export leaves out: build them with m.brep.* or export stl, 3mf or obj")));
+                    }
+                    Reply::ok(obj(fields))
+                }
+                Err(e) => Reply::err(e),
+            };
+        }
+        if str_arg(args, "frame") == Some("model") {
+            return Reply::err("'frame: model' is for format step: stl, 3mf and obj are written in the plate's frame");
+        }
+        // A part drawn from its distance field has no mesh: the export meshes it (the
+        // one place a field part is meshed, besides Mesh shading).
+        let ev = match self.meshed(ev, cancelled) {
+            Ok(ev) => ev,
+            Err(e) => return Reply::err(e),
+        };
+        let picked: Vec<usize> = ev.plate.parts.iter().enumerate()
+            .filter(|(_, p)| object.is_none_or(|o| p.object == o || p.name == o || fab_model::program::split_id(&p.object).is_some_and(|(_, bare)| bare == o)))
+            .map(|(i, _)| i)
+            .collect();
+        if picked.is_empty() {
+            let all: Vec<String> = ev.plate.parts.iter().map(|p| format!("'{}'", p.object)).collect();
+            return Reply::err(format!("no plate part is named '{}': the plate has {}", object.unwrap_or_default(), all.join(", ")));
+        }
+        // The certificate: each exported part's mesh, welded where its vertices coincide.
+        let strict = args.get("strict").and_then(Value::as_bool) == Some(true);
+        let mut validation = Vec::with_capacity(picked.len());
+        let mut defects = Vec::new();
+        // What the certificates found over all exported parts, for the answer's warning: (count, one, many).
+        let mut found = [
+            (0usize, "open edge", "open edges"), (0, "flipped edge", "flipped edges"), (0, "non-manifold edge", "non-manifold edges"),
+            (0, "non-manifold vertex", "non-manifold vertices"), (0, "self-intersection", "self-intersections"),
+            (0, "triangle with an invalid index", "triangles with an invalid index"), (0, "vertex that is not finite", "vertices that are not finite"),
+            (0, "shell wound inside out", "shells wound inside out"), (0, "empty part", "empty parts"),
+        ];
+        for &i in &picked {
+            if cancelled.is_some_and(|c| c()) {
+                return Reply::err("cancelled");
+            }
+            let part = &ev.plate.parts[i];
+            let report = makepad_csg_mesh::validate_mesh_with(&export_mesh(&part.mesh), makepad_csg_mesh::ValidateOptions { check_self_intersections: true, max_witnesses: 4, ..Default::default() });
+            // No triangles close nothing: an empty mesh is no solid, though it has no defect.
+            let empty = part.mesh.triangles.is_empty();
+            let watertight = report.is_watertight && !empty;
+            let inside_out = report.is_closed && report.is_consistently_oriented && !report.is_outward_oriented && !empty;
+            let counts = [
+                report.boundary_edges, report.flipped_edges, report.non_manifold_edges, report.non_manifold_vertices, report.self_intersections,
+                report.invalid_index_triangles, report.non_finite_vertices, inside_out as usize, empty as usize,
+            ];
+            for (total, count) in found.iter_mut().zip(counts) {
+                total.0 += count;
+            }
+            let mut row = vec![
+                ("part", s(&part.object)),
+                ("watertight", flag(watertight)),
+                ("euler", int(report.euler)),
+                ("open_edges", int(report.boundary_edges)),
+                ("non_manifold_edges", int(report.non_manifold_edges)),
+                ("non_manifold_vertices", int(report.non_manifold_vertices)),
+                ("flipped_edges", int(report.flipped_edges)),
+                ("outward_oriented", flag(report.is_outward_oriented)),
+                ("self_intersections", int(report.self_intersections)),
+            ];
+            if let Some(wall) = ev.printability.objects.iter().find(|o| o.object == part.object).and_then(|o| o.min_wall_mm) {
+                row.push(("min_wall_mm", mm(wall)));
+            }
+            if report.invalid_index_triangles > 0 {
+                row.push(("invalid_index_triangles", int(report.invalid_index_triangles)));
+            }
+            if empty {
+                row.push(("empty", flag(true)));
+            }
+            if !watertight || report.non_manifold_edges > 0 || report.self_intersections > 0 {
+                let mut failed = row.clone();
+                failed.push(("witnesses", arr(report.witnesses.iter().map(|w| {
+                    let kind: String = format!("{:?}", w.kind).chars().enumerate()
+                        .flat_map(|(k, c)| (c.is_ascii_uppercase() && k > 0).then_some('_').into_iter().chain(std::iter::once(c.to_ascii_lowercase())))
+                        .collect();
+                    // A witness's index is a vertex of the welded mesh for a vertex defect, else a triangle.
+                    let index = if matches!(w.kind, makepad_csg_mesh::DefectKind::NonManifoldVertex | makepad_csg_mesh::DefectKind::NonFiniteVertex) { "vertex" } else { "triangle" };
+                    out::line(obj(vec![("kind", name(&kind)), ("at", mm3([w.at.x, w.at.y, w.at.z])), (index, int(w.index))]))
+                }))));
+                defects.push(obj(failed));
+            }
+            validation.push(out::line(obj(row)));
+        }
+        if strict && !defects.is_empty() {
+            let report = obj(vec![
+                ("error", s(format!("strict export refused: {} of {} parts are open, non-manifold, self-intersecting, empty or hold invalid triangles; nothing was written. Repair them (fab.make_printable for an imported mesh) or export without strict.", defects.len(), picked.len()))),
+                ("written", flag(false)),
+                ("defects", arr(defects)),
+            ]);
+            return Reply { images: Vec::new(), ok: false, text: out::text(&report), update: None, render: None };
+        }
+        if format == "3mf" && found[5].0 > 0 {
+            return Reply::err(format!("{} of the exported triangles name a vertex their part does not have, which a 3MF cannot leave out: repair the mesh (fab.make_printable for an imported mesh) or export stl or obj, which skip them", found[5].0));
+        }
+        let mut plate = std::borrow::Cow::Borrowed(&ev.plate);
+        if picked.len() != ev.plate.parts.len() {
+            plate = std::borrow::Cow::Owned(fab_plate::Plate { parts: picked.iter().map(|&i| ev.plate.parts[i].clone()).collect(), excluded: Vec::new(), settings: ev.plate.settings.clone() });
+        }
+        if format != "stl" {
+            for (k, &i) in picked.iter().enumerate() {
+                let Some(colour) = ev.part_colors.get(i) else { continue };
+                let rgb = fab_model::eval::shown_color(&ev.colors, &ev.mapped.inks, colour);
+                if plate.parts[k].color[..3] != rgb {
+                    plate.to_mut().parts[k].color[..3].copy_from_slice(&rgb);
+                }
+            }
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut mtl_path = None;
+        let bytes = match format {
+            "stl" => stl::plate_to_stl(&plate),
+            "obj" => {
+                // One name for the MTL, on disk and in the OBJ's `mtllib` line (a single token).
+                let mtl_name = (args.get("mtl").and_then(Value::as_bool) != Some(false)).then(|| fab_plate::obj::mtl_file_name(&path));
+                if let Some(mtl) = mtl_name.as_ref().map(|name| path.with_file_name(name)) {
+                    if let Err(e) = write_atomic(&mtl, fab_plate::obj::plate_to_mtl(&plate).as_bytes()) {
+                        return Reply::err(e);
+                    }
+                    mtl_path = Some(mtl);
+                }
+                fab_plate::obj::plate_to_obj(&plate, mtl_name.as_deref()).into_bytes()
+            }
+            _ => match threemf::plate_to_3mf(&plate, &threemf::Info { title: self.model.name.clone(), designer: String::new() }) {
+                Ok(b) => b,
+                Err(e) => return Reply::err(e.to_string()),
+            },
+        };
+        match write_atomic(&path, &bytes) {
+            Ok(()) => {
+                let mut fields = vec![
+                    ("exported", s(path.display().to_string())),
+                    ("bytes", int(bytes.len())),
+                    ("parts", int(plate.parts.len())),
+                    ("triangles", int(plate.triangle_count())),
+                ];
+                if let Some(mtl) = mtl_path {
+                    fields.push(("mtl_path", s(mtl.display().to_string())));
+                }
+                // The warning is the certificates' own counts, so it never says otherwise than `validation`.
+                let said: Vec<String> = found.iter().filter(|(count, ..)| *count > 0).map(|(count, one, many)| format!("{count} {}", if *count == 1 { one } else { many })).collect();
+                if !said.is_empty() {
+                    fields.push(("warning", s(format!("{}: {} of {} parts are not clean closed solids (see validation)", said.join(", "), defects.len(), plate.parts.len()))));
+                } else if !defects.is_empty() {
+                    fields.push(("warning", s(format!("{} of {} parts are not watertight (see validation)", defects.len(), plate.parts.len()))));
+                }
+                if ev.blocking_issues() > 0 {
+                    fields.push(("placement_issues", int(ev.blocking_issues())));
+                }
+                fields.push(("validation", arr(validation)));
+                Reply::ok(obj(fields))
+            }
+            Err(e) => Reply::err(e),
+        }
+    }
+
     fn meshed(&mut self, ev: Arc<Evaluated>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Arc<Evaluated>, String> {
         if !ev.plate.parts.iter().any(|p| p.field_bounds.is_some() && p.mesh.triangles.is_empty()) {
             return Ok(ev);
@@ -3601,6 +3911,30 @@ impl Session {
         Reply { images: Vec::new(), ok: false, text: out::text(&obj(fields)), update: None, render: None }
     }
 
+    /// The verify pass of the build on the bed at `thresholds`: the kept one when it is of this
+    /// head and these thresholds, else one made now. The caller keeps it.
+    fn verified(&self, c: &Compiled, ev: &Evaluated, thresholds: &verify::VerifyThresholds) -> verify::VerifyReport {
+        let head = self.model.head().text();
+        match &self.last_verify {
+            Some((of, kept, report)) if *of == head && kept == thresholds => report.clone(),
+            _ => verify::run_verify(c, ev, thresholds),
+        }
+    }
+
+    /// fab.summary's text of the build on the bed, within `opts.budget_bytes`. Its verify pass (the
+    /// default thresholds) is kept for the next edit.
+    fn summary_text(&mut self, opts: &summary::SummaryOptions) -> Result<String, String> {
+        let (Some(c), Some(ev)) = (self.compiled.clone(), self.last.clone()) else { return Err("nothing is built yet".into()) };
+        if let Some(object) = opts.object.as_deref().filter(|o| !summary::names_part(&ev, o)) {
+            return Err(format!("no printed part or instance '{object}' (parts: {})", ev.plate.parts.iter().take(40).map(|p| p.object.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        let head = self.model.head().text();
+        let defaults = verify::VerifyThresholds::default();
+        let analysis = verify::analyse(&c, &ev, &defaults, opts.clearance_mm);
+        self.last_verify = Some((head.clone(), defaults, analysis.report.clone()));
+        Ok(summary::render_summary(&summary::summarize(&head, &c, &ev, opts, analysis), opts))
+    }
+
     fn commit_reply(&mut self, mut fields: Vec<(&str, S)>, built: Option<(Compiled, Evaluated)>) -> Reply {
         // the selector report: what written selections took since the build before
         let built = built.map(|(c, mut ev)| {
@@ -4161,6 +4495,28 @@ impl Session {
                 }
                 Err(e) => Reply::err(e),
             },
+            "sketch_check" => {
+                // One script compiled on its own, or each placed script once.
+                let scripts: Vec<Arc<Script>> = match str_arg(args, "script") {
+                    Some(file) => match self.model.compile_script(file) {
+                        Ok(script) => vec![script],
+                        Err(e) => return Reply::err(e.to_string()),
+                    },
+                    None => {
+                        let Some(c) = self.compiled.clone() else { return Reply::err("nothing is built yet") };
+                        let mut seen = BTreeSet::new();
+                        c.instances.iter().filter(|i| seen.insert(i.script.file.clone())).map(|i| i.script.clone()).collect()
+                    }
+                };
+                let all: Vec<(&str, &SketchDiag)> = scripts.iter().flat_map(|sc| sc.program.sketches.iter().map(|d| (sc.file.as_str(), d))).collect();
+                let wanted = str_arg(args, "name");
+                let rows: Vec<S> = all.iter().filter(|(_, d)| wanted.is_none_or(|w| d.name == w)).map(|(file, d)| sketch_value(file, d)).collect();
+                match wanted {
+                    Some(w) if rows.is_empty() => Reply::err(format!("no constrained sketch named '{w}' (sketches: {})", if all.is_empty() { "none".to_string() } else { all.iter().map(|(_, d)| d.name.as_str()).collect::<Vec<_>>().join(", ") })),
+                    _ if all.is_empty() => Reply::ok(obj(vec![("sketches", arr(rows)), ("note", s("no solid takes a constrained sketch: a ConstrainedSketch{..} is solved when m.extrude, m.brep.extrude, m.revolve or another sketch solid uses it"))])),
+                    _ => Reply::ok(obj(vec![("sketches", arr(rows))])),
+                }
+            }
             "exact" => {
                 let Some(object) = str_arg(args, "object") else { return Reply::err("missing 'object'") };
                 let not_exact = || Reply::err(format!("'{object}' is not an exact body: only m.brep parts have exact answers; fab.measure measures its mesh"));
@@ -4212,6 +4568,22 @@ impl Session {
                 }
             }
             "lay_flat" => self.lay_flat_tool(args, cancelled),
+            "summary" => match summary::SummaryOptions::from_args(args).and_then(|opts| self.summary_text(&opts)) {
+                Ok(text) => Reply { images: Vec::new(), ok: true, text, update: None, render: None },
+                Err(e) => Reply::err(e),
+            },
+            "verify" => {
+                let thresholds = match verify::VerifyThresholds::from_args(args) {
+                    Ok(t) => t,
+                    Err(e) => return Reply::err(e),
+                };
+                let max_items = args.get("max_items").and_then(Value::as_u64).map_or(20, |n| n.max(1) as usize);
+                let (Some(c), Some(ev)) = (self.compiled.clone(), self.last.clone()) else { return Reply::err("nothing is built yet") };
+                let report = self.verified(&c, &ev, &thresholds);
+                let reply = Reply::ok(verify::verify_value(&report, max_items));
+                self.last_verify = Some((self.model.head().text(), thresholds, report));
+                reply
+            }
             "inspect" => {
                 let mut fields = vec![
                     ("name", s(&self.model.name)),
@@ -4219,6 +4591,14 @@ impl Session {
                     ("can_undo", flag(self.model.can_undo())),
                     ("can_redo", flag(self.model.can_redo())),
                 ];
+                if args.get("compact").and_then(Value::as_bool) == Some(true) {
+                    let opts = summary::SummaryOptions { budget_bytes: summary::INSPECT_BUDGET, ..Default::default() };
+                    match self.summary_text(&opts) {
+                        Ok(text) => fields.push(("summary", S::Verbatim(text))),
+                        Err(e) => fields.push(("summary_error", s(e))),
+                    }
+                    return Reply::ok(obj(fields));
+                }
                 if let Some(ev) = &self.last {
                     fields.push(("built", checks::built_value(None, ev, true)));
                 }
@@ -4406,10 +4786,25 @@ impl Session {
                     }
                 };
                 let before = self.last.clone();
+                // the build's blockers before the edit: the kept pass of this head, else one made now
+                let verify_before = (tool == "apply" && args.get("verify").and_then(Value::as_bool) == Some(true)).then(|| {
+                    let defaults = verify::VerifyThresholds::default();
+                    match (self.compiled.clone(), self.last.clone()) {
+                        (Some(c), Some(ev)) => self.verified(&c, &ev, &defaults),
+                        _ => verify::VerifyReport::empty(),
+                    }
+                });
+                let verify_delta = |was: &verify::VerifyReport, c: &Compiled, ev: &Evaluated| {
+                    let now = verify::run_verify(c, ev, &verify::VerifyThresholds::default());
+                    (verify::delta_value(&verify::diff_verify(was, &now, 5)), now)
+                };
                 if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
                     return match self.model.preview(&mut self.eval, &edits, cancelled) {
                         Ok((state, c, ev)) => {
                             let mut fields = vec![("dry_run", flag(true)), ("committed", flag(false)), ("built", checks::built_value(before.as_deref(), &ev, false))];
+                            if let Some(was) = &verify_before {
+                                fields.push(("verify", verify_delta(was, &c, &ev).0));
+                            }
                             add_notes(&mut fields, &state.project);
                             if !placements.is_empty() { fields.push(("placements", arr(placements))); }
                             let changed = self.compiled.as_deref().map(|was| checks::expects_changed(was, &c)).unwrap_or_default();
@@ -4437,6 +4832,12 @@ impl Session {
                         if !placements.is_empty() { fields.push(("placements", arr(placements))); }
                         if let (Some(b), Some((_, e))) = (&before, &built) {
                             fields.push(("diff", plate_diff(b, e)));
+                        }
+                        // a replayed request built nothing: it answers as it did, without a verify
+                        if let (Some(was), Some((c, ev))) = (&verify_before, &built) {
+                            let (delta, now) = verify_delta(was, c, ev);
+                            fields.push(("verify", delta));
+                            self.last_verify = Some((applied.head.text(), verify::VerifyThresholds::default(), now));
                         }
                         self.commit_reply(fields, built)
                     }
@@ -4582,68 +4983,7 @@ impl Session {
                 }
             }
             "plates" => self.plates_tool(args),
-            "export" => {
-                let Some(ev) = self.last.clone() else { return Reply::err("nothing to export yet") };
-                if ev.plate.parts.is_empty() {
-                    return Reply::err("the plate is empty");
-                }
-                // A part drawn from its distance field has no mesh: the export meshes it (the
-                // one place a field part is meshed, besides Mesh shading).
-                let ev = match self.meshed(ev, cancelled) {
-                    Ok(ev) => ev,
-                    Err(e) => return Reply::err(e),
-                };
-                let format = match args.get("format").and_then(Value::as_str) {
-                    Some("stl") => "stl",
-                    Some("3mf") => "3mf",
-                    _ => return Reply::err("'format' must be stl or 3mf"),
-                };
-                let path = match args.get("path").and_then(Value::as_str) {
-                    Some(p) => PathBuf::from(p).with_extension(format),
-                    None => {
-                        let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.documents.clone());
-                        dir.join(format!("{}.{format}", safe_stem(&self.model.name)))
-                    }
-                };
-                let bytes = match format {
-                    "stl" => stl::plate_to_stl(&ev.plate),
-                    _ => {
-                        let mut plate = std::borrow::Cow::Borrowed(&ev.plate);
-                        for (i, name) in ev.part_colors.iter().take(ev.plate.parts.len()).enumerate() {
-                            let rgb = fab_model::eval::shown_color(&ev.colors, &ev.mapped.inks, name);
-                            if plate.parts[i].color[..3] != rgb {
-                                plate.to_mut().parts[i].color[..3].copy_from_slice(&rgb);
-                            }
-                        }
-                        match threemf::plate_to_3mf(&plate, &threemf::Info { title: self.model.name.clone(), designer: String::new() }) {
-                            Ok(b) => b,
-                            Err(e) => return Reply::err(e.to_string()),
-                        }
-                    }
-                };
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                match write_atomic(&path, &bytes) {
-                    Ok(()) => {
-                        let open: usize = ev.plate.parts.iter().map(|p| p.mesh.open_edges()).sum();
-                        let mut fields = vec![
-                            ("exported", s(path.display().to_string())),
-                            ("bytes", int(bytes.len())),
-                            ("parts", int(ev.plate.parts.len())),
-                            ("triangles", int(ev.plate.triangle_count())),
-                        ];
-                        if open > 0 {
-                            fields.push(("warning", s(format!("{open} open edges: some parts are not closed solids"))));
-                        }
-                        if ev.blocking_issues() > 0 {
-                            fields.push(("placement_issues", int(ev.blocking_issues())));
-                        }
-                        Reply::ok(obj(fields))
-                    }
-                    Err(e) => Reply::err(e),
-                }
-            }
+            "export" => self.export_tool(args, cancelled),
             other => Reply::err(format!("unknown tool '{other}'")),
         }
     }
@@ -4662,6 +5002,17 @@ fn the_manifest_holds() {
         assert_eq!(choices.iter().filter_map(Value::as_str).collect::<Vec<_>>(), ["model", "material"]);
         assert!(schema.get("required").unwrap().as_arr().unwrap().iter().all(|v| v.as_str() != Some(argument)));
     }
+    let export = manifest.tools.iter().find(|t| t.name == "export").unwrap();
+    let schema = makepad_model::json::parse(export.parameters.as_bytes()).unwrap();
+    let properties = schema.get("properties").unwrap();
+    let choices = |argument: &str| properties.get(argument).unwrap().get("enum").unwrap().as_arr().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    assert_eq!(choices("format"), ["stl", "3mf", "step", "obj"]);
+    assert_eq!(choices("schema"), ["ap242", "ap214", "ap203ed2"]);
+    assert_eq!(choices("frame"), ["plate", "model"]);
+    for (argument, kind) in [("path", "string"), ("object", "string"), ("strict", "boolean"), ("mtl", "boolean")] {
+        assert_eq!(properties.get(argument).unwrap().get("type").and_then(Value::as_str), Some(kind), "fab.export's {argument}");
+    }
+    assert_eq!(schema.get("required").unwrap().as_arr().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>(), ["format"]);
 }
 
 #[cfg(test)]

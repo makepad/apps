@@ -9,7 +9,8 @@
 use crate::analysis::op::OpStage;
 use crate::blocks::BlockPlan;
 use crate::circuit::{Options, SimCircuit};
-use crate::sparse::{Layout, Lu};
+use crate::schur::{Outcome, SchurState, View};
+use crate::sparse::{order::min_degree_ranked, pattern::Pattern, Layout, Lu, DENSE_MAX};
 use crate::stamp::{Bank, EvalCx, Stamps, Topology, Unk, UnkKind, UnknownInfo};
 use crate::tiers::TierPlan;
 use std::time::Instant;
@@ -282,6 +283,71 @@ struct Chord {
     contracting: bool,
 }
 
+/// Fast's direct step (`Solver::try_direct_solve`): the frozen system of the last converged
+/// transient solve, kept while its iterating devices stay on the lines it was factored with.
+///
+/// Taken right after a transient Newton solve under a time resolution (`EvalCx::bypass`) that
+/// converged with a whole load and a factor at its last iteration, when every iterating bank
+/// says its instances stand on lines (`Bank::affine_snapshot_ok`). That load's `f` and `q` are
+/// affine in `x` along those lines: `f(x, t) = G x + b + b_timed(t)` and `q(x, t) = C x + d +
+/// d_timed(t)`, with `G`, `C` its stamps, `b_timed` and `d_timed` the `Timed` instances' part
+/// (`TierPlan::eval_timed_rhs`) and an iterating boundary's (`Bank::affine_timed_rhs`), and `b`,
+/// `d` the rest, solved for once here. A step at the same `a0` then solves `(G + a0 C) x = -(b +
+/// b_timed(t) + a0 (d + d_timed(t)) + hist)` with the LU already factored, and is taken when every
+/// iterating instance agrees at the solution with the line it stood on (`Bank::affine_guard`, the
+/// test Fast's single pass accepts a point with); otherwise Newton solves the step as before.
+///
+/// Any load, factor or value edit drops it (`Solver::load`, `refresh`, `set_param`, `retune`,
+/// `pin_write`), as does a bank changed directly (`Bank::state_gen`), a moved `gmin` and an `a0`
+/// moved past `A0_HOLD_REL` (grid jitter within it is corrected for, `try_direct_solve`). A
+/// copy of the solver copies it with the banks and the LU it was taken on, so a restored copy
+/// (a snapshot) goes on as the run did. Exact never takes one: it never runs under
+/// `EvalCx::bypass`.
+#[derive(Clone, Default)]
+struct DirectState {
+    /// Direct steps are allowed at all (`Solver::set_direct`; on by default).
+    on: bool,
+    valid: bool,
+    /// The `a0` the LU was factored with (`TierPlan::jac_a0` at the capture).
+    a0: f64,
+    gmin: f64,
+    state_gen: u64,
+    /// `b` and `d` by row: `f` and `q` of the snapshot's load less their time-varying part and
+    /// less `G x` and `C x` at the load's point.
+    b_const: Vec<f64>,
+    d_const: Vec<f64>,
+    /// The capacitance entries of the snapshot's load (row, column, value index), for the charge
+    /// at a direct solution, `q = d + d_timed(t) + C x`.
+    c_entries: Vec<(u32, u32, u32)>,
+    /// Scratch for a step, reused.
+    x_try: Vec<f64>,
+    q_try: Vec<f64>,
+    rhs_try: Vec<f64>,
+    /// Steps taken directly, so far, and on the present snapshot.
+    steps: u64,
+    since_capture: u64,
+    /// A snapshot whose first step failed a guard skips the next `skip` chances to take one,
+    /// doubling up to `MAX_BACKOFF` while that repeats: a device out of its line (a voice being
+    /// struck) costs Newton no extra solve per step. A direct step resets it.
+    backoff: u32,
+    skip: u32,
+}
+
+/// The longest run of converged steps a failing snapshot skips (`DirectState::backoff`).
+const MAX_BACKOFF: u32 = 32;
+
+/// Relative tolerance for holding a factored `a0` across IEEE-754 uniform-grid subtraction
+/// jitter (`k * grid - (k - 1) * grid` varies by up to ~3e-11 over 2 s, ~2e-8 over 1000 s).
+/// Used in Fast under a time resolution (`EvalCx::bypass`); every real step cut (>= 0.1%) misses cleanly.
+const A0_HOLD_REL: f64 = 1e-7;
+
+/// True when a step's `a0` is within `A0_HOLD_REL` of the one the matrix was factored with, so
+/// Fast keeps that factor: the Newton right-hand side still uses the step's own `a0`.
+#[inline]
+fn a0_holds(a0: f64, held: f64) -> bool {
+    held.is_finite() && held != 0.0 && (a0 - held).abs() <= A0_HOLD_REL * held.abs()
+}
+
 #[derive(Clone)]
 pub struct Solver {
     pub unknowns: Vec<UnknownInfo>,
@@ -346,12 +412,26 @@ pub struct Solver {
     cycle_history: Vec<f64>,
     iter_history: Vec<f64>,
     cycle_factors: u64,
+    /// Fast's direct step (`try_direct_solve`).
+    direct: DirectState,
+    /// Fast's Schur step (`try_schur_solve`).
+    schur: SchurState,
+    /// The last solve wrote `q` at the solution itself (a direct step): `charge_at_solution`
+    /// copies it without adding `C dx`.
+    q_at_solution: bool,
+    /// The last Newton iteration was a load and a factored solve (not a chord update).
+    last_full: bool,
 }
 
 pub const KELVIN: f64 = 273.15;
 
 impl Solver {
-    pub fn new(ckt: &SimCircuit) -> Result<Solver, SimDiag> {
+    pub fn new(ckt: &SimCircuit) -> Result<Self, SimDiag> {
+        Self::new_ordered(ckt, !ckt.opts.exact)
+    }
+
+    /// Builds the sparse ordering for this solver. Live runs choose it from their resolution.
+    pub(crate) fn new_ordered(ckt: &SimCircuit, ranked: bool) -> Result<Self, SimDiag> {
         let mut banks = crate::dev::build(ckt).map_err(SimDiag::setup)?;
         let mut topo = Topology::from_nodes(&ckt.nodes);
         for b in banks.iter_mut() {
@@ -366,7 +446,28 @@ impl Solver {
             }
         }
         let entries: Vec<(u32, u32)> = topo.entries.iter().map(|&(r, c)| (r - 1, c - 1)).collect();
-        let (layout, map) = Layout::build(n, &entries, ckt.opts.force_dense);
+        let (layout, map) = if !ranked || ckt.opts.force_dense.unwrap_or(n < DENSE_MAX) {
+            Layout::build(n, &entries, ckt.opts.force_dense)
+        } else {
+            let mut rank = vec![0u8; n];
+            for bank in &mut banks {
+                let device_rank = match bank.kind() {
+                    "b" | "D" | "S" => 1,
+                    "Q" | "M" | "J" => 2,
+                    _ => continue,
+                };
+                // Before remapping, each non-ground stamp is a 1-based request into entries.
+                for &slot in bank.slots().iter() {
+                    if slot != 0 {
+                        let col = entries[slot as usize - 1].1 as usize;
+                        rank[col] = rank[col].max(device_rank);
+                    }
+                }
+            }
+            let (pat, map) = Pattern::from_entries(n, &entries);
+            let ord = min_degree_ranked(&pat, &rank);
+            (Layout::Sparse { pat: pat.into(), ord: ord.into() }, map)
+        };
         let remap = |s: &mut u32| {
             if *s != 0 {
                 *s = map[*s as usize - 1];
@@ -447,6 +548,10 @@ impl Solver {
             cycle_history: Vec::new(),
             iter_history: Vec::new(),
             cycle_factors: 0,
+            direct: DirectState { on: true, ..DirectState::default() },
+            schur: SchurState::new(),
+            q_at_solution: false,
+            last_full: false,
         })
     }
 
@@ -472,6 +577,8 @@ impl Solver {
             None => (0..self.banks.len()).find_map(|b| self.banks[b].set_absorbed(name, key, v).map(|i| (b, i, None, true))),
         };
         let Some((b, i, own, set)) = found else { return false };
+        self.direct.valid = false;
+        self.schur.valid = false;
         self.edited(b, i);
         self.banks.iter_mut().for_each(|bank| bank.value_edited());
         if set {
@@ -490,6 +597,8 @@ impl Solver {
     pub fn retune(&mut self, name: &str, t: f64, source: crate::circuit::Source) -> Option<crate::circuit::Retuned> {
         let (b, i) = self.find_device(name)?;
         let retuned = self.banks[b].retune(i, t, source);
+        self.direct.valid = false;
+        self.schur.valid = false;
         self.edited(b, i);
         self.banks.iter_mut().for_each(|bank| bank.value_edited());
         retuned
@@ -505,7 +614,18 @@ impl Solver {
         if let Some(plan) = &mut self.tiers {
             plan.forget_instant();
         }
-        self.banks[b].feed(i, table, delay)
+        // a direct step reads the fed values at its own time, and judges an echo's gain against
+        // the one it was factored with (`Bank::affine_guard`): new points keep its snapshot
+        let kept = self.direct.valid && self.direct.state_gen == self.banks_state_gen();
+        let kept_schur = self.schur.valid && self.schur.state_gen == self.banks_state_gen();
+        let fed = self.banks[b].feed(i, table, delay);
+        if kept {
+            self.direct.state_gen = self.banks_state_gen();
+        }
+        if kept_schur {
+            self.schur.state_gen = self.banks_state_gen();
+        }
+        fed
     }
 
     /// Writes a GPIO by its bank and instance handle between solves.
@@ -515,8 +635,24 @@ impl Solver {
             return None;
         }
         let written = bank.pin_write(dev.1, t, mode);
+        self.direct.valid = false;
+        self.schur.valid = false;
         self.edited(dev.0, dev.1);
         written
+    }
+
+    /// A bank whose instances changed tier by their own state (`Bank::take_tier_dirty`: a GPIO's
+    /// edge began or ended, a state set on the bank directly) drops the tier plan, so the next
+    /// transient load folds what now rests and evaluates what now moves. Every bank is asked, so
+    /// each clears its flag.
+    fn check_tier_dirty(&mut self) {
+        let mut dirty = false;
+        for b in &mut self.banks {
+            dirty |= b.take_tier_dirty();
+        }
+        if dirty {
+            self.tiers = None;
+        }
     }
 
     /// A value of instance `i` of bank `b` may have changed: a plan that folded it, or that would
@@ -574,6 +710,10 @@ impl Solver {
     /// transient (`Options::tiers`) the iterating ones on top of the folded rest (`tiers`), which
     /// writes the same arrays. Returns the non-converged count and the last such (bank, instance).
     pub fn load(&mut self, cx: &EvalCx) -> (u32, Option<(usize, u32)>) {
+        self.direct.valid = false;
+        self.schur.valid = false;
+        self.q_at_solution = false;
+        self.check_tier_dirty();
         self.chord.contracting = false;
         self.stats.loads += 1;
         let timed;
@@ -634,7 +774,9 @@ impl Solver {
     }
 
     /// One factor-and-solve of the assembled system; `dx` holds the step.
-    fn solve_step(&mut self, integ: Option<Integ>, ex: &Extras) -> Result<(), NewtonFail> {
+    /// `fast`: the step iterates under a time resolution (`EvalCx::bypass`), so the factored `a0`
+    /// may be held through grid jitter (`a0_holds`).
+    fn solve_step(&mut self, integ: Option<Integ>, ex: &Extras, fast: bool) -> Result<(), NewtonFail> {
         let timed = self.profile.is_some().then(Instant::now);
         let n = self.n;
         // After a tiered load without the operating point's extras, the matrix changes only on the
@@ -654,6 +796,10 @@ impl Solver {
         match (integ, plan) {
             (Some(ig), Some(plan)) => {
                 let a0 = ig.a0;
+                // Fast holds the factored `a0` through grid jitter (the right-hand side below
+                // keeps the step's own); Exact never does
+                let hold_a0 = fast && !self.opts.exact && !self.fresh && a0_holds(a0, plan.jac_a0);
+                let jac_a0 = if hold_a0 { plan.jac_a0 } else { a0 };
                 self.dirty.clear();
                 if plan.jac_a0.is_nan() {
                     for s in 0..self.jac.len() {
@@ -667,21 +813,22 @@ impl Solver {
                     let mut write = |slots: &[u32], cols: &[u32]| {
                         for (&s, &col) in slots.iter().zip(cols) {
                             let s = s as usize;
-                            let v = g[s] + a0 * c[s];
+                            let v = g[s] + jac_a0 * c[s];
                             if v.to_bits() != jac[s].to_bits() {
                                 jac[s] = v;
                                 dirty.push(col);
                             }
                         }
                     };
-                    if plan.jac_a0.to_bits() != a0.to_bits() {
+                    if !hold_a0 && plan.jac_a0.to_bits() != a0.to_bits() {
                         write(&plan.a0_slots, &plan.a0_slot_cols);
                         a0_moved = true;
                     }
                     write(&plan.nl_slots, &plan.nl_slot_cols);
                     partial = true;
                 }
-                plan.jac_a0 = a0;
+                // the `a0` the matrix holds: a held one stays pinned, so drift never accumulates
+                plan.jac_a0 = jac_a0;
                 for i in 0..=n {
                     self.dx[i] = -(self.f[i] + a0 * self.q[i] + ig.hist[i]);
                 }
@@ -805,7 +952,7 @@ impl Solver {
     pub fn static_converged(&mut self, cx: &EvalCx) -> bool {
         let (noncon, _) = self.load(cx);
         let mut converged = false;
-        if self.solve_step(None, &Extras::default()).is_ok() {
+        if self.solve_step(None, &Extras::default(), false).is_ok() {
             let mut moved = false;
             for u in 1..=self.n {
                 let d = self.dx[u];
@@ -840,16 +987,40 @@ impl Solver {
         self.iterate(cx, init, integ, ex, max_iter, 0.0)
     }
 
-    pub(crate) fn transient_newton(&mut self, cx: &EvalCx, ig: Integ, itl: u32, start: f64, h: f64, smooth: bool) -> Result<u32, NewtonFail> {
+    /// `smooth`: the step continues the last one with nothing between them (no breakpoint, retry or
+    /// restart); `steady_a0`: it also runs at the full order and the largest step, so its `a0` is
+    /// the one the next steps keep (a Schur snapshot pays off there).
+    pub(crate) fn transient_newton(&mut self, cx: &EvalCx, ig: Integ, itl: u32, start: f64, h: f64, smooth: bool, steady_a0: bool) -> Result<u32, NewtonFail> {
         let commits = self.banks.iter().map(|b| b.commits()).sum();
         self.chord.contracting &= smooth && self.chord.end == start && self.chord.commits == commits
             && (h - self.chord.last_h).abs() <= 0.02 * self.chord.last_h
             && (h - self.chord.h).abs() <= 0.02 * self.chord.h;
         self.chord.commits = commits;
+        if self.try_direct_solve(cx, ig) || self.try_schur_solve(cx, ig) {
+            // no Newton sequence measured a contraction for the chord
+            self.chord.contracting = false;
+            self.chord.last_h = h;
+            self.chord.end = cx.t;
+            self.schur.last_a0 = ig.a0;
+            return Ok(1);
+        }
         let result = self.iterate(cx, false, Some(ig), &Extras::default(), itl, h);
         self.chord.last_h = h;
         self.chord.end = cx.t;
         self.chord.contracting &= result.is_ok();
+        if result.is_ok() {
+            // a conducting transistor breaks every direct snapshot's line guard: skip its m solves
+            let active_schur = self.schur.on && !self.opts.exact && cx.bypass && self.has_active_schur_devs(cx);
+            if !active_schur {
+                self.capture_direct(cx, ig.a0);
+            } else {
+                self.direct.valid = false;
+            }
+            if !self.direct.valid {
+                self.capture_schur(cx, ig.a0, smooth, steady_a0);
+            }
+            self.schur.last_a0 = ig.a0;
+        }
         result
     }
 
@@ -858,6 +1029,7 @@ impl Solver {
     /// Jacobian always gets an ordinary Newton confirmation, so charge_at_solution
     /// and the stiff error filter see the accepted step's C and numeric factors.
     fn chord_step(&mut self, cx: &EvalCx, ig: Integ, previous: Option<f64>) -> Option<bool> {
+        self.check_tier_dirty();
         let plan = self.tiers.as_mut()?;
         if !plan.synced || (ig.a0 - plan.jac_a0).abs() > 0.02 * plan.jac_a0 { return None; }
         let timed = self.profile.is_some().then(Instant::now);
@@ -886,6 +1058,7 @@ impl Solver {
 
     fn iterate(&mut self, cx: &EvalCx, init: bool, integ: Option<Integ>, ex: &Extras, max_iter: u32, h: f64) -> Result<u32, NewtonFail> {
         self.first_move = (0.0, 0);
+        self.q_at_solution = false;
         // a step boundary: Fast takes compiled LU plans here (Exact keeps the interpreted ones)
         if cx.bypass {
             self.lu.adopt();
@@ -903,13 +1076,14 @@ impl Solver {
             let trial = if chord_allowed && self.chord.contracting && !self.fresh && self.chord.uses < 6 && iter < 7 && iter + 1 < max_iter {
                 integ.and_then(|ig| self.chord_step(&cx, ig, previous))
             } else { None };
+            self.last_full = trial.is_none();
             let (noncon, at) = if trial.is_some() {
                 self.chord.uses += 1;
                 if let Some(p) = &mut self.profile { p.chord_updates += 1; }
                 (0, None)
             } else {
                 let status = self.load(&cx);
-                self.solve_step(integ, ex)?;
+                self.solve_step(integ, ex, cx.bypass)?;
                 self.chord.h = h;
                 self.chord.time = cx.t;
                 self.chord.uses = 0;
@@ -1036,9 +1210,14 @@ impl Solver {
     }
 
     /// The charges at the accepted solution: `q + C dx` from the last load and solve. The
-    /// linearised update keeps the discrete charge balance exact (E3 1.2).
+    /// linearised update keeps the discrete charge balance exact (E3 1.2). After a direct step
+    /// `q` is already the charge at the solution (`try_direct_solve`).
     pub fn charge_at_solution(&self, out: &mut [f64]) {
         out.copy_from_slice(&self.q);
+        if self.q_at_solution {
+            out[0] = 0.0;
+            return;
+        }
         for s in self.c_slots() {
             let cv = self.c[s];
             if cv != 0.0 {
@@ -1110,6 +1289,296 @@ impl Solver {
     /// Forces a full factor at the next solve (after a value change that may move pivots).
     pub fn refresh(&mut self) {
         self.fresh = true;
+        self.direct.valid = false;
+        self.schur.valid = false;
+        self.schur.last_a0 = f64::NAN;
+    }
+
+    /// Allows or forbids Fast's direct steps (`try_direct_solve`; allowed by default). Forbidden,
+    /// every transient step is a Newton solve, as before them.
+    pub fn set_direct(&mut self, on: bool) {
+        self.direct.on = on;
+        self.direct.valid = false;
+    }
+
+    /// Transient steps taken by a direct step so far.
+    pub fn direct_steps(&self) -> u64 {
+        self.direct.steps
+    }
+
+    /// Whether a direct step's snapshot stands: taken, and no bank changed since
+    /// (`Bank::state_gen`).
+    pub fn direct_holds(&self) -> bool {
+        self.direct.valid && self.direct.state_gen == self.banks_state_gen()
+    }
+
+    /// The sum of every bank's `state_gen`: each only grows, so the sum moves when any does.
+    fn banks_state_gen(&self) -> u64 {
+        self.banks.iter().fold(0u64, |sum, b| sum.wrapping_add(b.state_gen()))
+    }
+
+    /// Takes Fast's direct-step snapshot (`DirectState`) after a converged transient solve at `cx`
+    /// and `a0`, when its last iteration loaded and factored on the tiered path under a time
+    /// resolution and every iterating bank stands on lines; otherwise there is none.
+    fn capture_direct(&mut self, cx: &EvalCx, a0: f64) {
+        self.direct.valid = false;
+        if !self.direct.on || self.opts.exact || !self.opts.tiers || !self.tiered || self.fresh || !self.last_full
+            || !cx.bypass || !cx.tran || cx.src_scale != 1.0 || cx.gmin.to_bits() != self.opts.gmin.to_bits()
+            || self.profile.as_ref().is_some_and(|p| p.attrib.is_some())
+        {
+            return;
+        }
+        if self.direct.skip > 0 {
+            self.direct.skip -= 1;
+            return;
+        }
+        let Some(plan) = self.tiers.as_deref_mut() else { return };
+        if !plan.synced || !a0_holds(a0, plan.jac_a0) {
+            return;
+        }
+        if self.banks.iter().zip(&plan.iterate).any(|(b, insts)| !insts.is_empty() && !b.affine_snapshot_ok(insts, cx)) {
+            return;
+        }
+        let timed = self.profile.is_some().then(Instant::now);
+        let n = self.n;
+        let d = &mut self.direct;
+        for v in [&mut d.rhs_try, &mut d.q_try, &mut d.x_try, &mut d.b_const, &mut d.d_const] {
+            v.clear();
+            v.resize(n + 1, 0.0);
+        }
+        // the time-varying part at the load's time, as a direct step adds it at its own
+        plan.eval_timed_rhs(&mut self.banks, cx, &mut d.rhs_try, &mut d.q_try);
+        for (b, insts) in self.banks.iter().zip(&plan.iterate) {
+            if !insts.is_empty() && b.has_affine_timed_rhs() {
+                b.affine_timed_rhs(insts, cx, &mut d.rhs_try, &mut d.q_try);
+            }
+        }
+        for r in 1..=n {
+            d.b_const[r] = self.f[r] - d.rhs_try[r];
+            d.d_const[r] = self.q[r] - d.q_try[r];
+        }
+        // less G x and C x at the load's point (the solution less the last update)
+        d.c_entries.clear();
+        for s in 1..self.g.len() {
+            let (r, col) = (self.slot_row[s] as usize, self.slot_col[s] as usize);
+            if r == 0 || col == 0 {
+                continue;
+            }
+            let at = self.x[col] - self.dx[col];
+            let (g, c) = (self.g[s], self.c[s]);
+            if g != 0.0 {
+                d.b_const[r] -= g * at;
+            }
+            if c != 0.0 {
+                d.d_const[r] -= c * at;
+                d.c_entries.push((r as u32, col as u32, s as u32));
+            }
+        }
+        // the `a0` the LU holds, which a held step's own may differ from within `A0_HOLD_REL`
+        d.a0 = plan.jac_a0;
+        d.gmin = cx.gmin;
+        d.since_capture = 0;
+        d.valid = true;
+        self.direct.state_gen = self.banks_state_gen();
+        if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) {
+            p.combine_ns += ns(since);
+        }
+    }
+
+    /// The snapshot no longer serves: a guard that failed on its first step backs the next
+    /// snapshots off (`DirectState::backoff`).
+    fn drop_direct(&mut self, guard_failed: bool) {
+        let d = &mut self.direct;
+        if guard_failed && d.since_capture == 0 {
+            d.backoff = (d.backoff * 2).clamp(1, MAX_BACKOFF);
+            d.skip = d.backoff;
+        }
+        d.valid = false;
+    }
+
+    /// Fast's direct step for the transient step at `cx` with `ig` (`DirectState`): one solve on
+    /// the snapshot's factored system, taken when every iterating instance agrees with its line at
+    /// the solution. True when it set `x`, `dx` and `q` (the charge at the solution); false, with
+    /// nothing changed, when Newton must solve the step.
+    fn try_direct_solve(&mut self, cx: &EvalCx, ig: Integ) -> bool {
+        if !self.direct.valid {
+            return false;
+        }
+        self.check_tier_dirty();
+        let holds = self.direct.on && !self.opts.exact && self.opts.tiers && !self.fresh && cx.bypass && cx.tran && cx.src_scale == 1.0
+            && a0_holds(ig.a0, self.direct.a0) && self.direct.gmin.to_bits() == cx.gmin.to_bits()
+            && self.direct.state_gen == self.banks_state_gen()
+            && self.tiers.as_ref().is_some_and(|p| p.synced && p.jac_a0.to_bits() == self.direct.a0.to_bits());
+        if !holds {
+            self.drop_direct(false);
+            return false;
+        }
+        let timed = self.profile.is_some().then(Instant::now);
+        let n = self.n;
+        let plan = self.tiers.as_deref_mut().expect("checked above");
+        let d = &mut self.direct;
+        d.rhs_try.copy_from_slice(&d.b_const);
+        d.q_try.copy_from_slice(&d.d_const);
+        plan.eval_timed_rhs(&mut self.banks, cx, &mut d.rhs_try, &mut d.q_try);
+        for (b, insts) in self.banks.iter().zip(&plan.iterate) {
+            if !insts.is_empty() && b.has_affine_timed_rhs() {
+                b.affine_timed_rhs(insts, cx, &mut d.rhs_try, &mut d.q_try);
+            }
+        }
+        d.x_try[0] = 0.0;
+        for r in 1..=n {
+            d.x_try[r] = -(d.rhs_try[r] + ig.a0 * d.q_try[r] + ig.hist[r]);
+        }
+        // the LU holds G + d.a0 C: correct for the step's own a0 about the last solution, which
+        // leaves a residual of (a0 - d.a0) C (x - x_prev), far under the tolerances
+        let da0 = ig.a0 - d.a0;
+        if da0 != 0.0 {
+            for &(r, col, s) in &d.c_entries {
+                d.x_try[r as usize] -= da0 * self.c[s as usize] * self.x[col as usize];
+            }
+        }
+        let solving = self.profile.is_some().then(Instant::now);
+        self.lu.solve(&mut d.x_try[1..]);
+        self.stats.solves += 1;
+        let guarding = self.profile.is_some().then(Instant::now);
+        let finite = d.x_try[1..].iter().all(|v| v.is_finite());
+        let agrees = finite && self.banks.iter().zip(&plan.iterate).all(|(b, insts)| insts.is_empty() || b.affine_guard(&d.x_try, insts, cx));
+        if let (Some(since), Some(solving), Some(guarding), Some(p)) = (timed, solving, guarding, self.profile.as_mut()) {
+            p.combine_ns += u64::try_from((solving - since).as_nanos()).unwrap_or(u64::MAX);
+            p.solve_ns += u64::try_from((guarding - solving).as_nanos()).unwrap_or(u64::MAX);
+            p.load_ns += ns(guarding);
+        }
+        if !agrees {
+            // a transistor whose line missed is active: the next snapshot is a Schur one holding it
+            if finite && self.schur.on {
+                for (b, insts) in self.banks.iter_mut().zip(&plan.iterate) {
+                    if !insts.is_empty() && b.supports_schur() {
+                        b.schur_heat(&self.direct.x_try, insts, cx);
+                    }
+                }
+            }
+            self.drop_direct(true);
+            return false;
+        }
+        let timed = self.profile.is_some().then(Instant::now);
+        let d = &mut self.direct;
+        for r in 1..=n {
+            self.dx[r] = d.x_try[r] - self.x[r];
+            self.x[r] = d.x_try[r];
+        }
+        self.dx[0] = 0.0;
+        // the charge at the solution: d + d_timed(t) + C x
+        self.q.copy_from_slice(&d.q_try);
+        for &(r, col, s) in &d.c_entries {
+            self.q[r as usize] += self.c[s as usize] * self.x[col as usize];
+        }
+        self.q[0] = 0.0;
+        self.q_at_solution = true;
+        d.steps += 1;
+        d.since_capture += 1;
+        d.backoff = 0;
+        if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) {
+            p.update_ns += ns(since);
+        }
+        true
+    }
+
+    /// Allows or forbids Fast's Schur steps (`try_schur_solve`; allowed by default).
+    pub fn set_schur(&mut self, on: bool) {
+        self.schur.on = on;
+        self.schur.valid = false;
+    }
+
+    /// Fast's Schur steps so far: (steps taken, inner Newton iterations, snapshots built, steps
+    /// whose inner Newton failed, steps a guard turned back).
+    pub fn schur_stats(&self) -> (u64, u64, u64, u64, u64) {
+        let s = &self.schur;
+        (s.steps, s.inner_iters, s.builds, s.fails, s.trips)
+    }
+
+    /// Transient steps taken by a Schur step so far.
+    pub fn schur_steps(&self) -> u64 {
+        self.schur.steps
+    }
+
+    /// Whether a Schur step's snapshot stands: taken, and no bank changed since; with the size of
+    /// its dense system.
+    pub fn schur_holds(&self) -> Option<usize> {
+        (self.schur.valid && self.schur.state_gen == self.banks_state_gen()).then_some(self.schur.m)
+    }
+
+    /// Takes Fast's Schur snapshot (`crate::schur`) after a converged transient solve at `cx` and
+    /// `a0` that left no direct-step snapshot, on the same conditions as that one: its last
+    /// iteration loaded and factored on the tiered path under a time resolution.
+    /// Only on a smooth step whose `a0` the next ones keep (`steady_a0`, or the last step's held):
+    /// a snapshot on a climbing step size dies at the next step's `a0` before it pays for its `Z`.
+    fn capture_schur(&mut self, cx: &EvalCx, a0: f64, smooth: bool, steady_a0: bool) {
+        self.schur.valid = false;
+        if !(smooth && (steady_a0 || a0_holds(a0, self.schur.last_a0))) {
+            return;
+        }
+        if !self.schur.on || self.opts.exact || !self.opts.tiers || !self.tiered || self.fresh || !self.last_full
+            || !cx.bypass || !cx.tran || cx.src_scale != 1.0 || cx.gmin.to_bits() != self.opts.gmin.to_bits()
+            || self.profile.as_ref().is_some_and(|p| p.attrib.is_some())
+        {
+            return;
+        }
+        let state_gen = self.banks_state_gen();
+        let Some(plan) = self.tiers.as_deref_mut() else { return };
+        if !plan.synced || !a0_holds(a0, plan.jac_a0) {
+            return;
+        }
+        let timed = self.profile.is_some().then(Instant::now);
+        // the `a0` the LU holds
+        let held = plan.jac_a0;
+        let view = View { banks: &mut self.banks, plan, lu: &mut self.lu, n: self.n };
+        let solves = self.schur.build(view, &self.g, &self.c, &self.f, &self.q, &self.x, &self.dx, &self.slot_row, &self.slot_col, &self.abs_tol, held, cx, state_gen);
+        self.stats.solves += solves;
+        if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) {
+            p.solve_ns += ns(since);
+        }
+    }
+
+    /// Whether an iterating instance of a bank with Schur steps is conducting (or did lately), so
+    /// a Schur snapshot, not a direct one, can serve the next steps.
+    fn has_active_schur_devs(&self, cx: &EvalCx) -> bool {
+        let Some(plan) = self.tiers.as_deref() else { return false };
+        self.banks.iter().zip(&plan.iterate).any(|(bank, insts)| {
+            !insts.is_empty() && bank.supports_schur() && insts.iter().any(|&i| bank.schur_active(i as usize, cx))
+        })
+    }
+
+    /// Fast's Schur step for the transient step at `cx` with `ig` (`crate::schur`): the active
+    /// transistors' dense Newton on the snapshot's factored system, taken when every other
+    /// iterating instance agrees with its line at the solution. True when it set `x`, `dx` and `q`
+    /// (the charge at the solution); false, with nothing changed (the transistors' iteration
+    /// history put back), when Newton must solve the step. Exact never takes one.
+    pub fn try_schur_solve(&mut self, cx: &EvalCx, ig: Integ) -> bool {
+        if !self.schur.valid {
+            return false;
+        }
+        self.check_tier_dirty();
+        let holds = self.schur.on && !self.opts.exact && self.opts.tiers && !self.fresh && cx.bypass && cx.tran && cx.src_scale == 1.0
+            && a0_holds(ig.a0, self.schur.a0) && self.schur.gmin.to_bits() == cx.gmin.to_bits()
+            && self.schur.state_gen == self.banks_state_gen()
+            && self.tiers.as_ref().is_some_and(|p| p.synced && p.jac_a0.to_bits() == self.schur.a0.to_bits());
+        if !holds {
+            self.schur.valid = false;
+            return false;
+        }
+        let timed = self.profile.is_some().then(Instant::now);
+        let plan = self.tiers.as_deref_mut().expect("checked above");
+        let view = View { banks: &mut self.banks, plan, lu: &mut self.lu, n: self.n };
+        let outcome = self.schur.step(view, &mut self.x, &mut self.dx, &mut self.q, cx, ig.a0, ig.hist);
+        self.stats.solves += 1;
+        if let (Some(since), Some(p)) = (timed, self.profile.as_mut()) {
+            p.load_ns += ns(since);
+        }
+        if outcome != Outcome::Taken {
+            return false;
+        }
+        self.q_at_solution = true;
+        true
     }
 
     pub fn lu_counts(&self) -> (u64, u64) {

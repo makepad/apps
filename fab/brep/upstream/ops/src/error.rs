@@ -2,6 +2,8 @@
 //! [`std::fmt::Display`] here is a plain statement of the variant for logs and tests.
 
 use solidcore::error::blend::BlendFailure;
+pub use solidcore::error::dome::{DomeRefusal, DomeShape};
+use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
 use std::borrow::Cow;
 
@@ -15,6 +17,12 @@ pub const INVALID_INPUT: i32 = solidcore::error::SM_ERR_INVALID_INPUT;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     /// The kernel's own status (1001 `SM_ERR`, 1007 `SM_ERR_INVALID_INPUT`, …).
+    ///
+    /// Read it through [`Error::is_generic_kernel_failure`] or, where a reader needs more, a
+    /// typed cause. The variant goes when no reader of the number is left (RFC 0024 §7.4).
+    #[deprecated(
+        note = "read `is_generic_kernel_failure()` or a typed cause; the status number goes (RFC 0024 §7.4)"
+    )]
     Status(i32),
     /// Input the kernel refuses, in its words (`SolidError::InvalidInput` or a typed
     /// refusal retained here): the routine and what was wrong, as the kernel states them. Displays as
@@ -46,18 +54,41 @@ pub enum Error {
     /// an operation under [`crate::Contract::Proved`] return this one.
     #[non_exhaustive]
     NotSolidBecause(SolidTest),
-    /// No room for the operation: an inward offset (a shell's wall, faces moved in) leaves none
-    /// inside the body, or a blend is larger than the faces it rolls on allow.
+    /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
+    /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
+    /// that leaves none is [`Error::WallLeavesNoRoom`].
     NoRoom,
+    /// A shell's inward wall for which the kernel's room test shows no cavity, with its sizes
+    /// (solidcraft#27213): the wall; how far in from the faces it is offset from a point of the
+    /// body had to be shown to be (more than this: the wall and half the thinnest cavity kept,
+    /// five times the body's tolerance, so a cavity ten tolerances across); the deepest point the
+    /// test's search reached (by its closest-point solves, not a proof; `None` where it reached
+    /// none); and whether it reached one that deep but could not prove its distance. Its
+    /// [`Error::name`] is [`Error::NoRoom`]'s: the same refusal, with sizes.
+    WallLeavesNoRoom {
+        /// The wall asked for (positive).
+        wall: f64,
+        /// How far in a point had to be shown to be (more than this).
+        needs: f64,
+        /// The deepest point the search found.
+        deepest: Option<f64>,
+        /// A point at least `needs` in was found, but its distance was not proved.
+        unproved: bool,
+    },
     /// An offset whose walls would meet along a line (a shell's): the offsets of two faces
     /// touch without crossing.
     WallsTouch,
-    /// A blend larger than its faces allow, refused with the largest size that builds it
-    /// (the kernel's fit, `SolidError::FilletRefused`): the size, what it sizes, a point at the
-    /// middle of the edge it was found for, a point on the limiting face, and why there is no room,
-    /// when the refusal names them.
+    /// A blend larger than its faces allow, refused with a smaller size: the size, what it
+    /// sizes, a point at the middle of the edge it was found for, a point on the limiting face,
+    /// and why there is no room, when the refusal names them. `builds` says whether the blend
+    /// was built at that size ([`crate::blend`]'s refusals of one size build the kernel's
+    /// estimate once, with the blend's own contract, and name it only where it builds), or the
+    /// size is the kernel's estimate of the largest that fits, not shown to build (building is
+    /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {
-        /// The largest size that builds it.
+        /// The size: one the blend built at (`builds`), else the kernel's estimate of the
+        /// largest that fits; 0 where a blend of one size was built at that estimate and
+        /// refused, so no size is named.
         size: f64,
         /// What the size sizes.
         kind: FitKind,
@@ -67,6 +98,8 @@ pub enum Error {
         face: Option<[f64; 3]>,
         /// Why there is no room.
         why: Option<RoomReason>,
+        /// Whether the blend was built at `size`.
+        builds: bool,
     },
     /// A blend whose surface the kernel could not certify within its tolerance in the work a
     /// certificate is allowed (`BlendFailure::NotCertified`): the round is refused (not built),
@@ -83,6 +116,8 @@ pub enum Error {
     WallFolds {
         /// The largest wall that works.
         largest: Option<f64>,
+        /// A point of the face where the fold is proved, when the kernel names one.
+        at: Option<[f64; 3]>,
     },
     /// The kernel cannot build this exactly yet (a variable radius that is zero inside its
     /// edge): what it cannot.
@@ -104,7 +139,7 @@ pub enum Error {
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
     /// reversed dome not supported yet).
-    Dome(solidcore::topology::brep::dome::DomeRefusal),
+    Dome(DomeRefusal),
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -195,9 +230,14 @@ pub enum Error {
     },
     /// A planar profile the kernel refuses, and why (`solidcore::prism::profile::check_regions`).
     Profile(solidcore::prism::profile::ProfileRefusal),
-    /// A frame-stock path or its section the kernel refuses, including the curve index
-    /// when its exact path checks name one.
-    FrameMember(solidcore::sweep::member::Refusal),
+    /// Input the caller's own checks declined, inside a guarded call ([`crate::session::run_declining`]):
+    /// `kind` names the refusal for failure codes, `words` say why.
+    Declined {
+        /// What kind of refusal it is, as failure codes name it.
+        kind: &'static str,
+        /// Why, in the caller's words.
+        words: String,
+    },
     /// The geometry has no value where one is needed (the kernel's `Degenerate`): a normal
     /// at a pole or an apex, a zero-length vector, a collapsed edge.
     Degenerate,
@@ -377,6 +417,10 @@ pub enum Error {
     },
     /// Ops was called from inside a kernel call or from the failure callback.
     Reentered,
+    /// Another call changed the body while this one built its result on a copy of it: the
+    /// result is not installed and the body stays as the other call left it. Nothing about the
+    /// body is refused; run the operation again on the body as it is now.
+    ChangedMeanwhile,
     /// A classification that needs one nearest point on a face's surface found `found` of them,
     /// also within 100 times the zone tolerance (the kernel's `IntersectFailure::NotOneFoot`,
     /// `compute_point_parameters`, `intersect/point_class.rs`): the point's place on the face is
@@ -481,7 +525,8 @@ pub enum Error {
     },
     /// An offset, shell, thicken, sheet offset or draft the kernel refuses with a reason of
     /// its own (its `OffsetFailure`, other than those [`Error::WallsTouch`],
-    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry): why, and the face it names, by
+    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry, or a surface extension it
+    /// refuses, [`OffsetRefusal::NotExtended`]): why, and the face it names, by
     /// its record index where the call takes the body's [`crate::Order`] (else by its index
     /// among the body's faces), when it names one the body holds.
     OffsetRefused {
@@ -505,6 +550,8 @@ pub enum Error {
     },
     /// A datum construction refused, and why: its typed refusal ([`crate::datum::DatumRefusal`]).
     Datum(crate::datum::DatumRefusal),
+    /// A development refused, and why: the kernel's reason and the record face it reads ([`crate::develop::DevelopRefusal`]).
+    Develop(crate::develop::DevelopRefusal),
 }
 
 /// What failed, as stable data: the same failure always gives the same code, compared as plain
@@ -541,6 +588,12 @@ pub struct FailureCode {
 impl FailureCode {
     /// The kind of a failure ops itself decided, with no kernel error behind it.
     pub const OPS: u16 = 0;
+
+    /// The kind of a fillet or chamfer whose corner's edges the kernel's executive could not
+    /// compute ([`solidcore::error::ErrorKind::CornerEdgesNotComputed`]), for a caller that
+    /// tells that failure by its kind.
+    pub const CORNER_EDGES_NOT_COMPUTED: u16 =
+        solidcore::error::ErrorKind::CornerEdgesNotComputed.code();
 
     /// The code of `call` failing with the kernel's error `e`.
     #[must_use]
@@ -586,9 +639,40 @@ impl Error {
         }
     }
 
-    /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
-    /// of the failure's values in it. A variant keeps its name once released.
+    /// True for [`Error::Status`]: a failure that passes on as a bare status, either a kernel
+    /// failure ops has no type for yet or one of ops' own checks that still reports a kernel
+    /// status (a measure that is not finite, an unclassified locate). A caller that treats every such failure
+    /// alike (for example as one a thinner wall may cure) asks this rather than matching the
+    /// variant, so it stays correct when the status leaves the error (RFC 0024 §7.2, §7.4).
     #[must_use]
+    #[allow(deprecated)] // the status variant this predicate stands in for
+    pub const fn is_generic_kernel_failure(&self) -> bool {
+        matches!(self, Error::Status(_))
+    }
+
+    /// True where the error stands for status 1025 (`SM_ERR_AXIS_INSIDE_FACE`): the kernel's
+    /// `PrimitiveFailure::AxisInsideFace` (a revolution's axis runs inside the face it would
+    /// turn, or a capped partial revolution's axis crosses the face's plane inside the face), or
+    /// an upstream status 1025; [`status`] passes on both as that status. A caller that acts on a
+    /// profile across its axis (for example by saying so in its own words) asks this rather than
+    /// matching the number, so it stays correct when the status leaves the error (RFC 0024 §7.2,
+    /// §7.3 item 2, §7.4). [`is_axis_inside_face`] answers the same with the kernel error in hand.
+    #[must_use]
+    #[allow(deprecated)] // the status variant this predicate stands in for
+    pub const fn is_axis_inside_face(&self) -> bool {
+        matches!(
+            self,
+            Error::Status(solidcore::error::SM_ERR_AXIS_INSIDE_FACE)
+        )
+    }
+
+    /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
+    /// of the failure's values in it. A variant keeps its name once released. Two variants
+    /// share one: [`Error::WallLeavesNoRoom`] is named `"NoRoom"`, the name a shell's no-room
+    /// refusal had before it carried its sizes, so a reader of a failure code cannot tell a
+    /// shell's from a face move's by the name alone (the call in the code does).
+    #[must_use]
+    #[allow(deprecated)] // every variant has its name, the deprecated one too
     pub const fn name(&self) -> &'static str {
         match self {
             Error::Status(..) => "Status",
@@ -599,7 +683,8 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
-            Error::NoRoom => "NoRoom",
+            // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
+            Error::NoRoom | Error::WallLeavesNoRoom { .. } => "NoRoom",
             Error::WallsTouch => "WallsTouch",
             Error::TooLarge { .. } => "TooLarge",
             Error::BlendNotCertified { .. } => "BlendNotCertified",
@@ -621,7 +706,8 @@ impl Error {
             Error::DraftCutsThrough { .. } => "DraftCutsThrough",
             Error::Profile(..) => "Profile",
             Error::Datum(..) => "Datum",
-            Error::FrameMember(..) => "FrameMember",
+            Error::Declined { kind, .. } => kind,
+            Error::Develop(..) => "Develop",
             Error::Degenerate => "Degenerate",
             Error::UnsureRegion { .. } => "UnsureRegion",
             Error::DraftCornerRefused { .. } => "DraftCornerRefused",
@@ -644,6 +730,7 @@ impl Error {
             Error::OutOfFuel { .. } => "OutOfFuel",
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
             Error::Reentered => "Reentered",
+            Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::Record(..) => "Record",
@@ -692,7 +779,9 @@ pub enum OpenLoop {
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
-/// `OffsetFailure` names it. More reasons get names of their own, so match it with a wildcard.
+/// `OffsetFailure` names it, or its refusal to extend a face's surface
+/// ([`OffsetRefusal::NotExtended`]). More reasons get names of their own, so match it with a
+/// wildcard.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OffsetRefusal {
@@ -758,7 +847,8 @@ pub enum OffsetRefusal {
     /// In a local operation, the face (a band bounded by two faces, such as a narrow ring
     /// between a countersink's cone and the well below it) closes to nothing as the faces
     /// move: its two sides would pass over each other and turn it inside out. `largest` is
-    /// how far the faces could move before it closes.
+    /// how far the faces could move before it closes. Also names a shell opening
+    /// whose opposing tube rails meet: the wall must be less than half their separation.
     FaceCloses {
         /// How far the faces could move before the face closes.
         largest: f64,
@@ -783,9 +873,74 @@ pub enum OffsetRefusal {
     /// An offset face has a gap in its loops, and the segment that would bridge it is not
     /// established within tolerance.
     LoopGapUncertified,
+    /// The moved face's new surface and a face beside it that stays (`side`) have no common
+    /// point within `clear` of `vertex`, where their edge ends: their meeting turns back short
+    /// of it (a notch's wall passed by a drafted side), so no extension of that face reaches
+    /// the moved one there, and it would have to be cut back, a change of topology the
+    /// operation does not make (solidcraft#18252). `side` and `vertex` by their record
+    /// indices, `None` where the call's order does not hold them.
+    SideMissesFace {
+        /// The face beside it.
+        side: Option<usize>,
+        /// The end of their edge.
+        vertex: Option<usize>,
+        /// How far from the vertex they are proved to have no common point.
+        clear: f64,
+    },
+    /// Where a face the shell opens is tangent to a closed face (a round's tangent edge on the
+    /// open face), the offset edges on the two sides of the step between them do not both end
+    /// on their curves within tolerance: a feature that crosses the tangent edge (a hole or a
+    /// boss) moves an end there, and that end, found where the open face and the round's offset
+    /// meet tangentially, lies off the edge's curve.
+    TangentGapUncertified,
+    /// A shell opens a face that a feature stands on, and the feature overhangs a face tangent
+    /// to the open face (a boss on a top whose edge is rounded, crossing the round's tangent edge
+    /// onto the round). The shell takes the cavity up to the open face under the feature, which
+    /// would then touch the walls only along the curve where its underside meets the tangent
+    /// face: this shell does not build that. `at` is where the underside, the open face and the
+    /// tangent face meet.
+    FeatureOverhangsOpening {
+        /// Where the feature's underside, the open face and the tangent face meet.
+        at: [f64; 3],
+    },
+    /// A closed inset shell at a wall of exactly half a dome's radius (a sphere's cap standing
+    /// on a plane): the dome's inset ball, kept as a void of its own above that wall
+    /// (solidcraft#22788), touches the main cavity at one point, `at`, so the two voids would
+    /// meet there and the body would be no manifold solid. `face` is the dome's index in the
+    /// body's record, where known.
+    VoidsTouch {
+        /// The dome's face.
+        face: Option<usize>,
+        /// Where the two voids would touch.
+        at: [f64; 3],
+    },
+    /// The offset of a face loses its surface's periodic seam, and the seam meets the face's
+    /// boundary at `ends` ends on `rims` rims: the boundary is rebuilt only where the seam
+    /// meets one closed rim (an edge or a closed chain of edges) at two ends (solidcraft#22792).
+    /// `face` is the face's index in the
+    /// body's record, where known.
+    SeamIncidence {
+        /// The face whose offset loses its seam.
+        face: Option<usize>,
+        /// The boundary ends the seam meets.
+        ends: usize,
+        /// The rims those ends lie on.
+        rims: usize,
+    },
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
+    /// A face's surface cannot be extended past its edges as far as the faces beside it need
+    /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
+    /// B-spline's weight would not stay positive within the distance, a sphere would run past
+    /// its pole, a cone past its apex, a length was not measured). `largest` is an extension
+    /// the kernel found to work, where it names one; not proved the largest.
+    NotExtended {
+        /// Why the kernel refuses the extension.
+        refusal: ExtendRefusal,
+        /// An extension that works, where the kernel names one.
+        largest: Option<f64>,
+    },
     /// The body built fails what the input did not: what.
     Unsound {
         /// What the built body fails.
@@ -878,13 +1033,115 @@ impl std::fmt::Display for OffsetRefusal {
                     "a gap in its offset's loops cannot be bridged within tolerance"
                 )
             }
+            OffsetRefusal::SideMissesFace {
+                side,
+                vertex,
+                clear,
+            } => write!(
+                f,
+                "{} beside it never meets its new surface within {} of {}, where their \
+                 edge ends: no extension of that face reaches it there, and the offset does \
+                 not cut the face back",
+                named("face", *side, "a face"),
+                down_to_4_places(*clear),
+                named("vertex", *vertex, "a vertex")
+            ),
+            OffsetRefusal::TangentGapUncertified => write!(
+                f,
+                "where it is tangent to an open face, an end of its offset edge lies off the edge's \
+                 curve by more than tolerance"
+            ),
+            OffsetRefusal::FeatureOverhangsOpening { at: [x, y, z] } => write!(
+                f,
+                "a feature standing on the open face overhangs a round tangent to it (at ({}, {}, \
+                 {})): this shell takes the hollow up to the open face under the feature, so the \
+                 feature would be held only along the curve where its underside meets the round, \
+                 and that is not built",
+                down_to_4_places(*x),
+                down_to_4_places(*y),
+                down_to_4_places(*z)
+            ),
+            OffsetRefusal::VoidsTouch { face, at: [x, y, z] } => {
+                match face {
+                    Some(i) => write!(f, "the wall is exactly half the radius of the dome of face {i}")?,
+                    None => write!(f, "the wall is exactly half the radius of a dome")?,
+                }
+                write!(
+                    f,
+                    ": its inset ball, kept as a void of its own above that wall, would touch the \
+                     main cavity at one point ({}, {}, {}), where the two voids meet and the body \
+                     is no manifold solid, so it is not built",
+                    down_to_4_places(*x),
+                    down_to_4_places(*y),
+                    down_to_4_places(*z)
+                )
+            }
+            OffsetRefusal::SeamIncidence { face, ends, rims } => {
+                let plural = |n: usize, one: &'static str, many: &'static str| {
+                    if n == 1 {
+                        one
+                    } else {
+                        many
+                    }
+                };
+                match face {
+                    Some(i) => write!(f, "the offset of face {i}")?,
+                    None => write!(f, "a face's offset")?,
+                }
+                write!(
+                    f,
+                    " loses its surface's seam, which meets the face's boundary at {ends} {} on \
+                     {rims} {}: the boundary is rebuilt only where the seam meets one closed rim, \
+                     an edge or a closed chain of edges, at two ends",
+                    plural(*ends, "end", "ends"),
+                    plural(*rims, "rim", "rims")
+                )
+            }
             OffsetRefusal::EdgeVanishes => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
             ),
+            OffsetRefusal::NotExtended { refusal, largest } => {
+                let why = match refusal {
+                    ExtendRefusal::WeightVanishes => "a weight of its B-spline would not stay positive",
+                    ExtendRefusal::PastPole => "it would run past a sphere's pole",
+                    ExtendRefusal::PastApex => "it would run past a cone's apex",
+                    ExtendRefusal::OverATurn => "it would run over a full turn",
+                    ExtendRefusal::NotExact => {
+                        "its length across the side could not be measured to the kernel's stop"
+                    }
+                    ExtendRefusal::LengthNotMet => "the extended length is not certified",
+                    _ => "the kernel refuses the extension",
+                };
+                write!(
+                    f,
+                    "a face's surface cannot be extended past its edges as far as the faces \
+                     beside it need to meet it: {why}"
+                )?;
+                match largest {
+                    Some(l) => write!(f, "; an extension of {} works", down_to_4_places(*l)),
+                    None => Ok(()),
+                }
+            }
             OffsetRefusal::Unsound { what } => write!(f, "{what}"),
             OffsetRefusal::Phrase { phrase, .. } => f.write_str(phrase),
         }
+    }
+}
+
+/// "face 3" for a record index, else `none` ("a face").
+fn named(kind: &str, index: Option<usize>, none: &str) -> String {
+    index.map_or_else(|| none.to_owned(), |i| format!("{kind} {i}"))
+}
+
+/// A proved distance bound for a message, cut to 4 decimal places: written to 12 places, then
+/// truncated, which rounds a non-negative bound down, so the shorter claim still holds. The text
+/// is the same on every platform, where the full value's last digit is not.
+fn down_to_4_places(bound: f64) -> String {
+    let full = format!("{bound:.12}");
+    match full.find('.') {
+        Some(dot) => full.get(..dot + 5).unwrap_or(&full).to_owned(),
+        None => full,
     }
 }
 
@@ -1026,6 +1283,9 @@ pub enum RoomReason {
     /// A round passes over the face it ends on: that face falls away under it, so nothing
     /// ends the round there.
     EndPassesOverEndFace,
+    /// No geometry was found for a corner where the rounds meet at this size (the fillet
+    /// executive's "Unable to Compute Geometry"); a smaller size may build.
+    CornerNotBuilt,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -1039,9 +1299,9 @@ pub enum FitKind {
     Scale,
     /// A chord round's width.
     Chord,
-    /// A bead's leg: from its joint to its toe ([`crate::bead`]).
+    /// A bead's leg: from its joint to its toe (`solidcore_ops::bead`).
     Leg,
-    /// A bead's sagitta: how far the middle of its arc stands off the chord ([`crate::bead`]).
+    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcore_ops::bead`).
     Sagitta,
 }
 
@@ -1072,6 +1332,9 @@ impl RoomReason {
             }
             RoomReason::EndPassesOverEndFace => {
                 "the round passes over the face it ends on, which falls away under it, so nothing ends the round there"
+            }
+            RoomReason::CornerNotBuilt => {
+                "no corner where its rounds meet could be built at this size"
             }
         }
     }
@@ -1113,6 +1376,7 @@ impl FitKind {
 }
 
 impl std::fmt::Display for Error {
+    #[allow(deprecated)] // the status variant displays as before
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Status(INVALID_INPUT) => {
@@ -1121,6 +1385,7 @@ impl std::fmt::Display for Error {
             Error::Status(s) => write!(f, "solidcore failed (status {s})"),
             Error::Dome(refusal) => write!(f, "{refusal}"),
             Error::Datum(refusal) => write!(f, "{refusal}"),
+            Error::Develop(refusal) => write!(f, "{refusal}"),
             Error::Refused { operation, reason } => write!(f, "{operation}: {reason}"),
             Error::Argument => write!(f, "invalid argument"),
             Error::Empty => write!(f, "the result is empty"),
@@ -1133,6 +1398,28 @@ impl std::fmt::Display for Error {
                 write!(f, "the body is not a closed solid facing out: {test}")
             }
             Error::NoRoom => write!(f, "no room"),
+            &Error::WallLeavesNoRoom {
+                wall,
+                needs,
+                deepest,
+                unproved,
+            } => {
+                write!(
+                    f,
+                    "the room test could not certify a cavity: a wall of {} needs a point more than {} in from the faces it is offset from",
+                    Length(wall),
+                    Length(needs)
+                )?;
+                match deepest {
+                    Some(d) if unproved => write!(
+                        f,
+                        "; a point {} in was found, but its distance was not proved",
+                        Length(d)
+                    ),
+                    Some(d) => write!(f, "; the deepest point the search found is {} in", Length(d)),
+                    None => write!(f, "; the search reached no point inside"),
+                }
+            }
             Error::RailPastTolerance {
                 asked,
                 reached,
@@ -1149,14 +1436,23 @@ impl std::fmt::Display for Error {
             Error::DefinitionNotCertified { face, eps } => {
                 write!(f, "the definition of face {face} does not certify its net within {eps}")
             }
-            Error::TooLarge { size, kind, .. } => {
+            Error::TooLarge {
+                size,
+                kind,
+                builds: true,
+                ..
+            } => {
+                write!(f, "too large: it builds at a {kind:?} of {size}")
+            }
+            Error::TooLarge { size, kind, .. } if *size > 0.0 => {
                 write!(f, "too large: the largest {kind:?} that fits is {size}")
             }
+            Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,
                 "the blend could not be certified within its tolerance in the work allowed ({halvings} spans halved, {stations} stations)"
             ),
-            Error::WallFolds { largest } => write!(f, "the wall folds (largest {largest:?})"),
+            Error::WallFolds { largest, .. } => write!(f, "the wall folds (largest {largest:?})"),
             Error::CornerUnsupported { why, at } => {
                 write!(f, "a blend corner of this kind is not supported yet")?;
                 if let Some([x, y, z]) = at {
@@ -1231,7 +1527,7 @@ impl std::fmt::Display for Error {
                         "free-form segments must be finite and of some length",
                 }
             ),
-            Error::FrameMember(reason) => reason.fmt(f),
+            Error::Declined { words, .. } => f.write_str(words),
             Error::Degenerate => write!(f, "degenerate geometry where a value is needed"),
             Error::UnsureRegion { region } => {
                 write!(f, "unsure whether region {region} is material")
@@ -1308,6 +1604,10 @@ impl std::fmt::Display for Error {
                 f,
                 "solidcore-ops was called from inside a call or the failure callback"
             ),
+            Error::ChangedMeanwhile => write!(
+                f,
+                "the body was changed by another call while this one was built: nothing was changed"
+            ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
             // one message for both: which a cut reaches first can differ by platform
             Error::LoopLeftOpen(_) => f.write_str(
@@ -1380,6 +1680,22 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// A length in an error's words: six decimals (a tenth of the kernel's tolerance), trailing
+/// zeros dropped, so `12.5 - 4e-5` reads `12.49996`, not `12.499960000000001`.
+struct Length(f64);
+
+impl std::fmt::Display for Length {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = format!("{:.6}", self.0);
+        let s = if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            &s
+        };
+        f.write_str(s)
+    }
+}
+
 /// An operation's result.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -1392,12 +1708,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Noted for the call running on this thread ([`crate::session::noted`]), so a refusal of it
 /// keeps the kernel's [`FailureCode`].
 #[must_use]
-pub(crate) fn status(e: SolidError) -> Error {
+pub fn status(e: SolidError) -> Error {
     let (kind, operation, class) = (e.kind(), e.operation(), e.class());
     crate::session::noted_as(kind.code(), operation, class, typed(e))
 }
 
 /// [`status`]'s typing of the kernel error `e`.
+#[allow(deprecated)] // a kernel failure ops has no type for passes on as its status
 fn typed(e: SolidError) -> Error {
     use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::intersect::IntersectFailure;
@@ -1406,8 +1723,15 @@ fn typed(e: SolidError) -> Error {
     if let Some(d) = e.datum_failure() {
         return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
     }
+    if let Some(d) = e.develop_failure() {
+        return Error::Develop(crate::develop::DevelopRefusal {
+            face: None,
+            why: *d,
+        });
+    }
     match e {
         SolidError::InvalidInput { operation, reason } => Error::Refused { operation, reason },
+        e @ SolidError::MeshTopology { .. } => Error::Mesh(e.to_string().into()),
         SolidError::NotConverged { .. } => Error::Status(SM_ERR_NOT_CONVERGING),
         SolidError::NotFound { .. } => Error::Status(SM_ERR),
         SolidError::Degenerate { .. } => Error::Degenerate,
@@ -1490,44 +1814,124 @@ fn typed(e: SolidError) -> Error {
     }
 }
 
+/// True when the kernel error `e` means the call gave no answer on its input, so a caller
+/// that skips an entity when a call fails may skip it (`session::answer`, and a client's calls
+/// that skip an entity when the call fails): `e` is an operation failure
+/// ([`SolidError::is_operation_failure`]: a typed failure, a status not typed yet or a
+/// refused blend), and nothing in its cause chain ([`SolidError::cause`]) is a solidcore-side
+/// failure ([`SolidError::is_port_failure`]), a stop the caller asked for
+/// ([`SolidError::is_cancelled`]: cancelled or out of fuel) or a blend certificate that spent
+/// its work budget ([`SolidError::is_not_certified`]). Those say a call was unported, the
+/// caller stopped it or the work was given up, not what the operation answers on its input, so
+/// the caller's call fails with them.
+///
+/// It decides on the error's variants and kinds, not on its status number (RFC 0024 §7.3,
+/// step A; an `Upstream`'s kind comes from its code, but no status maps to a port-failure
+/// kind), and answers as `is_status_answer()` with no certificate past its budget in the chain
+/// did.
+#[must_use]
+pub fn is_no_answer(e: &SolidError) -> bool {
+    e.is_operation_failure()
+        && !e.is_port_failure()
+        && !std::iter::successors(Some(e), |e| e.cause())
+            .any(|c| c.is_cancelled() || c.is_not_certified())
+}
+
+/// The status a caller whose own error still has a status variant passes on for the kernel
+/// error `e`, or `None` when it types `e` itself. This is the mapping SolidCraft's
+/// `smlib::core::blend::status` does with the kernel error in hand, so the caller reads it here
+/// instead of naming `SolidError::Upstream`, `sm_status` and `is_status_answer` (RFC 0024 §7.2
+/// item 3, §7.3 item 4):
+///
+/// - an [`SolidError::Upstream`]: its code;
+/// - a failure of a family that replaced a status its routine returned (a B-spline method's;
+///   an intersection, primitive, mass-property, healing, geometry-utility, query, topology or
+///   surface routine's; a sweep, curve or offset routine's that replaced one): its status;
+/// - a failure of the Boolean engine (a `boolean::` stage) that is a status answer
+///   ([`SolidError::is_status_answer`]): its status. A stage that failed because a call is not
+///   ported, or because it was cancelled, is not one.
+///
+/// A blend failure that [`crate::blend::failure`] types gives `None`, because the caller takes
+/// that first. This function goes when the status variant goes (RFC 0024 §7.4).
+#[must_use]
+pub fn passed_status(e: &SolidError) -> Option<i32> {
+    use solidcore::error::{
+        curve::CurveFailure, nurbs::NurbsFailure, offset::OffsetFailure, sweep::SweepFailure,
+        SM_ERR,
+    };
+    if crate::blend::failure(e).is_some() {
+        return None;
+    }
+    if let SolidError::Upstream { code, .. } = e {
+        return Some(*code);
+    }
+    let stands_for_status = matches!(e.nurbs_failure(), Some(NurbsFailure::BSpline(_)))
+        || e.intersect_failure().is_some()
+        || e.primitive_failure().is_some()
+        || e.mass_failure().is_some()
+        || e.heal_failure().is_some()
+        || e.geom_failure().is_some()
+        || e.sweep_failure()
+            .is_some_and(SweepFailure::replaces_upstream_status)
+        || e.query_failure().is_some()
+        || e.topology_failure().is_some()
+        || e.curve_failure()
+            .is_some_and(CurveFailure::replaces_upstream_status)
+        || e.surface_failure().is_some()
+        || e.offset_failure()
+            .is_some_and(OffsetFailure::replaces_upstream_status);
+    if stands_for_status {
+        return Some(e.sm_status().unwrap_or(SM_ERR));
+    }
+    let boolean = matches!(e, SolidError::Failed(f) if f.operation.starts_with("boolean::"));
+    if boolean && e.is_status_answer() {
+        return e.sm_status();
+    }
+    None
+}
+
+/// True where the kernel error `e` is a profile across its axis: the kernel's
+/// `PrimitiveFailure::AxisInsideFace`, or an upstream status 1025 (`SM_ERR_AXIS_INSIDE_FACE`).
+/// It answers as [`Error::is_axis_inside_face`] does on [`status`]`(e)`, for a caller that maps
+/// the kernel error itself (SolidCraft's `smlib::core::blend::status`), so it can tell the case
+/// without naming `SolidError::Upstream` or the status (RFC 0024 §7.2 item 2, §7.3 items 2
+/// and 4).
+#[must_use]
+pub fn is_axis_inside_face(e: &SolidError) -> bool {
+    use solidcore::error::{primitive::PrimitiveFailure, SM_ERR_AXIS_INSIDE_FACE};
+    matches!(
+        e.primitive_failure(),
+        Some(PrimitiveFailure::AxisInsideFace)
+    ) || matches!(
+        e,
+        SolidError::Upstream {
+            code: SM_ERR_AXIS_INSIDE_FACE,
+            ..
+        }
+    )
+}
+
 /// The kernel-to-ops typing of `compute_point_parameters`' ambiguous point solve: the typed
 /// refusal carries its count and keeps its status; the `union_all` retry in SolidCraft fires on
 /// it and on nothing else.
 #[cfg(test)]
-mod not_one_foot_tests {
-    use super::{status, Error};
-    use solidcore::error::{intersect::IntersectFailure, Failure, Reason};
+#[path = "error__not_one_foot_tests.rs"]
+mod not_one_foot_tests;
 
-    #[test]
-    fn the_kernel_refusal_becomes_the_typed_error() {
-        let e = Failure::new(
-            "intersect::compute_point_parameters",
-            Reason::Intersect(IntersectFailure::NotOneFoot { found: 2 }),
-        )
-        .into_error();
-        let typed = status(e);
-        assert_eq!(typed, Error::NotOneFoot { found: 2 });
-        assert_eq!(
-            typed.to_string(),
-            "a classification found 2 nearest points on the face's surface, where one is needed"
-        );
-    }
-}
+/// solidcraft#27213: a shell's no-room refusal reads its lengths to six decimals, once, and
+/// says which of its three answers the search gave; its name stays `NoRoom`.
+#[cfg(test)]
+#[path = "error__wall_room_tests.rs"]
+mod wall_room_tests;
 
 #[cfg(test)]
-mod datum_tests {
-    use super::{status, Error};
-    use crate::datum::DatumRefusal;
-    use solidcore::error::datum::DatumFailure;
-    use solidcore::error::{Failure, Reason};
+#[path = "error__datum_tests.rs"]
+mod datum_tests;
 
-    #[test]
-    fn a_datum_refusal_arrives_typed() {
-        let e = Failure::new(
-            "geom::datum::test",
-            Reason::Datum(DatumFailure::ParallelPlanes),
-        )
-        .into_error();
-        assert_eq!(status(e), Error::Datum(DatumRefusal::ParallelPlanes));
-    }
-}
+/// [`is_no_answer`] and [`Error::is_generic_kernel_failure`] name variants, never a status
+/// number (RFC 0024 §7.2, §7.3 step A). [`Error::is_axis_inside_face`] stands in for one
+/// status number, 1025, until the status leaves the error (§7.4).
+#[cfg(test)]
+#[path = "error__no_answer_tests.rs"]
+mod no_answer_tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

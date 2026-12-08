@@ -31,6 +31,14 @@ impl<const C: usize> LazyGrid<C> {
         self.rows[y].get_or_init(|| (0..self.w).map(|x| fill(x, y)).collect())
     }
 
+    /// Makes row `y` now if it is not made yet (a prefill spread over a pool before the lookups read it, so they need
+    /// not wait on one another's rows); the bits are the ones its first read would make. A row past the grid is none.
+    pub(crate) fn fill_row(&self, y: usize, fill: &(dyn Fn(usize, usize) -> [f32; C] + Sync)) {
+        if y < self.h {
+            self.row(y, fill);
+        }
+    }
+
     /// The grid at (u, v), filling the two rows it reads on first use; 0 where a coordinate is not finite.
     pub(crate) fn sample(&self, u: f32, v: f32, fill: &(dyn Fn(usize, usize) -> [f32; C] + Sync)) -> [f32; C] {
         if !(u.is_finite() && v.is_finite()) {

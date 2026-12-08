@@ -110,11 +110,29 @@ pub struct FitSplineBounds {
     pub bulge: f64,
 }
 
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-    
+/// Maximum number of active control points per planar B-spline span (`MAX_BEZIER_DEGREE + 1`).
+pub const MAX_BSPLINE_COLS: usize = crate::MAX_BEZIER_DEGREE + 1;
 
-    
+/// Exact closest-point result on a non-rational planar B-spline, including the active control
+/// point indices, basis weights, and unit left normal for envelope-theorem derivatives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanarBsplineClosest {
+    /// Signed distance to the curve (positive on the left of its tangent).
+    pub signed_dist: f64,
+    /// Unit left normal at the closest point, or zero when the tangent is degenerate.
+    pub normal: Vec2,
+    /// Effective spline degree (`1..=MAX_BEZIER_DEGREE`).
+    pub degree: usize,
+    /// Control-point indices active on the winning knot span (`0..=degree` are populated).
+    pub cp_indices: [usize; MAX_BSPLINE_COLS],
+    /// Cox–de Boor basis weights for `cp_indices` at the closest parameter (`0..=degree`).
+    pub basis: [f64; MAX_BSPLINE_COLS],
+    /// Whether the closest point is interior, C1-smooth, orthogonal, non-degenerate, and
+    /// unambiguous so the envelope-theorem gradient applies directly.
+    pub analytic_grad_ok: bool,
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1.
+
+#[cfg(test)]
+#[path = "curve_query_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, T1.

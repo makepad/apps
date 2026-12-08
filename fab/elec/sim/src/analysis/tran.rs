@@ -930,8 +930,13 @@ impl Stepper {
             profile_ns!(s, timed, predict_ns);
             let res = match warmed {
                 Some(res) => res,
-                None => s.transient_newton(&cx, Integ { a0, hist: &self.hist_vec }, itl, t0, h,
-                    kind == 0 && !(lands && t1 == self.next_bp) && !self.retried && self.since_restart > 0),
+                None => {
+                    let smooth = kind == 0 && !(lands && t1 == self.next_bp) && !self.retried && self.since_restart > 0;
+                    // at the full order and the largest step the next steps keep this a0
+                    let steady_a0 = smooth && order == usize::from(max_order)
+                        && (h >= 0.999 * self.max_step || (self.grid > 0.0 && h >= 0.999 * self.grid));
+                    s.transient_newton(&cx, Integ { a0, hist: &self.hist_vec }, itl, t0, h, smooth, steady_a0)
+                }
             };
             timed = s.profile.is_some().then(Instant::now);
             s.stats.steps += 1;

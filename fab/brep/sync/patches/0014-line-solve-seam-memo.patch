@@ -1,18 +1,18 @@
 Solidsync-Patch: 0014 line-solve-seam-memo
-Crate: upstream/kernel
+Crate: upstream/kernel-core
 What: `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs.
-Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: Performance only. The line solver in surface/surface/p1.rs keeps repeated seam answers. Bodies, trims and meshes are bit for bit unchanged.
 Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep-model/corpus::a_rounded_shell_matches_with_the_seam_memo_verified
 Upstreamable: yes: a per-solve memo of a pure predicate, off with memoize_curve_caches
-Files: src/lib.rs base=74aa46a45af6d13028109f8725254549dda2f95d29a21dac088d20b54f92ea69 result=1a786d14aa928fcf262043b1fe6174a8a13b21195cad370b39d09e732a1a23be
+Files: src/lib.rs base=e69e52e0dc34b6259f1b4e6fd2ec9eb149b27dc8db5b4ed6c2344cb6a56bad32 result=bd5aadf0227b3ce27bf63a9df6396412f2658e0855ddf24eec905d2857cd3362
 Files: src/makepad_seam_memo.rs base=- result=ef313730f74a0702feba814b36387915fa094d23cae0b3e8fb9a03129c3baad0
-Files: src/surface/surface/p1.rs base=27f9f44e636dc1e37bb7fec38f413f41aa65bd6ebb19e4ce3aed329f16836e85 result=e604477753478f4a08cbb41cfa1f90bfe4a76703aeac019198d97f9ed07699bc
-Files: src/surface/surface/p2.rs base=2aff24b8d47387b846f6baae511fed5d77fe201fe727cf54098fba7105c741a9 result=9b59c2b41fbe9a8efa55167b5a78e141560602c1c866091875fb9e351da5d34d
-Files: src/surface/surface/p5.rs base=e2fe77dfd50b19f616fadd8181d5dc36724a5afcd3b7bfbd43d9b4e8e0a22dfa result=96846828cc0615a8f43f7e9a8fd511403209f4add0bb58af4bf46c04c1f6763a
+Files: src/surface/surface/p1.rs base=b31465174060bee9490c778af894b0590fde837164c2ba6fa46f9d93716711b9 result=4f43df0dfd2d964c42a7051031829ea7cae3851974ab69a9d186a85ffc3f6809
+Files: src/surface/surface/p2.rs base=bbb8556786ab6f990e21ac543ce6702669f76e12794d23b43bc774b38159b120 result=3a06f085c6155bd63a27f39dbf8622eb80a494c423e2eb2da75a064c74cbcb8b
+Files: src/surface/surface/p5.rs base=cc452b7af82629e8aea67c70f98ac18909ac2e600636c87d867c0b4abea52e02 result=97943ad52d8538bb27210c57c7bcbc7858e20175c76c524bef59c836b1b8cc61
 ---
 diff --git a/src/lib.rs b/src/lib.rs
-index b5544a5..031aa07 100644
+index 05a847d7b3..5e0562daec 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -44,6 +44,7 @@ pub mod kernel;
@@ -21,11 +21,11 @@ index b5544a5..031aa07 100644
  pub mod makepad_hooks;
 +pub mod makepad_seam_memo;
  pub mod math;
- pub mod mesh_reconstruction;
  pub mod topology;
+ 
 diff --git b/src/makepad_seam_memo.rs b/src/makepad_seam_memo.rs
 new file mode 100644
-index 0000000..ef09546
+index 0000000000..ef095460e6
 --- /dev/null
 +++ b/src/makepad_seam_memo.rs
 @@ -0,0 +1,117 @@
@@ -147,10 +147,10 @@ index 0000000..ef09546
 +    }
 +}
 diff --git a/src/surface/surface/p1.rs b/src/surface/surface/p1.rs
-index ce5c605..045cb20 100644
+index 908e91e726..3345843641 100644
 --- a/src/surface/surface/p1.rs
 +++ b/src/surface/surface/p1.rs
-@@ -4674,6 +4674,7 @@ impl<'t, 's, O: SolutionObject> LsiGlobalSolver<'t, 's, O> {
+@@ -4749,6 +4749,7 @@ impl<'t, 's, O: SolutionObject> LsiGlobalSolver<'t, 's, O> {
          Self {
              kernel: k,
              base: GlobalSolver::with_tree_and_kernel(k, surface_tree, 2),
@@ -159,10 +159,10 @@ index ce5c605..045cb20 100644
              uv_domain,
              line_point,
 diff --git a/src/surface/surface/p2.rs b/src/surface/surface/p2.rs
-index e0444d1..e42f490 100644
+index 3bd10375c5..8e30f5b6de 100644
 --- a/src/surface/surface/p2.rs
 +++ b/src/surface/surface/p2.rs
-@@ -8050,6 +8050,8 @@ pub fn cs_are_perpen_disjoint_in<O: Copy + PartialEq>(
+@@ -8207,6 +8207,8 @@ pub fn cs_are_perpen_disjoint_in<O: Copy + PartialEq>(
  /// The line/surface intersection global solver (`SmLSIGlobalSolver`): one tree (the
  /// surface cache tree), solutions `[line t, surface u, surface v]`.
  pub struct LsiGlobalSolver<'t, 's, O> {
@@ -171,7 +171,7 @@ index e0444d1..e42f490 100644
      /// Caller context for virtual evaluations.
      pub kernel: &'s Kernel,
  
-@@ -9408,6 +9410,7 @@ mod tests {
+@@ -9713,6 +9715,7 @@ mod tests {
          };
          let id: NodeId = tree.add_node(node);
          let mut solver = LsiGlobalSolver {
@@ -180,10 +180,10 @@ index e0444d1..e42f490 100644
              surface: None,
              uv_domain: Extent2d::new(),
 diff --git a/src/surface/surface/p5.rs b/src/surface/surface/p5.rs
-index bf85c01..a153641 100644
+index 7d9d37ea43..e4a2b712a0 100644
 --- a/src/surface/surface/p5.rs
 +++ b/src/surface/surface/p5.rs
-@@ -2445,6 +2445,7 @@ fn surface_identical_solutions<O: SolutionObject>(
+@@ -2474,6 +2474,7 @@ fn surface_identical_solutions<O: SolutionObject>(
      uv_at: usize,
      require_single: bool,
      domains: &dyn ParameterDomains<O>,
@@ -191,7 +191,7 @@ index bf85c01..a153641 100644
  ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
      // If the parent thinks they're identical, then they are.
      let (pair, preferred) = base.identical_solutions_in(sol1, sol2, domains)?;
-@@ -2495,8 +2496,8 @@ fn surface_identical_solutions<O: SolutionObject>(
+@@ -2524,8 +2525,8 @@ fn surface_identical_solutions<O: SolutionObject>(
  
          // We're at a pole. Distinct only if they're both on a seam. When one is on a seam
          // prefer that. Else prefer the best solution.
@@ -202,7 +202,7 @@ index bf85c01..a153641 100644
          if on_seam1 && !on_seam2 {
              return Ok((SolutionPairType::Identical, Some(PreferredSolution::First)));
          }
-@@ -2547,7 +2548,7 @@ pub fn cs_identical_solutions_in<O: SolutionObject>(
+@@ -2576,7 +2577,7 @@ pub fn cs_identical_solutions_in<O: SolutionObject>(
      sol2: &Solution<O>,
      domains: &dyn ParameterDomains<O>,
  ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
@@ -211,7 +211,7 @@ index bf85c01..a153641 100644
  }
  
  pub(super) fn curve_operand<O: SolutionObject>(
-@@ -2611,7 +2612,7 @@ pub fn csi_identical_solutions_in<O: SolutionObject>(
+@@ -2640,7 +2641,7 @@ pub fn csi_identical_solutions_in<O: SolutionObject>(
      sol2: &Solution<O>,
      domains: &dyn ParameterDomains<O>,
  ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
@@ -220,7 +220,7 @@ index bf85c01..a153641 100644
  }
  
  impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
-@@ -2632,7 +2633,9 @@ impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
+@@ -2661,7 +2662,9 @@ impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
                  None,
              ],
          };
@@ -231,7 +231,7 @@ index bf85c01..a153641 100644
      }
  }
  
-@@ -2654,7 +2657,7 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
+@@ -2683,7 +2686,7 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
                  None,
              ],
          };

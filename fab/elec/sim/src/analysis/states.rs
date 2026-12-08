@@ -357,12 +357,17 @@ fn level(high: bool) -> &'static str {
 /// The unknowns `b` moved from `a`: further apart than the solver's tolerances (`vntol` for a
 /// voltage, `abstol` for a current, and `reltol` of the larger).
 pub fn moved(a: &Solver, b: &Solver) -> Vec<bool> {
+    moved_from(&a.x, a, b)
+}
+
+/// `moved` from a solution `from` of `a`'s circuit, its tolerances and unknowns `a`'s.
+fn moved_from(from: &[f64], a: &Solver, b: &Solver) -> Vec<bool> {
     let o = &a.opts;
     (0..=a.n).map(|u| {
         if u == 0 {
             return false;
         }
-        let (x, y) = (a.x[u], b.x[u]);
+        let (x, y) = (from[u], b.x[u]);
         let abs = if a.unknowns[u].kind == UnkKind::Voltage { o.vntol } else { o.abstol };
         (x - y).abs() > abs + o.reltol * x.abs().max(y.abs())
     }).collect()
@@ -437,7 +442,10 @@ const FIRST_INSTANT: f64 = 1e-3;
 
 /// A pad's states from the `base` (its own copy): its other level a step after (and at its first
 /// instant, `State::first_instant`), that level settled (from the base's solution, `seed`) and back a step after that rest; with a note when
-/// the rest has no operating point.
+/// the rest has no operating point. Each state keeps a solver of its own: the edge and the first
+/// instant step copies of the base, the rest settles in the base's copy itself (its solution kept
+/// to say what the rest moved) and the edge back steps a copy of the rest, so a pad copies a
+/// solver once for each state it keeps.
 fn pad_states(base: Solver, seed: &OpSeed, dev: (usize, usize), name: &str, mode: PinMode, idle: bool, span: f64) -> (Vec<State>, Option<String>) {
     let (other, back) = (at_level(mode, !idle), at_level(mode, idle));
     let mut states = Vec::new();
@@ -454,7 +462,10 @@ fn pad_states(base: Solver, seed: &OpSeed, dev: (usize, usize), name: &str, mode
             states.push(State { touch: moved(&base, &s), s, t: FIRST_INSTANT * span, stability_only: false, first_instant: true, bound: false, what: format!("{name} {} at its first instant", level(!idle)) });
         }
     }
-    let mut rest = base.clone();
+    // the base's own copy settles at the other level: what the rest moved is read against the
+    // base's solution, kept (`moved_from`; a solve leaves a solver's tolerances and unknowns)
+    let base_x = base.x.clone();
+    let mut rest = base;
     rest.pin_write(dev, -1.0, other);
     if operating_point_from(&mut rest, false, Some(seed)).is_err() {
         return (states, Some(format!("{name} {}: no operating point from a fixed start, its rest and the edge back untested", level(!idle))));
@@ -465,7 +476,7 @@ fn pad_states(base: Solver, seed: &OpSeed, dev: (usize, usize), name: &str, mode
             states.push(State { touch: moved(&rest, &s), s, t: span, stability_only: false, first_instant: false, bound: false, what: format!("{name} back {} a step after", level(idle)) });
         }
     }
-    states.push(State { touch: moved(&base, &rest), s: rest, t: 0.0, stability_only: false, first_instant: false, bound: false, what: format!("{name} {} settled", level(!idle)) });
+    states.push(State { touch: moved_from(&base_x, &rest, &rest), s: rest, t: 0.0, stability_only: false, first_instant: false, bound: false, what: format!("{name} {} settled", level(!idle)) });
     (states, None)
 }
 

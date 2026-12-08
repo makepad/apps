@@ -46,6 +46,8 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::sep(),
         MenuItem::new(live_id!(file_export_3mf), "Export 3MF").key(&keymap::shortcut(Key::Export3mf)),
         MenuItem::new(live_id!(file_export_stl), "Export STL").key(&keymap::shortcut(Key::ExportStl)),
+        MenuItem::new(live_id!(file_export_step), "Export STEP"),
+        MenuItem::new(live_id!(file_export_obj), "Export OBJ"),
         MenuItem::new(live_id!(file_reslice), "Slice again from scratch").key(&keymap::shortcut(Key::Slice)),
         MenuItem::sep(),
         MenuItem::new(live_id!(file_examples), "Examples").flyout(
@@ -197,9 +199,11 @@ pub(crate) fn view_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::sep(),
         MenuItem::new(live_id!(ov_gizmo), "Navigation Gizmo").checked(o.nav_gizmo),
         MenuItem::sep(),
-        // The plate's own: where each nozzle reaches, and the parts shaded by overhang.
+        // The plate's own: where each nozzle reaches, and the parts shaded by overhang or by
+        // wall thickness (one shading at a time).
         MenuItem::new(live_id!(ov_zones), "Nozzle Zones").checked(state.ui.show_zones),
-        MenuItem::new(live_id!(ov_overhangs), "Overhangs").checked(state.print.overhangs).enabled_if(!state.print.play.active),
+        MenuItem::new(live_id!(ov_overhangs), "Overhangs").checked(state.print.overlay == fab_printability::SurfaceOverlay::Overhangs).enabled_if(!state.print.play.active),
+        MenuItem::new(live_id!(ov_thin_walls), "Thin Walls").checked(state.print.overlay == fab_printability::SurfaceOverlay::ThinWalls).enabled_if(!state.print.play.active),
     ];
 
     // the caption's row, the first nine on Cmd/Ctrl+1..9
@@ -399,6 +403,8 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             _ if id == live_id!(file_save_as) => Some(ShellAction::SaveAsDialog),
             _ if id == live_id!(file_export_3mf) => Some(ShellAction::Command("export 3mf".into())),
             _ if id == live_id!(file_export_stl) => Some(ShellAction::Command("export stl".into())),
+            _ if id == live_id!(file_export_step) => Some(ShellAction::Command("export step".into())),
+            _ if id == live_id!(file_export_obj) => Some(ShellAction::Command("export obj".into())),
             _ if id == live_id!(file_reslice) => Some(ShellAction::Command("slice".into())),
             _ if id == live_id!(edit_undo) => Some(ShellAction::Command("undo".into())),
             _ if id == live_id!(edit_redo) => Some(ShellAction::Command("redo".into())),
@@ -498,6 +504,7 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             _ if id == live_id!(edit_arrange) => Some(ShellAction::Command("arrange plate".into())),
             _ if id == live_id!(ov_zones) => Some(ShellAction::Command("toggle zones".into())),
             _ if id == live_id!(ov_overhangs) => Some(ShellAction::Command("toggle overhangs".into())),
+            _ if id == live_id!(ov_thin_walls) => Some(ShellAction::Command("toggle thin walls".into())),
             _ if id == live_id!(look_field) => Some(ShellAction::SetPartLook(PartLook::Field)),
             _ if id == live_id!(look_mesh) => Some(ShellAction::SetPartLook(PartLook::Mesh)),
             _ if id == live_id!(look_surface) => Some(ShellAction::Command("printed surface".into())),

@@ -32,7 +32,7 @@ makepad-widgets-core = { path = "../../../../../widgets/core", version = "2.0.0"
 # the files fake's pictures, written as PNG
 makepad-zune-png = { path = "../../../../../libs/zune/zune-png" }
 # the spoken turn's checker, beside the hub's /talk route
-makepad-ai-hub = { path = "../../../../../libs/ai/hub", default-features = false }
+makepad-ai-hub = { path = "../../../../../libs/ai/hub", default-features = false, features = ["server"] }
 # the radio island fixture shared with emit_s3's tests (its archive is built from Xtensa words)
 fab-elec-mcu-emit32 = { path = "../mcu/emit32" }
 fab-elec-circuit = { path = "../circuit" }

@@ -52,7 +52,7 @@ const CIRRUS_OPACITY: f32 = 0.55;
 /// below it the layer thins into the horizon haze instead of piling up at
 /// infinity.
 const HORIZON_FADE: f32 = 0.12;
-/// Lower rays hit the flat deck at this sine's distance (about 1.1 deg).
+/// Under this sine (about 1.1 deg) the deck bends down to the horizon (`deck_sine`).
 const MIN_SIN_ELEVATION: f32 = 0.02;
 /// Thick clouds scatter many times, which one phase lobe underestimates.
 const SUN_GAIN: f32 = 1.5;
@@ -239,7 +239,7 @@ impl CloudLayer {
             return (CloudSample { alpha: 0.0, light: 1.0, cos_sun }, 0.0);
         }
         let fade = smoothstep(0.0, HORIZON_FADE, d.y);
-        let sin_el = d.y.max(MIN_SIN_ELEVATION);
+        let sin_el = deck_sine(d.y);
         let (mut cover, mut light) = (0.0f32, 1.0f32);
         if self.coverage > 0.0 {
             let p = deck_point(d, sin_el, self.altitude, self.cell);
@@ -260,7 +260,7 @@ impl CloudLayer {
     /// south of the viewer on the flat plane `deck_point` uses, and that plane's height.
     pub(crate) fn hit_m(&self, d: Vec3f) -> (Vec2f, f32) {
         let height = if self.coverage > 0.0 { self.altitude } else { self.cirrus_altitude };
-        let reach = height / d.y.max(MIN_SIN_ELEVATION);
+        let reach = height / deck_sine(d.y);
         (vec2f(d.x * reach, d.z * reach), height)
     }
 
@@ -284,7 +284,7 @@ impl CloudLayer {
     /// light that reaches them (1 unless `shaded`, which runs the deck's
     /// self-shadow march).
     fn layers(&self, d: Vec3f, fade: f32, shaded: bool) -> (f32, f32) {
-        let sin_el = d.y.max(MIN_SIN_ELEVATION);
+        let sin_el = deck_sine(d.y);
         let mut alpha = 0.0f32;
         let mut light = 1.0f32;
         if self.coverage > 0.0 {
@@ -417,6 +417,21 @@ impl CloudLayer {
 pub(crate) fn deck_opacity(density: f32) -> f32 {
     let opacity = (1.0 - (-CUMULUS_THICKNESS * density).exp()) / (1.0 - (-CUMULUS_THICKNESS).exp());
     opacity.min(1.0)
+}
+
+/// The sine a view ray of sine `y` (over 0) meets the deck at: its own over MIN_SIN_ELEVATION (the flat deck), and
+/// under it the deck bending down to meet the horizon as the Earth's curve brings it there, MIN_SIN_ELEVATION / 2 + y^2
+/// / (2 MIN_SIN_ELEVATION) (the same sine and slope at MIN_SIN_ELEVATION; at the horizon 0.01, the deck 100 times its
+/// height off, as a 2 km deck over the curved Earth meets the horizon 160 km off at a sine of 0.0125). Every row then
+/// meets the deck farther out: the old floor at MIN_SIN_ELEVATION read the deck point of the 1.15 deg ray all the way
+/// down each column, upright stripes under 1.15 deg (Golden hour and Sunset at 0.6 to 0.67 of the column share where
+/// photographs stay under 0.52).
+fn deck_sine(y: f32) -> f32 {
+    if y >= MIN_SIN_ELEVATION {
+        y
+    } else {
+        0.5 * MIN_SIN_ELEVATION + y * y * (0.5 / MIN_SIN_ELEVATION)
+    }
 }
 
 /// Where a view ray meets a flat deck `altitude` metres up, in noise cells.

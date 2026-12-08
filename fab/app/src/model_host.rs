@@ -11,9 +11,11 @@ use crate::elec_host::{merge_files, DocsWrite};
 use crate::plate_scene;
 use crate::review::{self, PreparedReview};
 use fab::api::{FitGap, FitPick, PlateFit, PlateView};
+use fab::fab_sdf_engine::makepad_csg_sdf::clay::ClayIsland;
 use fab::model::Scene;
 use fab_ai::{Author, RenderRequest, Session};
 use fab_model::eval::Evaluated;
+use fab_printability::SurfaceOverlay;
 use fab_model::params::PValue;
 use fab_model::program::ScriptEnv;
 use fab_model::Head;
@@ -44,10 +46,22 @@ pub enum Job {
     ColourMode(fab_plate::ColourMode, bool),
     /// The plate's grown patterns reached the steps they print at (`fab_paint_field::pattern::live`).
     PatternsGrown,
+    /// A part's transferred clay was replayed off this strand ([`HostState::ask_clay_tier3`]):
+    /// the plate takes the refined island when it still holds the field keyed
+    /// `tier2_shape_key` for the part.
+    ClayTier3Ready { part_object: String, tier2_shape_key: [u8; 32], refined: Arc<ClayIsland> },
+    /// A part's clay is switched to another pitch, and the views' GPU may replay its log: plan
+    /// that replay off this strand ([`HostState::plan_clay_pitch`]). The plan, or word that
+    /// the model bakes the log itself, comes back as a [`HostAction`].
+    ClayPitchPlan { bed: u64, object: String, pitch_mm: f32 },
+    /// The pitch switch of [`Job::ClayPitchPlan`], with the part's log replayed at the new
+    /// pitch on the GPU: one undo step, like `PartAction::SetClayPitch`, whose build takes
+    /// that island in place of baking the log ([`commit_clay_pitch`]).
+    ClayPitchReady { id: u64, bed: u64, ready: fab::viewport::clay::ClayPitchReady },
     /// The bends of the plate (by content) were measured after its build: a bond that could not
     /// be is an error on its report.
     BendsMeasured([u8; 32]),
-    Overhangs(bool),
+    Overlay(SurfaceOverlay),
     /// The Slicer's choice: the ticked test prints (true) or the whole plate.
     TestMode(bool),
     OverhangList { key: (u64, u64) },
@@ -127,7 +141,7 @@ pub enum Job {
     /// meets goes face down, on `name`'s piece in place or, with none, the ticked ones on the bed.
     LayTest { id: u64, name: Option<String>, from: [f64; 3], dir: [f64; 3] },
     /// Merge colours/strokes against the worker's current source, including queued edits.
-    PaintEdit { id: u64, action: fab::api::PartAction, frame: Option<[[f64; 4]; 3]> },
+    PaintEdit { id: u64, bed: u64, action: fab::api::PartAction, frame: Option<[[f64; 4]; 3]> },
     /// Undo (or redo) one step of the document's history at its head now.
     History { id: u64, undo: bool },
     /// A field a part asked the host for, solved (a graded part's stress,
@@ -456,6 +470,29 @@ pub enum HostAction {
     Grown(Box<crate::grow_live::Shown>),
     /// A grown part settled: queue what to keep for the model ([`ModelHost::grown_settled`]).
     GrownSettled(Box<crate::grow_live::Settled>),
+    /// A part's transferred clay was replayed: queue it for the model
+    /// ([`ModelHost::clay_tier3_ready`]).
+    ClayTier3Ready(ClayTier3),
+    /// A pitch switch's replay is planned ([`Job::ClayPitchPlan`]): the views' GPU runs it
+    /// (`fab::viewport::clay::enqueue_pitch_replay`).
+    ClayPitchPlanned { bed: u64, replay: Mutex<Option<Box<fab::viewport::clay::ClayPitchReplay>>> },
+    /// That pitch switch has no GPU replay (a short log, clay that waits for its anchor, a
+    /// part that moved on): the model bakes the log itself (`PartAction::SetClayPitch`).
+    ClayPitchCpu { bed: u64, object: String, pitch_mm: f32 },
+}
+
+/// A part's clay as its partial replay left it, for the field (`tier2_shape_key`) it refines.
+#[derive(Clone)]
+pub struct ClayTier3 {
+    pub part_object: String,
+    pub tier2_shape_key: [u8; 32],
+    pub refined: Arc<ClayIsland>,
+}
+
+impl std::fmt::Debug for ClayTier3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClayTier3").field("part", &self.part_object).field("bricks", &self.refined.bricks.len()).finish()
+    }
 }
 
 pub struct SubobjectSplitDone {
@@ -679,7 +716,7 @@ fn undo_steps(model: &fab_model::FabModel) -> crate::since::Steps {
 
 /// A grown part's shape, or none: built, and the plate told. Only a level done (`settled`) asks for
 /// a slice, though it brought no new shape.
-fn show_grown(session: &mut Session, scenes: &mut Scenes, overhangs: bool, file: &str, part: &str, grid: Option<Arc<makepad_model_script::lang::csg_sdf::SdfGrid>>, settled: bool, faded: bool) {
+fn show_grown(session: &mut Session, scenes: &mut Scenes, overlay: SurfaceOverlay, file: &str, part: &str, grid: Option<Arc<makepad_model_script::lang::csg_sdf::SdfGrid>>, settled: bool, faded: bool) {
     let changed = session.model.set_grown(file, part, grid);
     if (!changed && !settled) || session.last.is_none() {
         return;
@@ -692,7 +729,7 @@ fn show_grown(session: &mut Session, scenes: &mut Scenes, overhangs: bool, file:
         }
     }
     if let Some(ev) = session.last.clone() {
-        let scene = scenes.of(session, &ev, overhangs);
+        let scene = scenes.of(session, &ev, overlay);
         // said before the view can have it: what the view says next is of this shape
         if faded {
             log!("fab: {part} faded in");
@@ -703,7 +740,8 @@ fn show_grown(session: &mut Session, scenes: &mut Scenes, overhangs: bool, file:
     log!("fab: {part} shape built in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
 }
 
-/// What the analysis scene reads of a build, in order: display meshes and overhang colours are
+/// What the analysis scene reads of a build, in order: display meshes and overhang and wall
+/// thickness colours are
 /// in it, as the evaluated content stamp alone does not identify a view mesh. Its bytes, floats
 /// as their bits, make the content key ([`scene_content`]).
 enum SceneInput<'a> {
@@ -721,9 +759,20 @@ fn scene_inputs(ev: &Evaluated) -> Vec<SceneInput<'_>> {
     for (i, (part, mesh)) in ev.plate.parts.iter().zip(&ev.render).enumerate() {
         inputs.push(text(format!("{:?}", (&part.name, &part.object, part.color, part.field_bounds, ev.part_color(i), ev.reports.get(i).is_some_and(|r| r.blocking())))));
         mesh_inputs(&mut inputs, mesh);
-        match ev.shown_overhang(i) {
-            Some(degrees) => inputs.extend([Bytes(Cow::Borrowed(&[1])), count(degrees.len()), Bytes(degrees)]),
-            None => inputs.push(Bytes(Cow::Borrowed(&[0]))),
+        let report = &ev.printability;
+        if ev.is_viewed(i) {
+            // The display mesh above and these limits determine both overlays.
+            inputs.extend([Bytes(Cow::Borrowed(&[2])), Bytes(Cow::Owned(report.overhang_limit.to_bits().to_le_bytes().to_vec()))]);
+            let cfg = report.thickness_config;
+            let limits = [cfg.critical_mm, cfg.warn_mm, cfg.search_max_mm, cfg.opposing_cos];
+            inputs.extend([Bytes(Cow::Borrowed(&[2])), Bytes(Cow::Owned(limits.into_iter().flat_map(|x| x.to_bits().to_le_bytes()).collect()))]);
+        } else {
+            for degrees in [report.overhang.get(i), report.thickness.get(i)] {
+                match degrees {
+                    Some(d) => inputs.extend([Bytes(Cow::Borrowed(&[1])), count(d.len()), Bytes(Cow::Borrowed(d))]),
+                    None => inputs.push(Bytes(Cow::Borrowed(&[0]))),
+                }
+            }
         }
     }
     inputs.push(count(ev.plate.excluded.len()));
@@ -789,14 +838,14 @@ struct KeptScene {
     /// The content key of `build` ([`scene_content`]).
     content: [u8; 32],
     name: String,
-    overhangs: bool,
+    overlay: SurfaceOverlay,
     zones: bool,
     blocked: bool,
     scene: Arc<Scene>,
 }
 
 /// Scenes live with the session's retained builds. A new allocation with identical scene
-/// inputs adopts the existing scene; both overhang variants stay with that build.
+/// inputs adopts the existing scene; every shading's variant stays with that build.
 #[derive(Default)]
 struct Scenes {
     kept: Vec<KeptScene>,
@@ -810,30 +859,30 @@ impl Scenes {
         Self { kept: Vec::new(), pool: Some(pool) }
     }
 
-    fn of(&mut self, session: &Session, ev: &Arc<Evaluated>, overhangs: bool) -> Arc<Scene> {
-        self.of_with(session, ev, overhangs, &mut |_, _| {})
+    fn of(&mut self, session: &Session, ev: &Arc<Evaluated>, overlay: SurfaceOverlay) -> Arc<Scene> {
+        self.of_with(session, ev, overlay, &mut |_, _| {})
     }
 
-    fn last_scene(&self, name: &str, overhangs: bool) -> Option<&Scene> {
+    fn last_scene(&self, name: &str, overlay: SurfaceOverlay) -> Option<&Scene> {
         let zones = plate_scene::SHOW_ZONES.load(Ordering::Relaxed);
         let blocked = plate_scene::SHOW_BLOCKED.load(Ordering::Relaxed);
-        self.kept.iter().rev().find(|k| k.name == name && k.overhangs == overhangs && k.zones == zones && k.blocked == blocked).map(|k| k.scene.as_ref())
+        self.kept.iter().rev().find(|k| k.name == name && k.overlay == overlay && k.zones == zones && k.blocked == blocked).map(|k| k.scene.as_ref())
     }
 
     /// Fast transient drag-preview scene: skips SHA-256 content hashing and coplanar overlap analysis.
-    fn preview(&self, session: &Session, ev: &Evaluated, overhangs: bool) -> Arc<Scene> {
-        let previous = self.last_scene(&session.model.name, overhangs);
-        plate_scene::build_preview_on(ev, &session.model.name, overhangs, previous, self.pool.as_ref())
+    fn preview(&self, session: &Session, ev: &Evaluated, overlay: SurfaceOverlay) -> Arc<Scene> {
+        let previous = self.last_scene(&session.model.name, overlay);
+        plate_scene::build_preview_on(ev, &session.model.name, overlay, previous, self.pool.as_ref())
     }
 
     /// Transient scene splitting one additive subobject into its own scene object for GPU nudging.
     fn subobject_preview(&self, session: &Session, ev: &Evaluated, split: &fab_model::eval::SubobjectSplit, sub_name: &str) -> Arc<Scene> {
-        let previous = self.last_scene(&session.model.name, false);
+        let previous = self.last_scene(&session.model.name, SurfaceOverlay::None);
         plate_scene::build_subobject_preview(ev, &session.model.name, split.part, &split.static_mesh, sub_name, &split.moving_mesh, previous, self.pool.as_ref())
     }
 
     /// [`Self::of`], saying how a scene it builds goes ([`plate_scene::build_analysis_reusing`]).
-    fn of_with(&mut self, session: &Session, ev: &Arc<Evaluated>, overhangs: bool, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
+    fn of_with(&mut self, session: &Session, ev: &Arc<Evaluated>, overlay: SurfaceOverlay, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
         let name = &session.model.name;
         let zones = plate_scene::SHOW_ZONES.load(Ordering::Relaxed);
         let blocked = plate_scene::SHOW_BLOCKED.load(Ordering::Relaxed);
@@ -845,10 +894,10 @@ impl Scenes {
         if content.is_none() && self.kept.iter().any(|k| k.name == *name) {
             content = Some(scene_content(ev));
         }
-        let kept = content.and_then(|content| self.kept.iter().find(|k| k.content == content && k.name == *name && k.overhangs == overhangs && k.zones == zones && k.blocked == blocked)).map(|k| k.scene.clone());
-        let previous = self.kept.iter().rev().find(|k| k.name == *name && k.overhangs == overhangs && k.zones == zones && k.blocked == blocked).map(|k| k.scene.as_ref());
+        let kept = content.and_then(|content| self.kept.iter().find(|k| k.content == content && k.name == *name && k.overlay == overlay && k.zones == zones && k.blocked == blocked)).map(|k| k.scene.clone());
+        let previous = self.kept.iter().rev().find(|k| k.name == *name && k.overlay == overlay && k.zones == zones && k.blocked == blocked).map(|k| k.scene.as_ref());
         let pool = self.pool.as_ref();
-        let build = |progress: &mut dyn FnMut(&'static str, f32)| plate_scene::build_analysis_reusing(ev, name, overhangs, previous, pool, progress);
+        let build = |progress: &mut dyn FnMut(&'static str, f32)| plate_scene::build_analysis_reusing(ev, name, overlay, previous, pool, progress);
         let (scene, content) = match (kept, content) {
             (Some(scene), Some(content)) => (scene, content),
             (None, Some(content)) => (build(progress), content),
@@ -872,8 +921,8 @@ impl Scenes {
             }
         }
         self.kept.retain(|k| (!is(&k.build, ev) || k.name == *name) && session.builds().any(|b| is(&k.build, b)));
-        if held && !self.kept.iter().any(|k| is(&k.build, ev) && k.name == *name && k.overhangs == overhangs && k.zones == zones && k.blocked == blocked) {
-            self.kept.push(KeptScene { build: Arc::downgrade(ev), content, name: name.clone(), overhangs, zones, blocked, scene: scene.clone() });
+        if held && !self.kept.iter().any(|k| is(&k.build, ev) && k.name == *name && k.overlay == overlay && k.zones == zones && k.blocked == blocked) {
+            self.kept.push(KeptScene { build: Arc::downgrade(ev), content, name: name.clone(), overlay, zones, blocked, scene: scene.clone() });
         }
         scene
     }
@@ -1076,7 +1125,7 @@ fn job_words(job: &Job) -> String {
         Job::ColourMode(mode, _) => mode.label().to_string(),
         Job::PatternsGrown => "the grown patterns".to_string(),
         Job::BendsMeasured(_) => "the bonds' bends".to_string(),
-        Job::Overhangs(_) => "the overhang view".to_string(),
+        Job::Overlay(_) => "the surface shading".to_string(),
         Job::TestMode(_) => "the test prints' choice".to_string(),
         Job::OverhangList { .. } => "the overhang list".to_string(),
         Job::EncodeSheets { .. } => "the review sheets".to_string(),
@@ -1088,6 +1137,7 @@ fn job_words(job: &Job) -> String {
         Job::Docs { .. } => "the electronics documents".to_string(),
         Job::Memory { .. } => "the chips' EEPROMs".to_string(),
         Job::Grown(_) | Job::GrownSettled(_) => "a grown part".to_string(),
+        Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } => "a part's sculpted clay".to_string(),
         job => {
             let title = job_title(job).unwrap_or_default();
             let mut c = title.chars();
@@ -1133,7 +1183,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Call { tool, .. } => tool_title(tool),
         Job::ImportMesh { made, .. } => format!("Placing {}", made.name),
         Job::MakePrintable { .. } => "Making it printable".to_string(),
-        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
+        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
         Job::TestPrints { .. } | Job::LayTest { .. } => "Updating the test prints".to_string(),
         Job::History { undo, .. } => if *undo { "Undoing" } else { "Redoing" }.to_string(),
         Job::Quit { .. } => "Saving the plate before quitting".to_string(),
@@ -1141,7 +1191,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Modelling(mode) => format!("Rebuilding in {mode:?} mode"),
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } | Job::RoundPlan { .. } => return None,
     })
 }
 
@@ -1337,7 +1387,7 @@ mod load_hold {
 fn builds_model(job: &Job) -> bool {
     match job {
         Job::Modelling(_) | Job::SetEnv { .. } | Job::SnapshotOpen { .. } => true,
-        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
+        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } | Job::History { .. } => true,
         Job::Call { tool, .. } => matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new" | "plates"),
         _ => false,
     }
@@ -1350,6 +1400,112 @@ fn shapes_model(job: &Job) -> bool {
     builds_model(job) || matches!(job, Job::Preview { .. } | Job::Mapped(_))
 }
 
+/// The field of `object` on `ev`'s plate, when it is placed there.
+fn placed_field_of<'a>(ev: &'a Evaluated, object: &str) -> Option<&'a fab_model::eval::PartField> {
+    ev.plate.placed_parts().position(|p| p.object == object).and_then(|i| ev.placed_field(i))
+}
+
+/// What a pitch switch of `object` to `pitch_mm` would replay on the GPU: the part's field
+/// (its key and shape) and the log its clay is made of. `None` when there is nothing for the
+/// GPU in it: no plate, a part without clay bound to its anchor or at that pitch already, or
+/// a log that is not the one the pitch is set on. Lookups only.
+pub(crate) fn clay_pitch_source(session: &fab_ai::Session, object: &str, pitch_mm: f32) -> Option<([u8; 32], Arc<fab::fab_sdf_engine::makepad_csg_sdf::SdfShape>, Arc<fab::fab_sdf_engine::makepad_csg_sdf::strokes::Strokes>)> {
+    use fab::fab_sdf_engine::makepad_csg_sdf::clay::AnchorStatus;
+    use fab::fab_sdf_engine::makepad_csg_sdf::SdfNode;
+    let (c, ev) = (session.compiled.as_ref()?, session.last.as_ref()?);
+    let field = placed_field_of(ev, object)?;
+    matches!(field.shape.sculpt_root(), SdfNode::Clay { island, .. } if island.anchor_status == AnchorStatus::Bound && island.pitch != pitch_mm).then_some(())?;
+    // The log the part's clay is made of, as its build finds it; the pitch is set on the
+    // script's sculpt log, and only that one is planned.
+    let (inst, _) = c.part(object)?;
+    let file = fab_model::program::strokes_files(inst.script.source()).into_iter().find(|f| c.strokes.get(f).is_some_and(|l| l.has_clay()))?;
+    (file == crate::paint_edit::strokes_file_of(&inst.script.file, fab::api::PaintTarget::Color)).then_some(())?;
+    Some((field.key, field.shape.clone(), c.strokes.get(&file)?.clone()))
+}
+
+/// The GPU's replay of `strokes` at `pitch_mm` over the clay base of `shape` (the part's
+/// field, keyed `field_key`), in the frame of the anchor its island has. `None` for a log
+/// under the replay's thresholds (too few dabs, or too few bricks made), which the model
+/// bakes sooner than a GPU item starts.
+///
+/// Cost: each dab's brick boxes, and a sample of the base per brick a spray reaches unmade
+/// (milliseconds to seconds for a long log at a fine pitch over a mesh): never on the UI
+/// thread ([`plan_clay_pitch`] runs it on the pool).
+pub(crate) fn clay_pitch_replay(object: String, pitch_mm: f32, field_key: [u8; 32], shape: &Arc<fab::fab_sdf_engine::makepad_csg_sdf::SdfShape>, strokes: &fab::fab_sdf_engine::makepad_csg_sdf::strokes::Strokes) -> Option<fab::viewport::clay::ClayPitchReplay> {
+    use fab::fab_sdf_engine::clay_gpu::{ClayReplayPlan, GPU_MATERIALIZE_THRESHOLD, GPU_REPLAY_DAB_THRESHOLD};
+    use fab::fab_sdf_engine::makepad_csg_sdf::SdfNode;
+    let started = std::time::Instant::now();
+    let SdfNode::Clay { island, of } = shape.sculpt_root() else { return None };
+    let dabs: usize = strokes.applied().map(|(i, _)| strokes.stroke_points(i).len().saturating_sub(1).max(1)).sum();
+    if dabs < GPU_REPLAY_DAB_THRESHOLD {
+        return None;
+    }
+    // The base in the part's frame: the plan asks it where the island's canonical frame lies.
+    let base = |p: [f64; 3]| fab::fab_sdf_engine::makepad_csg_sdf::distance(of, makepad_csg_math::Vec3d::new(p[0], p[1], p[2]));
+    let (plan, from_canonical) = ClayReplayPlan::from_anchored(pitch_mm, strokes, &island.anchor, &island.anchor_status, &base);
+    let bricks = plan.born_dab.iter().filter(|b| **b != u32::MAX).count();
+    if plan.dabs() < GPU_REPLAY_DAB_THRESHOLD || bricks < GPU_MATERIALIZE_THRESHOLD {
+        return None;
+    }
+    let strokes_key = fab_model::clay_regen::pitch_log_key(strokes, pitch_mm);
+    log!("fab: the clay of {object} planned at {pitch_mm} mm for the GPU in {:.1} ms ({} dabs, {bricks} bricks made, {} in all)", started.elapsed().as_secs_f64() * 1e3, plan.dabs(), plan.coords.len());
+    Some(fab::viewport::clay::ClayPitchReplay { object, pitch_mm, field_key, shape: shape.clone(), strokes_key, plan, from_canonical })
+}
+
+/// Plan the GPU's replay of `object`'s log at `pitch_mm` ([`Job::ClayPitchPlan`]). On the
+/// model's strand: [`clay_pitch_source`]'s lookups. The plan ([`clay_pitch_replay`]) is built
+/// on the pool, off this strand and the UI thread, and posted as
+/// `HostAction::ClayPitchPlanned`; `HostAction::ClayPitchCpu` is posted instead when there is
+/// nothing for the GPU in it.
+fn plan_clay_pitch(session: &fab_ai::Session, pool: &TaskPool, bed: u64, object: String, pitch_mm: f32) {
+    let Some((field_key, shape, strokes)) = clay_pitch_source(session, &object, pitch_mm) else {
+        Cx::post_action(HostAction::ClayPitchCpu { bed, object, pitch_mm });
+        return;
+    };
+    let named = object.clone();
+    let plan = move || match clay_pitch_replay(object.clone(), pitch_mm, field_key, &shape, &strokes) {
+        Some(replay) => Cx::post_action(HostAction::ClayPitchPlanned { bed, replay: Mutex::new(Some(Box::new(replay))) }),
+        None => Cx::post_action(HostAction::ClayPitchCpu { bed, object, pitch_mm }),
+    };
+    match pool.submit_named(Class::Interactive, "fab clay pitch plan", plan) {
+        Ok(h) => h.detach(),
+        Err(e) => {
+            log!("fab: a clay pitch plan could not start: {e:?}");
+            Cx::post_action(HostAction::ClayPitchCpu { bed, object: named, pitch_mm });
+        }
+    }
+}
+
+/// Switch a part's clay to the pitch `ready` was replayed at ([`Job::ClayPitchReady`]): the
+/// edit `PartAction::SetClayPitch` makes, as one undo step, whose build takes `ready.island`
+/// for the part in place of baking its log (`Evaluator::seed_clay_pitch`), so the slicer, the
+/// views, the mechanics and an export read the GPU's island from the plate. The island is
+/// offered only while the part still holds the field it was planned of; a part that moved on
+/// (or a build that bakes it for another log or anchor pose) bakes the log as ever. No
+/// geometry is built here but the commit's own build.
+pub(crate) fn commit_clay_pitch(session: &mut fab_ai::Session, ready: fab::viewport::clay::ClayPitchReady) -> fab_ai::Reply {
+    let action = fab::api::PartAction::SetClayPitch { object: ready.object.clone(), pitch_mm: ready.pitch_mm };
+    let edits = match (&session.compiled, &session.last) {
+        (Some(c), Some(ev)) => crate::paint_edit::edits(c, ev, &action, None),
+        _ => Err("No plate is ready to paint".into()),
+    };
+    let edits = match edits {
+        Ok(edits) => edits,
+        Err(error) => return fab_ai::Reply { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&error)), images: Vec::new(), update: None, render: None },
+    };
+    let current = session.last.as_ref().and_then(|ev| placed_field_of(ev, &ready.object)).is_some_and(|field| field.key == ready.field_key);
+    if current {
+        session.eval.seed_clay_pitch(&ready.object, ready.strokes_key, ready.island);
+    } else {
+        log!("fab: {} moved on since its clay was replayed at {} mm: the model bakes it", ready.object, ready.pitch_mm);
+    }
+    let reply = session.commit("paint", edits);
+    // An island no build took (the build failed or was stopped before the part) is never
+    // taken by a later one.
+    session.eval.clear_clay_pitch_seeds();
+    reply
+}
+
 /// What the pool runs a job at. A job that is not one of the background's is what a person (or
 /// their AI) asked for, or what comes straight of it: it ranks above the tile tracer and the live
 /// slice, which leave at their next item. At their class it got a worker only when they were over
@@ -1357,10 +1513,10 @@ fn shapes_model(job: &Job) -> bool {
 /// pattern sends back when it is ready has nobody waiting on it: it goes behind all of that.
 fn class_of(job: &Job) -> Class {
     match job {
-        Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::PatternsGrown => Class::Visible,
+        Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::PatternsGrown | Job::ClayTier3Ready { .. } => Class::Visible,
         Job::MeshFields(false) | Job::ExactDetail(_) | Job::Thumbnail(_) | Job::Painted(_)
         | Job::EncodeSheets { .. } | Job::MakeCalibration { .. } | Job::PrintSetup { .. }
-        | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } => Class::Background,
+        | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::OverhangList { .. } => Class::Background,
         _ => Class::Interactive,
     }
 }
@@ -1370,7 +1526,7 @@ fn class_of(job: &Job) -> Class {
 /// plate at the next start.
 fn left_at_quit(job: &Job) -> bool {
     matches!(job, Job::Thumbnail(_) | Job::Painted(_) | Job::MeshFields(false) | Job::ExactDetail(_)
-        | Job::ColourMode(..) | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_))
+        | Job::ColourMode(..) | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::ClayTier3Ready { .. })
 }
 
 /// Work a quit makes stale by its ticket ([`ModelHost::quit`]): queued, it never starts; it reads
@@ -1606,7 +1762,7 @@ pub fn tool_title(tool: &str) -> String {
 fn job_call_id(job: &Job) -> Option<u64> {
     match job {
         Job::SnapshotOpen { id, .. } => Some(*id),
-        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::SeamBevel { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
+        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::SeamBevel { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::ClayPitchReady { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -1913,7 +2069,7 @@ struct HostState {
     switched_now: Arc<AtomicU64>,
     session: Option<Session>,
     xr: bool,
-    overhangs: bool,
+    overlay: SurfaceOverlay,
     scenes: Scenes,
     /// The plate list as last sent ([`Session::plates_rev`]) and the files read for it.
     plates_seen: Option<u64>,
@@ -1952,9 +2108,48 @@ struct HostState {
     grow_seen: usize,
     grow_next: u64,
     hub: crate::grow_live::SharedHub,
+    /// The partial replays of the plate's transferred clay ([`HostState::ask_clay_tier3`]):
+    /// counts each time what the plate asks for changes (a replay started under an earlier
+    /// count stops), and the (part, field key) pairs the running ones were started for.
+    clay_tier3_gen: Arc<AtomicU64>,
+    clay_tier3_asked: Vec<(String, [u8; 32])>,
     /// The job [`HostState::init`] builds what an earlier run left on the bed under (no strip or
     /// card of its own): a plate opened from the list meanwhile cancels it ([`ModelHost::recovery`]).
     recovery: Option<JobHandle>,
+}
+
+/// Disjoint worker fields borrowed for one job under the session's author guard.
+struct ProcessCtx<'a> {
+    session: &'a mut Session,
+    journal: &'a crate::journal::ModelJournal,
+    running: &'a mut Option<JobHandle>,
+    setup_failed: &'a mut bool,
+    xr: &'a mut bool,
+    overlay: &'a mut SurfaceOverlay,
+    scenes: &'a mut Scenes,
+    pool: &'a TaskPool,
+    grows: &'a crate::grow_live::Runs,
+    docs_newest: &'a Mutex<HashMap<u64, u64>>,
+    clay_tier3_asked: &'a mut Vec<(String, [u8; 32])>,
+    plates_seen: &'a mut Option<u64>,
+    list_reads: &'a mut ListReads,
+    painting: &'a std::collections::HashSet<String>,
+    paint_dirty: &'a mut std::collections::HashSet<String>,
+    quitting: &'a AtomicBool,
+    seam_bevel_gen: &'a AtomicU64,
+}
+
+/// Job facts captured before dispatch and additional results for the final reply.
+struct JobCompletion {
+    previous_name: String,
+    previous_switch: u64,
+    load: bool,
+    can_retry: bool,
+    is_param: bool,
+    measurement_only: bool,
+    source_problem: Option<fab_ai::SourceProblem>,
+    capped: Option<(PValue, String)>,
+    snapshot_answer: Option<(crate::snapshot_service::Reply, Result<String, String>)>,
 }
 
 impl HostState {
@@ -2026,7 +2221,7 @@ impl HostState {
         Cx::post_action(HostAction::Plates(Mutex::new(Some(plate_list(&session, &mut self.list_reads, &self.painting)))));
         // The empty model: the bed alone, so the view has something from the start.
         if let Ok(ev) = recovered {
-            let scene = self.scenes.of(&session, &ev, self.overhangs);
+            let scene = self.scenes.of(&session, &ev, self.overlay);
             let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status_after_job(previous_switch, &mut session), model_changed: true, check_slice: None, source_files: Some(Arc::new(session.source_files())), source_problem: None, capped: None };
             Cx::post_action(HostAction::Done(Box::new(done)));
         }
@@ -2149,7 +2344,7 @@ impl HostState {
             let Some(session) = &mut self.session else { return };
             let started = std::time::Instant::now();
             if let Some(ev) = session.set_colour_view(mode, linked) {
-                let scene = self.scenes.of(session, &ev, self.overhangs);
+                let scene = self.scenes.of(session, &ev, self.overlay);
                 if self.xr {
                     post_xr_plate(&ev, 0);
                 }
@@ -2253,6 +2448,7 @@ impl HostState {
         self.ask_stress();
         self.ask_grow(commit);
         self.ask_veins();
+        self.ask_clay_tier3();
         self.ask_volumes();
         // Working-copy I/O belongs to the owner job, never a sleeping worker.
         if self.persist && std::time::Instant::now() >= self.retry_after {
@@ -2405,6 +2601,62 @@ impl HostState {
         }
     }
 
+    /// The clay of the latest build that was transferred across an edit of its body
+    /// (`Evaluated::pending_clay_tier3`): each such part's strokes are replayed on the new body
+    /// off this strand, in the bricks the edit reached, and the refined island comes back as
+    /// [`Job::ClayTier3Ready`]. The transfer is on the plate already (its `Done` went first);
+    /// the slicer, the views, the mechanics and an export then all take the replay from the
+    /// model, whether a view has the part's clay live or not.
+    ///
+    /// Asked once for a (part, field) pair. When what the plate asks for changes any other
+    /// way than by a replay being taken, the replays still running stop at their next stroke
+    /// and the ones still wanted start again. With nothing pending and nothing running this is
+    /// one comparison of two empty lists.
+    fn ask_clay_tier3(&mut self) {
+        use fab::fab_sdf_engine::makepad_csg_sdf::clay::BAND_HALF_CELLS;
+        use fab::fab_sdf_engine::makepad_csg_sdf::clay_regen::{execute_tier3_partial_replay, LocalBaseField};
+        use fab::fab_sdf_engine::makepad_csg_sdf::SdfNode;
+        let Self { session, pool, clay_tier3_gen, clay_tier3_asked, .. } = self;
+        let Some(ev) = session.as_ref().and_then(|s| s.last.clone()) else { return };
+        let wanted: Vec<(String, [u8; 32])> = ev.pending_clay_tier3.iter().map(|p| (p.part_object.clone(), p.tier2_shape_key)).collect();
+        if wanted == *clay_tier3_asked {
+            return;
+        }
+        let gen = clay_tier3_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        *clay_tier3_asked = wanted;
+        for job in &ev.pending_clay_tier3 {
+            // The transferred island: the clay of the part's field, as the plate holds it.
+            let island = ev.plate.placed_parts().position(|p| p.object == job.part_object).and_then(|i| ev.placed_field(i)).filter(|f| f.key == job.tier2_shape_key).and_then(|f| match f.shape.sculpt_root() {
+                SdfNode::Clay { island, .. } => Some(island.clone()),
+                _ => None,
+            });
+            let Some(island) = island else { continue };
+            let (job, gens) = (job.clone(), clay_tier3_gen.clone());
+            let replay = move || {
+                let started = std::time::Instant::now();
+                let cancelled = || gens.load(Ordering::Acquire) != gen;
+                // The body round the replayed bricks: a brick, the band and two cells past them.
+                let h = f64::from(island.pitch);
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for b in &job.plan.replay_bricks {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(f64::from(b[k] * 8) * h);
+                        hi[k] = hi[k].max(f64::from(b[k] * 8 + 8) * h);
+                    }
+                }
+                let margin = (10.0 + f64::from(BAND_HALF_CELLS)) * h;
+                let local = LocalBaseField::build(&job.mesh, &island.to_canonical, (lo.map(|v| v - margin), hi.map(|v| v + margin)));
+                let Some((refined, sdf, color)) = execute_tier3_partial_replay(&island, &local, &job.strokes, &job.plan, &cancelled) else { return };
+                log!("fab: the clay of {} replayed on its new body in {:.1} ms ({} bricks, {} strokes; {} changed, {} recoloured)", job.part_object, started.elapsed().as_secs_f64() * 1e3, job.plan.replay_bricks.len(), job.plan.stroke_indices.len(), sdf.len(), color.len());
+                Cx::post_action(HostAction::ClayTier3Ready(ClayTier3 { part_object: job.part_object, tier2_shape_key: job.tier2_shape_key, refined: Arc::new(refined) }));
+            };
+            match pool.submit_named(Class::Visible, "fab clay replay", replay) {
+                Ok(h) => h.detach(),
+                Err(e) => log!("fab: a clay replay could not start: {e:?}"),
+            }
+        }
+    }
+
     /// The veined parts of the latest build (`m.veins`): a placed field part whose script asks has
     /// its mould grown and its tubes raised off this strand when what they depend on changed (its
     /// source, its mould, the printer's up where it stands, the overhang angle), its first
@@ -2466,7 +2718,7 @@ impl HostState {
     /// `commit`: the job just done set a parameter, the build a release waits for.
     fn ask_grow(&mut self, commit: bool) {
         use makepad_model_script::lang::csg_sdf::part_id;
-        let Self { session, grows, grow_seen, grow_next, hub, overhangs, scenes, .. } = self;
+        let Self { session, grows, grow_seen, grow_next, hub, overlay, scenes, .. } = self;
         // A release asks the runs again when its commit's build is in (the value let go, or the one
         // kept when the commit is refused). Taken by an earlier job, the ask used a build from before
         // the commit, the value the drag began at, and sent the part back there before the commit's
@@ -2525,7 +2777,7 @@ impl HostState {
             if let Some(run) = grows.remove(&key).filter(|_| !told.contains(&key)) {
                 Cx::post_action(HostAction::GrowLine(fab::params::GrowLine { object: run.object.clone(), part: key.1.clone(), text: String::new() }));
             }
-            show_grown(session, scenes, *overhangs, &key.0, &key.1, None, true, false);
+            show_grown(session, scenes, *overlay, &key.0, &key.1, None, true, false);
         }
     }
 
@@ -2600,9 +2852,9 @@ fn commit_param_preserving_paint(
 }
 
     fn process(&mut self, (job, mut running, author): Queued, ticket: Ticket) {
-        let Self { session, xr, overhangs, scenes, grows, pool, plates_seen, list_reads, painting, paint_dirty, docs_newest, .. } = self;
+        let Self { session, journal, setup_failed, xr, overlay, scenes, grows, pool, plates_seen, list_reads, painting, paint_dirty, docs_newest, clay_tier3_asked, quitting, seam_bevel_gen, .. } = self;
         let mut authored = session.as_mut().expect("model initialized before jobs").as_author(author);
-        let mut session = &mut *authored;
+        let session = &mut *authored;
         Cx::post_action(HostAction::Ready);
         // A job cancelled while it waited never starts.
         if running.as_ref().is_some_and(|j| j.is_cancelled()) {
@@ -2611,7 +2863,7 @@ fn commit_param_preserving_paint(
             }
             if let Some(id) = job_call_id(&job) {
                 let text = "{error: \"cancelled\"}".to_string();
-                Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: self.journal.person(), images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: journal.person(), images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
             }
             return;
         }
@@ -2639,12 +2891,50 @@ fn commit_param_preserving_paint(
             Job::TestPrints { .. } | Job::LayTest { .. } => true,
             _ => false,
         };
-        let mut source_problem = None;
-        let mut capped: Option<(PValue, String)> = None;
-        let previous_name = session.model.name.clone();
-        let previous_switch = session.switched;
-        let mut snapshot_answer = None;
-        let (id, reply) = match job {
+
+        let mut completion = JobCompletion {
+            previous_name: session.model.name.clone(),
+            previous_switch: session.switched,
+            load, can_retry, is_param, measurement_only,
+            source_problem: None, capped: None, snapshot_answer: None,
+        };
+        let mut ctx = ProcessCtx {
+            session, journal, running: &mut running, setup_failed, xr, overlay, scenes, pool,
+            grows, docs_newest, clay_tier3_asked, plates_seen, list_reads, painting, paint_dirty,
+            quitting, seam_bevel_gen,
+        };
+        let result = match job {
+            Job::PrintSetup { .. } | Job::Solved(_) | Job::Memory { .. } | Job::Docs { .. }
+            | Job::SetEnv { .. } | Job::Grown(_) | Job::ClayPitchPlan { .. }
+            | Job::ClayTier3Ready { .. } | Job::GrownSettled(_) => {
+                Self::handle_setup_and_env(&mut ctx, job);
+                return;
+            }
+            Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::OverhangList { .. }
+            | Job::TestMode(_) | Job::Overlay(_) | Job::Modelling(_) | Job::MeshFields(_)
+            | Job::ExactDetail(_) | Job::Call { .. } | Job::ViewPick { .. } | Job::ServeXr
+            | Job::Preview { .. } => Self::handle_preview_and_call(&mut ctx, job, &ticket),
+            Job::History { .. } | Job::Source { .. } | Job::Param { .. } | Job::Link { .. }
+            | Job::RoundPlan { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. }
+            | Job::DeleteParts { .. } | Job::TestPrints { .. } | Job::LayTest { .. } | Job::PaintEdit { .. }
+            | Job::ClayPitchReady { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. }
+            | Job::Place { .. } => Self::handle_edits_and_params(&mut ctx, job, &mut completion),
+            Job::EncodeSheets { .. } | Job::Thumbnail(_) | Job::Demo { .. } | Job::Reload { .. }
+            | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportFile { .. }
+            | Job::MakeCalibration { .. } | Job::Calibration { .. } | Job::SnapshotOpen { .. }
+            | Job::Open { .. } => Self::handle_plate_io(&mut ctx, job, &mut completion),
+            // taken by `run`
+            Job::ColourMode(..) | Job::Painted(_) | Job::SaveView { .. } | Job::Quit { .. }
+            | Job::Fit { .. } | Job::SubobjectSplit { .. } | Job::SnapshotGet(_) => return,
+        };
+        if let Some((id, reply)) = result {
+            Self::publish_done(&mut ctx, id, reply, completion);
+        }
+    }
+
+    fn handle_setup_and_env(ctx: &mut ProcessCtx<'_>, job: Job) {
+        let session = &mut *ctx.session;
+        match job {
             Job::PrintSetup { seq, setup } => {
                 // the printer's mechanisms profile (calibrated fits) sizes joints and links
                 // as-printed checks (fab.weave) slice with the app's own setup and paint
@@ -2655,7 +2945,7 @@ fn commit_param_preserving_paint(
                     Ok(machine) => machine,
                     Err(e) => {
                         let text = format!("{{error: {}}}", fab_ai::out::quote(&e.redacted_message()));
-                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Machine(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Machine(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                         return;
                     }
                 };
@@ -2686,7 +2976,7 @@ fn commit_param_preserving_paint(
                     }
                 };
                 let changed = session.set_profile(profile) | machine_changed | chord | rim;
-                let stale_last = self.setup_failed || session.last.as_ref().is_some_and(|ev| {
+                let stale_last = *ctx.setup_failed || session.last.as_ref().is_some_and(|ev| {
                     ev.profile != session.eval.profile || !ev.machine.same_volume(&session.eval.machine)
                 });
                 let rebuild = changed || stale_last;
@@ -2698,13 +2988,13 @@ fn commit_param_preserving_paint(
                     }
                     job.finish(&built, false);
                     if let Err(e) = built {
-                        self.setup_failed = true;
+                        *ctx.setup_failed = true;
                         let text = format!("{{error: {}}}", fab_ai::out::quote(&crate::print::redacted_eval_failure(&e)));
-                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Eval(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Eval(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                         return;
                     }
                 }
-                self.setup_failed = false;
+                *ctx.setup_failed = false;
                 if let Some(ev) = session.last.clone() {
                     let mut ev = (*ev).clone();
                     // The plate keeps the volume it was built for; it shows the printer's name.
@@ -2720,13 +3010,12 @@ fn commit_param_preserving_paint(
                     };
                     let ev = Arc::new(ev);
                     session.last = Some(ev.clone());
-                    let scene = scenes.of(session, &ev, *overhangs);
-                    if *xr && rebuild {
+                    let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                    if *ctx.xr && rebuild {
                         post_xr_plate(&ev, 0);
                     }
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: error.is_none(), text: error.map(|e| format!("{{error: {}}}", fab_ai::out::quote(&e))).unwrap_or_default(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: rebuild, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: error.is_none(), text: error.map(|e| format!("{{error: {}}}", fab_ai::out::quote(&e))).unwrap_or_default(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: rebuild, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
-                return;
             }
             Job::Solved(solved) => {
                 let Solved { file, part, doing, asked, grid, .. } = *solved;
@@ -2741,21 +3030,19 @@ fn commit_param_preserving_paint(
                     return;
                 }
                 if let Some(ev) = session.last.clone() {
-                    let scene = scenes.of(session, &ev, *overhangs);
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
-                return;
             }
             Job::Memory { bed, memory } => {
                 // a bed switched since: the plate its chips ran on is no longer here
                 if bed == session.switched {
                     session.model.set_elec_memory(memory);
                 }
-                return;
             }
             Job::Docs { bed, plate, seq, docs, assets, bases, asked } => {
                 {
-                    let mut newest = docs_newest.lock().unwrap();
+                    let mut newest = ctx.docs_newest.lock().unwrap();
                     if newest.get(&bed) != Some(&seq) {
                         return;
                     }
@@ -2791,7 +3078,6 @@ fn commit_param_preserving_paint(
                         Err(e) => log!("fab: electronics documents for bed {bed} arrived after the bed changed and could not be kept aside: {e}"),
                     }
                 }
-                return;
             }
             Job::SetEnv { bed, generation, env } => {
                 let inputs = Arc::downgrade(&env.inputs);
@@ -2810,28 +3096,47 @@ fn commit_param_preserving_paint(
                 };
                 match built {
                     Ok(ev) => {
-                        let scene = scenes.of(session, &ev, *overhangs);
-                        let status = Status { case_generation: Some(generation), ..status(&mut session) };
-                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                        let status = Status { case_generation: Some(generation), ..status(session) };
+                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                     }
                     Err(reason) => {
                         log!("fab: updating the electronics boards: {reason}");
                         Cx::post_action(HostAction::CaseFailed { generation, inputs, reason });
                     }
                 }
-                return;
             }
             Job::Grown(shown) => {
                 let newest = shown.slot.lock().unwrap().take();
                 // a run that has been stopped speaks for nothing
-                let current = grows.runs.lock().unwrap().get(&(shown.file.clone(), shown.part.clone())).is_some_and(|run| run.id == shown.run);
+                let current = ctx.grows.runs.lock().unwrap().get(&(shown.file.clone(), shown.part.clone())).is_some_and(|run| run.id == shown.run);
                 if let (Some(newest), true) = (newest, current) {
-                    show_grown(session, scenes, *overhangs, &shown.file, &shown.part, Some(newest.grid), newest.settled, newest.faded);
+                    show_grown(session, ctx.scenes, *ctx.overlay, &shown.file, &shown.part, Some(newest.grid), newest.settled, newest.faded);
                 }
-                return;
+            }
+            Job::ClayPitchPlan { bed, object, pitch_mm } => {
+                if bed == session.switched {
+                    plan_clay_pitch(session, ctx.pool, bed, object, pitch_mm);
+                }
+            }
+            Job::ClayTier3Ready { part_object, tier2_shape_key, refined } => {
+                // Taken or refused, this replay is no longer awaited.
+                ctx.clay_tier3_asked.retain(|(part, key)| !(*part == part_object && *key == tier2_shape_key));
+                let Some(prev) = session.last.clone() else { return };
+                if let Some(ev) = session.eval.install_tier3_clay(&prev, &part_object, tier2_shape_key, refined) {
+                    let ev = Arc::new(ev);
+                    session.last = Some(ev.clone());
+                    let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                    if *ctx.xr {
+                        post_xr_plate(&ev, 0);
+                    }
+                    log!("fab: {part_object} takes its replayed clay");
+                    // The part's shape is the replay's now: the slice of the transfer is out of date.
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                }
             }
             Job::GrownSettled(settled) => {
-                let current = grows.runs.lock().unwrap().get(&(settled.file.clone(), settled.part.clone())).is_some_and(|run| run.id == settled.run);
+                let current = ctx.grows.runs.lock().unwrap().get(&(settled.file.clone(), settled.part.clone())).is_some_and(|run| run.id == settled.run);
                 if current {
                     if let Some(dir) = session.path.as_ref().and_then(|p| p.parent()) {
                         let path = dir.join(fab_model::grown::file_name(&settled.file, &settled.part));
@@ -2841,18 +3146,24 @@ fn commit_param_preserving_paint(
                     }
                     session.model.set_stored(&settled.file, &settled.part, Some(settled.stored));
                 }
-                return;
             }
+            _ => unreachable!("unexpected job in setup and environment handler"),
+        }
+    }
+
+    fn handle_preview_and_call(ctx: &mut ProcessCtx<'_>, job: Job, ticket: &Ticket) -> Option<(u64, fab_ai::Reply)> {
+        let session = &mut *ctx.session;
+        Some(match job {
             Job::Mapped(mapped) => {
                 if let Some(ev) = session.map_colours(mapped) {
-                    let scene = scenes.of(session, &ev, *overhangs);
-                    if *xr {
+                    let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                    if *ctx.xr {
                         post_xr_plate(&ev, 0);
                     }
                     // The parts print with other tools: the slice is out of date.
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
-                return;
+                return None;
             }
             Job::PatternsGrown => {
                 for g in session.last.iter().flat_map(|ev| ev.paint.iter().flatten()).flat_map(|p| p.program.patterns()) {
@@ -2861,53 +3172,53 @@ fn commit_param_preserving_paint(
                     }
                 }
                 if let Some(ev) = session.patterns_grown() {
-                    let scene = scenes.of(session, &ev, *overhangs);
-                    if *xr {
+                    let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                    if *ctx.xr {
                         post_xr_plate(&ev, 0);
                     }
                     // the paint now prints as it shows: the slice that waited for it goes
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
-                return;
+                return None;
             }
             Job::BendsMeasured(content) => {
                 if let Some(ev) = session.bends_measured(content) {
-                    let scene = scenes.of(session, &ev, *overhangs);
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
-                return;
+                return None;
             }
             Job::OverhangList { key } => {
                 const LINES: usize = 8;
                 let current = session.last.as_ref().zip(session.slices.as_ref()).and_then(|(ev, slices)| {
                     slices.input(ev).ok().map(|(input, _)| (input.plate_id, input.settings_id))
                 });
-                if current != Some(key) { return; }
+                if current != Some(key) { return None; }
                 let cancelled = || ticket.is_stale() || crate::live_slice::toolpaths_of(key).is_none() || crate::live_slice::latest_toolpaths_key() != Some(key);
-                if cancelled() { return; }
+                if cancelled() { return None; }
                 match session.overhang_list(LINES, Some(&cancelled)) {
                     Ok(list) if !cancelled() => Cx::post_action(HostAction::OverhangList(Box::new((key, list)))),
                     Ok(_) => {},
                     Err(error) if error == "cancelled" => {},
                     Err(error) => log!("fab: overhang list: {error}"),
                 }
-                return;
+                return None;
             }
             Job::TestMode(on) => {
                 session.test_mode = on;
-                return;
+                return None;
             }
-            Job::Overhangs(on) => {
-                *overhangs = on;
+            Job::Overlay(shown) => {
+                *ctx.overlay = shown;
                 if let Some(ev) = session.last.clone() {
-                    let scene = scenes.of(session, &ev, *overhangs);
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
-                return;
+                return None;
             }
             Job::Modelling(mode) => {
                 let built = session.set_modelling(mode);
-                if let Some(j) = running.take() {
+                if let Some(j) = ctx.running.take() {
                     match &built {
                         Some(result) => j.finish(result, false),
                         None => j.done(),
@@ -2915,10 +3226,10 @@ fn commit_param_preserving_paint(
                 }
                 match built {
                     Some(Ok(ev)) => {
-                        if *xr {
+                        if *ctx.xr {
                             post_xr_plate(&ev, 0);
                         }
-                        let scene = scenes.of(session, &ev, *overhangs);
+                        let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
                         let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None };
                         log!("fab: rebuilt the plate in {mode:?} modelling mode");
                         Cx::post_action(HostAction::Shown(Shown::Rebuilt(Box::new(done))));
@@ -2926,11 +3237,11 @@ fn commit_param_preserving_paint(
                     Some(Err(e)) => log!("fab: rebuilding in {mode:?} modelling mode: {e}"),
                     None => {}
                 }
-                return;
+                return None;
             }
             Job::MeshFields(on) => {
                 let built = session.set_mesh_fields(on);
-                if let Some(j) = running.take() {
+                if let Some(j) = ctx.running.take() {
                     match &built {
                         Some(result) => j.finish(result, false),
                         None => j.done(),
@@ -2938,20 +3249,20 @@ fn commit_param_preserving_paint(
                 }
                 match built {
                     Some(Ok(ev)) => {
-                        if *xr {
+                        if *ctx.xr {
                             post_xr_plate(&ev, 0);
                         }
-                        let scene = scenes.of(session, &ev, *overhangs);
+                        let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
                         Cx::post_action(HostAction::Shown(Shown::View(ev, scene)));
                     }
                     Some(Err(e)) => log!("fab: meshing the field parts: {e}"),
                     None => {}
                 }
-                return;
+                return None;
             }
             Job::ExactDetail(chord) => {
                 let built = session.set_exact_detail(chord);
-                if let Some(j) = running.take() {
+                if let Some(j) = ctx.running.take() {
                     match &built {
                         Some(result) => j.finish(result, false),
                         None => j.done(),
@@ -2959,22 +3270,22 @@ fn commit_param_preserving_paint(
                 }
                 match built {
                     Some(Ok(ev)) => {
-                        if *xr {
+                        if *ctx.xr {
                             post_xr_plate(&ev, 0);
                         }
-                        let scene = scenes.of(session, &ev, *overhangs);
+                        let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
                         Cx::post_action(HostAction::Shown(Shown::View(ev, scene)));
                     }
                     Some(Err(e)) => log!("fab: refining the exact parts: {e}"),
                     None => {}
                 }
-                return;
+                return None;
             }
             Job::Call { id, tool, args, .. } if tool == "board" => {
                 let docs = session.model.docs().clone();
                 let assets = session.model.elec_assets().clone();
-                let running = running.take();
-                let person = self.journal.person();
+                let running = ctx.running.take();
+                let person = ctx.journal.person();
                 let read = move || {
                     let answer = crate::elec_host::board_answer(&docs, &assets,
                         args.get("board").and_then(Value::as_str), args.get("only").and_then(Value::as_str));
@@ -2991,11 +3302,11 @@ fn commit_param_preserving_paint(
                     };
                     Cx::post_action(HostAction::Answered { id, ok, text, person: person.clone() });
                 };
-                if let Err(e) = pool.submit_named(Class::Background, "fab board read", read).map(|task| task.detach()) {
+                if let Err(e) = ctx.pool.submit_named(Class::Background, "fab board read", read).map(|task| task.detach()) {
                     let text = format!("{{error: {}}}", fab_ai::out::quote(&format!("the board read could not start: {e}")));
-                    Cx::post_action(HostAction::Answered { id, ok: false, text, person: self.journal.person() });
+                    Cx::post_action(HostAction::Answered { id, ok: false, text, person: ctx.journal.person() });
                 }
-                return;
+                return None;
             }
             Job::Call { id, tool, args, .. } if tool == "align" => {
                 // Read only, off this thread: the boss search and the fit run on the pool with the
@@ -3004,14 +3315,14 @@ fn commit_param_preserving_paint(
                 let assets = session.model.elec_assets().clone();
                 let Some(ev) = session.last.clone() else {
                     let text = format!("{{error: {}}}", fab_ai::out::quote("the plate has not built yet"));
-                    Cx::post_action(HostAction::Answered { id, ok: false, text, person: self.journal.person() });
-                    return;
+                    Cx::post_action(HostAction::Answered { id, ok: false, text, person: ctx.journal.person() });
+                    return None;
                 };
                 let scripts: Vec<(String, String, String)> = session.model.project().scripts.iter()
                     .filter_map(|s| Some((s.name.clone(), s.file.clone(), session.model.source(&s.file)?.to_string())))
                     .collect();
-                let running = running.take();
-                let person = self.journal.person();
+                let running = ctx.running.take();
+                let person = ctx.journal.person();
                 let read = move || {
                     let script_of = |instance: &str| scripts.iter().find(|s| s.0 == instance).map(|s| (s.1.clone(), s.2.clone()));
                     let answer = crate::elec_host::align_answer(&docs, &assets, &ev, &script_of,
@@ -3029,20 +3340,20 @@ fn commit_param_preserving_paint(
                     };
                     Cx::post_action(HostAction::Answered { id, ok, text, person: person.clone() });
                 };
-                if let Err(e) = pool.submit_named(Class::Background, "fab align", read).map(|task| task.detach()) {
+                if let Err(e) = ctx.pool.submit_named(Class::Background, "fab align", read).map(|task| task.detach()) {
                     let text = format!("{{error: {}}}", fab_ai::out::quote(&format!("the align could not start: {e}")));
-                    Cx::post_action(HostAction::Answered { id, ok: false, text, person: self.journal.person() });
+                    Cx::post_action(HostAction::Answered { id, ok: false, text, person: ctx.journal.person() });
                 }
-                return;
+                return None;
             }
             Job::ViewPick { id, request } => (id, session.view_pick(request)),
             Job::Call { id, tool, args } => (id, session.call(&tool, &args, None)),
             Job::ServeXr => {
-                *xr = true;
+                *ctx.xr = true;
                 if let Some(ev) = &session.last {
                     post_xr_plate(ev, 0);
                 }
-                return;
+                return None;
             }
             Job::Preview { gen, req, asked, stops, since } => {
                 let started = std::time::Instant::now();
@@ -3086,7 +3397,7 @@ fn commit_param_preserving_paint(
                 // The step worker receives the draft program. The Session keeps resolving
                 // names on the committed build, including after a cancelled drag.
                 let inspection = matches!(req, PreviewReq::Changes { at_step: true, .. }).then(|| (session.eval.inspected(), session.draft.clone()));
-                session.eval.draft_printability = *overhangs;
+                session.eval.draft_printability = *ctx.overlay != SurfaceOverlay::None;
                 let built = match &req {
                     PreviewReq::Param { key, value } => session.preview_param(key, value, Some(&stop_param)),
                     PreviewReq::Source { file, text } => match session.preview_source(file, text, Some(&stop)) {
@@ -3112,26 +3423,26 @@ fn commit_param_preserving_paint(
                     if logged {
                         log!("fab param stopped {key} gen {gen}");
                     }
-                    return;
+                    return None;
                 }
                 let mut stages = [0.0f64; 4];
                 let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
                 let result = built.map(|(c, ev, model)| {
                     stages[0] = ms(started);
                     let t = std::time::Instant::now();
-                    if *xr {
+                    if *ctx.xr {
                         post_xr_plate(&ev, 0);
                     }
                     stages[1] = ms(t);
                     let t = std::time::Instant::now();
-                    let scene = scenes.preview(session, &ev, *overhangs);
+                    let scene = ctx.scenes.preview(session, &ev, *ctx.overlay);
                     stages[2] = ms(t);
                     let t = std::time::Instant::now();
                     let markers = fab::print::issue_markers(&ev.printability);
                     let params = crate::param_view::views(&model, &ev);
                     stages[3] = ms(t);
-                    let test_prints = project_test_prints(&session, &ev);
-                    (ev, scene, markers, params, Some((c, model)), project_measurements(&session), test_prints, session.model.measures_structure())
+                    let test_prints = project_test_prints(session, &ev);
+                    (ev, scene, markers, params, Some((c, model)), project_measurements(session), test_prints, session.model.measures_structure())
                 });
                 if logged {
                     let eval = result.as_ref().map(|r| r.0.millis).unwrap_or(0.0);
@@ -3141,8 +3452,15 @@ fn commit_param_preserving_paint(
                     crate::live_slice::model_built(crate::live_slice::plate_id(&update.0), asked, ms(started));
                 }
                 Cx::post_action(HostAction::Preview(Box::new(PreviewDone { gen, key, value: built_value, result, line })));
-                return;
+                return None;
             }
+            _ => unreachable!("unexpected job in preview and call handler"),
+        })
+    }
+
+    fn handle_edits_and_params(ctx: &mut ProcessCtx<'_>, job: Job, completion: &mut JobCompletion) -> Option<(u64, fab_ai::Reply)> {
+        let session = &mut *ctx.session;
+        Some(match job {
             Job::History { id, undo } => {
                 let action = if undo { fab_model::HistoryAction::Undo } else { fab_model::HistoryAction::Redo };
                 // An empty history is not a failure: nothing happens, nothing is said.
@@ -3157,12 +3475,12 @@ fn commit_param_preserving_paint(
             }
             Job::Source { id, file, text, param } => {
                 let (reply, problem) = session.set_source_with(&file, &text, param.as_ref().map(|(k, v)| (k.as_str(), v)));
-                source_problem = problem;
+                completion.source_problem = problem;
                 (id, reply)
             }
             Job::Param { id, key, value, fallback, step, asked } => {
                 let started = std::time::Instant::now();
-                let mut reply = Self::commit_param_preserving_paint(&mut session, &key, &value, step.as_deref());
+                let mut reply = Self::commit_param_preserving_paint(session, &key, &value, step.as_deref());
                 // a lost selector is no cap: its draft shows and a pick names the selector again
                 if !reply.ok && !crate::picks::lost_failure(&reply.text) {
                     if let Some((good, decimals)) = fallback {
@@ -3202,9 +3520,9 @@ fn commit_param_preserving_paint(
                         } else {
                             good
                         };
-                        let again = Self::commit_param_preserving_paint(&mut session, &key, &best, step.as_deref());
+                        let again = Self::commit_param_preserving_paint(session, &key, &best, step.as_deref());
                         if again.ok {
-                            capped = Some((best, why));
+                            completion.capped = Some((best, why));
                             reply = again;
                         }
                     }
@@ -3213,7 +3531,7 @@ fn commit_param_preserving_paint(
                     crate::live_slice::model_built(crate::live_slice::plate_id(ev), asked, started.elapsed().as_secs_f64() * 1000.0);
                 }
                 let eval = reply.update.as_ref().map_or(0.0, |e| e.1.millis);
-                log!("fab: parameter {key}: {} in {:.0} ms (evaluation {eval:.0} ms){}", if reply.ok { "committed" } else { reply.text.as_str() }, started.elapsed().as_secs_f64() * 1000.0, capped.as_ref().map(|(value, _)| format!(" (capped at {value:?})")).unwrap_or_default());
+                log!("fab: parameter {key}: {} in {:.0} ms (evaluation {eval:.0} ms){}", if reply.ok { "committed" } else { reply.text.as_str() }, started.elapsed().as_secs_f64() * 1000.0, completion.capped.as_ref().map(|(value, _)| format!(" (capped at {value:?})")).unwrap_or_default());
                 (id, reply)
             }
             Job::Link { id, key, code } => {
@@ -3227,7 +3545,7 @@ fn commit_param_preserving_paint(
             Job::RoundPlan { id, picks, op } => {
                 let plan = session.command_plan(&picks, op);
                 Cx::post_action(HostAction::RoundPlan { id, plan: Box::new(plan) });
-                return;
+                return None;
             }
             Job::Edit { id, edits } => {
                 let reply = session.commit("edit", edits);
@@ -3260,19 +3578,19 @@ fn commit_param_preserving_paint(
                     if (lo - from).abs() > 1e-9 {
                         let again = session.commit("edit", template.changes(lo));
                         if again.ok {
-                            capped = Some((PValue::Num(lo), why));
+                            completion.capped = Some((PValue::Num(lo), why));
                             reply = again;
                         }
                     }
                 }
-                log!("fab: command: {}{}", if reply.ok { "committed" } else { reply.text.as_str() }, capped.as_ref().map(|(v, _)| format!(" (held at {v:?})")).unwrap_or_default());
+                log!("fab: command: {}{}", if reply.ok { "committed" } else { reply.text.as_str() }, completion.capped.as_ref().map(|(v, _)| format!(" (held at {v:?})")).unwrap_or_default());
                 (id, reply)
             }
             Job::SeamBevel { id, instance, value, chamfer, good, gen } => {
                 let started = std::time::Instant::now();
                 let stale = || {
-                    self.quitting.load(Ordering::Acquire)
-                        || self.seam_bevel_gen.load(Ordering::Acquire) != gen
+                    ctx.quitting.load(Ordering::Acquire)
+                        || ctx.seam_bevel_gen.load(Ordering::Acquire) != gen
                 };
                 if stale() {
                     let reply = failed("cancelled".into());
@@ -3377,7 +3695,7 @@ fn commit_param_preserving_paint(
                                 let r = session.commit("edit", edits);
                                 if r.ok {
                                     if let Some(why) = cap_why {
-                                        capped = Some((PValue::Num(sign * target), why));
+                                        completion.capped = Some((PValue::Num(sign * target), why));
                                     }
                                 }
                                 r
@@ -3389,7 +3707,7 @@ fn commit_param_preserving_paint(
                         "fab: seam bevel {instance}: {} in {:.0} ms{}",
                         if reply.ok { "committed" } else { reply.text.as_str() },
                         started.elapsed().as_secs_f64() * 1000.0,
-                        capped.as_ref().map(|(v, _)| format!(" (held at {v:?})")).unwrap_or_default()
+                        completion.capped.as_ref().map(|(v, _)| format!(" (held at {v:?})")).unwrap_or_default()
                     );
                     (id, reply)
                 }
@@ -3421,7 +3739,10 @@ fn commit_param_preserving_paint(
                 };
                 (id, reply)
             }
-            Job::PaintEdit { id, action, frame } => {
+            Job::PaintEdit { id, bed, action: fab::api::PartAction::SetClayPitch { .. }, .. } if bed != session.switched => {
+                (id, failed("The plate changed before the clay pitch edit".into()))
+            }
+            Job::PaintEdit { id, action, frame, .. } => {
                 let edits = match (&session.compiled, &session.last) {
                     (Some(c), Some(ev)) => crate::paint_edit::edits(c, ev, &action, frame.as_ref()),
                     _ => Err("No plate is ready to paint".into()),
@@ -3432,6 +3753,11 @@ fn commit_param_preserving_paint(
                 };
                 (id, reply)
             }
+            Job::ClayPitchReady { id, bed, ready } => (id, if bed == session.switched {
+                commit_clay_pitch(session, ready)
+            } else {
+                failed("The plate changed before the clay pitch edit".into())
+            }),
             Job::ImportMesh { id, made, render } => {
                 let made = *made;
                 let stages = fab_ai::out::arr(made.stages.iter().map(|(stage, s)| fab_ai::out::obj(vec![("stage", fab_ai::out::s(stage)), ("seconds", fab_ai::out::n(*s))])));
@@ -3452,6 +3778,13 @@ fn commit_param_preserving_paint(
                 log!("fab: placed {} part(s): {}", moves.len(), if reply.ok { "committed" } else { reply.text.as_str() });
                 (id, reply)
             }
+            _ => unreachable!("unexpected job in edit handler"),
+        })
+    }
+
+    fn handle_plate_io(ctx: &mut ProcessCtx<'_>, job: Job, completion: &mut JobCompletion) -> Option<(u64, fab_ai::Reply)> {
+        let session = &mut *ctx.session;
+        Some(match job {
             Job::EncodeSheets { id, frames, made } => {
                 let result = review::encode_sheets(&frames);
                 let made = if made && session.made_last.is_some() && result.is_ok() {
@@ -3470,12 +3803,10 @@ fn commit_param_preserving_paint(
                     }
                 } else { None };
                 Cx::post_action(HostAction::Sheets { id, result, made });
-                return;
+                return None;
             }
-            // taken by `run`
-            Job::ColourMode(..) | Job::Painted(_) | Job::SaveView { .. } | Job::Quit { .. } | Job::Fit { .. } | Job::SubobjectSplit { .. } | Job::SnapshotGet(_) => return,
             Job::Thumbnail(slot) => {
-                let Some(ThumbnailFrame { width, height, rgba, demo }) = slot.lock().unwrap().take() else { return };
+                let Some(ThumbnailFrame { width, height, rgba, demo }) = slot.lock().unwrap().take() else { return None };
                 match fab_ai::plates::thumbnail_png(width, height, &rgba) {
                     Ok(png) => {
                         // a demo as it ships: its card's picture
@@ -3487,34 +3818,34 @@ fn commit_param_preserving_paint(
                             match fab_model::project::write_unflushed(&picture, &png) {
                                 Ok(()) => {
                                     let seen = format!("demo:{key}");
-                                    if painting.contains(&seen) {
-                                        paint_dirty.insert(seen);
+                                    if ctx.painting.contains(&seen) {
+                                        ctx.paint_dirty.insert(seen);
                                     }
                                     session.plates_rev += 1;
                                 }
                                 Err(e) => log!("fab: the demo's picture could not be saved: {e}"),
                             }
                         }
-                        if let Some(id) = session.plate.as_ref().filter(|id| painting.contains(*id)) {
-                            paint_dirty.insert(id.clone());
+                        if let Some(id) = session.plate.as_ref().filter(|id| ctx.painting.contains(*id)) {
+                            ctx.paint_dirty.insert(id.clone());
                         }
                         session.set_thumbnail(Arc::from(png));
                     }
                     Err(e) => log!("fab: the viewport's picture could not be made: {e}"),
                 }
-                return;
+                return None;
             }
             Job::Demo { id, demo } => (id, match demo.model() {
                 Ok(model) => {
                     let put = session.open_demo(model, demo.key);
-                    on_bed(&mut session, demo.key, put)
+                    on_bed(session, demo.key, put)
                 }
                 Err(e) => failed(e),
             }),
             Job::Reload { id } => {
                 let put = session.reload();
                 let what = session.model.name.clone();
-                (id, on_bed(&mut session, &what, put))
+                (id, on_bed(session, &what, put))
             }
             Job::DeletePlate { id, plate } => {
                 let trash_home = makepad_fab_settings::home::user_home();
@@ -3522,7 +3853,7 @@ fn commit_param_preserving_paint(
                 (id, match delete_saved_plate(session, &plate, std::process::id(), &trash) {
                     Ok(Some(ev)) => {
                         let what = session.model.name.clone();
-                        on_bed(&mut session, &what, Ok(ev))
+                        on_bed(session, &what, Ok(ev))
                     }
                     Ok(None) => fab_ai::Reply { images: Vec::new(), ok: true, text: "{deleted: true}".into(), update: None, render: None },
                     Err(e) => failed(e),
@@ -3537,7 +3868,7 @@ fn commit_param_preserving_paint(
             Job::ImportFile { id, path, new_plate } => (id, session.import_file(&path, new_plate)),
             Job::MakeCalibration { step, setup, colour } => {
                 Cx::post_action(crate::calibrate::CalEvent::make(step, &setup, colour));
-                return;
+                return None;
             }
             Job::Calibration { id, coupon, colour } => (id, session.calibration(&coupon, colour)),
             Job::SnapshotOpen { id, reply, bytes } => {
@@ -3547,11 +3878,11 @@ fn commit_param_preserving_paint(
                     Ok(plate) => {
                         log!("fab: open_snapshot on the model strand took {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
                         let ev = session.last.clone().expect("switch built the new plate");
-                        on_bed(&mut session, &plate.name, Ok(ev))
+                        on_bed(session, &plate.name, Ok(ev))
                     }
                     Err(e) => failed(e.clone()),
                 };
-                snapshot_answer = Some((reply, opened.map(|p| p.name)));
+                completion.snapshot_answer = Some((reply, opened.map(|p| p.name)));
                 (id, result)
             }
             Job::Open { id, path, name } => {
@@ -3561,39 +3892,45 @@ fn commit_param_preserving_paint(
                     // punctuation the store omits from its folder name.
                     session.model.name = name;
                 }
-                (id, on_bed(&mut session, &path.display().to_string(), put))
+                (id, on_bed(session, &path.display().to_string(), put))
             }
-        };
-        if *xr {
+            _ => unreachable!("unexpected job in plate I/O handler"),
+        })
+    }
+
+    fn publish_done(ctx: &mut ProcessCtx<'_>, id: u64, reply: fab_ai::Reply, completion: JobCompletion) {
+        let session = &mut *ctx.session;
+        let JobCompletion { previous_name, previous_switch, load, can_retry, is_param, measurement_only, source_problem, capped, snapshot_answer } = completion;
+        if *ctx.xr {
             if let Some((_, ev)) = &reply.update {
                 post_xr_plate(ev, id);
             }
         }
         if let Some(RenderRequest::Verdicts(check)) = &reply.render {
-            check_verdicts(pool, id, self.journal.person(), check.clone(), running.take());
+            check_verdicts(ctx.pool, id, ctx.journal.person(), check.clone(), ctx.running.take());
             return;
         }
         if let Some(RenderRequest::WeakSpots(find)) = &reply.render {
             let find = find.clone();
-            off_worker(pool, id, self.journal.person(), running.take(), move |stop| find.answer(stop));
+            off_worker(ctx.pool, id, ctx.journal.person(), ctx.running.take(), move |stop| find.answer(stop));
             return;
         }
         if let Some(RenderRequest::Tubes(find)) = &reply.render {
             let find = find.clone();
-            off_worker(pool, id, self.journal.person(), running.take(), move |stop| find.answer(stop));
+            off_worker(ctx.pool, id, ctx.journal.person(), ctx.running.take(), move |stop| find.answer(stop));
             return;
         }
         if let Some(RenderRequest::StrengthPlan(find)) = &reply.render {
             let find = find.clone();
-            off_worker(pool, id, self.journal.person(), running.take(), move |stop| find.answer(stop));
+            off_worker(ctx.pool, id, ctx.journal.person(), ctx.running.take(), move |stop| find.answer(stop));
             return;
         }
         let t = std::time::Instant::now();
-        let view = running.as_ref().filter(|_| load && reply.update.is_some()).map(|j| j.reporter().part(LOAD_BUILT, 1.0, "preparing the view"));
+        let view = ctx.running.as_ref().filter(|_| load && reply.update.is_some()).map(|j| j.reporter().part(LOAD_BUILT, 1.0, "preparing the view"));
         let update = reply.update.map(|(_, ev)| {
             // the scene, most of it, in the scene build's own words
             let scene_part = view.as_ref().map(|v| v.part(0.0, 0.9, "the plate's scene"));
-            let scene = scenes.of_with(session, &ev, *overhangs, &mut |stage, f| {
+            let scene = ctx.scenes.of_with(session, &ev, *ctx.overlay, &mut |stage, f| {
                 if let Some(p) = &scene_part {
                     p.stage(scene_words(stage), None, Some(f));
                 }
@@ -3601,7 +3938,7 @@ fn commit_param_preserving_paint(
             if let Some(v) = &view {
                 v.stage("its parameters", None, Some(0.9));
             }
-            plate_update(&mut session, ev, scene)
+            plate_update(session, ev, scene)
         });
         if let Some(v) = &view {
             v.stage("its files", None, Some(0.97));
@@ -3619,7 +3956,7 @@ fn commit_param_preserving_paint(
         };
         let check_slice = if matches!(reply.render, Some(RenderRequest::CheckSlice)) { session.last.clone() } else { None };
         let source_files = (update.is_some() || session.model.name != previous_name).then(|| Arc::new(session.source_files()));
-        if let Some(j) = running.take() {
+        if let Some(j) = ctx.running.take() {
             if reply.ok {
                 j.done();
             } else if j.is_cancelled() {
@@ -3642,16 +3979,16 @@ fn commit_param_preserving_paint(
                 }
             }
         }
-        if self.setup_failed && update.is_some() && session.last.as_ref().is_some_and(|ev| {
+        if *ctx.setup_failed && update.is_some() && session.last.as_ref().is_some_and(|ev| {
             ev.profile == session.eval.profile && ev.machine.same_volume(&session.eval.machine)
         }) {
-            self.setup_failed = false;
+            *ctx.setup_failed = false;
         }
-        let done = Done { print_setup_seq: None, print_setup_failure: None, person: self.journal.person(), images: reply.images, id, ok: reply.ok, text: reply.text, review: Mutex::new(review), update, status: status_after_job(previous_switch, &mut session), model_changed: !measurement_only, check_slice, source_files, source_problem, capped };
+        let done = Done { print_setup_seq: None, print_setup_failure: None, person: ctx.journal.person(), images: reply.images, id, ok: reply.ok, text: reply.text, review: Mutex::new(review), update, status: status_after_job(previous_switch, session), model_changed: !measurement_only, check_slice, source_files, source_problem, capped };
         // The list before the answer: what is on the bed now (a switch's plate) is the app's
         // before whoever asked acts on the answer. A click on the plate the switch left found
         // the list still naming it on the bed, and was dropped as a click on that plate.
-        send_plates(session, plates_seen, list_reads, painting);
+        send_plates(session, ctx.plates_seen, ctx.list_reads, ctx.painting);
         Cx::post_action(HostAction::Done(Box::new(done)));
         if let Some((reply, opened)) = snapshot_answer {
             reply.opened(opened.as_deref().map_err(String::as_str));
@@ -3706,9 +4043,9 @@ impl ModelHost {
         let replacing = Arc::new(AtomicUsize::new(0));
         let switched_now = Arc::new(AtomicU64::new(0));
         let state = HostState { app_data: dirs.app_data.clone(), documents: dirs.documents.clone(),
-            setup_failed: false, journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overhangs: false, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
+            setup_failed: false, journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overlay: SurfaceOverlay::None, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
             painting: Default::default(), paint_dirty: Default::default(), painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), seam_bevel_gen: seam_bevel_gen.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
-            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), recovery };
+            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), clay_tier3_gen: Default::default(), clay_tier3_asked: Vec::new(), recovery };
         let strand = Strand::with_state(&cx.task_pool(), "fab model", state);
         strand.submit(Class::Visible, Ticket::none(), |state| {
             state.init();
@@ -3968,9 +4305,9 @@ impl ModelHost {
         id
     }
 
-    pub fn paint_edit(&mut self, action: fab::api::PartAction, frame: Option<[[f64; 4]; 3]>) -> u64 {
+    pub fn paint_edit(&mut self, bed: u64, action: fab::api::PartAction, frame: Option<[[f64; 4]; 3]>) -> u64 {
         let id = self.reserve_call_id();
-        self.queue(Job::PaintEdit { id, action, frame });
+        self.queue(Job::PaintEdit { id, bed, action, frame });
         id
     }
 
@@ -4260,6 +4597,27 @@ impl ModelHost {
         self.queue(Job::GrownSettled(settled));
     }
 
+    /// A part's transferred clay, replayed (from `HostAction::ClayTier3Ready`).
+    pub fn clay_tier3_ready(&mut self, ready: ClayTier3) {
+        let ClayTier3 { part_object, tier2_shape_key, refined } = ready;
+        self.queue(Job::ClayTier3Ready { part_object, tier2_shape_key, refined });
+    }
+
+    /// Switch `object`'s clay to `pitch_mm` with its log replayed on the views' GPU: the replay
+    /// is planned off the UI thread and comes back as `HostAction::ClayPitchPlanned`, or
+    /// `HostAction::ClayPitchCpu` when the model is to bake the log itself.
+    pub fn clay_pitch_plan(&mut self, bed: u64, object: String, pitch_mm: f32) {
+        self.queue(Job::ClayPitchPlan { bed, object, pitch_mm });
+    }
+
+    /// The pitch switch whose replay the GPU finished (`fab::viewport::clay::ClayPitchAction::Ready`),
+    /// as one undo step; the answer comes back as `HostAction::Done`.
+    pub fn clay_pitch_ready(&mut self, bed: u64, ready: fab::viewport::clay::ClayPitchReady) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::ClayPitchReady { id, bed, ready });
+        id
+    }
+
     /// The plate's grown patterns reached the steps they print at.
     pub fn patterns_grown(&mut self) {
         self.queue(Job::PatternsGrown);
@@ -4278,8 +4636,8 @@ impl ModelHost {
         self.queue(Job::TestMode(on));
     }
 
-    pub fn overhangs(&mut self, on: bool) {
-        self.queue(Job::Overhangs(on));
+    pub fn overlay(&mut self, overlay: SurfaceOverlay) {
+        self.queue(Job::Overlay(overlay));
     }
 
     /// The chord exact parts are shown at (mm): their display meshes, no build.
@@ -4411,1202 +4769,35 @@ impl ModelHost {
 
 
 #[cfg(test)]
-mod measurement_tests {
-    use super::*;
-    use fab::api::{MeasureAction, MeasureKind, Units};
-    use fab::tools::measure;
-    use fab_model::{project, Change, FabModel, HistoryAction};
-
-    #[test]
-    fn fit_job_seats_the_lid_on_the_clicked_plate_planes() {
-        use fab_model::params::{xf_dir, xf_point};
-        use makepad_csg_mech::geom::{len, scale, sub};
-        use std::sync::mpsc::channel;
-
-        let _owner = crate::cx_owned();
-        let (answered, replies) = channel();
-        let mut cx = Cx::new(Box::new(move |_, event| {
-            if let Event::Actions(actions) = event {
-                for action in actions {
-                    if let Some(HostAction::Fit { id, result }) = action.downcast_ref::<HostAction>() {
-                        answered.send((*id, result.clone())).unwrap();
-                    }
-                }
-            }
-        }));
-        let mut host = ModelHost::start_in(&cx, false, &crate::dirs::FabDirs::system());
-        let (built, plate) = channel();
-        let (resume, wait) = channel();
-        host.strand.submit(Class::Interactive, Ticket::none(), move |state| {
-            let session = state.session.as_mut().expect("the host should own the fixture session");
-            let source = r#"use mod.model.*
-use mod.fab.*
-let m = mod.model
-let outer = m.box({size: [20mm 10mm 14mm] at: [0 5mm 0]})
-let cavity = m.box({size: [17.6mm 10mm 11.6mm] at: [0 6.2mm 0]})
-let tray = m.subtract(outer, cavity)
-let plate = m.box({size: [20mm 2mm 14mm] at: [30mm 1mm 0]})
-let lip_outer = m.box({size: [17.2mm 3mm 11.2mm] at: [30mm 2.5mm 0]})
-let lip_inner = m.box({size: [14.8mm 5mm 8.8mm] at: [30mm 2.5mm 0]})
-let lip = m.subtract(lip_outer, lip_inner)
-let lid = m.union(plate, lip)
-let peg = m.cylinder({radius: 2mm height: 2mm segments: 12 at: [50mm 1mm 0]})
-let block = m.sdf({
-    bounds: [[59.375mm, -0.125mm, -0.625mm], [60.625mm, 1.125mm, 0.625mm]]
-    cell: 0.25mm
-    field: fn(p) { return sdf_box(p - vec3(60mm, 0.5mm, 0), vec3(1mm, 1mm, 1mm)) }
-})
-object(tray)
-object(lid)
-object(peg, name: "Locating pin")
-object(block)
-"#;
-            session.model = FabModel::with_script("Case", "case.cad.splash", source);
-            built.send(session.rebuild()).unwrap();
-            // Both initial requests are queued before the strand can take either.
-            let _ = wait.recv();
-        }).detach();
-        let ev = plate.recv().expect("the fixture build should answer").expect("the tray, lid, peg and field box should build");
-        let frame = |part: &str| {
-            let i = ev.plate.placed_parts().position(|p| p.object == part).expect("the fixture part should be placed");
-            ev.placed_frame(i).expect("the fixture part should have a model-to-plate frame")
-        };
-        let pick = |part: &str, point, normal| FitPick {
-            element: fab::model::ElementId(0), part: part.into(), point: xf_point(frame(part), point), normal: xf_dir(frame(part), normal),
-        };
-        let rim = pick("case/tray", [9.4, 10.0, 0.0], [0.0, 1.0, 0.0]);
-        let lid = pick("case/lid", [30.0, 2.0, 6.5], [0.0, 1.0, 0.0]);
-        let mut receive = |host: &ModelHost, id| {
-            let (done, fence) = channel();
-            host.strand.submit(Class::Interactive, Ticket::none(), move |_| done.send(()).unwrap()).detach();
-            fence.recv().expect("the model strand should finish the fit");
-            cx.handle_action_receiver();
-            let (got, result) = replies.try_recv().expect("a finished fit should post its answer");
-            assert_eq!(got, id, "only the newest queued fit should run and answer with its reserved id");
-            result
-        };
-        host.fit(rim.clone(), rim.clone(), 0.0);
-        let id = host.fit(rim.clone(), lid.clone(), 0.0);
-        resume.send(()).expect("the fixture strand should resume with both requests queued");
-        let fitted = receive(&host, id).expect("the lid should fit from its two plate picks");
-        let mut ask = |a, b, turn| {
-            let id = host.fit(a, b, turn);
-            receive(&host, id)
-        };
-        assert!(fitted.seat && fitted.overlap_mm3 == 0.0 && fitted.overlap_bounds.is_none(), "the lid should seat with no interference");
-        assert_eq!(fitted.part_b, "case/lid", "the fitted copy should belong to the lid");
-        let small = fitted.smallest.and_then(|i| fitted.gaps[i]).expect("the seated lip should identify its smallest side");
-        for (i, gap) in fitted.gaps.iter().enumerate() {
-            let gap = gap.expect("the rectangular lip should have witnesses on all four sides");
-            let model_dir = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]][i];
-            let plate_dir = xf_dir(frame("case/tray"), model_dir);
-            assert!((gap.distance_mm - 0.2).abs() < 0.01, "side {i} should have a 0.20 mm gap, got {gap:?}");
-            assert!(len(sub(gap.direction, plate_dir)) < 1e-6 && len(sub(sub(gap.to, gap.from), scale(plate_dir, gap.distance_mm))) < 1e-6,
-                "side {i}'s plate witnesses should span its labelled gap in the seating face's side direction");
-            assert!(small.distance_mm <= gap.distance_mm, "the highlighted side should have the smallest gap");
-        }
-        let corner = xf_point(frame("case/lid"), [40.0, 2.0, 7.0]);
-        let expected = xf_point(frame("case/tray"), [10.0, 10.0, -7.0]);
-        assert!(len(sub(xf_point(&fitted.ghost, corner), expected)) < 1e-6, "the placed lid's underside corner should land on the corresponding rim corner");
-
-        {
-            let mesh = fitted.ghost_mesh.lock().unwrap();
-            let mesh = mesh.as_ref().expect("the view needs a prepared ghost mesh");
-            assert!(mesh.indices.iter().any(|&i| {
-                let p = mesh.position(i);
-                len(sub([p.x, p.y, p.z].map(|m| m as f64 * 1000.0), expected)) < 1e-4
-            }), "the ghost the pass draws must include the fitted corner in plate metres");
-        }
-
-        let turned = ask(rim.clone(), lid.clone(), 90.0).expect("the crosswise fit should report its interference");
-        assert_eq!(turned.turn, 90.0, "the result should identify the quarter turn");
-        assert!(!turned.seat && (turned.overlap_mm3 - 11.52).abs() < 0.01, "the crosswise lid should overlap by 11.52 mm³, got {}", turned.overlap_mm3);
-        let bounds = turned.overlap_bounds.expect("the crossing walls should have interference bounds on the plate");
-        let crossing = xf_point(frame("case/tray"), [5.0, 9.0, 6.4]);
-        assert!((0..3).all(|k| bounds.iter().any(|p| p[k] < crossing[k]) && bounds.iter().any(|p| p[k] > crossing[k])),
-            "the plate-space interference bounds should enclose the crossing of the lip and tray walls");
-        let same = ask(rim.clone(), rim, 0.0).expect_err("the second pick on the tray should be refused");
-        assert!(same.contains("two different parts"), "the refusal should explain how to choose the second part: {same}");
-
-        let edge = [9.999, 10.0, 0.0];
-        let edge_rim = ask(pick("case/tray", edge, [0.0, 1.0, 0.0]), lid.clone(), 0.0).expect("the rim plane should seed the rim beside the edge");
-        assert!(edge_rim.seat && edge_rim.overlap_mm3 == 0.0 && len(sub(xf_point(&edge_rim.ghost, corner), expected)) < 1e-6,
-            "clicking near the rim edge should give the same clean seat and fitted corner as clicking inside the rim");
-        for (i, gap) in edge_rim.gaps.iter().enumerate() {
-            assert!(gap.is_some_and(|g| (g.distance_mm - 0.2).abs() < 0.01), "edge pick should preserve the 0.20 mm gap on side {i}");
-        }
-        let wall = ask(pick("case/tray", edge, [1.0, 0.0, 0.0]), lid.clone(), 0.0).expect("the wall plane at the same point should seed the outer wall");
-        let underside = xf_point(frame("case/lid"), [30.0, 2.0, 0.0]);
-        let wall_center = xf_point(frame("case/tray"), [10.0, 5.0, 0.0]);
-        assert!(len(sub(xf_point(&wall.ghost, underside), wall_center)) < 1e-6, "the wall pick should place the lid's underside centre on the outer wall");
-
-        // At the cylinder's outermost generator its true tangent plane contains neither neighbouring facet.
-        let peg = pick("case/peg", [52.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
-        let curved = ask(peg, lid, 0.0).expect_err("the cylinder's curved side should refuse a flat seat");
-        assert_eq!(curved, "Measure Fit seats flat faces: the surface picked on Locating pin is curved", "the curved-seat refusal should use the displayed part name");
-
-        // The bounds extend half a cell beyond each face. The box's analytic +Y face is
-        // at centre Y + half the height = 1 mm, halfway between adjacent grid planes.
-        let block = pick("case/block", [60.0625, 1.0, -0.03125], [0.0, 1.0, 0.0]);
-        let i = ev.plate.placed_parts().position(|p| p.object == block.part).expect("the field box should be on the plate");
-        assert!(!ev.view.meshes, "the fixture must draw field parts from their distance fields");
-        let distance = ev.placed_field(i).and_then(|f| f.on_plate()).expect("the box must have a distance field on the plate");
-        let [x, y, z] = block.point;
-        assert!(distance(x, y, z).abs() < 1e-6, "the analytic pick must lie on the drawn field's zero surface");
-        let lid_outer_face = pick("case/lid", [30.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
-        let seating = "a field box clicked on its analytic face must seat; if the seed misses, it needs the part's mesher cell as its reach";
-        let field_fit = ask(lid_outer_face, block, 0.0).expect(seating);
-        assert!(field_fit.seat, "{seating}");
-        assert_eq!(field_fit.overlap_mm3, 0.0, "the seated field box must have zero overlap with the lid");
-    }
-
-    #[test]
-    fn measurement_points_and_kinds_round_trip_in_plate_millimetres() {
-        let cases = [
-            (MeasureKind::Distance, vec![[10.0, -20.0, 5.0], [40.0, 20.0, 5.0]]),
-            (MeasureKind::Area, vec![[0.0, 0.0, 2.0], [30.0, 0.0, 2.0], [30.0, 40.0, 2.0], [0.0, 40.0, 2.0]]),
-            (MeasureKind::Angle, vec![[10.0, 0.0, 0.0], [0.0; 3], [0.0, 20.0, 0.0]]),
-            (MeasureKind::EdgeLength, vec![[10.0, 20.0, 0.0], [10.0, 20.0, 30.0], [50.0, 20.0, 30.0]]),
-            (MeasureKind::Radius, vec![[10.0, 0.0, 7.0], [0.0, 10.0, 7.0], [-10.0, 0.0, 7.0], [0.0, -10.0, 7.0]]),
-        ];
-        for (kind, points) in cases {
-            let saved = project::Measure { name: Some("Dimension".into()), kind: measure::kind_name(kind).into(), points };
-            let shown = measurement_from_model(&saved);
-            assert_eq!(shown.kind, kind);
-            assert!(shown.value.is_finite());
-            assert_eq!(shown.name, saved.name);
-            for (point, mm) in shown.points.iter().zip(&saved.points) {
-                for (metres, mm) in measure::position(*point).iter().zip(mm) {
-                    assert!((metres * 1000.0 - mm).abs() < 0.0001);
-                }
-            }
-            let back = measurement_to_model(&shown);
-            assert_eq!(back.kind, saved.kind);
-            assert_eq!(back.name, saved.name);
-            assert_eq!(back.points.len(), saved.points.len());
-            for (got, expected) in back.points.iter().flatten().zip(saved.points.iter().flatten()) {
-                assert!((got - expected).abs() < 0.0001);
-            }
-            let again = measurement_from_model(&back);
-            assert!((again.value - shown.value).abs() < 1e-6);
-            assert_eq!(again.label, shown.label);
-        }
-    }
-
-    #[test]
-    fn face_rulers_preserve_parallel_gap_and_nonparallel_angle() {
-        for second in [vec3(0.0, 0.0, 1.0), vec3(1.0, 0.0, 0.0)] {
-            let m = measure::commit_with_normals(MeasureKind::FaceDistance,
-                vec![vec3(0.03, 0.02, 0.005), vec3(0.07, 0.04, 0.025)],
-                vec![vec3(0.0, 0.0, 1.0), second], &Units::millimeters()).unwrap();
-            let saved = measurement_to_model(&m);
-            assert_eq!(saved.kind, "face_distance");
-            assert_eq!(saved.points.len(), 4);
-            let loaded = measurement_from_model(&saved);
-            assert_eq!(loaded.points, m.points);
-            assert_eq!(loaded.normals, m.normals);
-            assert_eq!(loaded.label, m.label);
-            assert!((loaded.value - m.value).abs() < 1e-6);
-            assert_eq!(loaded.gap.unwrap().parallel, m.gap.unwrap().parallel);
-        }
-    }
-
-    #[test]
-    fn measurement_delete_action_is_undoable_and_rename_keeps_points() {
-        let mut model = FabModel::new("measurements");
-        let mut eval = fab_model::eval::Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
-        let saved = project::Measure { name: None, kind: "distance".into(), points: vec![[0.0; 3], [30.0, 40.0, 0.0]] };
-        model.apply(&mut eval, "add", model.head(), &[Change::MeasureAdd { measure: saved.clone() }], None).unwrap();
-        let rename = measurement_action(&MeasureAction::Rename(0, "Width".into())).unwrap();
-        model.apply(&mut eval, "rename", model.head(), &[rename], None).unwrap();
-        assert_eq!(model.project().measures[0].points, saved.points);
-        assert_eq!(model.project().measures[0].name.as_deref(), Some("Width"));
-        let change = measurement_action(&MeasureAction::Delete(0)).unwrap();
-        assert!(matches!(change, Change::MeasureRemove { index: 0 }));
-        model.apply(&mut eval, "remove", model.head(), &[change], None).unwrap();
-        assert!(model.project().measures.is_empty());
-        model.history(&mut eval, model.head(), HistoryAction::Undo, None).unwrap();
-        assert_eq!(model.project().measures.len(), 1);
-        let shown = measurement_from_model(&model.project().measures[0]);
-        assert!((shown.value - 0.05).abs() < 1e-6);
-        assert!(measurement_action(&MeasureAction::Select(0)).is_none());
-        assert_eq!(project::parse(&model.project_text()).unwrap().measures, model.project().measures);
-    }
-
-    #[test]
-    fn incomplete_or_unknown_rulers_keep_their_model_indices() {
-        let saved = project::Measure { name: Some("Pending".into()), kind: "future_kind".into(), points: Vec::new() };
-        let shown = measurement_from_model(&saved);
-        assert_eq!(shown.name, saved.name);
-        assert!(!shown.value.is_finite());
-        assert!(shown.label.contains("future_kind"));
-    }
-}
+#[path = "model_host_measurement_tests.rs"]
+mod measurement_tests;
 
 #[cfg(test)]
-mod worker_words_tests {
-    use super::*;
-
-    #[test]
-    fn a_colour_switch_keeps_the_current_slice() {
-        for mode in [fab_plate::ColourMode::Model, fab_plate::ColourMode::Material] {
-            assert!(!shapes_model(&Job::ColourMode(mode, true)), "the worker would invalidate the live slice");
-        }
-    }
-
-    #[test]
-    fn a_queued_job_says_what_it_waits_for() {
-        let (a, b) = (JobSpec::new("first").start(), JobSpec::new("second").start());
-        let words_of = |h: &JobHandle| jobs::board().get(h.id()).unwrap().stage_words();
-        let mut words = WorkerWords { doing: Some("the print setup".to_string()), queued: vec![a.reporter(), b.reporter()] };
-        words.set(Some("the print setup".to_string()), None);
-        assert_eq!(words_of(&b), "waiting for the print setup");
-        // The first takes its turn: the second names it, and the first's words stay its own.
-        a.stage("cutting", None, None);
-        words.set(Some("rebuilding the plate".to_string()), Some(a.id()));
-        assert_eq!(words_of(&a), "cutting");
-        assert_eq!(words_of(&b), "waiting for rebuilding the plate");
-        words.set(None, None);
-        assert_eq!(words_of(&b), "waiting for a free worker thread");
-        a.done();
-        b.done();
-    }
-}
+#[path = "model_host_worker_words_tests.rs"]
+mod worker_words_tests;
 
 #[cfg(test)]
-mod scene_tests {
-    use super::*;
-
-    fn block(name: &str) -> fab_model::FabModel {
-        let source = format!("{}let block = m.box({{size: [10mm 10mm 10mm]}})\nobject(block)\n", fab_model::program::EMPTY);
-        fab_model::FabModel::with_script(name, &format!("{name}.cad.splash"), &source)
-    }
-
-    /// Why: a plate switch must never write one plate's board into another, 11-15.
-    #[test]
-    fn electronics_documents_reach_only_the_bed_they_were_made_for() {
-        let root = std::env::temp_dir().join(format!("fab-electronics-bed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let home = root.join("Documents").join("Fab");
-        let store = fab_ai::plates::PlateStore::under(&root.join("fab"), &home);
-        let _cx = crate::cx_shared();
-        let cx = Cx::new(Box::new(|_, _| {}));
-        let host = ModelHost::start_in(&cx, false, &crate::dirs::FabDirs::system());
-        let (done, ran) = std::sync::mpsc::channel();
-        host.strand.submit(Class::Interactive, Ticket::none(), move |state| {
-            let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
-            s.store = Some(store.clone());
-            s.replace_model(block("a"), None).unwrap();
-            let a = s.plate.clone().unwrap();
-            s.replace_model(block("b"), None).unwrap();
-            let b = s.plate.clone().unwrap();
-            let texts = |text: &str| Arc::new(fab_model::Docs::from([("board.pcb.splash".to_string(), Arc::<str>::from(text))]));
-            let b_docs = texts("board b\n");
-            s.model.set_docs(b_docs.clone());
-            s.switch(&a).unwrap();
-            let bed = s.switched;
-            state.session = Some(s);
-            let docs = texts("board a\n");
-            let job = |seq, docs, base| Job::Docs {
-                bed, plate: Some(a.clone()), seq, docs, assets: Arc::default(),
-                bases: vec![crate::elec_host::Version { docs: base, assets: Arc::default() }], asked: std::time::Instant::now(),
-            };
-            state.docs_newest.lock().unwrap().insert(bed, 2);
-            let before = state.session.as_ref().unwrap().model.docs().clone();
-            let base = Arc::new(crate::elec_host::electronics(&before));
-            state.process((job(1, texts("older board a\n"), base.clone()), None, Author::Person), Ticket::none());
-            assert_eq!(state.session.as_ref().unwrap().model.docs(), &before, "an older queued set is skipped");
-            assert_eq!(state.docs_newest.lock().unwrap().get(&bed), Some(&2), "the newest set keeps its turn");
-            let current = job(2, docs.clone(), base.clone());
-            assert!(job_title(&current).is_none() && !builds_model(&current) && !shapes_model(&current), "documents have no title or rebuild");
-            assert!(!left_at_quit(&current) && loads(&current).is_none() && retry_copy(&current).is_none(), "documents must be saved, without a load or retry");
-            assert_eq!(class_of(&current), Class::Visible);
-            state.process((current, None, Author::Person), Ticket::none());
-            assert!(!state.docs_newest.lock().unwrap().contains_key(&bed), "the newest set consumed its turn");
-            let s = state.session.as_mut().unwrap();
-            assert_eq!(s.model.docs(), &docs, "documents reach their current bed");
-            assert_eq!(status(s).docs, docs, "status carries the bed's documents");
-            assert!(s.needs_autosave(), "the owner has documents to save");
-            s.autosave().unwrap();
-            let mut recovered = Session::new(Machine::dual_nozzle_350(), home, fab_model::Modelling::Exact);
-            recovered.store = Some(store.clone());
-            recovered.recover().expect("a plate was left on the bed").unwrap();
-            assert_eq!(recovered.model.docs(), &docs, "the next autosave recovers equal documents");
-
-            let before_rejected = state.session.as_ref().unwrap().model.docs().clone();
-            let rejected = texts("board a over an unseen change\n");
-            state.docs_newest.lock().unwrap().insert(bed, 3);
-            state.process((job(3, rejected.clone(), base), None, Author::Person), Ticket::none());
-            let kept = store.kept_aside(&a);
-            assert!(Arc::ptr_eq(state.session.as_ref().unwrap().model.docs(), &before_rejected)
-                && kept.len() == 1
-                && kept[0].1 == "the plate's electronics documents changed after the electronics engine read them"
-                && std::fs::read_to_string(kept[0].0.join("board.pcb.splash")).unwrap() == rejected["board.pcb.splash"].as_ref(),
-                "a write over an unknown version leaves the bed unchanged and is kept aside intact with why");
-
-            let s = state.session.as_mut().unwrap();
-            let mut with_notes = (**s.model.docs()).clone();
-            with_notes.insert("notes.txt".into(), Arc::from("the bed's notes\n"));
-            s.model.set_docs(Arc::new(with_notes));
-            let base = Arc::new(crate::elec_host::electronics(s.model.docs()));
-            let moved = texts("board a moved again\n");
-            state.docs_newest.lock().unwrap().insert(bed, 4);
-            state.process((job(4, moved.clone(), base), None, Author::Person), Ticket::none());
-            let s = state.session.as_mut().unwrap();
-            assert!(s.model.docs().get("notes.txt").map(|text| text.as_ref()) == Some("the bed's notes\n")
-                && crate::elec_host::same_files(&crate::elec_host::electronics(s.model.docs()), &moved),
-                "a write over the right base replaces electronics and keeps the bed's other files");
-            // The note tests the in-memory merge; the switch below autosaves only .splash documents.
-            s.model.set_docs(moved.clone());
-            s.switch(&b).unwrap();
-            let switched = s.switched;
-            assert_ne!(bed, switched, "the other plate has another bed identity");
-            assert_eq!(s.model.docs(), &b_docs, "the other plate has its own board");
-            let late = texts("late board a, text intact\n");
-            state.docs_newest.lock().unwrap().insert(bed, 5);
-            state.process((job(5, late.clone(), moved), None, Author::Person), Ticket::none());
-            assert_eq!(state.session.as_ref().unwrap().model.docs(), &b_docs, "late documents never reach the other plate");
-            let kept = store.kept_aside(&a);
-            assert_eq!(kept.len(), 2, "late documents are kept in their original plate's folder beside the rejected write");
-            let why = format!("electronics documents for another plate (bed {bed}, now {switched}) reached the model");
-            let (path, _) = kept.iter().find(|(_, reason)| reason == &why).expect("the late documents are kept with why they missed the bed");
-            assert_eq!(std::fs::read_to_string(path.join("board.pcb.splash")).unwrap(), late["board.pcb.splash"].as_ref(), "all late text is intact");
-            assert_eq!(std::fs::read_to_string(path.join("why")).unwrap(), why, "the kept documents say why they missed the bed");
-            done.send(()).unwrap();
-        }).detach();
-        ran.recv().expect("the document handlers finish (a failed assert above says which)");
-        drop(host);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Why: a chip's EEPROM writes still waiting for their once-a-second send were lost when the
-    /// plate switched (11-18). A plate switch asked while they wait is held until they have gone
-    /// to their own plate, ahead of it: a firmware writes its count every 20 ms, the plate is
-    /// switched away at once and back, and it keeps the count the chip had written.
-    #[test]
-    fn eeprom_writes_waiting_at_a_plate_switch_reach_their_own_plate() {
-        use fab_elec_bench::SimCmd;
-        use fab_elec_view::live::sim::SimAction;
-        use std::time::Duration;
-
-        const COUNTER: &str = "let led = output(PD6)\nvar n: i32 = 0\nlet tick = every(ms(20), fn() {\n    n = (n + 1) & 255\n    eeprom_write(0, n)\n})\n";
-        const BENCH: &str = "bench(\"firmware\", {circuit: \"ledavr\" run: {stop: 10s}}, fn(b, c) {\n    b.firmware(c.mcu.u, \"counter.fw.splash\", {})\n})\n";
-        const FILE: &str = "ledavr.mcu.u.eeprom";
-        let root = std::env::temp_dir().join(format!("fab-eeprom-switch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let home = root.join("Documents").join("Fab");
-        let store = fab_ai::plates::PlateStore::under(&root.join("fab"), &home);
-        let docs = Arc::new(fab_model::Docs::from([
-            ("parts/avr/ATMEGA328P_TQFP32.part.splash".into(),
-                Arc::from(include_str!("../../elec/fixtures/parts/avr/ATMEGA328P_TQFP32.part.splash"))),
-            ("ledavr.ckt.splash".into(), Arc::from(include_str!("../../elec/fixtures/ledavr.ckt.splash"))),
-            ("counter.bench.splash".into(), Arc::from(BENCH)),
-            ("counter.fw.splash".into(), Arc::from(COUNTER)),
-        ]));
-        let _cx = crate::cx_shared();
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut host = ModelHost::start_in(&cx, false, &crate::dirs::FabDirs::system());
-        let on_bed = |host: &ModelHost| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            host.strand.submit(Class::Interactive, Ticket::none(), move |state| {
-                let s = state.session.as_ref().expect("a session");
-                tx.send((s.plate.clone(), s.switched, s.model.elec_memory().get(FILE).cloned())).unwrap();
-            }).detach();
-            rx.recv().expect("the model host gets through its queue")
-        };
-        let plate_docs = docs.clone();
-        let (made, plates) = std::sync::mpsc::channel();
-        host.strand.submit(Class::Interactive, Ticket::none(), move |state| {
-            let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
-            s.store = Some(store.clone());
-            s.replace_model(block("b"), None).unwrap();
-            let b = s.plate.clone().unwrap();
-            s.replace_model(block("a"), None).unwrap();
-            s.model.set_docs(plate_docs);
-            let a = s.plate.clone().unwrap();
-            state.switched_now.store(s.switched, Ordering::Release);
-            state.session = Some(s);
-            made.send((a, b)).unwrap();
-        }).detach();
-        let (a, b) = plates.recv().expect("the plates are made");
-        let (_, bed, _) = on_bed(&host);
-        let mut elec = crate::elec_host::ElecHost::start(&mut cx, bed, Some(a.clone()), docs, Arc::default(),
-            Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        elec.set_memory(bed, Arc::default());
-        elec.event(&mut cx, &Event::Actions(vec![Box::new(SimAction::Cmd(SimCmd::Play))]));
-        // a few counts in, one write waits for its send: the run's own progress, failing at once if
-        // the run ends or stands before it
-        let written = loop {
-            elec.event(&mut cx, &Event::Signal);
-            elec.sync_model(&mut host);
-            let count = elec.published_eeprom().map(|bytes| bytes[0]).filter(|&n| n != 0xFF && n >= 3);
-            if let (Some(count), true) = (count, elec.memory_pending()) {
-                break count;
-            }
-            elec.assert_plays_on("a few counts in, the counter's writes wait to go");
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        host.open_plate(b.clone());
-        assert!(host.document_waits(), "the switch waits for the chip's writes");
-        elec.sync_model(&mut host);
-        assert!(!elec.memory_pending() && !host.document_waits(), "the writes went ahead of the switch, which then went");
-        let (plate, _, _) = on_bed(&host);
-        assert_eq!(plate.as_ref(), Some(&b), "the other plate is on the bed");
-        host.open_plate(a.clone());
-        let (plate, _, kept) = on_bed(&host);
-        assert_eq!(plate.as_ref(), Some(&a), "the first plate is back");
-        let kept = kept.expect("the plate keeps its chip's EEPROM");
-        assert_eq!((kept.len(), kept[0]), (1024, written), "the plate keeps the count the chip had written when the switch was asked");
-        elec.event(&mut cx, &Event::Actions(vec![Box::new(SimAction::Cmd(SimCmd::Stop))]));
-        drop(host);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A mesh hashed a block at a time has the digest of a hash of each value in turn.
-    #[test]
-    fn a_mesh_hashed_in_blocks_has_the_digest_of_one_value_at_a_time() {
-        use makepad_core_util::sha256::Sha256;
-        let positions: Vec<[f32; 3]> = (0..1501).map(|i| [i as f32 * 0.25, -(i as f32), 1e-3 * i as f32]).collect();
-        let normals: Vec<[f32; 3]> = (0..1501).map(|i| [0.0, (i % 7) as f32, 1.0]).collect();
-        let mesh = fab_plate::RenderMesh { positions, normals, indices: (0..3001u32).rev().collect() };
-        let mut one = Sha256::new();
-        for values in [&mesh.positions, &mesh.normals] {
-            one.update(&(values.len() as u64).to_le_bytes());
-            for v in values.iter().flatten() {
-                one.update(&v.to_bits().to_le_bytes());
-            }
-        }
-        one.update(&(mesh.indices.len() as u64).to_le_bytes());
-        for i in &mesh.indices {
-            one.update(&i.to_le_bytes());
-        }
-        let mut inputs = Vec::new();
-        mesh_inputs(&mut inputs, &mesh);
-        assert_eq!(hash_inputs(inputs), one.finish());
-    }
-
-    /// A plate switched back to shows its kept build with the scene it had, not one built again;
-    /// a scene goes when its build does, so only the plates that keep their build keep one.
-    #[test]
-    fn a_plate_switched_back_to_installs_the_scene_it_had() {
-        let root = std::env::temp_dir().join(format!("fab-scenes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let home = root.join("Documents").join("Fab");
-        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
-        s.store = Some(fab_ai::plates::PlateStore::under(&root.join("fab"), &home));
-        let mut scenes = Scenes::default();
-        let on_bed = |s: &mut Session, scenes: &mut Scenes, overhangs: bool| {
-            let ev = s.last.clone().expect("a build on the bed");
-            scenes.of(s, &ev, overhangs)
-        };
-        s.replace_model(block("a"), None).unwrap();
-        let a = s.plate.clone().unwrap();
-        let a_scene = on_bed(&mut s, &mut scenes, false);
-        s.replace_model(block("b"), None).unwrap();
-        let b = s.plate.clone().unwrap();
-        let b_scene = on_bed(&mut s, &mut scenes, false);
-        s.switch(&a).unwrap();
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, false), &a_scene), "a back on the bed installs the scene it had");
-        s.switch(&b).unwrap();
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, false), &b_scene), "and b");
-        // the overhang colours are another scene of the same build, kept in its place
-        let b_overhangs = on_bed(&mut s, &mut scenes, true);
-        assert!(!Arc::ptr_eq(&b_overhangs, &b_scene), "overhangs shown: a scene of their own");
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, false), &b_scene), "toggling back retains the ordinary scene");
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, true), &b_overhangs), "both colour variants survive");
-        let ev = s.rebuild().unwrap();
-        assert!(Arc::ptr_eq(&scenes.of(&s, &ev, true), &b_overhangs), "identical rebuild adopts the scene despite a new allocation");
-        let transient = Arc::new((*ev).clone());
-        assert!(scenes.held_content(&s.model.name, &transient).is_some(), "a copy of a held build takes its key, compared with it, not hashed");
-        assert!(Arc::ptr_eq(&scenes.of(&s, &transient, true), &b_overhangs), "an unretained equivalent evaluation can borrow the scene");
-        assert!(Arc::ptr_eq(&scenes.of(&s, &ev, true), &b_overhangs), "borrowing must not evict the retained build's scene");
-        let mut changed = (*ev).clone();
-        changed.render[0].positions[0][0] += 1.0;
-        let changed = Arc::new(changed);
-        assert!(scenes.held_content(&s.model.name, &changed).is_none(), "changed display geometry is not the held build's");
-        s.last = Some(changed.clone());
-        assert!(!Arc::ptr_eq(&scenes.of(&s, &changed, true), &b_overhangs), "same source stamp with changed display geometry must miss");
-        s.last = Some(ev);
-        let b_overhangs = on_bed(&mut s, &mut scenes, true);
-        s.switch(&a).unwrap();
-        on_bed(&mut s, &mut scenes, true);
-        s.switch(&b).unwrap();
-        assert!(Arc::ptr_eq(&on_bed(&mut s, &mut scenes, true), &b_overhangs), "b back with its overhangs scene");
-        // Print-only settings make a new build, but its display inputs still match.
-        let r = s.commit("infill", vec![fab_model::Change::PlateSettings { set: vec![("sparse_infill_density".into(), "12%".into())], reset: Vec::new() }]);
-        assert!(r.ok, "{}", r.text);
-        let edited = on_bed(&mut s, &mut scenes, true);
-        assert!(Arc::ptr_eq(&edited, &b_overhangs), "print-only settings keep the identical display scene");
-        // the scenes are those of the builds the session holds; b, three plates back, has none
-        for name in ["c", "d", "e"] {
-            s.replace_model(block(name), None).unwrap();
-            on_bed(&mut s, &mut scenes, true);
-        }
-        assert_eq!(scenes.kept.len(), s.builds().count(), "one scene for each build held, no more");
-        s.switch(&b).unwrap();
-        assert!(!Arc::ptr_eq(&on_bed(&mut s, &mut scenes, true), &edited), "b, built again, has a new scene");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+#[path = "model_host_scene_tests.rs"]
+mod scene_tests;
 
 /// The script errors a test files, as the error log hears them: the error hook is the process's
 /// and tests run side by side, so each hears only what its own thread files (a plate's scripts
 /// run on the thread that opens it). Every test that listens sets the same hook.
 #[cfg(test)]
-pub(crate) mod filed {
-    use std::cell::RefCell;
-
-    std::thread_local! {
-        static HEARD: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
-    }
-
-    fn hear(line: &str) {
-        HEARD.with(|h| {
-            if let Some(heard) = h.borrow_mut().as_mut() {
-                heard.push(line.to_string());
-            }
-        });
-    }
-
-    /// Hear what this thread files from now on.
-    pub fn listen() {
-        makepad_script::inspect_registry::set_error_hook(hear);
-        HEARD.with(|h| {
-            h.borrow_mut().get_or_insert_with(Vec::new);
-        });
-    }
-
-    /// What this thread filed since it listened or last asked.
-    pub fn take() -> Vec<String> {
-        HEARD.with(|h| h.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default())
-    }
-}
+#[path = "model_host_filed_tests.rs"]
+pub(crate) mod filed;
 
 #[cfg(test)]
-mod plate_list_tests {
-    use super::*;
-
-    /// The errors this thread filed since it last asked that say the file is in an earlier format.
-    fn met() -> usize {
-        filed::take().iter().filter(|l| l.contains("unknown named arg nozzle")).count()
-    }
-
-    /// A plate an earlier Fab kept, in its format (`place` took `filament:` and `nozzle:`), is on
-    /// the list as one this Fab cannot read, with why, and that row is the one place it is said:
-    /// neither the first start's fold-in nor the list's read of the file files script errors (a
-    /// run's read of it still does). Why is read once for each version of the file, not each
-    /// time the list is sent: every read evaluates the file. A new version is read again.
-    #[test]
-    fn an_unread_plate_is_read_once_for_each_version_of_its_file() {
-        filed::listen();
-        let root = std::env::temp_dir().join(format!("fab-unread-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (fab, home) = (root.join("fab"), root.join("Documents").join("Fab"));
-        let file = fab.join("previous").join("1793600982-vase").join("vase.fab.splash");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let old = "use mod.fab.*\n\nscript(\"vase.cad.splash\")\n\nplace(\"vase\", object: \"vase\", filament: 3, color: #x3f89da, nozzle: @right)\n";
-        std::fs::write(&file, old).unwrap();
-        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
-        s.store = Some(fab_ai::plates::PlateStore::under(&fab, &home));
-        assert!(s.recover().is_none(), "nothing was on the bed");
-        let mut reads = ListReads::default();
-        let card = |list: &fab::api::PlateList| list.plates.iter().find(|c| c.name == "vase").cloned().expect("the old plate is listed");
-        let first = card(&plate_list(&s, &mut reads, &std::collections::HashSet::new()));
-        assert_eq!(first.note, "this Fab cannot read its file");
-        assert!(first.why.contains("unknown named arg nozzle"), "{}", first.why);
-        assert_eq!(met(), 0, "the fold-in's and the list's reads file no script error: the row says why");
-        assert!(fab_model::project::load(&file, &ScriptEnv::default()).is_err());
-        assert!(met() > 0, "a run's read of the file files its errors");
-        // The file changed under the same modified time: the list sent again does not read it.
-        let at = std::fs::metadata(&file).and_then(|m| m.modified()).unwrap();
-        std::fs::write(&file, old.replace("\n\nplace", "\n\n\nplace")).unwrap();
-        std::fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
-        for _ in 0..5 {
-            assert_eq!(card(&plate_list(&s, &mut reads, &std::collections::HashSet::new())).why, first.why);
-        }
-        assert_eq!(met(), 0, "the list's reads file nothing");
-        // The file in this Fab's format, a new version of it: read again, it reads now.
-        let script = format!("{}let vase = m.box({{size: [10mm 10mm 10mm]}})\nobject(vase)\n", fab_model::program::EMPTY);
-        std::fs::write(file.with_file_name("vase.cad.splash"), script).unwrap();
-        std::fs::write(&file, "use mod.fab.*\n\nscript(\"vase.cad.splash\")\n\nplace(\"vase\")\n").unwrap();
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
-        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
-        let again = card(&plate_list(&s, &mut reads, &std::collections::HashSet::new()));
-        assert!(again.why.contains("reads now"), "{}", again.why);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A plate whose working copy had a file changed outside Fab says so on its row, naming the
-    /// file; one whose working copy did not read back says it is kept aside, where and why.
-    #[test]
-    fn a_plate_row_says_what_changed_outside_fab_and_what_is_kept_aside() {
-        let root = std::env::temp_dir().join(format!("fab-kept-row-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (fab, home) = (root.join("fab"), root.join("Documents").join("Fab"));
-        let session = || {
-            let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
-            s.store = Some(fab_ai::plates::PlateStore::under(&fab, &home));
-            s
-        };
-        let source = format!("{}let block = m.box({{size: [10mm 10mm 10mm]}})\nobject(block)\n", fab_model::program::EMPTY);
-        let mut s = session();
-        let mut plate = |name: &str| {
-            s.replace_model(fab_model::FabModel::with_script(name, &format!("{name}.cad.splash"), &source), None).unwrap();
-            s.autosave().unwrap();
-            s.plate.clone().unwrap()
-        };
-        let (a, b) = (plate("a"), plate("b"));
-        drop(s);
-        let store = fab_ai::plates::PlateStore::under(&fab, &home);
-        let script = |id: &str, name: &str| {
-            let scripts = store.dir(id).join("scripts");
-            let map = std::fs::read_to_string(scripts.join("map")).unwrap();
-            let hash = map.lines().find_map(|l| l.strip_suffix(&format!("\tscripts/{name}.cad.splash"))).unwrap().to_string();
-            scripts.join(format!("{hash}.cad.splash"))
-        };
-        std::fs::write(script(&a, "a"), source.replace("10mm 10mm 10mm", "12mm 10mm 10mm")).unwrap();
-        std::fs::write(script(&b, "b"), [0xff, 0xfe]).unwrap();
-        let mut s = session();
-        s.switch(&a).unwrap();
-        s.switch(&b).unwrap();
-        let list = plate_list(&s, &mut ListReads::default(), &std::collections::HashSet::new());
-        let card = |id: &str| list.plates.iter().find(|c| c.id == id).cloned().expect("listed");
-        let (changed, kept) = (card(&a), card(&b));
-        assert_eq!(changed.note, "changed outside Fab");
-        assert!(changed.why.contains("scripts/a.cad.splash was changed outside Fab"), "{}", changed.why);
-        assert_eq!(kept.note, "files kept aside");
-        assert!(kept.why.contains("did not read back") && kept.why.contains(&format!("kept in {}", store.dir(&b).join("kept-aside").display())), "{}", kept.why);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn in_flight_plate_keeps_cached_file_picture_when_working_picture_appears() {
-        const A: &[u8] = b"A";
-        const B: &[u8] = b"B";
-        let root = std::env::temp_dir().join(format!("fab-in-flight-picture-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (fab, home) = (root.join("fab"), root.join("Documents").join("Fab"));
-        let mut s = Session::new(Machine::dual_nozzle_350(), home.clone(), fab_model::Modelling::Exact);
-        s.store = Some(fab_ai::plates::PlateStore::under(&fab, &home));
-        let source = format!("{}let block = m.box({{size: [10mm 10mm 10mm]}})\nobject(block)\n", fab_model::program::EMPTY);
-        s.replace_model(fab_model::FabModel::with_script("block", "block.cad.splash", &source), None).unwrap();
-        let file = s.save(None).unwrap();
-        let id = s.plate.clone().unwrap();
-        let working = s.store.as_ref().unwrap().picture(&id);
-        assert!(!working.exists(), "the saved plate starts without a working picture");
-        std::fs::write(fab_model::project::thumbnail_path(&file), A).unwrap();
-
-        let mut painting = std::collections::HashSet::new();
-        let mut reads = ListReads::default();
-        let mut picture = |painting: &std::collections::HashSet<String>| {
-            plate_list(&s, &mut reads, painting).plates.into_iter()
-                .find(|card| card.id == id).expect("the saved plate is listed").picture
-        };
-        assert_eq!(picture(&painting).as_deref(), Some(A), "the first list reads the file picture");
-        painting.insert(id.clone());
-        std::fs::write(&working, B).unwrap();
-        assert_eq!(picture(&painting).as_deref(), Some(A), "the file picture stays visible during painting");
-        painting.remove(&id);
-        assert_eq!(picture(&painting).as_deref(), Some(B), "the finished paint publishes the working picture");
-
-        std::fs::remove_file(&working).unwrap();
-        assert_eq!(picture(&painting).as_deref(), Some(A), "the file picture returns after the working picture is deleted");
-        painting.insert(id.clone());
-        assert_eq!(picture(&painting).as_deref(), Some(A), "the next paint keeps the file picture");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// The plate a fresh Fab builds when nothing was on the bed (the empty model) files no script
-    /// error. Every demo, the plate Fab opens with among them, is heard as it builds
-    /// (`demo_part.rs`, `builds_and_slices`).
-    #[test]
-    fn the_empty_plate_builds_with_no_script_error() {
-        filed::listen();
-        // the hook hears this thread: a project of an earlier format files its error
-        let old = "use mod.fab.*\n\nplace(\"vase\", object: \"vase\", filament: 3)\n";
-        assert!(fab_model::FabModel::load("old", old, Default::default()).is_err());
-        let heard = filed::take();
-        assert!(heard.iter().any(|l| l.contains("unknown named arg filament")), "the hook hears this thread's script errors: {heard:?}");
-        Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact).rebuild().expect("the empty plate builds");
-        let heard = filed::take();
-        assert!(heard.is_empty(), "the empty plate: {heard:?}");
-    }
-}
+#[path = "model_host_plate_list_tests.rs"]
+mod plate_list_tests;
 
 #[cfg(test)]
-mod person_first {
-    use super::*;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Condvar;
-    use std::time::{Duration, Instant};
-
-    /// What a person asks for: a resize or a move, a parameter, a script, a load.
-    fn asked() -> Vec<Job> {
-        vec![
-            Job::Place { id: 0, moves: Vec::new() },
-            Job::Edit { id: 0, edits: Vec::new() },
-            Job::Param { id: 0, key: "height".into(), value: PValue::Num(1.0), fallback: None, step: None, asked: Instant::now() },
-            Job::Link { id: 0, key: "post.radius".into(), code: "wall * 2".into() },
-            Job::Source { id: 0, file: "part.cad.splash".into(), text: String::new(), param: None },
-            Job::Call { id: 0, tool: "script".into(), args: Value::Null },
-            Job::Open { id: 0, path: PathBuf::from("plate"), name: None },
-            Job::Reload { id: 0 },
-        ]
-    }
-
-    /// What a run sends back when it is ready: nobody is waiting on these, so what a person asks
-    /// for goes ahead of them.
-    #[test]
-    fn what_nobody_waits_on_goes_behind_what_a_person_asks_for() {
-        let (file, part) = (String::new(), String::new());
-        let stored = fab_model::grown::Stored { inputs: 0, space: 0, level: 0, h: 0.0, bytes: Arc::from(Vec::new()) };
-        for job in [
-            Job::PatternsGrown,
-            Job::Solved(Box::new(Solved { file: file.clone(), part: part.clone(), study: "a study", doing: String::new(), asked: None, grid: None })),
-            Job::Grown(Box::new(crate::grow_live::Shown { file: file.clone(), part: part.clone(), run: 0, slot: Default::default() })),
-            Job::GrownSettled(Box::new(crate::grow_live::Settled { file, part, run: 0, stored: Arc::new(stored) })),
-        ] {
-            assert_eq!(class_of(&job), Class::Visible);
-        }
-    }
-
-    /// The CPU share of the process [`what_a_person_asks_for_starts_within_an_item_of_visible_work_on_every_worker`]
-    /// runs in: "every worker" is that process's pool's, which no other test's work holds (in the
-    /// test binary's shared pool other tests' fan-outs held two of them, so the slice never held
-    /// every worker).
-    const OWN_PROCESS_CORES: &str = "8";
-    /// Set in that process.
-    const OWN_PROCESS: &str = "FAB_PERSON_FIRST_OWN_PROCESS";
-
-    /// Runs test `name` of this module in a child of the test binary with a pool of its own
-    /// ([`OWN_PROCESS_CORES`]), failing with the child's panic.
-    fn in_own_process(name: &str) {
-        let name = format!("model_host::person_first::{name}");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "--test-threads=1", &name])
-            .env(OWN_PROCESS, "1")
-            .env("MAKEPAD_CPU_CORES", OWN_PROCESS_CORES)
-            .output()
-            .unwrap();
-        let all = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        let panic = all.lines().find(|l| l.contains("panicked at") || l.contains("\"kind\":\"panic\"")).unwrap_or("no panic line");
-        assert!(output.status.success() && all.contains(&format!("test {name} ... ok")), "{name} failed in its own process ({}): {panic}\n{all}", output.status);
-    }
-
-    /// Lets every item of the round go when the test ends, passed or failed: an item left waiting
-    /// held its worker for good, and every other test of the process waited behind it.
-    struct LetGo(Arc<(Mutex<(u64, bool)>, Condvar)>);
-
-    impl Drop for LetGo {
-        fn drop(&mut self) {
-            let (state, moved) = &*self.0;
-            state.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
-            moved.notify_all();
-        }
-    }
-
-    /// Why (user): "i cant even resize the mesh it keeps waiting for workers", with the live slice
-    /// on every worker at the class the resize ran at. Whatever holds the workers at Visible, what a
-    /// person asked for starts when their items in hand end: one item each, no more.
-    #[test]
-    fn what_a_person_asks_for_starts_within_an_item_of_visible_work_on_every_worker() {
-        if std::env::var_os(OWN_PROCESS).is_none() {
-            return in_own_process("what_a_person_asks_for_starts_within_an_item_of_visible_work_on_every_worker");
-        }
-        for job in asked() {
-            assert_eq!(class_of(&job), Class::Interactive, "{:?}", job_title(&job));
-        }
-        let _cx = crate::cx_shared();
-        let pool = Cx::new(Box::new(|_, _| {})).task_pool();
-        let workers = pool.worker_count();
-        // each item holds its worker until the next round of items is let go
-        let round = Arc::new((Mutex::new((0u64, false)), Condvar::new()));
-        let let_go = LetGo(round.clone());
-        let on_items = Arc::new(AtomicUsize::new(0));
-        let (slice_pool, slice_round, slice_on) = (pool.clone(), round.clone(), on_items.clone());
-        let slice = pool
-            .submit_named(Class::Visible, "a live slice", move || {
-                slice_pool.fan_out(workers * 4096, |_| {
-                    slice_on.fetch_add(1, Ordering::AcqRel);
-                    let (state, moved) = &*slice_round;
-                    let mut at = state.lock().unwrap();
-                    let began = at.0;
-                    while at.0 == began && !at.1 {
-                        at = moved.wait(at).unwrap();
-                    }
-                    drop(at);
-                    slice_on.fetch_sub(1, Ordering::AcqRel);
-                });
-            })
-            .unwrap();
-        let waiting = Instant::now();
-        while on_items.load(Ordering::Acquire) < workers {
-            assert!(waiting.elapsed() < Duration::from_secs(120), "the slice never held every worker");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        for job in asked() {
-            let started = Arc::new(AtomicBool::new(false));
-            let start = started.clone();
-            pool.submit_named(class_of(&job), "a person's job", move || start.store(true, Ordering::Release)).unwrap().detach();
-            // the items in hand end, and only those
-            round.0.lock().unwrap().0 += 1;
-            round.1.notify_all();
-            let waiting = Instant::now();
-            while !started.load(Ordering::Acquire) {
-                assert!(waiting.elapsed() < Duration::from_secs(60), "{:?} found no worker", job_title(&job));
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        drop(let_go);
-        // a test thread may not block on a pool task (`join` refuses: WouldBlockUi): the let-go
-        // slice's items end, each released above, and the task with them
-        while !slice.is_finished() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    #[test]
-    fn quit_without_a_session_answers_and_finishes_its_job() {
-        let _cx = crate::cx_owned();
-        let (send, answers) = std::sync::mpsc::channel();
-        let mut cx = Cx::new(Box::new(move |_, event| {
-            if let Event::Actions(actions) = event {
-                for action in actions {
-                    match action.downcast_ref::<HostAction>() {
-                        Some(HostAction::Quit { id }) => send.send(*id).unwrap(),
-                        Some(HostAction::QuitHostGone { .. }) => panic!("the quit ran on a live model host"),
-                        _ => (),
-                    }
-                }
-            }
-        }));
-        let mut host = ModelHost::start_in(&cx, false, &crate::dirs::FabDirs::system());
-        let id = host.reserve_call_id();
-        let reply = Arc::new(QuitReply { id, answered: false.into() });
-        let handle = JobSpec::new("Saving the plate before quitting").start();
-        let job_id = handle.id();
-        let (done, ran) = std::sync::mpsc::channel();
-        host.strand.submit(Class::Interactive, Ticket::none(), move |state| {
-            state.session = None;
-            let quit = Job::Quit { reply, asked: Instant::now() };
-            state.run((quit, Some(handle), Author::Person), Ticket::none());
-            done.send(()).unwrap();
-        }).detach();
-        ran.recv().unwrap();
-        cx.handle_action_receiver();
-        assert_eq!(answers.try_iter().collect::<Vec<_>>(), [id]);
-        // The job board removes a fleeting success from its history.
-        assert!(jobs::board().get(job_id).is_none_or(|j| matches!(j.end, jobs::JobEnd::Done { next: None })));
-    }
-
-    /// Runs `f` on the model host's worker, on its state, and gives back what it returns.
-    fn on_worker<T: Send + 'static>(host: &ModelHost, f: impl FnOnce(&mut HostState) -> T + Send + 'static) -> T {
-        let (done, ran) = std::sync::mpsc::channel();
-        host.strand.submit(Class::Interactive, Ticket::none(), move |state| done.send(f(state)).unwrap()).detach();
-        ran.recv().unwrap()
-    }
-
-    #[test]
-    fn the_snapshot_service_answers_caps_get_and_refuses_peer_opens() {
-        use crate::snapshot_service::{take_requests, CALLBACKS};
-        use std::{ffi::c_void, sync::mpsc};
-        type EventSink = mpsc::Sender<(u32, Vec<u8>)>;
-        extern "C" fn record(ctx: *mut c_void, kind: u32, ptr: *const u8, len: usize) -> bool {
-            let tx = unsafe { &*(ctx as *const EventSink) };
-            let bytes = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
-            let sent = tx.send((kind, bytes)).is_ok();
-            if kind != 0 { drop(unsafe { Arc::from_raw(ctx as *const EventSink) }); }
-            sent
-        }
-        fn request(host: &mut ModelHost, args: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>, String> {
-            let (open, close, data) = CALLBACKS;
-            let (tx, rx) = mpsc::channel::<(u32, Vec<u8>)>();
-            let ctx = Arc::into_raw(Arc::new(tx)) as *mut c_void;
-            let id = open(args.as_ptr(), args.len(), record, ctx);
-            if let Some(bytes) = bytes.filter(|_| id != 0) { assert!(data(id, bytes.as_ptr(), bytes.len())); }
-            for request in take_requests() { host.snapshot_request(request); }
-            let (kind, bytes) = rx.recv().unwrap();
-            if kind == 2 {
-                close(id);
-                return Err(String::from_utf8(bytes).unwrap());
-            }
-            assert_ne!(id, 0);
-            assert_eq!(kind, 0, "one DATA record");
-            assert_eq!(rx.recv().unwrap(), (1, vec![]), "then a normal end");
-            close(id);
-            assert!(rx.try_recv().is_err(), "close sent no further reply");
-            Ok(bytes)
-        }
-        let _owner = crate::cx_owned();
-        let (tx, updates) = mpsc::channel();
-        let mut cx = Cx::new(Box::new(move |_, event| {
-            if let Event::Actions(actions) = event {
-                for action in actions {
-                    if let Some(HostAction::Done(done)) = action.downcast_ref::<HostAction>() {
-                        if done.update.is_some() { tx.send(done.status.name.clone()).unwrap(); }
-                    }
-                }
-            }
-        }));
-        let root = std::env::temp_dir().join(format!("fab-shot-service-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dirs = crate::dirs::FabDirs::under(&root);
-        let mut host = ModelHost::start_in(&cx, false, &dirs);
-        let caps = request(&mut host, "op=caps", None).unwrap();
-        assert_eq!(makepad_strict_json::parse(&caps).unwrap(),
-            makepad_strict_json::parse(br#"{"opens":[{"media":"application/x-makepad-plate","peer":false}]}"#).unwrap());
-        assert_eq!(request(&mut host, "op=get", None).unwrap_err(), "Fab has no plate open");
-        let store = fab_ai::plates::PlateStore::under(&dirs.app_data, &dirs.documents);
-        let for_worker = store.clone();
-        let file = "fold.cad.splash";
-        let source = format!("{}let fold = m.box({{size: [2mm 2mm 1mm]}})\nobject(fold)\n", fab_model::program::EMPTY);
-        let edit = source.replace("1mm", "3mm");
-        let expected = fab_model::FabModel::with_script("fold", file, &edit).content();
-        let original = on_worker(&host, move |state| {
-            // Keep this test focused on the model and its replies; thumbnail rendering is independent.
-            state.paint_seen.extend(crate::demo_part::DEMOS.iter().map(|d| format!("demo:{}", d.key)));
-            let s = state.session.as_mut().unwrap();
-            s.store = Some(for_worker);
-            s.replace_model(fab_model::FabModel::with_script("fold", file, &source), None).unwrap();
-            let id = s.plate.clone().unwrap();
-            state.paint_seen.insert(id.clone());
-            id
-        });
-        host.set_source(file.into(), edit);
-        let shot = makepad_remote::snapshot::decode(&request(&mut host, "op=get", None).unwrap()).unwrap();
-        assert_eq!((&*shot.media, &*shot.name, shot.git), ("application/x-makepad-plate", "fold", None));
-        let open = "op=open media=application/x-makepad-plate";
-        assert_eq!(request(&mut host, &format!("{open} origin=peer"), Some(&shot.bytes)).unwrap_err(),
-            "This Fab doesn't open plates from other people yet.");
-        assert!(request(&mut host, "op=open media=text/plain origin=mine", None).is_err());
-        assert!(request(&mut host, "op=open media=application/x-makepad-plate", None).is_err());
-        assert!(request(&mut host, "op=other", None).is_err());
-        assert_eq!(store.list().len(), 1, "refusals did not open a plate");
-        let opened = request(&mut host, &format!("{open} origin=mine"), Some(&shot.bytes)).unwrap();
-        let opened = makepad_strict_json::parse(&opened).unwrap();
-        assert_eq!(opened.get("opened").and_then(Value::as_str), Some("fold 2"));
-        let bed = on_worker(&host, |state| state.session.as_ref().unwrap().plate.clone().unwrap());
-        assert_ne!(bed, original);
-        assert!(store.read(&original).is_some());
-        assert_eq!(store.working_model(&bed).unwrap().content(), expected, "get captured the queued edit");
-        cx.handle_action_receiver();
-        assert!(updates.try_iter().any(|name| name == "fold 2"), "the viewport received the new plate");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Why: a job that panicked on the model worker left whoever waited on it waiting for good
-    /// (the strand keeps the panic in a handle nobody holds), and a call through the app service
-    /// waits for its answer however long it takes. Its caller gets an error: with a plate open
-    /// as a failed Done (the window's failed-job path), without one as a bare answer. Its job
-    /// card ends failed, the worker stops saying it is busy with it, and the next job runs.
-    #[test]
-    fn a_job_that_panics_answers_its_caller_with_an_error() {
-        let _cx = crate::cx_owned();
-        let (send, answers) = std::sync::mpsc::channel();
-        let mut cx = Cx::new(Box::new(move |_, event| {
-            if let Event::Actions(actions) = event {
-                for action in actions {
-                    match action.downcast_ref::<HostAction>() {
-                        Some(HostAction::Done(done)) => send.send(("done", done.id, done.ok, done.text.clone())).unwrap(),
-                        Some(HostAction::Answered { id, ok, text, .. }) => send.send(("answered", *id, *ok, text.clone())).unwrap(),
-                        _ => (),
-                    }
-                }
-            }
-        }));
-        let mut host = ModelHost::start_in(&cx, false, &crate::dirs::FabDirs::system());
-        // with the session the host started with
-        let open = host.reserve_call_id();
-        on_worker(&host, move |state| run_answering(state, Owed::Call(open), |_| panic!("a bug in a job")));
-        // without one, a call's own run panics on the way every job takes
-        on_worker(&host, |state| state.session = None);
-        let bare = host.reserve_call_id();
-        let handle = JobSpec::new("Inspecting the plate").start();
-        let job_id = handle.id();
-        host.queue_with(Job::Call { id: bare, tool: "inspect".into(), args: Value::Null }, Some(handle), Author::Person, None);
-        let busy = on_worker(&host, |state| state.words.lock().unwrap().doing.clone());
-        assert_eq!(busy, None, "the worker still says it is busy with the job that crashed");
-        cx.handle_action_receiver();
-        let got: Vec<_> = answers.try_iter().filter(|a| a.1 == open || a.1 == bare).collect();
-        let crashed = |text: &String| text.contains("crashed on this job");
-        assert!(matches!(&got[..], [("done", a, false, t), ("answered", b, false, u)] if *a == open && *b == bare && crashed(t) && crashed(u)),
-            "each caller gets an error, a failed Done with a plate open and a bare answer without: {got:?}");
-        assert!(jobs::board().get(job_id).is_some_and(|j| matches!(j.end, jobs::JobEnd::Failed { .. })), "the crashed job's card ends failed");
-    }
-
-    /// Why: a quit dropped every edit still queued behind a long job (the pool's close drops a
-    /// strand's queued jobs), and the code panel's last typing with them. A quit's answer comes
-    /// after the model host has run and saved every edit queued before it, so what the person saw
-    /// is in the working copy when the app quits on that answer. Work nobody waits on, queued
-    /// before the quit, is left (here the test prints' choice): the quit waits for edits only.
-    /// With none queued or running and the plate saved, it waits for no job: a quit that waited
-    /// 8 s behind the worker's job under a slow first run of its code answers while a long job
-    /// still holds the worker.
-    #[test]
-    fn a_quit_answers_once_the_edit_queued_behind_a_long_job_is_saved() {
-        let _cx = crate::cx_owned();
-        if std::env::var_os(OWN_PROCESS).is_none() {
-            return in_own_process("a_quit_answers_once_the_edit_queued_behind_a_long_job_is_saved");
-        }
-        let root = std::env::temp_dir().join(format!("fab-quit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        // this process's own home: the store below it is the test's (`user_home`)
-        std::env::set_var("MAKEPAD_TEST_HOME", &root);
-        let answered = Arc::new(Mutex::new(Vec::new()));
-        let seen = answered.clone();
-        let mut cx = Cx::new(Box::new(move |_, event| {
-            if let Event::Actions(actions) = event {
-                for action in actions {
-                    if let Some(HostAction::Quit { id }) = action.downcast_ref::<HostAction>() {
-                        seen.lock().unwrap().push(*id);
-                    }
-                }
-            }
-        }));
-        let mut host = ModelHost::start_in(&cx, true, &crate::dirs::FabDirs::system());
-        let source = |x: u32| format!("{}let block = m.box({{size: [{x}mm 10mm 10mm]}})\nobject(block)\n", fab_model::program::EMPTY);
-        let first = source(10);
-        host.strand.submit(Class::Interactive, Ticket::none(), move |state| {
-            let session = state.session.as_mut().expect("the model host's first job made its session");
-            session.replace_model(fab_model::FabModel::with_script("block", "block.cad.splash", &first), None).unwrap();
-            session.autosave().unwrap();
-        }).detach();
-        // A long job holds the model worker while the edit and the quit queue behind it.
-        let held = Arc::new((Mutex::new(false), Condvar::new()));
-        let hold = held.clone();
-        host.strand.submit(Class::Interactive, Ticket::none(), move |_| {
-            let (open, moved) = &*hold;
-            let mut open = open.lock().unwrap();
-            while !*open {
-                open = moved.wait(open).unwrap();
-            }
-        }).detach();
-        let typed = source(20);
-        host.set_source("block.cad.splash".into(), typed.clone());
-        host.queue(Job::TestMode(true));
-        let quit = host.quit(None);
-        {
-            let (open, moved) = &*held;
-            *open.lock().unwrap() = true;
-            moved.notify_all();
-        }
-        // The strand runs in order: a job queued after the quit ends after the quit has answered.
-        let (after, ran) = std::sync::mpsc::channel();
-        host.strand.submit(Class::Interactive, Ticket::none(), move |state| after.send(state.session.as_ref().map(|s| s.test_mode)).unwrap()).detach();
-        let test_mode = ran.recv_timeout(Duration::from_secs(60)).expect("the model worker gets through its queue");
-        assert_eq!(test_mode, Some(false), "the test prints' choice queued before the quit is left");
-        cx.handle_action_receiver();
-        cx.handle_actions();
-        assert_eq!(*answered.lock().unwrap(), vec![quit], "the quit answers once, with its id");
-        let dirs = crate::dirs::FabDirs::under(&root);
-        let mut s = Session::new(Machine::dual_nozzle_350(), dirs.documents.clone(), fab_model::Modelling::Exact);
-        s.store = Some(fab_ai::plates::PlateStore::under(&dirs.app_data, &dirs.documents));
-        assert!(s.recover().is_some_and(|built| built.is_ok()), "the plate left on the bed comes back");
-        assert_eq!(s.model.state().scripts.get("block.cad.splash"), Some(&typed), "the edit queued behind the long job is in the working copy when the quit answers");
-        drop(host);
-
-        // the next run: a job of its own ends (its end saves the plate it found and notes it
-        // saved), then a long job holds the worker and work that keeps nothing waits behind it
-        let mut host = ModelHost::start_in(&cx, true, &crate::dirs::FabDirs::system());
-        host.queue(Job::TestMode(false));
-        let held = Arc::new((Mutex::new(false), Condvar::new()));
-        let hold = held.clone();
-        let (started, holding) = std::sync::mpsc::channel();
-        host.strand.submit(Class::Interactive, Ticket::none(), move |_| {
-            started.send(()).unwrap();
-            let (open, moved) = &*hold;
-            let mut open = open.lock().unwrap();
-            while !*open {
-                open = moved.wait(open).unwrap();
-            }
-        }).detach();
-        holding.recv_timeout(Duration::from_secs(60)).expect("the next run's start ends and its long job holds the worker");
-        host.queue(Job::TestMode(true));
-        let quit = host.quit(None);
-        let asked = std::time::Instant::now();
-        while !answered.lock().unwrap().contains(&quit) && asked.elapsed() < Duration::from_secs(30) {
-            std::thread::sleep(Duration::from_millis(5));
-            cx.handle_action_receiver();
-            cx.handle_actions();
-        }
-        assert!(answered.lock().unwrap().contains(&quit), "a quit with nothing kept and the plate saved answers while the worker still runs its job");
-        {
-            let (open, moved) = &*held;
-            *open.lock().unwrap() = true;
-            moved.notify_all();
-        }
-        drop(host);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+#[path = "model_host_tests.rs"]
+mod person_first;
 
 #[cfg(test)]
-mod load_hold_tests {
-    use super::load_hold::LoadHold;
-    use super::*;
-    use fab_model::eval::{BuildGate, Evaluator};
-    use std::time::{Duration, Instant};
-
-    /// The hold on loads is each load's own: its build stops at the hold past its first step,
-    /// its bar at the next step's start and staying there, while a build for another job runs
-    /// through, whether it was handed no gate or the held load's. Let go, the held build goes on
-    /// to its end; cancelled (its cancel hook wakes it), it ends there, in the step it held at. The
-    /// hold keeps each load it held, with that step.
-    #[test]
-    fn a_held_load_stops_its_own_build_and_no_other() {
-        let source = format!("{}object(m.box({{size: [1mm 1mm 1mm]}}))\n", fab_model::program::EMPTY);
-        let hold = Arc::new(LoadHold::new());
-        let gate = |job: &JobHandle| {
-            let (hold, job) = (hold.clone(), job.reporter());
-            BuildGate { job: job.id(), at_second_step: Box::new(move || hold.wait(&job)) }
-        };
-        // `job`'s build of the box with `gate` on its evaluator, on a thread of its own: whether it built
-        let build = |job: &JobHandle, gate: Option<BuildGate>| {
-            let (source, job) = (source.clone(), job.reporter());
-            std::thread::spawn(move || {
-                let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
-                eval.gate = gate;
-                let _current = jobs::enter(Some(job));
-                fab_model::FabModel::with_script("held", "block.cad.splash", &source).evaluate(&mut eval, None).is_ok()
-            })
-        };
-        for cancel in [false, true] {
-            hold.set(true);
-            let woken = hold.clone();
-            let held = JobSpec::new("held").on_cancel(move || woken.wake()).start();
-            let other = JobSpec::new("other").start();
-            let loading = build(&held, Some(gate(&held)));
-            let asked = Instant::now();
-            while hold.waiting().1 != [held.id()] {
-                assert!(!loading.is_finished(), "the held load's build ended before the hold");
-                assert!(asked.elapsed() < Duration::from_secs(120), "the held load's build never reached the hold");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let bar = || jobs::board().get(held.id()).map(|j| (j.fraction, j.stage_words())).expect("the held job");
-            let at = bar();
-            assert!(at.0.is_some_and(|f| f > 0.0 && f < 1.0), "the held bar is not past 0: {at:?}");
-            assert!(["building", "measuring the parts", "laying out the plate"].iter().any(|w| at.1.starts_with(w)), "the held bar names no build step: {at:?}");
-            assert!(build(&other, None).join().unwrap(), "another job's build did not run while a load was held");
-            assert!(build(&other, Some(gate(&held))).join().unwrap(), "another job's build handed the held load's gate did not run");
-            assert_eq!(hold.waiting().1, vec![held.id()], "another job's build stopped at the hold");
-            assert!(!loading.is_finished(), "the held load's build went on while held");
-            assert_eq!(bar(), at, "the held load's bar moved");
-            if cancel {
-                assert!(jobs::board().cancel(held.id()), "the held load could not be cancelled");
-            } else {
-                hold.set(false);
-            }
-            let built = loading.join().unwrap();
-            assert_eq!(built, !cancel, "let go, the held build did not build; cancelled, it built on");
-            let (_, waiting, held_loads) = hold.waiting();
-            assert!(waiting.is_empty(), "a load still waits at the hold");
-            assert_eq!(held_loads, vec![(held.id(), at.1.clone())], "the hold does not keep the load it held, at its step");
-            if cancel {
-                assert_eq!(bar().1, at.1, "the cancelled load began a step past the hold");
-            }
-        }
-    }
-}
+#[path = "model_host_load_hold_tests.rs"]
+mod load_hold_tests;
 
 #[cfg(test)]
 #[path = "journal/model_session_test.rs"]

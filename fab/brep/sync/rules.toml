@@ -5,11 +5,6 @@ root_files = ["solidcore/Cargo.toml", "solidcore/LICENSE", "solidcore/NOTICE", "
 shim_root = "sync/shims"
 attribution_section = "sync/attribution.md"
 
-[[known_failure]]
-upstream = "solidcore/crates/solidcore-ops"
-test = "offset::tests::a_box_with_a_lofted_tunnel_shelled_passes_the_full_check"
-ignore = "#17608"
-
 [[watch]]
 file = "solidcore/crates/solidcore-tess/src/mesher/mod.rs"
 item = "split_thin_loops"
@@ -19,6 +14,27 @@ ported = "model/src/tess.rs"
 file = "solidcore/crates/solidcore-tess/src/mesher/edges.rs"
 item = "split_segments"
 ported = "model/src/tess.rs"
+
+# Test-only substitutions below depend on the corpus rig and all_fixes selecting the same flags.
+[[watch]]
+file = "solidcore/crates/solidcore/tests/support/solidcraft_fixes.rs"
+item = "solidcraft_fixes"
+ported = "sync/rules.toml"
+
+[[watch]]
+file = "solidcore/crates/solidcore/tests/support/solidcraft_fixes.rs"
+item = "solidcraft_fix_names"
+ported = "sync/rules.toml"
+
+[[watch]]
+file = "solidcore/crates/solidcore-ops/src/test_corpus.rs"
+item = "rig_fixes"
+ported = "sync/rules.toml"
+
+[[watch]]
+file = "solidcore/crates/solidcore-ops/src/offset/tests.rs"
+item = "all_fixes"
+ported = "sync/rules.toml"
 
 [deny]
 names = ["assets", "LICENSE-BRAND"]
@@ -37,13 +53,113 @@ a1_per_crate = 1
 upstream = "solidcore/crates/solidcore"
 dest = "upstream/kernel"
 package = "makepad-csg-brep"
-report_sites = ["src/error/bare_scan.rs:311", "src/error/site_scan.rs:1012", "src/error.rs:3467"]
+# The facade has only re-exports.
+s1_min = 0
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "test", "features", "dependencies", "dev-dependencies", "lints"]
+dev_dependencies = ["serde", "serde_json"]
+dependencies = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset"]
+
+[[crate]]
+upstream = "solidcore/crates/solidcore-kernel"
+dest = "upstream/kernel-core"
+package = "makepad-csg-brep-kernel-core"
+report_sites = ["src/error/bare_scan.rs:317", "src/error/site_scan.rs:1021", "src/error.rs:3086"]
 rust_roots = ["src/"]
 copy = ["Cargo.toml", "src/", "build.rs"]
 keep = ["src/kernel/fixes/*.md"]
-sections = ["package", "test", "features", "dependencies", "dev-dependencies", "lints"]
+sections = ["package", "features", "dependencies", "dev-dependencies", "lints"]
 dev_dependencies = ["serde_json"]
-dependencies = ["thiserror", "serde", "spade"]
+dependencies = ["cad-geom", "cad-nurbs", "solidcore-failure", "serde", "spade", "thiserror"]
+
+[[crate]]
+upstream = "solidcore/crates/solidcore-sweep"
+dest = "upstream/sweep"
+package = "makepad-csg-brep-sweep"
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "features", "dependencies", "dev-dependencies", "lints"]
+dev_dependencies = ["solidcore-kernel"]
+dependencies = ["solidcore-kernel"]
+
+[[crate]]
+upstream = "solidcore/crates/solidcore-blend"
+dest = "upstream/blend"
+package = "makepad-csg-brep-blend"
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "features", "dependencies", "dev-dependencies", "lints"]
+dev_dependencies = ["solidcore-kernel", "serde_json"]
+dependencies = ["solidcore-kernel", "solidcore-sweep"]
+
+[[crate]]
+upstream = "solidcore/crates/solidcore-offset"
+dest = "upstream/offset"
+package = "makepad-csg-brep-offset"
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "features", "dependencies", "dev-dependencies", "lints"]
+dev_dependencies = ["solidcore-kernel", "serde_json"]
+dependencies = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend"]
+
+[[crate]]
+upstream = "solidcore/crates/solidcore-failure"
+dest = "upstream/failure"
+package = "makepad-csg-brep-failure"
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "dependencies", "lints"]
+dev_dependencies = []
+dependencies = []
+
+[[crate]]
+upstream = "solidcore/crates/cad-geom"
+dest = "upstream/cad-geom"
+package = "makepad-csg-brep-cad-geom"
+s1_min = 0
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "dependencies", "lints"]
+dev_dependencies = []
+dependencies = ["cad-nurbs", "cad-values"]
+
+[[crate]]
+upstream = "solidcore/crates/cad-nurbs"
+dest = "upstream/cad-nurbs"
+package = "makepad-csg-brep-cad-nurbs"
+s1_min = 0
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "dependencies", "lints"]
+dev_dependencies = []
+dependencies = []
+
+[[crate]]
+upstream = "solidcore/crates/cad-values"
+dest = "upstream/cad-values"
+package = "makepad-csg-brep-cad-values"
+report_sites = []
+rust_roots = ["src/"]
+copy = ["Cargo.toml", "src/"]
+keep = []
+sections = ["package", "dependencies", "dev-dependencies", "lints"]
+dev_dependencies = ["serde_json"]
+dependencies = ["serde"]
 
 [[crate]]
 upstream = "solidcore/crates/solidcore-record"
@@ -55,7 +171,7 @@ copy = ["Cargo.toml", "src/"]
 keep = []
 sections = ["package", "dependencies", "dev-dependencies", "lints"]
 dev_dependencies = ["flate2"]
-dependencies = ["serde", "serde_json", "thiserror"]
+dependencies = ["cad-values", "serde", "serde_json", "thiserror"]
 
 [[crate]]
 upstream = "solidcore/crates/solidcore-convert"
@@ -81,7 +197,8 @@ copy = ["Cargo.toml", "src/"]
 keep = []
 sections = ["package", "test", "dependencies", "features", "dev-dependencies", "lints"]
 dev_dependencies = ["flate2", "serde_json"]
-dependencies = ["solidcore", "solidcore-record", "solidcore-convert", "serde"]
+dependencies = ["solidcore", "solidcore-record", "solidcore-convert", "cad-geom", "cad-nurbs", "serde"]
+path_only_dependencies = ["cad-geom", "cad-nurbs"]
 
 [[crate]]
 upstream = "solidcore/crates/solidcore-step"
@@ -103,7 +220,7 @@ dev_dependencies = []
 dependencies = ["solidcore", "solidcore-record", "solidcore-convert", "solidcore-ops"]
 
 [[crate]]
-upstream = "crates/kernel"
+upstream = "crates/kernel-solidcore"
 dest = "upstream/import"
 package = "makepad-csg-brep-import"
 local = "sync/local/import"
@@ -118,8 +235,8 @@ sections = []
 report_sites = []
 
 [build]
-producer = "solidcore/crates/solidcore/build.rs"
-consumer = "solidcore/crates/solidcore/src/kernel.rs"
+producer = "solidcore/crates/solidcore-kernel/build.rs"
+consumer = "solidcore/crates/solidcore-kernel/src/kernel.rs"
 output = "upstream_fixes.rs"
 inputs = "src/kernel/fixes/*.md"
 sha256 = "03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949"
@@ -131,6 +248,7 @@ serde_shim = ["rename_all", "default", "deny_unknown_fields", "tag", "content", 
 i1 = [
     "serde.content", "serde.default", "serde.deny_unknown_fields", "serde.from", "serde.into",
     "serde.rename", "serde.rename_all", "serde.skip_serializing_if", "serde.tag",
+    "thiserror.#[from]", "thiserror.#[source]", "thiserror.generic",
     "thiserror.debug", "thiserror.derive", "thiserror.error", "thiserror.extra arguments",
     "thiserror.field shorthand", "thiserror.implicit", "thiserror.inline", "thiserror.plain",
     "thiserror.positional", "thiserror.transparent",
@@ -157,6 +275,71 @@ name = "solidcore"
 version = ""
 path = "../solidcore"
 sibling = "solidcore/crates/solidcore"
+default_features = true
+features = []
+
+[[dependency]]
+name = "solidcore-kernel"
+version = "1.0.1"
+path = "../solidcore-kernel"
+sibling = "solidcore/crates/solidcore-kernel"
+default_features = true
+features = []
+dev_features = ["test-support"]
+
+[[dependency]]
+name = "solidcore-sweep"
+version = "1.0.1"
+path = "../solidcore-sweep"
+sibling = "solidcore/crates/solidcore-sweep"
+default_features = true
+features = []
+
+[[dependency]]
+name = "solidcore-blend"
+version = "1.0.1"
+path = "../solidcore-blend"
+sibling = "solidcore/crates/solidcore-blend"
+default_features = true
+features = []
+
+[[dependency]]
+name = "solidcore-offset"
+version = "1.0.1"
+path = "../solidcore-offset"
+sibling = "solidcore/crates/solidcore-offset"
+default_features = true
+features = []
+
+[[dependency]]
+name = "solidcore-failure"
+version = "0.1.0"
+path = "../solidcore-failure"
+sibling = "solidcore/crates/solidcore-failure"
+default_features = true
+features = []
+
+[[dependency]]
+name = "cad-geom"
+version = "0.1.0"
+path = "../cad-geom"
+sibling = "solidcore/crates/cad-geom"
+default_features = true
+features = []
+
+[[dependency]]
+name = "cad-nurbs"
+version = "0.1.0"
+path = "../cad-nurbs"
+sibling = "solidcore/crates/cad-nurbs"
+default_features = true
+features = []
+
+[[dependency]]
+name = "cad-values"
+version = "0.1.0"
+path = "../cad-values"
+sibling = "solidcore/crates/cad-values"
 default_features = true
 features = []
 
@@ -232,302 +415,1126 @@ find = "([`native`])"
 replace = "(`native`)"
 expected = 1
 
+[[literal]]
+id = "D3"
+upstream = "solidcore/crates/solidcore-kernel"
+file = "src/hlr/tests.rs"
+find = "cube and a box"
+replace = "cube and a second cuboid"
+expected = 1
+
+[[literal]]
+id = "D3"
+upstream = "solidcore/crates/solidcore-kernel"
+file = "src/threads/tests/tap_drills.rs"
+find = "drill #7 (."
+replace = "drill #7 (0."
+expected = 1
+
+[[literal]]
+id = "D3"
+upstream = "solidcore/crates/solidcore-kernel"
+file = "src/threads/trapezoidal.rs"
+find = "(229.88, 231.11), the others as they are; no test can tell a value inside from"
+replace = "(229.88, 231.11), with the other constants fixed; no test distinguishes an interior value from the nominal"
+expected = 1
+
+# The optional oracle coverage file is written only after compare has checked every cell.
+[[literal]]
+id = "S1"
+upstream = "solidcore/crates/solidcore-kernel"
+file = "src/threads/tests/common.rs"
+find = "note_coverage(table, produced, &by_key, how);"
+replace = ""
+expected = 1
+before_strip = true
+
+# At this pin the external rig preset enables every fix, as the tests' own all_fixes does.
+[[literal]]
+id = "S1"
+upstream = "solidcore/crates/solidcore-ops"
+file = "src/offset/tests.rs"
+find = "crate::test_corpus::rig_fixes();"
+replace = "all_fixes();"
+expected = 12
+before_strip = true
+
+# Preserve the noisy-round test's process-wide setter and pass it the same complete flag list.
+[[literal]]
+id = "S1"
+upstream = "solidcore/crates/solidcore-ops"
+file = "src/noisy_round_tests.rs"
+find = "crate::test_corpus::solidcraft_fixes::solidcraft_fix_names()"
+replace = "solidcore::kernel::UpstreamFixes::NAMES.iter().copied()"
+expected = 1
+before_strip = true
+
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::blend::tests::the_phrase_scan_lists_exactly_the_phrase_variants"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::boolean::tests::the_boolean_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::curve::tests::the_curve_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::curve::tests::the_curve_routines_build_no_bare_statuses"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::geom::tests::the_geom_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::heal::tests::the_heal_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::heal::tests::the_heal_routines_build_no_bare_statuses"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::intersect::tests::the_intersect_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::intersect::tests::the_intersect_routines_build_no_bare_statuses"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::mass::tests::the_mass_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::mass::tests::the_mass_routines_build_no_bare_statuses"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::nurbs::tests::the_bspline_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::offset::tests::the_offset_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::offset::tests::the_offset_routines_build_no_bare_statuses"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::library_code"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::site_scan"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::primitive::tests::the_primitive_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::query::tests::bare_statuses_in"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::query::tests::the_query_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::replaced_upstream_samples::the_generic_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::stage_sites::site_scan"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::stage_sites::tests::crate_sites"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::stage_sites::tests::the_unreviewed_stage_failure_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::surface::tests::the_surface_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::surface::tests::the_surface_routines_build_no_bare_statuses"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::sweep::tests::the_sweep_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::sweep::tests::the_sweep_routines_build_no_bare_statuses"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::topology::tests::the_topology_phrase_cause_sites_only_shrink"
 uses = "error::site_scan"
 reason = "Uses removed error::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::topology::tests::the_topology_routines_build_no_bare_statuses"
 uses = "error::bare_scan"
 reason = "Uses removed error::bare_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::blend::tests::the_blend_routines_build_no_bare_statuses"
 uses = "error::query::tests::bare_statuses_in"
 reason = "Uses removed error::query::tests::bare_statuses_in"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::geom::tests::the_geom_routines_build_no_bare_statuses"
 uses = "error::query::tests::bare_statuses_in"
 reason = "Uses removed error::query::tests::bare_statuses_in"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::nurbs::tests::the_nurbs_routines_build_no_bare_statuses"
 uses = "error::query::tests::bare_statuses_in"
 reason = "Uses removed error::query::tests::bare_statuses_in"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::BLEND"
 uses = "error::phrase_sites::site_scan"
 reason = "Uses removed error::phrase_sites::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::phrase_sites"
 uses = "error::phrase_sites::site_scan"
 reason = "Uses removed error::phrase_sites::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::sites_in"
 uses = "error::phrase_sites::site_scan"
 reason = "Uses removed error::phrase_sites::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::tests::lines"
 uses = "error::phrase_sites::library_code"
 reason = "Uses removed error::phrase_sites::library_code"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::tests::the_phrase_cause_sites_only_shrink"
 uses = "error::phrase_sites::site_scan"
 reason = "Uses removed error::phrase_sites::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::primitive::tests::the_primitive_routines_build_no_bare_statuses"
 uses = "error::query::tests::bare_statuses_in"
 reason = "Uses removed error::query::tests::bare_statuses_in"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::query::tests::the_query_routines_build_no_bare_statuses"
 uses = "error::query::tests::bare_statuses_in"
 reason = "Uses removed error::query::tests::bare_statuses_in"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::stage_sites::STAGE"
 uses = "error::stage_sites::site_scan"
 reason = "Uses removed error::stage_sites::site_scan"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::tests::a_public_wrapper_fails_the_scan"
 uses = "error::phrase_sites::tests::lines"
 reason = "Uses removed error::phrase_sites::tests::lines"
 expected = 1
 
 [[remove]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::tests::the_scan_counts_sites_not_patterns_or_wrappers"
 uses = "error::phrase_sites::tests::lines"
 reason = "Uses removed error::phrase_sites::tests::lines"
 expected = 1
 
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::limits_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::catalogue_selection_is_the_acme_items"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::catalogue_acme_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::limits_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::catalogue_selection_is_the_buttress_items"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::catalogue_buttress_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::misprint_is_not_followed"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::the_collected_pairs_are_the_collections_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::items_and_groups_are_the_catalogues"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::catalogue_every_row_every_column"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::grade_a_is_exactly_the_threads_with_class_limits"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::public_view_against_the_file"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::designations_are_read_one_way"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::every_limits_file_through_the_catalogue"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::tap_drills_against_the_file"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::harness::every_prediction_is_checked"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::limits_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::catalogue_selection_is_the_hose_family"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::catalogue_npsh_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::catalogue_grades_follow_the_table"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::the_handbooks_table_as_read"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::catalogue_selection_is_the_knuckle_item"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::catalogue_knuckle_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::catalogue_knuckle_rows_rest_on_one_chart"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::the_chart_has_the_rule_s_64_sizes"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::limits_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::catalogue_selection_is_the_metric_items"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::catalogue_metric_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::table_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::standing_of_the_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::exceptions_are_those_of_rule_exceptions_csv"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::file_classes_by_designation"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::catalogue_selection_is_the_pg_item"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::catalogue_pg_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::catalogue_pg_rows_rest_on_publishers"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::threads_all_depth_and_radius"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::tables_all_male_limits_largest_values"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::limits_g_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::limits_r_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::limits_npt_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::limits_straight_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::catalogue_selection_is_the_pipe_items"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::catalogue_pipe_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::catalogue_pipe_rows_are_all_from_the_standards"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::predictions_beyond_the_tables"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::catalogue_selection_is_the_square_item"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::catalogue_square_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::catalogue_square_rows_rest_on_one_table"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::limits_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::catalogue_selection_is_the_sti_items"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::catalogue_sti_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::iso_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::unified_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::catalogue_tap_drill_columns"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::catalogue_collected_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::catalogue_rows_none_left_out"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::predictions_beyond_the_tables"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::limits_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::catalogue_selection_is_the_tr_item"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::catalogue_tr_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::catalogue_tr_rows_are_all_on_the_standards_pages"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::table_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::the_limits_file_holds_the_plan_only"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::predictions_beyond_the_tables"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::kept_values_are_the_files_exceptions"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::limits_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::catalogue_selection_is_the_unified_items"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::catalogue_unified_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::catalogue_unified_rows_are_all_from_the_handbook"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::limits_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::catalogue_selection_is_the_unj_item"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::catalogue_unj_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::catalogue_unj_rows_are_all_from_the_specification"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::the_sizes_once_filed_as_other_are_in_the_series_of_tables_vi_and_vii"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::limits_file_every_row"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::catalogue_selection_is_the_family_items"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::catalogue_family_rows"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::catalogue_grade_a_is_the_handbook_tables"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::crest_table_every_cell"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::predictions_beyond_the_tables"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::the_misprint_is_not_followed"
+uses = "threads::tests::common::read_csv"
+reason = "Reads the upstream thread CSV corpus through read_csv."
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "error::offset::tests::the_offset_routines_read_no_status"
+uses = "error::bare_scan"
+reason = "Uses removed error::bare_scan. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "error::surface::tests::the_surface_routines_read_no_status_but_the_pinned_ones"
+uses = "error::bare_scan"
+reason = "Uses removed error::bare_scan. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "error::topology::tests::the_topology_and_heal_skips_read_no_status"
+uses = "error::bare_scan"
+reason = "Uses removed error::bare_scan. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::mj_internal_class_up_to_5_mm"
+uses = "threads::tests::metric::file_classes_by_designation"
+reason = "Uses removed threads::tests::metric::file_classes_by_designation. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::sizes_are_those_of_iso_261"
+uses = "threads::tests::metric::file_classes_by_designation"
+reason = "Uses removed threads::tests::metric::file_classes_by_designation. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::tables_are_regenerated_cell_by_cell"
+uses = "threads::tests::metric::table_rows"
+reason = "Uses removed threads::tests::metric::table_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::the_eighteen_external_classes_of_iso_965_3"
+uses = "threads::tests::metric::file_classes_by_designation"
+reason = "Uses removed threads::tests::metric::file_classes_by_designation. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::where_each_pitch_tolerance_stands"
+uses = "threads::tests::metric::table_rows"
+reason = "Uses removed threads::tests::metric::table_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::stored_crest_tolerances_are_the_rules"
+uses = "threads::tests::trapezoidal::table_rows"
+reason = "Uses removed threads::tests::trapezoidal::table_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::stored_deviations_are_the_rules"
+uses = "threads::tests::trapezoidal::table_rows"
+reason = "Uses removed threads::tests::trapezoidal::table_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::stored_minor_tolerances_are_the_rules"
+uses = "threads::tests::trapezoidal::table_rows"
+reason = "Uses removed threads::tests::trapezoidal::table_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::stored_pitch_tolerances_are_the_rules"
+uses = "threads::tests::trapezoidal::table_rows"
+reason = "Uses removed threads::tests::trapezoidal::table_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[remove]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::stored_recommended_classes"
+uses = "threads::tests::trapezoidal::table_rows"
+reason = "Uses removed threads::tests::trapezoidal::table_rows. (auto, 643b185a3f78)"
+expected = 1
+
 [[orphan]]
-upstream = "crates/kernel"
+upstream = "solidcore/crates/solidcore-kernel"
+item = "deform::brep::tests::FirstOrderOnly"
+trait_impl = "SpaceMap"
+reason = "Only constructed by the ignored dome_lift_timings_first_and_second_order timing comparison."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::common"
+name = "read_csv"
+reason = "The tests and helpers that read the upstream thread CSV corpus have been removed."
+expected = 1
+
+[[orphan]]
+upstream = "crates/kernel-solidcore"
 item = "iges_in::iges_import"
 scope = "production"
 public = true
@@ -535,96 +1542,973 @@ reason = "Fab's model joins iges_to_step to its own STEP import; SolidCraft's st
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::tests::super"
 name = "*"
 reason = "Only used by the removed phrase_sites::tests scan helpers and tests, including the_phrase_cause_sites_only_shrink."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::stage_sites::tests::super"
 name = "*"
 reason = "Only used by the removed test error::stage_sites::tests::the_unreviewed_stage_failure_sites_only_shrink."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "topology::vertexuse::ObjectKey"
 name = "ObjectKey"
 reason = "Only used by notify_clears_gaps in the skipped topology::vertexuse::tests module."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "topology::vertexuse::Topology"
 name = "Topology"
 reason = "Only used by notify_clears_gaps in the skipped topology::vertexuse::tests module."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-offset"
 item = "offset::draft::tests::convert"
 name = "draft_rebuild"
 reason = "Only used by the removed test offset::draft::tests::a_draft_goes_through_its_record_and_certifies_again (serde_json)."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::phrase_sites::PINS"
 scope = "production"
 reason = "Only read by the removed test error::phrase_sites::tests::the_phrase_cause_sites_only_shrink."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "error::stage_sites::PINS"
 scope = "production"
 reason = "Only read by the removed test error::stage_sites::tests::the_unreviewed_stage_failure_sites_only_shrink."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "blend::fillet_exact::rational::tests::quadric_support"
 reason = "Only called by the removed test blend::fillet_exact::rational::tests::nodal_sphere_and_cone_rounds_keep_zero_bound_definitions (serde_json)."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "blend::fillet_exact::rational::tests::Sphere"
 name = "Sphere"
 reason = "Only used by the orphan blend::fillet_exact::rational::tests::quadric_support."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "nurbs::crv_offset::tests::wavy"
 reason = "Only called by the removed test nurbs::crv_offset::tests::many_segments_at_a_tight_tolerance_are_offset (ignored)."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-offset"
 item = "offset::offset_executive::p2::tests::block_with_vertical_rounds"
 reason = "Only called by the removed test offset::offset_executive::p2::tests::issue_397_inset_rounds_thinner_than_wall_collapse (ignored)."
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "profile::enabled::tests::outer"
 reason = "Unused after the removal of profile::enabled::tests::jsonl_lines_are_json_objects, profile::enabled::tests::scopes_aggregate_by_path_and_close_on_early_returns. (auto, faa0d7aaf1c8)"
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "profile::enabled::tests::inner"
 reason = "Unused after the removal of profile::enabled::tests::outer, profile::enabled::tests::scopes_aggregate_by_path_and_close_on_early_returns. (auto, faa0d7aaf1c8)"
 expected = 1
 
 [[orphan]]
-upstream = "solidcore/crates/solidcore"
+upstream = "solidcore/crates/solidcore-kernel"
 item = "profile::enabled::tests::Kernel"
 name = "Kernel"
 reason = "Unused after the removal of profile::enabled::tests::inner, profile::enabled::tests::jsonl_lines_are_json_objects, profile::enabled::tests::outer and 2 more. (auto, faa0d7aaf1c8)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::COLUMNS"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::oracle"
+name = "Cell"
+reason = "Unused after the removal of threads::tests::tap_drills::catalogue_collected_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::acme::catalogue_acme_rows, threads::tests::acme::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::buttress::catalogue_buttress_rows, threads::tests::buttress::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::hose::catalogue_npsh_rows, threads::tests::hose::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::knuckle::catalogue_knuckle_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::metric::catalogue_metric_rows, threads::tests::metric::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::pg::catalogue_pg_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::pipe::catalogue_pipe_rows, threads::tests::pipe::limits_g_every_row, threads::tests::pipe::limits_npt_every_row and 2 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::square::catalogue_square_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::sti::catalogue_sti_rows, threads::tests::sti::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::tap_drills::catalogue_collected_rows, threads::tests::tap_drills::catalogue_tap_drill_columns, threads::tests::tap_drills::iso_file_every_row and 1 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::trapezoidal::catalogue_tr_rows, threads::tests::trapezoidal::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::unified::catalogue_unified_rows, threads::tests::unified::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::unj::catalogue_unj_rows, threads::tests::unj::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::common"
+name = "Comparison"
+reason = "Unused after the removal of threads::tests::whitworth::catalogue_family_rows, threads::tests::whitworth::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::acme::catalogue_acme_rows, threads::tests::acme::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::buttress::catalogue_buttress_rows, threads::tests::buttress::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::hose::catalogue_npsh_rows, threads::tests::hose::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::knuckle::catalogue_knuckle_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::metric::catalogue_metric_rows, threads::tests::metric::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::pg::catalogue_pg_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::pipe::catalogue_pipe_rows, threads::tests::pipe::limits_g_every_row, threads::tests::pipe::limits_npt_every_row and 2 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::square::catalogue_square_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::sti::catalogue_sti_rows, threads::tests::sti::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::tap_drills::catalogue_collected_rows, threads::tests::tap_drills::catalogue_tap_drill_columns, threads::tests::tap_drills::iso_file_every_row and 1 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::trapezoidal::catalogue_tr_rows, threads::tests::trapezoidal::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::unified::catalogue_unified_rows, threads::tests::unified::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::unj::catalogue_unj_rows, threads::tests::unj::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::common"
+name = "Covered"
+reason = "Unused after the removal of threads::tests::whitworth::catalogue_family_rows, threads::tests::whitworth::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::harness::DATA_FILES"
+reason = "Unused after the removal of threads::tests::harness::data_copies_are_unchanged. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::iso965"
+name = "DEVIATIONS_KEPT_AS_PRINTED"
+reason = "Unused after the removal of threads::tests::metric::exceptions_are_those_of_rule_exceptions_csv. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::EXACT"
+reason = "Unused after the removal of threads::tests::catalogue::public_view_against_the_file. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::FILE"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column, threads::tests::catalogue::designations_are_read_one_way, threads::tests::catalogue::grade_a_is_exactly_the_threads_with_class_limits and 3 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::HashMap"
+name = "HashMap"
+reason = "Unused after the removal of threads::tests::metric::standing_of_the_rows, threads::tests::metric::table_rows, threads::tests::metric::the_eighteen_external_classes_of_iso_965_3. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::HashMap"
+name = "HashMap"
+reason = "Unused after the removal of threads::tests::pg::tables_all_male_limits_largest_values. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::collections"
+name = "HashSet"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::IN_ANOTHER_PART"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::buttress"
+name = "MISPRINTS_NOT_FOLLOWED"
+reason = "Unused after the removal of threads::tests::buttress::misprint_is_not_followed. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::whitworth"
+name = "MISPRINTS_NOT_FOLLOWED"
+reason = "Unused after the removal of threads::tests::whitworth::the_misprint_is_not_followed. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::MM_COLUMNS"
+reason = "Unused after the removal of threads::tests::catalogue::public_view_against_the_file. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::NOT_GIVEN"
+reason = "Unused after the removal of threads::tests::catalogue::public_view_against_the_file. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::PARTS"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::PINNED"
+reason = "Unused after the removal of threads::tests::catalogue::public_view_against_the_file. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::common::PathBuf"
+name = "PathBuf"
+reason = "Unused after the removal of threads::tests::common::data_dir. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::threads"
+name = "Provenance"
+reason = "Unused after the removal of threads::tests::metric::standing_of_the_rows, threads::tests::metric::where_each_pitch_tolerance_stands. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::ROWS"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column, threads::tests::catalogue::public_view_against_the_file. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::threads"
+name = "RestsOn"
+reason = "Unused after the removal of threads::tests::metric::where_each_pitch_tolerance_stands. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::Row"
+name = "Row"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::oracle"
+name = "Row"
+reason = "Unused after the removal of threads::tests::tap_drills::catalogue_collected_rows, threads::tests::tap_drills::catalogue_tap_drill_columns. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::catalogue"
+name = "Standing"
+reason = "Unused after the removal of threads::tests::catalogue::grade_a_is_exactly_the_threads_with_class_limits. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::hose"
+name = "TABLE_X2"
+reason = "Unused after the removal of threads::tests::hose::the_handbooks_table_as_read. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::trapezoidal"
+name = "TOLERANCE_CELLS"
+reason = "Unused after the removal of threads::tests::trapezoidal::predictions_beyond_the_tables, threads::tests::trapezoidal::stored_pitch_tolerances_are_the_rules, threads::tests::trapezoidal::the_limits_file_holds_the_plan_only. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::band_of"
+reason = "Unused after the removal of threads::tests::trapezoidal::stored_minor_tolerances_are_the_rules, threads::tests::trapezoidal::stored_pitch_tolerances_are_the_rules. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::cell_label"
+reason = "Unused after the removal of threads::tests::trapezoidal::kept_values_are_the_files_exceptions, threads::tests::trapezoidal::predictions_beyond_the_tables. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::collected"
+reason = "Unused after the removal of threads::tests::tap_drills::catalogue_collected_rows, threads::tests::tap_drills::catalogue_rows_none_left_out, threads::tests::tap_drills::catalogue_tap_drill_columns. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::common"
+name = "common"
+reason = "Unused after the removal of threads::tests::acme::catalogue_acme_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::common"
+name = "common"
+reason = "Unused after the removal of threads::tests::buttress::catalogue_buttress_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::common"
+name = "common"
+reason = "Unused after the removal of threads::tests::hose::catalogue_npsh_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::common"
+name = "common"
+reason = "Unused after the removal of threads::tests::metric::catalogue_metric_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::common"
+name = "common"
+reason = "Unused after the removal of threads::tests::pipe::catalogue_pipe_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::common"
+name = "common"
+reason = "Unused after the removal of threads::tests::sti::catalogue_sti_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::common"
+name = "common"
+reason = "Unused after the removal of threads::tests::unified::catalogue_unified_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::common"
+name = "common"
+reason = "Unused after the removal of threads::tests::unj::catalogue_unj_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::common"
+name = "common"
+reason = "Unused after the removal of threads::tests::whitworth::catalogue_family_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::acme::catalogue_acme_rows, threads::tests::acme::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::buttress::catalogue_buttress_rows, threads::tests::buttress::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::hose::catalogue_npsh_rows, threads::tests::hose::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::knuckle::catalogue_knuckle_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::metric::catalogue_metric_rows, threads::tests::metric::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::pg::catalogue_pg_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::pipe::catalogue_pipe_rows, threads::tests::pipe::limits_g_every_row, threads::tests::pipe::limits_npt_every_row and 2 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::square::catalogue_square_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::sti::catalogue_sti_rows, threads::tests::sti::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::tap_drills::catalogue_collected_rows, threads::tests::tap_drills::catalogue_tap_drill_columns, threads::tests::tap_drills::iso_file_every_row and 1 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::trapezoidal::catalogue_tr_rows, threads::tests::trapezoidal::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::unified::catalogue_unified_rows, threads::tests::unified::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::unj::catalogue_unj_rows, threads::tests::unj::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::common"
+name = "compare"
+reason = "Unused after the removal of threads::tests::whitworth::catalogue_family_rows, threads::tests::whitworth::limits_file_every_row. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::exception_cell"
+reason = "Unused after the removal of threads::tests::metric::exceptions_are_those_of_rule_exceptions_csv. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::family_limits"
+reason = "Unused after the removal of threads::tests::catalogue::every_limits_file_through_the_catalogue. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::harness::fnv1a"
+reason = "Unused after the removal of threads::tests::harness::data_copies_are_unchanged. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::grade_of"
+reason = "Unused after the removal of threads::tests::trapezoidal::kept_values_are_the_files_exceptions, threads::tests::trapezoidal::predictions_beyond_the_tables. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::hundredths"
+reason = "Unused after the removal of threads::tests::metric::tables_are_regenerated_cell_by_cell, threads::tests::metric::where_each_pitch_tolerance_stands. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::is_acme"
+reason = "Unused after the removal of threads::tests::acme::catalogue_acme_rows, threads::tests::acme::catalogue_selection_is_the_acme_items. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::is_buttress"
+reason = "Unused after the removal of threads::tests::buttress::catalogue_buttress_rows, threads::tests::buttress::catalogue_selection_is_the_buttress_items. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::is_family"
+reason = "Unused after the removal of threads::tests::whitworth::catalogue_family_rows, threads::tests::whitworth::catalogue_grade_a_is_the_handbook_tables, threads::tests::whitworth::catalogue_selection_is_the_family_items. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::is_knuckle"
+reason = "Unused after the removal of threads::tests::knuckle::catalogue_knuckle_rows, threads::tests::knuckle::catalogue_knuckle_rows_rest_on_one_chart, threads::tests::knuckle::catalogue_selection_is_the_knuckle_item. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::is_metric"
+reason = "Unused after the removal of threads::tests::metric::catalogue_metric_rows, threads::tests::metric::catalogue_selection_is_the_metric_items. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::is_npsh"
+reason = "Unused after the removal of threads::tests::hose::catalogue_grades_follow_the_table, threads::tests::hose::catalogue_npsh_rows, threads::tests::hose::catalogue_selection_is_the_hose_family. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::is_pg"
+reason = "Unused after the removal of threads::tests::pg::catalogue_pg_rows, threads::tests::pg::catalogue_pg_rows_rest_on_publishers, threads::tests::pg::catalogue_selection_is_the_pg_item. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::is_pipe"
+reason = "Unused after the removal of threads::tests::pipe::catalogue_pipe_rows, threads::tests::pipe::catalogue_pipe_rows_are_all_from_the_standards, threads::tests::pipe::catalogue_selection_is_the_pipe_items. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::is_square"
+reason = "Unused after the removal of threads::tests::square::catalogue_selection_is_the_square_item, threads::tests::square::catalogue_square_rows, threads::tests::square::catalogue_square_rows_rest_on_one_table. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::is_sti"
+reason = "Unused after the removal of threads::tests::sti::catalogue_selection_is_the_sti_items, threads::tests::sti::catalogue_sti_rows. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::is_tr"
+reason = "Unused after the removal of threads::tests::trapezoidal::catalogue_selection_is_the_tr_item, threads::tests::trapezoidal::catalogue_tr_rows, threads::tests::trapezoidal::catalogue_tr_rows_are_all_on_the_standards_pages. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::is_unified"
+reason = "Unused after the removal of threads::tests::unified::catalogue_selection_is_the_unified_items, threads::tests::unified::catalogue_unified_rows, threads::tests::unified::catalogue_unified_rows_are_all_from_the_handbook. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::is_unj"
+reason = "Unused after the removal of threads::tests::unj::catalogue_selection_is_the_unj_item, threads::tests::unj::catalogue_unj_rows, threads::tests::unj::catalogue_unj_rows_are_all_from_the_specification and 1 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::key"
+reason = "Unused after the removal of threads::tests::catalogue::catalogue_every_row_every_column, threads::tests::catalogue::grade_a_is_exactly_the_threads_with_class_limits, threads::tests::catalogue::public_view_against_the_file and 1 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::others_not_compared"
+reason = "Unused after the removal of threads::tests::tap_drills::catalogue_collected_rows, threads::tests::tap_drills::catalogue_tap_drill_columns. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::parse_row"
+reason = "Unused after the removal of threads::tests::hose::the_handbooks_table_as_read. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "offset::construction::sheets::patch_bound"
+reason = "Unused after the removal of offset::construction::sheets::tests::net_bound_by_restriction. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::pitch_of"
+reason = "Unused after the removal of threads::tests::trapezoidal::stored_crest_tolerances_are_the_rules, threads::tests::trapezoidal::stored_deviations_are_the_rules, threads::tests::trapezoidal::stored_minor_tolerances_are_the_rules and 1 more. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::public_mm"
+reason = "Unused after the removal of threads::tests::catalogue::public_view_against_the_file. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::EVIDENCE"
+reason = "Unused after the removal of threads::tests::catalogue::PARTS. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::GRADE_PUBLISHERS"
+reason = "Unused after the removal of threads::tests::catalogue::PARTS. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::ITEMS"
+reason = "Unused after the removal of threads::tests::metric::catalogue_selection_is_the_metric_items, threads::tests::metric::is_metric. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::OTHER_COLUMNS"
+reason = "Unused after the removal of threads::tests::tap_drills::others_not_compared. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::PUBLISHERS"
+reason = "Unused after the removal of threads::tests::catalogue::PARTS. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::RULE_COLUMNS"
+reason = "Unused after the removal of threads::tests::catalogue::PARTS. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::STI_ROOT"
+reason = "Unused after the removal of threads::tests::catalogue::NOT_GIVEN. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::TAP_DRILL_COLLECTED"
+reason = "Unused after the removal of threads::tests::catalogue::PARTS. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::acme::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::acme::is_acme. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::buttress::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::buttress::is_buttress. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::hose::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::hose::is_npsh. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::knuckle::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::knuckle::is_knuckle. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::metric::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::metric::is_metric. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pg::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::pg::is_pg. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::pipe::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::pipe::is_pipe. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::square::is_square. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::sti::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::sti::is_sti. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::tap_drills::collected. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::trapezoidal::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::trapezoidal::is_tr. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unified::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::unified::is_unified. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::unj::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::unj::is_unj. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::whitworth::common"
+name = "Table"
+reason = "Unused after the removal of threads::tests::whitworth::is_family. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::collected"
+reason = "Unused after the removal of threads::tests::catalogue::PARTS. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::catalogue::is_sti"
+reason = "Unused after the removal of threads::tests::catalogue::PARTS. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::square::square"
+name = "oracle"
+reason = "Unused after the removal of threads::tests::square::catalogue_selection_is_the_square_item, threads::tests::square::catalogue_square_rows, threads::tests::square::is_square. (auto, 643b185a3f78)"
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-kernel"
+item = "threads::tests::tap_drills::tap_drills"
+name = "oracle"
+reason = "Unused after the removal of threads::tests::tap_drills::catalogue_collected_rows, threads::tests::tap_drills::catalogue_rows_none_left_out, threads::tests::tap_drills::catalogue_tap_drill_columns and 4 more. (auto, 643b185a3f78)"
 expected = 1
 
 [[remove]]
@@ -643,65 +2527,9 @@ expected = 1
 
 [[remove]]
 upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::fixes"
-uses = "test_corpus"
-reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form"
-uses = "test_corpus"
-reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::a_half_torus_keeps_a_periodic_seam_when_its_offsets_still_meet"
-uses = "test_corpus"
-reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::a_half_torus_with_a_blind_hole_shells_open_at_its_bottom"
-uses = "test_corpus"
-reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::a_lens_whose_offset_is_empty_leaves_the_shell"
-uses = "test_corpus"
-reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::a_post_in_a_conical_recess_shells_open_at_its_bottom"
-uses = "test_corpus"
-reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::an_inset_by_the_rounds_radius_mates_across_rounds_that_meet_at_a_corner"
-uses = "test_corpus"
-reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore-ops"
 item = "untrim::tests::test_corpus"
 uses = "test_corpus"
 reason = "Uses test_corpus for the upstream kernel_cases corpus or its test support, which is outside the copy set."
-expected = 1
-
-[[remove]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::a_round_on_a_boss_tilted_off_the_class_keeps_its_definition"
-uses = "noisy_round_tests::fixes"
-reason = "Uses noisy_round_tests::fixes for the upstream kernel_cases corpus or its test support, which is outside the copy set."
 expected = 1
 
 [[remove]]
@@ -802,13 +2630,6 @@ uses = "untrim::tests::block"
 reason = "Uses untrim::tests::block for the upstream kernel_cases corpus or its test support, which is outside the copy set."
 expected = 1
 
-[[remove]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis"
-uses = "test_corpus"
-reason = "Uses removed test_corpus. (auto, 5bc7fcb3fd08)"
-expected = 1
-
 [[orphan]]
 upstream = "solidcore/crates/solidcore-record"
 item = "accuracy::tests::CurveAccuracy"
@@ -832,29 +2653,9 @@ expected = 1
 
 [[orphan]]
 upstream = "solidcore/crates/solidcore-record"
-item = "frame::tests::super"
-name = "*"
-reason = "Only used by the excluded JSON test frame_data_keeps_its_serde_names."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-record"
-item = "hole_stacks::tests::super"
-name = "*"
-reason = "Only used by the excluded JSON test hole_stacks_data_round_trips_through_serde."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-record"
 item = "projection::tests::super"
 name = "*"
 reason = "Only used by the excluded JSON test projection_data_keeps_its_serde_names."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-record"
-item = "brep::tests::blend_label"
-reason = "Only used by the excluded JSON tests a_blend_face_is_its_definition_on_its_net and an_older_reader_refuses_a_blend_face_by_name."
 expected = 1
 
 [[orphan]]
@@ -890,155 +2691,15 @@ expected = 1
 
 [[orphan]]
 upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::drilled_half_torus"
-reason = "Only used by the removed half-torus shell tests that call the upstream rig_fixes helper."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::rectangle_in_disc"
-reason = "The removed rig_fixes shell tests and their integration helpers use these closed forms."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::slotted_frustum"
-reason = "Only used by the removed a_lens_whose_offset_is_empty_leaves_the_shell."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::notched_cylinder"
-reason = "Only used by the removed a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis, which uses test_corpus."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "offset::tests::block_with_a_post_in_a_conical_recess"
-reason = "Only used by the removed a_post_in_a_conical_recess_shells_open_at_its_bottom."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::definitions"
-reason = "Only needed by the two removed noisy-round tests or their helpers. The tests use the upstream fix preset and the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::edge_through"
-reason = "Only needed by the two removed noisy-round tests or their helpers. The tests use the upstream fix preset and the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
 item = "noisy_round_tests::exact_wedge_rounds"
-reason = "Only needed by the two removed noisy-round tests or their helpers. The tests use the upstream fix preset and the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::PI"
-name = "PI"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+reason = "Only used by the_raked_wedges_rounds_keep_their_definitions, which decodes an external JSON fixture."
 expected = 1
 
 [[orphan]]
 upstream = "solidcore/crates/solidcore-ops"
 item = "noisy_round_tests::Brep"
 name = "Record"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::boolean"
-name = "boolean"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::SurfaceKind"
-name = "SurfaceKind"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::p2"
-name = "face"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::blend"
-name = "blend"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::det"
-name = "det"
-reason = "Used only by the removed noisy-round tests a_round_on_a_boss_tilted_off_the_class_keeps_its_definition and exact_wedge_rounds (det::cos, det::tan), for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::blend"
-name = "Blend"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::blend"
-name = "Corners"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::crate"
-name = "make_box"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::crate"
-name = "make_cylinder"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::crate"
-name = "session"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::crate"
-name = "Body"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::crate"
-name = "BooleanOp"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
-expected = 1
-
-[[orphan]]
-upstream = "solidcore/crates/solidcore-ops"
-item = "noisy_round_tests::crate"
-name = "CheckLevel"
-reason = "Used only by the removed noisy-round tests and their helpers for the upstream fix preset or the raked-wedge JSON fixture."
+reason = "Only used by the_raked_wedges_rounds_keep_their_definitions, which decodes an external JSON fixture."
 expected = 1
 
 [[orphan]]
@@ -1083,6 +2744,13 @@ expected = 1
 upstream = "solidcore/crates/solidcore-ops"
 item = "untrim::tests::HOLED"
 reason = "Used only by the removed untrim tests and helpers for the upstream sheet, block and cylinder corpus records."
+expected = 1
+
+[[orphan]]
+upstream = "solidcore/crates/solidcore-step"
+item = "topology::tests::Fitted"
+trait_impl = "Trims"
+reason = "Constructed only by the removed cone-wall test that reads an external STEP fixture."
 expected = 1
 
 [[orphan]]

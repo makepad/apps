@@ -1,10 +1,11 @@
-//! `fab.interference`: whether a jointed object's parts collide anywhere in their travel. Every pair
+//! `fab.interference`: static plate clearances, or collisions during jointed travel. Every pair
 //! of its parts at rest, then with each joint at each end of its travel (the others at rest), each
 //! overlapping pair answered with how deep, where and in which pose. `fab.joints` checks a joint's
 //! own two parts; this checks the others: a lid swung into a latch, a finger into the palm.
 
 use crate::checks::{lead, not_checked, Check};
-use crate::out::{arr, int, line, mm, mm3, obj, s, S};
+use crate::out::{arr, int, line, mm, mm3, name, obj, s, S};
+use crate::spatial::{clearance_matrix_plate, PairState, SpatialRelation};
 use crate::{str_arg, Reply, Session};
 use fab_model::eval::Evaluated;
 use fab_model::mech::Mech;
@@ -218,6 +219,52 @@ fn answer(found: &[(Arc<Mech>, Found)], open: &[(String, String)]) -> S {
 }
 
 impl Session {
+    fn static_interference(&mut self, ev: Arc<Evaluated>, args: &Value, wanted: Option<&str>, cancelled: Option<&dyn Fn() -> bool>) -> Result<S, String> {
+        let length = |key, default| match args.get(key) {
+            None => Ok(default),
+            Some(v) => crate::number(v).filter(|x| *x >= 0.0).ok_or_else(|| format!("'{key}' needs a nonnegative length in mm")),
+        };
+        let max_gap = length("max_gap_mm", 5.0)?;
+        let touch = length("touch_tol_mm", TOUCH)?;
+        let include_same = args.get("include_same_object").and_then(Value::as_bool) == Some(true);
+        let ev = self.meshed(ev, cancelled)?;
+        if cancelled.is_some_and(|stop| stop()) { return Err("cancelled".into()); }
+        let pairs = clearance_matrix_plate(&ev.plate, max_gap, touch, usize::MAX, include_same);
+        let mut overlaps = Vec::new();
+        let mut rows = Vec::new();
+        for p in pairs {
+            if !selected(&p.part_a, wanted) && !selected(&p.part_b, wanted) { continue; }
+            let state = match p.state {
+                PairState::Overlap => {
+                    overlaps.push(line(obj(vec![("a", s(&p.part_a)), ("b", s(&p.part_b)), ("depth", mm(-p.gap_mm)), ("at", mm3(p.at_model_mm))])));
+                    "overlap"
+                }
+                PairState::Touch => "touch",
+                PairState::Clear => "clear",
+            };
+            let relation = match p.relation {
+                SpatialRelation::Inside => "inside",
+                SpatialRelation::Encloses => "encloses",
+                SpatialRelation::Overlaps => "overlaps",
+                SpatialRelation::Above => "above",
+                SpatialRelation::Below => "below",
+                SpatialRelation::LeftOf => "left_of",
+                SpatialRelation::RightOf => "right_of",
+                SpatialRelation::InFrontOf => "in_front_of",
+                SpatialRelation::Behind => "behind",
+            };
+            rows.push(line(obj(vec![
+                ("part_a", s(p.part_a)), ("part_b", s(p.part_b)), ("state", name(state)), ("gap_mm", mm(p.gap_mm)),
+                ("at_model_mm", mm3(p.at_model_mm)), ("point_a_mm", mm3(p.point_a_mm)), ("point_b_mm", mm3(p.point_b_mm)),
+                ("relation", name(relation)),
+            ])));
+        }
+        let check = Check::of(overlaps.is_empty());
+        let mut reply = obj(vec![("mode", name("static")), ("overlaps", arr(overlaps)), ("pairs", arr(rows))]);
+        lead(&mut reply, check.fields());
+        Ok(reply)
+    }
+
     /// `last`'s joint checks of `mech`, from the cache when `last` is the build they were made of.
     pub(crate) fn joint_checks_of(&mut self, ev: &Evaluated, mech: &Mech) -> Arc<Vec<JointCheck>> {
         match &self.joint_checks {
@@ -230,13 +277,21 @@ impl Session {
         }
     }
 
-    /// fab.interference: the jointed object asked for (its instance), else every one.
+    /// Explicit static checks take precedence over joint travel. With no selected
+    /// mechanism, a multi-part plate can still be checked in its placed pose.
     pub(crate) fn interference_tool(&mut self, args: &Value, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
         let ev = self.last.clone().unwrap();
-        let wanted = str_arg(args, "object").map(|o| o.split('/').next().unwrap_or(o).to_string());
-        let mechs: Vec<Arc<Mech>> = ev.mech.iter().filter(|m| wanted.as_ref().is_none_or(|w| m.instance == *w)).cloned().collect();
+        let wanted = str_arg(args, "object");
+        if args.get("static").and_then(Value::as_bool) == Some(true) {
+            return self.static_interference(ev, args, wanted, cancelled).map(Reply::ok).unwrap_or_else(Reply::err);
+        }
+        let instance = wanted.map(|o| o.split('/').next().unwrap_or(o));
+        let mechs: Vec<Arc<Mech>> = ev.mech.iter().filter(|m| instance.is_none_or(|w| m.instance == w)).cloned().collect();
         if mechs.is_empty() {
-            if let Some(w) = wanted {
+            if ev.plate.parts.len() >= 2 && ev.plate.parts.iter().any(|p| selected(&p.object, wanted)) {
+                return self.static_interference(ev, args, wanted, cancelled).map(Reply::ok).unwrap_or_else(Reply::err);
+            }
+            if let Some(w) = instance {
                 return Reply::err(format!("'{w}' has no joints: none of its parts move"));
             }
             let mut v = obj(vec![]);
@@ -258,5 +313,36 @@ impl Session {
             }
         }
         Reply::ok(answer(&found, &open))
+    }
+}
+
+fn selected(part: &str, wanted: Option<&str>) -> bool {
+    wanted.is_none_or(|w| part == w || fab_model::program::split_id(part).is_some_and(|(instance, _)| instance == w))
+}
+
+#[cfg(test)]
+#[test]
+fn static_interference_reports_overlapping_placements() {
+    use crate::{FabModel, Machine};
+    let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    let source = "use mod.fab.*\nlet m = mod.model\nlet block = m.brep.box({size: [10mm 10mm 10mm]})\nobject(block)\n";
+    let project = r#"use mod.fab.*
+script("block.cad.splash", name: "one")
+script("block.cad.splash", name: "two")
+place("one", at: [20mm 20mm])
+place("two", at: [27mm 20mm])
+"#;
+    session.model = FabModel::load("Blocks", project, [("block.cad.splash".into(), source.into())].into()).unwrap();
+    session.rebuild().unwrap();
+    for (args, check) in [
+        ("{}", "@fail"),
+        (r#"{"static":true,"object":"two/block","max_gap_mm":0}"#, "@fail"),
+        (r#"{"object":"one","touch_tol_mm":10}"#, "@pass"),
+    ] {
+        let args = makepad_model::json::parse(args.as_bytes()).unwrap();
+        let reply = session.call(TOOL, &args, None);
+        let flat = reply.text.replace(char::is_whitespace, "");
+        assert!(reply.ok && flat.starts_with(&format!("{{check:{check}")) && flat.contains("mode:@static"), "{}", reply.text);
+        assert!(flat.contains("one/block") && flat.contains("two/block"), "{}", reply.text);
     }
 }

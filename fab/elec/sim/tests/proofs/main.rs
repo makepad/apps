@@ -30,6 +30,7 @@ mod record;
 mod reg;
 mod rewind;
 mod rounds;
+mod schur;
 mod seam;
 mod snapshot;
 mod spice;

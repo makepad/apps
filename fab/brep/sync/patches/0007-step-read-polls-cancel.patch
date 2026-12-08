@@ -1,15 +1,15 @@
 Solidsync-Patch: 0007 step-read-polls-cancel
 Crate: upstream/step
 What: Adds `read_solids_until`, which polls the kernel cancellation token before each item and each shell face.
-Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: A cancelled STEP import must release the model worker while decoding a large solid.
 Guard: makepad-csg-brep-model/corpus::step_read_stops_when_cancelled
 Upstreamable: yes: callers can interrupt STEP topology at item and face boundaries using the kernel cancellation token.
-Files: src/read.rs base=dff085e37b49bfb8afc1d4a1a9af73c356d2de374c2440e57fcf5e002204d3ab result=18f8cc2175623d5b7fcee8e901b43c45b5dd6e976e08e6aa266eeff388a0165b
-Files: src/topology.rs base=54e61bfa0b861b2702181d0166d5ded605969091595ce11ad5c5dd75cdea65f0 result=a44e123c7483601bc939f100741c2154bd2065a949fd6d8547cc307fa9db2bf8
+Files: src/read.rs base=16e03d73d905338cffbd6d79bf539fd3ba0c48ddfc307cf7f15f8d0ca5f36257 result=b982d9b540abfa5bde2738bb4469a200abb779a9d3f0543eae453ebd100aa7ca
+Files: src/topology.rs base=4aa22053b7d2e51ef6127fe60653912dee48490bb8515a241df55034ae567d4a result=2c7193130dd84f7d6c7d3543e940d458786e32629eb58860e1137ea370622857
 ---
 diff --git a/src/read.rs b/src/read.rs
-index 5f54f5c..77b7e27 100644
+index d1643a92f8..49cea5fdfa 100644
 --- a/src/read.rs
 +++ b/src/read.rs
 @@ -51,6 +51,7 @@ enum ParamKind {
@@ -30,10 +30,10 @@ index 5f54f5c..77b7e27 100644
  
      pub fn units(&self) -> Units {
 diff --git a/src/topology.rs b/src/topology.rs
-index 5964d76..a10fc6c 100644
+index 5c9271e73a..b983ce53c7 100644
 --- a/src/topology.rs
 +++ b/src/topology.rs
-@@ -49,6 +49,7 @@ use crate::assembly::{
+@@ -50,6 +50,7 @@ use crate::assembly::{
      spline_surface, transposed, unsupported, v3,
  };
  use crate::kernel::{CurveEval, SurfaceEval};
@@ -41,7 +41,7 @@ index 5964d76..a10fc6c 100644
  use solidcore_ops::pcurve::Trims;
  use solidcore_record::Vec3;
  use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
-@@ -254,15 +255,20 @@ impl Index {
+@@ -255,12 +256,12 @@ impl Index {
  /// [`Solids::failures`] with its reason; the others are still read. A face's use with no
  /// closed-form pcurve refuses its solid: [`read_solids_with`] has a kernel make those.
  pub fn read_solids(ex: &Exchange) -> Solids {
@@ -55,6 +55,11 @@ index 5964d76..a10fc6c 100644
 +    read_solids_in(ex, Some(trims), None)
  }
  
+ // Raw EDGE_CURVE endpoints are independent of the reader's units. Index
+@@ -268,7 +269,12 @@ pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
+ // still checked in each builder's own geometry context.
+ type EdgePartners = OnceCell<HashMap<u64, HashSet<u64>>>;
+ 
 -fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
 +/// Read solids until cancelled, polling before each item and each shell face.
 +pub fn read_solids_until(ex: &Exchange, trims: Option<&dyn Trims>, cancel: &CancelToken) -> Solids {
@@ -62,10 +67,10 @@ index 5964d76..a10fc6c 100644
 +}
 +
 +fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, cancel: Option<&CancelToken>) -> Solids {
+     let edge_partners = EdgePartners::new();
      let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
      solids.sort_unstable();
-     let mut index = Index::new(ex);
-@@ -285,6 +291,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+@@ -292,6 +298,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
      let mut budget = MAX_FILE_FACES;
      let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
      for (n, item) in items.into_iter().enumerate() {
@@ -75,7 +80,7 @@ index 5964d76..a10fc6c 100644
          if n >= MAX_SOLIDS {
              out.failures.push(Failure { item, message: format!("more than {MAX_SOLIDS} solids in one file") });
              continue;
-@@ -293,7 +302,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+@@ -300,7 +309,9 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
          let key = ctx.unwrap_or(0);
          let (reader, context) = readers.entry(key).or_insert_with(|| {
              let c = ctx.map(|c| units::context(ex, c)).unwrap_or_default();
@@ -85,8 +90,17 @@ index 5964d76..a10fc6c 100644
 +            (reader, c)
          });
          let context = *context;
-         match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false) {
-@@ -1210,6 +1221,9 @@ impl<'b, 'a> Builder<'b, 'a> {
+         match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners) {
+@@ -517,7 +528,7 @@ fn read_with<'a>(
+             ));
+             Ok(solid)
+         }
+-        Err(why) if solidcore_ops::cancel::is_cancelled() => Err(why),
++        Err(why) if solidcore_ops::cancel::is_cancelled() || reader.cancel.as_ref().is_some_and(CancelToken::is_cancelled) => Err(why),
+         // What cannot be read finer stays as the file states it, and says why.
+         Err(why) => {
+             *budget = after;
+@@ -1513,6 +1524,9 @@ impl<'b, 'a> Builder<'b, 'a> {
          let mut out = Vec::with_capacity(faces.len());
          let mut skipped = false;
          for f in faces {

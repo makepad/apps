@@ -306,7 +306,9 @@ fn yoke(mesh: &mut Mesh, r: f32, wide: f32, zp: f32, foot: f32, stand_r: f32) {
     let clamp = 1.3 * stand_r;
     let top = block - bh;
     mesh.cuboid(vec3f(-clamp, top - 4.0 * clamp, zp - clamp), vec3f(clamp, top, zp + clamp), stand);
+    let from = mesh.corners.len();
     mesh.rod(vec3f(0.0, top - 4.0 * clamp, zp), vec3f(0.0, foot.min(top - 5.0 * clamp), zp), stand_r, true, stand);
+    mesh.drop_from(from, vec3f(0.0, top - 4.0 * clamp, zp));
 }
 
 /// The stand's foot below the face and its tube's radius, box units, for a face `unit` metres to its rim.
@@ -429,8 +431,11 @@ fn spot_bulb(unit: f32, dist: f32) -> Built {
     let socket = Part::Solid(Albedo::Head);
     let zs0 = zb - 0.45 * SPOT_BASE_LEN;
     revolve(&mut mesh, &[(SPOT_BASE_R + 0.06, zs0), (SPOT_BASE_R + 0.09, zs0 - 0.05), (SPOT_BASE_R + 0.09, zi - 0.45), (0.3 * SPOT_BASE_R, zi - 0.6), (0.0, zi - 0.6)], false, socket, ROUND);
+    let from = mesh.corners.len();
     mesh.rod(vec3f(0.0, 0.0, zi - 0.55), vec3f(0.0, 0.5, zi - 0.9), 0.06, true, socket);
     mesh.rod(vec3f(0.0, 0.5, zi - 0.9), vec3f(0.0, SPOT_CORD, zi - 0.9), 0.06, true, socket);
+    // (on a stand of its own the socket sits on its spigot from below and the cord goes)
+    mesh.drop_from(from, vec3f(0.0, -(SPOT_BASE_R + 0.06), zi - 0.3));
     mesh.mirror_inner = SPOT_MIRROR_FROM;
     (mesh, false, Some((SPOT_BOWL_DEPTH, sphere)))
 }

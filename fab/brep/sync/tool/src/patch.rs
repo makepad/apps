@@ -271,16 +271,23 @@ fn diff(dir: &Path, before: &Tree, after: &Tree) -> Result<(BTreeMap<String, (St
     Ok((records, diff))
 }
 
-fn without_notice(mut bytes: Vec<u8>, expected: &str, path: &str) -> Result<Vec<u8>, String> {
-    if sha256_hex(&bytes) == expected { return Ok(bytes); }
-    let source = std::str::from_utf8(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    let line = source.strip_suffix('\n').and_then(|text| text.rsplit('\n').next()).unwrap_or("");
-    if ["// ", "# ", "<!-- "].iter().any(|p| line.strip_prefix(p)
-        .is_some_and(|s| s.starts_with("Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): "))) {
-        bytes.truncate(bytes.len() - line.len() - 1);
-        if sha256_hex(&bytes) == expected { return Ok(bytes); }
-        if bytes.ends_with(b"\n") { bytes.pop(); }
-        if sha256_hex(&bytes) == expected { return Ok(bytes); }
+fn match_notice_body<'a>(body: &'a [u8], expected: &str) -> Option<&'a [u8]> {
+    // Older notices supply a missing terminal LF. The patch hash decides which spelling was used.
+    [Some(body), body.strip_suffix(b"\n")].into_iter().flatten().find(|b| sha256_hex(b) == expected)
+}
+
+fn installed_result(bytes: &[u8], expected: &str, path: &str, spec: &CrateSpec,
+    installed: &mut impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Result<Vec<u8>, String> {
+    if sha256_hex(bytes) == expected { return Ok(bytes.to_vec()); }
+    if let Some((source, ids)) = notices::split_notice(bytes) {
+        if let Some(body) = match_notice_body(source, expected) { return Ok(body.to_vec()); }
+        if ids.split(", ").any(|id| id == "T1") {
+            let manifest = format!("{}/Cargo.toml", spec.dest);
+            let data = installed(&manifest)?.ok_or_else(|| format!("missing installed {manifest}"))?;
+            let edition = crate::manifest::edition(&Tree::from([(manifest, data)]), &spec.dest, "")?;
+            let inline = crate::hoist::unhoist(path, source, edition, installed)?;
+            if let Some(body) = match_notice_body(&inline, expected) { return Ok(body.to_vec()); }
+        }
     }
     Err(format!("installed result hash mismatch: {path}"))
 }
@@ -314,7 +321,7 @@ fn reconstruct(dir: &Path, crates: &[CrateSpec], head: &Tree,
                 if let Some(bytes) = installed(&path)? { old.insert(path.clone(), bytes); }
             }
             match old.get(&path) {
-                Some(bytes) => { after.insert(name.clone(), without_notice(bytes.clone(), hash, &path)?); }
+                Some(bytes) => { after.insert(name.clone(), installed_result(bytes, hash, &path, spec, installed)?); }
                 None if hash == "-" => (),
                 None => return Err(format!("installed result hash mismatch: {path}")),
             }
@@ -1324,22 +1331,33 @@ mod tests {
     fn a_patch_refreshes_cleanly_or_stops_on_conflict() {
         let dir = scratch();
         let table = crate::modules::tests::sample_rules();
-        let base = "a\nb\nc\nd\ne\nf\nold\n";
+        let base = "// a\n// b\n// c\n// d\n// e\n// f\n#[cfg(test)] pub(crate) mod tests { /* old */ }\n#[cfg(test)] mod more {\n}\n#[cfg(test)] mod empty {}";
         let changed = base.replace("old", "patched");
         let patch = patch(&dir.0, "0001", base, &changed);
         let queue = Tree::from([(patch.filename(), patch.encode())]);
-        let before = installed(base);
-        let mut old = installed(&changed);
+        let mut before = installed(base);
+        before.insert("dest/Cargo.toml".into(), b"[package]\nedition = \"2021\"\n".to_vec());
+        let mut old = before.clone();
         let mut changes = Changes::new();
-        notices::record(&mut changes, "dest/src/lib.rs", "patch 0001");
+        run(&dir.0, OLD, &table.crates, &mut old, Queue { working: &queue, head: &queue },
+            &mut changes, &dir.0.join("work"), |_| Ok(None)).unwrap().ensure_clean().unwrap();
+        assert_eq!(crate::hoist::apply(&mut old, &table, &mut changes).unwrap(), 3);
         notices::apply(&before, &mut old, &changes).unwrap();
-        let upstream = base.replacen("a\n", "new upstream\n", 1);
+        assert_eq!(notices::split_notice(&old["dest/src/lib.rs"]).unwrap().1, "patch 0001, T1");
+        assert_eq!(notices::split_notice(&old["dest/src/lib_tests.rs"]).unwrap().1, "T1");
+        let upstream = base.replacen("// a\n", "// new upstream\n", 1);
+        let mut damaged = old.clone();
+        damaged.get_mut("dest/src/lib_tests.rs").unwrap()[0] = b'x';
+        let mismatch = run(&dir.0, NEW, &table.crates, &mut installed(&upstream),
+            Queue { working: &queue, head: &queue }, &mut Changes::new(), &dir.0.join("work"),
+            |path| Ok(damaged.get(path).cloned())).err().unwrap();
+        assert_eq!(mismatch, "installed result hash mismatch: dest/src/lib.rs");
         let mut files = installed(&upstream);
         let mut apply_queue = |files: &mut Tree, working: &Tree| run(&dir.0, NEW, &table.crates, files,
             Queue { working, head: &queue }, &mut changes, &dir.0.join("work"), |path| Ok(old.get(path).cloned()));
         let result = apply_queue(&mut files, &queue).unwrap();
         assert_eq!(result.rows, [row(&patch, State::Refreshed)]);
-        assert_eq!(files, installed(&changed.replacen("a\n", "new upstream\n", 1)));
+        assert_eq!(files, installed(&changed.replacen("// a\n", "// new upstream\n", 1)));
         assert_ne!(result.patches, queue);
         // This edit parses to the same header but changes the working patch's bytes.
         let edited = String::from_utf8(patch.encode()).unwrap().replace("Why: fixture\n", "Why: fixture\r\n");

@@ -1523,7 +1523,6 @@ mod tests {
         use crate::ops::{self, new_kernel, Modelling};
         use crate::profile::Frame;
         use crate::query;
-        use makepad_csg_brep::makepad_fast::blend_certification_hits;
         use makepad_csg_brep::topology::brep::p1 as brep_p1;
         use makepad_csg_cad::{Seg, Shape, Sketch};
         let frame = Frame { origin: [0.0, 0.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
@@ -1549,17 +1548,14 @@ mod tests {
             } else {
                 ops::fillet(&mut k, &mut body, &top_edges, 1.5).unwrap();
             }
-            let hits = blend_certification_hits(&k);
             ops::check_valid(&mut k, &body, if is_chamfer { "chamfer" } else { "fillet" }).unwrap();
             let tm = tessellate(&k, &mut body, &TessOptions { chord: 0.02, ..TessOptions::default() }).unwrap();
             let (vol, area) = query::volume_area(&k, &mut body, 1e-4).unwrap();
-            (tm, vol, area, hits)
+            (tm, vol, area)
         };
         for (kind, is_chamfer) in [("fillet", false), ("chamfer", true)] {
-            let (tm_fast, vol_fast, area_fast, hits_fast) = build(Modelling::Fast, is_chamfer);
-            let (_, vol_exact, area_exact, hits_exact) = build(Modelling::Exact, is_chamfer);
-            assert!(hits_fast > 0, "{kind}: Fast must exercise blend_certification shortcut");
-            assert_eq!(hits_exact, 0, "{kind}: Exact must never skip blend_certification");
+            let (tm_fast, vol_fast, area_fast) = build(Modelling::Fast, is_chamfer);
+            let (_, vol_exact, area_exact) = build(Modelling::Exact, is_chamfer);
             assert!((vol_fast - vol_exact).abs() <= 1e-3 * vol_exact.abs(), "{kind}: Fast volume {vol_fast} != Exact {vol_exact}");
             assert!((area_fast - area_exact).abs() <= 1e-3 * area_exact.abs(), "{kind}: Fast area {area_fast} != Exact {area_exact}");
             let mut edges: HashMap<(u32, u32), i32> = HashMap::new();

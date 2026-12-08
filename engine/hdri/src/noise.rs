@@ -196,11 +196,18 @@ pub fn perlin3(x: f32, y: f32, z: f32, seed: u32) -> f32 {
 /// 3D Worley (cellular) noise: the distance to the nearest of one hashed
 /// feature point per cell (F1), capped at 1.
 pub fn worley3(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    worley3_site(x, y, z, seed).0
+}
+
+/// `worley3` and the hash of the feature point it found: every point nearest
+/// the same feature point reads the same hash (a crystal's, a facet's).
+pub fn worley3_site(x: f32, y: f32, z: f32, seed: u32) -> (f32, u32) {
     let (ix, fx) = cell(x);
     let (iy, fy) = cell(y);
     let (iz, fz) = cell(z);
     let s = seed_key(seed);
     let mut nearest = f32::MAX;
+    let mut site = 0u32;
     // Feature points two cells away are more than 1 away and the result is
     // capped at 1, so searching the 3x3x3 block around our cell is exact.
     for dz in -1..=1 {
@@ -211,11 +218,94 @@ pub fn worley3(x: f32, y: f32, z: f32, seed: u32) -> f32 {
                 let px = dx as f32 + unit(h) - fx;
                 let py = dy as f32 + unit(hash_u32(h ^ 0x68e3_1da4)) - fy;
                 let pz = dz as f32 + unit(hash_u32(h ^ 0xb529_7a4d)) - fz;
-                nearest = nearest.min(px * px + py * py + pz * pz);
+                let d2 = px * px + py * py + pz * pz;
+                if d2 < nearest {
+                    nearest = d2;
+                    site = h;
+                }
             }
         }
     }
-    nearest.sqrt().min(1.0)
+    (nearest.sqrt().min(1.0), site)
+}
+
+/// `worley3_site`'s cells, hash streams and feature points: the nearest and the second nearest point's distances and
+/// hashes (F1 and F2). Their difference is 0 along the cells' borders and grows into each cell, so a field of cells
+/// is a tiling of plates, each with its own hash, and a border where two meet (the earthlike world's continents and
+/// their mountain belts, world_face.rs). Both distances capped at 1.5.
+pub fn worley3_f12(x: f32, y: f32, z: f32, seed: u32) -> (f32, f32, u32, u32) {
+    let (ix, fx) = cell(x);
+    let (iy, fy) = cell(y);
+    let (iz, fz) = cell(z);
+    let s = seed_key(seed);
+    let (mut d1, mut d2, mut h1, mut h2) = (f32::MAX, f32::MAX, 0u32, 0u32);
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let h = mix_in(mix_in(mix_in(s, ix.wrapping_add(dx)), iy.wrapping_add(dy)), iz.wrapping_add(dz));
+                let px = dx as f32 + unit(h) - fx;
+                let py = dy as f32 + unit(hash_u32(h ^ 0x68e3_1da4)) - fy;
+                let pz = dz as f32 + unit(hash_u32(h ^ 0xb529_7a4d)) - fz;
+                let d = px * px + py * py + pz * pz;
+                if d < d1 {
+                    (d2, h2) = (d1, h1);
+                    (d1, h1) = (d, h);
+                } else if d < d2 {
+                    (d2, h2) = (d, h);
+                }
+            }
+        }
+    }
+    (d1.sqrt().min(1.5), d2.sqrt().min(1.5), h1, h2)
+}
+
+/// `worley3_site`'s cells, hash streams and feature points, each point first pushed along its ray onto the sphere the
+/// lookup lies on (radius |p|) before it is measured: a sphere slicing the 3D cells meets most feature points off
+/// their middle, so a spot drawn round one would be cut away at random. Only the sites whose own roll is under `keep`
+/// count (an empty neighbour never cuts a spot into a polygon), and with `clump` over 0 a site counts only where a
+/// value noise read at its direction times `clump` is high, so the sites gather into a few patches. The distance is
+/// capped at 1.5 (a point pushed onto the sphere can lie that far); the site's hash is 0 where none counts.
+pub fn worley3_on_shell(x: f32, y: f32, z: f32, seed: u32, keep: f32, clump: f32) -> (f32, u32) {
+    let r = (x * x + y * y + z * z).sqrt();
+    let (ix, _) = cell(x);
+    let (iy, _) = cell(y);
+    let (iz, _) = cell(z);
+    let s = seed_key(seed);
+    let mut nearest = f32::MAX;
+    let mut site = 0u32;
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (cx, cy, cz) = (ix.wrapping_add(dx), iy.wrapping_add(dy), iz.wrapping_add(dz));
+                let h = mix_in(mix_in(mix_in(s, cx), cy), cz);
+                let sx = cx as f32 + unit(h);
+                let sy = cy as f32 + unit(hash_u32(h ^ 0x68e3_1da4));
+                let sz = cz as f32 + unit(hash_u32(h ^ 0xb529_7a4d));
+                let rs = (sx * sx + sy * sy + sz * sz).sqrt().max(1.0e-6);
+                if keep < 1.0 {
+                    let roll = unit(hash_u32(h ^ 0x2545_f491));
+                    if !(roll < keep) {
+                        continue;
+                    }
+                    if clump > 0.0 {
+                        let k = clump / rs;
+                        let t = ((value3(sx * k, sy * k, sz * k, seed.wrapping_add(3)) - 0.5) * 4.0).clamp(0.0, 1.0);
+                        if !(roll < keep * t * t * (3.0 - 2.0 * t)) {
+                            continue;
+                        }
+                    }
+                }
+                let k = r / rs;
+                let (px, py, pz) = (sx * k - x, sy * k - y, sz * k - z);
+                let d2 = px * px + py * py + pz * pz;
+                if d2 < nearest {
+                    nearest = d2;
+                    site = h;
+                }
+            }
+        }
+    }
+    (nearest.sqrt().min(1.5), site)
 }
 
 /// Each octave gets its own seed, so octaves are decorrelated and not
@@ -229,6 +319,40 @@ pub(crate) fn octave_seed(seed: u32, octave: u32) -> u32 {
 /// about 37 degrees and shifted. `octaves` is clamped to 1..=12.
 pub fn fbm2(x: f32, y: f32, octaves: u32, seed: u32) -> f32 {
     shaped_fbm2(x, y, octaves, seed, |v| v)
+}
+
+/// `fbm3` as a lookup whose neighbours lie `foot` of its first octave's cells apart sees it: each octave fades to its
+/// mean (0.5) as its cells shrink to the footprint (from a quarter of a cell to a whole one), so a far or coarse lookup
+/// keeps no detail it would only alias into sparkle; an octave wholly faded is not read. At a footprint under a quarter
+/// of the finest octave's cell it is `fbm3`, bit for bit.
+pub fn fbm3_seen(x: f32, y: f32, z: f32, octaves: u32, seed: u32, foot: f32) -> f32 {
+    let octaves = octaves.clamp(1, FBM_MAX_OCTAVES);
+    let mut p = [x, y, z];
+    let (mut amplitude, mut sum, mut total) = (1.0f32, 0.0f32, 0.0f32);
+    let mut cells = foot.max(0.0);
+    for octave in 0..octaves {
+        let t = ((cells - 0.25) / 0.75).clamp(0.0, 1.0);
+        let keep = 1.0 - t * t * (3.0 - 2.0 * t);
+        let v = if keep >= 1.0 {
+            value3(p[0], p[1], p[2], octave_seed(seed, octave))
+        } else if keep > 0.0 {
+            0.5 + (value3(p[0], p[1], p[2], octave_seed(seed, octave)) - 0.5) * keep
+        } else {
+            0.5
+        };
+        sum += amplitude * v;
+        total += amplitude;
+        amplitude *= 0.5;
+        cells *= 2.0;
+        let m = &OCTAVE_TURN;
+        let q = [
+            m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2],
+            m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
+            m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
+        ];
+        p = [q[0] * 2.0 + 17.13, q[1] * 2.0 + 5.71, q[2] * 2.0 + 11.37];
+    }
+    (sum / total).clamp(0.0, 1.0)
 }
 
 /// 3D value-noise fbm in [0, 1], as `fbm2` with an orthonormal turn per octave.
@@ -249,6 +373,19 @@ pub fn fbm3(x: f32, y: f32, z: f32, octaves: u32, seed: u32) -> f32 {
         p = [q[0] * 2.0 + 17.13, q[1] * 2.0 + 5.71, q[2] * 2.0 + 11.37];
     }
     (sum / total).clamp(0.0, 1.0)
+}
+
+/// A domain warp: `p` moved by `amount` x 2 x (three `fbm3` fields of `octaves` read at `p` x `freq`, each its own seed,
+/// less a half). Feed the moved point to any noise: its features bend and their outlines turn irregular.
+pub fn warp3(p: [f32; 3], amount: f32, octaves: u32, seed: u32, freq: f32) -> [f32; 3] {
+    let q = [p[0] * freq, p[1] * freq, p[2] * freq];
+    let w = [
+        fbm3(q[0], q[1], q[2], octaves, seed.wrapping_add(101)) - 0.5,
+        fbm3(q[0] + 5.2, q[1] + 5.2, q[2] + 5.2, octaves, seed.wrapping_add(202)) - 0.5,
+        fbm3(q[0] + 9.7, q[1] + 9.7, q[2] + 9.7, octaves, seed.wrapping_add(303)) - 0.5,
+    ];
+    let k = 2.0 * amount;
+    [p[0] + k * w[0], p[1] + k * w[1], p[2] + k * w[2]]
 }
 
 /// The octave walk of fbm2, ridged2 and billow2 (the octave seeds, the 3-4-5 turn, the doubling and the shift) over
@@ -467,6 +604,15 @@ pub fn octaves_for(base_wavelength: f32, texel: f32, max: f32) -> f32 {
     let exponent = ((bits >> 23) & 0xff) as i32 - 127;
     let mantissa = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
     (exponent as f32 + (mantissa - 1.0)).clamp(1.0, max)
+}
+
+/// The slopes of `fbm3` at `p` along two directions `a` and `b` (unit vectors, in p's own units), by central
+/// differences `step` apart: on a sphere, with `a` and `b` its east and north, the gradient whose quarter turn is a
+/// divergence-free flow over the surface (a stream function's curl: the gas giant's eddies, bodies.rs).
+pub fn fbm3_slopes(p: [f32; 3], a: [f32; 3], b: [f32; 3], step: f32, octaves: u32, seed: u32) -> (f32, f32) {
+    let at = |dir: [f32; 3], k: f32| fbm3(p[0] + dir[0] * k, p[1] + dir[1] * k, p[2] + dir[2] * k, octaves, seed);
+    let half = 0.5 / step;
+    ((at(a, step) - at(a, -step)) * half, (at(b, step) - at(b, -step)) * half)
 }
 
 #[cfg(test)]

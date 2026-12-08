@@ -16,6 +16,7 @@
 use fab::document::{DocumentBuilder, Mesh, MeshInstance, Object, ObjectId, PbrMaterial, MaterialId, Texture, TextureId, TextureSlot};
 use fab::model::{Handedness, Scene, Units, UpAxis};
 use fab_model::eval::Evaluated;
+use fab_printability::SurfaceOverlay;
 use fab_plate::machine::{Machine, Rect};
 use makepad_widgets::makepad_platform::thread::TaskPool;
 use std::sync::Arc;
@@ -282,18 +283,18 @@ pub fn build_bed(machine: &Machine, name: &str) -> Arc<Scene> {
 
 /// The viewport scene of `ev`.
 pub fn build(ev: &Evaluated, name: &str) -> Arc<Scene> {
-    build_analysis(ev, name, false)
+    build_analysis(ev, name, SurfaceOverlay::None)
 }
 
 /// Fast transient drag-preview scene of `ev`: skips coplanar overlap analysis while a handle is dragged.
 pub fn build_preview(ev: &Evaluated, name: &str, previous: Option<&Scene>) -> Arc<Scene> {
-    build_with(ev, name, previous, false, false, None, &[], &[], "", &[], &[], &[], None, None, true, &mut |_, _| {})
+    build_with(ev, name, previous, SurfaceOverlay::None, false, None, &[], &[], "", &[], &[], &[], None, None, true, &mut |_, _| {})
 }
 
 /// Fast transient drag-preview scene on the worker's task pool: skips coplanar overlap analysis
 /// while preserving optional overhang colouring and parallelising BVH / model packing.
-pub fn build_preview_on(ev: &Evaluated, name: &str, overhangs: bool, previous: Option<&Scene>, pool: Option<&TaskPool>) -> Arc<Scene> {
-    build_with(ev, name, previous, overhangs, false, None, &[], &[], "", &[], &[], &[], pool, None, true, &mut |_, _| {})
+pub fn build_preview_on(ev: &Evaluated, name: &str, overlay: SurfaceOverlay, previous: Option<&Scene>, pool: Option<&TaskPool>) -> Arc<Scene> {
+    build_with(ev, name, previous, overlay, false, None, &[], &[], "", &[], &[], &[], pool, None, true, &mut |_, _| {})
 }
 
 /// Transient drag-preview scene splitting one unioned / composed part (`part`) into its stationary
@@ -315,7 +316,7 @@ pub fn build_subobject_preview(
         ev,
         name,
         previous,
-        false,
+        SurfaceOverlay::None,
         false,
         None,
         &[],
@@ -331,15 +332,15 @@ pub fn build_subobject_preview(
     )
 }
 
-pub fn build_analysis(ev: &Evaluated, name: &str, overhangs: bool) -> Arc<Scene> {
-    build_with(ev, name, None, overhangs, false, None, &[], &[], "", &[], &[], &[], None, None, false, &mut |_, _| {})
+pub fn build_analysis(ev: &Evaluated, name: &str, overlay: SurfaceOverlay) -> Arc<Scene> {
+    build_with(ev, name, None, overlay, false, None, &[], &[], "", &[], &[], &[], None, None, false, &mut |_, _| {})
 }
 
 /// The worker's analysis scene, borrowing a retained scene for unchanged overlap inputs.
 /// `pool`: the workers its build's big passes spread over.
 /// `progress`: the build's stage as it goes ("geometry") and how far it is, 0..=1.
-pub fn build_analysis_reusing(ev: &Evaluated, name: &str, overhangs: bool, previous: Option<&Scene>, pool: Option<&TaskPool>, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
-    build_with(ev, name, previous, overhangs, false, None, &[], &[], "", &[], &[], &[], pool, None, false, progress)
+pub fn build_analysis_reusing(ev: &Evaluated, name: &str, overlay: SurfaceOverlay, previous: Option<&Scene>, pool: Option<&TaskPool>, progress: &mut dyn FnMut(&'static str, f32)) -> Arc<Scene> {
+    build_with(ev, name, previous, overlay, false, None, &[], &[], "", &[], &[], &[], pool, None, false, progress)
 }
 
 
@@ -347,7 +348,7 @@ pub fn build_analysis_reusing(ev: &Evaluated, name: &str, overhangs: bool, previ
 /// link, all sharing one link mesh, named `<object>~<link>`, so the sim moves each link on its own; and
 /// the ball a cloth drapes over (printer mm), when there is one.
 pub fn build_mechanics(ev: &Evaluated, name: &str, ball: Option<([f64; 3], f64)>) -> Arc<Scene> {
-    build_with(ev, name, None, false, true, ball, &[], &[], "", &[], &[], &[], None, None, false, &mut |_, _| {})
+    build_with(ev, name, None, SurfaceOverlay::None, true, ball, &[], &[], "", &[], &[], &[], None, None, false, &mut |_, _| {})
 }
 
 /// The Mechanics scene of a jointed piece that has a flexible part or strings: its parts but the flexible
@@ -355,20 +356,20 @@ pub fn build_mechanics(ev: &Evaluated, name: &str, ball: Option<([f64; 3], f64)>
 /// its own as the part bends, and its strings' segments (their objects' names), each a thin rod from the
 /// origin along x, 1 mm long, that the sim poses from end to end every frame.
 pub fn build_jointed(ev: &Evaluated, name: &str, pieces: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])], skip: &[String], strings: &[String]) -> Arc<Scene> {
-    build_with(ev, name, None, false, false, None, pieces, &[], "Flexible part", skip, strings, &[], None, None, false, &mut |_, _| {})
+    build_with(ev, name, None, SurfaceOverlay::None, false, None, pieces, &[], "Flexible part", skip, strings, &[], None, None, false, &mut |_, _| {})
 }
 
 /// The Mechanics scene of free parts some of which move as their solids: its parts but those (`skip`,
 /// their objects), and each solid as an object of its own: a mesh part's (name, plate mm mesh, colour),
 /// a field part's (name and its field's box on the plate, mm: the view draws it by its field).
 pub fn build_solids(ev: &Evaluated, name: &str, solids: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])], fields: &[(String, [f64; 3], [f64; 3])], skip: &[String]) -> Arc<Scene> {
-    build_with(ev, name, None, false, false, None, solids, &[], "Part", skip, &[], fields, None, None, false, &mut |_, _| {})
+    build_with(ev, name, None, SurfaceOverlay::None, false, None, solids, &[], "Part", skip, &[], fields, None, None, false, &mut |_, _| {})
 }
 
 /// The Mechanics scene of the plate's supports: its parts, and each loose piece as an object of its
 /// own (name, plate mm mesh, colour).
 pub fn build_loose(ev: &Evaluated, name: &str, pieces: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])]) -> Arc<Scene> {
-    build_with(ev, name, None, false, false, None, pieces, &[], "Support", &[], &[], &[], None, None, false, &mut |_, _| {})
+    build_with(ev, name, None, SurfaceOverlay::None, false, None, pieces, &[], "Support", &[], &[], &[], None, None, false, &mut |_, _| {})
 }
 
 /// The Mechanics scene of a joint check: its parts (but `skip`, flexible parts shown as their
@@ -376,7 +377,7 @@ pub fn build_loose(ev: &Evaluated, name: &str, pieces: &[(String, &fab_loose::me
 /// colour), which it shows see-through, turned. `copies` names those ghosts and the part each
 /// repeats: they draw in the ghosts' own pass and take their part's draw priority.
 pub fn build_ghosts(ev: &Evaluated, name: &str, pieces: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])], copies: &[(String, String)], skip: &[String]) -> Arc<Scene> {
-    build_with(ev, name, None, false, false, None, pieces, copies, "Joint check", skip, &[], &[], None, None, false, &mut |_, _| {})
+    build_with(ev, name, None, SurfaceOverlay::None, false, None, pieces, copies, "Joint check", skip, &[], &[], None, None, false, &mut |_, _| {})
 }
 
 /// The name of the whole part's ghost piece in a step's scene (`<part>~whole`).
@@ -395,7 +396,7 @@ pub fn build_step(shown: &Evaluated, name: &str, part: usize, whole: &fab_plate:
     };
     let piece = fab_loose::mesh::PieceMesh { positions: whole.positions.clone(), normals: whole.normals.clone(), indices: whole.indices.clone() };
     let ghost = whole_name(&p.object);
-    build_with(shown, name, None, false, false, None, &[(ghost.clone(), &piece, p.color)], &[(ghost, p.object.clone())], "Step", &[], &[], &[], None, None, false, &mut |_, _| {})
+    build_with(shown, name, None, SurfaceOverlay::None, false, None, &[(ghost.clone(), &piece, p.color)], &[(ghost, p.object.clone())], "Step", &[], &[], &[], None, None, false, &mut |_, _| {})
 }
 
 /// The scene of a resin printer's slice: the plate's, and the supports its parts stand on
@@ -405,7 +406,7 @@ pub fn build_resin(ev: &Evaluated, name: &str, supports: &fab_plate::PartMesh) -
     let c = ev.plate.parts.first().map_or([0.6, 0.6, 0.6, 1.0], |p| p.color);
     let colour = [0.6 * c[0] + 0.4 * 0.85, 0.6 * c[1] + 0.4 * 0.85, 0.6 * c[2] + 0.4 * 0.85, 1.0];
     let piece = fab_loose::mesh::creased(&supports.positions, &supports.triangles, 40.0);
-    build_with(ev, name, None, false, false, None, &[(format!("{CONTEXT}resin-supports"), &piece, colour)], &[], "Support", &[], &[], &[], None, None, false, &mut |_, _| {})
+    build_with(ev, name, None, SurfaceOverlay::None, false, None, &[(format!("{CONTEXT}resin-supports"), &piece, colour)], &[], "Support", &[], &[], &[], None, None, false, &mut |_, _| {})
 }
 
 /// A string's colour: undyed thread.
@@ -503,7 +504,7 @@ fn build_with(
     ev: &Evaluated,
     name: &str,
     previous: Option<&Scene>,
-    overhangs: bool,
+    overlay: SurfaceOverlay,
     links: bool,
     ball: Option<([f64; 3], f64)>,
     pieces: &[(String, &fab_loose::mesh::PieceMesh, [f32; 4])],
@@ -569,12 +570,17 @@ fn build_with(
             positions: rm.positions.iter().map(|p| [p[0] * MM, p[1] * MM, p[2] * MM]).collect::<Vec<_>>().into(),
             normals: rm.normals.clone().into(),
             indices: rm.indices.clone().into(),
-            material_slots: if overhangs {
-                fab_printability::OVERHANG_COLORS.iter().enumerate().map(|(d, c)| material(&mut b, &format!("Overhang {d}"), *c, 0.65)).collect()
-            } else { vec![mat] },
-            face_material_slots: if overhangs {
-                ev.shown_overhang(i).map(|v| v.iter().map(|d| *d as u32).collect()).unwrap_or_else(|| vec![0; tris])
-            } else { vec![0; tris] },
+            // An overlay shades each facet by its degree, 0..5: six materials, one slot a facet.
+            material_slots: match overlay {
+                SurfaceOverlay::None => vec![mat],
+                SurfaceOverlay::Overhangs => fab_printability::OVERHANG_COLORS.iter().enumerate().map(|(d, c)| material(&mut b, &format!("Overhang {d}"), *c, 0.65)).collect(),
+                SurfaceOverlay::ThinWalls => fab_printability::THICKNESS_COLORS.iter().enumerate().map(|(d, c)| material(&mut b, &format!("Thin wall {d}"), *c, 0.65)).collect(),
+            },
+            face_material_slots: match overlay {
+                SurfaceOverlay::None => None,
+                SurfaceOverlay::Overhangs => ev.shown_overhang(i),
+                SurfaceOverlay::ThinWalls => ev.shown_thickness(i),
+            }.filter(|degrees| degrees.len() == tris).map(|degrees| degrees.iter().map(|d| *d as u32).collect()).unwrap_or_else(|| vec![0; tris]),
             ..Default::default()
         };
         // Named by the model object (unique), not the display name.

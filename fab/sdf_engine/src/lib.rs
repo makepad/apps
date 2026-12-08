@@ -6,6 +6,7 @@
 //! - [`plane_abi`]: the GPU records handed between the slicer's stages;
 //! - [`plane`]: plane tracing (coarse grid, nodes, crossings, spans, the outline FeatureSet);
 //! - [`list_rank`]: roots, ranks and ids of successor lists (cycles and open chains);
+//! - [`clay_gpu`]: bulk clay brick materialization on the GPU, with its bit-exact f32 twin;
 //! - [`chain`]: pieces to loops and open chains, their metrics and containment;
 //! - [`rings`]: chained wall pieces to the layer plan's rings, the thick test and the readback;
 //! - [`feature_set`]: the FeatureSet for contours traced on the cores;
@@ -28,6 +29,7 @@ pub use makepad_csg_sdf;
 pub use makepad_draw;
 
 pub mod chain;
+pub mod clay_gpu;
 pub mod compute;
 pub mod feature_field;
 pub mod feature_set;

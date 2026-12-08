@@ -143,9 +143,20 @@ mod tests {
         for (name, rotation_deg) in PRESET_NAMES.iter().flat_map(|n| [(*n, 0.0f32), (*n, 37.0)]) {
             let params = HdriParams { rotation_deg, ..preset(name).unwrap() };
             let baked = super::super::envmap::bake_generated_env_map(&params, 64, serial);
-            let env = Env::new(&params);
+            // (the Envs at the bake's width, as the bake builds its own: a key star's spots fade by the texel, so its
+            // disc's mean dimming, which its rows carry back, is the width's)
+            let at_width = |p: &HdriParams| Env::new_for_width(p, &ImageSet::default(), 64, &|| false).unwrap();
+            let env = at_width(&params);
             let removal = baked.keyless.as_ref().map_or(KeyRemoval::Nothing, KeyRemoval::Exact);
             let lit = lighting_copy(&baked.map, removal, LIGHTING_MAX_WIDTH);
+            // (the meshes standing on the ground are laid over the map and its keyless copy alike, drawn once under the
+            // map's light, `bake_generated_env_map_cancellable`: so over the map without its key too)
+            let layer = env.has_meshes().then(|| env.mesh_layer(&env.bake_par(64, serial), crate::mesh_pass::MeshQuality::CLEAN, &serial, &|| false)).flatten().map(|(layer, _)| layer);
+            let meshes = |map: &mut EnvMap| {
+                if let Some(layer) = &layer {
+                    layer.lay(&mut map.data);
+                }
+            };
             let want = match env.key() {
                 None => {
                     assert!(baked.keyless.is_none(), "{name}: a map without a key has no keyless copy");
@@ -159,12 +170,13 @@ mod tests {
                             // copy are: they read a cloud layer over a texel's width, an exact lookup at a point, so
                             // the discs' sub-samples differ wherever a cloud stands there (the sun's, or the moon's
                             // in a day sky).
-                            let without = Env::new(&p);
+                            let without = at_width(&p);
                             let cache = without.cloud_cache(64, volumetric::MARCH_MAX_WIDTH);
                             let at = Sampling::bake(64, cache.as_ref());
                             let radiance = |d: Vec3f| without.radiance_with(d, None, at);
                             let mut want = bake_with(64, &radiance);
                             refine_hot_spots(&mut want, &radiance, &env.hot_spots());
+                            meshes(&mut want);
                             // The disc's reflections (a wet ground's puddles, a lake) are the map's own light, not
                             // the key's (the owner's ruling, 2026-11-09), so the copy keeps them; hiding the disc
                             // takes them with it. Below the horizon (its dip from a viewer height included), where
@@ -178,7 +190,11 @@ mod tests {
                             }
                             want
                         }
-                        None => env.bake_without_key(64).unwrap(),
+                        None => {
+                            let mut want = env.bake_without_key(64).unwrap();
+                            meshes(&mut want);
+                            want
+                        }
                     }
                 }
             };
@@ -192,7 +208,9 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(keys, 2 * (PRESET_NAMES.len() - 2), "every preset but blue hour and the starry night has a key");
+        // (the roofs have no key: by day, in the clouds and above them lit by the sky alone, at dusk and on the car park
+        // by small floods, none of them the scene's one light)
+        assert_eq!(keys, 2 * (PRESET_NAMES.len() - 20), "every preset but blue hour, the starry night, the city at dusk, the city at night, the Milky Way, the five roofs, the runway at night, its approach and at dusk (no moon), the stadium at night, the cathedral, the yacht's two decks at blue hour and the three offices (lit by their own lamps and windows) has a key");
         assert!(off.is_empty(), "the lighting copy vs the map without its key:\n{}", off.join("\n"));
     }
 
@@ -226,9 +244,14 @@ mod tests {
                 // rim, ribs or rings point-sampled by the bake: it holds the key to
                 // its strata, as the 1b keys with something on or in front of them do.
                 let patterned = params.lights.iter().any(|l| l.key && l.modifier.is_some());
+                // A key of round fittings (pattern.rs `domed`: the Hangars' high-bays) is a row of round faces a few
+                // texels across, their round faces point-sampled by the bake: held to 1 %, as a patterned key's strata
+                // are. The Hangars' measure 1.0003 at the 1024 this test bakes (their faces filtered as discs both in
+                // the raster and in the exact drawing, pattern.rs `round_mean`).
+                let round = params.lights.iter().any(|l| l.key && l.pattern.as_ref().is_some_and(crate::pattern::domed));
                 let tolerance = if disc {
                     0.03
-                } else if patterned {
+                } else if patterned || round {
                     0.01
                 } else {
                     0.002

@@ -28,7 +28,8 @@ use crate::cloud_slabs::{Slab, SlabSeen};
 use crate::cloud_light::{self, EntryLight, LightInputs, LightRows, LitEntry};
 pub use crate::cloud_light::{CoverSample, Shape};
 use crate::cloud_volume_cumulus::{CloudVolume, LightRecord, VolumeSpec};
-use crate::cloud_placed::{PlacedSpec, PlacedVolume};
+use crate::cloud_volume_sun::SunFill;
+use crate::cloud_placed::{PlacedSpec, PlacedVolume, ShadowedLook};
 use crate::cloud_volume_gpu::{AskFor, CloudAsk, GpuMode, GpuRecord, VolumeRecords, VolumeUpload, MAX_ROWS, PASS_SEGMENTS};
 use crate::cloud_volume_light::{haze_share, shade, ShadeInputs, VolumeMarch};
 use crate::clouds::CloudSample;
@@ -49,6 +50,71 @@ const RECORD_WIDTHS: [usize; 2] = [512, 1024];
 const EXACT_WIDTH: usize = 1024;
 /// The stack's visibility (design §2.3's haze on a volume's light): this over the atmosphere's Haze.
 const VISIBILITY_AT_HAZE_1_M: f32 = 60_000.0;
+/// The steps along a look over which `CloudStack::air_visibility` takes the atmosphere's air (its haze and air are the
+/// atmosphere's own: `crate::atmosphere::Air550`).
+const AIR_STEPS: usize = 12;
+/// A Cumulus' far band (`CloudStack::march_volume`): a look `d` under the lowest one whose ray meets the layer's middle
+/// (`shell`: its base and top) at CUMULUS_FAR_REACH of the march's range, where the march's heaps are still whole: that
+/// look's sine, the layer's middle's true distance along `d`, and how many times longer the way of `d` through the layer
+/// is than that look's.
+fn cumulus_far_band(shell: (f32, f32), d: Vec3f) -> Option<(f32, f32, f32)> {
+    if !(d.y > 0.0) {
+        return None;
+    }
+    let t = CUMULUS_FAR_REACH * volumetric::RANGE_M;
+    let middle = 0.5 * (shell.0 + shell.1);
+    let low = ((middle - volumetric::EYE_M - t * t / (2.0 * volumetric::PLANET_M)) / t).clamp(1.0e-4, 0.999);
+    if !(d.y < low) {
+        return None;
+    }
+    let way = |mu: f32| volumetric::shell_distance(mu, shell.1) - volumetric::shell_distance(mu, shell.0);
+    let deepen = (way(d.y) / way(low).max(1.0)).max(1.0);
+    Some((low, volumetric::shell_distance(d.y, middle), deepen))
+}
+
+/// The `i`th of the CUMULUS_FAR_TAPS looks a Cumulus' far bank along `d` (unit, under its band's top sine `low`)
+/// averages: higher than `low` the lower `d` is, turned round `d` in CUMULUS_FAR_TURN steps.
+fn cumulus_far_look(d: Vec3f, low: f32, i: usize) -> Vec3f {
+    let horizontal = (d.x * d.x + d.z * d.z).sqrt().max(1.0e-6);
+    let f = i as f32 + 0.5;
+    let y = low * (1.04 + 0.04 * f) + 1.5 * (low - d.y);
+    let (sn, cs) = ((f - 0.5 * CUMULUS_FAR_TAPS as f32) * CUMULUS_FAR_TURN).sin_cos();
+    let k = (1.0 - y * y).sqrt() / horizontal;
+    vec3f((d.x * cs - d.z * sn) * k, y, (d.x * sn + d.z * cs) * k)
+}
+
+/// The share of a Cumulus' far bank in what is drawn along a look of sine `y` under its band's top sine `low`: whole
+/// under CUMULUS_FAR_BLEND of it, coming in over the march along the look above that.
+fn cumulus_far_share(low: f32, y: f32) -> f32 {
+    smoothstep_f(low, CUMULUS_FAR_BLEND * low, y)
+}
+
+/// What a Cumulus volume hides along the unit direction `d` in a march `width` texels wide, unfaded and unlit, with its
+/// far bank (`CloudStack::cumulus_far_bank`): over the band, the march's opacity along `d`; under the band's top, the
+/// mean opacity of the bank's looks deepened by the look's longer way through the layer, blended with the march's by
+/// the bank's share. A disc's pass and the key's cone mean take this, so a sun sunk into the bank is hidden as the bank
+/// hides the sky: the march along `d` alone ends 32 km out and had passed the disc whole through an opaque grey bank.
+fn cumulus_opacity(volume: &CloudVolume, d: Vec3f, width: usize) -> f32 {
+    let plain = volume.shape().opacity(d, width, true);
+    let Some((low, _, deepen)) = cumulus_far_band(volume.shape().shell_m(), d) else {
+        return plain;
+    };
+    let mean = (0..CUMULUS_FAR_TAPS).map(|i| volume.shape().opacity(cumulus_far_look(d, low, i), width, true)).sum::<f32>() / CUMULUS_FAR_TAPS as f32;
+    let deep = if mean > 0.0 { 1.0 - (1.0 - mean.min(0.999)).powf(deepen) } else { 0.0 };
+    plain + (deep - plain) * cumulus_far_share(low, d.y)
+}
+/// Where a Cumulus' far band starts (a share of the march's range: its heaps whole there, before the range's fade over
+/// the last quarter), how many looks its bank averages, and the turn between them (radians).
+const CUMULUS_FAR_REACH: f32 = 0.75;
+const CUMULUS_FAR_TAPS: usize = 8;
+const CUMULUS_FAR_TURN: f32 = 0.09;
+/// The bank is whole under this share of its band's top sine and comes in over the march above it.
+const CUMULUS_FAR_BLEND: f32 = 0.55;
+
+fn smoothstep_f(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 /// One bake's stack cache stays under this many MB; past it the cache marches at FALLBACK_CACHE_WIDTH (design §7).
 const CACHE_BUDGET_MB: f64 = 256.0;
 const FALLBACK_CACHE_WIDTH: usize = 1024;
@@ -119,15 +185,71 @@ enum Step {
 }
 
 /// A cloud volume of the stack: its entry, the heights its march is cut at (the flat entries inside its shell,
-/// ascending), its first record among the walk's volume records, and its light records at RECORD_WIDTHS, looked up
-/// when a bake of that width first reads them.
+/// ascending) and the placed storm it is cut at, its first record among the walk's volume records, and its light
+/// records at RECORD_WIDTHS, looked up when a bake of that width first reads them.
 struct VolumeSlot {
     entry: usize,
     cuts: Vec<f32>,
+    /// Its records: one a segment of its march cut at `cuts`, and one more where a placed storm cuts it (`cut_by`).
+    segments: usize,
+    /// The placed storm's slot its march is cut at too, and where (`CloudVolume::cut_at_storm`): its record past that
+    /// cut stands by its own mean depth in the walk like the others, and the share of a record that lies in the storm's
+    /// body is drawn behind the storm's records (`CutShare`).
+    cut_by: Option<(usize, crate::cloud_placed::StormSpan)>,
     first: usize,
     records: [OnceLock<Arc<LightRecord>>; 2],
     /// Its march at an export's width from the GPU (design §12.3), when the app attached one.
     gpu: Option<Arc<GpuRecord>>,
+}
+
+/// The walk by depth's share of a cut volume's records (`VolumeSlot::cut_by`) that lies in the placed storm's body
+/// (`PlacedVolume::body_share`), held to be drawn behind the storm's last record: the storm's slot, its steps not yet
+/// drawn, and the held light and opacity (each held part behind the one held before it). A record's share is split from
+/// it so that the two parts, the front over the held, draw the record itself where the storm passes everything.
+struct CutShare {
+    storm: usize,
+    left: usize,
+    light: Vec3f,
+    alpha: f32,
+}
+
+impl CutShare {
+    /// The record's light and opacity split into the part in front and the part `share` (0..1) held behind.
+    fn split(lit: Vec3f, alpha: f32, share: f32) -> ((Vec3f, f32), (Vec3f, f32)) {
+        let front = (lit * (1.0 - share), alpha * (1.0 - share));
+        let pass = 1.0 - front.1;
+        if !(pass > 1.0e-6) {
+            return (front, (Vec3f::default(), 0.0));
+        }
+        (front, (lit * (share / pass), (1.0 - (1.0 - alpha) / pass).clamp(0.0, 1.0)))
+    }
+
+    /// Holds `part` behind what it holds already.
+    fn hold(&mut self, part: (Vec3f, f32)) {
+        self.light += part.0 * (1.0 - self.alpha);
+        self.alpha += part.1 * (1.0 - self.alpha);
+    }
+}
+
+/// The walk by depth (`CloudStack::walk`) of an upward ray through two or more volumes: per plan step its key (where
+/// it stands along the ray), what it waits for and whether it is settled, the walk's order so far; per volume slot
+/// where the ray meets its bounds and whether it is marched. Each volume is marched only when the walk reaches that
+/// entry, so the walk's early out still spares the volumes behind an opaque one.
+#[derive(Clone, Copy)]
+struct DepthRoom {
+    key: f32,
+    /// READY, or the volume slot whose march this step's key waits for (its own, or a storm it may stand under).
+    wait: u16,
+    done: bool,
+    /// The plan step walked at this place.
+    order: u16,
+    entry: f32,
+    marched: bool,
+}
+
+impl DepthRoom {
+    const READY: u16 = u16::MAX;
+    const CLEAR: DepthRoom = DepthRoom { key: 0.0, wait: DepthRoom::READY, done: false, order: 0, entry: 0.0, marched: false };
 }
 
 /// What a flat entry saw along a ray: its shape, and for a classic entry today's sample (its self-shadow and the sun's
@@ -154,10 +276,19 @@ pub struct CloudStack {
     sun_dir: Vec3f,
     /// The distance over which the air turns a volume's light to the sky behind (design §2.3), metres.
     visibility_m: f32,
+    /// The air's column (`atmosphere::air_column`): the air a storm's shadow darkens under its base is weighed by it
+    /// (`shadowed_sky`).
+    air: crate::atmosphere::AirColumn,
+    /// The atmosphere's own air at 550 nm, as a Cumulus' far heaps are hazed by it (`air_visibility`).
+    far_air: crate::atmosphere::Air550,
     /// What the whole stack passes along each of the light pass's dome looks (`crate::dome_look`, DOME_ROWS x
     /// DOME_COLUMNS), through its entries' stand-ins: the sky a cloud volume's distance haze turns toward is the sky seen
     /// through the stack there (`seen_through`). Empty without a Nimbostratus volume, the one type whose haze reads it.
     seen: Vec<f32>,
+    /// A town's light on each entry's base by where a view meets it, through the entries under it
+    /// (`LightInputs::town_below`, `cloud_light::passed_below`), which every entry sends back down by the one law for
+    /// light from below (`cloud_light::below_reflectance`) at its opacity there. Empty without a town.
+    town: Vec<Option<crate::night::TownBelow>>,
 }
 
 /// What a layer draws (design §3.2, the master Cover): a classic layer's amount presence x classic.coverage, a modern
@@ -190,6 +321,13 @@ fn volume_on(layer: &CloudLayerParams) -> bool {
         Some(CloudGenus::Cumulus) => layer.cumulus_params().volume,
         _ => false,
     }
+}
+
+/// A marched volume of `genus` whose export shader marches its own sun through the layer and reads none of its sun-depth
+/// grid: the decks' (makepad_cloud_gpu's export/deck.rs `tbsun`, xc.w 0), the Stratocumulus', the Altocumulus' and the
+/// Cumulus'. The Stratus' shader reads the grid past 1144 m along the sun and the Nimbostratus' always.
+fn marches_own_sun(genus: CloudGenus) -> bool {
+    matches!(genus, CloudGenus::Stratocumulus | CloudGenus::Altocumulus | CloudGenus::Cumulus)
 }
 
 static KEPT: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -237,14 +375,22 @@ fn plan_of(entries: &[CloudEntry], marched: Option<usize>) -> (Vec<Step>, Vec<f3
         let cuts: Vec<f32> = flats.iter().map(|&(h, _)| h).filter(|&h| h > base && h < top).collect();
         let placed = matches!(entries[m].class, EntryClass::Placed(_));
         let volume = placed || matches!(entries[m].class, EntryClass::Volume(_));
-        for k in 0..=cuts.len() {
-            let begins = if k == 0 { base } else { cuts[k - 1] };
+        // (a storm's cut adds a record past the heights': the walk by depth places it)
+        let segments = match &entries[m].class {
+            EntryClass::Volume(volume) => volume.segments(&cuts),
+            _ => cuts.len() + 1,
+        };
+        for k in 0..segments {
+            let begins = match k.checked_sub(1) {
+                Some(c) if !cuts.is_empty() => cuts[c.min(cuts.len() - 1)],
+                _ => base,
+            };
             steps.push((begins, true, if placed { Step::Placed(volumes.len(), k) } else if volume { Step::Volume(volumes.len(), k) } else { Step::Segment(k) }));
         }
         if volume {
             let first = records;
-            records += cuts.len() + 1;
-            volumes.push(VolumeSlot { entry: m, cuts, first, records: [OnceLock::new(), OnceLock::new()], gpu: None });
+            records += segments;
+            volumes.push(VolumeSlot { entry: m, cuts, segments, cut_by: None, first, records: [OnceLock::new(), OnceLock::new()], gpu: None });
         } else {
             classic_cuts = cuts;
         }
@@ -275,6 +421,10 @@ fn with_room<T: Copy, R>(n: usize, clear: T, spill: &'static std::thread::LocalK
 thread_local! {
     static SEGMENT_SPILL: std::cell::RefCell<Vec<CloudMarch>> = const { std::cell::RefCell::new(Vec::new()) };
     static RECORD_SPILL: std::cell::RefCell<Vec<VolumeMarch>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LOOK_SPILL: std::cell::RefCell<Vec<Option<ShadowedLook>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DEPTH_SPILL: std::cell::RefCell<Vec<DepthRoom>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A Cumulus far bank's taps (`CloudStack::cumulus_far_bank`), taken while the walk holds RECORD_SPILL.
+    static BANK_SPILL: std::cell::RefCell<Vec<VolumeMarch>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` with room for `n` segments of the classic march ([`with_room`]).
@@ -287,6 +437,11 @@ fn with_records<R>(n: usize, f: impl FnOnce(&mut [VolumeMarch]) -> R) -> R {
     with_room(n, VolumeMarch::CLEAR, &RECORD_SPILL, f)
 }
 
+/// Runs `f` with room for the ways of one look through `n` volume slots' storm shadows, none found yet ([`with_room`]).
+fn with_looks<R>(n: usize, f: impl FnOnce(&mut [Option<ShadowedLook>]) -> R) -> R {
+    with_room(n, None, &LOOK_SPILL, f)
+}
+
 impl CloudStack {
     /// The stack of `sky.cloud_stack`, built after the night (lib.rs) with its light. Ok(None) for gate 1 (design
     /// §3.3): no stack, a master Cover <= 0, or no layer with an effective cover, decided before any noise, table or
@@ -297,6 +452,15 @@ impl CloudStack {
     /// marched volume's sun-depth grid that no released bake left for its sun, shape and Cover (design §12.1, held
     /// shows the same clouds).
     pub fn build(sky: &SkyParams, map_seed: u32, light: &LightInputs, held: bool, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<Option<CloudStack>, volumetric::Cancelled> {
+        Self::build_for(sky, map_seed, light, crate::BakeIntent { held, clouds_on_gpu: false }, cancelled, run)
+    }
+
+    /// [`Self::build`] for a bake that asks `intent` of its volumes (`Env::new_for_bake_par`): held as `build`'s `held`;
+    /// where its clouds go to the GPU in the export mode (`BakeIntent::clouds_on_gpu`), a volume whose type's export
+    /// shader marches its own sun (`marches_own_sun`) leaves its sun-depth grid unfilled (`SunFill::Deferred`), unless a
+    /// flat entry under it reads its shadow on the CPU (`CloudVolume::shadow_cover`), which fills it here.
+    pub fn build_for(sky: &SkyParams, map_seed: u32, light: &LightInputs, intent: crate::BakeIntent, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<Option<CloudStack>, volumetric::Cancelled> {
+        let held = intent.held;
         let Some(params) = sky.cloud_stack.as_ref() else {
             return Ok(None);
         };
@@ -356,9 +520,29 @@ impl CloudStack {
                         // grid's fine level where a released bake left it for the same sun, shape and Cover (a light-only
                         // drag keeps the released shadows) and else fills only the coarse one, the fine one on release
                         // (design §12.1, held shows the same clouds: a sun drag shows the coarse level's softer shadows).
-                        CloudGenus::Cumulus | CloudGenus::Stratus | CloudGenus::Altocumulus | CloudGenus::Stratocumulus | CloudGenus::Nimbostratus => {
-                            let spec = VolumeSpec { layer, genus, cover: amount, map_seed, downwind: downwind(deg), sun_dir, march_steps: params.march_steps };
-                            CloudVolume::build(&spec, held, cancelled, run)?.map(EntryClass::Volume)
+                        // Where the bake's clouds go to the GPU and the type's shader marches its own sun, the grid waits
+                        // for a CPU read (`SunFill::Deferred`).
+                        CloudGenus::Cumulus | CloudGenus::Stratus | CloudGenus::Altocumulus | CloudGenus::Stratocumulus | CloudGenus::Nimbostratus | CloudGenus::StormBase => {
+                            // a Stratus over a marched storm base is its bright layer (drawn by the slab law, as below):
+                            // by `draws_by_slab_law`'s test on the entries as they will stand, a modern storm base that
+                            // builds (some cover and density) under it in the sort's order (by height, then the list's)
+                            let bright_layer = genus == CloudGenus::Stratus
+                                && params.layers.iter().enumerate().any(|(j, under)| {
+                                    let under_m = stand_height_m(under, CloudGenus::StormBase);
+                                    under.enabled
+                                        && under.classic.is_none()
+                                        && under.genus() == Some(CloudGenus::StormBase)
+                                        && effective_cover(under, master) > 0.0
+                                        && under.stormbase_params().density > 0.0
+                                        && (under_m < height_m || (under_m == height_m && j < i))
+                                });
+                            let spec = VolumeSpec { layer, genus, cover: amount, map_seed, downwind: downwind(deg), sun_dir, march_steps: params.march_steps, bright_layer };
+                            let fill = match (intent.clouds_on_gpu && marches_own_sun(genus), held) {
+                                (true, held) => SunFill::Deferred { held },
+                                (false, true) => SunFill::Held,
+                                (false, false) => SunFill::Whole,
+                            };
+                            CloudVolume::build_for(&spec, fill, cancelled, run)?.map(EntryClass::Volume)
                         }
                         // A Cumulonimbus stands where its rows place it (design §2.1's placed class).
                         CloudGenus::Cumulonimbus => {
@@ -405,12 +589,51 @@ impl CloudStack {
             return Ok(None);
         }
         entries.sort_by(|a, b| a.height_m.total_cmp(&b.height_m).then(a.layer.cmp(&b.layer)));
+        // The bright layer over a storm base is drawn by the slab law that lights the base through it: one law for the
+        // light it shows and the light it passes (`cloud_light::draws_by_slab_law`).
+        for i in 0..entries.len() {
+            if cloud_light::draws_by_slab_law(&entries, i) {
+                if let EntryClass::Volume(volume) = &mut entries[i].class {
+                    volume.draw_by_slab_law();
+                }
+            }
+        }
+        // A storm base under the sky of a placed storm is cut where each look passes the storm (`StormSpan::cut`,
+        // `CloudVolume::cut_at_storm`): at the storm nearest the viewer, the one the GPU's march takes (more storms
+        // than one: the others' records stand as they did, logged once).
+        let storms: Vec<usize> = (0..entries.len()).filter(|&i| matches!(entries[i].class, EntryClass::Placed(_))).collect();
+        let nearest = storms.iter().copied().min_by(|&a, &b| {
+            // (how far its tower's cylinder stands from the viewer)
+            let at = |i: usize| match &entries[i].class {
+                EntryClass::Placed(placed) => {
+                    let [x, z, r] = placed.storm_span().tower;
+                    (x * x + z * z).sqrt() - r
+                }
+                _ => f32::INFINITY,
+            };
+            at(a).total_cmp(&at(b))
+        });
+        if let Some(storm) = nearest {
+            let EntryClass::Placed(placed) = &entries[storm].class else { unreachable!("a placed storm") };
+            let span = placed.storm_span();
+            let mut cut = false;
+            for entry in entries.iter_mut() {
+                if let EntryClass::Volume(volume) = &mut entry.class {
+                    volume.cut_at_storm(span);
+                    cut |= volume.segments(&[]) > 1;
+                }
+            }
+            if cut && storms.len() > 1 {
+                say_once(&KEPT, "storm cut", || format!("hdri clouds: a storm base is cut at the nearest of {} placed storms", storms.len()));
+            }
+        }
         for i in 0..entries.len() {
             let shaded = match &entries[i].class {
-                // A volume is shaded by every flat entry standing over its base (`cloud_light::t_above_volume`).
+                // A volume is shaded by every flat entry standing over its base and by a placed storm whose base stands
+                // over it (`cloud_light::t_above_volume`): heaps under a storm's base lie in its shadow.
                 EntryClass::Volume(volume) => {
                     let base_m = volume.shape().shell_m().0;
-                    entries.iter().any(|other| !other.marched && other.height_m > base_m)
+                    entries.iter().any(|other| (!other.marched || matches!(other.class, EntryClass::Placed(_))) && other.height_m > base_m)
                 }
                 EntryClass::Placed(placed) => {
                     let base_m = placed.light_shell_m().0;
@@ -425,13 +648,40 @@ impl CloudStack {
             };
             entries[i].shaded_from_above = shaded;
         }
+        // A flat entry under a modern volume reads its shadow from its sun-depth grid on the CPU at every lookup
+        // (`cloud_light::t_above`, `CloudVolume::shadow_cover`), wherever the volume itself is drawn: its grid is filled.
+        for (i, entry) in entries.iter().enumerate() {
+            if let EntryClass::Volume(volume) = &entry.class {
+                if volume.sun_deferred() && entries[..i].iter().any(|below| !below.marched) {
+                    volume.fill_sun(cancelled, run)?;
+                }
+            }
+        }
         let marched = entries.iter().position(|entry| matches!(&entry.class, EntryClass::Classic(ClassicEntry::Volume { .. })));
-        let (plan, cuts, volumes) = plan_of(&entries, marched);
-        let records = volumes.iter().map(|v| v.cuts.len() + 1).sum();
+        let (plan, cuts, mut volumes) = plan_of(&entries, marched);
+        let storm_slot = nearest.and_then(|storm| match &entries[storm].class {
+            EntryClass::Placed(placed) => volumes.iter().position(|slot| slot.entry == storm).map(|s| (s, placed.storm_span())),
+            _ => None,
+        });
+        for slot in volumes.iter_mut() {
+            if slot.segments > slot.cuts.len() + 1 {
+                slot.cut_by = storm_slot;
+            }
+        }
+        let records = volumes.iter().map(|v| v.segments).sum();
         let all_classic = entries.iter().all(|entry| entry.classic);
         let lights = cloud_light::light_pass(&entries, light);
+        let town = match light.town_below {
+            Some(below) => {
+                let under = cloud_light::passed_below(&entries, &lights);
+                entries.iter().zip(under).map(|(entry, under)| below(entry.base_m()).map(|town| town.scaled(under))).collect()
+            }
+            None => Vec::new(),
+        };
         let haze = sky.atmosphere.haze;
         let visibility_m = if haze > 0.0 { VISIBILITY_AT_HAZE_1_M / haze } else { f32::INFINITY };
+        let air = crate::atmosphere::air_column(&sky.atmosphere);
+        let far_air = crate::atmosphere::Air550::new(&sky.atmosphere);
         // (read only by a Nimbostratus' haze: a stack without one keeps no table)
         let seen = if !entries.iter().any(|entry| entry.genus == CloudGenus::Nimbostratus && entry.marched) {
             Vec::new()
@@ -445,12 +695,13 @@ impl CloudStack {
         };
         #[cfg(test)]
         count_entries(entries.len());
-        Ok(Some(CloudStack { entries, lights, plan, marched, cuts, volumes, records, all_classic, sun_dir, visibility_m, seen }))
+        Ok(Some(CloudStack { entries, lights, plan, marched, cuts, volumes, records, all_classic, sun_dir, visibility_m, air, far_air, seen, town }))
     }
 
     /// This stack with its showers' rainbows (rainbow.rs) under `atmo`'s sun: each placed Cumulonimbus with a rain shaft
     /// sends the sunlight of its rain by the drops' own phase, the rainbow in it (`PlacedVolume::rain_light`, `walk`),
-    /// from tables laid out at the texels of the map turned by `rotation_deg`, the map's Rotation.
+    /// from tables laid out at the texels of the map turned by `rotation_deg`, the map's Rotation. Each placed storm also
+    /// tables its shadow over the base plane here, which the air under its base reads (`shadowed_sky`).
     pub(crate) fn with_bows(mut self, atmo: &crate::atmosphere::Atmosphere, rotation_deg: f32) -> CloudStack {
         if !self.entries.iter().any(|entry| matches!(entry.class, EntryClass::Placed(_))) || !(self.sun_dir.y > 0.0) {
             return self;
@@ -462,6 +713,17 @@ impl CloudStack {
             }
         }
         self
+    }
+
+    /// Its showers' rain tables laid out from now on at the texels of a map turned by `rotation_deg` (`with_bows`' turn,
+    /// `PlacedVolume::turn_rain`): for a stack whose looks reach it turned back by another map's Rotation than its own,
+    /// a studio's window sky (lib.rs `window_sky_at`).
+    pub(crate) fn turn_bows(&mut self, rotation_deg: f32) {
+        for entry in &mut self.entries {
+            if let EntryClass::Placed(placed) = &mut entry.class {
+                placed.turn_rain(rotation_deg);
+            }
+        }
     }
 
     /// sky x T + discs x Tu + L along the unit direction `d` (design §2.2): T falls by each entry's faded alpha, Tu by
@@ -479,18 +741,58 @@ impl CloudStack {
             return sky + discs;
         }
         let disc_texel = discs.max_elem() > 0.0;
-        let walk = |segments: &mut [CloudMarch]| match self.records {
-            0 => self.walk(d, sky, look, texel, disc_texel, segments, &mut []),
-            n => with_records(n, |records| self.walk(d, sky, look, texel, disc_texel, segments, records)),
-        };
-        let (l, t, tu) = match self.marched {
-            Some(_) => with_segments(self.cuts.len() + 1, walk),
-            None => walk(&mut []),
-        };
-        if t == 1.0 && tu == 1.0 && l == Vec3f::default() {
-            return sky + discs;
+        with_looks(self.volumes.len(), |looks| {
+            let mut walk = |segments: &mut [CloudMarch]| match self.records {
+                0 => self.walk(d, sky, look, texel, disc_texel, segments, &mut [], looks),
+                n => with_records(n, |records| self.walk(d, sky, look, texel, disc_texel, segments, records, looks)),
+            };
+            let (l, t, tu) = match self.marched {
+                Some(_) => with_segments(self.cuts.len() + 1, walk),
+                None => walk(&mut []),
+            };
+            // the sky behind every cloud, its air in a storm's shadow under the base taking the dome's light alone
+            // (only where the clouds leave any of it)
+            let behind = if t > 0.0 { self.shadowed_sky(d, sky, f32::INFINITY, looks) } else { sky };
+            if t == 1.0 && tu == 1.0 && l == Vec3f::default() {
+                return behind + discs;
+            }
+            behind * t + discs * tu + l
+        })
+    }
+
+    /// The sky a record's haze turns its light toward (`lit_record`): `sky` with its air in front of the record relit
+    /// under the placed storms (`shadowed_sky`), where the record is far enough to take any haze.
+    fn sky_in_front(&self, d: Vec3f, sky: Vec3f, r: &VolumeMarch, looks: &mut [Option<ShadowedLook>]) -> Vec3f {
+        let depth = r.mean_depth_m();
+        if haze_share(depth, self.visibility_m) > 0.0 { self.shadowed_sky(d, sky, depth, looks) } else { sky }
+    }
+
+    /// `sky` along `d` (d.y > 0) with its air out to `depth_m` (INFINITY: the whole look) relit under the placed storms:
+    /// the share of that air's sunlit light that comes from a stretch in a storm's shadow under its base
+    /// (`PlacedVolume::shadowed_look`, weighed by the atmosphere's own column, `air`) keeps only the storm's dome share of
+    /// it (its entry's dome light over its dome's and sun's). Weighed by the stack's visibility (a cloud haze's, 60 km at
+    /// Haze 1) the shadowed 15 km under a storm took a quarter of a level look's light, and the strip under the base
+    /// stayed a flat white band. `sky` itself where no storm's shadow lies along the look. `looks` keeps each placed
+    /// volume's way through its shadow along `d` (by the volume's slot) once found, for every depth the look reads.
+    fn shadowed_sky(&self, d: Vec3f, sky: Vec3f, depth_m: f32, looks: &mut [Option<ShadowedLook>]) -> Vec3f {
+        if !(d.y > 0.0) {
+            return sky;
         }
-        sky * t + discs * tu + l
+        let mut keep = 1.0f32;
+        for (slot, kept) in self.volumes.iter().zip(looks.iter_mut()) {
+            let EntryClass::Placed(placed) = &self.entries[slot.entry].class else {
+                continue;
+            };
+            let dark = kept.get_or_insert_with(|| placed.shadowed_look(d, &self.air)).share(depth_m, &self.air);
+            if !(dark > 0.0) {
+                continue;
+            }
+            let light = &self.lights[slot.entry];
+            let lum = |c: Vec3f| 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+            let dome = lum(light.ambient) / (lum(light.ambient) + lum(light.sun)).max(1.0e-6);
+            keep *= 1.0 - (1.0 - dome) * dark;
+        }
+        sky * keep
     }
 
     /// The width a lookup of a bake whose texels are `texel` radians wide marches a cloud volume at (EXACT_WIDTH for an
@@ -509,6 +811,16 @@ impl CloudStack {
     /// for an exact lookup). A lookup that draws a disc takes the same record, so its cloud is the map's; what its disc
     /// passes is its own (`walk`).
     fn march_volume(&self, slot: &VolumeSlot, gpu: Option<&Arc<GpuRecord>>, volume: &CloudVolume, d: Vec3f, texel: f32, out: &mut [VolumeMarch]) {
+        // A Cumulus' far bank: its march ends 32 km out, its heaps thinning over the last quarter, so the field stopped
+        // some 2-3 degrees over the horizon on a straight lower edge with the clear haze band under it. Past the march a
+        // real field runs on to the horizon, its heaps too small and too many to stand apart: they overlap into a bank,
+        // more of it the longer the look's way through the layer, and the air takes more of it the lower the look
+        // (`air_visibility`).
+        if self.entries[slot.entry].genus == CloudGenus::Cumulus {
+            if let Some(band) = cumulus_far_band(volume.shape().shell_m(), d) {
+                return self.cumulus_far_bank(slot, gpu, volume, d, band, texel, out);
+            }
+        }
         // A Stratus' far band (design §6.3, for a layer): a look under its lowest marched one reads the march of the look
         // mirrored over it, at the layer's true distance along the look (the haze takes it there), so the layer reaches
         // the horizon.
@@ -520,6 +832,69 @@ impl CloudStack {
         for m in out.iter_mut().filter(|m| m.weight > 0.0) {
             m.depth_weighted = depth_m * m.weight;
         }
+    }
+
+    /// A Cumulus' far bank along `d` (`cumulus_far_band`: `low`, the sine its band starts under, the layer's middle
+    /// `depth_m` along `d`, and how many times longer the way of `d` through the layer is than that of `low`): the field's
+    /// mean over the band above `low` (CUMULUS_FAR_TAPS looks higher than `low` the lower `d` is, turned over 36 degrees
+    /// round `d`, `cumulus_far_look`: a far bank lies in soft layers along the horizon), so no heap stands apart in it,
+    /// its opacity deepened as a longer way through the layer meets more heaps (1 - (1 - alpha)^deepen), at the middle's
+    /// true distance for the haze; over the band's top 45 % it comes in over the march along `d` itself (whose heaps thin
+    /// out over the range's last quarter there; `cumulus_far_share`). Every segment of the volume takes its own mean,
+    /// however many the march is cut into (the taps' room is the compositor's: on the stack, or the per-thread spill).
+    /// Nine reads of the volume's record a look under the band's top (a CPU march each where no record holds the look),
+    /// only there. What it hides of a disc is `cumulus_opacity`'s.
+    #[allow(clippy::too_many_arguments)]
+    fn cumulus_far_bank(&self, slot: &VolumeSlot, gpu: Option<&Arc<GpuRecord>>, volume: &CloudVolume, d: Vec3f, band: (f32, f32, f32), texel: f32, out: &mut [VolumeMarch]) {
+        let (low, depth_m, deepen) = band;
+        let near = cumulus_far_share(low, d.y);
+        with_room(out.len(), VolumeMarch::CLEAR, &BANK_SPILL, |tap| {
+            tap.fill(VolumeMarch::CLEAR);
+            out.fill(VolumeMarch { transmittance: 0.0, ..VolumeMarch::CLEAR });
+            let w = 1.0 / CUMULUS_FAR_TAPS as f32;
+            for i in 0..CUMULUS_FAR_TAPS {
+                self.march_volume_at(slot, gpu, volume, cumulus_far_look(d, low, i), texel, tap);
+                for (s, t) in out.iter_mut().zip(tap.iter()) {
+                    s.transmittance += t.transmittance * w;
+                    s.forward_low += t.forward_low * w;
+                    s.forward_high += t.forward_high * w;
+                    s.back_low += t.back_low * w;
+                    s.back_high += t.back_high * w;
+                    s.ambient += t.ambient * w;
+                    s.open += t.open * w;
+                    s.bounce += t.bounce * w;
+                    s.weight += t.weight * w;
+                }
+            }
+            // (the march along `d` itself, where the bank is not whole, into the taps' room)
+            if near < 1.0 {
+                tap.fill(VolumeMarch::CLEAR);
+                self.march_volume_at(slot, gpu, volume, d, texel, tap);
+            }
+            for (m, o) in out.iter_mut().zip(tap.iter()) {
+                let a = m.alpha();
+                let deep = if a > 0.0 { 1.0 - (1.0 - a.min(0.999)).powf(deepen) } else { 0.0 };
+                let k = if a > 0.0 { deep / a } else { 0.0 };
+                (m.forward_low, m.forward_high, m.back_low, m.back_high) = (m.forward_low * k, m.forward_high * k, m.back_low * k, m.back_high * k);
+                (m.ambient, m.open, m.bounce, m.weight) = (m.ambient * k, m.open * k, m.bounce * k, m.weight * k);
+                m.transmittance = 1.0 - deep;
+                m.depth_weighted = depth_m * m.weight;
+                if near < 1.0 {
+                    let mix = |a: f32, b: f32| b + (a - b) * near;
+                    (m.transmittance, m.forward_low, m.forward_high) = (mix(m.transmittance, o.transmittance), mix(m.forward_low, o.forward_low), mix(m.forward_high, o.forward_high));
+                    (m.back_low, m.back_high, m.ambient) = (mix(m.back_low, o.back_low), mix(m.back_high, o.back_high), mix(m.ambient, o.ambient));
+                    (m.open, m.bounce) = (mix(m.open, o.open), mix(m.bounce, o.bounce));
+                    // (the mean depth by each one's share of the opacity, not by its weight: a record's weight is the
+                    // march's own sum where the CPU marched and 1 where a GPU record was read, so a mix by weight had
+                    // hazed the band's top up to 1.5 % apart between a map marched on the CPU and one read from records)
+                    let wb = if m.weight > 0.0 { near * deep } else { 0.0 };
+                    let wo = if o.weight > 0.0 { (1.0 - near) * o.alpha() } else { 0.0 };
+                    let depth = if wb + wo > 0.0 { (wb * depth_m + wo * o.mean_depth_m()) / (wb + wo) } else { depth_m };
+                    m.weight = mix(m.weight, o.weight);
+                    m.depth_weighted = depth * m.weight;
+                }
+            }
+        });
     }
 
     /// `march_volume` along `d` as it is.
@@ -614,7 +989,7 @@ impl CloudStack {
                 EntryClass::Placed(placed) => placed.gpu_key(width, &slot.cuts, self.entries[slot.entry].lining, mode, jitter),
                 _ => return Err(format!("the volume of layer {} is not one", self.entries[slot.entry].layer + 1)),
             };
-            match records.iter().find(|r| r.key == key && r.width() == width && r.segments() == slot.cuts.len() + 1) {
+            match records.iter().find(|r| r.key == key && r.width() == width && r.segments() == slot.segments) {
                 Some(record) => found.push(record.clone()),
                 None => return Err(format!("no GPU record for the volume of layer {} at {width}", self.entries[slot.entry].layer + 1)),
             }
@@ -625,8 +1000,8 @@ impl CloudStack {
     /// Whether its volumes can march on the GPU: it has one, and none is cut into more than PASS_SEGMENTS segments
     /// (logged).
     fn gpu_marches(&self) -> bool {
-        if let Some(slot) = self.volumes.iter().find(|slot| slot.cuts.len() + 1 > PASS_SEGMENTS) {
-            log!("hdri clouds: a volume cut into {} segments marches on the CPU (the GPU takes {PASS_SEGMENTS})", slot.cuts.len() + 1);
+        if let Some(slot) = self.volumes.iter().find(|slot| slot.segments > PASS_SEGMENTS) {
+            log!("hdri clouds: a volume cut into {} segments marches on the CPU (the GPU takes {PASS_SEGMENTS})", slot.segments);
             return false;
         }
         !self.volumes.is_empty()
@@ -661,11 +1036,30 @@ impl CloudStack {
         !self.volumes.is_empty() && self.volumes.iter().all(|slot| slot.gpu.is_some())
     }
 
+    /// Whether a cloud volume's sun-depth grid is still unfilled, left to the GPU (`BakeIntent::clouds_on_gpu`).
+    pub fn sun_deferred(&self) -> bool {
+        self.entries.iter().any(|entry| matches!(&entry.class, EntryClass::Volume(volume) if volume.sun_deferred()))
+    }
+
+    /// Fills every sun-depth grid its build left unfilled (`CloudVolume::fill_sun`), as the build would have, before its
+    /// volumes march on the CPU: the rows spread by `run`, `cancelled` polled.
+    pub fn fill_sun_levels(&self, cancelled: &dyn Fn() -> bool, run: RowRunner) -> Result<(), volumetric::Cancelled> {
+        for entry in &self.entries {
+            if let EntryClass::Volume(volume) = &entry.class {
+                volume.fill_sun(cancelled, run)?;
+            }
+        }
+        Ok(())
+    }
+
     /// A cloud volume's record of one segment along `d`, lit (design §2.3, §12.1 item 9): its light with the light
     /// pass's suns at its base and top (dimmed by the flat entries over the point its light came from), its dome and
     /// ground, the entry's rows, hazed toward `sky` at the record's mean depth. Returns its radiance and its alpha,
-    /// both faded at the horizon as a flat entry's, and its unfaded opacity.
-    fn lit_record(&self, i: usize, r: &VolumeMarch, d: Vec3f, sky: Vec3f, held: bool) -> (Vec3f, f32, f32) {
+    /// both faded at the horizon as a flat entry's, and its unfaded opacity. `town_alpha` is the whole volume's opacity
+    /// along `d` for the record that sends a town's light back down (the volume's nearest, `town_alpha_of`), 0 for the
+    /// others: the one law for light from below takes the volume whole, however the ray is cut.
+    #[allow(clippy::too_many_arguments)]
+    fn lit_record(&self, i: usize, r: &VolumeMarch, d: Vec3f, sky: Vec3f, held: bool, town_alpha: f32) -> (Vec3f, f32, f32) {
         let entry = &self.entries[i];
         let light = &self.lights[i];
         let opacity = r.alpha();
@@ -686,12 +1080,17 @@ impl CloudStack {
             ground: light.ground,
             ground_sun: light.ground_sun,
             sky,
-            visibility_m: self.visibility_m,
+            visibility_m: if entry.genus == CloudGenus::Cumulus { self.air_visibility(r.mean_depth_m(), d.y) } else { self.visibility_m },
         };
         // A placed volume stands at its own distance down to the horizon, its rain on the ground there: no fade. A Nimbostratus,
         // a Stratus and an Altocumulus' far deck reach the horizon (their own fades); the others fade as the flat decks do.
+        // A Cumulus volume's heaps stand at their own distances too, hazed there by the air (`air_visibility`): the flat
+        // decks' fade (to nothing at the horizon over 6.9 degrees) had left its far heaps 16-32 km out, 2-6 degrees up, at
+        // 0.2-0.5 of their opacity, eroded to their thick cores: a carpet of small translucent heaps in rows, where real
+        // far heaps overlap into a bank the haze takes.
         let fade = match entry.genus {
             _ if matches!(entry.class, EntryClass::Placed(_)) => 1.0,
+            CloudGenus::Cumulus if matches!(entry.class, EntryClass::Volume(_)) => 1.0,
             CloudGenus::Nimbostratus => crate::cloud_volume_nimbostratus::horizon_fade(d.y),
             CloudGenus::Stratus => crate::cloud_volume_cumulus::stratus_horizon_fade(d.y),
             CloudGenus::Altocumulus => crate::cloud_volume_altocumulus::horizon_fade(d.y),
@@ -701,14 +1100,34 @@ impl CloudStack {
         // clear sky: what the stack passes there of the sky behind, and its own light (this record's, a unit of opacity,
         // unhazed) for the rest, so a far deck under a closed sky stays its own grey rather than the clear horizon's.
         // (lane ns; the other types keep the clear sky's haze their export looks were recorded with)
+        // A town's lamps from below, sent back by the one law at the whole volume's opacity (`below_reflectance`), hazed
+        // as the record's own light is (`shade`).
+        let town = match self.town.get(i).and_then(Option::as_ref) {
+            Some(town) if town_alpha > 0.0 => town.along(d) * (cloud_light::below_reflectance(light.family, town_alpha, light.mean_tau) * town_alpha * entry.brightness),
+            _ => Vec3f::default(),
+        };
         let passes = if entry.genus == CloudGenus::Nimbostratus { self.seen_through(d) } else { 1.0 };
         let inputs = if passes < 1.0 && opacity > 1.0e-4 {
-            let own = shade(r, &ShadeInputs { visibility_m: f32::INFINITY, ..inputs }) * (1.0 / opacity);
+            let own = (shade(r, &ShadeInputs { visibility_m: f32::INFINITY, ..inputs }) + town) * (1.0 / opacity);
             ShadeInputs { sky: sky * passes + own * (1.0 - passes), ..inputs }
         } else {
             inputs
         };
-        (shade(r, &inputs) * fade, opacity * fade, opacity)
+        let lit = shade(r, &inputs);
+        let lit = if town_alpha > 0.0 { lit + town * (1.0 - haze_share(r.mean_depth_m(), inputs.visibility_m)) } else { lit };
+        (lit * fade, opacity * fade, opacity)
+    }
+
+    /// The whole volume's opacity along a ray for its record `k` of `records` (the volume's, in the ray's order) when
+    /// that record is the nearest that draws, else 0 (`lit_record`'s `town_alpha`); 0 without a town.
+    fn town_alpha_of(&self, records: &[VolumeMarch], k: usize) -> f32 {
+        if self.town.is_empty() {
+            return 0.0;
+        }
+        match records.iter().position(|r| r.alpha() > 0.0) {
+            Some(first) if first == k => 1.0 - records.iter().fold(1.0, |t, r| t * (1.0 - r.alpha())),
+            _ => 0.0,
+        }
     }
 
     /// The sunlight of the placed volume `slot`'s rain shaft, its rainbow in it, in its segment `k` along `d`
@@ -728,6 +1147,28 @@ impl CloudStack {
         light * (shaded * entry.brightness * (1.0 - haze_share(depth, self.visibility_m)))
     }
 
+    /// The visibility that hazes a Cumulus' heaps `depth_m` along a look of elevation sine `mu` by the atmosphere's own
+    /// air (`crate::atmosphere::Air550`): the optical depth at 550 nm of the haze and the air between HAZE_FROM_M and the
+    /// heap (`haze_share`'s start, so every heap nearer is as it was), the ray rising over the Earth's curve, given as
+    /// the visibility over that stretch that `haze_share` takes. Measured on Tropical beach (haze 0.6): the heaps 16-32 km
+    /// out, 2-6 degrees up along the sea's horizon, took 8-21 % of the sky behind by VISIBILITY_AT_HAZE_1_M / Haze
+    /// (100 km), where the sky's own air along those rays (its haze 0.07 x Haze over 1.2 km, its air 1.36e-5 per metre)
+    /// takes 25-55 %: they kept their full contrast and stood in flat rows of small sharp heaps over the clear haze
+    /// band, a carpet; real far cumulus merge into a soft hazy bank. Twelve steps along the stretch.
+    fn air_visibility(&self, depth_m: f32, mu: f32) -> f32 {
+        let from = crate::cloud_volume_light::HAZE_FROM_M;
+        if !(depth_m > from) {
+            return self.visibility_m;
+        }
+        let ds = (depth_m - from) / AIR_STEPS as f32;
+        let mut tau = 0.0f32;
+        for i in 0..AIR_STEPS {
+            let t = from + (i as f32 + 0.5) * ds;
+            tau += self.far_air.at(crate::volumetric::height_at(t, mu)) * ds;
+        }
+        if tau > 0.0 { (depth_m - from) / tau } else { f32::INFINITY }
+    }
+
     /// What the whole stack passes along `d` (`seen`, the dome looks' table): the nearest look row by sine, linear round
     /// the turn; 1 without a table and at and below the horizon.
     fn seen_through(&self, d: Vec3f) -> f32 {
@@ -745,9 +1186,185 @@ impl CloudStack {
         at(i0) + (at(i0 + 1.0) - at(i0)) * t
     }
 
+    /// The walk by depth along `d` (`DepthRoom`) before its first step: each volume's entry (where `d` meets its bounds)
+    /// and every step's key, each volume's records waiting for their volume's march.
+    fn depth_start(&self, d: Vec3f, room: &mut [DepthRoom]) {
+        for (v, slot) in self.volumes.iter().enumerate() {
+            room[v].entry = match &self.entries[slot.entry].class {
+                EntryClass::Volume(volume) => volumetric::shell_distance(d.y, volume.shape().shell_m().0).max(0.0),
+                EntryClass::Placed(placed) => placed.near_m(d),
+                _ => 0.0,
+            };
+            room[v].marched = false;
+        }
+        for j in 0..self.plan.len() {
+            room[j].done = false;
+            (room[j].key, room[j].wait) = match self.plan[j] {
+                Step::Volume(v, _) | Step::Placed(v, _) => (room[v].entry, v as u16),
+                _ => (self.depth_key(d, &[], room, j).0, DepthRoom::READY),
+            };
+        }
+    }
+
+    /// Where plan step `j` stands along `d`, and what it waits for (`DepthRoom::wait`): a flat step at its own height's
+    /// distance; a volume's record at its mean depth once its volume is marched (an empty one at the height it begins),
+    /// at the volume's entry before. A volume's record under a storm's base, inside its outline, stays behind the storm's
+    /// record there, as in the plan: the storm's scud, hanging masses and rain fill that air, and the heaps there are
+    /// wrapped in them (After the shower's cumulus under the storm's edge stood as crisp white puffs on its dark base);
+    /// until that storm is marched it waits for it at its own mean depth.
+    fn depth_key(&self, d: Vec3f, records: &[VolumeMarch], room: &[DepthRoom], j: usize) -> (f32, u16) {
+        let at = |h: f32| volumetric::shell_distance(d.y, h);
+        let step = &self.plan[j];
+        let (v, k) = match *step {
+            Step::Flat(i) => return (at(self.entries[i].height_m), DepthRoom::READY),
+            Step::Scud(i) => return (at(self.entries[i].scud_m.unwrap_or(self.entries[i].height_m)), DepthRoom::READY),
+            Step::Segment(_) => return (0.0, DepthRoom::READY),
+            Step::Volume(v, k) | Step::Placed(v, k) => (v, k),
+        };
+        if !room[v].marched {
+            return (room[v].entry, v as u16);
+        }
+        let slot = &self.volumes[v];
+        let r = &records[slot.first + k];
+        if !(r.alpha() > 0.0 && r.weight > 0.0) {
+            let key = if k > 0 && !slot.cuts.is_empty() {
+                at(slot.cuts[(k - 1).min(slot.cuts.len() - 1)])
+            } else {
+                match &self.entries[slot.entry].class {
+                    EntryClass::Volume(volume) => at(volume.shape().shell_m().0),
+                    EntryClass::Placed(placed) => at(placed.shell_m().0),
+                    _ => 0.0,
+                }
+            };
+            return (key, DepthRoom::READY);
+        }
+        let mut key = r.mean_depth_m();
+        // A volume cut at a placed storm (`VolumeSlot::cut_by`) stands by its records' own mean depths: the record past
+        // where the look passes the storm's axis holds its far masses, behind the storm's body round its axis and in front
+        // of what of the storm stands farther along the look (a flanking puff, the anvil downwind). What of a record lies
+        // in the storm's body the walk draws behind the storm's records (`CutShare`).
+        // (a volume cut at the storm stands by its cut: its masses round the storm's base are its own layer's, and its
+        // record's mean point crossing the base's height texel by texel put its front record behind the storm and back,
+        // the stepped white fringe over the storm round 9 found)
+        if let (Step::Volume(..), None) = (*step, slot.cut_by) {
+            let p = vec3f(d.x * key, height_at(key, d.y), d.z * key);
+            for (s, storm) in self.volumes.iter().enumerate() {
+                let EntryClass::Placed(placed) = &self.entries[storm.entry].class else {
+                    continue;
+                };
+                if placed.holds_under(p) {
+                    if !room[s].marched {
+                        return (r.mean_depth_m(), s as u16);
+                    }
+                    let behind = storm.cuts.iter().take_while(|&&h| h < p.y).count();
+                    let sr = &records[storm.first + behind];
+                    if sr.alpha() > 0.0 && sr.weight > 0.0 {
+                        key = key.max(sr.mean_depth_m() + 1.0);
+                    }
+                }
+            }
+        }
+        (key, DepthRoom::READY)
+    }
+
+    /// Settles the next steps of the walk by depth (`DepthRoom`) from `settled` on, and gives the new count: every
+    /// ready step nearer than the nearest a waiting step can stand, nearest first (equal keys in the plan's order),
+    /// marching volumes, nearest entry first, until one settles. A volume is marched only when the walk reaches its
+    /// entry, so a ray made opaque in front of it (the walk's early out) never marches it. Past the early out (`dark`:
+    /// a disc texel's walk for Tu alone, its light and T no longer change) the rest settle unmarched in their order.
+    #[allow(clippy::too_many_arguments)]
+    fn depth_settle(&self, d: Vec3f, look: &StackLook, texel: f32, records: &mut [VolumeMarch], room: &mut [DepthRoom], mut settled: usize, dark: bool) -> usize {
+        let n = self.plan.len();
+        loop {
+            // the nearest step still waiting (its key is the nearest it can stand)
+            let mut first: Option<usize> = None;
+            for j in 0..n {
+                if !room[j].done && room[j].wait != DepthRoom::READY && first.is_none_or(|f| room[j].key < room[f].key) {
+                    first = Some(j);
+                }
+            }
+            let bound = match first {
+                Some(f) if !dark => room[f].key,
+                _ => f32::INFINITY,
+            };
+            let start = settled;
+            loop {
+                let mut best: Option<usize> = None;
+                for j in 0..n {
+                    let s = &room[j];
+                    if !s.done && (s.wait == DepthRoom::READY || dark) && s.key < bound && best.is_none_or(|b| s.key < room[b].key) {
+                        best = Some(j);
+                    }
+                }
+                let Some(b) = best else { break };
+                room[b].done = true;
+                room[settled].order = b as u16;
+                settled += 1;
+            }
+            if settled > start {
+                return settled;
+            }
+            let wait = match first {
+                Some(f) if !dark => room[f].wait as usize,
+                // (keys that are not numbers, or past the early out: the rest in the plan's order)
+                _ => {
+                    for j in 0..n {
+                        if !room[j].done {
+                            room[j].done = true;
+                            room[settled].order = j as u16;
+                            settled += 1;
+                        }
+                    }
+                    return settled;
+                }
+            };
+            self.march_slot(wait, look, d, texel, records);
+            room[wait].marched = true;
+            for j in 0..n {
+                if !room[j].done && room[j].wait == wait as u16 {
+                    (room[j].key, room[j].wait) = self.depth_key(d, records, room, j);
+                }
+            }
+        }
+    }
+
+    /// The march of volume slot `v` along `d` into its records, as the lookup `look` chooses its GPU record.
+    fn march_slot(&self, v: usize, look: &StackLook, d: Vec3f, texel: f32, records: &mut [VolumeMarch]) {
+        let slot = &self.volumes[v];
+        let mine = &mut records[slot.first..slot.first + slot.segments];
+        let gpu = match look.gpu {
+            VolumeRecords::Attached => slot.gpu.as_ref(),
+            VolumeRecords::These(these) => these.get(v),
+            VolumeRecords::Cpu => None,
+        };
+        match &self.entries[slot.entry].class {
+            EntryClass::Volume(volume) => self.march_volume(slot, gpu, volume, d, texel, mine),
+            EntryClass::Placed(placed) => self.march_placed(slot, gpu, placed, d, texel, mine),
+            _ => {}
+        }
+    }
+
     /// The front-to-back walk: the light gathered, T and Tu. `sky` is what lies behind every cloud along `d` (a
-    /// volume's haze turns its light toward it), `texel` the lookup's (`composite_at`).
-    fn walk(&self, d: Vec3f, sky: Vec3f, look: &StackLook, texel: f32, disc_texel: bool, segments: &mut [CloudMarch], records: &mut [VolumeMarch]) -> (Vec3f, f32, f32) {
+    /// volume's haze turns its light toward it), `texel` the lookup's (`composite_at`); `looks` the look's ways through
+    /// the storms' shadows (`shadowed_sky`).
+    #[allow(clippy::too_many_arguments)]
+    fn walk(&self, d: Vec3f, sky: Vec3f, look: &StackLook, texel: f32, disc_texel: bool, segments: &mut [CloudMarch], records: &mut [VolumeMarch], looks: &mut [Option<ShadowedLook>]) -> (Vec3f, f32, f32) {
+        // Two or more volumes (a placed storm with a deck or heaps): the plan orders each volume by where its shell
+        // begins, and a storm's shell begins at the ground (its rain), so a storm 30 km off stood in front of a deck 6 km
+        // off that hides it. On such a stack an upward ray takes its steps by where they stand along it (`DepthRoom`).
+        // One volume, a classic march or a downward ray keep the plan's order.
+        let n = self.plan.len();
+        let by_depth = self.volumes.len() >= 2 && d.y > 0.0 && !self.plan.iter().any(|step| matches!(step, Step::Segment(_)));
+        if by_depth {
+            with_room(n, DepthRoom::CLEAR, &DEPTH_SPILL, |room| self.walk_steps(d, sky, look, texel, disc_texel, segments, records, looks, Some(room)))
+        } else {
+            self.walk_steps(d, sky, look, texel, disc_texel, segments, records, looks, None)
+        }
+    }
+
+    /// `walk`'s steps, in the plan's order without `depth`, by where they stand along `d` with it.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_steps(&self, d: Vec3f, sky: Vec3f, look: &StackLook, texel: f32, disc_texel: bool, segments: &mut [CloudMarch], records: &mut [VolumeMarch], looks: &mut [Option<ShadowedLook>], mut depth: Option<&mut [DepthRoom]>) -> (Vec3f, f32, f32) {
         // D1: a disc texel walks every entry; a classic-only stack walks every entry, as today. Past EARLY_OUT_T a disc
         // texel of a modern stack goes on for Tu alone (`dark`): its light and T stop where the lookup without the disc
         // stops, so the two differ by the disc alone (the preview's disc visibility, `Env::split_sky_discs`).
@@ -761,7 +1378,28 @@ impl CloudStack {
         let mut marched = false;
         // A slab's lookup and its shade from above, kept from its scud's step for its own (None: not looked up yet).
         let mut kept: Option<(usize, Seen, Option<f32>)> = None;
-        for step in &self.plan {
+        let by_depth = depth.is_some();
+        if let Some(room) = depth.as_deref_mut() {
+            self.depth_start(d, room);
+        }
+        let mut held = match (by_depth, self.volumes.iter().find_map(|slot| slot.cut_by)) {
+            (true, Some((storm, _))) => Some(CutShare { storm, left: self.volumes[storm].segments, light: Vec3f::default(), alpha: 0.0 }),
+            _ => None,
+        };
+        let n = self.plan.len();
+        let (mut j, mut settled) = (0usize, 0usize);
+        while j < n {
+            let at = match depth.as_deref_mut() {
+                Some(room) => {
+                    if j == settled {
+                        settled = self.depth_settle(d, look, texel, records, room, settled, dark);
+                    }
+                    room[j].order as usize
+                }
+                None => j,
+            };
+            j += 1;
+            let step = &self.plan[at];
             match *step {
                 Step::Flat(i) | Step::Scud(i) => {
                     let entry = &self.entries[i];
@@ -782,7 +1420,13 @@ impl CloudStack {
                     };
                     if shape.alpha > 0.0 && !dark {
                         let t_above = *shade.get_or_insert_with(|| if entry.shaded_from_above { cloud_light::t_above(&self.entries, i, &seen.shape, self.sun_dir, look.held) } else { 1.0 });
-                        l += entry.radiance(&self.lights[i], &seen, d, self.sun_dir, t_above, scud) * t;
+                        let lit = entry.radiance(&self.lights[i], &seen, d, self.sun_dir, t_above, scud);
+                        // a town's lamps from below, sent back by the one law (`below_reflectance`) at the shape's opacity
+                        let town = match self.town.get(i).and_then(Option::as_ref) {
+                            Some(town) => town.along(d) * (cloud_light::below_reflectance(self.lights[i].family, shape.cover, shape.tau) * shape.alpha * entry.brightness),
+                            None => Vec3f::default(),
+                        };
+                        l += (lit + town) * t;
                         t *= 1.0 - shape.alpha;
                     }
                     let shape = *shape;
@@ -813,7 +1457,16 @@ impl CloudStack {
                     if s.alpha > 0.0 {
                         if !dark {
                             let light = &self.lights[m];
-                            let lit = light.sun * s.sun + light.ambient * s.ambient + light.ground * s.bounce;
+                            // and a town's lamps from below by the one law (`below_reflectance`) at the whole march's
+                            // opacity, sent back by its nearest segment that draws, however the ray is cut
+                            let town = match self.town.get(m).and_then(Option::as_ref) {
+                                Some(town) if segments[..k].iter().all(|s| !(s.alpha > 0.0)) => {
+                                    let alpha = 1.0 - segments.iter().fold(1.0, |t, s| t * (1.0 - s.alpha));
+                                    town.along(d) * (cloud_light::below_reflectance(light.family, alpha, light.mean_tau) * alpha)
+                                }
+                                _ => Vec3f::default(),
+                            };
+                            let lit = light.sun * s.sun + light.ambient * s.ambient + light.ground * s.bounce + town;
                             l += lit * (self.entries[m].brightness * t);
                             t *= 1.0 - s.alpha;
                         }
@@ -825,7 +1478,7 @@ impl CloudStack {
                     let EntryClass::Volume(volume) = &self.entries[slot.entry].class else {
                         continue;
                     };
-                    let mine = &mut records[slot.first..slot.first + slot.cuts.len() + 1];
+                    let mine = &mut records[slot.first..slot.first + slot.segments];
                     // Marched once a ray, at its first segment: every later one comes after it in the walk. A lookup that
                     // draws a disc passes what the clouds pass along `d` itself, the whole ray's opacity at the march's
                     // width (the lit march's, bit for bit): the disc is a texel or less wide and the map draws it from
@@ -833,10 +1486,13 @@ impl CloudStack {
                     // texel's centre alone put a carved Cumulus' drawn disc 0.8 of its key). Its cloud stays the
                     // record's, the one the lookup without the disc reads, so the two differ by the disc alone: lit
                     // from its own march, the light that march differs by from the record's showed in the preview's
-                    // disc visibility (`Env::split_sky_discs`) as the sun's disc through an opaque body.
+                    // disc visibility (`Env::split_sky_discs`) as the sun's disc through an opaque body. A Cumulus'
+                    // far bank hides the disc as it hides the sky (`cumulus_opacity`).
                     if k == 0 {
                         if disc_texel {
-                            tu *= 1.0 - volume.shape().opacity(d, Self::march_width(texel), true);
+                            let width = Self::march_width(texel);
+                            let opacity = if self.entries[slot.entry].genus == CloudGenus::Cumulus { cumulus_opacity(volume, d, width) } else { volume.shape().opacity(d, width, true) };
+                            tu *= 1.0 - opacity;
                         }
                         if dark {
                             continue;
@@ -846,16 +1502,37 @@ impl CloudStack {
                             VolumeRecords::These(records) => records.get(v),
                             VolumeRecords::Cpu => None,
                         };
-                        self.march_volume(slot, gpu, volume, d, texel, mine);
+                        if !by_depth {
+                            self.march_volume(slot, gpu, volume, d, texel, mine);
+                        }
                     }
                     if dark {
                         continue;
                     }
                     let r = mine[k];
                     if r.alpha() > 0.0 {
-                        let (lit, alpha, opacity) = self.lit_record(slot.entry, &r, d, sky, look.held);
-                        l += lit * t;
-                        t *= 1.0 - alpha;
+                        let (lit, alpha, opacity) = self.lit_record(slot.entry, &r, d, self.sky_in_front(d, sky, &r, looks), look.held, self.town_alpha_of(mine, k));
+                        let share = match (held.as_ref(), slot.cut_by) {
+                            (Some(h), Some((s, span))) if h.left > 0 && s == h.storm && span.cut(d).is_finite() => match &self.entries[self.volumes[s].entry].class {
+                                EntryClass::Placed(placed) => {
+                                    let m = r.mean_depth_m();
+                                    placed.body_share(vec3f(d.x * m, height_at(m, d.y), d.z * m))
+                                }
+                                _ => 0.0,
+                            },
+                            _ => 0.0,
+                        };
+                        if share > 0.0 {
+                            let (front, rest) = CutShare::split(lit, alpha, share);
+                            l += front.0 * t;
+                            t *= 1.0 - front.1;
+                            if let Some(h) = held.as_mut() {
+                                h.hold(rest);
+                            }
+                        } else {
+                            l += lit * t;
+                            t *= 1.0 - alpha;
+                        }
                         if !disc_texel {
                             tu *= 1.0 - opacity;
                         }
@@ -867,7 +1544,7 @@ impl CloudStack {
                     let EntryClass::Placed(placed) = &self.entries[slot.entry].class else {
                         continue;
                     };
-                    let mine = &mut records[slot.first..slot.first + slot.cuts.len() + 1];
+                    let mine = &mut records[slot.first..slot.first + slot.segments];
                     if k == 0 {
                         if disc_texel {
                             tu *= 1.0 - placed.opacity(d);
@@ -880,20 +1557,32 @@ impl CloudStack {
                             VolumeRecords::These(records) => records.get(v),
                             VolumeRecords::Cpu => None,
                         };
-                        self.march_placed(slot, gpu, placed, d, texel, mine);
+                        if !by_depth {
+                            self.march_placed(slot, gpu, placed, d, texel, mine);
+                        }
                     }
                     if dark {
                         continue;
                     }
                     let r = mine[k];
                     if r.alpha() > 0.0 {
-                        let (lit, alpha, opacity) = self.lit_record(slot.entry, &r, d, sky, look.held);
+                        let (lit, alpha, opacity) = self.lit_record(slot.entry, &r, d, self.sky_in_front(d, sky, &r, looks), look.held, self.town_alpha_of(mine, k));
                         let rain = self.rain_sunlight(slot, placed, &r, d, k, texel, look.held);
                         l += (lit + rain) * t;
                         t *= 1.0 - alpha;
                         if !disc_texel {
                             tu *= 1.0 - opacity;
                         }
+                    }
+                }
+            }
+            // what of the cut volume's records lies in the storm's body, behind its last record
+            if let (Some(h), Step::Placed(v, _)) = (held.as_mut(), *step) {
+                if v == h.storm && h.left > 0 {
+                    h.left -= 1;
+                    if h.left == 0 && h.alpha > 0.0 {
+                        l += h.light * t;
+                        t *= 1.0 - h.alpha;
                     }
                 }
             }
@@ -925,6 +1614,12 @@ impl CloudStack {
             }
         }
         (1.0 - covered.clamp(0.0, 1.0)) * volume
+    }
+
+    /// A modern slab type stands in it (Stratus, Nimbostratus, Cirrostratus, Altostratus: `cloud_light::family_of`
+    /// Slab): its droplets' narrow peak round the sun (`cloud_light::droplet_phase`) is in the sky it draws.
+    pub fn has_droplet_peak(&self) -> bool {
+        self.entries.iter().any(|entry| !entry.classic && crate::cloud_light::has_droplet_peak(entry.genus))
     }
 
     /// The built entries, in the per-Env order (ascending height): index 0 is the front for upward rays.
@@ -1062,6 +1757,11 @@ impl LitEntry for CloudEntry {
             EntryClass::Classic(entry) => entry.cover_toward(d),
             EntryClass::Sheet(sheet) => sheet.cover_toward(d),
             EntryClass::Slab(slab) => slab.cover_toward(d),
+            // (a Cumulus with its far bank: the key's cone mean hides a sun sunk into it as the map's bank does)
+            EntryClass::Volume(volume) if self.genus == CloudGenus::Cumulus => {
+                let length = d.length();
+                if length > 0.0 { cumulus_opacity(volume, d / length, crate::cloud_volume_cumulus::COVER_WIDTH) } else { 0.0 }
+            }
             EntryClass::Volume(volume) => volume.cover_toward(d),
             EntryClass::Placed(placed) => placed.cover_toward(d),
         }
@@ -1082,7 +1782,8 @@ impl LitEntry for CloudEntry {
             EntryClass::Slab(slab) => slab.plane_cover(xz_m, octaves),
             // A cloud volume's shadow on a lower flat layer, at a point of its base.
             EntryClass::Volume(volume) => volume.shadow_cover(xz_m),
-            EntryClass::Placed(_) => 0.0,
+            // A placed storm's shadow at a point of its base (`PlacedVolume::shadow_cover`), cast on the volumes under it.
+            EntryClass::Placed(placed) => placed.shadow_cover(xz_m),
         }
     }
     fn volume_shell_m(&self) -> Option<(f32, f32)> {
@@ -1091,6 +1792,9 @@ impl LitEntry for CloudEntry {
             EntryClass::Placed(placed) => Some(placed.light_shell_m()),
             _ => None,
         }
+    }
+    fn casts_on_volumes(&self) -> bool {
+        matches!(self.class, EntryClass::Placed(_))
     }
     fn sun_share(&self) -> Option<f32> {
         match &self.class {
@@ -1153,7 +1857,7 @@ pub(crate) mod tests {
 
     /// Light for a stack built on its own (the Env builds its own from the atmosphere).
     fn inputs() -> LightInputs<'static> {
-        LightInputs { sun_dir: dir_from_az_el(200.0, 30.0), a_top: vec3f(0.1, 0.15, 0.3), ground_albedo: Vec3f::all(0.2), sun_at: &inputs_sun_at, sky_at: None }
+        LightInputs { sun_dir: dir_from_az_el(200.0, 30.0), a_top: vec3f(0.1, 0.15, 0.3), ground_albedo: Vec3f::all(0.2), sun_at: &inputs_sun_at, sky_at: None, town_below: None, sky_over: None }
     }
 
     fn look() -> StackLook<'static> {
@@ -1222,7 +1926,9 @@ pub(crate) mod tests {
 
         // The light record (design §12.1 item 9). A lookup of a 512 or 1024 bake reads the record of the texel holding
         // its direction, which is bit for bit the volume's own march at that texel's centre at that width; an exact
-        // lookup marches at 1024 and any other width marches at its own, and neither keeps a record.
+        // lookup marches at 1024 and any other width marches at its own, and neither keeps a record. Under its far band's
+        // top a Cumulus lookup draws the far bank (`cumulus_far_bank`) from such lookups; the record is read there by the
+        // lookup without the bank, and over the band the two are one.
         // (the Cumulus' slot: the Stratus and the Nimbostratus under it and the Stratocumulus are volumes too, the
         // volumes design §2.2)
         let slot_of = |stack: &CloudStack| stack.volumes.iter().position(|slot| stack.entries()[slot.entry].genus() == CloudGenus::Cumulus).expect("the Cumulus marches");
@@ -1238,9 +1944,17 @@ pub(crate) mod tests {
         let (mut got, mut own) = (vec![VolumeMarch::CLEAR; segments], vec![VolumeMarch::CLEAR; segments]);
         let tau = std::f32::consts::TAU;
         let centre = |x: usize, y: usize, width: usize| vec(ibl::equirect_uv_to_dir([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / (width / 2) as f32]));
+        let banked = |d: Vec3f| cumulus_far_band(volume.shape().shell_m(), d).is_some();
+        let record_lookup = |d: Vec3f, texel: f32, out: &mut [VolumeMarch]| {
+            if banked(d) {
+                stack.march_volume_at(slot, slot.gpu.as_ref(), volume, d, texel, out)
+            } else {
+                stack.march_volume(slot, slot.gpu.as_ref(), volume, d, texel, out)
+            }
+        };
         for (texel, width) in [(0.0f32, EXACT_WIDTH), (tau / 256.0, 256), (tau / 2048.0, 2048)] {
             for d in sky_dirs().into_iter().step_by(7) {
-                stack.march_volume(slot, slot.gpu.as_ref(), volume, d, texel, &mut got);
+                record_lookup(d, texel, &mut got);
                 volume.march(d, width, &cuts, &mut own);
                 assert_eq!(bits(&got), bits(&own), "a lookup {texel} wide at {d:?} marches at {width}");
             }
@@ -1257,7 +1971,7 @@ pub(crate) mod tests {
                     let inside = vec(ibl::equirect_uv_to_dir([(x as f32 + 0.5 + jx) / width as f32, (y as f32 + 0.5 + jy) / (width / 2) as f32]));
                     volume.march(centre(x, y, width), width, &cuts, &mut own);
                     for d in [centre(x, y, width), inside] {
-                        stack.march_volume(slot, slot.gpu.as_ref(), volume, d, tau / width as f32, &mut got);
+                        record_lookup(d, tau / width as f32, &mut got);
                         assert_eq!(bits(&got), bits(&own), "the {width} record at texel ({x}, {y}), read along {d:?}");
                     }
                     // A lookup that draws a disc differs from the one without it by the disc alone, passed as the volume
@@ -1268,7 +1982,7 @@ pub(crate) mod tests {
                     let lookup = |discs: Vec3f| stack.composite_at(inside, sky, discs, &look(), tau / width as f32);
                     let (with, without) = (lookup(disc), lookup(Vec3f::default()));
                     let passed = with - without;
-                    let own_pass = 1.0 - volume.shape().opacity(inside, width, true);
+                    let own_pass = 1.0 - cumulus_opacity(volume, inside, width);
                     assert!((passed.x - passed.y).abs() < 1.0e-5 && (passed.x - passed.z).abs() < 1.0e-5, "a disc's lookup at {width} along {inside:?} adds light: {passed:?}");
                     assert!(passed.x >= -1.0e-5 && passed.x <= own_pass + 1.0e-5, "a disc's lookup at {width} along {inside:?} passes {} where its volume passes {own_pass}", passed.x);
                     if own_pass == 0.0 {
@@ -1417,14 +2131,21 @@ pub(crate) mod tests {
 
     /// What an entry shows along the unit direction `d` in a bake `width` texels wide: a flat entry's shape (the width
     /// does not change it); a cloud volume's unfaded opacity there as its cover, faded at the horizon as its alpha (the
-    /// compositor's own fade).
+    /// compositor's own fade; a Cumulus with its far bank and unfaded, as the compositor draws it).
     fn shape_at(entry: &CloudEntry, d: Vec3f, width: usize) -> Shape {
         match &entry.class {
             EntryClass::Volume(volume) => {
-                // (normalised as `CloudVolume::cover_toward` normalises: at 1024 its cover is the cover function's)
+                // (normalised as `CloudVolume::cover_toward` normalises: at 1024 its cover is the cover function's; a
+                // Cumulus with its far bank, and no fade, as `lit_record` draws it)
                 let length = d.length();
-                let cover = if length > 0.0 { volume.shape().opacity(d / length, width, true) } else { 0.0 };
-                let alpha = if cover > 0.0 { cover * horizon_fade(d.y / length) } else { 0.0 };
+                let cumulus = entry.genus == CloudGenus::Cumulus;
+                let cover = match length > 0.0 {
+                    true if cumulus => cumulus_opacity(volume, d / length, width),
+                    true => volume.shape().opacity(d / length, width, true),
+                    false => 0.0,
+                };
+                let fade = if cumulus { 1.0 } else { horizon_fade(d.y / length) };
+                let alpha = if cover > 0.0 { cover * fade } else { 0.0 };
                 Shape { cover, alpha, ..Shape::default() }
             }
             // a placed volume: its opacity, unfaded (its rain and base stand on the horizon: `lit_record` skips the fade)

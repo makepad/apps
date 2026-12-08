@@ -493,7 +493,7 @@ mod tests {
         ]);
         let t_prev = Instant::now();
         let (_, ev_prev, _) = session.preview_param(&key, &val, None).expect("preview_param");
-        let _prev_scene = crate::plate_scene::build_preview_on(&ev_prev, &session.model.name, false, None, None);
+        let _prev_scene = crate::plate_scene::build_preview_on(&ev_prev, &session.model.name, fab_printability::SurfaceOverlay::None, None, None);
         let prev_ms = t_prev.elapsed().as_secs_f64() * 1000.0;
 
         println!(

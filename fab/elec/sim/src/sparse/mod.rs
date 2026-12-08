@@ -115,6 +115,33 @@ impl<S: Scalar> Lu<S> {
             Lu::Sparse(s) => s.refactor_dirty(vals, dirty),
         }
     }
+    /// `factor(vals)`, bit for bit, through the sparse LU's refactor plan where its current factor
+    /// kept every preferred pivot (`SparseLu::refactor_if_pref`); the dense LU factors.
+    pub fn refactor_if_pref(&mut self, vals: &[S]) -> Result<(), Singular> {
+        match self {
+            Lu::Dense(d) => d.factor(vals),
+            Lu::Sparse(s) => s.refactor_if_pref(vals),
+        }
+    }
+    /// Four `solve` calls, one per lane of `b`, bit for bit (`SparseLu::solve_4`); `w` is the
+    /// workspace. The dense LU solves the lanes one by one.
+    pub fn solve_4(&mut self, b: &mut [[S; 4]], w: &mut Vec<[S; 4]>) {
+        match self {
+            Lu::Dense(d) => {
+                let mut lane = vec![S::ZERO; b.len()];
+                for m in 0..4 {
+                    for (x, y) in lane.iter_mut().zip(b.iter()) {
+                        *x = y[m];
+                    }
+                    d.solve(&mut lane);
+                    for (y, x) in b.iter_mut().zip(&lane) {
+                        y[m] = *x;
+                    }
+                }
+            }
+            Lu::Sparse(s) => s.solve_4(b, w),
+        }
+    }
     pub fn solve(&mut self, b: &mut [S]) {
         match self {
             Lu::Dense(d) => d.solve(b),

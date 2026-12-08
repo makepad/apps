@@ -87,10 +87,10 @@ impl Planes {
         self.multi[at] = medium.light_rgb(multi);
     }
 
-    /// Every texel of the four planes times `k`.
-    fn scale(&mut self, k: f32) {
+    /// Every texel of the four planes times `k`, per channel.
+    fn scale(&mut self, k: Vec3f) {
         for plane in [&mut self.air, &mut self.haze, &mut self.strat, &mut self.multi] {
-            plane.iter_mut().for_each(|texel| *texel *= k);
+            plane.iter_mut().for_each(|texel| *texel = *texel * k);
         }
     }
 
@@ -428,13 +428,14 @@ impl ViewerSky {
         self.dip
     }
 
-    /// Every light it gives times `k` (`Atmosphere::lifted`): the band's haze, the air's light and the ground's own
-    /// light through it. The transmittances stay, so a caller's ground is seen through the air as it was.
-    pub(super) fn scale(&mut self, k: f32) {
+    /// Every light it gives times `k` per channel (`Atmosphere::lifted`, `Atmosphere::with_star`): the band's haze,
+    /// the air's light and the ground's own light through it. The transmittances stay, so a caller's ground is seen
+    /// through the air as it was.
+    pub(super) fn scale(&mut self, k: Vec3f) {
         self.band.scale(k);
         self.ground.scale(k);
         self.aerial.scale(k);
-        self.lit.iter_mut().for_each(|texel| *texel *= k);
+        self.lit.iter_mut().for_each(|texel| *texel = *texel * k);
     }
 
     /// The in-scattered light `planes` at view elevation `e` and azimuth `phi` from the sun: the phases for that

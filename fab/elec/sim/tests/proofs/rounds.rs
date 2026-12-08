@@ -7,7 +7,7 @@ use fab_elec_sim::livesim::{run_live, LiveSim, LiveSpec, Replan, Snapshots};
 use fab_elec_sim::circuit::{Boundary, BoundaryKind, CtlKind};
 use fab_elec_sim::rounds::{end_shift, seed_from, Block, Coupling, EndRecord, EndShift, Helpers, HolderPort, Lag, Planner, Post, RoundPlan, Warm, SHADOW_ACT, SHADOW_FIGURES};
 use fab_elec_sim::analysis::partition::{Land, PartOpts};
-use fab_elec_sim::analysis::round::{plan_blocks, plan_blocks_kept, warm_plan, BlockPlan, BlockPlanner, RoundMap};
+use fab_elec_sim::analysis::round::{plain_plans, plan_blocks, plan_blocks_kept, warm_plan, BlockPlan, BlockPlanner, RoundMap};
 use fab_elec_sim::analysis::states::StateCache;
 use fab_elec_sim::stamp::UnknownInfo;
 use fab_elec_sim::{GpioParams, HoldKind, ModelKind, PinMode, PinPull, Record, SimCircuit, SimDiag, Sink, SinkState, Solver, Source, Wave};
@@ -1286,6 +1286,99 @@ fn a_warm_planner_gives_the_cold_ones_plan() {
     let after = plan(&open, &ahead, Some(&cores));
     assert!((after.map.key_maps, after.map.kept) == (0, cold.map.key_maps) && what(&after) == what(&cold),
         "a plan made ahead as a board opens keeps every map the plan after it needs: {} made, {} kept", after.map.key_maps, after.map.kept);
+}
+
+/// Four driven pads on a supply: three each through an RC filter and a resistor into one mix
+/// node (on a capacitor, and on a listener through a resistor into its own), the fourth lighting
+/// an LED through its resistor. Each pad's states move its own filter and the mix, and change no
+/// value at the mix: every pad's states test its cut as the base does.
+fn pads_into_a_mix() -> SimCircuit {
+    let mut c = SimCircuit::new();
+    c.v("supply", "vdd", "0", Source::dc(3.3));
+    c.model("led", ModelKind::Diode, &[("is", 1e-18), ("n", 2.0), ("cjo", 5e-12)]);
+    for p in ["pa", "pb", "pc", "pd"] {
+        c.gpio(&format!("{p}0"), p, "vdd", "0", PARAMS, PinMode::OutLow);
+        if p == "pd" {
+            c.r("rled", p, "a", 330.0);
+            c.d("dled", "a", "0", "led");
+        } else {
+            c.r(&format!("r{p}"), p, &format!("{p}1"), 10e3);
+            c.c(&format!("c{p}"), &format!("{p}1"), "0", 10e-9);
+            c.r(&format!("rm{p}"), &format!("{p}1"), "mix", 100e3);
+        }
+    }
+    c.c("cmix", "mix", "0", 1e-9);
+    c.r("rlis", "mix", "lis", 1e6);
+    c.c("clis", "lis", "0", 1e-9);
+    c
+}
+
+/// A plan skips what in the key's states is the base's bit for bit (`round::plain_plans` turns it
+/// off): a held test that reads no value or stamp a state changes is the base's, measured once
+/// for every state that shares it; a block whose matrix a state leaves as the base's takes the
+/// base's responses, the matrices left respond once over the states, and states alike in every
+/// block share a map. Planned cold either way, on two cores, the pads into a mix give the
+/// same plan, round map past its counts, report past its timings and counts, and held search
+/// (islands, merges, every cut's figures in every state), bit for bit; the same tests are judged,
+/// and the skipping plan takes more of them from before (from the base).
+#[test]
+fn a_plan_that_skips_what_is_the_bases_is_the_plain_plan() {
+    let mut run = LiveSim::new(pads_into_a_mix(), ValuePlan::default(), 1, spec(SAMPLE, SAMPLE)).expect("the board's operating point converges");
+    let mut record = Record::default();
+    record.begin(&run.solver().unknowns);
+    advance(&mut run, 0.25e-3, &mut record);
+    let (s, t) = (run.solver().clone(), run.t());
+    let cores = Helpers { post: pool(2), count: 2 };
+    let plan = || plan_blocks_kept(&pads_into_a_mix(), &s, t, &RAIL_OPTS, &StateCache::default(), Some(&cores), None).expect("the board plans").expect("the board splits");
+    let skipping = plan();
+    let plain = plain_plans(plan);
+    eprintln!("{}", skipping.report);
+    let what = |p: &BlockPlan| {
+        let h = &p.held;
+        (format!("{:?}\n{:?}", p.plan, RoundMap { ms: 0.0, key_maps: 0, kept: 0, ..p.map.clone() }), p.report.lines().skip(2).collect::<Vec<_>>().join("\n"), format!("{:?}\n{:?}\n{:?}", h.islands, h.merges, h.nodes))
+    };
+    let (a, b) = (what(&skipping), what(&plain));
+    assert_eq!(a.2, b.2, "the held search: the same islands, merges and cuts with their figures in every state");
+    assert_eq!(a.0, b.0, "the same plan and round map");
+    assert_eq!(a.1, b.1, "the same report past its timings and counts");
+    let (hs, hp) = (&skipping.held.searched, &plain.held.searched);
+    assert!(hs.states >= 6 && plain.map.key_maps > 0, "the board has the key's states and maps in them: {} states, {} maps", hs.states, plain.map.key_maps);
+    assert_eq!((hs.state_tests, hs.state_failed, hs.guard_tests), (hp.state_tests, hp.state_failed, hp.guard_tests), "the same tests judged in the other states");
+    assert!(hs.memo > hp.memo, "the skipping plan takes tests shared with the base from there: {} taken from before, plainly {}", hs.memo, hp.memo);
+}
+
+/// Slice 5b's reuse in the planner (`Lu::refactor_if_pref` in the held tests and the round map's
+/// responses, alike right-hand sides solved once and four at a time, the key's maps passed at the
+/// plain bars taken under the keep rule's) changes no plan. The pads into a mix are planned cold
+/// on a cache and then again with that plan in force, on the same cache: the second plan maps
+/// nothing (every map it needs passed at the plain bars), and its plan, round map past its counts
+/// and held search are a cold planner's with the plan in force on a fresh cache, bit for bit.
+#[test]
+fn held_and_round_slice5b_bit_exact_and_replan_cache_reuse() {
+    let mut run = LiveSim::new(pads_into_a_mix(), ValuePlan::default(), 1, spec(SAMPLE, SAMPLE)).expect("the board's operating point converges");
+    let mut record = Record::default();
+    record.begin(&run.solver().unknowns);
+    advance(&mut run, 0.25e-3, &mut record);
+    let (s, t) = (run.solver().clone(), run.t());
+    let cores = Helpers { post: pool(2), count: 2 };
+    let plan = |cache: &StateCache, in_force: Option<&RoundPlan>| {
+        plan_blocks_kept(&pads_into_a_mix(), &s, t, &RAIL_OPTS, cache, Some(&cores), in_force).expect("the board plans").expect("the board splits")
+    };
+    let what = |p: &BlockPlan| {
+        let h = &p.held;
+        (format!("{:?}\n{:?}", p.plan, RoundMap { ms: 0.0, key_maps: 0, kept: 0, ..p.map.clone() }), format!("{:?}\n{:?}\n{:?}", h.islands, h.merges, h.nodes))
+    };
+    let cache = StateCache::default();
+    let cold = plan(&cache, None);
+    assert!(cold.map.key_maps > 0, "the cold plan maps the key's states: {} maps", cold.map.key_maps);
+    let replan = plan(&cache, Some(&cold.plan));
+    assert_eq!(replan.map.key_maps, 0, "the plan made again in force maps nothing: its maps passed at the plain bars ({} kept)", replan.map.kept);
+    assert!(replan.map.kept > 0, "it takes them from the cache");
+    let fresh = plan(&StateCache::default(), Some(&cold.plan));
+    assert!(fresh.map.key_maps > 0, "a cold planner with the plan in force maps afresh");
+    let (a, b) = (what(&replan), what(&fresh));
+    assert_eq!(a.1, b.1, "the held search: the same islands, merges and cuts with their figures in every state");
+    assert_eq!(a.0, b.0, "the same plan and round map as a cold planner's with the plan in force");
 }
 
 /// A pad and its listener: the pad on its pull-up, the listener on it through `rlis` into 1 nF.

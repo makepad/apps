@@ -25,6 +25,7 @@ pub struct CrateSpec {
     pub local_lints: Vec<String>,
     pub dev_dependencies: Vec<String>,
     pub dependencies: Vec<String>,
+    pub path_only_dependencies: Vec<String>,
 }
 
 pub const LOCAL_FILES: [&str; 2] = ["Cargo.toml", "src/lib.rs"];
@@ -58,6 +59,7 @@ pub struct DepMap {
     pub path: Option<String>,
     pub version: String,
     pub features: Vec<String>,
+    pub dev_features: Option<Vec<String>>,
     pub default_features: bool,
 }
 
@@ -116,6 +118,7 @@ pub struct Outcome {
 }
 
 pub struct Literal {
+    pub before_strip: bool,
     pub id: String,
     pub upstream: String,
     pub file: String,
@@ -319,6 +322,9 @@ impl Table {
                         report_sites: row.strings("report_sites")?,
                         rust_roots: row.strings("rust_roots")?,
                         copy: row.strings("copy")?, keep: row.strings("keep")?, dependencies: row.strings("dependencies")?,
+                        path_only_dependencies: if row.fields.contains_key("path_only_dependencies") {
+                            row.strings("path_only_dependencies")?
+                        } else { Vec::new() },
                     };
                     relative(&spec.upstream, &at)?;
                     relative(&spec.dest, &at)?;
@@ -378,6 +384,7 @@ impl Table {
                         DepTarget::Drop
                     } else { return Err(format!("{at}: missing dependency target")); };
                     let mapping = DepMap { target, version, path,
+                        dev_features: row.fields.contains_key("dev_features").then(|| row.strings("dev_features")).transpose()?,
                         features: row.strings("features")?, default_features: row.boolean("default_features")? };
                     if dependencies.insert(name.clone(), mapping).is_some() { return Err(format!("{at}: duplicate dependency {name}")); }
                 }
@@ -409,7 +416,8 @@ impl Table {
                     orphans.push(Orphan { upstream, item, name, production, public, shadowed, trait_impl });
                 }
                 ("literal", true) => {
-                    let rule = Literal { id: row.string("id")?, upstream: row.string("upstream")?, file: row.string("file")?,
+                    let before_strip = row.fields.contains_key("before_strip") && row.boolean("before_strip")?;
+                    let rule = Literal { before_strip, id: row.string("id")?, upstream: row.string("upstream")?, file: row.string("file")?,
                         find: row.string("find")?, replace: row.string("replace")?, expected: row.count("expected")? };
                     relative(&rule.file, &at)?;
                     if rule.id.is_empty() || rule.find.is_empty() { return Err(format!("{at}: empty literal rule id or search text")); }
@@ -429,6 +437,11 @@ impl Table {
         for spec in &crates {
             for name in spec.dependencies.iter().chain(&spec.dev_dependencies) {
                 if !dependencies.contains_key(name) { return Err(format!("{path}:1: {}: no dependency map for {name}", spec.upstream)); }
+            }
+            for name in &spec.path_only_dependencies {
+                if !spec.dependencies.contains(name) || dependencies[name].path.is_none() || dependencies[name].version.is_empty() {
+                    return Err(format!("{path}: {}: {name} has no versioned path dependency to override", spec.upstream));
+                }
             }
         }
         for rule in &known_failures {

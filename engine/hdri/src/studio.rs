@@ -19,10 +19,10 @@
 //! Kelvin/tint colour (luminance 1) or an explicit rgb, times 2^intensity_ev.
 
 use makepad_draw::*;
-use super::{az_el_from_dir, dir_from_az_el, Blend, EnvSun, LightParams, LightShape, RoomParams, StudioParams, CASTER_REFERENCE_WIDTH, KELVIN_RANGE};
-use super::room::{disc_daylight, Ground, MirrorProxy, Room, RoomLight, Stand, DEFAULT_REACH};
+use super::{az_el_from_dir, Blend, EnvSun, LightParams, LightShape, RoomParams, StudioParams, CASTER_REFERENCE_WIDTH};
+use super::room::{disc_daylight, Ground, MirrorProxy, Room, RoomLight, Stand, Veil, DEFAULT_REACH};
 use super::pattern::PatternLight;
-use crate::sky::{luminance, xyz_to_linear_rgb};
+use crate::sky::luminance;
 use super::shaped::{box_x_sign, face_frame, half_extents, stroke_box, ShapedLight};
 use super::space::{beam_exponent, beam_factor};
 use super::shape::ArcPath;
@@ -31,61 +31,18 @@ use super::gels::gel_stack;
 use super::spectrum::light_source_rgb;
 use super::image_light::{ImageSet, LightImage};
 use super::light_fx::LightFx;
-use super::light_model::{candle::CandleLight, LightModel, ModelHit};
+use super::light_model::{candle::CandleLight, LightModel, ModelHit, StandLamp, StandMirror, StandProbe, MODEL_RAYS, STAND_PROBE_WIDTH};
+
+/// A chrome stand's look is the mean of CHROME_RAYS x CHROME_RAYS rays over each of a model's rays (`Studio::chrome_seen`).
+const CHROME_RAYS: usize = 4;
 use super::caster::{caster_drawn, caster_flag, rows_by, serial_rows, BrightBox, CasterBloom, CasterLayer, RowRunner};
 use std::borrow::Cow;
 
-/// Strength of a full ±1 tint: at +1 green is cut to about a third of red and blue.
-const TINT_STRENGTH: f32 = 0.4;
-
-/// Clamps into [lo, hi]. A NaN becomes `lo`, because `f32::max` ignores NaN; this
-/// is unlike `f32::clamp`, which passes NaN through.
-fn sane(x: f32, lo: f32, hi: f32) -> f32 {
-    x.max(lo).min(hi)
-}
-
-/// Linear Rec.709 colour of a blackbody at `kelvin` (1000..=20000), scaled to luminance 1.
-///
-/// **Source of the fit.** The chromaticity comes from Krystek's rational fit of the
-/// Planckian locus in CIE 1960 (u, v): M. Krystek, "An algorithm to calculate
-/// correlated colour temperature", Color Research & Application 10(1), 1985. The
-/// coefficients are as reproduced in Wikipedia's "Planckian locus" article.
-///
-/// **Accuracy.** The fit is within about 1e-4 in (u, v) from 1000 K to 15000 K.
-/// Extrapolated to 20000 K it drifts by about 5e-4 (measured against the Robertson
-/// 1968 isotemperature table and a cubic-spline locus), which cannot be seen at that
-/// blue end.
-///
-/// **Conversion.** (u, v) goes to (x, y), then to XYZ with Y = 1, then to linear
-/// Rec.709 through the same XYZ matrix sky.rs uses.
-///
-/// **Below about 1900 K** the locus leaves the Rec.709 gamut and blue goes
-/// negative. Blue is clipped to 0 and the colour rescaled, so the luminance stays 1.
-pub fn kelvin_to_rgb(kelvin: f32) -> Vec3f {
-    let t = sane(kelvin, KELVIN_RANGE.0, KELVIN_RANGE.1);
-    let t2 = t * t;
-    let u = (0.860_117_73 + 1.541_182_6e-4 * t + 1.286_412_2e-7 * t2)
-        / (1.0 + 8.424_202e-4 * t + 7.081_451_4e-7 * t2);
-    let v = (0.317_398_73 + 4.228_062_6e-5 * t + 4.204_816_8e-8 * t2)
-        / (1.0 - 2.897_418_2e-5 * t + 1.614_560_6e-7 * t2);
-    let d = 2.0 * u - 8.0 * v + 4.0;
-    let x = 3.0 * u / d;
-    let y = 2.0 * v / d;
-    let big_x = x / y;
-    let big_z = (1.0 - x - y) / y;
-    let rgb = xyz_to_linear_rgb([big_x, 1.0, big_z]);
-    rgb / luminance(rgb).max(1.0e-6)
-}
-
-/// A green/magenta correction as an RGB multiplier.
-/// - -1 is a strong plus-green, +1 a strong minus-green (magenta), 0 is neutral.
-/// - It is scaled to luminance 1, so it shifts the hue of a white light without
-///   changing its brightness.
-pub fn tint_rgb(tint: f32) -> Vec3f {
-    let t = sane(tint, -1.0, 1.0) * TINT_STRENGTH;
-    let m = vec3f(1.0 + t, 1.0 - t, 1.0 + t);
-    m / luminance(m)
-}
+pub use makepad_hdri_studio::{kelvin_to_rgb, light_frame, project, project_held, tint_rgb, LightFrame, KEY_MAX_SPREAD_DEG, PROJECT_MIN_COS};
+pub(super) use makepad_hdri_studio::{sd_round_rect, MIN_EDGE};
+use makepad_hdri_studio::{backdrop_gradient, blend_mask, even_disc_facing, integrate_box_key, ring_facing, AnalyticMask, KeyIntegral, StudioLightShape, KEY_GRID};
+#[cfg(test)]
+use makepad_hdri_studio::ellipse_distance;
 
 /// A light's peak radiance, times 2^intensity_ev, behind its gels.
 /// - With `rgb` set, that explicit colour is used as given.
@@ -139,203 +96,11 @@ pub fn light_white(light: &LightParams) -> Vec3f {
 fn held_light_white(light: &LightParams) -> Vec3f {
     // A named source's spectrum gives the colour in place of the Kelvin's,
     // tinted the same way (the knob LED's Kelvin is part of its spectrum).
-    let white = light_source_rgb(light).unwrap_or_else(|| kelvin_to_rgb(light.kelvin));
-    let c = white * tint_rgb(light.tint);
-    // Back to luminance 1: a tint on a coloured light (a sodium lamp, 3200 K)
-    // moves the product's luminance off 1.
-    c / luminance(c).max(1.0e-6)
-}
-
-/// A light's angular frame. `center` points at the light. `right` and `up` span the
-/// tangent plane its shape is drawn in; both are unit length and perpendicular to
-/// `center`, and `right x up = center`.
-///
-/// Plan P1: a light placed in 3D (`space::space_frame`) has a `face`: the
-/// normal of its own plane, out of its back (`right x up`), with `right` and
-/// `up` its own axes in that plane, which passes through `center` (its real
-/// place over its distance). Its points are still `center + right x + up y`,
-/// but a direction's (x, y) is where it meets that plane (`project`). None:
-/// the tangent plane at `center`, every 2D light's.
-#[derive(Clone, Copy, Debug)]
-pub struct LightFrame {
-    pub center: Vec3f,
-    pub right: Vec3f,
-    pub up: Vec3f,
-    pub face: Option<Vec3f>,
-}
-
-impl LightFrame {
-    /// The way the face's front looks: back at the camera for a 2D light
-    /// (`-center`), the face's own front for a 3D one.
-    pub fn front(&self) -> Vec3f {
-        -self.face.unwrap_or(self.center)
-    }
-
-    /// The cosine of the cone round `center` that holds the box of half
-    /// extents `half` in this frame's plane. In a tangent plane its corner,
-    /// 1 / sqrt(1 + hx² + hy²). On a 3D face the farthest of its four corners
-    /// (the directions within an angle under 90 degrees of `center` are a
-    /// convex cone, so it holds the box when it holds the corners), or -1 (all
-    /// round) when a corner lies 90 degrees or more out.
-    pub fn cover_cos(&self, half: Vec2f) -> f32 {
-        if self.face.is_none() {
-            return 1.0 / (1.0 + half.x * half.x + half.y * half.y).sqrt();
-        }
-        let mut worst = 1.0f32;
-        for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let q = self.center + self.right * (sx * half.x) + self.up * (sy * half.y);
-            let c = q.dot(self.center) / q.length().max(1.0e-12);
-            if !(c > 0.0) {
-                return -1.0;
-            }
-            worst = worst.min(c);
-        }
-        worst
-    }
-
-    /// The angle round `center` that holds everything within `r` of the
-    /// middle in this frame's plane: atan(r) in a tangent plane, the cone of
-    /// the box round that disc on a 3D face (`cover_cos`).
-    pub fn cone_radius(&self, r: f32) -> f32 {
-        match self.face {
-            None => r.atan(),
-            Some(_) => self.cover_cos(vec2f(r, r)).max(-1.0).min(1.0).acos(),
-        }
+    match light_source_rgb(light) {
+        Some(white) => makepad_hdri_studio::tint_white(white, light.tint),
+        None => makepad_hdri_studio::studio_light_white(light.kelvin, light.tint),
     }
 }
-
-/// The frame of a light at (azimuth, elevation), turned by `roll_deg`.
-///
-/// **Unrolled** it is `ibl::softbox`'s basis: `right = normalize(cross(+Y, center))`,
-/// `up = cross(center, right)`. `right` is the horizontal direction of decreasing
-/// azimuth, which is the viewer's left when facing the light; `up` tilts back over
-/// the viewer's head as the light climbs.
-///
-/// **At the poles** `cross(+Y, center)` vanishes and any perpendicular will do. The
-/// azimuth's own horizontal direction is used, which is the limit of the basis as
-/// the light climbs, so the frame stays continuous up to the zenith.
-///
-/// **Roll.** Positive roll turns the shape counter-clockwise as the viewer sees it.
-/// Because `right` points to the viewer's left, that turn carries `right` toward
-/// `-up`.
-pub fn light_frame(azimuth_deg: f32, elevation_deg: f32, roll_deg: f32) -> LightFrame {
-    let center = dir_from_az_el(azimuth_deg, elevation_deg);
-    let mut right = Vec3f::cross(vec3f(0.0, 1.0, 0.0), center);
-    if right.length_squared() < 1.0e-8 {
-        let (sin_az, cos_az) = azimuth_deg.to_radians().sin_cos();
-        right = vec3f(-cos_az, 0.0, -sin_az);
-    }
-    let right = right.normalize();
-    let up = Vec3f::cross(center, right);
-    let (sin_r, cos_r) = roll_deg.to_radians().sin_cos();
-    LightFrame {
-        center,
-        right: right * cos_r - up * sin_r,
-        up: up * cos_r + right * sin_r,
-        face: None,
-    }
-}
-
-/// Gnomonic tangent-plane coordinates of `dir` in `frame`: `dir`'s right and up
-/// components divided by its component along the centre. Great circles through the
-/// frame map to straight lines, so a rect keeps straight sides.
-///
-/// Returns None when `dir` is more than about 87 degrees from the centre (dot <
-/// [`PROJECT_MIN_COS`]), where the projection runs off to infinity.
-///
-/// Plan P1: on a 3D face (`LightFrame::face`) the coordinates are where the
-/// ray along `dir` meets the face's plane, its offset from `center` along
-/// `right` and `up` (the plane's own coordinates, orthonormal in it). None
-/// where the ray does not meet it in front of the camera: the plane runs
-/// through the camera (edge-on) or lies the other way. A 2D frame's is the
-/// same thing for the plane facing the camera.
-pub fn project(frame: &LightFrame, dir: Vec3f) -> Option<Vec2f> {
-    if let Some(n) = frame.face {
-        let t = frame.center.dot(n) / dir.dot(n);
-        // Written negated so a NaN (edge-on, or a NaN direction) is rejected too.
-        if !(t > 0.0 && t < f32::INFINITY) {
-            return None;
-        }
-        let at = dir * t - frame.center;
-        return Some(vec2f(at.dot(frame.right), at.dot(frame.up)));
-    }
-    let c = dir.dot(frame.center);
-    // Written negated so a NaN direction is rejected too.
-    if !(c >= PROJECT_MIN_COS) {
-        return None;
-    }
-    Some(vec2f(dir.dot(frame.right) / c, dir.dot(frame.up) / c))
-}
-
-/// [`project`]'s limit: the smallest dot with the centre it places, about 87
-/// degrees out, where the tangent plane is already 20 units from the centre.
-pub const PROJECT_MIN_COS: f32 = 0.05;
-
-/// [`project`], held at its limit: a direction further out than the plane
-/// reaches comes back on the limit's circle, along its own bearing round the
-/// centre, so what is laid in the plane goes on continuously past it. Only a
-/// stroke draws that far from its middle (D3, L:180: a grid or a window there
-/// stepped to fully bright where the plane ended). None only straight behind
-/// the centre, where there is no bearing, and for NaN.
-pub fn project_held(frame: &LightFrame, dir: Vec3f) -> Option<Vec2f> {
-    if let Some(t) = project(frame, dir) {
-        return Some(t);
-    }
-    // A 3D face has no limit to hold at: a ray that misses its plane is off it.
-    if frame.face.is_some() {
-        return None;
-    }
-    let (x, y) = (dir.dot(frame.right), dir.dot(frame.up));
-    let bearing = (x * x + y * y).sqrt();
-    if !(bearing > 1.0e-6) {
-        return None;
-    }
-    let c = PROJECT_MIN_COS;
-    let limit = (1.0 - c * c).sqrt() / c;
-    Some(vec2f(x, y) * (limit / bearing))
-}
-
-/// Narrowest soft edge, in tangent units (about 0.006 degrees). A "hard" edge still
-/// gets this much, so the step is resolved below a pixel and never becomes a
-/// stair-step in an 8K bake.
-pub(super) const MIN_EDGE: f32 = 1.0e-4;
-/// P2: how deep, as a share of a long disc's depth (its short half axis),
-/// its soft edge's ramp starts (Softness / 2 + Penumbra) when the edge
-/// begins to read the exact ellipse distance, and by when it reads it
-/// alone (`PreparedLight::deep`). The first-order distance's levels have
-/// no waist down to half the depth (in the limit of a needle they are
-/// convex to exactly half) and are waisted deeper; blending from 0.5 to
-/// 0.6 leaves no waist at any depth for aspects from 1.25:1 to 100:1
-/// (review round 1 of P2, measured just below the peak). A ramp starting no
-/// deeper than half the depth draws as before P2, bit for bit: so does
-/// every disc without a picture, whose Softness reaches half the depth at
-/// most; only a picture's Penumbra reaches deeper. (At Softness 0 the
-/// narrowest edge, `MIN_EDGE`, starts a Penumbra 0.5 ramp a hair past half:
-/// a disc whose short side is a degree or more reads a blend under 1 %.)
-const DISC_EXACT_FROM: f32 = 0.5;
-const DISC_EXACT_BY: f32 = 0.6;
-/// With hotspot 1 the edge of the shape is e^-4 (about 2%) of its centre.
-const HOTSPOT_FALLOFF: f32 = 4.0;
-/// Grid points per axis of the key light's integral over its reach box
-/// ([`key_emission`]). A grid four times finer moves the built-in keys by under
-/// 0.01 % and the worst case in the tests, a hard ring a twentieth of its radius thick,
-/// by 0.09 %.
-const KEY_GRID: usize = 256;
-
-/// D2: the widest a stroke or a ring may spread round its middle and still be
-/// the key, in degrees: the widest key cone a rect or a disc gets (half their
-/// 170 degree limit). A stroke round the whole horizon has no middle to light
-/// from, and a ring round the sky lies far out all round its middle: the
-/// engine's light would come from straight up, lighting little and no
-/// vertical surface, while all of the light left the map's lighting.
-pub const KEY_MAX_SPREAD_DEG: f32 = 85.0;
-
-/// Steps across a Ring light's band, soft edge included, and round a
-/// quarter of it, of [`PreparedLight::ring_facing`]'s polar sum (a ring is
-/// mirrored across both its axes). A circle needs one step round (its light
-/// depends on the radius alone).
-const RING_FACING_STEPS: usize = 256;
-const RING_FACING_TURNS: usize = 32;
 
 /// D2: whether `light` is a stroke or a Ring light that spreads wider round
 /// its middle than a key of [`KEY_MAX_SPREAD_DEG`] can, so that marked as the
@@ -394,12 +159,6 @@ fn stroke_too_wide_to_lead(shaped: &ShapedLight) -> bool {
     let reaches_too_far = shaped.stroke_cones().is_some_and(|(_, cos_radius, _)| !(cos_radius >= limit));
     let lies_too_far_out = shaped.stroke_line_facing().is_some_and(|facing| !(facing >= even_disc_facing(limit)));
     reaches_too_far || lies_too_far_out
-}
-
-/// An even disc of half-angle r, `cos_r` its cosine: a surface facing it
-/// receives π sin²r / 2π(1 - cos r) = (1 + cos r) / 2 of its light.
-fn even_disc_facing(cos_r: f32) -> f32 {
-    0.5 * (1.0 + cos_r)
 }
 
 /// Coarse cells per axis of [`over_cone`]'s grid over a key's covering cone.
@@ -464,6 +223,14 @@ pub struct Studio {
     /// sun's on the ground does: the engine's key light carries only what
     /// the key itself shows, and the room it lights is the environment's.
     room: Option<std::sync::Arc<Room>>,
+    /// How the room's night lights its helipads' lights (`Room::with_night`: lit, frame, halo, visibility), set by the
+    /// outside before the room is built (`set_room_night`); none lit by default.
+    room_night: (f32, f32, f32, f32),
+    /// The cathedral round the camera, in place of the gradient and the room (`build_cathedral`), built once for its
+    /// parameters (cathedral/scene.rs).
+    cathedral: Option<std::sync::Arc<crate::cathedral::scene::Scene>>,
+    /// The office round the camera, in place of the room's box (`RoomParams::office`, office/app.rs).
+    office: Option<crate::office::app::InStudio>,
     /// The texel, radians, the room's floor mirror is built for: the map's
     /// this studio is prepared for (`new_with`'s width), held to at least
     /// CASTER_REFERENCE_WIDTH's as a caster's raster and a pattern's are, so
@@ -519,7 +286,7 @@ impl Studio {
     ///
     /// No pictures: an image light is drawn plain (see `new_with`).
     pub fn new(studio: &StudioParams, lights: &[LightParams]) -> Studio {
-        Studio::new_with(studio, lights, &ImageSet::default(), false, CASTER_REFERENCE_WIDTH, &serial_rows)
+        Studio::new_with(studio, lights, &ImageSet::default(), false, 1.0, CASTER_REFERENCE_WIDTH, &serial_rows)
     }
 
     /// `new` with the pictures image lights show (`Env::new_with` passes
@@ -536,7 +303,12 @@ impl Studio {
     /// A soft caster's raster is laid out for a map `width` wide, its rows
     /// spread by `run` (`caster::RowRunner`); `new` builds them for
     /// CASTER_REFERENCE_WIDTH on this thread.
-    pub(super) fn new_with(studio: &StudioParams, lights: &[LightParams], images: &ImageSet, against_sky: bool, width: usize, run: RowRunner) -> Studio {
+    ///
+    /// `lamp_gain` lifts every lamp (a light that adds its own light: not a caster, a flag, or a window filled with sky)
+    /// by that factor after clamp() holds it, as its level times the factor (`Env`'s night's unit, `night::adaptation`):
+    /// a lamp at the top of its EV range keeps its ratio to an adapted sky. 1 leaves every light its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with(studio: &StudioParams, lights: &[LightParams], images: &ImageSet, against_sky: bool, lamp_gain: f32, width: usize, run: RowRunner) -> Studio {
         // The backdrop as clamp() holds it (D17); each light holds its own
         // (`PreparedLight::new`, `LightFx::new`).
         let studio = &studio.clamped();
@@ -545,7 +317,15 @@ impl Studio {
         let enabled: Vec<&LightParams> = lights.iter().filter(|l| l.enabled && !l.is_lightning() && (!l.is_caster() || caster_drawn(l, images))).collect();
         // What the shared code draws: a light as it is, a caster as its flag.
         let drawn: Vec<Cow<LightParams>> = enabled.iter().map(|l| if l.is_caster() { Cow::Owned(caster_flag(l)) } else { Cow::Borrowed(*l) }).collect();
-        let prepared: Vec<PreparedLight> = drawn.iter().map(|l| PreparedLight::new_for(l, images, width)).collect();
+        let lamp = |l: &LightParams| lamp_gain != 1.0 && !l.is_caster() && l.blend() == Blend::Add && !l.gobo.as_ref().is_some_and(|g| g.fill_sky);
+        let prepared: Vec<PreparedLight> = enabled
+            .iter()
+            .zip(&drawn)
+            .map(|(original, l)| {
+                let prepared = PreparedLight::new_for(l, images, width);
+                if lamp(original) { prepared.lifted(lamp_gain) } else { prepared }
+            })
+            .collect();
         // A caster is never the key, whatever it is marked: clamp() clears
         // its key, but the studio may be handed lights clamp() has not held.
         let key_index = enabled
@@ -556,7 +336,14 @@ impl Studio {
         // same order as the prepared lights above. Before the key: a flag's
         // gobo cuts what the flag takes out of the key (B8). A caster's is
         // its pattern.
-        let fx: Vec<LightFx> = drawn.iter().map(|l| LightFx::new(l, images).against_sky(against_sky)).collect();
+        let fx: Vec<LightFx> = enabled
+            .iter()
+            .zip(&drawn)
+            .map(|(original, l)| {
+                let fx = LightFx::new(l, images).against_sky(against_sky);
+                if lamp(original) { fx.lifted(lamp_gain) } else { fx }
+            })
+            .collect();
         let casters: Vec<Option<CasterLayer>> = enabled.iter().map(|l| if l.is_caster() { CasterLayer::new(l, images, width, run) } else { None }).collect();
         let models: Vec<Option<LightModel>> = drawn.iter().zip(&fx).map(|(l, fx)| if l.is_caster() { None } else { LightModel::new(l, fx.modifier()) }).collect();
         let any_fx = fx.iter().any(|fx| !fx.is_plain()) || casters.iter().flatten().any(|c| !c.is_plain()) || models.iter().any(Option::is_some);
@@ -582,6 +369,9 @@ impl Studio {
             models,
             in_room,
             room: None,
+            room_night: (0.0, 1.0, 0.0, 1.0),
+            cathedral: None,
+            office: None,
             texel: std::f32::consts::TAU / width.max(CASTER_REFERENCE_WIDTH) as f32,
             mirrored: Vec::new(),
             mirror_flags: Vec::new(),
@@ -624,7 +414,8 @@ impl Studio {
     /// read through the outside it is seen in): its floor takes the ground's
     /// albedo, gloss and roughness, and its bounce the ground's mean albedo.
     pub(super) fn build_room(&mut self, p: &RoomParams, sky: &(dyn Fn(Vec3f) -> Vec3f + Sync), hot: &[(Vec3f, f32)], ground: Option<Ground>, cancelled: &dyn Fn() -> bool, run: RowRunner) -> bool {
-        let mut shell = Room::new(p);
+        let (lit, frame, halo, visibility) = self.room_night;
+        let mut shell = Room::new(p).with_night(lit, frame, halo, visibility);
         if let Some(ground) = ground {
             shell = shell.with_ground(ground);
         }
@@ -640,6 +431,7 @@ impl Studio {
         }
         let mut placed = Vec::new();
         let mut stands = Vec::new();
+        let mut modelled_stands = Vec::new();
         for (i, info) in self.in_room.iter().enumerate() {
             if !info.lights {
                 continue;
@@ -655,7 +447,15 @@ impl Studio {
             let Some(light) = light else { continue };
             // (a candle stands on its own mount)
             if info.stand.unwrap_or(p.stands) && !self.is_candle(i) {
-                stands.push(light.stand);
+                // (a light whose model has a mount over the floor stands on a 3D stand of its own,
+                // light_model_stand.rs; decided here on the shell, so the room leaves out its pole and legs exactly
+                // when the model's stand is built)
+                let stand = Stand { modelled: true, ..light.stand };
+                let modelled = shell.stands_on_floor(&stand) && self.models[i].as_ref().is_some_and(|m| m.stands_over(shell.floor_y()));
+                stands.push(Stand { modelled, ..light.stand });
+                if modelled {
+                    modelled_stands.push(i);
+                }
             }
             placed.extend(light.pieces);
         }
@@ -672,17 +472,87 @@ impl Studio {
         // The daylight: the openings with the outside's light through each, and the discs out there.
         let openings = shell.openings();
         // a real window lets in its panes' share (its frame and bars keep the rest out)
-        let windows: Vec<_> = openings.into_iter().map(|opening| (opening, opening.daylight(sky, hot) * opening.glass)).collect();
-        let daylight = if windows.is_empty() { Vec::new() } else { hot.iter().map(|&(dir, radius)| disc_daylight(sky, dir, radius)).collect() };
+        // (a room standing on the ground: its mouths' light over the horizon and under it apart, from the same looks)
+        let on_ground = shell.on_ground();
+        let windows: Vec<_> = openings
+            .into_iter()
+            .map(|opening| {
+                let (radiance, (over, under)) = if on_ground { opening.daylight_and_halves(sky, hot, Some(-p.camera_height_m)) } else { (opening.daylight(sky, hot), (Vec3f::default(), Vec3f::default())) };
+                (opening, radiance * opening.glass, (over * opening.glass, under * opening.glass))
+            })
+            .collect();
+        // (an arched room's skylights: the outside's light on each row, the discs then added as the row faces them)
+        let skies: Vec<Vec3f> = shell.skylight_rows().iter().map(|row| row.daylight(sky, hot)).collect();
+        // (the discs light the room only through its openings; skylights alone take them into their glow)
+        let discs: Vec<_> = if windows.is_empty() && skies.is_empty() { Vec::new() } else { hot.iter().map(|&(dir, radius)| disc_daylight(sky, dir, radius)).collect() };
+        let daylight = if windows.is_empty() { Vec::new() } else { discs.clone() };
+        let shell = if on_ground {
+            shell.with_daylight_halves(windows, daylight)
+        } else {
+            shell.with_daylight(windows.into_iter().map(|(opening, radiance, _)| (opening, radiance)).collect(), daylight)
+        };
+        let shell = if skies.is_empty() { shell } else { shell.with_skylight_light(&skies, &discs) };
         let light = |k: usize, d: Vec3f, foot: f32| self.mirrored_light(k, d, sky, foot);
-        // The pattern lights' housed tubes' bodies (pattern.rs `housings`).
-        let housings = self.lights.iter().filter_map(|l| l.shaped.as_ref()?.pattern()).map(|p| p.housings().to_vec()).collect();
+        let support = |k: usize| self.mirrored_support(k);
+        // The pattern lights' housed tubes' bodies (pattern.rs `housings`), each list with whether no stand holds its
+        // light (a hung one then hangs from wires).
+        let housings = self
+            .lights
+            .iter()
+            .zip(&self.in_room)
+            .filter_map(|(l, info)| Some((l.shaped.as_ref()?.pattern()?.housings().to_vec(), !info.stand.unwrap_or(p.stands))))
+            .collect();
         let room = shell
-            .with_daylight(windows, daylight)
             .with_lights(placed, &stands)
             .with_housings(housings)
             .with_grids(run)
-            .with_mirror(proxies, self.texel, &light, sky, run);
+            .with_mirror(proxies, self.texel, &light, &support, sky, run);
+        // The heads with a stand of their own stand it on the floor, lit by the room where it stands: its light round
+        // the stand, the lights' pieces for a satin finish's highlights and, where it has chrome, the room it mirrors.
+        let mut placed_stands = Vec::new();
+        for i in modelled_stands {
+            let Some(model) = self.models[i].as_mut() else { continue };
+            let at = model.set_stand(room.floor_y());
+            placed_stands.push((i, at, model.stand_probe_at()));
+        }
+        let axes = [vec3f(1.0, 0.0, 0.0), vec3f(-1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, -1.0, 0.0), vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0)];
+        let started = std::time::Instant::now();
+        let probes = placed_stands.iter().map(|(_, _, p)| p.len()).sum::<usize>();
+        let lit: Vec<_> = placed_stands
+            .into_iter()
+            .map(|(i, at, probe_at)| {
+                let cubes: Vec<[Vec3f; 6]> = at.iter().map(|&p| axes.map(|n| room.irradiance_apart(p, n, &|_| false))).collect();
+                // (each piece's beam toward the stand's middle)
+                let mid = at.iter().fold(Vec3f::default(), |s, p| s + *p) / at.len().max(1) as f32;
+                let lamps = room
+                    .lights()
+                    .iter()
+                    .map(|l| {
+                        let w = (l.pos - mid).normalize();
+                        let k = if l.shaped_beam { self.fx[l.entry].beam(w, self.in_room[l.entry].casts) } else { 1.0 };
+                        StandLamp { pos: l.pos, normal: l.normal, near: l.near, intensity: l.intensity * k, omni: l.omni }
+                    })
+                    .collect();
+                let probes: Option<Vec<StandProbe>> = probe_at.iter().map(|&o| self.stand_probe(&room, o, sky, run)).collect();
+                (i, at, cubes, lamps, probes.unwrap_or_default())
+            })
+            .collect();
+        if !lit.is_empty() {
+            log!("hdri room: {} stands lit, {probes} chrome probes, in {:.1} ms", lit.len(), started.elapsed().as_secs_f64() * 1.0e3);
+        }
+        for (i, at, cubes, lamps, probes) in lit {
+            if let Some(model) = self.models[i].as_mut() {
+                model.set_stand_light(&at, cubes, lamps, probes);
+            }
+        }
+        // Their stands and heads shade the floor, and the floor mirrors their stands (room_standing.rs).
+        let solids: Vec<_> = self.models.iter().enumerate().filter_map(|(i, m)| m.as_ref()?.floor_solid(i)).collect();
+        let room = if solids.is_empty() {
+            room
+        } else {
+            let beam = |entry: usize, w: Vec3f| self.fx[entry].beam(w, self.in_room[entry].casts);
+            room.with_floor_solids(solids, &beam, run)
+        };
         // The candles' models take the room's light where they stand (their own flames apart).
         let candles: Vec<usize> = (0..self.models.len()).filter(|&i| self.is_candle(i)).collect();
         for &i in &candles {
@@ -708,14 +578,60 @@ impl Studio {
         (0..self.models.len()).any(|i| self.is_candle(i))
     }
 
+    /// The candle lights' flames as small lights shining all round, for what stands round them outdoors (a mesh scene's
+    /// faces): each flame's middle (the map's frame, metres) and its intensity every way, per channel, in its light's
+    /// colour (as a room takes them, `box_room_lights_3d`).
+    pub fn candle_flames(&self) -> Vec<(Vec3f, Vec3f)> {
+        let mut out = Vec::new();
+        for (i, model) in self.models.iter().enumerate() {
+            if let Some(model) = model {
+                out.extend(model.candle_flames().into_iter().map(|(p, k)| (p, self.lights[i].color * k)));
+            }
+        }
+        out
+    }
+
+    /// The candle lights alone along `dir` (the map's frame) for a texel `texel` radians tall, as `draw_model` draws
+    /// them over what lies behind: the light they add and the share of what lies behind they hide, all of them in list
+    /// order. None where no candle light is met: for what stands behind them drawn after the map (a mesh scene's
+    /// faces, a yacht's table under its tea lights) to be drawn under them again.
+    pub fn candles_over(&self, dir: Vec3f, texel: f32) -> Option<(Vec3f, f32)> {
+        let (mut own, mut keep, mut met) = (Vec3f::default(), 1.0f32, false);
+        for (i, model) in self.models.iter().enumerate() {
+            let Some(model) = model.as_ref().filter(|m| m.candle_middle().is_some()) else { continue };
+            let light = &self.lights[i];
+            let mut add = Vec3f::default();
+            let cover = model.trace(dir, texel, |_, hit, w| {
+                if let ModelHit::Candle(h) = hit {
+                    add += (vec3f(light.color.x * h.rel.x, light.color.y * h.rel.y, light.color.z * h.rel.z) + h.plain * luminance(light.color) + h.abs) * w;
+                }
+            });
+            if cover > 0.0 || add != Vec3f::default() {
+                met = true;
+                own = own * (1.0 - cover) + add;
+                keep *= 1.0 - cover;
+            }
+        }
+        met.then_some((own, 1.0 - keep))
+    }
+
+    /// How far along `dir` (unit, the map's frame) from the camera the nearest candle light's model begins: its bound's
+    /// near side along the look (`LightModel::candle_middle`, `LightModel::candle_radius`). None without candles.
+    pub fn candles_nearest(&self, dir: Vec3f) -> Option<f32> {
+        self.models.iter().flatten().filter_map(|m| Some((m.candle_middle()?, m.candle_radius()?))).map(|(c, r)| (c.dot(dir) - r).max(0.0)).reduce(f32::min)
+    }
+
     /// Lights the candles' models outdoors (Sky mode): the floor's light `lit`, its key `key` (the map's frame), the
-    /// ground's albedo. A room's candles are lit by the room instead (`build_room`).
-    pub fn light_candles_outdoors(&mut self, lit: crate::floor::FloorLighting, key: Option<Vec3f>, ground: Vec3f) {
+    /// ground's albedo; a floor candle's pool round it but where `on_mesh` says its foot (the map's frame) stands on a
+    /// mesh scene's face (a yacht's table: the mesh pass lights the faces with the flames). A room's candles are lit by
+    /// the room instead (`build_room`).
+    pub fn light_candles_outdoors(&mut self, lit: crate::floor::FloorLighting, key: Option<Vec3f>, ground: Vec3f, on_mesh: &dyn Fn(Vec3f) -> bool) {
         if self.room.is_some() {
             return;
         }
         for model in self.models.iter_mut().flatten() {
-            model.set_candle_light(CandleLight::Sky { lit, key, ground });
+            let pool = !model.candle_foot().is_some_and(on_mesh);
+            model.set_candle_light(CandleLight::Sky { lit, key, ground, pool });
         }
     }
 
@@ -740,6 +656,18 @@ impl Studio {
         }
         let flags = self.mirror_flags[k].iter().map(|&j| (&self.lights[j], &self.fx[j], self.casters[j].as_ref()));
         dimmed_by(flags, d, w)
+    }
+
+    /// Where the floor mirror's light `k` (`mirrored`) can draw: its shape's cull cone (axis, cosine of its half
+    /// angle), outside which `mirrored_light` is black (its drawing stops there, and the lights after it only dim it).
+    /// None where no such cone is known: a window filled with sky, a light without a shape, a cone all round.
+    fn mirrored_support(&self, k: usize) -> Option<(Vec3f, f32)> {
+        let i = self.mirrored[k];
+        if self.fx[i].fills_with_sky() {
+            return None;
+        }
+        let cull = self.lights[i].shaped.as_ref()?.cull();
+        (cull.cos_max >= -1.0).then_some((cull.axis, cull.cos_max))
     }
 
     /// Entry `i` alone over black along `d`, as the map draws it for a texel
@@ -808,10 +736,10 @@ impl Studio {
         if self.lights[i].shaped.as_ref().is_some_and(|s| s.pattern().is_some()) {
             // A pattern is cut into a grid (`pattern_room_lights`): its area
             // as the length that stands as as many pieces at ROOM_PIECE_DEG.
-            let (across, down) = face_spans(&self.lights[i].frame, self.lights[i].half);
+            let (across, down) = face_spans(&self.lights[i].frame, self.lights[i].analytic.half);
             return across * down / ROOM_PIECE_DEG.to_radians();
         }
-        let reach = self.lights[i].reach;
+        let reach = self.lights[i].analytic.reach;
         let frame = &self.lights[i].frame;
         if frame.face.is_some() {
             // A 3D face: the angle between the ends of its long side, as the camera sees them.
@@ -849,19 +777,19 @@ impl Studio {
         let flags = dimmers(&self.lights[i + 1..], &self.fx[i + 1..], &self.casters[i + 1..]);
         let black = Vec3f::default();
         let frame = &light.frame;
-        let along_x = light.reach.x >= light.reach.y;
+        let along_x = light.analytic.reach.x >= light.analytic.reach.y;
         let count = pieces_over(self.room_length(i, info), piece_arc);
         // The long side's half angle, which the pieces share evenly.
         let half_angle = 0.5 * self.room_length(i, info);
         let n = 24usize;
         let n_long = n.max(BOX_PIECE_SAMPLES * count);
         let (nx, ny) = if along_x { (n_long, n) } else { (n, n_long) };
-        let cell = vec2f(2.0 * light.reach.x / nx as f32, 2.0 * light.reach.y / ny as f32);
+        let cell = vec2f(2.0 * light.analytic.reach.x / nx as f32, 2.0 * light.analytic.reach.y / ny as f32);
         let mut pieces = vec![(Vec3f::default(), 0.0f32, Vec3f::default()); count];
         for jy in 0..ny {
-            let y = -light.reach.y + (jy as f32 + 0.5) * cell.y;
+            let y = -light.analytic.reach.y + (jy as f32 + 0.5) * cell.y;
             for jx in 0..nx {
-                let x = -light.reach.x + (jx as f32 + 0.5) * cell.x;
+                let x = -light.analytic.reach.x + (jx as f32 + 0.5) * cell.x;
                 let r2 = 1.0 + x * x + y * y;
                 if !(r2 <= BOX_FAR_TAN * BOX_FAR_TAN) {
                     continue;
@@ -897,7 +825,7 @@ impl Studio {
         let to_surface = room.reach(center);
         let distance = info.distance.unwrap_or(DEFAULT_REACH * to_surface).min(0.95 * to_surface).max(0.3);
         let normal = fx.face_normal();
-        let stand = Stand { at: center * distance, half_height: light.half.y.max(light.half.x) * distance, by_bottom: false };
+        let stand = Stand { at: center * distance, half_height: light.analytic.half.y.max(light.analytic.half.x) * distance, by_bottom: false, modelled: false };
         let mut out = Vec::with_capacity(count);
         for &(emission, solid, toward) in &pieces {
             if !(luminance(emission) > 0.0) || !(solid > 0.0) {
@@ -924,6 +852,7 @@ impl Studio {
                 entry: i,
                 shaped_beam: fx.shapes_beam(info.casts),
                 omni: false,
+                cone: fx.cone(),
             });
         }
         (!out.is_empty()).then_some(InRoomLight { pieces: out, stand })
@@ -965,30 +894,31 @@ impl Studio {
                     entry: i,
                     shaped_beam: false,
                     omni: true,
+                    cone: 0.0,
                 })
                 .collect();
             let at = self.models[i].as_ref().and_then(LightModel::candle_middle).unwrap_or(out[0].pos);
-            return Some(InRoomLight { pieces: out, stand: Stand { at, half_height: 0.0, by_bottom: true } });
+            return Some(InRoomLight { pieces: out, stand: Stand { at, half_height: 0.0, by_bottom: true, modelled: false } });
         }
         let fx = &self.fx[i];
         let flags = dimmers(&self.lights[i + 1..], &self.fx[i + 1..], &self.casters[i + 1..]);
         let black = Vec3f::default();
         let frame = &light.frame;
-        let along_x = light.reach.x >= light.reach.y;
+        let along_x = light.analytic.reach.x >= light.analytic.reach.y;
         let count = pieces_over(self.room_length(i, info), piece_arc);
         let n = 24usize;
         let n_long = n.max(BOX_PIECE_SAMPLES * count);
         let (nx, ny) = if along_x { (n_long, n) } else { (n, n_long) };
-        let cell = vec2f(2.0 * light.reach.x / nx as f32, 2.0 * light.reach.y / ny as f32);
+        let cell = vec2f(2.0 * light.analytic.reach.x / nx as f32, 2.0 * light.analytic.reach.y / ny as f32);
         let d = space.distance;
         // A patch's area on the face, square metres: the plane is the face over its distance.
         let da = cell.x * cell.y * d * d;
         // (intensity, area where it draws, luminance-weighted place, the weights)
         let mut pieces = vec![(Vec3f::default(), 0.0f32, Vec3f::default(), 0.0f32); count];
         for jy in 0..ny {
-            let y = -light.reach.y + (jy as f32 + 0.5) * cell.y;
+            let y = -light.analytic.reach.y + (jy as f32 + 0.5) * cell.y;
             for jx in 0..nx {
-                let x = -light.reach.x + (jx as f32 + 0.5) * cell.x;
+                let x = -light.analytic.reach.x + (jx as f32 + 0.5) * cell.x;
                 let q = frame.center + frame.right * x + frame.up * y;
                 let dir = q.normalize();
                 let own = if fx.fills_with_sky() {
@@ -1007,7 +937,7 @@ impl Studio {
                 let k = if count == 1 {
                     0
                 } else {
-                    let (at, half) = if along_x { (x, light.reach.x) } else { (y, light.reach.y) };
+                    let (at, half) = if along_x { (x, light.analytic.reach.x) } else { (y, light.analytic.reach.y) };
                     (((at + half) / (2.0 * half) * count as f32).max(0.0) as usize).min(count - 1)
                 };
                 let piece = &mut pieces[k];
@@ -1031,11 +961,12 @@ impl Studio {
                 entry: i,
                 shaped_beam: fx.shapes_beam(info.casts),
                 omni: false,
+                cone: fx.cone(),
             });
         }
         // The stand holds the face's middle; its half height is how far the face reaches up and down.
-        let tall = d * (frame.up.y.abs() * light.half.y + frame.right.y.abs() * light.half.x);
-        (!out.is_empty()).then_some(InRoomLight { pieces: out, stand: Stand { at: frame.center * d, half_height: tall, by_bottom: true } })
+        let tall = d * (frame.up.y.abs() * light.analytic.half.y + frame.right.y.abs() * light.analytic.half.x);
+        (!out.is_empty()).then_some(InRoomLight { pieces: out, stand: Stand { at: frame.center * d, half_height: tall, by_bottom: true, modelled: false } })
     }
 
     /// Plan P2: entry `i`, a pattern light, as lights in the room: its
@@ -1106,10 +1037,11 @@ impl Studio {
                 entry: i,
                 shaped_beam: fx.shapes_beam(info.casts),
                 omni: false,
+                cone: fx.cone(),
             })
             .collect();
         let tall = d * (frame.up.y.abs() * half.y + frame.right.y.abs() * half.x);
-        (!out.is_empty()).then_some(InRoomLight { pieces: out, stand: Stand { at: frame.center * d, half_height: tall, by_bottom: true } })
+        (!out.is_empty()).then_some(InRoomLight { pieces: out, stand: Stand { at: frame.center * d, half_height: tall, by_bottom: true, modelled: false } })
     }
 
     /// Entry `i`, a stroke (`room_stroke`: its axis, covering cone and
@@ -1178,12 +1110,42 @@ impl Studio {
                 entry: i,
                 shaped_beam: fx.shapes_beam(info.casts),
                 omni: false,
+                cone: fx.cone(),
             });
             // The piece's own half extent: half its length and the band's reach.
             placed.push(((k as f32 + 0.5) / count as f32, (0.5 * arc + path.reach()).min(1.5).tan() * distance));
         }
         let middle = placed.iter().enumerate().min_by(|(_, a), (_, b)| (a.0 - 0.5).abs().total_cmp(&(b.0 - 0.5).abs())).map(|(k, _)| k);
-        Some(middle.map(|k| InRoomLight { stand: Stand { at: out[k].pos, half_height: placed[k].1, by_bottom: false }, pieces: out }))
+        Some(middle.map(|k| InRoomLight { stand: Stand { at: out[k].pos, half_height: placed[k].1, by_bottom: false, modelled: false }, pieces: out }))
+    }
+
+    /// Builds the cathedral of `p` as this studio's base (cathedral/scene.rs `Scene::build`: its light on `run`'s
+    /// workers, or the last one built for the same parameters). False when `cancelled` stopped it, as `build_room`.
+    pub(super) fn build_cathedral(&mut self, p: &crate::params::CathedralParams, cancelled: &dyn Fn() -> bool, run: RowRunner) -> bool {
+        self.cathedral = crate::cathedral::scene::Scene::build(p, cancelled, run);
+        self.cathedral.is_some()
+    }
+
+    /// The cathedral along `d` (map frame, unit) seen from its eye, for a lookup whose texel is `texel` radians (0 for
+    /// a point). None without a cathedral.
+    pub fn cathedral_radiance(&self, d: Vec3f, texel: f32) -> Option<Vec3f> {
+        Some(self.cathedral.as_ref()?.radiance(d, texel))
+    }
+
+    /// Stands the office `office` round the camera as this studio's base (office/app.rs), its eye `eye`.
+    pub(super) fn set_office(&mut self, office: std::sync::Arc<crate::office::Office>, eye: Vec3f) {
+        self.office = Some(crate::office::app::InStudio { office, eye });
+    }
+
+    /// The office along `d` (map frame, unit) seen from its eye, for a lookup whose texel is `texel` radians (0 for a
+    /// point). None without an office.
+    pub fn office_radiance(&self, d: Vec3f, texel: f32) -> Option<Vec3f> {
+        Some(self.office.as_ref()?.radiance(d, texel))
+    }
+
+    /// The night the room's helipads' lights are seen in (`Room::with_night`), for the next `build_room`.
+    pub(super) fn set_room_night(&mut self, lit: f32, frame: f32, halo: f32, visibility: f32) {
+        self.room_night = (lit, frame, halo, visibility);
     }
 
     /// Whether the base is a room (`build_room`) instead of the gradient.
@@ -1191,16 +1153,96 @@ impl Studio {
         self.room.is_some()
     }
 
+    /// The room's even bounce (`Room::bounce`), once it is built.
+    pub fn room_bounce(&self) -> Option<Vec3f> {
+        self.room.as_ref().map(|room| room.bounce())
+    }
+
     /// The room along `d` (map frame, unit), the lights' light on it, its
     /// mirror and its rigging, and through an open wall `sky(d)`, for a
     /// lookup whose texel is `texel` radians (0 for a point; the mirror
     /// filters over it, `Room::radiance`). None without a room: the base is
-    /// `backdrop(d)`.
-    pub fn room_radiance(&self, d: Vec3f, texel: f32, sky: &dyn Fn(Vec3f) -> Vec3f) -> Option<Vec3f> {
+    /// `backdrop(d)`. `veil`, where given, is the weather the room's surfaces are seen through (`Room::radiance`).
+    pub fn room_radiance(&self, d: Vec3f, texel: f32, sky: &dyn Fn(Vec3f) -> Vec3f, veil: Option<&Veil<'_>>) -> Option<Vec3f> {
         let room = self.room.as_ref()?;
         let beam = |entry: usize, w: Vec3f| self.fx[entry].beam(w, self.in_room[entry].casts);
         let light = |k: usize, w: Vec3f, foot: f32| self.mirrored_light(k, w, sky, foot);
-        Some(room.radiance(d, texel, &beam, sky, &light))
+        Some(room.radiance(d, texel, &beam, sky, &light, veil))
+    }
+
+    /// The room as a chrome stand at `o` (the map's frame, metres) mirrors it (light_model.rs `StandProbe`): its
+    /// radiance every way from there (`Room::radiance_from`), rows spread by `run`. None where `run` left a row out.
+    fn stand_probe(&self, room: &Room, o: Vec3f, sky: &(dyn Fn(Vec3f) -> Vec3f + Sync), run: RowRunner) -> Option<StandProbe> {
+        let (w, h) = (STAND_PROBE_WIDTH, STAND_PROBE_WIDTH / 2);
+        let beam = |entry: usize, d: Vec3f| self.fx[entry].beam(d, self.in_room[entry].casts);
+        let light = |k: usize, d: Vec3f, foot: f32| self.mirrored_light(k, d, sky, foot);
+        let rows: Vec<std::sync::Mutex<Vec<Vec3f>>> = (0..h).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        run(h, &|y| {
+            let row = (0..w).map(|x| room.radiance_from(o, StandProbe::dir(w, x, y), &beam, sky, &light)).collect();
+            *rows[y].lock().unwrap() = row;
+        });
+        let rows: Vec<Vec<Vec3f>> = rows.into_iter().map(|r| r.into_inner().unwrap()).collect();
+        if rows.iter().any(|r| r.len() != w) {
+            return None;
+        }
+        let data: Vec<Vec3f> = rows.into_iter().flatten().collect();
+        Some(StandProbe { width: w, data })
+    }
+
+    /// A chrome stand's mirror (`ModelHit::Lit`) where its mirrored ray `dir` from `at` (the map's frame) first meets
+    /// a light's head instead of the room: the face it shows there drawn as the map draws it (`face_radiance`), or a
+    /// head's solid black. None where it meets none.
+    fn mirrored_head(&self, at: Vec3f, dir: Vec3f, texel: f32) -> Option<Vec3f> {
+        let mut best: Option<(f32, usize, Option<(Vec3f, f32)>)> = None;
+        for (j, model) in self.models.iter().enumerate() {
+            let Some(m) = model else { continue };
+            if let Some((t, face)) = m.cast_face_from(at, dir) {
+                if best.as_ref().is_none_or(|b| t < b.0) {
+                    best = Some((t, j, face));
+                }
+            }
+        }
+        let (_, j, face) = best?;
+        Some(face.map_or(Vec3f::default(), |(f, mirror)| self.face_radiance(j, f, dir, mirror, texel)))
+    }
+
+    /// A stand's radiance (`ModelHit::Lit`): where it is chrome, the lights' faces put in what it mirrors.
+    fn stand_radiance(&self, radiance: Vec3f, mirror: Option<StandMirror>, texel: f32) -> Vec3f {
+        match mirror.and_then(|m| Some(radiance + (self.mirrored_head(m.at, m.dir, texel)? - m.room) * m.share)) {
+            Some(c) => c,
+            None => radiance,
+        }
+    }
+
+    /// A chrome stand of `model` seen along `d` over a footprint `foot` radians wide: the mean of CHROME_RAYS x
+    /// CHROME_RAYS looks spread over it that meet the stand (`stand_radiance`). A thin chrome tube mirrors a light's
+    /// face in a band far narrower than a ray's footprint, which a single look per ray catches on some rays and not
+    /// their neighbours (a dashed streak). None where none meets it.
+    fn chrome_seen(&self, model: &LightModel, d: Vec3f, foot: f32, texel: f32) -> Option<Vec3f> {
+        let e1 = if d.y.abs() < 0.9 { Vec3f::cross(d, vec3f(0.0, 1.0, 0.0)) } else { Vec3f::cross(d, vec3f(1.0, 0.0, 0.0)) }.normalize();
+        let e2 = Vec3f::cross(d, e1);
+        let (mut sum, mut n) = (Vec3f::default(), 0usize);
+        for i in 0..CHROME_RAYS {
+            for j in 0..CHROME_RAYS {
+                let (a, b) = (((i as f32 + 0.5) / CHROME_RAYS as f32 - 0.5) * foot, ((j as f32 + 0.5) / CHROME_RAYS as f32 - 0.5) * foot);
+                if let Some(ModelHit::Lit { radiance, mirror }) = model.cast((d + e1 * a + e2 * b).normalize()) {
+                    sum += self.stand_radiance(radiance, mirror, texel);
+                    n += 1;
+                }
+            }
+        }
+        (n > 0).then(|| sum / n as f32)
+    }
+
+    /// Light `i`'s face as its model shows it at the flat face's point along `at`, seen along `d` (`ModelHit::Face`).
+    fn face_radiance(&self, i: usize, at: Vec3f, d: Vec3f, mirror: f32, texel: f32) -> Vec3f {
+        let (light, fx) = (&self.lights[i], &self.fx[i]);
+        let (glow, tint) = fx.bare_glow_tint(at, texel);
+        let c = light.draw_beamed(at, Vec3f::default(), false, false) * (fx.passes(at) * glow * light.model_beam(d) * mirror);
+        match tint {
+            Some(t) => vec3f(c.x * t.x, c.y * t.y, c.z * t.z),
+            None => c,
+        }
     }
 
     /// The key light `index` hands the engine, measured from what the map
@@ -1247,15 +1289,58 @@ impl Studio {
         };
         // The engine's key light carries what gets past its own gobo, doors and
         // grid, times its face's wear (its radiance; its cone, facing share and
-        // covering cone are its shape's, which the extras only cut).
+        // covering cone are its shape's, which the extras only cut), and what the
+        // room's solid parts leave of it (`unhidden_share`).
         // A boxed key's colour is its light's, times the face's mean colour (a dirty cover's stains): a pattern's
         // emission, summed from what the map draws, carries it already.
-        let radiance = key.radiance * self.key_share(index);
+        let radiance = key.radiance * self.key_share(index) * self.unhidden_share(index);
         let radiance = match self.fx[index].tint_mean() {
             Some(t) if light.shaped.as_ref().and_then(|s| s.pattern()).is_none() => vec3f(radiance.x * t.x, radiance.y * t.y, radiance.z * t.z),
             _ => radiance,
         };
         Some(EnvSun { radiance, ..key })
+    }
+
+    /// The share of light `index`'s emission toward the camera that the room's solid parts (a parking deck's
+    /// columns and beams, `Room::hides`) and the pipes under its slab (`Room::pipes_hide`, by their cover) leave: the
+    /// map draws none of it behind them (`draw_lights`), so the key carries none of it either. Summed over its face on
+    /// a grid, each point by what the light draws there and the solid angle it takes. 1 for a 2D light, in a room
+    /// without parts and for a light none of them hides.
+    fn unhidden_share(&self, index: usize) -> f32 {
+        const GRID: usize = 96;
+        const PIPE_GRID: usize = 32;
+        let light = &self.lights[index];
+        let (Some(room), Some(space), Some(face)) = (self.room.as_ref().filter(|room| room.has_parts()), light.space, light.frame.face) else { return 1.0 };
+        let (frame, black) = (&light.frame, Vec3f::default());
+        let facing = face.dot(frame.center).abs();
+        // (pipes a decimetre or two wide crossing a row of tubes tens of metres long: the grid along the face's long
+        // side PIPE_GRID times finer where the room has them, so their share is summed as the map draws it)
+        let fine = if room.has_pipes() { PIPE_GRID } else { 1 };
+        let (nx, ny) = if light.analytic.reach.x >= light.analytic.reach.y { (GRID * fine, GRID) } else { (GRID, GRID * fine) };
+        let (mut all, mut seen) = (0.0f64, 0.0f64);
+        for j in 0..ny {
+            let y = -light.analytic.reach.y + (j as f32 + 0.5) * 2.0 * light.analytic.reach.y / ny as f32;
+            for i in 0..nx {
+                let x = -light.analytic.reach.x + (i as f32 + 0.5) * 2.0 * light.analytic.reach.x / nx as f32;
+                let q = frame.center + frame.right * x + frame.up * y;
+                let far = q.length();
+                let dir = q / far;
+                let weight = (luminance(light.draw(dir, black, false)) * facing / (far * far * far)) as f64;
+                if !(weight > 0.0) {
+                    continue;
+                }
+                all += weight;
+                let along = dir.dot(face);
+                let t = if along.abs() > 1.0e-6 { space.distance * frame.center.dot(face) / along } else { 0.0 };
+                let hidden = t > 0.0 && room.hides(dir, t);
+                if !hidden {
+                    // (less what the pipes under a deck's slab cover of it, as `draw_lights` draws it)
+                    let covered = if t > 0.0 { room.pipes_hide(dir, t) } else { 0.0 };
+                    seen += weight * (1.0 - covered) as f64;
+                }
+            }
+        }
+        if all > 0.0 { (seen / all) as f32 } else { 1.0 }
     }
 
     /// Whether the key is a window filled with sky, which `Env` measures
@@ -1386,7 +1471,7 @@ impl Studio {
         let light = &self.lights[index];
         let flags = dimmers(&self.lights[index + 1..], &self.fx[index + 1..], &self.casters[index + 1..]);
         let drawn = |dir: Vec3f| luminance(dimmed(&flags, dir, light.draw(dir, Vec3f::default(), false)));
-        self.fx[index].key_share(&light.frame, light.reach, &drawn)
+        self.fx[index].key_share(&light.frame, light.analytic.reach, &drawn)
     }
 
     /// The vertical gradient.
@@ -1394,12 +1479,7 @@ impl Studio {
     /// - Above it the gradient reaches `top`, and below it `floor`, over
     ///   `horizon_softness x 90 degrees` of elevation.
     pub fn backdrop(&self, dir: Vec3f) -> Vec3f {
-        let elevation = sane(dir.y, -1.0, 1.0).asin().to_degrees();
-        if elevation >= 0.0 {
-            self.horizon + (self.top - self.horizon) * smoothstep(0.0, self.soft_deg, elevation)
-        } else {
-            self.horizon + (self.floor - self.horizon) * smoothstep(0.0, self.soft_deg, -elevation)
-        }
+        backdrop_gradient(self.top, self.horizon, self.floor, self.soft_deg, dir)
     }
 
     /// Draws the lights over `base` in list order. A window filled with sky
@@ -1493,7 +1573,8 @@ impl Studio {
     /// translucent back glows with what passes the cloth; a solid is lit in
     /// the light's colour; what stands in front of the cloth (a flash tube,
     /// a lamp's dome) shows the whole face (`ModelHit::Whole`). `left_out`
-    /// (the key left out, N3) keeps only what it hides.
+    /// (the key left out, N3) keeps only what it hides, and its stand as the
+    /// room lights it (`ModelHit::Lit`).
     fn draw_model(&self, i: usize, model: &LightModel, dir: Vec3f, acc: Vec3f, left_out: bool, texel: f32) -> Vec3f {
         let tinted = |c: Vec3f, t: Option<Vec3f>| match t {
             Some(t) => vec3f(c.x * t.x, c.y * t.y, c.z * t.z),
@@ -1503,17 +1584,25 @@ impl Studio {
         let black = Vec3f::default();
         let mut own = black;
         let cover = model.trace(dir, texel, |d, hit, w| {
-            if left_out {
+            // (a stand in the room is the room's, not the key's light: the keyless copy keeps it as the map draws it,
+            // also outside the key's covering cone, where the copy is the map)
+            if left_out && !matches!(hit, ModelHit::Lit { .. }) {
                 return;
             }
             let c = match hit {
-                ModelHit::Face { at, mirror } => {
-                    let (glow, tint) = fx.bare_glow_tint(at, texel);
-                    tinted(light.draw_beamed(at, black, false, false) * (fx.passes(at) * glow * light.model_beam(d) * mirror), tint)
-                }
+                ModelHit::Face { at, mirror } => self.face_radiance(i, at, d, mirror, texel),
                 ModelHit::Back { at } => light.draw_beamed(at, black, false, false) * fx.back_glow(at).unwrap_or(0.0),
-                ModelHit::Solid { level } => light.color * level,
+                // (a model's solid parts, its housing, fins, yoke and stand, are grey at the light's brightness, not in
+                // its colour: a tungsten fresnel's barrel is not orange)
+                ModelHit::Solid { level } => {
+                    let grey = luminance(light.color) * level;
+                    vec3f(grey, grey, grey)
+                }
                 ModelHit::Candle(h) => vec3f(light.color.x * h.rel.x, light.color.y * h.rel.y, light.color.z * h.rel.z) + h.plain * luminance(light.color) + h.abs,
+                // (a stand in the room: lit by the room, not in its light's brightness; its chrome mirrors the room and
+                // the lights' faces)
+                ModelHit::Lit { radiance, mirror: Some(_) } if texel > 0.0 => self.chrome_seen(model, d, texel / MODEL_RAYS as f32, texel).unwrap_or(radiance),
+                ModelHit::Lit { radiance, mirror } => self.stand_radiance(radiance, mirror, texel),
                 ModelHit::Whole { at } => {
                     let (glow, tint) = fx.glow_tint(at, texel);
                     tinted(light.draw_beamed(at, black, false, false) * (fx.passes(at) * glow * light.model_beam(d)), tint)
@@ -1547,8 +1636,29 @@ impl Studio {
     /// - A pattern (plan P2) filters its picture over the map texel `texel`.
     fn draw_lights(&self, range: std::ops::Range<usize>, dir: Vec3f, base: Vec3f, skip: Option<usize>, texel: f32) -> Vec3f {
         let mut c = base;
+        // The room's solid parts (a parking deck's columns and beams) hide a light placed in 3D where they stand
+        // nearer than its face along `dir`: its face's plane passes through its middle, `distance` off.
+        let parts = self.room.as_ref().filter(|room| room.has_parts());
         for (i, light) in self.lights.iter().enumerate().skip(range.start).take(range.len()) {
-            c = light.draw_at(dir, c, skip == Some(i), texel);
+            let drawn = light.draw_at(dir, c, skip == Some(i), texel);
+            if drawn != c {
+                if let (Some(room), Some(space), Some(face)) = (parts, light.space, light.frame.face) {
+                    let along = dir.dot(face);
+                    if along.abs() > 1.0e-6 {
+                        let t = space.distance * light.frame.center.dot(face) / along;
+                        if t > 0.0 && room.hides(dir, t) {
+                            continue;
+                        }
+                        // (and the pipes hung under the slab nearer than its face cover it by their share of the texel)
+                        let covered = if t > 0.0 { room.pipes_hide(dir, t) } else { 0.0 };
+                        if covered > 0.0 {
+                            c = c + (drawn - c) * (1.0 - covered);
+                            continue;
+                        }
+                    }
+                }
+            }
+            c = drawn;
         }
         c
     }
@@ -1590,19 +1700,6 @@ impl Studio {
     }
 }
 
-/// What one pass over the key light gives.
-struct KeyIntegral {
-    /// The key's whole emission, ∫ L dΩ per channel.
-    emission: Vec3f,
-    /// ∫ L cosθ dΩ / ∫ L dΩ in luminance, θ measured from the key's centre: the
-    /// share of the emission a surface facing the key receives. 1 for a key that
-    /// draws nothing.
-    facing: f32,
-    /// The cosine of the half-angle of the cone around the key's centre that holds
-    /// the whole reach box, corners and soft edge included.
-    cos_cover: f32,
-}
-
 /// The key light's whole emission, ∫ L dΩ, exactly as `apply_lights` paints it, with
 /// its cosine-weighted share and the cone that covers its reach.
 /// - `lights[0]` is the key: its shape, corner, ring, soft edge, hotspot and roll all
@@ -1638,84 +1735,23 @@ fn key_emission(lights: &[PreparedLight], fx: &[LightFx], casters: &[Option<Cast
     // A picture gives the key its colour point by point: its drawing over black,
     // colour and all, is the weight, and the sum is not scaled by the colour again.
     let pictured = key.image.is_some();
-    let n = n.max(1);
-    let cell = vec2f(2.0 * key.reach.x / n as f32, 2.0 * key.reach.y / n as f32);
-    // Plan P1: a 3D key's grid lies on its face, where dΩ = |n.c| dx dy / |q|³
-    // (q the face's point, c its middle's direction) and the cosine from the
-    // axis is q.c / |q|; its face reaches as far as it does, no plane limit.
-    let face = key.frame.face.map(|normal| normal.dot(key.frame.center).abs());
-    let mut sum = [0.0f64; 3];
-    let mut weighted = [0.0f64; 3];
-    for j in 0..n {
-        let y = -key.reach.y + (j as f32 + 0.5) * cell.y;
-        let mut row = Vec3f::default();
-        let mut row_weighted = Vec3f::default();
-        for i in 0..n {
-            let x = -key.reach.x + (i as f32 + 0.5) * cell.x;
-            // `project`'s limit: past a dot of 0.05 with the centre nothing is drawn,
-            // and the dot here is 1 / sqrt(r2). A 3D face's r2 is |q|².
-            let r2 = match face {
-                None => 1.0 + x * x + y * y,
-                Some(_) => (key.frame.center + key.frame.right * x + key.frame.up * y).length_squared(),
-            };
-            if face.is_none() && !(r2 <= 400.0) {
-                continue;
-            }
-            let dir = || (key.frame.center + key.frame.right * x + key.frame.up * y).normalize();
-            // The weight `apply_lights` gives the key's colour here: A3's mask, the
-            // shape core's emission for a light it draws (1b: a polygon, B5's scrim),
-            // or the whole drawing of a key with a picture.
-            let (m, tint) = if pictured {
-                let drawn = key.draw(dir(), Vec3f::default(), false);
-                (if drawn.max_elem() > 0.0 { 1.0 } else { 0.0 }, drawn)
-            } else {
-                let m = match &key.shaped {
-                    Some(shaped) => shaped.sample(dir()).emit,
-                    None => key.mask(vec2f(x, y), key.inset),
-                };
-                (m, Vec3f::all(1.0))
-            };
-            // A 3D key shines toward the camera through its beam (its drawing has it already).
-            let m = if face.is_some() && !pictured { m * key.beam(dir()) } else { m };
-            if !(m > 0.0) {
-                continue;
-            }
-            let (cos, w) = match face {
-                None => {
-                    let cos = 1.0 / r2.sqrt();
-                    (cos, m * cos / r2)
-                }
-                Some(nc) => {
-                    let len = r2.sqrt();
-                    let q = key.frame.center + key.frame.right * x + key.frame.up * y;
-                    // A turned face can reach past 90 degrees from its middle's
-                    // direction; that part faces nothing along the axis (0, not less).
-                    ((q.dot(key.frame.center) / len).max(0.0), m * nc / (r2 * len))
-                }
-            };
-            let mut w = Vec3f::all(w) * tint;
-            if !flags.is_empty() {
-                w = dimmed(&flags, dir(), w);
-            }
-            row += w;
-            row_weighted += w * cos;
-        }
-        sum[0] += row.x as f64;
-        sum[1] += row.y as f64;
-        sum[2] += row.z as f64;
-        weighted[0] += row_weighted.x as f64;
-        weighted[1] += row_weighted.y as f64;
-        weighted[2] += row_weighted.z as f64;
-    }
-    let area = (cell.x * cell.y) as f64;
     let color = if pictured { Vec3f::all(1.0) } else { key.color };
-    let scaled = |s: [f64; 3]| color * vec3f((s[0] * area) as f32, (s[1] * area) as f32, (s[2] * area) as f32);
-    let emission = scaled(sum);
-    // Luminance weighs the channels as the eye does: a coloured gel's key still
-    // gets one share.
-    let (total, cosine) = (luminance(emission), luminance(scaled(weighted)));
-    let facing = if total > 0.0 { (cosine / total).clamp(0.0, 1.0) } else { 1.0 };
-    KeyIntegral { emission, facing, cos_cover: key.box_cover() }
+    let sample = |x, y, dir: &dyn Fn() -> Vec3f| {
+        let (m, tint) = if pictured {
+            let drawn = key.draw(dir(), Vec3f::default(), false);
+            (if drawn.max_elem() > 0.0 { 1.0 } else { 0.0 }, drawn)
+        } else {
+            let m = match &key.shaped {
+                Some(shaped) => shaped.sample(dir()).emit,
+                None => key.mask(vec2f(x, y), key.inset),
+            };
+            (m, Vec3f::all(1.0))
+        };
+        let m = if key.frame.face.is_some() && !pictured { m * key.beam(dir()) } else { m };
+        (m, tint)
+    };
+    let dim = |dir, w| dimmed(&flags, dir, w);
+    integrate_box_key(&key.frame, key.analytic.reach, color, key.box_cover(), n, sample, if flags.is_empty() { None } else { Some(&dim) })
 }
 
 /// One entry of the lights listed after the key that dims it, with what
@@ -2020,6 +2056,20 @@ fn pattern_key_emission(lights: &[PreparedLight], fx: &[LightFx], casters: &[Opt
     let n = PATTERN_KEY_CELLS;
     let sign = box_x_sign();
     let mut cells = vec![(Vec3f::default(), Vec3f::default()); n * n];
+    // (a round fitting's face is drawn as the camera sees it, its beam and all: its key sums that drawing over the sky)
+    if pattern.beams_itself() {
+        let centre = frame.center.normalize();
+        let (mut sum, mut weighted) = (Vec3f::default(), Vec3f::default());
+        pattern.over_round_faces(|dir, e, solid| {
+            let w = if flags.is_empty() { Vec3f::all(e * solid) } else { dimmed(&flags, dir, Vec3f::all(e * solid)) };
+            sum += w;
+            weighted += w * dir.dot(centre).max(0.0);
+        });
+        let emission = key.color * sum;
+        let (total, cosine) = (luminance(emission), luminance(key.color * weighted));
+        let facing = if total > 0.0 { (cosine / total).clamp(0.0, 1.0) } else { 1.0 };
+        return KeyIntegral { emission, facing, cos_cover: key.box_cover() };
+    }
     pattern.for_each_texel(|p, rgb| {
         let q = frame.center + frame.right * p.x + frame.up * p.y;
         let len = q.length();
@@ -2202,30 +2252,12 @@ struct PreparedLight {
     frame: LightFrame,
     shape: LightShape,
     blend: Blend,
-    /// Half extents in the tangent plane: tan(width/2), tan(height/2); a
-    /// stroke's are its box's.
-    half: Vec2f,
-    /// Rounded-rect corner radius, in tangent units.
-    corner: f32,
-    /// The ring's centre line and half thickness, as fractions of the outer radius.
-    ring_mid: f32,
-    ring_half: f32,
-    /// Width of the soft edge, in tangent units.
-    band: f32,
+    analytic: AnalyticMask,
     /// How far a picture's Penumbra widens the soft edge inward, tangent
     /// units (P1, stretch and fill; `LightImage::edge_inset` x the depth):
     /// the edge ramps from half the band plus this inside to half the band
     /// outside. 0 without a picture; a shaped light keeps its own.
     inset: f32,
-    /// The depth of a disc that is not a circle (its short half axis),
-    /// against which `deep` measures how deep a ramp starts (P2, `mask`).
-    /// 0 for a circle, whose first-order distance is exact, and for every
-    /// other shape: their edges never read the exact ellipse distance.
-    long_disc_depth: f32,
-    /// Outside this box (the half extents plus the edge) the light is exactly zero.
-    reach: Vec2f,
-    /// Exponent scale of the Gaussian centre falloff (HOTSPOT_FALLOFF x hotspot).
-    hotspot: f32,
     /// The key cone's cosine when this light is the key in its own box: the
     /// cone over the larger of width and height.
     key_cos: f32,
@@ -2248,6 +2280,16 @@ struct InSpace {
     distance: f32,
 }
 
+/// Extended shapes use the shared box dimensions and supply their own coverage.
+fn box_shape(shape: LightShape) -> StudioLightShape {
+    match shape {
+        LightShape::Rect => StudioLightShape::Rect,
+        LightShape::Disc => StudioLightShape::Disc,
+        LightShape::Ring => StudioLightShape::Ring,
+        _ => StudioLightShape::Scrim,
+    }
+}
+
 impl PreparedLight {
     fn new(l: &LightParams, images: &ImageSet) -> PreparedLight {
         PreparedLight::new_for(l, images, CASTER_REFERENCE_WIDTH)
@@ -2255,6 +2297,13 @@ impl PreparedLight {
 
     /// `new` for a map `width` wide: a pattern light (plan P2) rasters its
     /// pattern at the resolution that map needs.
+    /// The light with its level times `gain` (`Studio::new_with`'s lamps): its colour and the colours its shape keeps.
+    fn lifted(mut self, gain: f32) -> PreparedLight {
+        self.color = self.color * gain;
+        self.shaped = self.shaped.map(|shaped| shaped.lifted(gain));
+        self
+    }
+
     fn new_for(l: &LightParams, images: &ImageSet, width: usize) -> PreparedLight {
         // The light as clamp() holds it (D17): its box, inner radius,
         // softness, corner and hotspot are read as they are.
@@ -2272,21 +2321,8 @@ impl PreparedLight {
             }
         };
         let space = l.in_space().map(|s| InSpace { beam: beam_exponent(s.beam), distance: s.distance().max(super::SPACE_NEAR_M) });
-        let short = half.x.min(half.y);
-        let inner = l.inner;
-        let ring_half = 0.5 * (1.0 - inner);
         let shape = l.shape();
-        // The deepest point inside the shape. Softness 1 ramps the edge right to it,
-        // so "fully soft" means the same thing for a wide softbox and a thin ring.
-        let inradius = match shape {
-            LightShape::Ring => ring_half * short,
-            // The shape core draws polygons, strokes and scrims (shaped.rs, B2-B5).
-            // `short` still sizes the band, and so the reach box key_emission
-            // integrates a polygon or scrim key over, which must hold its soft
-            // edge (B2, B5). A stroke never reads it: its points place it.
-            LightShape::Rect | LightShape::Disc | LightShape::Polygon | LightShape::Stroke | LightShape::Scrim | LightShape::Paint | LightShape::Pattern => short,
-        };
-        let band = (l.softness * inradius).max(MIN_EDGE);
+        let (analytic, inradius) = AnalyticMask::new(box_shape(shape), half, l.corner, l.inner, l.softness, l.hotspot);
         let shaped = ShapedLight::new_for(l, images, width);
         // P1: a picture that covers the light (stretch, fill) has the light's
         // edge for its border, and its Penumbra widens the light's soft edge
@@ -2301,18 +2337,8 @@ impl PreparedLight {
             frame,
             shape,
             blend: l.blend(),
-            half,
-            corner: l.corner * short,
-            ring_mid: 0.5 * (1.0 + inner),
-            ring_half,
-            band,
+            analytic,
             inset: inset * inradius,
-            long_disc_depth: match shape {
-                LightShape::Disc if !is_circle(half) => short,
-                _ => 0.0,
-            },
-            reach: vec2f(half.x + band, half.y + band),
-            hotspot: HOTSPOT_FALLOFF * l.hotspot,
             key_cos: match space {
                 None => (0.5 * l.width_deg.max(l.height_deg)).to_radians().cos(),
                 // A 3D face's cone is the one it spans facing the camera, as a 2D light's,
@@ -2333,6 +2359,10 @@ impl PreparedLight {
     /// its front and the way back to the camera from where `dir` meets it): 0
     /// from behind. 1 for a 2D light.
     fn beam(&self, dir: Vec3f) -> f32 {
+        // (a round fitting's face is drawn as the camera sees it, its beam and all: pattern.rs `RoundFaces`)
+        if self.shaped.as_ref().and_then(ShapedLight::pattern).is_some_and(|p| p.beams_itself()) {
+            return 1.0;
+        }
         match (self.space, self.frame.face) {
             (Some(space), Some(n)) => beam_factor(space.beam, dir.dot(n)),
             _ => 1.0,
@@ -2395,7 +2425,7 @@ impl PreparedLight {
         if !self.reaches(dir, p) {
             return acc;
         }
-        let (texel, alpha) = image.shade(p, self.half);
+        let (texel, alpha) = image.shade(p, self.analytic.half);
         if !(alpha > 0.0) {
             return acc;
         }
@@ -2434,55 +2464,7 @@ impl PreparedLight {
     /// depends on k alone, so one step round suffices; a hard circular ring
     /// between angles a and b from its axis gives exactly (cos a + cos b) / 2.
     fn ring_facing(&self) -> f32 {
-        if self.shape != LightShape::Ring {
-            return 1.0;
-        }
-        let short = self.half.x.min(self.half.y);
-        let past = 0.5 * self.band / short;
-        let (k_lo, k_hi) = ((1.0 - 2.0 * self.ring_half - past).max(0.0), 1.0 + past);
-        let turns = if is_circle(self.half) { 1 } else { RING_FACING_TURNS };
-        let (dk, dphi) = ((k_hi - k_lo) / RING_FACING_STEPS as f32, std::f32::consts::FRAC_PI_2 / turns as f32);
-        let (mut sum, mut weighted) = (0.0f64, 0.0f64);
-        for i in 0..RING_FACING_STEPS {
-            let k = k_lo + (i as f32 + 0.5) * dk;
-            for j in 0..turns {
-                let (sin, cos) = ((j as f32 + 0.5) * dphi).sin_cos();
-                let p = vec2f(self.half.x * k * cos, self.half.y * k * sin);
-                if let Some(n) = self.frame.face {
-                    // Plan P1: on a 3D face dΩ = |n.c| dx dy / |q|³ and the
-                    // cosine from the axis is q.c / |q|, q the face's point;
-                    // its light is drawn through its beam, and the mask reads
-                    // p's squares only, so the quarter still holds it all.
-                    let quarter = [vec2f(p.x, p.y), vec2f(-p.x, p.y), vec2f(p.x, -p.y), vec2f(-p.x, -p.y)];
-                    for p in quarter {
-                        let q = self.frame.center + self.frame.right * p.x + self.frame.up * p.y;
-                        let len = q.length();
-                        let m = self.mask(p, 0.0) * self.beam(q / len);
-                        if !(m > 0.0) {
-                            continue;
-                        }
-                        let solid = (m * k * n.dot(self.frame.center).abs() / (len * len * len)) as f64;
-                        sum += solid;
-                        // Past 90 degrees from the middle's direction a point faces nothing along the axis.
-                        weighted += solid * (q.dot(self.frame.center) / len).max(0.0) as f64;
-                    }
-                    continue;
-                }
-                // `project`'s limit, as in `key_emission`.
-                let r2 = 1.0 + p.x * p.x + p.y * p.y;
-                if !(r2 <= 400.0) {
-                    continue;
-                }
-                let m = self.mask(p, 0.0);
-                if !(m > 0.0) {
-                    continue;
-                }
-                let solid = (m * k / (r2 * r2.sqrt())) as f64;
-                sum += solid;
-                weighted += solid / (r2.sqrt() as f64);
-            }
-        }
-        if sum > 0.0 { (weighted / sum) as f32 } else { 1.0 }
+        ring_facing(&self.frame, &self.analytic, |dir| self.beam(dir))
     }
 
     /// The cone that holds this light's reach box, corners and soft edge
@@ -2493,10 +2475,7 @@ impl PreparedLight {
     /// reach box on the face (`LightFrame::cover_cos`), all round when it
     /// reaches 90 degrees out; no plane limit holds it.
     fn box_cover(&self) -> f32 {
-        if self.frame.face.is_some() {
-            return self.frame.cover_cos(self.reach);
-        }
-        (1.0 / (1.0 + self.reach.x * self.reach.x + self.reach.y * self.reach.y).sqrt()).max(PROJECT_MIN_COS)
+        self.analytic.box_cover(&self.frame)
     }
 
     /// Where this light may draw and how fine its drawing is (`Studio::bright_boxes`): the
@@ -2506,9 +2485,9 @@ impl PreparedLight {
     /// (`hung`) draws it.
     fn bright_box(&self, hung: bool) -> BrightBox {
         let (axis, _, cos_cover) = self.key_cones();
-        let short = self.half.x.min(self.half.y);
+        let short = self.analytic.half.x.min(self.analytic.half.y);
         let feature = match self.shape {
-            LightShape::Ring => 2.0 * self.ring_half * short,
+            LightShape::Ring => 2.0 * self.analytic.ring_half * short,
             _ => 2.0 * short,
         };
         // A stroke's or a paint layer's points place it, not its box.
@@ -2516,7 +2495,7 @@ impl PreparedLight {
         BrightBox {
             axis,
             cos_cover,
-            frame_reach: (!stroke).then_some((self.frame, self.reach)),
+            frame_reach: (!stroke).then_some((self.frame, self.analytic.reach)),
             feature,
             detailed: hung || self.image.is_some() || self.shaped.is_some(),
         }
@@ -2555,14 +2534,7 @@ impl PreparedLight {
             return shaped.compose(dir, acc, color);
         }
         let Some(p) = project(&self.frame, dir) else { return acc };
-        let m = self.mask(p, inset);
-        if !(m > 0.0) {
-            return acc;
-        }
-        match self.blend {
-            Blend::Add => acc + color * m,
-            Blend::Multiply => acc * (Vec3f::all(1.0) + (color - Vec3f::all(1.0)) * m),
-        }
+        blend_mask(self.blend, acc, color, self.mask(p, inset))
     }
 
     /// This light over `acc` with its own light left out: what the key leaves
@@ -2581,20 +2553,7 @@ impl PreparedLight {
     fn reaches(&self, dir: Vec3f, p: Vec2f) -> bool {
         match &self.shaped {
             Some(shaped) => shaped.cull().contains(dir),
-            None => p.x.abs() <= self.reach.x && p.y.abs() <= self.reach.y,
-        }
-    }
-
-    /// How far a disc's edge, its ramp widened inward by `inset`, reads the
-    /// exact ellipse distance in place of the first-order one (P2, `mask`):
-    /// 0 while the ramp starts no deeper than `DISC_EXACT_FROM` of the
-    /// disc's depth, rising smoothly to 1 by `DISC_EXACT_BY` of it and
-    /// staying 1 deeper. 0 for a circle and every other shape.
-    fn deep(&self, inset: f32) -> f32 {
-        if self.long_disc_depth > 0.0 {
-            smoothstep(DISC_EXACT_FROM, DISC_EXACT_BY, (0.5 * self.band + inset) / self.long_disc_depth)
-        } else {
-            0.0
+            None => p.x.abs() <= self.analytic.reach.x && p.y.abs() <= self.analytic.reach.y,
         }
     }
 
@@ -2603,155 +2562,14 @@ impl PreparedLight {
     /// Penumbra): one smoothstep from half the band plus `inset` inside the
     /// outline to half the band outside it, so the light's reach stays.
     fn mask(&self, p: Vec2f, inset: f32) -> f32 {
-        // Cheap box cull first. Most of the sphere is far from any light.
-        if p.x.abs() > self.reach.x || p.y.abs() > self.reach.y {
-            return 0.0;
-        }
-        // Signed distance to the edge (negative inside) and the squared radial
-        // position used for the hotspot (0 at the centre, 1 at the edge).
-        let (distance, r2) = match self.shape {
-            LightShape::Rect => {
-                let nx = p.x / self.half.x;
-                let ny = p.y / self.half.y;
-                (sd_round_rect(p, self.half, self.corner), nx * nx + ny * ny)
-            }
-            LightShape::Disc => {
-                // The first-order distance (`ellipse_metric`) is (k0 - 1)
-                // times the half axis along the way in, so a long disc's
-                // centre reads as deep as its long half axis seen along it
-                // and as its short one seen across it, and its levels
-                // deeper than about half the disc's depth are waisted. P2:
-                // a ramp that reached deeper than the disc (Softness / 2 +
-                // Penumbra above 1) pinched the centre into a bow-tie, and
-                // one that reached past half its depth had a core with a
-                // waist. No point of the disc is deeper than its inradius
-                // (the short half axis), so the first-order distance is
-                // held there (every way into the centre ends at one value),
-                // and as the ramp reaches deeper (`deep`) the edge reads the
-                // exact distance instead, whose levels are the disc's inner
-                // parallels: convex, no waist, the centre alone deepest. A
-                // ramp near the edge has `deep` 0: it draws as before, bit
-                // for bit. The ramp is this call's: the bare shape (`cover`,
-                // no inset) reads the blend its own ramp gives.
-                let (k0, scale) = ellipse_metric(p, self.half);
-                let first = ((k0 - 1.0) * scale).max(-self.half.x.min(self.half.y));
-                let deep = self.deep(inset);
-                let distance = if deep > 0.0 { first + (ellipse_distance(p, self.half) - first) * deep } else { first };
-                (distance, k0 * k0)
-            }
-            LightShape::Ring => {
-                // abs(r - R) - w, with the radius measured in the ellipse's own units.
-                let (k0, scale) = ellipse_metric(p, self.half);
-                let off = (k0 - self.ring_mid).abs();
-                let across = off / self.ring_half;
-                ((off - self.ring_half) * scale, across * across)
-            }
-            // Drawn by the shape core. Reaching here means its outline could not
-            // be built (a stroke with fewer than two points): it covers nothing.
-            LightShape::Polygon | LightShape::Stroke | LightShape::Scrim | LightShape::Paint | LightShape::Pattern => return 0.0,
-        };
-        let edge = 1.0 - smoothstep(-0.5 * self.band - inset, 0.5 * self.band, distance);
-        if edge <= 0.0 {
-            return 0.0;
-        }
-        if self.hotspot > 0.0 {
-            edge * (-self.hotspot * r2).exp()
-        } else {
-            edge
-        }
+        self.analytic.mask(box_shape(self.shape), p, inset)
     }
-}
-
-/// Signed distance to a rect with half extents `half` and corner radius `radius`
-/// (iq's rounded box, the knob's `rect_d`). Everything is in tangent-plane units.
-pub(super) fn sd_round_rect(p: Vec2f, half: Vec2f, radius: f32) -> f32 {
-    let qx = p.x.abs() - half.x + radius;
-    let qy = p.y.abs() - half.y + radius;
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius
-}
-
-/// Two values for point `p` and an ellipse with half axes `half`:
-/// - the normalised elliptical radius k0, which is 1 on the ellipse;
-/// - the tangent-plane length of one unit of k0 near `p`, k0 / |grad k0|.
-///
-/// This is iq's first-order ellipse distance. It is exact for a circle and close
-/// near the edge, which is where the soft edge reads it. Deep inside a long
-/// ellipse it is not: the centre is as deep as the half axis along the way
-/// in, so a disc holds it at its inradius and a ramp that reaches deep reads
-/// the exact distance (`PreparedLight::mask`, P2).
-fn ellipse_metric(p: Vec2f, half: Vec2f) -> (f32, f32) {
-    let nx = p.x / half.x;
-    let ny = p.y / half.y;
-    let k0 = (nx * nx + ny * ny).sqrt();
-    let gx = nx / half.x;
-    let gy = ny / half.y;
-    let k1 = (gx * gx + gy * gy).sqrt();
-    let scale = if k1 > 1.0e-12 { k0 / k1 } else { half.x.min(half.y) };
-    (k0, scale)
-}
-
-/// Whether an ellipse with half axes `half` is a circle, as far as its
-/// distance goes: its first-order distance is then exact (`ellipse_metric`)
-/// and its exact one is its radius's (`ellipse_distance`).
-fn is_circle(half: Vec2f) -> bool {
-    let (ax, ay) = (half.x as f64, half.y as f64);
-    (ax - ay).abs() <= 1.0e-6 * ax.max(ay)
-}
-
-/// The exact signed distance from `p` to the ellipse with half axes `half`,
-/// negative inside (iq's closed-form ellipse distance, worked in f64: it
-/// solves a quartic for the nearest point). A circle, where the quartic
-/// degenerates, is its radius's distance. P2: a disc whose ramp reaches
-/// deep reads it (`PreparedLight::mask`).
-fn ellipse_distance(p: Vec2f, half: Vec2f) -> f32 {
-    let (mut px, mut py) = ((p.x as f64).abs(), (p.y as f64).abs());
-    let (mut ax, mut ay) = (half.x as f64, half.y as f64);
-    if is_circle(half) {
-        return ((px * px + py * py).sqrt() - 0.5 * (ax + ay)) as f32;
-    }
-    if px > py {
-        std::mem::swap(&mut px, &mut py);
-        std::mem::swap(&mut ax, &mut ay);
-    }
-    let l = ay * ay - ax * ax;
-    let m = ax * px / l;
-    let m2 = m * m;
-    let n = ay * py / l;
-    let n2 = n * n;
-    let c = (m2 + n2 - 1.0) / 3.0;
-    let c3 = c * c * c;
-    let q = c3 + m2 * n2 * 2.0;
-    let d = c3 + m2 * n2;
-    let g = m + m * n2;
-    let co = if d < 0.0 {
-        let h = (q / c3).clamp(-1.0, 1.0).acos() / 3.0;
-        let s = h.cos();
-        let t = h.sin() * 3f64.sqrt();
-        let rx = (-c * (s + t + 2.0) + m2).max(0.0).sqrt();
-        let ry = (-c * (s - t + 2.0) + m2).max(0.0).sqrt();
-        (ry + l.signum() * rx + g.abs() / (rx * ry).max(1.0e-300) - m) / 2.0
-    } else {
-        let h = 2.0 * m * n * d.sqrt();
-        let s = (q + h).signum() * (q + h).abs().cbrt();
-        let u = (q - h).signum() * (q - h).abs().cbrt();
-        let rx = -s - u - c * 4.0 + 2.0 * m2;
-        let ry = (s - u) * 3f64.sqrt();
-        let rm = (rx * rx + ry * ry).sqrt();
-        (ry / (rm - rx).max(1.0e-300).sqrt() + 2.0 * g / rm.max(1.0e-300) - m) / 2.0
-    };
-    let co = co.clamp(0.0, 1.0);
-    let (rx, ry) = (ax * co, ay * (1.0 - co * co).sqrt());
-    let length = ((rx - px) * (rx - px) + (ry - py) * (ry - py)).sqrt();
-    let inside = (px / ax) * (px / ax) + (py / ay) * (py / ay) < 1.0;
-    (if inside { -length } else { length }) as f32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{az_el_from_dir, vec, Env, HdriParams};
+    use crate::{az_el_from_dir, dir_from_az_el, vec, Env, HdriParams};
     use crate::{arr, CasterParams};
     use crate::caster::fixtures::{caster_at, leaves};
 

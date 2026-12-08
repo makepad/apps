@@ -51,10 +51,10 @@
 use makepad_draw::*;
 use super::cloud_facts::CloudFacts;
 use super::clouds::hg_phase;
-use super::noise::{fbm2, hash01};
+use super::noise::{fbm2, fbm3_seen, hash01};
 use super::rain_water::RainOnWater;
 use super::rainbow::{bows_share, Bow, Drops, BOW_PASS};
-use super::{dir_from_az_el, LightParams, SkyParams, WeatherKind, WeatherParams, LIGHTNING_GLOW_RGB, LIGHTNING_WIDTH_DEG};
+use super::{dir_from_az_el, LightParams, SkyParams, WeatherKind, WeatherParams, LIGHTNING_GLOW_RGB, LIGHTNING_WIDTH_DEG, WEATHER_FOG_SEA_RANGE, WEATHER_FOG_TOP_RANGE};
 use crate::sky::luminance;
 
 /// Snow on the ground: albedo 0.8.
@@ -78,11 +78,45 @@ const FOG_DENSE: f32 = 7.0;
 /// whose whole light is what the fog takes out of the sun's beam (D7).
 const FOG_G: f32 = 0.6;
 const FOG_DIFFUSE: f32 = 0.6;
+/// Under a fog's top (`Weather::fog_phase`): the share of its glow in the droplets' narrow forward lobe, and that
+/// lobe's g (half its light within about 10 degrees of the sun).
+const FOG_PEAK_SHARE: f32 = 0.75;
+const FOG_PEAK_G: f32 = 0.9;
 /// The sphere the fog's glow is summed over once per map: rows equally spaced
 /// in the sine of the elevation (equal solid angles), fine enough for the
 /// slab's steep edge at the horizon, by columns of azimuth.
 const FOG_SUM_ROWS: usize = 256;
 const FOG_SUM_COLUMNS: usize = 64;
+/// A sea of fog under the eye (`Weather::sea_depth`): its density rises from nothing at its top to the whole over the
+/// SEA_RAMP_M under it, so a tower's foot goes into it over a few metres; its top heaves SEA_RELIEF_M (one standard
+/// deviation) in billows whose first octave is SEA_RELIEF_CELL_M across, over SEA_RELIEF_OCTAVES octaves; its droplets
+/// send back SEA_ALBEDO of the light on it, a flank turned from the sun still SEA_TRANSLUCENT of what a level top
+/// takes (the light through the billow); the air between the eye and the top keeps exp(-t / SEA_AIR_M) of it.
+const SEA_RAMP_M: f32 = 120.0;
+const SEA_RELIEF_M: f32 = 14.0;
+const SEA_RELIEF_CELL_M: f32 = 320.0;
+const SEA_RELIEF_OCTAVES: u32 = 3;
+const SEA_ALBEDO: f32 = 0.8;
+const SEA_TRANSLUCENT: f32 = 0.1;
+const SEA_AIR_M: f32 = 25000.0;
+/// The steepest a billow of the sea's top rises (its height over its run): about three of SEA_RELIEF_M's deviations
+/// over half the first octave's cell.
+const SEA_SLOPE: f32 = 0.35;
+/// A sea's gaps (`Weather::sea_thickness`): the share of its density left in them, and their patches' size (m).
+const SEA_THIN: f32 = 0.25;
+const SEA_GAP_CELL_M: f32 = 700.0;
+/// A sea's swell (`Weather::sea_relief`): how far its top rises and sinks over its mean (m, about one spread) and
+/// across how much (m).
+const SEA_SWELL_M: f32 = 9.0;
+const SEA_SWELL_CELL_M: f32 = 900.0;
+/// The mist a wall's foot draws up out of a sea (`Weather::sea_path`): how high over the top it reaches (m), its streaks'
+/// width (m) and the depth of it (m at the fog's density) seen across the wall at the top.
+const SEA_WISP_M: f32 = 30.0;
+const SEA_CLIMB_CELL_M: f32 = 250.0;
+/// The lumps inside a sea's top layer (`Weather::sea_path`): their size (m).
+const SEA_LUMP_CELL_M: f32 = 50.0;
+const SEA_WISP_CELL_M: f32 = 6.0;
+const SEA_WISP_DEPTH_M: f32 = 25.0;
 
 /// Rain 1 has this optical depth straight up, through a slab up to the deck.
 const RAIN_ZENITH: f32 = 1.2;
@@ -236,9 +270,20 @@ pub(crate) const DAMP_SLOPES_STONES: f32 = 0.25;
 pub(crate) const DAMP_SLOPES_BLADES: f32 = 0.5;
 /// What shows of the ground through a puddle.
 const PUDDLE_BOTTOM: f32 = 0.35;
-/// Metres per cell of the puddle noise, and the distances between which the
-/// puddles blur into their mean share (they are below a texel out there).
-const PUDDLE_M: f32 = 1.5;
+/// Metres per cell of the puddle noise across the ground's fall and along it, and the distances between which the
+/// puddles blur into their mean share (they are below a texel out there). Standing water lies in the ground's hollows,
+/// which run long with its fall: the noise is the ground under the water's line, its cells 2.25 times longer along
+/// the fall than across, read through a warp of PUDDLE_WARP_M by a PUDDLE_WARP_CELL_M field so the hollows wind. (One
+/// isotropic 1.5 m fbm cut at a 0.06 ramp drew a camouflage of hard-edged blotches, unrelated to any hollow.)
+const PUDDLE_M: f32 = 2.0;
+const PUDDLE_ALONG_M: f32 = 4.5;
+const PUDDLE_WARP_M: f32 = 5.0;
+const PUDDLE_WARP_CELL_M: f32 = 15.0;
+/// The fall's direction over the plain ground (radians from east toward south).
+const PUDDLE_FALL: f32 = 0.6;
+/// Half the width of the water's edge in the noise (its middle over the threshold, `puddle_share`'s): the water thins
+/// to a film over the ground's slope there, a sheen where it is shallowest, and the damp ground beyond.
+const PUDDLE_EDGE: f32 = 0.05;
 const PUDDLE_FADE_START_M: f32 = 30.0;
 const PUDDLE_FADE_END_M: f32 = 200.0;
 /// sin(3 deg): the band below the horizon over which the atmosphere blends its
@@ -273,6 +318,17 @@ const FAIR: KindPreset = KindPreset {
     lightning: false,
     cloud_gain: 1.0,
 };
+
+/// The kind's floors as `w` draws them: under a sea of fog below the eye (`fog_top_m` in WEATHER_FOG_SEA_RANGE) the
+/// eye stands over the inversion, in the fair air over the cloud, so only the kind's fog is kept (the cover, haze and
+/// wet ground it brings are those of the overcast under it).
+fn kind_preset(w: &WeatherParams) -> KindPreset {
+    let kind = preset(w.kind());
+    match w.fog_top_m {
+        Some(top) if top.is_finite() && top <= WEATHER_FOG_SEA_RANGE.1 => KindPreset { fog: kind.fog, ..FAIR },
+        _ => kind,
+    }
+}
 
 fn preset(kind: WeatherKind) -> KindPreset {
     match kind {
@@ -345,7 +401,7 @@ pub struct Effects {
 pub fn effects(w: &WeatherParams) -> Effects {
     // As clamp() holds it: its ranges and defaults are written once (L:231).
     let w = &w.clamped();
-    let kind = preset(w.kind());
+    let kind = kind_preset(w);
     Effects {
         fog: w.fog.max(kind.fog),
         rain: w.rain.max(kind.rain),
@@ -368,7 +424,7 @@ pub fn weathered_sky(sky: &SkyParams) -> SkyParams {
     let Some(weather) = &sky.weather else {
         return out;
     };
-    let kind = preset(weather.kind());
+    let kind = kind_preset(weather);
     out.atmosphere.haze = out.atmosphere.haze.max(kind.haze_min);
     if sky.cloud_stack.is_none() {
         out.clouds.coverage = out.clouds.coverage.max(kind.coverage_min);
@@ -386,11 +442,34 @@ pub fn weathered_sky(sky: &SkyParams) -> SkyParams {
 /// lane, round 3: a calm mirror under rain showed the whole reflected bow round the ground), so a block that does not
 /// say (None, files from before it) has the rain break it.
 pub(crate) fn rain_on_water(w: &WeatherParams) -> Option<RainOnWater> {
+    rain_on_water_of(w, &effects(w))
+}
+
+/// [`rain_on_water`] for the effects `drawn` of the block `w` (over a cloud stack, `drawn_effects`').
+fn rain_on_water_of(w: &WeatherParams, drawn: &Effects) -> Option<RainOnWater> {
     if w.rain_on_water == Some(false) {
         return None;
     }
-    let drawn = effects(w);
     if drawn.rain > 0.0 && !drawn.snow { RainOnWater::of(drawn.rain, w.seed) } else { None }
+}
+
+/// True where a Storm or Rain kind's rain falls from a placed storm alone (`CloudFacts::storm_rain`): their rain and fog
+/// floors are a closed deck's, the same veil round the eye in every direction, which hid the storm in a flat grey. The
+/// other kinds' fog is their own look (Fog, Hazy, Overcast) and stays.
+fn under_storm_rain(w: &WeatherParams, facts: Option<&CloudFacts>) -> bool {
+    facts.is_some_and(|facts| facts.storm_rain) && matches!(w.kind(), WeatherKind::Storm | WeatherKind::Rain)
+}
+
+/// The effects the weather block `w` draws over a cloud stack with the facts `facts` (None: on the older clouds):
+/// [`effects`], but under a placed storm's own rain (`under_storm_rain`) the user's own Rain and Fog only. The storm
+/// draws its shafts and its dark base itself; the kind keeps its wet ground, its haze and its bolts.
+pub fn drawn_effects(w: &WeatherParams, facts: Option<&CloudFacts>) -> Effects {
+    let mut drawn = effects(w);
+    if under_storm_rain(w, facts) {
+        let own = w.clamped();
+        (drawn.rain, drawn.fog) = (own.rain, own.fog);
+    }
+    drawn
 }
 
 /// The kind for one of apps/weather's `SkyKind` discriminants
@@ -1109,6 +1188,82 @@ pub struct Weather {
     rain_water: Option<RainOnWater>,
     /// The fog's bow under this map's sun (`with_bows`); None draws none.
     bows: Option<Box<Bows>>,
+    /// The eye over the ground the rain's and the fog's slabs end on below the horizon (`slab_path_from`): EYE_M, or
+    /// a roof's eye over the street (`with_ground_eye`).
+    eye_m: f32,
+    /// The fog's top over the eye (`WeatherParams::fog_top_m`), None: FOG_HEIGHT_M over the ground, the eye at its foot.
+    fog_top: Option<f32>,
+    /// The fog's wisps (`WeatherParams::fog_wisps`), None where there are none.
+    wisps: Option<Wisps>,
+}
+
+/// Wisps of fog drifting across the near scene (`WeatherParams::fog_wisps`): over the first WISP_RANGE_M of a look the
+/// fog is `1 - amount + amount w` times as dense, w a 3D fbm in metres round the eye stretched WISP_SCALE_M along the
+/// wind, across it and up and stepped up where it passes WISP_EDGE (its mean 1): long streaks lying level, the fog
+/// thin between them.
+#[derive(Clone, Copy, Debug)]
+struct Wisps {
+    amount: f32,
+    /// The wind's way and the level way across it (unit, level).
+    along: Vec3f,
+    across: Vec3f,
+    seed: u32,
+}
+
+/// How far along a look the wisps are read (m), and in how many steps: the first lie close (the steps grow as the
+/// square of their index, so a parapet 12 m off still crosses several), the last some 30 m long where the fog in
+/// front has hidden most of what is behind. The steps lie at the same distances on every look, whatever it meets.
+const WISP_RANGE_M: f32 = 250.0;
+const WISP_STEPS: usize = 16;
+/// The wisps' streaks: their first octave's size along the wind, across it and up (m).
+const WISP_SCALE_M: [f32; 3] = [30.0, 9.0, 4.0];
+/// The wisps' shape: where their fbm passes WISP_EDGE they thicken over its width (its spread is about 0.12, so about
+/// a third of the fog lies in them), WISP_MEAN the mean of that step, so the fog keeps its mean density.
+const WISP_EDGE: [f32; 2] = [0.45, 0.65];
+const WISP_MEAN: f32 = 0.35;
+
+impl Wisps {
+    /// The wisps of `amount`, the wind's way from `seed`.
+    fn new(amount: f32, seed: u32) -> Wisps {
+        let turn = hash01(seed as i32, 0x3d1, 0x7a, 0x5e1f_9b0d) * std::f32::consts::TAU;
+        let along = vec3f(turn.sin(), 0.0, -turn.cos());
+        Wisps { amount, along, across: vec3f(-along.z, 0.0, along.x), seed: seed ^ 0x6b2a_91f3 }
+    }
+
+    /// How much more fog than the even slab's (m of it, at its density) a look along `d` meets over its first
+    /// WISP_RANGE_M, up to `path` (where it leaves the fog or meets what it sees): the integral of the wisps' factor less
+    /// one over WISP_STEPS steps growing as the square of their index, each read at its middle; the steps lie at the same
+    /// distances on every look and the one `path` ends in counts up to it, so a surface's distance moves no sample and
+    /// its veil stays smooth across it. Seen by a texel `texel` (radians) across: a neighbouring look reads a step `t`
+    /// off t x texel away, and the noise keeps no octave finer than that (`fbm3_seen`), so far steps never sparkle.
+    /// Never less than the path's own length less, so the depth stays positive.
+    fn excess(&self, d: Vec3f, path: f32, texel: f32) -> f32 {
+        let reach = path.min(WISP_RANGE_M);
+        if !(reach > 0.0) {
+            return 0.0;
+        }
+        let [a, b, c] = WISP_SCALE_M;
+        // the look's way in the wisps' frame, per metre of it; a neighbouring look's sample a metre off, in the finest
+        // axis' cells
+        let k = vec3f(d.dot(self.along) / a, d.y / c, d.dot(self.across) / b);
+        let spread = texel.max(0.0) / a.min(b).min(c);
+        let n = WISP_STEPS as f32;
+        let at = |f: f32| WISP_RANGE_M * f * f;
+        let mut sum = 0.0f32;
+        for i in 0..WISP_STEPS {
+            let start = at(i as f32 / n);
+            if !(start < reach) {
+                break;
+            }
+            let end = at((i as f32 + 1.0) / n).min(reach);
+            let t = at((i as f32 + 0.5) / n);
+            let p = k * t;
+            let noise = fbm3_seen(p.x, p.y, p.z, 3, self.seed, t * spread);
+            let factor = 1.0 - self.amount + self.amount * smooth(WISP_EDGE[0], WISP_EDGE[1], noise) * (1.0 / WISP_MEAN);
+            sum += (factor - 1.0) * (end - start);
+        }
+        sum
+    }
 }
 
 /// The fog bow of the fog, as the sun's light at the ground (`sun_white`, before the clouds) shows it. (The rain's
@@ -1142,6 +1297,8 @@ impl Weather {
     /// - The fog is greyed by `facts.grey_share`.
     /// - The clouds keep all their light (cloud_gain 1): each layer's Brightness carries its darkness.
     /// - The virga hangs by `facts.virga_share`.
+    /// - Under a placed storm's own rain (`facts.storm_rain`) a Storm or Rain kind's rain and fog floors and the virga
+    ///   are off (`drawn_effects`).
     ///
     /// None exactly where `new_with` is None.
     pub(crate) fn new_on_stack(sky: &SkyParams, sun_dir: Vec3f, lights: &[LightParams], facts: &CloudFacts) -> Option<Weather> {
@@ -1161,8 +1318,9 @@ impl Weather {
     /// `new`'s body, over the older block (`facts` None) or a cloud stack's facts.
     fn built(sky: &SkyParams, sun_dir: Vec3f, facts: Option<&CloudFacts>) -> Option<Weather> {
         let params = sky.weather.as_ref()?;
-        let kind = preset(params.kind());
-        let drawn = effects(params);
+        let kind = kind_preset(params);
+        let storm_rain = under_storm_rain(params, facts);
+        let drawn = drawn_effects(params, facts);
         let idle = drawn.fog <= 0.0 && drawn.rain <= 0.0 && drawn.wet_ground <= 0.0 && !drawn.snow && !drawn.lightning;
         if idle && kind.cloud_gain == 1.0 {
             return None;
@@ -1177,7 +1335,8 @@ impl Weather {
                 let base = sky.volumetric.as_ref().map_or(clouds.altitude_m, |vol| vol.clamped().base_m);
                 (base, clouds.coverage.max(kind.coverage_min), kind.cloud_gain, 1.0)
             }
-            Some(facts) => (facts.rain_height_m, facts.grey_share, 1.0, facts.virga_share),
+            // (no virga under a storm's own rain: its shafts hang under its base)
+            Some(facts) => (facts.rain_height_m, facts.grey_share, 1.0, if storm_rain { 0.0 } else { facts.virga_share }),
         };
         let mut weather = Weather {
             effects: drawn,
@@ -1191,8 +1350,13 @@ impl Weather {
             bolt: if drawn.lightning { Some(build_bolt(&BoltPlace::seeded(params.seed))) } else { None },
             bolts: Vec::new(),
             virga_share,
-            rain_water: rain_on_water(params),
+            // (under a storm's own rain the standing water rings only with the user's own Rain: the storm's shafts
+            // stand where they stand, and the kind's rain rang every puddle round the eye)
+            rain_water: rain_on_water_of(params, &drawn),
             bows: None,
+            eye_m: EYE_M,
+            fog_top: params.fog_top_m.filter(|top| top.is_finite()).map(|top| if top <= WEATHER_FOG_SEA_RANGE.1 { top.max(WEATHER_FOG_SEA_RANGE.0) } else { top.clamp(WEATHER_FOG_TOP_RANGE.0, WEATHER_FOG_TOP_RANGE.1) }),
+            wisps: params.fog_wisps.filter(|&amount| drawn.fog > 0.0 && amount > 0.0).map(|amount| Wisps::new(amount.min(1.0), params.seed)),
         };
         weather.fog_glow = weather.fog_glow_share();
         if let Some(mut bolt) = weather.bolt.take() {
@@ -1213,6 +1377,20 @@ impl Weather {
         self
     }
 
+    /// This weather seen from `eye_m` over the ground (a roof's eye over the street, `RoomParams::roof_eye`, or a
+    /// floor's eye higher than EYE_M): a look below the horizon runs through the fog and the rain to the ground that far
+    /// down (`slab_path_from`), so the fogged street fades into the fog as the sky does and no near grey band stands
+    /// under it, and its puddles without a floor lie there (`puddle_cover`). Nothing above the horizon changes. Without
+    /// it the ground lies EYE_M down. (A roof without a floor outside hands it over once its Env is built: nothing that
+    /// building measures looks below the horizon through the weather, the dome lying above it and the skyline's skirt
+    /// unveiled; a measurement that does takes the eye first.)
+    pub(crate) fn with_ground_eye(mut self, eye_m: f32) -> Weather {
+        if eye_m.is_finite() && eye_m > 0.0 {
+            self.eye_m = eye_m;
+        }
+        self
+    }
+
     /// This weather with its fog's bow (rainbow.rs) under `atmo`'s sun. The fog's glow gives up the share of its light
     /// the bow takes (`bows_share`), so the fog still spreads no more than it takes out of the beam (D7).
     ///
@@ -1222,7 +1400,8 @@ impl Weather {
     /// the shower's shaft where the sun reaches it (the placed Cumulonimbus, cloud_placed.rs `PlacedVolume::rain_light`),
     /// and under a deck closed enough for rain to fall everywhere the sun does not reach the rain at all.
     pub(crate) fn with_bows(mut self, atmo: &crate::atmosphere::Atmosphere) -> Weather {
-        if !(self.effects.fog > 0.0) || !(self.sun_dir.y > 0.0) {
+        // (a sea of fog under the eye draws no bow: the sun's light meets its top, not a slab the eye looks through)
+        if !(self.effects.fog > 0.0) || !(self.sun_dir.y > 0.0) || self.sea_depth().is_some() {
             return self;
         }
         let sun = atmo.sun_bands();
@@ -1230,7 +1409,7 @@ impl Weather {
         self.bows = Some(Box::new(Bows {
             fog: Bow::new(Drops::fog(), &sun),
             sun_white: atmo.sun_irradiance(),
-            fog_sun: self.fog_depth(self.sun_dir),
+            fog_sun: self.fog_depth_even(self.sun_dir),
             fog_lit: shaft * (-BOW_PASS * rain_sun).exp(),
         }));
         self.fog_glow *= 1.0 - bows_share();
@@ -1273,7 +1452,8 @@ impl Weather {
         if self.effects.fog <= 0.0 || !(sun.y > 0.0) {
             return 0.0;
         }
-        let taken = (-self.rain_depth(sun)).exp() * (1.0 - self.virga(sun)) * (1.0 - (-self.fog_depth(sun)).exp());
+        // (on the even slab: the wisps thicken and thin the fog texel by texel, `veil_with`, never the whole map's glow)
+        let taken = (-self.rain_depth(sun)).exp() * (1.0 - self.virga(sun)) * (1.0 - (-self.fog_depth_even(sun)).exp());
         let even = FOG_DIFFUSE * sun.y / std::f32::consts::PI;
         // The sun's horizontal direction, for the azimuth about the zenith.
         let level = (sun.x * sun.x + sun.z * sun.z).sqrt();
@@ -1281,11 +1461,11 @@ impl Weather {
         for j in 0..FOG_SUM_ROWS {
             let y = -1.0 + 2.0 * (j as f32 + 0.5) / FOG_SUM_ROWS as f32;
             let across = (1.0 - y * y).max(0.0).sqrt();
-            let veiled = 1.0 - (-self.fog_depth(vec3f(0.0, y, 0.0))).exp();
+            let veiled = 1.0 - (-self.fog_depth_even(vec3f(across, y, 0.0))).exp();
             let mut row = 0.0f32;
             for i in 0..FOG_SUM_COLUMNS {
                 let phi = (i as f32 + 0.5) / FOG_SUM_COLUMNS as f32 * std::f32::consts::TAU;
-                row += even + hg_phase(y * sun.y + across * level * phi.cos(), FOG_G);
+                row += even + self.fog_phase(y * sun.y + across * level * phi.cos());
             }
             whole += (row * veiled) as f64;
             if y > 0.0 {
@@ -1421,13 +1601,14 @@ impl Weather {
         water_fresnel((-d.y).min(1.0)) * cover
     }
 
-    /// The puddles' share of the ground along `d` (0..1; 0 above the horizon or on a dry ground).
+    /// The puddles' share of the ground along `d` (0..1; 0 above the horizon or on a dry ground), the ground the
+    /// slabs end on (`with_ground_eye`: EYE_M, or a roof's street) under the eye.
     pub(crate) fn puddle_cover(&self, d: Vec3f, puddles: Puddles) -> f32 {
-        self.puddle_cover_at(d, puddles, EYE_M)
+        self.puddle_cover_at(d, puddles, self.eye_m)
     }
 
-    /// [`Self::puddle_cover`] seen from `eye` metres over the ground (EYE_M without a floor; the floor's own eye with
-    /// one, plan hdri-8 T2).
+    /// [`Self::puddle_cover`] seen from `eye` metres over the ground (the weather's own ground without a floor; the
+    /// floor's own eye with one, plan hdri-8 T2).
     pub(crate) fn puddle_cover_at(&self, d: Vec3f, puddles: Puddles, eye: f32) -> f32 {
         let wet = self.effects.wet_ground;
         if wet <= 0.0 || !(d.y < 0.0) || puddles == Puddles::Dry {
@@ -1443,15 +1624,24 @@ impl Weather {
         if puddles == Puddles::Even {
             return share;
         }
-        // Standing water: fbm over the ground plane, an eye height below.
+        // Standing water in the ground's hollows over the plane, an eye height below (the noise is the ground under the
+        // water's line: long winding hollows along the fall, PUDDLE_M across)
         let reach = eye / down.max(1.0e-3);
-        let puddle_noise = fbm2(d.x * reach / PUDDLE_M, d.z * reach / PUDDLE_M, 4, self.seed ^ 0x9d01_e5);
-        // More of the ground is under water the wetter it is (`puddle_threshold`), and past 0.9 the water rises between
-        // the puddles (`puddle_flood`), as in their share.
-        let threshold = puddle_threshold(wet);
-        let puddle = flooded(smooth(threshold, threshold + 0.06, puddle_noise), puddle_flood(wet));
         let distance = reach * (1.0 - down * down).max(0.0).sqrt();
         let detail = 1.0 - smooth(PUDDLE_FADE_START_M, PUDDLE_FADE_END_M, distance);
+        if !(detail > 0.0) {
+            return share;
+        }
+        let (gx, gz) = (d.x * reach, d.z * reach);
+        let wx = fbm2(gx / PUDDLE_WARP_CELL_M, gz / PUDDLE_WARP_CELL_M, 2, self.seed ^ 0x51ed_270b) - 0.5;
+        let wz = fbm2(gx / PUDDLE_WARP_CELL_M + 17.3, gz / PUDDLE_WARP_CELL_M - 9.1, 2, self.seed ^ 0x2c1b_3c6d) - 0.5;
+        let (px, pz) = (gx + 2.0 * PUDDLE_WARP_M * wx, gz + 2.0 * PUDDLE_WARP_M * wz);
+        let (c, s) = (PUDDLE_FALL.cos(), PUDDLE_FALL.sin());
+        let puddle_noise = fbm2((c * px + s * pz) / PUDDLE_ALONG_M, (c * pz - s * px) / PUDDLE_M, 4, self.seed ^ 0x9d01_e5);
+        // More of the ground is under water the wetter it is (`puddle_threshold`), and past 0.9 the water rises between
+        // the puddles (`puddle_flood`), as in their share; the edge's middle stays at the share's threshold + 0.03.
+        let threshold = puddle_threshold(wet);
+        let puddle = flooded(smooth(threshold + 0.03 - PUDDLE_EDGE, threshold + 0.03 + PUDDLE_EDGE, puddle_noise), puddle_flood(wet));
         share + (puddle - share) * detail
     }
 
@@ -1535,6 +1725,45 @@ impl Weather {
         self.veil_with(d, c, sun_irradiance, ambient, false, far_m, texel)
     }
 
+    /// `veil_within_at` as its two parts, (k, s): what it leaves of a colour `c` is c k + s (it is affine in `c`), so a
+    /// host that veils several colours seen over one path (a floor's mirror states, a strip texel's surface and its
+    /// coverage) works the path out once: under wisps each veil is a march (`Wisps::excess`). The same steps as
+    /// `veil_with` without the shafts, so the same veil to rounding.
+    pub fn veil_parts_within_at(&self, d: Vec3f, sun_irradiance: Vec3f, ambient: Vec3f, far_m: f32, texel: f32) -> (f32, Vec3f) {
+        let (mut k, mut s) = (1.0f32, Vec3f::default());
+        let grey = luminance(ambient);
+        if self.effects.rain > 0.0 {
+            let through = (-self.rain_depth_within(d, far_m)).exp();
+            let haze = grey * if self.effects.snow { SNOWFALL_ALBEDO } else { RAIN_ALBEDO };
+            (k, s) = (k * through, s * through + vec3f(haze, haze, haze) * (1.0 - through));
+        }
+        if let Some(depth) = self.sea_depth().filter(|_| self.effects.fog > 0.0) {
+            let (kf, sf) = self.sea_parts(d, depth, sun_irradiance, ambient, far_m, texel);
+            (k, s) = (k * kf, s * kf + sf);
+        } else if self.effects.fog > 0.0 {
+            let depth = self.fog_depth_with(d, far_m, texel, true);
+            let through = (-depth).exp();
+            let sky = ambient.mix(vec3f(grey, grey, grey), 0.5 + 0.5 * self.coverage);
+            let even = FOG_DIFFUSE * self.sun_dir.y.max(0.0) / std::f32::consts::PI;
+            let glow = self.fog_phase(d.dot(self.sun_dir));
+            (k, s) = (k * through, s * through + (sky + sun_irradiance * (self.fog_glow * (even + glow))) * (1.0 - through));
+            if let Some(bows) = self.bows.as_deref() {
+                let white = bows.sun_white;
+                let cover = |s: f32, w: f32| if w > 0.0 { s / w } else { 0.0 };
+                let cover = vec3f(cover(sun_irradiance.x, white.x), cover(sun_irradiance.y, white.y), cover(sun_irradiance.z, white.z));
+                let reach = slab_reach(d.y, self.fog_height(), FOG_RANGE_M, far_m, self.eye_m);
+                s += Weather::bow_light(bows.fog.phase(d.dot(self.sun_dir), texel), depth, reach, bows.fog_sun, bows.fog_lit) * cover;
+            }
+        }
+        (k, s)
+    }
+
+    /// True where the fog has wisps: each veil along a look is then a march (`Wisps::excess`), worth working out once
+    /// per path (`veil_parts_within_at`).
+    pub(crate) fn marches(&self) -> bool {
+        self.wisps.is_some() && self.effects.fog > 0.0
+    }
+
     /// The share of a light's own light that reaches the eye through the rain and the fog from `far_m` (metres) along `d`
     /// (plan hdri-6 R4): exp(-(1 - LIGHT_FORWARD) tau), tau their optical depth over the path `veil_within` takes (each
     /// slab's path capped at `far_m`, never more than the whole path; INFINITY: the whole path). What they scatter
@@ -1570,8 +1799,12 @@ impl Weather {
                 c = c * (1.0 - self.virga(d));
             }
         }
-        if self.effects.fog > 0.0 {
-            let depth = self.fog_depth_within(d, far_m);
+        if let Some(depth) = self.sea_depth().filter(|_| self.effects.fog > 0.0) {
+            // A sea of fog under the eye: its sunlit top, through the air over it (`sea_parts`).
+            let (k, s) = self.sea_parts(d, depth, sun_irradiance, ambient, far_m, texel);
+            c = c * k + s;
+        } else if self.effects.fog > 0.0 {
+            let depth = self.fog_depth_with(d, far_m, texel, true);
             let through = (-depth).exp();
             // Fog is lit by the dome, greyed as the clouds grey it (half on a
             // clear day, all of it under a closed deck), and by the sun:
@@ -1581,7 +1814,7 @@ impl Weather {
             // The glow's whole light is the sunlight the fog takes out of the
             // beam (`fog_glow_share`): it spreads the sun's light, it makes none.
             let even = FOG_DIFFUSE * self.sun_dir.y.max(0.0) / std::f32::consts::PI;
-            let glow = hg_phase(d.dot(self.sun_dir), FOG_G);
+            let glow = self.fog_phase(d.dot(self.sun_dir));
             c = c * through + (sky + sun_irradiance * (self.fog_glow * (even + glow))) * (1.0 - through);
             // The bow's light: the sun's under the clouds (as a share of its light at the ground, which the bow's
             // colours were worked out with) through what hangs toward it.
@@ -1589,7 +1822,7 @@ impl Weather {
                 let white = bows.sun_white;
                 let cover = |s: f32, w: f32| if w > 0.0 { s / w } else { 0.0 };
                 let cover = vec3f(cover(sun_irradiance.x, white.x), cover(sun_irradiance.y, white.y), cover(sun_irradiance.z, white.z));
-                let reach = slab_reach(d.y, FOG_HEIGHT_M, FOG_RANGE_M, far_m);
+                let reach = slab_reach(d.y, self.fog_height(), FOG_RANGE_M, far_m, self.eye_m);
                 c += Weather::bow_light(bows.fog.phase(d.dot(self.sun_dir), texel), depth, reach, bows.fog_sun, bows.fog_lit) * cover;
             }
         }
@@ -1621,11 +1854,182 @@ impl Weather {
 
     /// `fog_depth` and `rain_depth` over the path along `d` capped at `far_m` (`slab_depth`).
     fn fog_depth_within(&self, d: Vec3f, far_m: f32) -> f32 {
-        slab_depth(d.y, thickened(self.effects.fog) * FOG_ZENITH, FOG_HEIGHT_M, FOG_RANGE_M, far_m)
+        self.fog_depth_with(d, far_m, 0.0, true)
+    }
+
+    /// The fog's depth along `d` (unit) over its whole path, as the even slab gives it, without its wisps: what scales
+    /// the whole map's glow (`fog_glow_share`) and its bow, so no one noise line sets them.
+    fn fog_depth_even(&self, d: Vec3f) -> f32 {
+        self.fog_depth_with(d, f32::INFINITY, 0.0, false)
+    }
+
+    /// `fog_depth_within`, with the wisps where `wisps` and the weather has them, read as a texel `texel` (radians)
+    /// across sees them (`Wisps::excess`; 0: every octave).
+    fn fog_depth_with(&self, d: Vec3f, far_m: f32, texel: f32, wisps: bool) -> f32 {
+        let zenith = thickened(self.effects.fog) * FOG_ZENITH;
+        // (a sea of fog under the eye: as dense per metre as a fog with its top over the eye, no wisps)
+        if let Some(depth) = self.sea_depth() {
+            return zenith / FOG_HEIGHT_M * self.sea_path(d, depth, far_m, texel);
+        }
+        if self.fog_top.is_none() && (self.wisps.is_none() || !wisps) {
+            return slab_depth(d.y, zenith, FOG_HEIGHT_M, FOG_RANGE_M, far_m, self.eye_m);
+        }
+        // (with a top, the slab is as dense per metre as the amount makes the old one, and ends that far over the eye)
+        let height = self.fog_height();
+        let per_m = zenith / FOG_HEIGHT_M;
+        if !(per_m > 0.0) {
+            return 0.0;
+        }
+        let path = capped(slab_path_from(d.y, height, FOG_RANGE_M, self.eye_m), far_m);
+        let wisps = self.wisps.as_ref().filter(|_| wisps).map_or(0.0, |w| w.excess(d, path, texel));
+        per_m * (path + wisps)
+    }
+
+    /// The fog's glow round the sun at the cosine `cos` off it: Henyey-Greenstein FOG_G, the broad lobe of the light
+    /// the deep fog scatters many times over. Under a fog's top (`fog_top`) the eye sees the sun through a few tens of
+    /// metres of it, where its droplets scatter the light once, and most of it close round the sun (their diffraction
+    /// peak): FOG_PEAK_SHARE of the glow then lies in a lobe of FOG_PEAK_G, a bright patch a few degrees round the sun
+    /// in a softer glow, where the broad lobe alone spread it over half the sky.
+    fn fog_phase(&self, cos: f32) -> f32 {
+        match self.fog_top {
+            None => hg_phase(cos, FOG_G),
+            Some(_) => FOG_PEAK_SHARE * hg_phase(cos, FOG_PEAK_G) + (1.0 - FOG_PEAK_SHARE) * hg_phase(cos, FOG_G),
+        }
+    }
+
+    /// How far under the eye the top of a sea of fog lies (a top under the eye, `WeatherParams::fog_top_m`): None where
+    /// the eye stands in the fog or under its top.
+    fn sea_depth(&self) -> Option<f32> {
+        self.fog_top.filter(|&top| top < 0.0).map(|top| -top)
+    }
+
+    /// How far (m) the sea's top at the level point (x, z) (m from the eye) heaves over its mean, seen by a lookup
+    /// `foot_m` across: billows of `fbm3_seen` (its spread about 0.12), no finer than the lookup resolves.
+    fn sea_relief(&self, x: f32, z: f32, foot_m: f32) -> f32 {
+        let cell = SEA_RELIEF_CELL_M;
+        let n = fbm3_seen(x / cell, 0.0, z / cell, SEA_RELIEF_OCTAVES, self.seed ^ 0x5ea0_70f5, foot_m / cell);
+        // (billows: domes meeting in creases, the noise's distance from its middle, as a cloud deck's top heaps up in
+        // rounded cells with narrow folds between them)
+        // (and the deck's top swells over hundreds of metres, tens of metres up and down, as a sea of low cloud heaps
+        // up against some towers and sinks round others)
+        let swell = fbm3_seen(x / SEA_SWELL_CELL_M, 0.0, z / SEA_SWELL_CELL_M, 2, self.seed ^ 0x5e11_0b0e, foot_m / SEA_SWELL_CELL_M);
+        SEA_RELIEF_M * (((n - 0.5) / 0.12).abs() - 0.8) + SEA_SWELL_M * (swell - 0.5) / 0.12
+    }
+
+    /// A look's footprint (m) where it meets the level `t` m along it, a texel `texel` (radians) across: texel t
+    /// across the look, 1 / `down` times that along it (no more than 50 times), read as the square of the same area
+    /// (their geometric mean), so a grazing look keeps the billows its texel resolves across it.
+    fn sea_foot(texel: f32, t: f32, down: f32) -> f32 {
+        texel.max(0.0) * t / down.max(0.02).sqrt()
+    }
+
+    /// The path (m, at the fog's full density) a look along `d` runs through a sea of fog whose mean top lies `depth`
+    /// under the eye, to the street `eye_m` down or `far_m` along it: the depth under the top's billow where it ends,
+    /// the first SEA_RAMP_M of it rising from nothing, over the look's sine down. 0 above the horizon, and where the
+    /// fog's top lies under the street.
+    fn sea_path(&self, d: Vec3f, depth: f32, far_m: f32, texel: f32) -> f32 {
+        let down = -d.y;
+        if !(down > 0.0) || !(self.eye_m > depth) {
+            return 0.0;
+        }
+        let end = capped(self.eye_m / down, far_m);
+        let top = depth - self.sea_relief(d.x * end, d.z * end, Weather::sea_foot(texel, end, down));
+        let under = down * end - top;
+        if !(under > 0.0) {
+            // (a look ending on a wall a little over the top: the mist its foot draws up round it, thinning upward in
+            // streaks, seen across the wall's sheath of it)
+            let (x, z) = (d.x * end, d.z * end);
+            // (how high it climbs: more round some towers than others, over a few hundred metres)
+            let climb = SEA_WISP_M * (0.3 + 1.4 * smooth(0.3, 0.7, fbm3_seen(x / SEA_CLIMB_CELL_M, 0.0, z / SEA_CLIMB_CELL_M, 2, self.seed ^ 0x0c11_3b00, 0.0)));
+            if end < self.eye_m / down && under > -climb {
+                let rise = 1.0 + under / climb;
+                let streak = fbm3_seen(x / SEA_WISP_CELL_M, -under / (4.0 * SEA_WISP_CELL_M), z / SEA_WISP_CELL_M, 3, self.seed ^ 0x3157_a9e1, texel * end / SEA_WISP_CELL_M);
+                return SEA_WISP_DEPTH_M * rise * rise * smooth(0.3, 0.7, streak + 0.25 * rise);
+            }
+            return 0.0;
+        }
+        let column = if under < SEA_RAMP_M { under * under / (2.0 * SEA_RAMP_M) } else { under - 0.5 * SEA_RAMP_M };
+        // (inside its top layer it is lumpy: denser and thinner heaps tens of metres across, where the look ends there)
+        let (lx, lz) = (d.x * end, d.z * end);
+        let lump = fbm3_seen(lx / SEA_LUMP_CELL_M, under / SEA_LUMP_CELL_M, lz / SEA_LUMP_CELL_M, 2, self.seed ^ 0x1a3b_77c5, texel * end / SEA_LUMP_CELL_M);
+        let inside = 1.0 - smooth(0.0, SEA_RAMP_M, under);
+        let column = column * (1.0 + inside * (0.1 + 2.0 * smooth(0.35, 0.65, lump) - 1.0));
+        // (the deck is thinner in places, where it lets the street through as a cloud's gaps do: by where the look
+        // enters its top)
+        let at = depth / down;
+        column / down * self.sea_thickness(d.x * at, d.z * at, Weather::sea_foot(texel, at, down))
+    }
+
+    /// How thick the sea is at the level point (x, z) (m from the eye) for a lookup `foot_m` across: 1 where whole, down
+    /// to SEA_THIN in its gaps (patches of SEA_GAP_CELL_M).
+    fn sea_thickness(&self, x: f32, z: f32, foot_m: f32) -> f32 {
+        let cell = SEA_GAP_CELL_M;
+        let n = fbm3_seen(x / cell, 0.0, z / cell, 2, self.seed ^ 0x6a95_0c1d, foot_m / cell);
+        SEA_THIN + (1.0 - SEA_THIN) * smooth(0.36, 0.52, n)
+    }
+
+    /// The light a sea of fog sends up along -`d` (unit, down) where the look meets its billowed top, and how far off
+    /// that is (m): the sun on the billow's face (its flanks turned away still lit through, SEA_TRANSLUCENT) and the
+    /// dome over it (`ambient`, its mean radiance), sent back at SEA_ALBEDO, and the sun's light its top scatters once
+    /// toward the eye. The point is found by three steps of the
+    /// billow's height under the look, its face from the billow's slope over a free path in the fog (or the lookup's
+    /// footprint where wider).
+    fn sea_light(&self, d: Vec3f, depth: f32, sun_irradiance: Vec3f, ambient: Vec3f, texel: f32) -> (Vec3f, f32) {
+        let down = -d.y;
+        let mut t = depth / down;
+        // (each step moves the point by the billow's height over the look's sine down: where the billows are steeper
+        // than the look the steps leap from billow to billow, a texel's neighbours landing on others, so a grazing
+        // look sees them flattened by its sine over SEA_SLOPE, their steepest, and the steps close in)
+        let lean = (down / SEA_SLOPE).min(1.0);
+        for _ in 0..3 {
+            let foot = Weather::sea_foot(texel, t, down);
+            t = ((depth - lean * self.sea_relief(d.x * t, d.z * t, foot)) / down).max(0.0);
+        }
+        // (the sun's light spreads through the billow over about a free path in the fog before it comes back out, so
+        // its face is the billow's slope over that much of it, the lookup's footprint where that is wider)
+        let (x, z) = (d.x * t, d.z * t);
+        let free = FOG_HEIGHT_M / (thickened(self.effects.fog) * FOG_ZENITH);
+        let h = Weather::sea_foot(texel, t, down).max(free);
+        let r0 = self.sea_relief(x, z, h);
+        let (rx, rz) = (self.sea_relief(x + h, z, h), self.sea_relief(x, z + h, h));
+        let n = vec3f(-(rx - r0) / h, 1.0, -(rz - r0) / h).normalize();
+        let sun = self.sun_dir;
+        let face = n.dot(sun).max(0.0);
+        let lit = face * (1.0 - SEA_TRANSLUCENT) + SEA_TRANSLUCENT * sun.y.max(0.0);
+        // and the sun's light its top scatters once toward the eye (a half-infinite slab's single scattering: mu0 /
+        // (mu0 + mu) of the phase, FOG_G's broad lobe, mu0 the face's light with what comes through a flank): the sea
+        // glows toward the sun, as a lit fog's top does
+        let seen = (-n.dot(d)).max(0.01);
+        let once = if lit > 0.0 { lit / (lit + seen) * hg_phase(d.dot(sun), FOG_G) } else { 0.0 };
+        ((sun_irradiance * (lit / std::f32::consts::PI) + ambient) * SEA_ALBEDO + sun_irradiance * once, t)
+    }
+
+    /// A sea of fog's veil along `d` as its parts (k, s), what it leaves of a colour c behind it being c k + s: the
+    /// fog's share over its path (`sea_path`) lit as its top (`sea_light`), through the air between the eye and the
+    /// top. (1, 0) where the look stays over the top.
+    fn sea_parts(&self, d: Vec3f, depth: f32, sun_irradiance: Vec3f, ambient: Vec3f, far_m: f32, texel: f32) -> (f32, Vec3f) {
+        let tau = thickened(self.effects.fog) * FOG_ZENITH / FOG_HEIGHT_M * self.sea_path(d, depth, far_m, texel);
+        if !(tau > 0.0) {
+            return (1.0, Vec3f::default());
+        }
+        let (light, t) = self.sea_light(d, depth, sun_irradiance, ambient, texel);
+        let share = (1.0 - (-tau).exp()) * (-t / SEA_AIR_M).exp();
+        (1.0 - share, light * share)
+    }
+
+    /// How deep the fog stands over the eye: its top (`fog_top`), else FOG_HEIGHT_M.
+    fn fog_height(&self) -> f32 {
+        self.fog_top.unwrap_or(FOG_HEIGHT_M)
+    }
+
+    /// True where the near scene is seen through the fog over its own distance (`Env`'s room in a hybrid studio): a fog
+    /// with a top (`WeatherParams::fog_top_m`), the eye standing in it. Before it a room's surfaces drew unveiled.
+    pub(crate) fn veils_near(&self) -> bool {
+        self.effects.fog > 0.0 && self.fog_top.is_some()
     }
 
     fn rain_depth_within(&self, d: Vec3f, far_m: f32) -> f32 {
-        slab_depth(d.y, self.effects.rain * RAIN_ZENITH, self.rain_height, RAIN_RANGE_M, far_m)
+        slab_depth(d.y, self.effects.rain * RAIN_ZENITH, self.rain_height, RAIN_RANGE_M, far_m, self.eye_m)
     }
 
     /// How much a shaft of virga darkens along `d`: 0..VIRGA_DARKEN. Shafts
@@ -1842,14 +2246,14 @@ pub(crate) fn aerial_relit(
 
 /// Optical depth along a ray of elevation sine `sin_elevation` through a level
 /// slab `height_m` thick whose depth straight up is `zenith_depth`, over its
-/// path (`slab_path`) up to `far_m`: what stands nearer is seen through only
+/// path (`slab_path_from`, the ground `eye_m` below) up to `far_m`: what stands nearer is seen through only
 /// that much of the slab. `f32::INFINITY` (or any `far_m` at least the path)
 /// is the whole path, bit for bit (`capped`).
-fn slab_depth(sin_elevation: f32, zenith_depth: f32, height_m: f32, range_m: f32, far_m: f32) -> f32 {
+fn slab_depth(sin_elevation: f32, zenith_depth: f32, height_m: f32, range_m: f32, far_m: f32, eye_m: f32) -> f32 {
     if !(zenith_depth > 0.0) {
         return 0.0;
     }
-    zenith_depth / height_m * capped(slab_path(sin_elevation, height_m, range_m), far_m)
+    zenith_depth / height_m * capped(slab_path_from(sin_elevation, height_m, range_m, eye_m), far_m)
 }
 
 /// `path` capped at `far_m`: `far_m` where it is shorter, else `path` itself, the very float (also a NaN path, which
@@ -1862,23 +2266,30 @@ fn capped(path: f32, far_m: f32) -> f32 {
 /// slab `height_m` thick. A level path is capped at `range_m`; below the
 /// horizon the ray ends on the ground, an eye height below, once the
 /// atmosphere's ground blend (GROUND_BLEND) is past. The two branches meet at
-/// the horizon.
+/// the horizon. The eye is EYE_M over the ground (`slab_path_from` for another).
+#[cfg(test)]
 fn slab_path(sin_elevation: f32, height_m: f32, range_m: f32) -> f32 {
+    slab_path_from(sin_elevation, height_m, range_m, EYE_M)
+}
+
+/// [`slab_path`] with the ground `eye_m` below the eye (a roof's eye over the street: `Weather::with_ground_eye`), so
+/// a look down runs that much further to it. The slab still stands on the ground with the eye at its foot.
+fn slab_path_from(sin_elevation: f32, height_m: f32, range_m: f32, eye_m: f32) -> f32 {
     if sin_elevation >= 0.0 {
         height_m / (sin_elevation + height_m / range_m)
     } else {
         // Just below the horizon the atmosphere still draws distant haze (its
         // ground blend): that is as far off as the horizon itself. The path
         // shortens to the ground an eye height below as the ground takes over.
-        let ground = EYE_M / (-sin_elevation + EYE_M / range_m);
+        let ground = eye_m / (-sin_elevation + eye_m / range_m);
         range_m + (ground - range_m) * smooth(0.0, GROUND_BLEND, -sin_elevation)
     }
 }
 
 /// How much of a level slab `height_m` thick a path along elevation sine `sin_elevation` climbs before it leaves it or
 /// ends (`slab_path`, capped at `far_m`): 0..1, 0 at and below the horizon.
-fn slab_reach(sin_elevation: f32, height_m: f32, range_m: f32, far_m: f32) -> f32 {
-    (capped(slab_path(sin_elevation, height_m, range_m), far_m) * sin_elevation.max(0.0) / height_m).clamp(0.0, 1.0)
+fn slab_reach(sin_elevation: f32, height_m: f32, range_m: f32, far_m: f32, eye_m: f32) -> f32 {
+    (capped(slab_path_from(sin_elevation, height_m, range_m, eye_m), far_m) * sin_elevation.max(0.0) / height_m).clamp(0.0, 1.0)
 }
 
 /// A fog amount as the depth it gives, per FOG_ZENITH: linear over the kinds'
@@ -2110,7 +2521,7 @@ mod tests {
         assert!(feet > 0.5, "the ground at the feet still shows: {feet}");
         // The kind's own fog 0.7 is within 3 % of its linear depth.
         let kind = weather("fog").fog_depth(up);
-        let linear = slab_depth(1.0, 0.7 * FOG_ZENITH, FOG_HEIGHT_M, FOG_RANGE_M, f32::INFINITY);
+        let linear = slab_depth(1.0, 0.7 * FOG_ZENITH, FOG_HEIGHT_M, FOG_RANGE_M, f32::INFINITY, EYE_M);
         assert!((kind / linear - 1.0).abs() < 0.03, "{kind} vs {linear}");
     }
 

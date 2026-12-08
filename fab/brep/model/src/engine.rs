@@ -25,7 +25,7 @@ use crate::names::{self, Names};
 use crate::ops::{self, Body, Modelling};
 use crate::profile::Frame;
 use crate::query::{self, EdgeInfo, EdgeShape};
-use crate::step::{import_step, StepImport, StepMesh};
+use crate::step::{import_step, AssemblyPart, StepImport, StepMesh};
 use crate::tess::{tessellate, TessOptions};
 use makepad_csg_brep::geom::check_memo::CheckMemo;
 use makepad_csg_brep::kernel::Kernel;
@@ -34,9 +34,9 @@ use makepad_csg_brep::math::{Point3, Vec3, EFF_ZERO};
 use makepad_csg_brep::query::api_queries::face_internal_point;
 use makepad_csg_brep::topology::{brep, FaceId};
 use makepad_csg_cad::split;
-use makepad_csg_graph::edges::{EdgeFilter, EdgeKind, EdgeSel, Face, FaceName, Role};
+use makepad_csg_graph::edges::{DurableFaceRef, EdgeFilter, EdgeKind, EdgeSel, Face, FaceName, FaceResolve, FeatureRef, RigidFaceFrame, Role};
 use makepad_csg_graph::eval::plane_frame;
-use makepad_csg_graph::{BoolMode, BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepOp, BrepStep, BrepTaken, HoleKind, Key, MirrorPlane, Open, P3, SplitPiece, SplitPins, StepNote, TriMesh};
+use makepad_csg_graph::{BoolMode, BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepOp, BrepStep, BrepTaken, HoleKind, Key, MirrorPlane, Open, P3, SplitPiece, SplitPins, StepExportPart, StepNote, StepSchema, TriMesh};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -76,6 +76,8 @@ enum Want {
     Measure,
     Centroid,
     Entities,
+    /// The mesh within this chord with each triangle's face, and the faces.
+    FaceMesh(f64),
     At([f64; 3], f64),
 }
 
@@ -103,6 +105,7 @@ enum Answer {
     Measure(BrepMeasure),
     Centroid(P3),
     Entities(Vec<BrepEntity>, Vec<BrepEntity>),
+    FaceMesh(Arc<TriMesh>, Arc<Vec<u32>>, Vec<BrepEntity>),
     At(BrepAt),
 }
 
@@ -110,6 +113,9 @@ enum Request {
     Recipe(Vec<BrepStep>, Want),
     Step { text: Arc<str>, tessellate: bool },
     StepOut { bodies: Vec<(String, Body)>, file_name: String },
+    /// Placed recipes as one STEP assembly: each part's body is the worker's own (built, or kept
+    /// from the build that showed it).
+    StepAssembly { parts: Vec<StepExportPart>, file_name: String, schema: StepSchema },
     Iges(Arc<str>),
 }
 
@@ -182,6 +188,134 @@ pub fn draft_mesh_recipe(
     let request = Request::Recipe(steps, Want::DraftMesh(chord));
     match shared_engine().request(mode, request, CancelToken::new(), cancelled)? {
         Answer::Mesh(m) => Ok(m),
+        _ => Err(gone()),
+    }
+}
+
+/// Each step's durable identity by its key, for one recipe ([`FeatureMap::of`]). A step's key
+/// hashes its dimensions and so changes with every parameter edit; its [`FeatureRef`] does not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeatureMap {
+    /// A step's place in its recipe, and its feature.
+    by_key: HashMap<Key, (u32, FeatureRef)>,
+}
+
+impl FeatureMap {
+    /// The features of a recipe's steps. A step's `id` is its path from the generator it
+    /// started as, along each step's first input (`box`, `box/shell`, `box/shell/fillet`): the
+    /// kinds of the steps, never their dimensions. `instance` counts the steps before it in the
+    /// recipe with the same path (the second `box` is instance 1). An edit of a dimension
+    /// keeps every feature; adding, removing or reordering steps of the same path renumbers
+    /// the ones after. O(steps).
+    pub fn of(steps: &[BrepStep]) -> FeatureMap {
+        let mut by_key: HashMap<Key, (u32, FeatureRef)> = HashMap::with_capacity(steps.len());
+        let mut seen: HashMap<String, u32> = HashMap::new();
+        for (index, step) in steps.iter().enumerate() {
+            // Equal sub-graphs share a key: one body, one feature, the first's.
+            if by_key.contains_key(&step.key) {
+                continue;
+            }
+            let name = op_name(&step.op);
+            let id = match step.inputs.first().and_then(|i| by_key.get(i)) {
+                Some((_, input)) => format!("{}/{name}", input.id),
+                None => name.to_string(),
+            };
+            let count = seen.entry(id.clone()).or_default();
+            by_key.insert(step.key, (index as u32, FeatureRef { id, instance: *count }));
+            *count += 1;
+        }
+        FeatureMap { by_key }
+    }
+
+    /// The feature of the step keyed `key`.
+    pub fn get(&self, key: &Key) -> Option<&FeatureRef> {
+        self.by_key.get(key).map(|(_, feature)| feature)
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+}
+
+/// A recipe's body as its consumers read it ([`evaluated_body`]): the mesh, the face of every
+/// triangle, the faces with their names, and the features those names come from.
+#[derive(Clone, Debug)]
+pub struct EvaluatedBody {
+    pub mesh: Arc<TriMesh>,
+    /// For each triangle of `mesh`, in order, the `id` of its face in `faces`; `u32::MAX` for
+    /// a triangle the tessellation could not place on a face.
+    pub tri_face: Arc<Vec<u32>>,
+    /// The body's faces ([`BrepEngine::entities`]).
+    pub faces: Vec<BrepEntity>,
+    pub features: FeatureMap,
+}
+
+impl EvaluatedBody {
+    fn face(&self, face_index: u32) -> Option<&BrepEntity> {
+        self.faces.iter().find(|f| f.id == face_index)
+    }
+
+    /// Face `face_index`'s frame from its triangles (see [`RigidFaceFrame::from_triangle_corners`]);
+    /// a face without triangles takes its exact centroid and normal. `None` for no such face.
+    /// O(triangles of the mesh).
+    pub fn face_frame(&self, face_index: u32, hint_u: Option<P3>) -> Option<RigidFaceFrame> {
+        let face = self.face(face_index)?;
+        let v = &self.mesh.vertices;
+        let corners = self.mesh.triangles.iter().zip(self.tri_face.iter()).filter(|(_, f)| **f == face_index).filter_map(|(t, _)| {
+            let p = |i: u32| v.get(i as usize).map(|p| [p.x, p.y, p.z]);
+            Some([p(t[0])?, p(t[1])?, p(t[2])?])
+        });
+        Some(RigidFaceFrame::from_triangle_corners(corners, hint_u).unwrap_or_else(|| RigidFaceFrame::from_origin_normal(face.at, face.normal.unwrap_or([0.0, 1.0, 0.0]), hint_u)))
+    }
+
+    /// The faces `target` names on this body: those with a name whose step is `target`'s
+    /// feature and whose role matches ([`Role::matches_durable`]). One face resolves, its frame
+    /// laid along `last_frame`'s `u` so the tangents hold across the edit. Several (the face
+    /// was split) are all returned as ambiguous, and none is missing: it never falls back to a
+    /// nearby or opposite face. O(faces x names + triangles per matching face).
+    pub fn resolve_durable_face(&self, target: &DurableFaceRef, last_frame: Option<RigidFaceFrame>) -> FaceResolve {
+        let hint = last_frame.map(|f| f.u);
+        let matches = |face: &&BrepEntity| face.names.iter().any(|n| self.features.get(&n.origin) == Some(&target.feature) && n.role.matches_durable(&target.role));
+        let mut candidates: Vec<(u32, RigidFaceFrame)> = self.faces.iter().filter(matches).filter_map(|f| Some((f.id, self.face_frame(f.id, hint)?))).collect();
+        match candidates.len() {
+            0 => FaceResolve::Missing,
+            1 => {
+                let (face_index, frame) = candidates.remove(0);
+                FaceResolve::Resolved { face_index, frame }
+            }
+            _ => FaceResolve::Ambiguous { candidates },
+        }
+    }
+
+    /// The durable reference and frame of the face under triangle `tri_idx` of `mesh`: where a
+    /// stroke that starts on that triangle anchors. Of a face's several names it takes the one
+    /// from the earliest step of the recipe (the generator that made the face, before the steps
+    /// that carried it along), then the lowest role. `None` for a triangle out of range or off
+    /// every face, and for a face without a name from this recipe.
+    pub fn durable_face_for_triangle(&self, tri_idx: usize) -> Option<(DurableFaceRef, RigidFaceFrame)> {
+        let face_index = *self.tri_face.get(tri_idx)?;
+        let face = self.face(face_index)?;
+        let (_, feature, role) = face.names.iter().filter(|n| !matches!(n.role, Role::Operand(_))).filter_map(|n| self.features.by_key.get(&n.origin).map(|(at, feature)| (*at, feature, &n.role))).min_by(|a, b| (a.0, a.2).cmp(&(b.0, b.2)))?;
+        Some((DurableFaceRef { feature: feature.clone(), role: role.clone() }, self.face_frame(face_index, None)?))
+    }
+}
+
+/// See [`EvaluatedBody::resolve_durable_face`].
+pub fn resolve_durable_face(body: &EvaluatedBody, target: &DurableFaceRef, last_frame: Option<RigidFaceFrame>) -> FaceResolve {
+    body.resolve_durable_face(target, last_frame)
+}
+
+/// The last step's body within `chord` mm, with the face of every triangle, its named faces and
+/// the recipe's features. It is the mesh [`BrepEngine::mesh`] hands out at that chord (the same
+/// allocation while the worker keeps it), so asking for both tessellates once. `cancelled` is polled.
+pub fn evaluated_body(steps: Vec<BrepStep>, chord: f64, mode: Modelling, cancelled: Option<&dyn Fn() -> bool>) -> Result<EvaluatedBody, BrepFailure> {
+    let features = FeatureMap::of(&steps);
+    match shared_engine().request(mode, Request::Recipe(steps, Want::FaceMesh(chord)), CancelToken::new(), cancelled)? {
+        Answer::FaceMesh(mesh, tri_face, faces) => Ok(EvaluatedBody { mesh, tri_face, faces, features }),
         _ => Err(gone()),
     }
 }
@@ -438,6 +572,13 @@ impl BrepEngine for Moded {
     }
     fn note(&self, key: Key) -> Option<StepNote> {
         self.engine.shared.note((key, self.mode), None)
+    }
+    fn export_step(&self, parts: &[StepExportPart], file_name: &str, schema: StepSchema, cancelled: Option<&dyn Fn() -> bool>) -> Result<String, BrepFailure> {
+        let request = Request::StepAssembly { parts: parts.to_vec(), file_name: file_name.into(), schema };
+        match self.engine.request(self.mode, request, CancelToken::new(), cancelled)? {
+            Answer::StepText(text) => text.map_err(|e| BrepFailure { step: None, lost: None, message: e.to_string() }),
+            _ => Err(gone()),
+        }
     }
 }
 
@@ -781,6 +922,18 @@ impl Worker {
             match &mut job.request {
                 Request::Recipe(steps, want) => self.run(steps, want, &cancel, job.mode),
                 Request::StepOut { bodies, file_name } => Ok(Answer::StepText(crate::step::write_step(bodies, file_name, &cancel))),
+                Request::StepAssembly { parts, file_name, schema } => {
+                    let mut placed = Vec::with_capacity(parts.len());
+                    for part in parts.iter() {
+                        cancel.check()?;
+                        let Answer::Body(body) = self.run(&part.steps, &Want::Body, &cancel, job.mode)? else {
+                            return Err(BrepError::Internal("unexpected body reply".into()));
+                        };
+                        self.failing = None;
+                        placed.push(AssemblyPart { name: part.name.clone(), body: *body, transform: part.transform, color: part.color, layer: part.layer.clone() });
+                    }
+                    Ok(Answer::StepText(crate::step::write_step_assembly(&mut placed, file_name, *schema, &cancel)))
+                }
                 Request::Iges(text) => Ok(Answer::StepBodies(crate::iges::import_iges(text, &cancel))),
                 Request::Step { text, tessellate } => {
                     let import = import_step(text, &cancel);
@@ -803,7 +956,7 @@ impl Worker {
     /// named input keeps its body available for a combining step to copy.
     fn needed_steps(&self, steps: &[BrepStep], want: &Want, cancel: &CancelToken, mode: Modelling) -> Result<Vec<usize>, BrepError> {
         let Some(last) = steps.last() else { return Ok(Vec::new()) };
-        let names = matches!(want, Want::Entities | Want::At(..))
+        let names = matches!(want, Want::Entities | Want::FaceMesh(..) | Want::At(..))
             && !self.bodies.get(&(last.key, mode)).is_some_and(|b| b.entities.is_some());
         let mut pending = HashMap::from([(last.key, names)]);
         let mut needed = Vec::new();
@@ -940,7 +1093,7 @@ impl Worker {
         // Cached entities (also used by point picks) need no names walk. On a miss, a kept
         // or just-repaired answer may still need ancestors for its face names.
         let entity_names = match want {
-            Want::Entities | Want::At(..) if self.bodies[&last_key].entities.is_none() => {
+            Want::Entities | Want::FaceMesh(..) | Want::At(..) if self.bodies[&last_key].entities.is_none() => {
                 if (was_kept || repaired) && self.bodies[&last_key].names.is_none() {
                     self.build_steps(steps, want, cancel, mode)?;
                 }
@@ -1025,6 +1178,12 @@ impl Worker {
                     return Ok(Answer::Entities(e.clone(), f.clone()));
                 }
             }
+            Want::FaceMesh(chord) => {
+                if let (Some((_, faces)), Some(m)) = (&kept.entities, meshes.get_mut(&(last_key, chord.to_bits()))) {
+                    m.2 = *clock;
+                    return Ok(Answer::FaceMesh(m.0.clone(), m.1.clone(), faces.clone()));
+                }
+            }
             Want::At(p, reach) => {
                 if let (Some((edges, faces)), true) = (&kept.entities, meshed(meshes)) {
                     return Ok(Answer::At(at(meshes, &last_key, edges, faces, *p, *reach)));
@@ -1090,6 +1249,30 @@ impl Worker {
                 cancel.check()?;
                 kept.entities = Some((edges.clone(), faces.clone()));
                 Answer::Entities(edges, faces)
+            }
+            Want::FaceMesh(chord) => {
+                if kept.entities.is_none() {
+                    let entities = entities_of(k, copy, &kept.body, entity_names.as_deref())?;
+                    cancel.check()?;
+                    kept.entities = Some(entities);
+                }
+                // The mesh the view shows at this chord when there is one: no second tessellation.
+                let mesh = match meshes.get_mut(&(last_key, chord.to_bits())) {
+                    Some(m) => {
+                        m.2 = *clock;
+                        (m.0.clone(), m.1.clone())
+                    }
+                    None => {
+                        if let Some(job) = &job {
+                            job.stage("meshing", None, None);
+                        }
+                        let mesh = mesh_of(k, copy, &kept.body, *chord)?;
+                        keep(meshes, *chord, mesh.clone())?;
+                        mesh
+                    }
+                };
+                let faces = kept.entities.as_ref().map(|e| e.1.clone()).unwrap_or_default();
+                Answer::FaceMesh(mesh.0, mesh.1, faces)
             }
             Want::At(p, reach) => {
                 if kept.entities.is_none() {
@@ -1404,8 +1587,7 @@ impl Worker {
                     Err(BrepError::Kernel(msg))
                         if matches!(step.op, BrepOp::Fillet { .. } | BrepOp::Chamfer { .. })
                             && hits(&k) == [0; 4]
-                            && (ops::is_blend_no_room_msg(&msg)
-                                || (!chain && ops::is_blend_geometric_refusal(&msg))) =>
+                            && ops::is_blend_geometric_refusal(&msg) =>
                     {
                         return Err(BrepError::Input(msg));
                     }
@@ -3005,5 +3187,156 @@ mod tests {
             );
             Ok(())
         });
+    }
+
+    /// A recipe's evaluated body from a worker of the test's own.
+    fn evaluated(w: &mut Worker, steps: &[BrepStep], mode: Modelling) -> Result<EvaluatedBody, BrepError> {
+        let Answer::FaceMesh(mesh, tri_face, faces) = w.run(steps, &Want::FaceMesh(0.05), &CancelToken::new(), mode)? else { unreachable!() };
+        Ok(EvaluatedBody { mesh, tri_face, faces, features: FeatureMap::of(steps) })
+    }
+
+    /// The first triangle of the face named `face` of the recipe's first step.
+    fn triangle_on(body: &EvaluatedBody, origin: Key, face: Face) -> usize {
+        let name = FaceName { origin, role: Role::Named(face) };
+        let id = body.faces.iter().find(|f| f.names.contains(&name)).expect("the named face").id;
+        body.tri_face.iter().position(|f| *f == id).expect("a triangle of the face")
+    }
+
+    #[test]
+    fn tri_face_exposed_and_valid_for_every_triangle() {
+        on_kernel_stack(|| {
+            let cancel = CancelToken::new();
+            let boxed = BrepStep { key: [1; 32], op: BrepOp::Box { size: [40.0, 30.0, 20.0] }, inputs: vec![] };
+            let shelled = BrepStep { key: [3; 32], op: BrepOp::Shell { thickness: 2.0, open: Open::Top }, inputs: vec![[1; 32]] };
+            let parts: [(&str, Vec<BrepStep>); 3] = [("box", vec![boxed.clone()]), ("filleted box", filleted_box_steps().to_vec()), ("shelled box", vec![boxed, shelled])];
+            for (part, steps) in parts {
+                let mut w = Worker::new(Arc::default());
+                let body = evaluated(&mut w, &steps, Modelling::Exact)?;
+                assert!(!body.mesh.triangles.is_empty(), "{part}: a mesh");
+                assert_eq!(body.tri_face.len(), body.mesh.triangles.len(), "{part}: one face per triangle");
+                let ids: HashSet<u32> = body.faces.iter().map(|f| f.id).collect();
+                assert_eq!(ids.len(), body.faces.len(), "{part}: face ids are distinct");
+                assert!(body.tri_face.iter().all(|f| ids.contains(f)), "{part}: every triangle lies on a face of the body");
+                let meshed: HashSet<u32> = body.tri_face.iter().copied().collect();
+                assert_eq!(meshed, ids, "{part}: every face has triangles");
+                // The exposed mesh is the one `mesh` hands out at the chord, and a second ask rebuilds nothing.
+                let Answer::Mesh(shown) = w.run(&steps, &Want::Mesh(0.05), &cancel, Modelling::Exact)? else { unreachable!() };
+                assert!(Arc::ptr_eq(&shown, &body.mesh), "{part}: one tessellation serves the view and the faces");
+                let again = evaluated(&mut w, &steps, Modelling::Exact)?;
+                assert!(Arc::ptr_eq(&again.mesh, &body.mesh) && Arc::ptr_eq(&again.tri_face, &body.tri_face), "{part}: a kept answer is handed out again");
+                // Every face anchors, and its anchor finds it again on the same body.
+                for face in &body.faces {
+                    let tri = body.tri_face.iter().position(|f| *f == face.id).unwrap();
+                    let (anchor, frame) = body.durable_face_for_triangle(tri).unwrap_or_else(|| panic!("{part}: face {} ({:?}) has no durable name", face.id, face.names));
+                    if let Some(n) = face.normal {
+                        assert!((0..3).all(|k| (frame.normal[k] - n[k]).abs() < 1e-9), "{part}: flat face {} frame normal {:?}, exact {n:?}", face.id, frame.normal);
+                    }
+                    let found = match body.resolve_durable_face(&anchor, Some(frame)) {
+                        FaceResolve::Resolved { face_index, frame: back } => face_index == face.id && (0..3).all(|k| (back.origin[k] - frame.origin[k]).abs() < 1e-9 && (back.u[k] - frame.u[k]).abs() < 1e-9 && (back.normal[k] - frame.normal[k]).abs() < 1e-9),
+                        FaceResolve::Ambiguous { candidates } => candidates.iter().any(|(id, _)| *id == face.id),
+                        FaceResolve::Missing => false,
+                    };
+                    assert!(found, "{part}: face {} is not found by its own anchor {anchor:?}", face.id);
+                }
+                assert_eq!(body.durable_face_for_triangle(body.tri_face.len()), None, "{part}: a triangle out of range");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn durable_face_survives_box_widen_plus_10mm() {
+        on_kernel_stack(|| {
+            let (narrow, wide) = ([21; 32], [22; 32]);
+            let mut w = Worker::new(Arc::default());
+            let before = evaluated(&mut w, &[BrepStep { key: narrow, op: BrepOp::Box { size: [40.0, 30.0, 20.0] }, inputs: vec![] }], Modelling::Exact)?;
+            let (anchor, old) = before.durable_face_for_triangle(triangle_on(&before, narrow, Face::Right)).expect("the right face anchors");
+            assert_eq!(anchor, DurableFaceRef { feature: FeatureRef { id: "box".into(), instance: 0 }, role: Role::Named(Face::Right) });
+            let near = |a: P3, b: P3| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-6);
+            assert!(near(old.origin, [20.0, 0.0, 0.0]) && near(old.normal, [1.0, 0.0, 0.0]), "the anchor's frame: {old:?}");
+
+            // Ten millimetres wider: another key, so the face's own name is another.
+            let after = evaluated(&mut w, &[BrepStep { key: wide, op: BrepOp::Box { size: [50.0, 30.0, 20.0] }, inputs: vec![] }], Modelling::Exact)?;
+            assert!(after.faces.iter().all(|f| f.names.iter().all(|n| n.origin == wide)), "the widened box's names carry its new key");
+            let FaceResolve::Resolved { face_index, frame: new } = after.resolve_durable_face(&anchor, Some(old)) else { panic!("the right face resolves on the widened box") };
+            assert_eq!(face_index, after.tri_face[triangle_on(&after, wide, Face::Right)], "it is the widened box's right face");
+            assert!(near(new.origin, [25.0, 0.0, 0.0]) && near(new.normal, [1.0, 0.0, 0.0]), "the face moved 5 mm out: {new:?}");
+            assert!(near(new.u, old.u) && near(new.v, old.v), "the tangents hold: {:?} {:?}", old.u, new.u);
+            let delta = old.delta_to(&new);
+            for p in [[20.0, 3.0, 4.0], [20.0, -15.0, 10.0], [22.5, 7.0, -1.0]] {
+                let moved = [0, 1, 2].map(|i| delta[i][0] * p[0] + delta[i][1] * p[1] + delta[i][2] * p[2] + delta[i][3]);
+                assert!(near(moved, [p[0] + 5.0, p[1], p[2]]), "{p:?} rides the face to {moved:?}");
+            }
+            // The left face moved the other way, and its anchor follows it there.
+            let left = DurableFaceRef { role: Role::Named(Face::Left), ..anchor };
+            let FaceResolve::Resolved { frame, .. } = after.resolve_durable_face(&left, None) else { panic!("the left face resolves") };
+            assert!(near(frame.origin, [-25.0, 0.0, 0.0]), "the left face: {frame:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn durable_face_split_returns_ambiguous_never_jumps_opposite_wall() {
+        on_kernel_stack(|| {
+            let body_key = [31; 32];
+            let block = BrepStep { key: body_key, op: BrepOp::Box { size: [40.0, 30.0, 20.0] }, inputs: vec![] };
+            let mut w = Worker::new(Arc::default());
+            let before = evaluated(&mut w, std::slice::from_ref(&block), Modelling::Exact)?;
+            let (anchor, old) = before.durable_face_for_triangle(triangle_on(&before, body_key, Face::Right)).expect("the right face anchors");
+            // A tool across the right wall, taller than the block: `depth` along Z of the wall goes.
+            let notched = |depth: f64| {
+                let (tool, placed, cut) = ([depth as u8; 32], [depth as u8 + 1; 32], [depth as u8 + 2; 32]);
+                vec![
+                    block.clone(),
+                    BrepStep { key: tool, op: BrepOp::Box { size: [10.0, 40.0, depth] }, inputs: vec![] },
+                    BrepStep { key: placed, op: BrepOp::Place { at: [20.0, 0.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![tool] },
+                    BrepStep { key: cut, op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![body_key, placed] },
+                ]
+            };
+            // A 4 mm slot leaves the wall in two pieces, 2 mm either side of the middle.
+            let slotted = evaluated(&mut w, &notched(4.0), Modelling::Exact)?;
+            let FaceResolve::Ambiguous { mut candidates } = slotted.resolve_durable_face(&anchor, Some(old)) else {
+                panic!("a split face is ambiguous: {:?}", slotted.resolve_durable_face(&anchor, Some(old)))
+            };
+            assert_eq!(candidates.len(), 2, "the two pieces of the wall");
+            candidates.sort_by(|a, b| a.1.origin[2].total_cmp(&b.1.origin[2]));
+            for ((_, frame), z) in candidates.iter().zip([-6.0, 6.0]) {
+                assert!((frame.origin[0] - 20.0).abs() < 1e-6 && (frame.origin[2] - z).abs() < 1e-6 && frame.normal[0] > 1.0 - 1e-9, "a piece of the right wall at z {z}: {frame:?}");
+            }
+            // A 40 mm one takes the whole wall: the face at x = 15 is the tool's, and the block's
+            // left wall still stands at x = -20. Neither answers for the right one.
+            let cleared = evaluated(&mut w, &notched(40.0), Modelling::Exact)?;
+            assert!(cleared.faces.iter().any(|f| f.normal.is_some_and(|n| n[0] > 0.99) && (f.at[0] - 15.0).abs() < 1e-6), "the cut left a wall at x = 15");
+            assert_eq!(cleared.resolve_durable_face(&anchor, Some(old)), FaceResolve::Missing, "a face cut away is missing");
+            let left = DurableFaceRef { role: Role::Named(Face::Left), ..anchor.clone() };
+            assert!(matches!(cleared.resolve_durable_face(&left, None), FaceResolve::Resolved { frame, .. } if (frame.origin[0] + 20.0).abs() < 1e-6), "the left wall is still its own");
+            // A feature the recipe does not have is missing too.
+            let other = DurableFaceRef { feature: FeatureRef { id: "cylinder".into(), instance: 0 }, ..anchor };
+            assert_eq!(slotted.resolve_durable_face(&other, None), FaceResolve::Missing, "an unknown feature");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn features_name_steps_by_structure_not_dimensions() {
+        let steps = |w: f64, r: f64| {
+            let key = |n: u8| [n.wrapping_add((w + r) as u8); 32];
+            let all = EdgeSel::default();
+            vec![
+                BrepStep { key: key(1), op: BrepOp::Box { size: [w, 30.0, 20.0] }, inputs: vec![] },
+                BrepStep { key: key(2), op: BrepOp::Box { size: [5.0, 5.0, w] }, inputs: vec![] },
+                BrepStep { key: key(3), op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![key(1), key(2)] },
+                BrepStep { key: key(4), op: BrepOp::Fillet { radius: r, edges: all }, inputs: vec![key(3)] },
+            ]
+        };
+        let (a, b) = (steps(40.0, 2.0), steps(50.0, 3.0));
+        let (fa, fb) = (FeatureMap::of(&a), FeatureMap::of(&b));
+        let names: Vec<(&str, u32)> = a.iter().map(|s| fa.get(&s.key).map(|f| (f.id.as_str(), f.instance)).unwrap()).collect();
+        assert_eq!(names, [("box", 0), ("box", 1), ("box/boolean", 0), ("box/boolean/fillet", 0)]);
+        for (x, y) in a.iter().zip(&b) {
+            assert_ne!(x.key, y.key, "the edit changed every key");
+            assert_eq!(fa.get(&x.key), fb.get(&y.key), "and no feature");
+        }
+        assert_eq!((fa.len(), fa.get(&[0; 32])), (4, None), "a key outside the recipe has no feature");
     }
 }

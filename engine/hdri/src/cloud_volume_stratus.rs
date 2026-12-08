@@ -22,9 +22,27 @@
 
 use super::*;
 
+/// The Stratus drawn by the slab law (the bright layer over a storm base, `cloud_light::draws_by_slab_law`): the uniforms
+/// its export upload carries (`CloudVolume::slab_law`), which choose its own shader (st_g: makepad-cloud-gpu's export/stratus.rs
+/// SLAB_SECTION) and set the template's knobs (its section's otherwise). The
+/// template's heap law gives the sun three times its octaves' light and a diffusion of its own (xf.x 3, xe.x 0.95): in a
+/// veil of optical depth about 1 that sent down 8.3 of the sun's light where the slab law passes 4.0 (storm round 8, E2).
+/// By the slab law, as the storm base under it is drawn (export/stormbase.rs): the octaves once (xf.x 1), no heap
+/// diffusion and no open side (xe.xy 0) but the slab law's diffused sun (its light step: sun_up / pi x T_d of the depth
+/// over the point), the dome through the depth over the point from the base up (xe.z 1, xl.x 1) and no low sun's dome boost
+/// (xl.z 0). The other lanes are the section's own (the powder 1.5, the diffusion's fade 0.3, the bounce's share 0.8, the
+/// depth's scale 1, the dome's growth 0.7). Its fine steps 2.5 to 6.25 m (xc.yz; the Stratus' own 10 to 25 m): a bright
+/// layer is a band 150 to 500 m deep whose soft holes thin it to a sliver over their whole taper, and at 25 m its jittered
+/// steps drew it with a fine grain (log luminance 1.3-2.4 % over a 3 px mean round the goal's hole; 0.2-0.4 % at a quarter
+/// of the step, the march's time the same; storm round 9).
+pub(super) const SLAB_LAW: [(&str, [f32; 4]); 5] = [("st_g", [1.0, 0.0, 0.0, 0.0]), ("xe", [0.0, 0.0, 1.0, 1.5]), ("xf", [1.0, 0.3, 0.8, 1.0]), ("xl", [1.0, 0.7, 0.0, 0.0]), ("xc", [1.0, 2.5, 6.25, 1.0])];
+/// What a Stratus drawn by the slab law adds to its records' keys (CPU and GPU: they are not the heap law's; its diffused
+/// sun spreads by its depth toward the sun since storm round 10, `cloud_light::SPREAD_G`).
+pub(super) const SLAB_LAW_KEY: u32 = 0x051a_b1a5;
+
 /// The layer's depth at Density 0 and per unit of Density (design §2.2: 150 + 350 x Density m).
-pub(super) const DEPTH_LEAST_M: f32 = 150.0;
-pub(super) const DEPTH_PER_DENSITY_M: f32 = 350.0;
+pub(super) const DEPTH_LEAST_M: f32 = crate::params::CLOUD_STRATUS_DEPTH_M.0;
+pub(super) const DEPTH_PER_DENSITY_M: f32 = crate::params::CLOUD_STRATUS_DEPTH_M.1;
 /// Extinction a metre at Density 1, times Density squared: a vertical optical depth of about 0.8 at Density 0.2 (the
 /// sun shines through), 3 at the default 0.35 and 40 at 1.
 const STRATUS_SIGMA: f32 = 0.12;
@@ -56,6 +74,16 @@ const WATER_GROWTH: f32 = 0.45;
 /// its Cover says (a lens that never thickened hid half its footprint, design §3.4's share with any cloud past 2 c).
 const TAPER: f32 = 0.3;
 const TAPER_TOP: f32 = 0.95;
+/// The bright layer over a storm base (`VolumeSpec::bright_layer`): its holes are soft, the patch thinning over its whole
+/// taper (a tear's softness BRIGHT_TEAR_SOFT of it, not TEAR_SOFT) and the taper up to BRIGHT_TAPER: the blue between the
+/// storm base's masses shows through soft-edged holes (storm round 9: at TEAR_SOFT a hole was a hard blue cut-out).
+const BRIGHT_TEAR_SOFT: f32 = 1.0;
+const BRIGHT_TAPER: f32 = 0.6;
+/// Where a tear's softness ends at the most (a share of the taper): the bright layer's at the patch's inside (1), so a
+/// torn patch still reaches its full density there (with the whole taper as the tear's softness, a tear over 0 left the
+/// whole inside thinned by the ragged tile); TEAR_TOP over any tear plus TEAR_SOFT for every other Stratus (the same).
+const BRIGHT_TEAR_TOP: f32 = 1.0;
+const TEAR_TOP: f32 = 2.0;
 const TAPER_LEAST: f32 = 0.02;
 /// The ragged edges' tile (a share of Size) and how soft a tear is (a share of the taper); a second tear at
 /// TEAR_FINE_FREQ times the tile's frequency (cells of 50, 25 and 12 m at the default Size) takes TEAR_FINE_SHARE of
@@ -140,6 +168,12 @@ pub(super) struct StratusShape {
     noise_m: f32,
     /// The mask's noise at its TAPER_TOP quantile (the taper's top).
     top: f32,
+    /// A tear's softness (a share of the taper) and the taper's most: TEAR_SOFT and TAPER, the bright layer's
+    /// BRIGHT_TEAR_SOFT and BRIGHT_TAPER.
+    tear_soft: f32,
+    taper_most: f32,
+    /// Where a tear's softness ends at the most: TEAR_TOP, the bright layer's BRIGHT_TEAR_TOP.
+    tear_top: f32,
 }
 
 impl StratusShape {
@@ -150,7 +184,7 @@ impl StratusShape {
 
     /// The taper at the footprint's `threshold` (TAPER).
     fn taper(&self, threshold: f32) -> f32 {
-        (self.top - threshold).clamp(TAPER_LEAST, TAPER)
+        (self.top - threshold).clamp(TAPER_LEAST, self.taper_most)
     }
 
     /// Its uniforms for the GPU export's Stratus section (`st_a`..`st_e`; the tiles' scales ride in `noise`), its
@@ -158,10 +192,11 @@ impl StratusShape {
     pub(super) fn gpu_layout(&self, out: &mut crate::cloud_volume_gpu::UploadBuilder, threshold: f32) {
         out.uniform("st_a", [self.depth_m, self.noise_m, self.recipe.aspect, self.mottling]);
         out.uniform("st_b", [self.ragged, TOP_FALL, BASE_RISE, UNEVEN]);
-        out.uniform("st_c", [BASE_SOFT, TOP_SOFT, WATER_GROWTH, TEAR_SOFT]);
+        out.uniform("st_c", [BASE_SOFT, TOP_SOFT, WATER_GROWTH, self.tear_soft]);
         out.uniform("st_d", [MOTTLE_WINDOW.0, MOTTLE_WINDOW.1, CELLS_FROM, self.taper(threshold)]);
-        out.uniform("st_e", [TEAR_FINE_FREQ, TEAR_FINE_SHARE, MOTTLE_THICK, 0.0]);
+        out.uniform("st_e", [TEAR_FINE_FREQ, TEAR_FINE_SHARE, MOTTLE_THICK, self.tear_top]);
         out.uniform("st_f", [CELLS_SECOND, CELLS_TURN.0, CELLS_TURN.1, CELLS_SECOND_HEIGHT]);
+        out.uniform("st_p", [crate::cloud_light::SLAB_PEAK_SHARE, crate::cloud_light::SLAB_PEAK_G, 0.0, 0.0]);
     }
 }
 
@@ -194,7 +229,12 @@ impl VolumeShape {
         let sigma = STRATUS_SIGMA * density * density;
         let steps = spec.march_steps.clamp(STEPS_LEAST, STEPS_MOST);
         let bits = f32::from_bits;
-        let key = footprint_grid_key(&[STRATUS_RECIPE, b.mottling, b.ragged_edges, density, sigma, bits(spec.map_seed), bits(grid_key as u32), bits((grid_key >> 32) as u32)], stream, TOP_COLS, 0.0);
+        let (tear_soft, taper_most, tear_top) = if spec.bright_layer { (BRIGHT_TEAR_SOFT, BRIGHT_TAPER, BRIGHT_TEAR_TOP) } else { (TEAR_SOFT, TAPER, TEAR_TOP) };
+        let mut fields = vec![STRATUS_RECIPE, b.mottling, b.ragged_edges, density, sigma, bits(spec.map_seed), bits(grid_key as u32), bits((grid_key >> 32) as u32)];
+        if spec.bright_layer {
+            fields.extend([tear_soft, taper_most, tear_top]);
+        }
+        let key = footprint_grid_key(&fields, stream, TOP_COLS, 0.0);
         let set = quantile_set(fingerprint(spec.genus, FOOTPRINT_PART, &recipe.fields()));
         let (mottle_m, ragged_m) = (MOTTLE_SHARE * cell_m, RAGGED_SHARE * cell_m);
         let mut shape = VolumeShape {
@@ -245,7 +285,7 @@ impl VolumeShape {
         let measured = Streams::of(MEASURE_SEED);
         let n = |_: u32, x: f32, y: f32| recipe.at(vec2f(x, y), &measured)[0];
         let top = set.table(1, &n).at(TAPER_TOP);
-        shape.stratus = Some(StratusShape { recipe, depth_m, mottling: b.mottling.clamp(0.0, 1.0), ragged: b.ragged_edges.clamp(0.0, 1.0), noise_m: cell_m / MASK_FREQ, top });
+        shape.stratus = Some(StratusShape { recipe, depth_m, mottling: b.mottling.clamp(0.0, 1.0), ragged: b.ragged_edges.clamp(0.0, 1.0), noise_m: cell_m / MASK_FREQ, top, tear_soft, taper_most, tear_top });
         shape.solve_share(c, &set, &n, cancelled, run)?;
         shape.key = footprint_grid_key(&[bits(key as u32), bits((key >> 32) as u32), shape.threshold, shape.share, shape.gated as u32 as f32], stream, TOP_COLS, 0.0);
         Ok(Some(shape))
@@ -283,7 +323,7 @@ impl VolumeShape {
         let fs = ds * TEAR_FINE_FREQ;
         let rg2 = self.noise.detail.sample(u * fs + o.y, p.y * fs + o.z, v * fs + o.x);
         let tear = st.ragged * (rg + (rg2 - rg) * TEAR_FINE_SHARE);
-        let keep = smoothstep(tear, tear + TEAR_SOFT, e);
+        let keep = smoothstep(tear, (tear + st.tear_soft).min(st.tear_top).max(tear + 1.0e-3), e);
         if !(keep > 0.0) {
             return air;
         }

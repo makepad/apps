@@ -343,7 +343,10 @@ pub(super) fn build(kind: ModifierKind, baffle: f32, half_m: Vec2f, dist_m: f32)
     let t_y = clamp_top - 0.3 * CLAMP_HEIGHT_M;
     m.rod(vec3f(0.0, t_y, z_mid + CLAMP_HALF_M - 0.002), vec3f(0.0, t_y, z_mid + CLAMP_HALF_M + 0.035), 0.006, stand);
     m.rod(vec3f(-0.025, t_y, z_mid + CLAMP_HALF_M + 0.035), vec3f(0.025, t_y, z_mid + CLAMP_HALF_M + 0.035), 0.007, stand);
+    let from = m.mesh.corners.len();
     m.rod(vec3f(0.0, clamp_bottom + 0.005, z_mid), vec3f(0.0, STAND_FOOT_M.min(-ry - 0.3), z_mid), STAND_R_M, stand);
+    let top = div(vec3f(0.0, clamp_bottom + 0.005, z_mid), m.scale);
+    m.mesh.drop_from(from, top);
     Some((m.mesh, false, None))
 }
 

@@ -213,6 +213,8 @@ pub struct JfetBank {
     last: Vec<Last>,
     nodes: Vec<[Unk; 3]>,
     slots: Vec<u32>,
+    /// Moves with every set state or temperature (`Bank::state_gen`).
+    state_gen: u64,
 }
 
 // Intrinsic 3x3, then the drain and source resistors.
@@ -221,7 +223,7 @@ const SLOTS: usize = 17;
 impl JfetBank {
     pub fn new(inst: Vec<Jfet>, model: Vec<JfetModel>) -> Self {
         let n = inst.len();
-        Self { inst, model, der: vec![Derived::default(); n], last: vec![Last::default(); n], nodes: Vec::new(), slots: Vec::new() }
+        Self { inst, model, der: vec![Derived::default(); n], last: vec![Last::default(); n], nodes: Vec::new(), slots: Vec::new(), state_gen: 0 }
     }
     fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
         for i in insts {
@@ -335,6 +337,7 @@ impl Bank for JfetBank {
         for ((inst, m), d) in self.inst.iter().zip(&self.model).zip(&mut self.der) {
             *d = Derived::new(m, inst, temp, tnom);
         }
+        self.state_gen = self.state_gen.wrapping_add(1);
     }
     fn eval(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps) {
         self.eval_iter(x, cx, st, 0..self.inst.len());
@@ -378,7 +381,11 @@ impl Bank for JfetBank {
         if let (Some(last), [gs, gd, ..]) = (self.last.get_mut(inst), state) {
             if gs.is_finite() && gd.is_finite() {
                 *last = Last { raw: [gs - gd, *gs, 0.0], jun: [*gs, *gd], ..Last::default() };
+                self.state_gen = self.state_gen.wrapping_add(1);
             }
         }
+    }
+    fn state_gen(&self) -> u64 {
+        self.state_gen
     }
 }

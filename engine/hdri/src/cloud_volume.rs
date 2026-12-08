@@ -928,7 +928,7 @@ mod tests {
                 if let Some(size_km) = size {
                     layer.cumulus = Some(crate::CumulusParams { size_km, ..layer.cumulus_params() });
                 }
-                let spec = VolumeSpec { layer: &layer, genus, cover: genus.default_cover(), map_seed: 1, downwind: downwind(30.0), sun_dir: dir_from_az_el(200.0, 30.0), march_steps: 48 };
+                let spec = VolumeSpec { layer: &layer, genus, cover: genus.default_cover(), map_seed: 1, downwind: downwind(30.0), sun_dir: dir_from_az_el(200.0, 30.0), march_steps: 48, bright_layer: false };
                 let shape = VolumeShape::build(&spec, &|| false, &four_threads).unwrap().expect("a Cumulus volume");
                 let grid = shape.grid();
                 assert_eq!((grid.size(), grid.half_m()), (GRID_SIZE, 0.5 * GRID_SPAN_M));

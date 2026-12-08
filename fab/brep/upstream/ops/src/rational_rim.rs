@@ -20,20 +20,10 @@ impl std::fmt::Display for SplineError {
 }
 impl std::error::Error for SplineError {}
 
-fn portable(error: solidcore::SolidError) -> SplineError {
-    use solidcore::error::{nurbs::NurbsFailure, Reason};
+fn portable(error: kernel::Refusal) -> SplineError {
     match error {
-        solidcore::SolidError::Failed(failure) => match failure.reason {
-            Reason::Nurbs(NurbsFailure::Storage | NurbsFailure::Memory) => {
-                SplineError::TooLarge("rational rim proof exceeded its work or span budget".into())
-            }
-            _ => SplineError::Invalid(
-                "rational rim requires finite bounded compatible spline data".into(),
-            ),
-        },
-        _ => SplineError::Invalid(
-            "rational rim requires finite bounded compatible spline data".into(),
-        ),
+        kernel::Refusal::Storage => SplineError::TooLarge(error.reason().into()),
+        kernel::Refusal::Input => SplineError::Invalid(error.reason().into()),
     }
 }
 
@@ -62,26 +52,6 @@ pub fn rational_rim_to_native_gap(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn standard_core_refusals_keep_the_portable_invalid_and_budget_seam() {
-        let knots = [0.0, 0.0, 1.0, 1.0];
-        let controls = [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]];
-        let curve = Curve {
-            degree: 1,
-            knots: &knots,
-            ctrl: &controls,
-        };
-        let pieces = [([0.0, 1.0], curve)];
-        assert!(matches!(
-            rational_rim_gap(&pieces, &pieces, [false; 2], 0.001, &mut 0),
-            Err(SplineError::TooLarge(_))
-        ));
-        let invalid = [([0.0, 1.0], Curve { degree: 0, ..curve })];
-        assert!(matches!(
-            rational_rim_gap(&invalid, &pieces, [false; 2], 0.001, &mut 100),
-            Err(SplineError::Invalid(_))
-        ));
-    }
-}
+#[path = "rational_rim_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

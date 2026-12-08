@@ -1,17 +1,16 @@
 //! The program baked for the views: a sparse brick volume per part, and every part's volume
 //! packed into one float texture the shaders read (`shader.rs`).
 //!
-//! Lattice: sample `g` sits at `g * cell` in the part's frame; brick `b` holds samples
-//! `8b .. 8b + 7` per axis. A sample is `slot * 65536 + q` ([`sample_value`]), `q` the distance
-//! to the nearest boundary over the ramp (`RAMP` cells) in 0..65535: exact in a float, and fine
-//! enough that an edge read many pixels to a cell sits where it is to a small part of a pixel. A
-//! brick no boundary comes within a ramp of is one slot in the index; only bricks a boundary
-//! passes hold samples. A view reads the paint only on the part's surface, so with the part's
-//! field given ([`Surface`]) a brick the surface does not come near is not read at all: one
-//! unpainted slot.
+//! A view's Crisp4 brick owns eight cells and all nine corner samples along each axis.
+//! A negative index encodes a uniform material. Every other index addresses one fixed-size
+//! page containing a four-slot palette and four signed distances per lattice point. Legacy
+//! scalar volumes share the same index and header addressing. A part's [`Surface`] limits
+//! baking to bricks that a view can sample.
 
 use crate::program::{Channel, Program, Region, Sample, P3};
 use makepad_csg_sdf::{bounds::map_bounds, cut, same, Bounds, Cut, SdfNode, SdfShape};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Runs `f(i)` for every `i in 0..len`, on the workers its host has, and returns when they have
@@ -229,7 +228,7 @@ pub const RAMP: f64 = 2.5;
 pub const BS: i32 = 8;
 /// Texels a brick takes (512 samples, four per texel).
 pub const BRICK_TEXELS: usize = 128;
-/// At most this many sample bricks per volume (2 KB each): a coarser lattice past it.
+/// At most this many live sample bricks before baking on a coarser lattice.
 pub const MAX_BRICKS: usize = 32_768;
 
 /// A sample's slot step: the distance's levels below it.
@@ -258,6 +257,37 @@ pub fn dither(g: [i32; 3]) -> f32 {
     (h >> 8) as f32 / (1u32 << 24) as f32
 }
 
+/// The palette texel followed by a positive-inside RGBA distance at each apron lattice point.
+pub const CRISP4_TEXELS: usize = 1 + 9 * 9 * 9;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Format {
+    #[default]
+    Legacy,
+    Crisp4,
+}
+
+impl Format {
+    fn stride(self) -> usize {
+        4 * match self {
+            Self::Legacy => BRICK_TEXELS,
+            Self::Crisp4 => CRISP4_TEXELS,
+        }
+    }
+
+    fn bake(self, program: &Program, channel: Channel, cell: f64, b: [i32; 3]) -> Baked {
+        match self {
+            Self::Legacy => brick(program, channel, cell, b),
+            Self::Crisp4 => crisp_brick(program, channel, cell, b),
+        }
+    }
+}
+
+fn snapshot() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Volume {
     pub cell: f64,
@@ -265,17 +295,34 @@ pub struct Volume {
     pub dim: [i32; 3],
     /// Per brick: `-1 - slot` for a whole brick, else its sample brick.
     pub index: Vec<f32>,
-    /// 512 samples per sample brick.
+    /// Fixed-size sample pages. A Crisp4 page is CRISP4_TEXELS contiguous RGBA texels.
     pub samples: Vec<f32>,
     /// Per brick: whether it holds the program's paint (a bake leaves the bricks no view reads
     /// unpainted: `-1`, as a whole brick of slot 0).
     pub baked: Vec<bool>,
+    format: Format,
+    free: Vec<usize>,
+    /// Texel ranges changed since `parent`, in the index followed by the sample pages.
+    pub dirty_ranges: Vec<Range<usize>>,
+    pub parent: u64,
+    pub snapshot: u64,
 }
 
 impl Volume {
     pub fn bricks(&self) -> usize {
-        self.samples.len() / 512
+        self.samples.len() / self.format.stride()
     }
+    /// Pool space in the packed atlas. Grow geometrically, bounded by the actual brick grid.
+    /// Freed pages keep their addresses. A solid-only bake needs no pages.
+    pub fn pool_texels(&self) -> usize {
+        let pages = self.bricks();
+        if self.format == Format::Crisp4 && pages > 0 {
+            pages.next_power_of_two().min(self.index.len()) * CRISP4_TEXELS
+        } else {
+            self.samples.len() / 4
+        }
+    }
+
     pub fn bytes(&self) -> usize {
         self.samples.len() * 4 + self.index.len() * 4
     }
@@ -308,6 +355,16 @@ impl Volume {
     /// coarser when the sample bricks would pass [`MAX_BRICKS`]: only the bricks round its
     /// `surface` when that is given, all of the box without.
     pub fn bake(program: &Program, channel: Channel, part: (P3, P3), cell: f64, surface: Option<&Surface>, fan: Fan) -> Option<Volume> {
+        Self::bake_format(Format::Legacy, program, channel, part, cell, surface, fan)
+    }
+
+    /// The viewport's signed four-region volume. The original bake remains available to
+    /// consumers of the scalar sample encoding.
+    pub fn bake_crisp4(program: &Program, channel: Channel, part: (P3, P3), cell: f64, surface: Option<&Surface>, fan: Fan) -> Option<Volume> {
+        Self::bake_format(Format::Crisp4, program, channel, part, cell, surface, fan)
+    }
+
+    fn bake_format(format: Format, program: &Program, channel: Channel, part: (P3, P3), cell: f64, surface: Option<&Surface>, fan: Fan) -> Option<Volume> {
         let mut cell = cell;
         loop {
             let (min, dim) = Self::lattice(part, cell);
@@ -320,13 +377,13 @@ impl Volume {
                 Some(s) => Some(s.read(min, dim, cell, fan)?),
                 None => None,
             };
-            let baked = bricks(program, channel, cell, n, |i| (at(i), read.as_ref().is_none_or(|r| r[i])), fan)?;
+            let baked = bricks(format, program, channel, cell, n, |i| (at(i), read.as_ref().is_none_or(|r| r[i])), fan)?;
             let fine = baked.iter().filter(|(_, s)| s.is_some()).count();
             if fine > MAX_BRICKS {
                 cell *= 2.0;
                 continue;
             }
-            let mut v = Volume { cell, min, dim, index: Vec::with_capacity(n), samples: Vec::with_capacity(fine * 512), baked: read.unwrap_or_else(|| vec![true; n]) };
+            let mut v = Volume { cell, min, dim, index: Vec::with_capacity(n), samples: Vec::with_capacity(fine * format.stride()), baked: read.unwrap_or_else(|| vec![true; n]), format, snapshot: snapshot(), ..Volume::default() };
             for (e, s) in baked {
                 match s {
                     Some(s) => {
@@ -362,7 +419,7 @@ impl Volume {
             Some(s) => s.read(min, dim, cell, fan)?,
             None => vec![true; n],
         };
-        let reach = (RAMP + 1.0) * cell;
+        let reach = (RAMP + if was.format == Format::Crisp4 { 2.0 } else { 1.0 }) * cell;
         let changed: Vec<(P3, P3)> = changed.iter().map(|(lo, hi)| (lo.map(|v| v - reach), hi.map(|v| v + reach))).collect();
         // the brick `was` holds at lattice point `b`, unless the change meets it
         let kept = |b: [i32; 3]| -> Option<usize> {
@@ -376,12 +433,13 @@ impl Volume {
         };
         let from: Vec<Option<usize>> = (0..n).map(|i| if read[i] { kept(at(i)) } else { None }).collect();
         let todo: Vec<usize> = (0..n).filter(|&i| read[i] && from[i].is_none()).collect();
-        let baked = bricks(program, channel, cell, todo.len(), |k| (at(todo[k]), true), fan)?;
+        let baked = bricks(was.format, program, channel, cell, todo.len(), |k| (at(todo[k]), true), fan)?;
         let fine = from.iter().flatten().filter(|&&i| was.index[i] >= 0.0).count() + baked.iter().filter(|(_, s)| s.is_some()).count();
         if fine > MAX_BRICKS {
             return Some(Err(()));
         }
-        let mut v = Volume { cell, min, dim, index: Vec::with_capacity(n), samples: Vec::with_capacity(fine * 512), baked: read };
+        let stride = was.format.stride();
+        let mut v = Volume { cell, min, dim, index: Vec::with_capacity(n), samples: Vec::with_capacity(fine * stride), baked: read, format: was.format, snapshot: snapshot(), ..Volume::default() };
         let mut fresh = baked.into_iter();
         for i in 0..n {
             if !v.baked[i] {
@@ -390,9 +448,9 @@ impl Volume {
             }
             match from[i] {
                 Some(j) if was.index[j] >= 0.0 => {
-                    let at = was.index[j] as usize * 512;
+                    let at = was.index[j] as usize * stride;
                     v.index.push(v.bricks() as f32);
-                    v.samples.extend_from_slice(&was.samples[at..at + 512]);
+                    v.samples.extend_from_slice(&was.samples[at..at + stride]);
                 }
                 Some(j) => v.index.push(was.index[j]),
                 None => match fresh.next().expect("a brick for each one to bake") {
@@ -422,11 +480,11 @@ type Baked = (f32, Option<Vec<f32>>);
 
 /// The `len` bricks `at` names (each with whether a view reads it: one it doesn't is unpainted),
 /// on the workers `fan` runs them on: nothing if it skipped any.
-fn bricks(program: &Program, channel: Channel, cell: f64, len: usize, at: impl Fn(usize) -> ([i32; 3], bool) + Sync, fan: Fan) -> Option<Vec<Baked>> {
+fn bricks(format: Format, program: &Program, channel: Channel, cell: f64, len: usize, at: impl Fn(usize) -> ([i32; 3], bool) + Sync, fan: Fan) -> Option<Vec<Baked>> {
     let out: Vec<OnceLock<Baked>> = (0..len).map(|_| OnceLock::new()).collect();
     fan(len, &|i| {
         let _ = out[i].set(match at(i) {
-            (b, true) => brick(program, channel, cell, b),
+            (b, true) => format.bake(program, channel, cell, b),
             _ => (-1.0, None),
         });
     });
@@ -465,6 +523,455 @@ fn brick(program: &Program, channel: Channel, cell: f64, b: [i32; 3]) -> (f32, O
         return (-1.0 - first as f32, None);
     }
     (0.0, Some(out))
+}
+
+const EDGE: usize = BS as usize + 1;
+const NODES: usize = EDGE * EDGE * EDGE;
+
+fn xyz(i: usize, side: usize) -> [usize; 3] {
+    [i % side, i / side % side, i / (side * side)]
+}
+
+fn flat([x, y, z]: [usize; 3], side: usize) -> usize {
+    (z * side + y) * side + x
+}
+
+/// Rank by representation in the brick, then by support in the ramp, then by slot.
+/// An unused component has slot -1; slot zero is a real material (the underlying albedo).
+fn page_palette(count: &[usize; 256], support: &[usize; 256]) -> [f32; 4] {
+    let mut slots: Vec<usize> = (0..256).filter(|&s| count[s] + support[s] > 0).collect();
+    slots.sort_unstable_by_key(|&s| (std::cmp::Reverse(count[s]), std::cmp::Reverse(support[s]), s));
+    slots.truncate(4);
+    slots.sort_unstable();
+    std::array::from_fn(|k| slots.get(k).map_or(-1.0, |&s| s as f32))
+}
+
+fn pack_page(slots: [f32; 4], values: impl Iterator<Item = [f32; 4]>) -> Baked {
+    let mut page = Vec::with_capacity(CRISP4_TEXELS * 4);
+    page.extend(slots);
+    for d in values {
+        page.extend(d);
+    }
+    let first = &page[4..8];
+    if let Some(k) = first.iter().position(|&d| d == 1.0) {
+        if first.iter().enumerate().all(|(i, &d)| i == k || d == -1.0) && page[8..].chunks_exact(4).all(|d| d == first) {
+            return (-1.0 - slots[k], None);
+        }
+    }
+    (0.0, Some(page))
+}
+
+/// The source boundaries that can reach the brick. A layer's index is kept for its measured
+/// field slope. A stroke contributes only the capsule segments in the brick's distance band.
+enum Boundary {
+    Layer(usize),
+    Stroke(Vec<(P3, P3)>, f64),
+}
+
+impl Boundary {
+    fn distance(&self, program: &Program, p: P3) -> f64 {
+        match self {
+            Self::Layer(i) => program.region_distance(*i, p),
+            Self::Stroke(segments, radius) => {
+                segments.iter().map(|&(a, b)| crate::strokes::capsule(p, a, b)).fold(f64::INFINITY, f64::min) - radius
+            }
+        }
+    }
+}
+
+struct Regions {
+    base: u8,
+    layers: Vec<(u8, Boundary)>,
+}
+
+impl Regions {
+    fn in_box(program: &Program, channel: Channel, lo: P3, hi: P3) -> Option<Self> {
+        use crate::{Op, StrokeOp};
+        let touches = |a: P3, b: P3, r: f64| (0..3).all(|k| a[k].min(b[k]) - r <= hi[k] && a[k].max(b[k]) + r >= lo[k]);
+        let segments = |ps: &[P3], r| {
+            if let [point] = ps {
+                return if touches(*point, *point, r) { vec![(*point, *point)] } else { Vec::new() };
+            }
+            ps.windows(2).filter_map(|pair| touches(pair[0], pair[1], r).then_some((pair[0], pair[1]))).collect::<Vec<_>>()
+        };
+        let mut regions = Self { base: 0, layers: Vec::new() };
+        let first =
+            program.layers.iter().rposition(|l| l.op.channel() == channel && matches!(l.region, Region::All)).unwrap_or(0);
+        for (i, layer) in program.layers.iter().enumerate().skip(first).filter(|(_, l)| l.op.channel() == channel) {
+            if let Region::Strokes { strokes, slots, .. } = &layer.region {
+                let first = crate::strokes::brick_of(lo);
+                let last = crate::strokes::brick_of(hi);
+                let cells: f64 = (0..3).map(|k| 1.0 + last[k] as f64 - first[k] as f64).product();
+                let mut candidates = std::collections::BTreeSet::new();
+                if cells > strokes.len() as f64 {
+                    candidates.extend(0..strokes.len());
+                } else {
+                    for z in first[2]..=last[2] {
+                        for y in first[1]..=last[1] {
+                            for x in first[0]..=last[0] {
+                                candidates.extend(strokes.near([x, y, z].map(|c| (c as f64 + 0.5) * crate::strokes::BRICK)));
+                            }
+                        }
+                    }
+                }
+                for i in candidates {
+                    let s = strokes.stroke(i);
+                    let slot = match s.op {
+                        StrokeOp::Paint { slot } => slots.get(slot as usize).copied().unwrap_or(0),
+                        StrokeOp::Erase => 0,
+                        _ => continue,
+                    };
+                    let segs = segments(strokes.stroke_points(i), s.radius);
+                    if !segs.is_empty() {
+                        regions.layers.push((slot, Boundary::Stroke(segs, s.radius)));
+                    }
+                }
+                continue;
+            }
+            if program.layer_box(i).is_some_and(|(a, b)| !touches(a, b, 0.0)) {
+                continue;
+            }
+            let slot = match layer.op {
+                Op::Paint { slot, .. } => slot,
+                Op::Erase { .. } => 0,
+                Op::Mix { .. } => return None,
+            };
+            match &layer.region {
+                Region::All => regions.base = slot,
+                Region::Stroke { points, radius } => {
+                    let segs = segments(points, *radius);
+                    if !segs.is_empty() {
+                        regions.layers.push((slot, Boundary::Stroke(segs, *radius)));
+                    }
+                }
+                Region::Flood { .. } => {}
+                _ => regions.layers.push((slot, Boundary::Layer(i))),
+            }
+        }
+        Some(regions)
+    }
+
+    /// Union of all later deposits of a slot, subtracting each later deposit of another.
+    /// Min/max gives a signed lower bound on distance to the *visible* boundary. It is
+    /// the Euclidean distance if the nearest point of the limiting primitive is exposed.
+    /// Verify that witness against the resolved paint; an occluded witness needs redistancing.
+    fn distances(&self, program: &Program, channel: Channel, p: P3, slots: [f32; 4], ramp: f64) -> [Option<f32>; 4] {
+        let mut ds = slots.map(|slot| if slot == self.base as f32 { ramp } else { -ramp });
+        let mut source = [0; 4];
+        let (mut closest, mut second) = (f64::INFINITY, f64::INFINITY);
+        let (mut top, mut shown, mut under) = (None, self.base, self.base);
+        for (i, (ink, shape)) in self.layers.iter().enumerate() {
+            let d = shape.distance(program, p);
+            if d <= 0.0 {
+                top = Some(i);
+                under = shown;
+                shown = *ink;
+            }
+            let distance = d.abs();
+            if distance < closest {
+                second = closest;
+                closest = distance;
+            } else {
+                second = second.min(distance);
+            }
+            for k in 0..4 {
+                if slots[k] == *ink as f32 {
+                    if -d > ds[k] {
+                        ds[k] = -d;
+                        source[k] = i;
+                    }
+                } else if d < ds[k] {
+                    ds[k] = d;
+                    source[k] = i;
+                }
+            }
+        }
+        let eps = ramp * 1.0e-5;
+        std::array::from_fn(|k| {
+            let d = ds[k];
+            if slots[k] < 0.0 {
+                return Some(-1.0);
+            }
+            if d.abs() >= ramp {
+                return Some(d.signum() as f32);
+            }
+            let (ink, shape) = &self.layers[source[k]];
+            // Inside a ball that reaches only one capsule surface, crossing it toggles
+            // just that stroke. If the toggled paint differs, its analytic distance is exact.
+            if d.abs() < second && matches!(shape, Boundary::Stroke(segments, _) if segments.len() == 1) {
+                let other = match top {
+                    Some(i) if i == source[k] => under,
+                    Some(i) if i > source[k] => shown,
+                    _ => *ink,
+                };
+                if (shown as f32 == slots[k]) != (other as f32 == slots[k]) {
+                    return Some((d / ramp) as f32);
+                }
+            }
+            let gradient: P3 = std::array::from_fn(|a| {
+                let (mut lo, mut hi) = (p, p);
+                lo[a] -= eps;
+                hi[a] += eps;
+                (shape.distance(program, hi) - shape.distance(program, lo)) / (2.0 * eps)
+            });
+            let len = gradient.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if len < 1.0e-6 {
+                return None;
+            }
+            let raw = if slots[k] == *ink as f32 { -d } else { d };
+            let probe = |side: f64| {
+                let q = std::array::from_fn(|a| p[a] - (raw + side * eps) * gradient[a] / len);
+                program.sample(channel, q).slot as f32 == slots[k]
+            };
+            (probe(-1.0) != probe(1.0)).then_some((d / ramp) as f32)
+        })
+    }
+}
+
+fn crisp_brick(program: &Program, channel: Channel, cell: f64, b: [i32; 3]) -> Baked {
+    let ramp = RAMP * cell;
+    let reach = 4.0 * 3f64.sqrt() * cell + ramp;
+    let origin = b.map(|x| x * BS);
+    let center = origin.map(|x| (x + 4) as f64 * cell);
+    let s = program.sample_within(channel, center, reach);
+    if s.dist > reach {
+        return (-1.0 - s.slot as f32, None);
+    }
+    let points = |side: usize, pad: i32| -> Vec<P3> {
+        (0..side.pow(3))
+            .map(|i| {
+                let l = xyz(i, side);
+                std::array::from_fn(|k| (origin[k] + l[k] as i32 - pad) as f64 * cell)
+            })
+            .collect()
+    };
+    let lo = origin.map(|x| (x as f64 - RAMP.ceil()) * cell);
+    let hi = origin.map(|x| ((x + BS) as f64 + RAMP.ceil()) * cell);
+    let regions = Regions::in_box(program, channel, lo, hi);
+    if let Some(regions) = &regions {
+        if regions.layers.is_empty() {
+            return (-1.0 - regions.base as f32, None);
+        }
+        if let [(ink, _)] = regions.layers.as_slice() {
+            let base = regions.base;
+            if *ink == base {
+                return (-1.0 - base as f32, None);
+            }
+            let samples = program.sample_near_many(channel, &points(EDGE, 0), ramp);
+            let first = samples[0].slot;
+            if samples.iter().all(|s| s.slot == first && s.dist >= ramp) {
+                return (-1.0 - first as f32, None);
+            }
+            let slots = [base as f32, *ink as f32, -1.0, -1.0];
+            return pack_page(
+                slots,
+                samples.iter().map(|s| {
+                    let d = (s.dist / ramp).clamp(0.0, 1.0) as f32;
+                    if s.slot == base {
+                        [d, -d, -1.0, -1.0]
+                    } else {
+                        [-d, d, -1.0, -1.0]
+                    }
+                }),
+            );
+        }
+        // A live log of capsules commonly has an analytic answer at every node. In that
+        // case no padded sampling, bisection, or facet construction is needed for the dab.
+        if regions.layers.iter().all(|(_, b)| matches!(b, Boundary::Stroke(..))) {
+            let mut colors: Vec<u8> = regions.layers.iter().map(|(slot, _)| *slot).collect();
+            colors.push(regions.base);
+            colors.sort_unstable();
+            colors.dedup();
+            if colors.len() <= 4 {
+                let slots = std::array::from_fn(|k| colors.get(k).map_or(-1.0, |&s| s as f32));
+                let mut values = Vec::with_capacity(NODES);
+                for p in points(EDGE, 0) {
+                    let [Some(a), Some(b), Some(c), Some(d)] = regions.distances(program, channel, p, slots, ramp) else {
+                        break;
+                    };
+                    values.push([a, b, c, d]);
+                }
+                if values.len() == NODES {
+                    return pack_page(slots, values.into_iter());
+                }
+            }
+        }
+    }
+
+    // For composed layers, a point sample gives only its winning slot and the distance to
+    // the nearest contributing layer. That distance cannot be assigned to every other slot.
+    // Locate the exposed boundary of each material separately, including interfaces outside
+    // the apron which are within its distance ramp. Measure Euclidean distance to its facets.
+    let pad = RAMP.ceil() as usize;
+    let side = EDGE + 2 * pad;
+    let ps = points(side, pad as i32);
+    let samples = program.sample_near_many(channel, &ps, 0.0);
+    let labels: Vec<u8> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let l = xyz(i, side);
+            shown(s, std::array::from_fn(|k| origin[k] + l[k] as i32 - pad as i32))
+        })
+        .collect();
+    let mut count = [0; 256];
+    let mut support = [0; 256];
+    for (i, &slot) in labels.iter().enumerate() {
+        let l = xyz(i, side);
+        if l.iter().all(|&x| (pad..pad + EDGE).contains(&x)) {
+            count[slot as usize] += 1;
+        }
+        support[slot as usize] += 1;
+    }
+    // A small region can lie in the ramp without owning a padded lattice point. Its
+    // exposed primitive can still supply an independent negative distance channel.
+    if let Some(regions) = &regions {
+        let local = points(EDGE, 0);
+        let mut candidates = regions.layers.iter().map(|(slot, _)| *slot).collect::<Vec<_>>();
+        candidates.push(regions.base);
+        candidates.sort_unstable();
+        candidates.dedup();
+        for slot in candidates {
+            if support[slot as usize] == 0
+                && local.iter().any(|&p| {
+                    regions.distances(program, channel, p, [slot as f32, -1.0, -1.0, -1.0], ramp)[0].is_some_and(|d| d > -1.0)
+                })
+            {
+                support[slot as usize] = 1;
+            }
+        }
+    }
+    let slots = page_palette(&count, &support);
+    if slots[1] < 0.0 {
+        return (-1.0 - slots[0], None);
+    }
+    let exact = regions.map(|regions| {
+        points(EDGE, 0).iter().map(|&p| regions.distances(program, channel, p, slots, ramp)).collect::<Vec<_>>()
+    });
+    if let Some(ds) = exact.as_ref().filter(|ds| ds.iter().flatten().all(Option::is_some)) {
+        return pack_page(slots, ds.iter().map(|d| d.map(Option::unwrap)));
+    }
+    let mut distances = vec![[RAMP as f32 * RAMP as f32; 4]; NODES];
+    if let Some(ds) = &exact {
+        for (nearest, known) in distances.iter_mut().zip(ds) {
+            for k in 0..4 {
+                if known[k].is_some() {
+                    nearest[k] = 0.0;
+                }
+            }
+        }
+    }
+    let offsets = [0, 1, side, side + 1, side * side, side * side + 1, side * side + side, side * side + side + 1];
+    let mut crossings = std::collections::HashMap::new();
+    for cube in 0..(side - 1).pow(3) {
+        let i = flat(xyz(cube, side - 1), side);
+        if offsets.iter().all(|&o| labels[i + o] == labels[i]) {
+            continue;
+        }
+        // The same face diagonal on both sides of every cube face.
+        for (u, v) in [(1, 3), (3, 2), (2, 6), (6, 4), (4, 5), (5, 1)] {
+            let tet = [i, i + offsets[u], i + offsets[v], i + offsets[7]];
+            for (k, &slot) in slots.iter().enumerate().take_while(|(_, s)| **s >= 0.0) {
+                let slot = slot as u8;
+                let crossing = |a: usize, b: usize| {
+                    *crossings.entry((a, b)).or_insert_with(|| {
+                        let mut lo = 0.0;
+                        let mut hi = 1.0;
+                        if samples[a].mix.is_none() && samples[b].mix.is_none() {
+                            // Resolve a non-dithered crossing to 1/1024 of the tetrahedron edge.
+                            for _ in 0..10 {
+                                let t = (lo + hi) * 0.5;
+                                let p = std::array::from_fn(|n| ps[a][n] + (ps[b][n] - ps[a][n]) * t);
+                                if program.sample(channel, p).slot == slot {
+                                    lo = t;
+                                } else {
+                                    hi = t;
+                                }
+                            }
+                        }
+                        let (a, b) = (xyz(a, side), xyz(b, side));
+                        let t = (lo + hi) * 0.5;
+                        std::array::from_fn(|n| ((a[n] as f64 - pad as f64) + (b[n] as f64 - a[n] as f64) * t) as f32)
+                    })
+                };
+                cut_tetrahedron(tet, |j| labels[j] == slot, crossing, |tri| measure_facet(&mut distances, k, tri));
+            }
+        }
+    }
+    pack_page(
+        slots,
+        distances.iter().enumerate().map(|(j, d)| {
+            let slot = labels[flat(xyz(j, EDGE).map(|x| x + pad), side)] as f32;
+            std::array::from_fn(|k| {
+                if let Some(value) = exact.as_ref().and_then(|ds| ds[j][k]) {
+                    return value;
+                }
+                let d = d[k].sqrt() / RAMP as f32;
+                if slots[k] == slot {
+                    d
+                } else {
+                    -d
+                }
+            })
+        }),
+    )
+}
+
+/// The one triangle (one against three vertices) or quad (two against two) of a region's
+/// boundary in this tetrahedron. Crossings are directed from inside the region to outside.
+fn cut_tetrahedron(
+    tet: [usize; 4],
+    holds: impl Fn(usize) -> bool,
+    mut cross: impl FnMut(usize, usize) -> [f32; 3],
+    mut facet: impl FnMut([[f32; 3]; 3]),
+) {
+    let (mut inside, mut outside) = ([0; 4], [0; 4]);
+    let (mut ni, mut no) = (0, 0);
+    for j in tet {
+        if holds(j) {
+            inside[ni] = j;
+            ni += 1;
+        } else {
+            outside[no] = j;
+            no += 1;
+        }
+    }
+    match ni {
+        1 => facet(std::array::from_fn(|j| cross(inside[0], outside[j]))),
+        2 => {
+            let a = cross(inside[0], outside[0]);
+            let b = cross(inside[0], outside[1]);
+            let c = cross(inside[1], outside[0]);
+            let d = cross(inside[1], outside[1]);
+            facet([a, b, c]);
+            facet([b, d, c]);
+        }
+        3 => facet(std::array::from_fn(|j| cross(inside[j], outside[0]))),
+        _ => {}
+    }
+}
+
+fn measure_facet(distances: &mut [[f32; 4]], k: usize, tri: [[f32; 3]; 3]) {
+    let span = |axis: usize| {
+        let v = tri.map(|p| p[axis]);
+        let lo = (v[0].min(v[1]).min(v[2]) - RAMP as f32).ceil() as i32;
+        let hi = (v[0].max(v[1]).max(v[2]) + RAMP as f32).floor() as i32;
+        lo.max(0)..=hi.min(BS)
+    };
+    for z in span(2) {
+        for y in span(1) {
+            for x in span(0) {
+                let nearest = &mut distances[flat([x as usize, y as usize, z as usize], EDGE)][k];
+                if *nearest == 0.0 {
+                    continue;
+                }
+                let p = [x as f32, y as f32, z as f32];
+                let q = makepad_csg_sdf::mesh_field::closest_on_tri(p, tri[0], tri[1], tri[2]);
+                let d = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+                *nearest = nearest.min(d);
+            }
+        }
+    }
 }
 
 /// The material lattice point `g` shows: a blend's dithered one, else its own.
@@ -568,20 +1075,17 @@ fn field_distances(program: &Program, channel: Channel, cell: f64, b: [i32; 3], 
 
 impl Volume {
     /// The bricks of `region` (the program's frame) baked again from `program`: what a stroke
-    /// being drawn touches. Samples a brick no longer uses stay until [`Volume::bake`] runs; the
-    /// result says false when they pass the live bricks (bake whole then), and is nothing, with
-    /// the volume as it was, when `fan` skipped any.
+    /// being drawn touches. Released pages are available for the next update. False requests
+    /// compaction; a cancelled fan leaves the installed pages and the previous delta intact.
     pub fn rebake(&mut self, program: &Program, channel: Channel, region: (P3, P3), fan: Fan) -> Option<bool> {
         self.rebake_boxes(program, channel, &[region], fan)
     }
 
     /// [`Volume::rebake`] of every brick one of `boxes` reaches (a stroke's capsules, each its own
-    /// box: a long diagonal stroke bakes its path, not its bounding box). A brick a sample
-    /// brick no longer uses keeps its samples until the volume is packed again
-    /// ([`Volume::compact`]); false when they pass the live ones (compact or bake whole then).
+    /// box). Publish the new generation and its sorted texel ranges after every brick is ready.
     pub fn rebake_boxes(&mut self, program: &Program, channel: Channel, boxes: &[(P3, P3)], fan: Fan) -> Option<bool> {
         let bs = BS as f64 * self.cell;
-        let ramp = RAMP * self.cell;
+        let ramp = (RAMP + if self.format == Format::Crisp4 { 1.0 } else { 0.0 }) * self.cell;
         let mut seen = std::collections::HashSet::new();
         let mut todo: Vec<[i32; 3]> = Vec::new();
         for region in boxes {
@@ -599,45 +1103,127 @@ impl Volume {
         }
         let cell = self.cell;
         let baked = if todo.len() < 16 {
-            todo.iter().map(|b| brick(program, channel, cell, *b)).collect()
+            todo.iter().map(|b| self.format.bake(program, channel, cell, *b)).collect()
         } else {
-            bricks(program, channel, cell, todo.len(), |i| (todo[i], true), fan)?
+            bricks(self.format, program, channel, cell, todo.len(), |i| (todo[i], true), fan)?
         };
-        for (b, r) in todo.into_iter().zip(baked) {
+        let stride = self.format.stride();
+        let index_texels = self.index.len().div_ceil(4);
+        let mut dirty = Vec::new();
+        // Release first so an erase and a deposit in the same update share the freed page.
+        let mut pages = Vec::new();
+        for (b, (entry, payload)) in todo.into_iter().zip(baked) {
             let i = (((b[2] - self.min[2]) * self.dim[1] + (b[1] - self.min[1])) * self.dim[0] + (b[0] - self.min[0])) as usize;
-            if let Some(baked) = self.baked.get_mut(i) {
-                *baked = true;
-            }
-            let old = self.index[i];
-            match r {
-                (e, None) => self.index[i] = e,
-                // a brick that holds samples already takes the new ones in place
-                (_, Some(samples)) if old >= 0.0 => {
-                    let at = old as usize * 512;
-                    self.samples[at..at + 512].copy_from_slice(&samples);
-                }
-                (_, Some(samples)) => {
-                    self.index[i] = self.bricks() as f32;
-                    self.samples.extend(samples);
-                }
+            if let Some(read) = self.baked.get_mut(i) { *read = true; }
+            if let Some(payload) = payload {
+                pages.push((i, payload));
+            } else if self.index[i] != entry {
+                if self.index[i] >= 0.0 { self.free.push(self.index[i] as usize); }
+                self.index[i] = entry;
+                dirty.push(i / 4..i / 4 + 1);
             }
         }
-        let live = self.index.iter().filter(|e| **e >= 0.0).count();
-        Some(self.bricks() <= 2 * live.max(64) && self.bricks() <= MAX_BRICKS * 2)
+        for (i, payload) in pages {
+            let page = if self.index[i] >= 0.0 {
+                self.index[i] as usize
+            } else {
+                let page = self.free.pop().unwrap_or_else(|| self.bricks());
+                self.index[i] = page as f32;
+                dirty.push(i / 4..i / 4 + 1);
+                page
+            };
+            let at = page * stride;
+            if at == self.samples.len() {
+                self.samples.extend_from_slice(&payload);
+            } else if self.samples[at..at + stride] != payload {
+                self.samples[at..at + stride].copy_from_slice(&payload);
+            } else {
+                continue;
+            }
+            dirty.push(index_texels + at / 4..index_texels + (at + stride) / 4);
+        }
+        dirty.sort_unstable_by_key(|r| r.start);
+        self.dirty_ranges.clear();
+        for r in dirty {
+            if let Some(last) = self.dirty_ranges.last_mut().filter(|last| last.end >= r.start) {
+                last.end = last.end.max(r.end);
+            } else {
+                self.dirty_ranges.push(r);
+            }
+        }
+        self.parent = self.snapshot;
+        self.snapshot = snapshot();
+        Some(self.bricks() <= MAX_BRICKS * 2)
     }
 
-    /// The samples no brick uses dropped (after rebakes).
+    /// Drop unused pages when the caller requests a smaller atlas. Every page can move.
     pub fn compact(&mut self) {
-        let mut samples = Vec::with_capacity(self.samples.len());
+        let stride = self.format.stride();
+        let mut samples = Vec::with_capacity(self.samples.len() - self.free.len() * stride);
         for e in &mut self.index {
             if *e >= 0.0 {
-                let at = *e as usize * 512;
-                let n = samples.len() / 512;
-                samples.extend_from_slice(&self.samples[at..at + 512]);
-                *e = n as f32;
+                let at = *e as usize * stride;
+                *e = (samples.len() / stride) as f32;
+                samples.extend_from_slice(&self.samples[at..at + stride]);
             }
         }
         self.samples = samples;
+        self.free.clear();
+        self.parent = 0;
+        self.snapshot = snapshot();
+        self.dirty_ranges.clear();
+    }
+
+    fn coarse_page(&self, b: [i32; 3]) -> Baked {
+        let mut count = [0; 256];
+        let mut support = [0; 256];
+        let mut nodes = Vec::with_capacity(NODES);
+        for j in 0..NODES {
+            let l = xyz(j, EDGE);
+            let g: [i32; 3] = std::array::from_fn(|k| {
+                (2 * (b[k] * BS + l[k] as i32)).clamp(self.min[k] * BS, (self.min[k] + self.dim[k]) * BS)
+            });
+            let fb: [i32; 3] = std::array::from_fn(|k| g[k].div_euclid(BS).min(self.min[k] + self.dim[k] - 1));
+            let offset = std::array::from_fn(|k| (g[k] - fb[k] * BS) as usize);
+            let at: [usize; 3] = std::array::from_fn(|k| (fb[k] - self.min[k]) as usize);
+            let e = self.index[(at[2] * self.dim[1] as usize + at[1]) * self.dim[0] as usize + at[0]];
+            let (slots, ds): ([f32; 4], [f32; 4]) = if e < 0.0 {
+                ([-1.0 - e, -1.0, -1.0, -1.0], [1.0, -1.0, -1.0, -1.0])
+            } else {
+                let page = &self.samples[e as usize * CRISP4_TEXELS * 4..];
+                let i = 4 * (1 + flat(offset, EDGE));
+                (page[..4].try_into().unwrap(), page[i..i + 4].try_into().unwrap())
+            };
+            let mut best = 0;
+            for k in 0..4 {
+                if slots[k] >= 0.0 {
+                    support[slots[k] as usize] += 1;
+                    if ds[k] > ds[best] {
+                        best = k;
+                    }
+                }
+            }
+            count[slots[best] as usize] += 1;
+            nodes.push((slots, ds));
+        }
+        let slots = page_palette(&count, &support);
+        if slots[1] < 0.0 {
+            return (-1.0 - slots[0], None);
+        }
+        pack_page(
+            slots,
+            nodes.iter().map(|(fine, d)| {
+                slots.map(|s| {
+                    fine.iter().position(|&f| s >= 0.0 && f == s).map_or(-1.0, |k| {
+                        if d[k].abs() >= 1.0 {
+                            d[k]
+                        } else {
+                            0.5 * d[k]
+                        }
+                    })
+                })
+            }),
+        )
     }
 
     /// Its paint on a lattice twice as coarse, for an atlas the device's largest texture cannot
@@ -661,7 +1247,7 @@ impl Volume {
             self.samples[e as usize * 512 + ((l[2] * BS + l[1]) * BS + l[0]) as usize]
         };
         let n = (dim[0] * dim[1] * dim[2]) as usize;
-        let mut v = Volume { cell: self.cell * 2.0, min, dim, index: Vec::with_capacity(n), samples: Vec::new(), baked: Vec::with_capacity(n) };
+        let mut v = Volume { cell: self.cell * 2.0, min, dim, index: Vec::with_capacity(n), baked: Vec::with_capacity(n), format: self.format, snapshot: snapshot(), ..Volume::default() };
         for i in 0..n as i32 {
             let b = [min[0] + i % dim[0], min[1] + (i / dim[0]) % dim[1], min[2] + i / (dim[0] * dim[1])];
             // the fine bricks under it (those in the fine volume: the rest read its edge)
@@ -674,6 +1260,12 @@ impl Volume {
             let whole = self.index[under[0]];
             if whole < 0.0 && under.iter().all(|&f| self.index[f] == whole) {
                 v.index.push(whole);
+                continue;
+            }
+            if self.format == Format::Crisp4 {
+                let (entry, page) = self.coarse_page(b);
+                v.index.push(if page.is_some() { v.bricks() as f32 } else { entry });
+                if let Some(page) = page { v.samples.extend(page); }
                 continue;
             }
             let samples: Vec<f32> = (0..512)
@@ -707,11 +1299,26 @@ pub struct AtlasPart<'a> {
     pub floor: f32,
 }
 
+impl AtlasPart<'_> {
+    pub fn header(&self, index: usize, samples: usize, palette: usize) -> [[f32; 4]; 6] {
+        let v = self.volume;
+        [
+            [v.cell as f32, (if v.format == Format::Crisp4 { -RAMP } else { RAMP } * v.cell) as f32, v.min[0] as f32, v.min[1] as f32],
+            [v.min[2] as f32, v.dim[0] as f32, v.dim[1] as f32, v.dim[2] as f32],
+            [texel_number(index), texel_number(samples), texel_number(palette), self.floor],
+            self.from[0],
+            self.from[1],
+            self.from[2],
+        ]
+    }
+}
+
 /// Every part's volume as RGBA32F texels starting at texel `base` of a texture `width` wide
 /// (the host's own table may sit before it). Per volume a header: `(cell, ramp, min.x, min.y)`,
 /// `(min.z, dim.x, dim.y, dim.z)`, `(index, samples, palette, floor)` texel bases and the part's
 /// light floor, three affine rows;
-/// then the brick index (four per texel), the palette, the samples (128 texels a brick). All
+/// then the brick index (four per texel), the palette, and the sample pool (a negative ramp
+/// selects Crisp4). All
 /// texel numbers are absolute, each stored as [`texel_number`] makes it (the headers too).
 #[derive(Clone, Debug, Default)]
 pub struct Atlas {
@@ -900,7 +1507,7 @@ impl Atlas {
     /// The texels [`Atlas::pack`] packs `parts` into, in whole rows of `width`.
     pub fn pack_texels(parts: &[AtlasPart], width: usize) -> usize {
         // each volume once: its index (whole texels), its palette (slot 0 a texel too), its samples
-        let size = |p: &AtlasPart| p.volume.index.len().div_ceil(4) + p.palette.len().max(1) + p.volume.samples.len() / 4;
+        let size = |p: &AtlasPart| p.volume.index.len().div_ceil(4) + p.palette.len().max(1) + p.volume.pool_texels();
         let mut texels = 0;
         for (i, p) in parts.iter().enumerate() {
             texels += 6 + if parts[..i].iter().any(|q| std::ptr::eq(q.volume, p.volume)) { 0 } else { size(p) };
@@ -943,18 +1550,12 @@ impl Atlas {
                     }
                     let samples = base + t.len() / 4;
                     t.extend_from_slice(&v.samples);
+                    t.resize((samples - base + v.pool_texels()) * 4, 0.0);
                     packed.push((v as *const Volume, index, palette, samples));
                     (index, palette, samples)
                 }
             };
-            let header = [
-                [v.cell as f32, (RAMP * v.cell) as f32, v.min[0] as f32, v.min[1] as f32],
-                [v.min[2] as f32, v.dim[0] as f32, v.dim[1] as f32, v.dim[2] as f32],
-                [texel_number(index), texel_number(samples), texel_number(palette), p.floor],
-                p.from[0],
-                p.from[1],
-                p.from[2],
-            ];
+            let header = p.header(index, samples, palette);
             t[k..k + 24].copy_from_slice(header.as_flattened());
         }
         t.resize(start + texels * 4, 0.0);
@@ -1313,6 +1914,227 @@ pub(crate) mod tests {
         }
         assert!(near >= 10, "{near} points near the boundary");
         assert!(worst < 0.02, "the baked distance is off by {worst:.3} mm");
+    }
+
+    const H: f64 = 0.2;
+
+    // CPU mirror of the address arithmetic and max-channel smoothstep in PaintLookup.
+    fn resolve(v: &Volume, p: P3, px: f32) -> (u8, [f32; 5]) {
+        let f = p.map(|x| x / v.cell);
+        let g = f.map(|x| x.floor() as i32);
+        let b: [i32; 3] = std::array::from_fn(|k| g[k].div_euclid(BS) - v.min[k]);
+        let e = v.index[((b[2] * v.dim[1] + b[1]) * v.dim[0] + b[0]) as usize];
+        let mut weights = [0.0; 5];
+        if e < 0.0 {
+            let slot = (-1.0 - e) as u8;
+            weights[slot as usize] = 1.0;
+            return (slot, weights);
+        }
+        let page = &v.samples[e as usize * 4 * CRISP4_TEXELS..];
+        let t: [f32; 3] = std::array::from_fn(|k| (f[k] - g[k] as f64) as f32);
+        let mut d = [0.0; 4];
+        for corner in 0..8 {
+            let l: [usize; 3] = std::array::from_fn(|k| g[k].rem_euclid(BS) as usize + (corner >> k & 1));
+            let w: f32 = (0..3).map(|k| if corner & (1 << k) != 0 { t[k] } else { 1.0 - t[k] }).product();
+            let at = 4 * (1 + flat(l, EDGE));
+            for k in 0..4 {
+                d[k] += w * page[at + k];
+            }
+        }
+        let winner = (0..4).filter(|&k| page[k] >= 0.0).max_by(|&a, &b| d[a].total_cmp(&d[b])).unwrap();
+        let width = px.max((v.cell * 0.02) as f32);
+        for k in 0..4 {
+            if page[k] < 0.0 {
+                continue;
+            }
+            let sep = 0.5 * (d[winner] - d[k]) * (v.cell * RAMP) as f32;
+            let x = (0.5 + sep / width).clamp(0.0, 1.0);
+            let coverage = x * x * (3.0 - 2.0 * x);
+            weights[page[k] as usize] = (1.0 - coverage) / coverage;
+        }
+        let total: f32 = weights.iter().sum();
+        (page[winner] as u8, weights.map(|w| w / total))
+    }
+
+    fn ink(region: Region, slot: u8) -> Layer {
+        Layer { region, op: Op::Paint { channel: Channel::Color, slot } }
+    }
+
+    fn test_field(key: u64, f: Arc<dyn makepad_csg_sdf::Sdf3 + Send + Sync>) -> Region {
+        Region::Field {
+            node: SdfNode::Kernel(makepad_csg_sdf::SdfKernel { key, field: f, splash: None, bounds: None, solid: None }),
+            grow: 0.0,
+        }
+    }
+
+    fn one_brick(program: &Program) -> Volume {
+        Volume::bake_crisp4(program, Channel::Color, ([0.7; 3], [0.9; 3]), H, None, &|n, f| (0..n).for_each(f)).unwrap()
+    }
+
+    #[test]
+    fn crisp4_two_color_edge_sub_pixel_accuracy() {
+        let n = [0.48, 0.64, 0.6]; // unit normal oblique to all three lattice axes
+        let plane = Field(|p| 0.48 * p.x + 0.64 * p.y + 0.6 * p.z - 1.351);
+        let v = Volume::bake_crisp4(
+            &Program::new(vec![ink(Region::All, 1), ink(test_field(1, Arc::new(plane)), 2)]),
+            Channel::Color,
+            ([-0.8; 3], [2.5; 3]),
+            H,
+            None,
+            &|n, f| (0..n).for_each(f),
+        )
+        .unwrap();
+        let mut worst = 0.0f64;
+        for i in -3..=17 {
+            for j in -2..=13 {
+                let x = i as f64 * 0.107;
+                let y = j as f64 * 0.123;
+                let p = [x, y, (1.351 - n[0] * x - n[1] * y) / n[2]];
+                let (mut lo, mut hi) = (-0.08, 0.08);
+                let at = |s: f64| resolve(&v, std::array::from_fn(|k| p[k] + s * n[k]), 0.02).0;
+                assert_eq!((at(lo), at(hi)), (2, 1));
+                for _ in 0..18 {
+                    let mid = 0.5 * (lo + hi);
+                    if at(mid) == 2 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                worst = worst.max((0.5 * (lo + hi)).abs());
+            }
+        }
+        println!("Crisp4 diagonal: worst normal displacement {worst:.7} mm");
+        assert!(worst <= 0.005, "worst normal displacement {worst} mm");
+    }
+
+    // Euclidean signed distance to a convex sector, bounded by two rays (also behind its tip).
+    struct Sector {
+        origin: [f64; 2],
+        angle: f64,
+        opening: f64,
+    }
+    impl makepad_csg_sdf::Sdf3 for Sector {
+        fn distance(&self, p: makepad_csg_math::Vec3d) -> f64 {
+            let (x, y) = (p.x - self.origin[0], p.y - self.origin[1]);
+            let angle = (y.atan2(x) - self.angle).rem_euclid(std::f64::consts::TAU);
+            let ray = |a: f64| {
+                let (s, c) = a.sin_cos();
+                if c * x + s * y >= 0.0 {
+                    (c * y - s * x).abs()
+                } else {
+                    x.hypot(y)
+                }
+            };
+            let d = ray(self.angle).min(ray(self.angle + self.opening));
+            if angle <= self.opening {
+                -d
+            } else {
+                d
+            }
+        }
+    }
+
+    #[test]
+    fn crisp4_three_and_four_color_junction_exact() {
+        for (n, center) in [(3, [4.25 * H, 4.35 * H]), (4, [4.25 * H, 4.50 * H])] {
+            let opening = std::f64::consts::TAU / n as f64;
+            let layers = (0..n)
+                .map(|k| {
+                    ink(
+                        test_field(1 + k as u64, Arc::new(Sector { origin: center, angle: k as f64 * opening, opening })),
+                        1 + k as u8,
+                    )
+                })
+                .collect();
+            let v = one_brick(&Program::new(layers));
+            assert_eq!(v.dim, [1; 3]);
+            let page = &v.samples[v.index[0] as usize * 4 * CRISP4_TEXELS..];
+            for j in 0..NODES {
+                let [x, y, z] = xyz(j, EDGE).map(|c| c as f64 * H);
+                for k in 0..n {
+                    let slot = page[k] as usize;
+                    let sector = Sector { origin: center, angle: (slot - 1) as f64 * opening, opening };
+                    let d = makepad_csg_sdf::Sdf3::distance(&sector, makepad_csg_math::Vec3d::new(x, y, z));
+                    let expected = (-d / (H * RAMP)).clamp(-1.0, 1.0);
+                    let actual = page[4 * (1 + j) + k] as f64;
+                    assert!(
+                        (actual - expected).abs() < 1e-4,
+                        "{n}-way independent distance for slot {slot} at [{x}, {y}, {z}]: {actual} vs {expected}"
+                    );
+                }
+            }
+            let (_, junction) = resolve(&v,[center[0],center[1],0.73],H as f32);
+            assert!(junction[1..=n].iter().all(|&w| w > 0.0) && junction[0] == 0.0,
+                "{n}-way footprint should cover each incident sector: {junction:?}");
+            let mut checked = [0; 4];
+            for y in 0..160 {
+                for x in 0..160 {
+                    let p = [(x as f64 + 0.5) * 0.01, (y as f64 + 0.5) * 0.01, 0.73];
+                    let (dx, dy) = (p[0] - center[0], p[1] - center[1]);
+                    let ideal = (dy.atan2(dx).rem_euclid(std::f64::consts::TAU) / opening).floor() as usize % n;
+                    let sector = Sector { origin: center, angle: ideal as f64 * opening, opening };
+                    let boundary = makepad_csg_sdf::Sdf3::distance(&sector, makepad_csg_math::Vec3d::new(p[0], p[1], p[2]));
+                    let (shown, w) = resolve(&v, p, 0.025);
+                    assert!(w.iter().all(|w| w.is_finite()) && (w.iter().sum::<f32>() - 1.0).abs() < 2e-6);
+                    if boundary.abs() > 0.5 * H {
+                        assert_eq!(shown as usize, ideal + 1, "{n}-way sector at {p:?}");
+                        assert_eq!(w[ideal + 1], 1.0, "wrong-sector bleed at {p:?}: {w:?}");
+                        checked[ideal] += 1;
+                    }
+                }
+            }
+            assert!(checked[..n].iter().all(|&k| k > 100));
+            println!("Crisp4 {n}-way: {} off-band samples, all exact", checked.iter().sum::<usize>());
+            for k in 0..n {
+                let (s, c) = (k as f64 * opening).sin_cos();
+                let mut last = 0.0;
+                for i in 0..=160 {
+                    let off = (i as f64 - 80.0) * 0.001;
+                    let p = [center[0] + 0.55 * c - off * s, center[1] + 0.55 * s + off * c, 0.83];
+                    let (_, weights) = resolve(&v, p, 0.06);
+                    let w = weights[k + 1];
+                    assert!(w >= last - 1e-5 && w - last < 0.06, "{n}-way edge {k}: {last} to {w}");
+                    if i == 0 {
+                        assert_eq!(w, 0.0);
+                    }
+                    last = w;
+                }
+                assert_eq!(last, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn crisp4_dirty_brick_update_reuses_pool_slots() {
+        let fan: Fan = &|n, f| (0..n).for_each(f);
+        let bounds = ([0.51; 3], [12.79, 1.08, 1.08]);
+        let mut v = Volume::bake_crisp4(&Program::default(), Channel::Color, bounds, H, None, fan).unwrap();
+        let dab = |x: f64| ink(Region::Stroke { points: vec![[x, 0.8, 0.8]], radius: 0.19 }, 1);
+        let region = |x: f64| ([x - 0.19, 0.61, 0.61], [x + 0.19, 0.99, 0.99]);
+        let index = v.index.len().div_ceil(4);
+        let (a, b) = (0.8, 8.8);
+        let first = Program::new(vec![dab(a)]);
+        v.rebake(&first, Channel::Color, region(a), fan).unwrap();
+        let page_a = v.index[0] as usize;
+        let old_page = v.samples[page_a * 4 * CRISP4_TEXELS..(page_a + 1) * 4 * CRISP4_TEXELS].to_vec();
+        let both = Program::new(vec![dab(a), dab(b)]);
+        v.rebake(&both, Channel::Color, region(b), fan).unwrap();
+        let page_b = v.index[5] as usize;
+        println!("Crisp4 second dab: {:?} dirty texels, {} allocated pages", v.dirty_ranges, v.bricks());
+        assert_ne!(page_a, page_b);
+        assert!(v.dirty_ranges.len() <= 2 && v.dirty_ranges.iter().map(Range::len).sum::<usize>() <= 1 + CRISP4_TEXELS);
+        assert!(v.dirty_ranges.iter().any(|r| r.contains(&(index + page_b * CRISP4_TEXELS))));
+        assert_eq!(old_page, v.samples[page_a * 4 * CRISP4_TEXELS..(page_a + 1) * 4 * CRISP4_TEXELS]);
+        let erase = Layer { region: dab(a).region, op: Op::Erase { channel: Channel::Color } };
+        let erased = Program::new(vec![dab(a), dab(b), erase.clone()]);
+        v.rebake(&erased, Channel::Color, region(a), fan).unwrap();
+        assert_eq!(v.index[0], -1.0);
+        assert_eq!(v.dirty_ranges, vec![0..1], "erasing a page writes only its index");
+        let pages = v.bricks();
+        v.rebake(&Program::new(vec![dab(a), dab(b), erase, dab(4.0)]), Channel::Color, region(4.0), fan).unwrap();
+        assert_eq!(v.index[2], page_a as f32);
+        assert_eq!(v.bricks(), pages);
     }
 
     /// An overlay goes after what is packed, each frame its own header over one copy of its data:

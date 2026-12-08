@@ -32,8 +32,11 @@ pub fn parse_skips(input: &str) -> Result<Vec<Skip>, String> {
             (words.next(), words.next(), words.next(), words.next()) else {
             return Err(format!("skip.txt:{}: expected crate, item, kind and reason", i + 1));
         };
-        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module" | "feature" | "subset")
+        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module" | "feature" | "subset" | "fixture")
             || !seen.insert((krate, item)) { return Err(format!("skip.txt:{}: unknown kind or duplicate item", i + 1)); }
+        if kind == "fixture" && (!first.ends_with(':') || first.len() == 1 || words.clone().next().is_none()) {
+            return Err(format!("skip.txt:{}: expected fixture <denied token>: <reason>", i + 1));
+        }
         let reason = std::iter::once(first).chain(words).collect::<Vec<_>>().join(" ");
         let platform = if kind == "platform" {
             let invalid = || format!("skip.txt:{}: expected platform <linux|macos|windows> [x64|arm64]:", i + 1);
@@ -209,6 +212,11 @@ fn check_crates(table: &Table, skips: &[Skip]) -> Result<(), Vec<Stop>> {
             stops.push(format!("skip.txt:{}: unknown crate {}", skip.line, skip.krate).into());
         }
     }
+    for rule in &table.literals {
+        if !table.crates.iter().any(|c| c.upstream == rule.upstream) {
+            stops.push(format!("{}: unknown crate {}", rule.id, rule.upstream).into());
+        }
+    }
     for rule in &table.removals {
         if !table.crates.iter().any(|c| c.upstream == rule.upstream) {
             stops.push(format!("unknown crate for named removal {}", rule.item).into());
@@ -229,17 +237,23 @@ pub fn prepare_with_manifests(tree: &Tree, table: &Table, skips: &[Skip], manife
     Ok(result)
 }
 
+fn replace_literal(data: &[u8], rule: &crate::table::Literal, path: &str) -> Result<(Vec<u8>, Outcome), String> {
+    let source = std::str::from_utf8(data).map_err(|e| format!("{} {path}: {e}", rule.id))?;
+    let count = source.matches(&rule.find).count();
+    if count != rule.expected { return Err(format!("{} {path}: expected exactly {}, found {count}", rule.id, rule.expected)); }
+    Ok((source.replace(&rule.find, &rule.replace).into_bytes(),
+        Outcome { rule: rule.id.clone(), crate_: rule.upstream.clone(), count, files: vec![path.into()] }))
+}
+
 fn apply_literals(tree: &Tree, table: &Table, result: &mut Prepared) -> Result<(), String> {
-    for rule in &table.literals {
+    for rule in table.literals.iter().filter(|r| !r.before_strip) {
         let path = format!("{}/{}", rule.upstream, rule.file);
         let graph = result.graphs.get(&rule.upstream).ok_or_else(|| format!("{}: unknown crate {}", rule.id, rule.upstream))?;
         let bytes = result.replacements.get(&path).or_else(|| tree.get(&path)).filter(|_| !graph.deleted.contains(&path))
             .ok_or_else(|| format!("{}: missing kept file {path}", rule.id))?;
-        let source = std::str::from_utf8(bytes).map_err(|e| format!("{} {path}: {e}", rule.id))?;
-        let count = source.matches(&rule.find).count();
-        if count != rule.expected { return Err(format!("{} {path}: expected exactly {}, found {count}", rule.id, rule.expected)); }
-        result.replacements.insert(path.clone(), source.replace(&rule.find, &rule.replace).into_bytes());
-        result.outcomes.push(Outcome { rule: rule.id.clone(), crate_: rule.upstream.clone(), count, files: vec![path] });
+        let (bytes, outcome) = replace_literal(bytes, rule, &path)?;
+        result.replacements.insert(path, bytes);
+        result.outcomes.push(outcome);
     }
     Ok(())
 }
@@ -259,10 +273,9 @@ fn prepare_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     if stops.is_empty() { Ok(()) } else { Err(stops) }
 }
 
-fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], result: &mut Prepared,
-    mut discovery: Option<&mut Discovery>, stops: &mut Vec<Stop>) -> Result<(), String> {
+fn crate_sources<'a>(tree: &'a Tree, edited: &'a Tree, spec: &CrateSpec, edition: u16,
+    skipped: &BTreeSet<&str>) -> Result<(BTreeMap<&'a str, File<'a>>, Vec<crate::modules::ModDecl>, BTreeSet<String>), String> {
     let krate = &spec.upstream;
-    let edition = edition(tree, krate, &table.workspace_manifest)?;
     let prefix = format!("{krate}/");
     let mut files = BTreeMap::new();
     let mut decls = Vec::new();
@@ -271,7 +284,7 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     for (path, bytes) in tree {
         let Some(rel) = path.strip_prefix(&prefix) else { continue; };
         if !rel.ends_with(".rs") || !spec.rust_roots.iter().any(|root| rel.starts_with(root)) { continue; }
-        let source = Source::parse(path, bytes, edition)?;
+        let source = Source::parse(path, edited.get(path).unwrap_or(bytes), edition)?;
         match source.scan() {
             Ok(scan) => {
                 decls.extend(collect(&source, krate, &[], &mut module_names)?);
@@ -281,6 +294,25 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         }
     }
     if !errors.is_empty() { return Err(format!("{} S1 refusals\n{}", errors.len(), errors.join("\n"))); }
+    let mut paths = module_paths(tree, krate, &mut decls, skipped)?;
+    for (&path, file) in &mut files {
+        file.modules = paths.remove(path).unwrap_or_else(|| vec![format!("<{path}>")]);
+    }
+    Ok((files, decls, module_names))
+}
+
+fn test_modules(files: &BTreeMap<&str, File<'_>>) -> BTreeSet<String> {
+    files.values().flat_map(|file| {
+        file.modules.iter().flat_map(|m| file.scan.items.iter().filter(|i| i.cfg && i.module)
+            .map(move |i| qualify(m, &i.path)))
+    }).collect()
+}
+
+fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], result: &mut Prepared,
+    mut discovery: Option<&mut Discovery>, stops: &mut Vec<Stop>) -> Result<(), String> {
+    let krate = &spec.upstream;
+    let edition = edition(tree, krate, &table.workspace_manifest)?;
+    let prefix = format!("{krate}/");
     let crate_name = krate.rsplit('/').next().unwrap();
     let subset: BTreeSet<_> = skips.iter().filter(|s| s.krate == crate_name && s.kind == "subset")
         .map(|s| s.item.as_str()).collect();
@@ -288,10 +320,25 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         return Err(format!("S1 {crate_name}: subset skips require a local crate"));
     }
     let skipped = skips.iter().filter(|s| s.krate == crate_name && matches!(s.kind.as_str(), "module" | "subset")).map(|s| s.item.as_str()).collect();
-    let mut paths = module_paths(tree, krate, &mut decls, &skipped)?;
-    for (&path, file) in &mut files {
-        file.modules = paths.remove(path).unwrap_or_else(|| vec![format!("<{path}>")]);
-    }
+    let mut edited = Tree::new();
+    let empty = Tree::new();
+    let original = crate_sources(tree, &empty, spec, edition, &skipped)?;
+    let (mut files, mut decls, module_names) = if table.literals.iter().any(|r| r.upstream == *krate && r.before_strip) {
+        let cfg_modules = test_modules(&original.0);
+        for rule in table.literals.iter().filter(|r| r.upstream == *krate && r.before_strip) {
+            let path = format!("{prefix}{}", rule.file);
+            let file = original.0.get(path.as_str()).ok_or_else(|| format!("{}: missing Rust file {path}", rule.id))?;
+            if !file.modules.iter().all(|route| ancestors(route).any(|p| cfg_modules.contains(p))) {
+                return Err(format!("{}: {path} must be reachable only through test modules", rule.id));
+            }
+            let (bytes, outcome) = replace_literal(edited.get(&path).unwrap_or(&tree[&path]), rule, &path)?;
+            edited.insert(path.clone(), bytes);
+            result.outcomes.push(outcome);
+        }
+        drop(original);
+        result.replacements.extend(edited.clone());
+        crate_sources(tree, &edited, spec, edition, &skipped)?
+    } else { original };
     for rule in table.known_failures.iter().filter(|r| r.upstream == *krate) {
         let mut matches = files.values().flat_map(|f| f.scan.items.iter().filter(|i| i.test)
             .filter(move |i| f.modules.iter().any(|m| qualify(m, &i.path) == rule.test)));
@@ -315,20 +362,33 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
         result.outcomes.push(Outcome { count, files: vec![path], ..outcome("D1") });
     }
     let mut summary = Summary::default();
-    let cfg_modules: BTreeSet<String> = files.values().flat_map(|file| {
-        file.modules.iter().flat_map(|m| file.scan.items.iter().filter(|i| i.cfg && i.module)
-            .map(move |i| qualify(m, &i.path)))
-    }).collect();
+    let cfg_modules = test_modules(&files);
     let in_test_module = |path: &str| ancestors(path).any(|a| cfg_modules.contains(a));
+    let fixtures: BTreeMap<_, _> = skips.iter().filter(|s| s.krate == crate_name && s.kind == "fixture")
+        .map(|s| (s.item.as_str(), s.reason.split_once(": ").map_or("", |(token, _)| token))).collect();
+    let fixture_names: BTreeSet<_> = fixtures.keys().map(|name| name.rsplit("::").next().unwrap()).collect();
+    let mut matched_fixtures = BTreeSet::new();
     let mut whole_hits = BTreeMap::<String, Vec<String>>::new();
     for file in files.values_mut() {
         file.source.index_test_items(&mut file.scan, file.modules.iter().any(|m| in_test_module(m)))?;
-        for item in file.scan.items.iter().filter(|i| !i.test && !i.module) {
+        for item in &file.scan.items {
             let hits = &file.scan.denied[item.hits.clone()];
-            if hits.is_empty() { continue; }
+            let fixture_name = !fixture_names.is_empty() && fixture_names.contains(item.path.rsplit("::").next().unwrap());
+            if !fixture_name && (item.test || item.module || hits.is_empty()) { continue; }
             for m in &file.modules {
                 let parent = qualify(m, parent_path(&item.path));
-                if in_test_module(&parent) {
+                if fixture_name {
+                    let key = qualify(m, &item.path);
+                    if let Some(&token) = fixtures.get(key.as_str()) {
+                        if file.modules.len() != 1 || !matched_fixtures.insert(key.clone()) || item.test
+                            || !in_test_module(&parent) || file.source.kind(item.keyword) != relax_lex::lexer::T::KwFn
+                            || hits.is_empty() || hits.iter().any(|&(_, kind)| kind != token) {
+                            return Err(format!("S1 fixture {key}: expected one test-only helper using only the denied token {token}"));
+                        }
+                        continue;
+                    }
+                }
+                if !item.test && !item.module && !hits.is_empty() && in_test_module(&parent) {
                     whole_hits.entry(parent).or_default().push(file.source.helper_reason(item, hits));
                 }
             }
@@ -341,6 +401,12 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     }
     let whole: BTreeSet<_> = whole_hits.keys().filter(|m|
         !ancestors(m).skip(1).any(|p| whole_hits.contains_key(p))).cloned().collect();
+    for &key in fixtures.keys() {
+        if !matched_fixtures.contains(key) { return Err(format!("S1 fixture {key}: missing test-only helper")); }
+        if let Some(parent) = ancestors(key).skip(1).find(|m| whole.contains(*m)) {
+            return Err(format!("S1 fixture {key}: another helper would remove its whole module {parent}: {}", whole_hits[parent].join("; ")));
+        }
+    }
     let mut named = BTreeMap::new();
     let mut features = BTreeMap::new();
     let mut gated_modules = BTreeMap::new();
@@ -423,13 +489,15 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 }
                 live_routes += 1;
                 let whole_module = item.module && whole.contains(&key);
-                let by_token = !hits.is_empty() && (item.cfg || item.test && in_test_module(&key));
+                let fixture = fixtures.contains_key(key.as_str());
+                let by_token = !hits.is_empty() && (item.cfg || item.test || fixture);
                 let automatic = whole_module || by_token || item.ignore.is_some();
                 let mut cut = automatic;
                 let mut named_caller = false;
                 if let Some((label, kind, platform, count)) = named.get_mut(key.as_str()) {
                     let matches = match *kind {
                         "module" | "subset" => whole_module,
+                        "fixture" => fixture,
                         "remove" if item.module => {
                             return Err(format!("named removal {key}: whole modules require a matching module entry in skip.txt"));
                         }
@@ -447,8 +515,8 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                         } else {
                             cut = true;
                         }
-                        if *kind == "remove" {
-                            named_caller = true;
+                        if *kind == "remove" || fixture {
+                            named_caller = *kind == "remove";
                             summary.named_removals.push(format!("{key}: {label}"));
                         } else if !matches!(*kind, "module" | "subset") {
                             summary.skips.push(format!("{label} {key}"));
@@ -544,6 +612,7 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
     let mut candidates = BTreeMap::<String, BTreeMap<String, BTreeSet<String>>>::new();
 
     let mut kept_names = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut errors = Vec::new();
     for (&path, file) in &files {
         let deleted = graph.deleted.contains(path);
         let inserts = gates.get(path).map_or(&[][..], Vec::as_slice);
@@ -883,6 +952,24 @@ mod tests {
     }
 
     #[test]
+    fn pre_strip_literals_preserve_portable_tests_and_require_a_test_only_file() {
+        let (mut tree, mut rules) = fixture("#[cfg(test)] mod checks;");
+        let path = "sample/src/checks.rs";
+        let original = "#[test] fn portable() { check_geometry(); optional_log(); }";
+        tree.insert(path.into(), original.as_bytes().into());
+        rules.table.literals.push(crate::table::Literal {
+            id: "L".into(), upstream: "sample".into(), file: "src/checks.rs".into(),
+            find: " optional_log();".into(), replace: String::new(), before_strip: true, expected: 1,
+        });
+        let mut prepared = prepare(&tree, &rules.table, &[]).unwrap();
+        let mut output = tree.clone();
+        prepared.apply_to(&mut output, &BTreeSet::new()).unwrap();
+        assert_eq!(output[path], b"#[test] fn portable() { check_geometry(); }");
+        tree.insert("sample/src/lib.rs".into(), b"#[cfg(test)] mod checks; #[path = \"checks.rs\"] mod runtime;".to_vec());
+        assert!(prepare(&tree, &rules.table, &[]).err().unwrap().contains("reachable only through test modules"));
+    }
+
+    #[test]
     fn a_subset_skip_removes_a_test_module_without_denied_tokens() {
         let (mut tree, mut rules) = fixture("mod reader;");
         tree.insert("sample/src/reader.rs".into(), b"pub fn read() {}\n#[cfg(test)] mod tests;".to_vec());
@@ -1025,15 +1112,20 @@ mod tests {
 
     #[test]
     fn an_import_orphaned_by_a_cut_gets_a_row() {
-        let (tree, mut rules) = fixture(r#"#[cfg(test)] mod tests {
-            use a::det;
+        let lib = r#"#[cfg(test)] mod tests {
+            use super::det::{self, sin};
             use std::fmt::Write;
             #[ignore] #[test] fn removed() { det::cos(); }
-            #[test] fn live() { write!(String::new(), "test"); }
-        }"#);
-        let (_, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+            #[test] fn live() { sin(); write!(String::new(), "test"); }
+        }"#;
+        let (mut tree, mut rules) = fixture(lib);
+        let (mut prepared, fixes) = settle(&tree, &mut rules, NEW).unwrap();
         assert_eq!(fixes, [Fix::AddOrphan { upstream: "sample".into(), item: "tests::det".into(),
             name: Some("det".into()), users: vec!["tests::removed".into()] }]);
+        prepared.apply_to(&mut tree, &BTreeSet::new()).unwrap();
+        assert!(std::str::from_utf8(&tree["sample/src/lib.rs"]).unwrap().contains("use super::det::{sin};"));
+        tree.insert("sample/src/lib.rs".into(), lib.replace("sin();", "sin(); det::cos();").into_bytes());
+        assert!(stops(&tree, &rules).iter().any(|stop| stop.message.contains("stale, kept identifier det")));
     }
 
     #[test]
@@ -1080,6 +1172,30 @@ mod tests {
         let batch = stops(&tree, &rules);
         assert_eq!(batch.len(), 1);
         assert!(batch[0].fix.is_none() && batch[0].message.contains("tests::PTR -> tests::help"));
+    }
+
+    #[test]
+    fn a_reviewed_fixture_helper_does_not_cost_the_rest_of_its_module() {
+        let (mut tree, mut rules) = fixture("#[cfg(test)] mod tests;");
+        let path = "sample/src/tests.rs";
+        let original = "fn read() { std::fs::read(\"data\"); }\n#[test] fn loads() { read(); }\n\
+            fn portable() {}\n#[test] fn keeps() { portable(); }";
+        tree.insert(path.into(), original.as_bytes().to_vec());
+        rules.skips = "sample tests::read fixture std::fs: reads external data".into();
+        let (mut prepared, fixes) = settle(&tree, &mut rules, NEW).unwrap();
+        assert!(matches!(&fixes[..], [Fix::AddRemove { item, uses, .. }] if item == "tests::loads" && uses == "tests::read"));
+        let mut output = tree.clone();
+        prepared.apply_to(&mut output, &BTreeSet::new()).unwrap();
+        assert_eq!(std::str::from_utf8(&output[path]).unwrap().trim(), "fn portable() {}\n#[test] fn keeps() { portable(); }");
+        for changed in [original.replace("std::fs::read", "load"), original.replace("std::fs::read", "serde_json::read"),
+            original.replace("fn read()", "#[test] fn read()"), original.replace("fn portable() {}", "fn portable() { flate2::read(); }"),
+            format!("{original}\nfn read() {{ std::fs::read(\"other\"); }}")] {
+            tree.insert(path.into(), changed.into_bytes());
+            assert!(stops(&tree, &rules).iter().any(|stop| stop.fix.is_none() && stop.message.contains("S1 fixture tests::read")));
+        }
+        tree.insert(path.into(), original.as_bytes().to_vec());
+        tree.insert("sample/src/lib.rs".into(), b"mod tests;".to_vec());
+        assert!(stops(&tree, &rules).iter().any(|stop| stop.fix.is_none() && stop.message.contains("missing test-only helper")));
     }
 
     #[test]

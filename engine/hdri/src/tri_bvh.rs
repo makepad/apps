@@ -1,7 +1,66 @@
 //! A bounding volume hierarchy for casting rays through a triangle list, shared by the studio light models
-//! (light_model.rs) and the candle (light_model_candle.rs).
+//! (light_model.rs), the candle (light_model_candle.rs), the guardrail (guardrail.rs) and procedural street lamps
+//! (buildings/life.rs).
 
 use makepad_draw::*;
+
+/// One material of a procedural `TriMesh` (a guardrail's steel and grass, or a city street lamp's pole, housing and lens).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriMaterial {
+    Pole,
+    Light,
+    Housing,
+    /// A guardrail's galvanised steel (guardrail.rs).
+    Rail,
+    /// The blades of grass standing round a guardrail's posts and under its beam (guardrail.rs).
+    Grass,
+}
+
+/// Where a ray met a `TriMesh`: how far along the ray, the interpolated surface normal (unit), and the triangle's material.
+#[derive(Clone, Copy, Debug)]
+pub struct TriHit {
+    pub t: f32,
+    pub n: Vec3f,
+    pub material: TriMaterial,
+}
+
+/// A triangle mesh under a `TriBvh`, with per-vertex normals and per-triangle materials (guardrail.rs, buildings/life.rs).
+#[derive(Clone)]
+pub struct TriMesh {
+    normals: Vec<Vec3f>,
+    indices: Vec<u32>,
+    materials: Vec<TriMaterial>,
+    bvh: TriBvh,
+}
+
+impl TriMesh {
+    /// A mesh made in code: `positions` and `normals` per vertex, three `indices` a triangle, a material a triangle.
+    pub fn from_triangles(positions: &[Vec3f], normals: Vec<Vec3f>, indices: Vec<u32>, materials: Vec<TriMaterial>) -> TriMesh {
+        let corners: Vec<[Vec3f; 3]> = (0..indices.len() / 3).map(|t| [0, 1, 2].map(|j| positions[indices[t * 3 + j] as usize])).collect();
+        TriMesh { normals, indices, materials, bvh: TriBvh::new(corners) }
+    }
+
+    /// How many triangles it holds.
+    pub fn triangles(&self) -> usize {
+        self.bvh.triangles()
+    }
+
+    /// Whether the ray from `ro` along unit `rd` meets the mesh anywhere (a shadow's question).
+    pub fn blocks(&self, ro: Vec3f, rd: Vec3f) -> bool {
+        self.bvh.blocks(ro, rd)
+    }
+
+    /// Where the ray from `ro` along unit `rd` first meets the mesh. None when it misses.
+    pub fn hit(&self, ro: Vec3f, rd: Vec3f) -> Option<TriHit> {
+        let BvhHit { t, tri, u, v, face } = self.bvh.hit(ro, rd)?;
+        let (i0, i1, i2) = (self.indices[tri * 3] as usize, self.indices[tri * 3 + 1] as usize, self.indices[tri * 3 + 2] as usize);
+        let n = self.normals[i0] * (1.0 - u - v) + self.normals[i1] * u + self.normals[i2] * v;
+        let len = n.length();
+        let n = if len > 1.0e-6 { n * (1.0 / len) } else { face };
+        let n = if n.dot(rd) < 0.0 { n } else { -n };
+        Some(TriHit { t, n, material: self.materials[tri] })
+    }
+}
 
 /// One box of the hierarchy: a leaf holds `count` triangles of `order` from `first`; an inner box (count 0) has its
 /// children at `first` and `first + 1`.
@@ -101,6 +160,15 @@ impl TriBvh {
         &self.corners
     }
 
+    /// Every triangle's corners in the order of the list the hierarchy was built from (`BvhHit::tri`'s).
+    pub fn source_corners(&self) -> Vec<[Vec3f; 3]> {
+        let mut out = vec![[Vec3f::default(); 3]; self.order.len()];
+        for (k, &t) in self.order.iter().enumerate() {
+            out[t as usize] = self.corners[k];
+        }
+        out
+    }
+
 
     /// Where the ray from `ro` along `rd` first meets a triangle. None when it misses. `rd` need not be unit: `t`
     /// is in its units.
@@ -149,6 +217,39 @@ impl TriBvh {
         let [p0, p1, p2] = self.corners[k];
         Some(BvhHit { t: best, tri: self.order[k] as usize, u, v, face: Vec3f::cross(p1 - p0, p2 - p0).normalize() })
     }
+
+    /// Whether the ray from `ro` along unit `rd` meets the mesh anywhere (a shadow's question: the first face found
+    /// answers it).
+    pub fn blocks(&self, ro: Vec3f, rd: Vec3f) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let inv = vec3f(1.0 / rd.x, 1.0 / rd.y, 1.0 / rd.z);
+        let mut stack: [u32; 64] = [0; 64];
+        let mut depth = 1;
+        while depth > 0 {
+            depth -= 1;
+            let node = self.nodes[stack[depth] as usize];
+            if box_entry(node.min, node.max, ro, inv) == f32::INFINITY {
+                continue;
+            }
+            if node.count == 0 {
+                if depth < 62 {
+                    stack[depth] = node.first;
+                    stack[depth + 1] = node.first + 1;
+                    depth += 2;
+                }
+                continue;
+            }
+            for k in node.first as usize..(node.first + node.count) as usize {
+                let [p0, p1, p2] = self.corners[k];
+                if ray_triangle(ro, rd, p0, p1, p2).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 
@@ -190,7 +291,7 @@ impl TriBvh {
 }
 
 /// Where the ray enters the box (the slab test), f32::INFINITY when it misses it; 0 from inside.
-fn box_entry(min: Vec3f, max: Vec3f, ro: Vec3f, inv: Vec3f) -> f32 {
+pub(crate) fn box_entry(min: Vec3f, max: Vec3f, ro: Vec3f, inv: Vec3f) -> f32 {
     let (tx0, tx1) = ((min.x - ro.x) * inv.x, (max.x - ro.x) * inv.x);
     let (ty0, ty1) = ((min.y - ro.y) * inv.y, (max.y - ro.y) * inv.y);
     let (tz0, tz1) = ((min.z - ro.z) * inv.z, (max.z - ro.z) * inv.z);

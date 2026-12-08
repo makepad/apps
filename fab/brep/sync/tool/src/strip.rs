@@ -104,7 +104,7 @@ impl<'a> Source<'a> {
         if opens(self.kind(i)) { self.mate[i] + 1 } else { i + 1 }
     }
 
-    fn before(&self, i: usize) -> usize {
+    pub(crate) fn before(&self, i: usize) -> usize {
         if i == 0 { return ROOT; }
         if closes(self.kind(i - 1)) { self.mate[i - 1] } else { i - 1 }
     }
@@ -246,6 +246,20 @@ impl<'a> Source<'a> {
         if cfg == "cfg" && self.requires_cfg(first, close, None) {
             return Ok(true);
         }
+        // A feature disjunct makes the item reachable in a normal dependency
+        // build. Check its body as production even when it also serves tests.
+        if cfg == "cfg" && self.word(first) == "any" && self.kind(first + 1) == T::OpenParen
+            && self.after(first + 1) == close {
+            let end = self.mate[first + 1];
+            let mut item = first + 2;
+            while item < end {
+                let mut next = item;
+                while next < end && self.kind(next) != T::Comma { next = self.after(next); }
+                if next == item + 3 && self.word(item) == "feature" && self.kind(item + 1) == T::Eq
+                    && crate::modules::literal(self.text(item + 2)).is_ok() { return Ok(false); }
+                item = next + 1;
+            }
+        }
         if self.word(first) == "not" && self.kind(first + 1) == T::OpenParen
             && self.word(first + 2) == "test" && self.mate[first + 1] == first + 3
         {
@@ -376,6 +390,7 @@ impl<'a> Source<'a> {
                 T::KwWhere => past_comma = false,
                 T::Eq | T::Semi | T::FatArrow | T::KwLet => break,
                 _ if past_comma => {}
+                T::RArrow if i > first && matches!(self.kind(i - 1), T::Or | T::OrOr) => return Context::Block,
                 T::OpenParen if self.parameter_owner(i) == T::KwFn => return Context::Block,
                 T::KwFn | T::KwIf | T::KwElse | T::KwWhile | T::KwLoop | T::KwFor => return Context::Block,
                 T::KwMod | T::KwImpl | T::KwTrait | T::KwExtern => return Context::Items,
@@ -1051,6 +1066,16 @@ mod tests {
         changes.apply_to(&mut tree, &Default::default()).unwrap();
         assert_eq!(tree["sample/src/outlined.rs"], expected.as_bytes());
         assert_eq!(tree["sample/src/lib.rs"], (lib.replace(body, &expected) + "\n").as_bytes());
+
+        let shared = r#"#[cfg(any(test, feature = "test-support"))] mod fixtures {
+            pub fn shared() {} #[test] fn fixture() { serde_json::Value; }
+        }"#;
+        let (table, mut tree) = sample(shared);
+        let mut changes = prepare(&tree, &table, &[]).unwrap();
+        changes.apply_to(&mut tree, &Default::default()).unwrap();
+        assert_eq!(tree["sample/src/lib.rs"], shared.replace("#[test] fn fixture() { serde_json::Value; }", "").as_bytes());
+        let (_, tree) = sample(&shared.replace("fn shared() {}", "fn shared() { serde_json::Value; }"));
+        assert!(prepare(&tree, &table, &[]).err().unwrap().contains("serde_json"));
     }
 
     #[test]
@@ -1096,6 +1121,7 @@ mod m {
     const C: () = ();
     struct Helper;
     impl Trait for Helper {}
+    use super::a;
     use a::{b, c};
     mod empty { //! Module docs survive the import.
         #![allow(clippy::unwrap_used)] use super::*; }
@@ -1132,8 +1158,16 @@ const PRIVATE: usize = 0;
         let o1 = prepared.outcomes.iter().find(|o| o.rule == "O1").unwrap();
         assert_eq!(o1.count, 8);
         assert_eq!(o1.files, ["sample/src/lib.rs"]);
+        let borrowed = lib.replace("struct Helper;", "struct Helper<'a>(&'a dyn Trait);")
+            .replace("impl Trait for Helper {}", "impl Trait for Helper<'_> {}");
+        let mut borrowed_tree = tree.clone();
+        borrowed_tree.insert("sample/src/lib.rs".into(), borrowed.into_bytes());
+        prepare(&borrowed_tree, &table, &[]).unwrap().apply_to(&mut borrowed_tree, &Default::default()).unwrap();
+        assert_eq!(std::str::from_utf8(&borrowed_tree["sample/src/lib.rs"]).unwrap(), expected);
         for (from, to, item, why) in [
             ("impl Trait for Helper {}", "", "m::Helper", "found 0"),
+            ("impl Trait for Helper {}", "impl Trait for Helper<'static> {}", "m::Helper", "found 0"),
+            ("impl Trait for Helper {}", "impl Trait for Helper<'_, usize> {}", "m::Helper", "found 0"),
             ("c();", "let _ = Helper;", "m::Helper", "stale"),
             ("let integral", "integral(0); let integral", "m::integral", "stale"),
             ("}; } }", "}; } integral(0); }", "m::integral", "stale"),
@@ -1156,6 +1190,8 @@ const PRIVATE: usize = 0;
             ("const PRIVATE", "pub(crate) const PRIVATE", "PRIVATE", "private"),
             ("const PRIVATE", "const OTHER", "PRIVATE", "found 0"),
             ("b, c", "b, b, c", "m::a", "found 2"),
+            ("b, c", "d, c", "m::a", "found 0"),
+            ("use super::a;", "use a::{other as b};", "m::a", "ambiguous item"),
         ] {
             tree.insert("sample/src/lib.rs".into(), lib.replace(from, to).into_bytes());
             let error = prepare(&tree, &table, &[]).err().unwrap();
@@ -1210,6 +1246,7 @@ const PRIVATE: usize = 0;
         for (input, line) in [
             ("fn f(n: N) { match n {\n#[cfg(test)] N::A => fs::read(\"x\"), _ => todo!() } }", 2),
             ("m!(\n#[cfg(test)] fn f() { serde_json::Value; });", 2),
+            ("fn f() { let probe = |x: u8| -> Result<Option<(u8, bool)>> { step()?;\n#[cfg(test)] fs::read(\"x\"); Ok(None) }; }", 2),
         ] {
             let s = Source::parse("test.rs", input.as_bytes(), 2021).unwrap();
             let e = s.scan().err().unwrap();

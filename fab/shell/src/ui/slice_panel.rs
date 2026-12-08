@@ -6,6 +6,7 @@
 
 use crate::api::*;
 use crate::print::{panel::{export_failure, export_line, slice_status}, ColorBy, PrintAction, PrintState, SliceStatus};
+use fab_printability::SurfaceOverlay;
 use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, MenuItem, MenuPlace};
 use makepad_widgets_core::*;
 
@@ -88,6 +89,7 @@ script_mod! {
                         checks := mod.widgets.FabFieldRow{
                             name +: {text: "Overlays"}
                             overhangs := mod.widgets.FabCheckBox{ text: "Overhang shading" }
+                            thin_walls := mod.widgets.FabCheckBox{ text: "Thin walls" }
                             markers := mod.widgets.FabCheckBox{ text: "Markers" }
                         }
                     }
@@ -259,8 +261,11 @@ impl Widget for FabSlicePanel {
         if let Some(on) = b.check_box(cx, ids!(resin.hang)).changed(actions) {
             cx.action(PrintAction::ResinUpright(!on));
         }
-        if let Some(on) = b.check_box(cx, ids!(checks.overhangs)).changed(actions) {
-            cx.action(PrintAction::Overhangs(on));
+        // one shading at a time: ticking one unticks the other
+        for (path, overlay) in [(ids!(checks.overhangs), SurfaceOverlay::Overhangs), (ids!(checks.thin_walls), SurfaceOverlay::ThinWalls)] {
+            if let Some(on) = b.check_box(cx, path).changed(actions) {
+                cx.action(PrintAction::SurfaceOverlay(if on { overlay } else { SurfaceOverlay::None }));
+            }
         }
         if let Some(on) = b.check_box(cx, ids!(checks.markers)).changed(actions) {
             cx.action(PrintAction::Markers(on));
@@ -308,7 +313,8 @@ impl Widget for FabSlicePanel {
             b.view(cx, ids!(colors)).set_visible(cx, !p.finish && !resin);
             b.view(cx, ids!(resin)).set_visible(cx, resin);
             b.check_box(cx, ids!(resin.hang)).set_active(cx, !p.upright, Animate::No);
-            b.check_box(cx, ids!(checks.overhangs)).set_active(cx, p.overhangs, Animate::No);
+            b.check_box(cx, ids!(checks.overhangs)).set_active(cx, p.overlay == SurfaceOverlay::Overhangs, Animate::No);
+            b.check_box(cx, ids!(checks.thin_walls)).set_active(cx, p.overlay == SurfaceOverlay::ThinWalls, Animate::No);
             b.check_box(cx, ids!(checks.markers)).set_active(cx, !p.hide_markers, Animate::No);
             let fixable = fixable_object(state).is_some();
             b.button(cx, ids!(fix)).set_visible(cx, fixable);
@@ -316,7 +322,11 @@ impl Widget for FabSlicePanel {
             // slice, Printability with a slice or something found
             b.widget(cx, ids!(legend_box)).set_visible(cx, has);
             // the key's section is titled as the colour mode (the overhang key while it shows)
-            let key = if p.overhangs && !p.play.active { "Overhang" } else { p.play.color.label() };
+            let key = match p.overlay {
+                SurfaceOverlay::Overhangs if !p.play.active => "Overhang",
+                SurfaceOverlay::ThinWalls if !p.play.active => "Thin Walls",
+                _ => p.play.color.label(),
+            };
             b.label(cx, ids!(key_box.title)).set_text(cx, key);
             b.widget(cx, ids!(material_box)).set_visible(cx, has && crate::print::timeline::legend_has_materials(state));
             b.widget(cx, ids!(printability)).set_visible(cx, fixable || crate::print::timeline::issues_shown(p));

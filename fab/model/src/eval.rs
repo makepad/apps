@@ -741,6 +741,13 @@ pub struct Evaluated {
     /// turned or uniformly scaled, no mesh boolean after it). The slicer and the renderer
     /// use the field; the part's mesh is then for display and export.
     pub fields: Vec<Option<PartField>>,
+    /// One per plate part: where its clay's anchor stands, for a part whose clay follows a
+    /// B-rep face (`NeedsReanchor`: the face was split or is gone and the clay holds its pose).
+    pub clay_anchors: Vec<Option<makepad_csg_sdf::clay::AnchorStatus>>,
+    /// The partial replays the parts' clay still wants after a transfer: the model's host
+    /// runs them in the background and installs each ([`Evaluator::install_tier3_clay`]); a
+    /// view with the part's clay live also runs its own, to show it sooner.
+    pub pending_clay_tier3: Vec<crate::clay_regen::PendingTier3>,
     /// One per plate part: its paint (`crate::paint`), for a part its script paints.
     pub paint: Vec<Option<Arc<PartPaint>>>,
     /// One per plate part: its named features (model frame), what the fill tool picks.
@@ -943,6 +950,105 @@ pub struct PartPaint {
     /// What the views show where it differs from what prints: a picture's face in the colours
     /// its stacks show, not its filaments' (the program, and the colour of each of its slots).
     pub seen: Option<(Arc<fab_paint_field::Program>, Vec<[f32; 3]>)>,
+    /// The part's sculpted clay where it holds colour: over the program wherever it covers.
+    pub clay: Option<ClayPaint>,
+}
+
+/// Each part's clay anchor status: none for a part without clay, or with clay in its own frame.
+fn clay_anchors(fields: &[Option<PartField>]) -> Vec<Option<makepad_csg_sdf::clay::AnchorStatus>> {
+    fields
+        .iter()
+        .map(|f| match f.as_ref()?.shape.sculpt_root() {
+            makepad_csg_graph::SdfNode::Clay { island, .. } if island.anchor != makepad_csg_sdf::clay::ClayAnchor::PartLocal => Some(island.anchor_status.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A clay island's colour as a part's paint reads it.
+#[derive(Clone)]
+pub struct ClayPaint {
+    pub island: Arc<makepad_csg_sdf::clay::ClayIsland>,
+    /// The placement's stretch of the model frame: the island lies before it.
+    pub scale: [f64; 3],
+    /// Each slot's colour in OKLab, as [`PartPaint::colors`] lists them.
+    labs: Vec<[f32; 3]>,
+}
+
+fn srgb_to_linear(c: u8) -> f32 {
+    let s = f32::from(c) / 255.0;
+    if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+}
+
+impl std::fmt::Debug for ClayPaint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClayPaint({:016x}, {:?})", self.island.colors.signature(), self.scale)
+    }
+}
+
+impl ClayPaint {
+    /// What the clay paints and where: its colours, the island's move from where it was baked
+    /// and the placement's stretch. A transported or transferred island keys anew.
+    fn signature(&self) -> (u64, u64, [u64; 3]) {
+        (self.island.colors.signature(), self.island.transport_hash(), self.scale.map(f64::to_bits))
+    }
+
+    /// The model box its colour lies in; none for an island with no coloured brick.
+    fn model_box(&self) -> Option<([f64; 3], [f64; 3])> {
+        let (lo, hi) = crate::clay_regen::color_bounds(&self.island)?;
+        let corners = [0, 1, 2].map(|k| (lo[k] * self.scale[k], hi[k] * self.scale[k]));
+        Some((corners.map(|(a, b)| a.min(b)), corners.map(|(a, b)| a.max(b))))
+    }
+
+    /// The clay of a part's field, when any of it is coloured.
+    pub fn of(shape: &makepad_csg_graph::SdfShape, colors: &[fab_plate::paint::PaintColor]) -> Option<ClayPaint> {
+        let makepad_csg_graph::SdfNode::Clay { island, .. } = shape.sculpt_root() else { return None };
+        if island.colors.is_empty() {
+            return None;
+        }
+        let scale = match &shape.root {
+            makepad_csg_graph::SdfNode::Deform { deform: makepad_csg_sdf::SdfDeform::Stretch { scale }, .. } => *scale,
+            _ => [1.0; 3],
+        };
+        Some(ClayPaint { island: island.clone(), scale, labs: colors.iter().map(|c| fab_colour::oklab::oklab(c.rgb)).collect() })
+    }
+
+    /// The colour (linear) the views show at model point `q`: the clay's own over `under` by
+    /// its coverage.
+    fn shown(&self, q: [f64; 3], under: [f32; 3]) -> [f32; 3] {
+        let [r, g, b, a] = self.island.sample_color(std::array::from_fn(|k| q[k] / self.scale[k]));
+        if a == 0 {
+            return under;
+        }
+        let (clay, cover) = ([r, g, b].map(srgb_to_linear), f32::from(a) / 255.0);
+        std::array::from_fn(|k| under[k] + (clay[k] - under[k]) * cover)
+    }
+
+    /// The clay's colour at model point `q` as a paint sample over the program's `under`, the
+    /// distances in model mm: the slot whose colour is nearest in OKLab where the clay covers
+    /// fully, a blend with what lies under where it covers in part, and always at distance 0
+    /// (a thin painted stripe is never passed over). Off the clay's colour it is `under`, its
+    /// distance held to the clay's nearest.
+    fn over(&self, q: [f64; 3], under: fab_paint_field::program::Sample) -> fab_paint_field::program::Sample {
+        let at = std::array::from_fn(|k| q[k] / self.scale[k]);
+        let reach = self.scale.iter().fold(f64::MAX, |a, s| a.min(s.abs()));
+        let [r, g, b, a] = self.island.sample_color(at);
+        if a == 0 {
+            return fab_paint_field::program::Sample { dist: under.dist.min(self.island.color_clearance(at) * reach), ..under };
+        }
+        let lab = fab_colour::oklab::oklab([r, g, b].map(srgb_to_linear));
+        let nearest = (0..self.labs.len()).min_by(|&i, &j| fab_colour::oklab::delta_e(self.labs[i], lab).total_cmp(&fab_colour::oklab::delta_e(self.labs[j], lab))).unwrap_or(0) as u8;
+        let cover = f32::from(a) / 255.0;
+        if nearest == under.slot || (cover < 0.5 && under.mix.is_some()) || cover < 0.02 {
+            fab_paint_field::program::Sample { dist: 0.0, ..under }
+        } else if cover >= 0.98 {
+            fab_paint_field::program::Sample { slot: nearest, dist: 0.0, mix: None }
+        } else if cover >= 0.5 {
+            fab_paint_field::program::Sample { slot: nearest, dist: 0.0, mix: Some((under.slot, 1.0 - cover)) }
+        } else {
+            fab_paint_field::program::Sample { slot: under.slot, dist: 0.0, mix: Some((nearest, cover)) }
+        }
+    }
 }
 
 impl PartPaint {
@@ -960,9 +1066,7 @@ impl PartPaint {
 
     /// The colour slot at a printer point (mm).
     pub fn slot_at(&self, p: [f64; 3]) -> u8 {
-        let m = &self.from_printer;
-        let q = std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]);
-        self.program.sample(fab_paint_field::Channel::Color, q).slot
+        self.sample_at(p).slot
     }
     /// The colours the views show at printer points (mm): a picture's stack colours where it has
     /// them ([`PartPaint::seen`]), else each slot's print colour as it shows. Read a few
@@ -976,7 +1080,11 @@ impl PartPaint {
         ps.chunks(4096)
             .flat_map(|chunk| {
                 let qs: Vec<[f64; 3]> = chunk.iter().map(|p| std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])).collect();
-                program.sample_near_many(fab_paint_field::Channel::Color, &qs, 0.0).into_iter().map(|s| colors.get(s.slot as usize).copied().unwrap_or(own)).collect::<Vec<_>>()
+                let shown = program.sample_near_many(fab_paint_field::Channel::Color, &qs, 0.0).into_iter().map(|s| colors.get(s.slot as usize).copied().unwrap_or(own));
+                match &self.clay {
+                    Some(clay) => shown.zip(&qs).map(|(under, q)| clay.shown(*q, under)).collect::<Vec<_>>(),
+                    None => shown.collect::<Vec<_>>(),
+                }
             })
             .collect()
     }
@@ -987,6 +1095,7 @@ impl PartPaint {
         let m = &self.from_printer;
         let q = std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]);
         let s = self.program.sample(fab_paint_field::Channel::Color, q);
+        let s = self.clay.as_ref().map_or(s, |clay| clay.over(q, s));
         fab_plate::PaintSample { slot: s.slot, dist: s.dist / self.stretch, mix: s.mix }
     }
     /// What the paint is to the slice: equal keys paint the same (the slicer recuts a part whose
@@ -996,11 +1105,15 @@ impl PartPaint {
     /// paint of nothing else, as for none.
     pub fn key(&self) -> u64 {
         let cut: Vec<&fab_paint_field::Layer> = self.program.layers.iter().filter(|l| l.op.channel() != fab_paint_field::Channel::NoTrees).collect();
-        if cut.is_empty() {
+        if cut.is_empty() && self.clay.is_none() {
             return 0;
         }
         let colors: Vec<_> = self.colors.iter().map(|c| &c.color).collect();
-        let text = format!("{:?}|{:?}|{:?}|{:?}", cut, colors, self.settings, self.to_printer);
+        let mut text = format!("{:?}|{:?}|{:?}|{:?}", cut, colors, self.settings, self.to_printer);
+        // The clay's colour, where it stands: a part without clay keys as it always did.
+        if let Some(clay) = &self.clay {
+            text.push_str(&format!("|clay{:?}", clay.signature()));
+        }
         text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1
     }
     /// What its support channels and regions' print settings are where they stand on the printer
@@ -1020,10 +1133,15 @@ impl PartPaint {
     /// 0 for none.
     pub fn shown_key(&self) -> u64 {
         let layers: Vec<&fab_paint_field::Layer> = self.shown().layers.iter().filter(|l| l.op.channel() != fab_paint_field::Channel::NoTrees).collect();
-        if layers.is_empty() {
+        if layers.is_empty() && self.clay.is_none() {
             return 0;
         }
-        format!("{layers:?}").bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1
+        let mut text = format!("{layers:?}");
+        if let Some(clay) = &self.clay {
+            let (colors, transport, _) = clay.signature();
+            text.push_str(&format!("|clay{:?}", (colors, transport)));
+        }
+        text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1
     }
     /// What its no-trees areas (`m.no_trees`) are as the part's supports meet them: equal keys
     /// keep the trees out of the same places of the part however far it moved over the bed; 0
@@ -1075,6 +1193,13 @@ impl PartPaint {
             (head, tail)
         };
         let mut heights = Heights { to_printer: self.to_printer, grow: 2.0 * BRICK, spans: Vec::new() };
+        // Clay colour that came, went, moved with its face or was transferred: the heights of
+        // where it was and where it is (anywhere, for clay whose colour has no box).
+        if self.clay.as_ref().map(ClayPaint::signature) != old.clay.as_ref().map(ClayPaint::signature) {
+            for clay in [&old.clay, &self.clay].into_iter().flatten() {
+                heights.add(clay.model_box()?);
+            }
+        }
         for (li, oi) in (0..head).map(|k| (k, k)).chain((0..tail).map(|k| (a.len() - 1 - k, b.len() - 1 - k))) {
             match (&a[li].region, &b[oi].region) {
                 (fab_paint_field::Region::Strokes { file: fa, strokes: sa, slots: la }, fab_paint_field::Region::Strokes { file: fb, strokes: sb, slots: lb })
@@ -1651,14 +1776,29 @@ impl Evaluated {
         }
     }
 
+    /// Whether this part's display mesh was made for the view.
+    pub fn is_viewed(&self, part: usize) -> bool {
+        self.viewed.get(part) == Some(&true)
+    }
+
     /// Plate part `i`'s overhang degree per triangle of its display mesh: its plate mesh's
     /// (the printability report's), or those of the mesh the view made (at `limit`, the report's
     /// overhang angle).
     pub fn shown_overhang(&self, i: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
-        if self.viewed.get(i) == Some(&true) {
+        if self.is_viewed(i) {
             return self.render.get(i).map(|rm| std::borrow::Cow::Owned(fab_printability::render_overhang(rm, self.printability.overhang_limit)));
         }
         self.printability.overhang.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
+    }
+
+    /// Plate part `i`'s wall thickness degree per triangle of its display mesh: its plate mesh's
+    /// (the printability report's), or those of the mesh the view made, measured at the report's
+    /// limits (a ray cast per facet: for a worker).
+    pub fn shown_thickness(&self, i: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if self.is_viewed(i) {
+            return self.render.get(i).map(|rm| std::borrow::Cow::Owned(fab_printability::render_thickness(rm, self.printability.thickness_config)));
+        }
+        self.printability.thickness.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
     }
 
     pub fn placed_frame(&self, i: usize) -> Option<&[[f64; 4]; 3]> {
@@ -1845,6 +1985,81 @@ struct Last {
     sides: HashMap<usize, Vec<Option<String>>>,
 }
 
+/// Instance-wide results kept through placement and partitioning.
+struct MeshBuild {
+    objects: Vec<ObjectInfo>,
+    built: Vec<Last>,
+    mechs: Vec<Mech>,
+    expects: Vec<crate::expect::Judged>,
+    pending_clay_tier3: Vec<crate::clay_regen::PendingTier3>,
+    warnings: Vec<String>,
+    colors: Vec<fab_plate::PrintColor>,
+}
+
+/// These arrays stay in placement order until the printed/excluded split.
+struct PlacementMeshes {
+    parts: Vec<Part>,
+    render: Vec<RenderMesh>,
+    handles: Vec<PartHandles>,
+    printed: Vec<bool>,
+    visible: Vec<bool>,
+    links: Vec<Option<String>>,
+    named: Vec<Option<(String, [[f64; 4]; 3])>>,
+    inserts: Vec<Option<fab_plate::Insert>>,
+    part_src: Vec<(usize, usize)>,
+    part_shapes: Vec<Option<ViewShape>>,
+    part_colors: Vec<String>,
+}
+
+struct InstanceMeshes {
+    meshes: PlacementMeshes,
+    placements: BTreeMap<String, Placement>,
+    part_group: Vec<String>,
+    attached: Vec<bool>,
+    part_fields: Vec<Option<(NodeId, Arc<makepad_csg_graph::SdfShape>, [u8; 32])>>,
+    part_volumes: Vec<Option<FieldVolume>>,
+    part_rests: Vec<Option<(Arc<makepad_csg_graph::SdfShape>, [u8; 32])>>,
+    part_solids: Vec<Option<Arc<makepad_csg_graph::SdfShape>>>,
+}
+
+struct LaidOutPlate {
+    meshes: PlacementMeshes,
+    model_to_plate: Vec<[[f64; 4]; 3]>,
+    frames: Vec<PartFrame>,
+    fields: Vec<Option<PartField>>,
+    paint: Vec<Option<Arc<PartPaint>>>,
+    gap: f64,
+    by_object: bool,
+}
+
+struct PartitionedPlate {
+    plate: Plate,
+    render: Vec<RenderMesh>,
+    handles: Vec<PartHandles>,
+    model_to_plate: Vec<[[f64; 4]; 3]>,
+    frames: Vec<PartFrame>,
+    fields: Vec<Option<PartField>>,
+    paint: Vec<Option<Arc<PartPaint>>>,
+    features: Vec<Arc<Vec<crate::paint::Feature>>>,
+    studies: Vec<Option<Arc<crate::study::Study>>>,
+    part_src: Vec<(usize, usize)>,
+    kept_shapes: Vec<Option<ViewShape>>,
+    excluded_fields: Vec<Option<PartField>>,
+    excluded_paint: Vec<Option<Arc<PartPaint>>>,
+    excluded_features: Vec<Arc<Vec<crate::paint::Feature>>>,
+    excluded_studies: Vec<Option<Arc<crate::study::Study>>>,
+    excluded_src: Vec<(usize, usize)>,
+    excluded_shapes: Vec<Option<ViewShape>>,
+    part_colors: Vec<String>,
+    hands: Vec<Vec<[f64; 3]>>,
+    weaves: Vec<crate::weave::WeavePart>,
+    changes: Vec<PartChange>,
+    last_parts: Vec<(String, PartFrame, Option<[u8; 32]>, u64)>,
+    reports: Vec<PartReport>,
+    gap: f64,
+    by_object: bool,
+}
+
 /// Qualify direct Path children with the identifier written in the builder's sketch field.
 fn written_sides(p: &Program) -> HashMap<usize, Vec<Option<String>>> {
     use makepad_model_script::lang::{edit, protos};
@@ -1959,6 +2174,9 @@ pub struct Evaluator {
     brep_bounds_cache: HashMap<makepad_csg_graph::Key, ([f64; 3], [f64; 3])>,
     /// Cached model-frame intersection seams of merged B-rep bodies by `(object, body_key)`.
     seam_cache: HashMap<(String, makepad_csg_graph::Key), Option<EvaluatedSeam>>,
+    /// The B-rep parts' clay as last built: an edit of the body moves it with its face
+    /// instead of baking the strokes anew ([`crate::clay_regen::evaluate_brep_clay`]).
+    clay_regen: crate::clay_regen::ClayRegenCache,
 }
 
 /// The draft a still picture's build meshes at ([`Evaluator::picture`]): twice the fields' and
@@ -2428,7 +2646,102 @@ fn print_mesh(steps: Vec<makepad_csg_graph::BrepStep>, m: [[f64; 4]; 3], chord: 
 
 const IDENTITY3: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
+/// The frame a STEP export writes its parts in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportFrame {
+    /// The model's frame (mm, Y up): each part where its script builds it.
+    #[default]
+    Model,
+    /// The plate's frame (printer mm, Z up): each part as laid out, as STL and 3MF write it.
+    Plate,
+}
+
+/// What [`Evaluator::export_step`] wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepExportResult {
+    /// The exchange (ISO 10303-21).
+    pub text: String,
+    /// The parts written ([`Part::object`]), in plate order.
+    pub exported_parts: Vec<String>,
+    /// The parts left out because they are no exact B-rep body (a mesh or a distance field).
+    pub skipped_non_brep: Vec<String>,
+}
+
+/// A row-major 3×4 `p' = m * p` as the column-major 4×4 a STEP placement takes: the images of
+/// X, Y and Z, then the origin, each with its homogeneous entry last.
+fn column_major(m: &[[f64; 4]; 3]) -> [[f64; 4]; 4] {
+    std::array::from_fn(|col| [m[0][col], m[1][col], m[2][col], if col == 3 { 1.0 } else { 0.0 }])
+}
+
 impl Evaluator {
+    /// The plate's exact B-rep parts as one STEP assembly, a product per part: every printed
+    /// part, or the one `object` names (its object id, its bare object name or its display
+    /// name). In [`ExportFrame::Plate`] each part is placed as the plate lays it out (a scale
+    /// is written into the body); in [`ExportFrame::Model`] it stays where its script builds
+    /// it. Colours are the ones the parts show in. A mesh or distance-field part is never
+    /// written as facets: it is listed in `skipped_non_brep`, and an export with no exact part
+    /// at all is refused with what to do about it. `cancelled` is polled.
+    pub fn export_step(
+        &mut self,
+        _compiled: &Compiled,
+        ev: &Evaluated,
+        object: Option<&str>,
+        frame: ExportFrame,
+        schema: makepad_csg_graph::StepSchema,
+        file_name: &str,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<StepExportResult, String> {
+        let Some(engine) = self.graph.brep.clone() else {
+            return Err("STEP export needs the exact B-rep engine, and this session has none".into());
+        };
+        let named = |part: &Part| {
+            object.is_none_or(|o| part.object == o || part.name == o || crate::program::split_id(&part.object).is_some_and(|(_, bare)| bare == o))
+        };
+        let (mut parts, mut exported_parts, mut skipped_non_brep) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, part) in ev.plate.parts.iter().enumerate().filter(|(_, part)| named(part)) {
+            let steps = match ev.shapes.get(i) {
+                Some(Some(ViewShape::Exact(graph, node))) => makepad_csg_graph::eval::brep_steps(graph, *node),
+                _ => Vec::new(),
+            };
+            if steps.is_empty() {
+                skipped_non_brep.push(part.object.clone());
+                continue;
+            }
+            let transform = match frame {
+                ExportFrame::Model => column_major(&IDENTITY3),
+                ExportFrame::Plate => column_major(ev.model_to_plate.get(i).unwrap_or(&TO_PRINTER)),
+            };
+            let rgb = ev.part_colors.get(i).map_or([part.color[0], part.color[1], part.color[2]], |name| shown_color(&ev.colors, &ev.mapped.inks, name));
+            parts.push(makepad_csg_graph::StepExportPart {
+                name: if part.name.trim().is_empty() { part.object.clone() } else { part.name.clone() },
+                steps,
+                transform,
+                color: Some([rgb[0], rgb[1], rgb[2], part.color[3]]),
+                layer: String::new(),
+            });
+            exported_parts.push(part.object.clone());
+        }
+        if parts.is_empty() {
+            let list = |names: &[String]| names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+            return Err(match object {
+                Some(o) if skipped_non_brep.is_empty() => {
+                    let all: Vec<String> = ev.plate.parts.iter().map(|p| p.object.clone()).collect();
+                    format!("no plate part is named '{o}': the plate has {}", if all.is_empty() { "no parts".to_string() } else { list(&all) })
+                }
+                _ if skipped_non_brep.is_empty() => "the plate has no parts to export".to_string(),
+                _ => format!(
+                    "STEP export writes exact B-rep bodies only, and {} a mesh or distance-field part. Build it with the exact builders (m.brep.box, m.brep.cylinder, m.brep.extrude, ...) to export STEP, or export format stl, 3mf or obj instead.",
+                    match skipped_non_brep.as_slice() {
+                        [one] => format!("'{one}' is"),
+                        many => format!("each of {} is", list(many)),
+                    }
+                ),
+            });
+        }
+        let text = engine.export_step(&parts, file_name, schema, cancelled).map_err(|f| f.message)?;
+        Ok(StepExportResult { text, exported_parts, skipped_non_brep })
+    }
+
     pub fn new(machine: Machine, modelling: crate::Modelling) -> Evaluator {
         let mut e = Self::with_brep(machine, modelling, makepad_csg_brep_model::engine_for(modelling));
         e.uses_shared_brep = true;
@@ -2468,6 +2781,7 @@ impl Evaluator {
             part_cache: HashMap::new(),
             brep_bounds_cache: HashMap::new(),
             seam_cache: HashMap::new(),
+            clay_regen: Default::default(),
         }
     }
 
@@ -2627,6 +2941,94 @@ impl Evaluator {
             parent_frame,
             own_place,
         })
+    }
+
+    /// `island` is `part_object`'s clay at the pitch the next build switches its log to
+    /// (`strokes_key`: [`crate::clay_regen::pitch_log_key`]), baked off this evaluator over the
+    /// part's body as it stands (the GPU's bulk replay): that build takes it in place of
+    /// baking the log cold, and the slicer, the views, the mechanics and an export read it
+    /// from the plate like any clay. A build that bakes the part for another log, pitch or
+    /// anchor pose drops it and bakes. Clear what no build took with
+    /// [`Self::clear_clay_pitch_seeds`]. O(1).
+    pub fn seed_clay_pitch(&mut self, part_object: &str, strokes_key: u64, island: Arc<makepad_csg_sdf::clay::ClayIsland>) {
+        self.clay_regen.seed_pitch(part_object, strokes_key, island);
+    }
+
+    /// Drop the islands [`Self::seed_clay_pitch`] gave that no build took.
+    pub fn clear_clay_pitch_seeds(&mut self) {
+        self.clay_regen.clear_pitch_seeds();
+    }
+
+    /// `prev` with `part_object`'s clay replaced by `refined`: the partial replay of the transfer
+    /// whose field is keyed `tier2_shape_key` ([`crate::clay_regen::PendingTier3`]), run off
+    /// this evaluator. The part's field (its shape, box and key), its paint's clay and its
+    /// change read the refined island, the replay is no longer pending, and the next build
+    /// starts from it; everything else is `prev`'s own, shared. `None`, with nothing changed,
+    /// when the part's clay moved on since: `prev` holds another field for it, or the
+    /// evaluator built again, or took this replay already.
+    ///
+    /// A part whose transfer left it no colour and whose replay brings some back keeps no
+    /// paint here when it had none: its next build gives it one.
+    /// O(parts) to copy the plate's lists; no geometry is built.
+    pub fn install_tier3_clay(&mut self, prev: &Evaluated, part_object: &str, tier2_shape_key: [u8; 32], refined: Arc<makepad_csg_sdf::clay::ClayIsland>) -> Option<Evaluated> {
+        use makepad_csg_graph::SdfNode;
+        use makepad_csg_sdf::SdfDeform;
+        // Printed parts first, then the excluded ones: the lists' own order.
+        let printed = prev.plate.parts.iter().position(|p| p.object == part_object);
+        let at = match printed {
+            Some(i) => i,
+            None => prev.plate.excluded.iter().position(|p| p.part.object == part_object)?,
+        };
+        let field = if printed.is_some() { prev.fields.get(at) } else { prev.excluded_fields.get(at) }?.as_ref()?;
+        if field.key != tier2_shape_key || !matches!(field.shape.sculpt_root(), SdfNode::Clay { .. }) {
+            return None;
+        }
+        if !self.clay_regen.install_tier3(part_object, tier2_shape_key, refined.clone()) {
+            return None;
+        }
+        let mut shape = (*field.shape).clone();
+        let scale = match &shape.root {
+            SdfNode::Deform { deform: SdfDeform::Stretch { scale }, .. } => *scale,
+            _ => [1.0; 3],
+        };
+        if let Some((lo, hi)) = refined.bounds {
+            for k in 0..3 {
+                let (a, z) = (lo[k] * scale[k], hi[k] * scale[k]);
+                shape.min[k] = shape.min[k].min(a.min(z));
+                shape.max[k] = shape.max[k].max(a.max(z));
+            }
+        }
+        let root = match &mut shape.root {
+            SdfNode::Deform { deform: SdfDeform::Stretch { .. }, of, .. } => of.as_mut(),
+            root => root,
+        };
+        let SdfNode::Clay { island, .. } = root else { unreachable!("checked above") };
+        *island = refined;
+        let key = shape.key();
+        let shape = Arc::new(shape);
+        let next = PartField { key, stretched: Stretched::of(&shape, &field.to_printer, &field.to_part), shape, ..field.clone() };
+        let mut ev = prev.clone();
+        let paints = if printed.is_some() { &mut ev.paint } else { &mut ev.excluded_paint };
+        if let Some(paint) = paints.get_mut(at).and_then(|p| p.as_mut()) {
+            let clay = ClayPaint::of(&next.shape, &paint.colors);
+            *paint = Arc::new(PartPaint { clay, ..(**paint).clone() });
+        }
+        if printed.is_some() {
+            ev.plate.parts[at].paint = ev.paint.get(at).and_then(|p| p.as_ref()).map(spatial_paint);
+            if let (Some(change), Some(frame)) = (ev.changes.get_mut(at), ev.frames.get(at)) {
+                *change = PartChange::Reshaped(whole(&ev.plate.parts[at].bounds(), frame.offset));
+            }
+            ev.fields[at] = Some(next);
+            ev.clay_anchors = clay_anchors(&ev.fields);
+            // The next build is told apart from this field, not the transfer's.
+            if let Some(last) = self.last_parts.iter_mut().find(|(o, ..)| o == part_object) {
+                last.2 = Some(key);
+            }
+        } else {
+            ev.excluded_fields[at] = Some(next);
+        }
+        ev.pending_clay_tier3.retain(|p| p.part_object != part_object);
+        Some(ev)
     }
 
     /// A solid of the last evaluated project (`instance/solid`) as a model-frame mesh.
@@ -2979,6 +3381,20 @@ impl Evaluator {
 
     fn evaluate_meshes(&mut self, c: &Compiled, arrange_gap: Option<f64>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
         let started = std::time::Instant::now();
+        let mapped = self.mapped.clone();
+        // The build's steps on the job it works for ([`Steps`]); deep code (the B-rep kernel)
+        // reports inside the step it runs in.
+        let mut steps = Steps::new(c, self.gate.take(), cancelled);
+        let (mut build, instances) = self.mesh_instances(c, &mapped, &mut steps)?;
+        let meshed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let plate_step = steps.next("laying out the plate", 1)?;
+        let layout = self.plan_and_layout_plate(c, arrange_gap, instances, &mut build, &mapped, &steps, plate_step.as_ref())?;
+        let plate = self.partition_printed_and_excluded(c, layout, &mut build, &mapped);
+        self.hash_and_finish_evaluated(c, arrange_gap, build, plate, &steps, plate_step.as_ref(), started, meshed_ms)
+    }
+
+    fn mesh_instances(&mut self, c: &Compiled, mapped: &Mapped, steps: &mut Steps<'_>) -> Result<(MeshBuild, InstanceMeshes), Failure> {
+        let cancelled = steps.cancelled;
         let mut objects: Vec<ObjectInfo> = Vec::new();
         let mut parts: Vec<Part> = Vec::new();
         let mut printed = Vec::new();
@@ -3004,22 +3420,16 @@ impl Evaluator {
         let mut part_rests = Vec::new();
         let mut part_solids = Vec::new();
         let mut warnings = Vec::new();
+        let mut pending_clay_tier3: Vec<crate::clay_regen::PendingTier3> = Vec::new();
         let mut built: Vec<Last> = Vec::with_capacity(c.instances.len());
         let mut mechs: Vec<Mech> = Vec::new();
         let mut expects: Vec<crate::expect::Judged> = Vec::new();
         // The print colours: the project's, and an implicit one for what names none.
         let mut colors = c.colors.clone();
         let mut part_colors: Vec<String> = Vec::new();
-        let mapped = self.mapped.clone();
         let inks = &mapped.inks;
         let empty = HashMap::new();
         let view_inks = if self.printer_linked { inks } else { &empty };
-        // The build's steps on the job it works for ([`Steps`]); deep code (the B-rep kernel)
-        // reports inside the step it runs in.
-        let mut steps = Steps::new(c, self.gate.take(), cancelled);
-        // A cancel ends the build at its next part or check: no step begins past it ([`Steps::next`])
-        // and none of them runs long past it.
-        let halt = || if cancelled.is_some_and(|stop| stop()) { Err(Failure::cancelled()) } else { Ok(()) };
         for (ii, inst) in c.instances.iter().enumerate() {
             let emitted: HashMap<&str, &crate::program::Emitted> = inst.script.objects.iter().map(|o| (o.name.as_str(), o)).collect();
             self.graph.draft = self.draft.as_ref().filter(|(i, _)| *i == inst.name).map_or(if self.picture { PICTURE_DRAFT } else { 1.0 }, |(_, f)| *f);
@@ -3073,7 +3483,7 @@ impl Evaluator {
             // or off: its field is its geometry for the layout, the checks, the slicer and the views.
             let mut meshes: Vec<(Option<Arc<TriMesh>>, Option<(NodeId, Arc<makepad_csg_graph::SdfShape>, [u8; 32])>)> = Vec::with_capacity(inst.placed.len());
             // Each placed solid reads shape strokes in the script's model frame.
-            let sculpt = crate::program::strokes_files(inst.script.source()).into_iter().find_map(|f| c.strokes.get(&f).filter(|l| l.has_shape()).cloned());
+            let sculpt = crate::program::strokes_files(inst.script.source()).into_iter().find_map(|f| c.strokes.get(&f).filter(|l| l.has_clay()).cloned());
             for (k, placed) in inst.placed.iter().enumerate() {
                 let of = if inst.placed.len() > 1 { format!(" {}/{}", k + 1, inst.placed.len()) } else { String::new() };
                 let _step = steps.enter(format!("building {}{of}", shown(&p.solids[placed.solid].id)), 1)?;
@@ -3095,19 +3505,60 @@ impl Evaluator {
                 } else {
                     None
                 };
-                let field = match (analytic, &sculpt) {
-                    (Some((node, shape)), Some(strokes)) => Some((node, shape.sculpted(strokes.clone()))),
-                    (None, Some(strokes)) => mesh.as_deref().filter(|m| !m.triangles.is_empty()).and_then(|m| {
+                // An exact body's clay follows its faces: the island is moved or transferred
+                // across an edit of the body, never baked anew for one.
+                let brep_clay = match (&analytic, &sculpt) {
+                    (None, Some(strokes)) if matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. }) => {
+                        let chord = self.graph.brep_chord * if self.graph.draft.is_finite() && self.graph.draft > 0.0 { self.graph.draft } else { 1.0 };
+                        // The mesh the graph just made of it (the same allocation), with its faces.
+                        makepad_csg_brep_model::engine::evaluated_body(makepad_csg_graph::eval::brep_steps(&graph, node), chord, self.modelling, cancelled)
+                            .ok()
+                            .filter(|body| !body.mesh.triangles.is_empty())
+                            .and_then(|body| {
+                                let (mut min, mut max) = mesh_bounds(&body.mesh)?;
+                                let part_object = part_id(&inst.name, &p.solids[placed.solid].id);
+                                let (island, tier3, notice) = crate::clay_regen::evaluate_brep_clay(&mut self.clay_regen, &part_object, &body, strokes, strokes.clay_pitch());
+                                warnings.extend(notice);
+                                let of = makepad_csg_graph::SdfNode::Mesh(self.clay_regen.base_field(&part_object, &body.mesh));
+                                if let Some((lo, hi)) = island.bounds {
+                                    for k in 0..3 {
+                                        min[k] = min[k].min(lo[k]);
+                                        max[k] = max[k].max(hi[k]);
+                                    }
+                                }
+                                let root = if island.bricks.is_empty() && island.colors.is_empty() && island.finishes.is_empty() { of } else { makepad_csg_graph::SdfNode::Clay { island, of: Box::new(of) } };
+                                Some((makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() }, tier3))
+                            })
+                    }
+                    _ => None,
+                };
+                let mut tier3 = None;
+                let field = match (analytic, &sculpt, brep_clay) {
+                    (_, _, Some((shape, job))) => {
+                        tier3 = job;
+                        Some((node, shape))
+                    }
+                    (Some((node, base)), Some(strokes), None) => {
+                        let part = part_id(&inst.name, &p.solids[placed.solid].id);
+                        Some((node, self.clay_regen.local_clay(&part, base, strokes, true)))
+                    }
+                    (None, Some(strokes), None) => mesh.as_ref().and_then(|m| {
                         let (min, max) = mesh_bounds(m)?;
-                        let root = makepad_csg_graph::SdfNode::Mesh(Arc::new(crate::mech::mesh_field(m)));
+                        let part = part_id(&inst.name, &p.solids[placed.solid].id);
+                        let root = makepad_csg_graph::SdfNode::Mesh(self.clay_regen.base_field(&part, m));
                         let base = makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() };
-                        Some((node, base.clay_sculpted(strokes.clone(), makepad_csg_sdf::clay::DEFAULT_PITCH_MM)))
+                        Some((node, self.clay_regen.local_clay(&part, base, strokes, false)))
                     }),
-                    (field, None) => field,
+                    (field, None, None) => field,
                 }.map(|(node, shape)| {
                     let key = shape.key();
                     (node, Arc::new(shape), key)
                 });
+                if let (Some(mut job), Some((_, _, key))) = (tier3, &field) {
+                    job.tier2_shape_key = *key;
+                    self.clay_regen.set_tier3_key(&job.part_object, *key);
+                    pending_clay_tier3.push(job);
+                }
                 if field.is_some() && !needs_mesh {
                     mesh = None;
                 }
@@ -3129,7 +3580,7 @@ impl Evaluator {
                 _ => None,
             }).collect();
             for (k, (placed, (m, field))) in inst.placed.iter().zip(meshes).enumerate() {
-                halt()?;
+                steps.halt()?;
                 let _share = share(measuring.as_ref(), k, inst.placed.len() + 1, shown(&p.solids[placed.solid].id));
                 let id = part_id(&inst.name, &p.solids[placed.solid].id);
                 let emission = emitted[placed.object.as_str()];
@@ -3159,7 +3610,7 @@ impl Evaluator {
                     None => format!("{object_name} {}", p.solids[placed.solid].id),
                 };
                 let printer_box = field.as_ref().and_then(|(_, shape, key)| extent_of(shape, *key, &TO_PRINTER)).map(|e| Bounds { min: e.min, max: e.max });
-                halt()?;
+                steps.halt()?;
                 // A body filled whole (`m.fill(body, material)`) prints in that material all through,
                 // its first layer and its inside too, as its own colour.
                 let whole = inst.script.paint.get(&placed.solid).and_then(|op| op.whole()).map(|(w, _)| swatch_color(&placed.paint, &w, &mut colors));
@@ -3339,8 +3790,21 @@ impl Evaluator {
         if parts.is_empty() && c.instances.iter().any(|i| !i.script.program.solids.is_empty()) {
             warnings.push("nothing is on the plate: a script emits its objects with object(name)".into());
         }
-        let meshed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let plate_step = steps.next("laying out the plate", 1)?;
+        let build = MeshBuild { objects, built, mechs, expects, pending_clay_tier3, warnings, colors };
+        let meshes = PlacementMeshes { parts, render, handles, printed, visible, links, named, inserts, part_src, part_shapes, part_colors };
+        Ok((build, InstanceMeshes { meshes, placements, part_group, attached, part_fields, part_volumes, part_rests, part_solids }))
+    }
+
+    fn plan_and_layout_plate(
+        &self, c: &Compiled, arrange_gap: Option<f64>, instances: InstanceMeshes, build: &mut MeshBuild,
+        mapped: &Mapped, steps: &Steps<'_>, plate_step: Option<&makepad_jobs::JobReporter>,
+    ) -> Result<LaidOutPlate, Failure> {
+        let InstanceMeshes { mut meshes, placements, part_group, attached, part_fields, part_volumes, part_rests, part_solids } = instances;
+        let PlacementMeshes { parts, render, part_src, part_colors, printed, .. } = &mut meshes;
+        let MeshBuild { colors, warnings, built, .. } = build;
+        let inks = &mapped.inks;
+        let empty = HashMap::new();
+        let view_inks = if self.printer_linked { inks } else { &empty };
         let print_steps: Vec<Option<Vec<makepad_csg_graph::BrepStep>>> = part_src
             .iter()
             .zip(&part_fields)
@@ -3366,7 +3830,7 @@ impl Evaluator {
         // stands never changes the pattern.
         let pattern_meshes: Vec<Option<Arc<PartMesh>>> = parts
             .iter()
-            .zip(&part_src)
+            .zip(part_src.iter())
             .map(|(part, (ii, s))| {
                 let inst = &c.instances[*ii];
                 let op = inst.script.paint.get(&inst.placed_of(*s)?.solid)?;
@@ -3377,7 +3841,7 @@ impl Evaluator {
         let mut picture_errors = Vec::new();
         let mut plans: Vec<Option<PaintPlan>> = parts
             .iter()
-            .zip(&part_src)
+            .zip(part_src.iter())
             .map(|(part, (ii, s))| {
                 let inst = &c.instances[*ii];
                 let placed = inst.placed_of(*s)?;
@@ -3394,7 +3858,7 @@ impl Evaluator {
                 // else the job's print colours (each a filament the printer loads), as they show
                 let mut pictures = Vec::new();
                 let op = if op.program.has_rasters() {
-                    let loaded: Vec<(String, [f32; 3])> = colors.iter().filter(|c| !c.implicit).map(|c| (c.name.clone(), shown_color(&colors, inks, &c.name))).collect();
+                    let loaded: Vec<(String, [f32; 3])> = colors.iter().filter(|c| !c.implicit).map(|c| (c.name.clone(), shown_color(colors, inks, &c.name))).collect();
                     let mut palette = (*op.palette).clone();
                     for spec in crate::picture::raster_specs(&op.program) {
                         let set = match crate::picture::set_of(spec, &loaded, &self.calibrated) {
@@ -3425,25 +3889,25 @@ impl Evaluator {
                 let own = fab_plate::paint::PaintColor { rgb: [part.color[0], part.color[1], part.color[2]], color: None, filament: None, nozzle: None };
                 let colors: Vec<fab_plate::paint::PaintColor> = std::iter::once(own)
                     .chain(op.palette.iter().map(|w| {
-                        let name = swatch_color(&placed.paint, w, &mut colors);
-                        fab_plate::paint::PaintColor { rgb: display_color(&colors, view_inks, self.colour_mode, &name), color: Some(name), filament: None, nozzle: None }
+                        let name = swatch_color(&placed.paint, w, colors);
+                        fab_plate::paint::PaintColor { rgb: display_color(colors, view_inks, self.colour_mode, &name), color: Some(name), filament: None, nozzle: None }
                     }))
                     .collect();
                 Some(PaintPlan { op, pictures, colors })
             })
             .collect();
         // All swatches are known now, including a design colour first supplied by another part.
-        for ((part, name), plan) in parts.iter_mut().zip(&part_colors).zip(&mut plans) {
-            let own = display_color(&colors, view_inks, self.colour_mode, name);
+        for ((part, name), plan) in parts.iter_mut().zip(part_colors.iter()).zip(&mut plans) {
+            let own = display_color(colors, view_inks, self.colour_mode, name);
             part.color[..3].copy_from_slice(&own);
             if let Some(plan) = plan {
                 plan.colors[0].rgb = own;
             }
         }
         // Each object stands where every nozzle its colours print with reaches.
-        let nozzles = object_nozzles(&plans, &part_colors, &printed, &attached, &part_group, &colors, &mapped);
-        let (model_to_plate, frames, in_part, rest_gaps, unplaced) = layout(&self.machine, &self.rim, by_object, gap, &mut parts, &mut render, &placements, &part_group, &nozzles, &part_fields, &part_rests, &part_solids, &attached, layer_height(&c.settings), &mut |shape, key, m| extent_of(shape, key, m));
-        halt()?;
+        let nozzles = object_nozzles(&plans, part_colors, printed, &attached, &part_group, colors, mapped);
+        let (model_to_plate, frames, in_part, rest_gaps, unplaced) = layout(&self.machine, &self.rim, by_object, gap, parts, render, &placements, &part_group, &nozzles, &part_fields, &part_rests, &part_solids, &attached, layer_height(&c.settings), &mut |shape, key, m| extent_of(shape, key, m));
+        steps.halt()?;
         warnings.extend(unplaced.into_iter().map(|(g, size)| no_room(&self.machine, &g, size, &nozzles[&g])));
         for ((part, steps), m) in parts.iter_mut().zip(print_steps).zip(&model_to_plate) {
             // A drag slices what it shows; the finished part slices at print tolerance.
@@ -3474,16 +3938,17 @@ impl Evaluator {
         for (i, gap) in rest_gaps {
             warnings.push(format!("'{}' may sit up to {gap:.3} mm into the bed: the bottom of the shape it rests on is proven only that close", parts[i].name));
         }
-        halt()?;
+        steps.halt()?;
+        let cancelled = steps.cancelled;
         let stop = || cancelled.is_some_and(|c| c());
-        if let Some(step) = &plate_step {
+        if let Some(step) = plate_step {
             step.stage("painting", None, Some(0.4));
         }
         let nozzle = self.profile.nozzle;
         let paint: Vec<Option<Arc<PartPaint>>> = parts
             .iter()
             .zip(&model_to_plate)
-            .zip(&part_src)
+            .zip(part_src.iter())
             .zip(&fields)
             .zip(&pattern_meshes)
             .zip(plans)
@@ -3545,7 +4010,8 @@ impl Evaluator {
                     });
                     (Arc::new(program), shown)
                 });
-                Some(Arc::new(PartPaint { program, colors, settings: op.settings.clone(), to_printer: *m, stretch: fab_plate::stretch(&from_printer), from_printer, seen }))
+                let clay = field.as_ref().and_then(|f| ClayPaint::of(&f.shape, &colors));
+                Some(Arc::new(PartPaint { program, colors, settings: op.settings.clone(), to_printer: *m, stretch: fab_plate::stretch(&from_printer), from_printer, seen, clay }))
             })
             .collect();
         for (part, p) in parts.iter_mut().zip(&paint) {
@@ -3553,7 +4019,7 @@ impl Evaluator {
         }
         warnings.extend(picture_errors);
         // a picture part prints with the settings its grid needs, under its placement's own
-        for (part, (ii, s)) in parts.iter_mut().zip(&part_src) {
+        for (part, (ii, s)) in parts.iter_mut().zip(part_src.iter()) {
             let inst = &c.instances[*ii];
             let Some(arg) = inst.placed_of(*s).and_then(|placed| inst.script.program.solids[placed.solid].picture.as_ref()) else { continue };
             let mut print = crate::picture::settings(arg, nozzle);
@@ -3561,6 +4027,13 @@ impl Evaluator {
             print.append(&mut part.print);
             part.print = print;
         }
+        Ok(LaidOutPlate { meshes, model_to_plate, frames, fields, paint, gap, by_object })
+    }
+
+    fn partition_printed_and_excluded(&self, c: &Compiled, layout: LaidOutPlate, build: &mut MeshBuild, mapped: &Mapped) -> PartitionedPlate {
+        let LaidOutPlate { meshes, model_to_plate, frames, fields, paint, gap, by_object } = layout;
+        let PlacementMeshes { parts, render, handles, printed, visible, mut links, mut named, mut inserts, part_src, part_shapes, part_colors } = meshes;
+        let MeshBuild { built, colors, warnings, .. } = build;
         // Layout includes every placement so toggling print never shifts its neighbours.
         // Split before checks, fields, mechanics and slicing expose their indexed arrays.
         let printed_hosts: std::collections::HashSet<&str> = parts.iter().zip(&printed)
@@ -3612,7 +4085,7 @@ impl Evaluator {
         let part_colors: Vec<String> = shown_colors().filter(|(_, p)| **p).chain(shown_colors().filter(|(_, p)| !**p)).map(|(c, _)| c.clone()).collect();
         let (parts, render, handles, model_to_plate, frames, fields, mut paint, part_src) =
             (kept_parts, kept_render, kept_handles, kept_matrices, kept_frames, kept_fields, kept_paint, kept_src);
-        let tools = job_tools(&mapped, &colors, &parts, &part_colors);
+        let tools = job_tools(mapped, colors, &parts, &part_colors);
         paint.iter_mut().chain(excluded_paint.iter_mut()).for_each(|p| paint_tools(p, &tools));
         let weaves = part_src
             .iter()
@@ -3664,6 +4137,23 @@ impl Evaluator {
         plate.map_colors(&part_colors, &|n| tools.get(n).copied());
         warnings.extend(melt_warnings(&plate));
         let reports = machine::check(&self.machine, &plate);
+        PartitionedPlate {
+            plate, render, handles, model_to_plate, frames, fields, paint, features, studies, part_src,
+            kept_shapes, excluded_fields, excluded_paint, excluded_features, excluded_studies, excluded_src,
+            excluded_shapes, part_colors, hands, weaves, changes, last_parts, reports, gap, by_object,
+        }
+    }
+
+    fn hash_and_finish_evaluated(
+        &mut self, c: &Compiled, arrange_gap: Option<f64>, build: MeshBuild, partitioned: PartitionedPlate,
+        steps: &Steps<'_>, plate_step: Option<&makepad_jobs::JobReporter>, started: std::time::Instant, meshed_ms: f64,
+    ) -> Result<Evaluated, Failure> {
+        let MeshBuild { objects, built, mechs, expects, pending_clay_tier3, colors, warnings } = build;
+        let PartitionedPlate {
+            plate, render, handles, model_to_plate, frames, fields, paint, features, studies, part_src,
+            kept_shapes, excluded_fields, excluded_paint, excluded_features, excluded_studies, excluded_src,
+            excluded_shapes, part_colors, hands, weaves, changes, last_parts, reports, gap, by_object,
+        } = partitioned;
         let mut content = Sha256::new();
         for inst in &c.instances {
             content.update(inst.name.as_bytes());
@@ -3733,8 +4223,8 @@ impl Evaluator {
             }
         }
         let built_count = self.graph.built;
-        halt()?;
-        if let Some(step) = &plate_step {
+        steps.halt()?;
+        if let Some(step) = plate_step {
             step.stage("checking it prints", None, Some(0.8));
         }
         let (mut printability, overlaps) = if self.draft.is_some() && !self.draft_printability {
@@ -3800,6 +4290,8 @@ impl Evaluator {
         // past its last stop, this build is what the next one is told apart from
         self.last_parts = last_parts;
         self.last = Some(built);
+        // Clay of the parts this build made (shown or not) is kept; the rest has no part.
+        self.clay_regen.retain(&|part| objects.iter().any(|o| o.name == part));
         let mut ev = Evaluated {
             modelling: self.modelling,
             arrange_gap,
@@ -3823,6 +4315,8 @@ impl Evaluator {
             frames,
             changes,
             phases: vec![("solids", meshed_ms), ("plate", started.elapsed().as_secs_f64() * 1000.0 - meshed_ms)],
+            clay_anchors: clay_anchors(&fields),
+            pending_clay_tier3,
             fields,
             paint,
             features,
@@ -4153,7 +4647,7 @@ fn part_change(old: &PartFrame, new: &PartFrame) -> PartChange {
 /// (instance/solid id, shape, key). A live drag shows them before the plate is rebuilt.
 pub fn part_fields(inst: &crate::program::Instance, live: &crate::program::Script, strokes: &crate::StrokeFiles) -> Vec<(String, Arc<makepad_csg_graph::SdfShape>, [u8; 32])> {
     let p = &live.program;
-    let sculpt = crate::program::strokes_files(live.source()).into_iter().find_map(|f| strokes.get(&f).filter(|l| l.has_shape()).cloned());
+    let sculpt = crate::program::strokes_files(live.source()).into_iter().find_map(|f| strokes.get(&f).filter(|l| l.has_clay()).cloned());
     inst.placed
         .iter()
         .filter_map(|pl| {
@@ -4161,6 +4655,7 @@ pub fn part_fields(inst: &crate::program::Instance, live: &crate::program::Scrip
             let s = p.solid(id)?;
             let (_, shape) = field_of(&p.graph, s.node, &s.id)?;
             let shape = Arc::new(match &sculpt {
+                Some(strokes) if !strokes.has_shape() => crate::clay_regen::spray_field(shape, strokes, strokes.clay_pitch()),
                 Some(strokes) => shape.sculpted(strokes.clone()),
                 None => shape,
             });
@@ -4916,478 +5411,20 @@ fn split_without_pins(no_room: SplitNoRoom) -> String {
 }
 
 #[cfg(test)]
-mod extent_tests {
-    use super::*;
-    use makepad_csg_graph::{SdfNode, SdfShape};
-
-    /// A field's box in the printer frame and under a scaled quarter turn is its model-frame box
-    /// with the axes swapped and flipped: one search per shape, the box that search finds.
-    #[test]
-    fn swapped_axes_reuse_the_model_box() {
-        let box_ = SdfNode::Box { size: [20.0, 10.0, 6.0], radius: 0.0 };
-        let shape = SdfShape { root: SdfNode::Transform { at: [1.0, 2.0, 3.0], rotate: [0.0; 3], scale: 1.0, of: Box::new(box_) }, min: [-15.0, -10.0, -10.0], max: [16.0, 13.0, 13.0], materials: Vec::new() };
-        let key = shape.key();
-        let model = extent_of(&shape, key, &IDENTITY3).unwrap();
-        let printer = extent_of(&shape, key, &TO_PRINTER).unwrap();
-        let r = rotation_xyz([0.0, 0.0, 90.0]);
-        let turn: [[f64; 4]; 3] = std::array::from_fn(|i| [2.0 * r[i][0], 2.0 * r[i][1], 2.0 * r[i][2], 5.0]);
-        let turned = extent_of(&shape, key, &turn).unwrap();
-        let searches = PROVEN.lock().unwrap().as_ref().map_or(0, |p| p.map.keys().filter(|(k, _)| *k == key).count());
-        assert_eq!(searches, 1, "one search per shape");
-        assert_eq!((printer.min, printer.max), ([model.min[0], -model.max[2], model.min[1]], [model.max[0], -model.min[2], model.max[1]]));
-        // x' = -2y + 5, y' = 2x + 5, z' = 2z + 5
-        let near = |a: [f64; 3], b: [f64; 3], tol: f64| (0..3).all(|k| (a[k] - b[k]).abs() <= tol);
-        assert!(near(turned.min, [5.0 - 2.0 * model.max[1], 5.0 + 2.0 * model.min[0], 5.0 + 2.0 * model.min[2]], 1e-9), "{turned:?}");
-        assert!(near(turned.max, [5.0 - 2.0 * model.min[1], 5.0 + 2.0 * model.max[0], 5.0 + 2.0 * model.max[2]], 1e-9), "{turned:?}");
-        let Extent { min: lo, max: hi, .. } = makepad_csg_sdf::shape_bounds(&shape, &TO_PRINTER, EXTENT_TOL).unwrap();
-        assert!(near(lo, printer.min, 2.0 * EXTENT_TOL) && near(hi, printer.max, 2.0 * EXTENT_TOL), "{lo:?} {hi:?} vs {printer:?}");
-        assert!(near(model.min, [-9.0, -3.0, 0.0], 2.0 * EXTENT_TOL) && near(model.max, [11.0, 7.0, 6.0], 2.0 * EXTENT_TOL), "{model:?}");
-    }
-
-    /// A proof its job's cancel stops comes back open, reading nothing, and is never kept: the
-    /// next one, no cancel raised, reads the field and closes every side to the tolerance.
-    #[test]
-    fn a_cancelled_proof_is_never_kept() {
-        let ball = SdfNode::Sphere { radius: 4.25 };
-        let shape = SdfShape { root: SdfNode::Transform { at: [0.5, -1.5, 2.0], rotate: [0.0; 3], scale: 1.0, of: Box::new(ball) }, min: [-9.0; 3], max: [9.0; 3], materials: Vec::new() };
-        let key = shape.key();
-        let job = makepad_jobs::JobSpec::new("a proof").start();
-        assert!(makepad_jobs::board().cancel(job.reporter().id()));
-        let stopped = makepad_jobs::with_current(Some(job.reporter()), || extent_of(&shape, key, &IDENTITY3)).unwrap();
-        job.cancelled();
-        let proven = extent_of(&shape, key, &IDENTITY3).unwrap();
-        let sides = |e: &Extent| e.work.iter().flatten().map(|w| (w.evaluations, w.budget_exhausted)).collect::<Vec<_>>();
-        assert!(stopped.work.iter().flatten().all(|w| w.evaluations == 0 && w.budget_exhausted), "a cancelled proof reads nothing: {:?}", sides(&stopped));
-        assert!(proven.work.iter().flatten().all(|w| w.evaluations > 0 && !w.budget_exhausted), "the proof after it is its own, every side read: {:?}", sides(&proven));
-        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() <= 2.0 * EXTENT_TOL);
-        assert!(near(proven.min, [-3.75, -5.75, -2.25]) && near(proven.max, [4.75, 2.75, 6.25]), "{proven:?}");
-    }
-
-    /// A part above the plate floats unless it stands on printed material: a block on a block is
-    /// held, and so is one on it in turn; one more than a layer above it, or on its edge alone,
-    /// floats, and so does one standing on a block that floats.
-    #[test]
-    fn a_part_standing_on_another_is_held_and_one_a_gap_above_it_floats() {
-        // A block by its model-frame half size and centre (the printer's z is the model's y).
-        let block = |half: [f64; 3], at: [f64; 3]| {
-            let root = SdfNode::Transform { at, rotate: [0.0; 3], scale: 1.0, of: Box::new(SdfNode::Box { size: half.map(|h| 2.0 * h), radius: 0.0 }) };
-            let shape = SdfShape { root, min: std::array::from_fn(|k| at[k] - half[k]), max: std::array::from_fn(|k| at[k] + half[k]), materials: Vec::new() };
-            let key = shape.key();
-            (Arc::new(shape), key)
-        };
-        let machine = Machine::dual_nozzle_350();
-        let base = block([10.0, 2.0, 10.0], [0.0, 2.0, 0.0]);
-        // (on the base's top at 4 mm: the blocks, whether each is held)
-        let stacks = [
-            (vec![block([4.0, 2.0, 4.0], [0.0, 6.0, 0.0]), block([2.0, 1.0, 2.0], [0.0, 9.0, 0.0])], [true, true]),
-            (vec![block([4.0, 2.0, 4.0], [0.0, 6.3, 0.0]), block([2.0, 1.0, 2.0], [0.0, 9.3, 0.0])], [false, false]),
-            (vec![block([4.0, 2.0, 4.0], [14.0, 6.0, 0.0])], [false, false]),
-        ];
-        for (blocks, held) in stacks {
-            let shapes: Vec<_> = std::iter::once(base.clone()).chain(blocks).collect();
-            let mut parts: Vec<Part> = shapes.iter().enumerate().map(|(i, (s, _))| {
-                let mesh = PartMesh { positions: vec![[s.min[0], -s.max[2], s.min[1]], [s.max[0], -s.min[2], s.max[1]]], triangles: Vec::new() };
-                Part { body_of: None, print_mesh: None, paint: None, print: Vec::new(), object: "stack".into(), name: format!("p{i}"), filament: 1, color: [1.0; 4], nozzle: None, mesh, field_bounds: None, field_floor: None, ..Default::default() }
-            }).collect();
-            let mut render = vec![RenderMesh::default(); parts.len()];
-            let rests: Vec<_> = shapes.iter().map(|s| Some(s.clone())).collect();
-            let (n, layer) = (parts.len(), 0.2);
-            layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, &mut parts, &mut render, &BTreeMap::new(), &vec!["stack".to_string(); n], &BTreeMap::new(), &vec![None; n], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], layer, &mut |shape, key, m| extent_of(shape, key, m));
-            for (k, part) in parts.iter().enumerate().skip(1) {
-                assert!(machine::check_part(&machine, part).is_empty(), "no verdict before its proof");
-                part.prove_floor();
-                let floats = machine::check_part(&machine, part).iter().any(|i| matches!(i, machine::Issue::Floating { .. }));
-                assert_eq!(floats, !held[k - 1], "block {k} of {:?}", part.mesh.bounds());
-            }
-            assert!(machine::check_part(&machine, &parts[0]).is_empty(), "the base rests on the plate");
-        }
-    }
-
-    /// An assembly part whose tree box lies above a floor its object already has cannot set the
-    /// object's rest: the layout leaves its floor pending (no proof runs in the evaluate), and the
-    /// analysis that proves it gets the bottom proof's figure, dropped with the part.
-    #[test]
-    fn a_raised_part_proves_its_floor_when_asked() {
-        // A block by its model-frame size and centre (the printer's z is the model's y).
-        let block = |size: [f64; 3], at: [f64; 3]| {
-            let root = SdfNode::Transform { at, rotate: [0.0; 3], scale: 1.0, of: Box::new(SdfNode::Box { size, radius: 0.0 }) };
-            let shape = SdfShape { root, min: std::array::from_fn(|k| at[k] - size[k]), max: std::array::from_fn(|k| at[k] + size[k]), materials: Vec::new() };
-            let key = shape.key();
-            (Arc::new(shape), key)
-        };
-        let part = |name: &str, (shape, _): &(Arc<SdfShape>, [u8; 32])| {
-            let (lo, hi) = (shape.min, shape.max);
-            let mesh = PartMesh { positions: vec![[lo[0], -hi[2], lo[1]], [hi[0], -lo[2], hi[1]]], triangles: Vec::new() };
-            Part { body_of: None, print_mesh: None, paint: None, print: Vec::new(), object: "assembly".into(), name: name.into(), filament: 1, color: [1.0; 4], nozzle: None, mesh, field_bounds: None, field_floor: None, ..Default::default() }
-        };
-        let witness = |(shape, key): &(Arc<SdfShape>, [u8; 32])| bottom_of(shape, *key, &TO_PRINTER).and_then(|b| b.witness).unwrap();
-        let machine = Machine::dual_nozzle_350();
-        let base = block([10.0, 4.0, 10.0], [0.0, 2.0, 0.0]);
-        let raised = block([4.0, 4.0, 4.0], [0.0, 20.0, 0.0]);
-        let reaching = block([4.0, 4.0, 4.0], [12.0, 1.0, 0.0]);
-        // (its parts, the one that sets the rest)
-        for (shapes, rests_on) in [([&base, &raised], 0), ([&base, &reaching], 1)] {
-            let mut parts: Vec<Part> = shapes.iter().enumerate().map(|(i, s)| part(&format!("p{i}"), s)).collect();
-            let mut render = vec![RenderMesh::default(); 2];
-            let group = vec!["assembly".to_string(); 2];
-            let fields = vec![None, None];
-            let rests: Vec<_> = shapes.iter().map(|s| Some((*s).clone())).collect();
-            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, &mut parts, &mut render, &BTreeMap::new(), &group, &BTreeMap::new(), &fields, &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
-            assert!(gaps.is_empty(), "a block's bottom closes: {gaps:?}");
-            let (setter, other) = (rests_on, 1 - rests_on);
-            assert_eq!(parts[setter].known_floor(), Some(0.0), "the lowest part is proven and rests on the bed");
-            assert_eq!(parts[other].known_floor(), None, "the part above it is left pending");
-            assert!(machine::check_part(&machine, &parts[other]).iter().all(|i| !matches!(i, machine::Issue::Floating { .. })), "no verdict before its proof");
-            let copy = parts[other].clone();
-            copy.prove_floor();
-            // The drop is the setter's floor: the other's proven floor, moved by it.
-            let gap = witness(shapes[other]) + -witness(shapes[setter]);
-            assert_eq!(parts[other].known_floor(), Some(gap), "copies share the proof");
-            assert_eq!(parts[other].floor(), gap);
-            if gap > 0.5 {
-                assert!(machine::check_part(&machine, &parts[other]).contains(&machine::Issue::Floating { gap }));
-            }
-        }
-    }
-
-    /// A field steeper than a distance (twice a box's) with a wide flat bottom, in a box 5 mm
-    /// looser below: its bottom proof ends on its budget, short of the tolerance.
-    struct Steep;
-    impl makepad_csg_sdf::Sdf3 for Steep {
-        fn distance(&self, p: makepad_csg_math::Vec3d) -> f64 {
-            2.0 * (p.x.abs() - 30.0).max((p.y - 5.0).abs() - 5.0).max(p.z.abs() - 30.0)
-        }
-    }
-
-    /// An assembly part resting by such a shape is reported with how far below its object's rest
-    /// its solid may still reach; one raised above another part's floor cannot and is not.
-    #[test]
-    fn a_rest_set_by_an_open_bottom_is_reported() {
-        let kernel = makepad_csg_graph::SdfKernel { key: 0x57ee9, field: Arc::new(Steep), splash: None, bounds: Some(([-35.0, -5.0, -35.0], [35.0, 15.0, 35.0])), solid: None };
-        let steep = |y: f64| {
-            let root = SdfNode::Transform { at: [0.0, y, 0.0], rotate: [0.0; 3], scale: 1.0, of: Box::new(SdfNode::Kernel(kernel.clone())) };
-            let shape = SdfShape { root, min: [-35.0, y - 5.0, -35.0], max: [35.0, y + 15.0, 35.0], materials: Vec::new() };
-            let key = shape.key();
-            (Arc::new(shape), key)
-        };
-        let block = {
-            let root = SdfNode::Transform { at: [40.0, 2.0, 0.0], rotate: [0.0; 3], scale: 1.0, of: Box::new(SdfNode::Box { size: [4.0, 4.0, 4.0], radius: 0.0 }) };
-            let shape = SdfShape { root, min: [36.0, -2.0, -4.0], max: [44.0, 6.0, 4.0], materials: Vec::new() };
-            let key = shape.key();
-            (Arc::new(shape), key)
-        };
-        let machine = Machine::dual_nozzle_350();
-        // (the steep part's height, whether its bottom may reach below the rest)
-        for (y, sets) in [(0.0, true), (20.0, false)] {
-            let shapes = [steep(y), block.clone()];
-            let mut parts: Vec<Part> = shapes.iter().enumerate().map(|(i, (s, _))| {
-                let mesh = PartMesh { positions: vec![[s.min[0], -s.max[2], s.min[1]], [s.max[0], -s.min[2], s.max[1]]], triangles: Vec::new() };
-                Part { body_of: None, print_mesh: None, paint: None, print: Vec::new(), object: "assembly".into(), name: format!("p{i}"), filament: 1, color: [1.0; 4], nozzle: None, mesh, field_bounds: None, field_floor: None, ..Default::default() }
-            }).collect();
-            let mut render = vec![RenderMesh::default(); 2];
-            let rests: Vec<_> = shapes.iter().map(|s| Some(s.clone())).collect();
-            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, &mut parts, &mut render, &BTreeMap::new(), &vec!["assembly".to_string(); 2], &BTreeMap::new(), &[None, None], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
-            if sets {
-                let witness = |(shape, key): &(Arc<SdfShape>, [u8; 32])| bottom_of(shape, *key, &TO_PRINTER).unwrap();
-                let (b, block) = (witness(&shapes[0]), witness(&shapes[1]));
-                assert!(b.work.budget_exhausted, "the flat bottom must stay open: {b:?}");
-                let rest = b.witness.unwrap().min(block.witness.unwrap());
-                assert_eq!(gaps, vec![(0, rest - b.bound)]);
-                assert!(gaps[0].1 > EXTENT_TOL);
-            } else {
-                assert_eq!(parts[0].known_floor(), None, "the raised steep part is left pending");
-                assert!(gaps.is_empty(), "{gaps:?}");
-            }
-        }
-    }
-}
+#[path = "eval_export_step_tests.rs"]
+mod export_step_tests;
 
 #[cfg(test)]
-mod cancel_tests {
-    use super::*;
-    use std::cell::{Cell, RefCell};
-    use std::collections::BTreeSet;
-
-    /// The step a job is in: its stage's head (what runs in a step follows it after a " · ").
-    fn step_of(job: makepad_jobs::JobId) -> String {
-        let stage = makepad_jobs::board().get(job).map(|s| s.stage).unwrap_or_default();
-        stage.split(" · ").next().unwrap_or_default().to_string()
-    }
-
-    /// What the next build is told apart from: the built instances' graphs, by identity, and the
-    /// parts' frames and keys.
-    fn record(e: &Evaluator) -> (Option<Vec<*const Graph>>, String) {
-        (e.last.as_ref().map(|l| l.iter().map(|l| Arc::as_ptr(&l.graph)).collect()), format!("{:?}", e.last_parts))
-    }
-
-    /// A cancel raised at any check a build makes ends the build cancelled where it was: no step
-    /// begins past it (the job's step is still the one it was in), and the evaluator keeps the
-    /// record of the build before it, what the next build is told apart from. A held load's cancel,
-    /// raised at its gate, stops the step in flight there. The build that sees no cancel completes.
-    /// (A proof a cancel cuts short is never kept: [`super::extent_tests`].)
-    #[test]
-    fn a_cancel_begins_no_step_and_keeps_no_record() {
-        // two hinged parts, one filled: every kind of step (joints sized, parts built and
-        // measured, joints fitted, the plate laid out, painted and checked)
-        let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n\nlet a = m.box({size: [20mm, 6mm, 20mm] at: [0, 3mm, 0]})\nlet b = m.box({size: [20mm, 6mm, 20mm] at: [22mm, 3mm, 0]})\nlet pa = m.union(a, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet pb = m.union(b, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet h = m.hinge(pa, pb, {at: [11mm, 0, 0]})\nobject(pa, name: \"Probe\")\nm.fill(pb, Material{albedo: [0.9 0.7 0.1] name: \"Gold\"})\n";
-        let c = crate::FabModel::with_script("test", "t.cad.splash", source).compile().unwrap_or_else(|f| panic!("{f}"));
-        let mut e = Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350(), crate::Modelling::Exact);
-        e.evaluate(&c, None).unwrap_or_else(|f| panic!("{f}"));
-        let mut before = record(&e);
-        assert!(before.0.is_some(), "a build keeps its record");
-        // the cancel raised at the 1st check, then the 2nd, ... until a build makes fewer checks
-        let mut cancelled_in: BTreeSet<String> = BTreeSet::new();
-        let mut cancels = 0;
-        for at in 1.. {
-            let job = makepad_jobs::JobSpec::new("a build").start();
-            let id = job.reporter().id();
-            let (checks, raised_in) = (Cell::new(0), RefCell::new(None));
-            let stop = || {
-                checks.set(checks.get() + 1);
-                if checks.get() == at {
-                    *raised_in.borrow_mut() = Some(step_of(id));
-                    makepad_jobs::board().cancel(id);
-                }
-                checks.get() >= at
-            };
-            let built = makepad_jobs::with_current(Some(job.reporter()), || e.evaluate(&c, Some(&stop)).map(|_| ()));
-            let Some(was) = raised_in.take() else {
-                // past its last check: no cancel, a whole build, its record the next one's
-                built.unwrap_or_else(|f| panic!("{f}"));
-                before = record(&e);
-                job.done();
-                break;
-            };
-            assert_eq!(step_of(id), was, "a step began after a cancel at check {at}");
-            match built {
-                Err(f) => {
-                    assert_eq!(f.message, "cancelled", "a cancel at check {at}: {f}");
-                    assert!(record(&e) == before, "a build cancelled at check {at} wrote its record");
-                    cancelled_in.insert(was);
-                    cancels += 1;
-                    job.cancelled();
-                }
-                // past its last stop: it completes, its record the next one's
-                Ok(()) => {
-                    before = record(&e);
-                    job.done();
-                }
-            }
-        }
-        // from before the first step to the last, in each step that checks in its course (one
-        // that does not, its meshes built before, is checked at its start, in the step before)
-        let steps: Vec<&str> = cancelled_in.iter().map(String::as_str).collect();
-        println!("cancel sweep: {cancels} builds cancelled, in {steps:?}");
-        for step in ["", "sizing the joints", "building", "measuring the parts", "laying out the plate"] {
-            assert!(steps.iter().any(|s| s.starts_with(step) && (step.is_empty() == s.is_empty())), "no cancel in {step:?}: {steps:?}");
-        }
-
-        // a held load's cancel: at its gate, as its second step begins
-        let job = makepad_jobs::JobSpec::new("a held build").start();
-        let id = job.reporter().id();
-        let held_in = Arc::new(std::sync::Mutex::new(String::new()));
-        let held = held_in.clone();
-        e.gate = Some(BuildGate {
-            job: id,
-            at_second_step: Box::new(move || {
-                *held.lock().unwrap() = step_of(id);
-                makepad_jobs::board().cancel(id);
-            }),
-        });
-        let built = makepad_jobs::with_current(Some(job.reporter()), || e.evaluate(&c, None).map(|_| ()));
-        assert!(matches!(&built, Err(f) if f.message == "cancelled"), "a build cancelled at its gate: {built:?}");
-        let held_in = held_in.lock().unwrap().clone();
-        assert!(!held_in.is_empty(), "the gate never ran");
-        assert_eq!(step_of(id), held_in, "a step began after the gate's cancel");
-        assert!(record(&e) == before, "a build cancelled at its gate wrote its record");
-        job.cancelled();
-    }
-}
+#[path = "eval_extent_tests.rs"]
+mod extent_tests;
 
 #[cfg(test)]
-mod paint_change_tests {
-    use super::*;
-    use fab_paint_field::strokes::BRICK;
-    use fab_paint_field::{Program, StrokeOp, StrokeSwatch, Strokes};
+#[path = "eval_cancel_tests.rs"]
+mod cancel_tests;
 
-    fn paint(log: &Strokes, red: f32) -> PartPaint {
-        let program = Arc::new(Program::default().with_strokes_on_top("a.strokes", Arc::new(log.clone()), Arc::new(vec![1])));
-        let colors = vec![
-            fab_plate::paint::PaintColor { rgb: [1.0; 3], color: None, filament: None, nozzle: None },
-            fab_plate::paint::PaintColor { rgb: [red, 0.0, 0.0], color: Some("red".into()), filament: None, nozzle: None },
-        ];
-        PartPaint { program, colors, settings: Default::default(), to_printer: IDENTITY3, from_printer: IDENTITY3, stretch: 1.0, seen: None }
-    }
-
-    /// A paint stroke drawn on a strokes layer changes the paint only near it: outside the
-    /// heights [`PartPaint::changed_since`] gives, every sample (slot and distance) is the old
-    /// paint's.
-    /// A display recolour preserves the sliced regions.
-    #[test]
-    fn a_paint_stroke_changes_the_paint_near_it_only() {
-        let mut log = Strokes::new();
-        let slot = log.slot_for(StrokeSwatch { rgb: [1.0, 0.0, 0.0], filament: None });
-        log.push(StrokeOp::Paint { slot }, 1.0, 1.0, &[[0.0, 0.0, 2.0], [4.0, 0.0, 2.0]]);
-        let old = paint(&log, 1.0);
-        log.push(StrokeOp::Paint { slot }, 1.0, 1.0, &[[0.0, 0.0, 20.0], [4.0, 0.0, 20.0]]);
-        let new = paint(&log, 1.0);
-        let heights = new.changed_since(&old).expect("a stroke changes the paint locally");
-        let inside = |q: [f64; 3]| heights.iter().any(|&(a, b)| q[2] >= a && q[2] <= b);
-        let on = [2.0, 0.0, 20.0];
-        assert!(inside(on) && new.sample_at(on).slot != old.sample_at(on).slot, "the new stroke paints");
-        let (lo, hi) = heights.iter().fold((f64::MAX, f64::MIN), |(a, b), &(lo, hi)| (a.min(lo), b.max(hi)));
-        assert!(lo >= 20.0 - 1.0 - 3.0 * BRICK && hi <= 20.0 + 1.0 + 3.0 * BRICK, "the change reaches z {lo}..{hi}");
-        let mut outside = 0;
-        for i in -20..=30 {
-            for j in -20..=20 {
-                for k in -5..=70 {
-                    let q = [i as f64 * 0.4, j as f64 * 0.4, k as f64 * 0.4];
-                    if inside(q) {
-                        continue;
-                    }
-                    outside += 1;
-                    let (a, b) = (new.sample_at(q), old.sample_at(q));
-                    assert!(a.slot == b.slot && a.dist.to_bits() == b.dist.to_bits(), "{q:?}: {a:?} against {b:?}");
-                }
-            }
-        }
-        assert!(outside > 10_000, "{outside} samples outside the change");
-        assert_eq!(paint(&log, 0.5).changed_since(&new), Some(Vec::new()), "display RGB changes no printed region");
-    }
-
-    /// A pattern grown anew in a boxed region (another seed) changes the paint only in that box:
-    /// outside the heights [`PartPaint::changed_since`] gives (the box's, at a slab's top), every
-    /// sample is the old paint's, and a whole-part pattern's change is anywhere.
-    #[test]
-    fn a_regrown_pattern_changes_the_paint_in_its_region_only() {
-        use fab_paint_field::pattern::{band::{each, Surface}, live, Spec};
-        use fab_paint_field::{Channel, Layer, Mix, MixField, Op, Region};
-        let half = [20.0, 20.0, 20.0];
-        let distance = each(move |p: [f64; 3]| {
-            let q: [f64; 3] = std::array::from_fn(|k| (p[k] - half[k]).abs() - half[k]);
-            let out = q.map(|v| v.max(0.0));
-            (out[0] * out[0] + out[1] * out[1] + out[2] * out[2]).sqrt() + q[0].max(q[1]).max(q[2]).min(0.0)
-        });
-        let surface = Surface { distance, clearance: makepad_csg_sdf::Clearance::uniform(1.0), bounds: ([0.0; 3], [40.0; 3]), key: 7 };
-        let fan = |n: usize, f: &(dyn Fn(usize) + Sync)| makepad_fab_slicer::par::fan(n, f);
-        let grown = |seed: f64| {
-            let spec = Spec::new(Some("spots"), &[("scale", 4.0), ("seed", seed), ("steps", 600.0)]).unwrap();
-            live::resolve(&spec, 7, 0, &|| Some(surface.clone()), true, &fan, &|| false)
-        };
-        use makepad_csg_sdf::SdfNode;
-        let corner = SdfNode::Transform { at: [10.0, 10.0, 40.0], rotate: [0.0; 3], scale: 1.0, of: Box::new(SdfNode::Box { size: [12.0, 12.0, 12.0], radius: 0.0 }) };
-        let paint = |region: Region, seed: f64| {
-            let mix = Mix { field: MixField::Pattern(grown(seed)), per_mm: 1.0, slots: vec![1, 2], sharp: 1.0, balance: 0.0 };
-            let program = Arc::new(fab_paint_field::Program::new(vec![Layer { region, op: Op::Mix { channel: Channel::Color, mix: Arc::new(mix) } }]));
-            let colors = vec![
-                fab_plate::paint::PaintColor { rgb: [1.0; 3], color: None, filament: None, nozzle: None },
-                fab_plate::paint::PaintColor { rgb: [0.1, 0.6, 0.6], color: Some("teal".into()), filament: None, nozzle: None },
-                fab_plate::paint::PaintColor { rgb: [0.1, 0.1, 0.1], color: Some("dark".into()), filament: None, nozzle: None },
-            ];
-            PartPaint { program, colors, settings: Default::default(), to_printer: IDENTITY3, from_printer: IDENTITY3, stretch: 1.0, seen: None }
-        };
-        let field = || Region::Field { node: corner.clone(), grow: 0.0 };
-        let (old, new) = (paint(field(), 1.0), paint(field(), 2.0));
-        let heights = new.changed_since(&old).expect("a pattern in a box changes the paint in it");
-        let inside = |q: [f64; 3]| heights.iter().any(|&(a, b)| q[2] >= a && q[2] <= b);
-        let (mut outside, mut moved) = (0, 0);
-        for i in 0..=100 {
-            for j in 0..=100 {
-                for k in [0.0, 0.3, 3.0, 10.0, 20.0, 39.7, 40.0] {
-                    let q = [i as f64 * 0.4, j as f64 * 0.4, k];
-                    let (a, b) = (new.sample_at(q), old.sample_at(q));
-                    if inside(q) {
-                        moved += (a.slot != b.slot) as usize;
-                        continue;
-                    }
-                    outside += 1;
-                    assert!(a.slot == b.slot && a.dist.to_bits() == b.dist.to_bits(), "{q:?}: {a:?} against {b:?}");
-                }
-            }
-        }
-        assert!(outside > 20_000 && moved > 50, "{outside} samples outside the change, {moved} inside it moved");
-        assert!(paint(Region::All, 2.0).changed_since(&paint(Region::All, 1.0)).is_none(), "a whole-part pattern changes anywhere");
-    }
-
-    /// A stem standing on a foot with a bead `bead` mm round on it, along z: features 1, 2 and 3
-    /// (foot, stem, bead) filled in order with slots `fills`.
-    fn stem_paint(bead: f64, fills: &[(u32, u8)]) -> PartPaint {
-        use fab_paint_field::operand::Body;
-        use fab_paint_field::{Channel, Layer, Op, Region};
-        use makepad_csg_sdf::{SdfNode, SdfOp};
-        let at = |z: f64, n: SdfNode| SdfNode::Transform { at: [0.0, 0.0, z], rotate: [0.0; 3], scale: 1.0, of: Box::new(n) };
-        let id = |id: u32, n: SdfNode| SdfNode::Id { id, of: Box::new(n) };
-        let root = SdfNode::Combine {
-            op: SdfOp::Union,
-            blend: 1.0,
-            of: vec![
-                id(1, at(2.0, SdfNode::Box { size: [16.0, 16.0, 4.0], radius: 0.0 })),
-                id(2, at(40.0, SdfNode::Box { size: [6.0, 6.0, 80.0], radius: 0.0 })),
-                id(3, at(40.0, SdfNode::Sphere { radius: bead })),
-            ],
-        };
-        let body = Body::new(&root);
-        let fill = |&(tag, slot): &(u32, u8)| Layer { region: Region::Operand(Arc::new(vec![body.operand(tag).expect("tagged")])), op: Op::Paint { channel: Channel::Color, slot } };
-        let program = Arc::new(fab_paint_field::Program::new(fills.iter().map(fill).collect()));
-        let colour = |rgb: [f32; 3], name: &str| fab_plate::paint::PaintColor { rgb, color: Some(name.into()), filament: None, nozzle: None };
-        let colors = vec![fab_plate::paint::PaintColor { rgb: [1.0; 3], color: None, filament: None, nozzle: None }, colour([0.9, 0.7, 0.1], "amber"), colour([0.1, 0.3, 0.8], "blue")];
-        PartPaint { program, colors, settings: Default::default(), to_printer: IDENTITY3, from_printer: IDENTITY3, stretch: 1.0, seen: None }
-    }
-
-    /// The heights `new` gives against `old` ([`PartPaint::changed_since`]), after checking they
-    /// keep within `reach` and that round the stem every sample past them (slot and distance) is
-    /// the old paint's; how many samples are past them, and how many within them changed slot.
-    fn alike_past_the_heights(new: &PartPaint, old: &PartPaint, reach: (f64, f64)) -> (usize, usize) {
-        let heights = new.changed_since(old).expect("a change with bounds");
-        let (lo, hi) = heights.iter().fold((f64::MAX, f64::MIN), |(a, b), &(lo, hi)| (a.min(lo), b.max(hi)));
-        assert!(lo >= reach.0 && hi <= reach.1, "the change reaches z {lo:.1}..{hi:.1}");
-        let inside = |q: [f64; 3]| heights.iter().any(|&(a, b)| q[2] >= a && q[2] <= b);
-        let (mut outside, mut moved) = (0, 0);
-        for i in -15..=15 {
-            for j in -15..=15 {
-                for k in -3..=137 {
-                    let q = [i as f64 * 0.6, j as f64 * 0.6, k as f64 * 0.6];
-                    let (a, b) = (new.sample_at(q), old.sample_at(q));
-                    if inside(q) {
-                        moved += usize::from(a.slot != b.slot);
-                        continue;
-                    }
-                    outside += 1;
-                    assert!(a.slot == b.slot && a.dist.to_bits() == b.dist.to_bits(), "{q:?}: {a:?} against {b:?}");
-                }
-            }
-        }
-        (outside, moved)
-    }
-
-    /// A feature's field an edit moves changes its part's feature fills round it only: a bead
-    /// grown on a stem repaints the bead's fill and the stem's near the bead, the foot's not at
-    /// all, and outside the heights [`PartPaint::changed_since`] gives every sample (slot and
-    /// distance) is the old paint's: the layers well below and above the bead print as before.
-    #[test]
-    fn a_feature_grown_on_its_part_changes_the_fills_round_it_only() {
-        let fills = [(1, 1), (2, 2), (3, 1)];
-        let (outside, moved) = alike_past_the_heights(&stem_paint(4.5, &fills), &stem_paint(4.0, &fills), (8.0, 72.0));
-        assert!(outside > 25_000 && moved > 50, "{outside} samples outside the change, {moved} inside it moved");
-    }
-
-    /// A fill added between others, or taken away, changes the paint in its own box only: the
-    /// layers before and after it pair as they were, and past the heights
-    /// [`PartPaint::changed_since`] gives every sample (slot and distance) is the old paint's.
-    #[test]
-    fn a_fill_added_between_others_changes_the_paint_in_its_box_only() {
-        let (was, now) = (stem_paint(4.0, &[(1, 1), (2, 2)]), stem_paint(4.0, &[(1, 1), (3, 1), (2, 2)]));
-        for (new, old, what) in [(&now, &was, "added"), (&was, &now, "taken away")] {
-            let (outside, moved) = alike_past_the_heights(new, old, (8.0, 72.0));
-            assert!(outside > 25_000 && moved > 50, "a fill {what}: {outside} samples outside the change, {moved} inside it moved");
-        }
-        let (ahead, after) = (stem_paint(4.0, &[(3, 1), (1, 1), (2, 2)]), stem_paint(4.0, &[(1, 1), (2, 2), (3, 1)]));
-        for (new, what) in [(&ahead, "ahead of the others"), (&after, "after them")] {
-            let (outside, _) = alike_past_the_heights(new, &was, (8.0, 72.0));
-            assert!(outside > 25_000, "a fill {what}: {outside} samples outside the change");
-        }
-    }
-}
+#[cfg(test)]
+#[path = "eval_tests.rs"]
+mod paint_change_tests;
 
 /// One part of a plate of test prints as the views show it ([`Evaluated::of_pieces`]).
 pub struct ShownPiece {
@@ -5474,6 +5511,8 @@ impl Evaluated {
             frames,
             changes: vec![PartChange::New; n],
             phases: Vec::new(),
+            clay_anchors: clay_anchors(&fields),
+            pending_clay_tier3: Vec::new(),
             fields,
             paint,
             features: vec![Arc::new(Vec::new()); n],

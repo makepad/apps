@@ -120,7 +120,7 @@ pub fn cloud_species(genus: CloudGenus) -> &'static [CloudSpecies] {
         CloudGenus::Stratocumulus => STRATOCUMULUS,
         CloudGenus::Cumulus => CUMULUS,
         CloudGenus::Cumulonimbus => CUMULONIMBUS,
-        CloudGenus::Altostratus | CloudGenus::Nimbostratus | CloudGenus::Lenticular | CloudGenus::Mammatus => &[],
+        CloudGenus::Altostratus | CloudGenus::Nimbostratus | CloudGenus::Lenticular | CloudGenus::Mammatus | CloudGenus::StormBase => &[],
     }
 }
 
@@ -264,7 +264,7 @@ mod tests {
         // of one form have none; a species is found by its name or its label, in any case.
         for genus in CloudGenus::ALL {
             let table = cloud_species(genus);
-            let one_form = matches!(genus, CloudGenus::Nimbostratus | CloudGenus::Altostratus | CloudGenus::Lenticular | CloudGenus::Mammatus);
+            let one_form = matches!(genus, CloudGenus::Nimbostratus | CloudGenus::Altostratus | CloudGenus::Lenticular | CloudGenus::Mammatus | CloudGenus::StormBase);
             assert_eq!(table.is_empty(), one_form, "{genus:?}");
             for (i, species) in table.iter().enumerate() {
                 assert!(!species.name.is_empty() && species.name.chars().all(|c| c.is_ascii_lowercase()), "{genus:?}: {}", species.name);

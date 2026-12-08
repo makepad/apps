@@ -26,6 +26,7 @@ publish = false
 
 [target.'cfg(any())'.dependencies]
 makepad-asset-data    = { path = "engine/asset/data" }
+makepad-hdri-studio   = { path = "engine/hdri_studio" }
 makepad-hdri-engine   = { path = "engine/hdri" }
 makepad-graph-layout  = { path = "libs/graph_layout" }
 makepad-ink-shapes    = { path = "libs/ink_shapes" }

@@ -23,9 +23,6 @@ pub enum CurveAccuracy {
 }
 
 #[cfg(test)]
-mod tests {
-    
-
-    
-}
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1.
+#[path = "accuracy_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, T1.

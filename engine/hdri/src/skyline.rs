@@ -669,6 +669,10 @@ pub struct SkylineLight {
     /// dry (makepad_skyline's `SkyLight::host_floor`), and keeps what stands, its sea and its lakes; its ground rings
     /// read the floor's water as its bed (the strip's sea shows it through its own water).
     pub floor: bool,
+    /// The night's adaptation the map's sky is lifted by (`night::adaptation` of the true sun; 1 by day and without a
+    /// sky): what the strip's absolute lamps are multiplied by, so they keep their ratio to the sky (one unit for the
+    /// night).
+    pub adaptation: f32,
 }
 
 /// The ground ring's elevation, degrees below the horizon: inside the strip's own ground (its bottom is
@@ -679,6 +683,78 @@ pub(super) const GROUND_RING_DEG: f32 = 4.0;
 fn smooth(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// The low cloud deck the strip's towers stand into (`CloudStackParams::city_into_deck`; the rooftop lane, plan
+/// hdri-rooftop d): a strip texel standing higher than the deck's base, as seen from the cloud's own eye (the deck is
+/// drawn from EYE_M), fades by the cloud its look passes through on the way up to it, so a tower's top goes into the
+/// deck and the deck's underside shows where it stood. The base is no knife's edge: the cloud thickens from nothing
+/// CITY_DECK_RAMP of its height under the base to its full CITY_DECK_PER_M as far over it, and the base rises and
+/// falls by CITY_DECK_RAGGED of its height round the horizon, so the cut is soft and ragged. The eye stands under the
+/// deck (the cloud's eye, EYE_M, always does today): a look climbs through at most the deck's own depth.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CityDeck {
+    /// The base over the cloud's eye (m).
+    base_m: f32,
+    /// The deck's depth from its base to its top (m): no look climbs through more of it.
+    depth_m: f32,
+    seed: u32,
+}
+
+/// `CityDeck`: the cloud's extinction a metre inside it (a hundred-odd metres of sight in a low cloud), the share of
+/// the base's height its thickening spans either side of the base, and how far the base rises and falls round the
+/// horizon, a share of its height.
+const CITY_DECK_PER_M: f32 = 0.02;
+const CITY_DECK_RAMP: f32 = 0.25;
+const CITY_DECK_RAGGED: f32 = 0.2;
+/// The rag's noise is read on a circle of this radius (cells) round the horizon: a cell some 10 degrees across.
+const CITY_DECK_RING: f32 = 6.0;
+/// Under this share of the base's height no texel reaches the cloud's thickening wherever the rag puts the base
+/// (1 - CITY_DECK_RAGGED - CITY_DECK_RAMP is 0.55; fbm2 lies in 0..=1): `through` leaves it whole without reading the rag.
+const CITY_DECK_CLEAR: f32 = 0.5;
+
+impl CityDeck {
+    /// The deck the towers of a map with `stack` stand into: its lowest sheet under 6 km that draws (a Stratus, a
+    /// Stratocumulus or a Nimbostratus at a Density and a cover over 0, `CloudLayerParams::sheet_deck`; heaps and veils
+    /// are no deck), its base `eye_m` over the eye. None where the switch is off or no such layer is listed.
+    pub(crate) fn of(stack: &super::CloudStackParams, eye_m: f32, seed: u32) -> Option<CityDeck> {
+        if stack.city_into_deck != Some(true) || !(stack.cover > 0.0) {
+            return None;
+        }
+        let (base, top) = stack
+            .layers
+            .iter()
+            .filter(|layer| layer.enabled && layer.genus().is_some_and(|genus| genus.is_built()) && layer.shown_cover() > 0.0)
+            .filter_map(|layer| layer.sheet_deck())
+            .filter(|&(base, _)| base < 6000.0)
+            .fold((f32::INFINITY, f32::INFINITY), |low, deck| if deck.0 < low.0 { deck } else { low });
+        let base_m = base - eye_m;
+        (base_m.is_finite() && base_m > 0.0).then_some(CityDeck { base_m, depth_m: top - base, seed })
+    }
+
+    /// The share of a strip texel along `d` (unit), `far` metres off along it, that the deck leaves showing: 1 under
+    /// the cloud's thickening, exp(-tau) above it, tau the cloud's depth from where the look enters it to the texel.
+    pub(crate) fn through(&self, d: Vec3f, far: f32) -> f32 {
+        if !(d.y > 0.0) || !(far > 0.0) {
+            return 1.0;
+        }
+        let h = far * d.y;
+        if !(h > CITY_DECK_CLEAR * self.base_m) {
+            return 1.0;
+        }
+        let azimuth = d.x.atan2(-d.z);
+        let rag = super::noise::fbm2(CITY_DECK_RING * azimuth.cos(), CITY_DECK_RING * azimuth.sin(), 3, self.seed ^ 0x0dec_c1d5);
+        let base = self.base_m * (1.0 + 2.0 * CITY_DECK_RAGGED * (rag - 0.5));
+        let ramp = CITY_DECK_RAMP * self.base_m;
+        let (low, high) = (base - ramp, base + ramp);
+        if !(h > low) {
+            return 1.0;
+        }
+        // the cloud's depth over the height climbed (its density's integral over the height), along the look 1/sin
+        // as long: the thickening's (h - low)^2 / 4 ramp, then the full cloud past it, never more than the deck's depth
+        let climbed = if h < high { (h - low) * (h - low) / (4.0 * ramp) } else { ramp + (h - high) };
+        (-CITY_DECK_PER_M * climbed.min(self.depth_m) / d.y).exp()
+    }
 }
 
 #[cfg(test)]

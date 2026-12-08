@@ -95,6 +95,8 @@ pub struct SwBank {
     slots: Vec<u32>,
     /// The flips `accept` has made (`Bank::commits`).
     commits: u64,
+    /// Moves with every flip, held position or set state (`Bank::state_gen`).
+    state_gen: u64,
 }
 
 impl SwBank {
@@ -102,7 +104,7 @@ impl SwBank {
         let on = inst.iter().map(|s| s.on).collect();
         let last = vec![[0.0; 5]; inst.len()];
         let vc0 = vec![f64::NAN; inst.len()];
-        SwBank { inst, model, ctl: Vec::new(), on, vc0, last, slots: Vec::new(), commits: 0 }
+        SwBank { inst, model, ctl: Vec::new(), on, vc0, last, slots: Vec::new(), commits: 0, state_gen: 0 }
     }
     fn vc(&self, i: usize, x: &[f64]) -> f64 {
         let (cp, cn) = self.ctl[i];
@@ -192,6 +194,24 @@ impl Bank for SwBank {
             dg == 0.0 && l[4] == 0.0 && g.to_bits() == l[3].to_bits()
         })
     }
+    /// A switch keeps its line when the last load stamped a fixed conductance with no control
+    /// slope (outside its band): its current is then `g v`, exactly linear in `x`. `settle`
+    /// writes nothing, so `last` is the factored matrix's line.
+    fn affine_snapshot_ok(&self, insts: &[u32], _cx: &EvalCx) -> bool {
+        insts.iter().all(|&i| self.last[i as usize][4] == 0.0)
+    }
+    /// The trial point leaves the control outside the band at the same end (the conductance the
+    /// snapshot stamped, bit for bit, with no slope): `settle`'s own test, on the listed instances.
+    fn affine_guard(&self, x: &[f64], insts: &[u32], cx: &EvalCx) -> bool {
+        insts.iter().all(|&i| {
+            let i = i as usize;
+            let vc = self.vc(i, x);
+            let vc = if cx.edge_hold && cx.limit { self.held(i, vc) } else { vc };
+            let (_, g, dg) = self.model[i].g(self.on[i], vc);
+            let l = self.last[i];
+            dg == 0.0 && l[4] == 0.0 && g.to_bits() == l[3].to_bits()
+        })
+    }
     fn setup(&mut self, topo: &mut Topology) -> Result<(), String> {
         for s in &self.inst {
             let (cp, cn) = match &s.ctrl {
@@ -238,6 +258,7 @@ impl Bank for SwBank {
     /// half closed, at the point where the blended output meets its own input. The step is cut
     /// where the control enters the band, so the flip lands on that crossing's restart.
     fn accept(&mut self, x: &[f64], _cx: &EvalCx) {
+        let commits = self.commits;
         for i in 0..self.inst.len() {
             let vc = self.vc(i, x);
             let m = &self.model[i];
@@ -252,6 +273,9 @@ impl Bank for SwBank {
                 self.on[i] = false;
                 self.commits += 1;
             }
+        }
+        if self.commits != commits {
+            self.state_gen = self.state_gen.wrapping_add(1);
         }
     }
     fn commits(&self) -> u64 {
@@ -292,11 +316,16 @@ impl Bank for SwBank {
             m.ln_gon = m.ln_goff;
         }
         m.g_ends = [m.ln_goff.exp(), m.ln_gon.exp()];
+        self.state_gen = self.state_gen.wrapping_add(1);
         true
     }
     fn set_state(&mut self, inst: usize, s: &[f64]) {
         if let Some(&v) = s.first() {
             self.on[inst] = v != 0.0;
+            self.state_gen = self.state_gen.wrapping_add(1);
         }
+    }
+    fn state_gen(&self) -> u64 {
+        self.state_gen
     }
 }

@@ -10,6 +10,7 @@ use crate::stamp::UnkKind;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
+use std::sync::Arc;
 
 /// A chain a run landed (`Planner::land_chain`), by its born export's name and the coupling its
 /// held member read on the tree's path.
@@ -243,15 +244,18 @@ fn ac_values(s: &Solver, f: f64) -> Vec<C64> {
     vals
 }
 
-pub(super) struct LocalMatrix {
-    lu: Lu<C64>,
-    vals: Vec<C64>,
+/// An island's submatrix as every state loads it: its layout (pattern and ordering) and where
+/// each of the parent's values goes in it. It reads only the island's unknowns and the present
+/// solver's rows and entries, so a search makes it once and shares it over its states.
+pub(super) struct LocalTemplate {
+    layout: Layout,
     copy: Vec<(usize, usize)>,
 }
 
-impl LocalMatrix {
-    pub(super) fn new(nodes: &[usize], row_of: &[usize], entries: &[Entry]) -> Self {
-        Self::new_in(nodes, row_of, entries, &mut IslandMaps::default())
+impl LocalTemplate {
+    /// The template of the island `nodes`, its entries found through this thread's island maps.
+    pub(super) fn new(nodes: &[usize], row_of: &[usize], entries: &[Entry]) -> Arc<Self> {
+        with_scratch(|s| Arc::new(Self::new_in(nodes, row_of, entries, &mut s.maps)))
     }
 
     /// `new`, finding the island's entries through `maps`.
@@ -268,10 +272,34 @@ impl LocalMatrix {
         maps.clear(nodes, row_of);
         let (layout, map) = Layout::build(nodes.len(), &coords, None);
         let copy = values.into_iter().zip(map.into_iter().map(|v| v as usize)).collect();
-        Self { lu: layout.lu::<C64>(), vals: vec![C64::ZERO_C; layout.len()], copy }
+        LocalTemplate { layout, copy }
+    }
+}
+
+pub(super) struct LocalMatrix {
+    lu: Lu<C64>,
+    vals: Vec<C64>,
+    tpl: Arc<LocalTemplate>,
+}
+
+impl LocalMatrix {
+    pub(super) fn new(nodes: &[usize], row_of: &[usize], entries: &[Entry]) -> Self {
+        Self::new_in(nodes, row_of, entries, &mut IslandMaps::default())
     }
 
-    /// Loads the island's values from the parent's and factors them; false when singular.
+    /// `new`, finding the island's entries through `maps`.
+    fn new_in(nodes: &[usize], row_of: &[usize], entries: &[Entry], maps: &mut IslandMaps) -> Self {
+        Self::from_template(Arc::new(LocalTemplate::new_in(nodes, row_of, entries, maps)))
+    }
+
+    /// The island's matrix on a template made before (`LocalTemplate`).
+    fn from_template(tpl: Arc<LocalTemplate>) -> Self {
+        Self { lu: tpl.layout.lu::<C64>(), vals: vec![C64::ZERO_C; tpl.layout.len()], tpl }
+    }
+
+    /// Loads the island's values from the parent's and factors them; false when singular. A
+    /// factor after one that kept every preferred pivot runs as a refactor, the full factor's
+    /// bit for bit (`Lu::refactor_if_pref`), skipping the columns whose values did not change.
     pub(super) fn load(&mut self, parent: &[C64]) -> bool {
         self.load_less(parent, 0, C64::ZERO_C)
     }
@@ -280,13 +308,13 @@ impl LocalMatrix {
     /// held node, counted on the other side instead).
     fn load_less(&mut self, parent: &[C64], at: usize, less: C64) -> bool {
         self.vals.fill(C64::ZERO_C);
-        for &(from, to) in &self.copy {
+        for &(from, to) in &self.tpl.copy {
             self.vals[to] += parent[from];
             if from == at && at != 0 {
                 self.vals[to] -= less;
             }
         }
-        self.lu.factor(&self.vals).is_ok()
+        self.lu.refactor_if_pref(&self.vals).is_ok()
     }
 
     /// Solves with the loaded factors; false when the solution is not finite.
@@ -515,6 +543,10 @@ pub(super) struct NodeTest {
     /// sorted, but for ground, the cut's own far ends (in `soft`), a declared supply and a node a
     /// fixed source holds (`Measured::owns`).
     pub(super) imports: Vec<usize>,
+    /// The stiff side's and each soft island's template, when the search made them before
+    /// (`LocalTemplate`); else `measure_each` makes them.
+    pub(super) stiff_tpl: Option<Arc<LocalTemplate>>,
+    pub(super) soft_tpls: Vec<Arc<LocalTemplate>>,
 }
 
 /// `measure` for each of `tests` on the band's own DC point, bit for bit, with the matrices they
@@ -574,6 +606,9 @@ pub(super) fn measure_each_in(s: &mut Scratch, tests: &[NodeTest], row_of: &[usi
     // the matrices: an island's own values (shared by its members' list), or a stiff island's with
     // what comes off its node at each point (that test's alone)
     let mut mats: Vec<(LocalMatrix, Option<(usize, Vec<C64>)>)> = Vec::new();
+    let stiff_matrix = |t: &NodeTest, maps: &mut IslandMaps| {
+        LocalMatrix::from_template(t.stiff_tpl.clone().unwrap_or_else(|| Arc::new(LocalTemplate::new_in(&t.stiff, row_of, entries, maps))))
+    };
     let mut shared: HashMap<&[usize], usize> = HashMap::new();
     let mut stiff_of = Vec::with_capacity(tests.len());
     let mut soft_of: Vec<Vec<usize>> = Vec::with_capacity(tests.len());
@@ -582,15 +617,16 @@ pub(super) fn measure_each_in(s: &mut Scratch, tests: &[NodeTest], row_of: &[usi
         let off = |k: usize| (0..t.soft.len()).fold(C64::ZERO_C, |sum, j| sum + own_at(j, k));
         if (0..points).all(|k| off(k).re.to_bits() == 0 && off(k).im.to_bits() == 0) {
             stiff_of.push(*shared.entry(&t.stiff[..]).or_insert_with(|| {
-                mats.push((LocalMatrix::new_in(&t.stiff, row_of, entries, maps), None));
+                mats.push((stiff_matrix(t, maps), None));
                 mats.len() - 1
             }));
         } else {
-            mats.push((LocalMatrix::new_in(&t.stiff, row_of, entries, maps), Some((t.diag, (0..points).map(off).collect()))));
+            mats.push((stiff_matrix(t, maps), Some((t.diag, (0..points).map(off).collect()))));
             stiff_of.push(mats.len() - 1);
         }
-        soft_of.push(t.soft.iter().map(|part| *shared.entry(&part[..]).or_insert_with(|| {
-            mats.push((LocalMatrix::new_in(part, row_of, entries, maps), None));
+        soft_of.push(t.soft.iter().enumerate().map(|(j, part)| *shared.entry(&part[..]).or_insert_with(|| {
+            let tpl = t.soft_tpls.get(j).cloned().unwrap_or_else(|| Arc::new(LocalTemplate::new_in(part, row_of, entries, maps)));
+            mats.push((LocalMatrix::from_template(tpl), None));
             mats.len() - 1
         })).collect());
     }

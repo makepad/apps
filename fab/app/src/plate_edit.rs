@@ -1516,6 +1516,8 @@ pub fn plate_info(c: Option<&Compiled>, ev: &Evaluated, revision: u64) -> PlateI
                     fab::api::PartSdf { shape: shape.clone(), to_printer: *to_printer, key: *key }
                 }),
                 body_of: p.body_of.as_ref().map(|id| (id.clone(), object_name(compiled.copied(), id))),
+                // (listed for the printed parts: `i` past them reads none)
+                clay_anchor: ev.clay_anchors.get(i).cloned().flatten(),
             }
         })
         .collect();
@@ -1591,6 +1593,24 @@ mod tests {
         }
         let host = ev.plate.parts[0].object.clone();
         assert!(edits(&c, &ev, &PartAction::SetEmbed { objects: vec![host], embed: true }).unwrap().is_empty(), "a printed part is no insert");
+    }
+
+    /// A part whose sculpted clay lost its face says so in the parts list: the plate's part
+    /// carries the evaluation's anchor status, part for part.
+    #[test]
+    fn plate_info_propagates_clay_anchor_needs_reanchor() {
+        use fab::fab_sdf_engine::makepad_csg_sdf::clay::{AnchorStatus, ReanchorReason, RigidPose};
+        let (_, _, c, mut ev) = model("let A = m.box({size: [20mm 10mm 20mm]})\nobject(A)\nlet B = m.box({size: [8mm 8mm 8mm] at: [30mm 0 0]})\nobject(B)\n");
+        assert_eq!(ev.clay_anchors, vec![None, None]);
+        assert!(plate_info(Some(&c), &ev, 1).parts.iter().all(|p| p.clay_anchor.is_none() && !p.needs_reanchor()), "a part without anchored clay has none");
+        let split = AnchorStatus::NeedsReanchor { reason: ReanchorReason::FaceSplit, candidates: vec![(3, RigidPose::IDENTITY), (9, RigidPose::IDENTITY)] };
+        ev.clay_anchors = vec![Some(AnchorStatus::Bound), Some(split.clone())];
+        let info = plate_info(Some(&c), &ev, 2);
+        let of = |i: usize| info.parts.iter().find(|p| p.object == ev.plate.parts[i].object).expect("the part is listed");
+        assert_eq!((of(0).clay_anchor.as_ref(), of(0).needs_reanchor()), (Some(&AnchorStatus::Bound), false), "bound clay is no warning");
+        assert_eq!((of(1).clay_anchor.as_ref(), of(1).needs_reanchor()), (Some(&split), true), "the split face's candidates reach the part");
+        ev.clay_anchors[1] = Some(AnchorStatus::NeedsReanchor { reason: ReanchorReason::FaceDeleted, candidates: Vec::new() });
+        assert!(plate_info(Some(&c), &ev, 3).parts.iter().find(|p| p.object == ev.plate.parts[1].object).unwrap().needs_reanchor(), "a deleted face too");
     }
 
     /// The plate's floor is the heated bed, the build plate and its face, never a part on it:

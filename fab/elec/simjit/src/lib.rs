@@ -36,19 +36,22 @@ impl PlanCompiler for Compiler {
         }
         let ops = u32::try_from(plan.ops()).ok()?;
         let start = Instant::now();
-        let mut f = build(plan)?;
         let resolve = |r| match r {
             Reloc::Value(v) => Some(v),
             _ => None,
         };
-        let emitted = standalone::compile(options(), &mut f, Passes::Blocks, Alloc::Quick, &resolve)?;
+        let compile = |tail_only| standalone::compile(options(), &mut build(plan, tail_only)?, Passes::Blocks, Alloc::Quick, &resolve);
+        let emitted = compile(false)?;
+        let tail = if plan.tail_start > 0 && plan.tail_start < plan.n { Some(compile(true)?) } else { None };
         let stats = CompileStats {
             compile_ns: u64::try_from(start.elapsed().as_nanos()).ok()?,
-            code_bytes: emitted.text_len,
+            code_bytes: emitted.text_len.checked_add(tail.as_ref().map_or(0, |t| t.text_len))?,
             ops,
         };
         Some(Arc::new(NativeLu {
             emitted,
+            tail_start: if tail.is_some() { plan.tail_start } else { 0 },
+            tail,
             n: plan.n as usize,
             slots: plan.slots as usize,
             vals: plan.vals as usize,
@@ -59,6 +62,8 @@ impl PlanCompiler for Compiler {
 
 struct NativeLu {
     emitted: Emitted,
+    tail: Option<Emitted>,
+    tail_start: u32,
     n: usize,
     slots: usize,
     vals: usize,
@@ -68,28 +73,37 @@ struct NativeLu {
 type Entry = relax_backend::host_fn_ptr!(fn(u64, *const f64, *mut f64, *mut f64, *mut f64, *mut f64) -> u64);
 
 impl NativeLu {
-    fn entry(&self) -> Entry {
+    fn entry(code: &Emitted) -> Entry {
         // SAFETY: build declares six integer-class parameters and one integer-class result.
-        // The mapping uses the standalone host ABI and self owns it throughout the call.
-        unsafe { std::mem::transmute(self.emitted.code.ptr()) }
+        // The mapping uses the standalone host ABI and its owner keeps it throughout the call.
+        unsafe { std::mem::transmute(code.code.ptr()) }
     }
-}
-
-impl CompiledLu for NativeLu {
-    fn refactor(&self, vals: &[f64], slots: &mut [f64], recip: &mut [f64]) -> Result<(), u32> {
+    fn run_refactor(&self, code: &Emitted, vals: &[f64], slots: &mut [f64], recip: &mut [f64]) -> Result<(), u32> {
         assert!(vals.len() >= self.vals);
         assert_eq!(slots.len(), self.slots);
         assert_eq!(recip.len(), self.n);
         // SAFETY: every emitted offset fits its checked slice. Op 0 reads vals, writes
         // only through the two exclusive slices, and never accesses the solve arguments.
         let status = unsafe {
-            (self.entry())(0, vals.as_ptr(), slots.as_mut_ptr(), recip.as_mut_ptr(), ptr::null_mut(), ptr::null_mut())
+            Self::entry(code)(0, vals.as_ptr(), slots.as_mut_ptr(), recip.as_mut_ptr(), ptr::null_mut(), ptr::null_mut())
         };
         match status {
             u64::MAX => Ok(()),
             k => Err(k as u32),
         }
     }
+}
+
+impl CompiledLu for NativeLu {
+    fn refactor(&self, vals: &[f64], slots: &mut [f64], recip: &mut [f64]) -> Result<(), u32> {
+        self.run_refactor(&self.emitted, vals, slots, recip)
+    }
+
+    fn refactor_tail(&self, vals: &[f64], slots: &mut [f64], recip: &mut [f64]) -> Result<(), u32> {
+        self.run_refactor(self.tail.as_ref().unwrap_or(&self.emitted), vals, slots, recip)
+    }
+
+    fn tail_start(&self) -> u32 { self.tail_start }
 
     fn solve(&self, slots: &[f64], recip: &[f64], b: &mut [f64], w: &mut [f64]) {
         assert_eq!(slots.len(), self.slots);
@@ -99,7 +113,7 @@ impl CompiledLu for NativeLu {
         // SAFETY: op 1 ignores vals and only reads slots and recip. Its stores target
         // the exclusive b and w slices, with every offset checked at compile time.
         unsafe {
-            (self.entry())(
+            Self::entry(&self.emitted)(
                 1, ptr::null(), slots.as_ptr().cast_mut(), recip.as_ptr().cast_mut(), b.as_mut_ptr(), w.as_mut_ptr(),
             );
         }
@@ -125,7 +139,7 @@ impl Array {
     }
 }
 
-fn build(plan: &LuPlan) -> Option<Func> {
+fn build(plan: &LuPlan, tail_only: bool) -> Option<Func> {
     let n = plan.n as usize;
     let ptr_len = n.checked_add(1)?;
     if plan.columns.len() != n
@@ -141,22 +155,36 @@ fn build(plan: &LuPlan) -> Option<Func> {
         return None;
     }
 
-    let mut f = Func::new("sparse_lu".into(), 0);
+    let name = if tail_only { "refactor_tail" } else { "sparse_lu" };
+    let mut f = Func::new(name.into(), 0);
     let [op, vals, slots, recip, b, w] = std::array::from_fn(|_| f.vreg(Cls::I));
     f.params.extend([op, vals, slots, recip, b, w]);
     f.rets.push(Cls::I);
     let entry = f.block();
-    let refactor = f.block();
-    let solve = f.block();
-    f.blocks[entry as usize].term = Term::Branch(op, solve, refactor);
-
+    let vals = Array { base: vals, len: plan.vals };
     let slots = Array { base: slots, len: plan.slots };
     let recip = Array { base: recip, len: plan.n };
-    let mut ir = Builder { f, cur: refactor };
-    ir.refactor(plan, Array { base: vals, len: plan.vals }, slots, recip)?;
-    ir.cur = solve;
-    ir.solve(plan, slots, recip, Array { base: b, len: plan.n }, Array { base: w, len: plan.n })?;
+    let mut ir = Builder { f, cur: entry };
+    if tail_only {
+        ir.refactor(plan, plan.tail_start, vals, slots, recip)?;
+    } else {
+        let refactor = ir.f.block();
+        let solve = ir.f.block();
+        ir.term(Term::Branch(op, solve, refactor));
+        ir.cur = refactor;
+        ir.refactor(plan, 0, vals, slots, recip)?;
+        ir.cur = solve;
+        ir.solve(plan, slots, recip, Array { base: b, len: plan.n }, Array { base: w, len: plan.n })?;
+    }
     Some(ir.f)
+}
+
+#[derive(Clone, Copy)]
+struct PivotConstants {
+    zero: VReg,
+    one: VReg,
+    tol: VReg,
+    infinity: VReg,
 }
 
 struct Builder {
@@ -219,64 +247,68 @@ impl Builder {
         self.store(dst, i, new)
     }
 
-    fn refactor(&mut self, p: &LuPlan, vals: Array, slots: Array, recip: Array) -> Option<()> {
-        let zero = self.float(0.0);
-        let one = self.float(1.0);
-        let tol = self.float(p.pivot_tol);
-        let infinity = self.float(f64::INFINITY);
-        for (k, col) in (0..p.n).zip(&p.columns) {
-            for &(slot, value) in p.loads.get(col.loads.start as usize..col.loads.end as usize)? {
-                let v = if value == 0 {
-                    zero
-                } else {
-                    let input = self.load(vals, value)?;
-                    self.bin(FOp::Add, zero, input)
-                };
-                self.store(slots, slot, v)?;
-            }
-            for (u_slot, subs) in p.updates.get(col.updates.start as usize..col.updates.end as usize)? {
-                let u = self.load(slots, *u_slot)?;
-                for &(dst, l_slot) in p.subs.get(subs.start as usize..subs.end as usize)? {
-                    let l = self.load(slots, l_slot)?;
-                    self.sub_product(slots, dst, l, u)?;
-                }
-            }
-            let diag = self.load(slots, col.diag)?;
-            let magnitude = self.abs(diag);
-            let mut max = magnitude;
-            for i in col.lower.clone() {
-                let l = self.load(slots, i)?;
-                let x = self.abs(l);
-                // max and x are magnitudes. Replace a NaN accumulator with x, and keep
-                // a numeric accumulator when x is NaN (the ordered greater test is false).
-                let greater = self.cmp(Cond::Gt, x, max);
-                let max_nan = self.cmp(Cond::Ne, max, max);
-                let take_x = self.value(Cls::I, |d| Inst::IBin(IOp::Or, U64, d, greater, max_nan));
-                max = self.value(Cls::F64, |d| Inst::Sel(d, take_x, x, max));
-            }
-            let positive = self.cmp(Cond::Gt, magnitude, zero);
-            let threshold = self.bin(FOp::Mul, tol, max);
-            let large = self.cmp(Cond::Ge, magnitude, threshold);
-            // A maximum of absolute values is finite exactly when it is ordered below +inf.
-            let finite = self.cmp(Cond::Lt, max, infinity);
-            let usable = self.value(Cls::I, |d| Inst::IBin(IOp::And, U64, d, positive, large));
-            let ok = self.value(Cls::I, |d| Inst::IBin(IOp::And, U64, d, usable, finite));
-            let next = self.f.block();
-            let failed = self.f.block();
-            self.term(Term::Branch(ok, next, failed));
-            self.cur = failed;
-            self.ret(i64::from(k));
-            self.cur = next;
-
-            let inv = self.bin(FOp::Div, one, diag);
-            self.store(recip, k, inv)?;
-            for i in col.lower.clone() {
-                let l = self.load(slots, i)?;
-                let scaled = self.bin(FOp::Mul, l, inv);
-                self.store(slots, i, scaled)?;
-            }
+    fn refactor(&mut self, p: &LuPlan, first: u32, vals: Array, slots: Array, recip: Array) -> Option<()> {
+        let constants = PivotConstants { zero: self.float(0.0), one: self.float(1.0), tol: self.float(p.pivot_tol), infinity: self.float(f64::INFINITY) };
+        for k in first..p.n {
+            self.emit_column(p, k, vals, slots, recip, constants)?;
         }
         self.ret(-1);
+        Some(())
+    }
+
+    fn emit_column(&mut self, p: &LuPlan, k: u32, vals: Array, slots: Array, recip: Array, constants: PivotConstants) -> Option<()> {
+        let PivotConstants { zero, one, tol, infinity } = constants;
+        let col = &p.columns[k as usize];
+        for &(slot, value) in p.loads.get(col.loads.start as usize..col.loads.end as usize)? {
+            let v = if value == 0 {
+                zero
+            } else {
+                let input = self.load(vals, value)?;
+                self.bin(FOp::Add, zero, input)
+            };
+            self.store(slots, slot, v)?;
+        }
+        for (u_slot, subs) in p.updates.get(col.updates.start as usize..col.updates.end as usize)? {
+            let u = self.load(slots, *u_slot)?;
+            for &(dst, l_slot) in p.subs.get(subs.start as usize..subs.end as usize)? {
+                let l = self.load(slots, l_slot)?;
+                self.sub_product(slots, dst, l, u)?;
+            }
+        }
+        let diag = self.load(slots, col.diag)?;
+        let magnitude = self.abs(diag);
+        let mut max = magnitude;
+        for i in col.lower.clone() {
+            let l = self.load(slots, i)?;
+            let x = self.abs(l);
+            // max and x are magnitudes, max starting at |d|. For a d that is not NaN, max
+            // never is (only an x ordered above it replaces it), so the ordered greater test
+            // is `f64::max`: a NaN x keeps max, and equal magnitudes have equal bits. For a
+            // NaN d the pivot check fails on `|d| > 0` whatever max holds.
+            let greater = self.cmp(Cond::Gt, x, max);
+            max = self.value(Cls::F64, |d| Inst::Sel(d, greater, x, max));
+        }
+        let positive = self.cmp(Cond::Gt, magnitude, zero);
+        let threshold = self.bin(FOp::Mul, tol, max);
+        let large = self.cmp(Cond::Ge, magnitude, threshold);
+        // A maximum of absolute values is finite exactly when it is ordered below +inf.
+        let finite = self.cmp(Cond::Lt, max, infinity);
+        let usable = self.value(Cls::I, |d| Inst::IBin(IOp::And, U64, d, positive, large));
+        let ok = self.value(Cls::I, |d| Inst::IBin(IOp::And, U64, d, usable, finite));
+        let next = self.f.block();
+        let failed = self.f.block();
+        self.term(Term::Branch(ok, next, failed));
+        self.cur = failed;
+        self.ret(i64::from(k));
+        self.cur = next;
+
+        let inv = self.bin(FOp::Div, one, diag);
+        self.store(recip, k, inv)?;
+        for i in col.lower.clone() {
+            let l = self.load(slots, i)?;
+            let scaled = self.bin(FOp::Mul, l, inv);
+            self.store(slots, i, scaled)?;
+        }
         Some(())
     }
 
@@ -342,5 +374,36 @@ impl Builder {
         }
         self.ret(0);
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fab_elec_sim::sparse::{compiled::CodeCache, lu::SparseLu, order::min_degree_ranked, pattern::Pattern};
+
+    #[test]
+    fn identical_pivots_with_different_tails_get_distinct_cached_code() {
+        let (pat, _) = Pattern::from_entries(5, &[(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]);
+        let pat = Arc::new(pat);
+        let vals = [0.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let plan = |rank: &[u8]| {
+            let mut lu = SparseLu::new(pat.clone(), Arc::new(min_degree_ranked(&pat, rank)));
+            lu.factor(&vals).unwrap();
+            Arc::new(lu.plan().unwrap())
+        };
+        let tail = plan(&[0, 0, 0, 0, 1]);
+        let full = plan(&[]);
+        assert_eq!((&full.q, &full.piv), (&tail.q, &tail.piv));
+        let cache = CodeCache::default();
+        cache.put(tail.clone(), Compiler.compile(&tail).unwrap());
+        assert!(cache.get(&full).is_none(), "full-only plan cannot adopt tail code");
+        cache.put(full.clone(), Compiler.compile(&full).unwrap());
+        assert_eq!(cache.get(&tail).unwrap().tail_start(), 4);
+        let code = cache.get(&full).unwrap();
+        assert_eq!(code.tail_start(), 0);
+        let mut singular = vals;
+        singular[1] = 0.0;
+        assert_eq!(code.refactor_tail(&singular, &mut [0.0; 5], &mut [0.0; 5]), Err(0), "full-only entry checks the first pivot");
     }
 }

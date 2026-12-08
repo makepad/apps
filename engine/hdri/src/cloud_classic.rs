@@ -19,8 +19,8 @@ use crate::caster::RowRunner;
 use crate::volumetric::{Cancelled, VolumeParts, VolumetricClouds};
 use crate::{cloud_layer_seed, ClassicLook, CloudGenus, CloudLayerParams};
 
-/// Where a layer stands, the stack's order key: a Cumulus, an Altocumulus (its shell), and a Stratocumulus or
-/// Nimbostratus with Volume on (marched or drawn flat), at base + 0.3 x (tops - base), where the held form draws a
+/// Where a layer stands, the stack's order key: a Cumulus, an Altocumulus (its shell), a storm base, and a
+/// Stratocumulus or Nimbostratus with Volume on (marched or drawn flat), at base + 0.3 x (tops - base), where the held form draws a
 /// marched layer (design §5.7); every other layer, Cirrus and Stratus included, at its base.
 pub fn stand_height_m(layer: &CloudLayerParams, genus: CloudGenus) -> f32 {
     let lifted = |base: f32, tops: f32| base + 0.3 * (tops - base);
@@ -40,6 +40,11 @@ pub fn stand_height_m(layer: &CloudLayerParams, genus: CloudGenus) -> f32 {
         CloudGenus::Nimbostratus => {
             let block = layer.nimbostratus_params();
             if block.volume { lifted(block.base_m, block.tops_m) } else { block.base_m }
+        }
+        // a storm base is always marched; at its base a layer standing inside its shell sorted over it and shaded it
+        CloudGenus::StormBase => {
+            let block = layer.stormbase_params();
+            lifted(block.base_m, block.tops_m)
         }
         _ => layer.base_m(),
     }

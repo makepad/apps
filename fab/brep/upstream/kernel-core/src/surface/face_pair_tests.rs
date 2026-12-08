@@ -1,0 +1,346 @@
+
+    use super::*;
+    use crate::kernel::KernelOptions;
+
+    fn kernel() -> Kernel {
+        Kernel::new(&KernelOptions::default())
+    }
+
+    fn plane(p: [f64; 3], n: [f64; 3]) -> OutwardPlane {
+        OutwardPlane {
+            point: Vec3::new(p[0], p[1], p[2]),
+            outward: Vec3::new(n[0], n[1], n[2]),
+        }
+    }
+
+    #[test]
+    fn a_plates_two_faces_are_its_thickness_apart_with_the_mid_plane_between() {
+        // A plate 2 thick: top at z = 2 facing up, bottom at z = 0 facing down. The points need
+        // not be above one another.
+        let top = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        let bottom = plane([5.0, -3.0, 0.0], [0.0, 0.0, -1.0]);
+        let pair = facing_planes(&kernel(), &top, &bottom).unwrap().unwrap();
+        assert!((pair.thickness - 2.0).abs() < 1e-12, "{pair:?}");
+        assert!((pair.mid_point.z - 1.0).abs() < 1e-12, "{pair:?}");
+        assert!((pair.toward_first.z - 1.0).abs() < 1e-12);
+        // The other way round: the same wall, the mid plane at the same place.
+        let back = facing_planes(&kernel(), &bottom, &top).unwrap().unwrap();
+        assert!((back.thickness - 2.0).abs() < 1e-12);
+        assert!((back.mid_point.z - 1.0).abs() < 1e-12);
+        assert!((back.toward_first.z + 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_answer_does_not_depend_on_the_normals_length_or_the_frame() {
+        // A wall 3 thick across the diagonal (1, 1, 0)/sqrt 2, normals not unit.
+        let s = 0.5_f64.sqrt();
+        let a = plane([3.0 * s, 3.0 * s, 0.0], [10.0 * s, 10.0 * s, 0.0]);
+        let b = plane([0.0, 0.0, 7.0], [-s, -s, 0.0]);
+        let pair = facing_planes(&kernel(), &a, &b).unwrap().unwrap();
+        assert!((pair.thickness - 3.0).abs() < 1e-12, "{pair:?}");
+        let mid_distance = pair.mid_point.dot(Vec3::new(s, s, 0.0));
+        assert!((mid_distance - 1.5).abs() < 1e-12, "{pair:?}");
+    }
+
+    #[test]
+    fn planes_that_bound_air_or_nothing_do_not_pair() {
+        let k = kernel();
+        // Normals pointing toward each other: a gap, not a wall.
+        let low = plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let high = plane([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]);
+        assert_eq!(facing_planes(&k, &low, &high).unwrap(), None);
+        // Opposite and at the same place: nothing between them.
+        let same_a = plane([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+        let same_b = plane([4.0, 4.0, 1.0], [0.0, 0.0, -1.0]);
+        assert_eq!(facing_planes(&k, &same_a, &same_b).unwrap(), None);
+        // Just past the zone tolerance apart pairs; at it does not.
+        let zone = k.tolerances.zone_tol_3d;
+        let thin = plane([0.0, 0.0, 2.0 * zone], [0.0, 0.0, 1.0]);
+        let floor = plane([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        assert!(facing_planes(&k, &thin, &floor).unwrap().is_some());
+        let at_zone = plane([0.0, 0.0, zone], [0.0, 0.0, 1.0]);
+        assert_eq!(facing_planes(&k, &at_zone, &floor).unwrap(), None);
+    }
+
+    #[test]
+    fn a_tilt_within_the_angular_tolerance_pairs_and_one_past_it_does_not() {
+        let k = kernel();
+        let top = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        let tilted = |deg: f64| {
+            let t = deg.to_radians();
+            plane([0.0, 0.0, 0.0], [det::sin(t), 0.0, -det::cos(t)])
+        };
+        // The tolerance is 0.5 degrees.
+        assert!(facing_planes(&k, &top, &tilted(0.4)).unwrap().is_some());
+        assert_eq!(facing_planes(&k, &top, &tilted(0.6)).unwrap(), None);
+        // Along the same normals (not opposite) never pairs.
+        assert_eq!(
+            facing_planes(&k, &top, &plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])).unwrap(),
+            None
+        );
+        // Perpendicular walls (a rim and a face) never pair.
+        assert_eq!(
+            facing_planes(&k, &top, &plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_tilted_second_plane_gives_one_thickness_whichever_point_represents_it() {
+        // `a` is z = 2 facing up; `b` passes through the origin with normal (sin t, 0, -cos t),
+        // t = 0.4 degrees (within the tolerance). The normal line through (0, 0, 2) is the z axis,
+        // which meets `b` at the origin: thickness 2, mid point (0, 0, 1). The point
+        // (1000, 0, 1000 tan t) is on `b` too, (1000 sin t - 1000 tan t cos t = 0), and must give
+        // the same answer.
+        let k = kernel();
+        let t = 0.4_f64.to_radians();
+        let top = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        let n = [det::sin(t), 0.0, -det::cos(t)];
+        for p in [[0.0, 0.0, 0.0], [1000.0, 0.0, 1000.0 * det::tan(t)]] {
+            let pair = facing_planes(&k, &top, &plane(p, n)).unwrap().unwrap();
+            assert!((pair.thickness - 2.0).abs() < 1e-9, "{p:?}: {pair:?}");
+            assert!(
+                (pair.mid_point - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9,
+                "{pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_input_is_refused_not_answered() {
+        let k = kernel();
+        let good = plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        for bad in [
+            plane([f64::NAN, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            plane([0.0, f64::INFINITY, 0.0], [0.0, 0.0, -1.0]),
+            plane([0.0, 0.0, 0.0], [0.0, f64::NAN, -1.0]),
+            plane([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ] {
+            assert!(facing_planes(&k, &good, &bad).is_err(), "{bad:?}");
+            assert!(facing_planes(&k, &bad, &good).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A wedge: the bottom face z = 0 (facing down) and the top face through (0, 0, 2) tilted
+    /// `deg` about the y axis, rising with x (`z = 2 + x tan deg`, facing up and back).
+    fn wedge(deg: f64) -> (OutwardPlane, OutwardPlane) {
+        let t = deg.to_radians();
+        let top = plane([0.0, 0.0, 2.0], [-det::sin(t), 0.0, det::cos(t)]);
+        let bottom = plane([7.0, 3.0, 0.0], [0.0, 0.0, -1.0]);
+        (top, bottom)
+    }
+
+    #[test]
+    fn a_wedges_bisector_halves_the_draft_through_the_line_the_faces_meet_in() {
+        let k = kernel();
+        let deg = 4.0_f64;
+        let (top, bottom) = wedge(deg);
+        let d = drafted_planes(&k, &top, &bottom).unwrap().unwrap();
+        assert!((d.draft_degrees - deg).abs() < 1e-12, "{d:?}");
+        assert!((d.draft - deg.to_radians()).abs() < 1e-12);
+        // The bisector is tilted half the draft, its normal toward the top face.
+        let half = (deg * 0.5).to_radians();
+        let m = d.bisector.outward;
+        assert!(
+            (m - Vec3::new(-det::sin(half), 0.0, det::cos(half))).length() < 1e-12,
+            "{m:?}"
+        );
+        // The faces meet on the line z = 0, x = -2 / tan(deg); the bisector passes through it.
+        let line = Vec3::new(-2.0 / det::tan(deg.to_radians()), 0.0, 0.0);
+        assert!(line.distance_along(d.bisector.point, m).abs() < 1e-9);
+        // The frame: x along the line (the y axis), y in the bisector, x cross y the normal.
+        assert!((d.x.cross(d.y) - m).length() < 1e-12);
+        assert!(d.x.x.abs() < 1e-12 && d.x.z.abs() < 1e-12 && (d.x.y.abs() - 1.0).abs() < 1e-12);
+        assert!(d.y.dot(m).abs() < 1e-12);
+        // `s` along the bisector from the line, the wall is 2 s tan(draft / 2) thick.
+        let along = Vec3::new(det::cos(half), 0.0, det::sin(half));
+        let s = [5.0, 28.6, 100.0];
+        let points: Vec<Vec3> = s.iter().map(|s| line + along * *s).collect();
+        let t = drafted_thickness(&k, &top, &bottom, &points).unwrap();
+        for (s, t) in s.iter().zip(&t) {
+            let expected = 2.0 * s * det::tan(half);
+            assert!(
+                (t - expected).abs() < 1e-9,
+                "at {s}: {t} against {expected}"
+            );
+        }
+        // A point off the bisector, (0, 0, 1): the chord along the bisector's normal through it
+        // is the sum of its depths behind the two planes over cos(draft / 2).
+        let p = Vec3::new(0.0, 0.0, 1.0);
+        let da = det::cos(deg.to_radians()) * (1.0 - 2.0);
+        let db = -1.0;
+        let t = drafted_thickness(&k, &top, &bottom, &[p]).unwrap();
+        assert!((t[0] + (da + db) / det::cos(half)).abs() < 1e-12, "{t:?}");
+        // Either face first: the same bisector, its normal toward the other face.
+        let back = drafted_planes(&k, &bottom, &top).unwrap().unwrap();
+        assert!((back.bisector.outward + m).length() < 1e-12);
+        assert!(line.distance_along(back.bisector.point, m).abs() < 1e-9);
+        let t_back = drafted_thickness(&k, &bottom, &top, &points).unwrap();
+        let t_fwd = drafted_thickness(&k, &top, &bottom, &points).unwrap();
+        for (x, y) in t_fwd.iter().zip(&t_back) {
+            assert!((x - y).abs() < 1e-9, "{x} against {y}");
+        }
+    }
+
+    #[test]
+    fn past_the_line_the_faces_meet_in_and_across_air_the_thickness_is_negative() {
+        let k = kernel();
+        let (top, bottom) = wedge(3.0);
+        let line = Vec3::new(-2.0 / det::tan(3.0_f64.to_radians()), 0.0, 0.0);
+        let beyond = line - Vec3::new(10.0, 0.0, 0.0);
+        let on_line = drafted_thickness(&k, &top, &bottom, &[line, beyond]).unwrap();
+        assert!(on_line[0].abs() < 1e-9, "{on_line:?}");
+        assert!(on_line[1] < 0.0, "{on_line:?}");
+        // Normals toward each other across a gap: a bisector, but no wall anywhere near.
+        let t = 3.0_f64.to_radians();
+        let floor = plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let roof = plane([0.0, 0.0, 2.0], [det::sin(t), 0.0, -det::cos(t)]);
+        assert!(drafted_planes(&k, &floor, &roof).unwrap().is_some());
+        let gap = drafted_thickness(&k, &floor, &roof, &[Vec3::new(0.0, 0.0, 1.0)]).unwrap();
+        assert!(gap[0] < 0.0, "{gap:?}");
+    }
+
+    #[test]
+    fn parallel_or_same_way_planes_are_not_drafted() {
+        let k = kernel();
+        // Parallel within the angular tolerance (0.5 degrees): `facing_planes` pairs them.
+        let (top, bottom) = wedge(0.4);
+        assert_eq!(drafted_planes(&k, &top, &bottom).unwrap(), None);
+        assert!(drafted_thickness(&k, &top, &bottom, &[Vec3::new(0.0, 0.0, 1.0)]).is_err());
+        let (top, bottom) = wedge(0.6);
+        assert!(drafted_planes(&k, &top, &bottom).unwrap().is_some());
+        // Normals the same way, or at right angles: no wall between them.
+        let up = plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let tilted_up = plane([0.0, 0.0, 2.0], [0.1, 0.0, 1.0]);
+        assert_eq!(drafted_planes(&k, &up, &tilted_up).unwrap(), None);
+        let side = plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert_eq!(drafted_planes(&k, &up, &side).unwrap(), None);
+    }
+
+    #[test]
+    fn a_plane_moves_behind_itself_by_the_inset() {
+        let p = inset(&plane([1.0, 2.0, 3.0], [0.0, 0.0, 5.0]), 0.25).unwrap();
+        assert!((p.point - Vec3::new(1.0, 2.0, 2.75)).length() < 1e-12);
+        assert!((p.outward - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-12);
+        assert!(inset(&plane([0.0; 3], [0.0; 3]), 1.0).is_err());
+        // A normal whose squared length overflows still gives its direction.
+        let far = inset(&plane([1.0, 2.0, 3.0], [0.0, 0.0, 1e200]), 0.25).unwrap();
+        assert!(
+            (far.point - Vec3::new(1.0, 2.0, 2.75)).length() < 1e-12,
+            "{far:?}"
+        );
+        assert!(
+            (far.outward - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-12,
+            "{far:?}"
+        );
+        assert!(inset(&plane([0.0; 3], [0.0, 0.0, 1.0]), f64::NAN).is_err());
+    }
+
+    #[test]
+    fn planes_far_from_the_origin_keep_their_bisector_and_overflow_is_refused() {
+        let k = kernel();
+        // Both planes through (0, 0, 1e308), the second tilted 3 degrees: the shared point is on
+        // the bisector, read relative to it, with no overflow.
+        let t = 3.0_f64.to_radians();
+        let far = [0.0, 0.0, 1e308];
+        let a = plane(far, [0.0, 0.0, 1.0]);
+        let b = plane(far, [det::sin(t), 0.0, -det::cos(t)]);
+        let d = drafted_planes(&k, &a, &b).unwrap().unwrap();
+        assert_eq!(d.bisector.point, Vec3::new(0.0, 0.0, 1e308), "{d:?}");
+        // An inset that would carry a plane past the representable range is refused; a finite
+        // one either way is not.
+        let top = plane([0.0, 0.0, 1e308], [0.0, 0.0, 1.0]);
+        assert!(inset(&top, -1e308).is_err());
+        assert!(inset(&top, 1e300).is_ok() && inset(&top, -1e300).is_ok());
+        // Both planes through (0, 0, -1e308) and a point at (0, 0, 1e308): the two distances
+        // are opposite infinities, and their sum no number: refused, not answered as NaN.
+        let low = [0.0, 0.0, -1e308];
+        let (a, b) = (plane(low, [0.0, 0.0, 1.0]), plane(low, [0.05, 0.0, -1.0]));
+        assert!(drafted_thickness(&k, &a, &b, &[Vec3::new(0.0, 0.0, 1e308)]).is_err());
+    }
+
+    #[test]
+    fn a_normal_of_any_finite_length_gives_its_direction() {
+        let k = kernel();
+        let (top, bottom) = wedge(3.0);
+        let want = drafted_planes(&k, &top, &bottom).unwrap().unwrap();
+        // The wedge's normals scaled so that their squared length overflows, or underflows.
+        for s in [1e200, 1e-200] {
+            let big = |p: &OutwardPlane| OutwardPlane {
+                point: p.point,
+                outward: p.outward * s,
+            };
+            let d = drafted_planes(&k, &big(&top), &big(&bottom))
+                .unwrap()
+                .unwrap();
+            assert!(
+                (d.bisector.outward.length() - 1.0).abs() < 1e-12,
+                "{s:e}: {d:?}"
+            );
+            assert!(
+                (d.bisector.outward - want.bisector.outward).length() < 1e-12,
+                "{s:e}: {d:?}"
+            );
+            assert!((d.draft - want.draft).abs() < 1e-12, "{s:e}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn a_drafted_walls_thickness_grows_along_its_gradient() {
+        // The 3 degree wedge: the gradient lies in the bisector, square to the line the faces
+        // meet in (along y), 2 tan 1.5 degrees long, and moving along it changes the thickness
+        // by its length per mm.
+        let k = kernel();
+        let (top, bottom) = wedge(3.0);
+        let d = drafted_planes(&k, &top, &bottom).unwrap().unwrap();
+        let g = drafted_thickness_gradient(&k, &top, &bottom).unwrap();
+        let want = 2.0 * det::tan(1.5_f64.to_radians());
+        assert!((g.length() - want).abs() < 1e-12, "{g:?}");
+        assert!(
+            g.dot(d.bisector.outward).abs() < 1e-12 && g.dot(d.x).abs() < 1e-12,
+            "{g:?} {d:?}"
+        );
+        let p = d.bisector.point + d.y * 10.0;
+        let q = p + g * (1.0 / g.length()) * 5.0;
+        let t = drafted_thickness(&k, &top, &bottom, &[p, q]).unwrap();
+        assert!((t[1] - t[0] - 5.0 * want).abs() < 1e-9, "{t:?}");
+        // Parallel planes have no gradient to give.
+        let flat = plane([0.0, 0.0, -1.0], [0.0, 0.0, -1.0]);
+        let lid = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        assert!(drafted_thickness_gradient(&k, &lid, &flat).is_err());
+    }
+
+    #[test]
+    fn the_contact_offset_is_the_thickest_times_half_the_draft() {
+        let at = drafted_contact_offset(4.0, 6.0).unwrap();
+        assert!(
+            (at - 4.0 * 6.0_f64.to_radians() * 0.5).abs() < 1e-15,
+            "{at}"
+        );
+        assert_eq!(drafted_contact_offset(4.0, 0.0).unwrap(), 0.0);
+        for (t, d) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::INFINITY),
+            (-1.0, 1.0),
+            (1.0, -1.0),
+        ] {
+            assert!(drafted_contact_offset(t, d).is_err(), "{t} {d}");
+        }
+    }
+
+    #[test]
+    fn drafted_hostile_input_is_refused() {
+        let k = kernel();
+        let (top, bottom) = wedge(3.0);
+        for bad in [
+            plane([f64::NAN, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            plane([0.0, 0.0, 0.0], [0.0, f64::INFINITY, -1.0]),
+            plane([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ] {
+            assert!(drafted_planes(&k, &top, &bad).is_err(), "{bad:?}");
+            assert!(drafted_planes(&k, &bad, &top).is_err(), "{bad:?}");
+        }
+        assert!(drafted_thickness(&k, &top, &bottom, &[Vec3::new(f64::NAN, 0.0, 0.0)]).is_err());
+    }
+
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

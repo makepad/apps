@@ -145,6 +145,8 @@ pub struct RegBank {
     model: Vec<RegModel>,
     last: Vec<Last>,
     slots: Vec<u32>,
+    /// Moves with every set value (`Bank::state_gen`).
+    state_gen: u64,
 }
 
 const SLOTS: usize = 12;
@@ -152,7 +154,7 @@ const SLOTS: usize = 12;
 impl RegBank {
     pub fn new(inst: Vec<Reg>, model: Vec<RegModel>) -> Self {
         let n = inst.len();
-        Self { inst, model, last: vec![Last::default(); n], slots: Vec::new() }
+        Self { inst, model, last: vec![Last::default(); n], slots: Vec::new(), state_gen: 0 }
     }
     fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
         for i in insts {
@@ -310,7 +312,11 @@ impl Bank for RegBank {
             "rout" => m.rout = v,
             _ => return false,
         }
+        self.state_gen = self.state_gen.wrapping_add(1);
         true
+    }
+    fn state_gen(&self) -> u64 {
+        self.state_gen
     }
     fn param(&self, inst: usize, key: &str) -> Option<f64> {
         let m = self.model.get(inst)?;

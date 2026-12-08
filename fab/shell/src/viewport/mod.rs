@@ -154,6 +154,10 @@ pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
     fab_sdf_tiles::script_mod(vm);
     print::script_mod(vm);
     force::script_mod(vm);
+    // The clay layer's bulk brick sampling: the field evaluator, the job runtime, its kernels.
+    fab_sdf_engine::compute::script_mod(vm);
+    fab_sdf_engine::gpu_jobs::script_mod(vm);
+    fab_sdf_engine::clay_gpu::script_mod(vm);
     clay::script_mod(vm);
     fab_elec_view::live::script_mod(vm);
     fab_elec_view::live::strip::script_mod(vm);
@@ -1853,6 +1857,10 @@ impl FabViewport {
     pub fn handle_hidden(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
         self.dismiss_menu(cx, state);
+        // A hidden pane's reset reaches `handle_event` below; the loss goes from here.
+        if let Event::GpuLost = event {
+            state.scene_gpu.borrow_mut().clay_gpu_device_lost(cx);
+        }
         let full = match event {
             Event::GpuReset | Event::ScriptReapply | Event::LiveEdit | Event::DrawShadersReady
             | Event::WindowLostFocus(_) | Event::Pause | Event::Background | Event::Timer(_) => true,
@@ -2113,6 +2121,9 @@ impl FabViewport {
     fn handle_tracer(&mut self, cx: &mut Cx, event: &Event) {
         let scene = self.scene().clone();
         let mut scene = scene.borrow_mut();
+        if matches!(event, Event::Signal) {
+            scene.pump_clay_gpu(cx);
+        }
         if matches!(event, Event::Signal) && (scene.sdf.borrow_mut().take_woke() | scene.clay_layer.take_woke()) {
             scene.sdf_look = true;
             if !makepad_xr_stream::XrDesktopFreeze::active(cx) {
@@ -4269,7 +4280,11 @@ impl Widget for FabViewport {
             if self.pane == state.view.lead_plate() { self.handle_scan(cx, event); }
             self.handle_tracer(cx, event);
         }
+        if let Event::GpuLost = event {
+            state.scene_gpu.borrow_mut().clay_gpu_device_lost(cx);
+        }
         if let Event::GpuReset = event {
+            state.scene_gpu.borrow_mut().clay_gpu_device_reset(cx);
             if let Some(trace) = &mut self.traced {
                 trace.invalidate(self.pane, "GPU reset");
             }

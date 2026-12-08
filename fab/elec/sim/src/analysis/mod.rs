@@ -224,6 +224,10 @@ pub fn run(c: &SimCircuit, a: &Analysis, sink: &mut dyn Sink, ctl: &Control) -> 
             return exact::tran(c, spec, sink, ctl);
         }
     }
+    run_once(c, a, sink, ctl)
+}
+
+pub(super) fn run_once(c: &SimCircuit, a: &Analysis, sink: &mut dyn Sink, ctl: &Control) -> Result<Summary, SimDiag> {
     let mut s = Solver::new(c)?;
     sink.begin(&s.unknowns);
     let mut aid = None;

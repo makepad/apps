@@ -1177,7 +1177,7 @@ const HOUSING_WALL: f64 = 0.6;
 
 fn housing_inputs(k: &mut Kernel) -> Result<(Body, Vec<FaceId>), BrepError> {
     let mut b = ops::make_box(k, HOUSING_SIZE)?;
-    let top = makepad_csg_brep_model::engine::select_edges(k, &mut b, &housing_edges(), None, &mut Vec::new())?;
+    let top = makepad_csg_brep_model::engine::select_edges(k, &mut b, &housing_edges(), None, None, &mut Vec::new())?;
     ops::fillet(k, &mut b, &top, HOUSING_ROUND)?;
     let bottom: Vec<_> = query::faces(k, &mut b)?.into_iter()
         .filter(|f| f.normal.is_some_and(|n| n[1] < -0.999)).map(|f| f.id).collect();

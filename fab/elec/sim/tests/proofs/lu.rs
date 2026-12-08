@@ -1,7 +1,12 @@
 //! T21: the sparse LU against the dense one on random circuit-patterned matrices.
 
 use fab_elec_sim::num::{Scalar, C64};
+use fab_elec_sim::sparse::compiled::{CompileStats, CompiledLu, LuPlan, PlanCompiler, PlanJit, JIT_AFTER};
+use fab_elec_sim::sparse::lu::SparseLu;
+use fab_elec_sim::sparse::order::{min_degree, min_degree_ranked};
 use fab_elec_sim::sparse::{Layout, Lu};
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 struct Lcg(u64);
 impl Lcg {
@@ -76,6 +81,83 @@ fn backward<S: Scalar>(n: usize, e: &[(u32, u32, f64)], val: &impl Fn(usize, f64
     let norm = |v: &[S]| v.iter().map(|v| v.mag()).fold(0.0, f64::max);
     let an = row_sum.iter().cloned().fold(0.0, f64::max);
     norm(&r) / (an * norm(x) + norm(b))
+}
+
+#[test]
+fn min_degree_ranked_places_nonlinear_last_preserving_btf() {
+    // Two diagonal blocks joined by a one-way edge. The two-column block exercises the
+    // small-block shortcut; the larger one must update degrees across rank boundaries.
+    let rank = [2, 0, 1, 0, 2, 0, 1, 0];
+    let n = rank.len();
+    let mut entries: Vec<_> = (0..n as u32).map(|c| (c, c, 5.0)).collect();
+    for (a, b) in [(0, 1), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7)] {
+        entries.extend([(a, b, -0.75), (b, a, 0.5)]);
+    }
+    entries.push((1, 2, -0.25));
+    let (layout, vals) = assemble(n, &entries, false, |_, x| x);
+    let Layout::Sparse { pat, .. } = layout else { unreachable!() };
+    let plain = min_degree(&pat);
+    let ranked = min_degree_ranked(&pat, &rank);
+    assert_eq!(plain.blocks, [0, 2, 8]);
+    assert_eq!(ranked.blocks, plain.blocks, "block boundaries");
+    for bounds in plain.blocks.windows(2) {
+        let steps = bounds[0] as usize..bounds[1] as usize;
+        let cols = &ranked.q[steps.clone()];
+        assert!(cols.windows(2).all(|w| rank[w[0] as usize] <= rank[w[1] as usize]), "ranks in block {steps:?}");
+        let sorted = |cols: &[u32]| { let mut v = cols.to_vec(); v.sort_unstable(); v };
+        assert_eq!(sorted(cols), sorted(&plain.q[steps]), "block membership");
+    }
+    assert_eq!(min_degree_ranked(&pat, &[0; 8]).q, plain.q, "equal ranks preserve degree and index ties");
+    assert_eq!(ranked.tail_start, 0, "a one-column prefix stays on the full refactor");
+    let mut lu = SparseLu::<f64>::new(pat, Arc::new(ranked));
+    lu.factor(&vals).unwrap();
+    let rhs: Vec<_> = (1..=n).map(|r| r as f64).collect();
+    let mut x = rhs.clone();
+    lu.solve(&mut x);
+    let residual = backward(n, &entries, &|_, v| v, &x, &rhs, false);
+    assert!(residual < 1e-13, "ranked solve backward error {residual:e}");
+}
+
+#[test]
+fn lu_solver_ranks_shared_stamp_columns_only_in_fast() {
+    use fab_elec_sim::{circuit::ModelKind, live::LiveCmd, livesim::{LiveSim, LiveSpec}, newton::Solver, SimCircuit};
+
+    let mut c = SimCircuit::new();
+    c.opts.force_dense = Some(false);
+    for (a, b) in [("collector", "base"), ("base", "a"), ("a", "b"), ("b", "c"), ("c", "d"), ("d", "anode")] {
+        c.r(&format!("r{a}"), a, b, 1000.0);
+    }
+    c.model("npn", ModelKind::Npn, &[]);
+    c.model("diode", ModelKind::Diode, &[]);
+    c.q("q", "collector", "base", "0", "npn");
+    c.d("diode", "anode", "base", "diode");
+    let check_order = |s: &Solver, exact: bool| {
+        let Layout::Sparse { pat, ord } = &s.layout else { unreachable!() };
+        // The diode shares the transistor's base. Its column keeps the higher rank.
+        let ranked = min_degree_ranked(pat, &[2, 2, 0, 0, 0, 0, 1]);
+        let plain = min_degree(pat);
+        assert_ne!(ranked.q, plain.q, "the two modes exercise distinct elimination orders");
+        let want = if exact { plain } else { ranked };
+        assert_eq!((&ord.q, &ord.pref, ord.tail_start), (&want.q, &want.pref, if exact { 0 } else { 4 }));
+    };
+    for exact in [true, false] {
+        c.opts.exact = exact;
+        check_order(&Solver::new(&c).unwrap(), exact);
+    }
+
+    // Live selects the order from the resolution at construction, including after a Replace.
+    // Its circuit can keep rounds enabled in either mode.
+    for (initial, next) in [(0.0, 100e-6), (100e-6, 0.0)] {
+        let spec = LiveSpec { res: initial, ..LiveSpec::default() };
+        let mut sim = LiveSim::new(c.clone(), Default::default(), 1, spec).unwrap();
+        check_order(sim.solver(), initial == 0.0);
+        assert!(!sim.solver().opts.exact);
+        sim.set_res(next);
+        sim.apply(LiveCmd::Replace { generation: 2, circuit: Box::new(c.clone()), plan: Default::default() });
+        assert_eq!(sim.generation(), 2);
+        check_order(sim.solver(), next == 0.0);
+        assert!(!sim.solver().opts.exact);
+    }
 }
 
 fn solved<S: Scalar>(lu: &mut Lu<S>, b: &[S], transposed: bool) -> Vec<S> {
@@ -542,4 +624,373 @@ fn t21_default_layout_transient_matches_dense() {
             assert!((a - b).abs() <= band, "{node} at {t:e} s: dense {a} V, sparse {b} V, band {band} V");
         }
     }
+}
+
+/// A plan run as `compiled::LuPlan` documents it, step for step: this crate's stand-in for the
+/// native code `fab-elec-simjit` makes, so the compiled paths of `SparseLu` run here too.
+struct PlanCode(LuPlan);
+
+impl CompiledLu for PlanCode {
+    fn refactor(&self, vals: &[f64], slots: &mut [f64], recip: &mut [f64]) -> Result<(), u32> {
+        let p = &self.0;
+        for (k, col) in p.columns.iter().enumerate() {
+            for &(slot, value) in &p.loads[col.loads.start as usize..col.loads.end as usize] {
+                slots[slot as usize] = if value == 0 { 0.0 } else { 0.0 + vals[value as usize] };
+            }
+            for (u_slot, subs) in &p.updates[col.updates.start as usize..col.updates.end as usize] {
+                let u = slots[*u_slot as usize];
+                for &(dst, l_slot) in &p.subs[subs.start as usize..subs.end as usize] {
+                    slots[dst as usize] = slots[dst as usize] - slots[l_slot as usize] * u;
+                }
+            }
+            let d = slots[col.diag as usize];
+            let lower = col.lower.start as usize..col.lower.end as usize;
+            let m = slots[lower.clone()].iter().fold(d.abs(), |m, l| m.max(l.abs()));
+            if !(d.abs() > 0.0 && d.abs() >= p.pivot_tol * m && m.is_finite()) {
+                return Err(k as u32);
+            }
+            recip[k] = 1.0 / d;
+            for i in lower {
+                slots[i] = slots[i] * recip[k];
+            }
+        }
+        Ok(())
+    }
+
+    fn solve(&self, slots: &[f64], recip: &[f64], b: &mut [f64], w: &mut [f64]) {
+        let p = &self.0;
+        let lb = p.lower_base as usize;
+        for bi in (0..p.starts.len() - 1).rev() {
+            let (first, end) = (p.starts[bi] as usize, p.starts[bi + 1] as usize);
+            for k in first..end {
+                let y = b[p.piv[k] as usize];
+                if y != 0.0 {
+                    for i in p.l_ptr[k] as usize..p.l_ptr[k + 1] as usize {
+                        let r = p.l_row[i] as usize;
+                        b[r] = b[r] - slots[lb + i] * y;
+                    }
+                }
+            }
+            for k in first..end {
+                w[k] = b[p.piv[k] as usize];
+            }
+            for k in (first..end).rev() {
+                let wk = w[k] * recip[k];
+                w[k] = wk;
+                if wk != 0.0 {
+                    for i in p.u_ptr[k] as usize..p.u_off[k] as usize {
+                        let s = p.u_step[i] as usize;
+                        w[s] = w[s] - slots[i] * wk;
+                    }
+                }
+            }
+            for k in first..end {
+                let xk = w[k];
+                if xk != 0.0 {
+                    for i in p.u_off[k] as usize..p.u_ptr[k + 1] as usize {
+                        let r = p.piv[p.u_step[i] as usize] as usize;
+                        b[r] = b[r] - slots[i] * xk;
+                    }
+                }
+            }
+        }
+        for k in 0..p.n as usize {
+            b[p.q[k] as usize] = w[k];
+        }
+    }
+
+    fn stats(&self) -> CompileStats {
+        CompileStats { code_bytes: 0, compile_ns: 0, ops: self.0.ops() as u32 }
+    }
+}
+
+/// Counts the plans it compiles to `PlanCode`.
+struct PlanCompile(Arc<AtomicU32>);
+
+impl PlanCompiler for PlanCompile {
+    fn compile(&self, plan: &LuPlan) -> Option<Arc<dyn CompiledLu>> {
+        self.0.fetch_add(1, AtomicOrdering::Relaxed);
+        Some(Arc::new(PlanCode(plan.clone())))
+    }
+}
+
+fn sparse(layout: &Layout) -> SparseLu<f64> {
+    match layout.lu::<f64>() {
+        Lu::Sparse(s) => s,
+        Lu::Dense(_) => panic!("a forced sparse layout"),
+    }
+}
+
+fn solve_bits(lu: &mut SparseLu<f64>, b: &[f64]) -> Vec<u64> {
+    let mut x = b.to_vec();
+    lu.solve(&mut x);
+    x.iter().map(|v| v.to_bits()).collect()
+}
+
+/// A dirty refactor with nothing dirty over a compiled plan runs no code: the factors it holds
+/// are those of the values, so it counts a refactor that skips every column, and its solves are a
+/// fresh factor's bit for bit, after a compiled refactor and right after a full factor (which
+/// repeats a refactor's arithmetic) alike.
+#[test]
+fn lu_refactor_dirty_empty_skips_compiled_and_matches_full() {
+    let mut rng = Lcg(0xe3b7_5c1a);
+    let (n, mut entries) = mna(&mut rng, 36, 4, 4);
+    entries.extend((0..n).map(|i| (i as u32, i as u32, 0.0)));
+    let (layout, base) = assemble::<f64>(n, &entries, false, |_, x| x);
+    let (rows, cols) = layout.coords();
+    let mut scale = vec![1.0; n];
+    for i in 1..base.len() {
+        scale[cols[i] as usize] += base[i].abs();
+    }
+    // dominant diagonals keep one pivot sequence for every value set below
+    let values = |rng: &mut Lcg| -> Vec<f64> {
+        let mut v: Vec<f64> = (0..base.len()).map(|i| {
+            if i > 0 && rows[i] == cols[i] { 1e6 * scale[cols[i] as usize] * (0.75 + 0.5 * rng.next()) } else { base[i] * (0.75 + 0.5 * rng.next()) }
+        }).collect();
+        v[0] = 17.0;
+        v
+    };
+    let b: Vec<f64> = (0..n).map(|_| rng.next() - 0.5).collect();
+    let fresh_bits = |vals: &[f64]| {
+        let mut fresh = sparse(&layout);
+        fresh.factor(vals).expect("a fresh factor");
+        solve_bits(&mut fresh, &b)
+    };
+    let compiles = Arc::new(AtomicU32::new(0));
+    let mut lu = sparse(&layout);
+    let vals = values(&mut rng);
+    lu.factor(&vals).expect("the first factor");
+    assert!(lu.compile_now(&PlanCompile(compiles.clone())), "the plan compiles");
+    let all: Vec<u32> = (0..n as u32).collect();
+    let mut vals = values(&mut rng);
+    lu.refactor_dirty(&vals, &all).expect("a compiled dirty refactor");
+    assert_eq!((lu.compiled_refactors, lu.factors), (1, 1), "every column dirty runs the compiled plan on the kept pivots");
+    assert_eq!(solve_bits(&mut lu, &b), fresh_bits(&vals), "the compiled refactor is a fresh factor's");
+    for round in 0..2 {
+        // the reference: the compiled refactor the skip leaves out
+        let mut ran = lu.clone();
+        ran.refactor(&vals).expect("a compiled refactor");
+        assert_eq!(ran.compiled_refactors, 2, "round {round}: the reference ran the code");
+        let (refactors, skipped, recomputed) = (lu.refactors, lu.columns_skipped, lu.columns_recomputed);
+        lu.refactor_dirty(&vals, &[]).expect("an empty dirty refactor");
+        assert_eq!(lu.compiled_refactors, 1, "round {round}: nothing dirty runs no compiled refactor");
+        assert_eq!((lu.refactors, lu.columns_skipped, lu.columns_recomputed), (refactors + 1, skipped + n as u64, recomputed),
+            "round {round}: a refactor that skips every column");
+        assert!(lu.compiled_stats().is_some(), "round {round}: the compiled plan stays in use");
+        assert_eq!(solve_bits(&mut lu, &b), fresh_bits(&vals), "round {round}: the kept factors solve as a fresh factor's");
+        assert_eq!(solve_bits(&mut lu, &b), solve_bits(&mut ran, &b), "round {round}: and as the compiled refactor's");
+        // a full factor of new values takes its kept code at once; nothing dirty after it skips
+        vals = values(&mut rng);
+        lu.factor(&vals).expect("a full factor on the compiled pivots");
+        assert!(lu.compiled_stats().is_some(), "round {round}: the factor takes the code of its pivot sequence");
+    }
+    assert_eq!(compiles.load(AtomicOrdering::Relaxed), 1, "one compile");
+}
+
+/// A compiled refactor whose pivot check fails falls back to a full factor; a dirty refactor with
+/// nothing dirty after it never answers with the slots the failed code left: after a fallback
+/// that found new pivots it solves as a fresh factor does, and after one that found the matrix
+/// singular it is singular again until values that factor come.
+#[test]
+fn lu_refactor_dirty_after_failed_compiled_pivot_does_not_skip() {
+    use fab_elec_sim::sparse::lu::PIVOT_TOL;
+    // after column 0, column 1's diagonal is a11 - 1/4 beside a candidate of 1
+    let entries = [(0, 0, 4.0), (1, 0, 1.0), (2, 0, 0.5), (0, 1, 1.0), (1, 1, 4.0), (2, 1, 1.0), (0, 2, 0.5), (1, 2, 1.0), (2, 2, 4.0)];
+    let (layout, good) = assemble::<f64>(3, &entries, false, |_, x| x);
+    let (rows, cols) = layout.coords();
+    let at = |r: u32, c: u32| (1..good.len()).find(|&i| rows[i] == r && cols[i] == c).expect("an entry");
+    let b = [1.0, -0.5, 0.25];
+    let fresh_bits = |vals: &[f64]| {
+        let mut fresh = sparse(&layout);
+        fresh.factor(vals).expect("a fresh factor");
+        solve_bits(&mut fresh, &b)
+    };
+    let compiles = Arc::new(AtomicU32::new(0));
+    // the kept pivot shrinks below PIVOT_TOL: the code fails, the factor swaps rows 1 and 2
+    let mut lu = sparse(&layout);
+    lu.factor(&good).expect("the first factor");
+    assert!(lu.compile_now(&PlanCompile(compiles.clone())), "the plan compiles");
+    let mut shrunk = good.clone();
+    shrunk[at(1, 1)] = 0.25 + 0.25 * PIVOT_TOL;
+    lu.refactor_dirty(&shrunk, &[1]).expect("the fallback factor finds new pivots");
+    assert_eq!((lu.compiled_refactors, lu.factors, lu.pivot_changes), (1, 2, 1), "the code ran, failed its pivot check and the factor moved the pivots");
+    let (recomputed, refactors) = (lu.columns_recomputed, lu.refactors);
+    lu.refactor_dirty(&shrunk, &[]).expect("nothing dirty after the fallback");
+    assert_eq!((lu.columns_recomputed, lu.refactors), (recomputed + 3, refactors + 1), "the rebuilt plan's first refactor visits every column");
+    assert_eq!(solve_bits(&mut lu, &b), fresh_bits(&shrunk), "the fallback's factors are a fresh factor's");
+    // column 1 all zero: the code fails at its pivot and the fallback factor finds it singular
+    let mut lu = sparse(&layout);
+    lu.factor(&good).expect("the first factor");
+    assert!(lu.compile_now(&PlanCompile(compiles.clone())), "the plan compiles");
+    let mut singular = good.clone();
+    for r in 0..3 {
+        singular[at(r, 1)] = 0.0;
+    }
+    let err = lu.refactor_dirty(&singular, &[1]).expect_err("a singular column fails the code and the factor");
+    assert_eq!((err.col, lu.compiled_refactors, lu.factors), (1, 1, 2), "the code ran, then the factor met column 1");
+    for round in 0..2 {
+        let again = lu.refactor_dirty(&singular, &[]).expect_err("nothing dirty is no stale Ok over the failed code's slots");
+        assert_eq!(again.col, 1, "round {round}: the same singular column");
+    }
+    lu.refactor_dirty(&good, &[]).expect("values that factor");
+    assert_eq!(solve_bits(&mut lu, &b), fresh_bits(&good), "factors afresh, not the failed slots");
+}
+
+/// An LU that returns to 8 pivot sequences keeps the code of each (`JIT_KEEP`, drum16's LUs
+/// return to at most 6): one compile per sequence however often it returns, each found in the
+/// LU's own list after a factor even with no compile facility to ask; and an LU that factored a
+/// plan before another LU's compile of it came back takes that code when it asks, compiling none.
+#[test]
+fn lu_jit_keep_retains_six_pivot_orders_without_eviction() {
+    let n = 8;
+    let entries: Vec<(u32, u32)> = (0..n as u32).flat_map(|c| (0..n as u32).map(move |r| (r, c))).collect();
+    let (layout, map) = Layout::build(n, &entries, Some(false));
+    let mut rng = Lcg(0x6a17_4b33);
+    // shift `s`: column c's large entry on row (c + s) % n, the rest a million times smaller,
+    // so threshold pivoting takes that row and the sequences differ by shift
+    let orders: Vec<Vec<f64>> = (0..n).map(|s| {
+        let mut v = vec![0.0; layout.len()];
+        for (&(r, c), &i) in entries.iter().zip(&map) {
+            v[i as usize] = if r as usize == (c as usize + s) % n { 1.0 + rng.next() } else { 1e-6 * (0.5 + rng.next()) };
+        }
+        v
+    }).collect();
+    let compiles = Arc::new(AtomicU32::new(0));
+    let jit = PlanJit {
+        post: Arc::new(|job: Box<dyn FnOnce() + Send>| job()),
+        compiler: Arc::new(PlanCompile(compiles.clone())),
+        codes: Arc::default(),
+    };
+    let warm = |lu: &mut SparseLu<f64>, vals: &[f64]| {
+        for _ in 0..=JIT_AFTER {
+            lu.refactor(vals).expect("it refactors");
+            lu.adopt();
+        }
+        lu.adopt();
+    };
+    let mut lu = sparse(&layout);
+    lu.set_jit(Some(jit.clone()));
+    let mut late = sparse(&layout);
+    late.set_jit(Some(jit.clone()));
+    late.factor(&orders[0]).expect("the second LU factors before the first compiles");
+    assert!(late.compiled_stats().is_none(), "nothing compiled yet");
+    for _ in 0..3 {
+        for vals in &orders {
+            lu.factor(vals).expect("a shifted dominant matrix factors");
+            warm(&mut lu, vals);
+            assert!(lu.compiled_stats().is_some(), "every sequence runs compiled once warm");
+        }
+    }
+    assert_eq!((lu.compiles_asked, compiles.load(AtomicOrdering::Relaxed)), (n as u64, n as u32), "one compile per pivot sequence, none on a return");
+    assert_eq!(lu.factors, 3 * n as u64, "every factor");
+    assert_eq!(lu.pivot_changes, 3 * n as u64 - 1, "{n} distinct sequences, every factor moved them");
+    // with no facility, the LU's own list holds them all
+    lu.set_jit(None);
+    for (s, vals) in orders.iter().enumerate() {
+        lu.factor(vals).expect("it factors");
+        assert!(lu.compiled_stats().is_some(), "shift {s}: kept by the LU itself");
+        let mut want = sparse(&layout);
+        want.factor(vals).expect("an interpreted factor");
+        let x: Vec<f64> = (0..n).map(|i| i as f64 - 3.5).collect();
+        assert_eq!(solve_bits(&mut lu, &x), solve_bits(&mut want, &x), "shift {s}: the kept code solves as the interpreted plan");
+    }
+    // the second LU asks after the first's compile came back: the facility's code, no compile
+    warm(&mut late, &orders[0]);
+    assert!(late.compiled_stats().is_some() && late.compiles_asked == 0, "the late LU takes the cached code, asking no compile");
+    assert_eq!(compiles.load(AtomicOrdering::Relaxed), n as u32, "still one compile per sequence");
+}
+
+/// `refactor_if_pref` and `solve_4` against a fresh `factor` and one `solve` per right-hand side,
+/// bit for bit, on a complex nodal matrix `G + jwC` swept over its points: conductances on every
+/// node and capacitors on some (so a resistive column keeps its values from point to point), and
+/// a node held by a capacitor alone, singular at DC. Its preferred (matched) pivots hold at every
+/// AC point, so the kept factor refactors there. The sweep starts at DC (refused, as the fresh
+/// factor refuses it), then the AC points one after another, DC again and back: every factor and
+/// solution is the fresh factor's to the bit, -0.0 inputs and all-zero lanes included. Over the
+/// AC points after the first, the kept factor keeps its pivots (no full factor) and skips the
+/// resistive columns.
+#[test]
+fn lu_refactor_if_pref_and_solve_4_bit_exact_with_factor_c64() {
+    let mut rng = Lcg(0x5b5b_0c64);
+    let (n0, mut entries) = mna(&mut rng, 36, 0, 0);
+    // (row, column, g, c): the conductances, a capacitor on every fourth node to ground and
+    // across some pairs, and node `n0` held to node 0 by a capacitor only
+    let mut e: Vec<(u32, u32, f64, f64)> = entries.drain(..).map(|(r, c, g)| (r, c, g, 0.0)).collect();
+    let cap = |a: u32, b: Option<u32>, c: f64, e: &mut Vec<(u32, u32, f64, f64)>| {
+        e.push((a, a, 0.0, c));
+        if let Some(b) = b {
+            e.push((b, b, 0.0, c));
+            e.push((a, b, 0.0, -c));
+            e.push((b, a, 0.0, -c));
+        }
+    };
+    for a in (0..33u32).step_by(4) {
+        cap(a, None, 1e-9 * (1.0 + rng.next()), &mut e);
+    }
+    for _ in 0..6 {
+        let (a, b) = (rng.pick(33) as u32, rng.pick(33) as u32);
+        if a != b {
+            cap(a, Some(b), 1e-10 * (1.0 + rng.next()), &mut e);
+        }
+    }
+    let n = n0 + 1;
+    cap(n0 as u32, Some(0), 1e-9, &mut e);
+    let coords: Vec<(u32, u32)> = e.iter().map(|&(r, c, _, _)| (r, c)).collect();
+    let (layout, map) = Layout::build(n, &coords, Some(false));
+    // an off-diagonal value given as -0.0: it loads as +0.0 in both
+    let (rows, cols) = layout.coords();
+    let negative_zero = (1..layout.len()).find(|&i| rows[i] != cols[i]).expect("an off-diagonal entry");
+    let at = |w: f64| -> Vec<C64> {
+        let mut v = vec![C64::ZERO_C; layout.len()];
+        for (k, &(_, _, g, c)) in e.iter().enumerate() {
+            v[map[k] as usize] += C64::new(g, w * c);
+        }
+        v[negative_zero] = C64::new(-0.0, -0.0);
+        v
+    };
+    let bits = |z: C64| [z.re.to_bits(), z.im.to_bits()];
+    // seven right-hand sides: some zeros, a -0.0, one all zero
+    let rhs: Vec<Vec<C64>> = (0..7).map(|m| (0..n).map(|i| match (m, i % 3) {
+        (5, _) => C64::ZERO_C,
+        (_, 0) => C64::new(-0.0, 0.0),
+        _ => C64::new(rng.next() - 0.5, rng.next() - 0.5),
+    }).collect()).collect();
+    let ac: Vec<f64> = (0..12).map(|i| 2.0 * std::f64::consts::PI * 10.0 * 2f64.powi(i)).collect();
+    let sweep: Vec<f64> = [0.0].into_iter().chain(ac.iter().copied()).chain([0.0]).chain(ac.iter().rev().copied()).collect();
+    let mut kept = layout.lu::<C64>();
+    let mut w4 = Vec::new();
+    let mut ac_factors: Option<u64> = None;
+    for (step, &w) in sweep.iter().enumerate() {
+        let vals = at(w);
+        let mut fresh = layout.lu::<C64>();
+        let (got, want) = (kept.refactor_if_pref(&vals), fresh.factor(&vals));
+        assert_eq!(got, want, "step {step} (w {w:e}): the kept factor succeeds or refuses as the fresh one");
+        if want.is_err() {
+            assert_eq!(w, 0.0, "only DC is singular");
+            continue;
+        }
+        let mut b4: Vec<[C64; 4]> = (0..n).map(|i| [rhs[0][i], rhs[1][i], rhs[2][i], rhs[3][i]]).collect();
+        kept.solve_4(&mut b4, &mut w4);
+        for (m, b) in rhs.iter().enumerate() {
+            let mut x = b.clone();
+            fresh.solve(&mut x);
+            let mine: Vec<C64> = if m < 4 {
+                b4.iter().map(|lane| lane[m]).collect()
+            } else {
+                let mut y = b.clone();
+                kept.solve(&mut y);
+                y
+            };
+            for i in 0..n {
+                assert_eq!(bits(mine[i]), bits(x[i]), "step {step} (w {w:e}), right-hand side {m}, entry {i}: {:?} against {:?}", mine[i], x[i]);
+            }
+        }
+        // past the first AC factor, the AC points before DC again refactor on the kept pivots
+        if (1..=ac.len()).contains(&step) {
+            let factors = kept.counts().0;
+            assert_eq!(*ac_factors.get_or_insert(factors), factors, "step {step}: the AC points keep their pivots, no full factor");
+        }
+    }
+    let (skipped, recomputed) = kept.column_counts();
+    assert!(skipped > 0 && recomputed > 0, "the refactors skip the columns that keep their values: {skipped} skipped, {recomputed} recomputed");
 }

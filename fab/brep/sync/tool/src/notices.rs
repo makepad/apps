@@ -77,6 +77,19 @@ pub fn attribution(files: &mut Tree, table: &Table, section: &str, changes: &mut
 
 const NOTICE: &str = "Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): ";
 
+// Only the final N1 line belongs to the installer. Preserve all preceding bytes.
+pub(crate) fn split_notice(bytes: &[u8]) -> Option<(&[u8], &str)> {
+    let source = std::str::from_utf8(bytes.strip_suffix(b"\n")?).ok()?;
+    let line = source.rsplit('\n').next()?;
+    for (prefix, suffix) in [("// ", "."), ("# ", "."), ("<!-- ", ". -->")] {
+        if let Some(ids) = line.strip_prefix(prefix).and_then(|s| s.strip_prefix(NOTICE))
+            .and_then(|s| s.strip_suffix(suffix)) {
+            return Some((&bytes[..source.len() - line.len()], ids));
+        }
+    }
+    None
+}
+
 pub fn check_local(raw: &Tree, files: &Tree, table: &Table) -> Result<(), String> {
     for spec in table.crates.iter().filter(|s| s.local.is_some()) {
         for name in crate::table::LOCAL_FILES {
@@ -105,7 +118,11 @@ pub fn apply(raw: &Tree, files: &mut Tree, changes: &Changes) -> Result<usize, S
         if source.lines().any(|l| l.strip_prefix(prefix).is_some_and(|s| s.starts_with(NOTICE))) {
             return Err(format!("N1: existing modification notice in {path}"));
         }
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") { bytes.push(b'\n'); }
+        // A generated T1 sibling holds an arbitrary slice between braces. Always
+        // frame its notice with one LF so patch refresh can recover even an empty
+        // body or one with no final newline, independently for every sibling.
+        let sibling = !raw.contains_key(path) && ids == &["T1"];
+        if sibling || !bytes.is_empty() && !bytes.ends_with(b"\n") { bytes.push(b'\n'); }
         bytes.extend_from_slice(format!("{prefix}{NOTICE}{}{suffix}\n", ids.join(", ")).as_bytes());
         count += 1;
     }

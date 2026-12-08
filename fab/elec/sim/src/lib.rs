@@ -6,6 +6,7 @@
 //!
 //! - `sparse`: the dense LU below 8 unknowns, the sparse LU (ordering, factor, refactor) above.
 //! - `newton`: assembly, Newton with limiting, located diagnostics.
+//! - `schur`: Fast's Schur step: a few active transistors solved densely on the factored rest.
 //! - `tiers`: the three-tier load: folded linear stamps, iterating devices on top.
 //! - `integ`: trapezoidal, Gear 1-6, backward Euler, truncation error, the predictor.
 //! - `analysis`: op (with its four aids), dc, ac, tran, and `run`.
@@ -34,6 +35,7 @@ pub mod integ;
 pub mod listen;
 pub mod recording;
 pub mod rounds;
+pub mod schur;
 pub mod live;
 pub mod livesim;
 pub mod newton;

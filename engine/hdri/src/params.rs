@@ -18,21 +18,13 @@
 //! - No `pub(crate)` on these structs or their fields; it breaks the derive.
 
 use makepad_draw::makepad_micro_serde::*;
+pub use makepad_hdri_studio::{Blend, ScrimParams, BLEND_NAMES, DEFAULT_LIGHT_NAME, KELVIN_DEFAULT, KELVIN_RANGE, LIGHT_LIMIT, SHAPED_SPAN_MAX_DEG};
+use makepad_hdri_studio::params::{hold, wrap_azimuth, LIGHT_NAME_LIMIT, LIGHT_SPAN_MAX_DEG};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
-/// Most layers a map holds, lights and shadow casters together (16 in phase
-/// 1b; 256 since the car rooms, which stand as many lights as a room wants).
-/// clamp() cuts a longer list at its end. What each light costs a bake grows
-/// with the list (its lookup per texel where its cone holds, its share of
-/// the room's pieces, which ROOM_PIECES bounds in all, and the floor's
-/// mirror, which `room::MIRROR_LAYERS_MAX` bounds).
-pub const LIGHT_LIMIT: usize = 256;
-/// The name `LightParams::default()` gives a light, and the one an app shows
-/// for a light whose name is empty.
-pub const DEFAULT_LIGHT_NAME: &str = "Light";
 /// The name a shadow caster gets where none is given (`LightParams::new_caster`,
 /// a caster a patch adds: `merge_json`), and the one an app shows for a caster
 /// whose name is empty.
@@ -56,6 +48,12 @@ pub const HAZE_TOP_DEFAULT_M: f32 = 1500.0;
 /// `AtmosphereParams::viewer_height_m`: the viewer's height over the ground, metres: a person on a plain to an
 /// airliner's cruise and above it.
 pub const VIEWER_HEIGHT_RANGE: (f32, f32) = (1.0, 20_000.0);
+/// `AtmosphereParams::multiple_scattering`: the multiple scattering's light from none of it to four times the calibrated
+/// air's.
+pub const MULTIPLE_SCATTERING_RANGE: (f32, f32) = (0.0, 4.0);
+/// `AtmosphereParams::haze_multiple_scattering`: the low haze's light scattered more than once, as an isotropic share
+/// of its single scattering of the sun's light, from none to four times the share of one even scattering.
+pub const HAZE_MULTIPLE_SCATTERING_RANGE: (f32, f32) = (0.0, 4.0);
 /// The viewer's height the clear sky was calibrated at (atmosphere.rs, VIEWER_HEIGHT): what None stands for, and
 /// where clamp() puts a NaN height.
 pub const VIEWER_HEIGHT_DEFAULT: f32 = 200.0;
@@ -67,8 +65,6 @@ pub const LIGHT_SHAPE_NAMES: &[&str] = &["rect", "disc", "ring", "polygon", "str
 /// the generators (each writes the SVG it draws, pattern.rs), then "svg", the
 /// document's own SVG text (`PatternParams::svg`).
 pub const PATTERN_SOURCE_NAMES: &[&str] = &["hexagons", "bars", "chevrons", "triangles", "frames", "lines", "svg"];
-/// Accepted values of `LightParams::blend`; the first is the fallback.
-pub const BLEND_NAMES: &[&str] = &["add", "multiply"];
 /// Accepted values of `LightParams::kind`; the first is the fallback (redesign §5):
 /// a light, or a shadow caster (a pattern layer that darkens what is drawn
 /// before it and adds no light).
@@ -102,17 +98,6 @@ pub const IMAGE_FIT_NAMES: &[&str] = &["stretch", "fit", "fill"];
 /// and the base image (`BaseImageParams::key`).
 const IMAGE_KEY_LIMIT: usize = 1024;
 
-/// Longest light name kept, in characters; a list row has no room for more.
-const LIGHT_NAME_LIMIT: usize = 64;
-
-/// The colour temperatures a light takes, kelvin: its `kelvin` and a stroke's
-/// `end_kelvin`, the range `studio::kelvin_to_rgb`'s fit of the blackbody
-/// colours holds over. clamp() holds both to it, and the colour and the CRI
-/// readout both read the light as clamp() holds it (`LightParams::clamped`),
-/// so they read one Kelvin for any settings (L:104).
-pub const KELVIN_RANGE: (f32, f32) = (1000.0, 20_000.0);
-/// A light's Kelvin by default, and where clamp() puts a NaN one.
-pub const KELVIN_DEFAULT: f32 = 6500.0;
 /// Most points a polygon's outline or a stroke keeps; clamp() drops the rest,
 /// and the point editor adds no more.
 pub const POINT_LIMIT: usize = 64;
@@ -166,6 +151,14 @@ pub const LIGHT_POLLUTION_STRENGTH_RANGE: (f32, f32) = (0.01, 100.0);
 pub const LIGHT_POLLUTION_DISTANCE_RANGE: (f32, f32) = (1.0, 300.0);
 /// What clamp() keeps of `LightPollutionParams::lamps` (0 sodium .. 1 white LED).
 pub const LIGHT_POLLUTION_LAMPS_RANGE: (f32, f32) = (0.0, 1.0);
+/// What clamp() keeps of `LightPollutionParams::radius_km`, and the radius a first edit starts from.
+pub const LIGHT_POLLUTION_RADIUS_RANGE: (f32, f32) = (0.5, 50.0);
+pub const LIGHT_POLLUTION_RADIUS_DEFAULT_KM: f32 = 3.0;
+/// What clamp() keeps of `LightPollutionParams::led_kelvin` (the white LED's colour temperature), and a new block's.
+pub const LIGHT_POLLUTION_LED_KELVIN_RANGE: (f32, f32) = (2200.0, 6500.0);
+pub const LIGHT_POLLUTION_LED_KELVIN_DEFAULT: f32 = 3500.0;
+/// A new town's white share of its light (`LightPollutionParams::lamps`): a 2020s city's, see `Default`.
+pub const LIGHT_POLLUTION_LAMPS_DEFAULT: f32 = 0.9;
 /// Accepted values of `AuroraParams::color`; the first is the fallback.
 pub const AURORA_COLOR_NAMES: &[&str] = &["classic", "magenta tops", "storm", "custom"];
 /// The colour presets' line amounts (green 557.7 nm, red 630.0 nm, nitrogen: 427.8 nm plus the first positive
@@ -178,16 +171,6 @@ pub const AURORA_COLOR_NAMES: &[&str] = &["classic", "magenta tops", "storm", "c
 /// owner's photographs show it. Task L1 (owner: "usually we mostly see the cyan part"): classic's red 0.005, a trace
 /// over its fading cyan top, so no purple strip shows where the green and the bands' blue end.
 pub const AURORA_PRESET_MIX: [[f32; 3]; 3] = [[1.0, 0.005, 0.05], [1.0, 0.25, 0.2], [2.0, 0.4, 2.0]];
-
-/// clamp()'s rule for one number: NaN is `fallback`, anything else
-/// (infinities too) is held into `lo..=hi`.
-fn hold(value: f32, (lo, hi): (f32, f32), fallback: f32) -> f32 {
-    if value.is_nan() {
-        fallback
-    } else {
-        value.clamp(lo, hi)
-    }
-}
 
 /// `clamped()` on every settings block that has a range: the sky's sun,
 /// atmosphere, sun disc, deck, night, volume and weather, the studio's
@@ -258,7 +241,6 @@ clamped_copy!(
     LightParams,
     PolygonParams,
     StrokeParams,
-    ScrimParams,
     LightImageParams,
     GoboParams,
     AimParams,
@@ -267,6 +249,8 @@ clamped_copy!(
     BaseImageParams,
     SkylineParams,
     FloorParams,
+    StadiumParams,
+    BuildingsParams,
 );
 
 /// Everything that defines one environment map.
@@ -302,12 +286,184 @@ pub struct HdriParams {
     /// mode as a ground of one kind. None (presets and files from before it),
     /// or a block that is off, draws the atmosphere's flat ground as before.
     pub floor: Option<FloorParams>,
+    /// The football stadium round the viewer (plan hdri-stadium stage 3, `hdri/stadium.rs`): its stands with their
+    /// seats and crowd, the roofs with their steel and lamps, the fascia and facade, and its floodlights' light. Sky
+    /// mode only. None (presets and files from before it), or a block that is off, has no stadium: every map is then
+    /// drawn as before, bit for bit.
+    pub stadium: Option<StadiumParams>,
+    /// The near buildings round the viewer (plan hdri-buildings, `hdri/buildings`): lots across the streets from
+    /// the viewer's own building out to where the skyline's lots begin. None (presets and files from before it):
+    /// nothing.
+    pub buildings: Option<BuildingsParams>,
+    /// The white the camera is balanced at, kelvin (KELVIN_RANGE): the whole map as a camera balanced there sees it
+    /// (`Env::white`), so a light of that colour temperature reads white and the sky and the sun, the display's own
+    /// white, read bluer below it (the night hangar balanced at its high-bays' 5700 K). None: the display's white. A
+    /// kelvin is on the Planckian locus, a little under the display's D65, so even 6500 (the clamp's fallback for a
+    /// value that is no number) is about 5 % greener than None.
+    pub white_balance_k: Option<f32>,
+}
+
+/// The stadium's settings (plan hdri-stadium section 6). Every field after `on` is an Option, so a file written
+/// before a field existed reads back as it was, and SerJson writes no key for None.
+#[derive(Clone, Debug, Default, PartialEq, SerJson, DeJson)]
+pub struct StadiumParams {
+    pub on: bool,
+    /// The stadium's own seed (STADIUM_SEED_RANGE): the seats' wear, the crowd, the fittings' spread. None: 7.
+    pub seed: Option<u32>,
+    /// The share of the seats taken, 0..1 (0: empty stands). People come in groups with gaps between, the home end
+    /// fullest; raising it only adds people, each the same person. None: 0.8.
+    pub occupancy: Option<f32>,
+    /// The stands' roofs (`STADIUM_ROOF_NAMES`): the top of a hangar swept along each stand; those and the hangar's
+    /// arched roof over the whole bowl, its skylights lighting the pitch by day and the floodlights hung under it at
+    /// night ("arched"); or none. None: hangar.
+    pub roof: Option<String>,
+    /// The floodlights (`STADIUM_FLOODS_NAMES`): four corner masts, a row along each roof's front edge, or off.
+    /// None: corner masts.
+    pub floods: Option<String>,
+    /// How lit the floodlights, the lamps under the roofs and the boards are, 0..1. None: 1.
+    pub lit: Option<f32>,
+    /// The home side's colours (its main and its second) and the away side's, linear RGB 0..1 each. None: a dark
+    /// blue and yellow at home, a red and white away.
+    pub home_colour: Option<[f32; 3]>,
+    pub home_second: Option<[f32; 3]>,
+    pub away_colour: Option<[f32; 3]>,
+    pub away_second: Option<[f32; 3]>,
+    /// The damp night air the floodlights light, 0..1 (0: clear air; 0.5 Mezokovesd's light mist, its extinction
+    /// 2.2 per kilometre; 1 twice that): the banks' halos and the glow over the bowl, the far stands veiled. After
+    /// dusk only (by day the atmosphere's own haze is the air). None: 0.5.
+    pub mist: Option<f32>,
+}
+
+/// The stadium: `seed`.
+pub const STADIUM_SEED_RANGE: (u32, u32) = (0, 9999);
+/// The stadium: `occupancy`, `lit` and `mist`.
+pub const STADIUM_SHARE_RANGE: (f32, f32) = (0.0, 1.0);
+/// The stadium: `roof`.
+pub const STADIUM_ROOF_NAMES: &[&str] = &["hangar", "none", "arched"];
+/// The stadium: `floods`.
+pub const STADIUM_FLOODS_NAMES: &[&str] = &["corner_masts", "roof_edge", "off"];
+
+impl StadiumParams {
+    pub fn seed(&self) -> u32 {
+        self.seed.unwrap_or(7)
+    }
+    pub fn occupancy(&self) -> f32 {
+        self.occupancy.unwrap_or(0.8)
+    }
+    /// Whether the stands have their roofs.
+    pub fn roofed(&self) -> bool {
+        self.roof.as_deref().is_none_or(|r| is_choice(r, "hangar") || is_choice(r, "arched"))
+    }
+    /// Whether the hangar's arched roof spans the whole bowl (over the stands' own roofs).
+    pub fn arched(&self) -> bool {
+        self.roof.as_deref().is_some_and(|r| is_choice(r, "arched"))
+    }
+    /// The floodlights' layout's name.
+    pub fn floods(&self) -> &str {
+        self.floods.as_deref().unwrap_or("corner_masts")
+    }
+    pub fn lit(&self) -> f32 {
+        self.lit.unwrap_or(1.0)
+    }
+    pub fn mist(&self) -> f32 {
+        self.mist.unwrap_or(0.5)
+    }
+    pub fn home(&self) -> [[f32; 3]; 2] {
+        [self.home_colour.unwrap_or([0.025, 0.05, 0.24]), self.home_second.unwrap_or([0.50, 0.36, 0.03])]
+    }
+    pub fn away(&self) -> [[f32; 3]; 2] {
+        [self.away_colour.unwrap_or([0.38, 0.03, 0.028]), self.away_second.unwrap_or([0.66, 0.65, 0.62])]
+    }
+
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        if let Some(seed) = self.seed.as_mut() {
+            if *seed > STADIUM_SEED_RANGE.1 {
+                *seed = STADIUM_SEED_RANGE.1;
+                f.push(prefix, "seed");
+            }
+        }
+        if let Some(o) = self.occupancy.as_mut() {
+            f.range(prefix, "occupancy", o, STADIUM_SHARE_RANGE.0, STADIUM_SHARE_RANGE.1, 0.8);
+        }
+        if let Some(r) = self.roof.as_mut() {
+            f.choice(prefix, "roof", r, STADIUM_ROOF_NAMES);
+        }
+        if let Some(r) = self.floods.as_mut() {
+            f.choice(prefix, "floods", r, STADIUM_FLOODS_NAMES);
+        }
+        if let Some(l) = self.lit.as_mut() {
+            f.range(prefix, "lit", l, STADIUM_SHARE_RANGE.0, STADIUM_SHARE_RANGE.1, 1.0);
+        }
+        if let Some(m) = self.mist.as_mut() {
+            f.range(prefix, "mist", m, STADIUM_SHARE_RANGE.0, STADIUM_SHARE_RANGE.1, 0.5);
+        }
+        for (name, c) in [("home_colour", &mut self.home_colour), ("home_second", &mut self.home_second), ("away_colour", &mut self.away_colour), ("away_second", &mut self.away_second)] {
+            if let Some(c) = c.as_mut() {
+                let held = c.map(|x| hold(x, STADIUM_SHARE_RANGE, 0.5));
+                if c.iter().any(|x| x.is_nan()) || held != *c {
+                    *c = held;
+                    f.push(prefix, name);
+                }
+            }
+        }
+    }
+}
+
+/// The near buildings' settings (the owner's decision 11): the rest is drawn from the seed.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct BuildingsParams {
+    /// Whether the kit is drawn: read by its caller (who builds `buildings::Buildings` only when on), not by the kit.
+    pub on: bool,
+    pub seed: u32,
+    /// 0..1: the share of lots built (0.85 by default; the rest open plots, yards and squares). The lots opposite
+    /// the viewer (across an office's street and plazas, round a roof) are built at any density, 0 included.
+    pub density: f32,
+    /// BUILDINGS_HEIGHT_RANGE: the storeys of a mid-rise block, which the towers toward downtown scale with.
+    pub height: f32,
+    /// One of BUILDINGS_DISTRICT_NAMES: the lots' uses and the mix of types (mixed, the default and the fallback:
+    /// shops under homes, homes, offices; old town: brick and stone of 4-8 storeys, mostly homes; downtown: glass
+    /// and frame towers, mostly offices; business: offices, a hotel now and then, homes rare: an office's caller sets
+    /// it, a roof's follows its own scene).
+    pub district: String,
+    /// BUILDINGS_STREET_RANGE: metres from building line to building line (pavements and road).
+    pub street_width_m: f32,
+    /// 0..1: streaks from roofs and sills, grime low on walls, worn streets.
+    pub wear: f32,
+    /// 0..1: the share of rooms whose lamps are on: office floors (lit by day too) and homes (a few by day).
+    pub lit_windows: f32,
+    /// Round a roof the eye stands on: its building stands alone over the district (a car park over a low town, a
+    /// lone tower), the rest of its block left open (car parks and gardens at its foot) and the lots round it at the
+    /// district's own heights; else (None, false) it stands in a city block, its neighbours against its walls at
+    /// about its height.
+    pub stands_alone: Option<bool>,
+}
+
+pub const BUILDINGS_DISTRICT_NAMES: &[&str] = &["mixed", "old_town", "downtown", "business"];
+pub const BUILDINGS_HEIGHT_RANGE: (f32, f32) = (2.0, 30.0);
+pub const BUILDINGS_STREET_RANGE: (f32, f32) = (12.0, 50.0);
+
+impl Default for BuildingsParams {
+    fn default() -> Self {
+        BuildingsParams { on: true, seed: 1, density: 0.85, height: 7.0, district: "mixed".to_string(), street_width_m: 22.0, wear: 0.35, lit_windows: 0.25, stands_alone: None }
+    }
+}
+
+impl BuildingsParams {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = BuildingsParams::default();
+        f.range(prefix, "density", &mut self.density, 0.0, 1.0, d.density);
+        f.range(prefix, "height", &mut self.height, BUILDINGS_HEIGHT_RANGE.0, BUILDINGS_HEIGHT_RANGE.1, d.height);
+        f.choice(prefix, "district", &mut self.district, BUILDINGS_DISTRICT_NAMES);
+        f.range(prefix, "street_width_m", &mut self.street_width_m, BUILDINGS_STREET_RANGE.0, BUILDINGS_STREET_RANGE.1, d.street_width_m);
+        f.range(prefix, "wear", &mut self.wear, 0.0, 1.0, d.wear);
+        f.range(prefix, "lit_windows", &mut self.lit_windows, 0.0, 1.0, d.lit_windows);
+    }
 }
 
 /// The skyline layer's settings. The engine reads `on` and `turn_deg`; the
 /// app renders the strip from the rest (makepad-skyline), so the engine never
 /// depends on the skyline's own crate.
-#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+#[derive(Clone, Debug, PartialEq, DeJson)]
 pub struct SkylineParams {
     pub on: bool,
     pub seed: u32,
@@ -319,6 +475,43 @@ pub struct SkylineParams {
     /// e.g. "ct_d" -> 0.6. Missing keys take the skyline's defaults; the app
     /// owns their ranges (the engine never reads them).
     pub settings: HashMap<String, f64>,
+}
+
+/// As the derive writes it, but `settings` in the order of its keys: a HashMap's own order differs from one map to
+/// the next, and a built-in preset's card is cached under its JSON (City at dusk), so the same settings must save
+/// as the same text every time.
+impl SerJson for SkylineParams {
+    fn ser_json(&self, d: usize, s: &mut SerJsonState) {
+        s.st_pre();
+        s.field(d + 1, "on");
+        self.on.ser_json(d + 1, s);
+        s.conl();
+        s.field(d + 1, "seed");
+        self.seed.ser_json(d + 1, s);
+        s.conl();
+        s.field(d + 1, "turn_deg");
+        self.turn_deg.ser_json(d + 1, s);
+        s.conl();
+        s.field(d + 1, "lights_by_day");
+        self.lights_by_day.ser_json(d + 1, s);
+        s.conl();
+        s.field(d + 1, "settings");
+        s.st_pre();
+        let mut keys: Vec<&String> = self.settings.keys().collect();
+        keys.sort();
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 {
+                s.conl();
+            }
+            s.field(d + 2, key);
+            self.settings[*key].ser_json(d + 2, s);
+        }
+        if !keys.is_empty() {
+            s.indent(d + 1);
+        }
+        s.out.push('}');
+        s.st_post(d);
+    }
 }
 
 /// A loaded equirect (a photographed panorama, a render) as the base layer
@@ -399,6 +592,515 @@ pub struct SkyParams {
     /// floors), drawn by today's code in every host. Last in the struct, so a file saved without it is written as
     /// before and an older build skips it as a key it does not know.
     pub cloud_stack: Option<CloudStackParams>,
+    /// The bodies in the sky (plan hdri-space): planets and stars drawn over the stars behind them, the planets lit by
+    /// the sun as the one key; the first star is that sun. Drawn in ascending `order`, so the nearest is last. None or
+    /// empty draws none (files from before it).
+    pub bodies: Option<Vec<SkyBodyParams>>,
+    /// Open space (plan hdri-space): no air (the haze, the air, the ozone and the stratosphere are taken as 0), no
+    /// night lift, and the stars, the Milky Way and the nebulas drawn with the sun up at their own level; nothing is
+    /// cut at the horizon unless a floor is on. None or false is the sky as before.
+    pub open_space: Option<bool>,
+}
+
+/// Accepted values of `SkyBodyParams::kind`; the first is the fallback.
+pub const SKY_BODY_KIND_NAMES: &[&str] = &["gas giant", "star", "rocky moon", "earthlike world", "black hole"];
+/// Accepted values of `GasGiantParams::style`; the first is the fallback.
+pub const GAS_GIANT_STYLE_NAMES: &[&str] = &["jupiter", "saturn", "ice"];
+/// What clamp() keeps of `SkyBodyParams::size_deg` (degrees across); a star's is STAR_SIZE_RANGE.
+pub const SKY_BODY_SIZE_RANGE: (f32, f32) = (0.5, 120.0);
+/// What clamp() keeps of a star's `SkyBodyParams::size_deg`: the sun disc's own top, 20 degrees (a saved map's wider
+/// disc is no longer found as its key when the map is loaded again).
+pub const STAR_SIZE_RANGE: (f32, f32) = (0.5, 20.0);
+/// What clamp() keeps of `StarParams::kelvin`, `StarParams::irradiance`, `StarParams::bloom`, `StarParams::spots` and
+/// `StarParams::corona`.
+pub const STAR_KELVIN_RANGE: (f32, f32) = (2000.0, 40000.0);
+pub const STAR_IRRADIANCE_RANGE: (f32, f32) = (0.0, 200.0);
+pub const STAR_BLOOM_RANGE: (f32, f32) = (0.0, 2.0);
+pub const STAR_SPOTS_RANGE: (f32, f32) = (0.0, 2.0);
+pub const STAR_CORONA_RANGE: (f32, f32) = (0.0, 1000.0);
+/// What clamp() keeps of `RingParams::opacity` and `RingParams::scale`.
+pub const RING_OPACITY_RANGE: (f32, f32) = (0.0, 2.0);
+pub const RING_SCALE_RANGE: (f32, f32) = (0.92, 1.6);
+/// What clamp() keeps of `SkyBodyParams::order`.
+pub const SKY_BODY_ORDER_RANGE: (f32, f32) = (-1000.0, 1000.0);
+/// What clamp() keeps of `GasGiantParams::bands` (x the style's own count).
+pub const GAS_GIANT_BANDS_RANGE: (f32, f32) = (0.25, 3.0);
+/// What clamp() keeps of `GasGiantParams::turbulence` and `GasGiantParams::storms`.
+pub const GAS_GIANT_TURBULENCE_RANGE: (f32, f32) = (0.0, 2.0);
+pub const GAS_GIANT_STORMS_RANGE: (f32, f32) = (0.0, 2.0);
+/// What clamp() keeps of `SkyBodyParams::distance` (against the other bodies'; None is 1).
+pub const SKY_BODY_DISTANCE_RANGE: (f32, f32) = (0.02, 50.0);
+/// What clamp() keeps of `RockyMoonParams::maria`, `RockyMoonParams::craters`, `RockyMoonParams::rays` and
+/// `RockyMoonParams::albedo`.
+pub const ROCKY_MARIA_RANGE: (f32, f32) = (0.0, 2.0);
+pub const ROCKY_CRATERS_RANGE: (f32, f32) = (0.0, 2.0);
+pub const ROCKY_RAYS_RANGE: (f32, f32) = (0.0, 6.0);
+pub const ROCKY_ALBEDO_RANGE: (f32, f32) = (0.03, 0.5);
+/// What clamp() keeps of `WorldParams::land`, `WorldParams::clouds`, `WorldParams::air`, `WorldParams::wind` and
+/// `WorldParams::ice`.
+pub const WORLD_LAND_RANGE: (f32, f32) = (0.05, 0.9);
+pub const WORLD_CLOUDS_RANGE: (f32, f32) = (0.0, 1.0);
+pub const WORLD_AIR_RANGE: (f32, f32) = (0.0, 4.0);
+pub const WORLD_WIND_RANGE: (f32, f32) = (1.0, 20.0);
+pub const WORLD_ICE_RANGE: (f32, f32) = (0.0, 2.0);
+/// What clamp() keeps of a black hole's `SkyBodyParams::size_deg` (its shadow's angular size across): up to 60 degrees,
+/// a viewer some 4.6 Schwarzschild radii away.
+pub const BLACK_HOLE_SIZE_RANGE: (f32, f32) = (0.5, 60.0);
+/// What clamp() keeps of `BlackHoleParams::tilt_deg`, `kelvin`, `level_ev`, `inner` and `outer` (the radii in the hole's
+/// Schwarzschild radii; `outer` is held at least BLACK_HOLE_DISK_LEAST past `inner`).
+pub const BLACK_HOLE_TILT_RANGE: (f32, f32) = (0.0, 180.0);
+pub const BLACK_HOLE_KELVIN_RANGE: (f32, f32) = (1500.0, 30000.0);
+pub const BLACK_HOLE_LEVEL_RANGE: (f32, f32) = (-8.0, 8.0);
+pub const BLACK_HOLE_INNER_RANGE: (f32, f32) = (3.0, 20.0);
+pub const BLACK_HOLE_OUTER_RANGE: (f32, f32) = (6.0, 60.0);
+pub const BLACK_HOLE_DISK_LEAST: f32 = 2.0;
+/// What clamp() keeps of `StarGrainParams::density`.
+pub const STAR_GRAIN_DENSITY_RANGE: (f32, f32) = (0.0, 1.0);
+/// What clamp() keeps of `StarGrainParams::grain_ev` and `StarGrainParams::bright_ev` (stops over real starlight).
+pub const STAR_GRAIN_EV_RANGE: (f32, f32) = (0.0, 30.0);
+
+/// One body in the sky (`SkyParams::bodies`, hdri/bodies.rs): where it stands, how large it looks, how its pole and
+/// face are turned, and its kind's own block.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct SkyBodyParams {
+    /// One of SKY_BODY_KIND_NAMES.
+    pub kind: String,
+    /// Where its centre stands: degrees clockwise from north, wrapped to 0..360, and -90..=90 up.
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    /// Its equator's angular size across, SKY_BODY_SIZE_RANGE degrees.
+    pub size_deg: f32,
+    /// Where its north pole points (the spin axis): an azimuth wrapped to 0..360 and an elevation -90..=90. 90 up
+    /// lays its bands level.
+    pub pole_azimuth_deg: f32,
+    pub pole_elevation_deg: f32,
+    /// Turns its face about the pole, degrees, wrapped to 0..360.
+    pub spin_deg: f32,
+    /// Its face's layout (bands, eddies, storms). Not clamped.
+    pub seed: u32,
+    /// Draw order, SKY_BODY_ORDER_RANGE: a body of a higher order is nearer and draws over a lower one (ties keep the
+    /// list's order). Where any body sets its `distance`, the distances order them first and this breaks their ties.
+    pub order: f32,
+    /// The gas giant's settings (kind "gas giant"); None is the default block.
+    pub giant: Option<GasGiantParams>,
+    /// The star's settings (kind "star"); None is the default block. The first star in the list is the scene's sun
+    /// (its key light, in place of the sun disc); a later one is light in the map only.
+    pub star: Option<StarParams>,
+    /// The rocky moon's settings (kind "rocky moon"); None is the default block.
+    pub rocky: Option<RockyMoonParams>,
+    /// The earthlike world's settings (kind "earthlike world"); None is the default block.
+    pub world: Option<WorldParams>,
+    /// How far it stands from the viewer against the other bodies, SKY_BODY_DISTANCE_RANGE; None is 1. The shadows
+    /// the bodies cast on the moons and worlds and the light they send each other follow it, and so, where any body
+    /// sets it, does which draws over which (its size in the sky is `size_deg` whatever it is).
+    pub distance: Option<f32>,
+    /// The black hole's settings (kind "black hole"); None is the default block.
+    pub hole: Option<BlackHoleParams>,
+}
+
+impl Default for SkyBodyParams {
+    fn default() -> Self {
+        SkyBodyParams {
+            kind: SKY_BODY_KIND_NAMES[0].to_string(),
+            azimuth_deg: 0.0,
+            elevation_deg: 20.0,
+            size_deg: 20.0,
+            pole_azimuth_deg: 0.0,
+            pole_elevation_deg: 90.0,
+            spin_deg: 0.0,
+            seed: 1,
+            order: 0.0,
+            giant: Some(GasGiantParams::default()),
+            star: None,
+            rocky: None,
+            world: None,
+            distance: None,
+            hole: None,
+        }
+    }
+}
+
+/// A black hole (hdri/black_hole.rs): its shadow (`SkyBodyParams::size_deg` across, which sets how near it is), the
+/// light of everything behind it bent round it, and a thin hot accretion disk.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct BlackHoleParams {
+    /// Whether it has its disk.
+    pub disk: bool,
+    /// The disk's north from the look toward the viewer, BLACK_HOLE_TILT_RANGE degrees: 0 face-on, 90 edge-on (its north
+    /// up the sky), past 90 seen from under its north face (the gas then turns the other way as seen).
+    pub tilt_deg: f32,
+    /// Turns the disk about the look, degrees, wrapped to 0..360.
+    pub turn_deg: f32,
+    /// Its gas's temperature where it is hottest, BLACK_HOLE_KELVIN_RANGE (its colour; the side coming toward the viewer
+    /// is bluer and brighter, the receding side redder).
+    pub kelvin: f32,
+    /// Stops over its own level, BLACK_HOLE_LEVEL_RANGE.
+    pub level_ev: f32,
+    /// Its inner and outer radius in the hole's Schwarzschild radii, BLACK_HOLE_INNER_RANGE (3: the last stable orbit)
+    /// and BLACK_HOLE_OUTER_RANGE.
+    pub inner: f32,
+    pub outer: f32,
+}
+
+impl Default for BlackHoleParams {
+    fn default() -> Self {
+        BlackHoleParams { disk: true, tilt_deg: 80.0, turn_deg: 0.0, kelvin: 2000.0, level_ev: 0.0, inner: 3.0, outer: 14.0 }
+    }
+}
+
+/// A rocky airless moon's face (hdri/bodies.rs, moon_face.rs): the Moon's recipe on a seeded layout.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct RockyMoonParams {
+    /// x the basins and maria (their number), ROCKY_MARIA_RANGE (0 none, 1 as many as the Moon's near side).
+    pub maria: f32,
+    /// x the crater field's density, ROCKY_CRATERS_RANGE (1 the Moon's highlands).
+    pub craters: f32,
+    /// How many young ray craters, ROCKY_RAYS_RANGE (rounded; the first as large as Tycho).
+    pub rays: f32,
+    /// The highlands' albedo, ROCKY_ALBEDO_RANGE (the Moon's 0.12; its maria about half).
+    pub albedo: f32,
+}
+
+impl Default for RockyMoonParams {
+    fn default() -> Self {
+        RockyMoonParams { maria: 1.0, craters: 1.0, rays: 2.0, albedo: 0.12 }
+    }
+}
+
+/// An earthlike world (hdri/bodies.rs, world_face.rs): continents, oceans, ice and weather under a thin blue air.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct WorldParams {
+    /// The share of its surface that is dry land, WORLD_LAND_RANGE (Earth's 0.3).
+    pub land: f32,
+    /// How much of it the clouds cover, WORLD_CLOUDS_RANGE (Earth's about 0.5 as seen).
+    pub clouds: f32,
+    /// Its air's thickness against Earth's, WORLD_AIR_RANGE (2: twice Earth's, so the rim shows at a few degrees).
+    pub air: f32,
+    /// The wind over the sea (m/s), WORLD_WIND_RANGE: the sun's glint on it is wider the stronger it blows.
+    pub wind: f32,
+    /// x the ice caps' reach, WORLD_ICE_RANGE (0 none, 1 Earth's).
+    pub ice: f32,
+}
+
+impl Default for WorldParams {
+    fn default() -> Self {
+        WorldParams { land: 0.3, clouds: 0.5, air: 2.0, wind: 7.0, ice: 1.0 }
+    }
+}
+
+/// A banded gas giant's face (hdri/bodies.rs): a style's palette and flow, and how much of each.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct GasGiantParams {
+    /// One of GAS_GIANT_STYLE_NAMES: its colours, band count, contrast, turbulence and flattening.
+    pub style: String,
+    /// x the style's band count, GAS_GIANT_BANDS_RANGE.
+    pub bands: f32,
+    /// x the style's eddies and curls, GAS_GIANT_TURBULENCE_RANGE (0 smooth bands).
+    pub turbulence: f32,
+    /// x the style's storms (their number and size), GAS_GIANT_STORMS_RANGE (0 none).
+    pub storms: f32,
+    /// Turns the palette's hue, degrees, wrapped to -180..=180.
+    pub hue_deg: f32,
+    /// A ring system in its equator's plane; None has none.
+    pub rings: Option<RingParams>,
+}
+
+impl Default for GasGiantParams {
+    fn default() -> Self {
+        GasGiantParams { style: GAS_GIANT_STYLE_NAMES[0].to_string(), bands: 1.0, turbulence: 1.0, storms: 1.0, hue_deg: 0.0, rings: None }
+    }
+}
+
+/// A gas giant's rings (hdri/bodies.rs): Saturn's rings as the template (the D, C, B, A, F and G rings, the Cassini
+/// division, the Encke and Keeler gaps), their ringlets seeded by the body's seed.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct RingParams {
+    /// x the template's optical depth, RING_OPACITY_RANGE (0 none, 1 Saturn's).
+    pub opacity: f32,
+    /// x the template's radii, RING_SCALE_RANGE (1: from 1.11 to 2.87 of the planet's radius).
+    pub scale: f32,
+}
+
+impl Default for RingParams {
+    fn default() -> Self {
+        RingParams { opacity: 1.0, scale: 1.0 }
+    }
+}
+
+/// A star seen from nearby (hdri/bodies.rs): its photosphere's temperature (its colour and how its limb darkens), the
+/// light it gives, a little bloom round its disc, its spots and its corona.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct StarParams {
+    /// The photosphere's temperature, STAR_KELVIN_RANGE (3000 a red dwarf, 5772 the Sun, 25000 a blue giant).
+    pub kelvin: f32,
+    /// What a surface facing it receives, per channel at the Sun's colour, STAR_IRRADIANCE_RANGE (20: the sun's
+    /// light, at every size, so a bigger star is dimmer per area).
+    pub irradiance: f32,
+    /// x the soft small halo round its disc, STAR_BLOOM_RANGE.
+    pub bloom: f32,
+    /// x its spots (their number), STAR_SPOTS_RANGE (0 none). A hot star (over 10 000 K) has none.
+    pub spots: f32,
+    /// x its corona's real level, STAR_CORONA_RANGE: at 1 it shows only round a disc a body covers.
+    pub corona: f32,
+}
+
+impl Default for StarParams {
+    fn default() -> Self {
+        StarParams { kelvin: 5772.0, irradiance: 20.0, bloom: 1.0, spots: 1.0, corona: 1.0 }
+    }
+}
+
+/// The dense fine star grain of a deep sky (plan hdri-space): tens of thousands of faint sharp points under the night's
+/// own stars, and the night's stars drawn sharper. Drawn where the stars draw. None or off draws nothing.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct StarGrainParams {
+    pub on: bool,
+    /// How many of the grain's cells hold a star, STAR_GRAIN_DENSITY_RANGE (1: about 180 000 over the sphere).
+    pub density: f32,
+    /// The grain's level (in open space the Milky Way's and the nebulas' too) and, in open space, the night's own
+    /// stars', stops over real starlight (STAR_GRAIN_EV_RANGE): look levels set beside a space map at view EV 0, not
+    /// physical ones (real stars are some 40 stops under the sun).
+    pub grain_ev: f32,
+    pub bright_ev: f32,
+}
+
+impl Default for StarGrainParams {
+    fn default() -> Self {
+        StarGrainParams { on: true, density: 1.0, grain_ev: 17.0, bright_ev: 21.0 }
+    }
+}
+
+/// Accepted values of `SpaceCloudParams::kind`; the first is the fallback.
+pub const SPACE_CLOUD_KIND_NAMES: &[&str] = &["whole sky", "emission", "reflection", "pillars"];
+/// What clamp() keeps of `SpaceNebulaParams::palette`, `level_ev` and `galaxies`.
+pub const SPACE_NEBULA_PALETTE_RANGE: (f32, f32) = (0.0, 1.0);
+pub const SPACE_NEBULA_LEVEL_RANGE: (f32, f32) = (-8.0, 8.0);
+pub const SPACE_NEBULA_GALAXIES_RANGE: (f32, f32) = (0.0, 400.0);
+/// What clamp() keeps of `SpaceCloudParams::radius_deg`, `brightness`, `cover`, `dust`, `stars`, `swirl` and `glitter`.
+pub const SPACE_CLOUD_RADIUS_RANGE: (f32, f32) = (2.0, 90.0);
+pub const SPACE_CLOUD_BRIGHTNESS_RANGE: (f32, f32) = (0.0, 8.0);
+pub const SPACE_CLOUD_SHARE_RANGE: (f32, f32) = (0.0, 1.0);
+pub const SPACE_CLOUD_STARS_RANGE: (f32, f32) = (0.0, 40.0);
+pub const SPACE_CLOUD_SWIRL_RANGE: (f32, f32) = (0.0, 3.0);
+
+/// The deep sky of space (plan hdri-space, hdri/space_nebula.rs): clouds of glowing gas and dark dust seen from inside
+/// or nearby, and galaxies, lit by their own stars (never the scene's sun), drawn where the stars draw, in open space
+/// only (`SkyParams::open_space`; under air the block is kept but draws nothing). None or off draws nothing.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct SpaceNebulaParams {
+    pub on: bool,
+    /// Their colours, SPACE_NEBULA_PALETTE_RANGE: 0 natural (hydrogen red-pink, oxygen teal, reflection blue), 1 sci-fi
+    /// (blue-violet gas, magenta cores, teal patches).
+    pub palette: f32,
+    /// Stops over their own level, SPACE_NEBULA_LEVEL_RANGE: at 0 the clouds light a surface 6 to 7 stops under the
+    /// key.
+    pub level_ev: f32,
+    /// How many galaxies, SPACE_NEBULA_GALAXIES_RANGE: spirals at every slant, ellipticals and a few irregular ones,
+    /// from a few arc minutes to a few degrees across.
+    pub galaxies: f32,
+    /// The galaxies' layout. Not clamped.
+    pub seed: u32,
+    /// The clouds, drawn over one another as they lie (a whole sky's far haze behind every cloud, its near dust in
+    /// front).
+    pub clouds: Vec<SpaceCloudParams>,
+}
+
+impl Default for SpaceNebulaParams {
+    fn default() -> Self {
+        SpaceNebulaParams { on: true, palette: 1.0, level_ev: 0.0, galaxies: 40.0, seed: 1, clouds: vec![SpaceCloudParams::default()] }
+    }
+}
+
+/// One cloud of a space nebula (`SpaceNebulaParams::clouds`): its kind, where it stands, how large, and its kind's
+/// knobs.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct SpaceCloudParams {
+    /// One of SPACE_CLOUD_KIND_NAMES: "whole sky" (layered clouds over the whole sky: far haze, gas round hot stars,
+    /// near dust), "emission" (a large cloud lit by its own hot star, with a dust lane across it), "reflection" (blue
+    /// dust round a few bright stars) or "pillars" (a dust wall eroded into pillars pointing at a hot star).
+    pub kind: String,
+    /// Where its middle stands: degrees clockwise from north, wrapped to 0..360, and -90..=90 up (a whole sky: none).
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    /// Its radius, SPACE_CLOUD_RADIUS_RANGE degrees (a whole sky: the size of its clouds, 30 the default).
+    pub radius_deg: f32,
+    /// Turns it about its middle, degrees, wrapped to 0..360 (the pillars' up, the reflection's streaks).
+    pub roll_deg: f32,
+    /// Its shapes. Not clamped.
+    pub seed: u32,
+    /// x its light, SPACE_CLOUD_BRIGHTNESS_RANGE.
+    pub brightness: f32,
+    /// A whole sky's share of the sky its gas fills, SPACE_CLOUD_SHARE_RANGE.
+    pub cover: f32,
+    /// A whole sky's near dust, an emission cloud's lane, SPACE_CLOUD_SHARE_RANGE.
+    pub dust: f32,
+    /// A whole sky's hot stars, a reflection cloud's stars (1 to 8), the pillars (1 to 6), SPACE_CLOUD_STARS_RANGE.
+    pub stars: f32,
+    /// A whole sky's curl round its hot stars, radians, SPACE_CLOUD_SWIRL_RANGE.
+    pub swirl: f32,
+    /// A whole sky's grain in its glow (the light gathered into specks), SPACE_CLOUD_SHARE_RANGE.
+    pub glitter: f32,
+}
+
+impl Default for SpaceCloudParams {
+    fn default() -> Self {
+        SpaceCloudParams {
+            kind: SPACE_CLOUD_KIND_NAMES[0].to_string(),
+            azimuth_deg: 0.0,
+            elevation_deg: 0.0,
+            radius_deg: 30.0,
+            roll_deg: 0.0,
+            seed: 1,
+            brightness: 1.0,
+            cover: 0.5,
+            dust: 0.6,
+            stars: 8.0,
+            swirl: 0.0,
+            glitter: 0.0,
+        }
+    }
+}
+
+impl SpaceNebulaParams {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = SpaceNebulaParams::default();
+        f.range(prefix, "palette", &mut self.palette, SPACE_NEBULA_PALETTE_RANGE.0, SPACE_NEBULA_PALETTE_RANGE.1, d.palette);
+        f.range(prefix, "level_ev", &mut self.level_ev, SPACE_NEBULA_LEVEL_RANGE.0, SPACE_NEBULA_LEVEL_RANGE.1, d.level_ev);
+        f.range(prefix, "galaxies", &mut self.galaxies, SPACE_NEBULA_GALAXIES_RANGE.0, SPACE_NEBULA_GALAXIES_RANGE.1, d.galaxies);
+        for (i, cloud) in self.clouds.iter_mut().enumerate() {
+            cloud.clamp_fields(&format!("{}[{i}]", join_path(prefix, "clouds")), f);
+        }
+    }
+}
+
+impl SpaceCloudParams {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = SpaceCloudParams::default();
+        f.choice(prefix, "kind", &mut self.kind, SPACE_CLOUD_KIND_NAMES);
+        f.wrap360(prefix, "azimuth_deg", &mut self.azimuth_deg, d.azimuth_deg);
+        f.range(prefix, "elevation_deg", &mut self.elevation_deg, -90.0, 90.0, d.elevation_deg);
+        f.range(prefix, "radius_deg", &mut self.radius_deg, SPACE_CLOUD_RADIUS_RANGE.0, SPACE_CLOUD_RADIUS_RANGE.1, d.radius_deg);
+        f.wrap360(prefix, "roll_deg", &mut self.roll_deg, d.roll_deg);
+        f.range(prefix, "brightness", &mut self.brightness, SPACE_CLOUD_BRIGHTNESS_RANGE.0, SPACE_CLOUD_BRIGHTNESS_RANGE.1, d.brightness);
+        f.range(prefix, "cover", &mut self.cover, SPACE_CLOUD_SHARE_RANGE.0, SPACE_CLOUD_SHARE_RANGE.1, d.cover);
+        f.range(prefix, "dust", &mut self.dust, SPACE_CLOUD_SHARE_RANGE.0, SPACE_CLOUD_SHARE_RANGE.1, d.dust);
+        f.range(prefix, "stars", &mut self.stars, SPACE_CLOUD_STARS_RANGE.0, SPACE_CLOUD_STARS_RANGE.1, d.stars);
+        f.range(prefix, "swirl", &mut self.swirl, SPACE_CLOUD_SWIRL_RANGE.0, SPACE_CLOUD_SWIRL_RANGE.1, d.swirl);
+        f.range(prefix, "glitter", &mut self.glitter, SPACE_CLOUD_SHARE_RANGE.0, SPACE_CLOUD_SHARE_RANGE.1, d.glitter);
+    }
+}
+
+impl SkyBodyParams {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = SkyBodyParams::default();
+        f.choice(prefix, "kind", &mut self.kind, SKY_BODY_KIND_NAMES);
+        f.wrap360(prefix, "azimuth_deg", &mut self.azimuth_deg, d.azimuth_deg);
+        f.range(prefix, "elevation_deg", &mut self.elevation_deg, -90.0, 90.0, d.elevation_deg);
+        let size = if self.is_star() {
+            STAR_SIZE_RANGE
+        } else if self.is_black_hole() {
+            BLACK_HOLE_SIZE_RANGE
+        } else {
+            SKY_BODY_SIZE_RANGE
+        };
+        f.range(prefix, "size_deg", &mut self.size_deg, size.0, size.1, d.size_deg.min(size.1));
+        f.wrap360(prefix, "pole_azimuth_deg", &mut self.pole_azimuth_deg, d.pole_azimuth_deg);
+        f.range(prefix, "pole_elevation_deg", &mut self.pole_elevation_deg, -90.0, 90.0, d.pole_elevation_deg);
+        f.wrap360(prefix, "spin_deg", &mut self.spin_deg, d.spin_deg);
+        f.range(prefix, "order", &mut self.order, SKY_BODY_ORDER_RANGE.0, SKY_BODY_ORDER_RANGE.1, d.order);
+        if let Some(giant) = self.giant.as_mut() {
+            giant.clamp_fields(&join_path(prefix, "giant"), f);
+        }
+        if let Some(star) = self.star.as_mut() {
+            star.clamp_fields(&join_path(prefix, "star"), f);
+        }
+        if let Some(rocky) = self.rocky.as_mut() {
+            let path = join_path(prefix, "rocky");
+            let d = RockyMoonParams::default();
+            f.range(&path, "maria", &mut rocky.maria, ROCKY_MARIA_RANGE.0, ROCKY_MARIA_RANGE.1, d.maria);
+            f.range(&path, "craters", &mut rocky.craters, ROCKY_CRATERS_RANGE.0, ROCKY_CRATERS_RANGE.1, d.craters);
+            f.range(&path, "rays", &mut rocky.rays, ROCKY_RAYS_RANGE.0, ROCKY_RAYS_RANGE.1, d.rays);
+            f.range(&path, "albedo", &mut rocky.albedo, ROCKY_ALBEDO_RANGE.0, ROCKY_ALBEDO_RANGE.1, d.albedo);
+        }
+        if let Some(world) = self.world.as_mut() {
+            let path = join_path(prefix, "world");
+            let d = WorldParams::default();
+            f.range(&path, "land", &mut world.land, WORLD_LAND_RANGE.0, WORLD_LAND_RANGE.1, d.land);
+            f.range(&path, "clouds", &mut world.clouds, WORLD_CLOUDS_RANGE.0, WORLD_CLOUDS_RANGE.1, d.clouds);
+            f.range(&path, "air", &mut world.air, WORLD_AIR_RANGE.0, WORLD_AIR_RANGE.1, d.air);
+            f.range(&path, "wind", &mut world.wind, WORLD_WIND_RANGE.0, WORLD_WIND_RANGE.1, d.wind);
+            f.range(&path, "ice", &mut world.ice, WORLD_ICE_RANGE.0, WORLD_ICE_RANGE.1, d.ice);
+        }
+        if let Some(distance) = self.distance.as_mut() {
+            f.range(prefix, "distance", distance, SKY_BODY_DISTANCE_RANGE.0, SKY_BODY_DISTANCE_RANGE.1, 1.0);
+        }
+        if let Some(hole) = self.hole.as_mut() {
+            let path = join_path(prefix, "hole");
+            let d = BlackHoleParams::default();
+            f.range(&path, "tilt_deg", &mut hole.tilt_deg, BLACK_HOLE_TILT_RANGE.0, BLACK_HOLE_TILT_RANGE.1, d.tilt_deg);
+            f.wrap360(&path, "turn_deg", &mut hole.turn_deg, d.turn_deg);
+            f.range(&path, "kelvin", &mut hole.kelvin, BLACK_HOLE_KELVIN_RANGE.0, BLACK_HOLE_KELVIN_RANGE.1, d.kelvin);
+            f.range(&path, "level_ev", &mut hole.level_ev, BLACK_HOLE_LEVEL_RANGE.0, BLACK_HOLE_LEVEL_RANGE.1, d.level_ev);
+            f.range(&path, "inner", &mut hole.inner, BLACK_HOLE_INNER_RANGE.0, BLACK_HOLE_INNER_RANGE.1, d.inner);
+            f.range(&path, "outer", &mut hole.outer, BLACK_HOLE_OUTER_RANGE.0, BLACK_HOLE_OUTER_RANGE.1, d.outer);
+            if hole.outer < hole.inner + BLACK_HOLE_DISK_LEAST {
+                hole.outer = hole.inner + BLACK_HOLE_DISK_LEAST;
+                f.push(&path, "outer");
+            }
+        }
+    }
+
+    /// Whether the body is a star (kind "star").
+    pub fn is_star(&self) -> bool {
+        self.kind == "star"
+    }
+
+    /// Whether the body is a black hole (kind "black hole").
+    pub fn is_black_hole(&self) -> bool {
+        self.kind == "black hole"
+    }
+
+    /// How far it stands from the viewer against the other bodies (`distance`, 1 without one).
+    pub fn distance(&self) -> f32 {
+        self.distance.unwrap_or(1.0)
+    }
+}
+
+impl GasGiantParams {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = GasGiantParams::default();
+        f.choice(prefix, "style", &mut self.style, GAS_GIANT_STYLE_NAMES);
+        f.range(prefix, "bands", &mut self.bands, GAS_GIANT_BANDS_RANGE.0, GAS_GIANT_BANDS_RANGE.1, d.bands);
+        f.range(prefix, "turbulence", &mut self.turbulence, GAS_GIANT_TURBULENCE_RANGE.0, GAS_GIANT_TURBULENCE_RANGE.1, d.turbulence);
+        f.range(prefix, "storms", &mut self.storms, GAS_GIANT_STORMS_RANGE.0, GAS_GIANT_STORMS_RANGE.1, d.storms);
+        f.wrap180(prefix, "hue_deg", &mut self.hue_deg, d.hue_deg);
+        if let Some(rings) = self.rings.as_mut() {
+            let path = join_path(prefix, "rings");
+            let d = RingParams::default();
+            f.range(&path, "opacity", &mut rings.opacity, RING_OPACITY_RANGE.0, RING_OPACITY_RANGE.1, d.opacity);
+            f.range(&path, "scale", &mut rings.scale, RING_SCALE_RANGE.0, RING_SCALE_RANGE.1, d.scale);
+        }
+    }
+}
+
+impl StarParams {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = StarParams::default();
+        f.range(prefix, "kelvin", &mut self.kelvin, STAR_KELVIN_RANGE.0, STAR_KELVIN_RANGE.1, d.kelvin);
+        f.range(prefix, "irradiance", &mut self.irradiance, STAR_IRRADIANCE_RANGE.0, STAR_IRRADIANCE_RANGE.1, d.irradiance);
+        f.range(prefix, "bloom", &mut self.bloom, STAR_BLOOM_RANGE.0, STAR_BLOOM_RANGE.1, d.bloom);
+        f.range(prefix, "spots", &mut self.spots, STAR_SPOTS_RANGE.0, STAR_SPOTS_RANGE.1, d.spots);
+        f.range(prefix, "corona", &mut self.corona, STAR_CORONA_RANGE.0, STAR_CORONA_RANGE.1, d.corona);
+    }
+}
+
+impl StarGrainParams {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = StarGrainParams::default();
+        f.range(prefix, "density", &mut self.density, STAR_GRAIN_DENSITY_RANGE.0, STAR_GRAIN_DENSITY_RANGE.1, d.density);
+        f.range(prefix, "grain_ev", &mut self.grain_ev, STAR_GRAIN_EV_RANGE.0, STAR_GRAIN_EV_RANGE.1, d.grain_ev);
+        f.range(prefix, "bright_ev", &mut self.bright_ev, STAR_GRAIN_EV_RANGE.0, STAR_GRAIN_EV_RANGE.1, d.bright_ev);
+    }
 }
 
 /// Where the sun is: from a date, time and place (NOAA), or set by hand.
@@ -457,6 +1159,17 @@ pub struct AtmosphereParams {
     /// viewer and is seen through the air over its own distance. None is the sky as it was: 200 m, the ground below
     /// the horizon blended into the horizon's haze over 3 degrees (files saved before it).
     pub viewer_height_m: Option<f32>,
+    /// The air's multiple scattering's light times this (MULTIPLE_SCATTERING_RANGE): more of the sun's light the haze
+    /// and the air pass on after their first scattering, a paler, brighter sky and haze in the same air. None is 1,
+    /// the calibrated air (files saved before it).
+    pub multiple_scattering: Option<f32>,
+    /// The low haze's light scattered more than once, as an isotropic source its single scattering of the sun's light
+    /// feeds (HAZE_MULTIPLE_SCATTERING_RANGE): its phase gains this over 4 pi, the same from every side, so a haze lit
+    /// from the side or behind glows pale in the sun's colour, where the whole medium's multiple scattering
+    /// (`multiple_scattering`) is the sky's blue light scattered on. The air (Rayleigh) and the stratosphere's haze keep
+    /// their phases. None is none, the calibrated air (files saved before it). The baked ranges' preset takes its
+    /// proof's (round 2's isotropic multiple scattering x2.4).
+    pub haze_multiple_scattering: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
@@ -546,7 +1259,24 @@ pub struct WeatherParams {
     /// the floor's lake and its sea into a sheen as the rain grows. None (files before it) as true: water under falling
     /// rain is never calm. False: the water mirrors as calm water under any rain. Nothing without rain, nor under snow.
     pub rain_on_water: Option<bool>,
+    /// The fog's top over the eye, m (WEATHER_FOG_TOP_RANGE; the rooftop lane, plan hdri-rooftop b): the fog stands
+    /// from the ground to this far over the eye, as dense per metre as its amount makes it, so a roof's eye stands in
+    /// the cloud with the sky over it showing through the few metres above, the sun a bright patch in it. Things in
+    /// the near scene (a roof's deck, its parapet, a hut) are seen through the fog over their own distance. None (files
+    /// before it): the fog is FOG_HEIGHT_M deep over the ground with the eye at its foot, and a room's surfaces draw
+    /// without it.
+    /// A top at or under -1 lies that far under the eye (WEATHER_FOG_SEA_RANGE; a roof over the clouds): the fog is
+    /// a sea seen from above, its sunlit top lying under the horizon with the near towers standing out of it.
+    pub fog_top_m: Option<f32>,
+    /// 0..=1, wisps of fog drifting across the near scene: the fog over the first WISP_RANGE_M of a look thicker and
+    /// thinner in long streaks along the wind. None or 0 draws none.
+    pub fog_wisps: Option<f32>,
 }
+
+/// `WeatherParams::fog_top_m`: the range clamp() keeps (m over the eye).
+pub const WEATHER_FOG_TOP_RANGE: (f32, f32) = (1.0, 150.0);
+/// `WeatherParams::fog_top_m` under the eye: the range clamp() keeps for a top at or under its upper end (m).
+pub const WEATHER_FOG_SEA_RANGE: (f32, f32) = (-900.0, -1.0);
 
 impl Default for WeatherParams {
     fn default() -> Self {
@@ -559,6 +1289,8 @@ impl Default for WeatherParams {
             lightning: false,
             seed: 1,
             rain_on_water: None,
+            fog_top_m: None,
+            fog_wisps: None,
         }
     }
 }
@@ -615,6 +1347,22 @@ impl WeatherParams {
         f.range(prefix, "fog", &mut self.fog, 0.0, 1.0, d.fog);
         f.range(prefix, "rain", &mut self.rain, 0.0, 1.0, d.rain);
         f.range(prefix, "wet_ground", &mut self.wet_ground, 0.0, 1.0, d.wet_ground);
+        // (a NaN top is no top: the fog of old, as deep as before with the eye at its foot, as `Weather` reads one)
+        if self.fog_top_m.is_some_and(f32::is_nan) {
+            self.fog_top_m = None;
+            f.push(prefix, "fog_top_m");
+        }
+        if let Some(top) = self.fog_top_m.as_mut() {
+            // (a top under the eye: a sea of fog, its own range; between the two, a top over the eye)
+            if *top <= WEATHER_FOG_SEA_RANGE.1 {
+                f.range(prefix, "fog_top_m", top, WEATHER_FOG_SEA_RANGE.0, WEATHER_FOG_SEA_RANGE.1, WEATHER_FOG_SEA_RANGE.1);
+            } else {
+                f.range(prefix, "fog_top_m", top, WEATHER_FOG_TOP_RANGE.0, WEATHER_FOG_TOP_RANGE.1, WEATHER_FOG_TOP_RANGE.1);
+            }
+        }
+        if let Some(wisps) = self.fog_wisps.as_mut() {
+            f.range(prefix, "fog_wisps", wisps, 0.0, 1.0, 0.0);
+        }
     }
 }
 
@@ -646,6 +1394,10 @@ pub struct NightParams {
     pub aurora: Option<AuroraParams>,
     /// A town's glow over the horizon (light pollution). None or off draws nothing.
     pub light_pollution: Option<LightPollutionParams>,
+    /// The dense fine star grain (plan hdri-space). None or off draws nothing.
+    pub star_grain: Option<StarGrainParams>,
+    /// The deep sky of space: its clouds and galaxies (plan hdri-space). None or off draws nothing.
+    pub space_nebula: Option<SpaceNebulaParams>,
 }
 
 /// A town's light scattered in the night air: a dome over the horizon toward it, Garstang-style (1986). None, or Some
@@ -660,8 +1412,18 @@ pub struct LightPollutionParams {
     pub azimuth_deg: f32,
     /// How far away it is, km, 1..=300: near, the glow climbs high; far, it is a low dome.
     pub distance_km: f32,
-    /// The street lamps, 0 high-pressure sodium (orange) .. 1 white LED (bluer, and scattered higher).
+    /// The town's lamps, the share of its light that is white LED, 0 all high-pressure sodium (orange) .. 1 all
+    /// white LED (bluer, and scattered higher); with `led_kelvin` set, the white is that colour temperature's.
     pub lamps: f32,
+    /// The city's lit area, a disc of this radius in km, 0.5..=50, its people (`strength`) spread over it: a dense core
+    /// is many people in a small disc (Manhattan's 1.6 million in about 4 km). None: a town's own, 3 km at 100 000
+    /// people and growing as the square root of them (their density held), 1 to 20 km.
+    pub radius_km: Option<f32>,
+    /// The town's light as a spectrum mix: `lamps` of it white LED at this colour temperature, 2200..=6500 K, the rest
+    /// high-pressure sodium, each lamp's spectrum (spectrum.rs `led`, `sodium_high_pressure`) mixed at its share of
+    /// the light and taken to colour once (`night::town_light_rgb`). None: the older look, the two lamps' colours at
+    /// 2100 K and 4000 K on the blackbody's line mixed by `lamps`.
+    pub led_kelvin: Option<f32>,
 }
 
 /// Plan hdri-7 §2: the Milky Way's band. None, or Some with `on` false, draws nothing: the map is the base's.
@@ -768,7 +1530,62 @@ pub struct StudioParams {
     /// glossy floor mirrors them. None draws the gradient above. Last in the
     /// struct, so a file saved without it is written as before.
     pub room: Option<RoomParams>,
+    /// A gothic cathedral's nave round the camera in place of the gradient or the room (cathedral/scene.rs): built
+    /// and lit once for these parameters and seen from its eye. None draws the room or the gradient. Last in the
+    /// struct, so a file saved without it is written as before.
+    pub cathedral: Option<CathedralParams>,
 }
+
+/// The cathedral round the camera (`StudioParams::cathedral`, cathedral/scene.rs): the nave's length in bays, where
+/// the eye stands in it and where the sun stands, in the nave's own frame (x across from its axis, y up from its
+/// floor, z along it from the great east window, in metres; the sun's azimuth 0 along -z, toward the east end, and 90
+/// from +x).
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct CathedralParams {
+    /// 3..=12 bays of 6 m.
+    pub bays: u32,
+    /// The eye: across within the nave's arcades (-4..=4 m), 0.3..=20 m up, along within the nave.
+    pub eye_m: [f32; 3],
+    /// The sun's azimuth (wraps into 0..360) and elevation (15..=60 degrees: the clear morning sky the nave's light is
+    /// built from, cathedral light.rs `Light::morning`).
+    pub sun_azimuth_deg: f32,
+    pub sun_elevation_deg: f32,
+    /// 0..=4: the nave's haze, a factor on its dust and on the motes the sun lights (nave.rs `HAZE`, `MOTES`): 0 clean
+    /// air with no shafts, 2..4 incense. None is 1, today's air, bit for bit. Last, so a file saved without it reads
+    /// back as it was.
+    pub haze: Option<f32>,
+}
+
+impl Default for CathedralParams {
+    /// The cathedral's best-of view (his words, 2026-11-21: "ja, op 1,6 m ooghoogte"): six bays, the eye 1.6 m over
+    /// the floor on the nave's axis three metres in from its west end, the morning sun 28 degrees up behind the
+    /// clerestory and ahead down the nave.
+    fn default() -> Self {
+        CathedralParams { bays: 6, eye_m: [0.0, 1.6, 33.0], sun_azimuth_deg: 40.0, sun_elevation_deg: 28.0, haze: None }
+    }
+}
+
+impl CathedralParams {
+    /// Within their ranges, NaN to the default's.
+    pub fn clamped(&self) -> CathedralParams {
+        let d = CathedralParams::default();
+        let f = |v: f32, def: f32, lo: f32, hi: f32| if v.is_nan() { def } else { v.clamp(lo, hi) };
+        let bays = self.bays.clamp(3, 12);
+        let length = 6.0 * bays as f32;
+        let az = if self.sun_azimuth_deg.is_finite() { self.sun_azimuth_deg.rem_euclid(360.0) } else { d.sun_azimuth_deg };
+        CathedralParams {
+            bays,
+            eye_m: [f(self.eye_m[0], d.eye_m[0], -4.0, 4.0), f(self.eye_m[1], d.eye_m[1], 0.3, 20.0), f(self.eye_m[2], length - 3.0, 0.5, length - 0.5)],
+            sun_azimuth_deg: az,
+            sun_elevation_deg: f(self.sun_elevation_deg, d.sun_elevation_deg, 15.0, 60.0),
+            haze: self.haze.map(|k| f(k, 1.0, 0.0, 4.0)),
+        }
+    }
+}
+
+/// The furthest the camera stands off a room's middle, as a share of its width or depth (`RoomParams::offset_x`,
+/// `offset_z`): 1 % of the room short of a wall.
+pub const ROOM_CAMERA_OFFSET_MAX: f32 = 0.49;
 
 /// The studio's room (`StudioParams::room`, room.rs): a box round the camera,
 /// in metres, its floor rounded into its walls by a cyc cove where asked,
@@ -779,9 +1596,9 @@ pub struct RoomParams {
     pub width_m: f32,
     pub depth_m: f32,
     pub height_m: f32,
-    /// 0.1..=3 m: the camera's height above the floor (held under the ceiling).
+    /// 0.1 m up to 0.1 m under the ceiling: the camera's height above the floor.
     pub camera_height_m: f32,
-    /// -0.45..=0.45: the camera off the room's middle, as a share of its width
+    /// -ROOM_CAMERA_OFFSET_MAX..=ROOM_CAMERA_OFFSET_MAX: the camera off the room's middle, as a share of its width
     /// (toward the east, azimuth 90) and of its depth (toward the north, azimuth 0).
     pub offset_x: f32,
     pub offset_z: f32,
@@ -834,13 +1651,653 @@ pub struct RoomParams {
     /// 0..=1: how worn the room's materials are (grime along the floor's seams, peeling paint, stains, oil; 0 new).
     /// None: ROOM_WEAR_DEFAULT.
     pub wear: Option<f32>,
+    /// A parking deck's structure standing in the room (`RoomColumns`): columns on a grid of bays, beams over their
+    /// lines, a painted band along the foot of the columns and the walls. None: an empty box, as before.
+    pub columns: Option<RoomColumns>,
+    /// 0..=1: standing water on the room's own floor (ROOM_PUDDLES_RANGE): the slab's hollows fill from the lowest
+    /// up, the water mirrors the room sharply and the concrete round it is damp and darker. None or 0: a dry floor.
+    pub puddles: Option<f32>,
+    /// 0..=1: how many of the walls' cast panels (form concrete) sit out of true (ROOM_UNEVEN_RANGE): set back or
+    /// proud of their neighbours by a few millimetres, a touch out of plumb or out of line, their joints of uneven
+    /// width; about one panel in four at 1, the rest flush. None or 0: every panel flush.
+    pub uneven_panels: Option<f32>,
+    /// An arched roof (`RoomArch`, arch.rs): the room is one cross-section drawn along its length (north to south),
+    /// straight side walls under a vault whose crown is `height_m`. Only its two ends (north and south) and its floor
+    /// may stand open (on the floor's side it stands on the scene's ground; a hangar's slab keeps its own floor inside),
+    /// it has no cove, no columns and no ceiling grid (clamp() takes them out). It is never a roof: the vault wins over
+    /// an open ceiling and a parapet (clamp() closes the one and takes out the other). None: the box, as before.
+    pub arch: Option<RoomArch>,
+    /// ROOM_PARAPET_RANGE (m): the closed walls stand only this high over the floor, open above it to the outside (a
+    /// roof's parapet, its daylight and its sun coming in over it), held under the room's height. With the ceiling open
+    /// (`RoomSides::ceiling`) and 0 the room is a floor alone under the open sky; clamp() puts a NaN at 0 too (no
+    /// walls rather than whole ones). A real window in such a wall is held under the parapet's top. None: the walls
+    /// stand whole.
+    pub parapet_m: Option<f32>,
+    /// ROOM_ROOF_RANGE (m): the room stands this high over the street, a roof: the ground outside lies this far under
+    /// the room's floor (the outside's floor and its fog are seen from the camera's eye over the street), while the
+    /// skyline keeps its own perspective. Read only for a room with its own floor (not standing on the ground). None:
+    /// the ground outside lies level with the room's floor, as before.
+    pub roof_m: Option<f32>,
+    /// ROOM_PARAPET_WALL_RANGE (m): how thick a parapet (`parapet_m`) stands, from the walls' planes inward, under a
+    /// coping: a precast cap a little deeper than the wall and proud of its face toward the floor, whose underside is
+    /// a drip edge in its own shadow. Read only with a parapet. None: the parapet is the wall's plane alone.
+    pub parapet_wall_m: Option<f32>,
+    /// Stair heads and plant rooms standing on the floor (`RoomHut`), each a box of the walls' material (or clad in
+    /// painted steel sheet) under a flat roof, a steel door in one face and a louvre in another; held inside the room and under its height, one over the
+    /// camera left out. None or empty: none.
+    pub huts: Option<Vec<RoomHut>>,
+    /// A roof's plant standing on its floor (`RoomPlant`, room_plant.rs): air conditioning condensers in a row on a
+    /// steel rack, a packaged unit on its dunnage, a telecom mast on its ballast with drum dishes, vents, a duct run on
+    /// its stands, a water tank on its braced stand; their bodies the room's solid parts (boxes and cylinders), their
+    /// thin steel rods. Held inside the room; a piece over the camera left out. None or empty: none.
+    pub plant: Option<Vec<RoomPlant>>,
+    /// A car park's painted bays on the room's floor (`RoomBays`, room_marks.rs): aisles with a row of stalls each
+    /// side, their lines and the aisles' arrows in paint, drain grates in the aisles, the cars' tyre marks and oil
+    /// stains. None: a plain floor.
+    pub bays: Option<RoomBays>,
+    /// 0..=1 (ROOM_DEW_RANGE): a fog's or a clear night's dew over a roof's floor, a morning before it has dried: the
+    /// whole deck damp and darker with a faint sheen, each laid unit (a paver) its own dampness as it soaks and dries
+    /// its own way, a sunk one wetter, damp longest along its joints, the joints dark with the water and the grime
+    /// they hold. None or 0: a floor as dry as its other settings leave it.
+    pub dew: Option<f32>,
+    /// An office (`RoomOffice`, office/): the room is the office's own, its kind's size, built and lit by the office in
+    /// place of the room's box, its windows looking out at the scene's outdoor one (the outside of a hybrid room). The
+    /// storey it stands on is `roof_m` (its floor over the street, `office_storey_m`); None there: on the street. The
+    /// camera stands where `offset_x`, `offset_z` and `camera_height_m` put it in the office's room. The box's own
+    /// fields (its colours, materials, openings) are not read. None: the room's box, as before.
+    pub office: Option<RoomOffice>,
+}
+
+/// `RoomPlant::kind`: what a piece of a roof's plant is.
+pub const ROOM_PLANT_KIND_NAMES: &[&str] = &["condensers", "packaged_unit", "mast", "vents", "duct", "tank", "helipad"];
+/// `RoomPlant`: the ranges clamp() keeps for its count and its length (m).
+pub const ROOM_PLANT_COUNT_RANGE: (u32, u32) = (1, 12);
+pub const ROOM_PLANT_LENGTH_RANGE: (f32, f32) = (1.0, 30.0);
+
+/// A piece of a roof's plant (`RoomParams::plant`), standing on the floor on its own skids, rack, dunnage, ballast or
+/// stand, never straight on the deck, as real roofs stand theirs. What `count` and `length_m` say depends on its kind
+/// (`ROOM_PLANT_KIND_NAMES`):
+/// - "condensers": `count` split condensers side by side on a galvanised rack, their fans toward `facing`.
+/// - "packaged_unit": a packaged rooftop unit on two steel beams, its condenser coil at the end toward `facing`, under
+///   `count` (at most 3) fan shrouds on its top.
+/// - "mast": a telecom mast on a concrete ballast box, a square lattice `length_m` high (6 to 16) with `count` (at most
+///   6) drum dishes on its faces, the first toward `facing`, panel antennas and whips over it.
+/// - "vents": `count` (at most 6) vents round the point: mushroom vents, turbines on their curbs, a stack with a cap.
+/// - "duct": a rectangular duct up out of a curb at the point and along the deck toward `facing`, `length_m` long on
+///   pipe stands, up a riser under a rain cap at its end.
+/// - "tank": a steel water tank on a braced stand `length_m` high (2 to 6), a ladder up its side toward `facing`.
+/// - "helipad": a helipad painted on the deck, a square `length_m` on a side round the point (a white border, the
+///   touchdown circle, the H with its legs toward `facing`, a thin cross), `count` green perimeter lights a side on
+///   short stalks round it, lit from dusk. Paint and lights only: nothing stands on the deck.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct RoomPlant {
+    pub kind: String,
+    /// Where it stands, metres from the room's middle toward the east and toward the north (ROOM_HUT_PLACE_RANGE).
+    pub east_m: f32,
+    pub north_m: f32,
+    /// The way it faces (`ROOM_WALL_NAMES`).
+    pub facing: String,
+    /// ROOM_PLANT_COUNT_RANGE, and ROOM_PLANT_LENGTH_RANGE (m), as its kind reads them.
+    pub count: u32,
+    pub length_m: f32,
+    /// Its own variants (each condenser's type and paint, the dishes' sizes, the vents' kinds and places, grime). Not
+    /// clamped.
+    pub seed: u32,
+}
+
+impl Default for RoomPlant {
+    fn default() -> Self {
+        RoomPlant { kind: "condensers".to_string(), east_m: 0.0, north_m: 6.0, facing: "south".to_string(), count: 4, length_m: 6.0, seed: 1 }
+    }
+}
+
+impl RoomPlant {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = RoomPlant::default();
+        f.choice(prefix, "kind", &mut self.kind, ROOM_PLANT_KIND_NAMES);
+        f.range(prefix, "east_m", &mut self.east_m, ROOM_HUT_PLACE_RANGE.0, ROOM_HUT_PLACE_RANGE.1, d.east_m);
+        f.range(prefix, "north_m", &mut self.north_m, ROOM_HUT_PLACE_RANGE.0, ROOM_HUT_PLACE_RANGE.1, d.north_m);
+        f.choice(prefix, "facing", &mut self.facing, ROOM_WALL_NAMES);
+        f.int(prefix, "count", &mut self.count, ROOM_PLANT_COUNT_RANGE.0, ROOM_PLANT_COUNT_RANGE.1);
+        f.range(prefix, "length_m", &mut self.length_m, ROOM_PLANT_LENGTH_RANGE.0, ROOM_PLANT_LENGTH_RANGE.1, d.length_m);
+    }
+}
+
+/// `RoomBays::aisles`: the way a car park's aisles run.
+pub const ROOM_BAYS_AISLE_NAMES: &[&str] = &["north_south", "east_west"];
+/// `RoomBays`: the ranges clamp() keeps (m; `used` 0..1).
+pub const ROOM_BAYS_OFFSET_RANGE: (f32, f32) = (-30.0, 30.0);
+pub const ROOM_BAYS_AISLE_RANGE: (f32, f32) = (3.0, 12.0);
+pub const ROOM_BAYS_STALL_WIDTH_RANGE: (f32, f32) = (2.0, 4.0);
+pub const ROOM_BAYS_STALL_DEPTH_RANGE: (f32, f32) = (3.0, 8.0);
+pub const ROOM_BAYS_LINE_RANGE: (f32, f32) = (0.05, 0.3);
+pub const ROOM_BAYS_STEP_RANGE: (f32, f32) = (0.0, 60.0);
+/// The shortest step between the bays' arrows or drains (m) other than 0 (none): a shorter one is raised to it, as
+/// arrows closer than their own length would merge into one painted aisle and drains every few decimetres grate it all.
+pub const ROOM_BAYS_STEP_MIN: f32 = 3.0;
+
+/// A car park's painted bays (`RoomParams::bays`): aisles `aisle_m` wide running `aisles`, the first with its middle
+/// `offset_m` from the room's middle (east of it for aisles running north and south, north of it for the others), and
+/// on across the deck every aisle and two stall rows on; each aisle a row of stalls either side, `stall_w_m` wide along
+/// it and `stall_d_m` deep, the rows of neighbouring aisles back to back on a shared line. Lines `line_m` wide in paint
+/// `paint` (the parking deck's marks' paint: the floor's shade under it, flaking as the deck wears), a white arrow in
+/// each aisle every `arrows_m` (the aisles one way in turn), a cast iron drain grate in each aisle's middle every
+/// `drains_m` (0: none), and as `used` (0 new .. 1 years of cars) the tyres' rubber along the aisles and in arcs into
+/// the stalls, worn paint where they cross the lines and oil under about a third of the stalls.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct RoomBays {
+    pub aisles: String,
+    pub offset_m: f32,
+    pub aisle_m: f32,
+    pub stall_w_m: f32,
+    pub stall_d_m: f32,
+    pub line_m: f32,
+    pub paint: [f32; 3],
+    pub arrows_m: f32,
+    pub drains_m: f32,
+    pub used: f32,
+    /// The marks' and the stains' layout. Not clamped.
+    pub seed: u32,
+}
+
+impl Default for RoomBays {
+    fn default() -> Self {
+        RoomBays {
+            aisles: "north_south".to_string(),
+            offset_m: 0.0,
+            aisle_m: 6.5,
+            stall_w_m: 2.5,
+            stall_d_m: 5.0,
+            line_m: 0.1,
+            paint: [0.72, 0.72, 0.69],
+            arrows_m: 24.0,
+            drains_m: 16.0,
+            used: 0.6,
+            seed: 1,
+        }
+    }
+}
+
+impl RoomBays {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = RoomBays::default();
+        f.choice(prefix, "aisles", &mut self.aisles, ROOM_BAYS_AISLE_NAMES);
+        f.range(prefix, "offset_m", &mut self.offset_m, ROOM_BAYS_OFFSET_RANGE.0, ROOM_BAYS_OFFSET_RANGE.1, d.offset_m);
+        f.range(prefix, "aisle_m", &mut self.aisle_m, ROOM_BAYS_AISLE_RANGE.0, ROOM_BAYS_AISLE_RANGE.1, d.aisle_m);
+        f.range(prefix, "stall_w_m", &mut self.stall_w_m, ROOM_BAYS_STALL_WIDTH_RANGE.0, ROOM_BAYS_STALL_WIDTH_RANGE.1, d.stall_w_m);
+        f.range(prefix, "stall_d_m", &mut self.stall_d_m, ROOM_BAYS_STALL_DEPTH_RANGE.0, ROOM_BAYS_STALL_DEPTH_RANGE.1, d.stall_d_m);
+        f.range(prefix, "line_m", &mut self.line_m, ROOM_BAYS_LINE_RANGE.0, ROOM_BAYS_LINE_RANGE.1, d.line_m);
+        f.color(prefix, "paint", &mut self.paint, 1.0, d.paint);
+        f.range(prefix, "arrows_m", &mut self.arrows_m, ROOM_BAYS_STEP_RANGE.0, ROOM_BAYS_STEP_RANGE.1, d.arrows_m);
+        f.range(prefix, "drains_m", &mut self.drains_m, ROOM_BAYS_STEP_RANGE.0, ROOM_BAYS_STEP_RANGE.1, d.drains_m);
+        for (field, step) in [("arrows_m", &mut self.arrows_m), ("drains_m", &mut self.drains_m)] {
+            if *step > 0.0 && *step < ROOM_BAYS_STEP_MIN {
+                *step = ROOM_BAYS_STEP_MIN;
+                f.push(prefix, field);
+            }
+        }
+        f.range(prefix, "used", &mut self.used, 0.0, 1.0, d.used);
+    }
+
+    /// The aisles run north and south (along z); else east and west.
+    pub fn north_south(&self) -> bool {
+        !is_choice(&self.aisles, "east_west")
+    }
+}
+
+/// `RoomParams::parapet_wall_m`: the range clamp() keeps (m).
+pub const ROOM_PARAPET_WALL_RANGE: (f32, f32) = (0.1, 0.6);
+/// `RoomHut`: the ranges clamp() keeps for its place (m from the room's middle) and its sizes (m); the lowest holds
+/// its door's head and frame (2.15 m) under its roof slab (18 cm) with a few centimetres of wall over them.
+pub const ROOM_HUT_PLACE_RANGE: (f32, f32) = (-30.0, 30.0);
+pub const ROOM_HUT_SIZE_RANGE: (f32, f32) = (1.0, 12.0);
+pub const ROOM_HUT_HEIGHT_RANGE: (f32, f32) = (2.4, 8.0);
+
+/// A stair head or a plant room on a roof (`RoomParams::huts`): a box standing on the floor, its sides along the
+/// room's, of the walls' material and colour, under a flat roof slab that overhangs it a little; in the face its
+/// door names a steel door (a painted leaf in its frame, a handle), its head 2.1 m up, and in the face its louvre
+/// names a louvred vent high up (galvanised blades over the dark inside). A light over the door is the scene's own
+/// (a room light placed there).
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct RoomHut {
+    /// Its middle, metres from the room's middle toward the east and toward the north (ROOM_HUT_PLACE_RANGE).
+    pub east_m: f32,
+    pub north_m: f32,
+    /// Across (east to west) and deep (north to south), ROOM_HUT_SIZE_RANGE, and high, ROOM_HUT_HEIGHT_RANGE.
+    pub width_m: f32,
+    pub depth_m: f32,
+    pub height_m: f32,
+    /// The faces its door and its louvre stand in (`ROOM_WALL_NAMES`: the face toward that side).
+    pub door: String,
+    pub louvre: String,
+    /// Its walls clad in profiled steel sheet painted this colour (0..1 each), the ribs running up 20 cm apart, as
+    /// a plant room's or a car park's stair head is (`room_material::cladding`). None: the room's walls' material
+    /// and colour.
+    pub cladding: Option<[f32; 3]>,
+}
+
+impl Default for RoomHut {
+    fn default() -> Self {
+        RoomHut { east_m: 0.0, north_m: 6.0, width_m: 3.0, depth_m: 4.0, height_m: 3.0, door: "south".to_string(), louvre: "east".to_string(), cladding: None }
+    }
+}
+
+/// An arched room's section (`RoomParams::arch`): the east and west walls stand `wall_m` high (0 springs the arc from
+/// the floor, a Nissen hut's), and a circular arc runs through their tops and the crown at the room's height. The
+/// arc rises ROOM_ARCH_RISE_RANGE of the room's width over the walls: from a low hangar's vault to a half circle.
+///
+/// A hangar's steel and roof light go with it (each None: none, as before them): lattice arches (ribs) across the room
+/// every `rib_bay_m` along it, lattice columns up the walls deepening over a haunch at each springing to `rib_depth_m`
+/// between their two chords round the vault, painted `rib_color`, with lattice ties along the crown and the eaves, a
+/// column in the middle of every wall bay and, with purlins, fly braces up to every other purlin and struts along the
+/// hall at their feet; purlins along the vault every `purlin_m` round it (and girts along the walls), `purlin_color`;
+/// skylights in the vault (`RoomSkylights`) and with them a translucent eave strip along both walls' tops; over each
+/// door in an end wall (a real window down to the floor) a lattice girder `girder_m` deep, wall to wall, a jamb column
+/// either side and the door's sliding leaves stacked against the end; and a hangar's slab on the floor (`slab_joint_m`:
+/// saw-cut joints that far apart both ways, grit in them, oil and rubber stains, tyre streaks along the middle, fine
+/// grime and scuffs; None: the floor as set).
+#[derive(Clone, Debug, Default, PartialEq, SerJson, DeJson)]
+pub struct RoomArch {
+    pub wall_m: f32,
+    pub rib_bay_m: Option<f32>,
+    pub rib_depth_m: Option<f32>,
+    pub rib_color: Option<[f32; 3]>,
+    pub purlin_m: Option<f32>,
+    pub purlin_color: Option<[f32; 3]>,
+    pub skylights: Option<RoomSkylights>,
+    pub girder_m: Option<f32>,
+    pub slab_joint_m: Option<f32>,
+}
+
+/// An arched room's skylights (`RoomArch::skylights`): translucent panels set in the vault, `along_m` along the room
+/// and `round_m` round the vault, one in every other bay between the ribs on each side, the two sides staggered, their
+/// middles `at` of the way from the crown (0) down to the springings (1). Their milky glass lets `glass` of the light
+/// on it through, spread (no sun patch under it), tinted `tint`.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct RoomSkylights {
+    pub at: f32,
+    pub along_m: f32,
+    pub round_m: f32,
+    pub glass: f32,
+    pub tint: [f32; 3],
+}
+
+/// `RoomArch`: the arc's rise over the walls, as a share of the room's width, that clamp() keeps (a half circle at most).
+pub const ROOM_ARCH_RISE_RANGE: (f32, f32) = (0.05, 0.5);
+/// `RoomArch`: the ribs' bay and depth, the purlins' spacing and the girder's depth (metres) that clamp() keeps, and
+/// what an unset rib depth or colour and purlin colour stand for.
+pub const ROOM_RIB_BAY_RANGE: (f32, f32) = (1.5, 20.0);
+pub const ROOM_RIB_DEPTH_RANGE: (f32, f32) = (0.2, 2.5);
+pub const ROOM_PURLIN_RANGE: (f32, f32) = (0.5, 5.0);
+pub const ROOM_GIRDER_RANGE: (f32, f32) = (0.3, 4.0);
+pub const ROOM_SLAB_JOINT_RANGE: (f32, f32) = (1.0, 20.0);
+pub const ROOM_RIB_DEPTH_DEFAULT_M: f32 = 0.7;
+pub const ROOM_RIB_COLOR_DEFAULT: [f32; 3] = [0.6, 0.55, 0.45];
+pub const ROOM_PURLIN_COLOR_DEFAULT: [f32; 3] = [0.3, 0.17, 0.1];
+
+impl RoomArch {
+    /// Holds the walls under a room `width` wide and `height` high: the arc rises ROOM_ARCH_RISE_RANGE of the width
+    /// (as far as the walls can make it; in a room lower than the least rise the arc springs from the floor); the
+    /// steel, the slab and the skylights in their ranges.
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes, width: f32, height: f32) {
+        let (lo, hi) = ((height - ROOM_ARCH_RISE_RANGE.1 * width).max(0.0), (height - ROOM_ARCH_RISE_RANGE.0 * width).max(0.0));
+        f.range(prefix, "wall_m", &mut self.wall_m, lo, hi, hi);
+        if let Some(bay) = self.rib_bay_m.as_mut() {
+            f.range(prefix, "rib_bay_m", bay, ROOM_RIB_BAY_RANGE.0, ROOM_RIB_BAY_RANGE.1, 5.0);
+        }
+        // (a rib never deeper than a third of the span: its two halves' inner chords stay apart)
+        if let Some(depth) = self.rib_depth_m.as_mut() {
+            let hi = ROOM_RIB_DEPTH_RANGE.1.min(width / 3.0).max(ROOM_RIB_DEPTH_RANGE.0);
+            f.range(prefix, "rib_depth_m", depth, ROOM_RIB_DEPTH_RANGE.0, hi, ROOM_RIB_DEPTH_DEFAULT_M.min(hi));
+        }
+        if let Some(color) = self.rib_color.as_mut() {
+            f.color(prefix, "rib_color", color, 1.0, ROOM_RIB_COLOR_DEFAULT);
+        }
+        if let Some(spacing) = self.purlin_m.as_mut() {
+            f.range(prefix, "purlin_m", spacing, ROOM_PURLIN_RANGE.0, ROOM_PURLIN_RANGE.1, 1.5);
+        }
+        if let Some(color) = self.purlin_color.as_mut() {
+            f.color(prefix, "purlin_color", color, 1.0, ROOM_PURLIN_COLOR_DEFAULT);
+        }
+        if let Some(girder) = self.girder_m.as_mut() {
+            f.range(prefix, "girder_m", girder, ROOM_GIRDER_RANGE.0, ROOM_GIRDER_RANGE.1, 1.2);
+        }
+        if let Some(joint) = self.slab_joint_m.as_mut() {
+            f.range(prefix, "slab_joint_m", joint, ROOM_SLAB_JOINT_RANGE.0, ROOM_SLAB_JOINT_RANGE.1, 6.0);
+        }
+        if let Some(sky) = self.skylights.as_mut() {
+            let prefix = &join_path(prefix, "skylights");
+            f.range(prefix, "at", &mut sky.at, 0.0, 1.0, 0.6);
+            f.range(prefix, "along_m", &mut sky.along_m, 0.3, 20.0, 3.6);
+            f.range(prefix, "round_m", &mut sky.round_m, 0.3, 10.0, 2.6);
+            f.range(prefix, "glass", &mut sky.glass, 0.0, 1.0, 0.5);
+            f.color(prefix, "tint", &mut sky.tint, 1.0, [1.0, 0.9, 0.62]);
+        }
+    }
+}
+
+/// A hut's door (`RoomHut::door`): its width and height (m), and how far its middle stands off its face's middle, as
+/// a share of the face's width (toward the east on a north or south face, the north on an east or west face), held so
+/// the door and its frame stay on the face.
+pub const ROOM_HUT_DOOR_M: [f32; 2] = [1.0, 2.1];
+/// `RoomHut::cladding`: where clamp() puts a colour it cannot read, a light grey paint.
+pub const ROOM_HUT_CLADDING: [f32; 3] = [0.55, 0.55, 0.52];
+pub const ROOM_HUT_DOOR_OFF: f32 = 0.2;
+
+impl RoomHut {
+    /// The way out of the face toward `side` (`ROOM_WALL_NAMES`), (east, north).
+    pub fn face_out(&self, side: &str) -> [f32; 2] {
+        match side {
+            "north" => [0.0, 1.0],
+            "south" => [0.0, -1.0],
+            "east" => [1.0, 0.0],
+            _ => [-1.0, 0.0],
+        }
+    }
+
+    /// Where its door stands: the middle of its foot on its face, metres from the room's middle toward the east and
+    /// the north (`ROOM_HUT_DOOR_OFF` off the face's middle), and the way out of that face. What a light over the
+    /// door is placed by.
+    pub fn door_foot(&self) -> ([f32; 2], [f32; 2]) {
+        let out = self.face_out(&self.door);
+        // (along the face: its width across a north or south face, its depth across an east or west one)
+        let face = if out[0] == 0.0 { self.width_m } else { self.depth_m };
+        let off = (ROOM_HUT_DOOR_OFF * face).min((0.5 * face - 0.5 * ROOM_HUT_DOOR_M[0] - 0.15).max(0.0));
+        let (half_w, half_d) = (0.5 * self.width_m, 0.5 * self.depth_m);
+        let foot = if out[0] == 0.0 { [self.east_m + off, self.north_m + out[1] * half_d] } else { [self.east_m + out[0] * half_w, self.north_m + off] };
+        (foot, out)
+    }
+
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = RoomHut::default();
+        f.range(prefix, "east_m", &mut self.east_m, ROOM_HUT_PLACE_RANGE.0, ROOM_HUT_PLACE_RANGE.1, d.east_m);
+        f.range(prefix, "north_m", &mut self.north_m, ROOM_HUT_PLACE_RANGE.0, ROOM_HUT_PLACE_RANGE.1, d.north_m);
+        f.range(prefix, "width_m", &mut self.width_m, ROOM_HUT_SIZE_RANGE.0, ROOM_HUT_SIZE_RANGE.1, d.width_m);
+        f.range(prefix, "depth_m", &mut self.depth_m, ROOM_HUT_SIZE_RANGE.0, ROOM_HUT_SIZE_RANGE.1, d.depth_m);
+        f.range(prefix, "height_m", &mut self.height_m, ROOM_HUT_HEIGHT_RANGE.0, ROOM_HUT_HEIGHT_RANGE.1, d.height_m);
+        f.choice(prefix, "door", &mut self.door, ROOM_WALL_NAMES);
+        f.choice(prefix, "louvre", &mut self.louvre, ROOM_WALL_NAMES);
+        if let Some(c) = self.cladding.as_mut() {
+            f.color(prefix, "cladding", c, 1.0, ROOM_HUT_CLADDING);
+        }
+    }
+}
+
+/// `RoomParams::parapet_m`: the range clamp() keeps (m).
+pub const ROOM_PARAPET_RANGE: (f32, f32) = (0.0, 2.0);
+/// `RoomParams::roof_m`: the range clamp() keeps (m), a low shed's to a tower's.
+pub const ROOM_ROOF_RANGE: (f32, f32) = (2.0, 900.0);
+/// `RoomParams::roof_m`: where clamp() puts a NaN height and the roof presets stand: a block's roof, the city at the
+/// horizon.
+pub const ROOM_ROOF_DEFAULT_M: f32 = 40.0;
+
+/// `RoomOffice::kind`: the office's kind (office/mod.rs `Kind`): an open floor after Ofis, cubicles after Oficina,
+/// bench desks after office.blend, and the open floor's room as a server room.
+pub const OFFICE_KIND_NAMES: &[&str] = &["open", "cubicles", "bench", "server"];
+/// `RoomOffice::fitting`: the ceiling's fittings (office/mod.rs `Fitting`): square LED panels flush in the ceiling,
+/// louvre troffers in a tile ceiling, fluorescent battens hung under it.
+pub const OFFICE_FITTING_NAMES: &[&str] = &["panels", "troffers", "battens"];
+/// `RoomOffice`: the ranges clamp() keeps: the lamps' dimmer, the LED strip's face (cd/m²).
+pub const OFFICE_LAMPS_RANGE: (f32, f32) = (0.0, 2.0);
+pub const OFFICE_STRIP_RANGE: (f32, f32) = (0.0, 20.0);
+/// An office's storeys (`office_storey_m`): the ground floor's height and a storey's over it (m), as the office's
+/// harness stands its tower (office_look.rs): its 11th floor 37.2 m over the street.
+pub const OFFICE_GROUND_STOREY_M: f32 = 4.2;
+pub const OFFICE_STOREY_M: f32 = 3.3;
+/// `office_storey_m`'s range of storeys (0: on the street).
+pub const OFFICE_STOREY_RANGE: (f32, f32) = (0.0, 60.0);
+
+/// The height over the street of an office's floor on `storey` (0: the street's own level).
+pub fn office_storey_m(storey: f32) -> f32 {
+    if storey < 0.5 { 0.0 } else { OFFICE_GROUND_STOREY_M + (storey.round() - 1.0) * OFFICE_STOREY_M }
+}
+
+/// The storey whose floor stands nearest `floor_m` over the street (`office_storey_m`'s inverse).
+pub fn office_storey(floor_m: f32) -> f32 {
+    if floor_m < 0.5 * OFFICE_GROUND_STOREY_M { 0.0 } else { (((floor_m - OFFICE_GROUND_STOREY_M) / OFFICE_STOREY_M).round() + 1.0).max(1.0) }
+}
+
+/// An office as a studio's room (`RoomParams::office`, plan hdri-integration-3 wiring 3): its kind and the seed its
+/// layout is drawn from, and the settings the app gives it over the kind's own (office/mod.rs `Settings::new`; None
+/// keeps the kind's): the blinds (the share of every window's glass they cover; None: each window its own by the
+/// seed, a server room's shut), the ceiling's fittings, the lamps' dimmer (0 all off), the share of fittings left
+/// off, their colour temperature (K) and the LED strip low along the walls (its face, cd/m²; 0 none).
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct RoomOffice {
+    pub kind: String,
+    pub seed: u32,
+    pub blinds: Option<f32>,
+    pub fitting: Option<String>,
+    pub lamps: Option<f32>,
+    pub lamps_off: Option<f32>,
+    pub kelvin: Option<f32>,
+    pub strip: Option<f32>,
+}
+
+impl Default for RoomOffice {
+    fn default() -> Self {
+        RoomOffice { kind: "open".to_string(), seed: 0, blinds: None, fitting: None, lamps: None, lamps_off: None, kelvin: None, strip: None }
+    }
+}
+
+impl RoomOffice {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        f.choice(prefix, "kind", &mut self.kind, OFFICE_KIND_NAMES);
+        if let Some(fitting) = self.fitting.as_mut() {
+            f.choice(prefix, "fitting", fitting, OFFICE_FITTING_NAMES);
+        }
+        for (name, value, range, fallback) in [
+            ("blinds", &mut self.blinds, (0.0, 1.0), 0.0),
+            ("lamps", &mut self.lamps, OFFICE_LAMPS_RANGE, 1.0),
+            ("lamps_off", &mut self.lamps_off, (0.0, 1.0), 0.0),
+            ("kelvin", &mut self.kelvin, KELVIN_RANGE, 4000.0),
+            ("strip", &mut self.strip, OFFICE_STRIP_RANGE, 0.0),
+        ] {
+            if let Some(v) = value.as_mut() {
+                f.range(prefix, name, v, range.0, range.1, fallback);
+            }
+        }
+    }
+
+    /// Its kind (`OFFICE_KIND_NAMES`, read loosely).
+    pub fn kind(&self) -> crate::office::Kind {
+        use crate::office::Kind;
+        [Kind::Open, Kind::Cubicles, Kind::Bench, Kind::Server][OFFICE_KIND_NAMES.iter().position(|n| is_choice(&self.kind, n)).unwrap_or(0)]
+    }
+
+    /// Its room's size (m: x west to east, y floor to ceiling, z north to south), its kind's.
+    pub fn size(&self) -> makepad_draw::Vec3f {
+        self.kind().size()
+    }
+}
+
+/// `RoomColumns`: the ranges clamp() keeps (metres).
+pub const ROOM_BAY_RANGE: (f32, f32) = (3.0, 20.0);
+pub const ROOM_COLUMN_RANGE: (f32, f32) = (0.2, 1.5);
+pub const ROOM_BEAM_RANGE: (f32, f32) = (0.0, 1.5);
+pub const ROOM_BAND_RANGE: (f32, f32) = (0.0, 3.0);
+/// `RoomParams::puddles`: the range clamp() keeps.
+pub const ROOM_PUDDLES_RANGE: (f32, f32) = (0.0, 1.0);
+/// `RoomParams::dew`: the range clamp() keeps.
+pub const ROOM_DEW_RANGE: (f32, f32) = (0.0, 1.0);
+/// `RoomParams::uneven_panels`: the range clamp() keeps.
+pub const ROOM_UNEVEN_RANGE: (f32, f32) = (0.0, 1.0);
+
+/// The structure of a parking deck (`RoomParams::columns`): square concrete columns from the floor to the ceiling on
+/// a grid of bays (an aisle runs through the room's middle both ways, so the grid's lines lie half a bay off it),
+/// downstand beams over the column lines, and a painted band along the foot of the columns and the walls. The
+/// columns are of the walls' material and colour, the beams of the ceiling's; they hide what stands behind them (a
+/// light too, `Room::hides`), the floor's mirror shows them, and daylight through an opening is cut by them.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct RoomColumns {
+    /// ROOM_BAY_RANGE: the bays between the columns' centres, across the room (east to west) and along it (north to
+    /// south).
+    pub bay_x_m: f32,
+    pub bay_z_m: f32,
+    /// ROOM_COLUMN_RANGE: a column's side.
+    pub size_m: f32,
+    /// ROOM_BEAM_RANGE: how deep the beams over the column lines hang under the ceiling (the ones across the room;
+    /// the ones along it hang 0.6 of that); 0: none.
+    pub beam_m: f32,
+    /// ROOM_BAND_RANGE: the painted band's height up the columns and the walls (0: none), and its paint's albedo.
+    pub band_m: f32,
+    pub band: [f32; 3],
+    /// ROOM_LEVEL_RANGE: the deck's level, painted in the band's colour as a mark on the walls ("P" and the level)
+    /// with each column's bay number stencilled on its faces; None: no marks.
+    pub level: Option<i32>,
+}
+
+/// `RoomColumns::level`: the range clamp() keeps.
+pub const ROOM_LEVEL_RANGE: (i32, i32) = (-9, 99);
+
+impl Default for RoomColumns {
+    fn default() -> Self {
+        RoomColumns { bay_x_m: 8.0, bay_z_m: 8.0, size_m: 0.6, beam_m: 0.5, band_m: 1.1, band: [0.2, 0.27, 0.17], level: None }
+    }
+}
+
+#[cfg(test)]
+mod room_columns_tests {
+    use super::*;
+
+    #[test]
+    fn the_columns_and_the_puddles_clamp_and_round_trip() {
+        let mut p = HdriParams::default();
+        p.studio.room = Some(RoomParams {
+            columns: Some(RoomColumns { bay_x_m: 1.0, bay_z_m: 90.0, size_m: f32::NAN, beam_m: -1.0, band_m: 9.0, band: [2.0, -1.0, 0.5], level: Some(-20) }),
+            puddles: Some(3.0),
+            ..RoomParams::default()
+        });
+        let changed = p.clamp();
+        assert!(!changed.is_empty());
+        let room = p.studio.room.clone().unwrap();
+        let d = RoomColumns::default();
+        assert_eq!(
+            room.columns,
+            Some(RoomColumns { bay_x_m: ROOM_BAY_RANGE.0, bay_z_m: ROOM_BAY_RANGE.1, size_m: d.size_m, beam_m: 0.0, band_m: ROOM_BAND_RANGE.1, band: [1.0, 0.0, 0.5], level: Some(ROOM_LEVEL_RANGE.0) })
+        );
+        assert_eq!(room.puddles, Some(1.0));
+        assert!(p.clone().clamp().is_empty(), "clamped once, it holds");
+        // saved and read back the same; a file from before them reads as a room without them
+        let back = HdriParams::from_json(&p.serialize_json()).unwrap();
+        assert_eq!(back.studio.room, p.studio.room);
+        let mut before = p.clone();
+        let old = before.studio.room.as_mut().unwrap();
+        (old.columns, old.puddles) = (None, None);
+        let text = before.serialize_json();
+        assert!(!text.contains("columns") && !text.contains("puddles"), "{text}");
+        assert_eq!(HdriParams::from_json(&text).unwrap().studio.room, before.studio.room);
+        // the level is an Option after every older field: columns without it write no such key and read back without
+        let mut unmarked = p.clone();
+        unmarked.studio.room.as_mut().unwrap().columns.as_mut().unwrap().level = None;
+        let text = unmarked.serialize_json();
+        assert!(text.contains("columns") && !text.contains("\"level\""), "{text}");
+        assert_eq!(HdriParams::from_json(&text).unwrap().studio.room, unmarked.studio.room);
+        // an arch after them: its walls held under the least rise, its east and west walls shut (it may stand on the
+        // ground), its columns out; a file from before it reads as the box, and the box writes no such key
+        let mut arched = p.clone();
+        let room = arched.studio.room.as_mut().unwrap();
+        (room.arch, room.sides) = (Some(RoomArch { wall_m: 9.0, ..RoomArch::default() }), Some(RoomSides { north: true, east: true, floor: true, ..RoomSides::default() }));
+        assert!(!arched.clamp().is_empty());
+        let room = arched.studio.room.clone().unwrap();
+        assert_eq!(room.arch, Some(RoomArch { wall_m: room.height_m - ROOM_ARCH_RISE_RANGE.0 * room.width_m, ..RoomArch::default() }));
+        assert_eq!((room.sides, room.columns.is_none()), (Some(RoomSides { north: true, floor: true, ..RoomSides::default() }), true));
+        assert!(arched.clone().clamp().is_empty(), "clamped once, it holds");
+        assert_eq!(HdriParams::from_json(&arched.serialize_json()).unwrap().studio.room, arched.studio.room);
+        assert!(!p.serialize_json().contains("\"arch\""));
+        // a hangar's steel and skylights after its walls: held in their ranges, written and read back
+        let mut steel = arched.clone();
+        let arch = steel.studio.room.as_mut().unwrap().arch.as_mut().unwrap();
+        arch.rib_bay_m = Some(0.5);
+        arch.rib_depth_m = Some(9.0);
+        arch.rib_color = Some([1.5, 0.5, -1.0]);
+        arch.purlin_m = Some(1.5);
+        arch.girder_m = Some(f32::NAN);
+        arch.slab_joint_m = Some(0.2);
+        arch.skylights = Some(RoomSkylights { at: 2.0, along_m: 3.6, round_m: 2.6, glass: 0.5, tint: [1.0, 0.9, 0.6] });
+        assert_eq!(steel.clamp(), ["studio.room.arch.rib_bay_m", "studio.room.arch.rib_depth_m", "studio.room.arch.rib_color", "studio.room.arch.girder_m", "studio.room.arch.slab_joint_m", "studio.room.arch.skylights.at"]);
+        let arch = steel.studio.room.clone().unwrap().arch.unwrap();
+        assert_eq!((arch.rib_bay_m, arch.rib_color, arch.girder_m, arch.slab_joint_m, arch.skylights.as_ref().map(|s| s.at)), (Some(ROOM_RIB_BAY_RANGE.0), Some([1.0, 0.5, 0.0]), Some(1.2), Some(ROOM_SLAB_JOINT_RANGE.0), Some(1.0)));
+        assert!(arch.rib_depth_m.is_some_and(|d| d <= ROOM_RIB_DEPTH_RANGE.1));
+        assert!(steel.clone().clamp().is_empty(), "clamped once, it holds");
+        assert_eq!(HdriParams::from_json(&steel.serialize_json()).unwrap().studio.room, steel.studio.room);
+    }
+
+    #[test]
+    fn the_open_ceiling_the_parapet_and_the_roof_clamp_and_round_trip() {
+        let mut p = HdriParams::default();
+        p.studio.room = Some(RoomParams {
+            sides: Some(RoomSides { ceiling: Some(true), ..RoomSides::default() }),
+            parapet_m: Some(9.0),
+            roof_m: Some(f32::NAN),
+            parapet_wall_m: Some(f32::NAN),
+            huts: Some(vec![RoomHut { east_m: 99.0, width_m: 0.0, height_m: 20.0, door: " West ".to_string(), louvre: "up".to_string(), cladding: Some([1.5, f32::NAN, 0.4]), ..RoomHut::default() }]),
+            plant: Some(vec![RoomPlant { kind: " Mast ".to_string(), north_m: -99.0, facing: "up".to_string(), count: 40, length_m: f32::NAN, ..RoomPlant::default() }]),
+            bays: Some(RoomBays { aisles: "diagonal".to_string(), aisle_m: 1.0, stall_w_m: 9.0, line_m: f32::NAN, paint: [2.0, -1.0, 0.5], drains_m: -3.0, used: 4.0, ..RoomBays::default() }),
+            dew: Some(1.7),
+            ..RoomParams::default()
+        });
+        assert!(!p.clamp().is_empty());
+        let room = p.studio.room.clone().unwrap();
+        assert_eq!((room.parapet_m, room.roof_m), (Some(ROOM_PARAPET_RANGE.1), Some(ROOM_ROOF_DEFAULT_M)));
+        assert_eq!(room.parapet_wall_m, Some(ROOM_PARAPET_WALL_RANGE.0));
+        let cladding = Some([1.0, ROOM_HUT_CLADDING[1], 0.4]);
+        let hut = RoomHut { east_m: ROOM_HUT_PLACE_RANGE.1, width_m: ROOM_HUT_SIZE_RANGE.0, height_m: ROOM_HUT_HEIGHT_RANGE.1, door: "west".to_string(), louvre: "north".to_string(), cladding, ..RoomHut::default() };
+        assert_eq!(room.huts, Some(vec![hut.clone()]));
+        let piece = RoomPlant { kind: "mast".to_string(), north_m: ROOM_HUT_PLACE_RANGE.0, facing: "north".to_string(), count: ROOM_PLANT_COUNT_RANGE.1, length_m: RoomPlant::default().length_m, ..RoomPlant::default() };
+        assert_eq!(room.plant, Some(vec![piece]));
+        let bays = room.bays.clone().unwrap();
+        assert!(bays.north_south() && bays.aisles == "north_south", "{bays:?}");
+        assert_eq!((bays.aisle_m, bays.stall_w_m, bays.line_m), (ROOM_BAYS_AISLE_RANGE.0, ROOM_BAYS_STALL_WIDTH_RANGE.1, RoomBays::default().line_m));
+        assert_eq!((bays.paint, bays.drains_m, bays.used), ([1.0, 0.0, 0.5], 0.0, 1.0));
+        assert_eq!(room.dew, Some(ROOM_DEW_RANGE.1));
+        // the door stands on its face, its frame clear of the face's ends, and a light over it is placed from the same
+        let ([east, north], out) = hut.door_foot();
+        assert_eq!((east, out), (hut.east_m - 0.5 * hut.width_m, [-1.0, 0.0]));
+        assert!((north - hut.north_m).abs() + 0.5 * ROOM_HUT_DOOR_M[0] <= 0.5 * hut.depth_m - 0.15, "{north}");
+        assert!(room.open_ceiling() && room.is_hybrid());
+        assert_eq!(room.roof_eye(), Some(ROOM_ROOF_DEFAULT_M + room.camera_height_m));
+        assert!(p.clone().clamp().is_empty(), "clamped once, it holds");
+        let back = HdriParams::from_json(&p.serialize_json()).unwrap();
+        assert_eq!(back.studio.room, p.studio.room);
+        // a file from before them writes no such keys and reads back as a closed room on the street
+        let mut before = p.clone();
+        let old = before.studio.room.as_mut().unwrap();
+        (old.sides, old.parapet_m, old.roof_m, old.parapet_wall_m, old.huts, old.plant, old.bays, old.dew) = (Some(RoomSides::default()), None, None, None, None, None, None, None);
+        let text = before.serialize_json();
+        assert!(!text.contains("\"ceiling\":true"), "{text}");
+        assert!(!text.contains("parapet_m") && !text.contains("roof_m") && !text.contains("parapet_wall_m") && !text.contains("huts"), "{text}");
+        assert!(!text.contains("plant") && !text.contains("bays") && !text.contains("\"dew\""), "{text}");
+        let read = HdriParams::from_json(&text).unwrap().studio.room.unwrap();
+        assert_eq!(Some(read.clone()), before.studio.room);
+        assert!(!read.open_ceiling() && read.roof_eye().is_none() && !read.is_hybrid());
+        // a room standing on the ground is no roof
+        let mut grounded = room.clone();
+        grounded.sides = Some(RoomSides { floor: true, ceiling: Some(true), ..RoomSides::default() });
+        assert_eq!(grounded.roof_eye(), None);
+    }
+}
+
+impl RoomColumns {
+    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
+        let d = RoomColumns::default();
+        f.range(prefix, "bay_x_m", &mut self.bay_x_m, ROOM_BAY_RANGE.0, ROOM_BAY_RANGE.1, d.bay_x_m);
+        f.range(prefix, "bay_z_m", &mut self.bay_z_m, ROOM_BAY_RANGE.0, ROOM_BAY_RANGE.1, d.bay_z_m);
+        f.range(prefix, "size_m", &mut self.size_m, ROOM_COLUMN_RANGE.0, ROOM_COLUMN_RANGE.1, d.size_m);
+        f.range(prefix, "beam_m", &mut self.beam_m, ROOM_BEAM_RANGE.0, ROOM_BEAM_RANGE.1, d.beam_m);
+        f.range(prefix, "band_m", &mut self.band_m, ROOM_BAND_RANGE.0, ROOM_BAND_RANGE.1, d.band_m);
+        f.color(prefix, "band", &mut self.band, 1.0, d.band);
+        if let Some(level) = &mut self.level {
+            f.int(prefix, "level", level, ROOM_LEVEL_RANGE.0, ROOM_LEVEL_RANGE.1);
+        }
+    }
 }
 
 /// `RoomParams::floor_material`, `wall_material`, `ceiling_material`: what a surface is made of; "none" is its flat
 /// colour. Any surface takes any of them (a brick floor, a plank wall), though each is drawn for its usual place.
 pub const ROOM_MATERIAL_NAMES: &[&str] = &[
     "none", "plaster", "brick", "painted_brick", "form_concrete", "polished_concrete", "terrazzo", "epoxy", "planks", "herringbone", "chevron",
-    "basket_weave",
+    "basket_weave", "corrugated", "pavers", "stone_slabs", "deck_concrete",
 ];
 /// `RoomParams::wear`: what None stands for, and the range clamp() keeps.
 pub const ROOM_WEAR_DEFAULT: f32 = 0.3;
@@ -860,6 +2317,9 @@ pub struct RoomSides {
     pub east: bool,
     pub west: bool,
     pub floor: bool,
+    /// The ceiling stands open to the sky (a roof, with the walls a parapet: `RoomParams::parapet_m`). None: closed,
+    /// as a file saved before it reads.
+    pub ceiling: Option<bool>,
 }
 
 /// A real window (`RoomParams::windows`): a rectangle open in one of the
@@ -1402,6 +2862,18 @@ impl Default for RoomParams {
             wall_material: None,
             ceiling_material: None,
             wear: None,
+            columns: None,
+            puddles: None,
+            uneven_panels: None,
+            arch: None,
+            parapet_m: None,
+            roof_m: None,
+            parapet_wall_m: None,
+            huts: None,
+            plant: None,
+            bays: None,
+            dew: None,
+            office: None,
         }
     }
 }
@@ -1412,11 +2884,12 @@ impl RoomParams {
         f.range(prefix, "width_m", &mut self.width_m, 2.0, 60.0, d.width_m);
         f.range(prefix, "depth_m", &mut self.depth_m, 2.0, 60.0, d.depth_m);
         f.range(prefix, "height_m", &mut self.height_m, 2.0, 20.0, d.height_m);
-        // The camera stays a hand's width under the ceiling.
-        let top = (self.height_m - 0.1).min(3.0);
+        // The camera stays a hand's width under the ceiling and inside the walls (the app's camera map keeps it its
+        // place's margin from them, `ROOM_CAMERA_OFFSET_MAX`).
+        let top = self.height_m - 0.1;
         f.range(prefix, "camera_height_m", &mut self.camera_height_m, 0.1, top, d.camera_height_m.min(top));
-        f.range(prefix, "offset_x", &mut self.offset_x, -0.45, 0.45, d.offset_x);
-        f.range(prefix, "offset_z", &mut self.offset_z, -0.45, 0.45, d.offset_z);
+        f.range(prefix, "offset_x", &mut self.offset_x, -ROOM_CAMERA_OFFSET_MAX, ROOM_CAMERA_OFFSET_MAX, d.offset_x);
+        f.range(prefix, "offset_z", &mut self.offset_z, -ROOM_CAMERA_OFFSET_MAX, ROOM_CAMERA_OFFSET_MAX, d.offset_z);
         f.range(prefix, "cove_m", &mut self.cove_m, 0.0, 4.0, d.cove_m);
         f.choice(prefix, "cove_walls", &mut self.cove_walls, COVE_WALL_NAMES);
         f.color(prefix, "floor", &mut self.floor, 1.0, d.floor);
@@ -1445,6 +2918,120 @@ impl RoomParams {
         if let Some(wear) = self.wear.as_mut() {
             f.range(prefix, "wear", wear, ROOM_WEAR_RANGE.0, ROOM_WEAR_RANGE.1, ROOM_WEAR_DEFAULT);
         }
+        if let Some(columns) = self.columns.as_mut() {
+            columns.clamp_fields(&join_path(prefix, "columns"), f);
+        }
+        if let Some(puddles) = self.puddles.as_mut() {
+            f.range(prefix, "puddles", puddles, ROOM_PUDDLES_RANGE.0, ROOM_PUDDLES_RANGE.1, 0.0);
+        }
+        if let Some(uneven) = self.uneven_panels.as_mut() {
+            f.range(prefix, "uneven_panels", uneven, ROOM_UNEVEN_RANGE.0, ROOM_UNEVEN_RANGE.1, 0.0);
+        }
+        if let Some(arch) = self.arch.as_mut() {
+            arch.clamp_fields(&join_path(prefix, "arch"), f, self.width_m, self.height_m);
+            // the camera a hand's width under the vault where it stands (off the middle the vault is lower)
+            let section = crate::arch::ArchSection::new(self.width_m, arch.wall_m, self.height_m);
+            let top = (section.roof(self.offset_x * self.width_m) - 0.1).max(0.1);
+            f.range(prefix, "camera_height_m", &mut self.camera_height_m, 0.1, top, d.camera_height_m.min(top));
+            // only its ends open (a vault has no east or west wall to leave out), and no cove, column or ceiling grid:
+            // each is drawn for a flat ceiling; it may stand on the scene's ground (the outside sees it as its prism)
+            let sides = self.sides();
+            if sides.east || sides.west {
+                self.sides = Some(RoomSides { east: false, west: false, ..sides });
+                f.push(prefix, "sides");
+            }
+            // An arched room is never a roof: the vault wins. Its roof is the vault, so its ceiling never stands open
+            // (`RoomSides::ceiling`) and its walls never stand only as a parapet (`parapet_m`, `parapet_wall_m`): the
+            // side walls stand to the springings and the ends to the outline, as the vault needs them.
+            let sides = self.sides();
+            if sides.ceiling == Some(true) {
+                self.sides = Some(RoomSides { ceiling: Some(false), ..sides });
+                f.push(prefix, "sides");
+            }
+            if self.parapet_m.take().is_some() {
+                f.push(prefix, "parapet_m");
+            }
+            if self.parapet_wall_m.take().is_some() {
+                f.push(prefix, "parapet_wall_m");
+            }
+            if self.cove_m > 0.0 {
+                self.cove_m = 0.0;
+                f.push(prefix, "cove_m");
+            }
+            if self.columns.take().is_some() {
+                f.push(prefix, "columns");
+            }
+            if self.ceiling_grid {
+                self.ceiling_grid = false;
+                f.push(prefix, "ceiling_grid");
+            }
+        }
+        if let Some(parapet) = self.parapet_m.as_mut() {
+            f.range(prefix, "parapet_m", parapet, ROOM_PARAPET_RANGE.0, ROOM_PARAPET_RANGE.1, ROOM_PARAPET_RANGE.0);
+        }
+        if let Some(roof) = self.roof_m.as_mut() {
+            f.range(prefix, "roof_m", roof, ROOM_ROOF_RANGE.0, ROOM_ROOF_RANGE.1, ROOM_ROOF_DEFAULT_M);
+        }
+        if let Some(wall) = self.parapet_wall_m.as_mut() {
+            f.range(prefix, "parapet_wall_m", wall, ROOM_PARAPET_WALL_RANGE.0, ROOM_PARAPET_WALL_RANGE.1, ROOM_PARAPET_WALL_RANGE.0);
+        }
+        if let Some(huts) = self.huts.as_mut() {
+            for (i, hut) in huts.iter_mut().enumerate() {
+                hut.clamp_fields(&format!("{}[{}]", join_path(prefix, "huts"), i), f);
+            }
+        }
+        if let Some(plant) = self.plant.as_mut() {
+            for (i, piece) in plant.iter_mut().enumerate() {
+                piece.clamp_fields(&format!("{}[{}]", join_path(prefix, "plant"), i), f);
+            }
+        }
+        if let Some(bays) = self.bays.as_mut() {
+            bays.clamp_fields(&join_path(prefix, "bays"), f);
+        }
+        if let Some(dew) = self.dew.as_mut() {
+            f.range(prefix, "dew", dew, ROOM_DEW_RANGE.0, ROOM_DEW_RANGE.1, 0.0);
+        }
+        if let Some(office) = self.office.as_mut() {
+            office.clamp_fields(&join_path(prefix, "office"), f);
+            // The office's room is its kind's (office/mod.rs `Kind::size`), closed on every side but its windows (an
+            // office never stands on the ground or under the sky): the camera is held inside it as in any room.
+            let size = office.size();
+            for (name, field, v) in [("width_m", &mut self.width_m, size.x), ("height_m", &mut self.height_m, size.y), ("depth_m", &mut self.depth_m, size.z)] {
+                if *field != v {
+                    *field = v;
+                    f.push(prefix, name);
+                }
+            }
+            let top = self.height_m - 0.1;
+            f.range(prefix, "camera_height_m", &mut self.camera_height_m, 0.1, top, d.camera_height_m.min(top));
+            if self.sides.is_some_and(|s| s != RoomSides::default()) || self.open_walls.is_some() {
+                (self.sides, self.open_walls) = (None, None);
+                f.push(prefix, "sides");
+            }
+            if self.arch.take().is_some() {
+                f.push(prefix, "arch");
+            }
+            if self.parapet_m.take().is_some() {
+                f.push(prefix, "parapet_m");
+            }
+        }
+    }
+
+    /// The parapet's height over the floor (`parapet_m`, held under the room's height); None for walls standing whole.
+    pub fn parapet(&self) -> Option<f32> {
+        self.parapet_m.map(|p| p.min(self.height_m))
+    }
+
+    /// The ceiling stands open (`RoomSides::ceiling`).
+    pub fn open_ceiling(&self) -> bool {
+        self.sides().ceiling == Some(true)
+    }
+
+    /// The camera's eye over the street where the room is a roof (`roof_m`) with its own floor: the roof's height and
+    /// the camera's over the roof, within what a floor's eye may be (FLOOR_EYE_RANGE). None for every other room.
+    pub fn roof_eye(&self) -> Option<f32> {
+        let roof = self.roof_m.filter(|_| !self.open_floor())?;
+        Some((roof + self.camera_height_m).clamp(FLOOR_EYE_RANGE.0, FLOOR_EYE_RANGE.1))
     }
 
     /// The open sides as `sides` holds them, or (a file saved before it) as
@@ -1454,7 +3041,7 @@ impl RoomParams {
             return sides;
         }
         let [north, south, east, west] = self.open_walls_named();
-        RoomSides { north, south, east, west, floor: false }
+        RoomSides { north, south, east, west, floor: false, ceiling: None }
     }
 
     /// The room stands on the scene's ground: its floor side is open.
@@ -1469,10 +3056,10 @@ impl RoomParams {
 
     /// The studio is hybrid (inside and outside at once): a wall or the floor
     /// stands open, or a real window opens a wall. A window light (a fake
-    /// window) never makes it so.
+    /// window) never makes it so. An open ceiling or walls under a parapet's height do.
     pub fn is_hybrid(&self) -> bool {
         let s = self.sides();
-        s.north || s.south || s.east || s.west || s.floor || !self.real_windows().is_empty()
+        s.north || s.south || s.east || s.west || s.floor || !self.real_windows().is_empty() || s.ceiling == Some(true) || self.parapet().is_some_and(|p| p < self.height_m) || self.office.is_some()
     }
 
     /// Which walls the cove rounds: `COVE_WALL_NAMES` read loosely, 0 when
@@ -1643,8 +3230,11 @@ pub struct LightParams {
     pub pattern: Option<PatternParams>,
     /// A soft halo round the light's face in its own colour (`GlowParams`):
     /// a little bloom, set per light. None, or strength 0, draws none. A
-    /// stroke lit with Add reads it; kept, not read, on the other shapes and
-    /// blends. Last in the struct, as `kind`.
+    /// stroke and a pattern (a fitting's face: a halo round it, pattern.rs;
+    /// not the key's, whose light is its face's) lit with Add read it, and a
+    /// pattern of round fittings round each lamp (pattern.rs `RoundFaces`);
+    /// kept, not read, on the other shapes and blends. Last in the struct,
+    /// as `kind`.
     pub glow: Option<GlowParams>,
 }
 
@@ -1756,6 +3346,14 @@ pub struct PatternParams {
     /// past them, where a bare LED tube's round dark caps still glow a
     /// little. None: bare tubes, as before.
     pub housing: Option<f32>,
+    /// Some(true), or None (2026-11-19): housed bars (`housing`, the "bars" generator) are round fittings, each a
+    /// high-bay: its light round-ended under a dome (pattern.rs `domed`, room.rs `Housing::dome`) hung from its top on
+    /// one drop pipe. None or false: linear fittings, each in a box on two wires, as before.
+    pub round: Option<bool>,
+    /// Linear RGB 0..=1 each, or None (2026-11-20): the housing's paint outside (an enamelled high-bay's ochre bell),
+    /// in place of the grey `housing`, which still sets whether there is one; a round fitting's enamel inside stays
+    /// white. None: the grey, as before.
+    pub housing_color: Option<[f32; 3]>,
 }
 
 /// A pattern's own SVG text (`PatternParams::svg`), shared: a copy of the
@@ -1872,6 +3470,8 @@ impl Default for PatternParams {
             mount_dim: 0.5,
             corner_dim: 0.4,
             housing: None,
+            round: None,
+            housing_color: None,
         }
     }
 }
@@ -1928,6 +3528,9 @@ impl PatternParams {
         f.range(prefix, "corner_dim", &mut self.corner_dim, 0.0, 1.0, d.corner_dim);
         if let Some(albedo) = self.housing.as_mut() {
             f.range(prefix, "housing", albedo, 0.0, 1.0, PATTERN_HOUSING_DEFAULT);
+        }
+        if let Some(color) = self.housing_color.as_mut() {
+            f.color(prefix, "housing_color", color, 1.0, [PATTERN_HOUSING_DEFAULT; 3]);
         }
     }
 }
@@ -2423,15 +4026,6 @@ impl LightImageParams {
     }
 }
 
-/// Widest a polygon, a scrim or a shadow caster may be, each way, in degrees.
-/// clamp() holds them there and reports the change; the panel resyncs its
-/// Width and Height sliders to it (A11 resyncs whenever clamp() changed
-/// something). `LightParams::max_span_deg` says which cap a light takes.
-pub const SHAPED_SPAN_MAX_DEG: f32 = 120.0;
-
-/// Widest any other light (rect, disc, ring, stroke) may be, each way, in degrees (A1).
-const LIGHT_SPAN_MAX_DEG: f32 = 170.0;
-
 /// A polygon light's outline, in the light's unit box: x and y from -1 to 1,
 /// y up and x toward increasing azimuth (the viewer's right on the panorama),
 /// stretched to the light's width and height.
@@ -2851,7 +4445,7 @@ impl LightningParams {
 pub const SKYLINE_SEED_MAX: u32 = 9_999_999;
 
 /// `FloorParams::kind`, in the inspector's order (plan hdri-8 §3).
-pub const FLOOR_KIND_NAMES: &[&str] = &["grass", "sand", "snow", "rock", "road", "plaza", "mountain", "lake"];
+pub const FLOOR_KIND_NAMES: &[&str] = &["grass", "sand", "snow", "rock", "road", "plaza", "mountain", "lake", "moon", "beach"];
 /// `FloorParams::pattern`, the Plaza's paving: square slabs, a herringbone of bricks, cobbles in curving rows, concrete
 /// slabs with saw-cut joints, setts in fan arcs.
 pub const FLOOR_PATTERN_NAMES: &[&str] = &["square", "herringbone", "cobbles", "concrete", "fan"];
@@ -2864,8 +4458,10 @@ pub const FLOOR_SEED_MAX: u32 = 99_999;
 pub const FLOOR_TINT_RANGE: (f32, f32) = (0.0, 1.0);
 /// `FloorParams::detail_m`, the near reach R in metres.
 pub const FLOOR_DETAIL_RANGE: (f32, f32) = (10.0, 100.0);
-/// `FloorParams::eye_m`, the eye over the ground in metres.
-pub const FLOOR_EYE_RANGE: (f32, f32) = (0.5, 10.0);
+/// `FloorParams::eye_m`, the eye over the ground in metres: a person's to a roof's over the street (a room's
+/// `RoomParams::roof_m` sees the ground outside from there). The panel's slider is logarithmic over it, so a person's
+/// eye keeps most of its travel; an eye over EYE_M (2 m) lays the fog's ground under it too.
+pub const FLOOR_EYE_RANGE: (f32, f32) = (0.5, 1000.0);
 /// Grass: `grass_length_m`, metres.
 pub const FLOOR_GRASS_LENGTH_RANGE: (f32, f32) = (0.02, 0.6);
 /// Grass: `dryness`.
@@ -2901,6 +4497,9 @@ pub const FLOOR_CURVE_RADIUS_RANGE: (f32, f32) = (20.0, 2000.0);
 /// Road: `curve_start_m`, where the bend starts along the road, metres ahead of the viewer; 0 or less puts the viewer
 /// on the bend, which began that far behind.
 pub const FLOOR_CURVE_START_RANGE: (f32, f32) = (-300.0, 500.0);
+/// Road: `guardrail`, the steel guardrail along the road's edges (`RoadGuardrail`, guardrail.rs): none, on the
+/// left, on the right or on both sides.
+pub const ROAD_GUARDRAIL_NAMES: &[&str] = &["none", "left", "right", "both"];
 /// Plaza: `tile_m`, metres (a sett of 10 cm to a car park's concrete slab of 6 m).
 pub const FLOOR_TILE_RANGE: (f32, f32) = (0.1, 6.0);
 /// Mountain: `drop_m`, the drop below the summit in metres.
@@ -2917,6 +4516,58 @@ pub const FLOOR_LAKE_RIPPLES_RANGE: (f32, f32) = (0.0, 1.0);
 pub const FLOOR_SHORE_RANGE: (f32, f32) = (0.0, 1.0);
 /// Road, Plaza, Rock, Sand: `overgrowth`, the plants neglected ground sprouts (0: none).
 pub const FLOOR_OVERGROWTH_RANGE: (f32, f32) = (0.0, 1.0);
+/// Road: `markings_style`, what the road is laid and painted as (`RoadStyle`): a road, or an airport's runway.
+pub const ROAD_STYLE_NAMES: &[&str] = &["road", "runway"];
+/// Road as a runway: `runway_width_m`, metres (a small airfield's 18 m to an older wide runway's 60 m).
+pub const RUNWAY_WIDTH_RANGE: (f32, f32) = (18.0, 60.0);
+/// Road as a runway: `runway_number`, its designation, the landing heading in tens of degrees.
+pub const RUNWAY_NUMBER_RANGE: (u32, u32) = (1, 36);
+/// Road as a runway: `runway_letter`, the letter a parallel runway carries under its number (`RunwayLetter`).
+pub const RUNWAY_LETTER_NAMES: &[&str] = &["none", "left", "centre", "right"];
+/// Road as a runway: `runway_threshold_m`, how far past its threshold the viewer stands, metres (less than 0: before
+/// it, on its paved area within RUNWAY_PAD_M, on the ground the approach crosses beyond, out to the approach lights'
+/// last barrette 900 m before it).
+pub const RUNWAY_THRESHOLD_RANGE: (f32, f32) = (-900.0, 1500.0);
+/// A runway's length from threshold to threshold, metres: the pavement ends at both, each end painted alike. The
+/// floor's runway shader repeats it by hand (makepad-floor's road.rs `rw_len`): change both together.
+pub const RUNWAY_LENGTH_M: f32 = 3000.0;
+/// Before either threshold the pavement runs on this far as a paved area without paint (its blast pad), the approach
+/// lights there set into it. The floor's runway shader repeats it by hand (makepad-floor's road.rs `rw_pad`): change
+/// both together.
+pub const RUNWAY_PAD_M: f32 = 60.0;
+/// Road as a runway: `runway_lights_ev`, the lights' brightness in stops over their own.
+pub const RUNWAY_LIGHTS_EV_RANGE: (f32, f32) = (-4.0, 4.0);
+/// Road as a runway: `runway_hill_m`, the height of the hill the town round the airport climbs beyond the runway's far
+/// end, metres (0: level land, the town on it and hidden by the skyline's trees as at a lowland airfield).
+pub const RUNWAY_HILL_RANGE: (f32, f32) = (0.0, 400.0);
+/// Road: `weathering`, how old its surface is (0 today's look, 1 an old airfield's).
+pub const ROAD_WEATHERING_RANGE: (f32, f32) = (0.0, 1.0);
+/// Beach: `beach_water_m`, how far the viewer stands up the beach from the waterline, metres.
+pub const FLOOR_BEACH_WATER_RANGE: (f32, f32) = (1.0, 40.0);
+/// Beach: `beach_width_m`, the beach's width from the waterline to the vegetation line, metres.
+pub const FLOOR_BEACH_WIDTH_RANGE: (f32, f32) = (8.0, 60.0);
+/// Beach: `beach_wrack`, how much wrack (weed, shell and coral bits) the high-tide lines hold (0: none).
+pub const FLOOR_BEACH_WRACK_RANGE: (f32, f32) = (0.0, 1.0);
+/// Beach: `beach_wind_ms`, the wind over the sea 10 m up, metres a second: from a glassy lagoon (0) through the trade
+/// wind (5-8: a ruffled lagoon, a few whitecaps on the ocean past the reef) to a gale's whitecaps everywhere (20).
+pub const FLOOR_BEACH_WIND_RANGE: (f32, f32) = (0.0, 20.0);
+/// Beach: `beach_sand`, what the sand is made of (`BeachSand`): white coral sand, the beach as it has always been
+/// drawn, or yellow quartz sand, a mainland beach's golden sand.
+pub const BEACH_SAND_NAMES: &[&str] = &["white coral", "yellow quartz"];
+/// The words the panel shows for BEACH_SAND_NAMES.
+pub const BEACH_SAND_LABELS: &[&str] = &["White coral", "Yellow quartz"];
+/// Grass, a football pitch: `mow_stripes`, the mowing stripes' strength (0: none; 1 about 0.7 stops between a light
+/// and a dark band seen along their lean).
+pub const FLOOR_MOW_STRIPES_RANGE: (f32, f32) = (0.0, 1.0);
+/// Grass, a football pitch: `stripe_width_m`, one mown band's width, metres (fitted to a whole number of bands over
+/// the pitch's length).
+pub const FLOOR_STRIPE_WIDTH_RANGE: (f32, f32) = (3.0, 10.0);
+/// Grass: `pitch_marks`, the line paint: none, or a football pitch's (105 x 68 m, FIFA's layout).
+pub const PITCH_MARKS_NAMES: &[&str] = &["none", "football"];
+/// Grass, a football pitch: `pitch_wear`, the turf worn thin where the play wears it (0: none).
+pub const FLOOR_PITCH_WEAR_RANGE: (f32, f32) = (0.0, 1.0);
+/// Grass, a football pitch: each axis of `pitch_centre_m`, the centre spot from the viewer's foot, metres.
+pub const FLOOR_PITCH_CENTRE_RANGE: (f32, f32) = (-200.0, 200.0);
 
 /// The floor (plan hdri-8): the map's lower hemisphere in Sky mode as a ground of one kind, seen from `eye_m` over
 /// it. The engine draws its far model (`hdri/floor.rs`) from these settings alone; the app renders the near relief on
@@ -2954,7 +4605,7 @@ pub struct FloorParams {
     pub stone_m: f32,
     /// Rock: the gravel's share between the stones.
     pub gravel: f32,
-    /// Road: lanes of 3.5 m, FLOOR_LANES_RANGE.
+    /// Road: lanes of 3.5 m, FLOOR_LANES_RANGE. A runway sets its own (`paved`).
     pub lanes: u32,
     /// Road: its heading, degrees in the map's own frame, wrapped to 0..360 (a light's azimuth).
     pub heading_deg: f32,
@@ -2978,14 +4629,16 @@ pub struct FloorParams {
     pub lake_ripples: f32,
     /// Lake: the share of the turn behind the viewer that is land (0: a jetty in open water).
     pub shore: f32,
-    /// Road: each lane's width, metres (FLOOR_LANE_WIDTH_RANGE). None (a file saved before it): 3.5.
+    /// Road: each lane's width, metres (FLOOR_LANE_WIDTH_RANGE). None (a file saved before it): 3.5. A runway sets
+    /// its own (`paved`).
     pub lane_width_m: Option<f32>,
     /// Road: what lies beside it (`ROAD_BESIDE_NAMES`). None: grass.
     pub beside: Option<String>,
     /// Road beside "room": the colour there (linear albedo 0..=1), the floor colour of the room standing on the
     /// ground (a hybrid studio's map sets it from its room). None: a mid grey concrete.
     pub beside_color: Option<[f32; 3]>,
-    /// Road: which way it bends ahead (`ROAD_CURVE_NAMES`). None: straight.
+    /// Road: which way it bends ahead (`ROAD_CURVE_NAMES`). None: straight. A runway is straight whatever it says
+    /// (`signed_curve_radius`), and so takes neither the radius nor the start.
     pub curve: Option<String>,
     /// Road: the bend's radius, metres (FLOOR_CURVE_RADIUS_RANGE). None: 150.
     pub curve_radius_m: Option<f32>,
@@ -2993,13 +4646,235 @@ pub struct FloorParams {
     /// stands on the bend, which began that far behind. None: 30. A room standing on the road (a tunnel, a bridge)
     /// keeps the bend past its mouths.
     pub curve_start_m: Option<f32>,
+    /// Road: where the eye stands across it, metres off its centre line (+ to the left of Heading), within the
+    /// asphalt's half width (`road_across_limit`): out to either edge, inside a guardrail's beam. The whole road moves
+    /// under the eye: its lanes, bend and guardrail with it. None: 0, the centre line. A runway keeps its centre line.
+    pub road_across_m: Option<f32>,
+    /// Road: the guardrail along its edges (`ROAD_GUARDRAIL_NAMES`). None: none.
+    pub guardrail: Option<String>,
     /// Plaza: what fills the joints (`FLOOR_JOINT_NAMES`). None: open, as before the fills.
     pub joints: Option<String>,
     /// Road, Plaza, Rock, Sand: the plants neglected ground sprouts, 0..1 (FLOOR_OVERGROWTH_RANGE): tufts of the Grass
     /// kind's blades out of a road's cracks and seams and over its edge, in a plaza's joints, in rock's crevices and at
     /// the foot of its stones, in clumps on sand. None or 0: none, every floor as before.
     pub overgrowth: Option<f32>,
+    /// Road: what it is laid and painted as (`ROAD_STYLE_NAMES`): a road, or an airport's runway: `runway_width_m`
+    /// wide whatever the lanes (it is paved in strips of about 6 m), straight from its threshold `runway_threshold_m`
+    /// behind the viewer to the far one RUNWAY_LENGTH_M on, paved on unpainted RUNWAY_PAD_M before either threshold,
+    /// the ground beside it all round past its ends, with no
+    /// lanes' wheel tracks; Markings paint it as a runway (threshold bars, its number, the centre line, the touchdown
+    /// zone's bars, side stripes), with the tyres' rubber black over its touchdown zones. None: a road.
+    pub markings_style: Option<String>,
+    /// Road as a runway: its width, metres (RUNWAY_WIDTH_RANGE). None: 45.
+    pub runway_width_m: Option<f32>,
+    /// Road as a runway: its number (RUNWAY_NUMBER_RANGE), painted past the threshold the viewer has behind; the far
+    /// end carries the reciprocal (18 more or less). None: 27.
+    pub runway_number: Option<u32>,
+    /// Road as a runway: the letter under its number (`RUNWAY_LETTER_NAMES`). None: none.
+    pub runway_letter: Option<String>,
+    /// Road as a runway: how far past its threshold the viewer stands, metres (RUNWAY_THRESHOLD_RANGE; less than 0:
+    /// before it). None: 70, the threshold bars and the number behind, the touchdown zone ahead.
+    pub runway_threshold_m: Option<f32>,
+    /// Road as a runway: its lights (runway.rs `RunwayLights`), lit from dusk as the street lamps are: warm edge rows
+    /// with a pool of light under each, yellow over the last 600 m; the centre row, white, then red and white, then
+    /// red toward the end, and the touchdown zone's barrettes, each lighting a short wedge of the pavement along its
+    /// beam; the bars across both ends, green seen from outside and red from on the runway, and the threshold's wing
+    /// bars; PAPI beside the aiming point; the approach lights before the threshold; the parallel taxiway's blue edge
+    /// lights; lit signs beside the runway and its links; and round the airport the terminal's lit front over its
+    /// paved apron, its apron's floodlights, two hangars with their doors open and lit, the tower,
+    /// masts with red lights and a town of street lamps and lit windows on dark buildings, most of it climbing a hill beyond the runway's far end (the far ones
+    /// hidden where the skyline stands nearer). The terminal and its apron, the hangars, the tower, the town's
+    /// buildings, the signs and the hill come in over the last of dusk; by day only the runway's and the taxiway's fittings show. None: on.
+    pub runway_lights: Option<bool>,
+    /// Road as a runway: the lights' brightness, stops over their own (RUNWAY_LIGHTS_EV_RANGE), the town's and the
+    /// terminal's with them. None: 0.
+    pub runway_lights_ev: Option<f32>,
+    /// Road as a runway: the height of the hill the town climbs beyond the runway's far end, metres (RUNWAY_HILL_RANGE;
+    /// 0: level land). None: 200.
+    pub runway_hill_m: Option<f32>,
+    /// Road: how old its surface is (ROAD_WEATHERING_RANGE): the binder worn off the stones in pale ravelled flecks of
+    /// every size, gathered in drifts and along the joints; its stretches laid at different times in different tones
+    /// between straight sawn joints; mottled stains; the cracks sealed with tar; the paint thin and broken where the
+    /// surface under it ravelled (a runway's an old airfield's faint ghost of its marks by 1). None or 0: the surface
+    /// as it was drawn before.
+    pub weathering: Option<f32>,
+    /// Road beside grass: the field's own tint (each channel 0..FLOOR_TINT_RANGE's most): the field is then the Grass
+    /// at the floor's Dryness under it, and the Tint the road's alone. None: as before, the Grass at its default
+    /// dryness under the floor's Tint.
+    pub field_tint: Option<[f32; 3]>,
+    /// Beach: how far up the beach from the waterline the viewer stands, metres (FLOOR_BEACH_WATER_RANGE). None: 6.
+    pub beach_water_m: Option<f32>,
+    /// Beach: the way the sea lies from the viewer, degrees in the map's own frame (a light's azimuth), wrapped to
+    /// 0..360; the island's land lies the other way. None: 90 (east).
+    pub beach_heading_deg: Option<f32>,
+    /// Beach: the beach's width from the waterline to the vegetation line, metres (FLOOR_BEACH_WIDTH_RANGE). None: 17.
+    pub beach_width_m: Option<f32>,
+    /// Beach: how much wrack the high-tide lines hold, 0..1 (FLOOR_BEACH_WRACK_RANGE). None: 0.5.
+    pub beach_wrack: Option<f32>,
+    /// Beach: the wind over the sea, m/s 10 m up (FLOOR_BEACH_WIND_RANGE): the waves' spectrum, their slopes, the
+    /// whitecaps and the swell breaking on the reef follow it. None: 6, the trade wind.
+    pub beach_wind_ms: Option<f32>,
+    /// Things standing on the ground as meshes (mesh_scene.rs), each a shape set down at a point beside the viewer on
+    /// the plane at -eye_m: drawn over every kind outside a room (a hybrid room's outside leaves them out), their
+    /// shadows cast on a Road, a Grass field and a Plaza only (the kinds whose ground the CPU knows). None or empty:
+    /// none, every floor as before.
+    pub props: Option<PropsParams>,
+    /// Grass, a football pitch (plan hdri-stadium stage 1; the stripes, the line paint or the wear makes the field
+    /// one, `is_pitch`, with or without a stadium; the other pitch settings only shape it): the mowing stripes'
+    /// strength, 0..1 (FLOOR_MOW_STRIPES_RANGE): bands mown alternately back and forth, so their blades lean one way
+    /// or the other and a band reads light or dark by the view. None or 0: none.
+    pub mow_stripes: Option<f32>,
+    /// Grass, a football pitch: one band's width, metres (FLOOR_STRIPE_WIDTH_RANGE). None: 5.5.
+    pub stripe_width_m: Option<f32>,
+    /// Grass, a football pitch: a second, weaker set of bands mown across the first (a checked pitch). None: no.
+    pub stripes_crossed: Option<bool>,
+    /// Grass: the line paint (`PITCH_MARKS_NAMES`). None: none.
+    pub pitch_marks: Option<String>,
+    /// Grass, a football pitch: the turf worn thin and to soil where the play wears it (the goalmouths, the corners,
+    /// the touchlines, the centre circle), 0..1 (FLOOR_PITCH_WEAR_RANGE). None: 0.
+    pub pitch_wear: Option<f32>,
+    /// Grass, a football pitch: its centre spot from the viewer's foot, metres east and north
+    /// (FLOOR_PITCH_CENTRE_RANGE each). None: under the viewer.
+    pub pitch_centre_m: Option<[f32; 2]>,
+    /// Grass, a football pitch: the azimuth its length runs along, degrees (a light's: 0 north, 90 east), wrapped to
+    /// 0..360. None: 0.
+    pub pitch_heading_deg: Option<f32>,
+    /// Beach: what the sand is made of (BEACH_SAND_NAMES; `beach_sand_kind`). None: white coral, the beach as it was.
+    pub beach_sand: Option<String>,
+    /// Lake: open sea (the yacht scenes): the water runs on to the horizon all round, under the wind sea of the
+    /// Beach's ocean (its spectrum for `OpenSeaParams::wind_ms`), with a ship's wake on it if it has one. None: a lake.
+    pub open_sea: Option<OpenSeaParams>,
+    /// Mountain: drawn as the baked ranges (`ranges`; the eroded ranges' grids, baked from the seed by the app when
+    /// first shown and cached) instead of the noise valley. None: the noise valley, as before.
+    pub ranges: Option<bool>,
+    /// A yacht's deck standing on it (props "yacht aft deck" or "yacht foredeck"): its own lights' switches
+    /// (`YachtParams`). None: as before, the deck's lights on after dusk and no roof lamps.
+    pub yacht: Option<YachtParams>,
 }
+
+/// The switches of a yacht's own lights (`FloorParams::yacht`, the Yacht place's knobs, yacht_scene.rs): each None
+/// is its default.
+#[derive(Clone, Debug, Default, PartialEq, SerJson, DeJson)]
+pub struct YachtParams {
+    /// The yacht's own lights after dusk: its deck lamps, its LED strip, their lenses' glow and the lights under its
+    /// hull (yacht/lights.rs). None: on.
+    pub lights: Option<bool>,
+    /// The foredeck's roof lamps: floods and spots on the wheelhouse's brow lighting the foredeck ahead
+    /// (yacht/lights.rs `roof_lamps`). None: off.
+    pub roof_lamps: Option<bool>,
+}
+
+/// Typed view of `FloorParams::beach_sand`, in BEACH_SAND_NAMES' order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BeachSand {
+    WhiteCoral,
+    YellowQuartz,
+}
+
+impl BeachSand {
+    pub const ALL: [BeachSand; 2] = [BeachSand::WhiteCoral, BeachSand::YellowQuartz];
+
+    /// The string stored in `FloorParams::beach_sand`.
+    pub fn as_str(self) -> &'static str {
+        BEACH_SAND_NAMES[self as usize]
+    }
+}
+
+/// A Lake as the open sea (`FloorParams::open_sea`): the wind over it 10 m up (m/s, FLOOR_BEACH_WIND_RANGE) and the
+/// wake of the ship the viewer stands on, if it is under way.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct OpenSeaParams {
+    pub wind_ms: f32,
+    /// The azimuth the wind blows from, degrees (a light's: 0 north).
+    pub wind_from_deg: f32,
+    pub wake: Option<WakeParams>,
+}
+
+/// The wake of the ship under the viewer (yacht/wake.rs): its heading (the azimuth it moves toward, degrees), its
+/// speed (m/s, WAKE_SPEED_RANGE), its beam at the stern and its length (metres), and how far behind the eye its transom
+/// stands along its track (metres).
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct WakeParams {
+    pub heading_deg: f32,
+    pub speed_ms: f32,
+    pub beam_m: f32,
+    pub length_m: f32,
+    pub stern_m: f32,
+}
+
+pub const WAKE_SPEED_RANGE: (f32, f32) = (2.0, 20.0);
+pub const WAKE_BEAM_RANGE: (f32, f32) = (1.0, 30.0);
+pub const WAKE_LENGTH_RANGE: (f32, f32) = (4.0, 150.0);
+pub const WAKE_STERN_RANGE: (f32, f32) = (0.0, 100.0);
+
+/// Typed view of `FloorParams::markings_style`, in ROAD_STYLE_NAMES' order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RoadStyle {
+    Road,
+    Runway,
+}
+
+/// Typed view of `FloorParams::runway_letter`, in RUNWAY_LETTER_NAMES' order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RunwayLetter {
+    None,
+    Left,
+    Centre,
+    Right,
+}
+
+/// The things standing on a floor's ground (`FloorParams::props`).
+#[derive(Clone, Debug, Default, PartialEq, SerJson, DeJson)]
+pub struct PropsParams {
+    pub items: Vec<PropItem>,
+}
+
+/// One thing standing on the ground: its shape (PROP_SHAPE_NAMES), where its foot stands (metres east and north of
+/// the viewer, in the map's own frame: north is azimuth 0), its turn about the vertical (degrees, counter-clockwise
+/// seen from above), its size (PROP_SCALE_RANGE times the shape's own) and its seed. A pylon's turn is its line's
+/// heading (0: the line runs north and south, 90: east and west), its size is left at its own (its height sets its
+/// proportions), and its height is `height_m` (PROP_PYLON_HEIGHT_RANGE; None: 32 to 54 m from its seed). A group laid
+/// along a line (a group of palms, a bush, a beach's litter) stands along the line through its point at the heading
+/// `turn_deg` (0: the line runs north and south), `length_m` long (PROP_LENGTH_RANGE; None: 40 m), a group of palms or
+/// a beach's litter with `count` things (PROP_COUNT_RANGE; None: a dozen palms, about forty pieces; a bush fills its
+/// length with its runs and ranks and takes no count); the side the heading turns right to (east of a line running
+/// north) is its front: the palms lean out over it, the bush faces it and its litter lies before it.
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct PropItem {
+    pub shape: String,
+    pub east_m: f32,
+    pub north_m: f32,
+    pub turn_deg: Option<f32>,
+    pub scale: Option<f32>,
+    pub seed: Option<u32>,
+    pub height_m: Option<f32>,
+    pub length_m: Option<f32>,
+    pub count: Option<u32>,
+}
+
+impl Default for PropItem {
+    fn default() -> Self {
+        PropItem { shape: PROP_SHAPE_NAMES[0].to_string(), east_m: 0.0, north_m: 10.0, turn_deg: None, scale: None, seed: None, height_m: None, length_m: None, count: None }
+    }
+}
+
+/// The shapes a prop may take: plain test shapes the mesh carrier is proved with (a 2 x 1 x 1 m concrete box, a
+/// 7 m lattice tower of 4 cm steel bars, a red ball 1.4 m across), and a lattice power pylon with its line (power.rs:
+/// a suspension tower, or a tension tower where the line is anchored), its wires running to the towers either side and
+/// on along its heading; and the groups laid along a line: coconut palms (palm.rs), a coastal bush (bush.rs) and the
+/// things a beach is littered with (beach_litter.rs); and a motoryacht's aft deck round the eye (yacht/mod.rs: its foot on
+/// the water under the eye, its stern toward the item's turn), and a motor yacht's foredeck round the eye (yacht/fore.rs:
+/// the coach roof the viewer stands on, the bow lounge, the bow; its bow toward the item's turn).
+pub const PROP_SHAPE_NAMES: &[&str] = &["box", "lattice", "ball", "pylon", "tension pylon", "palms", "bush", "beach litter", "yacht aft deck", "yacht foredeck", "summit ruin"];
+/// How far from the viewer a prop's foot may stand along each axis, metres, and its size range.
+pub const PROP_REACH_M: f32 = 2000.0;
+pub const PROP_SCALE_RANGE: (f32, f32) = (0.1, 10.0);
+pub const PROP_SEED_MAX: u32 = 9999;
+/// A group's line, metres, and how many things it may hold.
+pub const PROP_LENGTH_RANGE: (f32, f32) = (2.0, 400.0);
+pub const PROP_COUNT_RANGE: (u32, u32) = (1, 200);
+/// A pylon's height range, metres (`PropItem::height_m`).
+pub const PROP_PYLON_HEIGHT_RANGE: (f32, f32) = (20.0, 60.0);
 
 /// Typed view of `FloorParams::curve`, in ROAD_CURVE_NAMES' order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -3009,6 +4884,14 @@ pub enum RoadCurve {
     Right,
 }
 
+/// Typed view of `FloorParams::guardrail`, in ROAD_GUARDRAIL_NAMES' order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RoadGuardrail {
+    None,
+    Left,
+    Right,
+    Both,
+}
 /// Typed view of `FloorParams::beside`, in ROAD_BESIDE_NAMES' order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RoadBeside {
@@ -3055,8 +4938,37 @@ impl Default for FloorParams {
             curve: None,
             curve_radius_m: None,
             curve_start_m: None,
+            road_across_m: None,
+            guardrail: None,
             joints: None,
             overgrowth: None,
+            markings_style: None,
+            runway_width_m: None,
+            runway_number: None,
+            runway_letter: None,
+            runway_threshold_m: None,
+            runway_lights: None,
+            runway_lights_ev: None,
+            runway_hill_m: None,
+            weathering: None,
+            field_tint: None,
+            beach_water_m: None,
+            beach_heading_deg: None,
+            beach_width_m: None,
+            beach_wrack: None,
+            beach_wind_ms: None,
+            props: None,
+            mow_stripes: None,
+            stripe_width_m: None,
+            stripes_crossed: None,
+            pitch_marks: None,
+            pitch_wear: None,
+            pitch_centre_m: None,
+            pitch_heading_deg: None,
+            beach_sand: None,
+            open_sea: None,
+            ranges: None,
+            yacht: None,
         }
     }
 }
@@ -3072,11 +4984,13 @@ pub enum FloorKind {
     Plaza,
     Mountain,
     Lake,
+    Moon,
+    Beach,
 }
 
 impl FloorKind {
-    pub const ALL: [FloorKind; 8] =
-        [FloorKind::Grass, FloorKind::Sand, FloorKind::Snow, FloorKind::Rock, FloorKind::Road, FloorKind::Plaza, FloorKind::Mountain, FloorKind::Lake];
+    pub const ALL: [FloorKind; 10] =
+        [FloorKind::Grass, FloorKind::Sand, FloorKind::Snow, FloorKind::Rock, FloorKind::Road, FloorKind::Plaza, FloorKind::Mountain, FloorKind::Lake, FloorKind::Moon, FloorKind::Beach];
 
     /// The string stored in `FloorParams::kind`.
     pub fn as_str(self) -> &'static str {
@@ -3106,6 +5020,21 @@ impl FloorParams {
     /// The kind; an unknown string is Grass, as clamp() makes it.
     pub fn kind(&self) -> FloorKind {
         FloorKind::ALL.into_iter().find(|kind| is_choice(&self.kind, kind.as_str())).unwrap_or(FloorKind::Grass)
+    }
+
+    /// The yacht's own lights after dusk (`YachtParams::lights`; None: on).
+    pub fn yacht_lights(&self) -> bool {
+        self.yacht.as_ref().and_then(|y| y.lights).unwrap_or(true)
+    }
+
+    /// The foredeck's roof lamps (`YachtParams::roof_lamps`; None: off).
+    pub fn yacht_roof_lamps(&self) -> bool {
+        self.yacht.as_ref().and_then(|y| y.roof_lamps).unwrap_or(false)
+    }
+
+    /// Whether this floor is a Mountain drawn as the baked ranges (`ranges`).
+    pub fn draws_ranges(&self) -> bool {
+        self.ranges == Some(true) && self.kind() == FloorKind::Mountain
     }
 
     /// The Plaza's paving; an unknown string is Square, as clamp() makes it.
@@ -3149,9 +5078,10 @@ impl FloorParams {
     }
 
     /// Road: the verge between the road's edge and what lies beside it, metres: Grass's gravel shoulder giving way to
-    /// the grass (3 m), none for the others (they meet the asphalt at its edge).
+    /// the grass (3 m), none for the others (they meet the asphalt at its edge) and on a runway 1.2 m (an airfield's
+    /// lawn mown to its pavement's crumbled edge, standing on it in loose clumps: the GPU's `rwy_verge`).
     pub fn verge_m(&self) -> f32 {
-        if self.beside() == RoadBeside::Grass { 3.0 } else { 0.0 }
+        match self.beside() { RoadBeside::Grass if self.runway() => 1.2, RoadBeside::Grass => 3.0, _ => 0.0 }
     }
 
     /// Road: which way it bends; None or an unknown string is Straight.
@@ -3173,14 +5103,160 @@ impl FloorParams {
         self.curve_start_m.unwrap_or(30.0)
     }
 
+    /// Road: how far the eye stands off its centre line, metres, + to the left of Heading (0 when None, on a runway,
+    /// or not a number).
+    pub fn road_across(&self) -> f32 {
+        match self.road_across_m {
+            Some(a) if a.is_finite() && !self.runway() => a,
+            _ => 0.0,
+        }
+    }
+
+    /// Road: the farthest the eye stands off its centre line either way, metres: the asphalt's half width, so a
+    /// guardrail's beam (`guardrail::RAIL_OFF_EDGE` past the edge) and the lamps' poles stand clear of the eye (0 on a
+    /// runway).
+    pub fn road_across_limit(&self) -> f32 {
+        if self.runway() {
+            return 0.0;
+        }
+        let (lanes, lane) = self.paved();
+        0.5 * lanes as f32 * lane
+    }
+
     /// Road: the bend's radius signed by its way, as the GPU ask takes it: 0 straight, negative to the left, positive
     /// to the right.
     pub fn signed_curve_radius(&self) -> f32 {
+        // a runway is straight, its lights laid in straight rows
+        if self.runway() {
+            return 0.0;
+        }
         match self.curve() {
             RoadCurve::Straight => 0.0,
             RoadCurve::Left => -self.curve_radius(),
             RoadCurve::Right => self.curve_radius(),
         }
+    }
+
+    /// Road: the guardrail along its edges; None or an unknown string is none.
+    pub fn guardrail(&self) -> RoadGuardrail {
+        match self.guardrail.as_deref() {
+            Some(c) if is_choice(c, "left") => RoadGuardrail::Left,
+            Some(c) if is_choice(c, "right") => RoadGuardrail::Right,
+            Some(c) if is_choice(c, "both") => RoadGuardrail::Both,
+            _ => RoadGuardrail::None,
+        }
+    }
+
+    /// Road: what it is laid and painted as; None or an unknown string is a road.
+    pub fn style(&self) -> RoadStyle {
+        match self.markings_style.as_deref() {
+            Some(c) if is_choice(c, "runway") => RoadStyle::Runway,
+            _ => RoadStyle::Road,
+        }
+    }
+
+    /// True when the floor is a Road laid as a runway (`style`).
+    pub fn runway(&self) -> bool {
+        self.kind() == FloorKind::Road && self.style() == RoadStyle::Runway
+    }
+
+    /// Road as a runway: its width, metres (45 when None).
+    pub fn runway_width(&self) -> f32 {
+        self.runway_width_m.unwrap_or(45.0)
+    }
+
+    /// Road as a runway: its number (27 when None).
+    pub fn runway_number(&self) -> u32 {
+        self.runway_number.unwrap_or(27)
+    }
+
+    /// Road as a runway: the letter under its number; None or an unknown string is none.
+    pub fn runway_letter(&self) -> RunwayLetter {
+        match self.runway_letter.as_deref() {
+            Some(c) if is_choice(c, "left") => RunwayLetter::Left,
+            Some(c) if is_choice(c, "centre") => RunwayLetter::Centre,
+            Some(c) if is_choice(c, "right") => RunwayLetter::Right,
+            _ => RunwayLetter::None,
+        }
+    }
+
+    /// Road as a runway: how far past its threshold the viewer stands, metres (70 when None).
+    pub fn runway_threshold(&self) -> f32 {
+        self.runway_threshold_m.unwrap_or(70.0)
+    }
+
+    /// Road as a runway: whether its lights stand along it (on when None; never on a road).
+    pub fn runway_lights(&self) -> bool {
+        self.runway() && self.runway_lights.unwrap_or(true)
+    }
+
+    /// Road as a runway: the lights' brightness, stops (0 when None).
+    pub fn runway_lights_ev(&self) -> f32 {
+        self.runway_lights_ev.unwrap_or(0.0)
+    }
+
+    /// Road as a runway: the height of the hill the town climbs, metres (200 when None).
+    pub fn runway_hill(&self) -> f32 {
+        self.runway_hill_m.unwrap_or(200.0)
+    }
+
+    /// Road: its lanes and a lane's width, metres, as it is paved: a road's own; a runway's width in strips of about
+    /// 6 m (up to FLOOR_LANES_RANGE's most), whose joints its cracks along follow.
+    pub fn paved(&self) -> (u32, f32) {
+        if self.runway() {
+            let w = self.runway_width();
+            let n = ((w / 6.0).ceil() as u32).clamp(1, FLOOR_LANES_RANGE.1);
+            (n, w / n as f32)
+        } else {
+            (self.lanes, self.lane_width())
+        }
+    }
+
+    /// Road as a runway, as the GPU ask takes it (`makepad_floor::FloorAsk::runway`): how far past the threshold the
+    /// viewer stands, metres, and its number plus 40 times its letter (`RunwayLetter` as its index). None for a road.
+    pub fn runway_ask(&self) -> Option<[f32; 2]> {
+        self.runway().then(|| [self.runway_threshold(), (self.runway_number() + 40 * self.runway_letter() as u32) as f32])
+    }
+
+    /// Road beside grass: the field's tint ([1, 1, 1] when None).
+    pub fn field_tint(&self) -> [f32; 3] {
+        self.field_tint.unwrap_or([1.0; 3])
+    }
+
+    /// Road: how old its surface is (0 when None; none on the other kinds).
+    pub fn weathering(&self) -> f32 {
+        if self.kind() == FloorKind::Road { self.weathering.unwrap_or(0.0) } else { 0.0 }
+    }
+
+    /// Beach: metres from the waterline up to the viewer (6 when None).
+    pub fn beach_water(&self) -> f32 {
+        self.beach_water_m.unwrap_or(6.0)
+    }
+
+    /// Beach: the way the sea lies, degrees (90 when None).
+    pub fn beach_heading(&self) -> f32 {
+        self.beach_heading_deg.unwrap_or(90.0)
+    }
+
+    /// Beach: metres from the waterline to the vegetation line (17 when None).
+    pub fn beach_width(&self) -> f32 {
+        self.beach_width_m.unwrap_or(17.0)
+    }
+
+    /// Beach: the wrack on the high-tide lines (0.5 when None).
+    pub fn beach_wrack_amount(&self) -> f32 {
+        self.beach_wrack.unwrap_or(0.5)
+    }
+
+    /// Beach: the wind over the sea, m/s (6 when None).
+    pub fn beach_wind(&self) -> f32 {
+        self.beach_wind_ms.unwrap_or(6.0)
+    }
+
+    /// Beach: the sand (white coral when None or an unknown name, as clamp() makes it).
+    pub fn beach_sand_kind(&self) -> BeachSand {
+        let name = self.beach_sand.as_deref().unwrap_or("");
+        BeachSand::ALL.into_iter().find(|s| is_choice(name, s.as_str())).unwrap_or(BeachSand::WhiteCoral)
     }
 
     /// Road, Plaza, Rock, Sand: the overgrowth (0 when None); the other kinds take none.
@@ -3191,12 +5267,55 @@ impl FloorParams {
         }
     }
 
+    /// Grass: the mowing stripes' strength (0 when None).
+    pub fn mow_stripes(&self) -> f32 {
+        self.mow_stripes.unwrap_or(0.0)
+    }
+
+    /// Grass: one mown band's width, metres (5.5 when None).
+    pub fn stripe_width(&self) -> f32 {
+        self.stripe_width_m.unwrap_or(5.5)
+    }
+
+    /// Grass: whether a second set of bands is mown across the first (no when None).
+    pub fn stripes_crossed(&self) -> bool {
+        self.stripes_crossed.unwrap_or(false)
+    }
+
+    /// Grass: whether a football pitch's lines are painted (None or an unknown string: none).
+    pub fn pitch_lines(&self) -> bool {
+        matches!(self.pitch_marks.as_deref(), Some(m) if is_choice(m, "football"))
+    }
+
+    /// Grass: the pitch's wear (0 when None).
+    pub fn pitch_wear(&self) -> f32 {
+        self.pitch_wear.unwrap_or(0.0)
+    }
+
+    /// Grass: the centre spot from the viewer's foot, metres east and north (under the viewer when None).
+    pub fn pitch_centre(&self) -> [f32; 2] {
+        self.pitch_centre_m.unwrap_or([0.0, 0.0])
+    }
+
+    /// Grass: the azimuth the pitch's length runs along, degrees (0 when None).
+    pub fn pitch_heading(&self) -> f32 {
+        self.pitch_heading_deg.unwrap_or(0.0)
+    }
+
+    /// Whether the floor is a football pitch: Grass with any of the stripes, the line paint or the wear.
+    pub fn is_pitch(&self) -> bool {
+        self.kind() == FloorKind::Grass && (self.mow_stripes() > 0.0 || self.pitch_lines() || self.pitch_wear() > 0.0)
+    }
+
     /// The kind's own numbers in the order of §3's tables, the rest 0 (the GPU ask's `params`, plan hdri-8 §4.9):
     /// Grass length, dryness, wind; Sand ripples, dunes; Snow softness, sparkle; Rock stone size, gravel; Road lanes,
     /// heading, wear, lane width, what lies beside it (`RoadBeside` as its index; markings apart, the verge's width
     /// follows from it), the bend's signed radius (`signed_curve_radius`: 0 straight) and where it starts;
     /// Plaza tile size and the joints' fill (`PlazaJoints` as its index; the pattern apart); Mountain drop, ruggedness,
-    /// snow line; Lake far shore, ripples, shore. The eighth is the overgrowth on the kinds that take it (`overgrowth`).
+    /// snow line; Lake far shore, ripples, shore; the Moon none (its ground is its seed's); Beach the viewer's distance from the
+    /// waterline, the sea's heading, the beach's width, the wrack, the wind over the sea (the GPU takes it as its seventh:
+    /// `FloorModel::ask_numbers`). The eighth is the
+    /// overgrowth on the kinds that take it (`overgrowth`).
     pub fn kind_numbers(&self) -> [f32; 8] {
         let n = |a: &[f32]| {
             let mut out = [0.0; 8];
@@ -3209,10 +5328,10 @@ impl FloorParams {
             FloorKind::Snow => n(&[self.softness, self.sparkle]),
             FloorKind::Rock => n(&[self.stone_m, self.gravel]),
             FloorKind::Road => n(&[
-                self.lanes as f32,
+                self.paved().0 as f32,
                 self.heading_deg,
                 self.wear,
-                self.lane_width(),
+                self.paved().1,
                 self.beside() as usize as f32,
                 self.signed_curve_radius(),
                 self.curve_start(),
@@ -3220,6 +5339,8 @@ impl FloorParams {
             FloorKind::Plaza => n(&[self.tile_m, self.joints() as usize as f32]),
             FloorKind::Mountain => n(&[self.drop_m, self.ruggedness, self.snow_line]),
             FloorKind::Lake => n(&[self.far_shore_m, self.lake_ripples, self.shore]),
+            FloorKind::Moon => n(&[]),
+            FloorKind::Beach => n(&[self.beach_water(), self.beach_heading(), self.beach_width(), self.beach_wrack_amount(), self.beach_wind()]),
         };
         out[7] = self.overgrowth();
         out
@@ -3270,11 +5391,123 @@ impl FloorParams {
         if let Some(s) = self.curve_start_m.as_mut() {
             f.range(prefix, "curve_start_m", s, FLOOR_CURVE_START_RANGE.0, FLOOR_CURVE_START_RANGE.1, 30.0);
         }
+        if let Some(c) = self.guardrail.as_mut() {
+            f.choice(prefix, "guardrail", c, ROAD_GUARDRAIL_NAMES);
+        }
         if let Some(j) = self.joints.as_mut() {
             f.choice(prefix, "joints", j, FLOOR_JOINT_NAMES);
         }
         if let Some(o) = self.overgrowth.as_mut() {
             f.range(prefix, "overgrowth", o, FLOOR_OVERGROWTH_RANGE.0, FLOOR_OVERGROWTH_RANGE.1, 0.0);
+        }
+        if let Some(c) = self.markings_style.as_mut() {
+            f.choice(prefix, "markings_style", c, ROAD_STYLE_NAMES);
+        }
+        if let Some(w) = self.runway_width_m.as_mut() {
+            f.range(prefix, "runway_width_m", w, RUNWAY_WIDTH_RANGE.0, RUNWAY_WIDTH_RANGE.1, 45.0);
+        }
+        if let Some(n) = self.runway_number.as_mut() {
+            f.int(prefix, "runway_number", n, RUNWAY_NUMBER_RANGE.0, RUNWAY_NUMBER_RANGE.1);
+        }
+        if let Some(c) = self.runway_letter.as_mut() {
+            f.choice(prefix, "runway_letter", c, RUNWAY_LETTER_NAMES);
+        }
+        if let Some(t) = self.runway_threshold_m.as_mut() {
+            f.range(prefix, "runway_threshold_m", t, RUNWAY_THRESHOLD_RANGE.0, RUNWAY_THRESHOLD_RANGE.1, 70.0);
+        }
+        if let Some(e) = self.runway_lights_ev.as_mut() {
+            f.range(prefix, "runway_lights_ev", e, RUNWAY_LIGHTS_EV_RANGE.0, RUNWAY_LIGHTS_EV_RANGE.1, 0.0);
+        }
+        if let Some(m) = self.runway_hill_m.as_mut() {
+            f.range(prefix, "runway_hill_m", m, RUNWAY_HILL_RANGE.0, RUNWAY_HILL_RANGE.1, 200.0);
+        }
+        if let Some(w) = self.weathering.as_mut() {
+            f.range(prefix, "weathering", w, ROAD_WEATHERING_RANGE.0, ROAD_WEATHERING_RANGE.1, 0.0);
+        }
+        // (after the lanes, their width and the style, which set how wide the road is)
+        let across = self.road_across_limit();
+        if let Some(a) = self.road_across_m.as_mut() {
+            f.range(prefix, "road_across_m", a, -across, across, 0.0);
+        }
+        if let Some(t) = self.field_tint.as_mut() {
+            f.color(prefix, "field_tint", t, FLOOR_TINT_RANGE.1, [1.0; 3]);
+        }
+        if let Some(w) = self.beach_water_m.as_mut() {
+            f.range(prefix, "beach_water_m", w, FLOOR_BEACH_WATER_RANGE.0, FLOOR_BEACH_WATER_RANGE.1, 6.0);
+        }
+        if let Some(h) = self.beach_heading_deg.as_mut() {
+            f.wrap360(prefix, "beach_heading_deg", h, 90.0);
+        }
+        if let Some(w) = self.beach_width_m.as_mut() {
+            f.range(prefix, "beach_width_m", w, FLOOR_BEACH_WIDTH_RANGE.0, FLOOR_BEACH_WIDTH_RANGE.1, 17.0);
+        }
+        if let Some(k) = self.beach_wrack.as_mut() {
+            f.range(prefix, "beach_wrack", k, FLOOR_BEACH_WRACK_RANGE.0, FLOOR_BEACH_WRACK_RANGE.1, 0.5);
+        }
+        if let Some(w) = self.beach_wind_ms.as_mut() {
+            f.range(prefix, "beach_wind_ms", w, FLOOR_BEACH_WIND_RANGE.0, FLOOR_BEACH_WIND_RANGE.1, 6.0);
+        }
+        if let Some(s) = self.beach_sand.as_mut() {
+            f.choice(prefix, "beach_sand", s, BEACH_SAND_NAMES);
+        }
+        if let Some(props) = self.props.as_mut() {
+            for (i, item) in props.items.iter_mut().enumerate() {
+                let at = join_path(prefix, &format!("props.items.{i}"));
+                f.choice(&at, "shape", &mut item.shape, PROP_SHAPE_NAMES);
+                f.range(&at, "east_m", &mut item.east_m, -PROP_REACH_M, PROP_REACH_M, 0.0);
+                f.range(&at, "north_m", &mut item.north_m, -PROP_REACH_M, PROP_REACH_M, 10.0);
+                if let Some(t) = item.turn_deg.as_mut() {
+                    f.wrap180(&at, "turn_deg", t, 0.0);
+                }
+                if let Some(s) = item.scale.as_mut() {
+                    f.range(&at, "scale", s, PROP_SCALE_RANGE.0, PROP_SCALE_RANGE.1, 1.0);
+                }
+                if let Some(s) = item.seed.as_mut() {
+                    f.int(&at, "seed", s, 0, PROP_SEED_MAX);
+                }
+                if let Some(h) = item.height_m.as_mut() {
+                    f.range(&at, "height_m", h, PROP_PYLON_HEIGHT_RANGE.0, PROP_PYLON_HEIGHT_RANGE.1, 40.0);
+                }
+                if let Some(l) = item.length_m.as_mut() {
+                    f.range(&at, "length_m", l, PROP_LENGTH_RANGE.0, PROP_LENGTH_RANGE.1, 40.0);
+                }
+                if let Some(c) = item.count.as_mut() {
+                    f.int(&at, "count", c, PROP_COUNT_RANGE.0, PROP_COUNT_RANGE.1);
+                }
+            }
+        }
+        if let Some(m) = self.mow_stripes.as_mut() {
+            f.range(prefix, "mow_stripes", m, FLOOR_MOW_STRIPES_RANGE.0, FLOOR_MOW_STRIPES_RANGE.1, 0.0);
+        }
+        if let Some(w) = self.stripe_width_m.as_mut() {
+            f.range(prefix, "stripe_width_m", w, FLOOR_STRIPE_WIDTH_RANGE.0, FLOOR_STRIPE_WIDTH_RANGE.1, 5.5);
+        }
+        if let Some(m) = self.pitch_marks.as_mut() {
+            f.choice(prefix, "pitch_marks", m, PITCH_MARKS_NAMES);
+        }
+        if let Some(w) = self.pitch_wear.as_mut() {
+            f.range(prefix, "pitch_wear", w, FLOOR_PITCH_WEAR_RANGE.0, FLOOR_PITCH_WEAR_RANGE.1, 0.0);
+        }
+        if let Some(c) = self.pitch_centre_m.as_mut() {
+            let held = c.map(|x| hold(x, FLOOR_PITCH_CENTRE_RANGE, 0.0));
+            if c.iter().any(|x| x.is_nan()) || held != *c {
+                *c = held;
+                f.push(prefix, "pitch_centre_m");
+            }
+        }
+        if let Some(h) = self.pitch_heading_deg.as_mut() {
+            f.wrap360(prefix, "pitch_heading_deg", h, 0.0);
+        }
+        if let Some(sea) = self.open_sea.as_mut() {
+            f.range(prefix, "open_sea.wind_ms", &mut sea.wind_ms, FLOOR_BEACH_WIND_RANGE.0, FLOOR_BEACH_WIND_RANGE.1, 6.0);
+            f.wrap360(prefix, "open_sea.wind_from_deg", &mut sea.wind_from_deg, 0.0);
+            if let Some(w) = sea.wake.as_mut() {
+                f.wrap360(prefix, "open_sea.wake.heading_deg", &mut w.heading_deg, 0.0);
+                f.range(prefix, "open_sea.wake.speed_ms", &mut w.speed_ms, WAKE_SPEED_RANGE.0, WAKE_SPEED_RANGE.1, 9.0);
+                f.range(prefix, "open_sea.wake.beam_m", &mut w.beam_m, WAKE_BEAM_RANGE.0, WAKE_BEAM_RANGE.1, 6.6);
+                f.range(prefix, "open_sea.wake.length_m", &mut w.length_m, WAKE_LENGTH_RANGE.0, WAKE_LENGTH_RANGE.1, 18.0);
+                f.range(prefix, "open_sea.wake.stern_m", &mut w.stern_m, WAKE_STERN_RANGE.0, WAKE_STERN_RANGE.1, 2.6);
+            }
         }
     }
 }
@@ -3341,17 +5574,6 @@ impl Default for StrokeParams {
             end_kelvin: None,
             end_rgb: None,
         }
-    }
-}
-
-/// An azimuth folded into 0..360.
-fn wrap_azimuth(azimuth_deg: f32) -> f32 {
-    let wrapped = azimuth_deg.rem_euclid(360.0);
-    // rem_euclid rounds up to exactly 360 for tiny negative inputs.
-    if wrapped >= 360.0 {
-        0.0
-    } else {
-        wrapped
     }
 }
 
@@ -3453,34 +5675,6 @@ impl SerJson for StrokeParams {
     }
 }
 
-/// A scrim light: a rect of diffusion cloth lit from behind.
-#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
-pub struct ScrimParams {
-    /// 0.05..=1: the spread of the glow the lamp behind the cloth makes, as a
-    /// fraction of the half size. The cloth glows with the lamp's irradiance,
-    /// (1 + (r/d)²)^-1.5 at r half sizes from its middle, the lamp d = 1.54 x
-    /// this behind it, so the glow falls to half where a Gaussian of this
-    /// sigma would. 0.05 is a tight hot spot, 1 nearly even; at 0.5 the lamp is
-    /// 0.77 half sizes back, as a photographed backlit scrim's is.
-    pub source_size: f32,
-    /// 0..=0.2: a dark frame inside the outline, as a fraction of the shorter half size.
-    pub frame: f32,
-}
-
-impl Default for ScrimParams {
-    fn default() -> Self {
-        ScrimParams { source_size: 0.5, frame: 0.0 }
-    }
-}
-
-impl ScrimParams {
-    fn clamp_fields(&mut self, prefix: &str, f: &mut Fixes) {
-        let d = ScrimParams::default();
-        f.range(prefix, "source_size", &mut self.source_size, 0.05, 1.0, d.source_size);
-        f.range(prefix, "frame", &mut self.frame, 0.0, 0.2, d.frame);
-    }
-}
-
 /// Typed view of `HdriParams::mode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -3496,13 +5690,14 @@ pub enum BackdropKind {
     None,
     Gradient,
     Room,
+    Cathedral,
 }
 
 /// The Backdrop choice's names, in `BackdropKind` order.
-pub const BACKDROP_NAMES: &[&str] = &["none", "gradient", "room"];
+pub const BACKDROP_NAMES: &[&str] = &["none", "gradient", "room", "cathedral"];
 
 impl BackdropKind {
-    pub const ALL: [BackdropKind; 3] = [BackdropKind::None, BackdropKind::Gradient, BackdropKind::Room];
+    pub const ALL: [BackdropKind; 4] = [BackdropKind::None, BackdropKind::Gradient, BackdropKind::Room, BackdropKind::Cathedral];
 
     pub fn as_str(self) -> &'static str {
         BACKDROP_NAMES[self as usize]
@@ -3539,13 +5734,6 @@ pub enum LightShape {
     /// Plan P2: an SVG pattern of tubes and panels on a 3D face
     /// (`PatternParams`, pattern.rs).
     Pattern,
-}
-
-/// Typed view of `LightParams::blend`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Blend {
-    Add,
-    Multiply,
 }
 
 /// Typed view of `LightParams::kind` (redesign §5).
@@ -3595,15 +5783,6 @@ impl LightShape {
     }
 }
 
-impl Blend {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Blend::Add => "add",
-            Blend::Multiply => "multiply",
-        }
-    }
-}
-
 impl LightKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -3628,6 +5807,9 @@ impl Default for HdriParams {
             base_image: None,
             skyline: None,
             floor: None,
+            stadium: None,
+            buildings: None,
+            white_balance_k: None,
         }
     }
 }
@@ -3651,7 +5833,7 @@ impl Default for SunParams {
 
 impl Default for AtmosphereParams {
     fn default() -> Self {
-        AtmosphereParams { haze: 1.0, air: 1.0, ozone: 1.0, ground_color: [0.18, 0.17, 0.15], stratosphere: None, aerosol: None, haze_top_m: None, viewer_height_m: None }
+        AtmosphereParams { haze: 1.0, air: 1.0, ozone: 1.0, ground_color: [0.18, 0.17, 0.15], stratosphere: None, aerosol: None, haze_top_m: None, viewer_height_m: None, multiple_scattering: None, haze_multiple_scattering: None }
     }
 }
 
@@ -3683,13 +5865,32 @@ impl Default for NightParams {
             nebulas: None,
             aurora: None,
             light_pollution: None,
+            star_grain: None,
+            space_nebula: None,
         }
     }
 }
 
 impl Default for LightPollutionParams {
     fn default() -> Self {
-        LightPollutionParams { on: true, strength: 1.0, azimuth_deg: 180.0, distance_km: 30.0, lamps: 0.5 }
+        // A 2020s city's light (the owner's lane P1, 2026-11-20): street lamps are about a fifth of a city's upward
+        // light (Tucson 2019, the city's own lamps, already LED, dimmed and restored under VIIRS: 13 to 21 %, Kyba et
+        // al. 2021, Lighting Res. Technol. 53, 189), and by 2020 a third to a half of the street lamps left were sodium
+        // (Britain 66 % LED in December 2020, the UK Roads Liaison Group's survey; half of Flanders' LED by 2024; all
+        // of New York City's 250 000 LED by 2017 at 3000 K): sodium from the streets about 0.2 x (0.34 to 0.5), 7 to
+        // 10 % of the light. The rest of the light (windows, shops, signs, car parks, floodlights) is mostly white,
+        // with a little sodium left in car parks and yards. So about a tenth sodium (lamps 0.9), the white at 3500 K,
+        // between the 3000 K of the newer streets and the 4000 K of the first conversions and of most white light round
+        // them.
+        LightPollutionParams {
+            on: true,
+            strength: 1.0,
+            azimuth_deg: 180.0,
+            distance_km: 30.0,
+            lamps: LIGHT_POLLUTION_LAMPS_DEFAULT,
+            radius_km: None,
+            led_kelvin: Some(LIGHT_POLLUTION_LED_KELVIN_DEFAULT),
+        }
     }
 }
 
@@ -3724,34 +5925,36 @@ impl Default for AuroraParams {
 
 impl Default for StudioParams {
     fn default() -> Self {
-        StudioParams { top: [0.05; 3], horizon: [0.2; 3], floor: [0.1; 3], horizon_softness: 0.2, room: None }
+        let p = makepad_hdri_studio::StudioBackdropParams::default();
+        StudioParams { top: p.top, horizon: p.horizon, floor: p.floor, horizon_softness: p.horizon_softness, room: None, cathedral: None }
     }
 }
 
 impl Default for LightParams {
     fn default() -> Self {
+        let p = makepad_hdri_studio::StudioLightParams::default();
         LightParams {
-            enabled: true,
-            name: DEFAULT_LIGHT_NAME.to_string(),
-            shape: "rect".to_string(),
-            corner: 0.2,
-            inner: 0.5,
-            azimuth_deg: 0.0,
-            elevation_deg: 30.0,
-            width_deg: 30.0,
-            height_deg: 20.0,
-            roll_deg: 0.0,
-            softness: 0.2,
-            hotspot: 0.0,
-            intensity_ev: 3.0,
-            kelvin: KELVIN_DEFAULT,
-            tint: 0.0,
-            blend: "add".to_string(),
-            key: false,
-            rgb: None,
+            enabled: p.enabled,
+            name: p.name,
+            shape: p.shape.as_str().to_string(),
+            corner: p.corner,
+            inner: p.inner,
+            azimuth_deg: p.azimuth_deg,
+            elevation_deg: p.elevation_deg,
+            width_deg: p.width_deg,
+            height_deg: p.height_deg,
+            roll_deg: p.roll_deg,
+            softness: p.softness,
+            hotspot: p.hotspot,
+            intensity_ev: p.intensity_ev,
+            kelvin: p.kelvin,
+            tint: p.tint,
+            blend: p.blend.as_str().to_string(),
+            key: p.key,
+            rgb: p.rgb,
             polygon: None,
             stroke: None,
-            scrim: None,
+            scrim: p.scrim,
             gels: None,
             source: None,
             source_quality: None,
@@ -3797,10 +6000,11 @@ impl HdriParams {
     }
 
     /// The Backdrop choice the scene shows (`BackdropKind`): None in Sky mode, whatever the studio holds; in Studio
-    /// a Room when it has one, else the Gradient.
+    /// the Cathedral when it has one, else a Room when it has one, else the Gradient.
     pub fn backdrop_kind(&self) -> BackdropKind {
         match self.mode() {
             Mode::Sky => BackdropKind::None,
+            Mode::Studio if self.studio.cathedral.is_some() => BackdropKind::Cathedral,
             Mode::Studio if self.studio.room.is_some() => BackdropKind::Room,
             Mode::Studio => BackdropKind::Gradient,
         }
@@ -3808,8 +6012,10 @@ impl HdriParams {
 
     /// Picks the Backdrop choice: None sets Sky mode and keeps the studio as it is, so a switch back restores it;
     /// Gradient sets Studio mode and takes the room away, handing it back for the caller to keep; Room sets Studio
-    /// mode and, with no room, puts in `last_room` (the last one the caller kept) or `RoomParams::default()`.
-    /// Only `mode` and `studio.room` change.
+    /// mode and, with no room, puts in `last_room` (the last one the caller kept) or `RoomParams::default()`;
+    /// Cathedral sets Studio mode, takes the room away as Gradient does and, with no cathedral, puts in
+    /// `CathedralParams::default()`. Gradient and Room take the cathedral away. Only `mode`, `studio.room` and
+    /// `studio.cathedral` change.
     pub fn set_backdrop_kind(&mut self, kind: BackdropKind, last_room: Option<&RoomParams>) -> Option<RoomParams> {
         match kind {
             BackdropKind::None => {
@@ -3818,10 +6024,19 @@ impl HdriParams {
             }
             BackdropKind::Gradient => {
                 self.mode = Mode::Studio.as_str().to_string();
+                self.studio.cathedral = None;
+                self.studio.room.take()
+            }
+            BackdropKind::Cathedral => {
+                self.mode = Mode::Studio.as_str().to_string();
+                if self.studio.cathedral.is_none() {
+                    self.studio.cathedral = Some(CathedralParams::default());
+                }
                 self.studio.room.take()
             }
             BackdropKind::Room => {
                 self.mode = Mode::Studio.as_str().to_string();
+                self.studio.cathedral = None;
                 if self.studio.room.is_none() {
                     self.studio.room = Some(last_room.cloned().unwrap_or_default());
                 }
@@ -3901,6 +6116,15 @@ impl HdriParams {
         }
         if let Some(floor) = self.floor.as_mut() {
             floor.clamp_fields("floor", &mut f);
+        }
+        if let Some(stadium) = self.stadium.as_mut() {
+            stadium.clamp_fields("stadium", &mut f);
+        }
+        if let Some(buildings) = self.buildings.as_mut() {
+            buildings.clamp_fields("buildings", &mut f);
+        }
+        if let Some(kelvin) = self.white_balance_k.as_mut() {
+            f.range("", "white_balance_k", kelvin, KELVIN_RANGE.0, KELVIN_RANGE.1, KELVIN_DEFAULT);
         }
         f.changed
     }
@@ -4013,6 +6237,21 @@ impl SkyParams {
         if let Some(stack) = self.cloud_stack.as_mut() {
             stack.clamp_fields(&join_path(prefix, "cloud_stack"), f);
         }
+        if let Some(bodies) = self.bodies.as_mut() {
+            for (i, body) in bodies.iter_mut().enumerate() {
+                body.clamp_fields(&format!("{}[{i}]", join_path(prefix, "bodies")), f);
+            }
+        }
+    }
+
+    /// Whether the sky is open space (`open_space` Some and true).
+    pub fn is_open_space(&self) -> bool {
+        self.open_space == Some(true)
+    }
+
+    /// The bodies the sky draws (`bodies`, or none).
+    pub fn bodies_drawn(&self) -> &[SkyBodyParams] {
+        self.bodies.as_deref().unwrap_or(&[])
     }
 }
 
@@ -4062,6 +6301,12 @@ impl AtmosphereParams {
         if let Some(height) = self.viewer_height_m.as_mut() {
             f.range(prefix, "viewer_height_m", height, VIEWER_HEIGHT_RANGE.0, VIEWER_HEIGHT_RANGE.1, VIEWER_HEIGHT_DEFAULT);
         }
+        if let Some(gain) = self.multiple_scattering.as_mut() {
+            f.range(prefix, "multiple_scattering", gain, MULTIPLE_SCATTERING_RANGE.0, MULTIPLE_SCATTERING_RANGE.1, 1.0);
+        }
+        if let Some(gain) = self.haze_multiple_scattering.as_mut() {
+            f.range(prefix, "haze_multiple_scattering", gain, HAZE_MULTIPLE_SCATTERING_RANGE.0, HAZE_MULTIPLE_SCATTERING_RANGE.1, 0.0);
+        }
     }
 }
 
@@ -4107,6 +6352,22 @@ impl NightParams {
         if let Some(b) = self.light_pollution.as_mut() {
             b.clamp_fields(&join_path(prefix, "light_pollution"), f);
         }
+        if let Some(b) = self.star_grain.as_mut() {
+            b.clamp_fields(&join_path(prefix, "star_grain"), f);
+        }
+        if let Some(b) = self.space_nebula.as_mut() {
+            b.clamp_fields(&join_path(prefix, "space_nebula"), f);
+        }
+    }
+
+    /// The space nebula's block when it draws: Some and on.
+    pub fn space_nebula_drawn(&self) -> Option<&SpaceNebulaParams> {
+        self.space_nebula.as_ref().filter(|b| b.on)
+    }
+
+    /// The star grain's block when it draws: Some and on.
+    pub fn star_grain_drawn(&self) -> Option<&StarGrainParams> {
+        self.star_grain.as_ref().filter(|b| b.on)
     }
 
     /// The Milky Way's block when it draws: Some and on.
@@ -4137,6 +6398,12 @@ impl LightPollutionParams {
         f.wrap360(prefix, "azimuth_deg", &mut self.azimuth_deg, d.azimuth_deg);
         f.range(prefix, "distance_km", &mut self.distance_km, LIGHT_POLLUTION_DISTANCE_RANGE.0, LIGHT_POLLUTION_DISTANCE_RANGE.1, d.distance_km);
         f.range(prefix, "lamps", &mut self.lamps, LIGHT_POLLUTION_LAMPS_RANGE.0, LIGHT_POLLUTION_LAMPS_RANGE.1, d.lamps);
+        if let Some(radius) = self.radius_km.as_mut() {
+            f.range(prefix, "radius_km", radius, LIGHT_POLLUTION_RADIUS_RANGE.0, LIGHT_POLLUTION_RADIUS_RANGE.1, LIGHT_POLLUTION_RADIUS_DEFAULT_KM);
+        }
+        if let Some(kelvin) = self.led_kelvin.as_mut() {
+            f.range(prefix, "led_kelvin", kelvin, LIGHT_POLLUTION_LED_KELVIN_RANGE.0, LIGHT_POLLUTION_LED_KELVIN_RANGE.1, LIGHT_POLLUTION_LED_KELVIN_DEFAULT);
+        }
     }
 }
 
@@ -4208,6 +6475,13 @@ impl StudioParams {
         f.range(prefix, "horizon_softness", &mut self.horizon_softness, 0.01, 1.0, d.horizon_softness);
         if let Some(room) = self.room.as_mut() {
             room.clamp_fields(&join_path(prefix, "room"), f);
+        }
+        if let Some(cathedral) = self.cathedral.as_mut() {
+            let clamped = cathedral.clamped();
+            if clamped != *cathedral {
+                f.push(prefix, "cathedral");
+                *cathedral = clamped;
+            }
         }
     }
 }
@@ -4412,7 +6686,7 @@ impl LightParams {
             stroke.clamp_fields(&join_path(prefix, "stroke"), f);
         }
         if let Some(scrim) = self.scrim.as_mut() {
-            scrim.clamp_fields(&join_path(prefix, "scrim"), f);
+            scrim.clamp_fields(&join_path(prefix, "scrim"), &mut f.changed);
         }
         // A polygon, a scrim or a caster is drawn in the light's gnomonic
         // box, which stretches toward its edges: past about 120 degrees
@@ -4670,7 +6944,18 @@ fn template_for(schema: &str) -> Option<JsonValue> {
         "sky.night.nebulas" => json_tree(&NebulaParams::default()).ok(),
         "sky.night.aurora" => json_tree(&AuroraParams::default()).ok(),
         "sky.night.light_pollution" => json_tree(&LightPollutionParams::default()).ok(),
+        "sky.night.star_grain" => json_tree(&StarGrainParams::default()).ok(),
+        "sky.night.space_nebula" => json_tree(&SpaceNebulaParams::default()).ok(),
+        "sky.night.space_nebula.clouds[]" => json_tree(&SpaceCloudParams::default()).ok(),
+        "sky.bodies[]" => json_tree(&SkyBodyParams::default()).ok(),
+        "sky.bodies[].giant" => json_tree(&GasGiantParams::default()).ok(),
+        "sky.bodies[].giant.rings" => json_tree(&RingParams::default()).ok(),
+        "sky.bodies[].star" => json_tree(&StarParams::default()).ok(),
+        "sky.bodies[].rocky" => json_tree(&RockyMoonParams::default()).ok(),
+        "sky.bodies[].world" => json_tree(&WorldParams::default()).ok(),
+        "sky.bodies[].hole" => json_tree(&BlackHoleParams::default()).ok(),
         "floor" => json_tree(&FloorParams::default()).ok(),
+        "buildings" => json_tree(&BuildingsParams::default()).ok(),
         _ => None,
     }
 }
@@ -4680,8 +6965,8 @@ fn template_for(schema: &str) -> Option<JsonValue> {
 /// before the typed parse.
 fn integer_range(schema: &str) -> Option<(f64, f64)> {
     match schema {
-        "version" | "seed" | "sky.sun.month" | "sky.sun.day" | "lights[].polygon.sides" => Some((0.0, u32::MAX as f64)),
-        "sky.sun.year" => Some((i32::MIN as f64, i32::MAX as f64)),
+        "version" | "seed" | "buildings.seed" | "sky.sun.month" | "sky.sun.day" | "lights[].polygon.sides" => Some((0.0, u32::MAX as f64)),
+        "sky.sun.year" | "studio.room.columns.level" => Some((i32::MIN as f64, i32::MAX as f64)),
         "lights[].gobo.panes_x" | "lights[].gobo.panes_y" | "lights[].gobo.slats" | "lights[].gobo.seed" => Some((0.0, u32::MAX as f64)),
         "lights[].imperfections.seed" => Some((0.0, u32::MAX as f64)),
         "lights[].pattern.rows" | "lights[].pattern.columns" => Some((0.0, u32::MAX as f64)),
@@ -4689,6 +6974,8 @@ fn integer_range(schema: &str) -> Option<(f64, f64)> {
         "sky.weather.seed" => Some((0.0, u32::MAX as f64)),
         "sky.cloud_stack.march_steps" | "sky.cloud_stack.layers[].seed" => Some((0.0, u32::MAX as f64)),
         "sky.night.nebulas.seed" | "sky.night.aurora.seed" => Some((0.0, u32::MAX as f64)),
+        "sky.bodies[].seed" => Some((0.0, u32::MAX as f64)),
+        "sky.night.space_nebula.seed" | "sky.night.space_nebula.clouds[].seed" => Some((0.0, u32::MAX as f64)),
         "floor.seed" | "floor.lanes" => Some((0.0, u32::MAX as f64)),
         "studio.room.road.lanes" => Some((0.0, u32::MAX as f64)),
         "studio.room.windows[].panes_x" | "studio.room.windows[].panes_y" | "studio.room.windows[].lower_panes_x" | "studio.room.windows[].lower_panes_y" => Some((0.0, u32::MAX as f64)),
@@ -4709,7 +6996,8 @@ fn fixed_length(schema: &str) -> Option<usize> {
         "lights[].lightning.glow_rgb" => Some(3),
         "lights[].aim.barn_doors" => Some(4),
         "lights[].space.position_m" => Some(3),
-        "sky.night.aurora.mix" | "floor.tint" => Some(3),
+        "sky.night.aurora.mix" | "floor.tint" | "floor.beside_color" => Some(3),
+        "floor.pitch_centre_m" => Some(2),
         "studio.room.windows[].frame_color" | "studio.room.windows[].surround_color" | "studio.room.windows[].door_color" => Some(3),
         "lights[].polygon.points[]" | "lights[].stroke.points[]" | "lights[].paint.strokes[].stroke.points[]" => Some(2),
         _ => None,
@@ -5099,7 +7387,7 @@ mod tests {
             ..common(CloudGenus::Cirrostratus)
         };
         let mut p = HdriParams::default();
-        p.sky.cloud_stack = Some(CloudStackParams { cover: v, wind_deg: Some(v), march_steps: 64, layers: vec![cirrus, nimbostratus, stratus, stratocumulus, cumulus, altocumulus, cirrostratus] });
+        p.sky.cloud_stack = Some(CloudStackParams { cover: v, wind_deg: Some(v), march_steps: 64, layers: vec![cirrus, nimbostratus, stratus, stratocumulus, cumulus, altocumulus, cirrostratus], city_into_deck: Some(true) });
         p
     }
 
@@ -5239,7 +7527,7 @@ mod tests {
             CloudLayerParams { altocumulus: Some(AltocumulusParams::default()), ..blank(CloudGenus::Altocumulus) },
             CloudLayerParams { cirrostratus: Some(CirrostratusParams::default()), ..blank(CloudGenus::Cirrostratus) },
         ];
-        assert_eq!(s.sky.cloud_stack, Some(CloudStackParams { layers: want, ..CloudStackParams::default() }));
+        assert_eq!(s.sky.cloud_stack, Some(CloudStackParams { layers: want, city_into_deck: Some(true), ..CloudStackParams::default() }));
         let json = s.to_json();
         assert!(!json.contains("null"), "{json}");
         assert_eq!(HdriParams::from_json(&json), Ok(s.clone()));
@@ -5298,8 +7586,8 @@ mod tests {
     /// room it is given or a default one, and a file's JSON is the same as before for each.
     #[test]
     fn the_backdrop_choice_is_a_view_over_mode_and_room() {
-        assert_eq!(BackdropKind::ALL.map(BackdropKind::as_str), ["none", "gradient", "room"]);
-        assert_eq!((BackdropKind::from_index(1), BackdropKind::from_index(9)), (BackdropKind::Gradient, BackdropKind::Room));
+        assert_eq!(BackdropKind::ALL.map(BackdropKind::as_str), ["none", "gradient", "room", "cathedral"]);
+        assert_eq!((BackdropKind::from_index(1), BackdropKind::from_index(9)), (BackdropKind::Gradient, BackdropKind::Cathedral));
         let mut p = HdriParams::default();
         assert_eq!(p.backdrop_kind(), BackdropKind::None);
         p.studio.top = [0.5, 0.25, 0.125];
@@ -5489,13 +7777,14 @@ mod tests {
     #[test]
     fn merge_clamps_and_rounds_integers() {
         let (merged, report) = HdriParams::default()
-            .merge_json(r#"{"intensity_ev": 99, "seed": -5, "sky": {"sun": {"month": 3.6, "year": 2030.0}}}"#)
+            .merge_json(r#"{"intensity_ev": 99, "seed": -5, "sky": {"sun": {"month": 3.6, "year": 2030.0}}, "white_balance_k": 50000}"#)
             .unwrap();
         assert_eq!(merged.intensity_ev, 10.0);
+        assert_eq!(merged.white_balance_k, Some(KELVIN_RANGE.1));
         assert_eq!(merged.seed, 0);
         assert_eq!(merged.sky.sun.month, 4);
         assert_eq!(merged.sky.sun.year, 2030);
-        for path in ["intensity_ev", "seed", "sky.sun.month"] {
+        for path in ["intensity_ev", "seed", "sky.sun.month", "white_balance_k"] {
             assert!(report.iter().any(|r| r == path), "{path} missing from {report:?}");
         }
         assert!(!report.iter().any(|r| r == "sky.sun.year"), "2030.0 is already a whole year: {report:?}");
@@ -6383,13 +8672,43 @@ mod layer_param_tests {
             assert!(loaded.lights.iter().all(|l| l.kind.is_none() && l.caster.is_none() && l.kind() == LightKind::Light), "{name}");
             assert_eq!(loaded.to_json(), p.to_json(), "{name}: saved again as it was");
             // The skyline is an Option after every older field: a preset without it
-            // loads without one, and one saved now writes no such key.
-            assert!(p.skyline.is_none() && loaded.skyline.is_none(), "{name}");
-            assert!(!old.contains("\"skyline\"") && !p.to_json().contains("\"skyline\""), "{name}");
+            // loads without one, and one saved now writes no such key. City at dusk and City at night bring one, the Hangars (the
+            // tree line and the low town past their door), the roofs over its city, the offices (its city through their
+            // windows), Runway (its tree line and hills; at night with a low town), Thunderstorm (its low town) and the Summit with ruin (its far ranges).
+            assert_eq!(
+                p.skyline.is_some(),
+                matches!(name.as_str(), "City at dusk" | "City at night" | "Rooftop at dusk" | "Rooftop" | "Rooftop in the clouds" | "Rooftop car park at dusk" | "Thunderstorm" | "Cubicle office" | "Server room" | "Server room at night" | "Summit with ruin")
+                    || name.starts_with("Hangar")
+                    || name.starts_with("Runway"),
+                "{name}"
+            );
+            assert_eq!(loaded.skyline, p.skyline, "{name}");
+            assert_eq!(old.contains("\"skyline\""), p.skyline.is_some(), "{name}");
+            assert_eq!(p.to_json().contains("\"skyline\""), p.skyline.is_some(), "{name}");
+            // The camera's white balance is an Option after every older field: Hangar at night alone is balanced (at its
+            // high-bays), and no other preset writes the key.
+            assert_eq!(p.white_balance_k.is_some(), name == "Hangar at night", "{name}");
+            assert_eq!(loaded.white_balance_k, p.white_balance_k, "{name}");
+            assert_eq!(p.to_json().contains("\"white_balance_k\""), p.white_balance_k.is_some(), "{name}");
             // Plan hdri-7: the night's blocks are Options after every older field: none loads, none is written.
-            assert!(p.sky.night.milky_way.is_none() && p.sky.night.nebulas.is_none() && p.sky.night.aurora.is_none(), "{name}");
-            for key in ["\"milky_way\"", "\"nebulas\"", "\"aurora\""] {
-                assert!(!old.contains(key) && !p.to_json().contains(key), "{name}: {key}");
+            // The Milky Way preset alone brings the band and the nebulas, Northern lights alone the aurora.
+            let night = &p.sky.night;
+            assert_eq!((night.milky_way.is_some(), night.nebulas.is_some(), night.aurora.is_some()), (name == "Milky Way", name == "Milky Way", name == "Northern lights"), "{name}");
+            for (key, there) in [("\"milky_way\"", night.milky_way.is_some()), ("\"nebulas\"", night.nebulas.is_some()), ("\"aurora\"", night.aurora.is_some())] {
+                assert_eq!((old.contains(key), p.to_json().contains(key)), (there, there), "{name}: {key}");
+            }
+            // Plan hdri-space: the bodies, open space and the star grain are Options after every older field: none
+            // loads, none is written. The space presets alone bring them, the space nebula with them.
+            let space = name == "Ringed giant over a moon" || name == "Inside a nebula" || name == "Red dwarf" || name == "Black hole";
+            let blocks = [
+                ("\"bodies\"", p.sky.bodies.is_some()),
+                ("\"open_space\"", p.sky.open_space.is_some()),
+                ("\"star_grain\"", night.star_grain.is_some()),
+                ("\"space_nebula\"", night.space_nebula.is_some()),
+            ];
+            for (key, there) in blocks {
+                assert_eq!(there, space, "{name}: {key}");
+                assert_eq!((old.contains(key), p.to_json().contains(key)), (there, there), "{name}: {key}");
             }
         }
         // A skyline block round-trips, its settings included.
@@ -6667,6 +8986,8 @@ mod weather_param_tests {
                 lightning: i % 3 == 0,
                 seed: 7 + i as u32,
                 rain_on_water: (i % 2 == 1).then_some(true),
+                fog_top_m: (i % 2 == 0).then_some(8.0 + i as f32),
+                fog_wisps: (i % 3 == 1).then_some(0.5),
             });
             assert!(p.clamp().is_empty(), "{name} is a documented kind");
             assert_eq!(p.sky.weather.as_ref().unwrap().kind().as_str(), *name);
@@ -6696,6 +9017,15 @@ mod weather_param_tests {
         p.sky.weather.as_mut().unwrap().kind = "monsoon".to_string();
         assert_eq!(p.clamp(), ["sky.weather.kind"]);
         assert_eq!(p.sky.weather.as_ref().unwrap().kind, "clear");
+        // The fog's top and its wisps are held to their ranges; a NaN top stands as deep as the fog of old.
+        let w = p.sky.weather.as_mut().unwrap();
+        (w.fog_top_m, w.fog_wisps) = (Some(0.2), Some(3.0));
+        assert_eq!(p.clamp(), ["sky.weather.fog_top_m", "sky.weather.fog_wisps"]);
+        let w = p.sky.weather.as_mut().unwrap();
+        assert_eq!((w.fog_top_m, w.fog_wisps), (Some(WEATHER_FOG_TOP_RANGE.0), Some(1.0)));
+        w.fog_top_m = Some(f32::NAN);
+        assert_eq!(p.clamp(), ["sky.weather.fog_top_m"]);
+        assert_eq!(p.sky.weather.as_ref().unwrap().fog_top_m, None);
     }
 
     #[test]
@@ -6765,6 +9095,130 @@ mod night_param_tests {
         );
         assert!(p.clamp().is_empty(), "clamping twice changes nothing");
         assert_eq!(HdriParams::from_json(&p.to_json()), Ok(p.clone()));
+        // The space blocks beside them (plan hdri-space): the star grain, the bodies, open space and the space nebula.
+        assert!(p.sky.night.star_grain.is_none() && p.sky.bodies.is_none() && p.sky.open_space.is_none() && p.sky.night.space_nebula.is_none());
+        p.sky.night.star_grain = Some(StarGrainParams::default());
+        let clouds = SPACE_CLOUD_KIND_NAMES.iter().map(|k| SpaceCloudParams { kind: k.to_string(), ..SpaceCloudParams::default() }).collect();
+        p.sky.night.space_nebula = Some(SpaceNebulaParams { clouds, ..SpaceNebulaParams::default() });
+        let ringed = GasGiantParams { rings: Some(RingParams::default()), ..GasGiantParams::default() };
+        let star = SkyBodyParams { kind: "star".to_string(), star: Some(StarParams::default()), size_deg: STAR_SIZE_RANGE.1, ..SkyBodyParams::default() };
+        let moon = SkyBodyParams { kind: "rocky moon".to_string(), rocky: Some(RockyMoonParams::default()), distance: Some(1.0), ..SkyBodyParams::default() };
+        let world = SkyBodyParams { kind: "earthlike world".to_string(), world: Some(WorldParams::default()), ..SkyBodyParams::default() };
+        let hole = SkyBodyParams { kind: "black hole".to_string(), hole: Some(BlackHoleParams::default()), ..SkyBodyParams::default() };
+        p.sky.bodies = Some(vec![SkyBodyParams { giant: Some(ringed), ..SkyBodyParams::default() }, star, moon, world, hole]);
+        p.sky.open_space = Some(true);
+        assert!(p.clamp().is_empty(), "the space defaults are inside their own ranges");
+        assert_eq!(HdriParams::from_json(&p.to_json()), Ok(p.clone()));
+        p.sky.night.star_grain = Some(StarGrainParams { on: true, density: 2.0, grain_ev: f32::NAN, bright_ev: -1.0 });
+        p.sky.night.space_nebula = Some(SpaceNebulaParams {
+            on: true,
+            palette: 2.0,
+            level_ev: f32::NAN,
+            galaxies: 1.0e6,
+            seed: u32::MAX,
+            clouds: vec![SpaceCloudParams {
+                kind: "Pillar".to_string(),
+                azimuth_deg: -90.0,
+                elevation_deg: -100.0,
+                radius_deg: 0.0,
+                roll_deg: 720.0,
+                seed: 0,
+                brightness: f32::INFINITY,
+                cover: -1.0,
+                dust: f32::NAN,
+                stars: 100.0,
+                swirl: 9.0,
+                glitter: 2.0,
+            }],
+        });
+        p.sky.bodies = Some(vec![SkyBodyParams {
+            kind: " Gas Giant ".to_string(),
+            azimuth_deg: -30.0,
+            elevation_deg: 100.0,
+            size_deg: 0.0,
+            pole_azimuth_deg: 400.0,
+            pole_elevation_deg: f32::NAN,
+            spin_deg: 360.0,
+            seed: u32::MAX,
+            order: f32::INFINITY,
+            giant: Some(GasGiantParams {
+                style: "neptune".to_string(),
+                bands: 9.0,
+                turbulence: -1.0,
+                storms: f32::NAN,
+                hue_deg: 190.0,
+                rings: Some(RingParams { opacity: 3.0, scale: f32::NAN }),
+            }),
+            star: None,
+            rocky: Some(RockyMoonParams { maria: -1.0, craters: f32::NAN, rays: 7.0, albedo: 0.0 }),
+            world: Some(WorldParams { land: 1.0, clouds: -0.5, air: f32::INFINITY, wind: 0.0, ice: 3.0 }),
+            distance: Some(0.0),
+            hole: None,
+        }, SkyBodyParams {
+            kind: "Star".to_string(),
+            size_deg: 30.0,
+            star: Some(StarParams { kelvin: 100.0, irradiance: -1.0, bloom: f32::INFINITY, spots: 3.0, corona: f32::NAN }),
+            ..SkyBodyParams::default()
+        }, SkyBodyParams {
+            kind: "black hole".to_string(),
+            size_deg: 90.0,
+            hole: Some(BlackHoleParams { disk: true, tilt_deg: 200.0, turn_deg: -90.0, kelvin: 100.0, level_ev: f32::NAN, inner: 25.0, outer: 6.0 }),
+            ..SkyBodyParams::default()
+        }]);
+        assert_eq!(
+            p.clamp(),
+            [
+                "sky.night.star_grain.density", "sky.night.star_grain.grain_ev", "sky.night.star_grain.bright_ev",
+                "sky.night.space_nebula.palette", "sky.night.space_nebula.level_ev", "sky.night.space_nebula.galaxies",
+                "sky.night.space_nebula.clouds[0].kind", "sky.night.space_nebula.clouds[0].azimuth_deg",
+                "sky.night.space_nebula.clouds[0].elevation_deg", "sky.night.space_nebula.clouds[0].radius_deg",
+                "sky.night.space_nebula.clouds[0].roll_deg", "sky.night.space_nebula.clouds[0].brightness", "sky.night.space_nebula.clouds[0].cover",
+                "sky.night.space_nebula.clouds[0].dust", "sky.night.space_nebula.clouds[0].stars", "sky.night.space_nebula.clouds[0].swirl",
+                "sky.night.space_nebula.clouds[0].glitter", "sky.bodies[0].kind",
+                "sky.bodies[0].azimuth_deg", "sky.bodies[0].elevation_deg", "sky.bodies[0].size_deg", "sky.bodies[0].pole_azimuth_deg",
+                "sky.bodies[0].pole_elevation_deg", "sky.bodies[0].spin_deg", "sky.bodies[0].order", "sky.bodies[0].giant.style",
+                "sky.bodies[0].giant.bands", "sky.bodies[0].giant.turbulence", "sky.bodies[0].giant.storms", "sky.bodies[0].giant.hue_deg",
+                "sky.bodies[0].giant.rings.opacity", "sky.bodies[0].giant.rings.scale", "sky.bodies[0].rocky.maria",
+                "sky.bodies[0].rocky.craters", "sky.bodies[0].rocky.rays", "sky.bodies[0].rocky.albedo", "sky.bodies[0].world.land",
+                "sky.bodies[0].world.clouds", "sky.bodies[0].world.air", "sky.bodies[0].world.wind", "sky.bodies[0].world.ice",
+                "sky.bodies[0].distance", "sky.bodies[1].kind", "sky.bodies[1].size_deg",
+                "sky.bodies[1].star.kelvin", "sky.bodies[1].star.irradiance", "sky.bodies[1].star.bloom", "sky.bodies[1].star.spots",
+                "sky.bodies[1].star.corona", "sky.bodies[2].size_deg", "sky.bodies[2].hole.tilt_deg", "sky.bodies[2].hole.turn_deg",
+                "sky.bodies[2].hole.kelvin", "sky.bodies[2].hole.level_ev", "sky.bodies[2].hole.inner", "sky.bodies[2].hole.outer",
+            ]
+        );
+        let body = &p.sky.bodies.as_ref().unwrap()[0];
+        assert_eq!(
+            (body.kind.as_str(), body.azimuth_deg, body.elevation_deg, body.size_deg, body.pole_azimuth_deg, body.pole_elevation_deg, body.spin_deg, body.order),
+            ("gas giant", 330.0, 90.0, SKY_BODY_SIZE_RANGE.0, 40.0, 90.0, 0.0, SKY_BODY_ORDER_RANGE.1)
+        );
+        let giant = body.giant.clone().unwrap();
+        assert_eq!((giant.style.as_str(), giant.bands, giant.turbulence, giant.storms, giant.hue_deg), ("jupiter", GAS_GIANT_BANDS_RANGE.1, 0.0, 1.0, -170.0));
+        assert_eq!(giant.rings, Some(RingParams { opacity: RING_OPACITY_RANGE.1, scale: 1.0 }));
+        // a star keeps the sun disc's top size (20 degrees)
+        let star = &p.sky.bodies.as_ref().unwrap()[1];
+        assert_eq!((star.kind.as_str(), star.size_deg), ("star", STAR_SIZE_RANGE.1));
+        assert_eq!(star.star, Some(StarParams { kelvin: STAR_KELVIN_RANGE.0, irradiance: 0.0, bloom: STAR_BLOOM_RANGE.1, spots: STAR_SPOTS_RANGE.1, corona: 1.0 }));
+        // a black hole's shadow keeps to 60 degrees, its disk's outer radius past its inner one
+        let hole = &p.sky.bodies.as_ref().unwrap()[2];
+        assert_eq!(hole.size_deg, BLACK_HOLE_SIZE_RANGE.1);
+        let inner = BLACK_HOLE_INNER_RANGE.1;
+        assert_eq!(
+            hole.hole,
+            Some(BlackHoleParams { disk: true, tilt_deg: 180.0, turn_deg: 270.0, kelvin: BLACK_HOLE_KELVIN_RANGE.0, level_ev: 0.0, inner, outer: inner + BLACK_HOLE_DISK_LEAST })
+        );
+        let grain = p.sky.night.star_grain.clone().unwrap();
+        assert_eq!((grain.density, grain.grain_ev, grain.bright_ev), (1.0, 17.0, 0.0));
+        let nebula = p.sky.night.space_nebula.clone().unwrap();
+        assert_eq!((nebula.palette, nebula.level_ev, nebula.galaxies, nebula.seed), (SPACE_NEBULA_PALETTE_RANGE.1, 0.0, SPACE_NEBULA_GALAXIES_RANGE.1, u32::MAX));
+        let cloud = &nebula.clouds[0];
+        assert_eq!(
+            (cloud.kind.as_str(), cloud.azimuth_deg, cloud.elevation_deg, cloud.radius_deg, cloud.roll_deg, cloud.brightness, cloud.cover, cloud.dust),
+            ("whole sky", 270.0, -90.0, SPACE_CLOUD_RADIUS_RANGE.0, 0.0, SPACE_CLOUD_BRIGHTNESS_RANGE.1, 0.0, 0.6)
+        );
+        assert_eq!((cloud.stars, cloud.swirl, cloud.glitter), (SPACE_CLOUD_STARS_RANGE.1, SPACE_CLOUD_SWIRL_RANGE.1, 1.0));
+        assert!(p.clamp().is_empty(), "clamping twice changes nothing");
+        assert_eq!(HdriParams::from_json(&p.to_json()), Ok(p.clone()));
     }
 
     /// Every range the inspector and the assistant state is what clamp() keeps (D17); the two azimuths wrap.
@@ -6824,6 +9278,22 @@ mod night_param_tests {
         assert!(err.starts_with("sky.night.aurora.mix must be a list of 3 numbers"), "{err}");
         let (cleared, _) = merged.merge_json(r#"{"sky": {"night": {"aurora": null}}}"#).unwrap();
         assert_eq!(cleared.sky.night.aurora, None);
+        // The space blocks likewise (plan hdri-space): a body a patch lists starts from the default body, its giant's
+        // block from the default giant, and its seed is rounded.
+        let (merged, report) = cleared
+            .merge_json(
+                r#"{"sky": {"open_space": true, "night": {"star_grain": {"density": 0.5}}, "bodies": [{"size_deg": 35, "seed": 2.4, "giant": {"style": "saturn", "rings": {"opacity": 0.5}}}, {"kind": "star", "star": {"kelvin": 3000}}]}}"#,
+            )
+            .unwrap();
+        assert_eq!(report, ["sky.bodies[0].seed"], "2.4 was rounded to a whole seed");
+        assert_eq!(merged.sky.open_space, Some(true));
+        assert_eq!(merged.sky.night.star_grain, Some(StarGrainParams { density: 0.5, ..StarGrainParams::default() }));
+        // (a ring block and a star block a patch names start from their defaults too)
+        let giant = GasGiantParams { style: "saturn".to_string(), rings: Some(RingParams { opacity: 0.5, ..RingParams::default() }), ..GasGiantParams::default() };
+        let star = SkyBodyParams { kind: "star".to_string(), star: Some(StarParams { kelvin: 3000.0, ..StarParams::default() }), ..SkyBodyParams::default() };
+        assert_eq!(merged.sky.bodies, Some(vec![SkyBodyParams { size_deg: 35.0, seed: 2, giant: Some(giant), ..SkyBodyParams::default() }, star]));
+        let (cleared, _) = merged.merge_json(r#"{"sky": {"bodies": null, "open_space": null}}"#).unwrap();
+        assert_eq!((cleared.sky.bodies, cleared.sky.open_space), (None, None));
     }
 
     /// The aurora's colour is a choice string with a typed accessor: every name round-trips, loose spellings read,
@@ -7202,7 +9672,7 @@ mod reader_tests {
     #[test]
     fn the_sky_layers_and_the_backdrop_read_as_clamp_holds_them() {
         let mut raw = HdriParams::default();
-        raw.sky.atmosphere = AtmosphereParams { haze: f32::INFINITY, air: f32::NAN, ozone: -1.0, ground_color: [f32::NAN, 2.0, -1.0], stratosphere: None, aerosol: None, haze_top_m: None, viewer_height_m: Some(f32::NAN) };
+        raw.sky.atmosphere = AtmosphereParams { haze: f32::INFINITY, air: f32::NAN, ozone: -1.0, ground_color: [f32::NAN, 2.0, -1.0], stratosphere: None, aerosol: None, haze_top_m: None, viewer_height_m: Some(f32::NAN), multiple_scattering: None, haze_multiple_scattering: None };
         raw.sky.sun_disc = SunDiscParams { size_deg: f32::INFINITY, softness: f32::NEG_INFINITY, ..SunDiscParams::default() };
         raw.sky.sun.month = 2;
         raw.sky.sun.day = 31;
@@ -7220,9 +9690,11 @@ mod reader_tests {
             milky_way: Some(MilkyWayParams { on: true, strength: f32::INFINITY, turn_deg: f32::NAN, tilt_deg: 200.0, core: f32::NAN, dust: -1.0 }),
             nebulas: Some(NebulaParams { on: true, amount: f32::NAN, size: f32::INFINITY, brightness: -1.0, realism: 2.0, seed: 3 }),
             aurora: Some(AuroraParams { on: true, strength: f32::INFINITY, color: "Storm ".to_string(), mix: [f32::NAN; 3], direction_deg: f32::NAN, height_deg: 500.0, width_deg: f32::NEG_INFINITY, folds: f32::NAN, rays: 7.0, seed: 1 }),
-            light_pollution: Some(LightPollutionParams { on: true, strength: f32::INFINITY, azimuth_deg: f32::NAN, distance_km: -4.0, lamps: f32::NAN }),
+            light_pollution: Some(LightPollutionParams { on: true, strength: f32::INFINITY, azimuth_deg: f32::NAN, distance_km: -4.0, lamps: f32::NAN, radius_km: Some(f32::NAN), led_kelvin: Some(f32::NAN) }),
+            star_grain: None,
+            space_nebula: None,
         };
-        raw.studio = StudioParams { top: [f32::NAN, 20.0, -1.0], horizon: [0.5, f32::INFINITY, 0.2], floor: [0.1; 3], horizon_softness: f32::NAN, room: None };
+        raw.studio = StudioParams { top: [f32::NAN, 20.0, -1.0], horizon: [0.5, f32::INFINITY, 0.2], floor: [0.1; 3], horizon_softness: f32::NAN, room: None, cathedral: None };
         let mut clamped = raw.clone();
         clamped.clamp();
         let (sa, sb) = (sun_direction(&raw.sky.sun), sun_direction(&clamped.sky.sun));

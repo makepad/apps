@@ -100,6 +100,8 @@ pub struct CellBank {
     terminals: usize,
     /// The flips `accept` has made (`Bank::commits`).
     commits: u64,
+    /// Moves with every flip, set state and absorbed part's value (`Bank::state_gen`).
+    state_gen: u64,
 }
 
 impl CellBank {
@@ -111,7 +113,7 @@ impl CellBank {
         let fresh = vec![true; inst.len()];
         let late = vec![(f64::INFINITY, 0.0); inst.len()];
         let terminals = inst.iter().map(Cell::terminals).max().unwrap_or(3);
-        CellBank { inst, model, high, form, cap, g, fresh, late, first: Vec::new(), slots: Vec::new(), at: 0.0, terminals, commits: 0 }
+        CellBank { inst, model, high, form, cap, g, fresh, late, first: Vec::new(), slots: Vec::new(), at: 0.0, terminals, commits: 0, state_gen: 0 }
     }
 
     /// The input at time `t` (its start value before the form's start).
@@ -380,6 +382,7 @@ impl Bank for CellBank {
             if landed(f.flip, cx.t) || moved {
                 self.high[i] = !self.high[i];
                 self.commits += 1;
+                self.state_gen = self.state_gen.wrapping_add(1);
                 let (tl, vl) = std::mem::replace(&mut self.late[i], (f64::INFINITY, 0.0));
                 if tl < cx.t {
                     self.reform(i, tl, vl, x, true);
@@ -426,7 +429,11 @@ impl Bank for CellBank {
             self.form[inst] = Form { t0, v0, vinf: v0, tau: f64::INFINITY, cross, flip: f64::INFINITY };
             self.late[inst] = (tl, vl);
             self.fresh[inst] = true;
+            self.state_gen = self.state_gen.wrapping_add(1);
         }
+    }
+    fn state_gen(&self) -> u64 {
+        self.state_gen
     }
     /// A resistor or capacitor a cell absorbed takes its value from the last accepted point on:
     /// the input's form starts again there from its value (a crossing passed is kept, and with it
@@ -439,6 +446,7 @@ impl Bank for CellBank {
         let f = self.form[i];
         self.form[i] = Form { t0: at, v0, vinf: v0, tau: f64::INFINITY, cross: f.cross, flip: f64::INFINITY };
         self.fresh[i] = true;
+        self.state_gen = self.state_gen.wrapping_add(1);
         Some(i)
     }
     /// The input's voltage at `t`, the down switch closed while the output is low, the up

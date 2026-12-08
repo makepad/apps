@@ -2,10 +2,13 @@
 //! Both viewport passes share the resident geometry for each dirty chunk.
 use super::*;
 use crate::tools::sculpt;
+use fab_sdf_engine::clay_gpu::{ClayGpuReplayResult, ClayGpuRunner, ClayMaterializeRequest, ClayReplayPlan, ClayReplayRequest, GPU_MATERIALIZE_THRESHOLD, GPU_REPLAY_DAB_THRESHOLD};
+use fab_sdf_engine::gpu_jobs::JobClass;
 use makepad_csg_sdf::clay::{
-    affected_mesh_bricks, chunk_of_brick, decode_oct_normal, dirty_chunks, stroke_op_to_clay, ClayBrickMesh, ClayBrushOp, ClayDab,
-    ClayIsland, BAND_HALF_CELLS, DEFAULT_PITCH_MM,
+    affected_mesh_bricks, apply_rigid, apply_rigid_dir, chunk_of_brick, decode_oct_normal, dirty_chunks, region_brick_coords, stroke_op_to_clay, AnchorStatus,
+    ClayAnchor, ClayBrickEntry, ClayBrickMesh, ClayBrushOp, ClayDab, ClayIsland, ClayReplayBrick, BAND_HALF_CELLS, DEFAULT_PITCH_MM, IDENTITY_RIGID,
 };
+use makepad_csg_sdf::clay_regen::{execute_tier3_partial_replay, LocalBaseField, Tier3ReplayPlan, TriMesh};
 use makepad_csg_sdf::strokes::{StrokeOp, Strokes};
 use makepad_csg_sdf::{distance, SdfNode, SdfShape};
 use makepad_widgets_core::makepad_platform::thread::ThreadOptions;
@@ -16,6 +19,8 @@ use std::time::Instant;
 type Coord = [i32; 3];
 type Frame = [[f64; 4]; 3];
 type ShapeKey = [u8; 32];
+/// A brick a replay's sprays painted without making it: its colour and its finish texels.
+type SprayedBrick = (Coord, Option<Box<[[u8; 4]; 512]>>, Option<Box<[[u8; 4]; 512]>>);
 
 script_mod! {
     use mod.prelude.fab.*
@@ -40,6 +45,11 @@ script_mod! {
         v_normal: varying(vec3f)
         v_vnormal: varying(vec3f)
         v_color: varying(vec4f)
+        // roughness, metallic
+        v_finish: varying(vec2f)
+        // The sun's direction and the world's up, in view space.
+        v_light: varying(vec3f)
+        v_up: varying(vec3f)
         u_sun_dir: uniform(vec4(0.35, -0.45, 0.8, 1.0))
         u_sun_color: uniform(vec4(0.72, 0.72, 0.72, 1.0))
         u_sun_sky: uniform(vec4(0.28, 0.28, 0.28, 0.0))
@@ -51,24 +61,60 @@ script_mod! {
             var wn = normalize(self.n0.xyz * n.x + self.n1.xyz * n.y + self.n2.xyz * n.z)
             self.v_normal = wn
             self.v_color = self.geom.color
+            self.v_finish = vec2(self.geom.roughness, self.geom.metallic)
+            var sun = normalize(self.u_sun_dir.xyz)
+            var up = vec3(0.0, 0.0, 1.0)
             if self.space.x > 0.5 {
                 wp = vec3(wp.x, wp.z, 0.0 - wp.y)
                 wn = vec3(wn.x, wn.z, 0.0 - wn.y)
+                sun = vec3(sun.x, sun.z, 0.0 - sun.y)
+                up = vec3(0.0, 1.0, 0.0)
             }
             let view4 = self.draw_pass.camera_view * vec4(wp, 1.0)
             self.v_view = view4.xyz
             self.v_vnormal = (self.draw_pass.camera_view * vec4(wn, 0.0)).xyz
+            self.v_light = (self.draw_pass.camera_view * vec4(sun, 0.0)).xyz
+            self.v_up = (self.draw_pass.camera_view * vec4(up, 0.0)).xyz
             let clip = self.draw_pass.camera_projection * view4
             self.vertex_pos = vec4(clip.xyz - vec3(0.0, 0.0, 0.0000001 * clip.w), clip.w)
         }
         pixel: fn() -> vec4f {
             var n = normalize(self.v_normal)
-            if dot(normalize(self.v_vnormal), self.v_view) > 0.0 { n = 0.0 - n }
+            var nv = normalize(self.v_vnormal)
+            if dot(nv, self.v_view) > 0.0 {
+                n = 0.0 - n
+                nv = 0.0 - nv
+            }
+            // Toward the eye: along the pixel's ray, or up the view's axis orthographic.
+            let persp = clamp((self.draw_pass.camera_projection * vec4(0.0, 0.0, -1.0, 0.0)).w, 0.0, 1.0)
+            let v = normalize(vec3(0.0, 0.0, 1.0 - persp) - self.v_view * persp)
+            let rough = clamp(self.v_finish.x, 0.06, 1.0)
+            let metal = clamp(self.v_finish.y, 0.0, 1.0)
             let base = self.v_color.xyz
             let albedo = pow(max(base, vec3(0.0, 0.0, 0.0)), vec3(2.2, 2.2, 2.2))
             let l = normalize(self.u_sun_dir.xyz)
+            let ndl = max(dot(n, l), 0.0)
+            let ndv = max(dot(nv, v), 0.0001)
+            let h = normalize(normalize(self.v_light) + v)
+            let ndh = max(dot(nv, h), 0.0)
+            let vdh = max(dot(v, h), 0.0)
+            // Cook-Torrance: the GGX lobe, Smith-Schlick visibility, Schlick's Fresnel.
+            let a = rough * rough
+            let a2 = a * a
+            let lobe = ndh * ndh * (a2 - 1.0) + 1.0
+            let k = a * 0.5
+            let spec = a2 / (3.14159265 * lobe * lobe * 4.0 * (ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k))
+            let f0 = mix(vec3(0.04, 0.04, 0.04), albedo, metal)
+            let fresnel = f0 + (vec3(1.0, 1.0, 1.0) - f0) * pow(1.0 - vdh, 5.0)
             let hemi = mix(self.u_sun_ground.xyz, self.u_sun_sky.xyz, clamp(n.z * 0.5 + 0.5, 0.0, 1.0))
-            let lit = albedo * (hemi + self.u_sun_color.xyz * max(dot(n, l), 0.0)) * self.u_sun_dir.w
+            // The mirrored ray reads the same two-colour hemisphere; a rough face reflects less
+            // of it at a grazing angle.
+            let up = clamp(2.0 * ndv * n.z - dot(v, normalize(self.v_up)), -1.0, 1.0)
+            let env = mix(self.u_sun_ground.xyz, self.u_sun_sky.xyz, up * 0.5 + 0.5)
+            let gloss = 1.0 - rough
+            let fresnel_env = f0 + (max(vec3(gloss, gloss, gloss), f0) - f0) * pow(1.0 - ndv, 5.0)
+            let diffuse = albedo * (1.0 - metal) * (hemi + self.u_sun_color.xyz * ndl)
+            let lit = (diffuse + fresnel * spec * ndl * self.u_sun_color.xyz + fresnel_env * env) * self.u_sun_dir.w
             if self.u_sun_color.w < 0.5 {
                 return vec4(lit, 1.0)
             }
@@ -191,13 +237,13 @@ clay_draw!(DrawFabClay);
 clay_draw!(DrawFabClayAux);
 
 fn grid(op: StrokeOp) -> bool {
-    matches!(op, StrokeOp::ClayAdd | StrokeOp::ClayCarve | StrokeOp::Smooth | StrokeOp::Flatten)
+    matches!(op, StrokeOp::ClayAdd | StrokeOp::ClayCarve | StrokeOp::Smooth | StrokeOp::Flatten | StrokeOp::Spraypaint { .. } | StrokeOp::Grab | StrokeOp::SurfaceFollow)
 }
 
 pub(super) fn routed(part: &PlatePart, drafts: &[&sculpt::Stroke]) -> bool {
     part.sdf
         .as_ref()
-        .is_some_and(|s| matches!(s.shape.sculpt_root(), SdfNode::Clay { .. }) || drafts.iter().any(|d| grid(d.op)))
+        .is_some_and(|s| matches!(s.shape.sculpt_root(), SdfNode::Clay { .. }) || drafts.iter().any(|d| grid(d.op) || d.color.is_some() || d.finish.is_some()))
 }
 
 #[derive(Clone)]
@@ -211,14 +257,68 @@ struct Base {
     epoch: u64,
 }
 
+/// A partial replay for a part's clay after its body changed under it: the strokes of `plan`
+/// replayed on `mesh` in the plan's bricks, in the background.
+pub struct Tier3Job {
+    pub object: String,
+    /// The key of the part's field holding the transferred island the plan was made for.
+    pub tier2_key: ShapeKey,
+    pub mesh: Arc<TriMesh>,
+    pub strokes: Arc<Strokes>,
+    pub plan: Tier3ReplayPlan,
+}
+
+/// `a * b`: `b`, then `a`.
+fn mul_affine(a: Frame, b: Frame) -> Frame {
+    std::array::from_fn(|r| std::array::from_fn(|c| a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + if c == 3 { a[r][3] } else { 0. }))
+}
+
+/// The inverse of `printer_from_model * from_canonical`, from the two inverses.
+fn mul_linear_inv(model_from_printer: Frame, to_canonical: Frame) -> Frame {
+    mul_affine(to_canonical, model_from_printer)
+}
+
 enum ClayCmd {
     SyncBase(Base),
+    /// The part's anchor face moved and nothing else did: the same bricks and meshes under a
+    /// new base and pose.
+    Transport(Base),
+    RegenTier3 {
+        object: String,
+        epoch: u64,
+        tier2_key: ShapeKey,
+        mesh: Arc<TriMesh>,
+        strokes: Arc<Strokes>,
+        plan: Tier3ReplayPlan,
+    },
     HoverPrewarm {
         object: String,
         epoch: u64,
         point: [f64; 3],
         radius: f64,
     },
+    /// Pristine base bricks sampled elsewhere (the GPU's bulk materialize) for the cursor's
+    /// neighbourhood: they join the hover cache a dab reads, and publish nothing.
+    InstallWarmBricks {
+        object: String,
+        epoch: u64,
+        pitch: f32,
+        coords: Vec<Coord>,
+        entries: Vec<ClayBrickEntry>,
+    },
+    /// A legacy stroke log replayed elsewhere (the GPU's bulk replay) for the field keyed
+    /// `key`: kept for the part's first dab, which takes it in place of replaying the log
+    /// here. It publishes nothing (a hover alone never changes what is drawn), and it outlives
+    /// the part's preview, so a cursor that comes back asks for no second replay.
+    InstallGpuReplay {
+        object: String,
+        key: ShapeKey,
+        pitch: f32,
+        bricks: Vec<ClayReplayBrick>,
+        sprayed: Vec<SprayedBrick>,
+    },
+    /// The part's field moved on, or the part left the plate: its kept replay goes.
+    ForgetReplay(String),
     ApplyDabs {
         object: String,
         epoch: u64,
@@ -247,11 +347,17 @@ struct ClayChunkDelta {
     revision: u64,
     to_printer: Frame,
     updated_chunks: Vec<ChunkUpdate>,
+    /// For a transported island, every mask in the part's frame ([`BrickOccupancy::transformed_part_masks`]):
+    /// they replace the chunks' own, which are canonical.
+    part_masks: Option<BTreeMap<Coord, Mask>>,
     live: LiveSdf,
     finished: Option<u64>,
     active_bounds_mm: Option<([f32; 3], [f32; 3])>,
     dab_ms: f64,
     mesh_ms: f64,
+    /// The island is its transfer's partial replay with nothing drawn on it since: its
+    /// bricks' and colours' signatures, as the committed field of that replay will have them.
+    tier3_sig: Option<(u64, u64)>,
 }
 
 /// Occupied bricks, in eight x bits per row. Matches island.bricks membership,
@@ -308,39 +414,121 @@ impl BrickOccupancy {
         }
         mask
     }
+
+    /// The masks of a transported island, by chunk and brick of the part's frame (what the base
+    /// surface's shader indexes): a part brick is masked only when all eight of its corners
+    /// map, by `to_canonical`, into canonical bricks that [`Self::brick_mask`] masks (occupied
+    /// with all their neighbours). A cube is no wider than a brick, so it then lies wholly in
+    /// occupied bricks: the base is hidden nowhere the clay does not cover it, and no shader
+    /// changes. Cost: the part bricks of the moved box, eight lookups each.
+    fn transformed_part_masks(&self, from_canonical: &Frame, to_canonical: &Frame, pitch: f32) -> BTreeMap<Coord, Mask> {
+        let edge = 8. * f64::from(pitch);
+        let mut eroded: HashMap<Coord, Mask> = HashMap::new();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for (&chunk, rows) in &self.0 {
+            if rows.iter().all(|&r| r == 0) {
+                continue;
+            }
+            let mask = self.brick_mask(chunk);
+            if mask.iter().all(|&bits| bits == 0) {
+                continue;
+            }
+            eroded.insert(chunk, mask);
+            for corner in 0..8 {
+                let c: [f64; 3] = std::array::from_fn(|k| f64::from((chunk[k] + ((corner >> k) & 1)) * 8) * edge);
+                let q = apply_rigid(from_canonical, c);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
+                }
+            }
+        }
+        let mut out: BTreeMap<Coord, Mask> = BTreeMap::new();
+        if eroded.is_empty() {
+            return out;
+        }
+        let masked = |b: Coord| {
+            let [x, y, z] = b.map(|v| v.rem_euclid(8) as usize);
+            eroded.get(&chunk_of_brick(b)).is_some_and(|m| (m[z * 4 + y / 2] >> (8 * (y % 2) + x)) & 1 != 0)
+        };
+        let (first, last) = (lo.map(|v| (v / edge).floor() as i32), hi.map(|v| (v / edge).ceil() as i32));
+        for z in first[2]..last[2] {
+            for y in first[1]..last[1] {
+                for x in first[0]..last[0] {
+                    let b = [x, y, z];
+                    let inside = (0..8).all(|corner| {
+                        let c: [f64; 3] = std::array::from_fn(|k| f64::from(b[k] + ((corner >> k) & 1)) * edge);
+                        masked(apply_rigid(to_canonical, c).map(|v| (v / edge).floor() as i32))
+                    });
+                    if inside {
+                        let [bx, by, bz] = b.map(|v| v.rem_euclid(8) as usize);
+                        out.entry(chunk_of_brick(b)).or_insert([0; 32])[bz * 4 + by / 2] |= 1 << (8 * (by % 2) + bx);
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
+/// The part's own colour as the clay mesh bakes it under the painted clay.
+fn base_rgba(albedo: [f32; 3]) -> [u8; 4] {
+    let [r, g, b] = albedo.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
+    [r, g, b, 255]
+}
+
+/// A baked vertex colour as the shader reads it: the part's own albedo exactly where no clay
+/// is painted, so an unpainted part draws as it did.
+fn shown_color(rgba: [u8; 4], own: [u8; 4], albedo: [f32; 3]) -> [f32; 4] {
+    let alpha = f32::from(rgba[3]) / 255.;
+    if rgba[..3] == own[..3] {
+        let [r, g, b] = albedo;
+        return [r, g, b, alpha];
+    }
+    let [r, g, b] = [rgba[0], rgba[1], rgba[2]].map(|c| f32::from(c) / 255.);
+    [r, g, b, alpha]
+}
+
+/// A baked vertex finish as the shader reads it: roughness and metallic over 0..1.
+fn shown_finish(uv: [u16; 2]) -> [f32; 2] {
+    uv.map(|c| f32::from(c) / 65535.)
+}
+
+/// One brick's packed vertices, and its extracted mesh: a colour-only dab bakes the mesh's
+/// colours and finish anew and repacks them, with no extraction.
 struct CachedBrickMesh {
     vertices: Vec<f32>,
-    indices: Vec<u32>,
+    mesh: ClayBrickMesh,
 }
 
 impl CachedBrickMesh {
     fn new(mesh: ClayBrickMesh, albedo: [f32; 3]) -> Self {
         let mut vertices = Vec::with_capacity(mesh.vertices.len() * 12);
-        let [r, g, b] = albedo;
-        for v in mesh.vertices {
+        let own = base_rgba(albedo);
+        for v in &mesh.vertices {
             let [x, y, z] = v.pos;
             let [nx, ny, nz] = decode_oct_normal(v.oct_normal);
-            vertices.extend_from_slice(&[
-                x,
-                y,
-                z,
-                crate::api::FILAMENT_ROUGHNESS,
-                nx,
-                ny,
-                nz,
-                0.,
-                r,
-                g,
-                b,
-                f32::from(v.rgba[3]) / 255.,
-            ]);
+            let [r, g, b, a] = shown_color(v.rgba, own, albedo);
+            let [roughness, metallic] = shown_finish(v.uv);
+            vertices.extend_from_slice(&[x, y, z, roughness, nx, ny, nz, metallic, r, g, b, a]);
         }
-        Self {
-            vertices,
-            indices: mesh.indices,
+        Self { vertices, mesh }
+    }
+
+    /// Bake the colours and the finish anew from `island`. Returns whether any vertex changed.
+    fn recolor(&mut self, island: &ClayIsland, albedo: [f32; 3]) -> bool {
+        let before: Vec<([u8; 4], [u16; 2])> = self.mesh.vertices.iter().map(|v| (v.rgba, v.uv)).collect();
+        let own = base_rgba(albedo);
+        island.recolor_brick_mesh(own, &mut self.mesh);
+        let mut changed = false;
+        for ((v, was), packed) in self.mesh.vertices.iter().zip(before).zip(self.vertices.chunks_exact_mut(12)) {
+            if (v.rgba, v.uv) != was {
+                packed[8..].copy_from_slice(&shown_color(v.rgba, own, albedo));
+                [packed[3], packed[7]] = shown_finish(v.uv);
+                changed = true;
+            }
         }
+        changed
     }
 }
 
@@ -356,13 +544,34 @@ struct Working {
     // Press starts with a sphere. When the second point comes, cold replay uses
     // only the first segment. Roll the provisional sphere back before extending.
     singleton: Option<ClayIsland>,
+    // The island as the open surface follow gesture found it: every dab of the gesture lifts
+    // that surface, as the cold replay's does.
+    stroke_start: Option<ClayIsland>,
     dirty: BTreeSet<Coord>,
+    // The bricks the open gesture has recoloured: rolled back with the provisional sphere.
+    color_dirty: BTreeSet<Coord>,
+    // Surface extractions so far: a colour-only dab adds none.
+    extractions: usize,
     active: Option<u64>,
     finished: Option<u64>,
     replay_legacy: bool,
+    /// The legacy log replayed in bulk before any dab ([`ClayCmd::InstallGpuReplay`]): the
+    /// first dab's island, in place of the replay it would run here.
+    preplayed_legacy: Option<ClayIsland>,
     revision: u64,
     points: Strokes,
+    /// Set by a partial replay, until a dab writes the island ([`ClayChunkDelta::tier3_sig`]).
+    tier3_sig: Option<(u64, u64)>,
 }
+/// Bricks the hover cache holds before an install starts it afresh: installs add to it, and a
+/// cursor that wanders would otherwise keep every neighbourhood it passed.
+const WARM_BRICKS: usize = 4096;
+
+/// How far round the cursor a dab of `radius` reads the base (canonical mm).
+fn hover_reach(radius: f64, pitch: f32) -> f64 {
+    radius * 1.45 + f64::from(BAND_HALF_CELLS * pitch)
+}
+
 fn underlying(shape: &SdfShape) -> &SdfNode {
     match shape.sculpt_root() {
         SdfNode::Sculpt { of, .. } | SdfNode::Clay { of, .. } => of,
@@ -391,32 +600,120 @@ impl Working {
             seeded_chunks: matches!(base.shape.sculpt_root(), SdfNode::Clay { .. }).then(BTreeSet::new),
             warm: ClayIsland::new(island.pitch),
             replay_legacy: matches!(base.shape.sculpt_root(), SdfNode::Sculpt { .. }),
+            preplayed_legacy: None,
             finished: None,
             base,
             island,
             singleton: None,
+            stroke_start: None,
             dirty: BTreeSet::new(),
+            color_dirty: BTreeSet::new(),
+            extractions: 0,
             active: None,
             revision: 0,
             points: Strokes::default(),
+            tier3_sig: None,
         }
     }
 
     fn prewarm(&mut self, p: [f64; 3], radius: f64) {
-        let reach = radius * 1.45 + f64::from(BAND_HALF_CELLS * self.island.pitch);
+        let reach = hover_reach(radius, self.island.pitch);
         // Keep only the latest cursor neighbourhood. Seed it from the previous
         // one through apply_dab_cached's same pristine-brick store.
         let root = underlying(&self.base.shape);
+        // The island's lattice is canonical: a moved island warms round the cursor's canonical place.
+        let (from, moved) = (self.island.from_canonical, !self.island.is_identity_transport);
+        let p = if moved { apply_rigid(&self.island.to_canonical, p) } else { p };
         self.warm
-            .prewarm_region(p.map(|x| x - reach), p.map(|x| x + reach), &|p| value(root, p));
+            .prewarm_region(p.map(|x| x - reach), p.map(|x| x + reach), &|p| value(root, if moved { apply_rigid(&from, p) } else { p }));
     }
 
-    fn apply(&mut self, draft: u64, dabs: &[ClayDab], finish: bool, touched: &mut BTreeSet<Coord>) {
+    /// Bricks of this base sampled for the cursor on the GPU join the hover cache. Ones from
+    /// another pitch are dropped (the worker's epoch check drops another base's).
+    fn install_warm(&mut self, pitch: f32, coords: Vec<Coord>, entries: Vec<ClayBrickEntry>) {
+        if self.island.pitch != pitch {
+            return;
+        }
+        if self.warm.bricks.len() + coords.len() > WARM_BRICKS {
+            self.warm = ClayIsland::new(self.island.pitch);
+        }
+        self.warm.install_warm_bricks(coords.into_iter().zip(entries));
+    }
+
+    /// The part's state for `base`, with the bulk replay kept for that very field (`replays`,
+    /// by part) as its first dab's island. A replay kept for another field of the part goes.
+    fn synced(base: Base, replays: &mut HashMap<String, (ShapeKey, ClayIsland)>) -> Self {
+        let mut working = Self::new(base);
+        match replays.get(&working.base.object) {
+            // A clone shares every brick.
+            Some((key, island)) if *key == working.base.key && island.pitch == working.base.pitch => working.preplayed_legacy = working.replay_legacy.then(|| island.clone()),
+            Some(_) => {
+                replays.remove(&working.base.object);
+            }
+            None => {}
+        }
+        working
+    }
+
+    /// The part's anchor face moved (a Tier 1 regeneration): take the new base and pose. The
+    /// bricks, their extracted meshes and the resident chunks are canonical and stay as they
+    /// are. Returns whether `base` is this island moved (else it needs a full sync).
+    fn transport(&mut self, base: Base) -> bool {
+        let SdfNode::Clay { island, .. } = base.shape.sculpt_root() else { return false };
+        if base.epoch != self.base.epoch || island.pitch != self.island.pitch {
+            return false;
+        }
+        let (anchor, status) = (island.anchor.clone(), island.anchor_status.clone());
+        self.island.set_anchor(anchor.clone(), status.clone());
+        if let Some(before) = &mut self.singleton {
+            before.set_anchor(anchor, status);
+        }
+        // The cursor's warm bricks were sampled round the old pose.
+        self.warm = ClayIsland::new(self.island.pitch);
+        self.base = base;
+        true
+    }
+
+    /// Replay `plan` on `mesh` ([`execute_tier3_partial_replay`]) and take the refined island.
+    /// Returns the bricks whose field and whose colour changed; `None` when cancelled, the
+    /// island then as it was.
+    fn regen_tier3(&mut self, mesh: &TriMesh, strokes: &Strokes, plan: &Tier3ReplayPlan, cancelled: &dyn Fn() -> bool) -> Option<(Vec<Coord>, Vec<Coord>)> {
+        let h = f64::from(self.island.pitch);
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for b in &plan.replay_bricks {
+            for k in 0..3 {
+                lo[k] = lo[k].min(f64::from(b[k] * 8) * h);
+                hi[k] = hi[k].max(f64::from(b[k] * 8 + 8) * h);
+            }
+        }
+        // A brick, the band and two cells past the bricks: all a replay reads of the base.
+        let margin = (10. + f64::from(BAND_HALF_CELLS)) * h;
+        let local = LocalBaseField::build(mesh, &self.island.to_canonical, (lo.map(|v| v - margin), hi.map(|v| v + margin)));
+        let (island, sdf, color) = execute_tier3_partial_replay(&self.island, &local, strokes, plan, cancelled)?;
+        self.island = island;
+        self.tier3_sig = Some((self.island.bricks.signature(), self.island.colors.signature()));
+        Some((sdf, color))
+    }
+
+    /// `touched`: the bricks whose field changed; `recolored`: those whose colour did.
+    fn apply(&mut self, draft: u64, dabs: &[ClayDab], finish: bool, touched: &mut BTreeSet<Coord>, recolored: &mut BTreeSet<Coord>) {
         let node = underlying(&self.base.shape);
-        let sample = |p| value(node, p);
+        // Dabs come in the part's frame; a transported island takes them, and reads the base,
+        // in its canonical one.
+        let (from, to, moved) = (self.island.from_canonical, self.island.to_canonical, !self.island.is_identity_transport);
+        let sample = |p: [f64; 3]| value(node, if moved { apply_rigid(&from, p) } else { p });
+        let place = |p: [f64; 3]| if moved { apply_rigid(&to, p) } else { p };
+        if !dabs.is_empty() {
+            // A stroke on it: no longer the replay's own island.
+            self.tier3_sig = None;
+        }
         if std::mem::take(&mut self.replay_legacy) {
             if let SdfNode::Sculpt { strokes, .. } = self.base.shape.sculpt_root() {
-                self.island = ClayIsland::from_strokes(self.base.pitch, strokes, &sample);
+                // The log replayed in bulk while the cursor hovered, else replayed here.
+                self.island = match self.preplayed_legacy.take() {
+                    Some(island) => island,
+                    None => ClayIsland::from_strokes(self.base.pitch, strokes, &sample),
+                };
                 // Changing from analytic tubes to ordered grid replay also changes
                 // the surface of any earlier strokes, including distant ones.
                 touched.extend(self.island.bricks.iter().map(|(coord, _)| coord));
@@ -426,7 +723,9 @@ impl Working {
             let first = self.active != Some(draft);
             if first {
                 self.singleton = Some(self.island.clone());
+                self.stroke_start = (dab.op == ClayBrushOp::SurfaceFollow).then(|| self.island.clone());
                 self.active = Some(draft);
+                self.color_dirty.clear();
                 self.points = Strokes::default();
                 // Strokes owns FABSTRK2 point quantization and long-segment splitting.
                 let op = match dab.op {
@@ -437,27 +736,34 @@ impl Working {
                     ClayBrushOp::ClayCarve => StrokeOp::ClayCarve,
                     ClayBrushOp::Smooth => StrokeOp::Smooth,
                     ClayBrushOp::Flatten => StrokeOp::Flatten,
+                    ClayBrushOp::Spraypaint => StrokeOp::Spraypaint { slot: 0 },
+                    ClayBrushOp::Grab => StrokeOp::Grab,
+                    ClayBrushOp::SurfaceFollow => StrokeOp::SurfaceFollow,
                 };
                 self.points.begin(op, dab.radius, dab.strength);
             } else if let Some(before) = self.singleton.take() {
                 self.island = before;
                 touched.extend(self.dirty.iter().copied());
                 self.dirty.clear();
+                recolored.extend(std::mem::take(&mut self.color_dirty));
             }
             let n = self.points.stroke_points(0).len();
             self.points.extend(&[dab.b]);
             let points = self.points.stroke_points(0);
             for k in n..points.len() {
                 let canonical = ClayDab {
-                    a: points[k.saturating_sub(1)],
-                    b: points[k],
+                    a: place(points[k.saturating_sub(1)]),
+                    b: place(points[k]),
                     radius: dab.radius as f32 as f64,
                     strength: dab.strength as f32 as f64,
+                    plane: dab.plane.map(|(o, n)| if moved { (apply_rigid(&to, o), apply_rigid_dir(&to, n)) } else { (o, n) }),
                     ..dab
                 };
-                let dirty = self.island.apply_dab_cached(&canonical, &sample, Some(&self.warm.bricks));
-                touched.extend(dirty.iter().copied());
-                self.dirty.extend(dirty);
+                let dirty = self.island.apply_dab_with_start(&canonical, &sample, Some(&self.warm.bricks), self.stroke_start.as_ref());
+                touched.extend(dirty.sdf.iter().copied());
+                self.dirty.extend(dirty.sdf);
+                recolored.extend(dirty.color.iter().copied());
+                self.color_dirty.extend(dirty.color);
             }
         }
         if finish && self.active == Some(draft) {
@@ -477,6 +783,8 @@ impl Working {
                 }
             }
             self.singleton = None;
+            self.stroke_start = None;
+            self.color_dirty.clear();
             self.active = None;
             self.finished = Some(draft);
         }
@@ -486,13 +794,13 @@ impl Working {
         let bricks = self.chunk_bricks.get(&coord).into_iter().flatten().map(|b| &self.brick_cache[b]);
         let (nv, ni) = bricks
             .clone()
-            .fold((0, 0), |(nv, ni), b| (nv + b.vertices.len(), ni + b.indices.len()));
+            .fold((0, 0), |(nv, ni), b| (nv + b.vertices.len(), ni + b.mesh.indices.len()));
         let mut vertices = Vec::with_capacity(nv);
         let mut indices = Vec::with_capacity(ni);
         for b in bricks {
             let offset = (vertices.len() / 12) as u32;
             vertices.extend_from_slice(&b.vertices);
-            indices.extend(b.indices.iter().map(|&i| i + offset));
+            indices.extend(b.mesh.indices.iter().map(|&i| i + offset));
         }
         ChunkUpdate {
             coord,
@@ -502,7 +810,9 @@ impl Working {
         }
     }
 
-    fn publish(&mut self, touched: BTreeSet<Coord>, started: Instant) -> ClayChunkDelta {
+    /// Remesh the bricks round `touched`; of those round `recolored` that keep their mesh, only
+    /// bake the colours anew. Each chunk that changed is packed again.
+    fn publish(&mut self, touched: BTreeSet<Coord>, recolored: BTreeSet<Coord>, started: Instant) -> ClayChunkDelta {
         let before_mesh = Instant::now();
         let touched: Vec<_> = touched.into_iter().collect();
         for &b in &touched {
@@ -510,8 +820,12 @@ impl Working {
         }
         let mut chunks: BTreeSet<_> = dirty_chunks(&touched).into_iter().collect();
         let mut affected = affected_mesh_bricks(&touched);
+        // A vertex reads the colour of its brick and the next one up each axis.
+        let repaint = affected_mesh_bricks(&recolored.into_iter().collect::<Vec<_>>());
         if let Some(seeded) = &mut self.seeded_chunks {
-            for &chunk in &chunks {
+            // A recoloured chunk of the committed surface is extracted once, like an edited one.
+            let resident: BTreeSet<_> = chunks.iter().copied().chain(repaint.iter().map(|&b| chunk_of_brick(b))).collect();
+            for &chunk in &resident {
                 if seeded.insert(chunk) {
                     let origin = chunk.map(|v| v * 8);
                     for i in 0..512 {
@@ -523,8 +837,11 @@ impl Working {
             affected.dedup();
         }
         let root = underlying(&self.base.shape);
-        for brick in affected {
-            let mesh = self.island.mesh_brick(brick, &|p| value(root, p));
+        let own = base_rgba(self.base.albedo);
+        let (from, moved) = (self.island.from_canonical, !self.island.is_identity_transport);
+        for &brick in &affected {
+            let mesh = self.island.mesh_brick_colored(brick, &|p| value(root, if moved { apply_rigid(&from, p) } else { p }), own);
+            self.extractions += 1;
             let chunk = chunk_of_brick(brick);
             if mesh.indices.is_empty() {
                 if self.brick_cache.remove(&brick).is_some() {
@@ -541,7 +858,17 @@ impl Working {
                 chunks.insert(chunk);
             }
         }
+        for brick in repaint {
+            // Both lists are in coordinate order; a remeshed brick has its colours already.
+            if affected.binary_search(&brick).is_ok() {
+                continue;
+            }
+            if self.brick_cache.get_mut(&brick).is_some_and(|cached| cached.recolor(&self.island, self.base.albedo)) {
+                chunks.insert(chunk_of_brick(brick));
+            }
+        }
         let updated_chunks = chunks.into_iter().map(|c| self.chunk(c)).collect();
+        let part_masks = moved.then(|| self.occupancy.transformed_part_masks(&from, &self.island.to_canonical, self.island.pitch));
         let mesh_ms = before_mesh.elapsed().as_secs_f64() * 1000.;
         self.revision += 1;
         let live = self.live_shape(started);
@@ -552,11 +879,13 @@ impl Working {
             revision: self.revision,
             to_printer: self.base.to_printer,
             updated_chunks,
+            part_masks,
             live,
             finished: self.finished,
             active_bounds_mm: self.island.bounds.map(|(a, b)| (a.map(|x| x as f32), b.map(|x| x as f32))),
             dab_ms: started.elapsed().as_secs_f64() * 1000.,
             mesh_ms,
+            tier3_sig: self.tier3_sig,
         }
     }
 
@@ -650,13 +979,18 @@ impl ClayWorker {
         };
         (worker, move || {
             let mut parts = HashMap::<String, Working>::new();
+            // Legacy logs replayed in bulk, by part, each for the field it was asked for.
+            let mut replays = HashMap::<String, (ShapeKey, ClayIsland)>::new();
             while rx.recv().is_ok() {
-                let commands = std::mem::take(&mut *inbox.lock().unwrap());
-                let mut edits = BTreeMap::new();
-                for cmd in commands {
+                // This wake's commands, taken one at a time: those still waiting stay in the
+                // inbox, where a running replay sees what supersedes it.
+                let batch = inbox.lock().unwrap().len();
+                let mut edits = BTreeMap::<String, (Instant, BTreeSet<Coord>, BTreeSet<Coord>)>::new();
+                for _ in 0..batch {
                     if stopped.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
+                    let Some(cmd) = inbox.lock().unwrap().pop_front() else { break };
                     match cmd {
                         #[cfg(test)]
                         ClayCmd::InspectWarm(reply) => {
@@ -664,7 +998,28 @@ impl ClayWorker {
                         }
                         ClayCmd::SyncBase(base) => {
                             edits.remove(&base.object);
-                            parts.insert(base.object.clone(), Working::new(base));
+                            parts.insert(base.object.clone(), Working::synced(base, &mut replays));
+                        }
+                        ClayCmd::Transport(base) => {
+                            let object = base.object.clone();
+                            if parts.get_mut(&object).is_some_and(|p| p.transport(base.clone())) {
+                                // One delta with no chunk: the live field and the masks at the new pose.
+                                edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
+                            } else {
+                                edits.remove(&object);
+                                parts.insert(object, Working::synced(base, &mut replays));
+                            }
+                        }
+                        ClayCmd::RegenTier3 { object, epoch, tier2_key, mesh, strokes, plan } => {
+                            // A drawn stroke is on the island already: its replay waits for the next build.
+                            if let Some(p) = parts.get_mut(&object).filter(|p| p.base.epoch == epoch && p.base.key == tier2_key && p.active.is_none()) {
+                                let cancelled = || stopped.load(std::sync::atomic::Ordering::Acquire) || has_newer_epoch(&inbox, &object, epoch);
+                                if let Some((sdf, color)) = p.regen_tier3(&mesh, &strokes, &plan, &cancelled) {
+                                    let (_, touched, recolored) = edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
+                                    touched.extend(sdf);
+                                    recolored.extend(color);
+                                }
+                            }
                         }
                         ClayCmd::ClearPreview(object) => {
                             parts.remove(&object);
@@ -680,6 +1035,27 @@ impl ClayWorker {
                                 p.prewarm(point, radius);
                             }
                         }
+                        ClayCmd::InstallWarmBricks { object, epoch, pitch, coords, entries } => {
+                            if let Some(p) = parts.get_mut(&object).filter(|p| p.base.epoch == epoch) {
+                                p.install_warm(pitch, coords, entries);
+                            }
+                        }
+                        ClayCmd::InstallGpuReplay { object, key, pitch, bricks, sprayed } => {
+                            let mut island = ClayIsland::new(pitch);
+                            island.install_replay_bricks(bricks);
+                            island.install_replay_colors(sprayed);
+                            // No delta: the part is drawn as it was until a dab lands on it.
+                            if let Some(p) = parts.get_mut(&object).filter(|p| p.replay_legacy && p.base.key == key && p.base.pitch == pitch) {
+                                p.preplayed_legacy = Some(island.clone());
+                            }
+                            replays.insert(object, (key, island));
+                        }
+                        ClayCmd::ForgetReplay(object) => {
+                            replays.remove(&object);
+                            if let Some(p) = parts.get_mut(&object) {
+                                p.preplayed_legacy = None;
+                            }
+                        }
                         ClayCmd::ApplyDabs {
                             object,
                             epoch,
@@ -688,17 +1064,17 @@ impl ClayWorker {
                             finish,
                         } => {
                             if let Some(p) = parts.get_mut(&object).filter(|p| p.base.epoch == epoch) {
-                                let (_, touched) = edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new()));
-                                p.apply(draft, &dabs, finish, touched);
+                                let (_, touched, recolored) = edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
+                                p.apply(draft, &dabs, finish, touched, recolored);
                             }
                         }
                     }
                 }
-                for (object, (started, touched)) in edits {
+                for (object, (started, touched, recolored)) in edits {
                     if stopped.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
-                    let delta = parts.get_mut(&object).unwrap().publish(touched, started);
+                    let delta = parts.get_mut(&object).unwrap().publish(touched, recolored, started);
                     if tx.send(delta).is_err() {
                         return;
                     }
@@ -709,14 +1085,36 @@ impl ClayWorker {
     }
 
     fn send(&self, cmd: ClayCmd) {
+        self.send_all([cmd]);
+    }
+
+    /// Several commands the worker sees together.
+    fn send_all(&self, cmds: impl IntoIterator<Item = ClayCmd>) {
         let mut inbox = self.inbox.lock().unwrap();
+        for cmd in cmds {
+            Self::push(&mut inbox, cmd);
+        }
+        drop(inbox);
+        let _ = self.wake.try_send(());
+    }
+
+    fn push(inbox: &mut VecDeque<ClayCmd>, cmd: ClayCmd) {
         if matches!(cmd, ClayCmd::HoverPrewarm { .. }) && matches!(inbox.back(), Some(ClayCmd::HoverPrewarm { .. })) {
             inbox.pop_back();
         }
         inbox.push_back(cmd);
-        drop(inbox);
-        let _ = self.wake.try_send(());
     }
+}
+
+/// Whether a command waiting in the inbox supersedes `object`'s work of `epoch`: a newer base
+/// or replay for it, or its preview cleared. A lock held for a scan of the waiting commands.
+fn has_newer_epoch(inbox: &Mutex<VecDeque<ClayCmd>>, object: &str, epoch: u64) -> bool {
+    inbox.lock().unwrap().iter().any(|cmd| match cmd {
+        ClayCmd::SyncBase(base) | ClayCmd::Transport(base) => base.object == object && base.epoch > epoch,
+        ClayCmd::RegenTier3 { object: o, epoch: e, .. } => o == object && *e > epoch,
+        ClayCmd::ClearPreview(o) => o == object,
+        _ => false,
+    })
 }
 
 // Disconnecting the wake channel ends an idle worker. An active worker stops
@@ -729,7 +1127,6 @@ impl Drop for ClayWorker {
 
 /// Geometry and its base-surface exclusion mask are installed together, including
 /// the mask of a chunk whose last triangle was carved away.
-#[derive(Default)]
 struct PartClayChunks {
     key: ShapeKey,
     epoch: u64,
@@ -750,9 +1147,201 @@ struct PartClayChunks {
     code: f32,
     finishing: bool,
     finished: Option<u64>,
+    /// The island's rigid map from its canonical frame (the chunks' own) to the part's, its
+    /// inverse, and whether it moves anything.
+    from_canonical: Frame,
+    to_canonical: Frame,
+    is_identity_transport: bool,
+    anchor_status: AnchorStatus,
+    /// What the base's island holds (its bricks' and colours' signatures): a new base with the
+    /// same is this island moved.
+    clay_sig: Option<(u64, u64)>,
+    /// A transported island's masks, in the part's frame: shown in place of `masks`.
+    part_masks: Option<BTreeMap<Coord, Mask>>,
+    /// The masks of the newest delta, installed once its chunks are uploaded.
+    next_part_masks: Option<Option<BTreeMap<Coord, Mask>>>,
+    mask_dirty: bool,
+    /// The transferred field a partial replay was asked for.
+    tier3_sent: Option<ShapeKey>,
+    /// That replay's delta came: the chunks show the refined island.
+    tier3_landed: bool,
+    /// The GPU sampled bricks for this part's hover cache: its live island may be a quantized
+    /// unit from the committed field's f64 bricks, so its key need not match the commit's.
+    gpu_warmed: bool,
+    /// A bulk replay of this part's stroke log is on the GPU: the hover's bricks go to the
+    /// worker meanwhile (the runner holds one item a part).
+    gpu_replaying: bool,
+}
+
+impl Default for PartClayChunks {
+    fn default() -> Self {
+        Self {
+            key: [0; 32],
+            epoch: 0,
+            sent: Vec::new(),
+            hover: None,
+            revision: 0,
+            chunks: HashMap::new(),
+            masks: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            live: None,
+            mask_texture: None,
+            mask_size: [0.; 2],
+            to_printer: [[0.; 4]; 3],
+            model_from_printer: [[0.; 4]; 3],
+            pitch: 0.,
+            scale: [0.; 3],
+            element: None,
+            code: 0.,
+            finishing: false,
+            finished: None,
+            from_canonical: IDENTITY_RIGID,
+            to_canonical: IDENTITY_RIGID,
+            is_identity_transport: true,
+            anchor_status: AnchorStatus::Bound,
+            clay_sig: None,
+            part_masks: None,
+            next_part_masks: None,
+            mask_dirty: false,
+            tier3_sent: None,
+            tier3_landed: false,
+            gpu_warmed: false,
+            gpu_replaying: false,
+        }
+    }
 }
 
 impl PartClayChunks {
+    /// Ask the GPU to replay a legacy sculpt's whole stroke log (the island the worker would
+    /// otherwise replay on the part's first dab), when the log has enough dabs over enough
+    /// bricks and the base has a GPU route. Returns whether it took the request.
+    ///
+    /// Cost on the UI thread, once per field shown: a count of the log's points, and for a
+    /// log past the threshold its plan (each dab's brick boxes; one base sample per brick a
+    /// spray reaches) and the item's buffers. Nothing waits: the answer comes through
+    /// [`ClayLayer::install_gpu_replay`], and a dab that arrives first makes the worker
+    /// replay the log itself. Asked once for a field: [`ClayLayer`] keeps what it asked for
+    /// across the part's previews.
+    fn gpu_replay(&mut self, cx: &mut Cx, clay_gpu: &mut Option<ClayGpuRunner>, object: &str, field: &PartSdf) -> bool {
+        let SdfNode::Sculpt { strokes, of } = field.shape.sculpt_root() else { return false };
+        if !ClayGpuRunner::is_supported(cx, of) {
+            return false;
+        }
+        let dabs: usize = strokes.applied().map(|(i, _)| strokes.stroke_points(i).len().saturating_sub(1).max(1)).sum();
+        if dabs < GPU_REPLAY_DAB_THRESHOLD {
+            return false;
+        }
+        let plan = ClayReplayPlan::from_strokes(self.pitch, strokes, &|p| value(of, p));
+        let bricks = plan.born_dab.iter().filter(|b| **b != u32::MAX).count();
+        if plan.dabs() < GPU_REPLAY_DAB_THRESHOLD || bricks < GPU_MATERIALIZE_THRESHOLD {
+            return false;
+        }
+        let request = ClayReplayRequest {
+            object: object.into(),
+            base_key: self.key,
+            epoch: self.epoch,
+            from_canonical: self.from_canonical.map(|r| r.map(|v| v as f32)),
+            plan,
+            class: JobClass::Interactive,
+        };
+        match clay_gpu.get_or_insert_with(ClayGpuRunner::new).enqueue_replay(cx, of, request) {
+            Ok(()) => {
+                self.gpu_warmed = true;
+                self.gpu_replaying = true;
+                true
+            }
+            Err(e) => {
+                log!("fab clay: {object} stroke log replays on the worker: {e}");
+                false
+            }
+        }
+    }
+
+    /// Ask the GPU for the pristine bricks round the cursor that the committed island lacks,
+    /// when there are enough of them and the base has a GPU route. Returns whether it took the
+    /// request (else the worker samples them). Cost on the UI thread: the region's brick
+    /// coordinates, one lookup each, and a job's buffers; a base's first request also lowers it
+    /// and compiles its kernels.
+    fn gpu_prewarm(&mut self, cx: &mut Cx, clay_gpu: &mut Option<ClayGpuRunner>, object: &str, field: &PartSdf, point: [f64; 3], radius: f64) -> bool {
+        let base = underlying(&field.shape);
+        if self.gpu_replaying || !ClayGpuRunner::is_supported(cx, base) {
+            return false;
+        }
+        // The lattice is canonical: a moved island warms round the cursor's canonical place.
+        let at = if self.is_identity_transport { point } else { apply_rigid(&self.to_canonical, point) };
+        let reach = hover_reach(radius, self.pitch);
+        let island = match field.shape.sculpt_root() {
+            SdfNode::Clay { island, .. } => Some(island),
+            _ => None,
+        };
+        let coords: Vec<Coord> = region_brick_coords(self.pitch, at.map(|x| x - reach), at.map(|x| x + reach))
+            .into_iter()
+            .filter(|&b| island.is_none_or(|island| island.bricks.get(b).is_none()))
+            .collect();
+        if coords.len() < GPU_MATERIALIZE_THRESHOLD {
+            return false;
+        }
+        let request = ClayMaterializeRequest {
+            object: object.into(),
+            base_key: self.key,
+            epoch: self.epoch,
+            pitch: self.pitch,
+            from_canonical: self.from_canonical.map(|r| r.map(|v| v as f32)),
+            coords,
+            class: JobClass::Interactive,
+        };
+        match clay_gpu.get_or_insert_with(ClayGpuRunner::new).enqueue_materialize(cx, base, request) {
+            Ok(()) => {
+                self.gpu_warmed = true;
+                true
+            }
+            Err(e) => {
+                log!("fab clay: {object} hover bricks stay on the worker: {e}");
+                false
+            }
+        }
+    }
+
+    /// The island's pose, as the chunks are drawn with it.
+    fn pose(&mut self, island: &ClayIsland) {
+        self.from_canonical = island.from_canonical;
+        self.to_canonical = island.to_canonical;
+        self.is_identity_transport = island.is_identity_transport;
+        self.anchor_status = island.anchor_status.clone();
+        self.clay_sig = Some((island.bricks.signature(), island.colors.signature()));
+    }
+
+    /// Whether `island` (the field keyed `key`) is the one these chunks show under another
+    /// key, with the very bricks and colours: moved with its face (anchored and bound), or
+    /// where it was, as the committed field of the partial replay these chunks show already
+    /// (the model's own replay of the same transfer). Nothing of it is uploaded again.
+    fn is_transport_of(&self, key: ShapeKey, island: &ClayIsland) -> bool {
+        let replayed_here = self.tier3_landed && self.tier3_sent == Some(self.key) && self.from_canonical == island.from_canonical && self.anchor_status == island.anchor_status;
+        self.key != key
+            && self.clay_sig == Some((island.bricks.signature(), island.colors.signature()))
+            && ((island.anchor != ClayAnchor::PartLocal && island.anchor_status == AnchorStatus::Bound) || replayed_here)
+    }
+
+    /// A Tier 1 move: the new key and pose. Every resident chunk stays (nothing is uploaded);
+    /// the masks, canonical, are held back until the worker sends them for the new pose, so
+    /// the base is hidden nowhere the moved clay may not cover it.
+    fn transport(&mut self, key: ShapeKey, island: &ClayIsland) -> bool {
+        if !self.is_transport_of(key, island) {
+            return false;
+        }
+        self.key = key;
+        self.pose(island);
+        self.part_masks = (!island.is_identity_transport).then(BTreeMap::new);
+        self.next_part_masks = None;
+        self.mask_dirty = true;
+        true
+    }
+
+    /// The masks the base's shader reads: the part-frame ones of a moved island, else the chunks' own.
+    fn shown_masks(&self) -> &BTreeMap<Coord, Mask> {
+        self.part_masks.as_ref().unwrap_or(&self.masks)
+    }
+
     fn install<G>(chunks: &mut HashMap<Coord, G>, coord: Coord, empty: bool, allocate: impl FnOnce() -> G) -> Option<&G> {
         if empty {
             chunks.remove(&coord);
@@ -779,14 +1368,22 @@ impl PartClayChunks {
             *remaining -= 1;
             changed = true;
         }
-        if masks_changed {
+        if self.pending.is_empty() {
+            if let Some(next) = self.next_part_masks.take() {
+                self.part_masks = next;
+                self.mask_dirty = true;
+            }
+        }
+        if masks_changed || std::mem::take(&mut self.mask_dirty) {
+            changed = true;
             // Ordered headers for binary search, followed by 512 packed bits per chunk.
             // Sixteen RGBA texels per entry keep rows and blocks aligned.
-            let blocks = self.masks.len().clamp(1, 64);
+            let masks = self.part_masks.as_ref().unwrap_or(&self.masks);
+            let blocks = masks.len().clamp(1, 64);
             let width = blocks * 16;
-            let height = self.masks.len().max(1).div_ceil(blocks);
+            let height = masks.len().max(1).div_ceil(blocks);
             let mut data = vec![0.; width * height * 4];
-            for (record, (coord, bits)) in data.chunks_exact_mut(64).zip(&self.masks) {
+            for (record, (coord, bits)) in data.chunks_exact_mut(64).zip(masks) {
                 for k in 0..3 {
                     record[k] = coord[k] as f32;
                 }
@@ -795,7 +1392,7 @@ impl PartClayChunks {
                 }
             }
             self.mask_size = [width as f32, height as f32];
-            self.mask_texture = (!self.masks.is_empty()).then(|| {
+            self.mask_texture = (!masks.is_empty()).then(|| {
                 Texture::new_with_format(
                     cx,
                     TextureFormat::VecRGBAf32 {
@@ -816,6 +1413,110 @@ pub struct ClayLayer {
     worker: Option<ClayWorker>,
     parts: HashMap<String, PartClayChunks>,
     epoch: u64,
+    /// Partial replays offered before their part's chunks showed the transferred field: sent
+    /// by the sync that shows it, dropped by one that shows another.
+    tier3_waiting: HashMap<String, Tier3Job>,
+    /// The legacy logs asked of the GPU in bulk, by part: the field and pitch each was asked
+    /// for, and whether its answer went to the worker (else it still runs). A field is asked
+    /// once, however often the cursor leaves the part and comes back.
+    legacy_replays: HashMap<String, (ShapeKey, f32, bool)>,
+}
+
+/// Offer `job` to the views' clay layer ([`ClayLayer::enqueue_tier3`]): taken when the job's
+/// part has live clay there (a sculpt in progress), so the view refines without waiting for
+/// the model. Returns whether it was. One bounded send at most; nothing here waits.
+pub fn enqueue_tier3(state: &AppState, cx: &mut Cx, job: Tier3Job) -> bool {
+    state.scene_gpu.try_borrow_mut().is_ok_and(|mut scene| scene.clay_layer.enqueue_tier3(cx, job))
+}
+
+/// A part's clay to replay on the GPU at another pitch (a pitch switch), planned off the UI
+/// thread from the part's log: what [`enqueue_pitch_replay`] takes.
+pub struct ClayPitchReplay {
+    pub object: String,
+    pub pitch_mm: f32,
+    /// The part's field the plan was made of, and its key: the clay at its root gives the
+    /// base the replay samples and the anchor the new island keeps.
+    pub field_key: ShapeKey,
+    pub shape: Arc<SdfShape>,
+    /// The log at the new pitch, as the model names it (`fab_model::clay_regen::pitch_log_key`).
+    pub strokes_key: u64,
+    /// `ClayReplayPlan::from_anchored` of the log at `pitch_mm` for that anchor, and the map
+    /// from the island's canonical frame it gave.
+    pub plan: ClayReplayPlan,
+    pub from_canonical: Frame,
+}
+
+impl std::fmt::Debug for ClayPitchReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClayPitchReplay").field("part", &self.object).field("pitch_mm", &self.pitch_mm).field("bricks", &self.plan.coords.len()).field("dabs", &self.plan.dabs()).finish()
+    }
+}
+
+/// A part's clay as the GPU replayed its log at `pitch_mm`, for the model to take with the
+/// pitch switch (in place of baking the log itself).
+#[derive(Clone)]
+pub struct ClayPitchReady {
+    pub object: String,
+    pub pitch_mm: f32,
+    pub field_key: ShapeKey,
+    pub strokes_key: u64,
+    pub island: Arc<ClayIsland>,
+}
+
+impl std::fmt::Debug for ClayPitchReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClayPitchReady").field("part", &self.object).field("pitch_mm", &self.pitch_mm).field("bricks", &self.island.bricks.len()).finish()
+    }
+}
+
+/// How a pitch switch sent to the GPU ended ([`enqueue_pitch_replay`]), posted to the app.
+#[derive(Clone, Debug)]
+pub enum ClayPitchAction {
+    Ready { bed: u64, ready: ClayPitchReady },
+    /// The GPU did not replay it (refused, failed or lost): the model bakes the log itself.
+    Cpu { bed: u64, object: String, pitch_mm: f32 },
+}
+
+/// A pitch switch replaying on the GPU: what its answer is made into.
+pub(super) struct ClayPitchReplaying {
+    pub(super) bed: u64,
+    pub(super) seq: u64,
+    pub(super) object: String,
+    pub(super) pitch_mm: f32,
+    pub(super) field_key: ShapeKey,
+    pub(super) strokes_key: u64,
+    pub(super) anchor: ClayAnchor,
+    pub(super) anchor_status: AnchorStatus,
+}
+
+/// Whether `object`'s clay can be replayed at another pitch on the GPU: the part has clay
+/// bound to its anchor, over a base the device has a compute route for. A lookup of the part;
+/// whether its log is long enough is the plan's to say.
+pub fn pitch_replay_supported(state: &AppState, cx: &Cx, object: &str) -> bool {
+    state.plate.parts.iter().find(|p| p.object == object).and_then(|p| p.sdf.as_ref()).is_some_and(|field| match field.shape.sculpt_root() {
+        SdfNode::Clay { island, of } => island.anchor_status == AnchorStatus::Bound && ClayGpuRunner::is_supported(cx, of),
+        _ => false,
+    })
+}
+
+/// Start `job` on the GPU ([`SceneGpu::enqueue_clay_pitch`]): its answer is posted as a
+/// [`ClayPitchAction`]. Returns whether it started (else the model bakes the log). On the UI
+/// thread this uploads the plan's lists and the dabs; a base's first request also lowers it
+/// and compiles its kernels. Nothing waits.
+pub fn enqueue_pitch_replay(state: &AppState, cx: &mut Cx, bed: u64, job: ClayPitchReplay) -> bool {
+    state.scene_gpu.try_borrow_mut().is_ok_and(|mut scene| scene.enqueue_clay_pitch(cx, bed, job))
+}
+
+/// End the previous pitch switch when its target changes.
+pub fn cancel_pitch_replay(state: &AppState, cx: &mut Cx, object: &str) {
+    state.scene_gpu.borrow_mut().cancel_clay_pitch(cx, object);
+}
+
+/// Collect clay completions even while all raster panes are hidden.
+pub fn pump_gpu(state: &AppState, cx: &mut Cx) {
+    if let Ok(mut scene) = state.scene_gpu.try_borrow_mut() {
+        scene.pump_clay_gpu(cx);
+    }
 }
 
 impl ClayLayer {
@@ -826,9 +1527,113 @@ impl ClayLayer {
         self.worker.as_ref().is_some_and(|w| w.signal.check_and_clear())
     }
 
-    pub(super) fn sync(&mut self, cx: &mut Cx, state: &AppState, sdf: &mut sdf::SdfLayer) -> bool {
+    /// A part whose clay holds its last pose because its face was split or is gone: the status
+    /// and its candidate faces, for a badge. `None` for a part with no live clay, or bound.
+    pub fn anchor_warning(&self, object: &str) -> Option<&AnchorStatus> {
+        self.parts.get(object).map(|p| &p.anchor_status).filter(|s| matches!(s, AnchorStatus::NeedsReanchor { .. }))
+    }
+
+    /// Ask the worker to refine a part's transferred clay in the background. Taken only for a
+    /// part with live clay, once for a field: sent at once when its chunks show that very
+    /// field (`job.tier2_key`), else kept for the sync that shows it (the plate that brings
+    /// the job is synced after it is offered). A newer base for the part (a new epoch) ends a
+    /// replay still running, and its result is never shown. Returns whether it was taken.
+    /// One bounded send at most: nothing here waits.
+    pub fn enqueue_tier3(&mut self, _cx: &mut Cx, job: Tier3Job) -> bool {
+        let Some(p) = self.parts.get(&job.object) else { return false };
+        if p.tier3_sent == Some(job.tier2_key) {
+            return false;
+        }
+        if p.key != job.tier2_key {
+            self.tier3_waiting.insert(job.object.clone(), job);
+            return true;
+        }
+        self.send_tier3(job)
+    }
+
+    fn send_tier3(&mut self, job: Tier3Job) -> bool {
+        let (Some(worker), Some(p)) = (&self.worker, self.parts.get_mut(&job.object)) else { return false };
+        if p.key != job.tier2_key || p.tier3_sent == Some(job.tier2_key) {
+            return false;
+        }
+        p.tier3_sent = Some(job.tier2_key);
+        p.tier3_landed = false;
+        worker.send(ClayCmd::RegenTier3 { object: job.object, epoch: p.epoch, tier2_key: job.tier2_key, mesh: job.mesh, strokes: job.strokes, plan: job.plan });
+        true
+    }
+
+    /// Bricks the GPU sampled for `object`'s hover cache go to the worker, if the part still
+    /// shows the field, epoch and pitch they were asked for. One bounded send; nothing is
+    /// redrawn for it.
+    pub(super) fn install_warm_bricks(&mut self, object: String, base_key: ShapeKey, epoch: u64, pitch: f32, coords: Vec<Coord>, entries: Vec<ClayBrickEntry>) {
+        let (Some(worker), Some(p)) = (&self.worker, self.parts.get(&object)) else { return };
+        if p.key == base_key && p.epoch == epoch && p.pitch == pitch {
+            worker.send(ClayCmd::InstallWarmBricks { object, epoch, pitch, coords, entries });
+        }
+    }
+
+    /// A stroke log the GPU replayed for `object` goes to the worker, if it is the one still
+    /// asked for: kept there for the part's first dab. One bounded send; nothing is redrawn
+    /// for it, and the part need not be under the cursor any more.
+    pub(super) fn install_gpu_replay(&mut self, object: String, base_key: ShapeKey, pitch: f32, result: ClayGpuReplayResult) {
+        let (Some(worker), Some(asked)) = (&self.worker, self.legacy_replays.get_mut(&object)) else { return };
+        if (asked.0, asked.1) != (base_key, pitch) {
+            return;
+        }
+        asked.2 = true;
+        if let Some(p) = self.parts.get_mut(&object).filter(|p| p.key == base_key) {
+            p.gpu_replaying = false;
+        }
+        let (bricks, sprayed) = result.into_install();
+        worker.send(ClayCmd::InstallGpuReplay { object, key: base_key, pitch, bricks, sprayed });
+    }
+
+    /// The GPU could not replay the stroke log asked for `object`'s field `base_key`: the
+    /// worker replays it on the part's first dab, as it does without a GPU.
+    pub(super) fn replay_failed(&mut self, object: &str, base_key: ShapeKey) {
+        if self.legacy_replays.get(object).is_some_and(|asked| asked.0 == base_key) {
+            self.legacy_replays.remove(object);
+        }
+        if let Some(p) = self.parts.get_mut(object).filter(|p| p.key == base_key) {
+            p.gpu_replaying = false;
+        }
+    }
+
+    /// The GPU could not sample `object`'s hover bricks: the worker samples them round the
+    /// cursor, if it is still there.
+    pub(super) fn warm_failed(&mut self, object: &str, epoch: u64) {
+        let (Some(worker), Some(p)) = (&self.worker, self.parts.get(object)) else { return };
+        if let Some((point, radius)) = p.hover.filter(|_| p.epoch == epoch) {
+            worker.send(ClayCmd::HoverPrewarm { object: object.into(), epoch, point, radius });
+        }
+    }
+
+    pub(super) fn sync(&mut self, cx: &mut Cx, state: &AppState, sdf: &mut sdf::SdfLayer, clay_gpu: &mut Option<ClayGpuRunner>) -> bool {
         let hover = sculpt::hover_model(state);
         let mut changed = false;
+        // A bulk replay is of one field: when its part shows another, or left the plate, the
+        // replay goes (running or kept). A scan of the plate's parts per replay asked, none
+        // while no legacy sculpt was hovered.
+        if !self.legacy_replays.is_empty() {
+            let (worker, parts) = (&self.worker, &mut self.parts);
+            self.legacy_replays.retain(|object, (key, _, done)| {
+                if state.plate.parts.iter().any(|part| part.object == *object && part.sdf.as_ref().is_some_and(|f| f.key == *key)) {
+                    return true;
+                }
+                if !*done {
+                    if let Some(runner) = clay_gpu.as_mut() {
+                        runner.cancel_object(cx, object);
+                    }
+                    if let Some(p) = parts.get_mut(object) {
+                        p.gpu_replaying = false;
+                    }
+                }
+                if let Some(w) = worker {
+                    w.send(ClayCmd::ForgetReplay(object.clone()));
+                }
+                false
+            });
+        }
         sculpt::with_drafts(|strokes, drawing| {
             if strokes.is_empty() && hover.is_none() && self.parts.is_empty() {
                 return;
@@ -857,7 +1662,8 @@ impl ClayLayer {
                     let &(last, _, sent_finish) = p.sent.last().unwrap();
                     let waiting = p.finished != Some(last);
                     let matched = p.live.as_ref().is_some_and(|l| l.sdf.key == field.key);
-                    if (waiting || matched) && !sdf.draws_committed(&part.object, field.key) {
+                    // GPU-warmed bricks may be a unit from the commit's: its key is not waited for.
+                    if (waiting || matched || p.gpu_warmed) && !sdf.draws_committed(&part.object, field.key) {
                         if !sent_finish {
                             self.worker.as_ref().unwrap().send(ClayCmd::ApplyDabs {
                                 object: part.object.clone(),
@@ -876,6 +1682,11 @@ impl ClayLayer {
                     }
                 }
                 if drafts.is_empty() && cursor.is_none() {
+                    // A replay asked of the field still shown: its chunks stay until its
+                    // delta lands, so the refined clay is not dropped half way.
+                    if old.is_some_and(|p| p.key == field.key && p.tier3_sent == Some(p.key) && !p.tier3_landed) {
+                        keep.insert(part.object.clone());
+                    }
                     continue;
                 }
                 if self.worker.is_none() {
@@ -889,17 +1700,44 @@ impl ClayLayer {
                 }
                 keep.insert(part.object.clone());
                 let worker = self.worker.as_ref().unwrap();
-                let reset = old.is_none_or(|p| {
-                    p.key != field.key
-                        || p.sent.len() > drafts.len()
-                        || p.sent.iter().zip(drafts).any(|(&(id, n, _), s)| id != s.id || n > s.model.len())
-                });
+                let island = match field.shape.sculpt_root() {
+                    SdfNode::Clay { island, .. } => Some(island),
+                    _ => None,
+                };
+                let rewound = old.is_some_and(|p| p.sent.len() > drafts.len() || p.sent.iter().zip(drafts).any(|(&(id, n, _), s)| id != s.id || n > s.model.len()));
+                // Tier 1: the island moved with its face and nothing else changed. The resident
+                // chunks stay as they are (no upload, no extraction); only the pose is new.
+                let transported = !rewound && old.zip(island).is_some_and(|(p, island)| p.is_transport_of(field.key, island));
+                let reset = !transported && (rewound || old.is_none_or(|p| p.key != field.key));
+                let albedo = || {
+                    sdf::tile_look(&field.shape.materials, part.color, state.view.colours, None)
+                        .albedo
+                        .map(|c| c.max(0.).powf(1. / 2.2))
+                };
+                if transported {
+                    let p = self.parts.get_mut(&part.object).unwrap();
+                    p.transport(field.key, island.unwrap());
+                    worker.send(ClayCmd::Transport(Base {
+                        object: part.object.clone(),
+                        key: field.key,
+                        shape: field.shape.clone(),
+                        to_printer: field.to_printer,
+                        epoch: p.epoch,
+                        albedo: albedo(),
+                        pitch: p.pitch,
+                    }));
+                    changed = true;
+                }
+                // This field's legacy log is asked of the GPU already (and its answer kept, or
+                // still to come): nothing of it is asked again.
+                let asked = self.legacy_replays.get(&part.object).filter(|asked| asked.0 == field.key).map(|asked| asked.2);
                 if reset {
+                    // Bricks asked for the field shown before are no longer wanted.
+                    if let Some(runner) = clay_gpu.as_mut().filter(|_| asked != Some(false)) {
+                        runner.cancel_object(cx, &part.object);
+                    }
                     self.epoch += 1;
-                    let pitch = match field.shape.sculpt_root() {
-                        SdfNode::Clay { island, .. } => island.pitch,
-                        _ => DEFAULT_PITCH_MM,
-                    };
+                    let pitch = island.map_or(DEFAULT_PITCH_MM, |island| island.pitch);
                     let scale = match &field.shape.root {
                         SdfNode::Deform {
                             deform: makepad_csg_sdf::SdfDeform::Stretch { scale },
@@ -907,20 +1745,21 @@ impl ClayLayer {
                         } => scale.map(|x| x as f32),
                         _ => [1.; 3],
                     };
-                    let part_chunks = PartClayChunks {
+                    let mut part_chunks = PartClayChunks {
                         epoch: self.epoch,
                         key: field.key,
                         pitch,
                         scale,
                         ..Default::default()
                     };
+                    if let Some(island) = island {
+                        part_chunks.pose(island);
+                    }
                     changed |= self
                         .parts
                         .insert(part.object.clone(), part_chunks)
                         .is_some_and(|p| p.live.is_some());
-                    let albedo = sdf::tile_look(&field.shape.materials, part.color, state.view.colours, None)
-                        .albedo
-                        .map(|c| c.max(0.).powf(1. / 2.2));
+                    let albedo = albedo();
                     worker.send(ClayCmd::SyncBase(Base {
                         object: part.object.clone(),
                         key: field.key,
@@ -931,7 +1770,26 @@ impl ClayLayer {
                         pitch,
                     }));
                 }
+                // A replay offered for the field now shown goes to the worker, behind its base.
+                let waiting = self.tier3_waiting.remove(&part.object);
                 let p = self.parts.get_mut(&part.object).unwrap();
+                if let Some(job) = waiting.filter(|job| job.tier2_key == p.key && p.tier3_sent != Some(job.tier2_key)) {
+                    p.tier3_sent = Some(job.tier2_key);
+                    p.tier3_landed = false;
+                    worker.send(ClayCmd::RegenTier3 { object: job.object, epoch: p.epoch, tier2_key: job.tier2_key, mesh: job.mesh, strokes: job.strokes, plan: job.plan });
+                }
+                if reset {
+                    // A legacy sculpt's log: replayed in bulk on the GPU when it is long enough,
+                    // once for the field.
+                    match asked {
+                        Some(done) => (p.gpu_warmed, p.gpu_replaying) = (true, !done),
+                        None => {
+                            if p.gpu_replay(cx, clay_gpu, &part.object, field) {
+                                self.legacy_replays.insert(part.object.clone(), (p.key, p.pitch, false));
+                            }
+                        }
+                    }
+                }
                 p.finishing = false;
                 p.to_printer = field.to_printer;
                 for r in &mut p.to_printer {
@@ -955,12 +1813,14 @@ impl ClayLayer {
                 if drawing.is_none() && cursor != p.hover {
                     p.hover = cursor;
                     if let Some((point, radius)) = cursor {
-                        worker.send(ClayCmd::HoverPrewarm {
-                            object: part.object.clone(),
-                            epoch: p.epoch,
-                            point,
-                            radius,
-                        });
+                        if !p.gpu_prewarm(cx, clay_gpu, &part.object, field, point, radius) {
+                            worker.send(ClayCmd::HoverPrewarm {
+                                object: part.object.clone(),
+                                epoch: p.epoch,
+                                point,
+                                radius,
+                            });
+                        }
                     }
                 }
                 for (i, s) in drafts.iter().enumerate() {
@@ -971,6 +1831,10 @@ impl ClayLayer {
                     }
                     let op = stroke_op_to_clay(s.op).unwrap();
                     let plane = s.plane.map(|(o, n)| (o.map(f64::from), n.map(f64::from)));
+                    let color = s.color.map(|rgb| {
+                        let [r, g, b] = rgb.map(makepad_csg_sdf::strokes::srgb_u8);
+                        [r, g, b, 255]
+                    });
                     let dabs = (n..s.model.len())
                         .map(|k| ClayDab {
                             op,
@@ -979,8 +1843,17 @@ impl ClayLayer {
                             radius: s.radius,
                             strength: s.strength,
                             plane,
+                            color,
+                            finish: s.finish,
                         })
                         .collect();
+                    if std::mem::take(&mut p.gpu_replaying) {
+                        // The worker replays the log for this dab: the GPU's answer is obsolete.
+                        if let Some(runner) = clay_gpu.as_mut() {
+                            runner.cancel_object(cx, &part.object);
+                        }
+                        self.legacy_replays.remove(&part.object);
+                    }
                     worker.send(ClayCmd::ApplyDabs {
                         object: part.object.clone(),
                         epoch: p.epoch,
@@ -996,12 +1869,17 @@ impl ClayLayer {
                     }
                 }
             }
+            self.tier3_waiting.retain(|object, _| keep.contains(object));
             self.parts.retain(|object, p| {
                 if keep.contains(object) {
                     return true;
                 }
                 if let Some(w) = &self.worker {
                     w.send(ClayCmd::ClearPreview(object.clone()));
+                }
+                // A bulk replay of the part's log runs on: its answer is kept for the next hover.
+                if let Some(runner) = clay_gpu.as_mut().filter(|_| !p.gpu_replaying) {
+                    runner.cancel_object(cx, object);
                 }
                 changed |= p.live.is_some();
                 false
@@ -1016,10 +1894,12 @@ impl ClayLayer {
                 else {
                     continue;
                 };
+                // One revision is one coherent set: its chunks, its masks and its live field.
                 p.revision = delta.revision;
                 for chunk in delta.updated_chunks {
                     p.pending.insert(chunk.coord, chunk);
                 }
+                p.next_part_masks = Some(delta.part_masks);
                 if p.live.is_none() || delta.finished != p.finished {
                     log!(
                         "fab clay: {} revision {}, {} chunks, {:.2} ms worker ({:.2} ms meshing and packing), bounds {:?}",
@@ -1032,6 +1912,11 @@ impl ClayLayer {
                     );
                 }
                 p.finished = delta.finished;
+                if let Some(sig) = delta.tier3_sig.filter(|_| p.tier3_sent == Some(p.key)) {
+                    // The committed field of this replay is these very chunks under a new key.
+                    p.clay_sig = Some(sig);
+                    p.tier3_landed = true;
+                }
                 p.live = Some(delta.live);
                 debug_assert_eq!(delta.to_printer, p.live.as_ref().unwrap().sdf.to_printer);
                 changed = true;
@@ -1079,7 +1964,7 @@ impl ClayLayer {
             dv.set_uniform(
                 cx,
                 id!(clay_mask_info),
-                &[p.masks.len() as f32, p.mask_size[0], p.mask_size[1], 1. / (8. * p.pitch)],
+                &[p.shown_masks().len() as f32, p.mask_size[0], p.mask_size[1], 1. / (8. * p.pitch)],
             );
             dv.set_uniform(cx, id!(clay_mask_scale), &[1. / p.scale[0], 1. / p.scale[1], 1. / p.scale[2], 0.]);
         }
@@ -1100,14 +1985,20 @@ impl ClayLayer {
             .values()
             .filter(|p| p.element.is_some_and(|e| state.is_drawn_in(e, pane)) && !p.chunks.is_empty())
         {
+            // The chunks are canonical: a moved island draws them through its pose, as they are.
+            let (frame, inverse) = if p.is_identity_transport {
+                (p.to_printer, p.model_from_printer)
+            } else {
+                (mul_affine(p.to_printer, p.from_canonical), mul_linear_inv(p.model_from_printer, p.to_canonical))
+            };
             if let Some(light) = lit {
-                shade.place(p.to_printer, p.model_from_printer, p.code, true);
+                shade.place(frame, inverse, p.code, true);
                 super::print::bind_light(&mut shade.draw_vars, cx.cx, light);
                 for g in p.chunks.values() {
                     shade.draw(cx.cx, g);
                 }
             } else {
-                aux.place(p.to_printer, p.model_from_printer, p.code, false);
+                aux.place(frame, inverse, p.code, false);
                 for g in p.chunks.values() {
                     aux.draw(cx.cx, g);
                 }
@@ -1119,294 +2010,5 @@ impl ClayLayer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    const ID: Frame = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
-
-    fn base() -> Base {
-        let shape = Arc::new(SdfShape {
-            root: SdfNode::Box {
-                size: [40., 40., 20.],
-                radius: 0.,
-            },
-            min: [-20., -20., -10.],
-            max: [20., 20., 10.],
-            materials: vec![],
-        });
-        Base {
-            object: "box".into(),
-            key: shape.key(),
-            shape,
-            to_printer: ID,
-            pitch: DEFAULT_PITCH_MM,
-            albedo: [0.8, 0.6, 0.4],
-            epoch: 1,
-        }
-    }
-
-    fn send(w: &ClayWorker, draft: u64, dab: ClayDab, finish: bool) -> ClayChunkDelta {
-        w.send(ClayCmd::ApplyDabs {
-            object: "box".into(),
-            epoch: 1,
-            draft,
-            dabs: vec![dab],
-            finish,
-        });
-        w.output.recv().unwrap()
-    }
-
-    #[test]
-    fn clay_worker_hover_prewarm_and_incremental_dab_uploads_only_dirty_chunks() {
-        let base = base();
-        let (w, run) = ClayWorker::channel();
-        let thread = std::thread::spawn(run);
-        w.send(ClayCmd::SyncBase(base.clone()));
-        let mut p = [0., 0., 10.];
-        let r = 0.75;
-        w.send(ClayCmd::HoverPrewarm {
-            object: "box".into(),
-            epoch: 1,
-            point: p,
-            radius: r,
-        });
-        let (tx, rx) = mpsc::channel();
-        w.send(ClayCmd::InspectWarm(tx));
-        assert!(rx.recv().unwrap() > 0, "hover must sample base bricks");
-        assert!(w.output.try_recv().is_err(), "hover alone must never publish a mesh");
-        let mut live_key = [0; 32];
-        let mut log = Strokes::default();
-        for (i, (op, clay_op)) in [
-            (StrokeOp::ClayAdd, ClayBrushOp::ClayAdd),
-            (StrokeOp::Smooth, ClayBrushOp::Smooth),
-            (StrokeOp::Flatten, ClayBrushOp::Flatten),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let plane = (op == StrokeOp::Flatten).then_some(([0., 0., 10.], [0., 0., 1.]));
-            log.begin_anchored(op, r, 0.7, plane, 0);
-            for k in 0..10 {
-                let a = p;
-                p[0] += 0.125;
-                log.extend(&[p]);
-                let d = send(
-                    &w,
-                    i as u64,
-                    ClayDab {
-                        op: clay_op,
-                        a,
-                        b: p,
-                        radius: r,
-                        strength: 0.7,
-                        plane: plane.map(|(o, n)| (o.map(f64::from), n.map(f64::from))),
-                    },
-                    k == 9,
-                );
-                live_key = d.live.sdf.key;
-                assert!(d.dab_ms.is_finite() && d.active_bounds_mm.is_some());
-                for c in &d.updated_chunks {
-                    assert!(
-                        (-1..=0).contains(&c.coord[0]) && (-1..=0).contains(&c.coord[1]) && (0..=1).contains(&c.coord[2]),
-                        "unrelated chunk {:?}",
-                        c.coord
-                    );
-                    for v in c.vertices.chunks_exact(12) {
-                        let n2 = v[4..7].iter().map(|v| v * v).sum::<f32>();
-                        assert!((n2 - 1.).abs() < 1e-4, "invalid surface normal");
-                    }
-                    assert!(c.indices.iter().all(|&j| (j as usize) < c.vertices.len() / 12));
-                }
-                if k == 0 && i == 0 {
-                    assert!(
-                        d.updated_chunks.iter().any(|c| !c.indices.is_empty()),
-                        "first dab should publish surface triangles"
-                    );
-                }
-            }
-        }
-        let cold = (*base.shape).clone().clay_sculpted(Arc::new(log), base.pitch);
-        assert_eq!(live_key, cold.key(), "hover and the provisional first point must not change replay");
-        drop(w);
-        thread.join().unwrap();
-    }
-
-    #[test]
-    fn clay_worker_500_dab_stress_p99_and_determinism() {
-        let base = base();
-        let (w, run) = ClayWorker::channel();
-        let thread = std::thread::spawn(run);
-        w.send(ClayCmd::SyncBase(base.clone()));
-        let mut log = Strokes::default();
-        let radius = 1.;
-        log.begin(StrokeOp::ClayAdd, radius, 0.67);
-        let mut times = Vec::new();
-        let mut last = [-16., 3., 10.];
-        let mut live_key = [0; 32];
-        let mut previous_bricks = 0;
-        for i in 0..500 {
-            let p = [-16. + f64::from(i) / 16., 3., 10.];
-            log.extend(&[p]);
-            let delta = send(
-                &w,
-                1,
-                ClayDab {
-                    op: ClayBrushOp::ClayAdd,
-                    a: last,
-                    b: p,
-                    radius,
-                    strength: 0.67,
-                    plane: None,
-                },
-                i == 499,
-            );
-            last = p;
-            let SdfNode::Clay { island, .. } = delta.live.sdf.shape.sculpt_root() else {
-                panic!("missing clay field")
-            };
-            let bricks = island.bricks.len();
-            times.push((
-                delta.dab_ms,
-                delta.mesh_ms,
-                i,
-                bricks.saturating_sub(previous_bricks),
-                delta.updated_chunks.len(),
-            ));
-            previous_bricks = bricks;
-            live_key = delta.live.sdf.key;
-        }
-        drop(w);
-        thread.join().unwrap();
-        assert_eq!(
-            live_key,
-            (*base.shape).clone().clay_sculpted(Arc::new(log), base.pitch).key(),
-            "incremental differs from cold chronological replay"
-        );
-        times.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (p99, mesh, point, created, chunks) = times[494];
-        eprintln!("clay worker: 500 individual dabs, p99 {p99:.3} ms ({mesh:.3} ms meshing and packing, dab {point}, {created} new bricks, {chunks} chunks)");
-        if !cfg!(debug_assertions) {
-            assert!(p99 < 2., "release worker dab plus dirty-chunk mesh p99 {p99:.3} ms exceeds 2 ms");
-        }
-    }
-
-    #[test]
-    fn clay_brick_cache_preserves_committed_surface_in_a_partially_edited_chunk() {
-        let mut b = base();
-        let mut log = Strokes::default();
-        log.begin(StrokeOp::ClayAdd, 0.6, 1.);
-        log.extend(&[[2., 2., 10.]]);
-        b.shape = Arc::new((*b.shape).clone().clay_sculpted(Arc::new(log), b.pitch));
-        b.key = b.shape.key();
-        let mut work = Working::new(b);
-        let mut dab = ClayDab {
-            op: ClayBrushOp::ClayCarve,
-            a: [9., 7., 10.],
-            b: [9., 7., 10.],
-            radius: 0.7,
-            strength: 1.,
-            plane: None,
-        };
-        for finish in [false, true] {
-            let mut dirty = BTreeSet::new();
-            if finish {
-                dab.b[0] += 0.75;
-            }
-            work.apply(1, &[dab], finish, &mut dirty);
-            let d = work.publish(dirty, Instant::now());
-            let chunk = d.updated_chunks.iter().find(|c| c.coord == [0; 3]).unwrap();
-            for update in &d.updated_chunks {
-                for bit in 0..512 {
-                    let [x, y, z] = update.coord.map(|q| 8 * q);
-                    let b = [x + bit % 8, y + bit / 8 % 8, z + bit / 64];
-                    let occupied = (0..27).all(|i| {
-                        work.island
-                            .bricks
-                            .get([b[0] + i % 3 - 1, b[1] + i / 3 % 3 - 1, b[2] + i / 9 - 1])
-                            .is_some()
-                    });
-                    assert_eq!((update.mask[bit as usize / 16] >> (bit % 16)) & 1 != 0, occupied);
-                }
-            }
-            let cold = work.island.mesh_chunk(chunk.coord, &|p| value(underlying(&work.base.shape), p));
-            // The cache packs bricks in coordinate order. Compare indexed, wound triangles
-            // by position and normal so iteration order cannot mask a missing resident surface.
-            let index_triangles = |indices: &[u32], vertex: &dyn Fn(usize) -> [u32; 6]| {
-                let mut tris: Vec<_> = indices
-                    .chunks_exact(3)
-                    .map(|t| [vertex(t[0] as usize), vertex(t[1] as usize), vertex(t[2] as usize)])
-                    .collect();
-                tris.sort_unstable();
-                tris
-            };
-            let cached = index_triangles(&chunk.indices, &|i| {
-                let v = &chunk.vertices[12 * i..];
-                [v[0], v[1], v[2], v[4], v[5], v[6]].map(f32::to_bits)
-            });
-            let expected = index_triangles(&cold.indices, &|i| {
-                let v = cold.vertices[i];
-                let [x, y, z] = v.pos;
-                let [a, b, c] = decode_oct_normal(v.oct_normal);
-                [x, y, z, a, b, c].map(f32::to_bits)
-            });
-            assert!(!expected.is_empty());
-            assert_eq!(cached, expected, "incremental upload disagrees with a cold 64-cell mesh");
-        }
-    }
-
-    #[test]
-    fn clay_layer_removes_emptied_chunks_and_preserves_untouched_chunks() {
-        let mut b = base();
-        let center = [6., 6., 6.];
-        let ball = SdfNode::Capsule {
-            a: center,
-            b: center,
-            radius: 0.65,
-        };
-        b.shape = Arc::new(SdfShape {
-            root: ball,
-            min: [5.35; 3],
-            max: [6.65; 3],
-            materials: vec![],
-        });
-        b.key = b.shape.key();
-        let (w, run) = ClayWorker::channel();
-        let thread = std::thread::spawn(run);
-        w.send(ClayCmd::SyncBase(b));
-        let press = ClayDab {
-            op: ClayBrushOp::ClayAdd,
-            a: center,
-            b: center,
-            radius: 0.8,
-            strength: 1.,
-            plane: None,
-        };
-        let added = send(&w, 1, press, true);
-        let mut cache = HashMap::from([([1, 0, 0], 9)]);
-        for c in added.updated_chunks {
-            PartClayChunks::install(&mut cache, c.coord, c.indices.is_empty(), || 7);
-        }
-        assert_eq!(cache.get(&[0, 0, 0]), Some(&7), "the materialized surface must allocate its chunk");
-        assert_eq!(
-            PartClayChunks::install(&mut cache, [0, 0, 0], false, || panic!("replaced resident geometry")),
-            Some(&7)
-        );
-        let carved = send(
-            &w,
-            2,
-            ClayDab {
-                op: ClayBrushOp::ClayCarve,
-                radius: 1.75,
-                ..press
-            },
-            true,
-        );
-        assert!(carved.updated_chunks.iter().any(|c| c.coord == [0, 0, 0] && c.indices.is_empty()));
-        for c in carved.updated_chunks {
-            assert_ne!(c.coord, [1, 0, 0], "the carving dab touched an unrelated chunk");
-            PartClayChunks::install(&mut cache, c.coord, c.indices.is_empty(), || 8);
-        }
-        assert_eq!(cache, HashMap::from([([1, 0, 0], 9)]));
-        drop(w);
-        thread.join().unwrap();
-    }
-}
+#[path = "clay_tests.rs"]
+mod tests;

@@ -8,13 +8,61 @@
 //! to its requested accuracy, at a cost that grows with the faces' count: seconds for a mesh of
 //! a few thousand facets, which Convert Mesh rebuilds as such a body.
 
+use std::fmt::Write as _;
+
+use solidcore::eval::Frame;
+use solidcore::geom::assert_array::AssertReport;
+use solidcore::geom::extent2d::Extent2d;
+use solidcore::geom::tol::{context_xsect_tol_3d, SmallTopoType};
+use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
+use solidcore::prism::profile;
 use solidcore::query::poly::{PolyBrep, PolyEdgeId};
 use solidcore::query::poly_properties::poly_brep_compute_volume;
+use solidcore::topology::brep::validation::reported_face;
+use solidcore::topology::{face, vertex};
 use solidcore_record::brep::{Brep, Curve, Loop, Shell, Surface};
 
 use crate::error::Result;
 use crate::session;
+
+/// Bounds for the plane supporting a polygonal face. A transverse outer edge
+/// with distinct endpoint zones can establish a width within the kernel's seam
+/// tolerance. In that case pad the support while keeping the supplied trim bounds.
+#[must_use]
+pub fn plane_support_bounds(
+    k: &Kernel,
+    frame: &Frame,
+    trim: Extent2d,
+    outer: &[Point3],
+    endpoint_zone: f64,
+    coincidence_tol: f64,
+) -> Extent2d {
+    let seam_tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
+    profile::plane_support_bounds(frame, trim, outer, seam_tol, endpoint_zone, coincidence_tol)
+}
+
+/// Describe a failed check on rebuilt facets and identify its face when available.
+#[must_use]
+pub fn format_validity_failure(body: &solidcore::Brep, report: &AssertReport) -> String {
+    let mut message = format!("{}: {}", report.name, report.format_log_message());
+    if let Some(face) = reported_face(report) {
+        let _ = write!(message, " (rebuilt face {}", u64::from(face.index()) + 1);
+        if let Some(point) = face::p4::vertices(body, face, None, false, None)
+            .ok()
+            .and_then(|vertices| vertices.first().copied())
+            .and_then(|vertex| vertex::point(body, vertex).ok())
+        {
+            let _ = write!(
+                message,
+                ", boundary vertex ({:.6}, {:.6}, {:.6}) mm",
+                point.x, point.y, point.z
+            );
+        }
+        message.push(')');
+    }
+    message
+}
 
 /// The volume of the record `b` when it is a faceted solid: every face a plane, every edge a
 /// line between its two vertices, used by exactly two faces once each way as the shells'
@@ -164,28 +212,6 @@ fn faceted_faces(b: &Brep) -> Option<Vec<Vec<(usize, bool)>>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A box's volume is exact, and agrees with the integration to its accuracy; a record with an
-    /// edge that is no line has none.
-    #[test]
-    fn a_faceted_records_volume_is_exact() {
-        let body = crate::make_box([1.0, -2.0, 3.0], [2.0, 3.0, 4.0]).unwrap();
-        let (record, _) = body.to_record().unwrap();
-        let v = faceted_volume(&record).unwrap().unwrap();
-        assert!((v - 24.0).abs() < 1e-12, "{v}");
-        let integrated = body.mass_properties(1e-6).unwrap().volume;
-        assert!(
-            (integrated - v).abs() < 1e-4 * v,
-            "{integrated} against {v}"
-        );
-        let mut curved = record;
-        if let Some(e) = curved.edges.first_mut() {
-            e.curve = Curve::Polyline {
-                points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
-            };
-        }
-        assert_eq!(faceted_volume(&curved).unwrap(), None);
-    }
-}
+#[path = "faceted_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

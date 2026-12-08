@@ -59,6 +59,65 @@ pub fn blend(d: &r::BlendDefinition) -> kb::FaceDefinition {
     }
 }
 
+/// A blend face's net, its NURBS form as the record holds it (a face's `nurbs`), as the kernel's
+/// stored numbers of a definition's surface: the points row by row along u, a rational net's as
+/// the record stores them (weighted) with their weights, and the degrees its knots and points
+/// give. `None` for a surface that is no spline, or one whose rows are not all as long or whose
+/// knots are fewer than its points.
+#[must_use]
+pub fn net(s: &solidcore_record::brep::Surface) -> Option<kb::NurbsSurfaceRecord> {
+    use solidcore_record::brep::Surface;
+    // the knots, the points row by row (a rational net's weighted, as stored) and the weights
+    let (u_knots, v_knots, rows, weights) = match s {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => (u_knots, v_knots, points.clone(), None),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => (
+            u_knots,
+            v_knots,
+            homogeneous
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&[x, y, z, _]| [x, y, z])
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+            Some(
+                homogeneous
+                    .iter()
+                    .flatten()
+                    .map(|&[_, _, _, w]| w)
+                    .collect::<Vec<f64>>(),
+            ),
+        ),
+        _ => return None,
+    };
+    let v_count = rows.first().map_or(0, Vec::len);
+    if rows.iter().any(|row| row.len() != v_count) {
+        return None;
+    }
+    let degree = |knots: &[f64], count: usize| {
+        u32::try_from(knots.len().checked_sub(count)?.checked_sub(1)?).ok()
+    };
+    Some(kb::NurbsSurfaceRecord {
+        u_degree: degree(u_knots, rows.len())?,
+        v_degree: degree(v_knots, v_count)?,
+        u_count: u32::try_from(rows.len()).ok()?,
+        v_count: u32::try_from(v_count).ok()?,
+        u_knots: u_knots.clone(),
+        v_knots: v_knots.clone(),
+        points: rows.into_iter().flatten().collect(),
+        weights,
+    })
+}
+
 /// The kernel's definition as the record's.
 #[must_use]
 pub fn record_blend(d: kb::FaceDefinition) -> r::BlendDefinition {
@@ -200,10 +259,12 @@ fn support(s: &r::SupportRecord) -> kb::SupportRecord {
             kind,
             form,
             revolution,
+            plane,
         } => kb::SupportRecord::Nurbs {
             kind: support_kind(*kind),
             form: surface(form),
             revolution: revolution.as_ref().map(revolution_to_kernel),
+            plane: plane.as_ref().map(plane_to_kernel),
         },
         r::SupportRecord::Blend(b) => kb::SupportRecord::Blend(Box::new(procedural_blend(b))),
     }
@@ -215,10 +276,12 @@ fn record_support(s: kb::SupportRecord) -> r::SupportRecord {
             kind,
             form,
             revolution,
+            plane,
         } => r::SupportRecord::Nurbs {
             kind: record_support_kind(kind),
             form: record_surface(form),
             revolution: revolution.map(record_revolution),
+            plane: plane.map(record_plane),
         },
         kb::SupportRecord::Blend(b) => {
             r::SupportRecord::Blend(Box::new(record_procedural_blend(*b)))
@@ -243,6 +306,24 @@ fn record_revolution(c: kb::RevolutionRecord) -> r::RevolutionRecord {
         y_axis: c.y_axis,
         radius: c.radius,
         semi_angle_deg: c.semi_angle_deg,
+    }
+}
+
+fn plane_to_kernel(p: &r::PlaneSupportRecord) -> kb::PlaneSupportRecord {
+    kb::PlaneSupportRecord {
+        origin: p.origin,
+        x_axis: p.x_axis,
+        y_axis: p.y_axis,
+        uv_scale: p.uv_scale,
+    }
+}
+
+fn record_plane(p: kb::PlaneSupportRecord) -> r::PlaneSupportRecord {
+    r::PlaneSupportRecord {
+        origin: p.origin,
+        x_axis: p.x_axis,
+        y_axis: p.y_axis,
+        uv_scale: p.uv_scale,
     }
 }
 
@@ -401,211 +482,6 @@ fn record_net_kind(k: kb::ExactNetKindRecord) -> r::ExactNetKindRecord {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A chamfer of setbacks, its kind and its radius the edge, crosses both ways unchanged.
-    #[test]
-    fn a_chamfer_of_setbacks_crosses_both_ways() {
-        for kind in [
-            r::ChamferKindRecord::Offsets,
-            r::ChamferKindRecord::Setbacks,
-        ] {
-            let c = r::ChamferRecord {
-                size: r::ChamferSizeRecord::Chord(1.5),
-                wedge: 0.,
-                kind,
-            };
-            let there = chamfer(&c);
-            assert_eq!(
-                there.kind.is_offsets(),
-                kind == r::ChamferKindRecord::Offsets
-            );
-            assert_eq!(record_chamfer(there), c);
-        }
-        let curve = r::NurbsCurveRecord {
-            dim: 3,
-            points_3d: true,
-            degree: 1,
-            knots: vec![0., 0., 1., 1.],
-            points: vec![[0., 0., 0.], [1., 2., 3.]],
-            weights: None,
-        };
-        let form = r::NurbsSurfaceRecord {
-            u_degree: 1,
-            v_degree: 1,
-            u_count: 2,
-            v_count: 2,
-            u_knots: vec![0., 0., 1., 1.],
-            v_knots: vec![0., 0., 1., 1.],
-            points: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 1., 0.]],
-            weights: None,
-        };
-        let plane = r::SupportRecord::Nurbs {
-            kind: r::SupportKindRecord::Plane,
-            form,
-            revolution: None,
-        };
-        let d = r::BlendDefinition::Procedural(Box::new(r::BlendDefinitionRecord {
-            supports: [plane.clone(), plane],
-            sides: [1., 1.],
-            radius: r::RadiusRecord::Edge,
-            order: 0,
-            thumbweight: 0.,
-            leader: curve.clone(),
-            seeds: [curve.clone(), curve],
-            bound: 1e-7,
-            map: r::ParameterMapRecord {
-                a: [0., 0.],
-                b: [1., 1.],
-                swapped: false,
-            },
-            chamfer: Some(r::ChamferRecord {
-                size: r::ChamferSizeRecord::Distances([1., 2.]),
-                wedge: 0.,
-                kind: r::ChamferKindRecord::Setbacks,
-            }),
-        }));
-        assert_eq!(record_blend(blend(&d)), d);
-    }
-
-    /// A definition crosses to the kernel's record and back field for field.
-    #[test]
-    fn a_definition_crosses_both_ways_unchanged() {
-        let form = r::NurbsSurfaceRecord {
-            u_degree: 1,
-            v_degree: 1,
-            u_count: 2,
-            v_count: 2,
-            u_knots: vec![0., 0., 1., 1.],
-            v_knots: vec![0., 0., 1., 1.],
-            points: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 1., 0.]],
-            weights: Some(vec![1., 0.5, 1., 0.5]),
-        };
-        let curve = |dim: u32| r::NurbsCurveRecord {
-            dim,
-            points_3d: dim == 3,
-            degree: 1,
-            knots: vec![0., 0., 1., 1.],
-            points: vec![[0., 0., 0.], [1., 2., 3.]],
-            weights: None,
-        };
-        let inner = r::BlendDefinitionRecord {
-            supports: [
-                r::SupportRecord::Nurbs {
-                    kind: r::SupportKindRecord::Cylinder,
-                    form: form.clone(),
-                    revolution: None,
-                },
-                r::SupportRecord::Nurbs {
-                    kind: r::SupportKindRecord::Free,
-                    form: form.clone(),
-                    revolution: None,
-                },
-            ],
-            sides: [1., -1.],
-            radius: r::RadiusRecord::Law(curve(2)),
-            order: 2,
-            thumbweight: 0.25,
-            leader: curve(3),
-            seeds: [curve(2), curve(2)],
-            bound: 1e-7,
-            map: r::ParameterMapRecord {
-                a: [0.5, 1.],
-                b: [2., -1.],
-                swapped: true,
-            },
-            chamfer: Some(r::ChamferRecord {
-                size: r::ChamferSizeRecord::DistanceAngle {
-                    distance: 1.,
-                    angle: 0.5,
-                },
-                wedge: 1.5,
-                kind: r::ChamferKindRecord::Offsets,
-            }),
-        };
-        let procedural = r::BlendDefinition::Procedural(Box::new(r::BlendDefinitionRecord {
-            supports: [
-                r::SupportRecord::Blend(Box::new(r::ProceduralBlendRecord {
-                    definition: inner.clone(),
-                    net: form.clone(),
-                })),
-                r::SupportRecord::Nurbs {
-                    kind: r::SupportKindRecord::Plane,
-                    form: form.clone(),
-                    revolution: None,
-                },
-            ],
-            radius: r::RadiusRecord::Constant { offsets: [2., 3.] },
-            chamfer: None,
-            ..inner
-        }));
-        let exact = r::BlendDefinition::ExactRound(Box::new(r::ExactRoundDefinition {
-            class: r::ExactClassRecord::Circle,
-            supports: [
-                r::SupportRecord::Nurbs {
-                    kind: r::SupportKindRecord::Plane,
-                    form: form.clone(),
-                    revolution: None,
-                },
-                r::SupportRecord::Nurbs {
-                    kind: r::SupportKindRecord::Cylinder,
-                    form,
-                    revolution: None,
-                },
-            ],
-            radius: 0.3,
-            order: 1,
-            leader: Some(curve(3)),
-            inputs: r::ClassInputsRecord {
-                uv: [[0.1, 0.2], [0.3, 0.4]],
-                offsets: [0.3, -0.3],
-                centre: [15., 15., 9.7],
-                tol: 1e-6,
-                ball_on_collapsed: false,
-                radii_can_change: true,
-            },
-            chamfer: None,
-            leader_map: r::LeaderMapRecord {
-                a: 0.5,
-                b: 2.,
-                along_v: true,
-            },
-            net_kind: r::ExactNetKindRecord::Revolution,
-        }));
-        let base = r::NurbsSurfaceRecord {
-            u_degree: 1,
-            v_degree: 1,
-            u_count: 2,
-            v_count: 2,
-            u_knots: vec![0., 0., 1., 1.],
-            v_knots: vec![0., 0., 1., 1.],
-            points: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 1., 0.]],
-            weights: None,
-        };
-        let offset = r::BlendDefinition::Offset(Box::new(r::OffsetDefinitionRecord {
-            base: base.clone(),
-            distance: -0.25,
-            bound: 1e-9,
-            map: r::ParameterMapRecord {
-                a: [0.5, 0.],
-                b: [1., -1.],
-                swapped: true,
-            },
-        }));
-        let blend_offset = r::BlendDefinition::BlendOffset(Box::new(r::BlendOffsetRecord {
-            blend: r::ProceduralBlendRecord {
-                definition: match &procedural {
-                    r::BlendDefinition::Procedural(d) => (**d).clone(),
-                    _ => unreachable!("the procedural fixture above is a procedural blend"),
-                },
-                net: base,
-            },
-            distance: 0.5,
-            net_bound: 1e-8,
-        }));
-        for d in [procedural, exact, offset, blend_offset] {
-            assert_eq!(record_blend(blend(&d)), d);
-        }
-    }
-}
+#[path = "blend_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

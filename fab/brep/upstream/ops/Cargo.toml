@@ -13,6 +13,8 @@ test = true
 doctest = false
 
 [dependencies]
+cad-geom = { package = "makepad-csg-brep-cad-geom", path = "../cad-geom" }
+cad-nurbs = { package = "makepad-csg-brep-cad-nurbs", path = "../cad-nurbs" }
 serde = { package = "makepad-solidsync-serde", path = "../../sync/shims/serde" }
 solidcore = { package = "makepad-csg-brep", path = "../kernel" }
 solidcore-convert = { package = "makepad-csg-brep-convert", path = "../convert" }
@@ -21,7 +23,10 @@ solidcore-record = { package = "makepad-csg-brep-record", path = "../record" }
 [features]
 profile = ["solidcore/profile"]
 
+[package.metadata.relax]
+app-scope = false
+
 [package.metadata.source]
-pin = "5bc7fcb3fd08198aded492790acdef145074e582"
+pin = "643b185a3f785f4c4a860adfb9b38850d3d722bc"
 path = "solidcore/crates/solidcore-ops"
 # Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.

@@ -1,49 +1,76 @@
 Solidsync-Patch: 0006 face-copy-trim-bound-memo
-Crate: upstream/kernel
-What: memoizes the face-copy trim deviation bound (`trim_same_parameter_deviation_bound`, WR-450) by its exact inputs and entry evaluation flags, in `Caches::trim_copy_bounds` beside #22467's `TrimBoundMemo`; off with `memoize_curve_caches`
-Refreshed-At: 5bc7fcb3fd08198aded492790acdef145074e582
+Crate: upstream/kernel-core
+What: Memoizes the face-copy trim deviation bound in a per-kernel CopyTrimMemo keyed by the exact input words and entry evaluation flags. The trim-move path uses upstream’s certificate store.
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: Memoize the face-copy trim deviation bound by its exact inputs and entry evaluation flags, so a shell's successive Booleans stop recomputing it on identical inputs (performance only: bodies, trims and meshes are bit-for-bit unchanged).
-Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep/lib::face_copy_bound_reuses_only_identical_inputs
-Upstreamable: yes: a sibling of #22467's TrimBoundMemo for the WR-450 face-copy bound, off with memoize_curve_caches
-Files: src/kernel.rs base=bb36f9d5ef00b6f77dd09c139894c77f54c09f78dd2e68733b9b3abadde250bd result=bcfd42078d0c7fcb2b6175190fd2490175efaa7069a4a1498a65aca46da93170
-Files: src/query/curve_surface_gap.rs base=16e0606612d3bbb6a0e11844fcb93e3e59a202325b1ef1644e2d7beede93ae61 result=f20559f6166ebc73fc3146c3b7a60f4a2f036070b3d9e95c18e0aba56fbb1d8d
-Files: src/surface/surface/p2.rs base=f571777a6da7b4925286447e5de0dd2ae77b7d2e32ce3b0f2926a83b59841db3 result=2aff24b8d47387b846f6baae511fed5d77fe201fe727cf54098fba7105c741a9
-Files: src/topology/edgeuse/p3.rs base=d24eb33e22544f256f4a5cacb162ac014fe604ac7e467cc1e7a95ee34ea50572 result=3eb3ab2175917a5685b5b1862c4e2fc56a094b19546a4229540dadc63d53d6d3
+Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep-kernel-core/lib::face_copy_bound_reuses_only_identical_inputs
+Upstreamable: yes: the WR-450 face-copy bound reuses identical inputs and honors memoize_curve_caches.
+Files: src/kernel.rs base=cf85cffe7512c9103d7a168cb24b554b354ac7537c3c045b4da90c3905edbb7e result=c536d9579fc066bdb3eba1b5e62ff8b66871df1d2868719e66127426fc2ae3b2
+Files: src/query/curve_surface_gap.rs base=106356c58bbd86df74958ab574ad898a599109ca3f0eb14e7810c9c12b6ae511 result=b8d01fdcf2edf6a86b230361e87174bcadcbaebe6949f4e2ee0a18952d819c22
+Files: src/surface/surface/p2.rs base=baa1ff7eb1d956e59ea178dc3ded03243daa65bf85947655b43d1a8cd2a1db31 result=bbb8556786ab6f990e21ac543ce6702669f76e12794d23b43bc774b38159b120
+Files: src/topology/edgeuse/p3.rs base=c4170e8e3d9fd7c9b18caa8358aecbf45ea53343897917583b2478144caa3b4f result=c94cf37c124835e9e1b8256a0e3e8c47a02cedff9e39c76ccaa4a20b472635a6
 ---
 diff --git a/src/kernel.rs b/src/kernel.rs
-index 9cac87f..e9df0d8 100644
+index f4d2e7ba67..9f7a151131 100644
 --- a/src/kernel.rs
 +++ b/src/kernel.rs
-@@ -146,6 +146,13 @@ pub struct Caches {
-     /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
-     /// changes no result, only speed. Shared as [`Self::curve_analysis`] is ([`SharedMemos`]).
-     pub(crate) trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
+@@ -140,6 +140,13 @@ pub struct Caches {
+     /// `&Kernel` it takes, and in an [`Arc`] so kernels may share it ([`SharedMemos`]): a
+     /// hit is what the analysis computes, on any kernel.
+     pub(crate) curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
 +    /// Not upstream: exact-input memo of face-copy trim deviation bounds
 +    /// (`query::curve_surface_gap::copy_trim_gap_bound`), keyed bit for bit by the edge curve,
 +    /// trim, surface, bound parameters and their entry evaluation flags, so successive Booleans
 +    /// on this kernel reuse them. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
 +    /// changes no result, only speed.
 +    pub(crate) trim_copy_bounds:
-+        RefCell<crate::query::curve_surface_gap::TrimBoundMemo<Option<f64>>>,
++        RefCell<crate::query::curve_surface_gap::CopyTrimMemo>,
      /// Not upstream (#20158): content-keyed memo of [`crate::topology::edgeuse::p3::fit_tolerance`]'s
      /// uncached edge/face gap measurements (`topology::edgeuse::p3::FitGapMemo`). Shared through
      /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
-@@ -188,6 +195,7 @@ impl Default for Caches {
+@@ -217,6 +224,7 @@ impl Default for Caches {
+     fn default() -> Self {
          Self {
              curve_analysis: Arc::default(),
-             trim_move_bounds: Arc::default(),
 +            trim_copy_bounds: RefCell::default(),
              fit_gap_memo: Arc::default(),
-             prove_lazy_trim_raise: true,
-             hold_trim_raise: false,
+             uv_drop_memo: Arc::default(),
+             face_box_memo: Arc::default(),
 diff --git a/src/query/curve_surface_gap.rs b/src/query/curve_surface_gap.rs
-index d575bd3..e3b5ee2 100644
+index 21b4c64498..e82ffbb25f 100644
 --- a/src/query/curve_surface_gap.rs
 +++ b/src/query/curve_surface_gap.rs
-@@ -124,6 +124,15 @@ pub(crate) struct TrimBoundKey {
+@@ -31,7 +31,8 @@
+ 
+ use crate::math::det;
+ use core::cell::{Cell, RefCell};
+-use std::collections::{btree_map::Entry, BTreeMap};
++use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
++use std::sync::Arc;
+ 
+ use crate::blend::fillet_section::certificate::{
+     below_continuity, curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred,
+@@ -169,6 +170,296 @@ fn pure_nurbs_flags(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<u64>
+     )
  }
  
- impl TrimBoundKey {
++/// The most trim bounds a [`CopyTrimMemo`] keeps; the oldest goes first.
++const TRIM_MEMO_CAPACITY: usize = 4096;
++/// The largest trim pair (stored `f64` values across curve, trim and net) kept in a
++/// [`CopyTrimMemo`].
++const TRIM_MEMO_MAX_FLOATS: usize = 8192;
++/// The most retained key bytes a [`CopyTrimMemo`] holds across all entries (16 MiB);
++/// the oldest entry is evicted first whenever an insert would pass this budget.
++const TRIM_MEMO_MAX_BYTES: usize = 16 * 1024 * 1024;
++
++/// Pre-hash the exact face-copy inputs for a fast ordered lookup. The words break ties.
++#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
++struct CopyTrimKey {
++    hash: u64,
++    bits: Vec<u64>,
++}
++
++impl CopyTrimKey {
 +    fn from_words(bits: Vec<u64>) -> Self {
 +        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
 +        for &word in &bits {
@@ -53,50 +80,64 @@ index d575bd3..e3b5ee2 100644
 +        Self { hash, bits }
 +    }
 +
-     /// Approximate heap and inline bytes retained by this key.
-     fn retained_bytes(&self) -> usize {
-         size_of::<Self>().saturating_add(self.bits.capacity().saturating_mul(size_of::<u64>()))
-@@ -134,16 +143,22 @@ impl TrimBoundKey {
- /// content of the pair's data and bound parameters ([`TrimBoundKey`]). Each key is stored once
- /// behind an [`Arc`] and retained memory is bounded by both [`TRIM_MEMO_CAPACITY`] and
- /// [`TRIM_MEMO_MAX_BYTES`]. Clearing it changes no result, only speed.
--#[derive(Debug, Default)]
--pub(crate) struct TrimBoundMemo {
--    bounds: BTreeMap<Arc<TrimBoundKey>, TrimBoundOutcome>,
-+#[derive(Debug)]
-+pub(crate) struct TrimBoundMemo<T = TrimBoundOutcome> {
-+    bounds: BTreeMap<Arc<TrimBoundKey>, T>,
-     order: VecDeque<Arc<TrimBoundKey>>,
-     retained_bytes: usize,
- }
- 
--impl TrimBoundMemo {
-+impl<T> Default for TrimBoundMemo<T> {
-+    fn default() -> Self {
-+        Self { bounds: BTreeMap::new(), order: VecDeque::new(), retained_bytes: 0 }
++    /// Approximate heap and inline bytes retained by this key.
++    fn retained_bytes(&self) -> usize {
++        size_of::<Self>().saturating_add(self.bits.capacity().saturating_mul(size_of::<u64>()))
 +    }
 +}
 +
-+impl<T: Copy> TrimBoundMemo<T> {
-     /// The exact outcome previously computed for `key`, if any.
--    pub(crate) fn get(&self, key: &TrimBoundKey) -> Option<TrimBoundOutcome> {
-+    pub(crate) fn get(&self, key: &TrimBoundKey) -> Option<T> {
-         self.bounds.get(key).copied()
-     }
- 
-@@ -161,7 +176,7 @@ impl TrimBoundMemo {
- 
-     /// Records `outcome` for `key`, storing the key once and evicting the oldest entries past
-     /// [`TRIM_MEMO_CAPACITY`] or [`TRIM_MEMO_MAX_BYTES`].
--    pub(crate) fn insert(&mut self, key: TrimBoundKey, outcome: TrimBoundOutcome) {
-+    pub(crate) fn insert(&mut self, key: TrimBoundKey, outcome: T) {
-         if let Some(existing) = self.bounds.get_mut(&key) {
-             *existing = outcome;
-             return;
-@@ -226,6 +241,212 @@ fn pure_nurbs_flags(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<u64>
-     )
- }
- 
++/// Exact face-copy bounds. Share each key between lookup and insertion order, and evict
++/// the oldest to bound both key bytes and entry count.
++#[derive(Debug, Default)]
++pub(crate) struct CopyTrimMemo {
++    bounds: BTreeMap<Arc<CopyTrimKey>, Option<f64>>,
++    order: VecDeque<Arc<CopyTrimKey>>,
++    retained_bytes: usize,
++}
++
++impl CopyTrimMemo {
++    /// The exact outcome previously computed for `key`, if any.
++    fn get(&self, key: &CopyTrimKey) -> Option<Option<f64>> {
++        self.bounds.get(key).copied()
++    }
++
++    /// Number of cached trim outcomes (tests).
++    #[cfg(test)]
++    fn len(&self) -> usize {
++        self.bounds.len()
++    }
++
++    /// Records `outcome` for `key`, storing the key once and evicting the oldest entries past
++    /// [`TRIM_MEMO_CAPACITY`] or [`TRIM_MEMO_MAX_BYTES`].
++    fn insert(&mut self, key: CopyTrimKey, outcome: Option<f64>) {
++        if let Some(existing) = self.bounds.get_mut(&key) {
++            *existing = outcome;
++            return;
++        }
++        let entry_bytes = key.retained_bytes();
++        if entry_bytes > TRIM_MEMO_MAX_BYTES {
++            return;
++        }
++        while self.order.len() >= TRIM_MEMO_CAPACITY
++            || self.retained_bytes.saturating_add(entry_bytes) > TRIM_MEMO_MAX_BYTES
++        {
++            match self.order.pop_front() {
++                Some(old) => {
++                    if self.bounds.remove(&old).is_some() {
++                        self.retained_bytes =
++                            self.retained_bytes.saturating_sub(old.retained_bytes());
++                    }
++                }
++                None => break,
++            }
++        }
++        let key = Arc::new(key);
++        self.retained_bytes = self.retained_bytes.saturating_add(entry_bytes);
++        self.order.push_back(Arc::clone(&key));
++        self.bounds.insert(key, outcome);
++    }
++}
++
 +/// Not upstream: the entry state used by the face-copy trim evaluator. Only key surfaces
 +/// with a built net, so a hit never skips an observable lazy fill. Its point probes use
 +/// ordinary evaluation; the mass integrator's simple-first-derivative mode is not read.
@@ -136,7 +177,7 @@ index d575bd3..e3b5ee2 100644
 +    floor: f64,
 +    gates: [f64; 2],
 +    budget: Option<usize>,
-+) -> Option<TrimBoundKey> {
++) -> Option<CopyTrimKey> {
 +    use crate::curve::curve::CurveKind;
 +    use crate::geom::axis2_placement::Axis2Placement;
 +    use crate::geom::extent2d::Extent2d;
@@ -300,27 +341,13 @@ index d575bd3..e3b5ee2 100644
 +        SurfaceKind::SurfOfExtrusion(s) => bits.push(u64::from(s.swap_uv())),
 +        _ => {}
 +    }
-+    Some(TrimBoundKey::from_words(bits))
++    Some(CopyTrimKey::from_words(bits))
 +}
 +
- /// Exact content key of a [`bound_trim_pair`] call over `range` with net-to-surface residual
- /// `residual`; `None` for a pair past [`TRIM_MEMO_MAX_FLOATS`], a net carrying a cone apex, or
- /// a failed fallible reservation.
-@@ -307,12 +528,7 @@ fn trim_bound_key(
-     bits.extend(net.u.iter().copied().map(f64::to_bits));
-     bits.extend(net.v.iter().copied().map(f64::to_bits));
-     bits.extend(net.pw.iter().copied().map(f64::to_bits));
--    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
--    for &word in &bits {
--        hash ^= word;
--        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
--    }
--    Some(TrimBoundKey { hash, bits })
-+    Some(TrimBoundKey::from_words(bits))
- }
- 
- /// The identity reparametrisation `ψ(s) = s` over `[r0, r1]` (degree 1, two control points,
-@@ -6289,6 +6505,41 @@ pub fn trim_same_parameter_gap_bound_within(
+ /// What decides how a [`bound_trim_pair`] call evaluates its surface, curve and trim, besides
+ /// the [`TrimPair`] data its key holds bit for bit ([`trim_bound_key`]).
+ #[derive(Clone, Copy)]
+@@ -7295,6 +7586,41 @@ pub fn trim_same_parameter_gap_bound_within(
      )
  }
  
@@ -362,7 +389,7 @@ index d575bd3..e3b5ee2 100644
  /// How [`trim_gap_bound_with`] pairs the curve's parameter with the trim's.
  #[derive(Clone, Copy, PartialEq, Eq)]
  enum Correspondence {
-@@ -11325,6 +11576,57 @@ mod tests {
+@@ -13408,6 +13734,57 @@ mod tests {
          assert!(about <= h * h, "{about:e} at h {h:e}");
      }
  
@@ -417,14 +444,14 @@ index d575bd3..e3b5ee2 100644
 +        assert_eq!(k.caches.trim_copy_bounds.borrow().len(), 2);
 +    }
 +
-     /// #22467: `TrimBoundMemo` stores each key once behind an `Arc`, evicts oldest entries
-     /// once the retained byte budget (`TRIM_MEMO_MAX_BYTES`) is reached, and updates existing
-     /// keys in place without growing entry count or retained bytes.
+     /// #22820: `end_row` recognizes interior `C^0` knot rows of exact multiplicity `q`
+     /// (such as a canonical sphere's equator at `v = 0.5`) as well as clamped end rows, while
+     /// refusing simple interior knots where the surface does not interpolate a single row.
 diff --git a/src/surface/surface/p2.rs b/src/surface/surface/p2.rs
-index 96537d3..e0444d1 100644
+index cf4c9b8c3d..3bd10375c5 100644
 --- a/src/surface/surface/p2.rs
 +++ b/src/surface/surface/p2.rs
-@@ -1845,8 +1845,7 @@ impl Surface {
+@@ -1888,8 +1888,7 @@ impl Surface {
          s.base_with_nurb(k)
      }
  
@@ -435,10 +462,10 @@ index 96537d3..e0444d1 100644
          self.made_kind.get().is_some()
      }
 diff --git a/src/topology/edgeuse/p3.rs b/src/topology/edgeuse/p3.rs
-index 5b2ca78..44668ad 100644
+index 5c2e4f0195..7c831472b5 100644
 --- a/src/topology/edgeuse/p3.rs
 +++ b/src/topology/edgeuse/p3.rs
-@@ -3480,12 +3480,13 @@ pub(crate) fn trim_same_parameter_deviation_bound(
+@@ -4476,12 +4476,13 @@ pub(crate) fn trim_same_parameter_deviation_bound(
      let ivl = edge_rec.interval;
      let floor = TRIM_BOUND_FLOOR * fit;
      k.work_counters.add_trim_deviation_bound();

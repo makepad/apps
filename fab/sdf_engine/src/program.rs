@@ -163,6 +163,9 @@ struct Lower<'a> {
     kernels: &'a [KernelSlot],
     /// Multiplies every kernel's distance (1 / its Lipschitz bound).
     kernel_scale: f32,
+    /// A gyroid's value is scaled to 1-Lipschitz ([`prim::GYROID_SCALE`]); off, it stays
+    /// `csg_sdf::distance`'s.
+    scale_gyroid: bool,
     out: Vec<[f32; 4]>,
     payloads: Vec<(usize, Vec<[f32; 4]>)>,
     /// Gridded KERNEL ops and their grids' words.
@@ -310,7 +313,7 @@ impl Lower<'_> {
             SdfNode::Gyroid { period, wall } => {
                 self.prim(prim::GYROID, [f(std::f64::consts::TAU / period), f(wall * 0.5), z, z, z, z, z, z, z, z]);
                 // a host's value stays the node's: it takes out its whole field's slope itself
-                if self.hosted.is_none() {
+                if self.scale_gyroid {
                     self.out.push([op::SCALE, prim::GYROID_SCALE, 0.0, 0.0]);
                 }
             }
@@ -498,7 +501,31 @@ pub fn lower(n: &SdfNode) -> Result<Program, LowerError> {
 /// kernel's slot there is its index), each kernel's distance multiplied by
 /// `kernel_scale`.
 pub fn lower_with(n: &SdfNode, kernels: &[KernelSlot], kernel_scale: f32) -> Result<Program, LowerError> {
-    let mut l = Lower { kernels, kernel_scale, out: vec![[0.0; 4]], payloads: Vec::new(), grids: Vec::new(), vdepth: 0, vmax: 0, pdepth: 0, pmax: 0, root: true, hosted: None };
+    let mut l = Lower { kernels, kernel_scale, scale_gyroid: true, out: vec![[0.0; 4]], payloads: Vec::new(), grids: Vec::new(), vdepth: 0, vmax: 0, pdepth: 0, pmax: 0, root: true, hosted: None };
+    l.node(n)?;
+    if l.vmax > MAX_VALUE_DEPTH || l.pmax > MAX_POINT_DEPTH {
+        return Err(LowerError::Unsupported("program exceeds GPU interpreter stack depth"));
+    }
+    Ok(l.finish())
+}
+
+/// Lowers a node for GPU evaluation of exact `csg_sdf::distance` (preserving unscaled
+/// `SdfNode::Gyroid` distances so clay brick materialization matches `f64` CPU sampling).
+pub fn lower_unscaled(n: &SdfNode, kernels: &[KernelSlot]) -> Result<Program, LowerError> {
+    let mut l = Lower {
+        kernels,
+        kernel_scale: 1.0,
+        scale_gyroid: false,
+        out: vec![[0.0; 4]],
+        payloads: Vec::new(),
+        grids: Vec::new(),
+        vdepth: 0,
+        vmax: 0,
+        pdepth: 0,
+        pmax: 0,
+        root: true,
+        hosted: None,
+    };
     l.node(n)?;
     if l.vmax > MAX_VALUE_DEPTH || l.pmax > MAX_POINT_DEPTH {
         return Err(LowerError::Unsupported("program exceeds GPU interpreter stack depth"));
@@ -511,7 +538,7 @@ pub fn lower_with(n: &SdfNode, kernels: &[KernelSlot], kernel_scale: f32) -> Res
 /// strokes, a kernel not in `kernels`) becomes an [`op::LEAF`], and the leaves come back in site
 /// order for the host to answer.
 pub fn lower_hosted(n: &SdfNode, kernels: &[KernelSlot]) -> Result<(Program, Vec<SdfNode>), LowerError> {
-    let mut l = Lower { kernels, kernel_scale: 1.0, out: vec![[0.0; 4]], payloads: Vec::new(), grids: Vec::new(), vdepth: 0, vmax: 0, pdepth: 0, pmax: 0, root: true, hosted: Some(Vec::new()) };
+    let mut l = Lower { kernels, kernel_scale: 1.0, scale_gyroid: false, out: vec![[0.0; 4]], payloads: Vec::new(), grids: Vec::new(), vdepth: 0, vmax: 0, pdepth: 0, pmax: 0, root: true, hosted: Some(Vec::new()) };
     l.node(n)?;
     let leaves = l.hosted.take().unwrap_or_default();
     Ok((l.finish(), leaves))

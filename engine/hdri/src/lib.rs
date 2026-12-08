@@ -31,6 +31,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use makepad_draw::*;
+use makepad_hdri_studio::{camera_white, clean_texel as texel, tinted, MAX_RADIANCE};
 use makepad_render_material::ibl::{self, EnvMap};
 
 pub mod params;
@@ -38,8 +39,14 @@ pub mod presets;
 pub mod noise;
 pub mod studio;
 pub mod room;
+pub mod arch;
+pub mod office;
+pub mod buildings;
+pub mod cathedral;
 mod patterns;
 mod room_material;
+mod room_marks;
+mod room_plant;
 mod room_window;
 pub mod modifier;
 pub mod space;
@@ -51,6 +58,9 @@ pub mod atmosphere;
 pub mod clouds;
 pub mod night;
 pub mod moon_face;
+mod world_face;
+mod bodies;
+mod black_hole;
 pub mod image;
 pub mod export;
 pub mod shape;
@@ -84,12 +94,48 @@ pub mod cloud_species;
 pub mod skyline;
 pub mod floor;
 pub mod tri_bvh;
+mod pitch;
+pub mod stadium;
+mod stadium_building;
+mod stadium_goal;
+mod stadium_light;
+mod stadium_near;
+mod stadium_mist;
+mod stadium_roof;
+mod stadium_seats;
+mod stadium_text;
+mod stadium_vault;
 pub mod light_model;
+pub mod guardrail;
+pub mod runway;
+pub mod mesh_build;
+pub mod mesh_scene;
+pub mod mesh_light;
+pub mod mesh_pass;
+pub mod trace_count;
+pub mod props;
+pub mod power;
+pub mod palm;
+pub mod bush;
+pub mod summit;
+pub mod beach_litter;
+pub mod beach_scene;
+pub mod yacht_scene;
+pub mod cathedral_scene;
+pub mod city_scene;
+pub mod ground_scenes;
+pub mod road_scenes;
+pub mod room_scenes;
+pub mod scene_params;
+pub mod sky_scenes;
+pub mod stadium_scene;
+pub mod yacht;
 pub mod paint;
 pub mod paint_raster;
 mod milky_way;
 mod lazy_grid;
 mod nebulas;
+mod space_nebula;
 mod aurora;
 pub mod cloud_light;
 pub mod cloud_facts;
@@ -115,9 +161,14 @@ use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The strongest radiance a bake writes: far above any real sun, but finite,
-/// so a layer bug cannot put infinity into an export or the SH projection.
-const MAX_RADIANCE: f32 = 1.0e30;
+/// Past a room standing on the ground, the room's light that makes up the sky it hides takes the ground's colour per
+/// unit of its light, at most this many times the road's mean albedo (`Env::street_lamps_over`): a grass verge or a
+/// pale patch is lit as itself, a sheen or the haze over an almost unlit night ground is not multiplied up.
+const SHELL_FILL_ALBEDO: f32 = 4.0;
+/// The faces one lookup meets of the street lamps and the rail take the air worked out at the first of them while
+/// they lie within this share of its distance (`Env::street_lamps_over`): the horizon haze's blend changes by about
+/// twice the share there (at 100 m its share of a rail's own light by 0.2 % of it), the air over a distance by less.
+const AIR_KEPT: f32 = 0.01;
 
 /// The width a shadow caster's bloom raster is tied to when an `Env` is not told
 /// the width it is baked at ([`Env::new_for_width`]): the released preview's and
@@ -128,6 +179,152 @@ pub const CASTER_REFERENCE_WIDTH: usize = 1024;
 /// (`Env::ground_slot`): empty until the app hands the planes in (`Env::with_floor_par`).
 type GroundSlot = std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<floor::FloorPlanes>>>>;
 
+/// The grid a roof's near buildings read their sky from as they are built (`NearCity::round_roof`): elevations over the
+/// upper half (5.6 degrees apart) by azimuths (5.6 degrees apart).
+const NEAR_SKY_ROWS: usize = 16;
+const NEAR_SKY_COLUMNS: usize = 64;
+/// The farthest a roof's near buildings reach round a building standing alone (`NearCity::reach`), m: about where a
+/// three-storey district's roofs are under a texel of an 8192 map from a 40 m roof (8 m of height 6 km off).
+const NEAR_CITY_FAR_M: f32 = 6000.0;
+/// Where the skyline's ranges stand over a Mountain's valley, metres (`Env::strip_look`): beyond the valley's own ranges,
+/// which settle to its flat floor by 0.7 of the coarse reach (floor kinds/mountain.rs: 21 km).
+const STRIP_OVER_VALLEY_M: f32 = 21000.0;
+
+/// The near buildings round a roof (plan hdri-integration-3 wiring 2): the kit (buildings/mod.rs) built round the
+/// roof's own building and seen from its eye, in the kit's frame (x east, y up from the street, z south).
+struct NearCity {
+    kit: buildings::Buildings,
+    /// The roof's eye in the kit's frame: the room's camera.
+    eye: Vec3f,
+}
+
+impl NearCity {
+    /// The kit of `kit` round the roof `room` (clamped) whose eye stands `eye` metres over the street, lit by the
+    /// outside `outside` (a hybrid studio's, drawn from that eye): its sky without its key's disc, as the room's
+    /// daylight reads it, and its key (the sun or the moon through the cover the map dims it by). The roof's building
+    /// is the room's footprint at the north edge of the kit's middle block (the lattice keeps that block's lines), its
+    /// top the roof's parapet; the kit's neighbours stand against its walls at about its height. The kit is lit in its
+    /// own unit and handed back in the map's (`Buildings::in_map_unit`: its lamps under the night's adaptation). Its
+    /// street trees are not set down (`Buildings::with_trees`): they are the mesh carrier's, and things standing on the
+    /// ground as meshes are not drawn through a room yet, as the outside's props are not; from the presets' roofs (40 m)
+    /// they stand under the deck's edge.
+    fn round_roof(outside: &Env, room: &RoomParams, kit: &BuildingsParams, eye: f32, run: caster::RowRunner) -> NearCity {
+        let (min, max) = room::Room::bounds(room);
+        let (ox, oz) = (-0.5 * (min.x + max.x), -min.z);
+        let parapet = room.parapet_m.unwrap_or(0.0);
+        let roof = eye - room.camera_height_m;
+        let viewer = buildings::Viewer { lo: (min.x + ox, 0.0), hi: (max.x + ox, max.z + oz), top: roof + parapet, facing: (0.0, 0.0), parapet, eye, eye_on_roof: true };
+        let key = outside.measure_key();
+        let without = key.map(|(term, _)| term);
+        let sun = key.filter(|(term, _)| matches!(term, KeyTerm::Sun | KeyTerm::Moon(_))).map(|(_, s)| buildings::KitSun { dir: s.dir.normalize(), radiance: s.radiance, cos_radius: s.cos_radius });
+        // (the kit reads its sky some four thousand times as it is built: the upper half's light on its faces and the
+        // haze's colour round the horizon. An exact look marches a cloud volume on the CPU, some 3 ms a look under
+        // Rooftop's Cumulus and Stratus, 12 s in all; so the outside is read once on a coarse grid, its rows spread by
+        // `run`, and the kit reads that grid bilinearly: 0.6 s there)
+        let started = std::time::Instant::now();
+        let at = Sampling::bake(studio::ROOM_SKY_WIDTH, None);
+        let rows: Vec<Mutex<Vec<Vec3f>>> = (0..NEAR_SKY_ROWS).map(|_| Mutex::new(Vec::new())).collect();
+        run(NEAR_SKY_ROWS, &|j| {
+            let e = (j as f32 + 0.5) / NEAR_SKY_ROWS as f32 * std::f32::consts::FRAC_PI_2;
+            let row = (0..NEAR_SKY_COLUMNS)
+                .map(|i| {
+                    let phi = std::f32::consts::TAU * (i as f32 + 0.5) / NEAR_SKY_COLUMNS as f32;
+                    outside.radiance_with(vec3f(e.cos() * phi.sin(), e.sin(), -e.cos() * phi.cos()), without, at)
+                })
+                .collect();
+            *rows[j].lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = row;
+        });
+        let grid: Vec<Vec3f> = rows.into_iter().flat_map(|row| row.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner())).collect();
+        let sky = |d: Vec3f| {
+            let (w, h) = (NEAR_SKY_COLUMNS, NEAR_SKY_ROWS);
+            if grid.len() != w * h {
+                return Vec3f::default();
+            }
+            let u = (d.x.atan2(-d.z) / std::f32::consts::TAU).rem_euclid(1.0) * w as f32 - 0.5;
+            let v = (d.y.clamp(0.0, 1.0).asin() / std::f32::consts::FRAC_PI_2 * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+            let (i0, j0) = (u.floor(), v.floor());
+            let (fu, fv) = (u - i0, v - j0);
+            let at = |i: i32, j: usize| grid[j.min(h - 1) * w + i.rem_euclid(w as i32) as usize];
+            let (i, j) = (i0 as i32, j0 as usize);
+            (at(i, j) * (1.0 - fu) + at(i + 1, j) * fu) * (1.0 - fv) + (at(i, j + 1) * (1.0 - fu) + at(i + 1, j + 1) * fu) * fv
+        };
+        let elevation = outside.atmo.as_ref().map_or(90.0, |atmo| atmo.sun_dir().y.clamp(-1.0, 1.0).asin().to_degrees());
+        // (the outside's ground below the horizon is the skyline strip's, drawn from the strip's own eye: a look the kit
+        // lets through is seated for it, `Buildings::seat`, the storey rule; a strip handed in later sets it then,
+        // `Env::with_skyline_par`)
+        let ground_eye = outside.skyline.as_ref().map_or(eye, |(band, _)| if band.eye_m > 0.0 { band.eye_m } else { eye });
+        let kit = buildings::Buildings::in_map_unit(kit, Some(viewer), sun, ground_eye, NearCity::reach(room, kit, eye), &sky, elevation);
+        log!("hdri near city: {} parts, {} buildings round the roof, in {:.1} ms", kit.city.parts.len(), kit.city.styles.len(), started.elapsed().as_secs_f64() * 1.0e3);
+        NearCity { kit, eye: vec3f(ox, eye, oz) }
+    }
+
+    /// How far the kit reaches round the roof `room` (clamped) whose eye stands `eye` metres over the street: the
+    /// kit's own reach (`buildings::REACH_M`), and round a building that stands alone over its district
+    /// (`BuildingsParams::stands_alone`) as far as the eye sees the district's ground over the parapet: from the eye
+    /// `over` metres above the coping, the coping `far` metres off at the roof's farthest corner, the ground shows past
+    /// eye x far / over, so the district runs to there, and every look over the parapet meets its streets and roofs
+    /// before the strip's far ground (the owner's storey rule: the town seen from above). Past NEAR_CITY_FAR_M (a very
+    /// high roof, or an eye just over its coping) the strip's ground takes over, and that is logged.
+    fn reach(room: &RoomParams, kit: &BuildingsParams, eye: f32) -> f32 {
+        let over = room.camera_height_m - room.parapet_m.unwrap_or(0.0);
+        if kit.stands_alone != Some(true) || !(over > 0.0) {
+            return buildings::REACH_M;
+        }
+        let (min, max) = room::Room::bounds(room);
+        let far = min.x.abs().max(max.x.abs()).hypot(min.z.abs().max(max.z.abs()));
+        let reach = (eye * far / over).max(buildings::REACH_M);
+        if reach > NEAR_CITY_FAR_M {
+            log!("hdri near city: the ground over the parapet shows from {reach:.0} m; the kit reaches {NEAR_CITY_FAR_M:.0} m and the strip's ground stands past it");
+        }
+        reach.min(NEAR_CITY_FAR_M)
+    }
+
+    /// How far along `d` from the eye the kit meets a building or its street (m); None where it meets neither.
+    fn distance(&self, d: Vec3f) -> Option<f32> {
+        let ground_t = if d.y < 0.0 { -self.eye.y / d.y } else { f32::INFINITY };
+        let reach = self.kit.city.reach;
+        match self.kit.city.trace(self.eye, d, ground_t.min(4.0 * reach)) {
+            Some(hit) => Some(hit.t),
+            None if ground_t.is_finite() => {
+                let p = self.eye + d * ground_t;
+                (p.x * p.x + p.z * p.z < reach * reach).then_some(ground_t)
+            }
+            None => None,
+        }
+    }
+}
+
+/// A studio's room built (`Studio::build_room`) under its outside as the lookups `at` read it: the daylight through its
+/// windows and open sides, the discs out there (the sun, the moon) shining in on their own, its floor's mirror of the
+/// outside; standing, where the outside has a floor, on that ground, its near relief read from `slot` (the hybrid's
+/// `ground_slot`). The ground past the room's mouths makes up the sky its roof hides with the room's own light. False
+/// when `run` skipped a row.
+fn build_room_under(studio: &mut studio::Studio, room: &RoomParams, mut outside: Option<&mut Env>, at: Sampling, slot: Option<&GroundSlot>, cancelled: &dyn Fn() -> bool, run: caster::RowRunner) -> bool {
+    let seen = outside.as_deref();
+    // (the room's daylight is a few hundred looks round each opening: a beacon one meets is spread over its cell)
+    let lights_at = Sampling { points: room::daylight_cell(), ..at };
+    let sky = |w: Vec3f| seen.map_or(Vec3f::default(), |sky| sky.radiance_with(w, None, lights_at));
+    let hot: Vec<(Vec3f, f32)> = seen.map_or(Vec::new(), |sky| sky.hot_spots().iter().map(|spot| (spot.dir, spot.radius)).collect());
+    let ground = seen.and_then(|o| o.floor.clone()).zip(slot).map(|(model, slot)| room_ground(model, slot.clone()));
+    // (a roof's helipad lights come on as a runway's do: switched over civil dusk, laid in the night's frame and
+    // standing that much dimmer against a twilight sky, their glow the street lamps' in the outside's air)
+    if let Some(outside) = seen {
+        let sun = atmosphere::sun_direction(&outside.params.sky.sun);
+        let elevation = sun.y.clamp(-1.0, 1.0).asin().to_degrees();
+        let lit = 1.0 - smoothstep(-6.0, 0.0, elevation);
+        let frame = night::adaptation(sun) / night::adaptation(vec3f(0.0, -1.0, 0.0));
+        let haze = outside.floor.as_ref().map_or(1.0, |floor| floor.haze());
+        studio.set_room_night(lit, frame, floor::LAMP_HALO * haze, floor::NIGHT_VISIBILITY_M / haze.max(1.0e-3));
+    }
+    if !studio.build_room(room, &sky, &hot, ground, cancelled, run) {
+        return false;
+    }
+    if let (Some(shell), Some(bounce)) = (outside.as_mut().and_then(|outside| outside.room_shell.as_mut()), studio.room_bounce()) {
+        shell.fill = bounce;
+    }
+    true
+}
+
 /// The ground a room with an open floor stands on (room.rs `Ground`), read along the direction from the camera to a
 /// floor point, as the outside sees it from the room's camera height (its floor's `eye_m`): the far model, under the
 /// near relief where the planes in `slot` reach (their albedo under the distant map's shade, blended by their share,
@@ -136,6 +333,17 @@ type GroundSlot = std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<floor::
 fn room_ground(model: floor::FloorModel, slot: GroundSlot) -> room::Ground {
     let mean = vec(model.mean_albedo(30f32.to_radians()));
     let rough = model.kinds_recipe().roughness;
+    let model = std::sync::Arc::new(model);
+    // A road's guardrail runs on through the room: the room draws it there by its own light, and the soft dark it
+    // leaves on the ground under its beam.
+    let rail = model.has_rail().then(|| {
+        let (seen, hidden) = (model.clone(), model.clone());
+        std::sync::Arc::new(room::GroundRail {
+            seen: Box::new(move |d, texel, reach, irradiance| rail_in_room(&seen, d, texel, reach, irradiance)),
+            hidden: Box::new(move |d, texel| hidden.rail_contact(d, texel)),
+        })
+    });
+    let lamps = None;
     // a 2048 wide map's texel: the room's own floor detail (its LINE_FOOT)
     let texel = std::f32::consts::TAU / 2048.0;
     let at = move |pos: Vec3f| {
@@ -144,17 +352,152 @@ fn room_ground(model: floor::FloorModel, slot: GroundSlot) -> room::Ground {
         let far = model.sample(d, texel);
         let near = slot.read().ok().and_then(|planes| planes.as_ref().and_then(|planes| planes.sample(d)));
         let albedo = match near {
-            Some((t, w)) => far.albedo.mix(vec(t.albedo) * far.shade, w.min(1.0)),
+            Some((t, w)) => far.albedo.mix(far.near_albedo(vec(t.albedo)), w.min(1.0)),
             None => far.albedo,
         };
         let water = (far.water + far.ice).min(1.0);
         room::GroundAt { albedo, gloss: 0.04 + 0.9 * water, roughness: rough + (0.04 - rough) * water }
     };
-    room::Ground { at: std::sync::Arc::new(at), mean }
+    room::Ground { at: std::sync::Arc::new(at), mean, rail, lamps }
+}
+
+/// A studio's room (room.rs) built into `studio` against the outside `window_sky` (a hybrid studio's scene, or the
+/// lightless copy a window filled with sky looks out at): its sky through the windows and open walls, the discs out
+/// there shining in on their own, and the outside's ground read through `slot` (made here when there is none yet, kept
+/// when the room is built again); then the room's bounce makes up the sky its roof hides from the ground past its
+/// mouths. False when it stopped.
+/// The room is always built against its outside's far ground: the near planes the app may already have handed in
+/// (`with_floor_par`) are the ground seen from the camera, in the room's own shadow, and the room's light through its
+/// mouths looks at the ground they see (room.rs `Opening::daylight_and_halves`); so the room's light is the same
+/// whichever of the strip and the planes arrives first. The same holds for the room's own ground (an open floor's,
+/// `room_ground`): its slot is emptied while the room is built and filled again after, so it reads the planes when
+/// it is drawn, never while it is built.
+/// The outside is read as the lookups `at` read it: the bake's sky width when the map is made, the width the outside's
+/// cloud records were attached at once a room has been lit again by them (`Env::room_width`, `relight_room`).
+fn build_studio_room(studio: &mut studio::Studio, room: &RoomParams, window_sky: &mut Option<Box<Env>>, slot: &mut Option<GroundSlot>, at: Sampling, cancelled: &dyn Fn() -> bool, run: caster::RowRunner) -> bool {
+    let near = window_sky.as_mut().map(|outside| (outside.floor_planes.take(), outside.floor_match.take()));
+    let held = slot.as_ref().and_then(|slot| slot.write().unwrap_or_else(|poisoned| poisoned.into_inner()).take());
+    let built = build_studio_room_far(studio, room, window_sky, slot, at, cancelled, run);
+    if let (Some(slot), Some(planes)) = (slot.as_ref(), held) {
+        *slot.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(planes);
+    }
+    if let (Some(outside), Some((planes, matched))) = (window_sky.as_mut(), near) {
+        (outside.floor_planes, outside.floor_match) = (planes, matched);
+    }
+    built
+}
+
+/// A studio's office (`RoomParams::office`, office/app.rs) built into `studio` as its base, under the outside
+/// `window_sky` (the hybrid's outdoor scene, drawn from the storey's eye): that outside baked without its key, its key,
+/// and the office's lamps in the scene's unit under the night's adaptation of `params`' sky. The outside's own
+/// measurements and the office are kept for the same scene (office/app.rs `build`). False when cancelled.
+fn build_studio_office(studio: &mut studio::Studio, room: &RoomParams, window_sky: Option<&Env>, params: &HdriParams, cancelled: &dyn Fn() -> bool, run: caster::RowRunner) -> bool {
+    let (Some(office), Some(outside)) = (room.office.as_ref(), window_sky) else { return true };
+    let room = room.clamped();
+    let office = office.clone();
+    let unit = night::adaptation(atmosphere::sun_direction(&weather::weathered_sky(&params.sky).sun));
+    // (the key: what the outside draws, the skyline's strip it holds and the office's own settings; not the camera)
+    let mut drawn = outside.params.clone();
+    drawn.studio = StudioParams::default();
+    let strip = outside.skyline.as_ref().map(|(band, turn)| (std::sync::Arc::as_ptr(band) as usize, *turn));
+    let key = format!("{}|{strip:?}|{}|{:?}", drawn.to_json(), makepad_draw::makepad_micro_serde::SerJson::serialize_json(&office), room.roof_m);
+    let built = office::app::build(key, &office, room.roof_m.is_none(), unit, || {
+        let map = outside.bake_par(office::app::OUTSIDE_WIDTH, |n, f| run(n, f));
+        if cancelled() {
+            return None;
+        }
+        let sun = outside.sun();
+        let keyless = match sun {
+            Some(_) => outside.bake_keyless_par(&map, |n, f| run(n, f)).unwrap_or(map),
+            None => map,
+        };
+        (!cancelled()).then_some((keyless, sun))
+    }, run);
+    let Some(built) = built else { return false };
+    let eye = office::app::InStudio::eye_of(&room, office.size());
+    studio.set_office(built, eye);
+    !cancelled()
+}
+
+/// `build_studio_room`'s build itself: `build_room_under` at `at`, against `window_sky`, with the ground's slot made
+/// when the outside has a floor and there is none yet.
+fn build_studio_room_far(studio: &mut studio::Studio, room: &RoomParams, window_sky: &mut Option<Box<Env>>, slot: &mut Option<GroundSlot>, at: Sampling, cancelled: &dyn Fn() -> bool, run: caster::RowRunner) -> bool {
+    if window_sky.as_ref().is_some_and(|outside| outside.floor.is_some()) {
+        slot.get_or_insert_with(|| std::sync::Arc::new(std::sync::RwLock::new(None)));
+    }
+    build_room_under(studio, room, window_sky.as_deref_mut(), at, slot.as_ref(), cancelled, run)
+}
+
+/// A road's guardrail where it runs through a room standing on the road (`room::GroundRail`): the faces the look along
+/// `d` meets nearer than `reach` metres, shaded as `Env::street_lamps_over` shades them (the zinc and its dirt, the
+/// grass round the posts) but lit by the room, `irradiance(point, normal)` (its lights, its bounce, the day through
+/// its openings), never by a sky and a key it cannot see. The steel mirrors the room: what a face turned along the
+/// mirrored look takes of the room's light, over pi; where that look meets the rail again, its own shaded steel.
+fn rail_in_room(floor: &floor::FloorModel, d: Vec3f, texel: f32, reach: f32, irradiance: &dyn Fn(Vec3f, Vec3f) -> Vec3f) -> (f32, Vec3f) {
+    let pi = std::f32::consts::PI;
+    // The room's light on the faces one lookup meets, taken once at the first of them as the light on six faces turned
+    // along the axes and blended by the normal's squares (an ambient cube): those faces lie millimetres apart and the
+    // room lights them without hard shadows, so six sums of the room's lights stand in for two at every ray the
+    // lookup casts at the rail.
+    let cube: std::cell::OnceCell<[Vec3f; 6]> = std::cell::OnceCell::new();
+    let irradiance = |p: Vec3f, n: Vec3f| -> Vec3f {
+        let c = cube.get_or_init(|| {
+            let axis = |x: f32, y: f32, z: f32| irradiance(p, vec3f(x, y, z));
+            [axis(1.0, 0.0, 0.0), axis(-1.0, 0.0, 0.0), axis(0.0, 1.0, 0.0), axis(0.0, -1.0, 0.0), axis(0.0, 0.0, 1.0), axis(0.0, 0.0, -1.0)]
+        });
+        let pick = |v: f32, plus: Vec3f, minus: Vec3f| (if v >= 0.0 { plus } else { minus }) * (v * v);
+        pick(n.x, c[0], c[1]) + pick(n.y, c[2], c[3]) + pick(n.z, c[4], c[5])
+    };
+    let shade = |p: Vec3f, face: Vec3f, material: tri_bvh::TriMaterial| -> Vec3f {
+        match material {
+            tri_bvh::TriMaterial::Rail => {
+                let zinc = guardrail::zinc(p, p.length() * texel);
+                let n = if zinc.tilt == Vec3f::default() { face } else { (face + zinc.tilt).normalize() };
+                let dirt = guardrail::dirt(p, p.y + floor.eye_m(), p.length() * texel);
+                let steel = dirt.stain * (zinc.tone * (1.0 - dirt.cover));
+                let matt = (steel * LAMP_ALBEDO[material as usize] + dirt.albedo) * irradiance(p, n) * (1.0 / pi);
+                let v = -p.normalize();
+                let m = (n * (2.0 * n.dot(v)) - v).normalize();
+                let off = p + face * 0.004;
+                let around = if floor.blocked(off, m) { matt * RAIL_SELF } else { irradiance(off, m) * (1.0 / pi) };
+                let fresnel = RAIL_F0 + (1.0 - RAIL_F0) * (1.0 - n.dot(v).clamp(0.0, 1.0)).powi(5);
+                matt + steel * around * fresnel
+            }
+            tri_bvh::TriMaterial::Grass => {
+                // (a blade's foot stands in its tuft's shade)
+                let open = ((p.y + floor.eye_m()).max(0.0) / BLADE_OPEN_M).clamp(0.0, 1.0);
+                let e = irradiance(p, vec3f(0.0, 1.0, 0.0)) * (BLADE_ROOT + (1.0 - BLADE_ROOT) * open.sqrt());
+                blade_colour(floor, p) * e * (1.0 / pi)
+            }
+            _ => Vec3f::all(LAMP_ALBEDO[material as usize]) * irradiance(p, face) * (1.0 / pi),
+        }
+    };
+    let seen = floor.rail_seen_within(d, texel, 0.0, reach, &shade);
+    (seen.housing, seen.colour)
+}
+
+/// A grass blade's own colour at `p` (the map's frame) round a guardrail's posts: the field's green in the blade's
+/// own shade (blades a centimetre apart differ), yellowing to its tip.
+fn blade_colour(floor: &floor::FloorModel, p: Vec3f) -> Vec3f {
+    let height = (p.y + floor.eye_m()).max(0.0);
+    let own = noise::value3(p.x / 0.012, 0.0, p.z / 0.012, 0x6ee5);
+    let field = floor.field_albedo();
+    let green = vec3f(field[0], field[1], field[2]) * (BLADE_GAIN * (0.75 + 0.5 * own));
+    let tip = ((height - 0.6 * BLADE_OPEN_M) / BLADE_OPEN_M).clamp(0.0, 1.0) * (0.3 + 0.7 * own);
+    green * vec3f(1.0 + 0.5 * tip, 1.0 + 0.25 * tip, 1.0 - 0.2 * tip)
 }
 
 /// Sub-samples per axis for a texel that touches a hot spot.
 const HOT_SAMPLES: usize = 8;
+
+/// How far before a foot of what stands on a stadium's turf its uncut blades are seen from (`Env::stadium_over`): the
+/// turf their colour is taken from, clear of the foot's own shadow behind it.
+const STADIUM_FOOT_BEFORE_M: f32 = 0.08;
+/// The uncut row's blades before a board stand about this tall at most (stadium.rs `ROW_LONGER` over the cut), and the
+/// row is this deep (pitch.rs `UNCUT_M`): where a look meets them, at most that far before the foot.
+const STADIUM_ROW_TOP_M: f32 = 0.2;
+const STADIUM_ROW_DEEP_M: f32 = 1.0;
+
 /// A feature is refined while its radius is under this many texels; a wider one is resolved by the grid itself, unless
 /// it is crossed ([`HotSpot::crossed`]) and takes a lattice ([`crossed_lattice`]).
 const HOT_MAX_TEXELS: f32 = 6.0;
@@ -186,7 +529,7 @@ use makepad_render::{sky, sun};
 /// `hdri_` and the preset's name, lowercase with `_` for spaces and dashes.
 pub const HDRI_PREFIX: &str = "hdri_";
 /// A preset named in a Scene3D document is baked at this width.
-pub const PROCEDURAL_HDRI_WIDTH: usize = 1024;
+pub use makepad_hdri_studio::PROCEDURAL_HDRI_WIDTH;
 /// The presets as Scene3D names them, in `presets::PRESET_NAMES` order:
 /// [`HDRI_PREFIX`] and the preset's name, lowercase with `_` for spaces and
 /// dashes (`presets::preset` ignores case and treats '-', '_' and ' ' alike,
@@ -194,15 +537,65 @@ pub const PROCEDURAL_HDRI_WIDTH: usize = 1024;
 /// holds the two together.
 pub const PRESET_ENVIRONMENTS: &[&str] = &[
     "hdri_clear_noon", "hdri_golden_hour", "hdri_sunset", "hdri_overcast", "hdri_blue_hour", "hdri_moonlit_night", "hdri_starry_night", "hdri_stratocumulus_low_sun", "hdri_stratocumulus_high_sun", "hdri_altocumulus", "hdri_cumulus", "hdri_stratus", "hdri_cirrus", "hdri_cirrostratus",
-    "hdri_after_rain", "hdri_overcast_and_wet", "hdri_heavy_rain", "hdri_misty_winter_morning", "hdri_snowy_sunny_day", "hdri_after_the_shower",
+    "hdri_after_rain", "hdri_overcast_and_wet", "hdri_heavy_rain", "hdri_misty_winter_morning", "hdri_snowy_sunny_day", "hdri_after_the_shower", "hdri_thunderstorm",
     "hdri_three_point", "hdri_top_softbox", "hdri_rim_pair", "hdri_overcast_dome", "hdri_ring_light", "hdri_product_table", "hdri_white_cyc",
     "hdri_small_dark_studio", "hdri_wooden_daylight", "hdri_neon_studio", "hdri_umbrella_cyc", "hdri_car_studio",
-    "hdri_car_showroom", "hdri_hexagon_studio", "hdri_road_tunnel", "hdri_bridge", "hdri_bridge_at_night", "hdri_led_portal", "hdri_open_boxes", "hdri_umbrellas", "hdri_open_loft", "hdri_factory_hall",
+    "hdri_car_showroom", "hdri_hexagon_studio", "hdri_road_tunnel", "hdri_bridge", "hdri_bridge_at_night", "hdri_led_portal", "hdri_open_boxes", "hdri_umbrellas", "hdri_open_loft", "hdri_factory_hall", "hdri_parking_garage", "hdri_hangar", "hdri_hangar_at_night", "hdri_rooftop_at_dusk", "hdri_rooftop", "hdri_rooftop_in_the_clouds", "hdri_rooftop_car_park_at_dusk", "hdri_country_road", "hdri_runway", "hdri_runway_at_night", "hdri_runway_approach_at_night", "hdri_runway_at_dusk", "hdri_bounce_cards", "hdri_fluorescent_banks", "hdri_led_kit", "hdri_backlit_scrim", "hdri_lighting_kit",
+    "hdri_evening_lake", "hdri_desert_dunes", "hdri_city_at_dusk", "hdri_city_at_night", "hdri_northern_lights", "hdri_milky_way", "hdri_ringed_giant_over_a_moon", "hdri_inside_a_nebula", "hdri_red_dwarf", "hdri_black_hole", "hdri_tropical_beach", "hdri_stadium_at_night",
+    "hdri_cathedral",
+    "hdri_yacht_aft_deck", "hdri_yacht_aft_deck_at_blue_hour", "hdri_yacht_aft_deck_at_night", "hdri_yacht_foredeck", "hdri_yacht_foredeck_at_blue_hour", "hdri_yacht_foredeck_at_night",
+    "hdri_cubicle_office", "hdri_server_room", "hdri_server_room_at_night",
+    "hdri_desert_oasis",
+    "hdri_summit_with_ruin",
+    "hdri_mountain_ranges",
+    "hdri_round_tunnel",
+    "hdri_arch_bridge",
+    "hdri_arch_bridge_at_night",
+    "hdri_above_the_clouds",
 ];
 
+/// Material albedos by `tri_bvh::TriMaterial` (pole, light, housing, guardrail's galvanised steel matt share, grass).
+const LAMP_ALBEDO: [f32; 5] = [0.16, 0.7, 0.45, 0.06, 0.0];
+/// A guardrail's steel is a metal: it mirrors its surroundings by RAIL_F0 head-on (Schlick's Fresnel from there),
+/// blurred over RAIL_SPREAD radians (weathered zinc is a rough mirror): the sky as a lake mirrors it (`lobe_sky`,
+/// `mirrored_sky`), RAIL_SKY_MEAN of it the whole sky's mean (the wide foot of a rough mirror's lobe, as ice blurs
+/// its mirror), and under the horizon the verge and the asphalt, of albedo RAIL_GROUND, lit as level ground
+/// (`FloorLit::bounce`); the key light shows as a GGX lobe of alpha RAIL_ALPHA along the beam's crests. Each zinc
+/// crystal turns the normal and takes its own roughness and tone (`guardrail::zinc`), so each mirrors another part
+/// of the sky; road grime and rust lie over the zinc (`guardrail::dirt`), matt, hiding the steel under them.
+const RAIL_GROUND: f32 = 0.14;
+/// The blades of grass round a guardrail's posts (`TriMaterial::Grass`): each reflects BLADE_GAIN times the field's
+/// albedo (the field's is a canopy's, its own shade in it), darker at its root, where the blades round it hide the
+/// sky (BLADE_ROOT of its light there, all of it from BLADE_OPEN_M up), paler and yellower at its tip; a leaf passes
+/// BLADE_PASS of the key's light through, so its far side is lit too.
+const BLADE_GAIN: f32 = 1.7;
+const BLADE_ROOT: f32 = 0.3;
+const BLADE_OPEN_M: f32 = 0.16;
+const BLADE_PASS: f32 = 0.7;
+/// Where the rail stands in its own way (`FloorModel::blocked`): a face the key light cannot reach takes none of
+/// it, and a mirrored look that meets the rail again sees shaded steel, this share of the ground's light.
+const RAIL_SELF: f32 = 0.45;
+const RAIL_F0: f32 = 0.55;
+const RAIL_SPREAD: f32 = 0.22;
+const RAIL_SKY_MEAN: f32 = 0.3;
+const RAIL_ALPHA: f32 = 0.26;
 /// How far off a room's axis the ground's road may bow at the room's mouth before its bend is moved past the mouth
 /// (metres; the road's lanes are 3.5 m wide).
 pub const ROOM_BEND_SAGITTA_M: f32 = 0.5;
+
+/// What a bake asks of its marched cloud volumes ([`Env::new_for_bake_par`]; cloud volumes design §12.1). The default
+/// is a released bake whose clouds the CPU may march: every grid filled, as `Env::new_for_width_par`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BakeIntent {
+    /// A held bake's (a drag's, design §5.7): a volume's sun-depth grid fills only the coarse level that no released
+    /// bake left, and reads the fine one where one did.
+    pub held: bool,
+    /// Its cloud volumes go to the GPU in the export mode (the app's preview at its GPU widths, an export at
+    /// GPU_FROM_WIDTH and wider): a volume whose type's export shader marches its own sun (a Stratocumulus, an
+    /// Altocumulus, a Cumulus) leaves its sun-depth grid unfilled where nothing on the CPU reads it, and a CPU march
+    /// fills it first ([`Env::with_clouds_on_cpu_par`]).
+    pub clouds_on_gpu: bool,
+}
 
 /// One environment, ready to sample: every layer is built once in `new`, so
 /// `radiance` is cheap enough to call per texel from many threads (the struct
@@ -212,6 +605,10 @@ pub struct Env {
     params: HdriParams,
     /// 2^intensity_ev, applied last so every layer keeps its own units.
     scale: f32,
+    /// The camera's white balance (`HdriParams::white_balance_k`), applied last with `scale`: what the camera balanced
+    /// there makes of the display's white, at luminance 1; (1, 1, 1) when the map keeps the display's white, so such a
+    /// map is as it was, bit for bit.
+    white: Vec3f,
     /// The studio backdrop (Studio mode) and the light overlay (both modes).
     studio: studio::Studio,
     /// The clear sky; Some exactly in Sky mode. The three Sky layers (atmosphere,
@@ -221,18 +618,37 @@ pub struct Env {
     clouds: Option<clouds::CloudLayer>,
     /// Stars, moon and glow; Some exactly in Sky mode.
     night: Option<night::NightSky>,
+    /// The bodies in the sky (plan hdri-space); Some in Sky mode when the sky lists any but its sun.
+    bodies: Option<bodies::SkyBodies>,
+    /// The first star in the sky's bodies, the scene's sun (plan hdri-space): the sun's disc draws its limb and colour
+    /// (`Atmosphere::with_star`), and its spots, bloom and corona are laid over it here.
+    key_star: Option<KeyStar>,
     /// Light on the clouds, gathered once per map: the direct sun at the 2D
     /// layer's height and at the volume's, and the ambient of the day sky plus
     /// the night (glow and moonlit air).
     cloud_sun: Vec3f,
     volume_sun: Vec3f,
     cloud_ambient: Vec3f,
+    /// A town's lamps' light on the 2D layer's base and on the volume's, by where each view meets it
+    /// (`NightSky::town_below`): None without a town's glow, so every other map is lit as it was.
+    cloud_town: Option<night::TownBelow>,
+    volume_town: Option<night::TownBelow>,
     /// The sky a window filled with sky (GoboParams::fill_sky) looks out at
     /// in Studio mode: a Sky-mode Env of the same parameters with no lights,
     /// no rotation and no intensity. None in Sky mode (the base layer is the
     /// sky there) and when no light asks for it, so every other map costs
     /// what it did before.
     window_sky: Option<Box<Env>>,
+    /// The room this Env is a hybrid studio's outside of, as a box round the camera (`room::Room::bounds`): what of
+    /// the road's guardrail stands inside it the room draws by its own light, so this Env draws only what lies past
+    /// it. None for every other Env.
+    room_box: Option<(Vec3f, Vec3f)>,
+    /// That room's shell where it stands on the ground (a tunnel, a bridge): the ground past its mouths lies in the
+    /// shadow of its roof or deck and under the sky it hides (`room::Shell`). None for every other Env.
+    room_shell: Option<room::Shell>,
+    /// The near buildings round a roof this Env is the outside of (`NearCity`, buildings/mod.rs): drawn over the
+    /// skyline and the sky from the roof's eye (`base_at`). None for every other Env.
+    near_city: Option<std::sync::Arc<NearCity>>,
     /// The shadow a light's gobo throws onto the studio backdrop (Studio
     /// mode only: a sky has no floor for it to fall on).
     backdrop_gobo: Option<gobo::BackdropGobo>,
@@ -262,6 +678,10 @@ pub struct Env {
     /// A held bake's clouds ([`Self::with_held_clouds`], design §5.7): 2 self-shadow steps and 2-octave shadows
     /// between layers. False for released bakes and exports.
     held_clouds: bool,
+    /// Its build left a cloud volume's sun-depth grid to the GPU (`BakeIntent::clouds_on_gpu`) and with it the light
+    /// under the clouds measured on the CPU's march: the GPU's records measure it (`attach_cloud_records_in`), or a CPU
+    /// march first fills and measures both ([`Self::with_clouds_on_cpu_par`]).
+    clouds_deferred: bool,
     /// The dome's light under the clouds, for the rain haze and the fog: the
     /// dry sky's mean radiance as this map draws it (`dome_light`; again on the
     /// GPU's records of its cloud volumes once they are attached,
@@ -297,6 +717,8 @@ pub struct Env {
     /// The ground the strip runs on into below it (`skyline::BandSkirt`),
     /// built once, with the band; Some exactly with `skyline`.
     city_skirt: Option<skyline::BandSkirt>,
+    /// The low deck the strip's towers stand into (`CloudStackParams::city_into_deck`), None where they stand in front.
+    city_deck: Option<skyline::CityDeck>,
     /// The width the casters' bloom was rastered for (`new_for_width`), so
     /// [`Self::with_skyline`] rasters it again as the build did.
     bloom_width: usize,
@@ -315,6 +737,10 @@ pub struct Env {
     /// A room standing on the ground (an open floor side): the slot its ground reads the near relief from, filled when
     /// the planes are handed in (`with_floor_par`); None otherwise.
     ground_slot: Option<GroundSlot>,
+    /// The width a studio's room was last lit at: the bake's sky width (`studio::ROOM_SKY_WIDTH`) from `Env::new`, the
+    /// width its outside's cloud records were attached at after `relight_room`. A room built again (the strip's
+    /// arrival, `with_skyline_par`) reads its outside at this width, so it keeps the records' light.
+    room_width: usize,
     /// The map's light as the planes are composed with it, measured once with the floor (default without one).
     floor_lit: floor::FloorLighting,
     /// How the far ground carries on the planes' lit mean and texture where they hand over (`floor::FloorMatch`),
@@ -331,6 +757,52 @@ pub struct Env {
     /// rippled water spread its mirror round the one exact lookup it takes (`floor_waters`). Its rows are made as the
     /// water first reads them, and made again once a strip or planes are attached.
     lobe_sky: MirrorSky,
+    /// A wet runway's lights in its damp film, at every texel's centre of the preview bakes of one width
+    /// (`RunwayMirror`, `Env::runway_mirror_for`): made as a bake first reads a row, read by the antialiasing bakes'
+    /// jittered lookups. None but on a wet floor with a runway's lights; dropped once a strip or planes are attached.
+    runway_mirror: Mutex<Option<std::sync::Arc<RunwayMirror>>>,
+    /// The football stadium round the viewer (plan hdri-stadium stage 3, `stadium.rs`): Some in Sky mode with its block
+    /// on, made once the floor's light is measured (its light takes the map's sky and sun through it). None draws every
+    /// map as before, bit for bit.
+    stadium: Option<std::sync::Arc<stadium::Stadium>>,
+}
+
+/// The scene's sun as a star (`Env::key_star`): its look, the share of its disc the bodies in front of it leave (its
+/// bloom goes with it), and whether a body stands in front of any of it (the bodies' outlines over the texels the bake
+/// refines are then ramped over a sub-sample, `Env::body_edge`, so a covered disc leaks no bright edge).
+struct KeyStar {
+    look: bodies::StarLook,
+    /// Its disc's centre radiance above the air (its bloom's peak), worked out once per map.
+    peak: Vec3f,
+    shown: f32,
+    crossed: bool,
+}
+
+/// The first star in the sky's bodies (plan hdri-space) is the scene's sun: the sun stands where the star stands, by
+/// hand, and its disc is the star's size (the sun disc's own range, to 20 degrees), sharp-edged (the sun disc's switch
+/// still hides it; its light and its halo stay). Its limb, colour, light, spots and halo are the star's
+/// (`Env::new_for_bake_par`). Without a star the params are left as they
+/// are. (The sky draws its disc lifted by the air's refraction, `Atmosphere::disc_dir`: the sun is put that much
+/// lower, so the disc is seen where the star stands and a body placed over it covers it.)
+fn follow_key_star(params: &mut HdriParams) {
+    let Some(star) = params.sky.bodies_drawn().iter().find(|b| b.is_star()).cloned() else { return };
+    let seen = star.elevation_deg.to_radians();
+    let elevation_deg = (seen - atmosphere::refraction(seen)).to_degrees().max(-90.0);
+    params.sky.sun = SunParams { mode: "manual".to_string(), elevation_deg, azimuth_deg: star.azimuth_deg, ..params.sky.sun.clone() };
+    params.sky.sun_disc = SunDiscParams { size_deg: star.size_deg.clamp(0.1, STAR_SIZE_RANGE.1), softness: 0.0, visible: params.sky.sun_disc.visible };
+}
+
+/// The air of a sky in open space (plan hdri-space): `air` with no haze, air, ozone or stratosphere, and with no
+/// `floor` a black ground (nothing of the atmosphere's ground under the horizon).
+fn space_air(air: &AtmosphereParams, floor: bool) -> AtmosphereParams {
+    AtmosphereParams {
+        haze: 0.0,
+        air: 0.0,
+        ozone: 0.0,
+        stratosphere: Some(0.0),
+        ground_color: if floor { air.ground_color } else { [0.0; 3] },
+        ..air.clone()
+    }
 }
 
 /// What one bake hands each of its lookups: the cloud march it reads, when it
@@ -374,13 +846,20 @@ struct Sampling<'a> {
     /// The ground side's horizon ring a bake made once (`Env::horizon_ring`), which its texels read; None, a lookup
     /// works out the ratios it needs the same way.
     horizon: Option<&'a [Vec3f]>,
+    /// A wet runway's lights in its damp film at the bake's texel centres (`RunwayMirror`), which its lookups read at
+    /// the texel they fall in; None, a lookup works them out along its own direction.
+    runway_mirror: Option<&'a RunwayMirror>,
+    /// How wide (radians) the cell is that a lookup stands for where wider than its texel: a room's daylight looks
+    /// round its openings (`room::daylight_cell`). Point lights (the near city's beacons) spread their light over it,
+    /// so a look that meets one takes its share of the cell, not a texel's worth over the whole cell. 0: the texel.
+    points: f32,
 }
 
 impl<'a> Sampling<'a> {
     /// The lookups of a bake `width` wide (2:1, so a texel is as tall as it
     /// is wide at the equator).
     fn bake(width: usize, cache: Option<&'a volumetric::CloudCache>) -> Sampling<'a> {
-        Sampling { cache, gpu: cloud_volume_gpu::VolumeRecords::Attached, texel: std::f32::consts::TAU / width.max(2) as f32, bare: false, unveiled: false, even_ground: false, damp_ground: false, water_ground: false, no_aurora: false, floor_bed: false, horizon: None }
+        Sampling { cache, gpu: cloud_volume_gpu::VolumeRecords::Attached, texel: std::f32::consts::TAU / width.max(2) as f32, bare: false, unveiled: false, even_ground: false, damp_ground: false, water_ground: false, no_aurora: false, floor_bed: false, horizon: None, runway_mirror: None, points: 0.0 }
     }
 }
 
@@ -388,6 +867,15 @@ impl<'a> Sampling<'a> {
 /// azimuth its haze takes the stack's light just above the horizon in its own colour, over the clear sky's luminance
 /// there, read at HORIZON_RING azimuths HORIZON_SIN (sine, about 0.11 degrees: a map's first rows up to 8K) above it.
 const HORIZON_RING: usize = 256;
+/// How far over the flat ground (-eye) a floor's relief and plants reach at most, metres (a grass field's longest blades
+/// are 0.6 m; the kinds whose relief rises higher stand under their eye): only a point of a thing lower than that can
+/// be hidden by them.
+const RELIEF_OVER_EYE_M: f32 = 1.0;
+/// How much of a look's light the plants pass along each metre it runs through them (1/e over a third of a metre: a
+/// meadow's blades, side on).
+const CANOPY_DENSITY: f32 = 3.0;
+/// The looks at the sky that measure the share of its light round the key (`Env::aureole_share`).
+const AUREOLE_LOOKS: usize = 48;
 const HORIZON_SIN: f32 = 0.002;
 /// A clear sky darker than this takes no ratio (its own colour); a ratio is held under HORIZON_RATIO_MOST.
 const HORIZON_CLEAR_LEAST: f32 = 1.0e-6;
@@ -438,8 +926,10 @@ impl Env {
     /// `cancelled` too. Without a caster that is soft or whose bloom is on,
     /// and without a pattern light or a room's glossy floor at a width past
     /// the reference (a pattern's raster and the floor's mirror of the lights
-    /// are held to that width as a caster's is, `pattern`, `room`), `width`
-    /// changes nothing: the Env is `new_cancellable`'s, bit for bit.
+    /// are held to that width as a caster's is, `pattern`, `room`), and without
+    /// a key star with spots (the mean dimming its disc's rows carry back is
+    /// taken at the width's texel, which fades the spots narrower than it),
+    /// `width` changes nothing: the Env is `new_cancellable`'s, bit for bit.
     /// The casters' rasters are built on this thread; [`Self::new_for_width_par`]
     /// spreads their rows.
     pub fn new_for_width(params: &HdriParams, images: &ImageSet, width: usize, cancelled: &dyn Fn() -> bool) -> Option<Env> {
@@ -453,21 +943,50 @@ impl Env {
     /// that skips rows (its job overtaken) leaves the map None, or a caster's
     /// softness raster empty: the caller drops a map its token has cancelled.
     pub fn new_for_width_par(params: &HdriParams, images: &ImageSet, width: usize, cancelled: &dyn Fn() -> bool, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<Env> {
-        Env::new_for_bake_par(params, images, width, false, cancelled, run)
+        Env::new_for_bake_par(params, images, width, BakeIntent::default(), cancelled, run)
     }
 
-    /// [`Self::new_for_width_par`] for a bake that is `held` when it says so (a drag's, design §5.7; its caller marks the
-    /// Env `with_held_clouds`): its marched cloud volumes fill only the coarse level of a sun-depth grid that no
-    /// released bake left for their sun, shape and Cover, and read the fine one where one did (cloud volumes design
-    /// §12.1, held shows the same clouds: a light-only drag keeps the released shadows, a sun drag shows the coarse
-    /// level's softer ones until its release). Not held, it is `new_for_width_par`'s Env, bit for bit.
-    pub fn new_for_bake_par(params: &HdriParams, images: &ImageSet, width: usize, held: bool, cancelled: &dyn Fn() -> bool, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<Env> {
+    /// A studio of these params looks out at a sky (`window_sky`): it is hybrid (an open wall or floor, a real
+    /// window), or a light is a window filled with sky.
+    fn looks_out(params: &HdriParams) -> bool {
+        params.is_hybrid() || params.lights.iter().any(|l| l.enabled && !l.is_caster() && l.blend() == Blend::Add && l.gobo.as_ref().is_some_and(|g| g.fill_sky))
+    }
+
+    /// [`Self::new_for_width_par`] for a bake that asks `intent` of its marched cloud volumes ([`BakeIntent`]).
+    /// - Held (a drag's, design §5.7; its caller marks the Env `with_held_clouds`): they fill only the coarse level of a
+    ///   sun-depth grid that no released bake left for their sun, shape and Cover, and read the fine one where one did
+    ///   (cloud volumes design §12.1, held shows the same clouds: a light-only drag keeps the released shadows, a sun
+    ///   drag shows the coarse level's softer ones until its release, where the CPU marches them).
+    /// - Clouds on the GPU: a volume whose type's export shader marches its own sun leaves its grid unfilled where
+    ///   nothing on the CPU reads it: no flat entry under it (`CloudStack::build_for`), no floor, no wet ground, no
+    ///   candle lights outdoors, no base image replacing the sky and no caster's bloom over the sky, each of which keeps
+    ///   light this build measures on the CPU's march. That measurement of the light under the clouds is then left to the records the GPU draws
+    ///   (`attach_cloud_records_in`), and a map whose clouds go to the CPU after all fills and measures both first
+    ///   ([`Self::with_clouds_on_cpu_par`]): its map is this one's without the intent, bit for bit.
+    ///
+    /// With the default intent it is `new_for_width_par`'s Env, bit for bit.
+    pub fn new_for_bake_par(params: &HdriParams, images: &ImageSet, width: usize, intent: BakeIntent, cancelled: &dyn Fn() -> bool, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<Env> {
+        let held = intent.held;
         let mut params = params.clone();
         params.clamp();
+        follow_key_star(&mut params);
         let scale = 2.0f32.powf(params.intensity_ev);
+        // One unit for the night (`night::adaptation`): a studio that looks out at a sky (a hybrid room, a window
+        // filled with sky; `window_sky` below) sees it adapted at twilight and night, so its lamps (every light that
+        // adds its own light; not a caster, a flag, or a window showing that sky) are lifted by the same factor and
+        // keep their physical ratio to it. With the sun up the factor is 1 and the lights are the params' own.
+        // The lift is a gain on each lamp's level after clamp() holds its EV (`Studio::new_with`), so a lamp near the top
+        // of its range keeps its ratio to the sky too. (Sky mode's lights, hung against the sky itself, are not lifted
+        // yet: `night::adaptation`'s callers.)
+        let lamp_gain = if params.mode() == Mode::Studio && Env::looks_out(&params) {
+            night::adaptation(atmosphere::sun_direction(&weather::weathered_sky(&params.sky).sun))
+        } else {
+            1.0
+        };
+        let white = params.white_balance_k.map_or(Vec3f::all(1.0), camera_white);
         // In Sky mode the lights hang against the sky itself (D12: a window
         // filled with sky draws its frame and bars there).
-        let mut studio = studio::Studio::new_with(&params.studio, &params.lights, images, params.mode() == Mode::Sky, width, run);
+        let mut studio = studio::Studio::new_with(&params.studio, &params.lights, images, params.mode() == Mode::Sky, lamp_gain, width, run);
         // An image that is the whole base hides the generated sky: its weather
         // and its cloud volume are not drawn, so they are not built (D6).
         let whole_base = composite::whole_base(&params, images);
@@ -479,10 +998,22 @@ impl Env {
                 // under the skyline (its block on, from the params alone, so both phases agree) the floor carries the
                 // strip's sea on and a Lake's water runs to the horizon (plan hdri-8 §3.10)
                 let under_skyline = params.skyline.as_ref().is_some_and(|block| block.on);
+                // Night floor lights (yacht deck/hull lights) come on over civil dusk: off with the sun on the horizon,
+                // lit 6 degrees under, in the night's unit (`night::adaptation_at`).
+                let sun = atmosphere::sun_direction(&params.sky.sun);
+                let elevation = sun.y.clamp(-1.0, 1.0).asin().to_degrees();
+                let switched = 1.0 - smoothstep(-6.0, 0.0, elevation);
+                let lamps_lit = switched * night::adaptation_at(elevation) / night::adaptation_at(-90.0);
+                // a runway's lights are laid in the night's frame: at dusk, under a sky lifted less, they stand that
+                // much dimmer against it (`RunwayLights::set_frame`); so they take the switching on alone
+                // (`with_runway_lit`)
+                let frame = night::adaptation(sun) / night::adaptation(vec3f(0.0, -1.0, 0.0));
                 let haze = weather::weathered_sky(&params.sky).atmosphere.haze;
                 // the rain on its water: rings by the feet, a sheen beyond (the weather lane, rain_water.rs)
                 let rain = params.sky.weather.as_ref().and_then(weather::rain_on_water);
-                floor::FloorModel::new(floor, snow).with_skyline(under_skyline, images.skyline_sea.clone()).with_haze(haze).with_rain(rain)
+                // (the things standing on its ground as meshes: their scene is built here, once per change, and kept)
+                let meshes = props::scene_for(floor, atmosphere::sun_direction(&params.sky.sun), held, run, cancelled);
+                floor::FloorModel::new_par(floor, snow, run).with_skyline(under_skyline, images.skyline_sea.clone()).with_lamps_lit(lamps_lit).with_runway_lit(switched).with_night_frame(frame).with_haze(haze).with_rain(rain).with_sun(atmosphere::sun_direction(&params.sky.sun)).with_meshes(meshes)
             }),
             _ => None,
         };
@@ -492,12 +1023,23 @@ impl Env {
         let mut lone_bolts = None;
         let mut weather_sun = Vec3f::default();
         let mut disc_covers = None;
+        let mut bodies = None;
+        let mut key_star = None;
+        // A town's lamps on the older deck's and the volume's bases (`NightSky::town_below`); None without a town.
+        let (mut cloud_town, mut volume_town) = (None, None);
         let (atmo, clouds, night, cloud_sun, volume_sun, cloud_ambient) = match params.mode() {
             Mode::Sky => {
                 // Weather kinds are presets over the sky's own fields (1b): the
                 // layers are built from the weathered copy, the stored params
                 // stay the user's.
                 let weathered = weather::weathered_sky(&params.sky);
+                // Open space (plan hdri-space) has no air: no haze, air, ozone or stratosphere, and with no floor no
+                // ground under the horizon either.
+                let space = params.sky.is_open_space().then_some(night::OpenSpace { floor: floor.is_some() });
+                let weathered = match space {
+                    Some(space) => SkyParams { atmosphere: space_air(&weathered.atmosphere, space.floor), ..weathered },
+                    None => weathered,
+                };
                 let sky = &weathered;
                 let sun_dir = atmosphere::sun_direction(&sky.sun);
                 // The light the ground bounces back into the air is the floor's when there is one (its mean albedo
@@ -507,14 +1049,32 @@ impl Env {
                     None => sky.atmosphere.clone(),
                 };
                 let atmo = atmosphere::Atmosphere::new(sun_dir, &air, &sky.sun_disc);
+                // The scene's sun as a star (plan hdri-space): its colour and light, and its disc's limb, the disc's
+                // rows carrying back its spots' mean dimming at this bake's texel so it lights as the key does.
+                let texel = std::f32::consts::TAU / width.max(2) as f32;
+                let star = sky.bodies_drawn().iter().find(|b| b.is_star()).map(|b| bodies::StarLook::new(b, Some(texel)));
+                let atmo = match &star {
+                    Some(star) => {
+                        let mean = star.spots_kept;
+                        let gain = vec3f(1.0 / mean.x.max(1.0e-3), 1.0 / mean.y.max(1.0e-3), 1.0 / mean.z.max(1.0e-3));
+                        atmo.with_star(star.limb, star.light * (1.0 / atmosphere::SUN_IRRADIANCE), gain)
+                    }
+                    None => atmo,
+                };
                 // Twilight is lifted as the night is (the owner's option B, 2026-11-08): the sky and the sun's light,
                 // and through them everything they light (the clouds, the floors, the key, the dome), by the night's own
                 // adaptation, so the night layers keep their real ratio to it. 1 by day: a day's map is as it was.
-                let lift = night::adaptation(atmo.sun_dir());
+                // (open space has no night to adapt to: its sun is a star at its own level whatever its height)
+                let lift = if space.is_some() { 1.0 } else { night::adaptation(atmo.sun_dir()) };
                 let atmo = atmo.lifted(lift);
                 // A floor's ground runs to level: the sun and the night end there, not at the planet's horizon, which a
                 // viewer height dips below level.
-                let atmo = if floor.is_some() { atmo.with_level_horizon() } else { atmo };
+                // (open space with no floor cuts nothing: its sun is drawn and keys wherever it stands)
+                let atmo = match (&floor, space) {
+                    (Some(_), _) => atmo.with_level_horizon(),
+                    (None, Some(_)) => atmo.without_horizon(),
+                    (None, None) => atmo,
+                };
                 // The cloud layers: a sky with a stack draws it instead of the
                 // older deck, cirrus and volume, which stay None; it is built
                 // after the night, below.
@@ -536,7 +1096,13 @@ impl Env {
                 } else {
                     clouds::CloudLayer::new(&sky.clouds, params.seed, atmo.disc_dir())
                 };
-                let night = night::NightSky::new_par(&sky.night, params.seed, &atmo, &air, night::star_hours(&sky.sun), sky.sun.latitude, run)?;
+                let night = night::NightSky::new_space_par(&sky.night, params.seed, &atmo, &air, night::star_hours(&sky.sun), sky.sun.latitude, held, space, run)?;
+                // The bodies stand far past the planet and its air: they are lit by the sun above any air (lifted as the
+                // sky is, so a night's giant keeps its ratio to the stars), whatever its height here; the air in front
+                // of them is taken along the look.
+                if !whole_base {
+                    bodies = bodies::SkyBodies::new(sky.bodies_drawn(), atmo.disc_dir(), atmo.sun_above_air(), atmo.sun_outer_radius(), width, run);
+                }
                 // The clouds are lit by the sun at their own height, above most
                 // of the haze: a low sun is far brighter on the deck than on the
                 // ground, which is what lights a sunset's clouds. The 2D layer
@@ -548,6 +1114,9 @@ impl Env {
                     .as_ref()
                     .map_or(cloud_sun, |vol| atmo.sun_irradiance_at(0.5 * (vol.base_m + vol.top_m)));
                 let cloud_ambient = atmo.ambient() + night.ambient();
+                // (each table only for a layer that is drawn)
+                cloud_town = clouds.as_ref().and_then(|_| night.town_below(sky.clouds.altitude_m));
+                volume_town = volumetric.as_ref().and(sky.volumetric.as_ref()).and_then(|vol| night.town_below(vol.base_m));
                 if stacked && !whole_base {
                     // The ground under the clouds that lights their bases, as sky_layers_on takes it: the weather's
                     // snow white, else the sky's own ground colour (the weather's ground_color() is exactly this),
@@ -560,10 +1129,14 @@ impl Env {
                     };
                     let sun_at = |height_m: f32| atmo.sun_irradiance_at(height_m);
                     let sky_at = |d: Vec3f| atmo.sky(d);
-                    let inputs = cloud_light::LightInputs { sun_dir: atmo.disc_dir(), a_top: cloud_ambient, ground_albedo, sun_at: &sun_at, sky_at: Some(&sky_at) };
+                    let town_at = |height_m: f32| night.town_below(height_m);
+                    let town_below: Option<&dyn Fn(f32) -> Option<night::TownBelow>> = if night.has_town() { Some(&town_at) } else { None };
+                    let sky_over = |height_m: f32| atmo.ambient_at(height_m) + night.ambient();
+                    let inputs = cloud_light::LightInputs { sun_dir: atmo.disc_dir(), a_top: cloud_ambient, ground_albedo, sun_at: &sun_at, sky_at: Some(&sky_at), town_below, sky_over: Some(&sky_over) };
                     // (with its showers' rainbows under this sky's sun, rainbow.rs, their rain's light tabled at this map's
-                    // texels, which radiance_with turns by its Rotation)
-                    cloud_stack = cloud_stack::CloudStack::build(sky, params.seed, &inputs, held, cancelled, run).ok()?.map(|stack| stack.with_bows(&atmo, params.rotation_deg));
+                    // texels, which radiance_with turns by its Rotation; a studio's window sky lays them out again at the
+                    // studio's Rotation once its room is built, `CloudStack::turn_bows`)
+                    cloud_stack = cloud_stack::CloudStack::build_for(sky, params.seed, &inputs, intent, cancelled, run).ok()?.map(|stack| stack.with_bows(&atmo, params.rotation_deg));
                 }
                 // What the clouds pass toward the discs, measured once (design §2.4: the key is a cone mean over
                 // each disc). The sun's is the mean over its disc as the map draws it (`Atmosphere::disc_mean`), so
@@ -591,6 +1164,27 @@ impl Env {
                     }
                     None => None,
                 };
+                // The bodies in front of the sun's disc (plan hdri-space) hide it as a cloud does: the key carries what
+                // of the disc they leave, and where an outline crosses the disc the bake samples it on a lattice. A
+                // sky whose bodies stand clear of both discs keeps its covers as they were.
+                let mut star_shown = 1.0f32;
+                let mut star_crossed = false;
+                if let Some(bodies) = &bodies {
+                    let (sun, crossed) = sun_disc_cover(&atmo, &|d| bodies.through(d));
+                    // (a disc a body covers whole is not crossed, but the body's outline runs just past its limb: its
+                    // texels are sampled on the lattice too, or a ramp a texel wide lets the limb through the outline)
+                    let crossed = crossed || sun.min_elem() < 1.0;
+                    let moon = night.moon_disc().map_or(1.0, |(dir, _)| bodies.through(dir));
+                    if crossed || moon < 1.0 {
+                        let old = disc_covers.unwrap_or(DiscCovers { sun: Vec3f::all(older(atmo.disc_dir())), sun_crossed: false, moon: night.moon_disc().map_or(1.0, |(dir, _)| older(dir)) });
+                        disc_covers = Some(DiscCovers { sun: old.sun * sun, sun_crossed: old.sun_crossed || crossed, moon: old.moon * moon });
+                    }
+                    star_shown = crate::sky::luminance(sun).clamp(0.0, 1.0);
+                    star_crossed = crossed;
+                }
+                // (its bloom's peak is the disc's centre above the air, lifted as the sky is: the bloom is seen through the
+                // air along its own look, as the bodies are)
+                key_star = star.map(|look| KeyStar { peak: look.peak * atmo.lift(), look, shown: star_shown, crossed: star_crossed });
                 // The weather itself works its floors out from the user's block. Over a cloud stack, its layers
                 // give the weather the rain's height, the fog's grey and the virga's share (design §2.5).
                 if !whole_base {
@@ -601,6 +1195,11 @@ impl Env {
                         }
                         None => weather::Weather::new_with(&params.sky, atmo.disc_dir(), &params.lights),
                     };
+                    // (a floor's eye higher than the slabs' own ground, a roof's over its street or a high one's, lays
+                    // that ground under it: the fog fades into the ground there, not on a ground EYE_M down)
+                    if let Some(eye) = params.floor.as_ref().map(|floor| floor.clamped().eye_m).filter(|&eye| eye > weather::EYE_M) {
+                        weather = weather.map(|w| w.with_ground_eye(eye));
+                    }
                     if weather.is_none() {
                         lone_bolts = weather::Bolts::of_layers(&params.lights);
                     }
@@ -643,23 +1242,34 @@ impl Env {
         // A hybrid studio (an open wall or floor, a real window) looks out at
         // the scene's outdoor one; so does a fake window's glass filled with sky.
         let hybrid = params.is_hybrid();
-        let window_sky = if params.mode() == Mode::Studio
-            && (hybrid || params.lights.iter().any(|l| l.enabled && !l.is_caster() && l.blend() == Blend::Add && l.gobo.as_ref().is_some_and(|g| g.fill_sky)))
-        {
+        let mut window_sky = if params.mode() == Mode::Studio && Env::looks_out(&params) {
             let mut outside = params.clone();
             outside.mode = "sky".to_string();
             outside.lights.clear();
+            // (the stadium stands round a Sky map's viewer on its pitch: not out of a room's window)
+            outside.stadium = None;
             outside.intensity_ev = 0.0;
+            outside.white_balance_k = None;
             outside.rotation_deg = 0.0;
             // The window looks out at the generated sky, not at a base image.
             outside.base_image = None;
             // A hybrid's outside is the whole outdoor scene: its skyline and its
             // ground stand out there too, the ground seen from the room's
-            // camera height. A fake window's sky keeps neither (as before).
+            // camera height (a roof's: the street that far under its camera,
+            // `RoomParams::roof_eye`; the skyline keeps its own eye). A fake
+            // window's sky keeps neither (as before).
+            let roof_eye = params.studio.room.as_ref().filter(|_| hybrid).and_then(|room| room.clamped().roof_eye());
             if hybrid {
+                // (a roof's sky is seen from its eye too, where the sky names no height of its own: the whole sky then
+                // comes from the viewer-height model at that height instead of the one calibrated at 200 m, with the
+                // horizon's dip and the air over the ground below it; City at dusk's sky from a 40 m roof is 3 to 5 %
+                // darker under 20 degrees and about 1 % above)
+                if let Some(eye) = roof_eye {
+                    outside.sky.atmosphere.viewer_height_m.get_or_insert(eye);
+                }
                 if let (Some(floor), Some(room)) = (outside.floor.as_mut(), params.studio.room.as_ref()) {
                     let room = room.clamped();
-                    floor.eye_m = room.camera_height_m;
+                    floor.eye_m = roof_eye.unwrap_or(room.camera_height_m);
                     // A room standing on the ground's road (a tunnel, a bridge) runs it between its open walls, so the
                     // road runs on out of both mouths (a bridge is often wider than long); with neither pair open, or
                     // both, along its long side. Beside it the room's own floor where the road asks for the room's.
@@ -668,6 +1278,11 @@ impl Env {
                         let (along_z, along_x) = (north || south, east || west);
                         let north_south = if along_z != along_x { along_z } else { room.depth_m >= room.width_m };
                         floor.heading_deg = if north_south { 0.0 } else { 90.0 };
+                        // ...and between its walls: the camera off the room's middle across the road (east of it on a
+                        // road heading north, north of it on one heading east: the road's left is west, north) stands
+                        // that far off the road's centre line, so the road stays in the room
+                        let across = if north_south { -room.offset_x * room.width_m } else { room.offset_z * room.depth_m };
+                        floor.road_across_m = (across != 0.0).then_some(across);
                         if floor.beside() == RoadBeside::Room {
                             floor.beside_color = Some(room.floor);
                         }
@@ -687,7 +1302,28 @@ impl Env {
                 outside.skyline = None;
                 outside.floor = None;
             }
-            Some(Box::new(Env::new_cancellable(&outside, images, cancelled)?))
+            // Things standing on the ground as meshes are not drawn through a room yet (its walls would have to stop
+            // their looks), so the outside carries neither them nor their shadows.
+            if let Some(floor) = outside.floor.as_mut() {
+                floor.props = None;
+            }
+            let mut outside_env = Env::new_cancellable(&outside, images, cancelled)?;
+            // (a roof's fog and rain end on the street under it, not on a ground an eye below)
+            if let Some(eye) = roof_eye {
+                outside_env.weather = outside_env.weather.take().map(|weather| weather.with_ground_eye(eye));
+            }
+            // (an office's outside is baked for its windows alone: its room's box stands nowhere out there)
+            if hybrid && params.studio.room.as_ref().is_none_or(|room| room.office.is_none()) {
+                outside_env.room_box = params.studio.room.as_ref().map(|room| room::Room::bounds(&room.clamped()));
+                outside_env.room_shell = params.studio.room.as_ref().and_then(room::Shell::new);
+                // A roof's near buildings (plan hdri-integration-3 wiring 2): the kit round its building, seen from its
+                // eye, between the room's outside and the skyline, which stays the far city past the kit's reach.
+                // Built here, after the outside's own measurements and before the room is lit by it.
+                if let (Some(eye), Some(room), Some(kit)) = (roof_eye, params.studio.room.as_ref(), params.buildings.as_ref().filter(|kit| kit.on)) {
+                    outside_env.near_city = Some(std::sync::Arc::new(NearCity::round_roof(&outside_env, &room.clamped(), kit, eye, run)));
+                }
+            }
+            Some(Box::new(outside_env))
         } else {
             None
         };
@@ -701,35 +1337,55 @@ impl Env {
         // its lights fall on out there.
         let mut ground_slot = None;
         if let Some(room) = &room {
-            let outside = window_sky.as_deref();
-            let sky = |w: Vec3f| outside.map_or(Vec3f::default(), |sky| sky.radiance_with(w, None, Sampling::bake(studio::ROOM_SKY_WIDTH, None)));
-            // The discs out there (the sun, the moon) shine in through the open walls on their own.
-            let hot: Vec<(Vec3f, f32)> =
-                outside.map_or(Vec::new(), |sky| sky.hot_spots().iter().map(|spot| (spot.dir, spot.radius)).collect());
-            let ground = outside.and_then(|o| o.floor.clone()).map(|model| {
-                let slot: GroundSlot = std::sync::Arc::new(std::sync::RwLock::new(None));
-                ground_slot = Some(slot.clone());
-                room_ground(model, slot)
-            });
-            if !studio.build_room(room, &sky, &hot, ground, cancelled, run) {
+            // (an office is its own room: office/app.rs)
+            let built = if room.office.is_some() {
+                build_studio_office(&mut studio, room, window_sky.as_deref(), &params, cancelled, run)
+            } else {
+                build_studio_room(&mut studio, room, &mut window_sky, &mut ground_slot, Sampling::bake(studio::ROOM_SKY_WIDTH, None), cancelled, run)
+            };
+            if !built {
                 return None;
             }
         }
-        let backdrop_gobo = if params.mode() == Mode::Studio && room.is_none() { gobo::BackdropGobo::new(&params.lights, images) } else { None };
+        // The window's sky is looked at along this map's looks turned back by this map's Rotation (`window_sky_at`), its
+        // own being 0: a storm out there lays its rain's tables out at this map's texels, as a Sky-mode map's storm does
+        // at its own (`with_bows`), so a look reads its own texel's march at any Rotation. Turned before any bake, once
+        // the room has the daylight it lets in; the cells its build marched (the dome's looks, the room's) are let go.
+        if let Some(stack) = window_sky.as_mut().and_then(|outside| outside.cloud_stack.as_mut()) {
+            stack.turn_bows(params.rotation_deg);
+        }
+        // A studio's cathedral (cathedral/scene.rs) is its base in place of the room and the gradient: built here on
+        // the bake's workers, or the last one built for the same parameters.
+        let cathedral = if params.mode() == Mode::Studio { params.studio.cathedral.clone() } else { None };
+        if let Some(cathedral) = &cathedral {
+            if !studio.build_cathedral(cathedral, cancelled, run) {
+                return None;
+            }
+        }
+        let backdrop_gobo = if params.mode() == Mode::Studio && room.is_none() && cathedral.is_none() { gobo::BackdropGobo::new(&params.lights, images) } else { None };
         // The skyline is a layer of the sky: drawn in Sky mode, when its block
         // is on and the app has handed its strip over.
         let skyline = images.skyline.as_ref().and_then(|band| Env::skyline_of(&params, band));
+        let city_deck = params.sky.cloud_stack.as_ref().and_then(|stack| skyline::CityDeck::of(stack, weather::EYE_M, params.seed));
         let mut env = Env {
             params,
             scale,
+            white,
             studio,
             atmo,
             clouds,
             night,
+            bodies,
+            key_star,
             cloud_sun,
             volume_sun,
             cloud_ambient,
+            cloud_town,
+            volume_town,
             window_sky,
+            room_box: None,
+            room_shell: None,
+            near_city: None,
             backdrop_gobo,
             volumetric,
             cloud_stack,
@@ -738,6 +1394,7 @@ impl Env {
             weather_sun,
             disc_covers,
             held_clouds: false,
+            clouds_deferred: false,
             dome: Vec3f::default(),
             ground_gain: Vec3f::all(1.0),
             air_relight: None,
@@ -746,18 +1403,29 @@ impl Env {
             city_peaks: skyline.as_ref().map(|(band, _)| band.peaks()),
             // built once the ground it is held to is (`skirt_for`, below)
             city_skirt: None,
+            city_deck,
             skyline,
             bloom_width: width,
             measured_key: OnceLock::new(),
             floor,
             floor_planes: None,
             ground_slot,
+            room_width: studio::ROOM_SKY_WIDTH,
             floor_lit: floor::FloorLighting::default(),
             floor_match: None,
             glints: Vec::new(),
             held_mirror: None,
             lobe_sky: MirrorSky::lazy(MIRROR_LOBE_W),
+            runway_mirror: Mutex::new(None),
+            stadium: None,
         };
+        // A Beach's water and its reef's white water are lit by the floor's key as the GPU's planes are (the sun's disc
+        // by day, the moon after dusk, none between): the sun's way alone had shaded its reef by day and by night alike.
+        if let Some(light) = env.floor_light() {
+            if let Some(floor) = env.floor.as_mut() {
+                floor.set_key(light.key_dir.map(vec));
+            }
+        }
         // The weather's veil and the ground are lit by the dome as this map
         // draws it, so the dome is measured once its layers are in place (and
         // before a base image meters the base, the veil included): wherever
@@ -767,9 +1435,26 @@ impl Env {
         // is drawn.
         // (A map whose cloud volumes the GPU draws in the export mode measures this again on their records,
         // `attach_cloud_records_in`.)
+        // A sun-depth grid the stack left to the GPU (`BakeIntent::clouds_on_gpu`) is filled now where light measured
+        // here on the CPU's march stays past those records: the floor's (and its lake's and road's mirrors of the sky),
+        // a wet ground's, the candle lights' outdoors (the floor's light lights their models), a base image's meter of
+        // the sky it replaces, a caster's bloom over the sky. Else that measurement waits for the records, or for a CPU
+        // march (`with_clouds_on_cpu_par`). (A stadium reads the floor's light only with a floor; the foliage's light
+        // stands on a floor.)
+        if let Some(stack) = env.cloud_stack.as_ref().filter(|stack| stack.sun_deferred()) {
+            let keeps = env.floor.is_some()
+                || env.weather.as_ref().is_some_and(|weather| weather.mirrors())
+                || (env.atmo.is_some() && env.studio.has_candles())
+                || env.params.base_image.as_ref().is_some_and(|base| base.replace_sky)
+                || !env.studio.bloom_casters().is_empty();
+            if keeps {
+                stack.fill_sun_levels(cancelled, run).ok()?;
+            }
+        }
+        env.clouds_deferred = env.cloud_stack.as_ref().is_some_and(|stack| stack.sun_deferred());
         let covered = env.weather.is_some() || env.clouds.is_some() || env.volumetric.is_some() || env.cloud_stack.is_some();
         let mut moments = None;
-        if covered && !whole_base {
+        if covered && !whole_base && !env.clouds_deferred {
             moments = Some(env.measure_cover_light(Sampling { bare: true, ..Sampling::default() }));
         }
         // The floor's light (plan hdri-8 T2): the sky as drawn as L1 moments, the dome's when it was measured. (Also
@@ -779,6 +1464,15 @@ impl Env {
         if env.floor.is_some() || env.weather.as_ref().is_some_and(|weather| weather.mirrors()) || (env.atmo.is_some() && env.studio.has_candles()) {
             let moments = moments.unwrap_or_else(|| env.dome_light().moments);
             env.measure_floor_light(moments);
+        }
+        // The stadium (plan hdri-stadium stage 3): Sky mode with its block on, unless an image is the whole base; an
+        // overtaken map stops in it as in its clouds. A map whose stadium was turned off lets go of the ones kept.
+        if let Some(sp) = env.params.stadium.clone().filter(|_| env.params.mode() == Mode::Sky) {
+            if sp.on && !whole_base {
+                env.stadium = Some(env.build_stadium(&sp, cancelled, run)?);
+            } else if !sp.on {
+                stadium::Stadium::forget();
+            }
         }
         if let Some(base) = env.params.base_image.clone() {
             // Sky replacement matches the image's exposure to the base it is
@@ -794,11 +1488,17 @@ impl Env {
             // make none on a damp ground): on a wet ground they are made again as the ground first reads them
             if env.weather.as_ref().is_some_and(|weather| weather.mirrors()) {
                 env.lobe_sky = MirrorSky::lazy(MIRROR_LOBE_W);
+                env.drop_runway_mirror();
             }
         }
         // A caster's bloom reads the finished layers behind it, so it comes
         // last; a newer request stops it as it stops the cloud noise (R5).
         if !env.build_caster_bloom(width, cancelled, run) {
+            return None;
+        }
+        // The ground under foliage standing on the floor is lit by the sky its crowns leave open, and shaded through
+        // them as the key sees them: both need the finished sky.
+        if !env.light_foliage(held, run, cancelled) {
             return None;
         }
         // The key is not measured here: the engine's first `sun` does that,
@@ -858,6 +1558,28 @@ impl Env {
     /// valley, plan hdri-8 Q4): the strip keeps only what stands above the horizon.
     fn floor_takes_all(&self) -> bool {
         self.skyline.is_some() && self.floor.as_ref().is_some_and(|floor| floor.kind() == FloorKind::Mountain)
+    }
+
+    /// Where the strip is read along `d` and whether it stands on a Mountain's valley: under the summit with the ruin
+    /// (`FloorModel::valley_depth_m`) the strip, drawn from an eye over its own ground, is seen from the valley's height
+    /// instead, as one lowering of the whole strip by
+    /// the depression of the valley floor where the strip's ranges stand (`STRIP_OVER_VALLEY_M`, past the valley's own
+    /// ranges): its foot on the valley's floor there. So the look `d` reads the strip at its elevation raised by that
+    /// depression. `d` itself and false for every other map.
+    fn strip_look(&self, d: Vec3f) -> (Vec3f, bool) {
+        let depth = match &self.floor {
+            Some(floor) if self.skyline.is_some() => floor.valley_depth_m(),
+            _ => None,
+        };
+        let Some(depth) = depth.filter(|depth| *depth > 0.0) else { return (d, false) };
+        let lower = (depth / STRIP_OVER_VALLEY_M).atan();
+        let h = (d.x * d.x + d.z * d.z).sqrt();
+        let el = d.y.clamp(-1.0, 1.0).asin() + lower;
+        if !(h > 1.0e-6) || el >= std::f32::consts::FRAC_PI_2 {
+            return (Vec3f { x: 0.0, y: 1.0, z: 0.0 }, true);
+        }
+        let k = el.cos() / h;
+        (Vec3f { x: d.x * k, y: el.sin(), z: d.z * k }, true)
     }
 
     /// How the map lays strip texel `s` along `d` over what is behind it: the scale of the texel (its colour, its
@@ -976,10 +1698,26 @@ impl Env {
     /// (as [`Self::new_for_width_par`]), polling `cancelled`: None when it
     /// stopped (or the runner skipped a row), and the map is then dropped.
     pub fn with_skyline_par(mut self, band: std::sync::Arc<skyline::SkylineBand>, cancelled: &dyn Fn() -> bool, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<Env> {
-        // a hybrid studio's skyline stands in its outside
+        // a hybrid studio's skyline stands in its outside, and its room's light through its openings is that
+        // outside's: the room is built again against it (as a map built with the strip from the start has it)
         if self.params.is_hybrid() {
             if let Some(outside) = self.window_sky.take() {
-                self.window_sky = Some(Box::new((*outside).with_skyline_par(band.clone(), cancelled, run)?));
+                let had = outside.skyline.is_some();
+                let outside = (*outside).with_skyline_par(band.clone(), cancelled, run)?;
+                let now = outside.skyline.is_some();
+                self.window_sky = Some(Box::new(outside));
+                if now != had && self.params.mode() == Mode::Studio {
+                    if let Some(room) = self.params.studio.room.clone() {
+                        let built = if room.office.is_some() {
+                            build_studio_office(&mut self.studio, &room, self.window_sky.as_deref(), &self.params, cancelled, run)
+                        } else {
+                            build_studio_room(&mut self.studio, &room, &mut self.window_sky, &mut self.ground_slot, Sampling::bake(self.room_width, None), cancelled, run)
+                        };
+                        if !built {
+                            return None;
+                        }
+                    }
+                }
             }
         }
         let Some(skyline) = Env::skyline_of(&self.params, &band) else {
@@ -987,10 +1725,18 @@ impl Env {
         };
         self.city_peaks = Some(skyline.0.peaks());
         self.city_skirt = Some(self.skirt_for(&skyline.0, skyline.1));
+        // a roof's near buildings let looks through to the strip's ground seated for the strip's own eye (`round_roof`)
+        if let (Some(near), true) = (self.near_city.as_mut(), skyline.0.eye_m > 0.0) {
+            match std::sync::Arc::get_mut(near) {
+                Some(near) => near.kit.set_env_eye(skyline.0.eye_m),
+                None => log!("hdri near city: shared as the strip came in; its ground is seen from the roof's eye"),
+            }
+        }
         self.skyline = Some(skyline);
         // a held lake's mirror table was made without the city, and so were a released one's rows
         self.held_mirror = None;
         self.lobe_sky = MirrorSky::lazy(MIRROR_LOBE_W);
+        self.drop_runway_mirror();
         // The bloom read the base without the city: it is rastered again from
         // nothing, in list order, as the build rastered it.
         self.studio.clear_caster_blooms();
@@ -1102,7 +1848,7 @@ impl Env {
             (less(&sea_low, skyline::RING_LOW_DEG), less(&sea_high, skyline::RING_HIGH_DEG))
         });
         let Some(atmo) = &self.atmo else {
-            return skyline::SkylineLight { sun_u: 0.0, sun_el_deg: -90.0, sun_rgb: [0.0; 3], ambient_rgb: [0.0; 3], ring_low, ring_high, ground_ring, sea_low, sea_high, wet, ground_damp, aurora, floor: false };
+            return skyline::SkylineLight { sun_u: 0.0, sun_el_deg: -90.0, sun_rgb: [0.0; 3], ambient_rgb: [0.0; 3], ring_low, ring_high, ground_ring, sea_low, sea_high, wet, ground_damp, aurora, floor: false, adaptation: 1.0 };
         };
         let pi = std::f32::consts::PI;
         // (the sun where its light arrives from, the drawn disc's centre, and up while that disc is over the drawn
@@ -1133,6 +1879,7 @@ impl Env {
             ground_damp,
             aurora,
             floor: self.floor.is_some(),
+            adaptation: night::adaptation(atmo.sun_dir()),
         }
     }
 
@@ -1168,7 +1915,7 @@ impl Env {
         let d = rotate_y(dir, -self.params.rotation_deg);
         let base = self.base_at(d, without, at);
         // The map without its key (N3) leaves the key light out here.
-        self.lights_over(d, base, without == Some(KeyTerm::Light), at) * self.scale
+        tinted(self.lights_over(d, base, without == Some(KeyTerm::Light), at) * self.scale, self.white)
     }
 
     /// The base under the lights along `d`, in the map's own frame: the
@@ -1184,16 +1931,476 @@ impl Env {
     /// the map's own field lays them, the strip's ground between them. Without
     /// a skyline the base is drawn exactly as before.
     fn base_at(&self, d: Vec3f, without: Option<KeyTerm>, at: Sampling) -> Vec3f {
+        let c = self.base_under_lamps(d, without, at);
+        let c = self.near_city_over(d, c, without, at);
+        let c = self.islet_over(d, c, at);
+        let c = self.stadium_over(d, c, without, at);
+        // (a runway's lights stand low: a guardrail stands in front of them)
+        self.street_lamps_over(d, c, at, &|c| self.runway_lights_over(d, c, at))
+    }
+
+    /// A roof's near buildings over the base `c` along `d` (`NearCity`): what the kit meets from the roof's eye, the
+    /// base where it meets nothing (the skyline, the sky and the ground past its reach), the base along a look its
+    /// glass mirrors or its silhouettes' rays take; under a weather that veils, what it meets veiled over its distance
+    /// as the skyline's strip is (`city_veil`). Nothing without a kit, and nothing over its tallest roof.
+    fn near_city_over(&self, d: Vec3f, c: Vec3f, without: Option<KeyTerm>, at: Sampling) -> Vec3f {
+        let Some(near) = &self.near_city else { return c };
+        if d.y > 0.0 && near.eye.y > near.kit.city.top + 1.0 {
+            return c;
+        }
+        let seen = near.kit.view_spread(near.eye, d, at.texel, at.texel.max(at.points), &|v| if v == d { c } else { self.base_under_lamps(v, without, at) });
+        match &self.weather {
+            Some(weather) if weather.veils() && !at.unveiled => match near.distance(d) {
+                Some(far) => self.city_veil(weather, d, Some(far), seen, at.texel),
+                None => seen,
+            },
+            _ => seen,
+        }
+    }
+
+    /// A runway's lights over the base along `d` (`floor::FloorModel::runway_lights_seen`, runway.rs): their lenses
+    /// after dusk at their share of the texel or, where a row's lights stand closer than the texel, as the row's line,
+    /// with a faint glow round the near ones; their stalks and lenses, where near enough to show, hide what lies behind
+    /// and are lit under `floor_lit` (the sky by the face's normal, the key by its cosine). Nothing without a runway's
+    /// lights.
+    fn runway_lights_over(&self, d: Vec3f, c: Vec3f, at: Sampling) -> Vec3f {
+        let Some(floor) = &self.floor else { return c };
+        if !floor.has_runway_lights() || self.atmo.is_none() {
+            return c;
+        }
+        let seen = floor.runway_lights_seen(d, at.texel, &self.runway_fitting(), &self.far_light_kept(d));
+        if seen == runway::LightsSeen::default() {
+            return c;
+        }
+        c * (1.0 - seen.cover) + seen.colour + seen.light
+    }
+
+    /// The light on a runway light's fitting or a panel round the runway of face normal n per unit of its albedo
+    /// (`floor_lit`: the sky by the face's normal, the key by its cosine).
+    fn runway_fitting(&self) -> impl Fn(Vec3f) -> Vec3f + '_ {
+        let light = &self.floor_lit;
+        move |n: Vec3f| -> Vec3f {
+            let key = self.floor_light().and_then(|light| light.key_dir).map_or(0.0, |k| n.dot(vec(k)).max(0.0));
+            (light.day(arr(n), key) + light.night(arr(n), key)) * (1.0 / std::f32::consts::PI)
+        }
+    }
+
+    /// What a far light (the town round a runway, its terminal) `far` metres off along `d` keeps of its light: what the
+    /// skyline's strip there does not cover where it stands nearer than the light (its coverage; a covered texel
+    /// without a distance stands in front), and what the weather's rain and fog leave over its path
+    /// (`Weather::light_through`, as the strip's own lights keep: `city_lit`). The strip is read once, at the first
+    /// light that asks.
+    fn far_light_kept(&self, d: Vec3f) -> impl Fn(f32) -> f32 + '_ {
+        let strip: Cell<Option<Option<(f32, Option<f32>)>>> = Cell::new(None);
+        move |far: f32| {
+            let s = match strip.get() {
+                Some(s) => s,
+                None => {
+                    let s = self.city_far_at(d).map(|(s, at, _)| (s[3], at));
+                    strip.set(Some(s));
+                    s
+                }
+            };
+            let hidden = match s {
+                Some((_, Some(at))) if at >= far => 0.0,
+                Some((a, _)) => a.clamp(0.0, 1.0),
+                None => 0.0,
+            };
+            let through = match &self.weather {
+                Some(weather) if weather.veils() => weather.light_through(d, far),
+                _ => 1.0,
+            };
+            (1.0 - hidden) * through
+        }
+    }
+
+    /// A Beach's islet out at sea (`floor::FloorModel::islet_seen`) over the base `c` along `d`: in front of the sky,
+    /// its clouds and the far sea, lit as the floor's ground is (`floor_lit`: the sky by its faces' tilt toward the eye
+    /// and up, the key by its cosine on them) and seen through the air over its distance as the floor's far ground is
+    /// (`Atmosphere::sky_over_at`, the look held a hair under level so the air's own path is the level one). The floor
+    /// draws only under the horizon, so the islet stands here, in the sky's lookup. `c` itself for every other kind.
+    fn islet_over(&self, d: Vec3f, c: Vec3f, at: Sampling) -> Vec3f {
+        let (Some(floor), Some(atmo)) = (&self.floor, &self.atmo) else { return c };
+        let Some(hit) = floor.islet_seen(d, at.texel) else { return c };
+        let level = vec3f(d.x, 0.0, d.z).normalize();
+        let n = (vec3f(0.0, 0.8, 0.0) - level * 0.6).normalize();
+        let key_dir = self.floor_light().and_then(|light| light.key_dir).map(vec);
+        let key = key_dir.map_or(0.0, |k| n.dot(k).max(0.0));
+        let light = &self.floor_lit;
+        let e = light.day(arr(n), key) + light.night(arr(n), key);
+        let ground = vec3f(hit.albedo[0], hit.albedo[1], hit.albedo[2]) * e * (1.0 / std::f32::consts::PI);
+        let look = vec3f(d.x, d.y.min(-1.0e-5), d.z).normalize();
+        let seen = atmo.sky_over_at(look, ground, 1.0, hit.dist);
+        // (a weather's rain haze and fog lie between the eye and the islet over its distance, as over the skyline's
+        // strip, `city_veil`; the base `c` behind it is veiled already)
+        let seen = match &self.weather {
+            Some(weather) if !at.unveiled => self.city_veil(weather, d, Some(hit.dist), seen, at.texel),
+            _ => seen,
+        };
+        c + (seen - c) * hit.cover
+    }
+
+    /// The light a level ground along `d` takes under this map's sky and the part of it that is the sky's, for a shadow
+    /// laid over it (`street_lamps_over`), from the clear sky's (`sky`) and all of it with the key (`all`, the floor's
+    /// light, `floor::FloorLighting`): the ground there already carries the cover's gain (`ground_gain`, through
+    /// `weather::relit_ground`), whose light is the dome as drawn and the key through the clouds over the clear sky's.
+    /// So all of it is `all` times that gain, the key's part is the clear key's dimmed by the cover along the sun
+    /// (`weather_sun` over the sun's light), and the rest is the sky's: the light of sunlit cumulus fills a shade, it is
+    /// not taken away with the key. Where nothing covers the sky it is `sky` and `all` as they were. Every shadow laid
+    /// there takes this split: the guardrail's, a room's and a mesh scene's.
+    fn under_cover(&self, d: Vec3f, sky: Vec3f, all: Vec3f) -> (Vec3f, Vec3f) {
+        let gain = weather::relit_ground(d, Vec3f::all(1.0), self.ground_gain);
+        let cover = self.key_through_cover();
+        if gain == Vec3f::all(1.0) && cover == Vec3f::all(1.0) {
+            return (sky, all);
+        }
+        let lit_all = vec3f(all.x * gain.x, all.y * gain.y, all.z * gain.z);
+        let key = all - sky;
+        let key = vec3f(key.x.max(0.0) * cover.x, key.y.max(0.0) * cover.y, key.z.max(0.0) * cover.z);
+        let sky = lit_all - key;
+        (vec3f(sky.x.max(0.0), sky.y.max(0.0), sky.z.max(0.0)), lit_all)
+    }
+
+    /// The share of the clear key's light (per channel) the clouds let through along it: the sun's light under them
+    /// (`weather_sun`) over its clear light, as the ground's key takes it (`under_cover`) and a mesh scene's things are
+    /// lit by (`mesh_layer`, `mesh_glow`). All of it for the moon's key and where nothing covers the sun.
+    fn key_through_cover(&self) -> Vec3f {
+        let lit = &self.floor_lit;
+        let through = |w: f32, s: f32| if s > 0.0 { (w / s).clamp(0.0, 1.0) } else { 1.0 };
+        if lit.sun_key { vec3f(through(self.weather_sun.x, lit.sun.x), through(self.weather_sun.y, lit.sun.y), through(self.weather_sun.z, lit.sun.z)) } else { Vec3f::all(1.0) }
+    }
+
+    /// The stadium over the base along `d` (`stadium::Stadium::seen`): in front of the grass where the look meets it
+    /// (the floor's eye over it), of the sky above. Without a stadium the base is returned as it is.
+    fn stadium_over(&self, d: Vec3f, c: Vec3f, without: Option<KeyTerm>, at: Sampling) -> Vec3f {
+        let Some(stadium) = &self.stadium else { return c };
+        let eye = self.floor.as_ref().map_or(1.7, |floor| floor.eye_m());
+        let tmax = if d.y < 0.0 { eye / -d.y } else { f32::INFINITY };
+        let (seen, behind, front) = stadium.seen(d, tmax, at.texel).unwrap_or((Vec3f::default(), 1.0, tmax));
+        // the damp night air between (`stadium_mist`): what lies behind the stadium at its own depth, the stadium at
+        // its front's, each dimmed by the air to it and with the light the air adds on the way
+        let (mist_b, mist_f) = (stadium.mist_at(d, tmax), stadium.mist_at(d, front));
+        let out = match (mist_b, mist_f) {
+            (Some((add_b, tr_b)), Some((add_f, tr_f))) => seen * tr_f + add_f * (1.0 - behind) + (c * tr_b + add_b) * behind,
+            _ => seen + c * behind,
+        };
+        // the blades the planes draw before a foot of what stands on the turf (a board's, a post's, a flag pole's: the
+        // planes' front cover, `stadium::TurfFeet`) hide that share of what the look meets there: they are the turf
+        // just before that foot (the ground behind it lies in its shadow), as seen there, in the air to it
+        let cover = match &self.floor_planes {
+            Some(planes) if !at.bare && d.y < 0.0 && front < tmax => planes.sample(d).map_or(0.0, |(t, share)| t.front * share),
+            _ => 0.0,
+        };
+        if cover > 0.0 {
+            // (where the look enters the blades it meets there: the taller they stand over the point it meets on the
+            // foot, the farther before it, within the row; so each texel up the foot sees its own turf, not one
+            // ground point per column)
+            let flat = (d.x * d.x + d.z * d.z).sqrt().max(1.0e-6);
+            let y = (eye + d.y * front).max(0.0);
+            let before = (STADIUM_FOOT_BEFORE_M + (STADIUM_ROW_TOP_M - y).max(0.0) * flat / (-d.y).max(1.0e-4)).min(STADIUM_ROW_DEEP_M);
+            let r = (front * flat - before).max(0.3);
+            let n = (eye * eye + r * r).sqrt();
+            let dg = vec3f(d.x / flat * r / n, -eye / n, d.z / flat * r / n);
+            let ground = self.base_under_lamps(dg, without, at);
+            let turf = match stadium.mist_at(dg, n) {
+                Some((add, tr)) => ground * tr + add,
+                None => ground,
+            };
+            return out + (turf - out) * cover;
+        }
+        out
+    }
+
+    /// The stadium of `sp` for this map: placed by the floor's pitch, its light lifted as the night is and taking the
+    /// floor's light (the map's sky and sun) where there is a floor. None when a newer request overtook it (`cancelled`,
+    /// or the runner skipped its rows).
+    fn build_stadium(&self, sp: &params::StadiumParams, cancelled: &dyn Fn() -> bool, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<std::sync::Arc<stadium::Stadium>> {
+        let floor_params = self.params.floor.as_ref().filter(|floor| floor.on);
+        let eye = self.floor.as_ref().map_or(1.7, |floor| floor.eye_m());
+        let albedo = self.floor.as_ref().map_or([0.10, 0.12, 0.05], |floor| floor.mean_albedo(60f32.to_radians()));
+        let lift = self.atmo.as_ref().map_or(1.0, |atmo| night::adaptation(atmo.sun_dir()));
+        let lux = atmosphere::SUN_IRRADIANCE / 1.0e5 * lift;
+        // (how far after dusk: the mist the floods light is the night's; by day the atmosphere's haze is the air)
+        let night = self.atmo.as_ref().map_or(1.0, |atmo| 1.0 - stadium::smooth(-6.0, 0.0, atmo.sun_dir().y.clamp(-1.0, 1.0).asin().to_degrees()));
+        let key = self.floor_light().and_then(|light| light.key_dir);
+        let env = self.floor.as_ref().map(|floor| {
+            let g = floor.mean_albedo(30f32.to_radians());
+            (self.floor_lit, key, vec3f(g[0], g[1], g[2]))
+        });
+        stadium::Stadium::shared(sp, floor_params, eye, albedo, env, lux, night, cancelled, run)
+    }
+
+    /// A road's guardrail (guardrail.rs) and the ground shadows of the guardrail, a room standing on the ground
+    /// (`room_shell`) and any mesh scene standing on the ground (`Self::mesh_layer` draws the meshes themselves over
+    /// the bake). `behind` draws what stands behind them over the ground (a runway's lights), after their shadow and a
+    /// room's on the ground. Nothing but `behind` without a floor with a guardrail, meshes or such a room.
+    fn street_lamps_over(&self, d: Vec3f, c: Vec3f, at: Sampling, behind: &dyn Fn(Vec3f) -> Vec3f) -> Vec3f {
+        let Some(floor) = &self.floor else { return behind(c) };
+        let casters = floor.has_rail();
+        // (a mesh scene's shadows on the ground are laid here; the meshes themselves are drawn over the bake,
+        // `Self::meshes_over`)
+        let meshes = floor.meshes().is_some() && floor.takes_mesh_shadows();
+        if (!casters && !meshes && self.room_shell.is_none()) || self.atmo.is_none() {
+            return behind(c);
+        }
+        let Some(atmo) = &self.atmo else { return behind(c) };
+        let key_dir = self.floor_light().and_then(|light| light.key_dir).map(vec);
+        let light = &self.floor_lit;
+        // the sky a guardrail's steel mirrors: the lake's table of it
+        let table_at = Sampling { texel: at.texel, cache: at.cache, gpu: at.gpu, horizon: at.horizon, ..Sampling::default() };
+        let table_sky = |v: Vec3f| self.mirrored_sky(v, table_at);
+        let table = self.held_mirror.as_ref().unwrap_or(&self.lobe_sky);
+        // the ground under them: in the rail's shadow it loses the key's light, and under the rail the sky's that the
+        // beam hides (a hybrid studio's outside too: the ground it shows lies past the room)
+        let c = {
+            // (a mesh scene's shadow falls on the planes' relief where they hold the look, at the ground the texel shows
+            // (`FloorPlanes::ground_dist`: a brow's texel is no point in the air past it); the texel's footprint is laid
+            // level there: the planes' normal carries the ripples and the blades' lean, no slope to spread the looks over)
+            let relief = || {
+                let (dist, share) = self.floor_planes.as_deref()?.ground_dist(d).filter(|(_, share)| *share > 0.0 && d.y < -1.0e-3)?;
+                let flat = floor.eye_m() / -d.y;
+                Some((flat + (dist - flat) * share, vec3f(0.0, 1.0, 0.0)))
+            };
+            let ground = if meshes { relief() } else { None };
+            let (mut shadow, mut hidden, glow) = floor.cast_on_ground_lit(d, at.texel, key_dir, ground);
+            let mut fill = Vec3f::default();
+            // (and a room standing on the ground, past its mouths: its roof's or deck's shadow and the sky it hides)
+            if let Some(shell) = self.room_shell.as_ref().filter(|_| d.y < -1.0e-3) {
+                let to_ground = floor.eye_m() / -d.y;
+                let level = vec3f(d.x, 0.0, d.z).normalize();
+                let side = vec3f(-level.z, 0.0, level.x);
+                let g = d * to_ground;
+                let s = match key_dir {
+                    Some(k) => shell.shadow(g, k, floor::KEY_DISC, level, to_ground * at.texel / -d.y, side, to_ground * at.texel),
+                    _ => 0.0,
+                };
+                let h = shell.hidden(g);
+                (shadow, hidden) = (1.0 - (1.0 - shadow) * (1.0 - s), 1.0 - (1.0 - hidden) * (1.0 - h));
+                fill = shell.fill * h;
+            }
+            if shadow > 0.0 || hidden > 0.0 {
+                let up = [0.0, 1.0, 0.0];
+                let k = key_dir.map_or(0.0, |k| k.y.max(0.0));
+                let sky = light.day(up, 0.0) + light.night(up, 0.0);
+                let all = light.day(up, k) + light.night(up, k);
+                let lamps = if floor.has_runway_lights() { floor.runway_pools(d, vec3f(0.0, 1.0, 0.0), at.texel) } else { Vec3f::default() };
+                let (sky, all) = self.under_cover(d, sky, all);
+                let kept = |sky: f32, all: f32, lamps: f32, glow: f32| if all + lamps > 0.0 { (sky * (1.0 - hidden) + sky * glow + (all - sky).max(0.0) * (1.0 - shadow) + lamps) / (all + lamps) } else { 1.0 };
+                let albedo = floor.mean_albedo((-d.y).clamp(0.0, 1.0).asin());
+                let made = |c: f32, all: f32, lamps: f32, fill: f32, albedo: f32| {
+                    let most = SHELL_FILL_ALBEDO * albedo * std::f32::consts::FRAC_1_PI;
+                    fill * if all + lamps > 0.0 { (c / (all + lamps)).min(most) } else { albedo * std::f32::consts::FRAC_1_PI }
+                };
+                let air = if d.y < 0.0 { self.thing_air_in(atmo, floor, d * (floor.eye_m() / -d.y), Vec3f::all(1.0), at, false).1 } else { Vec3f::default() };
+                let ground = c - air;
+                vec3f(
+                    air.x + ground.x * kept(sky.x, all.x, lamps.x, glow.x) + made(ground.x.max(0.0), all.x, lamps.x, fill.x, albedo[0]),
+                    air.y + ground.y * kept(sky.y, all.y, lamps.y, glow.y) + made(ground.y.max(0.0), all.y, lamps.y, fill.y, albedo[1]),
+                    air.z + ground.z * kept(sky.z, all.z, lamps.z, glow.z) + made(ground.z.max(0.0), all.z, lamps.z, fill.z, albedo[2]),
+                )
+            } else {
+                c
+            }
+        };
+        let c = behind(c);
+        if !casters {
+            return c;
+        }
+        let shade = |p: Vec3f, face: Vec3f, material: tri_bvh::TriMaterial| -> Vec3f {
+            let n = face;
+            let zinc = if material == tri_bvh::TriMaterial::Rail { guardrail::zinc(p, p.length() * at.texel) } else { guardrail::Zinc::PLAIN };
+            let n = if zinc.tilt == Vec3f::default() { n } else { (n + zinc.tilt).normalize() };
+            let albedo = Vec3f::all(LAMP_ALBEDO[material as usize] * zinc.tone);
+            let key = key_dir.map_or(0.0, |k| n.dot(k).max(0.0));
+            // (the rail stands in its own light: the beam shades its valley, its underside and its posts)
+            let off = p + face * 0.004;
+            let key = match key_dir {
+                Some(k) if material == tri_bvh::TriMaterial::Rail && key > 0.0 && (floor.blocked(off, k) || self.room_shell.is_some_and(|shell| shell.blocks(off, k))) => 0.0,
+                _ => key,
+            };
+            let e = light.day(arr(n), key) + light.night(arr(n), key) + floor.lamp_irradiance(p, n);
+            let c = albedo * e * (1.0 / std::f32::consts::PI);
+            match material {
+                tri_bvh::TriMaterial::Grass => {
+                    let height = (p.y + floor.eye_m()).max(0.0);
+                    let open = (height / BLADE_OPEN_M).clamp(0.0, 1.0);
+                    let colour = blade_colour(floor, p);
+                    // the sky's light by how open the blade stands there; the key's on either face (a leaf passes
+                    // light on), where neither the rail nor another blade stands in its way
+                    let up = [0.0, 1.0, 0.0];
+                    let sky = (light.day(up, 0.0) + light.night(up, 0.0)) * (BLADE_ROOT + (1.0 - BLADE_ROOT) * open.sqrt());
+                    let mut e = sky + floor.lamp_irradiance(p, vec3f(0.0, 1.0, 0.0));
+                    if let Some(k) = key_dir.filter(|k| k.y > 0.0) {
+                        let facing = face.dot(k);
+                        let lit = 0.35 + 0.65 * facing.max(BLADE_PASS * (0.0 - facing));
+                        if !floor.blocked(p + k * 0.006, k) && !self.room_shell.is_some_and(|shell| shell.blocks(p, k)) {
+                            e += (light.day(up, 1.0) - light.day(up, 0.0) + light.night(up, 1.0) - light.night(up, 0.0)) * lit.min(1.0);
+                        }
+                    }
+                    colour * e * (1.0 / std::f32::consts::PI)
+                }
+                tri_bvh::TriMaterial::Rail => {
+                    let pi = std::f32::consts::PI;
+                    let dirt = guardrail::dirt(p, p.y + floor.eye_m(), p.length() * at.texel);
+                    // the steel that shows between its dirt, and the matt light off both (the ground's too, on the
+                    // faces turned down to it)
+                    let steel = dirt.stain * (zinc.tone * (1.0 - dirt.cover));
+                    let (day, night) = light.bounce(arr(n), Vec3f::all(RAIL_GROUND));
+                    let matt = (steel * LAMP_ALBEDO[material as usize] + dirt.albedo) * (e + day + night) * (1.0 / pi);
+                    // the metal: its surroundings along the mirrored look, spread by its roughness (five looks: the
+                    // sky's table over the horizon, the lit ground under it)
+                    let v = -p.normalize();
+                    let m = (n * (2.0 * n.dot(v)) - v).normalize();
+                    let rough = zinc.rough * dirt.rough;
+                    let spread = (RAIL_SPREAD * rough).min(0.6);
+                    let (day, night) = light.bounce([0.0, -1.0, 0.0], Vec3f::all(RAIL_GROUND));
+                    let ground = (day + night) * (1.0 / pi);
+                    let sky_mean = (light.day([0.0, 1.0, 0.0], 0.0) + light.night([0.0, 1.0, 0.0], 0.0)) * (1.0 / pi);
+                    // (a look that meets the rail again sees shaded steel)
+                    let look = |v: Vec3f| {
+                        if floor.blocked(off, v) {
+                            return ground * RAIL_SELF;
+                        }
+                        let sky = (0.5 + 0.5 * v.y / spread).clamp(0.0, 1.0);
+                        if sky > 0.0 { ground * (1.0 - sky) + table.sample(v, &table_sky).mix(sky_mean, RAIL_SKY_MEAN) * sky } else { ground }
+                    };
+                    let side = vec3f(m.z, 0.0, -m.x);
+                    let side = if side.length() > 1.0e-3 { side.normalize() } else { vec3f(1.0, 0.0, 0.0) };
+                    let up = Vec3f::cross(side, m);
+                    let turned = |a: Vec3f| look((m + a * spread).normalize());
+                    let around = look(m) * 0.36 + (turned(up) + turned(-up) + turned(side) + turned(-side)) * 0.16;
+                    // how much of the sky over the face the rail hides (two looks up the face's own side)
+                    let shut = |a: Vec3f| if floor.blocked(off, a) { 0.5 } else { 0.0 };
+                    let shut = shut((face + vec3f(0.0, 0.7, 0.0)).normalize()) + shut((face + vec3f(0.0, 2.0, 0.0)).normalize());
+                    let fresnel = |cosine: f32| RAIL_F0 + (1.0 - RAIL_F0) * (1.0 - cosine.clamp(0.0, 1.0)).powi(5);
+                    let nv = n.dot(v).max(0.0);
+                    let mut c = matt * (1.0 - 0.5 * shut) + steel * (around + floor.lamp_irradiance(p, m) * ((1.0 - shut) / pi)) * fresnel(nv);
+                    if let Some(k) = key_dir.filter(|_| key > 0.0) {
+                        let h = (k + v).normalize();
+                        let alpha = (RAIL_ALPHA * rough).min(1.0);
+                        let a2 = alpha * alpha;
+                        let nh = n.dot(h).max(0.0);
+                        let lobe = a2 / (pi * (nh * nh * (a2 - 1.0) + 1.0).powi(2));
+                        // the key's own light on a face turned to it: what the key term adds
+                        let lit = light.day(arr(n), 1.0) - light.day(arr(n), 0.0) + light.night(arr(n), 1.0) - light.night(arr(n), 0.0);
+                        c += steel * lit * (fresnel(v.dot(h)) * lobe / (4.0 * nv.max(0.25)));
+                    }
+                    c
+                }
+                _ => c,
+            }
+        };
+        // Each face is seen through the air between it and the eye, as the ground beside it at its distance is
+        // (`thing_air`): its day light by the share of the day's light on level ground, the rest the night's. The air
+        // is worked out at the first face a lookup meets and kept for the faces within AIR_KEPT of its distance.
+        let day = {
+            let up = [0.0, 1.0, 0.0];
+            let k = key_dir.map_or(0.0, |k| k.y.max(0.0));
+            let (e_day, e_night) = (light.day(up, k), light.night(up, k));
+            let share = |day: f32, night: f32| if day + night > 0.0 { day / (day + night) } else { 1.0 };
+            vec3f(share(e_day.x, e_night.x), share(e_day.y, e_night.y), share(e_day.z, e_night.z))
+        };
+        let air: Cell<Option<(f32, Vec3f, Vec3f)>> = Cell::new(None);
+        let seen_through = |p: Vec3f, face: Vec3f, material: tri_bvh::TriMaterial| -> Vec3f {
+            let c = shade(p, face, material);
+            let r = p.length();
+            let (k, s) = match air.get() {
+                Some((at_r, k, s)) if (r - at_r).abs() <= AIR_KEPT * at_r => (k, s),
+                _ => {
+                    let (k, s) = self.thing_air(atmo, floor, p, day, at);
+                    air.set(Some((r, k, s)));
+                    (k, s)
+                }
+            };
+            c * k + s
+        };
+        // (a hybrid studio's outside draws the rail past the room's box: the room draws it inside)
+        // (a texel past a room's mouths that the beam covers whole is drawn from its corners, as the room draws its own)
+        let seen = match self.room_box {
+            Some(_) => floor.rail_seen_within(d, at.texel, self.room_exit(d), f32::INFINITY, &seen_through),
+            None => floor.lamps_seen_within(d, at.texel, 0.0, f32::INFINITY, &seen_through),
+        };
+        if !(seen.housing > 0.0) {
+            return c;
+        }
+        c * (1.0 - seen.housing).max(0.0) + seen.colour
+    }
+
+    /// The air between the eye and a thing standing on the floor at `p` (metres from the eye, the map's frame: a rail's
+    /// face, a post), as (k, s): what it leaves of the thing's light `c` is c k + s, per channel. One air
+    /// for every drawing: the thing is seen through the air the floor's ground at its distance along its azimuth is
+    /// seen through (the ground point under it). Its day light (the share `day` of it, per channel) as the ground's
+    /// day light: the atmosphere's (`Atmosphere::sky_over_at`, the horizon haze's blend by the ground point's
+    /// depression, or from a viewer height the air over its distance), then the clouds' relighting of the ground side
+    /// (`ground_side_relit`, `weather::relit_ground`); the ground side is affine in the ground's light, so two of its
+    /// colours give k and s. Its night light as the ground's night light: through the night air over that distance
+    /// (`FloorModel::night_keep`), the night's glow at the horizon in front (`floor_ground`). Then the weather's rain
+    /// haze and fog over the thing's own path (`Weather::veil_parts_within_at`, as the strip's city is veiled over its
+    /// distance). The blend the ground keeps is the ground point's (`FloorFar::keep`: a Mountain's valley its own air,
+    /// every other kind all of it). In open space no air lies between: (1, 0).
+    fn thing_air(&self, atmo: &atmosphere::Atmosphere, floor: &floor::FloorModel, p: Vec3f, day: Vec3f, at: Sampling) -> (Vec3f, Vec3f) {
+        self.thing_air_in(atmo, floor, p, day, at, true)
+    }
+
+    /// [`Self::thing_air`], its k worked out only where `slope` asks for it (else left at the night's share): the
+    /// shadow on the ground takes the air's own light alone, and the ground side's second evaluation is half its cost.
+    fn thing_air_in(&self, atmo: &atmosphere::Atmosphere, floor: &floor::FloorModel, p: Vec3f, day: Vec3f, at: Sampling, slope: bool) -> (Vec3f, Vec3f) {
+        let (one, zero) = (Vec3f::all(1.0), Vec3f::default());
+        if self.params.sky.is_open_space() {
+            return (one, zero);
+        }
+        let ground = vec3f(p.x, -floor.eye_m(), p.z);
+        let dist = ground.length();
+        if !(dist > 0.0) || !dist.is_finite() {
+            return (one, zero);
+        }
+        let g = ground * (1.0 / dist);
+        let keep = if floor.kind() == FloorKind::Mountain { floor.sample_with(g, at.texel, false).keep } else { 1.0 };
+        let side = |c: Vec3f| weather::relit_ground(g, self.ground_side_relit(g, atmo.sky_over_at(g, c, keep, dist), atmo, at, Some(dist), &|| Vec3f::default(), self.ground_gain), self.ground_gain);
+        let a = side(zero);
+        let b = if slope { side(one) - a } else { zero };
+        let (pass, glow) = match &self.night {
+            Some(night) => {
+                let pass = floor.night_keep(g);
+                (pass, night.glow_at_horizon(g) * (1.0 - pass))
+            }
+            None => (1.0, zero),
+        };
+        let k = b * day + (one - day) * pass;
+        let s = a + glow;
+        match &self.weather {
+            Some(weather) if weather.veils() && !at.unveiled => {
+                let r = p.length();
+                let (kw, sw) = weather.veil_parts_within_at(p * (1.0 / r.max(1.0e-6)), self.weather_sun, self.dome, r, at.texel);
+                (k * kw, s * kw + sw)
+            }
+            _ => (k, s),
+        }
+    }
+
+    /// How far the look along `d` (unit, the map's frame, from the camera) runs inside the room this Env is the
+    /// outside of (`room_box`) before it leaves the room's box: 0 for every other Env.
+    fn room_exit(&self, d: Vec3f) -> f32 {
+        let Some((lo, hi)) = self.room_box else { return 0.0 };
+        let axis = |d: f32, lo: f32, hi: f32| if d > 0.0 { hi / d } else if d < 0.0 { lo / d } else { f32::INFINITY };
+        axis(d.x, lo.x, hi.x).min(axis(d.y, lo.y, hi.y)).min(axis(d.z, lo.z, hi.z)).max(0.0)
+    }
+
+    fn base_under_lamps(&self, d: Vec3f, without: Option<KeyTerm>, at: Sampling) -> Vec3f {
         // A Mountain's valley takes everything below the horizon (plan hdri-8 Q4): the strip only what stands above it.
-        if d.y < 0.0 && self.floor_takes_all() {
+        // Under the summit with the ruin the strip's ranges are seen from the valley's height (`strip_look`), so they stand
+        // on the valley's far floor, below the horizon too, past the valley's own ranges.
+        let (sd, valley) = self.strip_look(d);
+        if d.y < 0.0 && self.floor_takes_all() && !valley {
             return self.base_under_skyline(d, without, at);
         }
-        // The distance and the light are read only where a weather veils the strip by them.
+        // The distance and the light are read only where a weather veils the strip by them, or a deck takes its towers.
         let read = match &self.weather {
-            Some(_) => self.city_far_at(d),
+            _ if self.city_deck.is_some() => self.city_far_at(sd),
+            Some(_) => self.city_far_at(sd),
             // (over a floor read on either side of the horizon apart, as `city_far_at` reads it)
-            None if self.gives_way() => self.city_far_at(d).map(|(s, _, _)| (s, None, None)),
-            None => self.city_at(d).map(|s| (s, None, None)),
+            None if self.gives_way() => self.city_far_at(sd).map(|(s, _, _)| (s, None, None)),
+            None => self.city_at(sd).map(|s| (s, None, None)),
         };
         let Some((s, far, light)) = read else {
             return self.base_under_skyline(d, without, at);
@@ -1201,17 +2408,29 @@ impl Env {
         if s == [0.0; 4] {
             return self.base_under_skyline(d, without, at);
         }
+        // (below the horizon the valley's own ground and ranges stand in front of the strip's where they are nearer than
+        // where the strip stands)
+        if valley && d.y < 0.0 && self.floor_at(d, at).map_or(true, |here| here.dist() < STRIP_OVER_VALLEY_M) {
+            return self.base_under_skyline(d, without, at);
+        }
         // An opaque texel hides the base outright (`over_veiled`), so the base
         // is not looked up behind it: a held bake's ranges, city and ground.
         // Where the strip gives way to a wet floor the texel is scaled to the
         // floor's puddles there (`under_band`).
+        // (a tower standing into the deck fades into it, `skyline::CityDeck`, the base behind it showing)
+        let (s, light) = self.into_deck(d, s, far, light);
         let (k, c) = self.under_band(d, s, without, at);
         let (s, light) = if k == 1.0 { (s, light) } else { (s.map(|c| c * k), light.map(|l| skyline::TexelLight { lum: l.lum * k, ..l })) };
         match &self.weather {
             Some(weather) => {
                 // (what the strip's water mirrors is veiled up the mirror, `mirrored`)
                 let m = self.mirrored(d, far);
-                let veil = |x| self.strip_veil(weather, d, far, m, x, at.texel);
+                // (under wisps each veil is a march: the texel's surface and its coverage share one, `city_veil_once`)
+                let once = self.city_veil_once(weather, d, far, m, at.texel);
+                let veil = |x: Vec3f| match once {
+                    Some((k, v)) => x * k + v,
+                    None => self.strip_veil(weather, d, far, m, x, at.texel),
+                };
                 match self.city_lit(weather, d, m, s, light) {
                     None => skyline::over_veiled(s, c, &veil),
                     Some((surface, lit)) => skyline::over_veiled(surface, c, &veil) + lit,
@@ -1219,6 +2438,16 @@ impl Env {
             }
             None => skyline::over_veiled(s, c, &|x| x),
         }
+    }
+
+    /// Strip texel `s` along `d` (above the horizon), `far` metres off where it has a distance, with its light `light`, as
+    /// the low deck the towers stand into leaves it (`skyline::CityDeck`): its colour, coverage and light scaled by what
+    /// the deck lets through. A texel without a distance (the glow, a tower's light over the sky) fades by its light's
+    /// own distance. Unchanged without a deck, or where it leaves all.
+    fn into_deck(&self, d: Vec3f, s: [f32; 4], far: Option<f32>, light: Option<skyline::TexelLight>) -> ([f32; 4], Option<skyline::TexelLight>) {
+        let (Some(deck), Some(far)) = (&self.city_deck, far.or(light.map(|l| l.far))) else { return (s, light) };
+        let k = deck.through(d, far);
+        if k < 1.0 { (s.map(|c| c * k), light.map(|l| skyline::TexelLight { lum: l.lum * k, ..l })) } else { (s, light) }
     }
 
     /// How much of the strip texel along `d`, `far` m off, shows what the strip's water mirrors (`SkylineBand::mirrored`,
@@ -1263,9 +2492,13 @@ impl Env {
     fn over_city(&self, v: Vec3f, seen: Vec3f, weather: Option<&weather::Weather>, own: &Cell<Option<(Vec3f, f32)>>, texel: f32) -> Vec3f {
         match self.city_far_at(v) {
             Some((s, far, light)) if s != [0.0; 4] => {
-                let veil = |x| match weather {
-                    Some(weather) => self.city_veil(weather, v, far, x, texel),
-                    None => x,
+                // (the towers stand into the low deck in the mirror as they do over it, `into_deck`)
+                let (s, light) = self.into_deck(v, s, far, light);
+                let once = weather.and_then(|weather| self.city_veil_once(weather, v, far, 0.0, texel));
+                let veil = |x: Vec3f| match (weather, once) {
+                    (_, Some((k, w))) => x * k + w,
+                    (Some(weather), None) => self.city_veil(weather, v, far, x, texel),
+                    (None, None) => x,
                 };
                 // the texel's surface, and its light as the weather shows it on top (none: the texel all surface, + 0 exactly)
                 let split = weather.and_then(|weather| self.city_lit(weather, v, 0.0, s, light));
@@ -1297,6 +2530,13 @@ impl Env {
         let (down, up) = (|| weather.light_through(d, light.far), || weather.light_through(vec3f(d.x, -d.y, d.z), light.far));
         let through = if !(m > 0.0) { down() } else if m >= 1.0 { up() } else { let a = down(); a + (up() - a) * m };
         Some((surface, lit * through))
+    }
+
+    /// `city_veil` along `d` as its parts (k, s) (`Weather::veil_parts_within_at`), worked out once for a texel whose
+    /// surface and coverage it veils both (`skyline::over_veiled`): where the fog has wisps (`Weather::marches`) and the
+    /// texel is not what the strip's water mirrors (`m` 0). None elsewhere: `city_veil` itself, as before.
+    fn city_veil_once(&self, weather: &weather::Weather, d: Vec3f, far: Option<f32>, m: f32, texel: f32) -> Option<(f32, Vec3f)> {
+        (weather.marches() && !(m > 0.0)).then(|| weather.veil_parts_within_at(d, self.weather_sun, self.dome, far.unwrap_or(f32::INFINITY), texel))
     }
 
     /// The veil the skyline's strip gets along `d` (`base_at`, `over_city`): the rain haze and the fog over the distance
@@ -1351,7 +2591,7 @@ impl Env {
     fn content_before(&self, d: Vec3f, entry: usize, at: Sampling) -> Vec3f {
         let base = self.base_at(d, None, at);
         let sky = |w: Vec3f| self.window_sky_at(w, base, at);
-        self.studio.apply_lights_until(d, base, &sky, entry, at.texel) * self.scale
+        tinted(self.studio.apply_lights_until(d, base, &sky, entry, at.texel) * self.scale, self.white)
     }
 
     /// The casters' bloom (redesign §5, decision 11). It is built once per map,
@@ -1413,9 +2653,13 @@ impl Env {
     /// the puddles show): a city light is far finer than a cell. None where the base
     /// has no such detail: the sky's discs are sampled apart (`hot_spots`),
     /// and the rest of a generated sky and the backdrop are smooth at a
-    /// cell's scale.
+    /// cell's scale. Through the camera's white (`Env::white`) a bound stays a
+    /// bound times the white's largest channel (both peaks are sums of the
+    /// channels with positive weights, or the largest of them): 1 when the map
+    /// keeps the display's white.
     fn base_peak(&self, d: Vec3f, radius: f32) -> Option<(f32, f32)> {
-        let image = self.base_image.as_ref().map(|image| image.peak(d, radius)).map(|(lum, step)| (lum * self.scale, step));
+        let white = self.white.x.max(self.white.y).max(self.white.z);
+        let image = self.base_image.as_ref().map(|image| image.peak(d, radius)).map(|(lum, step)| (lum * self.scale * white, step));
         let bolt = self
             .weather
             .as_ref()
@@ -1429,7 +2673,7 @@ impl Env {
                 // a wet ground mirrors the city: its lights show below the horizon at the mirrored elevation
                 let mirrors = self.weather.as_ref().is_some_and(|w| w.mirrors()) || self.floor.as_ref().is_some_and(|f| f.mirrors());
                 let mirrored = (mirrors && d.y < 0.0).then(|| peaks.near(vec3f(d.x, -d.y, d.z), *turn, radius)).flatten();
-                [direct, mirrored].into_iter().flatten().reduce(|a, b| (a.0.max(b.0), a.1.min(b.1))).map(|(most, step)| (most * self.scale, step))
+                [direct, mirrored].into_iter().flatten().reduce(|a, b| (a.0.max(b.0), a.1.min(b.1))).map(|(most, step)| (most * self.scale * white, step))
             }
             _ => None,
         };
@@ -1441,11 +2685,11 @@ impl Env {
     /// Sky-mode copy works it out, and only for the directions such a window
     /// covers. A window shows the sky along its texel's own directions, so the
     /// copy is read with this lookup's texel (a bake's bolt is averaged over
-    /// it there too, D7); it marches its own volume, the cache in `at` being
-    /// this map's.
+    /// it there too, D7); the cloud march in `at` is the outside's own (a
+    /// studio has no clouds of its own: `cloud_cache` takes the outside's).
     fn window_sky_at(&self, d: Vec3f, base: Vec3f, at: Sampling) -> Vec3f {
         match &self.window_sky {
-            Some(outside) => outside.radiance_with(d, None, Sampling { cache: None, ..at }),
+            Some(outside) => outside.radiance_with(d, None, at),
             None => base,
         }
     }
@@ -1488,7 +2732,7 @@ impl Env {
                     let here = self.floor_at(d, at);
                     // (the lightning layers' bolts in the sky: their foot stands just over the horizon, the ground
                     // in front of it)
-                    let c = weather::relit_ground(d, self.under_clouds(d, self.sky_layers_on(d, atmo, without, at, here.as_ref()), atmo, at, here.as_ref()), self.ground_gain)
+                    let c = weather::relit_ground(d, self.under_clouds(d, self.sky_layers_on(d, atmo, without, at, here.as_ref()), atmo, at, here.as_ref(), self.ground_gain), self.ground_gain)
                         + self.lone_bolts_light(d, at.texel);
                     match here {
                         // the floor's lake mirrors the sky as a puddle does, through no veil
@@ -1506,7 +2750,7 @@ impl Env {
                 }
                 Some(weather) => {
                     let here = self.floor_at(d, at);
-                    let dry_d = self.under_clouds(d, self.sky_layers_on(d, atmo, without, at, here.as_ref()), atmo, at, here.as_ref());
+                    let dry_d = self.under_clouds(d, self.sky_layers_on(d, atmo, without, at, here.as_ref()), atmo, at, here.as_ref(), self.ground_gain);
                     // Below the horizon: the ground lit by this map's own sky (D7),
                     // and the wet ground's mirror of the sky above it.
                     // The mirror shows the sky as the weather shows it: through the
@@ -1559,6 +2803,14 @@ impl Env {
                         // (the strip's even lookups read the rain's mean slopes, not the rings where they land)
                         let rings = puddles != weather::Puddles::Even;
                         weather.ground_sheened(d, dry_d, self.ground_gain, &seen, cover, Some(&|bed| self.rain_puddle(rain, d, bed, eye, rings, at)), &sheen)
+                    } else if let Some(floor) = self.floor.as_ref().filter(|floor| floor.has_runway_lights() && cover > 0.0) {
+                        // a runway's lights mirrored in the puddles' still water, sharp (their own light's Fresnel
+                        // left to the water's, which the puddle's mirror takes), and the panels and the hill round it
+                        // over the sky they mirror
+                        let kept = self.far_light_kept(vec3f(d.x, -d.y, d.z));
+                        let panels = floor.runway_panels_mirrored(d, at.texel, &self.runway_fitting(), &kept);
+                        let lit = |v: Vec3f| seen(v) * (1.0 - panels.cover) + panels.colour + panels.light + floor.runway_mirrored(d, 0.0, at.texel, 1.0, &kept);
+                        weather.ground_sheened(d, dry_d, self.ground_gain, &lit, cover, None, &sheen)
                     } else {
                         weather.ground_sheened(d, dry_d, self.ground_gain, &seen, cover, None, &sheen)
                     };
@@ -1596,9 +2848,26 @@ impl Env {
                 }
             },
             None => {
+                // The cathedral round the camera, seen from its eye.
+                if let Some(cathedral) = self.studio.cathedral_radiance(d, at.texel) {
+                    return cathedral;
+                }
+                // An office round the camera, seen from its eye (office/app.rs).
+                if let Some(office) = self.studio.office_radiance(d, at.texel) {
+                    return office;
+                }
                 // The key's light on the room stays without the key (N3, `Studio::room`).
                 // Through an open wall the room shows the sky a window filled with sky shows.
-                if let Some(room) = self.studio.room_radiance(d, at.texel, &|w| self.window_sky_at(w, Vec3f::default(), at)) {
+                // (a hybrid whose outside's fog the eye stands in, `Weather::veils_near`: the room's surfaces are seen
+                // through it over their own distance, as the outside's sky and city are over theirs; the outside draws
+                // at its own scale, 1: intensity 0)
+                let outside = self.window_sky.as_deref().and_then(|outside| outside.weather.as_ref().filter(|w| w.veils_near()).map(|w| (outside, w)));
+                let veil = |w: Vec3f, t: f32| match outside {
+                    Some((outside, weather)) => weather.veil_parts_within_at(w, outside.weather_sun, outside.dome, t, at.texel),
+                    None => (1.0, Vec3f::default()),
+                };
+                let veil: Option<&room::Veil<'_>> = if outside.is_some() { Some(&veil) } else { None };
+                if let Some(room) = self.studio.room_radiance(d, at.texel, &|w| self.window_sky_at(w, Vec3f::default(), at), veil) {
                     return room;
                 }
                 let backdrop = self.studio.backdrop(d);
@@ -1637,6 +2906,33 @@ impl Env {
         let kind = self.floor.as_ref().map_or(FloorKind::Grass, |floor| floor.kind());
         let far = &here.far;
         let keep = here.keep(kind);
+        // A runway's edge lights' pools and a stadium's floodlights on the grass (by the texel's tilt:
+        // `stadium::Stadium::ground_irradiance`).
+        let street = |n: Vec3f| match &self.floor {
+            Some(floor) if floor.runway_lights_lit() > 0.0 && d.y < 0.0 => floor.runway_pools(d, n, at.texel),
+            _ => Vec3f::default(),
+        };
+        let floods = |n: Vec3f| match (&self.stadium, &self.floor) {
+            (Some(stadium), Some(floor)) if d.y < 0.0 => {
+                let p = d * (floor.eye_m() / -d.y);
+                Some(stadium.ground_irradiance(p.x, p.z) * n.y.max(0.0))
+            }
+            _ => None,
+        };
+        let lamps = |n: Vec3f| match floods(n) {
+            Some(e) => street(n) + e,
+            None => street(n),
+        };
+        let up = vec3f(0.0, 1.0, 0.0);
+        // (under a roof over a stadium's bowl, the share of the open sky's light its skylights pass to the ground here,
+        // spread by their milky glass: no sun falls on it, `stadium::Stadium::daylight_under`)
+        let under = match (&self.stadium, &self.floor) {
+            (Some(stadium), Some(floor)) if d.y < 0.0 => {
+                let p = d * (floor.eye_m() / -d.y);
+                stadium.daylight_under(p.x, p.z)
+            }
+            _ => None,
+        };
         // the night: a ground whose albedo times irradiance is `lit`, seen through the night air
         let night_over = |lit: Vec3f| -> Vec3f {
             let (Some(night), Some(floor)) = (&self.night, &self.floor) else { return Vec3f::default() };
@@ -1647,22 +2943,73 @@ impl Env {
             lit * (keep / std::f32::consts::PI) + night.glow_at_horizon(d) * (1.0 - keep)
         };
         let night_irradiance = self.night.as_ref().map_or(Vec3f::default(), |night| night.ground_irradiance());
-        let far_ground = || (atmo.ground_radiance(far.albedo), night_over(far.albedo * night_irradiance));
+        // (and the open sea round a yacht lit from under its hull by its own lamps, where the eye sees it:
+        // `floor::FloorModel::hull_glow`)
+        let glow = match under {
+            None => self.floor.as_ref().and_then(|floor| floor.hull_glow(d, far.water, far.glint).map(|glow| glow * floor.night_keep(d))),
+            Some(_) => None,
+        };
+        let with_glow = |(day, keep, night): (Vec3f, f32, Vec3f)| match glow {
+            Some(glow) => (day, keep, night + glow),
+            None => (day, keep, night),
+        };
+        let far_ground = || match under {
+            Some(k) => (atmo.ground_radiance(far.albedo) * k, night_over(far.albedo * (night_irradiance * k + lamps(up)))),
+            None => (atmo.ground_radiance(far.albedo), night_over(far.albedo * (night_irradiance + lamps(up)))),
+        };
+        let carry = |c: Vec3f| match under {
+            Some(k) => c * k,
+            None => c,
+        };
+        // (and a runway's lights mirrored by its dry paint at the grazing look, the night air on their way in it; the
+        // even looks and a bare lookup leave it out, as the damp sheen leaves out the runway's streaks there; under
+        // a wet film the film mirrors them (`damp_sheen`), not the paint)
+        let sheen = || match &self.floor {
+            Some(floor) if floor.runway_lights_lit() > 0.0 && d.y < 0.0 && !at.bare && !at.even_ground => {
+                let wet = self.weather.as_ref().map_or(0.0, |weather| weather.effects().wet_ground);
+                if wet < 1.0 { floor.runway_sheen(d, at.texel, &self.far_light_kept(vec3f(d.x, -d.y, d.z))) * (1.0 - wet) } else { Vec3f::default() }
+            }
+            _ => Vec3f::default(),
+        };
         let Some((t, w)) = &here.near else {
             let (day, night) = far_ground();
-            return (day + self.floor_carry(d, at, far), keep, night);
+            return with_glow((day + carry(self.floor_carry(d, at, far)), keep, night + sheen()));
         };
-        let albedo = vec(t.albedo) * far.shade;
         let lit = &self.floor_lit;
+        // (planes whose hollow lane is the sky's share, a Mountain drawn as baked ranges: their albedo the ground's own,
+        // the key's light all in their key term, the sky's taken by that share; the far model's ground only where
+        // they hand over at their top)
+        if self.floor_planes.as_ref().is_some_and(|planes| planes.sky_share()) {
+            let near_day = vec(t.albedo) * lit.day_shared(t.normal, t.key, t.hollow) * (1.0 / std::f32::consts::PI);
+            let near_night = night_over(vec(t.albedo) * lit.night(t.normal, t.key));
+            let (day, night) = far_ground();
+            return with_glow((day.mix(near_day, *w), keep, night.mix(near_night, *w)));
+        }
+        let albedo = far.near_albedo(vec(t.albedo));
         // (and the light the ground round a tilted face bounces onto it: the far model's ground there, its water none)
         let (bounce_day, bounce_night) = lit.bounce(t.normal, far.albedo * (1.0 - far.water));
-        let near_day = albedo * (lit.day(t.normal, t.key) + bounce_day) * (1.0 / std::f32::consts::PI);
-        let near_night = night_over(albedo * (lit.night(t.normal, t.key) + bounce_night));
+        let near_day = match under {
+            // (the sky's light by the texel's tilt and the sun's as on level ground, both through the roof's glazing)
+            Some(k) => albedo * (lit.day(t.normal, lit.sun_level) + bounce_day) * k * (1.0 / std::f32::consts::PI),
+            None => albedo * (lit.day(t.normal, t.key) + bounce_day) * (1.0 / std::f32::consts::PI),
+        };
+        let (lit_night, bounce_night) = match under {
+            Some(k) => (lit.night(t.normal, 0.0) * k, bounce_night * k),
+            None => (lit.night(t.normal, t.key), bounce_night),
+        };
+        // (a stadium's floods on the planes' drawn sward: its blades take the sward's own shade, which the far model's
+        // turf has in its albedo and the planes' key term carries for the key, `stadium::PLANES_FLOOD_SHADE`; the paint
+        // and the wear the far model lays over them take the floods whole)
+        let n = vec(t.normal);
+        let near_night = match floods(n) {
+            Some(e) => night_over(albedo * (lit_night + bounce_night + street(n)) + (albedo - far.near_blades(vec(t.albedo)) * (1.0 - stadium::PLANES_FLOOD_SHADE)) * e),
+            None => night_over(albedo * (lit_night + bounce_night + street(n))),
+        };
         if *w >= 1.0 {
-            (near_day + self.floor_carry(d, at, far), keep, near_night)
+            with_glow((near_day + carry(self.floor_carry(d, at, far)), keep, near_night + sheen()))
         } else {
             let (day, night) = far_ground();
-            (day.mix(near_day, *w) + self.floor_carry(d, at, far), keep, night.mix(near_night, *w))
+            with_glow((day.mix(near_day, *w) + carry(self.floor_carry(d, at, far)), keep, night.mix(near_night, *w) + sheen()))
         }
     }
 
@@ -1687,10 +3034,13 @@ impl Env {
         let (tex, sd) = floor.fine_texture(x, z, foot);
         let c = fm.contrast_at(d);
         let residual = if c > 0.0 { ((c * c - sd * sd).max(0.0)).sqrt() / c } else { 0.0 };
-        let (gain, share) = fm.at(d, r, at.texel, residual, floor.road_share(d, at.texel));
+        // (a runway's apron at night is paved but not the asphalt measured: it keeps its own albedo, gain 1)
+        let (road, apron) = floor.road_shares(d, at.texel);
+        let (gain, share) = fm.at(d, r, at.texel, residual, if apron > 0.0 { road / (1.0 - apron).max(1.0e-6) } else { road });
         if !(share > 0.0) {
             return Vec3f::default();
         }
+        let gain = if apron > 0.0 { gain * (1.0 - apron) + Vec3f::all(apron) } else { gain };
         atmo.ground_radiance(far.albedo) * (gain * tex - Vec3f::all(1.0)) * share
     }
 
@@ -1705,8 +3055,17 @@ impl Env {
     /// Without a viewer height classic stacks and maps without a stack keep it as it was, bit for bit. From a height a
     /// sky nothing covers is left as it is, bit for bit, unless a modern stack is drawn: its band still takes the
     /// stack's horizon light (`measure_air_relight` gives it factors of 1), and past the band it is `c` to within
-    /// rounding.
-    fn under_clouds(&self, d: Vec3f, c: Vec3f, atmo: &atmosphere::Atmosphere, at: Sampling, here: Option<&floor::FloorHere>) -> Vec3f {
+    /// rounding. `gain` is the light on what stands behind the air under the clouds: the ground's `ground_gain`; a thing
+    /// lit by the clouds' own light already (`air_seen`) takes 1.
+    fn under_clouds(&self, d: Vec3f, c: Vec3f, atmo: &atmosphere::Atmosphere, at: Sampling, here: Option<&floor::FloorHere>, gain: Vec3f) -> Vec3f {
+        self.ground_side_relit(d, c, atmo, at, here.map(|here| here.dist()), &|| self.night_ground_side(d, atmo, at, here), gain)
+    }
+
+    /// [`Self::under_clouds`] with the ground `dist` metres off along `d` (None: the planet's, where the ray meets it)
+    /// and the night's part of the ground side `night` (which passes through unrelit), so a thing standing on the floor
+    /// can take the ground side's relighting for its own air (`thing_air`, with no night part); `gain` as for
+    /// `under_clouds`.
+    fn ground_side_relit(&self, d: Vec3f, c: Vec3f, atmo: &atmosphere::Atmosphere, at: Sampling, dist: Option<f32>, night: &dyn Fn() -> Vec3f, gain: Vec3f) -> Vec3f {
         if !(d.y < 0.0) {
             return c;
         }
@@ -1718,24 +3077,24 @@ impl Env {
             // the ground `c` shows, a floor's at its texel's distance as `sky_layers_on` sees it, else the planet's.)
             Some(relight) => {
                 let grounded = d.y < -atmo.horizon_dip().sin() * d.length();
-                let air = || atmo.air_light(d, here.map(|here| here.dist())).unwrap_or_default();
+                let air = || atmo.air_light(d, dist).unwrap_or_default();
                 let horizon = modern.map(|stack| {
                     move || weather::AirFrame {
                         ring: self.horizon_ratio(d, stack, atmo, at),
                         haze: atmo.sky(vec3f(d.x, 0.0, d.z)),
-                        night: self.night_ground_side(d, atmo, at, here),
+                        night: night(),
                     }
                 });
-                weather::aerial_relit(d, c, self.ground_gain, relight, grounded, &air, horizon.as_ref().map(|f| f as &dyn Fn() -> weather::AirFrame))
+                weather::aerial_relit(d, c, gain, relight, grounded, &air, horizon.as_ref().map(|f| f as &dyn Fn() -> weather::AirFrame))
             }
             // (without a viewer height: from one a modern stack always has a relight)
             None => match modern {
-                Some(stack) => weather::haze_relit(d, c, self.ground_gain, &|| weather::HazeFrame {
+                Some(stack) => weather::haze_relit(d, c, gain, &|| weather::HazeFrame {
                     ring: self.horizon_ratio(d, stack, atmo, at),
                     haze: atmo.sky(vec3f(d.x, 0.0, d.z)),
                     ground: atmo.sky(vec3f(0.0, -1.0, 0.0)),
                     clear: atmo.sky(d),
-                    night: self.night_ground_side(d, atmo, at, here),
+                    night: night(),
                 }),
                 None => c,
             },
@@ -1764,6 +3123,12 @@ impl Env {
     /// the ground side takes none (no modern cloud stack, no atmosphere). Once a bake: HORIZON_RING lookups of the
     /// stack just above the horizon.
     fn horizon_ring(&self, at: Sampling) -> Option<Vec<Vec3f>> {
+        // (a studio's lookups of its outside read the outside's ring, its sky being the outside's)
+        if self.cloud_stack.is_none() {
+            if let Some(outside) = &self.window_sky {
+                return outside.horizon_ring(at);
+            }
+        }
         let (Some(stack), Some(atmo)) = (&self.cloud_stack, &self.atmo) else {
             return None;
         };
@@ -1801,10 +3166,163 @@ impl Env {
         a + (b - a) * t
     }
 
+    /// [`Self::sky_layers_behind`] with the floor's ground standing over the horizon in front where its planes rise over
+    /// it (the Moon's hills, `hills_at`): the sky behind by what of the lookup they leave, their light over it. Every
+    /// other floor's planes stop under the horizon: the sky as before, bit for bit.
+    fn sky_layers_on(&self, d: Vec3f, atmo: &atmosphere::Atmosphere, without: Option<KeyTerm>, at: Sampling, here: Option<&floor::FloorHere>) -> Vec3f {
+        // (planes with a sky's share, a Mountain drawn as baked ranges: their ground over and under the horizon alike,
+        // the sky behind where a texel's looks passed over every range)
+        if let Some((ground, cover)) = self.ranges_at(d, atmo, at) {
+            return if cover >= 1.0 { ground } else { self.sky_layers_behind(self.ranges_behind(d, at), atmo, without, at, None) * (1.0 - cover) + ground };
+        }
+        let behind = self.ranges_behind(d, at);
+        if behind != d {
+            return self.sky_layers_behind(behind, atmo, without, at, None);
+        }
+        let c = self.sky_layers_behind(d, atmo, without, at, here);
+        match self.hills_at(d, atmo, at) {
+            Some((ground, cover)) => c * (1.0 - cover) + ground,
+            None => c,
+        }
+    }
+
+    /// Where the sky behind the baked ranges' planes (`FloorPlanes::sky_share`) is read along `d`: under level, where a
+    /// texel's looks passed over every range, the sky at level along `d`'s azimuth, as their proof draws it (render21
+    /// sky3, the look's rise held at 0; past the grids its planes carry their own far ground). `d` itself for any other
+    /// floor, over level, outside the planes or for a bare lookup.
+    fn ranges_behind(&self, d: Vec3f, at: Sampling) -> Vec3f {
+        let ranges = self.floor_planes.as_ref().is_some_and(|planes| planes.sky_share() && planes.sample(d).is_some());
+        if !ranges || at.bare || !(d.y < 0.0) {
+            return d;
+        }
+        let horizontal = (d.x * d.x + d.z * d.z).sqrt();
+        if !(horizontal > 0.0) {
+            return d;
+        }
+        vec3f(d.x / horizontal, 0.0, d.z / horizontal)
+    }
+
+    /// The floor's ground over the horizon along `d`, where its planes rise over it (a kind whose relief stands over
+    /// its own horizon: the Moon's hills): its light, premultiplied by the share of the lookup it covers (the texel's
+    /// samples that met the ground, `pack.rs`, by the planes' share there), lit as the planes' texels under the horizon
+    /// are (the key by their term, the sky on their tilted faces, the light the level ground round them bounces onto
+    /// them; no air between: an airless world's hills), and that share. None at or under the horizon (`floor_at` has the
+    /// ground there), without such planes or for a bare lookup.
+    ///
+    /// Planes whose hollow lane is the sky's share (`FloorPlanes::sky_share`) take `ranges_at`.
+    fn hills_at(&self, d: Vec3f, atmo: &atmosphere::Atmosphere, at: Sampling) -> Option<(Vec3f, f32)> {
+        if !(d.y >= 0.0) || at.bare {
+            return None;
+        }
+        let planes = self.floor_planes.as_ref().filter(|planes| planes.top_deg() > 0.0)?;
+        let floor = self.floor.as_ref()?;
+        let (t, share) = planes.sample(d)?;
+        let cover = (t.sparkle * share).clamp(0.0, 1.0);
+        if !(cover > 0.0) {
+            return None;
+        }
+        let lit = &self.floor_lit;
+        if planes.sky_share() {
+            return self.ranges_at(d, atmo, at);
+        }
+        let (bounce, _) = lit.bounce(t.normal, vec(floor.mean_albedo(0.0)));
+        Some((vec(t.albedo) * share * (lit.day(t.normal, t.key) + bounce) * (1.0 / std::f32::consts::PI), cover))
+    }
+
+    /// The ground of planes whose hollow lane is the sky's share (`FloorPlanes::sky_share`: a Mountain drawn as baked
+    /// ranges, whose peaks stand over the eye's horizon) along `d`, over and under the horizon: lit as
+    /// `FloorLighting::day_shared` lights a texel, seen through the air over its own distance
+    /// (`Atmosphere::ground_over_at`), premultiplied by the share of the lookup it covers (the texel's samples that met
+    /// the ground, by the planes' share there), and that share. None without such planes, above their top or for a
+    /// bare lookup. (By day: the night's light is not in it.)
+    fn ranges_at(&self, d: Vec3f, atmo: &atmosphere::Atmosphere, at: Sampling) -> Option<(Vec3f, f32)> {
+        let planes = self.floor_planes.as_ref().filter(|planes| planes.sky_share())?;
+        if at.bare {
+            return None;
+        }
+        let (t, share) = planes.sample(d)?;
+        let cover = (t.sparkle * share).clamp(0.0, 1.0);
+        if !(cover > 0.0) {
+            return None;
+        }
+        // (the albedo is the mean over all of the texel's samples, the sky's 0: over the share that met the ground it
+        // is the ground's own)
+        let albedo = vec(t.albedo) * (1.0 / t.sparkle.max(1.0e-4));
+        let lit = &self.floor_lit;
+        let mut ground = albedo * lit.day_shared(t.normal, t.key, t.hollow) * (1.0 / std::f32::consts::PI);
+        if t.water > 0.0 && d.y < 0.0 {
+            ground = ground.mix(self.ranges_water(planes, d, &t, albedo, atmo), t.water.min(1.0));
+        }
+        Some((atmo.ground_over_at(d, ground, t.dist) * cover, cover))
+    }
+
+    /// The water of the baked ranges seen along `d` (render21's water, round 3 stage 2), on the planes' texel `t` of
+    /// ground albedo `albedo`: the mirrored look by water's Fresnel, the body lit by the sky and the sun, and the sun's
+    /// glitter (Cox-Munk). The planes carry what the proof tells the water by (`kinds::ranges`, P2): in the ice lane
+    /// its class and milkiness (0 a deep lake; 0.5 + 0.5 x the milk a river or a lake under 2 m: shallow at the
+    /// river's depth, its body the milky river's over its bed, its mirror RANGES_RIVER_MIRROR of the lake's, its glint
+    /// wider), in the roughness lane the distance at which the mirrored look met the ranges (0: the sky). A mirror that
+    /// met them shows the planes' ground there as lit, through the air over that distance; one that did not, the sky
+    /// along it. Both lanes are read at the nearest texel (codes, not values to blend).
+    fn ranges_water(&self, planes: &floor::FloorPlanes, d: Vec3f, t: &floor::FloorTexel, albedo: Vec3f, atmo: &atmosphere::Atmosphere) -> Vec3f {
+        let lit = &self.floor_lit;
+        let code = {
+            let el = d.y.clamp(-1.0, 1.0).asin().to_degrees();
+            let row = 360.0 / planes.width() as f32;
+            let y = ((planes.top_deg() - el) / row - 0.5).round().max(0.0) as usize;
+            let u = 0.5 + d.x.atan2(-d.z) * (1.0 / std::f32::consts::TAU);
+            let x = ((u * planes.width() as f32 - 0.5).round() as i64).rem_euclid(planes.width() as i64) as usize;
+            planes.texel(x, y)
+        };
+        let river = (2.0 * code.ice).min(1.0);
+        let milk = (2.0 * code.ice - 1.0).max(0.0);
+        let vdn = (-d.y).clamp(0.0, 1.0);
+        let fresnel = 0.02 + 0.98 * (1.0 - vdn).powi(5);
+        let m = vec3f(d.x, vdn.max(0.004), d.z).normalize();
+        let mirrored = if code.roughness > 0.5 / 255.0 {
+            // (the code's inverse: 4 m at 1 / 255 to 60 km at 1, logarithmic; where the mirrored look met the ranges,
+            // seen from the eye)
+            let tm = 4.0 * ((code.roughness * 255.0 - 1.0) / 254.0 * RANGES_MIRROR_LOG_SPAN).exp();
+            let at = (d * t.dist + m * tm).normalize();
+            match planes.sample(at) {
+                Some((h, _)) if h.sparkle > 0.0 => {
+                    let ground = vec(h.albedo) * (1.0 / h.sparkle.max(1.0e-4)) * lit.day_shared(h.normal, h.key, h.hollow) * (1.0 / std::f32::consts::PI);
+                    atmo.ground_over_at(m, ground, tm)
+                }
+                _ => atmo.sky(m),
+            }
+        } else {
+            atmo.sky(m)
+        };
+        let s = atmo.disc_dir();
+        let vis = if s.y > 0.0 { (t.key / s.y).clamp(0.0, 1.0) } else { 0.0 };
+        let light = (lit.sky * 0.5 + lit.sun * (s.y.max(0.0) * vis.max(0.3))) * (1.0 / std::f32::consts::PI);
+        let hv = (s - d).normalize();
+        let cb = hv.y.max(0.05);
+        let fs = 0.02 + 0.98 * (1.0 - s.dot(hv).max(0.0)).powi(5);
+        let glint = |s2: f32| {
+            let t2 = (1.0 - cb * cb) / (cb * cb);
+            let pg = (-t2 / s2).exp() / (std::f32::consts::PI * s2 * cb.powi(4));
+            lit.sun * (vis * fs * pg / (4.0 * vdn.max(0.05)))
+        };
+        // a deep lake: its dark teal body, its mirror whole, its glint narrow
+        let lake = mirrored * fresnel + vec3f(0.010, 0.024, 0.030) * light * (1.0 - fresnel) + glint(0.02);
+        if !(river > 0.0) {
+            return lake;
+        }
+        // a river (or a lake under 2 m): shallow, its bed showing through, its body the milky river's
+        let fr = fresnel * RANGES_RIVER_MIRROR;
+        let base = vec3f(0.040 + 0.05 * milk, 0.060 + 0.06 * milk, 0.062 + 0.05 * milk) * RANGES_RIVER_BODY;
+        let shallow = (1.0 - RANGES_RIVER_DEPTH_M / 3.0) * 0.55;
+        let body = base + (albedo * (0.75 * RANGES_RIVER_BED) - base) * shallow;
+        let flowing = mirrored * fr + body * light * (1.0 - fr) + glint(0.07);
+        lake.mix(flowing, river)
+    }
+
     /// [`Self::sky_layers`] over the floor's far model `far` along `d` (`floor_at`): below the horizon its albedo is
     /// the ground's, lit by the atmosphere and the night as they lit `ground_color` (plan hdri-8). None is the flat
     /// ground of `ground_color` (or the weather's snow), as before, bit for bit.
-    fn sky_layers_on(&self, d: Vec3f, atmo: &atmosphere::Atmosphere, without: Option<KeyTerm>, at: Sampling, here: Option<&floor::FloorHere>) -> Vec3f {
+    fn sky_layers_behind(&self, d: Vec3f, atmo: &atmosphere::Atmosphere, without: Option<KeyTerm>, at: Sampling, here: Option<&floor::FloorHere>) -> Vec3f {
         let points = !at.bare;
         // The ground under the sky, as the weather leaves it (snow is white).
         let g = self
@@ -1815,7 +3333,17 @@ impl Env {
         let floor = here.map(|here| self.floor_ground(d, atmo, here, at));
         let mut c = match (&floor, here) {
             // (with a viewer height the ground is seen through the air over its own distance, `sky_over_at`)
-            (Some((day, keep, _)), Some(here)) => atmo.sky_over_at(d, *day, *keep, here.dist()),
+            // (in open space no air lies between: the ground runs to the horizon as it is lit)
+            (Some((day, _, _)), Some(_)) if self.params.sky.is_open_space() => *day,
+            // (a stadium's bowl closes its ground in, which is then not blended into a plain's horizon haze:
+            // `stadium::Stadium::bowl_share`)
+            (Some((day, keep, _)), Some(here)) => match (&self.stadium, &self.floor) {
+                (Some(stadium), Some(floor)) if d.y < 0.0 => {
+                    let p = d * (floor.eye_m() / -d.y);
+                    atmo.sky_over_near(d, *day, *keep, here.dist(), stadium.bowl_share(p.x, p.z))
+                }
+                _ => atmo.sky_over_at(d, *day, *keep, here.dist()),
+            },
             _ => atmo.sky(d),
         };
         // The sun's and the moon's discs are blocked by the unfaded
@@ -1825,10 +3353,60 @@ impl Env {
             _ if !points => Vec3f::default(),
             Some(KeyTerm::Sun | KeyTerm::Discs) => Vec3f::default(),
             Some(KeyTerm::DiscProbe) => Vec3f::all(1.0),
-            _ => atmo.sun_disc(d),
+            // a star's disc (plan hdri-space): its sharp limb filtered over the texel where the bake does not refine it,
+            // and its spots over it
+            _ => match &self.key_star {
+                Some(star) => {
+                    let disc = atmo.sun_disc_over(d, self.star_edge(star, atmo, at.texel));
+                    if disc.max_elem() > 0.0 { disc * star.look.surface(d, at.texel) } else { disc }
+                }
+                None => atmo.sun_disc(d),
+            },
         };
+        // what of the discs shows past the bodies in front of them
+        let mut past_bodies = 1.0f32;
         if let Some(night) = &self.night {
-            let stars = if points { night.deep_sky(d, at.texel) } else { Vec3f::default() };
+            // The bodies (plan hdri-space) over the deep sky behind them, seen through the air as it is; under a
+            // ground (a floor, or the atmosphere's below its horizon) none.
+            let open = floor.is_none() && night.over_ground(d);
+            // (a bare lookup, the dome's or the strip's few looks, reads them over its looks' spacing, as the aurora: a
+            // giant's face at its coarse levels, not its finest rows)
+            let body_texel = if at.bare { at.texel.max(aurora::AURORA_BARE_TEXEL) } else { at.texel };
+            // Within a black hole's reach (black_hole.rs) the deep sky, the discs and the bodies behind it are read along
+            // the look it bends, its disk and shadow over them, the nearer bodies over all (`through_hole`).
+            let hole = if open { self.bodies.as_ref().and_then(|bodies| bodies.lens(d, body_texel).map(|(at, lens)| (bodies, at, lens))) } else { None };
+            if let Some((bodies, behind, lens)) = hole {
+                let moon = match without {
+                    _ if !points => Vec3f::default(),
+                    Some(KeyTerm::Moon(share)) => night.moon_at(d, at.texel) * (1.0 - share),
+                    Some(KeyTerm::Discs | KeyTerm::DiscProbe) => Vec3f::default(),
+                    _ => night.moon_at(d, at.texel),
+                };
+                let (stars, through_discs) = self.through_hole(d, atmo, night, bodies, behind, &lens, body_texel, points, discs + moon);
+                c += stars + night.glow(d) + night.ground(d, ground_color);
+                if night.has_aurora() && !at.no_aurora {
+                    c += night.aurora(d, if at.bare { aurora::AURORA_BARE_TEXEL } else { at.texel });
+                }
+                return self.composite_clouds(d, c, through_discs, at, ground_color);
+            }
+            let mut stars = if points { night.deep_sky(d, at.texel) } else { Vec3f::default() };
+            // The scene's sun as a star: its bloom and corona behind the bodies, the bloom going with what of its disc
+            // they hide.
+            if let (Some(star), true) = (&self.key_star, points && open) {
+                stars += star.look.halo(d, at.texel, star.peak, star.shown) * night.transmittance_toward(d);
+            }
+            if let Some(bodies) = &self.bodies {
+                if open {
+                    let texel = body_texel;
+                    let (light, through) = bodies.at(d, texel, self.body_edge(d, atmo, texel));
+                    if through < 1.0 {
+                        stars = stars * through + light * night.transmittance_toward(d);
+                        past_bodies = through;
+                    } else {
+                        stars += light * night.transmittance_toward(d);
+                    }
+                }
+            }
             // under a floor its ground carries the night air below the horizon (`floor_ground`)
             c += stars + floor.map_or_else(|| night.glow(d) + night.ground(d, ground_color), |(_, _, ground)| if d.y < 0.0 { ground } else { night.glow(d) });
             // The aurora (plan hdri-7 §4): diffuse light behind the clouds, outside the points, so it lights the dome
@@ -1844,6 +3422,46 @@ impl Env {
                 };
             }
         }
+        if past_bodies < 1.0 {
+            discs *= past_bodies;
+        }
+        self.composite_clouds(d, c, discs, at, ground_color)
+    }
+
+    /// The deep sky and the bodies along `d` where a black hole bends it (`SkyBodies::lens`): the deep sky and the bodies
+    /// farther than the hole (the first `behind` of the far-to-near list) read along the bent look over its footprint
+    /// (`Lens::taps`), under what the hole lets through and its disk's light, the nearer bodies over all; and `discs` (the
+    /// sun's and the moon's along `d`) by what of them all these leave. The discs and the key star's bloom stay where the
+    /// key reckons them, unbent: the key, its refinement and the keyless copy all read them there. (The key itself does
+    /// not reckon with the hole: a sun behind its shadow still lights the scene.)
+    #[allow(clippy::too_many_arguments)]
+    fn through_hole(&self, d: Vec3f, atmo: &atmosphere::Atmosphere, night: &night::NightSky, bodies: &bodies::SkyBodies, behind: usize, lens: &black_hole::Lens, texel: f32, points: bool, discs: Vec3f) -> (Vec3f, Vec3f) {
+        // (the bodies behind the hole hide the discs where they are drawn, along the bent taps: the share they leave)
+        let (mut sky, mut past) = (Vec3f::default(), lens.through);
+        if lens.through > 0.0 {
+            let (n, width) = lens.taps();
+            let mut left = 0.0f32;
+            for i in 0..n {
+                let s = lens.tap(i, n);
+                let c = if points { night.deep_sky(s, width) } else { Vec3f::default() };
+                let (light, through) = bodies.at_range(s, width, self.body_edge(s, atmo, width), 0..behind);
+                sky += c * through + light * night.transmittance_toward(s);
+                left += through;
+            }
+            sky = sky * (lens.through / n as f32);
+            past *= left / n as f32;
+        }
+        let halo = match (&self.key_star, points) {
+            (Some(star), true) => star.look.halo(d, texel, star.peak, star.shown) * night.transmittance_toward(d),
+            _ => Vec3f::default(),
+        };
+        sky += halo * past + lens.light * night.transmittance_toward(d);
+        let (light, through) = bodies.at_range(d, texel, self.body_edge(d, atmo, texel), behind..bodies.count());
+        (sky * through + light * night.transmittance_toward(d), discs * (past * through))
+    }
+
+    /// The cloud layers and the discs over `c`, the sky behind them along `d` (the last part of `sky_layers_behind`).
+    fn composite_clouds(&self, d: Vec3f, mut c: Vec3f, mut discs: Vec3f, at: Sampling, ground_color: Vec3f) -> Vec3f {
         // The cloud layers (design §2.2): every entry, and the discs behind them, by distance (cloud_stack.rs). Their
         // darkness is each layer's Brightness, never the weather's cloud_gain.
         if let Some(stack) = &self.cloud_stack {
@@ -1857,7 +3475,15 @@ impl Env {
         if let Some(layer) = &self.clouds {
             let s = layer.sample(d);
             if s.alpha > 0.0 {
-                let lit = layer.shade(&s, self.cloud_sun, self.cloud_ambient);
+                let lit = match &self.cloud_town {
+                    // a town's lamps light the deck from below where this view meets it, sent back by the one law for
+                    // light from below (`below_reflectance`, the layer a sheet of this cover)
+                    Some(town) => {
+                        let back = cloud_light::below_reflectance(cloud_light::LightFamily::Classic, s.alpha, 0.0);
+                        layer.shade(&s, self.cloud_sun, self.cloud_ambient) + town.along(d) * back
+                    }
+                    None => layer.shade(&s, self.cloud_sun, self.cloud_ambient),
+                };
                 c = c * (1.0 - s.alpha) + lit * (s.alpha * gain);
             }
             // Only a texel on a disc pays for the second cloud lookup.
@@ -1879,11 +3505,46 @@ impl Env {
                     // The ground under the layer, lit by the same dome (as the
                     // clouds see it, greyed by their cover), lights the bases.
                     let ground = self.cloud_floor(ground_color) * volume.sky_light(self.cloud_ambient);
-                    c = c * (1.0 - m.alpha) + volume.shade(&m, self.volume_sun, self.cloud_ambient, ground) * gain;
+                    // and a town's lamps light them from below, where this view meets the base, sent back by the one law
+                    // for light from below at the march's opacity (`below_reflectance`)
+                    let town = match &self.volume_town {
+                        Some(town) => town.along(d) * (cloud_light::below_reflectance(cloud_light::LightFamily::Classic, m.alpha, 0.0) * m.alpha),
+                        None => Vec3f::default(),
+                    };
+                    c = c * (1.0 - m.alpha) + (volume.shade(&m, self.volume_sun, self.cloud_ambient, ground) + town) * gain;
                 }
             }
         }
         c
+    }
+
+    /// How wide the key star's limb is filtered for a lookup `texel` wide: over the sub-samples' spacing where the bake
+    /// refines its texels (`refined_spacing`), else over the texel.
+    fn star_edge(&self, _star: &KeyStar, atmo: &atmosphere::Atmosphere, texel: f32) -> f32 {
+        let crossed = self.disc_covers.is_some_and(|covers| covers.sun_crossed);
+        refined_spacing(atmo.sun_outer_radius(), crossed, texel).map_or(texel, |n| texel / n as f32)
+    }
+
+    /// How wide the bodies' outlines are ramped along `d` for a lookup `texel` wide: the texel, but over a star's disc a
+    /// body's outline crosses (the scene's sun, or a star drawn as a body), where the bake samples the texels on a
+    /// lattice (`hot_reaches`), the lattice's spacing (each sub-sample has a row and a column of its own), so each
+    /// sub-sample finds the disc behind the outline or not: a ramp a texel wide multiplied into the disc's light let the
+    /// disc's limb through an outline just past it (a body 3 % wider than the star, centred on it, showed a bright arc),
+    /// and a covered disc must leak none.
+    fn body_edge(&self, d: Vec3f, atmo: &atmosphere::Atmosphere, texel: f32) -> f32 {
+        let mut edge = texel;
+        if self.key_star.as_ref().is_some_and(|star| star.crossed) {
+            let crossed = self.disc_covers.is_some_and(|covers| covers.sun_crossed);
+            edge = edge.min(edge_over_disc(d, atmo.disc_dir(), atmo.sun_outer_radius(), crossed, texel));
+        }
+        if let Some(bodies) = &self.bodies {
+            for (centre, radius, crossed) in bodies.star_discs() {
+                if crossed {
+                    edge = edge.min(edge_over_disc(d, centre, radius, true, texel));
+                }
+            }
+        }
+        edge
     }
 
     /// The floor's far model along `d` (map frame) for the lookup `at` (plan hdri-8): None above the horizon and
@@ -1894,6 +3555,10 @@ impl Env {
         match &self.floor {
             Some(floor) if d.y < 0.0 => {
                 let near = match &self.floor_planes {
+                    // (planes with the sky's share, a Mountain drawn as baked ranges, draw their water with their ground
+                    // and its air (`ranges_at`): it is not the floor's lake, which `floor_waters` would lay over that once
+                    // more; and their ice lane holds the water's class, `ranges_water`)
+                    Some(planes) if !at.bare && planes.sky_share() => planes.sample(d).map(|(t, w)| (floor::FloorTexel { water: 0.0, ice: 0.0, ..t }, w)),
                     Some(planes) if !at.bare => planes.sample(d),
                     _ => None,
                 };
@@ -1916,6 +3581,12 @@ impl Env {
         let Some(floor) = &self.floor else { return 0.0 };
         if !(wet > 0.0) || !(d.y < 0.0) {
             return 0.0;
+        }
+        // (a runway: one film over the pavement, water standing only in its worn wheel paths)
+        if matches!(puddles, weather::Puddles::Even | weather::Puddles::Field) {
+            if let Some(cover) = floor.runway_standing(d, wet) {
+                return cover;
+            }
         }
         match puddles {
             weather::Puddles::Dry => 0.0,
@@ -2075,6 +3746,10 @@ impl Env {
         for &(l, irradiance, radius) in &self.glints {
             water += floor::glitter(v, l, rings, irradiance, radius, rough, rough.max(rain.all()), at.texel, weather::WATER_F0);
         }
+        // and a runway's lights, drawn out toward the eye by the rain's slopes as the damp ground's (`damp_sheen`)
+        if let Some(floor) = self.floor.as_ref().filter(|floor| floor.has_runway_lights()) {
+            water += floor.runway_mirrored(d, rough, at.texel, weather::WATER_F0, &self.far_light_kept(vec3f(d.x, -d.y, d.z)));
+        }
         water
     }
 
@@ -2139,7 +3814,66 @@ impl Env {
         for &(l, irradiance, radius) in &self.glints {
             sheen += floor::glitter(v, l, up, irradiance, radius, rough, rough, at.texel, weather::WATER_F0);
         }
+        // and a runway's lights, each drawn out toward the eye into a long streak by the same facets
+        if let Some(floor) = self.floor.as_ref().filter(|floor| floor.has_runway_lights()) {
+            sheen += match at.runway_mirror.filter(|table| table.texel == at.texel) {
+                Some(table) => table.at(d, self.params.rotation_deg, &|y| self.runway_mirror_row(floor, table, y)),
+                None => floor.runway_mirrored(d, rough, at.texel, weather::WATER_F0, &self.far_light_kept(vec3f(d.x, -d.y, d.z))),
+            };
+        }
         sheen
+    }
+
+    /// Row `y` of `table`: the runway's lights in the damp film along each texel's centre, as `damp_sheen` takes them
+    /// there (the same directions, slopes and footprint, so an unjittered bake reading it draws its own bits).
+    fn runway_mirror_row(&self, floor: &floor::FloorModel, table: &RunwayMirror, y: usize) -> Vec<Vec3f> {
+        let (width, height) = (table.width, table.rows.len());
+        let v = (y as f32 + 0.5) / height as f32;
+        (0..width)
+            .map(|x| {
+                let d = rotate_y(vec(ibl::equirect_uv_to_dir([(x as f32 + 0.5) / width as f32, v])), -self.params.rotation_deg);
+                if !(d.y < 0.0) {
+                    return Vec3f::default();
+                }
+                let rough = floor.damp_slopes_at(d, table.texel);
+                floor.runway_mirrored(d, rough, table.texel, weather::WATER_F0, &self.far_light_kept(vec3f(d.x, -d.y, d.z)))
+            })
+            .collect()
+    }
+
+    /// The table of a wet runway's mirrored lights for the bakes `width` wide (`RunwayMirror`): the one held when it is
+    /// that wide, else a new empty one, held from now on. None but on a wet floor with a runway's lights (or should the
+    /// lock be poisoned: the lookups then work them out themselves).
+    fn runway_mirror_for(&self, width: usize) -> Option<std::sync::Arc<RunwayMirror>> {
+        let wet = self.weather.as_ref().is_some_and(|weather| weather.mirrors());
+        if !wet || !self.floor.as_ref().is_some_and(|floor| floor.has_runway_lights()) {
+            return None;
+        }
+        let width = width.max(2);
+        let mut held = self.runway_mirror.lock().ok()?;
+        match held.as_ref() {
+            Some(table) if table.width == width => Some(table.clone()),
+            _ => {
+                let table = std::sync::Arc::new(RunwayMirror::new(width));
+                *held = Some(table.clone());
+                Some(table)
+            }
+        }
+    }
+
+    /// Forgets the mirrored lights' table (what they are mirrored over changed).
+    fn drop_runway_mirror(&mut self) {
+        if let Ok(held) = self.runway_mirror.get_mut() {
+            *held = None;
+        }
+    }
+
+    /// Lets go of a wet runway's mirrored lights' table (`RunwayMirror`, 12 bytes a texel of every row a bake read:
+    /// about 3 MB at 1024 wide, 12 MB at 2048 and 50 MB at 4096 for the ground's half), dropped on the calling thread:
+    /// the refinement's last antialiasing pass is done with it. A later bake of this Env makes its rows again.
+    pub fn forget_runway_mirror(&self) {
+        let table = self.runway_mirror.lock().ok().and_then(|mut held| held.take());
+        drop(table);
     }
 
     /// The floor's light, measured once in the first phase (plan hdri-8 T2): `floor_lit` from the sky's L1 moments
@@ -2166,7 +3900,10 @@ impl Env {
         // a candle light's model outdoors takes this light too (its key's direction, the ground's albedo round it)
         if self.studio.has_candles() {
             let ground = self.params.floor.as_ref().filter(|f| f.on).map_or(Vec3f::all(0.2), |_| Vec3f::all(0.2));
-            self.studio.light_candles_outdoors(self.floor_lit, key.map(vec), ground);
+            // (a floor candle's pool but where its foot stands on a mesh scene's face: on a yacht's table the mesh
+            // pass lights the faces with the flames, `candle_irradiance`)
+            let scene = self.floor.as_ref().and_then(|floor| floor.meshes()).cloned();
+            self.studio.light_candles_outdoors(self.floor_lit, key.map(vec), ground, &|foot| stands_on_mesh(scene.as_deref(), foot));
         }
         // (and on a wet ground: its damp ground's glare, `damp_sheen`, and the puddles a rain roughens, `rain_puddle`)
         let wet = self.weather.as_ref().is_some_and(|weather| weather.mirrors());
@@ -2293,7 +4030,7 @@ impl Env {
     /// one cannot go to the GPU. A part the jitters share (all but the near bits) is built once, with the first jitter's
     /// volumes, and goes as its key with the others' (the renderer holds it from the first).
     fn cloud_ask_by(&self, width: usize, asker: cloud_volume_gpu::AskFor, mode: cloud_volume_gpu::GpuMode, jitters: &[[f32; 2]], resident: &dyn Fn(u64) -> bool) -> Option<cloud_volume_gpu::CloudAsk> {
-        let stack = self.cloud_stack.as_ref()?;
+        let stack = self.clouds_env().cloud_stack.as_ref()?;
         let mut volumes: Vec<cloud_volume_gpu::VolumeUpload> = Vec::new();
         for &jitter in jitters {
             let built: Vec<u64> = volumes.iter().flat_map(|v| v.parts.iter()).filter(|p| p.data.is_some()).map(|p| p.key).collect();
@@ -2309,14 +4046,14 @@ impl Env {
     /// The key [`Self::cloud_ask_in`]'s ask would have, without building it: a host that kept the records of an ask
     /// attaches them again under it (a drag of a light row other than Silver lining marches nothing).
     pub fn cloud_ask_key(&self, width: usize, mode: cloud_volume_gpu::GpuMode) -> Option<u64> {
-        self.cloud_stack.as_ref()?.gpu_ask_key(width, mode, cloud_volume_gpu::AskFor::Preview)
+        self.clouds_env().cloud_stack.as_ref()?.gpu_ask_key(width, mode, cloud_volume_gpu::AskFor::Preview)
     }
 
     /// The records among `records` this map's cloud volumes read at `width` in `mode` with their texels' directions moved
     /// by `jitter` texels, one a volume in its order (an antialiasing bake's, `Self::bake_rows_jittered_with`): all or
     /// nothing (design §12.11 item 4.5), Err naming a volume that has none.
     pub fn cloud_records_for(&self, width: usize, mode: cloud_volume_gpu::GpuMode, jitter: [f32; 2], records: &[std::sync::Arc<cloud_volume_gpu::GpuRecord>]) -> Result<Vec<std::sync::Arc<cloud_volume_gpu::GpuRecord>>, String> {
-        match self.cloud_stack.as_ref() {
+        match self.clouds_env().cloud_stack.as_ref() {
             Some(stack) => stack.gpu_records_for(width, mode, jitter, records),
             None => Err("the map has no cloud stack".to_string()),
         }
@@ -2346,6 +4083,32 @@ impl Env {
     /// the drawn irradiance on the ground, b/r 1.30 against 0.99. Records of the CPU mode are the CPU's own march, which
     /// `Env::new` measured: nothing is measured again.
     pub fn attach_cloud_records_in(&mut self, width: usize, mode: cloud_volume_gpu::GpuMode, records: &[std::sync::Arc<cloud_volume_gpu::GpuRecord>]) -> Result<(), String> {
+        self.attach_cloud_records_par(width, mode, records, &|| false, &caster::serial_rows)
+    }
+
+    /// [`Self::attach_cloud_records_in`] with a studio's room (and its casters' bloom) built again by `run`'s rows,
+    /// polling `cancelled`, as [`Self::with_floor_par`] spreads its own: when it stopped (or the runner skipped a row)
+    /// the room is left half built and the map must be dropped, so a caller checks its token after it.
+    pub fn attach_cloud_records_par(
+        &mut self,
+        width: usize,
+        mode: cloud_volume_gpu::GpuMode,
+        records: &[std::sync::Arc<cloud_volume_gpu::GpuRecord>],
+        cancelled: &dyn Fn() -> bool,
+        run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
+    ) -> Result<(), String> {
+        // A studio's clouds are its outside's: they take the records, and the room's daylight is read again from the
+        // outside as the map now draws it (`relight_room`). Records of the CPU mode are the CPU's own march, which the
+        // room was lit by when the map was made: nothing is built again.
+        if self.cloud_stack.is_none() {
+            if let Some(outside) = self.window_sky.as_mut() {
+                outside.attach_cloud_records_in(width, mode, records)?;
+                if mode != cloud_volume_gpu::GpuMode::Cpu {
+                    self.relight_room(width, cancelled, run);
+                }
+                return Ok(());
+            }
+        }
         match self.cloud_stack.as_mut() {
             Some(stack) => stack.attach_gpu_records(width, mode, records)?,
             None => return Err("the map has no cloud stack".to_string()),
@@ -2377,23 +4140,439 @@ impl Env {
         if let Some((band, turn)) = self.skyline.clone() {
             self.city_skirt = Some(self.skirt_for(&band, turn));
         }
+        self.relight_foliage();
+    }
+
+    /// What `light_foliage` made of this map's sky for the ground under its mesh scene, made again on the sky as a bake
+    /// draws it once the GPU's records are attached (`measure_drawn_light`): the aureole's share and the things' own
+    /// light (`mesh_glow`) were read from `Env::new`'s march of the clouds, while the mesh pass lights the things under
+    /// the drawn one. The sun maps and the sky grid stay (they hold the scene, not the sky); while it reads the sky the
+    /// floor is as `light_foliage` found it, without them. 176 lookups that read the records; nothing without a scene.
+    fn relight_foliage(&mut self) {
+        let lit = self.floor.as_ref().filter(|floor| floor.takes_mesh_shadows()).and_then(|floor| floor.meshes()).is_some_and(|scene| !scene.instances().is_empty());
+        if !lit {
+            return;
+        }
+        let none = [Vec3f::default(); mesh_light::GLOW_BANDS];
+        let (sun, sky) = self.floor.as_ref().map_or((None, None), |floor| floor.mesh_light());
+        self.floor = self.floor.take().map(|floor| floor.with_aureole(0.0).with_mesh_light(None, None, none));
+        let aureole = self.aureole_share();
+        let glow = sun.as_deref().map_or(none, |sun| self.mesh_glow(sun));
+        self.floor = self.floor.take().map(|floor| floor.with_aureole(aureole).with_mesh_light(sun, sky, glow));
+    }
+
+    /// This map for clouds the CPU marches after all, where its build left them to the GPU (`BakeIntent::clouds_on_gpu`)
+    /// and no records came (the GPU failed, stalled, or compiles their shader under a held bake; they did not fit; the
+    /// ask was never made): the sun-depth grids its build left unfilled are filled, the rows spread by `run`, polling
+    /// `cancelled`, and what `new_for_bake_par` measured on the CPU's march and left (the light under the clouds, and the
+    /// skyline's skirt held to the ground it lights) is measured as it would have been, so it bakes the map of a build
+    /// without the intent, bit for bit. Called before anything else reads its clouds on the CPU (the strip's light, the
+    /// bake). A map that left nothing, or whose clouds march from the GPU's records, is returned unchanged. None when
+    /// `cancelled` stopped the fill.
+    pub fn with_clouds_on_cpu_par(mut self, cancelled: &dyn Fn() -> bool, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> Option<Env> {
+        if !self.clouds_deferred || self.has_cloud_records() {
+            return Some(self);
+        }
+        if let Some(stack) = &self.cloud_stack {
+            stack.fill_sun_levels(cancelled, run).ok()?;
+        }
+        self.clouds_deferred = false;
+        // (a covered map, its stack built, so no image is its whole base; no floor and no wet ground, which fill at the
+        // build: `new_for_bake_par`'s measurement alone, then the skirt it was built after)
+        self.measure_cover_light(Sampling { bare: true, ..Sampling::default() });
+        if let Some((band, turn)) = self.skyline.clone() {
+            self.city_skirt = Some(self.skirt_for(&band, turn));
+        }
+        Some(self)
     }
 
     /// Its cloud stack, when it has one (test support: the GPU crate's tests march its volumes on the CPU).
     #[doc(hidden)]
     pub fn cloud_stack(&self) -> Option<&cloud_stack::CloudStack> {
-        self.cloud_stack.as_ref()
+        self.clouds_env().cloud_stack.as_ref()
     }
 
     /// Whether every cloud volume of this map marches from the GPU's records.
     pub fn has_cloud_records(&self) -> bool {
-        self.cloud_stack.as_ref().is_some_and(|stack| stack.has_gpu_records())
+        self.clouds_env().cloud_stack.as_ref().is_some_and(|stack| stack.has_gpu_records())
     }
 
     /// The width of the GPU's records the light under the clouds was measured on (`attach_cloud_records_in`), which
     /// `skyline_light` then reads the sky at: that light is that width's alone. None where the light is `Env::new`'s.
     pub fn drawn_light_width(&self) -> Option<usize> {
-        self.drawn_light_width
+        self.clouds_env().drawn_light_width
+    }
+
+    /// The Env whose clouds this map draws: its own, or in Studio mode its outside's (`window_sky`: a hybrid's outdoor
+    /// scene, the sky a window shows), whose cloud volumes the GPU marches as a sky's are (`cloud_ask_in`,
+    /// `attach_cloud_records_in`). Without the records a studio's outside marched them on the CPU, another law (under
+    /// a Stratocumulus, sun 40 degrees up, the deck three times as bright as the map of the same sky, its gaps ragged),
+    /// which lit the room through its open sides as brightly.
+    fn clouds_env(&self) -> &Env {
+        match &self.window_sky {
+            Some(outside) if self.cloud_stack.is_none() => outside,
+            _ => self,
+        }
+    }
+
+    /// A studio's room built again under its outside as a bake `width` wide draws it, once the outside's cloud volumes
+    /// read the GPU's records of that width (`attach_cloud_records_in`): the daylight through its open sides and
+    /// windows, its bounce and its floor's mirror of the outside were read from the CPU's march when the map was made.
+    /// What was read from the room or the outside before is read again, as [`Self::with_floor_par`] does: the casters'
+    /// bloom (what stands behind a caster is the outside and the room's light) is rastered again, and the key is
+    /// measured again on the next ask. One build of the room, its rows spread by `run`, polling `cancelled`; only for
+    /// a studio whose outside has cloud volumes. Stopped, it leaves the room half built: the caller drops the map.
+    fn relight_room(&mut self, width: usize, cancelled: &dyn Fn() -> bool, run: caster::RowRunner) {
+        let Some(room) = self.params.studio.room.clone().filter(|_| self.params.mode() == Mode::Studio) else {
+            return;
+        };
+        let at = Sampling::bake(width, None);
+        self.room_width = width;
+        if !build_room_under(&mut self.studio, &room, self.window_sky.as_deref_mut(), at, self.ground_slot.as_ref(), cancelled, run) {
+            return;
+        }
+        if !self.studio.bloom_casters().is_empty() {
+            self.studio.clear_caster_blooms();
+            if !self.build_caster_bloom(self.bloom_width, cancelled, run) {
+                return;
+            }
+        }
+        self.measured_key = OnceLock::new();
+    }
+
+    /// This map with `scene` standing on its floor (mesh_scene.rs): its shadows and the sky it hides fall on the
+    /// floor's ground in every bake (`floor::FloorModel::cast_on_ground`), the guardrail and its grass take its shadow,
+    /// and [`Self::meshes_over`] draws it over a bake. A map without a floor has nothing for it to stand on and is
+    /// returned unchanged.
+    pub fn with_meshes(mut self, scene: std::sync::Arc<mesh_scene::MeshScene>) -> Env {
+        self.floor = self.floor.take().map(|floor| floor.with_meshes(Some(scene)));
+        let _ = self.light_foliage(false, &|n, f| (0..n).for_each(f), &|| false);
+        self
+    }
+
+    /// What the floor needs to shade the ground under its mesh scene, once this map's sky and key are made (the bake's
+    /// Env builds it last, `new_for_bake_par`; `with_meshes` when a scene is set on a built one): the share of the sky
+    /// round the key a thing hides with it (`aureole_share`), the scene seen from the key (`MeshScene::sun_maps`, made
+    /// again only when the key moves) and the sky it hides (`MeshScene::ground_sky`, made once a scene), over `run`'s
+    /// workers; a `held` bake's sun maps and sky coarse (a drag of the sun makes them again at each step). Nothing
+    /// without a scene or on a ground that takes no shadow from one (`FloorModel::takes_mesh_shadows`: nothing would
+    /// read them); false once `cancelled` while it worked.
+    fn light_foliage(&mut self, held: bool, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)), cancelled: &dyn Fn() -> bool) -> bool {
+        let Some(scene) = self.floor.as_ref().filter(|floor| floor.takes_mesh_shadows()).and_then(|floor| floor.meshes()).cloned() else { return true };
+        if scene.instances().is_empty() {
+            return true;
+        }
+        let aureole = self.aureole_share();
+        let key = self.floor_light().and_then(|light| light.key_dir).map(vec);
+        let sun = key.filter(|k| k.y > floor::KEY_LOWEST).and_then(|k| scene.sun_maps(k, held, run, cancelled));
+        let sky = scene.ground_sky(held, run, cancelled);
+        let glow = sun.as_deref().map_or([Vec3f::default(); mesh_light::GLOW_BANDS], |sun| self.mesh_glow(sun));
+        self.floor = self.floor.take().map(|floor| floor.with_aureole(aureole).with_mesh_light(sun, sky, glow));
+        !cancelled()
+    }
+
+    /// The light a mesh scene's things send down to the ground where they hide its sky, as a share of the sky they hide
+    /// per band of the sky the ground hides (`mesh_light::SunMaps::glow`), under this map's light as the mesh pass takes it (`Self::mesh_layer`): the key at
+    /// normal incidence, and the sky and the ground the map draws, on a face turned up and one turned down (AUREOLE_LOOKS
+    /// cosine-spread looks at each half, the key's disc and glow left out, as the pass's table of them leaves them out).
+    fn mesh_glow(&self, sun: &mesh_light::SunMaps) -> [Vec3f; mesh_light::GLOW_BANDS] {
+        let lit = &self.floor_lit;
+        let k = sun.key();
+        // (the key as the clouds let it through, as the pass lights the things by it)
+        let cover = self.key_through_cover();
+        let key_light = if lit.sun_key { Some(lit.sun) } else { lit.moon_key }.map_or(Vec3f::default(), |e| e * self.scale);
+        let key_light = vec3f(key_light.x * cover.x, key_light.y * cover.y, key_light.z * cover.z);
+        let discs = self.sky_discs();
+        let reach = if lit.sun_key { discs.sun.map(|sun| sun.radius * (1.0 + 0.5 * sun.softness)) } else { discs.moon.map(|moon| moon.tan_radius.atan()) };
+        let off = reach.unwrap_or(0.0).max(3.0 * floor::KEY_DISC).cos();
+        let seen = |d: Vec3f| (d.dot(k) <= off).then(|| self.radiance(rotate_y(d, self.params.rotation_deg)));
+        let half = |down: bool| {
+            let mut e = Vec3f::default();
+            for i in 0..AUREOLE_LOOKS {
+                let q = i as f32 + 0.5;
+                let r = (q / AUREOLE_LOOKS as f32).sqrt();
+                let a = q * 2.399_963;
+                let y = (1.0 - r * r).max(0.0).sqrt();
+                if let Some(l) = seen(vec3f(r * a.cos(), if down { -y } else { y }, r * a.sin())) {
+                    e += l;
+                }
+            }
+            e * (std::f32::consts::PI / AUREOLE_LOOKS as f32)
+        };
+        sun.glow(key_light, half(false), half(true), &seen)
+    }
+
+    /// The share of the sky's light on level ground (by luminance) that comes from within `floor::AUREOLE_DEG` of the
+    /// key, its drawn disc and glow left out: AUREOLE_LOOKS cosine-spread looks at the map's sky. None of it without a
+    /// key over the horizon.
+    fn aureole_share(&self) -> f32 {
+        let Some(k) = self.floor_light().and_then(|light| light.key_dir).map(vec).filter(|k| k.y > 0.0) else { return 0.0 };
+        let discs = self.sky_discs();
+        let reach = discs.sun.map_or(0.0, |sun| sun.radius * (1.0 + 0.5 * sun.softness)).max(3.0 * floor::KEY_DISC);
+        let (off, near) = (reach.cos(), floor::AUREOLE_DEG.to_radians().cos());
+        let (mut all, mut round) = (0.0f32, 0.0f32);
+        for i in 0..AUREOLE_LOOKS {
+            let q = i as f32 + 0.5;
+            let r = (q / AUREOLE_LOOKS as f32).sqrt();
+            let a = q * 2.399_963;
+            let d = vec3f(r * a.cos(), (1.0 - r * r).max(0.0).sqrt(), r * a.sin());
+            let c = d.dot(k);
+            if c > off {
+                continue;
+            }
+            let l = self.radiance(rotate_y(d, self.params.rotation_deg));
+            let y = 0.2126 * l.x + 0.7152 * l.y + 0.0722 * l.z;
+            all += y;
+            if c > near {
+                round += y;
+            }
+        }
+        if all > 0.0 { round / all } else { 0.0 }
+    }
+
+    /// Whether a mesh scene stands on this map's floor ([`Self::with_meshes`]).
+    pub fn has_meshes(&self) -> bool {
+        self.floor.as_ref().is_some_and(|floor| floor.meshes().is_some_and(|scene| !scene.is_empty()))
+    }
+
+    /// What the mesh scene standing on the floor ([`Self::with_meshes`]) lays over `map`, this Env's bake at its width
+    /// ([`Self::bake_par`], or an antialiasing pass's mean), lit by this map's own key and sky (mesh_pass.rs): only the
+    /// texels its instances and lines cover are traced, their rows spread by `run` as a bake's are, and stopped where
+    /// the guardrail, a street lamp or the skyline's strip stands nearer. The map is only read; the layer is laid by
+    /// the caller (`MeshLayer::lay`, and `MeshLayer::lay_shown` over the map split for the viewer). None without a
+    /// scene and once `cancelled`.
+    pub fn mesh_layer(&self, map: &EnvMap, quality: mesh_pass::MeshQuality, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)), cancelled: &(dyn Fn() -> bool + Sync)) -> Option<(mesh_pass::MeshLayer, mesh_pass::MeshPassStats)> {
+        let (stats, layer) = self.with_mesh_light(map, |scene, light| mesh_pass::draw(scene, light, map, quality, run, cancelled))?;
+        layer.map(|layer| (self.candles_over_meshes(layer), stats))
+    }
+
+    /// [`Self::mesh_layer`] at a quality that takes one in `every` of its shaded looks (`MeshQuality::QUICK`), with what
+    /// it looked at and shaded (`mesh_pass::draw_keeping`), for [`Self::mesh_layer_rest`] over the same map.
+    pub fn mesh_layer_keeping(&self, map: &EnvMap, quality: mesh_pass::MeshQuality, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)), cancelled: &(dyn Fn() -> bool + Sync)) -> Option<(mesh_pass::MeshLayer, mesh_pass::MeshLooks, mesh_pass::MeshPassStats)> {
+        let (stats, drawn) = self.with_mesh_light(map, |scene, light| mesh_pass::draw_keeping(scene, light, map, quality, run, cancelled))?;
+        drawn.map(|(layer, looks)| (self.candles_over_meshes(layer), looks, stats))
+    }
+
+    /// The layer [`Self::mesh_layer`] draws over `map` with every shaded look of the quality `looks` was kept at, from
+    /// those looks ([`Self::mesh_layer_keeping`] over the same map: `mesh_pass::draw_rest`), the same layer without
+    /// looking at the scene again.
+    pub fn mesh_layer_rest(&self, map: &EnvMap, looks: &mesh_pass::MeshLooks, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)), cancelled: &(dyn Fn() -> bool + Sync)) -> Option<(mesh_pass::MeshLayer, mesh_pass::MeshPassStats)> {
+        let (stats, layer) = self.with_mesh_light(map, |scene, light| mesh_pass::draw_rest(scene, light, map, looks, run, cancelled))?;
+        layer.map(|layer| (self.candles_over_meshes(layer), stats))
+    }
+
+    /// The candle lights standing on a mesh scene's faces (a yacht's table, `Studio::candles_over`) drawn over the layer
+    /// again: the bake drew them over the map's own ground, and the layer laid the faces over them. Each covered texel
+    /// takes `lit (1 - cover) + own (1 - keep)`: laid over a map that already holds the candles over its ground, that is
+    /// the candles over the layer's faces and the map's share alike; but where a face stands nearer along the look than
+    /// the candles (`Studio::candles_nearest`), which hides them. The layer as it was without candle lights.
+    fn candles_over_meshes(&self, mut layer: mesh_pass::MeshLayer) -> mesh_pass::MeshLayer {
+        if !self.studio.has_candles() {
+            return layer;
+        }
+        let w = layer.width();
+        let h = (w / 2).max(1);
+        let texel = std::f32::consts::PI / h as f32;
+        let studio = &self.studio;
+        let scene = self.floor.as_ref().and_then(|floor| floor.meshes());
+        let turn = self.params.rotation_deg;
+        layer.redraw(&|i, lit, keep| {
+            let (x, y) = (i as usize % w, i as usize / w);
+            // (the map's texel turned back into the map's own frame, where the candles and the meshes stand)
+            let d = rotate_y(vec(ibl::equirect_uv_to_dir([(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32])), -turn);
+            if let Some((own, cover)) = studio.candles_over(d, texel) {
+                if let (Some(scene), Some(near)) = (scene, studio.candles_nearest(d)) {
+                    if scene.hit(Vec3f::default(), d, near).is_some() {
+                        return;
+                    }
+                }
+                let own = [own.x, own.y, own.z];
+                for k in 0..3 {
+                    lit[k] = lit[k] * (1.0 - cover) + own[k] * (1.0 - *keep);
+                }
+            }
+        });
+        layer
+    }
+
+    /// `draw` handed the mesh scene standing on the floor and the light it is drawn under over `map` (this map's own key
+    /// and sky, the floor's casters, relief, air and lamps: [`Self::mesh_layer`]); None without a scene.
+    fn with_mesh_light<R>(&self, map: &EnvMap, draw: impl FnOnce(&mesh_scene::MeshScene, &mesh_pass::MeshLight) -> R) -> Option<R> {
+        let floor = self.floor.as_ref()?;
+        let scene = floor.meshes()?;
+        let lit = &self.floor_lit;
+        // the key the floor's planes are lit by, and its light at normal incidence (the map's exposure in), as the
+        // clouds let it through, as the ground round the things takes it (`under_cover`): a cloud over the sun dims both
+        let cover = self.key_through_cover();
+        let key = self.floor_light().and_then(|light| light.key_dir).map(vec).and_then(|k| {
+            let e = if lit.sun_key { Some(lit.sun) } else { lit.moon_key };
+            e.map(|e| (k, vec3f(e.x * cover.x, e.y * cover.y, e.z * cover.z) * self.scale))
+        });
+        // how far round the key the map draws its disc and its glow (as the viewer's split takes it)
+        let discs = self.sky_discs();
+        let key_reach = if lit.sun_key { discs.sun.map(|sun| sun.radius * (1.0 + 0.5 * sun.softness)) } else { discs.moon.map(|moon| moon.tan_radius.atan()) };
+        let key_reach = key_reach.unwrap_or(0.0).max(3.0 * floor::KEY_DISC);
+        let scale = self.scale;
+        let shell = self.room_shell.as_ref();
+        let blocked = |p: Vec3f, to: Vec3f| floor.casters_block(p, to) || shell.is_some_and(|shell| shell.blocks(p, to));
+        let nearer = |d: Vec3f, t: f32| floor.caster_before(d, t);
+        // the ground's own relief and plants in front of a point low enough for them to reach (no kind's relief stands
+        // RELIEF_OVER_EYE_M over the flat ground): what the planes' surface (their distance, where they hold the look)
+        // hides of it (`FloorPlanes::ground_hides`: all or none, but blended through the texels along a brow's line),
+        // and of the rest the share the plants there hide, through the tufts' height over the point
+        // (`FloorModel::canopy_at`) along the look's run in them, at CANOPY_DENSITY
+        let eye = floor.eye_m();
+        let planes = self.floor_planes.as_deref();
+        // (a Beach's foredune may rise to the eye: `FloorModel::relief_over_m`)
+        let over_most = floor.relief_over_m(RELIEF_OVER_EYE_M);
+        let hides = |d: Vec3f, t: f32| -> f32 {
+            let over = d.y * t + eye;
+            if !(d.y < 0.0) || over > over_most {
+                return 0.0;
+            }
+            let ground = planes.and_then(|planes| planes.ground_hides(d, t, eye / -d.y)).unwrap_or(0.0);
+            if ground >= 1.0 {
+                return 1.0;
+            }
+            let tall = floor.canopy_at(d.x * t, d.z * t);
+            let plants = if tall > 0.0 && over < tall { 1.0 - (-CANOPY_DENSITY * (tall - over.max(0.0)) / -d.y).exp() } else { 0.0 };
+            1.0 - (1.0 - ground) * (1.0 - plants)
+        };
+        // the air in front of a thing as in front of the ground at its distance, the bake's own lookups
+        let at = Sampling::bake(map.width, None);
+        let ring = self.horizon_ring(at);
+        let at = Sampling { horizon: ring.as_deref(), ..at };
+        let air = |d: Vec3f, dist: f32| self.air_seen(d, dist, at);
+        // (the strip's surfaces stand where its distance plane says, where it covers at least half the look)
+        let behind = |d: Vec3f| match self.city_far_at(d) {
+            Some((s, Some(far), _)) if s[3] >= 0.5 => far,
+            _ => f32::INFINITY,
+        };
+        // (and the candle lights' flames, where some stand among the meshes: a yacht's tea lights on its table)
+        let flames = self.studio.candle_flames();
+        // (and a yacht's roof lamps, each through the scene to its lens: `FloorModel::roof_irradiance`)
+        let roof = floor.roof_lamps_lit();
+        let lamps = |p: Vec3f, n: Vec3f| {
+            let e = if roof { (floor.lamp_irradiance(p, n) + floor.roof_irradiance(p, n, &|from, to, reach| scene.blocks(from, to, reach))) * scale } else { floor.lamp_irradiance(p, n) * scale };
+            if flames.is_empty() { e } else { e + candle_irradiance(&flames, p, n) }
+        };
+        let emit = |at: &mesh_scene::SurfacePoint| floor.deck_glow(at) * scale;
+        let light = mesh_pass::MeshLight {
+            key,
+            disc: floor::KEY_DISC,
+            key_reach,
+            // (the deepest the ground's relief lies: a look runs on past the flat ground to a dune's hollow, and the
+            // planes' relief stops it where it stands, `hides`)
+            eye: floor.eye_m() + floor.relief_below_m(),
+            ground: true,
+            rotation_deg: self.params.rotation_deg,
+            blocked: &blocked,
+            nearer: &nearer,
+            behind: &behind,
+            lamps: &lamps,
+            emit: &emit,
+            // (a yacht's deck: its roofs and glass doors mirror the deck, not the sky behind them)
+            mirror_faces: floor.has_deck(),
+            air: &air,
+            hides: &hides,
+            // (the ground's sun maps, when made for this key)
+            sun: floor.sun_maps().filter(|sun| key.is_some_and(|(k, _)| sun.key().dot(k) > 1.0 - 1.0e-6)),
+            looks_key: Some(self.mesh_looks_key()),
+        };
+        Some(draw(scene, &light))
+    }
+
+    /// What the mesh pass's looks from the camera read of this map besides its mesh scene, the map's size and turn and
+    /// the quality (`mesh_pass::MeshLight::looks_key`): the floor's settings (its casters, relief, plants, eye and the
+    /// ground the things stand on), the floor's planes as attached (their size, top, eye and reach: they are rendered
+    /// from those settings), and the skyline's settings, its strip's distance plane as attached and whether it gives way
+    /// to the floor (where `city_far_at` stands the strip's far surfaces), and whether the weather snows on the floor
+    /// (not in its settings, but the planes are rendered under it). A change that leaves all of it (the haze, the
+    /// clouds, the sky, the exposure) keeps the key, so the pass shades the looks the last one cast. A few hashes a pass:
+    /// the strip's distance plane is read once.
+    fn mesh_looks_key(&self) -> u64 {
+        use makepad_draw::makepad_micro_serde::SerJson;
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.params.floor.as_ref().map(|floor| floor.serialize_json()).hash(&mut h);
+        // (the weather's snow is not in the floor's settings, but the planes are rendered under it: a frozen lake,
+        // blades and relief under the snow)
+        self.floor.as_ref().map(|floor| (floor.eye_m().to_bits(), floor.snowed())).hash(&mut h);
+        self.floor_planes.as_deref().map(|planes| planes.looks_key()).hash(&mut h);
+        self.params.skyline.as_ref().map(|skyline| skyline.serialize_json()).hash(&mut h);
+        if let Some((band, turn)) = self.skyline.as_ref() {
+            (band.w, band.h, turn.to_bits(), band.dist.len()).hash(&mut h);
+            for d in &band.dist {
+                d.to_bits().hash(&mut h);
+            }
+        }
+        (self.city_skirt.is_some(), self.gives_way()).hash(&mut h);
+        h.finish()
+    }
+
+    /// What the air between the eye and a thing `dist` metres off along `d` (the map's own frame) makes of its light, as
+    /// it makes of the ground's that far off in `d`'s azimuth, so a thing fades into the haze as the ground round its
+    /// foot does: the share of its light kept (per channel) and the light the air adds (the map's exposure in). The
+    /// ground side's chain (the ground seen through the air, `Atmosphere::sky_over_at`; the clouds' relighting of it,
+    /// `under_clouds` and `weather::relit_ground`; the weather's veil) is affine in the ground's light, so it is worked
+    /// out for a black and a white ground. Without a viewer height the ground's haze is the older blend by how far
+    /// below level it is seen, not by its distance: a thing then takes the lighter of the blend at its distance's
+    /// ground and the blend at its own look's angle (above level as far below), so its foot fades as the ground round
+    /// it while its top, seen high over the horizon, keeps its own colour. All kept and none added without an
+    /// atmosphere or a floor. Only the air's part of that chain is the thing's: the ground behind the air takes the light
+    /// on the ground under the clouds (`ground_gain`), but a thing is lit by the light the clouds let through already
+    /// (the key through the cover, the drawn sky), so its light takes the chain with a gain of 1. (Taken with the
+    /// ground's gain, a palm under a cloud over the sun kept a third of its light at any distance: the covered sun's
+    /// dimming came twice.)
+    fn air_seen(&self, d: Vec3f, dist: f32, at: Sampling) -> (Vec3f, Vec3f) {
+        let none = (Vec3f::all(1.0), Vec3f::default());
+        let (Some(atmo), Some(floor)) = (&self.atmo, &self.floor) else { return none };
+        if !(dist > 0.0 && dist.is_finite()) {
+            return none;
+        }
+        // the ground point that far off in d's azimuth
+        let level = (d.x * d.x + d.z * d.z).sqrt();
+        let (ax, az) = if level > 1.0e-6 { (d.x / level, d.z / level) } else { (1.0, 0.0) };
+        let s = (floor.eye_m() / dist).min(1.0);
+        // the older blend thins as the ground is seen steeper: the steeper of the two angles is the lighter haze
+        let s = if atmo.viewer_height().is_some() { s } else { (d.y.abs() / (level * level + d.y * d.y).sqrt().max(1.0e-6)).clamp(s, 1.0) };
+        let c = (1.0 - s * s).sqrt();
+        let g = vec3f(ax * c, -s, az * c);
+        let here = self.floor_at(g, at);
+        let keep = here.as_ref().map_or(1.0, |here| here.keep(floor.kind()));
+        let one = Vec3f::all(1.0);
+        let relit = |c: Vec3f| weather::relit_ground(g, self.under_clouds(g, c, atmo, at, here.as_ref(), one), one);
+        let veiled = |c: Vec3f| match &self.weather {
+            Some(weather) => weather.veil_at(g, c, self.weather_sun, self.dome, at.texel),
+            None => c,
+        };
+        let (black, white) = match atmo.viewer_height() {
+            // From a viewer height the clouds relight the air's parts and pass the ground's through by the gain, 1 here
+            // (`weather::aerial_relit`), so the chain is taken whole.
+            Some(_) => (veiled(relit(atmo.sky_over_at(g, Vec3f::default(), keep, dist))), veiled(relit(atmo.sky_over_at(g, one, keep, dist)))),
+            // Without one a modern stack relights the whole ground side by the stack's horizon light over the clear
+            // sky's (`weather::haze_relit`), the ground behind the haze too: only the air's light takes it, the thing's
+            // own light passes through the air as the clear air passes it. (Taken whole, a thing seen within three
+            // degrees of level took the stack's horizon light on its own light, the cover's dimming twice.)
+            None => {
+                let air = atmo.sky_over_at(g, Vec3f::default(), keep, dist);
+                let through = atmo.sky_over_at(g, one, keep, dist) - air;
+                let air = relit(air);
+                (veiled(air), veiled(air + through))
+            }
+        };
+        (white - black, black * self.scale)
+    }
+
+    /// [`Self::mesh_layer`] laid over `map` (its colour; `cancelled`, it is left as it was). Nothing without a scene.
+    pub fn meshes_over(&self, map: &mut EnvMap, quality: mesh_pass::MeshQuality, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)), cancelled: &(dyn Fn() -> bool + Sync)) -> mesh_pass::MeshPassStats {
+        match self.mesh_layer(map, quality, run, cancelled) {
+            Some((layer, stats)) => {
+                layer.lay(&mut map.data);
+                stats
+            }
+            None => mesh_pass::MeshPassStats::default(),
+        }
     }
 
     /// The floor's far model (None without a floor): its kind's recipe and its mean material for the GPU's ask
@@ -2427,10 +4606,13 @@ impl Env {
         if self.floor.is_none() {
             return Some(self);
         }
+        // (a pitch's far ground leaves the wear the planes' mown turf draws to them, by the reach they were drawn with)
+        self.floor = self.floor.take().map(|floor| floor.with_planes_reach(planes.reach()));
         self.floor_match = self.measure_floor_match(&planes);
         self.floor_planes = Some(planes);
         self.held_mirror = None;
         self.lobe_sky = MirrorSky::lazy(MIRROR_LOBE_W);
+        self.drop_runway_mirror();
         if !self.studio.bloom_casters().is_empty() {
             self.studio.clear_caster_blooms();
             if !self.build_caster_bloom(self.bloom_width, cancelled, run) {
@@ -2456,13 +4638,13 @@ impl Env {
         let near = |d: Vec3f, t: &floor::FloorTexel| {
             let ground = floor.sample(d, texel);
             let (bounce, _) = lit.bounce(t.normal, ground.albedo * (1.0 - ground.water));
-            vec(t.albedo) * (lit.day(t.normal, t.key) + bounce) * (1.0 / std::f32::consts::PI)
+            ground.pitched_near(vec(t.albedo)) * (lit.day(t.normal, t.key) + bounce) * (1.0 / std::f32::consts::PI)
         };
         let far = |d: Vec3f| atmo.ground_radiance(floor.sample(d, texel).albedo);
         // a road's asphalt takes its own ratio over the whole turn (the road bends away from its azimuths at R)
         let road = |d: Vec3f| floor.road_share(d, texel);
         let material: Option<&dyn Fn(Vec3f) -> f32> = if floor.kind() == FloorKind::Road { Some(&road) } else { None };
-        floor::FloorMatch::measure(planes, reach, floor.seed(), &near, &far, material)
+        floor::FloorMatch::measure(planes, reach, floor.seed(), &near, &far, material).map(|m| m.standing(floor.standing_m(), planes.eye_m()))
     }
 
     /// [`Self::with_floor_par`] on this thread.
@@ -2509,18 +4691,40 @@ impl Env {
         let mut dome = Dome::default();
         // Each direction stands for an equal share of the hemisphere's 2 pi.
         let share = std::f32::consts::TAU / (ROWS * COLUMNS) as f32;
+        // A slab's droplets put a peak some 2 degrees wide round the sun (cloud_light::droplet_phase), where the looks
+        // stand 11 degrees apart: one look near the sun read the peak as the light of its whole share of the dome (Rooftop
+        // in the clouds' dome 1.35 times its light, its look 2.5 degrees off the sun 12 times its neighbours). A share
+        // the peak reaches into (`dome_cell_near`: DOME_SUN_REACH_DEG round the sun, however high it stands) is the
+        // mean over its own share of looks no further apart than DOME_SUN_STEP_DEG (`dome_cell`), the open sky's as well
+        // as the drawn, each weighted by its own solid angle and sine.
+        let sun_near = self.cloud_stack.as_ref().filter(|stack| stack.has_droplet_peak()).map(|_| atmo.disc_dir()).filter(|sun| sun.y > -DOME_SUN_REACH_DEG.to_radians().sin());
+        // What sky_layers draws with no clouds, and without the points.
+        let open_at = |d: Vec3f| {
+            let open = atmo.sky(d) + self.night.as_ref().map_or(Vec3f::default(), |night| night.glow(d));
+            // The aurora is in what the open sky puts on the ground too, so the cover's gain stays a cover ratio
+            // (plan hdri-7 D9; the ground takes the aurora's light through `NightSky::ground_irradiance`).
+            match &self.night {
+                Some(night) if night.has_aurora() => open + night.aurora(d, aurora::AURORA_BARE_TEXEL),
+                _ => open,
+            }
+        };
         for j in 0..ROWS {
             for i in 0..COLUMNS {
                 let (d, sine) = dome_look(j, i);
+                if let Some(cell) = sun_near.filter(|&sun| dome_cell_near(j, i, sun)).map(|_| dome_cell(j, i, |d| [self.sky_layers(d, atmo, None, at), open_at(d)])) {
+                    let [drawn, open] = cell.mean;
+                    dome.mean += drawn;
+                    dome.open_mean += open;
+                    dome.irradiance += cell.up[0] * share;
+                    dome.open += cell.up[1] * share;
+                    dome.moments[0] += drawn * share;
+                    for k in 0..3 {
+                        dome.moments[k + 1] += cell.toward[k] * share;
+                    }
+                    continue;
+                }
                 let drawn = self.sky_layers(d, atmo, None, at);
-                // What sky_layers draws with no clouds, and without the points.
-                let open = atmo.sky(d) + self.night.as_ref().map_or(Vec3f::default(), |night| night.glow(d));
-                // The aurora is in what the open sky puts on the ground too, so the cover's gain stays a cover ratio
-                // (plan hdri-7 D9; the ground takes the aurora's light through `NightSky::ground_irradiance`).
-                let open = match &self.night {
-                    Some(night) if night.has_aurora() => open + night.aurora(d, aurora::AURORA_BARE_TEXEL),
-                    _ => open,
-                };
+                let open = open_at(d);
                 dome.mean += drawn;
                 dome.open_mean += open;
                 dome.irradiance += drawn * (sine * share);
@@ -2718,14 +4922,17 @@ impl Env {
         if visible > 0.0 {
             // The cone's mean radiance, so radiance x cone solid angle is the
             // sun's irradiance at the ground whatever the disc's size and limb.
-            // A disc under a degree wide: a surface facing it gets all of its
-            // emission (facing 1), and its outer limb, soft edge included, is
-            // the cone that holds it.
+            // A surface facing it gets its emission's cosine-weighted share
+            // (`Atmosphere::sun_facing`: all of it under a degree wide), and
+            // its outer limb, soft edge included, is the cone that holds it.
             let key = EnvSun {
                 dir: sun,
                 radiance: atmo.sun_cone_radiance() * (cover(sun, Disc::Sun) * visible),
                 cos_radius: atmo.sun_cos_radius(),
-                facing: 1.0,
+                // the share of the disc's light a surface facing its centre receives: a star's from its drawn disc (1
+                // under a degree, about 0.99 for a 20 degree star's); the sky's own sun keeps 1 at every size, as it
+                // always has
+                facing: if self.key_star.is_some() { atmo.sun_facing() } else { 1.0 },
                 // The two cosines are separately rounded: the min keeps a tiny soft
                 // edge from putting the covering cone's above the cone's own.
                 cos_cover: outer.cos().min(atmo.sun_cos_radius()),
@@ -2901,7 +5108,7 @@ impl Env {
     fn key_to_world(&self, key: EnvSun) -> EnvSun {
         EnvSun {
             dir: rotate_y(key.dir, self.params.rotation_deg),
-            radiance: key.radiance * self.scale,
+            radiance: tinted(key.radiance * self.scale, self.white),
             ..key
         }
     }
@@ -2930,16 +5137,26 @@ impl Env {
         let mut hot = Vec::new();
         let whole = self.base_image.as_ref().is_some_and(|image| !image.replaces_sky());
         if let Some(atmo) = self.atmo.as_ref().filter(|_| !whole) {
-            if self.params.sky.sun_disc.visible && atmo.disc_dir().y > -0.1 {
+            // (open space with no floor draws its sun under level too)
+            if self.params.sky.sun_disc.visible && (atmo.disc_dir().y > -0.1 || atmo.horizon_dip() > 1.0) {
                 // (where the disc is seen: lifted by the refraction, `Atmosphere::disc_dir`)
                 let crossed = self.disc_covers.is_some_and(|covers| covers.sun_crossed);
                 let dir = rotate_y(atmo.disc_dir(), self.params.rotation_deg);
                 hot.push(HotSpot { dir, radius: atmo.sun_outer_radius(), crossed });
             }
         }
+        // (open space with no floor draws its moon under level too)
+        let unlevelled = self.atmo.as_ref().is_some_and(|atmo| atmo.horizon_dip() > 1.0);
         if let Some((dir, radius)) = self.night.as_ref().filter(|_| !whole).and_then(|night| night.moon_disc()) {
-            if dir.y > -0.1 {
+            if dir.y > -0.1 || unlevelled {
                 hot.push(HotSpot { dir: rotate_y(dir, self.params.rotation_deg), radius, crossed: true });
+            }
+        }
+        // the stars drawn as bodies (plan hdri-space) are discs as bright as the sun's; one a nearer body's outline
+        // crosses takes the lattice, as the sun's does (`Env::body_edge`)
+        if let Some(bodies) = self.bodies.as_ref().filter(|_| !whole) {
+            for (dir, radius, crossed) in bodies.star_discs() {
+                hot.push(HotSpot { dir: rotate_y(dir, self.params.rotation_deg), radius, crossed });
             }
         }
         if let Some(outside) = &self.window_sky {
@@ -2988,6 +5205,25 @@ impl Env {
         self.bake_par_marched(width, volumetric::MARCH_MAX_WIDTH, run)
     }
 
+    /// [`Self::bake_par`] for a bake whose Env the antialiasing passes bake again jittered at this width
+    /// ([`Self::bake_rows_jittered_with`]: a preview's released bake or a refinement's size pass at its chosen width;
+    /// never an export): a wet runway's mirrored lights it works out at every ground texel's centre go into the table
+    /// those bakes read (`RunwayMirror`), so the refinement works them out once a texel, not again in its first
+    /// jittered bake. The texels are bake_par's bits, but for those on a hot spot (a disc's mirror in the wet ground),
+    /// which read the mirrored lights at their texel's centre as the jittered bakes do. Without a wet runway it is
+    /// bake_par.
+    pub fn bake_par_kept(&self, width: usize, run: impl FnOnce(usize, &(dyn Fn(usize) + Sync))) -> EnvMap {
+        let Some(mirror) = self.runway_mirror_for(width) else {
+            return self.bake_par(width, run);
+        };
+        let cache = self.cloud_cache(width, volumetric::MARCH_MAX_WIDTH);
+        let at = Sampling::bake(width, cache.as_ref());
+        let ring = self.horizon_ring(at);
+        let at = Sampling { horizon: ring.as_deref(), runway_mirror: Some(&*mirror), ..at };
+        let radiance = |d: Vec3f| self.radiance_with(d, None, at);
+        bake_par_hot(width, &radiance, &self.hot_spots(), run)
+    }
+
     /// A row-parallel bake whose texels are each sampled `jitter` texels off
     /// their centre ([x along a row, y down the map], a sub-texel offset, each
     /// within +-0.5), handed to `sink(y, row)` row by row instead of kept: for
@@ -3023,7 +5259,11 @@ impl Env {
         let cache = self.cloud_cache(width, volumetric::MARCH_MAX_WIDTH);
         let at = Sampling { gpu, ..Sampling::bake(width, cache.as_ref()) };
         let ring = self.horizon_ring(at);
-        let at = Sampling { horizon: ring.as_deref(), ..at };
+        // (a wet runway's mirrored lights once per texel, at its centre, for every bake of this width: the
+        // antialiasing bakes' jitters would each work them out again, most of the wet pass, where the mirror is the
+        // mean over the texel's footprint already)
+        let mirror = self.runway_mirror_for(width);
+        let at = Sampling { horizon: ring.as_deref(), runway_mirror: mirror.as_deref(), ..at };
         let radiance = |d: Vec3f| self.radiance_with(d, None, at);
         // bake_par_hot's size rounding.
         let width = width.max(2);
@@ -3059,10 +5299,12 @@ impl Env {
         if width.max(2) <= march_max {
             return None;
         }
-        if self.volumetric.is_some() {
+        // (a studio's clouds are its outside's, which reads the cache in its lookups' `at`: `window_sky_at`)
+        let clouds = self.clouds_env();
+        if clouds.volumetric.is_some() {
             return Some(volumetric::CloudCache::new(march_max));
         }
-        self.cloud_stack.as_ref().and_then(|stack| stack.cache_for(march_max))
+        clouds.cloud_stack.as_ref().and_then(|stack| stack.cache_for(march_max))
     }
 
     /// `bake` with the march's width cap as a parameter, so a test can
@@ -3136,9 +5378,12 @@ impl Env {
             return SkyDiscs::default();
         }
         let turn = |v: Vec3f| rotate_y(v, self.params.rotation_deg);
+        // (a spotted star's disc rows carry back its spots' mean dimming for the key; the viewer draws no spots, so its
+        // disc takes that dimming as the map's disc shows it on the mean)
+        let kept = self.key_star.as_ref().map_or(Vec3f::all(1.0), |star| star.look.spots_kept);
         let sun = self.atmo.as_ref().and_then(|atmo| atmo.disc_look()).map(|look| atmosphere::SunDiscLook {
             dir: turn(look.dir),
-            rows: look.rows.map(|row| row * self.scale),
+            rows: look.rows.map(|row| tinted(row * self.scale * kept, self.white)),
             ..look
         });
         let moon = self.night.as_ref().and_then(|night| night.moon_look()).map(|look| night::MoonDiscLook {
@@ -3146,8 +5391,8 @@ impl Env {
             right: turn(look.right),
             up: turn(look.up),
             sun_dir: turn(look.sun_dir),
-            lit: look.lit * self.scale,
-            earthshine: look.earthshine * self.scale,
+            lit: tinted(look.lit * self.scale, self.white),
+            earthshine: tinted(look.earthshine * self.scale, self.white),
             ..look
         });
         SkyDiscs { sun, moon, horizon_dip: self.atmo.as_ref().map_or(0.0, |atmo| atmo.horizon_dip()) }
@@ -3176,10 +5421,12 @@ impl Env {
         }
         let looks = self.sky_discs();
         let mut spots: Vec<(Vec3f, f32)> = Vec::new();
-        if let Some(sun) = looks.sun.filter(|sun| sun.dir.y > -0.1) {
+        // (as `hot_spots`: open space with no floor draws its discs under level too)
+        let unlevelled = looks.horizon_dip > 1.0;
+        if let Some(sun) = looks.sun.filter(|sun| sun.dir.y > -0.1 || unlevelled) {
             spots.push((sun.dir.normalize(), sun.radius * (1.0 + 0.5 * sun.softness)));
         }
-        if let Some(moon) = looks.moon.filter(|moon| moon.dir.y > -0.1) {
+        if let Some(moon) = looks.moon.filter(|moon| moon.dir.y > -0.1 || unlevelled) {
             spots.push((moon.dir.normalize(), moon.tan_radius.atan()));
         }
         if spots.is_empty() {
@@ -3281,9 +5528,7 @@ impl Env {
         // The key's reach: its covering cone (a disc's outer limb, a light's
         // reach box) and two texels past it, which holds the refinement's 1.5
         // around a disc.
-        let step = std::f32::consts::PI / h as f32;
-        let cone = key.cos_cover.min(key.cos_radius).clamp(-1.0, 1.0).acos();
-        let reach = (cone + 2.0 * step).min(std::f32::consts::PI);
+        let reach = makepad_hdri_studio::key_rebake_reach(&key, h);
         let mut keyless = map.clone();
         rebake_cone(&mut keyless, key.dir.normalize(), reach, &self.hot_spots(), &radiance, run);
         Some(keyless)
@@ -3314,6 +5559,34 @@ impl Env {
 /// more than this share of its detail (`MirrorSky::detail_kept`), the share past it scaled back to 0..1: under a
 /// moderate rain the facets spread the mirror over the rows almost everywhere, and the lookup (a whole sky's) is skipped.
 const RAIN_DETAIL_LEAST: f32 = 0.02;
+
+/// A wet runway's lights mirrored in its damp film (`floor::FloorModel::runway_mirrored`) at the centre of every texel
+/// of the preview's bakes `width` wide, made a row at a time as a bake first reads it (`Env::runway_mirror_row`): the
+/// mirror sums every row's lights through the film's facets over the texel's footprint, the dearest lookup of a wet
+/// runway, and the antialiasing pass's jittered bakes read it at the texel their look falls in instead of working it
+/// out again at each jitter (it is the footprint's mean already: the jitter only moves it within the texel).
+struct RunwayMirror {
+    width: usize,
+    texel: f32,
+    rows: Vec<OnceLock<Vec<Vec3f>>>,
+}
+
+impl RunwayMirror {
+    fn new(width: usize) -> RunwayMirror {
+        let height = (width / 2).max(1);
+        RunwayMirror { width, texel: std::f32::consts::TAU / width as f32, rows: (0..height).map(|_| OnceLock::new()).collect() }
+    }
+
+    /// The mirrored lights at the texel `d` (in the map's own frame, the map turned by `rotation_deg`) falls in; a row
+    /// not made yet is made by `row`.
+    fn at(&self, d: Vec3f, rotation_deg: f32, row: &dyn Fn(usize) -> Vec<Vec3f>) -> Vec3f {
+        let r = rotate_y(d, rotation_deg);
+        let [u, v] = ibl::dir_to_equirect_uv([r.x, r.y, r.z]);
+        let x = ((u * self.width as f32).floor() as i64).rem_euclid(self.width as i64) as usize;
+        let y = ((v * self.rows.len() as f32).floor().max(0.0) as usize).min(self.rows.len() - 1);
+        self.rows[y].get_or_init(|| row(y)).get(x).copied().unwrap_or_default()
+    }
+}
 
 /// MirrorSky's size: columns round the turn, evenly spaced in a pseudo-angle (`turn_of`, no trigonometry to read), and
 /// rows from the horizon to the zenith, their sines growing as the square of their index ((j / (h - 1))^2: fine by
@@ -3523,11 +5796,86 @@ pub(crate) const DOME_COLUMNS: usize = 32;
 
 /// Look `i` of the dome's row `j`, and the row's sine of the elevation.
 pub(crate) fn dome_look(j: usize, i: usize) -> (Vec3f, f32) {
-    let sine = (j as f32 + 0.5) / DOME_ROWS as f32;
+    dome_point(j, i, 0.5, 0.5)
+}
+
+/// The direction at (`u`, `v`) (0..1 across the azimuth and up the sine) of the share of the dome look `i` of row `j`
+/// stands for, and its sine of the elevation: (0.5, 0.5) is the look.
+fn dome_point(j: usize, i: usize, u: f32, v: f32) -> (Vec3f, f32) {
+    let sine = (j as f32 + v) / DOME_ROWS as f32;
     let elevation = sine.asin().to_degrees();
     let turn = if j % 2 == 0 { 0.5 } else { 0.0 };
-    let azimuth = (i as f32 + turn) * 360.0 / DOME_COLUMNS as f32;
+    let azimuth = (i as f32 + turn + u - 0.5) * 360.0 / DOME_COLUMNS as f32;
     (dir_from_az_el(azimuth, elevation), sine)
+}
+
+/// How far round the sun (degrees) the droplets' peak reaches into the dome's shares (`Env::dome_light_at`): HG 0.97
+/// (`cloud_light::droplet_phase`) is 2.7 degrees across at half its height and falls under the broad lobe some 8
+/// degrees out.
+const DOME_SUN_REACH_DEG: f32 = 8.0;
+/// The most a share's looks stand apart (degrees, up and across) where the peak reaches it: under half its width.
+const DOME_SUN_STEP_DEG: f32 = 1.0;
+
+/// The elevations (radians) and the azimuths (degrees) the share of the dome look `i` of row `j` spans.
+fn dome_cell_bounds(j: usize, i: usize) -> ((f32, f32), (f32, f32)) {
+    let elevation = |k: usize| (k as f32 / DOME_ROWS as f32).min(1.0).asin();
+    let turn = if j % 2 == 0 { 0.5 } else { 0.0 };
+    let azimuth = |u: f32| (i as f32 + turn + u - 0.5) * 360.0 / DOME_COLUMNS as f32;
+    ((elevation(j), elevation(j + 1)), (azimuth(0.0), azimuth(1.0)))
+}
+
+/// The droplets' peak round the sun along `sun` reaches into the share of the dome look `i` of row `j`: its nearest
+/// point (the sun's elevation and azimuth each held inside the share's) lies within DOME_SUN_REACH_DEG of the sun.
+fn dome_cell_near(j: usize, i: usize, sun: Vec3f) -> bool {
+    let ((lo, hi), (a0, a1)) = dome_cell_bounds(j, i);
+    let elevation = sun.y.clamp(-1.0, 1.0).asin();
+    let mid = 0.5 * (a0 + a1);
+    // (the sun's azimuth wrapped round the share's middle)
+    let azimuth = mid + (az_el_from_dir(sun).0 - mid + 540.0).rem_euclid(360.0) - 180.0;
+    let held = mid + (azimuth - mid).clamp(a0 - mid, a1 - mid);
+    let near = dir_from_az_el(held, elevation.clamp(lo, hi).to_degrees());
+    near.dot(sun) > DOME_SUN_REACH_DEG.to_radians().cos()
+}
+
+/// A dome share's means of two looks (`look` gives both along a direction): over its solid angle (`mean`), weighted by
+/// the sine of the elevation as well (`up`, a level surface's light per share), and the first look's toward each axis
+/// (`toward`, the floor's moments).
+struct DomeCell {
+    mean: [Vec3f; 2],
+    up: [Vec3f; 2],
+    toward: [Vec3f; 3],
+}
+
+/// The means of `look` over the share of the dome look `i` of row `j` stands for, from looks at the middles of equal
+/// steps of the elevation and the azimuth no wider than DOME_SUN_STEP_DEG, each weighted by its own solid angle (the
+/// cosine of its elevation), so no step near the zenith is wider than one near the horizon.
+fn dome_cell(j: usize, i: usize, look: impl Fn(Vec3f) -> [Vec3f; 2]) -> DomeCell {
+    let ((lo, hi), (a0, a1)) = dome_cell_bounds(j, i);
+    let rows = (((hi - lo).to_degrees() / DOME_SUN_STEP_DEG).ceil() as usize).max(1);
+    let columns = (((a1 - a0) * lo.cos() / DOME_SUN_STEP_DEG).ceil() as usize).max(1);
+    let mut cell = DomeCell { mean: [Vec3f::default(); 2], up: [Vec3f::default(); 2], toward: [Vec3f::default(); 3] };
+    let mut solid = 0.0;
+    for b in 0..rows {
+        let elevation = lo + (hi - lo) * (b as f32 + 0.5) / rows as f32;
+        let w = elevation.cos();
+        for a in 0..columns {
+            let d = dir_from_az_el(a0 + (a1 - a0) * (a as f32 + 0.5) / columns as f32, elevation.to_degrees());
+            let seen = look(d);
+            for k in 0..2 {
+                cell.mean[k] += seen[k] * w;
+                cell.up[k] += seen[k] * (w * d.y);
+            }
+            cell.toward[0] += seen[0] * (w * d.x);
+            cell.toward[1] += seen[0] * (w * d.y);
+            cell.toward[2] += seen[0] * (w * d.z);
+            solid += w;
+        }
+    }
+    let scale = 1.0 / solid;
+    for v in cell.mean.iter_mut().chain(cell.up.iter_mut()).chain(cell.toward.iter_mut()) {
+        *v = *v * scale;
+    }
+    cell
 }
 
 
@@ -3545,23 +5893,6 @@ fn floor_mirror_share(d: Vec3f, normal: Vec3f, kept: f32, water: f32, ice: f32) 
     let down = (-d.y).min(1.0);
     let frozen = ice_fresnel(down) * (1.0 - floor::ICE_SNOW_SHARE) * (1.0 - floor::ICE_ROUGHNESS);
     kept * (weather::water_fresnel((-d.dot(normal)).clamp(0.0, 1.0)) * water + frozen * ice)
-}
-
-/// One baked channel made safe for every consumer: NaN becomes 0, a negative
-/// becomes 0 (radiance is never negative) and the rest stays finite. Layer
-/// tests that need the raw values call `Env::radiance` directly.
-fn clean_radiance(v: f32) -> f32 {
-    if v.is_nan() {
-        0.0
-    } else {
-        v.clamp(0.0, MAX_RADIANCE)
-    }
-}
-
-/// A texel's RGB from a radiance: the array crossing plus the clean-up. Both
-/// bakes go through this one function, which is what keeps them bit-identical.
-fn texel(radiance: Vec3f) -> [f32; 3] {
-    [clean_radiance(radiance.x), clean_radiance(radiance.y), clean_radiance(radiance.z)]
 }
 
 /// The serial bake behind `Env::bake`, over any radiance function.
@@ -3590,6 +5921,9 @@ fn bake_par_hot(
     hot: &[HotSpot],
     run: impl FnOnce(usize, &(dyn Fn(usize) + Sync)),
 ) -> EnvMap {
+    if hot.is_empty() {
+        return makepad_hdri_studio::bake_equirect_par(width, radiance, run);
+    }
     // from_fn's size rounding, so the two bakes agree on every request.
     let width = width.max(2);
     let height = (width / 2).max(1);
@@ -3648,6 +5982,9 @@ fn rebake_cone(
     radiance: &(dyn Fn(Vec3f) -> Vec3f + Sync),
     run: impl FnOnce(usize, &(dyn Fn(usize) + Sync)),
 ) {
+    if hot.is_empty() {
+        return makepad_hdri_studio::rebake_cone_par(map, centre, reach, radiance, run);
+    }
     let (width, height) = (map.width, map.height);
     let cos_reach = reach.cos();
     let spots = hot_reaches(hot, width, height);
@@ -3774,6 +6111,26 @@ fn crossed_lattice(radius: f32, step: f32) -> Option<HotPattern> {
     let least = if radius < HOT_MAX_TEXELS * step { CROSSED_LEAST as f32 } else { 1.0 };
     let (points, stride) = fibonacci_points(rows.max(least));
     (points > 1).then_some(HotPattern::Lattice { points, stride })
+}
+
+/// How many sub-samples a row of a texel `step` radians wide takes where the bake refines a disc of angular radius
+/// `radius` (`hot_reaches`): a crossed disc's lattice its points, a disc under HOT_MAX_TEXELS texels the grid's
+/// HOT_SAMPLES; None where the texel is taken whole.
+fn refined_spacing(radius: f32, crossed: bool, step: f32) -> Option<usize> {
+    match (crossed, crossed_lattice(radius, step)) {
+        (true, Some(HotPattern::Lattice { points, .. })) => Some(points),
+        _ if radius < HOT_MAX_TEXELS * step => Some(HOT_SAMPLES),
+        _ => None,
+    }
+}
+
+/// How wide an outline in front of the disc at `centre` (`radius`, crossed or not) is ramped along `d` for a lookup
+/// `texel` wide: the refinement's sub-sample spacing on the texels the disc can touch, else the texel.
+fn edge_over_disc(d: Vec3f, centre: Vec3f, radius: f32, crossed: bool, texel: f32) -> f32 {
+    if !(d.dot(centre) > (radius + 1.5 * texel).min(std::f32::consts::PI).cos()) {
+        return texel;
+    }
+    refined_spacing(radius, crossed, texel).map_or(texel, |n| texel / n as f32)
 }
 
 /// A crossed disc too small in its texels for their lattice to put CROSSED_ROWS rows across it ([`crossed_lattice`]),
@@ -5592,6 +7949,88 @@ mod hybrid_ground_tests {
     }
 
     #[test]
+    fn the_parking_garage_hides_its_battens_behind_its_columns_and_mirrors_them_in_its_floor() {
+        let p = presets::preset("Parking garage").unwrap();
+        let env = Env::new_cancellable(&p, &ImageSet::default(), &|| false).unwrap();
+        // the rows' faces, from the camera: the second row north 14 m off, the first 6 m, both 1.55 m up
+        let face = |i: usize| p.lights[i].space.as_ref().unwrap().position_m;
+        let ([_, y, far], [_, _, near]) = (face(0), face(1));
+        assert_eq!((far, near), (-14.0, -6.0));
+        // a look at the far row 5.6 m east passes through the column 4 m east and 10 m north, and shows the column;
+        // looks at it over the aisle show its tubes
+        let behind = env.radiance(vec3f(5.6, y, far).normalize());
+        let tubes = (0..40).map(|k| env.radiance(vec3f(0.3 + 0.05 * k as f32, y, far).normalize()).y).fold(0.0f32, f32::max);
+        assert!(tubes > 2.0, "a lit tube: {tubes}");
+        assert!(behind.y < 0.05 * tubes, "the column, not the tube behind it: {behind:?} against {tubes}");
+        // the near row mirrors in the wet floor: its image lies under it, as far under the floor as it hangs over it
+        let floor_y = -p.studio.room.as_ref().unwrap().camera_height_m;
+        let image_y = floor_y - (y - floor_y);
+        let image = (0..240).map(|k| env.radiance(vec3f(-12.0 + 0.1 * k as f32, image_y, near).normalize()).y).fold(0.0f32, f32::max);
+        let floor = env.radiance(vec3f(0.3, image_y, near + 1.5).normalize()).y;
+        assert!(image > 4.0 * floor && image > 0.3, "the tube's image in the floor {image}, the floor beside it {floor}");
+        // the ceiling over a row is lit by it (the tubes shine up too)
+        let ceiling = env.radiance(vec3f(1.0, 2.1, near).normalize()).y;
+        assert!(ceiling > 0.05, "the ceiling over the first row: {ceiling}");
+    }
+
+    #[test]
+    fn a_guardrail_stands_in_the_map_along_the_road() {
+        // by day, a straight road north with a guardrail on both sides: toward the east beam's upper crest the map
+        // shows grey steel where the map without it shows the grass verge; straight up nothing changes
+        let mut p = presets::preset("Clear noon").unwrap();
+        let floor = FloorParams { on: true, kind: "road".to_string(), eye_m: 1.5, ..FloorParams::default() };
+        p.floor = Some(floor.clone());
+        let bare = Env::new_cancellable(&p, &ImageSet::default(), &|| false).unwrap();
+        p.floor.as_mut().unwrap().guardrail = Some("both".to_string());
+        let railed = Env::new_cancellable(&p, &ImageSet::default(), &|| false).unwrap();
+        assert!(railed.floor_model().unwrap().has_rail() && !bare.floor_model().unwrap().has_rail());
+        let half = 0.5 * floor.lanes as f32 * floor.lane_width();
+        let crest = guardrail::RAIL_TOP_M - 0.24 * guardrail::RAIL_SECTION_M - 1.5;
+        let d = vec3f(half + guardrail::RAIL_OFF_EDGE, crest, -1.0).normalize();
+        let (grass, steel) = (bare.radiance(d), railed.radiance(d));
+        assert!(grass.y > 1.1 * grass.x.max(grass.z), "the verge's grass: {grass:?}");
+        assert!((steel.y - steel.x).abs() < 0.12 * steel.y && (steel - grass).abs().max_elem() > 0.05 * grass.y, "the beam's steel {steel:?} over the grass {grass:?}");
+        let up = vec3f(0.2, 0.9, 0.1).normalize();
+        assert_eq!(bare.radiance(up), railed.radiance(up));
+    }
+
+    #[test]
+    fn a_guardrail_shades_the_ground_under_it_and_its_shadows_edge_is_soft() {
+        let mut p = presets::preset("Clear noon").unwrap();
+        let floor = FloorParams { on: true, kind: "road".to_string(), eye_m: 1.5, ..FloorParams::default() };
+        p.floor = Some(floor.clone());
+        let bare = Env::new_cancellable(&p, &ImageSet::default(), &|| false).unwrap();
+        p.floor.as_mut().unwrap().guardrail = Some("both".to_string());
+        let railed = Env::new_cancellable(&p, &ImageSet::default(), &|| false).unwrap();
+        let (model, texel) = (railed.floor_model().unwrap(), 0.0005);
+        let k = railed.floor_light().and_then(|light| light.key_dir).expect("the sun is the key");
+        let k = vec3f(k[0], k[1], k[2]);
+        let line = 0.5 * floor.lanes as f32 * floor.lane_width() + guardrail::RAIL_OFF_EDGE + 0.5 * guardrail::RAIL_WAVE_M;
+        let toward = |x: f32, z: f32| vec3f(x, -1.5, z).normalize();
+        // (4.13 m ahead: between two posts, and off the seams of the beam's strips)
+        // the middle of the road, far from any shadow at noon: nothing; without a rail: nothing anywhere
+        assert_eq!(model.cast_on_ground(toward(0.0, -4.13), texel, Some(k)), (0.0, 0.0));
+        assert_eq!(bare.floor_model().unwrap().cast_on_ground(toward(line, -4.13), texel, Some(k)), (0.0, 0.0));
+        // under the beam, between two posts: the beam hides a good part of the sky
+        let (_, hidden) = model.cast_on_ground(toward(line, -4.13), texel, Some(k));
+        assert!(hidden > 0.15 && hidden < 0.9, "the sky hidden under the beam: {hidden}");
+        // where the sun's ray through the beam's middle lands: in its shadow, and the map is darker and bluer there
+        let run = (guardrail::RAIL_TOP_M - 0.5 * guardrail::RAIL_SECTION_M) / k.y;
+        let d = toward(line - k.x * run, -4.13 - k.z * run);
+        let (shadow, _) = model.cast_on_ground(d, texel, Some(k));
+        assert!(shadow > 0.9, "in the beam's shadow: {shadow}");
+        let (lit, shaded) = (bare.radiance(d), railed.radiance(d));
+        assert!(shaded.y < 0.5 * lit.y && shaded.y > 0.03 * lit.y, "the sky still lights the shadow: {shaded:?} against {lit:?}");
+        assert!(shaded.z / lit.z > 1.3 * shaded.x / lit.x, "the shadow takes the sky's blue: {shaded:?} against {lit:?}");
+        // a low sun from the west: the edge of the east beam's shadow, 7.6 m off it, fades over many steps
+        let low = vec3f(-1.0, 0.1, 0.0).normalize();
+        let across: Vec<f32> = (0..60).map(|i| model.cast_on_ground(toward(line + 6.6 + 0.03 * i as f32, -4.13), texel, Some(low)).0).collect();
+        let between = across.iter().filter(|&&s| s > 0.02 && s < 0.98).count();
+        assert!(across[0] > 0.98 && *across.last().unwrap() == 0.0 && between >= 8, "a soft edge: {across:?}");
+        assert!(across.windows(2).all(|w| w[1] <= w[0] + 0.15), "fading outward: {across:?}");
+    }
+
+    #[test]
     fn a_sharp_road_bend_starts_past_the_bridge_or_tunnel_mouth() {
         let p = presets::preset("Bridge at night").unwrap();
         let env = Env::new_cancellable(&p, &ImageSet::default(), &|| false).unwrap();
@@ -5615,3 +8054,42 @@ mod hybrid_ground_tests {
         assert_eq!(tunnel_env.floor_model().unwrap().ask_numbers()[5..7], [-120.0, 31.0], "the tunnel's bend starts past its 30 m mouth");
     }
 }
+
+/// Whether something whose foot is at `foot` (the map's frame, metres) stands on a face of `scene`: a face within
+/// STAND_ON_M under it.
+fn stands_on_mesh(scene: Option<&mesh_scene::MeshScene>, foot: Vec3f) -> bool {
+    const STAND_ON_M: f32 = 0.05;
+    scene.is_some_and(|scene| !scene.is_empty() && scene.hit(foot + vec3f(0.0, STAND_ON_M, 0.0), vec3f(0.0, -1.0, 0.0), 2.0 * STAND_ON_M).is_some())
+}
+
+/// The light of candle flames (`Studio::candle_flames`: each its middle and its intensity every way) on a face at `p`
+/// facing `n` (the map's frame), by the inverse square over the face's cosine. A tea light's flame burns in its cup:
+/// the cup's rim, some 2 cm across the flame's foot, shades what lies under it steeper than about 55 degrees off the
+/// vertical (the table round its glass: the shadow of the cup), the votive's glass passing the rest.
+fn candle_irradiance(flames: &[(Vec3f, Vec3f)], p: Vec3f, n: Vec3f) -> Vec3f {
+    let mut e = Vec3f::default();
+    for &(at, intensity) in flames {
+        let v = at - p;
+        let r2 = v.dot(v);
+        let r = r2.sqrt().max(1.0e-6);
+        let facing = n.dot(v) / r;
+        if !(facing > 0.0) {
+            continue;
+        }
+        let across = (v.x * v.x + v.z * v.z).sqrt();
+        let cup = if v.y > 0.0 { smoothstep(1.2, 1.8, across / v.y) } else { 1.0 };
+        e += intensity * (facing * cup / (r2 + 1.0e-4));
+    }
+    e
+}
+
+/// The baked ranges' rivers (render21 under PR s16): their mirror's share of a lake's (rivF, by the mean of its 60 m
+/// noise, which the planes do not carry), their body's brightness (wbody), the share of the bed's albedo under them
+/// (rbed) and their depth (rdep, m).
+const RANGES_RIVER_MIRROR: f32 = 0.8;
+const RANGES_RIVER_BODY: f32 = 0.6;
+const RANGES_RIVER_BED: f32 = 0.35;
+const RANGES_RIVER_DEPTH_M: f32 = 1.8;
+
+/// The span of the baked ranges' mirror distance code, ln(60 km / 4 m) (`kinds::ranges`, P2's z).
+const RANGES_MIRROR_LOG_SPAN: f32 = 9.6158;

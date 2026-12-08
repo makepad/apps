@@ -79,7 +79,7 @@ pub(super) fn build(kind: ModifierKind, params: &ModifierParams, modifier: &Modi
 }
 
 /// A cylinder of radius `r` from `a` to `b`, `sides` round, closed at both ends when `caps`.
-fn tube(mesh: &mut Mesh, a: Vec3f, b: Vec3f, r: f32, sides: usize, caps: bool, part: Part) {
+pub(super) fn tube(mesh: &mut Mesh, a: Vec3f, b: Vec3f, r: f32, sides: usize, caps: bool, part: Part) {
     let axis = b - a;
     let len = axis.length();
     if !(len > 1.0e-6) {
@@ -132,6 +132,7 @@ fn revolve(mesh: &mut Mesh, profile: &[(f32, f32)], toward: f32, part: Part) {
 /// from just above the pivot down past `bottom`, the bar under the head, a lock knob at each pivot (the panel's
 /// handles), the spigot block under the bar and the stand's top section from it.
 fn yoke(mesh: &mut Mesh, half_w: f32, bottom: f32, z: f32, scale: f32) {
+    let yoke_from = mesh.corners.len();
     let solid = Part::Solid(Albedo::Stand);
     let (x0, x1) = (half_w + YOKE_GAP * scale, half_w + (YOKE_GAP + YOKE_BAR) * scale);
     let (z0, z1) = (z - 0.5 * YOKE_WIDTH * scale, z + 0.5 * YOKE_WIDTH * scale);
@@ -150,7 +151,10 @@ fn yoke(mesh: &mut Mesh, half_w: f32, bottom: f32, z: f32, scale: f32) {
     mesh.cuboid(vec3f(-0.06 * scale, top - 0.16 * scale, z - 0.06 * scale), vec3f(0.06 * scale, top, z + 0.06 * scale), stand);
     let clamp = top - 0.16 * scale;
     mesh.cuboid(vec3f(-0.1 * scale, clamp - 0.22 * scale, z - 0.1 * scale), vec3f(0.1 * scale, clamp, z + 0.1 * scale), stand);
+    let from = mesh.corners.len();
     tube(mesh, vec3f(0.0, clamp - 0.22 * scale, z), vec3f(0.0, clamp - STAND_REACH, z), STAND_R * scale, 10, true, stand);
+    mesh.drop_from(from, vec3f(0.0, clamp - 0.22 * scale, z));
+    mesh.yoke_from(yoke_from, vec3f(half_w, 0.0, z), top);
 }
 
 /// An LED panel (`ribs` diodes across): the face on the housing's front, a diffuser cloth's pillow bulging out of
@@ -290,7 +294,9 @@ fn ring_light(params: &ModifierParams) -> Built {
     mesh.cuboid(vec3f(-0.1, -1.17, zc - 0.12), vec3f(0.1, -0.97, zc + 0.12), stand);
     tube(&mut mesh, vec3f(0.1, -1.07, zc), vec3f(0.19, -1.07, zc), 0.07, 16, true, body);
     mesh.cuboid(vec3f(-0.07, -1.37, zc - 0.07), vec3f(0.07, -1.17, zc + 0.07), stand);
+    let from = mesh.corners.len();
     tube(&mut mesh, vec3f(0.0, -1.37, zc), vec3f(0.0, -1.37 - STAND_REACH, zc), 0.09, 10, true, stand);
+    mesh.drop_from(from, vec3f(0.0, -1.37, zc));
     (mesh, false, None)
 }
 
@@ -353,7 +359,9 @@ fn reflector(power: f32) -> Built {
     }
     mesh.cuboid(vec3f(-0.045, -0.06, zb - 0.07), vec3f(0.045, 0.06, zb - 0.01), stand);
     tube(&mut mesh, vec3f(0.0, 0.0, zb - 0.07), vec3f(0.0, 0.0, zb - 0.1), 0.04, 12, true, stand);
+    let from = mesh.corners.len();
     tube(&mut mesh, vec3f(0.0, 0.0, zb - 0.1), vec3f(0.0, -1.0 - REFL_STAND_REACH, zb - 0.1), 0.02, 10, true, stand);
+    mesh.drop_from(from, vec3f(0.0, 0.0, zb - 0.1));
     (mesh, true, None)
 }
 
@@ -374,7 +382,9 @@ fn gradient() -> Built {
     // The grip head on the bottom tube, its knob, and the stand under it.
     mesh.cuboid(vec3f(-0.05, -e - 0.07, z - 0.06), vec3f(0.05, -e + 0.03, z - 0.012), stand);
     tube(&mut mesh, vec3f(0.05, -e - 0.03, z - 0.035), vec3f(0.1, -e - 0.03, z - 0.035), 0.03, 12, true, stand);
+    let from = mesh.corners.len();
     tube(&mut mesh, vec3f(0.0, -e - 0.07, z - 0.035), vec3f(0.0, -e - 0.07 - 1.6, z - 0.035), 0.018, 10, true, stand);
+    mesh.drop_from(from, vec3f(0.0, -e - 0.07, z - 0.035));
     (mesh, true, None)
 }
 

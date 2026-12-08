@@ -1336,7 +1336,7 @@ impl FabModel {
                             p.rotate = *rotate;
                             p.drop = *drop;
                             p.show = true;
-                            p.name = Some(format!("{} {}", p.name.as_deref().unwrap_or(&p.object), u64::from(new_link) + 1));
+                            p.name = Some(clone_display_name(p.name.as_deref(), &p.object, link, new_link));
                         } else {
                             p.show = false;
                         }
@@ -1467,11 +1467,11 @@ impl FabModel {
                     }
                     match change {
                         Change::Clone { .. } => {
-                            let link = state.project.places.iter().filter(|p| p.instance == base).map(|p| p.link).max().unwrap_or(0).checked_add(1)
+                            let new_link = state.project.places.iter().filter(|p| p.instance == base).map(|p| p.link).max().unwrap_or(0).checked_add(1)
                                 .ok_or_else(|| invalid("linked placement numbers are exhausted".into()))?;
                             for p in &mut places {
-                                p.link = link;
-                                p.name = Some(format!("{} {}", p.name.as_deref().unwrap_or(&p.object), u64::from(link) + 1));
+                                p.link = new_link;
+                                p.name = Some(clone_display_name(p.name.as_deref(), &p.object, link, new_link));
                             }
                         }
                         Change::Copy { .. } => {
@@ -1976,6 +1976,20 @@ impl FabModel {
         }
         Ok((self.head, c, ev))
     }
+}
+
+/// Display name for a linked clone: keeps custom names intact while stripping an automatic
+/// `"{base} {src_link + 1}"` suffix when cloning an existing clone so repeated instance copies
+/// number cleanly (`"Box 2"`, `"Box 3"`, `"Box 4"`).
+fn clone_display_name(existing: Option<&str>, object: &str, src_link: u32, new_link: u32) -> String {
+    let raw = existing.unwrap_or(object);
+    let base = if src_link > 0 {
+        let suffix = format!(" {}", u64::from(src_link) + 1);
+        raw.strip_suffix(&suffix).filter(|s| !s.is_empty()).unwrap_or(raw)
+    } else {
+        raw
+    };
+    format!("{base} {}", u64::from(new_link) + 1)
 }
 
 #[cfg(test)]

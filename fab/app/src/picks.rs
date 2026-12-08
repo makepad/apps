@@ -199,7 +199,32 @@ impl App {
                 fab::ui::redraw(cx, &[ids!(tool_overlay)]);
             }
             PickAction::Filter(kind) => {
-                self.state.picks.filter = *kind;
+                if self.state.picks.filter != *kind {
+                    self.state.picks.filter = *kind;
+                    self.pick_hover_stale = true;
+                    self.pick_hover_next = None;
+                    self.state.picks.under = None;
+                }
+                if matches!(kind, fab::tools::picks::PickKind::Edge | fab::tools::picks::PickKind::Face | fab::tools::picks::PickKind::Body)
+                    && self.state.params.focus.is_some()
+                {
+                    self.state.params.focus = None;
+                }
+                if matches!(kind, fab::tools::picks::PickKind::Edge | fab::tools::picks::PickKind::Any) {
+                    self.edge_bevel_auto_start(cx);
+                }
+                fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
+                cx.redraw_all();
+            }
+            PickAction::Clear => {
+                self.round_end(cx);
+                self.state.picks.under = None;
+                self.state.picks.other = None;
+                self.state.picks.menu = None;
+                if let Some(host) = &mut self.host {
+                    self.pick_calls.push(host.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("clear", Value::Bool(true))]))));
+                }
+                fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
                 cx.redraw_all();
             }
         }
@@ -279,6 +304,14 @@ impl App {
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
         }
         let (rev, picks) = &done.status.picks;
+        if clicked && picks.is_empty() {
+            if let Some(r) = &mut self.round {
+                if r.is_passive() && !r.is_committing() {
+                    r.release_without_picks();
+                }
+            }
+            self.round_picks(cx);
+        }
         if *rev != self.state.picks.rev {
             self.state.picks.rev = *rev;
             if self.state.picks.lit.as_ref().is_some_and(|id| !picks.iter().any(|p| &p.id == id)) {

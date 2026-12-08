@@ -75,7 +75,7 @@ keymap! {
     Cut => ("Cmd/Ctrl+X", "Cut", "Parts list / viewport (Design / Monitor)", ContextFocus),
     Copy => ("Cmd/Ctrl+C", "Copy", "Parts list / viewport (Design / Monitor)", ContextFocus),
     Paste => ("Cmd/Ctrl+V", "Paste", "Parts list / viewport (Design / Monitor)", ContextFocus),
-    DuplicateLinked => ("Cmd/Ctrl+D", "Duplicate (linked)", "Parts list / viewport (Design / Monitor)", ContextFocus),
+    DuplicateLinked => ("Cmd/Ctrl+D / Shift+D", "Duplicate (linked)", "Parts list / viewport (Design / Monitor)", ContextFocus),
     DuplicateCopy => ("Cmd/Ctrl+Shift+D", "Duplicate as copy", "Parts list / viewport (Design / Monitor)", ContextFocus),
     Hide => ("H", "Hide selected", "Design / Monitor", Global),
     Isolate => ("Shift+H", "Isolate selected", "Design / Monitor", Global),
@@ -704,7 +704,7 @@ mod tests {
 
     #[test]
     fn duplicate_bindings_are_distinct_plate_actions() {
-        assert_eq!(entry(ShortcutId::DuplicateLinked).chord, "Cmd/Ctrl+D");
+        assert_eq!(entry(ShortcutId::DuplicateLinked).chord, "Cmd/Ctrl+D / Shift+D");
         assert_eq!(entry(ShortcutId::DuplicateLinked).action, "Duplicate (linked)");
         assert_eq!(entry(ShortcutId::DuplicateCopy).chord, "Cmd/Ctrl+Shift+D");
         assert_eq!(entry(ShortcutId::DuplicateCopy).action, "Duplicate as copy");

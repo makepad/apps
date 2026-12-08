@@ -3605,3 +3605,399 @@ fn direct_modify_plans_work_for_exact_and_mesh_parts() {
     let src = s.model.source("dm.cad.splash").unwrap().to_string();
     assert!(src.contains("m.offset(") && src.contains("m.shell(") && src.contains("m.mirror(") && src.contains("[-5mm, 0mm, 0mm]"), "mesh modify ops script:\n{src}");
 }
+
+#[test]
+fn sketch_extrude_bidirectional_edge_bevel_and_preservation() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let mut sk = Sketch::default();
+    sk.splines.push(Spline {
+        name: "spline1".into(),
+        points: vec![[100.0, 100.0], [140.0, 100.0], [140.0, 140.0], [100.0, 140.0]],
+        z: 0.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 120 120 40 40 0 4 0".into()),
+        plane: None,
+        project: None,
+    });
+    sk.solids.push(Solid {
+        name: "extrude1".into(),
+        make: Make::Extrude {
+            of: "spline1".into(),
+            height: 60.0,
+            top: 5.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: 1.0,
+            twist: 0.0,
+        },
+    });
+    let changes = fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk);
+    let r = s.commit("create sketch extrude", changes);
+    assert!(r.ok, "create sketch extrude failed: {}", r.text);
+
+    // 1. Select a vertical edge on the top-filleted extrusion and build a bidirectional EdgeBevelPlan.
+    let pick = s.call(
+        "select",
+        &args(r#"{"set":[{"solid":"sketch1/extrude1_done","select":"m.edge(extrude1_body.side(0), extrude1_body.side(1))"}]}"#),
+        None,
+    );
+    assert!(pick.ok, "pick failed: {}", pick.text);
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan must succeed on sketch extrusion edge");
+    assert!(eb.chamfer.is_some(), "exact edge bevel must expose both round and chamfer plans");
+
+    // 2. Commit Fillet 3.0 mm and inspect CommittedBevel.
+    let r_fillet = s.commit("fillet vertical edge", eb.round.template.changes(3.0));
+    assert!(r_fillet.ok, "fillet commit failed: {}", r_fillet.text);
+    let compiled = s.compiled.as_ref().expect("compiled program present");
+    let (bevel, is_chamfer) = crate::round::committed_bevel(compiled, "sketch1.cad.splash", "extrude1_done")
+        .expect("committed_bevel must extract base and edges from committed BrepFillet");
+    assert!(!is_chamfer && bevel.is_brep);
+
+    // 3. Swap committed Fillet -> Chamfer 2.5 mm directly without re-picking the consumed sharp edge.
+    let r_swap = s.commit("swap to chamfer", bevel.switch_template(true).changes(2.5));
+    assert!(r_swap.ok, "post-commit Fillet -> Chamfer swap failed: {}", r_swap.text);
+    let src_chamfer = s.model.source("sketch1.cad.splash").unwrap().to_string();
+    assert!(src_chamfer.contains("m.brep.chamfer(extrude1_done_base, 2.5mm"), "expected chamfer rewrite:\n{src_chamfer}");
+
+    // 4. Subsequent Sketch::parse -> edit height -> Sketch::source preserves the edge bevel!
+    let mut parsed = Sketch::parse(&src_chamfer).expect("beveled sketch must still parse as a Sketch");
+    assert!(parsed.has_post_ops("extrude1"), "parsed sketch must remember post-op edge bevel");
+    if let Make::Extrude { height, .. } = &mut parsed.solids[0].make {
+        *height = 80.0;
+    }
+    let regenerated = parsed.source();
+    assert!(
+        regenerated.contains("m.brep.chamfer(extrude1_done_base, 2.5mm"),
+        "Sketch::source must preserve edge bevel after height edit:\n{regenerated}"
+    );
+    let r_edit = s.commit(
+        "raise beveled extrusion height",
+        fab_model::sketch::changes("sketch1", "sketch1.cad.splash", false, false, &parsed),
+    );
+    assert!(r_edit.ok, "rebuilding sketch with preserved edge bevel failed: {}", r_edit.text);
+
+    // 5. Removing the solid via Sketch::without_solids prunes its post-ops cleanly.
+    let pruned = parsed.without_solids(&["extrude1".to_string()]);
+    assert!(!pruned.has_post_ops("extrude1"));
+    assert!(!pruned.source().contains("m.brep.chamfer("));
+
+    // 6. Clearing bevel back to 0 mm sharp works and Sketch::parse collapses the identity alias.
+    let r_clear = s.commit("clear edge bevel", bevel.clear_template().changes(0.0));
+    assert!(r_clear.ok, "clear edge bevel failed: {}", r_clear.text);
+    let src_cleared = s.model.source("sketch1.cad.splash").unwrap().to_string();
+    let parsed_cleared = Sketch::parse(&src_cleared).expect("cleared sketch parses");
+    assert!(!parsed_cleared.has_post_ops("extrude1"), "identity alias collapses after clearing to 0 mm");
+
+    // 7. Re-applying Fillet on two vertical edges selected together works watertight.
+    let pick2 = s.call(
+        "select",
+        &args(r#"{"set":[
+            {"solid":"sketch1/extrude1_done","select":"m.edge(extrude1_body.side(0), extrude1_body.side(1))"},
+            {"solid":"sketch1/extrude1_done","select":"m.edge(extrude1_body.side(2), extrude1_body.side(3))"}
+        ]}"#),
+        None,
+    );
+    assert!(pick2.ok, "multi-edge pick failed: {}", pick2.text);
+    let eb2 = s.edge_bevel_plan(&[]).expect("multi-edge edge_bevel_plan succeeds");
+    assert!(eb2.chamfer.is_some());
+    let r_multi = s.commit("fillet two edges", eb2.round.template.changes(3.0));
+    assert!(r_multi.ok, "multi-edge fillet commit failed: {}", r_multi.text);
+}
+
+#[test]
+fn edge_pick_includes_beveled_continuation_for_fillet_and_chamfer() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    let make_session = |top: f64, top_chamfer: bool, bottom: f64| {
+        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+        s.rebuild().unwrap();
+        let mut sk = Sketch::default();
+        sk.splines.push(Spline {
+            name: "spline1".into(),
+            points: vec![[100.0, 100.0], [140.0, 100.0], [140.0, 140.0], [100.0, 140.0]],
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some("rect 120 120 40 40 0 4 0".into()),
+            plane: None,
+            project: None,
+        });
+        sk.solids.push(Solid {
+            name: "extrude1".into(),
+            make: Make::Extrude {
+                of: "spline1".into(),
+                height: 60.0,
+                top,
+                bottom,
+                top_chamfer,
+                bottom_chamfer: false,
+                taper: 1.0,
+                twist: 0.0,
+            },
+        });
+        let changes = fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk);
+        let r = s.commit("create", changes);
+        assert!(r.ok, "create failed: {}", r.text);
+        s
+    };
+
+    // 1. Sharp (unbeveled) extrusion: picking vertical edge yields a plain 1-segment edge.
+    {
+        let mut s = make_session(0.0, false, 0.0);
+        let r = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+        assert!(r.ok, "sharp edge pick failed: {}", r.text);
+        assert_eq!(s.picks.list.len(), 1);
+        assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Edge);
+        assert_eq!(s.picks.list[0].outline.len(), 1);
+        assert_eq!(s.picks.list[0].selector.as_deref(), Some("m.edge(extrude1_body.side(0), extrude1_body.side(1))"));
+    }
+
+    // 2. Top-filleted, top+bottom-filleted, and top-chamfered extrusions: picking either the
+    // straight vertical edge OR its beveled continuation selects the full chain and bevels cleanly.
+    for (label, top_chamfer, bottom, expected_segments) in [
+        ("top_fillet", false, 0.0, 2usize),
+        ("top_and_bottom_fillet", false, 4.0, 3usize),
+        ("top_chamfer", true, 0.0, 2usize),
+    ] {
+        let mut s = make_session(5.0, top_chamfer, bottom);
+        let b = s.exact_body("sketch1/extrude1_done").unwrap().unwrap();
+        let bevel_edge = b
+            .edges
+            .iter()
+            .find(|e| {
+                !e.smooth
+                    && e.points.first().is_some_and(|p| (p[0] - 140.0).abs() < 0.1 && (p[1] - 55.0).abs() < 0.1 && (p[2] + 100.0).abs() < 0.1)
+                    && e.points.last().is_some_and(|p| p[1] > 59.0)
+            })
+            .unwrap_or_else(|| panic!("{label}: expected top corner bevel continuation edge"));
+        let bevel_mid = bevel_edge.points[bevel_edge.points.len() / 2];
+
+        // Click straight vertical edge with kind:"edge" -> automatically selects the full chain including beveled part(s).
+        let pick_vert = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+        assert!(pick_vert.ok, "{label} vert pick failed: {}", pick_vert.text);
+        assert_eq!(s.picks.list.len(), 1);
+        assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Chain, "{label}: expected Chain");
+        assert_eq!(s.picks.list[0].outline.len(), expected_segments, "{label}: expected {expected_segments} segments in outline");
+        let sel_from_vert = s.picks.list[0].selector.clone();
+        assert_eq!(sel_from_vert.as_deref(), Some("m.edge(extrude1_body.side(0), extrude1_body.side(1), {chain: true})"));
+
+        // Click directly on the curved/angled beveled continuation -> selects the exact same canonical chain!
+        let bevel_req = format!(
+            r#"{{"set":[{{"solid":"sketch1/extrude1_done","kind":"edge","at":[{},{},{}]}}]}}"#,
+            bevel_mid[0], bevel_mid[1], bevel_mid[2]
+        );
+        let pick_bevel = s.call("select", &args(&bevel_req), None);
+        assert!(pick_bevel.ok, "{label} bevel pick failed: {}", pick_bevel.text);
+        assert_eq!(s.picks.list.len(), 1);
+        assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Chain, "{label}: bevel pick must also select Chain");
+        assert_eq!(s.picks.list[0].outline.len(), expected_segments, "{label}: bevel pick outline count");
+        assert_eq!(s.picks.list[0].selector, sel_from_vert, "{label}: clicking bevel part must yield identical canonical selector");
+
+        // Both Fillet and Chamfer commit watertight across the full chain.
+        let eb = s.edge_bevel_plan(&[]).unwrap_or_else(|e| panic!("{label} edge_bevel_plan failed: {e}"));
+        let rf = s.commit("fillet beveled chain", eb.round.template.changes(3.0));
+        assert!(rf.ok, "{label} fillet chain failed: {}", rf.text);
+        assert!(s.undo_redo(fab_model::HistoryAction::Undo).ok);
+
+        let pick_again = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+        assert!(pick_again.ok);
+        let eb = s.edge_bevel_plan(&[]).unwrap();
+        let rc = s.commit("chamfer beveled chain", eb.chamfer.unwrap().template.changes(3.0));
+        assert!(rc.ok, "{label} chamfer chain failed: {}", rc.text);
+    }
+}
+
+#[test]
+fn beveled_edge_chain_overflow_refuses_fast_with_fit_hint() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    for (label, bottom, expected_hint) in [
+        ("top_fillet", 0.0, "(fits up to 4.9 mm)"),
+        ("top_and_bottom_fillet", 4.0, "(fits up to 3.9 mm)"),
+    ] {
+        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Fast);
+        s.rebuild().unwrap();
+        let mut sk = Sketch::default();
+        sk.splines.push(Spline {
+            name: "spline1".into(),
+            points: vec![[100.0, 100.0], [140.0, 100.0], [140.0, 140.0], [100.0, 140.0]],
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some("rect 120 120 40 40 0 4 0".into()),
+            plane: None,
+            project: None,
+        });
+        sk.solids.push(Solid {
+            name: "extrude1".into(),
+            make: Make::Extrude {
+                of: "spline1".into(),
+                height: 60.0,
+                top: 5.0,
+                bottom,
+                top_chamfer: false,
+                bottom_chamfer: false,
+                taper: 1.0,
+                twist: 0.0,
+            },
+        });
+        let changes = fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk);
+        assert!(s.commit("create", changes).ok);
+        let r = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+        assert!(r.ok);
+        let eb = s.edge_bevel_plan(&[]).unwrap();
+        let ch = eb.chamfer.as_ref().unwrap();
+
+        for (op, tpl) in [("fillet", &eb.round.template), ("chamfer", &ch.template)] {
+            // Overflowing size must refuse cleanly with the exact fit hint both in preview and probe.
+            let err = s.preview_changes(&tpl.changes(6.0), None).err()
+                .unwrap_or_else(|| panic!("{label} {op} 6mm should refuse"));
+            assert!(
+                err.contains(expected_hint),
+                "{label} {op} 6mm should report {expected_hint}, got: {err}"
+            );
+            let probe_err = s.model.probe_instance_brep(&tpl.changes(6.0), "sketch1", fab_model::Modelling::Fast, None)
+                .expect_err("probe should refuse overflowing bevel");
+            assert!(
+                probe_err.contains(expected_hint),
+                "{label} {op} 6mm probe should report {expected_hint}, got: {probe_err}"
+            );
+            // Valid size below the existing bevel radius succeeds via both probe and preview_changes.
+            assert!(
+                s.model.probe_instance_brep(&tpl.changes(3.0), "sketch1", fab_model::Modelling::Fast, None).is_ok(),
+                "{label} {op} 3mm probe should succeed"
+            );
+            assert!(
+                s.preview_changes(&tpl.changes(3.0), None).is_ok(),
+                "{label} {op} 3mm preview should succeed"
+            );
+        }
+    }
+}
+
+#[test]
+fn beveled_edges_can_be_reselected_and_reedited_in_edge_and_any_modes() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Fast);
+    s.rebuild().unwrap();
+    let mut sk = Sketch::default();
+    sk.splines.push(Spline {
+        name: "spline1".into(),
+        points: vec![[100.0, 100.0], [140.0, 100.0], [140.0, 140.0], [100.0, 140.0]],
+        z: 0.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 120 120 40 40 0 4 0".into()),
+        plane: None,
+        project: None,
+    });
+    sk.solids.push(Solid {
+        name: "extrude1".into(),
+        make: Make::Extrude {
+            of: "spline1".into(),
+            height: 60.0,
+            top: 5.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: 1.0,
+            twist: 0.0,
+        },
+    });
+    assert!(s.commit("create", fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk)).ok);
+
+    // 1. Bevel corner 1 (+X, -Z at [140, 30, -100]) with Fillet 3 mm, then clear picks.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+    assert!(r.ok, "initial edge pick failed: {}", r.text);
+    let eb1 = s.edge_bevel_plan(&[]).unwrap();
+    assert!(s.commit("fillet corner 1", eb1.round.template.changes(3.0)).ok);
+    assert!(s.call("select", &args(r#"{"clear":true}"#), None).ok);
+
+    // 2. Click back on the filleted corner 1 in Edge mode: surface is recessed by ~3*(sqrt(2)-1) ≈ 1.24 mm.
+    let r_re_fillet = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[139.1,30,-100.9]}]}"#), None);
+    assert!(r_re_fillet.ok, "re-selecting filleted edge in Edge mode failed: {}", r_re_fillet.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert!(s.picks.list[0].editable_bevel, "pick on filleted corner must be marked editable_bevel");
+    assert_eq!(s.picks.list[0].label, "fillet 3 mm");
+    assert!(!s.picks.list[0].outline.is_empty(), "filleted corner outline must not be empty");
+
+    let eb_re = s.edge_bevel_plan(&[]).expect("edge_bevel_plan must re-open on filleted edge");
+    assert!((eb_re.round.value - 3.0).abs() < 1e-6, "expected +3.0 mm fillet value, got {}", eb_re.round.value);
+    let bevel1 = match eb_re.existing {
+        Some(crate::round::ExistingBevel::Statement { bevel, chamfer }) => {
+            assert!(!chamfer, "expected Fillet state");
+            bevel
+        }
+        other => panic!("expected ExistingBevel::Statement for filleted edge, got {other:?}"),
+    };
+
+    // 3. Resize fillet 3 mm -> 4 mm, then switch to Chamfer 2.5 mm.
+    assert!(s.commit("resize fillet", bevel1.set_template(false).changes(4.0)).ok);
+    assert!(s.commit("switch to chamfer", bevel1.switch_template(true).changes(2.5)).ok);
+    assert!(s.call("select", &args(r#"{"clear":true}"#), None).ok);
+
+    // 4. Re-select the CHAMFERED corner 1 in Edge mode (narrow chamfer strip near 135° boundary edges!).
+    let r_re_chamfer = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[138.75,30,-101.25]}]}"#), None);
+    assert!(r_re_chamfer.ok, "re-selecting chamfered edge in Edge mode failed: {}", r_re_chamfer.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert!(s.picks.list[0].editable_bevel, "pick on chamfered corner must be marked editable_bevel: {:?}", s.picks.list[0]);
+    assert_eq!(s.picks.list[0].label, "chamfer 2.5 mm");
+    let eb_ch = s.edge_bevel_plan(&[]).expect("edge_bevel_plan must re-open on chamfered edge");
+    assert!((eb_ch.round.value + 2.5).abs() < 1e-6, "expected -2.5 mm chamfer value, got {}", eb_ch.round.value);
+    let bevel_ch = match eb_ch.existing {
+        Some(crate::round::ExistingBevel::Statement { bevel, chamfer }) => {
+            assert!(chamfer, "expected Chamfer state");
+            bevel
+        }
+        other => panic!("expected ExistingBevel::Statement for chamfered edge, got {other:?}"),
+    };
+
+    // 5. Bevel corner 2 (-X, -Z at [100, 30, -100]) as a SECOND stacked bevel, then re-select corner 1!
+    let r_c2 = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[100,30,-100]}]}"#), None);
+    assert!(r_c2.ok, "selecting un-beveled corner 2 failed: {}", r_c2.text);
+    assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Chain, "un-beveled corner 2 must still select as a Chain");
+    let eb2 = s.edge_bevel_plan(&[]).unwrap();
+    assert!(s.commit("fillet corner 2", eb2.round.template.changes(2.0)).ok);
+    assert!(s.call("select", &args(r#"{"clear":true}"#), None).ok);
+
+    // Re-select earlier stacked bevel on corner 1 and resize it cleanly without breaking corner 2!
+    let r_c1_again = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[138.75,30,-101.25]}]}"#), None);
+    assert!(r_c1_again.ok, "re-selecting earlier stacked bevel failed: {}", r_c1_again.text);
+    assert!(s.picks.list[0].editable_bevel);
+    let eb_c1 = s.edge_bevel_plan(&[]).unwrap();
+    let bevel_c1 = match eb_c1.existing {
+        Some(crate::round::ExistingBevel::Statement { bevel, chamfer }) => {
+            assert!(chamfer);
+            assert_ne!(bevel.solid, "extrude1_done", "earlier bevel must target its renamed step, not the latest step");
+            bevel
+        }
+        other => panic!("expected earlier bevel statement, got {other:?}"),
+    };
+    let r_resize_earlier = s.commit("resize earlier chamfer", bevel_c1.set_template(true).changes(3.5));
+    assert!(r_resize_earlier.ok, "resizing earlier stacked bevel failed: {}", r_resize_earlier.text);
+    let _ = bevel_ch;
+
+    // 6. Clicking the top bevel strip (`extrude1_up`) in Edge mode opens SignedParam for `extrude1_top`.
+    let r_top = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[120,58.5,-101.5]}]}"#), None);
+    assert!(r_top.ok, "selecting top bevel strip in Edge mode failed: {}", r_top.text);
+    assert!(s.picks.list[0].editable_bevel);
+    let eb_top = s.edge_bevel_plan(&[]).expect("edge_bevel_plan must open on top bevel strip");
+    assert!((eb_top.round.value - 5.0).abs() < 1e-6, "expected +5.0 mm top bevel, got {}", eb_top.round.value);
+    let top_tpl = match eb_top.existing {
+        Some(crate::round::ExistingBevel::SignedParam { template }) => template,
+        other => panic!("expected ExistingBevel::SignedParam for top bevel, got {other:?}"),
+    };
+    let r_top_resize = s.commit("resize top bevel", top_tpl.changes(4.5));
+    assert!(r_top_resize.ok, "resizing top bevel via SignedParam failed: {}", r_top_resize.text);
+    assert!(s.call("select", &args(r#"{"clear":true}"#), None).ok);
+    let r_top_again = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[120,58.7,-101.3]}]}"#), None);
+    assert!(r_top_again.ok, "re-selecting resized top bevel failed: {}", r_top_again.text);
+    let eb_top_again = s.edge_bevel_plan(&[]).unwrap();
+    assert!((eb_top_again.round.value - 4.5).abs() < 1e-6, "expected +4.5 mm resized top bevel, got {}", eb_top_again.round.value);
+}

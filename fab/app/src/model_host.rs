@@ -116,6 +116,9 @@ pub enum Job {
     /// What a command at the picks (`picks`, none: all) would write, and its handle
     /// ([`fab_ai::round::Plan`]); answered as [`HostAction::RoundPlan`].
     RoundPlan { id: u64, picks: Vec<String>, op: fab_ai::round::Op },
+    /// Bidirectional edge bevel plan (`round` + optional `chamfer`) for selected edges;
+    /// answered as [`HostAction::EdgeBevelPlan`].
+    EdgeBevelPlan { id: u64, picks: Vec<String> },
     /// Measure the two clicked seating planes against the current evaluated parts.
     Fit { id: u64, a: FitPick, b: FitPick, turn: f64 },
     /// Resolve a complete deletion selection against the worker's current head.
@@ -449,6 +452,8 @@ pub enum HostAction {
     SubobjectSplit(Box<SubobjectSplitDone>),
     /// The plan of a round asked with [`ModelHost::round_plan`] (`id`), or why there is none.
     RoundPlan { id: u64, plan: Box<Result<fab_ai::round::Plan, String>> },
+    /// The bidirectional edge bevel plan asked with [`ModelHost::edge_bevel_plan`] (`id`).
+    EdgeBevelPlan { id: u64, plan: Box<Result<fab_ai::round::EdgeBevelPlan, String>> },
     Fit { id: u64, result: Result<Arc<PlateFit>, String> },
     /// A field a part asked for was solved: queue it for the model ([`ModelHost::solved`]).
     Solved(Mutex<Option<Box<Solved>>>),
@@ -1141,7 +1146,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Modelling(mode) => format!("Rebuilding in {mode:?} mode"),
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } | Job::EdgeBevelPlan { .. } => return None,
     })
 }
 
@@ -1621,6 +1626,7 @@ enum Owed {
     Fit(u64),
     Sheets(u64),
     Round(u64),
+    EdgeBevel(u64),
 }
 
 impl Owed {
@@ -1629,6 +1635,7 @@ impl Owed {
             Job::Fit { id, .. } => Owed::Fit(*id),
             Job::EncodeSheets { id, .. } => Owed::Sheets(*id),
             Job::RoundPlan { id, .. } => Owed::Round(*id),
+            Job::EdgeBevelPlan { id, .. } => Owed::EdgeBevel(*id),
             _ => job_call_id(job).map_or(Owed::Nothing, Owed::Call),
         }
     }
@@ -2137,6 +2144,7 @@ impl HostState {
             Owed::Fit(id) => HostAction::Fit { id, result: Err(what) },
             Owed::Sheets(id) => HostAction::Sheets { id, result: Err(what), made: None },
             Owed::Round(id) => HostAction::RoundPlan { id, plan: Box::new(Err(what)) },
+            Owed::EdgeBevel(id) => HostAction::EdgeBevelPlan { id, plan: Box::new(Err(what)) },
         });
     }
 
@@ -3067,12 +3075,22 @@ fn commit_param_preserving_paint(
                     log!("fab param building {key} = {value:?} gen {gen}");
                 }
                 let stopped = std::cell::Cell::new(false);
+                let timed_out = std::cell::Cell::new(false);
                 let checked = std::cell::Cell::new(gen);
+                let interactive_deadline = matches!(req, PreviewReq::Param { .. } | PreviewReq::Changes { .. })
+                    .then(|| started + std::time::Duration::from_millis(4000));
                 let stop = || {
                     if !stopped.get() && stops.stopped(since, building) {
                         stopped.set(true);
                     }
-                    stopped.get()
+                    if stopped.get() {
+                        return true;
+                    }
+                    if interactive_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        timed_out.set(true);
+                        return true;
+                    }
+                    false
                 };
                 let stop_param = |known: &dyn Fn(&str, &PValue) -> bool| {
                     if !stop() {
@@ -3081,13 +3099,13 @@ fn commit_param_preserving_paint(
                             stopped.set(known(&key, &value));
                         }
                     }
-                    stopped.get()
+                    stopped.get() || timed_out.get()
                 };
                 // The step worker receives the draft program. The Session keeps resolving
                 // names on the committed build, including after a cancelled drag.
                 let inspection = matches!(req, PreviewReq::Changes { at_step: true, .. }).then(|| (session.eval.inspected(), session.draft.clone()));
                 session.eval.draft_printability = *overhangs;
-                let built = match &req {
+                let mut built = match &req {
                     PreviewReq::Param { key, value } => session.preview_param(key, value, Some(&stop_param)),
                     PreviewReq::Source { file, text } => match session.preview_source(file, text, Some(&stop)) {
                         Ok(Some(b)) => Ok(b),
@@ -3107,12 +3125,16 @@ fn commit_param_preserving_paint(
                     session.draft = draft;
                 }
                 // One that failed once stopped says nothing of its value: the stop may be why, and
-                // what stopped it answers for itself.
+                // what stopped it answers for itself. A preview that timed out on its own reports
+                // a clear cap/refusal so the drag stops pushing past a stalling complex size.
                 if built.is_err() && stopped.get() {
                     if logged {
                         log!("fab param stopped {key} gen {gen}");
                     }
                     return;
+                }
+                if built.is_err() && timed_out.get() {
+                    built = Err("could not compute this size in time: try a smaller value".into());
                 }
                 let mut stages = [0.0f64; 4];
                 let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
@@ -3170,18 +3192,38 @@ fn commit_param_preserving_paint(
                         let best = if let (PValue::Num(lo), PValue::Num(hi)) = (&good, &value) {
                             let (mut lo, mut hi) = (*lo, *hi);
                             let scale = 10.0_f64.powi(decimals as i32);
+                            let search_deadline = std::time::Instant::now() + std::time::Duration::from_millis(5500);
+                            let probe_param = |session: &mut fab_ai::Session, v: f64| -> Result<(), String> {
+                                let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                                let timed_out = std::cell::Cell::new(false);
+                                let cancel = |_known: &dyn Fn(&str, &PValue) -> bool| -> bool {
+                                    if self.quitting.load(Ordering::Acquire) {
+                                        return true;
+                                    }
+                                    if std::time::Instant::now() >= probe_deadline {
+                                        timed_out.set(true);
+                                        return true;
+                                    }
+                                    false
+                                };
+                                match session.preview_param(&key, &PValue::Num(v), Some(&cancel)) {
+                                    Ok(_) => Ok(()),
+                                    Err(_) if timed_out.get() => Err("could not compute this size in time: try a smaller value".into()),
+                                    Err(e) => Err(e),
+                                }
+                            };
                             // Jump straight to the kernel's `fit_size()` hint when available.
                             if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
                                 let signed_hint = if hi < lo { -hint } else { hint };
                                 let probe = ((signed_hint * scale).trunc()) / scale;
                                 if (lo < probe && probe < hi) || (hi < probe && probe < lo) {
-                                    match session.preview_param(&key, &PValue::Num(probe), None) {
-                                        Ok(_) => {
+                                    match probe_param(&mut session, probe) {
+                                        Ok(()) => {
                                             lo = probe;
                                             let step_past = (((probe + if hi > lo { 1.0 } else { -1.0 } / scale) * scale).round()) / scale;
-                                            if (lo < step_past && step_past < hi) || (hi < step_past && step_past < lo) {
-                                                match session.preview_param(&key, &PValue::Num(step_past), None) {
-                                                    Ok(_) => lo = step_past,
+                                            if std::time::Instant::now() < search_deadline && ((lo < step_past && step_past < hi) || (hi < step_past && step_past < lo)) {
+                                                match probe_param(&mut session, step_past) {
+                                                    Ok(()) => lo = step_past,
                                                     Err(e) => { hi = step_past; why = e; }
                                                 }
                                             }
@@ -3191,10 +3233,13 @@ fn commit_param_preserving_paint(
                                 }
                             }
                             for _ in 0..24 {
+                                if self.quitting.load(Ordering::Acquire) || std::time::Instant::now() >= search_deadline {
+                                    break;
+                                }
                                 let mid = (((lo + hi) / 2.0) * scale).round() / scale;
                                 if !((lo < mid && mid < hi) || (hi < mid && mid < lo)) { break; }
-                                match session.preview_param(&key, &PValue::Num(mid), None) {
-                                    Ok(_) => lo = mid,
+                                match probe_param(&mut session, mid) {
+                                    Ok(()) => lo = mid,
                                     Err(e) => { hi = mid; why = e; }
                                 }
                             }
@@ -3229,26 +3274,139 @@ fn commit_param_preserving_paint(
                 Cx::post_action(HostAction::RoundPlan { id, plan: Box::new(plan) });
                 return;
             }
+            Job::EdgeBevelPlan { id, picks } => {
+                let plan = session.edge_bevel_plan(&picks);
+                Cx::post_action(HostAction::EdgeBevelPlan { id, plan: Box::new(plan) });
+                return;
+            }
             Job::Edit { id, edits } => {
                 let reply = session.commit("edit", edits);
                 log!("fab: edit: {}", if reply.ok { "committed" } else { reply.text.as_str() });
                 (id, reply)
             }
             Job::Command { id, template, value, from, good, decimals } => {
-                let mut reply = session.commit("edit", template.changes(value));
-                if !reply.ok && !crate::picks::lost_failure(&reply.text) {
-                    let mut why = reason(&reply.text);
+                // When the command edits one unshared exact B-rep instance, probe with lightweight
+                // `probe_instance_brep` (Want::Body on that single instance, warming the cache for
+                // commit) instead of running full-plate `preview_changes` during binary search.
+                let mode = session.eval.modelling();
+                let probe_inst = session.compiled.as_ref().zip(session.last.as_ref()).and_then(|(c, ev)| {
+                    let mut matches = c.instances.iter().filter(|i| i.script.file == template.file);
+                    let inst = matches.next()?;
+                    if matches.next().is_some() {
+                        return None;
+                    }
+                    let has_brep = ev.objects.iter().any(|o| {
+                        o.exact.is_some()
+                            && fab_model::program::split_id(&o.name).is_some_and(|(i, _)| i == inst.name)
+                    });
+                    has_brep.then(|| inst.name.clone())
+                });
+                let probe_cmd = |session: &mut fab_ai::Session, v: f64| -> Result<(), String> {
+                    let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                    let timed_out = std::cell::Cell::new(false);
+                    let cancel = || {
+                        if self.quitting.load(Ordering::Acquire) {
+                            return true;
+                        }
+                        if std::time::Instant::now() >= probe_deadline {
+                            timed_out.set(true);
+                            return true;
+                        }
+                        false
+                    };
+                    let res = if let Some(inst) = probe_inst.as_deref() {
+                        session.model.probe_instance_brep(&template.changes(v), inst, mode, Some(&cancel))
+                    } else {
+                        session.preview_changes(&template.changes(v), Some(&cancel)).map(|_| ())
+                    };
+                    match res {
+                        Ok(()) => Ok(()),
+                        Err(_) if timed_out.get() => Err("could not compute this size in time: try a smaller value".into()),
+                        Err(e) => Err(e),
+                    }
+                };
+                // On an unshared B-rep instance, probe the asked value first: a valid value warms
+                // the B-rep step cache for commit, while an overflowing value fails in < 1 ms
+                // without running full-plate commit/tessellation/printability.
+                let pre_err = if probe_inst.is_some() {
+                    match probe_cmd(&mut session, value) {
+                        Ok(()) => None,
+                        Err(e) if crate::picks::lost_failure(&e) => None,
+                        Err(e) => Some(e),
+                    }
+                } else {
+                    None
+                };
+                let (mut reply, initial_why) = match pre_err {
+                    None => {
+                        let r = session.commit("edit", template.changes(value));
+                        let why = (!r.ok && !crate::picks::lost_failure(&r.text)).then(|| reason(&r.text));
+                        (r, why)
+                    }
+                    Some(why) => (failed(why.clone()), Some(why)),
+                };
+                if let Some(mut why) = initial_why {
                     let inspected = session.eval.inspected();
                     let draft = session.draft.clone();
                     let (mut lo, mut hi) = (good, value);
                     let scale = 10.0_f64.powi(decimals as i32);
-                    for _ in 0..24 {
+                    let step = 1.0 / scale;
+                    let search_deadline = std::time::Instant::now() + std::time::Duration::from_millis(5500);
+                    if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
+                        let signed_hint = if hi < lo { -hint } else { hint };
+                        let p = ((signed_hint * scale).trunc()) / scale;
+                        if (lo < p && p < hi) || (hi < p && p < lo) {
+                            match probe_cmd(&mut session, p) {
+                                Ok(()) => {
+                                    lo = p;
+                                    let dir = if hi > lo { 1.0 } else { -1.0 };
+                                    let step_past = (((p + dir * step) * scale).round()) / scale;
+                                    if std::time::Instant::now() < search_deadline
+                                        && ((lo < step_past && step_past < hi) || (hi < step_past && step_past < lo))
+                                    {
+                                        match probe_cmd(&mut session, step_past) {
+                                            Ok(()) => lo = step_past,
+                                            Err(e) => { hi = step_past; why = e; }
+                                        }
+                                    }
+                                }
+                                Err(e) => { hi = p; why = e; }
+                            }
+                        }
+                    }
+                    // When starting from `from` (no known-good bevel yet) and asking for a large value,
+                    // test a small anchor first so complex edges quickly establish a valid lower bound
+                    // or bail early instead of bisecting empty space from large radii.
+                    if (lo - from).abs() < 1e-9 && (hi - from).abs() > 1.0 && std::time::Instant::now() < search_deadline {
+                        let dir = if hi > from { 1.0 } else { -1.0 };
+                        let anchor = from + dir * (((hi - from).abs() * 0.25).min(1.0) * scale).round() / scale;
+                        if (lo < anchor && anchor < hi) || (hi < anchor && anchor < lo) {
+                            match probe_cmd(&mut session, anchor) {
+                                Ok(()) => lo = anchor,
+                                Err(e) => {
+                                    hi = anchor;
+                                    why = e;
+                                    let tiny = from + dir * (0.2_f64 * scale).round().max(1.0) / scale;
+                                    if std::time::Instant::now() < search_deadline && ((lo < tiny && tiny < hi) || (hi < tiny && tiny < lo)) {
+                                        match probe_cmd(&mut session, tiny) {
+                                            Ok(()) => lo = tiny,
+                                            Err(e2) => { hi = tiny; why = e2; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for _ in 0..16 {
+                        if self.quitting.load(Ordering::Acquire) || std::time::Instant::now() >= search_deadline {
+                            break;
+                        }
                         let mid = (((lo + hi) / 2.0) * scale).round() / scale;
                         if !((lo < mid && mid < hi) || (hi < mid && mid < lo)) {
                             break;
                         }
-                        match session.preview_changes(&template.changes(mid), None) {
-                            Ok(_) => lo = mid,
+                        match probe_cmd(&mut session, mid) {
+                            Ok(()) => lo = mid,
                             Err(e) => {
                                 hi = mid;
                                 why = e;
@@ -3289,42 +3447,64 @@ fn commit_param_preserving_paint(
                             })
                             .map(|s| s.max)
                     });
-                    let probe = |session: &fab_ai::Session, v: f64| -> Result<(), String> {
+                    let probe = |session: &fab_ai::Session, v: f64, limit: std::time::Duration| -> Result<(), String> {
                         if stale() {
                             return Err("cancelled".into());
                         }
                         let c = session.compiled.as_ref().ok_or_else(|| "No plate is ready to edit".to_string())?;
                         let edits = crate::merge::seam_bevel_edits_with_max(c, &instance, v, chamfer, seam_max)?;
-                        session.model.probe_instance_brep(&edits, &instance, mode, Some(&stale))
+                        let deadline = std::time::Instant::now() + limit;
+                        let timed_out = std::cell::Cell::new(false);
+                        let cancel = || {
+                            if stale() {
+                                return true;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                timed_out.set(true);
+                                return true;
+                            }
+                            false
+                        };
+                        match session.model.probe_instance_brep(&edits, &instance, mode, Some(&cancel)) {
+                            Ok(()) => Ok(()),
+                            Err(_) if stale() => Err("cancelled".into()),
+                            Err(_) if timed_out.get() => Err(format!(
+                                "the {v:.1} mm {} took too long on this complex edge: try a smaller size",
+                                if chamfer { "chamfer" } else { "fillet" }
+                            )),
+                            Err(e) => Err(e),
+                        }
                     };
                     let mut target = value;
                     let mut cap_why: Option<String> = None;
                     let mut early_err: Option<String> = None;
+                    let probe_limit = std::time::Duration::from_millis(2500);
+                    let search_budget = std::time::Duration::from_millis(5500);
                     if value > 0.0 {
-                        match probe(&session, value) {
+                        match probe(&session, value, probe_limit) {
                             Ok(()) => {}
-                            Err(why) if stale() || why.contains("cancelled") => {
+                            Err(_) if stale() => {
                                 early_err = Some("cancelled".into());
                             }
                             Err(mut why) => {
-                                let budget = std::time::Duration::from_millis(2500);
-                                let mut lo = if good > 0.0 && good < value && probe(&session, good).is_ok() {
+                                let search_start = std::time::Instant::now();
+                                let mut lo = if good > 0.0 && good < value && probe(&session, good, probe_limit).is_ok() {
                                     good
                                 } else {
                                     0.0
                                 };
                                 let mut hi = value;
                                 // Jump straight to the kernel's `fit_size()` hint when present.
-                                if !stale() {
+                                if !stale() && search_start.elapsed() < search_budget {
                                     if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
                                         let p = ((hint * 10.0).floor() / 10.0).clamp(0.0, hi - 0.1);
                                         if p > lo + 1e-6 && p < hi - 1e-6 {
-                                            match probe(&session, p) {
+                                            match probe(&session, p, probe_limit) {
                                                 Ok(()) => {
                                                     lo = p;
                                                     let step_past = (((p + 0.1) * 10.0).round()) / 10.0;
-                                                    if !stale() && started.elapsed() < budget && step_past < hi - 1e-6 {
-                                                        match probe(&session, step_past) {
+                                                    if !stale() && search_start.elapsed() < search_budget && step_past < hi - 1e-6 {
+                                                        match probe(&session, step_past, probe_limit) {
                                                             Ok(()) => lo = step_past,
                                                             Err(e) => { hi = step_past; why = e; }
                                                         }
@@ -3335,15 +3515,45 @@ fn commit_param_preserving_paint(
                                         }
                                     }
                                 }
+                                // When no valid bevel size is known yet and the asked size is large,
+                                // probe a small anchor first so complex holes quickly discover their
+                                // working range (or fail fast if even 0.2 mm / 0.1 mm cannot build).
+                                if lo < 0.1 - 1e-6 && hi > 1.0 && !stale() && search_start.elapsed() < search_budget {
+                                    let anchor = (((hi * 0.25).min(1.0)) * 10.0).round() / 10.0;
+                                    if anchor > lo + 1e-6 && anchor < hi - 1e-6 {
+                                        match probe(&session, anchor, probe_limit) {
+                                            Ok(()) => lo = anchor,
+                                            Err(e) => {
+                                                hi = anchor;
+                                                why = e;
+                                                if anchor > 0.25 && !stale() && search_start.elapsed() < search_budget {
+                                                    match probe(&session, 0.2, probe_limit) {
+                                                        Ok(()) => lo = 0.2,
+                                                        Err(e2) => {
+                                                            hi = 0.2;
+                                                            why = e2;
+                                                            if !stale() && search_start.elapsed() < search_budget {
+                                                                match probe(&session, 0.1, probe_limit) {
+                                                                    Ok(()) => lo = 0.1,
+                                                                    Err(e3) => { hi = 0.1; why = e3; }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 for _ in 0..12 {
-                                    if stale() || started.elapsed() >= budget {
+                                    if stale() || search_start.elapsed() >= search_budget {
                                         break;
                                     }
                                     let mid = (((lo + hi) * 0.5) * 10.0).round() / 10.0;
                                     if !(mid > lo + 1e-6 && mid < hi - 1e-6) {
                                         break;
                                     }
-                                    match probe(&session, mid) {
+                                    match probe(&session, mid, probe_limit) {
                                         Ok(()) => lo = mid,
                                         Err(e) => {
                                             hi = mid;
@@ -3774,6 +3984,14 @@ impl ModelHost {
     pub fn round_plan(&mut self, picks: Vec<String>, op: fab_ai::round::Op) -> u64 {
         let id = self.reserve_call_id();
         self.queue(Job::RoundPlan { id, picks, op });
+        id
+    }
+
+    /// Bidirectional edge bevel plan (`round` + optional `chamfer`) for the selected edges;
+    /// the answer comes back as [`HostAction::EdgeBevelPlan`].
+    pub fn edge_bevel_plan(&mut self, picks: Vec<String>) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::EdgeBevelPlan { id, picks });
         id
     }
 

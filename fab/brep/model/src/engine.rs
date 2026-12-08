@@ -39,7 +39,7 @@ use makepad_csg_graph::eval::plane_frame;
 use makepad_csg_graph::{BoolMode, BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepOp, BrepStep, BrepTaken, HoleKind, Key, MirrorPlane, Open, P3, SplitPiece, SplitPins, StepNote, TriMesh};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -616,6 +616,8 @@ struct Worker {
     clock: u64,
     /// The names of the first input of the step being built, when its selection names faces.
     input_names: Option<Arc<Vec<Names>>>,
+    /// Outermost boolean step key on the first input's spine, for `{seam: true}` selection.
+    input_seam_origin: Option<Key>,
     /// What the written selections of the step being built took.
     taken: Vec<BrepTaken>,
     /// What the step being built noted.
@@ -685,15 +687,27 @@ fn entities_of(k: &Kernel, copy: &mut Body, body: &Body, names: Option<&Vec<Name
 }
 
 /// What of body `key` is at `p`: the face of the nearest triangle of its meshes, and the sharp
-/// edge within `reach` nearest it (`edges`: its entities) with its tangent chain. A smooth edge
-/// shows no line, so the face is what is there.
-fn at(meshes: &Meshes, key: &BodyKey, edges: &[BrepEntity], p: [f64; 3], reach: f64) -> BrepAt {
+/// edge within `reach` nearest it (`edges`, `faces`: its entities) with its bevel/tangent chain.
+/// A smooth edge shows no line, so the face is what is there.
+fn at(meshes: &Meshes, key: &BodyKey, edges: &[BrepEntity], faces: &[BrepEntity], p: [f64; 3], reach: f64) -> BrepAt {
     let found = meshes.iter().filter(|((k, _), _)| k == key).filter_map(|(_, (mesh, faces, _))| query::nearest_face(mesh, faces, p)).filter(|(f, _)| *f != u32::MAX).min_by(|a, b| a.1.total_cmp(&b.1));
     let edge = edges.iter().filter(|e| !e.smooth).map(|e| (e.id, names::polyline_distance(&e.points, p))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(id, _)| id);
     let chain = match edge {
         Some(e) => {
-            let sampled: Vec<(u32, &[[f64; 3]])> = edges.iter().map(|e| (e.id, &e.points[..])).collect();
-            names::chain(&sampled, &[e])
+            let sampled: Vec<_> = edges
+                .iter()
+                .filter(|e| !e.smooth)
+                .map(|e| {
+                    let fnames: Vec<Vec<&makepad_csg_graph::edges::FaceName>> = e
+                        .faces
+                        .iter()
+                        .filter_map(|fid| faces.iter().find(|f| f.id == *fid))
+                        .map(|f| f.names.iter().collect())
+                        .collect();
+                    (e.id, &e.points[..], fnames)
+                })
+                .collect();
+            names::bevel_chain(&sampled, &[e])
         }
         None => Vec::new(),
     };
@@ -731,7 +745,7 @@ impl Worker {
             fail_fast_step: None,
             failing: None, kernel: ops::new_kernel(Modelling::Exact), serial: 0,
             bodies: HashMap::new(), body_bytes: 0, over_alone: false, meshes: HashMap::new(), clock: 0,
-            input_names: None, taken: Vec::new(), note: None,
+            input_names: None, input_seam_origin: None, taken: Vec::new(), note: None,
         }
     }
 
@@ -1012,8 +1026,8 @@ impl Worker {
                 }
             }
             Want::At(p, reach) => {
-                if let (Some((edges, _)), true) = (&kept.entities, meshed(meshes)) {
-                    return Ok(Answer::At(at(meshes, &last_key, edges, *p, *reach)));
+                if let (Some((edges, faces)), true) = (&kept.entities, meshed(meshes)) {
+                    return Ok(Answer::At(at(meshes, &last_key, edges, faces, *p, *reach)));
                 }
             }
         }
@@ -1088,8 +1102,8 @@ impl Worker {
                     let mesh = mesh_of(k, copy, &kept.body, AT_CHORD)?;
                     keep(meshes, AT_CHORD, mesh)?;
                 }
-                let edges = kept.entities.as_ref().map(|e| &e.0[..]).unwrap_or_default();
-                Answer::At(at(meshes, &last_key, edges, *p, *reach))
+                let (edges, faces) = kept.entities.as_ref().map(|e| (&e.0[..], &e.1[..])).unwrap_or((&[], &[]));
+                Answer::At(at(meshes, &last_key, edges, faces, *p, *reach))
             }
         };
         Ok(answer)
@@ -1138,9 +1152,29 @@ impl Worker {
             }
             true
         } else {
-            let kept = self.bodies.get_mut(&fast).unwrap();
-            kept.trust = Trust::Checked;
-            kept.verdict = Some(Verdict::Valid);
+            let checked_ptr = {
+                let kept = self.bodies.get_mut(&fast).unwrap();
+                kept.trust = Trust::Checked;
+                kept.verdict = Some(Verdict::Valid);
+                Rc::as_ptr(&kept.body)
+            };
+            // Identity placements share the exact same `Rc<Body>` as their input; propagate
+            // `Checked` back through them so downstream blends on the underlying body (such as
+            // `merged_body` after `merged_done = place(merged_body, {})` passed Level 2) do not
+            // re-trigger full Exact ancestor rebuilds on clean geometric refusals.
+            let mut cur = last;
+            while identity_place(&cur.op) {
+                let Some(prev_key) = cur.inputs.first() else { break };
+                let prev_fast = (*prev_key, Modelling::Fast);
+                if let Some(prev) = self.bodies.get_mut(&prev_fast) {
+                    if Rc::as_ptr(&prev.body) == checked_ptr && prev.trust == Trust::Unchecked {
+                        prev.trust = Trust::Checked;
+                        prev.verdict = Some(Verdict::Valid);
+                    }
+                }
+                let Some(next) = steps.iter().find(|s| s.key == *prev_key) else { break };
+                cur = next;
+            }
             false
         };
         self.failing = None;
@@ -1229,22 +1263,15 @@ impl Worker {
             BrepOp::Box { .. } | BrepOp::Sphere { .. } | BrepOp::Cylinder { .. } | BrepOp::Torus { .. } | BrepOp::Extrude { .. } | BrepOp::Revolve { .. } | BrepOp::Sweep { .. } | BrepOp::Loft { .. } => {
                 names::classify(&k, &mut out, *key, &step.op)?
             }
-            // The faces keep their order and names. The placement also names its input's own roles.
+            // The faces keep their order and names. The placement also names its input's own roles
+            // and any unambiguous ancestor roles (stopping before multi-operand booleans on
+            // identity placements so sharp/zero-bevel wrappers never steal operand names).
             BrepOp::Place { .. } | BrepOp::Mirror { keep: false, .. } => {
                 let input = in_names.first().ok_or_else(|| BrepError::Input("names: a step without its input".into()))?;
                 if names::faces_of(&out)?.len() != input.len() {
                     return Err(BrepError::Kernel("names: a moved body lists other faces than its input".into()));
                 }
-                let input_key = step.inputs[0];
-                let mut moved = (**input).clone();
-                for (before, after) in input.iter().zip(&mut moved) {
-                    for name in before {
-                        if name.origin == input_key && !matches!(name.role, Role::Operand(_)) {
-                            after.insert(FaceName { origin: *key, role: name.role.clone() });
-                        }
-                    }
-                }
-                moved
+                promote_placed_names(steps, step, input, *key)
             }
             op => {
                 let mut inputs = Vec::new();
@@ -1270,7 +1297,8 @@ impl Worker {
                         lists.push((*in_names[0]).clone());
                     }
                     BrepOp::Fillet { radius: size, edges } | BrepOp::Chamfer { size, edges } => {
-                        let ids = select_edges(&k, &mut inputs[0], edges, Some(&lists[0]), &mut Vec::new())?;
+                        let seam_origin = step.inputs.first().and_then(|&k| outermost_boolean_key(steps, k));
+                        let ids = select_edges(&k, &mut inputs[0], edges, Some(&lists[0]), seam_origin, &mut Vec::new())?;
                         picked = names::picked(&k, &mut inputs[0], &lists[0], &ids)?;
                         rec.blend = Some((&picked[..], *size, matches!(op, BrepOp::Fillet { .. })));
                     }
@@ -1348,6 +1376,7 @@ impl Worker {
                     (true, Some(input)) => Some(w.names_of(prefix, input, cancel, mode)?),
                     _ => None,
                 };
+                w.input_seam_origin = step.inputs.first().and_then(|&input| outermost_boolean_key(prefix, input));
                 Ok(())
             };
             self.serial = 0;
@@ -1366,14 +1395,17 @@ impl Worker {
                 }
                 let body = match w.build(&mut k, step, mode) {
                     Ok(body) => body,
-                    // A clean geometric blend refusal on already-verified inputs where zero Fast
-                    // shortcuts fired will execute identically in Exact; skip the redundant retry.
+                    // A clean geometric blend refusal where zero Fast boolean/trim/line/seam
+                    // shortcuts fired will execute identically in Exact (`certify_fast` only emits
+                    // `NotCertified`/`NotConverged` when true pointwise error already exceeds
+                    // tolerance). Clean `NoRoom` refusals (rolling ball wider than a face or
+                    // neighbour) are purely geometric even on Fast-built ancestors, so skip the
+                    // redundant Exact chain rebuild; keep `!chain` for merge/trim/vertex refusals.
                     Err(BrepError::Kernel(msg))
-                        if !chain
-                            && matches!(step.op, BrepOp::Fillet { .. } | BrepOp::Chamfer { .. })
+                        if matches!(step.op, BrepOp::Fillet { .. } | BrepOp::Chamfer { .. })
                             && hits(&k) == [0; 4]
-                            && makepad_csg_brep::makepad_fast::blend_certification_hits(&k) == 0
-                            && ops::is_blend_geometric_refusal(&msg) =>
+                            && (ops::is_blend_no_room_msg(&msg)
+                                || (!chain && ops::is_blend_geometric_refusal(&msg))) =>
                     {
                         return Err(BrepError::Input(msg));
                     }
@@ -1481,7 +1513,13 @@ impl Worker {
                 let (u, v, w) = plane_frame(*plane);
                 let list: Vec<_> = sections
                     .iter()
-                    .map(|s| (s.sketch.clone(), Frame { origin: [w.x * s.at, w.y * s.at, w.z * s.at], u: [u.x, u.y, u.z], v: [v.x, v.y, v.z] }))
+                    .map(|s| {
+                        let frame = match &s.frame {
+                            Some(fr) => Frame { origin: fr.origin, u: fr.u, v: fr.v },
+                            None => Frame { origin: [w.x * s.at, w.y * s.at, w.z * s.at], u: [u.x, u.y, u.z], v: [v.x, v.y, v.z] },
+                        };
+                        (s.sketch.clone(), frame)
+                    })
                     .collect();
                 let b = ops::loft(k, &list, 3.min(list.len() - 1).max(1))?;
                 ops::check_solid(&b, "loft")?;
@@ -1502,13 +1540,13 @@ impl Worker {
             }
             BrepOp::Fillet { radius, edges } => {
                 let mut b = first(self, k)?;
-                let picked = select_edges(k, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), &mut self.taken)?;
+                let picked = select_edges(k, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), self.input_seam_origin, &mut self.taken)?;
                 ops::fillet(k, &mut b, &picked, *radius)?;
                 Ok(b)
             }
             BrepOp::Chamfer { size, edges } => {
                 let mut b = first(self, k)?;
-                let picked = select_edges(k, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), &mut self.taken)?;
+                let picked = select_edges(k, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), self.input_seam_origin, &mut self.taken)?;
                 ops::chamfer(k, &mut b, &picked, *size)?;
                 Ok(b)
             }
@@ -1687,6 +1725,146 @@ fn identity_place(op: &BrepOp) -> bool {
     matches!(op, BrepOp::Place { at, rotate, scale } if *at == [0.0; 3] && *rotate == [0.0; 3] && *scale == [1.0; 3])
 }
 
+/// Propagate face names through `BrepOp::Place` / `BrepOp::Mirror { keep: false }`:
+/// 1. Every non-operand role owned directly by `input_key` is aliased onto `key`.
+/// 2. Any base role (`Named`, `Side`, `Inner(None)`) whose origins inside the allowed ancestor set
+///    all select the exact same face set (unambiguous across inner placements/fillets/splits, never
+///    colliding distinct boolean operands) is also promoted onto `key`, along with compound roles
+///    (`Blend`, `Corner`, `Inner(Some)`) whose inner references promoted cleanly.
+///    Identity placements stop before `BrepOp::Boolean` so zero-bevel wrappers (`merged_done = place(merged_body, {})`)
+///    never steal operand face names (`op1.*`, `op2.*`).
+fn promote_placed_names(steps: &[BrepStep], step: &BrepStep, input: &[Names], key: Key) -> Vec<Names> {
+    let input_key = step.inputs[0];
+    let mut moved = input.to_vec();
+    for (before, after) in input.iter().zip(&mut moved) {
+        for name in before {
+            if name.origin == input_key && !matches!(name.role, Role::Operand(_)) {
+                after.insert(FaceName { origin: key, role: name.role.clone() });
+            }
+        }
+    }
+    // An implicit identity placement directly wrapping a single op (`let eased = m.brep.fillet(body, ...)`)
+    // only owns that op's own roles; never steal ancestor roles (`body.top`) onto it.
+    let input_is_place = steps
+        .iter()
+        .find(|s| s.key == input_key)
+        .is_some_and(|s| matches!(s.op, BrepOp::Place { .. }));
+    if !input_is_place && identity_place(&step.op) {
+        return moved;
+    }
+    let allow_all_ancestors = !identity_place(&step.op);
+    let mut allowed_origins: HashSet<Key> = HashSet::new();
+    if !allow_all_ancestors {
+        let mut cur = input_key;
+        while allowed_origins.insert(cur) {
+            let Some(s) = steps.iter().find(|s| s.key == cur) else { break };
+            if matches!(s.op, BrepOp::Boolean { .. }) || s.inputs.len() != 1 {
+                break;
+            }
+            cur = s.inputs[0];
+        }
+    }
+    let origin_allowed = |origin: Key| allow_all_ancestors || allowed_origins.contains(&origin);
+
+    // Map each base role -> (origin -> set of face indices carrying `(origin, role)`).
+    let mut base_sets: BTreeMap<Role, BTreeMap<Key, BTreeSet<usize>>> = BTreeMap::new();
+    for (fi, face) in input.iter().enumerate() {
+        for name in face {
+            if matches!(name.role, Role::Named(_) | Role::Side(_) | Role::Inner(None)) {
+                base_sets
+                    .entry(name.role.clone())
+                    .or_default()
+                    .entry(name.origin)
+                    .or_default()
+                    .insert(fi);
+            }
+        }
+    }
+    let unambiguous = |by_origin: &BTreeMap<Key, BTreeSet<usize>>| -> bool {
+        let mut it = by_origin.values();
+        let Some(first) = it.next() else { return false };
+        it.all(|set| set == first)
+    };
+
+    let mut promoted: BTreeMap<FaceName, FaceName> = BTreeMap::new();
+    for (before, after) in input.iter().zip(&mut moved) {
+        for name in before {
+            if matches!(name.role, Role::Named(_) | Role::Side(_) | Role::Inner(None))
+                && origin_allowed(name.origin)
+                && base_sets.get(&name.role).is_some_and(unambiguous)
+            {
+                let alias = FaceName { origin: key, role: name.role.clone() };
+                promoted.insert(name.clone(), alias.clone());
+                after.insert(alias);
+            }
+        }
+    }
+    for face in input {
+        for name in face {
+            if name.origin == input_key && !matches!(name.role, Role::Operand(_)) {
+                promoted.entry(name.clone()).or_insert_with(|| FaceName { origin: key, role: name.role.clone() });
+            }
+        }
+    }
+
+    fn rewrite_role(role: &Role, promoted: &BTreeMap<FaceName, FaceName>) -> Option<Role> {
+        match role {
+            Role::Inner(Some(outer)) => Some(Role::Inner(Some(Box::new(promoted.get(outer.as_ref())?.clone())))),
+            Role::Blend(a, b) => {
+                let pa = promoted.get(a.as_ref())?.clone();
+                let pb = promoted.get(b.as_ref())?.clone();
+                let (pa, pb) = if pa <= pb { (pa, pb) } else { (pb, pa) };
+                Some(Role::Blend(Box::new(pa), Box::new(pb)))
+            }
+            Role::Corner(round) => {
+                let mut mapped: Vec<FaceName> = round.iter().filter_map(|x| promoted.get(x).cloned()).collect();
+                if mapped.len() != round.len() || mapped.is_empty() {
+                    return None;
+                }
+                mapped.sort();
+                mapped.dedup();
+                Some(Role::Corner(mapped))
+            }
+            _ => None,
+        }
+    }
+
+    for _ in 0..3 {
+        let mut compound_sets: BTreeMap<Role, BTreeMap<Key, BTreeSet<usize>>> = BTreeMap::new();
+        let mut candidates: Vec<(usize, FaceName, Role)> = Vec::new();
+        for (fi, face) in input.iter().enumerate() {
+            for name in face {
+                if !origin_allowed(name.origin) || matches!(name.role, Role::Operand(_)) {
+                    continue;
+                }
+                if let Some(new_role) = rewrite_role(&name.role, &promoted) {
+                    compound_sets
+                        .entry(new_role.clone())
+                        .or_default()
+                        .entry(name.origin)
+                        .or_default()
+                        .insert(fi);
+                    candidates.push((fi, name.clone(), new_role));
+                }
+            }
+        }
+        let mut added = false;
+        for (fi, orig, new_role) in candidates {
+            if compound_sets.get(&new_role).is_some_and(unambiguous) {
+                let alias = FaceName { origin: key, role: new_role };
+                if moved[fi].insert(alias.clone()) {
+                    added = true;
+                }
+                promoted.entry(orig).or_insert(alias);
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    moved
+}
+
 /// A step's visible job stage. An identity placement shares an existing body.
 fn op_kind(op: &BrepOp) -> Option<&'static str> {
     Some(match op {
@@ -1829,8 +2007,24 @@ fn matches_filter(e: &EdgeInfo, f: &EdgeFilter, lo_y: f64, hi_y: f64) -> bool {
 }
 
 /// The edges of `b` that `sel` picks: by its rules among the sharp edges, and by its names (a
+/// Outermost multi-input boolean step key along `target`'s primary input spine, so `{seam: true}`
+/// on nested merges (`merge2` built on `merge1`) always selects the latest boolean's seam.
+fn outermost_boolean_key(steps: &[BrepStep], target: Key) -> Option<Key> {
+    let mut cur = target;
+    let mut visited = Vec::new();
+    while !visited.contains(&cur) {
+        visited.push(cur);
+        let step = steps.iter().find(|s| s.key == cur)?;
+        if matches!(step.op, BrepOp::Boolean { .. }) && step.inputs.len() >= 2 {
+            return Some(step.key);
+        }
+        cur = *step.inputs.first()?;
+    }
+    None
+}
+
 /// body's face names, `names`, in its face order) among all. What each name took goes in `taken`.
-pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Names]>, taken: &mut Vec<BrepTaken>) -> Result<Vec<makepad_csg_brep::EdgeId>, BrepError> {
+pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Names]>, seam_origin: Option<Key>, taken: &mut Vec<BrepTaken>) -> Result<Vec<makepad_csg_brep::EdgeId>, BrepError> {
     let all = query::edges(k, b)?;
     let mut out = Vec::new();
     for (index, n) in sel.named.iter().enumerate() {
@@ -1845,8 +2039,22 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
             pieces.truncate(1);
         }
         if n.chain {
-            let sampled: Vec<_> = all.iter().map(|e| (e.id, &e.points[..])).collect();
-            pieces = names::chain(&sampled, &pieces);
+            let body_faces = names::faces_of(b)?;
+            let face_index: HashMap<makepad_csg_brep::FaceId, usize> = body_faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+            let sampled: Vec<_> = all
+                .iter()
+                .filter(|e| !e.smooth)
+                .map(|e| {
+                    let fnames: Vec<Vec<&makepad_csg_graph::edges::FaceName>> = names::edge_faces(b, e.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|f| face_index.get(&f).and_then(|&i| names.get(i)))
+                        .map(|ns| ns.iter().collect())
+                        .collect();
+                    (e.id, &e.points[..], fnames)
+                })
+                .collect();
+            pieces = names::bevel_chain(&sampled, &pieces);
         }
         let mut kinds: Vec<&'static str> = pieces.iter().filter_map(|id| all.iter().find(|e| e.id == *id)).map(|e| shape_name(e.shape)).collect();
         kinds.sort_unstable();
@@ -1868,7 +2076,7 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
     for f in &sel.any {
         if f.seam && seam_ids.is_none() {
             let names = names.ok_or_else(|| BrepError::Input("seam edges need the body's operand names".into()))?;
-            let raw = names::seam_edges(b, names)?;
+            let raw = names::seam_edges(b, names, seam_origin)?;
             // Keep only edges the blend kernel accepts as sharp (skip near-tangent/smooth seam
             // edges where co-cylindrical/co-planar faces meet within the kernel's 0.5° crease angle).
             let blendable: HashSet<makepad_csg_brep::EdgeId> = b.with_rollback(
@@ -2733,6 +2941,68 @@ mod tests {
             assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), 1, "Exact repair ran once");
             assert!(w.bodies[&(key, Modelling::Fast)].trust == Trust::Exact, "repaired body aliases Exact");
             assert!(!Arc::ptr_eq(&draft, &exact_mesh), "stale draft mesh was evicted and remeshed from repaired Exact body");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn identity_place_propagates_checked_and_nested_seam_blend_refuses_without_exact_retry() {
+        use makepad_csg_graph::edges::{EdgeFilter, EdgeSel};
+        on_kernel_stack(|| {
+            let cancel = CancelToken::new();
+            let engine = Arc::new(Engine::default());
+            let mut w = Worker::new(engine.shared.clone());
+
+            // Base box cut by hole 1 (filleted 2 mm), then cut by overlapping hole 2 (`merge2` pattern),
+            // wrapped in an identity `Place` (`merged_done = m.brep.place(merged_body, {})`).
+            let k_box = [101; 32];
+            let k_c1 = [102; 32];
+            let k_cut1 = [103; 32];
+            let k_fil1 = [104; 32];
+            let k_c2 = [105; 32];
+            let k_cut2 = [106; 32];
+            let k_done = [107; 32];
+            let seam_sel = EdgeSel { any: vec![EdgeFilter { seam: true, ..EdgeFilter::default() }], named: Vec::new() };
+            let identity = BrepOp::Place { at: [0.0; 3], rotate: [0.0; 3], scale: [1.0; 3] };
+
+            let base_steps = vec![
+                BrepStep { key: k_box, op: BrepOp::Box { size: [60.0, 20.0, 60.0] }, inputs: vec![] },
+                BrepStep { key: k_c1, op: BrepOp::Cylinder { radius: 10.0, top_radius: 10.0, height: 20.0 }, inputs: vec![] },
+                BrepStep { key: [108; 32], op: BrepOp::Place { at: [0.0, 10.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![k_c1] },
+                BrepStep { key: k_cut1, op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![k_box, [108; 32]] },
+                BrepStep { key: k_fil1, op: BrepOp::Fillet { radius: 2.0, edges: seam_sel.clone() }, inputs: vec![k_cut1] },
+                BrepStep { key: k_c2, op: BrepOp::Cylinder { radius: 10.0, top_radius: 10.0, height: 20.0 }, inputs: vec![] },
+                BrepStep { key: [109; 32], op: BrepOp::Place { at: [12.0, 10.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![k_c2] },
+                BrepStep { key: k_cut2, op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![k_fil1, [109; 32]] },
+                BrepStep { key: k_done, op: identity, inputs: vec![k_cut2] },
+            ];
+
+            // 1. Committed Mesh validates `k_done` and must propagate `Checked` back to `k_cut2`.
+            let _ = w.run(&base_steps, &Want::Mesh(0.2), &cancel, Modelling::Fast)?;
+            assert!(
+                w.bodies[&(k_cut2, Modelling::Fast)].trust != Trust::Unchecked,
+                "hand_out on identity Place must propagate Checked to underlying merged_body"
+            );
+
+            // 2. Valid 1.0 mm seam fillet on nested `k_cut2` must pick `k_cut2`'s seam (not `k_cut1`'s already-filleted seam).
+            let mut ok_steps = base_steps[..8].to_vec();
+            ok_steps.push(BrepStep { key: [110; 32], op: BrepOp::Fillet { radius: 1.0, edges: seam_sel.clone() }, inputs: vec![k_cut2] });
+            let _ = w.run(&ok_steps, &Want::Body, &cancel, Modelling::Fast)?;
+
+            // 3. Oversized 15.0 mm seam fillet on verified `k_cut2` must refuse cleanly in Fast WITHOUT triggering Exact retry!
+            let fallbacks_before = w.shared.fallbacks.load(Ordering::Relaxed);
+            let mut bad_steps = base_steps[..8].to_vec();
+            bad_steps.push(BrepStep { key: [111; 32], op: BrepOp::Fillet { radius: 15.0, edges: seam_sel }, inputs: vec![k_cut2] });
+            let err = match w.run(&bad_steps, &Want::Body, &cancel, Modelling::Fast) {
+                Err(e) => e,
+                Ok(_) => panic!("15mm seam fillet must be refused"),
+            };
+            assert!(matches!(err, BrepError::Input(_)), "geometric blend refusal should short-circuit as Input, got: {err:?}");
+            assert_eq!(
+                w.shared.fallbacks.load(Ordering::Relaxed),
+                fallbacks_before,
+                "clean geometric blend refusal on verified merged_body must not trigger Exact chain retry"
+            );
             Ok(())
         });
     }

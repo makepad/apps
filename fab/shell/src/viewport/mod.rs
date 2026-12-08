@@ -634,6 +634,39 @@ fn pick_line_buffers(lines: &[Vec<Vec3f>]) -> (Vec<u32>, Vec<f32>) {
     (index, v)
 }
 
+/// Compact fingerprint of the exact-part pick overlays drawn in `draw_comp_overlays`.
+/// Included in `comp_key` so hover highlights, picked edges/faces, chat-chip lighting, Select Other,
+/// and marking-menu visibility trigger a composite redraw immediately even while the camera is still.
+fn pick_overlay_key(state: &AppState, pane: PaneId) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let picks = &state.picks;
+    picks.rev.hash(&mut h);
+    picks.lit.hash(&mut h);
+    picks.other.is_some().hash(&mut h);
+    picks.menu.is_some().hash(&mut h);
+    if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
+        let same_cam = under.view.0 == *state.view.camera(pane);
+        same_cam.hash(&mut h);
+        if same_cam {
+            under.object.hash(&mut h);
+            if let Some((obj, lines)) = &under.outline {
+                obj.hash(&mut h);
+                lines.len().hash(&mut h);
+                for line in lines {
+                    line.len().hash(&mut h);
+                    for p in line {
+                        p[0].to_bits().hash(&mut h);
+                        p[1].to_bits().hash(&mut h);
+                        p[2].to_bits().hash(&mut h);
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
 /// The picks' outlines in the world, by group: what a click would take (in the pane it was
 /// asked in), the picks, the one whose chat chip is under the pointer. O(their points) a frame.
 fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
@@ -1445,9 +1478,9 @@ pub struct FabViewport {
     pipe_glow_key: Option<u64>,
     #[rust]
     print_frame: Option<print::PrintFrame>,
-    /// What the composite was last recorded from: the hovered part and the shown resin layer.
+    /// What the composite was last recorded from: hovered part, resin layer, matcap, and pick overlays.
     #[rust]
-    comp_key: Option<(Option<ElementId>, Option<u64>, Matcap, Option<u64>)>,
+    comp_key: Option<(Option<ElementId>, Option<u64>, Matcap, Option<u64>, u64)>,
     /// Record the scene passes on the next draw whatever the key says (first draw, GPU reset,
     /// a script reapply, a renderer still settling).
     #[rust(true)]
@@ -2485,7 +2518,7 @@ impl FabViewport {
         let section_on = caps_shown(state, planes);
         // the part the composite's key tints (`hover_tint`)
         let hover = self.comp_key
-            .and_then(|(element, _, _, _)| element)
+            .and_then(|(element, _, _, _, _)| element)
             .map(|element| element.0 as f32 + 1.0)
             .unwrap_or(0.0);
         let (lw, lh) = self.elem_lut.size();
@@ -2564,13 +2597,24 @@ impl FabViewport {
         let matcap = state.view.matcap.index();
         let has_custom = if custom_matcap_tex.is_some() { 1.0 } else { 0.0 };
         comp.set_uniform(cx.cx, live_id!(u_matcap), &[matcap, has_custom, 0.0, 0.0]);
-        // Design's ground, crossing at the bed's middle
+        // Design's ground grid: XY floor normally (0), switching to axis-locked XY (3), XZ (1),
+        // or YZ (2) whenever the view is aligned/locked to a cardinal world axis.
         let modeling = state.modeling();
+        let fwd = state.view.camera(self.pane).forward();
+        let grid_plane = if fwd.z.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+            3.0
+        } else if fwd.y.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+            1.0
+        } else if fwd.x.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+            2.0
+        } else {
+            0.0
+        };
         comp.set_uniform(cx.cx, live_id!(u_ground), &[
             if modeling { 1.0 } else { 0.0 },
             ((state.plate.bed_min[0] + state.plate.bed_max[0]) * 0.0005) as f32,
             ((state.plate.bed_min[1] + state.plate.bed_max[1]) * 0.0005) as f32,
-            0.0,
+            grid_plane,
         ]);
         comp.set_uniform(cx.cx, live_id!(u_plate_rect), &[
             (state.plate.bed_min[0] * 0.001) as f32,
@@ -2637,9 +2681,35 @@ impl FabViewport {
                     0.0,
                 ],
             );
-            self.draw_grid.transform = Mat4f::identity();
-            self.draw_grid.fade_far = (radius * 14.0).max(120.0);
             let c = state.view.camera(self.pane);
+            let fwd = c.forward();
+            let ox = ((state.plate.bed_min[0] + state.plate.bed_max[0]) * 0.0005) as f32;
+            let oy = ((state.plate.bed_min[1] + state.plate.bed_max[1]) * 0.0005) as f32;
+            let (transform, ax_col, ay_col) = if fwd.z.abs() < crate::tools::sketch::SCREEN_AXIS_ALIGN && fwd.y.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+                // Front / Back (XZ plane at y = oy): local x -> world +X, local y -> world +Z.
+                (
+                    Mat4f { v: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, ox, oy, 0.0, 1.0] },
+                    [1.0_f32, 0.2, 0.32, 1.0],
+                    [0.25_f32, 0.55, 0.98, 1.0],
+                )
+            } else if fwd.z.abs() < crate::tools::sketch::SCREEN_AXIS_ALIGN && fwd.x.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+                // Left / Right (YZ plane at x = ox): local x -> world +Y, local y -> world +Z.
+                (
+                    Mat4f { v: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, ox, oy, 0.0, 1.0] },
+                    [0.545_f32, 0.863, 0.0, 1.0],
+                    [0.25_f32, 0.55, 0.98, 1.0],
+                )
+            } else {
+                (
+                    Mat4f::identity(),
+                    [1.0_f32, 0.2, 0.32, 1.0],
+                    [0.545_f32, 0.863, 0.0, 1.0],
+                )
+            };
+            self.draw_grid.draw_vars.set_uniform(cx.cx, live_id!(u_axis_x), &ax_col);
+            self.draw_grid.draw_vars.set_uniform(cx.cx, live_id!(u_axis_y), &ay_col);
+            self.draw_grid.transform = transform;
+            self.draw_grid.fade_far = (radius * 14.0).max(120.0);
             self.draw_grid.ortho_reach = if c.ortho { crate::nav::orbit::seen_from(c) } else { 0.0 };
             self.draw_grid.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
@@ -2735,9 +2805,9 @@ impl FabViewport {
             let gid = self.pick_geometry[group].as_ref().unwrap().1.geometry_id();
             // points wide: what a click would take, a pick, the pick whose chip is lit
             let (draw, width) = match group {
-                0 => (&mut self.draw_pick_under, 1.4),
-                1 => (&mut self.draw_pick_lines, 2.0),
-                _ => (&mut self.draw_pick_lit, 2.6),
+                0 => (&mut self.draw_pick_under, 2.0),
+                1 => (&mut self.draw_pick_lines, 2.6),
+                _ => (&mut self.draw_pick_lit, 3.2),
             };
             draw.draw_vars.set_texture(0, &self.aux_texture);
             draw.draw_vars.set_uniform(cx.cx, live_id!(u_px), &[px[0], px[1], 0.5 * width * px[2], px[2]]);
@@ -3752,7 +3822,22 @@ impl FabViewport {
                 self.navigator.stop_motion();
             }
         }
-        let hit = pick_at.filter(|_| self.role != PaneRole::Plate || !crate::tools::annotate::drawing()).filter(|p| !(crate::tools::paint::active(state) || crate::tools::sculpt::active(state)) || rect.contains(*p)).and_then(|p| self.pick(state, rect, p));
+        let hit = if let Some(p) = pick_at {
+            if (self.role != PaneRole::Plate || !crate::tools::annotate::drawing())
+                && (!(crate::tools::paint::active(state) || crate::tools::sculpt::active(state)) || rect.contains(p))
+            {
+                self.pick(state, rect, p)
+            } else {
+                None
+            }
+        } else if self.role == PaneRole::Plate
+            && matches!(kind, ViewportInputKind::PointerMove { buttons: 0, .. })
+            && !crate::tools::annotate::drawing()
+        {
+            state.view.hover
+        } else {
+            None
+        };
         let input = ViewportInput { rect, kind, hit };
         if self.role != PaneRole::Plate {
             // Tools live on Plate panes. Suppress their priority while this pane's
@@ -3775,9 +3860,7 @@ impl FabViewport {
             return resp.consumed;
         }
         if matches!(kind, ViewportInputKind::PointerDown { .. } | ViewportInputKind::PointerMove { .. } | ViewportInputKind::PointerUp { .. } | ViewportInputKind::HoverOut) {
-            self.pointer_input = Some(if matches!(kind, ViewportInputKind::PointerMove { buttons: 0, .. }) && crate::tools::picks::active(state) {
-                ViewportInput { hit: state.view.hover, ..input }
-            } else { input });
+            self.pointer_input = Some(input);
         }
         let brush_controls = (state.ui.paint_radius, crate::tools::paint::erasing(state), state.ui.sculpt_radius, crate::tools::sculpt::operation(state));
         let mut resp = self.navigator.handle(cx, &input, state);
@@ -5183,6 +5266,7 @@ impl Widget for FabViewport {
             state.resin_shown().and_then(|r| r.image.as_ref()).map(|im| im.id),
             state.view.matcap,
             state.view.custom_matcap.as_ref().map(|m| m.rev),
+            pick_overlay_key(state, self.pane),
         );
         let spot = state.print.issue_spot.as_ref().filter(|s| self.role == PaneRole::Plate && !state.print.monitor_holds() && s.opacity(Cx::time_now()) > 0.0);
         let spot_changed = spot.is_some() || self.issue_spot_drawn.is_some();
@@ -5882,7 +5966,10 @@ fn pick_ray_where(state: &AppState, pane: PaneId, ray: &crate::model::query::Ray
     let ray = *ray;
     let field = state.sdf.as_ref().map(|l| l.borrow());
     let poses = state.pane_poses(pane);
-    let shown = |id| state.is_visible(id) && !state.plate.is_context(id) && !state.is_ghost_under(poses, id) && !state.case_hidden_in(pane, id);
+    let shown = |id| state.is_visible(id)
+        && !state.plate.is_context(id)
+        && (!state.is_ghost_under(poses, id) || state.is_pickable_sheet(id))
+        && !state.case_hidden_in(pane, id);
     // A marked part is drawn from its installed step mesh, including when the
     // final part also has a field registered with the viewport.
     let step = state.steps.shown.and(state.steps.part.as_ref()).and_then(|id| state.plate.parts.iter().find(|p| &p.object == id)?.element);
@@ -5977,4 +6064,119 @@ fn camera_jump(action: &ShellAction) -> bool {
         | ShellAction::FrameSelected | ShellAction::FrameBox(_) | ShellAction::FrameFrom { .. }
         | ShellAction::PresetView(_) | ShellAction::ToggleOrtho
     )
+}
+
+#[cfg(test)]
+mod pick_overlay_key_tests {
+    use super::*;
+
+    #[test]
+    fn pick_overlay_key_tracks_exact_hover_and_selection_changes() {
+        let mut state = AppState::default();
+        let pane = PaneId::PLATE_ZERO;
+        let cam = *state.view.camera(pane);
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) };
+
+        let k_empty = pick_overlay_key(&state, pane);
+
+        // Hovering an exact edge updates pick_overlay_key even when camera & scene_revision are unchanged.
+        state.picks.under = Some(crate::tools::picks::Under {
+            at: dvec2(400.0, 300.0),
+            words: "edge op2.bottom, op2.side(0)".into(),
+            view: (cam, rect),
+            outline: Some(("merge1/merged_done".into(), vec![vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]])),
+            object: "merge1/merged_done".into(),
+            tint: Vec::new(),
+            tick: None,
+        });
+        let k_hover1 = pick_overlay_key(&state, pane);
+        assert_ne!(k_hover1, k_empty, "hover outline invalidates composite cache");
+
+        // Moving hover onto a different edge updates the key again.
+        state.picks.under.as_mut().unwrap().outline =
+            Some(("merge1/merged_done".into(), vec![vec![[0.0, 10.0, 0.0], [10.0, 10.0, 0.0]]]));
+        let k_hover2 = pick_overlay_key(&state, pane);
+        assert_ne!(k_hover2, k_hover1, "switching hovered edge invalidates composite cache");
+
+        // Clicking (bumping picks.rev) and hovering a chat chip (`lit`) each invalidate the composite cache.
+        state.picks.under = None;
+        state.picks.rev += 1;
+        let k_picked = pick_overlay_key(&state, pane);
+        assert_ne!(k_picked, k_empty, "selecting a pick invalidates composite cache");
+
+        state.picks.lit = Some("p1".into());
+        let k_lit = pick_overlay_key(&state, pane);
+        assert_ne!(k_lit, k_picked, "highlighting a pick chip invalidates composite cache");
+    }
+
+    #[test]
+    fn pick_ray_in_hits_flat_sheet_but_ignores_ordinary_ghost_parts() {
+        let mut state = AppState::default();
+        let pane = PaneId::PLATE_ZERO;
+        state.scene = Arc::new(Scene::from_model(crate::model::fixture::parts(), &mut |_| {}));
+        assert!(state.scene.elements.len() >= 2);
+        let sheet_el = ElementId::from_index(0);
+        let ghost_el = ElementId::from_index(1);
+        state.plate.parts = vec![
+            PlatePart {
+                object: "sketch1/sheet1".into(),
+                script: "sketch1".into(),
+                name: "sheet1".into(),
+                element: Some(sheet_el),
+                printed: false,
+                ..Default::default()
+            },
+            PlatePart {
+                object: "box1/box1".into(),
+                script: "box1".into(),
+                name: "box1".into(),
+                element: Some(ghost_el),
+                printed: false,
+                ..Default::default()
+            },
+        ];
+        state.plate.sketch_solids.push((
+            "sketch1".into(),
+            "sheet1".into(),
+            SketchMake::Wall {
+                of: "open1".into(),
+                rim: "rim1".into(),
+                height: 20.0,
+                thickness: 2.0,
+                outward: true,
+                sheet: true,
+                taper: 1.0,
+            },
+        ));
+        let poses = state.pane_poses(pane);
+        assert!(state.is_ghost_under(poses, sheet_el), "flat sheet draws in ghost pass");
+        assert!(state.is_pickable_sheet(sheet_el), "flat sheet stays directly pickable");
+        assert!(state.is_ghost_under(poses, ghost_el), "unprinted non-sheet part is a ghost");
+        assert!(!state.is_pickable_sheet(ghost_el), "ordinary unprinted ghost is not a sheet");
+
+        let ray_toward = |el: ElementId| {
+            let b = state.scene.element(el).unwrap().bounds;
+            let c = crate::model::bounds::aabb_center(&b);
+            let origin = vec3(c.x, c.y, b.max.z + 1.0);
+            crate::model::query::Ray::new(origin, vec3(0.0, 0.0, -1.0))
+        };
+
+        let sheet_hit = pick_ray_in(&state, pane, &ray_toward(sheet_el));
+        assert_eq!(sheet_hit.map(|h| h.element), Some(sheet_el), "clicking a flat sheet selects it");
+
+        let ghost_hit = pick_ray_in(&state, pane, &ray_toward(ghost_el));
+        assert_ne!(ghost_hit.map(|h| h.element), Some(ghost_el), "ordinary unprinted ghost stays unpickable");
+
+        // Arriving sheets are excluded from picking.
+        state.plate.parts[0].arriving = true;
+        assert!(!state.is_pickable_sheet(sheet_el));
+        assert_ne!(pick_ray_in(&state, pane, &ray_toward(sheet_el)).map(|h| h.element), Some(sheet_el));
+        state.plate.parts[0].arriving = false;
+
+        // Thickened walls (`sheet: false`) are no longer classified as flat sheets.
+        if let SketchMake::Wall { sheet, .. } = &mut state.plate.sketch_solids[0].2 {
+            *sheet = false;
+        }
+        assert!(!state.plate.is_sheet_part(&state.plate.parts[0]));
+    }
 }

@@ -25,6 +25,7 @@
 //! but the draft.
 
 use crate::api::*;
+use crate::tools::dim_input::{DimField, DimInput};
 use crate::tools::session;
 pub use crate::tools::sketch_geom::{
     arc_from_3_points, arc_from_center, arc_from_tangent, circle_from_2_points, circle_from_3_points,
@@ -102,34 +103,6 @@ pub struct Change {
 
 /// Workplane mode while sketching in 3D space.
 ///
-/// - [`Self::Auto`]: snaps onto any hovered 3D part face; over empty space picks Floor (XY) when
-///   looking down at the bed, or upright Front (XZ) / Side (YZ) when viewing near eye level.
-/// - [`Self::Floor`]: horizontal bed plane (XY) at `Height = d.z`.
-/// - [`Self::Front`]: upright front plane (XZ, `+U = +X`, `+V = +Z`) through bed origin at `Offset = d.z`.
-/// - [`Self::Side`]: upright side plane (YZ, `+U = +Y`, `+V = +Z`) through bed origin at `Offset = d.z`.
-/// - [`Self::View`]: free 3D camera-facing plane at any orbit angle through the view target at `Depth = d.z`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SketchPlaneMode {
-    #[default]
-    Auto,
-    Floor,
-    Front,
-    Side,
-    View,
-}
-
-impl SketchPlaneMode {
-    pub const ALL: [Self; 5] = [Self::Auto, Self::Floor, Self::Front, Self::Side, Self::View];
-
-    pub fn offset_label(self) -> &'static str {
-        match self {
-            Self::Auto | Self::Floor => "Height",
-            Self::Front | Self::Side => "Offset",
-            Self::View => "Depth",
-        }
-    }
-}
-
 /// Resolved 3D workplane for sketching, snapping, and drawing the viewport workplane grid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedWorkplane {
@@ -139,7 +112,7 @@ pub struct ResolvedWorkplane {
     pub z: f64,
     /// True when snapped onto an existing 3D part face (uses compact surface reticle).
     pub on_surface: bool,
-    /// Short human-readable label (`"Floor"`, `"Front"`, `"Side"`, `"View"`, `"On surface"`).
+    /// Short human-readable label (`"Floor"`, `"Front"`, `"Back"`, `"Left"`, `"Right"`, `"Side"`, `"Screen"`, `"On surface"`).
     pub label: &'static str,
 }
 
@@ -152,8 +125,6 @@ pub struct SketchDraft {
     pub z: f64,
     pub hover: Option<[f64; 2]>,
     pub smooth: bool,
-    /// Active 3D sketch workplane mode (`Auto`, `Floor`, `Front`, `Side`, or `View`).
-    pub plane_mode: SketchPlaneMode,
     /// The shape a drag draws (else clicks draw a spline point by point), the corners a polygon
     /// or a star gets, and where the drag drawing one began (on the plane).
     pub shape: Option<ShapeKind>,
@@ -246,6 +217,30 @@ pub struct SketchDraft {
     /// Whether extruding a projected spline follows the curved surface (`true` = Conformal) or
     /// caps flat perpendicular to the projection axis (`false` = Flat cap).
     pub project_conformal: bool,
+    /// Active inline textual dimension input (`Tab` during shape, text, or spline creation).
+    pub dim_entry: Option<SketchDimEntry>,
+}
+
+/// Geometric anchor & orientation locked when pressing `Tab` during sketch creation so typed
+/// values scale the live preview smoothly in place.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SketchDimMode {
+    Rect { anchor: [f64; 2], centered: bool, dir: [f64; 2], turn: f64 },
+    Circle { anchor: [f64; 2], two_point: bool, dir: [f64; 2] },
+    Arc { center: [f64; 2], start_deg: f64, ccw: bool },
+    Polygon { anchor: [f64; 2], edge_mode: bool, dir: [f64; 2], turn: f64 },
+    Star { center: [f64; 2], turn: f64 },
+    Text { center: [f64; 2] },
+    SplineSegment { from: [f64; 2] },
+    /// Exact Height & signed Thickness (`+` outward, `-` inward, `0` flat sheet) entry for a selected Sheet or Wall.
+    WallParams { instance: String, solid: String, make: SketchMake },
+}
+
+/// Active textual dimension state for `Tool::Sketch`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchDimEntry {
+    pub mode: SketchDimMode,
+    pub input: DimInput,
 }
 
 /// A 2D spline draped onto an irregular 3D object's surface via BVH raycasting (plate mm).
@@ -295,6 +290,7 @@ pub enum HoverWidget {
     Twist { twist: f64, at: DVec2 },
     LatheWall { wall: f64, at: DVec2 },
     SheetThickness { thickness: f64, outward: bool, is_sheet: bool, at: DVec2 },
+    SheetFill { at: DVec2 },
     Height { height: f64, fresh: bool, at: DVec2 },
     EndShape { at: DVec2, can_to_spline: bool, selected: bool },
     ShapeGrip { grip: Grip, at: DVec2 },
@@ -374,6 +370,10 @@ pub struct SheetThicknessKnob {
     pub anchor: [f64; 2],
     /// Outward perpendicular unit normal in the spline's 2D plane coordinates.
     pub normal_2d: [f64; 2],
+    /// Anchor point in 3D plate coordinates (mm).
+    pub anchor_3d: [f64; 3],
+    /// Outward perpendicular unit normal in 3D plate coordinates.
+    pub normal_3d: [f64; 3],
     pub plane: Option<SketchPlane>,
     pub z_mid: f64,
     pub thickness: f64,
@@ -381,8 +381,27 @@ pub struct SheetThicknessKnob {
     pub is_sheet: bool,
     /// Live screen-space preview polyline of the offset face at `z_mid`.
     pub preview_curve: Vec<DVec2>,
+    /// Live screen-space preview polyline of the offset wall bottom rim (`s.z`).
+    pub preview_bottom: Vec<DVec2>,
+    /// Live screen-space preview polyline of the offset wall top rim (`s.z + height`).
+    pub preview_top: Vec<DVec2>,
     /// End-cap segments connecting the original curve and offset preview on screen.
     pub preview_caps: Vec<(DVec2, DVec2)>,
+    /// Vertical edge struts connecting bottom and top offset curves on screen.
+    pub preview_struts: Vec<(DVec2, DVec2)>,
+}
+
+/// Clickable on-canvas cap handle shown on the open top of a closed flat Sheet
+/// (`Make::Wall { sheet: true }` on a closed spline) to cap and fill it into a solid extrusion.
+#[derive(Clone, Debug)]
+pub struct SheetFillKnob {
+    pub at: DVec2,
+    pub top_loop: Vec<DVec2>,
+    pub instance: String,
+    pub solid: String,
+    pub of: String,
+    pub height: f64,
+    pub taper: f64,
 }
 
 /// Screen-space geometry of the top end-shape rotation (twist) ring and handle knob.
@@ -487,6 +506,9 @@ pub struct SnapCtx<'a> {
     pub constrain: Option<Axis>,
     /// Whether Shift is held on the triggering event (temporarily disables snapping).
     pub shift_held: bool,
+    /// Skip synthetic plane-origin and plane-axis snapping (used on local 3D surface planes where
+    /// `[0, 0]` is the hit/start point on the object rather than the world origin).
+    pub skip_origin_axes: bool,
 }
 
 /// Whether snapping is effectively active right now (user toggle ON and Shift not held).
@@ -644,7 +666,9 @@ pub fn snap_point(
     // Collect geometric point targets: (2D pos, kind, label, priority, screen reach).
     // Lower priority number wins when multiple categories are within reach.
     let mut targets: Vec<([f64; 2], SnapKind, &'static str, u8, f64)> = Vec::new();
-    targets.push((ax_o, SnapKind::Origin, "Origin", 0, SNAP_ORIGIN));
+    if !ctx.skip_origin_axes {
+        targets.push((ax_o, SnapKind::Origin, "Origin", 0, SNAP_ORIGIN));
+    }
     for s in &state.plate.sketches {
         if ctx.skip_splines.iter().any(|k| k.0 == s.instance && k.1 == s.name) {
             continue;
@@ -797,49 +821,51 @@ pub fn snap_point(
     }
 
     // 2. Axes with pre-crossing magnetic catch (snaps onto the axis BEFORE crossing over).
-    let cross_u = ctx.approach_from.is_some_and(|from| {
-        let a = from[1] - ax_o[1];
-        let b = p[1] - ax_o[1];
-        a.abs() > 1e-4 && a * b <= 0.0
-    });
-    let cross_v = ctx.approach_from.is_some_and(|from| {
-        let a = from[0] - ax_o[0];
-        let b = p[0] - ax_o[0];
-        a.abs() > 1e-4 && a * b <= 0.0
-    });
-    let reach_u = if cross_u { SNAP_AXIS_CROSS } else { SNAP_AXIS };
-    let reach_v = if cross_v { SNAP_AXIS_CROSS } else { SNAP_AXIS };
-    let off_u = screen_on(state, rect, pane, plane, [p[0], ax_o[1]], z).map(|q| (q - at).length()).filter(|d| *d <= reach_u);
-    let off_v = screen_on(state, rect, pane, plane, [ax_o[0], p[1]], z).map(|q| (q - at).length()).filter(|d| *d <= reach_v);
+    if !ctx.skip_origin_axes {
+        let cross_u = ctx.approach_from.is_some_and(|from| {
+            let a = from[1] - ax_o[1];
+            let b = p[1] - ax_o[1];
+            a.abs() > 1e-4 && a * b <= 0.0
+        });
+        let cross_v = ctx.approach_from.is_some_and(|from| {
+            let a = from[0] - ax_o[0];
+            let b = p[0] - ax_o[0];
+            a.abs() > 1e-4 && a * b <= 0.0
+        });
+        let reach_u = if cross_u { SNAP_AXIS_CROSS } else { SNAP_AXIS };
+        let reach_v = if cross_v { SNAP_AXIS_CROSS } else { SNAP_AXIS };
+        let off_u = screen_on(state, rect, pane, plane, [p[0], ax_o[1]], z).map(|q| (q - at).length()).filter(|d| *d <= reach_u);
+        let off_v = screen_on(state, rect, pane, plane, [ax_o[0], p[1]], z).map(|q| (q - at).length()).filter(|d| *d <= reach_v);
 
-    // Helper: optionally align the free coordinate with a reference point when snapped to an axis.
-    let align_coord = |val: f64, coord_idx: usize, other_fixed: f64| -> f64 {
-        let mut best: Option<(f64, f64)> = None;
-        for &r in ctx.ref_points {
-            let cand = if coord_idx == 0 { [r[0], other_fixed] } else { [other_fixed, r[1]] };
-            if let Some(sc) = screen_on(state, rect, pane, plane, cand, z) {
-                let d = (sc - at).length();
-                if d <= SNAP_ALIGN && best.is_none_or(|b| d < b.1) {
-                    best = Some((r[coord_idx], d));
+        // Helper: optionally align the free coordinate with a reference point when snapped to an axis.
+        let align_coord = |val: f64, coord_idx: usize, other_fixed: f64| -> f64 {
+            let mut best: Option<(f64, f64)> = None;
+            for &r in ctx.ref_points {
+                let cand = if coord_idx == 0 { [r[0], other_fixed] } else { [other_fixed, r[1]] };
+                if let Some(sc) = screen_on(state, rect, pane, plane, cand, z) {
+                    let d = (sc - at).length();
+                    if d <= SNAP_ALIGN && best.is_none_or(|b| d < b.1) {
+                        best = Some((r[coord_idx], d));
+                    }
                 }
             }
-        }
-        best.map_or_else(|| val.round(), |(v, _)| v)
-    };
+            best.map_or_else(|| val.round(), |(v, _)| v)
+        };
 
-    match (off_u, off_v) {
-        (Some(_), Some(_)) => {
-            return (ax_o, Some(Snapped { at: ax_o, z, plane, what: "Origin", kind: SnapKind::Origin, guide: None }));
+        match (off_u, off_v) {
+            (Some(_), Some(_)) => {
+                return (ax_o, Some(Snapped { at: ax_o, z, plane, what: "Origin", kind: SnapKind::Origin, guide: None }));
+            }
+            (Some(_), None) => {
+                let q = [align_coord(p[0], 0, ax_o[1]), ax_o[1]];
+                return (q, Some(Snapped { at: q, z, plane, what: u_label, kind: SnapKind::AxisU, guide: axis_guide(q, false) }));
+            }
+            (None, Some(_)) => {
+                let q = [ax_o[0], align_coord(p[1], 1, ax_o[0])];
+                return (q, Some(Snapped { at: q, z, plane, what: v_label, kind: SnapKind::AxisV, guide: axis_guide(q, true) }));
+            }
+            (None, None) => {}
         }
-        (Some(_), None) => {
-            let q = [align_coord(p[0], 0, ax_o[1]), ax_o[1]];
-            return (q, Some(Snapped { at: q, z, plane, what: u_label, kind: SnapKind::AxisU, guide: axis_guide(q, false) }));
-        }
-        (None, Some(_)) => {
-            let q = [ax_o[0], align_coord(p[1], 1, ax_o[0])];
-            return (q, Some(Snapped { at: q, z, plane, what: v_label, kind: SnapKind::AxisV, guide: axis_guide(q, true) }));
-        }
-        (None, None) => {}
     }
 
     // 3. Horizontal / vertical alignment guides with neighbor or previous points.
@@ -1268,10 +1294,11 @@ pub struct Lift {
     /// An open Lathe's wall-thickness handle held: signed thickness in mm (`> 0` outward,
     /// `< 0` inward, `0.0` closed solid).
     pub lathe_wall: Option<f64>,
-    /// A flat sheet or wall's perpendicular thickness handle held: `(thickness_mm, outward)`.
-    pub sheet_thickness: Option<(f64, bool)>,
-    /// Extra composed regions to extrude alongside `make` in one atomic batch on release.
-    pub extra_makes: Vec<SketchMake>,
+    /// A flat sheet or wall's perpendicular thickness handle held: `(thickness_mm, outward, is_sheet)`.
+    pub sheet_thickness: Option<(f64, bool, bool)>,
+    /// Extra composed regions or multi-selected splines to extrude alongside `(instance, make)` in
+    /// one atomic batch on release.
+    pub extra_makes: Vec<(String, SketchMake)>,
     /// When dragging the outward extrude arrow on a projected spline: `(target_object, dir, conformal)`.
     pub project_extrude: Option<(String, [f64; 3], bool)>,
     /// When dragging the extrusion arrow on a closed spline drawn directly on a 3D object's face:
@@ -1373,7 +1400,9 @@ pub fn transform_2d(p: [f64; 2], about: [f64; 2], scale: f64, deg: f64) -> [f64;
     [about[0] + rx * cs - ry * sn, about[1] + rx * sn + ry * cs]
 }
 
-/// Lowest and highest splines of a loft (by `z`), with any active transform pose applied.
+/// Lowest and highest splines of a loft (ordered along the base plane normal for parallel
+/// sections, or in section progression order for non-parallel 3D lofts), with any active
+/// transform pose applied.
 fn loft_ends<'a>(state: &'a AppState, instance: &str, of: &[String]) -> Option<(SketchSpline, SketchSpline)> {
     let mut secs: Vec<SketchSpline> = of
         .iter()
@@ -1385,7 +1414,18 @@ fn loft_ends<'a>(state: &'a AppState, instance: &str, of: &[String]) -> Option<(
     if secs.len() < 2 {
         return None;
     }
-    secs.sort_by(|a, b| a.z.total_cmp(&b.z));
+    let base_pl = secs[0].plane_frame();
+    let parallel = secs.iter().all(|s| {
+        let n = s.plane_frame().normal;
+        (base_pl.normal[0] * n[0] + base_pl.normal[1] * n[1] + base_pl.normal[2] * n[2]).abs() >= 0.999
+    });
+    if parallel {
+        secs.sort_by(|a, b| {
+            let ha = base_pl.project_plate(a.plane_frame().to_plate(centre(&a.points), a.z)).1;
+            let hb = base_pl.project_plate(b.plane_frame().to_plate(centre(&b.points), b.z)).1;
+            ha.total_cmp(&hb)
+        });
+    }
     let lo = secs.first()?.clone();
     let hi = secs.last()?.clone();
     Some((lo, hi))
@@ -1630,6 +1670,7 @@ pub fn selected_part_extrusion(state: &AppState) -> Option<(std::borrow::Cow<'_,
     if crate::ui::test_prints::picked(state).is_some()
         || state.steps.marker.is_some()
         || state.params.command.is_some()
+        || (crate::tools::picks::active(state) && !state.picks.list.is_empty())
         || !editing(state)
         || state.tool != Tool::Select
         || !matches!(state.ui.gizmo, GizmoMode::Off | GizmoMode::Shape)
@@ -1747,6 +1788,9 @@ fn lift_target<'a>(state: &'a AppState, d: &SketchDraft) -> Option<(std::borrow:
             None => ((s.closed && s.points.len() >= 3) || (!s.closed && s.points.len() >= 2)).then(|| (pose(std::borrow::Cow::Borrowed(s)), None)),
         };
     }
+    if let Some(batch) = batch_extrude_splines(state, d) {
+        return Some((batch.into_iter().next().unwrap(), None));
+    }
     if d.selected.is_empty() {
         // Fresh composed fill regions or closed line segments ready to push up.
         let composed = composed_selection(state, d);
@@ -1775,6 +1819,62 @@ fn lift_target<'a>(state: &'a AppState, d: &SketchDraft) -> Option<(std::borrow:
         }
     }
     None
+}
+
+/// When two or more splines are selected and ALL of them can be batch-extruded together
+/// (each has no extrusion standing on it yet, is valid, is not projected, and they share the
+/// same extrusion normal), return the live-posed splines in selection order.
+fn batch_extrude_splines<'a>(
+    state: &'a AppState,
+    d: &SketchDraft,
+) -> Option<Vec<std::borrow::Cow<'a, SketchSpline>>> {
+    if !editing(state)
+        || d.change.is_some()
+        || d.grip.is_some()
+        || !d.picked_points.is_empty()
+        || d.selected_end.is_some()
+        || state.params.command.is_some()
+        || state.steps.marker.is_some()
+        || crate::ui::test_prints::picked(state).is_some()
+        || d.selected.len() < 2
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(d.selected.len());
+    for k in &d.selected {
+        let s = find(state, k)?;
+        if s.project.is_some() {
+            return None;
+        }
+        let valid = (s.closed && s.points.len() >= 3) || (!s.closed && s.points.len() >= 2);
+        if !valid {
+            return None;
+        }
+        let extrudable = match extrusion_of(state, s) {
+            None => true,
+            Some((_, SketchMake::Loft { .. })) => s.closed && !has_solid_above(state, s),
+            _ => false,
+        };
+        if !extrudable {
+            return None;
+        }
+        let cow = match crate::tools::transform::spline_shown(state, s) {
+            Some(posed) => std::borrow::Cow::Owned(posed),
+            None => std::borrow::Cow::Borrowed(s),
+        };
+        out.push(cow);
+    }
+    if out.len() < 2 {
+        return None;
+    }
+    let n0 = out[0].plane_frame().normal;
+    if !out[1..].iter().all(|s| {
+        let n = s.plane_frame().normal;
+        n[0] * n0[0] + n[1] * n0[1] + n[2] * n0[2] > 0.999
+    }) {
+        return None;
+    }
+    Some(out)
 }
 
 /// How far up a fill's arrow shows before it is pushed (screen points).
@@ -2376,16 +2476,126 @@ pub fn surface_host_of(state: &AppState, d: &SketchDraft, s: &SketchSpline) -> O
     None
 }
 
-/// `SketchMake::Wall` with its thickness and outward direction updated (and converted to a solid
-/// `sheet: false`).
-pub fn with_wall_thickness(m: &SketchMake, thickness: f64, outward: bool) -> SketchMake {
+fn point_on_part_surface(state: &AppState, s: &SketchSpline, pt_2d: [f64; 2], p: &PlatePart) -> bool {
+    if p.hidden {
+        return false;
+    }
+    if p.script == s.instance
+        && state.plate.sketch_solids.iter().any(|(inst, solid, make)| {
+            inst == &s.instance && solid == &p.name && spline_of(make) == Some(s.name.as_str())
+        })
+    {
+        return false;
+    }
+    let c3 = s.point_3d(pt_2d, 0.0);
+    let n3 = s.plane_frame().normal;
+    let back = [c3[0] - n3[0] * 0.6, c3[1] - n3[1] * 0.6, c3[2] - n3[2] * 0.6];
+    let aabb_face_match = || -> bool {
+        let near_box = (0..3).all(|k| c3[k] >= p.min_mm[k] - 1.5 && c3[k] <= p.max_mm[k] + 1.5);
+        let back_in = (0..3).all(|k| back[k] >= p.min_mm[k] - 0.15 && back[k] <= p.max_mm[k] + 0.15);
+        if !near_box || !back_in {
+            return false;
+        }
+        let front = [c3[0] + n3[0] * 0.6, c3[1] + n3[1] * 0.6, c3[2] + n3[2] * 0.6];
+        (0..3).any(|k| front[k] < p.min_mm[k] + 0.05 || front[k] > p.max_mm[k] - 0.05)
+    };
+    let Some(el) = p.element else {
+        return aabb_face_match();
+    };
+    if state.scene.elements.is_empty() || state.scene.batches.is_empty() || !state.scene.elements.iter().any(|e| e.id == el) {
+        return aabb_face_match();
+    }
+    let orig = vec3(
+        ((c3[0] + n3[0] * 0.5) / 1000.0) as f32,
+        ((c3[1] + n3[1] * 0.5) / 1000.0) as f32,
+        ((c3[2] + n3[2] * 0.5) / 1000.0) as f32,
+    );
+    let ray = Ray::new(orig, vec3(-n3[0] as f32, -n3[1] as f32, -n3[2] as f32));
+    if let Some(hit) = state.scene.bvh.raycast(&state.scene.batches, &ray, &|id| id == el) {
+        let dot_n = hit.normal.x as f64 * n3[0] + hit.normal.y as f64 * n3[1] + hit.normal.z as f64 * n3[2];
+        if hit.t <= 0.0025 && dot_n > 0.65 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find the shared 3D surface host object when all splines in `splines` are closed shapes lying
+/// on the same 3D solid's surface (allowing edge-overhanging shapes whose perimeter touches the
+/// same surface).
+fn batch_surface_host(
+    state: &AppState,
+    d: &SketchDraft,
+    splines: &[std::borrow::Cow<'_, SketchSpline>],
+) -> Option<String> {
+    if splines.is_empty() || !splines.iter().all(|s| s.closed && s.points.len() >= 3 && s.project.is_none()) {
+        return None;
+    }
+    let hosts: Vec<Option<String>> = splines.iter().map(|s| surface_host_of(state, d, s)).collect();
+    let target = hosts.iter().find_map(|h| h.clone())?;
+    if hosts.iter().any(|h| h.as_ref().is_some_and(|t| t != &target)) {
+        return None;
+    }
+    let part = state.plate.parts.iter().find(|p| p.object == target)?;
+    for (s, h) in splines.iter().zip(hosts.iter()) {
+        if h.is_some() {
+            continue;
+        }
+        let touches = s.points.iter().any(|&pt| point_on_part_surface(state, s, pt, part));
+        if !touches {
+            return None;
+        }
+    }
+    Some(target)
+}
+
+/// Find the shared 3D surface host for the current selection (single closed spline or batch of
+/// multi-selected closed splines on the same surface).
+pub fn selected_surface_host(state: &AppState, d: &SketchDraft) -> Option<String> {
+    if let [k] = d.selected.as_slice() {
+        return find(state, k).and_then(|s| surface_host_of(state, d, s));
+    }
+    let batch = batch_extrude_splines(state, d)?;
+    batch_surface_host(state, d, &batch)
+}
+
+/// `SketchMake::Wall` with its thickness, outward direction, and flat-sheet state updated.
+pub fn with_wall_state(m: &SketchMake, thickness: f64, outward: bool, is_sheet: bool) -> SketchMake {
     let mut m = m.clone();
     if let SketchMake::Wall { thickness: t, outward: o, sheet, .. } = &mut m {
         *t = thickness;
         *o = outward;
-        *sheet = false;
+        *sheet = is_sheet;
     }
     m
+}
+
+/// `SketchMake::Wall` with its thickness and outward direction updated (and converted to a solid
+/// `sheet: false`).
+pub fn with_wall_thickness(m: &SketchMake, thickness: f64, outward: bool) -> SketchMake {
+    with_wall_state(m, thickness, outward, false)
+}
+
+/// Apply inline `WallParams` (`Height`, signed `Thickness`) values onto `make`.
+pub fn wall_make_from_dim(make: &SketchMake, input: &DimInput) -> SketchMake {
+    let mut next = make.clone();
+    if let SketchMake::Wall { height, thickness, outward, sheet, .. } = &mut next {
+        let raw_h = input.value(0).clamp(-400.0, 400.0);
+        *height = if raw_h.abs() < 0.2 {
+            0.2 * if raw_h < 0.0 || (raw_h == 0.0 && *height < 0.0) { -1.0 } else { 1.0 }
+        } else {
+            (raw_h * 10.0).round() / 10.0
+        };
+        let raw_t = input.value(1).clamp(-100.0, 100.0);
+        if raw_t.abs() < 0.2 {
+            *sheet = true;
+        } else {
+            *sheet = false;
+            *outward = raw_t >= 0.0;
+            *thickness = ((raw_t.abs() * 10.0).round() / 10.0).clamp(0.4, 100.0);
+        }
+    }
+    next
 }
 
 /// The active flat Sheet or Wall (`SketchMake::Wall`) eligible for the perpendicular thickness
@@ -2398,6 +2608,14 @@ pub fn sheet_target(state: &AppState, d: &SketchDraft) -> Option<(SketchSpline, 
         let s = find(state, k)?;
         let (solid, make) = extrusion_of(state, s)?;
         if matches!(make, SketchMake::Wall { .. }) {
+            let pose = crate::tools::transform::solid_live_pose(state, &s.instance, &solid);
+            if pose != crate::model::state::POSE_IDENTITY {
+                return Some((
+                    crate::tools::transform::spline_posed(s, &pose),
+                    solid,
+                    crate::tools::transform::make_posed(&make, &pose),
+                ));
+            }
             return Some((s.clone(), solid, make));
         }
         return None;
@@ -2414,13 +2632,21 @@ pub fn sheet_target(state: &AppState, d: &SketchDraft) -> Option<(SketchSpline, 
 /// Screen-space geometry of a flat Sheet (or Wall)'s perpendicular thickness extrude handle.
 pub fn sheet_thickness_knob(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Option<SheetThicknessKnob> {
     let (s, _, make) = sheet_target(state, d)?;
-    let SketchMake::Wall { height, thickness: base_t, outward: base_out, sheet: is_sheet, .. } = make else {
+    let SketchMake::Wall { height, thickness: base_t, outward: base_out, sheet: base_sheet, taper, .. } = make else {
         return None;
     };
-    let h = d.lift.as_ref()
-        .filter(|l| l.sheet_thickness.is_none() && l.taper.is_none() && l.twist.is_none() && l.bevel.is_none())
-        .map_or(height, |l| l.height);
-    let (thickness, outward) = d.lift.as_ref().and_then(|l| l.sheet_thickness).unwrap_or((base_t, base_out));
+    let dim_make = d.dim_entry.as_ref().and_then(|e| {
+        matches!(e.mode, SketchDimMode::WallParams { .. }).then(|| wall_make_from_dim(&make, &e.input))
+    });
+    let (h, thickness, outward, is_sheet) = if let Some(SketchMake::Wall { height: dh, thickness: dt, outward: dout, sheet: dsh, .. }) = dim_make {
+        (dh, dt, dout, dsh)
+    } else {
+        let h = d.lift.as_ref()
+            .filter(|l| l.sheet_thickness.is_none() && l.taper.is_none() && l.twist.is_none() && l.bevel.is_none())
+            .map_or(height, |l| l.height);
+        let (t, out, sh) = d.lift.as_ref().and_then(|l| l.sheet_thickness).unwrap_or((base_t, base_out, base_sheet));
+        (h, t, out, sh)
+    };
     let dragging = d.lift.as_ref().is_some_and(|l| l.sheet_thickness.is_some());
     let z_mid = s.z + h * 0.5;
     let mut pts = curve_with_handles(&s.points, &s.handles, s.smooth, s.closed, 8);
@@ -2468,50 +2694,114 @@ pub fn sheet_thickness_knob(state: &AppState, rect: Rect, pane: PaneId, d: &Sket
         n
     };
     let normal_2d = normal_at(mid);
-    let rim = screen_on(state, rect, pane, s.plane, anchor, z_mid)?;
-    let step_sc = screen_on(state, rect, pane, s.plane, [anchor[0] + normal_2d[0], anchor[1] + normal_2d[1]], z_mid)?;
+    let anchor_3d = s.point_3d(anchor, h * 0.5);
+    let frame = s.plane_frame();
+    let n3_raw = [
+        frame.u[0] * normal_2d[0] + frame.v[0] * normal_2d[1],
+        frame.u[1] * normal_2d[0] + frame.v[1] * normal_2d[1],
+        frame.u[2] * normal_2d[0] + frame.v[2] * normal_2d[1],
+    ];
+    let n3_len = (n3_raw[0] * n3_raw[0] + n3_raw[1] * n3_raw[1] + n3_raw[2] * n3_raw[2]).sqrt().max(1e-9);
+    let normal_3d = [n3_raw[0] / n3_len, n3_raw[1] / n3_len, n3_raw[2] / n3_len];
+    let rim = screen_3d(state, rect, pane, anchor_3d)?;
+    let step_sc = screen_3d(
+        state,
+        rect,
+        pane,
+        [anchor_3d[0] + normal_3d[0], anchor_3d[1] + normal_3d[1], anchor_3d[2] + normal_3d[2]],
+    )?;
     let raw_dir = step_sc - rim;
     let dir = if raw_dir.length() > 1e-4 { raw_dir.normalize() } else { dvec2(1.0, 0.0) };
     let sign = if outward { 1.0 } else { -1.0 };
-    let shown_t = if is_sheet && !dragging { 0.0 } else { thickness };
+    let shown_t = if is_sheet { 0.0 } else { thickness };
     let at = if shown_t >= 0.05 {
-        let wall_pt = [anchor[0] + normal_2d[0] * sign * shown_t, anchor[1] + normal_2d[1] * sign * shown_t];
-        let wall_sc = screen_on(state, rect, pane, s.plane, wall_pt, z_mid)?;
+        let wall_3d = [
+            anchor_3d[0] + normal_3d[0] * sign * shown_t,
+            anchor_3d[1] + normal_3d[1] * sign * shown_t,
+            anchor_3d[2] + normal_3d[2] * sign * shown_t,
+        ];
+        let wall_sc = screen_3d(state, rect, pane, wall_3d)?;
         let v = wall_sc - rim;
         if v.length() < 20.0 { rim + dir * (sign * 20.0) } else { wall_sc }
     } else {
         rim + dir * 24.0
     };
     let mut preview_curve = Vec::new();
+    let mut preview_bottom = Vec::new();
+    let mut preview_top = Vec::new();
     let mut preview_caps = Vec::new();
-    if shown_t >= 0.05 {
+    let mut preview_struts = Vec::new();
+    if shown_t >= 0.05 && (dragging || dim_make.is_some()) {
         let off_pts: Vec<[f64; 2]> = (0..pts.len())
             .map(|i| {
                 let n = normal_at(i);
                 [pts[i][0] + n[0] * sign * shown_t, pts[i][1] + n[1] * sign * shown_t]
             })
             .collect();
-        preview_curve = off_pts
-            .iter()
-            .filter_map(|&p| screen_on(state, rect, pane, s.plane, p, z_mid))
+        let top_taper = |p: [f64; 2]| [c[0] + (p[0] - c[0]) * taper, c[1] + (p[1] - c[1]) * taper];
+        let mid_taper = |p: [f64; 2]| {
+            let m = 0.5 + 0.5 * taper;
+            [c[0] + (p[0] - c[0]) * m, c[1] + (p[1] - c[1]) * m]
+        };
+        let z_bot = s.z;
+        let z_top = s.z + h;
+        preview_curve = off_pts.iter().filter_map(|&p| screen_on(state, rect, pane, s.plane, mid_taper(p), z_mid)).collect();
+        preview_bottom = off_pts.iter().filter_map(|&p| screen_on(state, rect, pane, s.plane, p, z_bot)).collect();
+        preview_top = off_pts.iter().filter_map(|&p| screen_on(state, rect, pane, s.plane, top_taper(p), z_top)).collect();
+        if s.closed {
+            for poly in [&mut preview_curve, &mut preview_bottom, &mut preview_top] {
+                if poly.len() >= 2 {
+                    let first = poly[0];
+                    poly.push(first);
+                }
+            }
+        } else {
+            let last = pts.len() - 1;
+            for (orig, off, z) in [
+                (pts[0], off_pts[0], z_bot),
+                (top_taper(pts[0]), top_taper(off_pts[0]), z_top),
+                (pts[last], off_pts[last], z_bot),
+                (top_taper(pts[last]), top_taper(off_pts[last]), z_top),
+            ] {
+                if let (Some(a), Some(b)) = (
+                    screen_on(state, rect, pane, s.plane, orig, z),
+                    screen_on(state, rect, pane, s.plane, off, z),
+                ) {
+                    preview_caps.push((a, b));
+                }
+            }
+        }
+        let stride = (off_pts.len() / 6).max(1);
+        for i in (0..off_pts.len()).step_by(stride) {
+            if let (Some(a), Some(b)) = (
+                screen_on(state, rect, pane, s.plane, off_pts[i], z_bot),
+                screen_on(state, rect, pane, s.plane, top_taper(off_pts[i]), z_top),
+            ) {
+                preview_struts.push((a, b));
+            }
+        }
+        if !s.closed {
+            let last = off_pts.len() - 1;
+            if last % stride != 0 {
+                if let (Some(a), Some(b)) = (
+                    screen_on(state, rect, pane, s.plane, off_pts[last], z_bot),
+                    screen_on(state, rect, pane, s.plane, top_taper(off_pts[last]), z_top),
+                ) {
+                    preview_struts.push((a, b));
+                }
+            }
+        }
+    } else if shown_t >= 0.05 {
+        let off_pts: Vec<[f64; 2]> = (0..pts.len())
+            .map(|i| {
+                let n = normal_at(i);
+                [pts[i][0] + n[0] * sign * shown_t, pts[i][1] + n[1] * sign * shown_t]
+            })
             .collect();
+        preview_curve = off_pts.iter().filter_map(|&p| screen_on(state, rect, pane, s.plane, p, z_mid)).collect();
         if s.closed && preview_curve.len() >= 2 {
             let first = preview_curve[0];
             preview_curve.push(first);
-        } else if !s.closed {
-            if let (Some(a0), Some(b0)) = (
-                screen_on(state, rect, pane, s.plane, pts[0], z_mid),
-                screen_on(state, rect, pane, s.plane, off_pts[0], z_mid),
-            ) {
-                preview_caps.push((a0, b0));
-            }
-            let last = pts.len() - 1;
-            if let (Some(a1), Some(b1)) = (
-                screen_on(state, rect, pane, s.plane, pts[last], z_mid),
-                screen_on(state, rect, pane, s.plane, off_pts[last], z_mid),
-            ) {
-                preview_caps.push((a1, b1));
-            }
         }
     }
     Some(SheetThicknessKnob {
@@ -2520,19 +2810,85 @@ pub fn sheet_thickness_knob(state: &AppState, rect: Rect, pane: PaneId, d: &Sket
         dir,
         anchor,
         normal_2d,
+        anchor_3d,
+        normal_3d,
         plane: s.plane,
         z_mid,
-        thickness: if is_sheet && !dragging { 0.0 } else { thickness },
+        thickness: shown_t,
         outward,
-        is_sheet: is_sheet && !dragging,
+        is_sheet,
         preview_curve,
+        preview_bottom,
+        preview_top,
         preview_caps,
+        preview_struts,
     })
 }
 
-/// The height arrow of the selected spline's extrusion or composed region: its foot and its tip on
-/// screen, and the height. None while something else changes.
+/// Clickable top-cap handle for a closed flat Sheet (`Make::Wall { sheet: true }` on a closed
+/// spline), replacing the contextual toolbar's "Fill solid" button with a direct 3D handle.
+pub fn sheet_fill_knob(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Option<SheetFillKnob> {
+    if d.lift.is_some() {
+        return None;
+    }
+    let (s, solid, make) = sheet_target(state, d)?;
+    let SketchMake::Wall { of, height, sheet: true, taper, .. } = make else {
+        return None;
+    };
+    if !s.closed || s.points.len() < 3 {
+        return None;
+    }
+    let c = centre(&s.points);
+    let top_z = s.z + height;
+    let pts = curve_with_handles(&s.points, &s.handles, s.smooth, true, 8);
+    let mut top_loop: Vec<DVec2> = pts
+        .iter()
+        .filter_map(|p| {
+            let q = [c[0] + (p[0] - c[0]) * taper, c[1] + (p[1] - c[1]) * taper];
+            screen_on(state, rect, pane, s.plane, q, top_z)
+        })
+        .collect();
+    if top_loop.len() < 3 {
+        return None;
+    }
+    let first = top_loop[0];
+    top_loop.push(first);
+    let reach = x_reach_on_outline(&s, c, 1.0);
+    let tip = screen_on(state, rect, pane, s.plane, c, top_z)?;
+    let raw_at = screen_on(state, rect, pane, s.plane, [c[0] - reach * 0.45 * taper, c[1]], top_z)?;
+    let at = if (raw_at - tip).length() < 28.0 {
+        tip + dvec2(-32.0, -10.0)
+    } else {
+        raw_at
+    };
+    Some(SheetFillKnob { at, top_loop, instance: s.instance, solid, of, height, taper })
+}
+
+/// The height arrow of the selected spline's extrusion, multi-selected batch, or composed region:
+/// its foot and its tip on screen, and the height. None while something else changes.
 pub fn lift_arrow(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Option<(DVec2, DVec2, f64)> {
+    if let Some(batch) = batch_extrude_splines(state, d) {
+        let n = batch.len() as f64;
+        let mut foot_3d = [0.0; 3];
+        for s in &batch {
+            let c3 = s.point_3d(centre(&s.points), 0.0);
+            foot_3d[0] += c3[0] / n;
+            foot_3d[1] += c3[1] / n;
+            foot_3d[2] += c3[2] / n;
+        }
+        let normal = batch[0].plane_frame().normal;
+        let foot = screen_3d(state, rect, pane, foot_3d)?;
+        let h = d.lift.as_ref().filter(|l| l.fresh).map_or(0.0, |l| l.height);
+        let up = per_axis_3d(state, rect, pane, foot_3d, normal)?;
+        let up_dir = up / up.length().max(1e-9);
+        let tip = if h.abs() < 1e-4 {
+            foot + up_dir * STUB
+        } else {
+            let raw = foot + up * h;
+            if (raw - foot).length() < 14.0 { foot + up_dir * (h.signum() * 14.0) } else { raw }
+        };
+        return Some((foot, tip, h));
+    }
     let (s, made) = lift_target(state, d)?;
     let fresh = can_chain_extrude(state, d, &s, &made);
     // Projected closed spline: anchor the outward Extrude arrow directly on the draped 3D surface!
@@ -2577,7 +2933,19 @@ pub fn lift_arrow(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -
         return Some((foot, tip, h));
     }
     let (_, make) = made?;
-    let h = d.lift.as_ref().filter(|l| l.taper.is_none() && l.twist.is_none() && l.bevel.is_none() && l.sheet_thickness.is_none()).map_or(height_of(&make)?, |l| l.height);
+    let base_h = height_of(&make)?;
+    let dim_h = d.dim_entry.as_ref().and_then(|e| {
+        if let SketchDimMode::WallParams { make: ref wm, .. } = e.mode {
+            height_of(&wall_make_from_dim(wm, &e.input))
+        } else {
+            None
+        }
+    });
+    let h = dim_h.unwrap_or_else(|| {
+        d.lift.as_ref()
+            .filter(|l| l.taper.is_none() && l.twist.is_none() && l.bevel.is_none() && l.sheet_thickness.is_none())
+            .map_or(base_h, |l| l.height)
+    });
     let top = screen_on(state, rect, pane, s.plane, c, s.z + h)?;
     // (seen straight down the tip is on the foot: it stands off along sign(h))
     let tip = if (top - foot).length() < 12.0 { foot + dvec2(0.0, if h < 0.0 { STUB } else { -STUB }) } else { top };
@@ -2718,7 +3086,7 @@ pub fn end_shape_overlay(state: &AppState, rect: Rect, pane: PaneId, d: &SketchD
 impl Default for SketchDraft {
     fn default() -> Self {
         Self {
-            points: Vec::new(), z: 0.0, hover: None, smooth: true, plane_mode: SketchPlaneMode::Auto,
+            points: Vec::new(), z: 0.0, hover: None, smooth: true,
             shape: None, sides: 6,
             circle_mode: CircleMode::Center, arc_mode: ArcMode::ThreePoint,
             rect_mode: RectMode::Corner, poly_mode: PolyMode::Inscribed,
@@ -2732,6 +3100,7 @@ impl Default for SketchDraft {
             draw_on_surface: false, draw_surface_target: None, surface_hosts: std::collections::HashMap::new(),
             draw_label: "Floor", secondary_down: None,
             project_pick: false, project_hover: None, project_conformal: true,
+            dim_entry: None,
         }
     }
 }
@@ -2770,13 +3139,15 @@ pub fn composed_selection(state: &AppState, d: &SketchDraft) -> ComposedSelectio
 pub fn clear_selection(cx: &mut Cx) {
     let had = session::with(|s| {
         let d = &mut s.sketch;
+        let wall_dim = matches!(d.dim_entry, Some(SketchDimEntry { mode: SketchDimMode::WallParams { .. }, .. }));
         let had = !d.selected.is_empty()
             || !d.fills.is_empty()
             || !d.selected_regions.is_empty()
             || !d.selected_segments.is_empty()
             || d.selected_end.is_some()
             || d.picked.is_some()
-            || !d.picked_points.is_empty();
+            || !d.picked_points.is_empty()
+            || wall_dim;
         if had {
             d.selected.clear();
             d.fills.clear();
@@ -2785,6 +3156,9 @@ pub fn clear_selection(cx: &mut Cx) {
             d.selected_end = None;
             d.picked = None;
             d.picked_points.clear();
+            if wall_dim {
+                d.dim_entry = None;
+            }
         }
         had
     });
@@ -3037,6 +3411,10 @@ pub fn text_spline(base: &SketchSpline, text: SketchText) -> SketchSpline {
 
 /// Preview/commit `SketchText` for a click or drag from `a` to `b` on the active sketch plane.
 pub fn drawn_text(d: &SketchDraft, a: [f64; 2], b: [f64; 2]) -> SketchText {
+    if let Some(SketchDimEntry { mode: SketchDimMode::Text { center }, input }) = d.dim_entry.as_ref() {
+        let label = if d.text_value.trim().is_empty() { "Fab".to_string() } else { d.text_value.clone() };
+        return SketchText { text: label, size: input.value(0).clamp(2.0, 200.0), mono: d.text_mono, center: *center, turn: 0.0 };
+    }
     let drag = (b[0] - a[0]).hypot(b[1] - a[1]);
     let size = if drag >= 2.0 {
         (drag.clamp(2.0, 200.0) * 10.0).round() / 10.0
@@ -3045,6 +3423,147 @@ pub fn drawn_text(d: &SketchDraft, a: [f64; 2], b: [f64; 2]) -> SketchText {
     };
     let label = if d.text_value.trim().is_empty() { "Fab".to_string() } else { d.text_value.clone() };
     SketchText { text: label, size, mono: d.text_mono, center: a, turn: 0.0 }
+}
+
+/// Resolve the live `SketchShape` defined by an active `Tab` textual dimension entry.
+pub fn dim_entry_shape(entry: &SketchDimEntry) -> Option<SketchShape> {
+    match &entry.mode {
+        SketchDimMode::Rect { anchor, centered, dir, turn } => {
+            let w = entry.input.value(0).clamp(1.0, 500.0);
+            let h = entry.input.value(1).clamp(1.0, 500.0);
+            let center = if *centered {
+                *anchor
+            } else if turn.abs() > 1e-4 {
+                let (s, c) = turn.to_radians().sin_cos();
+                let u = [c, s];
+                let v = [-s, c];
+                [
+                    anchor[0] + u[0] * dir[0] * w * 0.5 + v[0] * dir[1] * h * 0.5,
+                    anchor[1] + u[1] * dir[0] * w * 0.5 + v[1] * dir[1] * h * 0.5,
+                ]
+            } else {
+                [anchor[0] + dir[0] * w * 0.5, anchor[1] + dir[1] * h * 0.5]
+            };
+            Some(SketchShape { kind: ShapeKind::Rect, center, size: [w, h], corner: 0.0, sides: 4, turn: *turn })
+        }
+        SketchDimMode::Circle { anchor, two_point, dir } => {
+            let v = entry.input.value(0);
+            let (center, r) = if *two_point {
+                let r = (v * 0.5).clamp(1.0, 250.0);
+                ([anchor[0] + dir[0] * r, anchor[1] + dir[1] * r], r)
+            } else {
+                (*anchor, v.clamp(1.0, 250.0))
+            };
+            Some(SketchShape { kind: ShapeKind::Circle, center, size: [r, 0.0], corner: 0.0, sides: 0, turn: 0.0 })
+        }
+        SketchDimMode::Arc { center, start_deg, ccw } => {
+            let r = entry.input.value(0).clamp(1.0, 250.0);
+            let ang = entry.input.value(1).clamp(5.0, 355.0);
+            let sweep = if *ccw { ang } else { -ang };
+            Some(SketchShape { kind: ShapeKind::Arc, center: *center, size: [r, sweep], corner: 0.0, sides: 0, turn: *start_deg })
+        }
+        SketchDimMode::Polygon { anchor, edge_mode, dir, turn } => {
+            let sides = (entry.input.value(1).round() as u32).clamp(3, 32);
+            if *edge_mode {
+                let edge = entry.input.value(0).clamp(1.0, 400.0);
+                let b = [anchor[0] + dir[0] * edge, anchor[1] + dir[1] * edge];
+                poly_shape_from_points(PolyMode::Edge, sides, &[*anchor, b])
+            } else {
+                let r = entry.input.value(0).clamp(1.0, 250.0);
+                Some(SketchShape { kind: ShapeKind::Polygon, center: *anchor, size: [r, 0.0], corner: 0.0, sides, turn: *turn })
+            }
+        }
+        SketchDimMode::Star { center, turn } => {
+            let r_out = entry.input.value(0).clamp(1.0, 250.0);
+            let r_in = entry.input.value(1).clamp(0.5, (r_out * 0.95).max(0.5));
+            let sides = (entry.input.value(2).round() as u32).clamp(3, 32);
+            Some(SketchShape { kind: ShapeKind::Star, center: *center, size: [r_out, r_in], corner: 0.0, sides, turn: *turn })
+        }
+        SketchDimMode::Text { .. } | SketchDimMode::SplineSegment { .. } | SketchDimMode::WallParams { .. } => None,
+    }
+}
+
+/// Target point on the active sketch plane for a `Tab`-typed spline segment (`Length`, `Angle°`).
+pub fn spline_dim_target(from: [f64; 2], input: &DimInput) -> [f64; 2] {
+    let len = input.value(0).clamp(0.5, 500.0);
+    let ang = input.value(1).to_radians();
+    [from[0] + len * ang.cos(), from[1] + len * ang.sin()]
+}
+
+/// 2D workplane anchor point for each field of `entry`, used to place dynamic pills beside the object.
+pub fn dim_pill_anchors_2d(entry: &SketchDimEntry) -> Vec<[f64; 2]> {
+    match &entry.mode {
+        SketchDimMode::Rect { .. } => {
+            if let Some(sh) = dim_entry_shape(entry) {
+                let (s, c) = sh.turn.to_radians().sin_cos();
+                let u = [c, s];
+                let v = [-s, c];
+                let (w, h) = (sh.size[0], sh.size[1]);
+                vec![
+                    [sh.center[0] + v[0] * h * 0.5, sh.center[1] + v[1] * h * 0.5],
+                    [sh.center[0] + u[0] * w * 0.5, sh.center[1] + u[1] * w * 0.5],
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+        SketchDimMode::Circle { dir, .. } => {
+            if let Some(sh) = dim_entry_shape(entry) {
+                let r = sh.size[0];
+                vec![[sh.center[0] + dir[0] * r * 0.5, sh.center[1] + dir[1] * r * 0.5]]
+            } else {
+                Vec::new()
+            }
+        }
+        SketchDimMode::Arc { center, start_deg, .. } => {
+            if let Some(sh) = dim_entry_shape(entry) {
+                let r = sh.size[0];
+                let a0 = start_deg.to_radians();
+                let am = (start_deg + sh.size[1] * 0.5).to_radians();
+                vec![
+                    [center[0] + r * 0.5 * a0.cos(), center[1] + r * 0.5 * a0.sin()],
+                    [center[0] + r * am.cos(), center[1] + r * am.sin()],
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+        SketchDimMode::Polygon { .. } => {
+            if let Some(sh) = dim_entry_shape(entry) {
+                let r = sh.size[0];
+                vec![
+                    [sh.center[0] + r * 0.5, sh.center[1]],
+                    [sh.center[0], sh.center[1] + r],
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+        SketchDimMode::Star { .. } => {
+            if let Some(sh) = dim_entry_shape(entry) {
+                let (ro, ri) = (sh.size[0], sh.size[1]);
+                vec![
+                    [sh.center[0] + ro * 0.6, sh.center[1]],
+                    [sh.center[0] - ri * 0.6, sh.center[1] - ri * 0.45],
+                    [sh.center[0], sh.center[1] + ro],
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+        SketchDimMode::Text { center } => {
+            let sz = entry.input.value(0);
+            vec![[center[0], center[1] + sz * 0.65]]
+        }
+        SketchDimMode::SplineSegment { from } => {
+            let to = spline_dim_target(*from, &entry.input);
+            vec![
+                [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5],
+                *from,
+            ]
+        }
+        SketchDimMode::WallParams { .. } => Vec::new(),
+    }
 }
 
 /// The shape a drag from `a` to `b` draws (plate mm): a rectangle across them, a round shape
@@ -3063,9 +3582,12 @@ pub fn drawn_shape(kind: ShapeKind, sides: u32, a: [f64; 2], b: [f64; 2]) -> Opt
     big.then_some(shape)
 }
 
-/// True when a multi-step shape creation (2-point click-click, 3-point, arc, tangent) is underway.
+/// True when a multi-step shape creation (2-point click-click, 3-point, arc, tangent, or Tab entry) is underway.
 pub fn shape_in_progress(d: &SketchDraft) -> bool {
-    d.anchor.is_some() || !d.shape_points.is_empty() || !d.tangent_refs.is_empty()
+    d.anchor.is_some()
+        || !d.shape_points.is_empty()
+        || !d.tangent_refs.is_empty()
+        || d.dim_entry.as_ref().is_some_and(|e| !matches!(e.mode, SketchDimMode::WallParams { .. }))
 }
 
 /// True when the active shape tool expects picking an existing tangent entity (`TangentRef`).
@@ -3102,6 +3624,7 @@ pub fn clear_shape_progress(d: &mut SketchDraft) {
     d.draw_label = "Floor";
     d.secondary_down = None;
     d.hover_surface = None;
+    d.dim_entry = None;
 }
 
 /// Pop one placed step from an in-progress multi-step shape (Backspace / Undo point).
@@ -3134,6 +3657,9 @@ pub fn undo_shape_point(d: &mut SketchDraft) -> bool {
 
 /// Live `SketchShape` preview for the current shape tool, creation mode, placed steps, and `hover`.
 pub fn preview_shape(d: &SketchDraft, hover: Option<[f64; 2]>) -> Option<SketchShape> {
+    if let Some(shape) = d.dim_entry.as_ref().and_then(dim_entry_shape) {
+        return Some(shape);
+    }
     let kind = d.shape?;
     match kind {
         ShapeKind::Circle => match d.circle_mode {
@@ -3333,6 +3859,7 @@ impl SketchDraft {
         self.draw_label = "Floor";
         self.secondary_down = None;
         self.hover_surface = None;
+        self.dim_entry = None;
         let z = locked_z.unwrap_or(self.z);
         let section = SketchSection { z, points, smooth: self.smooth, closed, handles: Vec::new(), shape: None, text: None, plane };
         if plane.is_none() && locked_z.is_none() {
@@ -3342,11 +3869,20 @@ impl SketchDraft {
     }
 }
 
-/// Threshold on `|camera.forward().z|` below which [`SketchPlaneMode::Auto`] switches over
-/// empty space from horizontal Floor (XY) to an upright cardinal plane (Front XZ or Side YZ).
-/// `0.28` (~16° elevation) keeps default 3/4 views (~26°) on Floor while Front/Back/Left/Right
-/// elevation views automatically sketch upright in 3D space.
-const AUTO_VERTICAL_FZ: f32 = 0.28;
+/// Threshold on `|camera.forward().axis|` at or above which the view is aligned to a cardinal
+/// world axis (`0.97` ≈ within ~14° of ±X, ±Y, or ±Z), positioning drawings on the world XY, XZ,
+/// or YZ plane passing through the world/bed origin `[ox, oy, 0]`.
+pub const SCREEN_AXIS_ALIGN: f32 = 0.97;
+
+/// Threshold on `dot(face_normal, -view_ray)` below which a 3D surface hit is nearly
+/// edge-on/grazing (~4.6°) and ignored so plane intersections stay numerically stable.
+const SURFACE_FACING_MIN: f64 = 0.08;
+
+/// True when the active camera is aligned to the Z axis (Top or Bottom view), so sketching aligns
+/// directly with the horizontal Floor (XY) plane at `Z = 0`.
+pub fn is_floor_view(state: &AppState, pane: PaneId) -> bool {
+    state.view.camera(pane).forward().z.abs() >= SCREEN_AXIS_ALIGN
+}
 
 /// Upright Front (XZ) workplane through the bed center (`+U = +X`, `+V = +Z`, `normal = -Y`).
 pub fn front_plane(state: &AppState) -> SketchPlane {
@@ -3370,8 +3906,8 @@ pub fn side_plane(state: &AppState) -> SketchPlane {
     }
 }
 
-/// Free 3D camera-facing workplane through the camera target (`+U = right`, `+V = true_up`,
-/// `normal = -forward`), letting the user sketch freely at any arbitrary 3D orbit angle.
+/// Free 3D screen-space (camera-facing) workplane through the camera target (`+U = right`,
+/// `+V = true_up`, `normal = u × v = -forward`) for freely orbited views.
 pub fn view_plane(state: &AppState, pane: PaneId) -> SketchPlane {
     let cam = *state.view.camera(pane);
     let r = cam.right();
@@ -3415,6 +3951,13 @@ pub fn view_plane(state: &AppState, pane: PaneId) -> SketchPlane {
 /// Resolve the active 3D sketch workplane for drawing, snapping, and rendering the viewport grid.
 /// While a spline, shape, or text is mid-stroke, returns the locked plane so orbiting the camera
 /// mid-sketch keeps all subsequent points on the same 3D plane.
+///
+/// Outside an active stroke:
+/// - Hovering a clearly visible 3D part face snaps onto that surface (`"On surface"`).
+/// - When the view is aligned to a cardinal world axis (±Z Top/Bottom, ±Y Front/Back, ±X Left/Right),
+///   shapes are positioned directly on the canonical plane the view is looking at (`XY` at `Z = 0`,
+///   `XZ` at `Y = oy`, or `YZ` at `X = ox`, anchored at the world origin `[ox, oy, 0]`).
+/// - When freely orbited, shapes draw in screen space on the camera-facing plane through the target.
 pub fn resolve_workplane(
     state: &AppState,
     pane: PaneId,
@@ -3429,42 +3972,70 @@ pub fn resolve_workplane(
             label: d.draw_label,
         };
     }
-    match d.plane_mode {
-        SketchPlaneMode::Auto => {
-            if let Some((pl, _)) = surf {
-                if pl.is_horizontal_up() {
-                    ResolvedWorkplane {
-                        plane: None,
-                        z: (pl.origin[2] * 1000.0).round() / 1000.0,
-                        on_surface: true,
-                        label: "On surface",
-                    }
-                } else {
-                    ResolvedWorkplane {
-                        plane: Some(pl),
-                        z: 0.0,
-                        on_surface: true,
-                        label: "On surface",
-                    }
+    let cam = *state.view.camera(pane);
+    let fwd = cam.forward();
+    if let Some((pl, _)) = surf {
+        // Evaluate facing against the actual ray to the hit point in perspective (and camera
+        // forward in orthographic) so low-angle, curved, beveled, and off-center 3D surfaces
+        // reliably align drawings directly onto the object in free-orbit views.
+        let view_dir = if cam.ortho {
+            [fwd.x as f64, fwd.y as f64, fwd.z as f64]
+        } else {
+            let dx = pl.origin[0] * 0.001 - cam.eye.x as f64;
+            let dy = pl.origin[1] * 0.001 - cam.eye.y as f64;
+            let dz = pl.origin[2] * 0.001 - cam.eye.z as f64;
+            let len = (dx * dx + dy * dy + dz * dz).sqrt();
+            if len > 1e-9 {
+                [dx / len, dy / len, dz / len]
+            } else {
+                [fwd.x as f64, fwd.y as f64, fwd.z as f64]
+            }
+        };
+        let facing = -(pl.normal[0] * view_dir[0] + pl.normal[1] * view_dir[1] + pl.normal[2] * view_dir[2]);
+        if facing >= SURFACE_FACING_MIN {
+            return if pl.is_horizontal_up() {
+                ResolvedWorkplane {
+                    plane: None,
+                    z: (pl.origin[2] * 1000.0).round() / 1000.0,
+                    on_surface: true,
+                    label: "On surface",
                 }
             } else {
-                let fwd = state.view.camera(pane).forward();
-                if fwd.z.abs() < AUTO_VERTICAL_FZ {
-                    if fwd.y.abs() >= fwd.x.abs() {
-                        ResolvedWorkplane { plane: Some(front_plane(state)), z: d.z, on_surface: false, label: "Front" }
-                    } else {
-                        ResolvedWorkplane { plane: Some(side_plane(state)), z: d.z, on_surface: false, label: "Side" }
-                    }
-                } else {
-                    ResolvedWorkplane { plane: None, z: d.z, on_surface: false, label: "Floor" }
+                ResolvedWorkplane {
+                    plane: Some(pl),
+                    z: 0.0,
+                    on_surface: true,
+                    label: "On surface",
                 }
-            }
+            };
         }
-        SketchPlaneMode::Floor => ResolvedWorkplane { plane: None, z: d.z, on_surface: false, label: "Floor" },
-        SketchPlaneMode::Front => ResolvedWorkplane { plane: Some(front_plane(state)), z: d.z, on_surface: false, label: "Front" },
-        SketchPlaneMode::Side => ResolvedWorkplane { plane: Some(side_plane(state)), z: d.z, on_surface: false, label: "Side" },
-        SketchPlaneMode::View => ResolvedWorkplane { plane: Some(view_plane(state, pane)), z: d.z, on_surface: false, label: "View" },
     }
+    if fwd.z.abs() >= SCREEN_AXIS_ALIGN {
+        return ResolvedWorkplane { plane: None, z: d.z, on_surface: false, label: "Floor" };
+    }
+    let up_z = if cam.true_up().z < 0.0 { -1.0 } else { 1.0 };
+    let [ox, oy] = origin(state);
+    if fwd.y.abs() >= SCREEN_AXIS_ALIGN {
+        let (u, normal, label) = if fwd.y > 0.0 {
+            ([up_z, 0.0, 0.0], [0.0, -1.0, 0.0], "Front")
+        } else {
+            ([-up_z, 0.0, 0.0], [0.0, 1.0, 0.0], "Back")
+        };
+        let pl = SketchPlane { origin: [ox, oy, 0.0], u, v: [0.0, 0.0, up_z], normal };
+        return ResolvedWorkplane { plane: Some(pl), z: d.z, on_surface: false, label };
+    }
+    if fwd.x.abs() >= SCREEN_AXIS_ALIGN {
+        let (u, normal, label) = if fwd.x < 0.0 {
+            ([0.0, up_z, 0.0], [1.0, 0.0, 0.0], "Right")
+        } else {
+            ([0.0, -up_z, 0.0], [-1.0, 0.0, 0.0], "Left")
+        };
+        let pl = SketchPlane { origin: [ox, oy, 0.0], u, v: [0.0, 0.0, up_z], normal };
+        return ResolvedWorkplane { plane: Some(pl), z: d.z, on_surface: false, label };
+    }
+    let pl = view_plane(state, pane);
+    let label = if fwd.z.abs() < 0.07 { "Side" } else { "Screen" };
+    ResolvedWorkplane { plane: Some(pl), z: d.z, on_surface: false, label }
 }
 
 /// Extract a canonical 3D surface workplane from a viewport BVH hit on a plate part.
@@ -3483,6 +4054,536 @@ const OFF_THE_WORKPLANE: &str = "Sketch: click on the active 3D workplane";
 /// Whether the sketch tool draws: chosen, in Design, with edits allowed.
 pub fn active(state: &AppState) -> bool {
     state.tool == Tool::Sketch && state.ui.in_mode(PlateMode::Design) && !state.slice_blocks_edits()
+}
+
+/// True while Tab textual dimension entry is active during sketch creation or Sheet/Wall editing.
+pub fn text_input_active() -> bool {
+    session::with(|s| s.sketch.dim_entry.is_some())
+}
+
+/// True while inline `WallParams` (`Height`, signed `Thickness`) numeric entry is open.
+pub fn wall_dim_active() -> bool {
+    session::with(|s| matches!(s.sketch.dim_entry, Some(SketchDimEntry { mode: SketchDimMode::WallParams { .. }, .. })))
+}
+
+fn emit_wall_dim_preview(cx: &mut Cx, entry: &SketchDimEntry) {
+    if let SketchDimMode::WallParams { instance, solid, make } = &entry.mode {
+        let next = wall_make_from_dim(make, &entry.input);
+        cx.action(PartAction::SketchPreview(Some(SketchLive {
+            instance: instance.clone(),
+            splines: Vec::new(),
+            remake: Some((solid.clone(), next)),
+        })));
+    }
+}
+
+/// Open floating inline Height & Thickness numeric entry for the selected Sheet or Wall,
+/// focusing `focus` (`0` = Height, `1` = Thickness).
+pub fn open_wall_dim_entry(cx: &mut Cx, state: &AppState, focus: usize) -> bool {
+    let d = draft();
+    let Some((s, solid, make)) = sheet_target(state, &d) else {
+        return false;
+    };
+    let SketchMake::Wall { height, thickness, outward, sheet, .. } = make else {
+        return false;
+    };
+    let live_h = d.lift.as_ref()
+        .filter(|l| l.sheet_thickness.is_none() && l.taper.is_none() && l.twist.is_none() && l.bevel.is_none())
+        .map_or(height, |l| l.height);
+    let (live_t, live_out, live_sheet) = d.lift.as_ref()
+        .and_then(|l| l.sheet_thickness)
+        .unwrap_or((thickness, outward, sheet));
+    let signed_t = if live_sheet {
+        0.0
+    } else if live_out {
+        live_t
+    } else {
+        -live_t
+    };
+    let mut input = DimInput::new(vec![
+        DimField::mm("Height", live_h, -400.0, 400.0),
+        DimField::mm("Thickness", signed_t, -100.0, 100.0),
+    ]);
+    input.focus = focus.min(1);
+    input.replace_on_type = true;
+    session::with(|st| {
+        st.sketch.lift = None;
+        st.sketch.hover_widget = None;
+        st.sketch.dim_entry = Some(SketchDimEntry {
+            mode: SketchDimMode::WallParams { instance: s.instance.clone(), solid, make },
+            input,
+        });
+    });
+    crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+    true
+}
+
+/// Activate inline textual dimension input (`Tab`) during sketch creation or Sheet/Wall editing,
+/// or cycle to the next field.
+pub fn enter_or_tab(cx: &mut Cx, state: &AppState, pane: PaneId, reverse: bool) -> bool {
+    if !editing(state) {
+        return false;
+    }
+    let already_open = session::with(|s| {
+        if let Some(entry) = s.sketch.dim_entry.as_mut() {
+            entry.input.focus_next(reverse);
+            if let SketchDimMode::SplineSegment { from } = entry.mode {
+                s.sketch.hover = Some(spline_dim_target(from, &entry.input));
+            }
+            return true;
+        }
+        false
+    });
+    if already_open {
+        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+        return true;
+    }
+    let d_now = draft();
+    let in_draw = active(state) && (!d_now.points.is_empty() || shape_in_progress(&d_now));
+    if !in_draw && sheet_target(state, &d_now).is_some() {
+        let focus = if d_now.lift.as_ref().is_some_and(|l| l.sheet_thickness.is_some())
+            || matches!(d_now.hover_widget, Some(HoverWidget::SheetThickness { .. }))
+        {
+            1
+        } else {
+            0
+        };
+        return open_wall_dim_entry(cx, state, focus);
+    }
+    if !active(state) {
+        return false;
+    }
+    let changed = session::with(|s| {
+        if let Some(entry) = s.sketch.dim_entry.as_mut() {
+            entry.input.focus_next(reverse);
+            if let SketchDimMode::SplineSegment { from } = entry.mode {
+                s.sketch.hover = Some(spline_dim_target(from, &entry.input));
+            }
+            return true;
+        }
+        let d = s.sketch.clone();
+        // Lock the active workplane if no stroke is locked yet.
+        let already_locked = !d.points.is_empty() || shape_in_progress(&d);
+        let wp = resolve_workplane(state, pane, &d, d.hover_surface);
+        if !already_locked {
+            let surf_obj = d.hover_surface.and_then(|(_, el)| state.plate.parts.iter().find(|p| p.element == Some(el)).map(|p| p.object.clone()));
+            s.sketch.draw_plane = wp.plane;
+            s.sketch.draw_z = if wp.on_surface || wp.plane.is_some() { Some(wp.z) } else { None };
+            s.sketch.draw_on_surface = wp.on_surface;
+            s.sketch.draw_surface_target = if wp.on_surface { surf_obj } else { None };
+            s.sketch.draw_label = wp.label;
+        }
+        let fallback_pt = if wp.plane.is_none() { origin(state) } else { [0.0, 0.0] };
+        let cur_hover = d.hover.unwrap_or(fallback_pt);
+        let anchor_pt = d.anchor.or_else(|| d.shape_points.first().copied()).unwrap_or(cur_hover);
+
+        if d.text_mode {
+            let sz = d.anchor.map_or(d.text_size, |a| drawn_text(&d, a, cur_hover).size);
+            s.sketch.dim_entry = Some(SketchDimEntry {
+                mode: SketchDimMode::Text { center: anchor_pt },
+                input: DimInput::new(vec![DimField::mm("Size", sz, 2.0, 200.0)]),
+            });
+            s.sketch.hover = Some(anchor_pt);
+            return true;
+        }
+
+        if let Some(kind) = d.shape {
+            let live = preview_shape(&d, d.hover);
+            let entry = match kind {
+                ShapeKind::Rect => {
+                    let (w, h, turn, centered, dir) = if let Some(sh) = live {
+                        if d.rect_mode == RectMode::Center || (d.anchor.is_none() && d.shape_points.is_empty()) {
+                            (sh.size[0], sh.size[1], sh.turn, true, [1.0, 1.0])
+                        } else if d.rect_mode == RectMode::ThreePoint && d.shape_points.len() == 2 {
+                            let p0 = d.shape_points[0];
+                            let p1 = d.shape_points[1];
+                            let (s0, c0) = sh.turn.to_radians().sin_cos();
+                            let v = [-s0, c0];
+                            let h_sign = ((cur_hover[0] - p0[0]) * v[0] + (cur_hover[1] - p0[1]) * v[1]).signum();
+                            let w_sign = ((p1[0] - p0[0]) * c0 + (p1[1] - p0[1]) * s0).signum();
+                            (sh.size[0], sh.size[1], sh.turn, false, [if w_sign < 0.0 { -1.0 } else { 1.0 }, if h_sign < 0.0 { -1.0 } else { 1.0 }])
+                        } else {
+                            let dx = cur_hover[0] - anchor_pt[0];
+                            let dy = cur_hover[1] - anchor_pt[1];
+                            (sh.size[0], sh.size[1], 0.0, false, [if dx < -1e-4 { -1.0 } else { 1.0 }, if dy < -1e-4 { -1.0 } else { 1.0 }])
+                        }
+                    } else {
+                        let centered = d.rect_mode == RectMode::Center || (d.anchor.is_none() && d.shape_points.is_empty());
+                        let dx = cur_hover[0] - anchor_pt[0];
+                        let dy = cur_hover[1] - anchor_pt[1];
+                        (20.0, 20.0, 0.0, centered, [if dx < -1e-4 { -1.0 } else { 1.0 }, if dy < -1e-4 { -1.0 } else { 1.0 }])
+                    };
+                    SketchDimEntry {
+                        mode: SketchDimMode::Rect { anchor: anchor_pt, centered, dir, turn },
+                        input: DimInput::new(vec![
+                            DimField::mm("W", w, 1.0, 500.0),
+                            DimField::mm("H", h, 1.0, 500.0),
+                        ]),
+                    }
+                }
+                ShapeKind::Circle => {
+                    let two_pt = d.circle_mode == CircleMode::TwoPoint && (d.anchor.is_some() || !d.shape_points.is_empty());
+                    let dx = cur_hover[0] - anchor_pt[0];
+                    let dy = cur_hover[1] - anchor_pt[1];
+                    let dl = dx.hypot(dy);
+                    let dir = if dl > 1e-4 { [dx / dl, dy / dl] } else { [1.0, 0.0] };
+                    let r = live.map_or(10.0, |sh| sh.size[0]);
+                    let center = if two_pt { anchor_pt } else { live.map_or(anchor_pt, |sh| sh.center) };
+                    let field = if two_pt {
+                        DimField::mm("Ø", r * 2.0, 2.0, 500.0)
+                    } else {
+                        DimField::mm("R", r, 1.0, 250.0)
+                    };
+                    SketchDimEntry {
+                        mode: SketchDimMode::Circle { anchor: center, two_point: two_pt, dir },
+                        input: DimInput::new(vec![field]),
+                    }
+                }
+                ShapeKind::Arc => {
+                    let (center, r, start_deg, sweep) = if let Some(sh) = live {
+                        (sh.center, sh.size[0], sh.turn, sh.size[1])
+                    } else {
+                        (anchor_pt, 15.0, 0.0, 90.0)
+                    };
+                    SketchDimEntry {
+                        mode: SketchDimMode::Arc { center, start_deg, ccw: sweep >= 0.0 },
+                        input: DimInput::new(vec![
+                            DimField::mm("R", r, 1.0, 250.0),
+                            DimField::deg("∠", sweep.abs(), 5.0, 355.0),
+                        ]),
+                    }
+                }
+                ShapeKind::Polygon => {
+                    let edge_mode = d.poly_mode == PolyMode::Edge && (d.anchor.is_some() || !d.shape_points.is_empty());
+                    let dx = cur_hover[0] - anchor_pt[0];
+                    let dy = cur_hover[1] - anchor_pt[1];
+                    let dl = dx.hypot(dy);
+                    let dir = if dl > 1e-4 { [dx / dl, dy / dl] } else { [1.0, 0.0] };
+                    let sides = d.sides.clamp(3, 32);
+                    let (val0, label0, turn) = if edge_mode {
+                        let edge = if dl >= 1.0 { dl } else { 15.0 };
+                        (edge, "Edge", 0.0)
+                    } else {
+                        let r = live.map_or(12.0, |sh| sh.size[0]);
+                        let t = live.map_or(0.0, |sh| sh.turn);
+                        (r, "R", t)
+                    };
+                    SketchDimEntry {
+                        mode: SketchDimMode::Polygon { anchor: anchor_pt, edge_mode, dir, turn },
+                        input: DimInput::new(vec![
+                            DimField::mm(label0, val0, 1.0, 250.0),
+                            DimField::count("Sides", sides, 3, 32),
+                        ]),
+                    }
+                }
+                ShapeKind::Star => {
+                    let sides = d.sides.clamp(3, 32);
+                    let (r_out, r_in, turn) = live.map_or((15.0, 6.8, 0.0), |sh| (sh.size[0], sh.size[1], sh.turn));
+                    SketchDimEntry {
+                        mode: SketchDimMode::Star { center: anchor_pt, turn },
+                        input: DimInput::new(vec![
+                            DimField::mm("R", r_out, 1.0, 250.0),
+                            DimField::mm("Inner", r_in, 0.5, 249.0),
+                            DimField::count("Pts", sides, 3, 32),
+                        ]),
+                    }
+                }
+            };
+            s.sketch.dim_entry = Some(entry);
+            return true;
+        }
+
+        // Freeform spline / polyline: if no point placed yet, start at hover/origin, then enter exact segment (Len, Angle°).
+        let from = if let Some(&last) = s.sketch.points.last() {
+            last
+        } else {
+            s.sketch.points.push(cur_hover);
+            cur_hover
+        };
+        let dx = cur_hover[0] - from[0];
+        let dy = cur_hover[1] - from[1];
+        let d_len = dx.hypot(dy);
+        let (len, ang) = if d_len >= 0.5 {
+            (d_len, dy.atan2(dx).to_degrees())
+        } else {
+            (20.0, 0.0)
+        };
+        let input = DimInput::new(vec![
+            DimField::mm("Len", len, 0.5, 500.0),
+            DimField::deg("∠", ang, -360.0, 360.0),
+        ]);
+        let next = spline_dim_target(from, &input);
+        s.sketch.hover = Some(next);
+        s.sketch.dim_entry = Some(SketchDimEntry {
+            mode: SketchDimMode::SplineSegment { from },
+            input,
+        });
+        true
+    });
+    if changed {
+        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+    }
+    changed
+}
+
+/// Commit the sketch object, spline segment, or Sheet/Wall currently being edited via Tab textual input.
+pub fn commit_dim_input(cx: &mut Cx, state: &AppState) -> bool {
+    if !active(state) && !wall_dim_active() {
+        return false;
+    }
+    let taken = session::with(|s| {
+        let mut entry = s.sketch.dim_entry.take()?;
+        entry.input.finalize();
+        let cur_pl = s.sketch.draw_plane;
+        let cur_z = s.sketch.draw_z.unwrap_or(s.sketch.z);
+        Some((entry, cur_pl, cur_z, s.sketch.clone()))
+    });
+    let Some((entry, cur_pl, cur_z, d_snap)) = taken else { return false };
+    match &entry.mode {
+        SketchDimMode::WallParams { instance, solid, make } => {
+            let next = wall_make_from_dim(make, &entry.input);
+            if next != *make {
+                cx.action(PartAction::SketchRemake {
+                    instance: instance.clone(),
+                    name: solid.clone(),
+                    make: next,
+                });
+            } else {
+                cx.action(PartAction::SketchPreview(None));
+            }
+            crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+            true
+        }
+        SketchDimMode::SplineSegment { from } => {
+            let pt = spline_dim_target(*from, &entry.input);
+            session::with(|s| {
+                let same = s.sketch.points.last().is_some_and(|l| (l[0] - pt[0]).hypot(l[1] - pt[1]) < SAME_POINT);
+                if !same {
+                    s.sketch.points.push(pt);
+                }
+                s.sketch.hover = Some(pt);
+                s.sketch.snapped = None;
+            });
+            crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+            true
+        }
+        SketchDimMode::Text { center } => {
+            let label = if d_snap.text_value.trim().is_empty() { "Fab".to_string() } else { d_snap.text_value.clone() };
+            let txt = SketchText {
+                text: label,
+                size: entry.input.value(0).clamp(2.0, 200.0),
+                mono: d_snap.text_mono,
+                center: *center,
+                turn: 0.0,
+            };
+            let points = txt.bounding_box_points();
+            let instance = target(state);
+            let name = next_spline_name(state, &instance);
+            let k = (instance.clone(), name);
+            session::with(|s| {
+                if let Some(host) = s.sketch.draw_surface_target.take() {
+                    s.sketch.surface_hosts.insert(k.clone(), host);
+                }
+                clear_shape_progress(&mut s.sketch);
+                s.sketch.text_size = txt.size;
+                s.sketch.sketch = Some(instance.clone());
+                s.sketch.selected = vec![k.clone()];
+                s.sketch.fills = vec![k];
+                s.sketch.selected_regions.clear();
+                s.sketch.selected_segments.clear();
+                s.sketch.selected_end = None;
+                s.sketch.picked = None;
+                s.sketch.picked_points.clear();
+                s.sketch.hover = None;
+                s.sketch.snapped = None;
+            });
+            cx.action(PartAction::SketchAdd {
+                instance,
+                section: SketchSection {
+                    z: cur_z,
+                    points,
+                    smooth: false,
+                    closed: true,
+                    handles: Vec::new(),
+                    shape: None,
+                    text: Some(txt),
+                    plane: cur_pl,
+                },
+            });
+            cx.action(ShellAction::SetTool(Tool::Select));
+            cx.set_cursor(MouseCursor::Default);
+            crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+            true
+        }
+        _ => {
+            if let Some(shape) = dim_entry_shape(&entry) {
+                if let SketchDimMode::Polygon { .. } = &entry.mode {
+                    session::with(|s| { s.sketch.sides = shape.sides; });
+                } else if let SketchDimMode::Star { .. } = &entry.mode {
+                    session::with(|s| { s.sketch.sides = shape.sides; });
+                }
+                let _ = commit_shape(cx, state, shape, cur_pl, cur_z);
+                true
+            } else {
+                crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                false
+            }
+        }
+    }
+}
+
+/// Append OS text input into the active sketch dimension field.
+pub fn handle_text_input(cx: &mut Cx, state: &AppState, text: &str) -> bool {
+    if !active(state) && !wall_dim_active() {
+        return false;
+    }
+    let mut changed = false;
+    let mut preview_entry: Option<SketchDimEntry> = None;
+    let handled = session::with(|s| {
+        let Some(entry) = s.sketch.dim_entry.as_mut() else { return false };
+        if entry.input.push_str(text) {
+            changed = true;
+            if let SketchDimMode::SplineSegment { from } = entry.mode {
+                s.sketch.hover = Some(spline_dim_target(from, &entry.input));
+            } else if matches!(entry.mode, SketchDimMode::WallParams { .. }) {
+                preview_entry = Some(entry.clone());
+            }
+        }
+        true
+    });
+    if let Some(entry) = preview_entry {
+        emit_wall_dim_preview(cx, &entry);
+    }
+    if changed {
+        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+    }
+    handled
+}
+
+/// Handle Tab / Enter / Escape / Backspace / Arrow / numeric keys for sketch textual dimension input.
+pub fn handle_key_event(
+    cx: &mut Cx,
+    state: &AppState,
+    pane: PaneId,
+    key: KeyCode,
+    mods: KeyModifiers,
+    repeat: bool,
+    allow_char_keys: bool,
+) -> bool {
+    if !editing(state) {
+        return false;
+    }
+    if key == KeyCode::Tab && !mods.control && !mods.logo && !mods.alt {
+        if !repeat {
+            return enter_or_tab(cx, state, pane, mods.shift);
+        }
+        return text_input_active() || active(state) || sheet_target(state, &draft()).is_some();
+    }
+    if !text_input_active() {
+        return false;
+    }
+    match key {
+        KeyCode::ReturnKey | KeyCode::NumpadEnter if !mods.control && !mods.logo && !mods.alt => {
+            if !repeat {
+                commit_dim_input(cx, state);
+            }
+            true
+        }
+        KeyCode::Escape if !mods.control && !mods.logo && !mods.alt => {
+            if !repeat {
+                let was_wall = wall_dim_active();
+                if was_wall {
+                    session::with(|s| { s.sketch.dim_entry = None; });
+                    cx.action(PartAction::SketchPreview(None));
+                } else {
+                    session::with(|s| {
+                        s.sketch.points.clear();
+                        s.sketch.hover_close = false;
+                        clear_shape_progress(&mut s.sketch);
+                    });
+                    cx.action(ShellAction::SetTool(Tool::Select));
+                    if state.ui.gizmo != GizmoMode::Off {
+                        cx.action(crate::ui::stage::StageAction::Gizmo(GizmoMode::Off));
+                    }
+                }
+                cx.set_cursor(MouseCursor::Default);
+                crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+            }
+            true
+        }
+        KeyCode::Backspace => {
+            let mut preview_entry: Option<SketchDimEntry> = None;
+            let changed = session::with(|s| {
+                let Some(entry) = s.sketch.dim_entry.as_mut() else { return false };
+                let ok = entry.input.backspace();
+                if ok {
+                    if let SketchDimMode::SplineSegment { from } = entry.mode {
+                        s.sketch.hover = Some(spline_dim_target(from, &entry.input));
+                    } else if matches!(entry.mode, SketchDimMode::WallParams { .. }) {
+                        preview_entry = Some(entry.clone());
+                    }
+                }
+                ok
+            });
+            if let Some(entry) = preview_entry {
+                emit_wall_dim_preview(cx, &entry);
+            }
+            if changed {
+                crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+            }
+            true
+        }
+        KeyCode::ArrowUp | KeyCode::ArrowDown => {
+            let sign = if key == KeyCode::ArrowUp { 1.0 } else { -1.0 };
+            let mut preview_entry: Option<SketchDimEntry> = None;
+            let changed = session::with(|s| {
+                let Some(entry) = s.sketch.dim_entry.as_mut() else { return false };
+                let ok = entry.input.nudge(sign, mods);
+                if ok {
+                    if let SketchDimMode::SplineSegment { from } = entry.mode {
+                        s.sketch.hover = Some(spline_dim_target(from, &entry.input));
+                    } else if matches!(entry.mode, SketchDimMode::WallParams { .. }) {
+                        preview_entry = Some(entry.clone());
+                    }
+                }
+                ok
+            });
+            if let Some(entry) = preview_entry {
+                emit_wall_dim_preview(cx, &entry);
+            }
+            if changed {
+                crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+            }
+            true
+        }
+        _ if !mods.control && !mods.logo && !mods.alt => {
+            if allow_char_keys {
+                let mut preview_entry: Option<SketchDimEntry> = None;
+                let changed = session::with(|s| {
+                    let Some(entry) = s.sketch.dim_entry.as_mut() else { return false };
+                    let ok = entry.input.push_key(key, mods);
+                    if ok {
+                        if let SketchDimMode::SplineSegment { from } = entry.mode {
+                            s.sketch.hover = Some(spline_dim_target(from, &entry.input));
+                        } else if matches!(entry.mode, SketchDimMode::WallParams { .. }) {
+                            preview_entry = Some(entry.clone());
+                        }
+                    }
+                    ok
+                });
+                if let Some(entry) = preview_entry {
+                    emit_wall_dim_preview(cx, &entry);
+                }
+                if changed {
+                    crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                }
+                changed
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Whether splines and sketch extrusion handles are picked and changed here (the Select tool
@@ -4605,6 +5706,11 @@ pub fn hover_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2, d: &Sket
             return Some(HoverWidget::SheetThickness { thickness: sk.thickness, outward: sk.outward, is_sheet: sk.is_sheet, at: sk.at });
         }
     }
+    if let Some(sf) = sheet_fill_knob(state, rect, pane, d) {
+        if (sf.at - pos).length() <= TAPER_REACH {
+            return Some(HoverWidget::SheetFill { at: sf.at });
+        }
+    }
     if let Some(k) = bevel_knobs(state, rect, pane, d).into_iter().find(|k| (k.at - pos).length() <= BEVEL_REACH) {
         return Some(HoverWidget::Bevel { is_top: k.is_top, value: k.value, chamfer: k.chamfer, at: k.at });
     }
@@ -4667,6 +5773,7 @@ pub fn extrude_handle_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2)
     }
     lathe_wall_knob(state, rect, pane, &d).is_some_and(|lw| (lw.at - pos).length() <= TAPER_REACH)
         || sheet_thickness_knob(state, rect, pane, &d).is_some_and(|sk| (sk.at - pos).length() <= TAPER_REACH)
+        || sheet_fill_knob(state, rect, pane, &d).is_some_and(|sf| (sf.at - pos).length() <= TAPER_REACH)
         || bevel_knobs(state, rect, pane, &d).iter().any(|k| (k.at - pos).length() <= BEVEL_REACH)
         || taper_knob(state, rect, pane, &d).is_some_and(|t| (t.at - pos).length() <= TAPER_REACH)
         || twist_knob(state, rect, pane, &d).is_some_and(|tw| (tw.at - pos).length() <= TAPER_REACH || to_polyline(pos, &tw.ring) <= REACH * 0.75)
@@ -4693,6 +5800,7 @@ fn hover_cursor(w: HoverWidget) -> MouseCursor {
         | HoverWidget::SheetThickness { .. }
         | HoverWidget::Widget { kind: EditKind::Scale, vertex: Some(_), .. } => MouseCursor::EwResize,
         HoverWidget::Twist { .. }
+        | HoverWidget::SheetFill { .. }
         | HoverWidget::EndShape { .. }
         | HoverWidget::Widget { kind: EditKind::Turn, vertex: Some(_), .. } => MouseCursor::Hand,
         HoverWidget::ShapeGrip { .. } | HoverWidget::Vertex { .. } | HoverWidget::Widget { .. } => MouseCursor::Move,
@@ -4722,8 +5830,10 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
         ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
             let arr = arrangement(state);
             d.change.is_some()
+                || d.dim_entry.as_ref().is_some_and(|e| matches!(e.mode, SketchDimMode::WallParams { .. }))
                 || lathe_wall_knob(state, input.rect, pane, &d).is_some_and(|lw| (lw.at - pos).length() <= TAPER_REACH)
                 || sheet_thickness_knob(state, input.rect, pane, &d).is_some_and(|sk| (sk.at - pos).length() <= TAPER_REACH)
+                || sheet_fill_knob(state, input.rect, pane, &d).is_some_and(|sf| (sf.at - pos).length() <= TAPER_REACH)
                 || lift_arrow(state, input.rect, pane, &d).is_some_and(|(_, tip, _)| (tip - pos).length() <= BEVEL_REACH)
                 || taper_knob(state, input.rect, pane, &d).is_some_and(|t| (t.at - pos).length() <= TAPER_REACH)
                 || twist_knob(state, input.rect, pane, &d).is_some_and(|tw| (tw.at - pos).length() <= TAPER_REACH || to_polyline(pos, &tw.ring) <= REACH * 0.75)
@@ -4752,6 +5862,31 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
 /// axes).
 pub fn changing() -> bool {
     session::with(|s| s.sketch.change.as_ref().is_some_and(|e| !e.held))
+}
+
+/// True while an interactive sketch lift or shape-grip drag is in progress.
+pub fn lift_or_grip_active() -> bool {
+    session::with(|s| s.sketch.lift.is_some() || s.sketch.grip.is_some())
+}
+
+/// Cancel any in-flight sketch lift/grip drag or wall numeric entry without committing.
+pub fn cancel_active_edit(cx: &mut Cx) -> bool {
+    let had = session::with(|s| {
+        let wall_dim = matches!(s.sketch.dim_entry, Some(SketchDimEntry { mode: SketchDimMode::WallParams { .. }, .. }));
+        let had = s.sketch.lift.is_some() || s.sketch.grip.is_some() || wall_dim;
+        s.sketch.lift = None;
+        s.sketch.grip = None;
+        s.sketch.snapped = None;
+        if wall_dim {
+            s.sketch.dim_entry = None;
+        }
+        had
+    });
+    if had {
+        cx.action(PartAction::SketchPreview(None));
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    }
+    had
 }
 
 /// G, R or S with points picked or splines selected: their change after the pointer begins (the
@@ -5196,18 +6331,31 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 return Some(InputResponse { cursor: Some(MouseCursor::EwResize), ..InputResponse::consumed() });
             }
             // a flat sheet / wall's perpendicular thickness handle: dragging extrudes a flat
-            // sheet into a printable solid (or adjusts a solid wall's thickness)
+            // sheet into a printable solid, adjusts a solid wall's thickness outward or inward,
+            // or collapses it back to a flat sheet when dragged onto the sheet face (0 mm).
             ViewportInputKind::PointerMove { pos, mods, .. } if lift.sheet_thickness.is_some() => {
-                let (prev_t, prev_out) = lift.sheet_thickness?;
+                let (prev_t, prev_out, prev_sheet) = lift.sheet_thickness?;
                 let knob = sheet_thickness_knob(state, input.rect, pane, &d)?;
-                let p = on_plane_frame(state, input.rect, pos, knob.plane, knob.z_mid, pane)?;
-                let d_mm = (p[0] - knob.anchor[0]) * knob.normal_2d[0] + (p[1] - knob.anchor[1]) * knob.normal_2d[1];
+                let per_n = per_axis_3d(state, input.rect, pane, knob.anchor_3d, knob.normal_3d)
+                    .filter(|v| v.lengthsquared() > 1e-4);
+                let d_mm = if let Some(pn) = per_n {
+                    dot(pos - knob.rim, pn) / pn.lengthsquared()
+                } else if let Some(p) = on_plane_frame(state, input.rect, pos, knob.plane, knob.z_mid, pane) {
+                    (p[0] - knob.anchor[0]) * knob.normal_2d[0] + (p[1] - knob.anchor[1]) * knob.normal_2d[1]
+                } else {
+                    return Some(InputResponse { cursor: Some(MouseCursor::EwResize), ..InputResponse::consumed() });
+                };
                 let step = if mods.shift { 0.5 } else { 0.1 };
-                let outward = d_mm >= 0.0;
-                let thickness = ((d_mm.abs() / step).round() * step).clamp(0.4, 100.0);
-                if (thickness - prev_t).abs() > 1e-6 || outward != prev_out {
-                    edit(cx, |d| if let Some(l) = &mut d.lift { l.sheet_thickness = Some((thickness, outward)); });
-                    let remake = Some((lift.solid.clone(), with_wall_thickness(&lift.make, thickness, outward)));
+                let (thickness, outward, is_sheet) = if d_mm.abs() < 0.25 {
+                    (prev_t, prev_out, true)
+                } else {
+                    let outward = d_mm >= 0.0;
+                    let thickness = ((d_mm.abs() / step).round() * step).clamp(0.4, 100.0);
+                    (thickness, outward, false)
+                };
+                if is_sheet != prev_sheet || (!is_sheet && ((thickness - prev_t).abs() > 1e-6 || outward != prev_out)) {
+                    edit(cx, |d| if let Some(l) = &mut d.lift { l.sheet_thickness = Some((thickness, outward, is_sheet)); });
+                    let remake = Some((lift.solid.clone(), with_wall_state(&lift.make, thickness, outward, is_sheet)));
                     cx.action(PartAction::SketchPreview(Some(SketchLive { instance: lift.instance.clone(), splines: Vec::new(), remake })));
                 }
                 return Some(InputResponse { cursor: Some(MouseCursor::EwResize), ..InputResponse::consumed() });
@@ -5307,11 +6455,11 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     } else {
                         cx.action(PartAction::SketchPreview(None));
                     }
-                } else if let Some((thickness, outward)) = lift.sheet_thickness {
+                } else if let Some((thickness, outward, is_sheet)) = lift.sheet_thickness {
                     let changed = match &lift.make {
-                        SketchMake::Wall { sheet: true, .. } => true,
-                        SketchMake::Wall { thickness: was_t, outward: was_out, sheet: false, .. } => {
-                            (thickness - *was_t).abs() > 1e-6 || outward != *was_out
+                        SketchMake::Wall { thickness: was_t, outward: was_out, sheet: was_sheet, .. } => {
+                            is_sheet != *was_sheet
+                                || (!is_sheet && ((thickness - *was_t).abs() > 1e-6 || outward != *was_out))
                         }
                         _ => false,
                     };
@@ -5319,7 +6467,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                         cx.action(PartAction::SketchRemake {
                             instance: lift.instance.clone(),
                             name: lift.solid.clone(),
-                            make: with_wall_thickness(&lift.make, thickness, outward),
+                            make: with_wall_state(&lift.make, thickness, outward, is_sheet),
                         });
                     } else {
                         cx.action(PartAction::SketchPreview(None));
@@ -5366,10 +6514,26 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                                 });
                             }
                         } else if let Some(target) = lift.surface_target.clone() {
+                            let mut splines = Vec::with_capacity(1 + lift.extra_makes.len());
                             if let Some(of) = spline_of(&lift.make) {
+                                splines.push((lift.instance.clone(), of.to_string()));
+                            }
+                            for (inst, m) in &lift.extra_makes {
+                                if let Some(of) = spline_of(m) {
+                                    splines.push((inst.clone(), of.to_string()));
+                                }
+                            }
+                            if splines.len() == 1 {
+                                let (instance, spline) = splines.into_iter().next().unwrap();
                                 cx.action(PartAction::SketchSurfaceExtrude {
-                                    instance: lift.instance.clone(),
-                                    spline: of.to_string(),
+                                    instance,
+                                    spline,
+                                    target,
+                                    height: lift.height,
+                                });
+                            } else if splines.len() > 1 {
+                                cx.action(PartAction::SketchSurfaceExtrudeMany {
+                                    splines,
                                     target,
                                     height: lift.height,
                                 });
@@ -5377,10 +6541,24 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                         } else if lift.extra_makes.is_empty() {
                             cx.action(PartAction::SketchMake { instance: lift.instance.clone(), make: with_height(&lift.make, lift.height) });
                         } else {
-                            let mut makes = Vec::with_capacity(1 + lift.extra_makes.len());
-                            makes.push(with_height(&lift.make, lift.height));
-                            makes.extend(lift.extra_makes.iter().map(|m| with_height(m, lift.height)));
-                            cx.action(PartAction::SketchMakeMany { instance: lift.instance.clone(), makes });
+                            let mut batches: Vec<(String, Vec<SketchMake>)> = Vec::new();
+                            let mut push_make = |inst: &str, m: SketchMake| {
+                                if let Some((_, list)) = batches.iter_mut().find(|(i, _)| i == inst) {
+                                    list.push(m);
+                                } else {
+                                    batches.push((inst.to_string(), vec![m]));
+                                }
+                            };
+                            push_make(&lift.instance, with_height(&lift.make, lift.height));
+                            for (inst, m) in &lift.extra_makes {
+                                push_make(inst, with_height(m, lift.height));
+                            }
+                            if batches.len() == 1 {
+                                let (instance, makes) = batches.into_iter().next().unwrap();
+                                cx.action(PartAction::SketchMakeMany { instance, makes });
+                            } else {
+                                cx.action(PartAction::SketchMakeBatch { batches });
+                            }
                         }
                         clear_selection(cx);
                     }
@@ -5392,6 +6570,15 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 }
                 edit(cx, |d| d.lift = None);
                 return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+            }
+            ViewportInputKind::KeyDown { key: KeyCode::Tab, mods, repeat: false }
+                if !mods.control && !mods.logo && !mods.alt && matches!(lift.make, SketchMake::Wall { .. }) && !lift.fresh =>
+            {
+                let focus = if lift.sheet_thickness.is_some() { 1 } else { 0 };
+                if open_wall_dim_entry(cx, state, focus) {
+                    return Some(InputResponse::consumed());
+                }
+                return None;
             }
             ViewportInputKind::KeyDown { key: KeyCode::Escape, .. } => {
                 edit(cx, |d| d.lift = None);
@@ -5451,6 +6638,43 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             _ => return None,
         }
     }
+    // Inline Tab textual dimension input for selected Sheet/Wall Height & Thickness, or during
+    // sketch creation (shapes, text, spline segments).
+    if active(state) || wall_dim_active() || sheet_target(state, &d).is_some() {
+        if let ViewportInputKind::KeyDown { key, mods, repeat } = input.kind {
+            if handle_key_event(cx, state, pane, key, mods, repeat, true) {
+                return Some(InputResponse::consumed());
+            }
+        }
+    }
+    if let Some(entry) = d.dim_entry.as_ref() {
+        let is_wall_dim = matches!(entry.mode, SketchDimMode::WallParams { .. });
+        if active(state) || is_wall_dim {
+            match input.kind {
+                ViewportInputKind::PointerMove { .. } => {
+                    return Some(InputResponse {
+                        cursor: Some(if is_wall_dim { MouseCursor::Default } else { MouseCursor::Crosshair }),
+                        ..Default::default()
+                    });
+                }
+                ViewportInputKind::PointerUp { button: PointerButton::Primary, .. } => {
+                    // Releasing LMB after pressing Tab mid-drag keeps textual input open.
+                    session::with(|s| { s.sketch.anchor = None; });
+                    return Some(if is_wall_dim { InputResponse::consumed() } else { crosshair });
+                }
+                ViewportInputKind::PointerDown { button: PointerButton::Primary, mods, .. }
+                    if !mods.control && !mods.logo && !mods.shift =>
+                {
+                    commit_dim_input(cx, state);
+                    return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+                }
+                ViewportInputKind::HoverOut => {
+                    return Some(InputResponse::default());
+                }
+                _ => {}
+            }
+        }
+    }
     // text being placed (click for default size, or drag to size interactively)
     if let (true, true, Some(a)) = (active(state), d.text_mode, d.anchor) {
         let cur_pl = d.draw_plane;
@@ -5458,7 +6682,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
         match input.kind {
             ViewportInputKind::PointerMove { pos, mods, .. } => {
                 let refs = [a];
-                let ctx = SnapCtx { ref_points: &refs, approach_from: Some(a), shift_held: mods.shift, ..Default::default() };
+                let ctx = SnapCtx { ref_points: &refs, approach_from: Some(a), shift_held: mods.shift, skip_origin_axes: d.draw_on_surface && cur_pl.is_some(), ..Default::default() };
                 let got = on_plane_frame(state, input.rect, pos, cur_pl, cur_z, pane).map(|at| snap_point(state, input.rect, pane, cur_pl, cur_z, at, &ctx));
                 session::with(|s| { s.sketch.hover = got.as_ref().map(|g| g.0); s.sketch.snapped = got.and_then(|g| g.1); });
                 crate::ui::redraw(cx, &[ids!(tool_overlay)]);
@@ -5466,7 +6690,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             }
             ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, mods } => {
                 let refs = [a];
-                let ctx = SnapCtx { ref_points: &refs, approach_from: Some(a), shift_held: mods.shift, ..Default::default() };
+                let ctx = SnapCtx { ref_points: &refs, approach_from: Some(a), shift_held: mods.shift, skip_origin_axes: d.draw_on_surface && cur_pl.is_some(), ..Default::default() };
                 let b = on_plane_frame(state, input.rect, pos, cur_pl, cur_z, pane)
                     .map(|b| snap_point(state, input.rect, pane, cur_pl, cur_z, b, &ctx).0)
                     .or(d.hover)
@@ -5541,7 +6765,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
         match input.kind {
             ViewportInputKind::PointerMove { pos, mods, .. } => {
                 let refs = [a];
-                let ctx = SnapCtx { ref_points: &refs, approach_from: Some(a), shift_held: mods.shift, ..Default::default() };
+                let ctx = SnapCtx { ref_points: &refs, approach_from: Some(a), shift_held: mods.shift, skip_origin_axes: d.draw_on_surface && cur_pl.is_some(), ..Default::default() };
                 let got = on_plane_frame(state, input.rect, pos, cur_pl, cur_z, pane).map(|at| snap_point(state, input.rect, pane, cur_pl, cur_z, at, &ctx));
                 session::with(|s| { s.sketch.hover = got.as_ref().map(|g| g.0); s.sketch.snapped = got.and_then(|g| g.1); });
                 crate::ui::redraw(cx, &[ids!(tool_overlay)]);
@@ -5549,7 +6773,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             }
             ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, mods } => {
                 let refs = [a];
-                let ctx = SnapCtx { ref_points: &refs, approach_from: Some(a), shift_held: mods.shift, ..Default::default() };
+                let ctx = SnapCtx { ref_points: &refs, approach_from: Some(a), shift_held: mods.shift, skip_origin_axes: d.draw_on_surface && cur_pl.is_some(), ..Default::default() };
                 let b = on_plane_frame(state, input.rect, pos, cur_pl, cur_z, pane).map(|b| snap_point(state, input.rect, pane, cur_pl, cur_z, b, &ctx).0).or(d.hover).unwrap_or(a);
                 let drag_dist = (b[0] - a[0]).hypot(b[1] - a[1]);
                 match wf {
@@ -5635,15 +6859,43 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     return Some(InputResponse { cursor: Some(MouseCursor::EwResize), ..InputResponse::consumed() });
                 }
             }
-            // a flat sheet or wall's perpendicular thickness extrude handle: held
+            // a flat sheet or wall's perpendicular thickness extrude handle: held (or double-clicked
+            // for exact signed thickness entry)
             if let (false, Some(knob)) = (drawing, sheet_thickness_knob(state, input.rect, pane, &d)) {
                 if (knob.at - pos).length() <= TAPER_REACH {
+                    if tap_count >= 2 && open_wall_dim_entry(cx, state, 1) {
+                        return Some(InputResponse::consumed());
+                    }
                     let (s, solid, make) = sheet_target(state, &d)?;
-                    let init_t = if knob.is_sheet { 0.4 } else { knob.thickness.max(0.4) };
+                    let (base_t, base_out, base_sheet) = match make {
+                        SketchMake::Wall { thickness, outward, sheet, .. } => (thickness, outward, sheet),
+                        _ => (knob.thickness.max(0.4), knob.outward, knob.is_sheet),
+                    };
                     let height = height_of(&make).unwrap_or(0.0);
-                    let lift = Lift { instance: s.instance.clone(), solid, make, from: pos, per_up: DVec2::default(), height, taper: None, twist: None, fresh: false, bevel: None, lathe_wall: None, sheet_thickness: Some((init_t, knob.outward)), extra_makes: Vec::new(), project_extrude: None, surface_target: None };
+                    let lift = Lift { instance: s.instance.clone(), solid, make, from: pos, per_up: DVec2::default(), height, taper: None, twist: None, fresh: false, bevel: None, lathe_wall: None, sheet_thickness: Some((base_t, base_out, base_sheet)), extra_makes: Vec::new(), project_extrude: None, surface_target: None };
                     edit(cx, |d| { d.lift = Some(lift); d.hover_widget = None; });
                     return Some(InputResponse { cursor: Some(MouseCursor::EwResize), ..InputResponse::consumed() });
+                }
+            }
+            // a closed flat sheet's top cap handle: clicking fills & caps the sheet into a solid extrusion
+            if let (false, Some(knob)) = (drawing, sheet_fill_knob(state, input.rect, pane, &d)) {
+                if (knob.at - pos).length() <= TAPER_REACH {
+                    edit(cx, |d| { d.hover_widget = None; });
+                    cx.action(PartAction::SketchRemake {
+                        instance: knob.instance,
+                        name: knob.solid,
+                        make: SketchMake::Extrude {
+                            of: knob.of,
+                            height: knob.height,
+                            top: 0.0,
+                            bottom: 0.0,
+                            top_chamfer: false,
+                            bottom_chamfer: false,
+                            taper: knob.taper,
+                            twist: 0.0,
+                        },
+                    });
+                    return Some(InputResponse { cursor: Some(MouseCursor::Hand), ..InputResponse::consumed() });
                 }
             }
             // a bevel knob: held
@@ -5687,10 +6939,59 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             }
             if let (false, Some((_, tip, _))) = (drawing, lift_arrow(state, input.rect, pane, &d)) {
                 if (tip - pos).length() <= BEVEL_REACH {
+                    if let Some(batch) = batch_extrude_splines(state, &d) {
+                        let to_make = |sp: &SketchSpline| -> SketchMake {
+                            if !sp.closed {
+                                SketchMake::Wall { of: sp.name.clone(), rim: String::new(), height: 0.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 }
+                            } else {
+                                SketchMake::Extrude { of: sp.name.clone(), height: 0.0, top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 }
+                            }
+                        };
+                        let n = batch.len() as f64;
+                        let mut foot_3d = [0.0; 3];
+                        for sp in &batch {
+                            let c3 = sp.point_3d(centre(&sp.points), 0.0);
+                            foot_3d[0] += c3[0] / n;
+                            foot_3d[1] += c3[1] / n;
+                            foot_3d[2] += c3[2] / n;
+                        }
+                        let normal = batch[0].plane_frame().normal;
+                        let per_up = per_axis_3d(state, input.rect, pane, foot_3d, normal)?;
+                        let surface_target = batch_surface_host(state, &d, &batch);
+                        let make = to_make(&batch[0]);
+                        let extra_makes: Vec<(String, SketchMake)> = batch[1..]
+                            .iter()
+                            .map(|sp| (sp.instance.clone(), to_make(sp)))
+                            .collect();
+                        let lift = Lift {
+                            instance: batch[0].instance.clone(),
+                            solid: String::new(),
+                            height: height_of(&make)?,
+                            make,
+                            from: pos,
+                            per_up,
+                            taper: None,
+                            twist: None,
+                            fresh: true,
+                            bevel: None,
+                            lathe_wall: None,
+                            sheet_thickness: None,
+                            extra_makes,
+                            project_extrude: None,
+                            surface_target,
+                        };
+                        edit(cx, |d| { d.lift = Some(lift); d.hover_widget = None; });
+                        return Some(InputResponse { cursor: Some(MouseCursor::NsResize), ..InputResponse::consumed() });
+                    }
                     let (s, made) = lift_target(state, &d)?;
                     // A fill, open spline (flat sheet), composed region, or converted loft top
                     // spline with no extrusion above it yet: pushed up or down from 0.
                     let fresh = can_chain_extrude(state, &d, &s, &made);
+                    if tap_count >= 2 && !fresh && matches!(&made, Some((_, SketchMake::Wall { .. }))) {
+                        if open_wall_dim_entry(cx, state, 0) {
+                            return Some(InputResponse::consumed());
+                        }
+                    }
                     let (anchor, solid, make, extra_makes) = if fresh {
                         if d.selected.is_empty() {
                             let composed = composed_selection(state, &d);
@@ -5708,7 +7009,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                                 taper: 1.0,
                                 twist: 0.0,
                             };
-                            let extra = regs[1..].iter().map(to_make).collect();
+                            let extra = regs[1..].iter().map(|r| (r.instance.clone(), to_make(r))).collect();
                             (first.anchor, String::new(), to_make(first), extra)
                         } else if !s.closed {
                             (
@@ -5851,7 +7152,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             }
             // sketch text: click/drag places vector text on the active 3D workplane
             if d.text_mode {
-                let surf = if d.plane_mode == SketchPlaneMode::Auto { surface_from_hit(state, input.hit) } else { None };
+                let surf = surface_from_hit(state, input.hit);
                 let wp = resolve_workplane(state, pane, &d, surf);
                 let lock_plane = wp.plane;
                 let lock_z = if wp.on_surface || wp.plane.is_some() { Some(wp.z) } else { None };
@@ -5886,7 +7187,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 let (lock_plane, lock_z, eff_z, wp_on_surface, wp_label, surf_opt) = if shape_busy {
                     (d.draw_plane, d.draw_z, d.draw_z.unwrap_or(d.z), d.draw_on_surface, d.draw_label, d.hover_surface)
                 } else {
-                    let surf = if d.plane_mode == SketchPlaneMode::Auto { surface_from_hit(state, input.hit) } else { None };
+                    let surf = surface_from_hit(state, input.hit);
                     let wp = resolve_workplane(state, pane, &d, surf);
                     let lz = if wp.on_surface || wp.plane.is_some() { Some(wp.z) } else { None };
                     (wp.plane, lz, wp.z, wp.on_surface, wp.label, surf)
@@ -6003,6 +7304,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                                 ref_points: &d.shape_points,
                                 approach_from: d.shape_points.last().copied(),
                                 shift_held: mods.shift,
+                                skip_origin_axes: wp_on_surface && lock_plane.is_some(),
                                 ..Default::default()
                             };
                             snap_point(state, input.rect, pane, lock_plane, eff_z, p, &ctx).0
@@ -6061,10 +7363,10 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 let done = end(cx, state, true);
                 return Some(if done { InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() } } else { crosshair });
             }
-            // First point of a spline/polyline locks onto the active 3D workplane (Auto face/cardinal,
-            // Floor, Front, Side, or free 3D View plane) so orbiting mid-sketch keeps that plane.
+            // First point of a spline/polyline locks onto the active screen-space or 3D surface
+            // workplane so orbiting mid-sketch keeps all subsequent points on that plane.
             let (cur_plane, cur_z, at) = if d.points.is_empty() {
-                let surf = if d.plane_mode == SketchPlaneMode::Auto { surface_from_hit(state, input.hit) } else { None };
+                let surf = surface_from_hit(state, input.hit);
                 let wp = resolve_workplane(state, pane, &d, surf);
                 let lock_plane = wp.plane;
                 let lock_z = if wp.on_surface || wp.plane.is_some() { Some(wp.z) } else { None };
@@ -6105,6 +7407,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     ref_points: &refs,
                     approach_from: d.points.last().copied(),
                     shift_held: mods.shift,
+                    skip_origin_axes: d.draw_on_surface && cur_pl.is_some(),
                     ..Default::default()
                 };
                 let (pt, _) = snap_point(state, input.rect, pane, cur_pl, cur_z, p, &ctx);
@@ -6172,7 +7475,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             };
             let changed = hw != d.hover_widget || h_seg != d.hover_segment || h_reg != d.hover_region;
             if active(state) {
-                let surf = if !drawing && d.anchor.is_none() && hw.is_none() && d.plane_mode == SketchPlaneMode::Auto {
+                let surf = if !drawing && d.anchor.is_none() && hw.is_none() {
                     surface_from_hit(state, input.hit)
                 } else if drawing || d.anchor.is_some() {
                     d.hover_surface
@@ -6203,6 +7506,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                         ref_points: &refs,
                         approach_from: approach,
                         shift_held: mods.shift,
+                        skip_origin_axes: wp.on_surface && wp.plane.is_some(),
                         ..Default::default()
                     };
                     on_plane_frame(state, input.rect, pos, wp.plane, wp.z, pane)
@@ -6310,15 +7614,18 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     s.sketch.secondary_down = None;
                     s.sketch.hover_surface = None;
                 });
+            } else if active(state) {
+                cx.action(ShellAction::SetTool(Tool::Select));
+                if state.ui.gizmo != GizmoMode::Off {
+                    cx.action(crate::ui::stage::StageAction::Gizmo(GizmoMode::Off));
+                }
+                cx.set_cursor(MouseCursor::Default);
+                crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
             } else if d.selected_end.is_some() {
                 edit(cx, |d| { d.selected_end = None; d.hover_widget = None; });
             } else if !d.selected.is_empty() || !d.selected_regions.is_empty() || !d.selected_segments.is_empty() {
                 clear_selection(cx);
-            } else {
-                cx.action(ShellAction::SetTool(Tool::Select));
-                cx.set_cursor(MouseCursor::Default);
-                crate::ui::redraw(cx, &[ids!(tool_overlay)]);
-                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
             }
             crate::ui::redraw(cx, &[ids!(tool_overlay)]);
             Some(InputResponse::consumed())
@@ -8196,7 +9503,7 @@ mod tests {
     }
 
     #[test]
-    fn free_3d_workplanes_auto_front_side_view_and_mid_stroke_lock() {
+    fn screen_space_workplanes_top_side_orbited_surface_and_mid_stroke_lock() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut state = AppState::default();
         state.plate.bed_min = [0.0, 0.0];
@@ -8206,42 +9513,84 @@ mod tests {
         let pane = PaneId::PLATE_ZERO;
         let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 700.0) };
 
-        // 1. Auto mode picks Floor on default 3/4 view, Front on front elevation, Side on side elevation.
-        let d_auto = SketchDraft::default();
-        state.view.camera_mut(pane).eye = vec3(0.45, -0.5, 0.35);
-        state.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.02);
-        let wp_floor = resolve_workplane(&state, pane, &d_auto, None);
-        assert!(wp_floor.plane.is_none() && wp_floor.label == "Floor", "default 3/4 view uses Floor: {wp_floor:?}");
+        let d_idle = SketchDraft::default();
 
+        // 1. Top-down view -> Floor (XY) plane (`plane: None`).
+        state.view.camera_mut(pane).eye = vec3(0.1, 0.1, 0.5);
+        state.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.0);
+        state.view.camera_mut(pane).up = vec3(0.0, 1.0, 0.0);
+        let wp_top = resolve_workplane(&state, pane, &d_idle, None);
+        assert!(wp_top.plane.is_none() && wp_top.label == "Floor", "top-down view draws on Floor: {wp_top:?}");
+        assert!(is_floor_view(&state, pane));
+
+        // 2. Side / Front / Back / Right / Left axis-aligned views -> positioned squarely on the
+        //    canonical world XZ (`Y = oy`) or YZ (`X = ox`) plane even when `cam.target` is panned off-origin!
+        state.view.camera_mut(pane).up = vec3(0.0, 0.0, 1.0);
+        state.view.camera_mut(pane).eye = vec3(0.14, -0.35, 0.05);
+        state.view.camera_mut(pane).target = vec3(0.14, 0.14, 0.05);
+        let wp_front = resolve_workplane(&state, pane, &d_idle, None);
+        assert_eq!(wp_front.label, "Front");
+        let fp = wp_front.plane.expect("front plane");
+        assert_eq!(fp, front_plane(&state), "Front view aligns to canonical XZ plane at [ox, oy, 0]");
+
+        state.view.camera_mut(pane).eye = vec3(0.14, 0.55, 0.05);
+        state.view.camera_mut(pane).target = vec3(0.14, 0.14, 0.05);
+        let wp_back = resolve_workplane(&state, pane, &d_idle, None);
+        assert_eq!(wp_back.label, "Back");
+        let bp = wp_back.plane.expect("back plane");
+        assert_eq!(bp.origin, [100.0, 100.0, 0.0]);
+        assert_eq!(bp.u, [-1.0, 0.0, 0.0]);
+        assert_eq!(bp.v, [0.0, 0.0, 1.0]);
+        assert_eq!(bp.normal, [0.0, 1.0, 0.0]);
+
+        state.view.camera_mut(pane).eye = vec3(0.55, 0.14, 0.05);
+        state.view.camera_mut(pane).target = vec3(0.14, 0.14, 0.05);
+        let wp_right = resolve_workplane(&state, pane, &d_idle, None);
+        assert_eq!(wp_right.label, "Right");
+        let rp = wp_right.plane.expect("right plane");
+        assert_eq!(rp, side_plane(&state), "Right view aligns to canonical YZ plane at [ox, oy, 0]");
+
+        state.view.camera_mut(pane).eye = vec3(-0.35, 0.14, 0.05);
+        state.view.camera_mut(pane).target = vec3(0.14, 0.14, 0.05);
+        let wp_left = resolve_workplane(&state, pane, &d_idle, None);
+        assert_eq!(wp_left.label, "Left");
+        let lp = wp_left.plane.expect("left plane");
+        assert_eq!(lp.origin, [100.0, 100.0, 0.0]);
+        assert_eq!(lp.u, [0.0, -1.0, 0.0]);
+        assert_eq!(lp.v, [0.0, 0.0, 1.0]);
+        assert_eq!(lp.normal, [-1.0, 0.0, 0.0]);
+
+        // 3. Freely orbited 3/4 perspective -> draws in screen space (`Screen`, camera-facing plane),
+        //    NOT forced flat onto the floor.
+        state.view.camera_mut(pane).eye = vec3(0.35, -0.25, 0.28);
+        state.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.04);
+        assert!(!is_floor_view(&state, pane));
+        let wp_free = resolve_workplane(&state, pane, &d_idle, None);
+        assert_eq!(wp_free.label, "Screen");
+        let vp = wp_free.plane.expect("freely orbited view has screen-space plane");
+        assert!(!vp.is_horizontal_up(), "freely orbited camera produces tilted screen-space plane");
+        let fwd = state.view.camera(pane).forward();
+        let align = -(vp.normal[0] * fwd.x as f64 + vp.normal[1] * fwd.y as f64 + vp.normal[2] * fwd.z as f64);
+        assert!(align > 0.999, "screen-space plane normal faces the camera: dot={align}");
+
+        // 4. Hovering a visible 3D part face snaps onto that surface (`On surface`), while a
+        //    grazing edge-on surface hit falls back cleanly to screen space.
+        let top_face = SketchPlane::from_point_normal([100.0, 100.0, 22.0], [0.0, 0.0, 1.0]);
+        let wp_surf = resolve_workplane(&state, pane, &d_idle, Some((top_face, ElementId(1))));
+        assert!(wp_surf.on_surface && wp_surf.plane.is_none() && (wp_surf.z - 22.0).abs() < 1e-6);
+        // From a horizontal Front view, a horizontal top face is edge-on (grazing) -> ignored!
         state.view.camera_mut(pane).eye = vec3(0.1, -0.4, 0.05);
         state.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.05);
-        let wp_front = resolve_workplane(&state, pane, &d_auto, None);
-        assert_eq!(wp_front.label, "Front");
-        assert_eq!(wp_front.plane, Some(front_plane(&state)));
+        let wp_graze = resolve_workplane(&state, pane, &d_idle, Some((top_face, ElementId(1))));
+        assert!(!wp_graze.on_surface && wp_graze.label == "Front", "edge-on grazing face yields to screen space: {wp_graze:?}");
 
-        state.view.camera_mut(pane).eye = vec3(0.5, 0.1, 0.05);
-        state.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.05);
-        let wp_side = resolve_workplane(&state, pane, &d_auto, None);
-        assert_eq!(wp_side.label, "Side");
-        assert_eq!(wp_side.plane, Some(side_plane(&state)));
-
-        // 2. Explicit Front mode works even from an elevated 3/4 view, preserves clicked coordinates
-        //    (does NOT collapse point 1 to [0, 0]), stays locked if camera orbits mid-stroke, and
-        //    emits an open smooth spline on the Front plane at the chosen offset.
-        state.view.camera_mut(pane).eye = vec3(0.32, -0.32, 0.24);
-        state.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.02);
+        // 5. Drawing from Front view preserves exact clicked coordinates, locks mid-stroke when
+        //    orbiting, and commits on Enter.
         session::with(|s| {
-            s.sketch = SketchDraft {
-                plane_mode: SketchPlaneMode::Front,
-                z: 12.0,
-                snap: false,
-                smooth: true,
-                ..Default::default()
-            };
+            s.sketch = SketchDraft { z: 12.0, snap: false, smooth: true, ..Default::default() };
         });
-        let fp = front_plane(&state);
-        let click = |cx: &mut Cx, state: &AppState, pt: [f64; 2]| {
-            let pos = screen_on(state, rect, pane, Some(fp), pt, 12.0).expect("front point projects");
+        let click = |cx: &mut Cx, state: &AppState, pl: SketchPlane, pt: [f64; 2], z: f64| {
+            let pos = screen_on(state, rect, pane, Some(pl), pt, z).expect("point projects");
             let inp = ViewportInput {
                 rect,
                 kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods: KeyModifiers::default(), tap_count: 1 },
@@ -8249,15 +9598,15 @@ mod tests {
             };
             assert!(handle(cx, &inp, state, pane).is_some());
         };
-        click(&mut cx, &state, [12.0, 5.0]);
+        click(&mut cx, &state, fp, [12.0, 5.0], 12.0);
         assert_eq!(draft().draw_plane, Some(fp));
         assert_eq!(draft().draw_z, Some(12.0));
-        assert!((draft().points[0][0] - 12.0).abs() < 0.5 && (draft().points[0][1] - 5.0).abs() < 0.5, "first click preserves exact Front coordinates: {:?}", draft().points);
+        assert!((draft().points[0][0] - 12.0).abs() < 0.5 && (draft().points[0][1] - 5.0).abs() < 0.5);
 
-        // Orbit the camera mid-sketch; subsequent clicks stay locked on Front plane at z=12.
+        // Orbit mid-sketch; subsequent clicks stay locked on `fp` at z=12.
         state.view.camera_mut(pane).eye = vec3(0.28, -0.25, 0.10);
-        click(&mut cx, &state, [18.0, 22.0]);
-        click(&mut cx, &state, [10.0, 38.0]);
+        click(&mut cx, &state, fp, [18.0, 22.0], 12.0);
+        click(&mut cx, &state, fp, [10.0, 38.0], 12.0);
         let finish_inp = ViewportInput {
             rect,
             kind: ViewportInputKind::KeyDown { key: KeyCode::ReturnKey, mods: KeyModifiers::default(), repeat: false },
@@ -8272,20 +9621,12 @@ mod tests {
         assert!((added.z - 12.0).abs() < 1e-6);
         assert!(added.smooth && !added.closed && added.points.len() == 3);
 
-        // 3. Explicit View mode creates a camera-facing 3D plane at any arbitrary tilted angle and locks on point 1.
+        // 6. Freely orbited screen-space drawing locks on click 1 and concludes on Secondary click.
         state.view.camera_mut(pane).eye = vec3(0.35, -0.25, 0.28);
         state.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.04);
         session::with(|s| {
-            s.sketch = SketchDraft {
-                plane_mode: SketchPlaneMode::View,
-                z: 0.0,
-                snap: false,
-                smooth: true,
-                ..Default::default()
-            };
+            s.sketch = SketchDraft { z: 0.0, snap: false, smooth: true, ..Default::default() };
         });
-        let vp = view_plane(&state, pane);
-        assert!(!vp.is_horizontal_up(), "tilted camera produces non-horizontal 3D View plane");
         let p_view = screen_on(&state, rect, pane, Some(vp), [15.0, 8.0], 0.0).expect("view point projects");
         let down_view = ViewportInput {
             rect,
@@ -8298,10 +9639,8 @@ mod tests {
         state.view.camera_mut(pane).eye = vec3(-0.2, -0.4, 0.15);
         let locked_wp = resolve_workplane(&state, pane, &draft(), None);
         assert_eq!(locked_wp.plane, Some(vp));
-        assert_eq!(locked_wp.label, "View");
+        assert_eq!(locked_wp.label, "Screen");
 
-        // 4. Two-finger click (PointerButton::Secondary) confirms/concludes drawing in Fab nav scheme
-        //    (and on release without drag in Onshape nav scheme so RMB-drag orbit still works).
         let p_view2 = screen_on(&state, rect, pane, Some(vp), [25.0, 24.0], 0.0).expect("second view point");
         let down_view2 = ViewportInput {
             rect,
@@ -8321,7 +9660,7 @@ mod tests {
         });
         assert!(
             sec_actions.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::SketchAdd { section, .. }) if !section.closed && section.points.len() == 2 && section.plane == Some(vp))),
-            "two-finger click commits open 3D spline"
+            "two-finger click commits open 3D screen-space spline"
         );
         assert!(sec_actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Select)))));
 
@@ -8353,6 +9692,233 @@ mod tests {
             assert!(resp.consumed);
         });
         assert!(on_actions.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::SketchAdd { .. }))));
+        session::with(|s| s.sketch = Default::default());
+    }
+
+    #[test]
+    fn free_orbit_surface_drawing_aligns_to_3d_object_faces() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PLATE_ZERO;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 800.0) };
+        let mut state = AppState::default();
+        state.plate.bed_min = [0.0, 0.0];
+        state.plate.bed_max = [200.0, 200.0];
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetTool(Tool::Sketch));
+        let elem = ElementId(42);
+        state.plate.parts.push(PlatePart {
+            element: Some(elem),
+            object: "disk/disk".into(),
+            script: "disk".into(),
+            name: "disk".into(),
+            ..Default::default()
+        });
+
+        // 1. Shallow free-orbit angle (~10° above a flat top face at z = 22 mm):
+        //    hover + drag-release Circle must align to z = 22 mm (not fall back to floating Screen plane!).
+        state.view.camera_mut(pane).eye = vec3(0.32, -0.18, 0.085);
+        state.view.camera_mut(pane).target = vec3(0.10, 0.10, 0.022);
+        state.view.camera_mut(pane).up = vec3(0.0, 0.0, 1.0);
+        session::with(|s| {
+            s.sketch = SketchDraft { shape: Some(ShapeKind::Circle), z: 39.0, snap: true, ..Default::default() };
+        });
+        let top_hit = RayHit {
+            element: elem,
+            batch: 0,
+            triangle: 0,
+            t: 0.35,
+            point: vec3(0.10, 0.10, 0.022),
+            normal: vec3(0.0, 0.0, 1.0),
+            bary: [0.0, 0.0],
+        };
+        let p_top = screen_3d(&state, rect, pane, [100.0, 100.0, 22.0]).unwrap();
+        let p_top_edge = screen_3d(&state, rect, pane, [115.0, 100.0, 22.0]).unwrap();
+        let _ = handle(&mut cx, &ViewportInput {
+            rect,
+            kind: ViewportInputKind::PointerMove { pos: p_top, delta: dvec2(0.0, 0.0), mods: KeyModifiers::default(), buttons: 0 },
+            hit: Some(top_hit),
+        }, &state, pane);
+        assert!(draft().hover_surface.is_some(), "hover on shallow top face records hover_surface");
+        let wp_top = resolve_workplane(&state, pane, &draft(), draft().hover_surface);
+        assert!(wp_top.on_surface && wp_top.plane.is_none() && (wp_top.z - 22.0).abs() < 1e-6, "shallow top face aligns to surface z=22: {wp_top:?}");
+
+        let _ = handle(&mut cx, &ViewportInput {
+            rect,
+            kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: p_top, mods: KeyModifiers::default(), tap_count: 1 },
+            hit: Some(top_hit),
+        }, &state, pane);
+        let _ = handle(&mut cx, &ViewportInput {
+            rect,
+            kind: ViewportInputKind::PointerMove { pos: p_top_edge, delta: p_top_edge - p_top, mods: KeyModifiers::default(), buttons: 1 },
+            hit: None,
+        }, &state, pane);
+        let acts = cx.capture_actions(|cx| {
+            let _ = handle(cx, &ViewportInput {
+                rect,
+                kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: p_top_edge, mods: KeyModifiers::default() },
+                hit: None,
+            }, &state, pane);
+        });
+        let top_circle = acts.iter().find_map(|a| match a.downcast_ref::<PartAction>() {
+            Some(PartAction::SketchAdd { section, .. }) => Some(section.clone()),
+            _ => None,
+        }).expect("Circle on shallow top face commits");
+        assert!(top_circle.plane.is_none() && (top_circle.z - 22.0).abs() < 1e-6, "Circle sits on top surface z=22, not Depth 39: {top_circle:?}");
+
+        // 2. Sloped 45° chamfer/bevel face in free orbit:
+        //    hover sets hover_surface without fake "Origin" snap, and drag-release Rectangle commits
+        //    aligned to the bevel face normal and positioned directly on the bevel surface.
+        state.view.camera_mut(pane).eye = vec3(0.30, -0.22, 0.18);
+        state.view.camera_mut(pane).target = vec3(0.10, 0.10, 0.02);
+        session::with(|s| {
+            s.sketch = SketchDraft { shape: Some(ShapeKind::Rect), z: 39.0, snap: true, ..Default::default() };
+        });
+        let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+        let bevel_hit = RayHit {
+            element: elem,
+            batch: 0,
+            triangle: 1,
+            t: 0.30,
+            point: vec3(0.10, 0.06, 0.015),
+            normal: vec3(0.0, -inv_s2, inv_s2),
+            bary: [0.0, 0.0],
+        };
+        let expected_bevel = SketchPlane::from_point_normal([100.0, 60.0, 15.0], [0.0, -std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2]);
+        let p_bevel = screen_3d(&state, rect, pane, [100.0, 60.0, 15.0]).unwrap();
+        let p_bevel2 = screen_on(&state, rect, pane, Some(expected_bevel), [14.0, 8.0], 0.0).unwrap();
+        let _ = handle(&mut cx, &ViewportInput {
+            rect,
+            kind: ViewportInputKind::PointerMove { pos: p_bevel, delta: dvec2(0.0, 0.0), mods: KeyModifiers::default(), buttons: 0 },
+            hit: Some(bevel_hit),
+        }, &state, pane);
+        assert!(draft().hover_surface.is_some(), "hover on bevel face records hover_surface");
+        assert!(draft().snapped.is_none(), "hover on 3D surface must not emit fake Origin snap: {:?}", draft().snapped);
+
+        let _ = handle(&mut cx, &ViewportInput {
+            rect,
+            kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: p_bevel, mods: KeyModifiers::default(), tap_count: 1 },
+            hit: Some(bevel_hit),
+        }, &state, pane);
+        let _ = handle(&mut cx, &ViewportInput {
+            rect,
+            kind: ViewportInputKind::PointerMove { pos: p_bevel2, delta: p_bevel2 - p_bevel, mods: KeyModifiers::default(), buttons: 1 },
+            hit: None,
+        }, &state, pane);
+        let bevel_acts = cx.capture_actions(|cx| {
+            let _ = handle(cx, &ViewportInput {
+                rect,
+                kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: p_bevel2, mods: KeyModifiers::default() },
+                hit: None,
+            }, &state, pane);
+        });
+        let bevel_rect = bevel_acts.iter().find_map(|a| match a.downcast_ref::<PartAction>() {
+            Some(PartAction::SketchAdd { section, .. }) => Some(section.clone()),
+            _ => None,
+        }).expect("Rect on 45° bevel face commits");
+        let pl = bevel_rect.plane.expect("bevel rect has surface plane");
+        let ndot = pl.normal[0] * expected_bevel.normal[0] + pl.normal[1] * expected_bevel.normal[1] + pl.normal[2] * expected_bevel.normal[2];
+        assert!(ndot > 0.9999, "bevel rect normal aligns to bevel face: {pl:?}");
+        assert!((pl.origin[0] - 100.0).abs() < 0.05 && (pl.origin[1] - 60.0).abs() < 0.05 && (pl.origin[2] - 15.0).abs() < 0.05, "bevel rect positioned on surface: {:?}", pl.origin);
+        assert!(bevel_rect.z.abs() < 1e-6, "bevel rect sits flush at local z=0: {}", bevel_rect.z);
+        session::with(|s| s.sketch = Default::default());
+    }
+
+    #[test]
+    fn tab_textual_input_scales_rect_circle_polygon_and_spline_segments() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PLATE_ZERO;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 800.0) };
+        let mods = KeyModifiers::default();
+        let mut state = AppState::default();
+        state.plate.bed_min = [0.0, 0.0];
+        state.plate.bed_max = [200.0, 200.0];
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetTool(Tool::Sketch));
+        state.view.camera_mut(pane).eye = vec3(0.1, 0.1, 0.5);
+        state.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.0);
+        state.view.camera_mut(pane).up = vec3(0.0, 1.0, 0.0);
+
+        // 1. Mid-drag Rectangle: press Tab, release LMB (keeps textual input open), type 42 / 18, Enter.
+        session::with(|s| {
+            s.sketch = SketchDraft { shape: Some(ShapeKind::Rect), snap: false, ..Default::default() };
+        });
+        let p0 = screen(&state, rect, pane, [80.0, 80.0], 0.0).unwrap();
+        let p1 = screen(&state, rect, pane, [100.0, 95.0], 0.0).unwrap();
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: p0, mods, tap_count: 1 }, hit: None }, &state, pane);
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: p1, delta: p1 - p0, mods, buttons: 1 }, hit: None }, &state, pane);
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::Tab, mods, repeat: false }, hit: None }, &state, pane);
+        let up_acts = cx.capture_actions(|cx| {
+            let _ = handle(cx, &ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: p1, mods }, hit: None }, &state, pane);
+        });
+        assert!(up_acts.is_empty() && text_input_active(), "PointerUp after mid-drag Tab keeps sketch textual input open");
+        assert!(handle_text_input(&mut cx, &state, "42"));
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::Tab, mods, repeat: false }, hit: None }, &state, pane);
+        assert!(handle_text_input(&mut cx, &state, "18"));
+        let live_rect = preview_shape(&draft(), None).expect("live Tab-scaled rect");
+        assert!((live_rect.size[0] - 42.0).abs() < 1e-6 && (live_rect.size[1] - 18.0).abs() < 1e-6);
+        let rect_acts = cx.capture_actions(|cx| {
+            let _ = handle(cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::ReturnKey, mods, repeat: false }, hit: None }, &state, pane);
+        });
+        let rect_sec = rect_acts.iter().find_map(|a| match a.downcast_ref::<PartAction>() {
+            Some(PartAction::SketchAdd { section, .. }) => Some(section.clone()),
+            _ => None,
+        }).expect("Enter commits exact Tab-scaled Rect");
+        let sh = rect_sec.shape.expect("rect shape");
+        assert!((sh.size[0] - 42.0).abs() < 1e-6 && (sh.size[1] - 18.0).abs() < 1e-6, "exact rect dims: {sh:?}");
+
+        // 2. Circle hover: Tab -> type "30/2" -> Enter => exact R=15 mm.
+        session::with(|s| {
+            s.sketch = SketchDraft { shape: Some(ShapeKind::Circle), snap: false, ..Default::default() };
+        });
+        let pc = screen(&state, rect, pane, [110.0, 120.0], 0.0).unwrap();
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: pc, delta: dvec2(0.0, 0.0), mods, buttons: 0 }, hit: None }, &state, pane);
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::Tab, mods, repeat: false }, hit: None }, &state, pane);
+        assert!(handle_text_input(&mut cx, &state, "30/2"));
+        let circ_acts = cx.capture_actions(|cx| {
+            let _ = handle(cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::ReturnKey, mods, repeat: false }, hit: None }, &state, pane);
+        });
+        let circ_sec = circ_acts.iter().find_map(|a| match a.downcast_ref::<PartAction>() {
+            Some(PartAction::SketchAdd { section, .. }) => Some(section.clone()),
+            _ => None,
+        }).expect("Enter commits exact Tab-scaled Circle");
+        let csh = circ_sec.shape.expect("circle shape");
+        assert!((csh.size[0] - 15.0).abs() < 1e-6 && (csh.center[0] - 110.0).abs() < 1.0 && (csh.center[1] - 120.0).abs() < 1.0, "exact circle: {csh:?}");
+
+        // 3. Polygon hover: Tab -> R=18 -> Tab -> Sides=8 -> Enter => exact 8-sided polygon.
+        session::with(|s| {
+            s.sketch = SketchDraft { shape: Some(ShapeKind::Polygon), sides: 6, snap: false, ..Default::default() };
+        });
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::Tab, mods, repeat: false }, hit: None }, &state, pane);
+        assert!(handle_text_input(&mut cx, &state, "18"));
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::Tab, mods, repeat: false }, hit: None }, &state, pane);
+        assert!(handle_text_input(&mut cx, &state, "8"));
+        let poly_acts = cx.capture_actions(|cx| {
+            let _ = handle(cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::ReturnKey, mods, repeat: false }, hit: None }, &state, pane);
+        });
+        let poly_sec = poly_acts.iter().find_map(|a| match a.downcast_ref::<PartAction>() {
+            Some(PartAction::SketchAdd { section, .. }) => Some(section.clone()),
+            _ => None,
+        }).expect("Enter commits exact Tab-scaled Polygon");
+        let psh = poly_sec.shape.expect("polygon shape");
+        assert_eq!(psh.sides, 8);
+        assert!((psh.size[0] - 18.0).abs() < 1e-6);
+
+        // 4. Spline segment: click [100, 100], Tab -> Len=25 -> Tab -> Angle=90 -> Enter => pushes [100, 125].
+        session::with(|s| {
+            s.sketch = SketchDraft { smooth: false, snap: false, ..Default::default() };
+        });
+        let ps = screen(&state, rect, pane, [100.0, 100.0], 0.0).unwrap();
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: ps, mods, tap_count: 1 }, hit: None }, &state, pane);
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::Tab, mods, repeat: false }, hit: None }, &state, pane);
+        assert!(handle_text_input(&mut cx, &state, "25"));
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::Tab, mods, repeat: false }, hit: None }, &state, pane);
+        assert!(handle_text_input(&mut cx, &state, "90"));
+        let _ = handle(&mut cx, &ViewportInput { rect, kind: ViewportInputKind::KeyDown { key: KeyCode::ReturnKey, mods, repeat: false }, hit: None }, &state, pane);
+        let pts = draft().points;
+        assert_eq!(pts.len(), 2, "spline gained exact segment endpoint: {pts:?}");
+        assert!((pts[1][0] - 100.0).abs() < 0.2 && (pts[1][1] - 125.0).abs() < 0.2, "exact segment endpoint [100, 125]: {:?}", pts[1]);
         session::with(|s| s.sketch = Default::default());
     }
 
@@ -8713,10 +10279,13 @@ mod tests {
         let wz_pts = changed(&state, &draft());
         assert!(wz_pts[0].points[0][0].abs() < 1e-6, "whole spline leftmost vertex catches Z axis before crossing: {:?}", wz_pts[0].points);
 
-        // 4. Cross-plane 3D endpoint snap: sketching on Front plane snaps to Floor spline C's endpoint [115, 100, 0] -> [15, 0].
+        // 4. Cross-plane 3D endpoint snap: sketching from Front view snaps to Floor spline C's endpoint [115, 100, 0] -> [15, 0].
+        state.view.camera_mut(pane).eye = vec3(0.10, -0.30, 0.0);
+        state.view.camera_mut(pane).target = vec3(0.10, 0.10, 0.0);
+        state.view.camera_mut(pane).up = vec3(0.0, 0.0, 1.0);
         state.tool = Tool::Sketch;
         session::with(|s| {
-            s.sketch = SketchDraft { plane_mode: SketchPlaneMode::Front, z: 0.0, snap: true, ..Default::default() };
+            s.sketch = SketchDraft { z: 0.0, snap: true, ..Default::default() };
         });
         let near_floor_end = screen_on(&state, rect, pane, Some(front), [15.4, 0.3], 0.0).expect("projects");
         let (pt_cross, sn_cross) = snap_point(&state, rect, pane, Some(front), 0.0, [15.4, 0.3], &SnapCtx::default());
@@ -8877,8 +10446,9 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut state = AppState::default();
         let pane = PaneId::PLATE_ZERO;
-        state.view.camera_mut(pane).eye = vec3(0.10, -0.15, 0.35);
+        state.view.camera_mut(pane).eye = vec3(0.10, 0.10, 0.45);
         state.view.camera_mut(pane).target = vec3(0.10, 0.10, 0.0);
+        state.view.camera_mut(pane).up = vec3(0.0, 1.0, 0.0);
         state.ui.enter(Workspace::Design);
         state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
         state.apply_core(&ShellAction::SetTool(Tool::Sketch));
@@ -9062,6 +10632,346 @@ mod tests {
         let pe = extract_added(&click_at(&mut cx, &state, [120.0, 100.0])).expect("edge polygon commits");
         let shpe = pe.shape.expect("edge polygon");
         assert!((shpe.center[0] - 110.0).abs() < 0.5 && (shpe.center[1] - 110.0).abs() < 0.5);
+
+        session::with(|s| s.sketch = Default::default());
+    }
+
+    #[test]
+    fn multi_select_batch_extrude_surface_and_standalone() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        let pane = PaneId::PLATE_ZERO;
+        state.view.camera_mut(pane).eye = vec3(0.05, -0.22, 0.28);
+        state.view.camera_mut(pane).target = vec3(0.10, 0.10, 0.02);
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetTool(Tool::Select));
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(900.0, 650.0) };
+
+        // Host solid: 80 × 80 × 20 mm box spanning x=[60..140], y=[60..140], z=[0..20].
+        state.plate.parts.push(PlatePart {
+            object: "box1/box1".into(),
+            script: "box1".into(),
+            name: "box1".into(),
+            min_mm: [60.0, 60.0, 0.0],
+            max_mm: [140.0, 140.0, 20.0],
+            ..Default::default()
+        });
+
+        let make_circle = |inst: &str, name: &str, cx_mm: f64, cy_mm: f64, r: f64, z: f64| -> SketchSpline {
+            let pts: Vec<[f64; 2]> = (0..12)
+                .map(|i| {
+                    let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                    [cx_mm + r * a.cos(), cy_mm + r * a.sin()]
+                })
+                .collect();
+            SketchSpline {
+                instance: inst.into(),
+                name: name.into(),
+                z,
+                points: pts,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some(SketchShape { kind: ShapeKind::Circle, center: [cx_mm, cy_mm], size: [r, r], corner: 0.0, sides: 0, turn: 0.0 }),
+                text: None,
+                plane: None,
+                project: None,
+            }
+        };
+
+        // Four arrayed circles on the top face (z = 20 mm) of box1.
+        for (i, x) in [75.0, 92.0, 108.0, 125.0].into_iter().enumerate() {
+            state.plate.sketches.push(make_circle("sketch1", &format!("c{}", i + 1), x, 100.0, 5.0, 20.0));
+        }
+        // Three standalone circles on the floor (z = 0 mm) spanning two sketches.
+        state.plate.sketches.push(make_circle("sketch1", "f1", 20.0, 20.0, 6.0, 0.0));
+        state.plate.sketches.push(make_circle("sketch1", "f2", 40.0, 20.0, 6.0, 0.0));
+        state.plate.sketches.push(make_circle("sketch2", "f3", 60.0, 20.0, 6.0, 0.0));
+
+        let surf_keys: Vec<Key> = (1..=4).map(|i| ("sketch1".into(), format!("c{i}"))).collect();
+
+        // 1. Multi-selecting 4 surface-hosted circles exposes lift_arrow at their combined centroid,
+        //    detects shared surface host, and dragging DOWN / UP emits ONE SketchSurfaceExtrudeMany!
+        session::with(|s| {
+            s.sketch = SketchDraft::default();
+            s.sketch.selected = surf_keys.clone();
+        });
+        assert_eq!(selected_surface_host(&state, &draft()).as_deref(), Some("box1/box1"));
+        let (foot, tip, h0) = lift_arrow(&state, rect, pane, &draft()).expect("4-circle multi-select shows lift arrow");
+        assert!(h0.abs() < 1e-6);
+        let expected_foot = screen_on(&state, rect, pane, None, [100.0, 100.0], 20.0).unwrap();
+        assert!((foot - expected_foot).length() < 1.0, "lift arrow anchored at combined centroid");
+        assert!(extrude_handle_at(&state, rect, pane, tip));
+        assert!(matches!(hover_at(&state, rect, pane, tip, &draft()), Some(HoverWidget::Height { fresh: true, .. })));
+
+        for (dy, expect_neg) in [(54.0, true), (-54.0, false)] {
+            session::with(|s| {
+                s.sketch.selected = surf_keys.clone();
+                s.sketch.lift = None;
+            });
+            let (_, tip, _) = lift_arrow(&state, rect, pane, &draft()).expect("lift arrow");
+            let dn = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: tip, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+            assert!(owns_input(&state, &dn, pane));
+            assert!(handle(&mut cx, &dn, &state, pane).is_some());
+            {
+                let d_live = draft();
+                let l = d_live.lift.as_ref().expect("lift drag active");
+                assert_eq!(l.extra_makes.len(), 3, "lift carries all 4 splines in batch");
+                assert_eq!(l.surface_target.as_deref(), Some("box1/box1"));
+            }
+            let mv = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: tip + dvec2(0.0, dy), delta: dvec2(0.0, dy), buttons: 1, mods: KeyModifiers::default() }, hit: None };
+            assert!(handle(&mut cx, &mv, &state, pane).is_some());
+            let up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: tip + dvec2(0.0, dy), mods: KeyModifiers::default() }, hit: None };
+            let acts = cx.capture_actions(|cx| { handle(cx, &up, &state, pane); });
+            assert!(acts.iter().any(|a| matches!(
+                a.downcast_ref::<PartAction>(),
+                Some(PartAction::SketchSurfaceExtrudeMany { splines, target, height })
+                    if splines.len() == 4
+                        && target == "box1/box1"
+                        && if expect_neg { *height < -1.0 } else { *height > 1.0 }
+            )), "4-circle drag dy={dy} emits one atomic SketchSurfaceExtrudeMany (expect_neg={expect_neg}): {acts:?}");
+        }
+
+        // 2. Standalone same-sketch multi-select -> emits SketchMakeMany with 2 Extrudes.
+        session::with(|s| {
+            s.sketch = SketchDraft::default();
+            s.sketch.selected = vec![("sketch1".into(), "f1".into()), ("sketch1".into(), "f2".into())];
+        });
+        assert!(selected_surface_host(&state, &draft()).is_none());
+        let (_, tip, _) = lift_arrow(&state, rect, pane, &draft()).expect("standalone batch lift arrow");
+        let dn = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: tip, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+        assert!(handle(&mut cx, &dn, &state, pane).is_some());
+        let mv = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: tip + dvec2(0.0, -54.0), delta: dvec2(0.0, -54.0), buttons: 1, mods: KeyModifiers::default() }, hit: None };
+        assert!(handle(&mut cx, &mv, &state, pane).is_some());
+        let up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: tip + dvec2(0.0, -54.0), mods: KeyModifiers::default() }, hit: None };
+        let acts = cx.capture_actions(|cx| { handle(cx, &up, &state, pane); });
+        assert!(acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchMakeMany { instance, makes })
+                if instance == "sketch1"
+                    && makes.len() == 2
+                    && makes.iter().all(|m| matches!(m, SketchMake::Extrude { height, .. } if *height > 1.0))
+        )), "same-sketch standalone batch emits SketchMakeMany: {acts:?}");
+
+        // 3. Standalone cross-sketch multi-select -> emits SketchMakeBatch across both sketches.
+        session::with(|s| {
+            s.sketch = SketchDraft::default();
+            s.sketch.selected = vec![
+                ("sketch1".into(), "f1".into()),
+                ("sketch1".into(), "f2".into()),
+                ("sketch2".into(), "f3".into()),
+            ];
+        });
+        let (_, tip, _) = lift_arrow(&state, rect, pane, &draft()).expect("cross-sketch batch lift arrow");
+        let dn = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: tip, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+        assert!(handle(&mut cx, &dn, &state, pane).is_some());
+        let mv = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: tip + dvec2(0.0, -54.0), delta: dvec2(0.0, -54.0), buttons: 1, mods: KeyModifiers::default() }, hit: None };
+        assert!(handle(&mut cx, &mv, &state, pane).is_some());
+        let up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: tip + dvec2(0.0, -54.0), mods: KeyModifiers::default() }, hit: None };
+        let acts = cx.capture_actions(|cx| { handle(cx, &up, &state, pane); });
+        assert!(acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchMakeBatch { batches })
+                if batches.len() == 2 && batches[0].1.len() == 2 && batches[1].1.len() == 1
+        )), "cross-sketch standalone batch emits SketchMakeBatch: {acts:?}");
+
+        session::with(|s| s.sketch = Default::default());
+    }
+
+    #[test]
+    fn selected_sheet_direct_gizmos_side_on_drag_fill_solid_and_tab_numeric_entry() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) };
+        let pane = PaneId::PLATE_ZERO;
+        let mut state = AppState::default();
+        let sheet_el = ElementId::from_index(0);
+        let closed_sheet_el = ElementId::from_index(1);
+        state.plate.sketches = vec![
+            SketchSpline {
+                instance: "sketch1".into(),
+                name: "open1".into(),
+                points: vec![[100.0, 100.0], [120.0, 110.0], [140.0, 100.0]],
+                z: 0.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                text: None,
+                plane: None,
+                project: None,
+            },
+            SketchSpline {
+                instance: "sketch1".into(),
+                name: "closed1".into(),
+                points: vec![[100.0, 100.0], [130.0, 100.0], [130.0, 130.0], [100.0, 130.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                text: None,
+                plane: None,
+                project: None,
+            },
+        ];
+        state.plate.parts = vec![
+            PlatePart {
+                object: "sketch1/sheet1".into(),
+                script: "sketch1".into(),
+                name: "sheet1".into(),
+                element: Some(sheet_el),
+                printed: false,
+                min_mm: [100.0, 100.0, 0.0],
+                max_mm: [140.0, 110.0, 30.0],
+                ..Default::default()
+            },
+            PlatePart {
+                object: "sketch1/sheet2".into(),
+                script: "sketch1".into(),
+                name: "sheet2".into(),
+                element: Some(closed_sheet_el),
+                printed: false,
+                min_mm: [100.0, 100.0, 0.0],
+                max_mm: [130.0, 130.0, 30.0],
+                ..Default::default()
+            },
+        ];
+        state.plate.sketch_solids = vec![
+            (
+                "sketch1".into(),
+                "sheet1".into(),
+                SketchMake::Wall {
+                    of: "open1".into(),
+                    rim: "rim1".into(),
+                    height: 30.0,
+                    thickness: 2.0,
+                    outward: true,
+                    sheet: true,
+                    taper: 1.0,
+                },
+            ),
+            (
+                "sketch1".into(),
+                "sheet2".into(),
+                SketchMake::Wall {
+                    of: "closed1".into(),
+                    rim: "rim2".into(),
+                    height: 30.0,
+                    thickness: 2.0,
+                    outward: true,
+                    sheet: true,
+                    taper: 1.0,
+                },
+            ),
+        ];
+
+        // 1. Selecting the flat Sheet 3D part directly (with no spline selected) exposes height,
+        //    thickness, and taper gizmos — even from a strictly side-on camera where ray-plane
+        //    intersection with the XY plane fails.
+        session::with(|s| s.sketch = SketchDraft::default());
+        state.scene_state.select_only(sheet_el);
+        state.view.camera_mut(pane).eye = vec3(0.45, 0.105, 0.015);
+        state.view.camera_mut(pane).target = vec3(0.12, 0.105, 0.015);
+
+        assert!(lift_arrow(&state, rect, pane, &draft()).is_some(), "selected sheet exposes height arrow");
+        assert!(taper_knob(&state, rect, pane, &draft()).is_some(), "selected sheet exposes taper knob");
+        assert!(sheet_fill_knob(&state, rect, pane, &draft()).is_none(), "open sheet has no fill-solid cap handle");
+        let sknob = sheet_thickness_knob(&state, rect, pane, &draft()).expect("selected sheet exposes thickness knob");
+        assert!(sknob.is_sheet);
+
+        // Single click without dragging on a flat Sheet's thickness knob must NOT accidentally thicken it.
+        let click_dn = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: sknob.at, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+        let click_up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: sknob.at, mods: KeyModifiers::default() }, hit: None };
+        assert!(handle(&mut cx, &click_dn, &state, pane).is_some());
+        let no_drag_actions = cx.capture_actions(|cx| { handle(cx, &click_up, &state, pane); });
+        assert!(
+            !no_drag_actions.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::SketchRemake { .. }))),
+            "clicking without dragging must not convert flat sheet to solid: {no_drag_actions:?}"
+        );
+
+        // Side-on drag outward (+6 mm) and inward (-5 mm) cleanly extrude to solid in either direction.
+        for (signed_mm, expect_outward) in [(6.0_f64, true), (-5.0_f64, false)] {
+            let sknob = sheet_thickness_knob(&state, rect, pane, &draft()).unwrap();
+            let dn = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: sknob.at, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+            assert!(handle(&mut cx, &dn, &state, pane).is_some());
+            let target_3d = [
+                sknob.anchor_3d[0] + sknob.normal_3d[0] * signed_mm,
+                sknob.anchor_3d[1] + sknob.normal_3d[1] * signed_mm,
+                sknob.anchor_3d[2] + sknob.normal_3d[2] * signed_mm,
+            ];
+            let drag_to = screen_3d(&state, rect, pane, target_3d).unwrap();
+            let mv = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: drag_to, delta: drag_to - sknob.at, buttons: 1, mods: KeyModifiers::default() }, hit: None };
+            assert!(handle(&mut cx, &mv, &state, pane).is_some());
+            let up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: drag_to, mods: KeyModifiers::default() }, hit: None };
+            let acts = cx.capture_actions(|cx| { handle(cx, &up, &state, pane); });
+            assert!(acts.iter().any(|a| matches!(
+                a.downcast_ref::<PartAction>(),
+                Some(PartAction::SketchRemake { name, make: SketchMake::Wall { sheet: false, outward, thickness, .. }, .. })
+                    if name == "sheet1" && *outward == expect_outward && (*thickness - signed_mm.abs()).abs() < 0.8
+            )), "side-on drag ({signed_mm} mm) converts sheet to solid (outward={expect_outward}): {acts:?}");
+        }
+
+        // 2. Dragging an existing solid Wall's thickness handle back onto the sheet surface (0 mm)
+        //    collapses it cleanly back to a flat Sheet (`sheet: true`).
+        if let SketchMake::Wall { sheet, thickness, .. } = &mut state.plate.sketch_solids[0].2 {
+            *sheet = false;
+            *thickness = 4.0;
+        }
+        let wknob = sheet_thickness_knob(&state, rect, pane, &draft()).expect("wall exposes thickness knob");
+        assert!(!wknob.is_sheet);
+        let dn = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: wknob.at, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+        assert!(handle(&mut cx, &dn, &state, pane).is_some());
+        let mv = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: wknob.rim, delta: wknob.rim - wknob.at, buttons: 1, mods: KeyModifiers::default() }, hit: None };
+        assert!(handle(&mut cx, &mv, &state, pane).is_some());
+        let up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: wknob.rim, mods: KeyModifiers::default() }, hit: None };
+        let back_to_sheet = cx.capture_actions(|cx| { handle(cx, &up, &state, pane); });
+        assert!(back_to_sheet.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchRemake { name, make: SketchMake::Wall { sheet: true, .. }, .. }) if name == "sheet1"
+        )), "dragging wall back to 0 mm collapses it to flat sheet: {back_to_sheet:?}");
+
+        // 3. Pressing Tab on a selected Sheet opens inline Height & Thickness numeric entry.
+        if let SketchMake::Wall { sheet, .. } = &mut state.plate.sketch_solids[0].2 {
+            *sheet = true;
+        }
+        let mods = KeyModifiers::default();
+        assert!(handle_key_event(&mut cx, &state, pane, KeyCode::Tab, mods, false, false));
+        assert!(wall_dim_active(), "Tab opens inline WallParams entry on selected sheet");
+        assert!(handle_text_input(&mut cx, &state, "45"));
+        assert!(handle_key_event(&mut cx, &state, pane, KeyCode::Tab, mods, false, false));
+        assert!(handle_text_input(&mut cx, &state, "-3.5"));
+        let tab_actions = cx.capture_actions(|cx| {
+            assert!(handle_key_event(cx, &state, pane, KeyCode::ReturnKey, mods, false, false));
+        });
+        assert!(!wall_dim_active());
+        assert!(tab_actions.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchRemake {
+                name,
+                make: SketchMake::Wall { height, thickness, outward: false, sheet: false, .. },
+                ..
+            }) if name == "sheet1" && (*height - 45.0).abs() < 1e-6 && (*thickness - 3.5).abs() < 1e-6
+        )), "Tab numeric entry commits exact height and inward wall thickness: {tab_actions:?}");
+
+        // 4. Selecting a closed flat Sheet exposes the top Fill solid cap handle; clicking it
+        //    converts the closed sheet into a capped solid Extrude.
+        state.view.camera_mut(pane).eye = vec3(0.35, -0.35, 0.28);
+        state.view.camera_mut(pane).target = vec3(0.115, 0.115, 0.015);
+        state.scene_state.select_only(closed_sheet_el);
+        let fknob = sheet_fill_knob(&state, rect, pane, &draft()).expect("closed flat sheet exposes fill-solid handle");
+        assert!(matches!(hover_at(&state, rect, pane, fknob.at, &draft()), Some(HoverWidget::SheetFill { .. })));
+        let f_dn = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: fknob.at, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+        assert!(owns_input(&state, &f_dn, pane));
+        let fill_actions = cx.capture_actions(|cx| { assert!(handle(cx, &f_dn, &state, pane).is_some()); });
+        assert!(fill_actions.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchRemake {
+                name,
+                make: SketchMake::Extrude { of, height, taper, .. },
+                ..
+            }) if name == "sheet2" && of == "closed1" && (*height - 30.0).abs() < 1e-6 && (*taper - 1.0).abs() < 1e-6
+        )), "clicking closed sheet fill handle caps & fills into solid Extrude: {fill_actions:?}");
 
         session::with(|s| s.sketch = Default::default());
     }

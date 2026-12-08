@@ -33,6 +33,10 @@ struct Hold {
     object: String,
     key: String,
     grip: HandleGrip,
+    /// Handle and value captured when the grip was taken so preview rebuilds never shift the drag
+    /// reference frame mid-gesture.
+    start_handle: ParamHandle,
+    start_value: ParamValue,
     /// The grip point minus the hand when taken (printer mm): no jump on taking it.
     offset: V3,
     value: ParamValue,
@@ -140,17 +144,18 @@ impl XrHandles {
                 return;
             }
             let (p, pp) = (param.unwrap(), pp.unwrap());
-            if let (Some(at), Some(h)) = (downs[i], &p.handle) {
+            if let Some(at) = downs[i] {
                 let hp = printer_from_room(view, at);
                 let target = add(hp, hold.offset);
                 let view_dir = unit(sub(eye, target));
+                let h = &hold.start_handle;
                 out.grip = Some((hold.grip, grip_point(h, hold.grip, view_dir)));
-                if let Some(raw) = drag_value(h, &p.value, hold.grip, &DragPointer::point(target), view_dir) {
+                if let Some(raw) = drag_value(h, &hold.start_value, hold.grip, &DragPointer::point(target), view_dir) {
                     let is_fine = fine(ctrl[i]);
                     let mut edge = false;
                     let value = match raw {
                         ParamValue::Num(x) => {
-                            let now = p.value.num().unwrap_or(x);
+                            let now = hold.start_value.num().unwrap_or(x);
                             let tol = 0.004 * mm_per_m; // 4 mm of hand travel
                             let e = edge_snap(h, now, x, &pp.boxes, &p.objects, tol);
                             edge = e.is_some();
@@ -218,7 +223,19 @@ impl XrHandles {
                     self.count_down[i] = true;
                     return;
                 }
-                self.hold = Some(Hold { hand: i, object: pp.object.clone(), key: p.key.clone(), grip: g, offset: sub(gp, grab_hp), value: p.value.clone(), previewed: false, snapped_edge: false });
+                let Some(start_handle) = p.handle.clone() else { return };
+                self.hold = Some(Hold {
+                    hand: i,
+                    object: pp.object.clone(),
+                    key: p.key.clone(),
+                    grip: g,
+                    start_handle,
+                    start_value: p.value.clone(),
+                    offset: sub(gp, grab_hp),
+                    value: p.value.clone(),
+                    previewed: false,
+                    snapped_edge: false,
+                });
                 return;
             }
         }

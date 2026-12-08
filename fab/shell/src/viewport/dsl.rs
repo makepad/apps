@@ -753,6 +753,40 @@ script_mod! {
             return o + d * t
         }
 
+        // The view ray's intersection with Design's active canonical grid plane:
+        // u_ground.w == 0: free XY floor (z = 0, clipped at horizon),
+        // u_ground.w == 1: axis-aligned XZ (y = u_ground.z),
+        // u_ground.w == 2: axis-aligned YZ (x = u_ground.y),
+        // u_ground.w == 3: axis-aligned XY (z = 0, full viewport). Returns vec3(q.u, q.v, valid).
+        ground_at: fn(uv: vec2f) -> vec3f {
+            let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0)
+            let a4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 0.0, 1.0)
+            let b4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 1.0, 1.0)
+            let av = a4.xyz / a4.w
+            let dv = b4.xyz / b4.w - av
+            let o4 = self.u_inv_view * vec4(av, 1.0)
+            let o = o4.xyz / o4.w
+            let d = (self.u_inv_view * vec4(dv, 0.0)).xyz
+            let m = self.u_ground.w
+            if m < 0.5 || m > 2.5 {
+                let dz = (step(0.0, d.z) * 2.0 - 1.0) * max(abs(d.z), 0.000001)
+                let t = (0.0 - o.z) / dz
+                let p = o + d * t
+                let valid = max(step(0.0, t), step(2.5, m))
+                return vec3(p.x - self.u_ground.y, p.y - self.u_ground.z, valid)
+            }
+            if m < 1.5 {
+                let dy = (step(0.0, d.y) * 2.0 - 1.0) * max(abs(d.y), 0.000001)
+                let t = (self.u_ground.z - o.y) / dy
+                let p = o + d * t
+                return vec3(p.x - self.u_ground.y, p.z, 1.0)
+            }
+            let dx = (step(0.0, d.x) * 2.0 - 1.0) * max(abs(d.x), 0.000001)
+            let t = (self.u_ground.y - o.x) / dx
+            let p = o + d * t
+            return vec3(p.y - self.u_ground.z, p.z, 1.0)
+        }
+
         // Box-filtered 10 / 50 mm lines, fading to their area mean below a pixel.
         plate_grid: fn(p: vec2f, fx: vec2f) -> vec2f {
             let f = max(fx, vec2(0.000001, 0.000001))
@@ -856,7 +890,8 @@ script_mod! {
             }
             let ew = max(self.elem_ctl.x, 1.0)
             let eh = max(self.elem_ctl.y, 1.0)
-            let i = (abs(gg.w) - 1.0) * max(self.elem_ctl.z, 1.0)
+            let id = abs(gg.w) - 1.0
+            let i = id * max(self.elem_ctl.z, 1.0)
             let a2 = i + 2.0
             let st = self.elem_map.sample_nearest(vec2((modf(a2, ew) + 0.5) / ew, (floor(a2 / ew) + 0.5) / eh)).w
             let a3 = i + 3.0
@@ -869,6 +904,19 @@ script_mod! {
             let col = vec3(r, gr, b) / 255.0
             let shade = col * (0.55 + 0.45 * facing)
             if st < 4.5 {
+                let hovered = self.u_hover.x > 0.5 && abs(id + 1.0 - self.u_hover.x) < 0.5
+                if st > 1.5 && self.u_flags.x > 0.5 {
+                    let edge = self.ghost_edge(uv, gg.w, n)
+                    let ring = self.u_select_dim.xyz.mix(self.u_select.xyz, step(2.5, st))
+                    let fill = shade.mix(ring, 0.16)
+                    let alpha = min(self.u_ghost.y + 0.16, 0.55)
+                    return c.mix(fill, alpha).mix(ring, edge * 0.92)
+                }
+                if hovered {
+                    let edge = self.ghost_edge(uv, gg.w, n)
+                    let fill = shade.mix(self.u_hover_col.xyz, 0.22)
+                    return c.mix(fill, min(self.u_ghost.y + 0.08, 0.45)).mix(self.u_hover_col.xyz, edge * 0.45)
+                }
                 return c.mix(shade, self.u_ghost.y)
             }
             // A part on its way in (its state past ARRIVING): more of it, and its outline and
@@ -908,32 +956,38 @@ script_mod! {
             } else if realtime && self.u_mode.w > 0.5 {
                 bg = self.studio_backdrop(uv)
             }
-            // Design's ground: the plane the parts stand on, a grid of 10 and 50 mm lines fading
-            // to the horizon, X in red and Y in green through the origin (where the ray meets it
-            // in front of the eye; the parts cover it)
+            // Design's viewport grid: 10 and 50 mm lines fading to the horizon, on XY normally
+            // (X red, Y green) and switching automatically to XZ (X red, Z blue) or YZ (Y green,
+            // Z blue) whenever the view is aligned to a horizontal cardinal axis.
             if g.w == 0.0 && self.u_ground.x > 0.5 {
-                let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0)
-                let a4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 0.0, 1.0)
-                let b4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 1.0, 1.0)
-                let o4 = self.u_inv_view * vec4(a4.xyz / a4.w, 1.0)
-                let d = (self.u_inv_view * vec4(b4.xyz / b4.w - a4.xyz / a4.w, 0.0)).xyz
-                let o = o4.xyz / o4.w
-                let t = (0.0 - o.z) / ((step(0.0, d.z) * 2.0 - 1.0) * max(abs(d.z), 0.000001))
-                if t > 0.0 {
-                    let p = self.plate_at(uv)
-                    let px = self.plate_at(uv + vec2(self.u_texel.x, 0.0))
-                    let py = self.plate_at(uv + vec2(0.0, self.u_texel.y))
-                    let fx = abs(px.xy - p.xy) + abs(py.xy - p.xy)
-                    let q = p.xy - self.u_ground.yz
+                let g0 = self.ground_at(uv)
+                if g0.z > 0.5 {
+                    let gx = self.ground_at(uv + vec2(self.u_texel.x, 0.0))
+                    let gy = self.ground_at(uv + vec2(0.0, self.u_texel.y))
+                    let q = g0.xy
+                    let fx = abs(gx.xy - q) + abs(gy.xy - q)
                     let grid = self.plate_grid(q, fx)
                     let far = 1.0 - smoothstep(0.004, 0.02, max(fx.x, fx.y))
                     let ink = max(grid.x * 0.045, grid.y * 0.10) * far
                     bg = bg.mix(vec3(1.0, 1.0, 1.0), ink)
                     let w = max(fx, vec2(0.000001, 0.000001)) * 1.2
-                    let on_x = (1.0 - smoothstep(w.y * 0.5, w.y, abs(q.y))) * far
-                    let on_y = (1.0 - smoothstep(w.x * 0.5, w.x, abs(q.x))) * far
-                    bg = bg.mix(vec3(0.94, 0.30, 0.33), on_x * 0.45)
-                    bg = bg.mix(vec3(0.45, 0.80, 0.25), on_y * 0.45)
+                    let on_u = (1.0 - smoothstep(w.y * 0.5, w.y, abs(q.y))) * far
+                    let on_v = (1.0 - smoothstep(w.x * 0.5, w.x, abs(q.x))) * far
+                    let col_x = vec3(0.94, 0.30, 0.33)
+                    let col_y = vec3(0.45, 0.80, 0.25)
+                    let col_z = vec3(0.25, 0.55, 0.98)
+                    let m = self.u_ground.w
+                    var cu = col_x
+                    var cv = col_y
+                    if m > 0.5 && m < 1.5 {
+                        cu = col_x
+                        cv = col_z
+                    } else if m >= 1.5 && m < 2.5 {
+                        cu = col_y
+                        cv = col_z
+                    }
+                    bg = bg.mix(cu, on_u * 0.45)
+                    bg = bg.mix(cv, on_v * 0.45)
                 }
             }
             if g.w == 0.0 {
@@ -1228,6 +1282,7 @@ script_mod! {
         // x = axes on, y = grid on, zw unused
         u_grid_flags: uniform(vec4(1.0, 1.0, 0.0, 0.0))
         v_world: varying(vec3f)
+        v_local: varying(vec3f)
         v_view: varying(vec3f)
         v_clip: varying(vec4f)
 
@@ -1238,6 +1293,7 @@ script_mod! {
         }
 
         vertex: fn() {
+            self.v_local = self.geom.pos
             let world = self.transform * vec4(self.geom.pos.x, self.geom.pos.y, self.geom.pos.z, 1.0)
             self.v_world = world.xyz
             let view4 = self.draw_pass.camera_view * world
@@ -1269,7 +1325,7 @@ script_mod! {
                 }
             }
             let cam = self.camera_world_pos()
-            let p = self.v_world.xy
+            let p = self.v_local.xy
             // how far the line spacing and the fade are seen from: the eye, or orthographic (one
             // scale over the whole view) the distance its height would be seen at in perspective
             var dist = length(cam - self.v_world)

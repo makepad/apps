@@ -1054,6 +1054,7 @@ pub fn compose_plan(
         let (at, rotate, scale) = decompose_model_place(&s.frame, origin_plate);
         let call = format!("{}()", inlined.fn_name);
         let placed = wrap_place(&call, at, rotate, scale);
+        let placed = if placed.starts_with("m.brep.place(") { placed } else { format!("m.brep.place({placed}, {{}})") };
         op_lets.push(format!("let op{} = {placed}\n", idx + 1));
     }
 
@@ -1190,17 +1191,31 @@ pub fn surface_extrude_plan(
     target_obj: &str,
     height: f64,
 ) -> Result<MergePlan, String> {
+    surface_extrude_many_plan(c, ev, &[(instance.to_string(), spline_name.to_string())], target_obj, height)
+}
+
+/// Build one atomic undoable [`MergePlan`] batch-extruding one or more closed splines `(instance,
+/// spline_name)` off (positive `height` -> default **Union**) or into (negative `height` ->
+/// default **Subtract**) the 3D surface of `target_obj`, producing ONE exact B-rep composed solid
+/// (`// Fab merge:`) with an editable intersection seam and switchable subobjects.
+pub fn surface_extrude_many_plan(
+    c: &Compiled,
+    ev: &Evaluated,
+    splines: &[(String, String)],
+    target_obj: &str,
+    height: f64,
+) -> Result<MergePlan, String> {
     if !height.is_finite() || height.abs() < 0.1 {
         return Err("Surface extrusion height must be at least 0.1 mm.".into());
     }
-    let Some((sk_file, mut sk, sk_renew)) = plate_edit::sketch_of(c, instance) else {
-        return Err(format!("Sketch '{instance}' is no longer in the model."));
-    };
-    let Some(sp) = sk.spline(spline_name).cloned() else {
-        return Err(format!("Spline '{spline_name}' is no longer in sketch '{instance}'."));
-    };
-    if !sp.closed || sp.points.len() < 3 {
-        return Err("Surface auto-boolean extrusion requires a closed shape or spline.".into());
+    let mut unique: Vec<(String, String)> = Vec::with_capacity(splines.len());
+    for pair in splines {
+        if !unique.contains(pair) {
+            unique.push(pair.clone());
+        }
+    }
+    if unique.is_empty() {
+        return Err("Surface auto-boolean extrusion requires at least one closed shape or spline.".into());
     }
 
     let Some((target_inst, emitted)) = c.object(target_obj) else {
@@ -1229,28 +1244,49 @@ pub fn surface_extrude_plan(
     // Embed 0.2 mm into the surface on union (or start 0.2 mm outside on subtract) so B-rep
     // booleans never hit degenerate coplanar skin faces.
     let margin = 0.2;
-    let (z_start, h_total) = if is_subtract {
-        (sp.z + height, depth + margin)
-    } else {
-        (sp.z - margin, depth + margin)
-    };
-    let ext_expr = fab_model::sketch::extrude_brep_expr(&sp, z_start, h_total)
-        .ok_or_else(|| format!("Could not build B-rep extrusion for spline '{spline_name}'."))?;
 
     let tb = part.bounds();
     let mut lo = tb.min;
     let mut hi = tb.max;
-    if !is_subtract {
-        for &p in &sp.points {
-            for dz in [0.0, height] {
-                let q = sp.point_3d(p, dz);
-                for k in 0..3 {
-                    lo[k] = lo[k].min(q[k]);
-                    hi[k] = hi[k].max(q[k]);
+
+    let mut sketch_cache: BTreeMap<String, (String, fab_model::sketch::Sketch, bool)> = BTreeMap::new();
+    let mut ext_exprs: Vec<String> = Vec::with_capacity(unique.len());
+    for (inst, sp_name) in &unique {
+        if !sketch_cache.contains_key(inst) {
+            let Some((sk_file, sk, sk_renew)) = plate_edit::sketch_of(c, inst) else {
+                return Err(format!("Sketch '{inst}' is no longer in the model."));
+            };
+            sketch_cache.insert(inst.clone(), (sk_file, sk, sk_renew));
+        }
+        let sp = sketch_cache[inst]
+            .1
+            .spline(sp_name)
+            .cloned()
+            .ok_or_else(|| format!("Spline '{sp_name}' is no longer in sketch '{inst}'."))?;
+        if !sp.closed || sp.points.len() < 3 {
+            return Err("Surface auto-boolean extrusion requires closed shapes or splines.".into());
+        }
+        let (z_start, h_total) = if is_subtract {
+            (sp.z + height, depth + margin)
+        } else {
+            (sp.z - margin, depth + margin)
+        };
+        let ext_expr = fab_model::sketch::extrude_brep_expr(&sp, z_start, h_total)
+            .ok_or_else(|| format!("Could not build B-rep extrusion for spline '{sp_name}'."))?;
+        ext_exprs.push(ext_expr);
+        if !is_subtract {
+            for &p in &sp.points {
+                for dz in [0.0, height] {
+                    let q = sp.point_3d(p, dz);
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(q[k]);
+                        hi[k] = hi[k].max(q[k]);
+                    }
                 }
             }
         }
     }
+
     let origin_plate = [
         round_mm((lo[0] + hi[0]) * 0.5),
         round_mm((lo[1] + hi[1]) * 0.5),
@@ -1264,17 +1300,30 @@ pub fn surface_extrude_plan(
     let (at1, rot1, scale1) = decompose_model_place(&frame, origin_plate);
     let op1_call = format!("{}()", inlined.fn_name);
     let op1_placed = wrap_place(&op1_call, at1, rot1, scale1);
-    let op2_fn = format!("fn merge_op_2() {{\n    return {ext_expr}\n}}\n");
-    let op2_placed = wrap_place(
-        "merge_op_2()",
-        [-origin_plate[0], -origin_plate[2], origin_plate[1]],
-        [0.0; 3],
-        [1.0; 3],
-    );
-    let bool_expr = if is_subtract {
-        "m.brep.subtract(op1, op2)"
+    let op1_placed = if op1_placed.starts_with("m.brep.place(") { op1_placed } else { format!("m.brep.place({op1_placed}, {{}})") };
+
+    let mut op_fns = Vec::with_capacity(ext_exprs.len());
+    let mut op_lets = Vec::with_capacity(ext_exprs.len());
+    for (k, ext_expr) in ext_exprs.iter().enumerate() {
+        let op_idx = k + 2;
+        let fn_name = format!("merge_op_{op_idx}");
+        op_fns.push(format!("fn {fn_name}() {{\n    return {ext_expr}\n}}\n"));
+        let placed = wrap_place(
+            &format!("{fn_name}()"),
+            [-origin_plate[0], -origin_plate[2], origin_plate[1]],
+            [0.0; 3],
+            [1.0; 3],
+        );
+        let placed = if placed.starts_with("m.brep.place(") { placed } else { format!("m.brep.place({placed}, {{}})") };
+        op_lets.push(format!("let op{op_idx} = {placed}\n"));
+    }
+
+    let bool_call = if is_subtract { "subtract" } else { "union" };
+    let bool_expr = if ext_exprs.len() == 1 {
+        format!("m.brep.{bool_call}(op1, op2)")
     } else {
-        "m.brep.union(op1, op2)"
+        let rest: Vec<String> = (2..=(ext_exprs.len() + 1)).map(|i| format!("op{i}")).collect();
+        format!("m.brep.{bool_call}(op1, [{}])", rest.join(", "))
     };
 
     let mut script = String::from(fab_model::program::EMPTY);
@@ -1286,9 +1335,13 @@ pub fn surface_extrude_plan(
         script.push_str(&f);
     }
     script.push_str(&inlined.fn_code);
-    script.push_str(&op2_fn);
+    for f in op_fns {
+        script.push_str(&f);
+    }
     script.push_str(&format!("let op1 = {op1_placed}\n"));
-    script.push_str(&format!("let op2 = {op2_placed}\n"));
+    for l in op_lets {
+        script.push_str(&l);
+    }
     let max_s = fmt_mm(max_bevel);
     script.push_str(&format!(
         "let merged_seam = param(0mm, min: -{max_s}, max: {max_s}, label: \"Intersection bevel\", group: \"merged\")\n"
@@ -1307,66 +1360,50 @@ pub fn surface_extrude_plan(
     let target_is_sketch = plate_edit::sketch_of(c, &target_inst.name).is_some();
     if !target_is_sketch {
         changes.extend(plate_edit::delete_edits(c, &[target_obj.to_string()], false)?);
+    } else if !sketch_cache.contains_key(&target_inst.name) {
+        if let Some((t_file, t_sk, t_renew)) = plate_edit::sketch_of(c, &target_inst.name) {
+            sketch_cache.insert(target_inst.name.clone(), (t_file, t_sk, t_renew));
+        }
     }
-    if target_is_sketch && target_inst.name == instance {
-        // Target solid and newly drawn surface spline live in the same sketch: update once.
-        let mut drop_splines: HashSet<String> = HashSet::new();
-        drop_splines.insert(spline_name.to_string());
-        for s in &sk.solids {
-            if s.name == emitted.name {
-                for sn in s.make.splines() {
-                    drop_splines.insert(sn.to_string());
-                }
-            }
-        }
-        sk.solids.retain(|s| s.name != emitted.name);
-        sk.tail = sk.filtered_tail(&sk.solids);
-        let kept_splines: HashSet<String> = sk
-            .solids
-            .iter()
-            .flat_map(|s| s.make.splines().into_iter().map(str::to_string))
-            .collect();
-        sk.splines.retain(|sp| !drop_splines.contains(&sp.name) || kept_splines.contains(&sp.name));
-        if sk.splines.is_empty() && sk.solids.is_empty() {
-            changes.push(Change::RemoveInstance { instance: instance.to_string() });
-        } else {
-            changes.extend(fab_model::sketch::changes(instance, &sk_file, false, sk_renew, &sk));
-        }
-    } else {
-        if let Some((t_file, mut t_sk, t_renew)) = plate_edit::sketch_of(c, &target_inst.name) {
-            let mut drop_splines: HashSet<String> = HashSet::new();
-            for s in &t_sk.solids {
+
+    let mut consumed_by_sketch: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    for (inst, sp_name) in &unique {
+        consumed_by_sketch.entry(inst.clone()).or_default().insert(sp_name.clone());
+    }
+
+    for (sk_inst, (sk_file, mut sk, sk_renew)) in sketch_cache {
+        let mut drop_splines = consumed_by_sketch.remove(&sk_inst).unwrap_or_default();
+        let mut modified = false;
+        if target_is_sketch && sk_inst == target_inst.name {
+            for s in &sk.solids {
                 if s.name == emitted.name {
                     for sn in s.make.splines() {
                         drop_splines.insert(sn.to_string());
                     }
                 }
             }
-            t_sk.solids.retain(|s| s.name != emitted.name);
-            t_sk.tail = t_sk.filtered_tail(&t_sk.solids);
-            let kept: HashSet<String> = t_sk
-                .solids
-                .iter()
-                .flat_map(|s| s.make.splines().into_iter().map(str::to_string))
-                .collect();
-            t_sk.splines.retain(|sp| !drop_splines.contains(&sp.name) || kept.contains(&sp.name));
-            if t_sk.splines.is_empty() && t_sk.solids.is_empty() {
-                changes.push(Change::RemoveInstance { instance: target_inst.name.clone() });
-            } else {
-                changes.extend(fab_model::sketch::changes(&target_inst.name, &t_file, false, t_renew, &t_sk));
+            let prev_solids = sk.solids.len();
+            sk.solids.retain(|s| s.name != emitted.name);
+            if sk.solids.len() != prev_solids {
+                modified = true;
             }
+            sk.tail = sk.filtered_tail(&sk.solids);
         }
-        // Remove the consumed surface spline if no other solid in `instance` references it.
-        let used_in_sk = sk
+        let kept_splines: HashSet<String> = sk
             .solids
             .iter()
-            .any(|s| s.make.splines().iter().any(|&n| n == spline_name));
-        if !used_in_sk {
-            sk.splines.retain(|sp| sp.name != spline_name);
+            .flat_map(|s| s.make.splines().into_iter().map(str::to_string))
+            .collect();
+        let prev_splines = sk.splines.len();
+        sk.splines.retain(|sp| !drop_splines.contains(&sp.name) || kept_splines.contains(&sp.name));
+        if sk.splines.len() != prev_splines {
+            modified = true;
+        }
+        if modified {
             if sk.splines.is_empty() && sk.solids.is_empty() {
-                changes.push(Change::RemoveInstance { instance: instance.to_string() });
+                changes.push(Change::RemoveInstance { instance: sk_inst });
             } else {
-                changes.extend(fab_model::sketch::changes(instance, &sk_file, false, sk_renew, &sk));
+                changes.extend(fab_model::sketch::changes(&sk_inst, &sk_file, false, sk_renew, &sk));
             }
         }
     }
@@ -1393,10 +1430,15 @@ pub fn surface_extrude_plan(
         changes.push(place(PlaceArg::Color(Some(col))));
     }
 
-    let summary = if is_subtract {
-        format!("Subtracted {spline_name} ({depth:.1} mm) from {}", part.name)
+    let what = if unique.len() == 1 {
+        unique[0].1.clone()
     } else {
-        format!("Unioned {spline_name} (+{depth:.1} mm) onto {}", part.name)
+        format!("{} shapes", unique.len())
+    };
+    let summary = if is_subtract {
+        format!("Subtracted {what} ({depth:.1} mm) from {}", part.name)
+    } else {
+        format!("Unioned {what} (+{depth:.1} mm) onto {}", part.name)
     };
     Ok(MergePlan {
         changes,
@@ -2273,6 +2315,319 @@ let merged_seam = param(0mm, min: -30mm, max: 30mm, label: "Intersection bevel",
             ((v_uni - v_box) - expected_cut).abs() < 120.0,
             "upward extrude unioned cylinder boss: added={:.1} expected≈{expected_cut:.1}",
             v_uni - v_box
+        );
+    }
+
+    #[test]
+    fn surface_extrude_subtracted_hole_on_filleted_loft_picks_and_bevels_inner_bottom_edge_while_preserving_upper_seam() {
+        let mut session = fab_ai::Session::new(
+            Machine::dual_nozzle_350(),
+            std::env::temp_dir(),
+            fab_model::Modelling::Exact,
+        );
+        session.rebuild().expect("empty plate builds");
+
+        // 1. Build a saucer-like tapered circular Loft with top and bottom fillets (matching the
+        //    user's model: `extrude1_body` Loft -> `extrude1_up` Round -> `extrude1_done` Round).
+        let base_circle = circle_spline("spline1", 175.0, 160.0, 50.0, 0.0);
+        let sk_loft = Sketch {
+            splines: vec![base_circle],
+            solids: vec![Solid {
+                name: "extrude1".into(),
+                make: Make::Extrude {
+                    of: "spline1".into(),
+                    height: 30.0,
+                    top: 3.0,
+                    bottom: 3.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 0.72,
+                    twist: 0.0,
+                },
+            }],
+            tail: Vec::new(),
+        };
+        let reply = session.commit(
+            "add filleted loft saucer",
+            sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk_loft),
+        );
+        assert!(reply.ok, "filleted loft build failed: {}", reply.text);
+
+        // 2. Draw a Circle on top of the saucer (Z = 30 mm) and extrude it downward (-15 mm) to
+        //    subtract a cylindrical pocket via `surface_extrude_plan`.
+        let hole_circle = circle_spline("spline2", 185.0, 160.0, 12.0, 30.0);
+        let sk_hole = Sketch {
+            splines: vec![hole_circle],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        let reply = session.commit(
+            "add surface circle",
+            sketch::changes("sketch2", "sketch2.cad.splash", true, false, &sk_hole),
+        );
+        assert!(reply.ok, "surface circle failed: {}", reply.text);
+
+        let c0 = session.compiled.clone().expect("compiled");
+        let ev0 = session.last.clone().expect("evaluated");
+        let target_obj = ev0
+            .plate
+            .placed_parts()
+            .find(|p| p.object.starts_with("sketch1/"))
+            .expect("loft part present")
+            .object
+            .clone();
+        let plan = surface_extrude_plan(&c0, &ev0, "sketch2", "spline2", &target_obj, -15.0)
+            .expect("downward surface_extrude_plan succeeds");
+        let reply = session.commit(&plan.summary, plan.changes);
+        assert!(reply.ok, "surface subtract commit failed: {}", reply.text);
+        let merged_obj = format!("{}/merged_done", plan.instance);
+
+        // 3. Bevel the upper intersection seam (3.5 mm Round) just like the user did.
+        let c1 = session.compiled.clone().expect("compiled");
+        let ev1 = session.last.clone().expect("evaluated");
+        assert!(ev1.warnings.is_empty(), "subtracted loft warnings: {:?}", ev1.warnings);
+        let seams1 = merged_seams(Some(&c1), &ev1);
+        assert_eq!(seams1.len(), 1, "upper intersection seam exposed");
+        let seam_edits = seam_bevel_edits(&c1, &plan.instance, 3.5, false).expect("seam bevel edits");
+        let reply = session.commit("bevel upper seam", seam_edits);
+        assert!(reply.ok, "upper seam bevel failed: {}", reply.text);
+
+        let ev_upper = session.last.clone().expect("evaluated after upper bevel");
+        assert!(ev_upper.warnings.is_empty(), "upper bevel warnings: {:?}", ev_upper.warnings);
+        let vol_upper = placed_volume(&ev_upper, &merged_obj);
+
+        // 4. Inspect exact faces & edges: BOTH `op1` (filleted Loft saucer) AND `op2` (inner hole)
+        //    must have writable face names and selectable sharp edges!
+        let exact = session
+            .eval
+            .object_exact(&merged_obj)
+            .expect("object_exact ok")
+            .expect("merged solid is exact");
+        let writable_faces: Vec<String> = exact
+            .faces
+            .iter()
+            .filter_map(|f| {
+                let mut names: Vec<_> = f.names.iter().filter(|n| {
+                    exact.parts.get(&n.origin).is_some_and(|id| !id.contains('.'))
+                }).collect();
+                names.sort_by_key(|n| exact.order.iter().position(|k| *k == n.origin));
+                names
+                    .into_iter()
+                    .map(|n| fab_ai::inspect::written(n, &exact.parts, &exact.sides))
+                    .find(|w| !w.contains(".operand("))
+            })
+            .collect();
+        assert!(
+            writable_faces.iter().any(|n| n.starts_with("op1.")),
+            "filleted Loft operand `op1` must expose writable face names: {writable_faces:?}"
+        );
+        assert!(
+            writable_faces.iter().any(|n| n == "op2.bottom")
+                && writable_faces.iter().any(|n| n == "op2.side(0)"),
+            "subtracted cylinder operand `op2` must expose `op2.bottom` and `op2.side(0)`: {writable_faces:?}"
+        );
+
+        // 5. Pick the LOWER circular edge inside the subtracted hole via a real viewport ray
+        //    (aimed down into the hole right at the inner floor-to-wall rim, Z = 15 mm, R = 12 mm).
+        let ray_pick = |session: &mut fab_ai::Session, kind: &str, from: [f64; 3], target: [f64; 3]| {
+            let d = [target[0] - from[0], target[1] - from[1], target[2] - from[2]];
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let dir = [d[0] / len, d[1] / len, d[2] / len];
+            let args = makepad_model::json::obj(vec![
+                (
+                    "ray",
+                    makepad_model::json::obj(vec![
+                        ("from", makepad_model::json::Value::Arr(from.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                        ("dir", makepad_model::json::Value::Arr(dir.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                    ]),
+                ),
+                ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+                ("kind", makepad_model::json::s(kind)),
+            ]);
+            session.view_pick(fab_ai::picks::ViewPick::Select(args))
+        };
+        // Inner hole center is at plate (185, 160), floor at Z = 15 mm, radius = 12 mm -> rim point at (197, 160, 15).
+        let reply = ray_pick(&mut session, "edge", [185.0, 160.0, 120.0], [196.6, 160.0, 15.0]);
+        assert!(reply.ok, "picking inner bottom circular edge in Edge mode failed: {}", reply.text);
+        assert_eq!(session.picks.list.len(), 1);
+        let picked = &session.picks.list[0];
+        assert_eq!(picked.kind, fab_ai::picks::Kind::Edge);
+        assert_eq!(
+            picked.selector.as_deref(),
+            Some("m.edge(op2.bottom, op2.side(0))"),
+            "inner hole rim resolves to op2.bottom × op2.side(0)"
+        );
+        assert!(!picked.outline.is_empty(), "picked inner hole edge has 3D outline curves");
+
+        // Also check Feature and Body selection modes on this exact part produce non-empty 3D outlines!
+        let feat_reply = ray_pick(&mut session, "feature", [185.0, 160.0, 120.0], [185.0, 160.0, 15.0]);
+        assert!(feat_reply.ok, "Feature pick inside hole failed: {}", feat_reply.text);
+        assert!(!session.picks.list[0].outline.is_empty(), "Feature pick has 3D edge outline");
+        let body_reply = ray_pick(&mut session, "body", [185.0, 160.0, 120.0], [185.0, 160.0, 15.0]);
+        assert!(body_reply.ok, "Body pick failed: {}", body_reply.text);
+        assert!(!session.picks.list[0].outline.is_empty(), "Body pick has 3D edge outline");
+
+        // Re-pick the lower circular edge inside the hole, then ROUND (fillet) it by 2.0 mm!
+        let reply = ray_pick(&mut session, "edge", [185.0, 160.0, 120.0], [196.6, 160.0, 15.0]);
+        assert!(reply.ok, "re-picking inner edge failed: {}", reply.text);
+        let round_plan = session.round_plan(&[], false).expect("round_plan for inner bottom edge succeeds");
+        let reply = session.commit("round inner hole bottom edge", round_plan.template.changes(2.0));
+        assert!(reply.ok, "rounding inner bottom edge failed: {}", reply.text);
+
+        let c_round = session.compiled.clone().expect("compiled after inner round");
+        let ev_round = session.last.clone().expect("evaluated after inner round");
+        assert!(ev_round.warnings.is_empty(), "inner round warnings: {:?}", ev_round.warnings);
+        let part_round = ev_round.plate.placed_parts().find(|p| p.object == merged_obj).unwrap();
+        assert_eq!(part_round.mesh.open_edges(), 0, "inner-filleted pocket is watertight");
+        let vol_round = placed_volume(&ev_round, &merged_obj);
+        assert!(
+            vol_round > vol_upper + 20.0,
+            "concave fillet on inner bottom edge adds material: before={vol_upper:.1} after={vol_round:.1}"
+        );
+
+        // 6. Verify upper Intersection seam STILL exists and STILL updates cleanly on top of the inner bevel!
+        let seams_after = merged_seams(Some(&c_round), &ev_round);
+        assert_eq!(seams_after.len(), 1, "upper intersection seam preserved after inner edge fillet");
+        let upper_chamfer = seam_bevel_edits(&c_round, &plan.instance, 3.0, true).expect("seam chamfer edits");
+        let reply = session.commit("switch upper seam to chamfer", upper_chamfer);
+        assert!(reply.ok, "updating upper seam after inner edge fillet failed: {}", reply.text);
+        assert!(
+            session.last.as_ref().unwrap().warnings.is_empty(),
+            "warnings after updating upper seam: {:?}",
+            session.last.as_ref().unwrap().warnings
+        );
+
+        // 7. Undo back before inner round, and verify CHAMFER on the inner bottom edge also succeeds watertight!
+        assert!(session.undo_redo(HistoryAction::Undo).ok);
+        assert!(session.undo_redo(HistoryAction::Undo).ok);
+        let reply = ray_pick(&mut session, "edge", [185.0, 160.0, 120.0], [196.6, 160.0, 15.0]);
+        assert!(reply.ok, "picking inner edge for chamfer failed: {}", reply.text);
+        let chamfer_plan = session.round_plan(&[], true).expect("chamfer_plan for inner bottom edge succeeds");
+        let reply = session.commit("chamfer inner hole bottom edge", chamfer_plan.template.changes(2.0));
+        assert!(reply.ok, "chamfering inner bottom edge failed: {}", reply.text);
+        let ev_chamfer = session.last.clone().expect("evaluated after inner chamfer");
+        assert!(ev_chamfer.warnings.is_empty(), "inner chamfer warnings: {:?}", ev_chamfer.warnings);
+        let part_chamfer = ev_chamfer.plate.placed_parts().find(|p| p.object == merged_obj).unwrap();
+        assert_eq!(part_chamfer.mesh.open_edges(), 0, "inner-chamfered pocket is watertight");
+        let vol_chamfer = placed_volume(&ev_chamfer, &merged_obj);
+        assert!(
+            vol_chamfer > vol_upper + 20.0,
+            "concave chamfer on inner bottom edge adds material: before={vol_upper:.1} after={vol_chamfer:.1}"
+        );
+    }
+
+    #[test]
+    fn batch_surface_extrude_subtracts_and_unions_four_circles_atomically() {
+        let mut session = fab_ai::Session::new(
+            Machine::dual_nozzle_350(),
+            std::env::temp_dir(),
+            fab_model::Modelling::Exact,
+        );
+        session.rebuild().expect("empty plate builds");
+        // Build a filleted tapered Loft saucer (matching the user's saucer model), top face at z = 22 mm.
+        let base_circle = circle_spline("spline1", 170.0, 160.0, 48.0, 0.0);
+        let sk_loft = Sketch {
+            splines: vec![base_circle],
+            solids: vec![Solid {
+                name: "extrude1".into(),
+                make: Make::Extrude {
+                    of: "spline1".into(),
+                    height: 22.0,
+                    top: 2.5,
+                    bottom: 2.5,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 0.80,
+                    twist: 0.0,
+                },
+            }],
+            tail: Vec::new(),
+        };
+        let reply = session.commit(
+            "add saucer",
+            sketch::changes("saucer", "saucer.cad.splash", true, false, &sk_loft),
+        );
+        assert!(reply.ok, "saucer commit failed: {}", reply.text);
+        let ev0 = session.last.clone().expect("evaluated saucer");
+        let saucer_obj = ev0
+            .plate
+            .placed_parts()
+            .find(|p| p.object.starts_with("saucer/"))
+            .expect("saucer placed")
+            .object
+            .clone();
+        let vol0 = placed_volume(&ev0, &saucer_obj);
+
+        // Four arrayed circles on the top face (z = 22 mm) of the saucer.
+        let r = 5.0_f64;
+        let mut sk = fab_model::sketch::Sketch::default();
+        let centers = [149.0, 163.0, 177.0, 191.0];
+        for (i, &cx_mm) in centers.iter().enumerate() {
+            sk.splines.push(circle_spline(&format!("hole{}", i + 1), cx_mm, 160.0, r, 22.0));
+        }
+        let sk_changes = fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk);
+        let reply = session.commit("draw 4 arrayed circles", sk_changes);
+        assert!(reply.ok, "sketch commit failed: {}", reply.text);
+
+        let batch: Vec<(String, String)> = (1..=4).map(|i| ("sketch1".into(), format!("hole{i}"))).collect();
+
+        // 1. Batch-SUBTRACT all 4 circles by 10 mm down in ONE atomic merge.
+        let c0 = session.compiled.clone().expect("compiled");
+        let ev_sk = session.last.clone().expect("evaluated");
+        let sub_plan = surface_extrude_many_plan(&c0, &ev_sk, &batch, &saucer_obj, -10.0)
+            .expect("batch downward surface_extrude_many_plan succeeds");
+        assert!(sub_plan.summary.contains("4 shapes"), "summary: {}", sub_plan.summary);
+        let reply = session.commit(&sub_plan.summary, sub_plan.changes);
+        assert!(reply.ok, "batch subtract commit failed: {}", reply.text);
+
+        let c_sub = session.compiled.clone().expect("compiled after subtract");
+        let ev_sub = session.last.clone().expect("evaluated after subtract");
+        assert!(ev_sub.warnings.is_empty(), "batch subtract warnings: {:?}", ev_sub.warnings);
+        assert!(c_sub.instance("sketch1").is_none(), "consumed sketch1 removed cleanly");
+        let merged_obj = format!("{}/merged_done", sub_plan.instance);
+        let part_sub = ev_sub.plate.placed_parts().find(|p| p.object == merged_obj).expect("merged part exists");
+        assert_eq!(part_sub.mesh.open_edges(), 0, "4-hole batch subtract is watertight");
+        let vol_sub = placed_volume(&ev_sub, &merged_obj);
+        let expected_cut = 4.0 * std::f64::consts::PI * r * r * 10.0;
+        assert!(
+            ((vol0 - vol_sub) - expected_cut).abs() < 120.0,
+            "volume drop matches 4 holes: dropped={:.1}, expected={expected_cut:.1}",
+            vol0 - vol_sub
+        );
+
+        // Seam bevel (2.0 mm Round) bevels ALL 4 holes simultaneously!
+        let seam_edits = seam_bevel_edits(&c_sub, &sub_plan.instance, 2.0, false).expect("seam bevel edits");
+        let reply = session.commit("bevel 4 hole seams", seam_edits);
+        assert!(reply.ok, "batch hole seam fillet failed: {}", reply.text);
+        let ev_fil = session.last.clone().expect("evaluated after fillet");
+        assert!(ev_fil.warnings.is_empty(), "batch seam fillet warnings: {:?}", ev_fil.warnings);
+        let part_fil = ev_fil.plate.placed_parts().find(|p| p.object == merged_obj).unwrap();
+        assert_eq!(part_fil.mesh.open_edges(), 0, "filleted 4-hole merge is watertight");
+        let vol_fil = placed_volume(&ev_fil, &merged_obj);
+        assert!(vol_fil < vol_sub - 30.0, "convex upper seam fillets remove material around all 4 holes");
+
+        // 2. Undo back to the 4 circles (2 undos: fillet + batch subtract) and verify batch-UNION (+12 mm)!
+        assert!(session.undo_redo(HistoryAction::Undo).ok);
+        assert!(session.undo_redo(HistoryAction::Undo).ok);
+        let c_back = session.compiled.clone().expect("compiled after undo");
+        let ev_back = session.last.clone().expect("evaluated after undo");
+        let union_plan = surface_extrude_many_plan(&c_back, &ev_back, &batch, &saucer_obj, 12.0)
+            .expect("batch upward surface_extrude_many_plan succeeds");
+        assert!(union_plan.summary.contains("4 shapes"), "summary: {}", union_plan.summary);
+        let reply = session.commit(&union_plan.summary, union_plan.changes);
+        assert!(reply.ok, "batch union commit failed: {}", reply.text);
+
+        let ev_un = session.last.clone().expect("evaluated after union");
+        assert!(ev_un.warnings.is_empty(), "batch union warnings: {:?}", ev_un.warnings);
+        let merged_un = format!("{}/merged_done", union_plan.instance);
+        let part_un = ev_un.plate.placed_parts().find(|p| p.object == merged_un).unwrap();
+        assert_eq!(part_un.mesh.open_edges(), 0, "4-boss batch union is watertight");
+        let vol_un = placed_volume(&ev_un, &merged_un);
+        let expected_add = 4.0 * std::f64::consts::PI * r * r * 12.0;
+        assert!(
+            ((vol_un - vol0) - expected_add).abs() < 140.0,
+            "volume gain matches 4 bosses: gained={:.1}, expected={expected_add:.1}",
+            vol_un - vol0
         );
     }
 }

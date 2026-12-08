@@ -287,6 +287,8 @@ pub enum PickAction {
     Row(Option<usize>),
     /// A kind for the filter.
     Filter(PickKind),
+    /// Clear all active picks (and end any running pick command).
+    Clear,
 }
 
 /// Plate mm per pixel of a view: at the eye, and per mm of depth.
@@ -554,6 +556,12 @@ pub fn menu_hot(menu: &MarkingMenu, layout: &MenuLayout, pointer: DVec2) -> Opti
 /// Picks are made in the Edit shape mode of the Select tool, in Design.
 pub fn active(state: &AppState) -> bool {
     state.ui.gizmo == GizmoMode::Shape && state.tool == Tool::Select && state.ui.in_mode(PlateMode::Design)
+}
+
+/// True when the user explicitly chose Face or Edge selection mode in Edit shape, so picking
+/// faces/edges (including inside subtracted holes) takes priority over floating seam overlays.
+pub fn explicit_subpick(state: &AppState) -> bool {
+    active(state) && matches!(state.picks.filter, PickKind::Face | PickKind::Edge)
 }
 
 /// A point in `object`'s model frame mapped onto the plate (mm), including any live whole-part

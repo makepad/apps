@@ -6876,3 +6876,341 @@ fn loft_fixes_mixed_planes_cw_ccw_and_open_splines() {
         assert!((b.min[2] - z0).abs() < 0.3 && (b.max[2] - z1).abs() < 0.3, "{name} Z bounds expected {z0}..{z1}, got {b:?}");
     }
 }
+
+#[test]
+fn loft_rounded_rects_non_parallel_screenspace_and_mixed_splines() {
+    use crate::sketch::{changes, Make, Sketch, SketchPlane, Solid, Spline};
+
+    let rounded_rect_pts = |cx: f64, cy: f64, w: f64, h: f64, r: f64| -> Vec<[f64; 2]> {
+        let (hw, hh) = (w * 0.5, h * 0.5);
+        let r = r.clamp(0.0, hw.min(hh));
+        let mut out = Vec::new();
+        for (ax, ay, a0) in [(hw - r, -hh + r, -90.0f64), (hw - r, hh - r, 0.0), (-hw + r, hh - r, 90.0), (-hw + r, -hh + r, 180.0)] {
+            for k in 0..=6 {
+                let a = (a0 + 90.0 * k as f64 / 6.0).to_radians();
+                out.push([cx + ax + r * a.cos(), cy + ay + r * a.sin()]);
+            }
+        }
+        out
+    };
+
+    // 1. Vertical Side-plane rounded rect (partial corner r=6) lofted to max-rounded pill rect (r=hh=15,
+    //    which has duplicate adjacent outline points where the 90° arcs meet).
+    let side_pl = SketchPlane::from_point_normal([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let rr_left = Spline {
+        name: "rr_left".into(),
+        points: rounded_rect_pts(0.0, 25.0, 40.0, 30.0, 6.0),
+        z: 0.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 0 25 40 30 6 4 0".into()),
+        plane: Some(side_pl),
+        project: None,
+    };
+    let rr_right = Spline {
+        name: "rr_right".into(),
+        points: rounded_rect_pts(0.0, 25.0, 40.0, 30.0, 15.0),
+        z: 45.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 0 25 40 30 15 4 0".into()),
+        plane: Some(side_pl),
+        project: None,
+    };
+
+    // 2. Non-parallel free-orbit screenspace rounded rects (normals tilted ~22° apart).
+    let cam_pl1 = SketchPlane::from_point_normal([80.0, 0.0, 30.0], [0.95, 0.25, 0.19]);
+    let cam_pl2 = SketchPlane::from_point_normal([125.0, 12.0, 34.0], [0.85, -0.15, 0.50]);
+    let rr_tilt1 = Spline {
+        name: "rr_tilt1".into(),
+        points: rounded_rect_pts(0.0, 0.0, 32.0, 24.0, 5.0),
+        z: 0.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 0 0 32 24 5 4 0".into()),
+        plane: Some(cam_pl1),
+        project: None,
+    };
+    let rr_tilt2 = Spline {
+        name: "rr_tilt2".into(),
+        points: rounded_rect_pts(0.0, 0.0, 28.0, 20.0, 10.0),
+        z: 0.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 0 0 28 20 10 4 0".into()),
+        plane: Some(cam_pl2),
+        project: None,
+    };
+
+    // 3. Non-parallel 3D closed smooth splines with different point counts (4 vs 6) and opposite winding.
+    let sp_pl1 = SketchPlane::from_point_normal([0.0, 80.0, 25.0], [0.0, 0.0, 1.0]);
+    let sp_pl2 = SketchPlane::from_point_normal([6.0, 82.0, 55.0], [0.35, -0.15, 0.92]);
+    let sp_c1 = Spline {
+        name: "sp_c1".into(),
+        points: vec![[-16.0, -14.0], [16.0, -14.0], [16.0, 14.0], [-16.0, 14.0]],
+        z: 0.0,
+        smooth: true,
+        closed: true,
+        handles: Vec::new(),
+        shape: None,
+        plane: Some(sp_pl1),
+        project: None,
+    };
+    // Clockwise with 6 points and shifted start vertex
+    let sp_c2 = Spline {
+        name: "sp_c2".into(),
+        points: vec![[12.0, 10.0], [15.0, 0.0], [12.0, -10.0], [-12.0, -10.0], [-15.0, 0.0], [-12.0, 10.0]],
+        z: 0.0,
+        smooth: true,
+        closed: true,
+        handles: Vec::new(),
+        shape: None,
+        plane: Some(sp_pl2),
+        project: None,
+    };
+
+    // 4. Open splines with different point counts, mixed straight/smooth, opposite draw directions,
+    //    AND non-parallel 3D screenspace planes.
+    let op_pl1 = SketchPlane::from_point_normal([90.0, 90.0, 10.0], [0.0, 0.0, 1.0]);
+    let op_pl2 = SketchPlane::from_point_normal([92.0, 95.0, 36.0], [0.22, 0.18, 0.96]);
+    let op_1 = Spline {
+        name: "op_1".into(),
+        points: vec![[-20.0, 0.0], [0.0, 12.0], [20.0, 0.0]],
+        z: 0.0,
+        smooth: false,
+        closed: false,
+        handles: Vec::new(),
+        shape: None,
+        plane: Some(op_pl1),
+        project: None,
+    };
+    let op_2 = Spline {
+        name: "op_2".into(),
+        // Reversed draw direction and 5 smooth control points
+        points: vec![[22.0, -4.0], [10.0, 8.0], [0.0, 14.0], [-10.0, 8.0], [-22.0, -4.0]],
+        z: 0.0,
+        smooth: true,
+        closed: false,
+        handles: Vec::new(),
+        shape: None,
+        plane: Some(op_pl2),
+        project: None,
+    };
+
+    // 5. Mixed closed shapes: sharp 4-pt rect lofted to max-rounded pill rect (different dedup counts).
+    let sharp_rect = Spline {
+        name: "sharp_rect".into(),
+        points: vec![[160.0, 0.0], [196.0, 0.0], [196.0, 26.0], [160.0, 26.0]],
+        z: 0.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 178 13 36 26 0 4 0".into()),
+        plane: None,
+        project: None,
+    };
+    let pill_rect = Spline {
+        name: "pill_rect".into(),
+        points: rounded_rect_pts(178.0, 13.0, 36.0, 26.0, 13.0),
+        z: 28.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 178 13 36 26 13 4 0".into()),
+        plane: None,
+        project: None,
+    };
+
+    let sk = Sketch {
+        splines: vec![rr_left, rr_right, rr_tilt1, rr_tilt2, sp_c1, sp_c2, op_1, op_2, sharp_rect, pill_rect],
+        solids: vec![
+            Solid { name: "rrect_side".into(), make: Make::Loft { of: vec!["rr_left".into(), "rr_right".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
+            Solid { name: "rrect_tilted".into(), make: Make::Loft { of: vec!["rr_tilt1".into(), "rr_tilt2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
+            Solid { name: "splines_tilted".into(), make: Make::Loft { of: vec!["sp_c1".into(), "sp_c2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
+            Solid { name: "open_mixed_tilted".into(), make: Make::Loft { of: vec!["op_1".into(), "op_2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
+            Solid { name: "sharp_to_pill".into(), make: Make::Loft { of: vec!["sharp_rect".into(), "pill_rect".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
+        ],
+        tail: Vec::new(),
+    };
+    for solid in &sk.solids {
+        sk.check(&solid.make).unwrap_or_else(|e| panic!("{} failed check: {e}", solid.name));
+    }
+    let parsed = Sketch::parse(&sk.source()).expect("3D multi-plane loft sketch parses back");
+    assert_eq!(parsed.solids.len(), sk.solids.len(), "all loft solids survive Sketch::parse round-trip");
+
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "lofts-3d", changes("lofts3d", "lofts3d.cad.splash", true, false, &sk));
+    assert!(ev.warnings.is_empty(), "3D loft warnings: {:?}", ev.warnings);
+    for name in ["rrect_side", "rrect_tilted", "splines_tilted", "open_mixed_tilted", "sharp_to_pill"] {
+        let p = ev.plate.placed_parts().find(|p| p.name == name).unwrap_or_else(|| panic!("missing loft {name}"));
+        assert_eq!(p.mesh.open_edges(), 0, "{name} must be watertight");
+        assert!(!p.mesh.triangles.is_empty(), "{name} must have geometry");
+    }
+    // Verify the vertical Side-plane rounded rect loft spans X = 0..45mm.
+    let side_b = ev.plate.placed_parts().find(|p| p.name == "rrect_side").unwrap().bounds();
+    assert!((side_b.min[0] - 0.0).abs() < 0.3 && (side_b.max[0] - 45.0).abs() < 0.3, "rrect_side X bounds expected 0..45, got {side_b:?}");
+}
+
+/// Extruding messy open splines into sheets (`Make::Wall { sheet: true }`) or thickened walls
+/// (`sheet: false`, including tapered and tilted 3D workplane splines) succeeds and produces
+/// watertight B-rep solids even when control points form tight hairpins, acute reversals,
+/// backtracking overlaps, clustered vertices, or self-intersecting loops.
+#[test]
+fn open_spline_sheet_and_wall_survive_hairpins_and_self_crossings() {
+    use crate::sketch::{changes, Make, Sketch, SketchPlane, Solid, Spline};
+
+    let tilted = SketchPlane::from_point_normal([120.0, 120.0, 25.0], [0.55, -0.45, 0.70]);
+    let mk = |name: &str, points: Vec<[f64; 2]>, smooth: bool, plane: Option<SketchPlane>| Spline {
+        name: name.into(),
+        points,
+        z: 0.0,
+        smooth,
+        closed: false,
+        handles: Vec::new(),
+        shape: None,
+        plane,
+        project: None,
+    };
+
+    // 1. Self-crossing 5-point hairpin smooth spline on a tilted 3D plane (like a freehand folded stroke).
+    let folded_tilted = mk(
+        "folded_tilted",
+        vec![[-22.0, -18.0], [18.0, 22.0], [0.0, -2.0], [26.0, 16.0], [24.0, 4.0]],
+        true,
+        Some(tilted),
+    );
+    // 2. Sharp ~175° hairpin smooth curve without centerline crossing (tight curvature radius < SHEET).
+    let tight_hairpin = mk(
+        "tight_hairpin",
+        vec![[0.0, 0.0], [30.0, 30.0], [4.0, 2.0]],
+        true,
+        None,
+    );
+    // 3. Backtracking nearly-collinear smooth spline with clustered vertices.
+    let backtrack = mk(
+        "backtrack",
+        vec![[50.0, 0.0], [80.0, 0.0], [80.002, 0.003], [60.0, 0.15], [90.0, 0.2]],
+        true,
+        None,
+    );
+    // 4. Acute 5° V straight polyline.
+    let acute_poly = mk(
+        "acute_poly",
+        vec![[0.0, 50.0], [35.0, 50.0], [0.0, 53.0]],
+        false,
+        None,
+    );
+    // 5. Self-crossing zigzag straight polyline forming an interior hole when thickened.
+    let cross_poly = mk(
+        "cross_poly",
+        vec![[50.0, 50.0], [80.0, 80.0], [50.0, 80.0], [80.0, 50.0]],
+        false,
+        None,
+    );
+    // 6. Smooth figure-8 self-crossing curve (interior hole on smooth spline).
+    let smooth_fig8 = mk(
+        "smooth_fig8",
+        vec![[100.0, 0.0], [130.0, 30.0], [130.0, 0.0], [100.0, 30.0]],
+        true,
+        None,
+    );
+    // 7. Exact 180° reversals (both smooth and straight).
+    let rev_smooth = mk("rev_smooth", vec![[100.0, 50.0], [130.0, 50.0], [100.0, 50.0]], true, None);
+    let rev_sharp = mk("rev_sharp", vec![[100.0, 70.0], [130.0, 70.0], [100.0, 70.0]], false, None);
+    // 8. Custom sharp/soft handles with a tight loop.
+    let custom_handles = Spline {
+        name: "custom_handles".into(),
+        points: vec![[150.0, 0.0], [175.0, 25.0], [155.0, 5.0], [185.0, 15.0]],
+        z: 0.0,
+        smooth: true,
+        closed: false,
+        handles: vec![[0.0, 0.0], [35.0, 2.5], [0.0, 0.0], [-30.0, 2.0]],
+        shape: None,
+        plane: None,
+        project: None,
+    };
+
+    let sk = Sketch {
+        splines: vec![
+            folded_tilted.clone(),
+            tight_hairpin.clone(),
+            backtrack.clone(),
+            acute_poly.clone(),
+            cross_poly.clone(),
+            smooth_fig8.clone(),
+            rev_smooth.clone(),
+            rev_sharp.clone(),
+            custom_handles.clone(),
+        ],
+        solids: vec![
+            Solid {
+                name: "sheet_folded".into(),
+                make: Make::Wall { of: "folded_tilted".into(), rim: "rim1".into(), height: 37.1, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+            },
+            Solid {
+                name: "wall_folded_in".into(),
+                make: Make::Wall { of: "folded_tilted".into(), rim: "rim2".into(), height: 20.0, thickness: 6.0, outward: false, sheet: false, taper: 1.0 },
+            },
+            Solid {
+                name: "sheet_hairpin_neg".into(),
+                make: Make::Wall { of: "tight_hairpin".into(), rim: "rim3".into(), height: -18.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+            },
+            Solid {
+                name: "sheet_backtrack".into(),
+                make: Make::Wall { of: "backtrack".into(), rim: "rim4".into(), height: 15.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+            },
+            Solid {
+                name: "sheet_acute".into(),
+                make: Make::Wall { of: "acute_poly".into(), rim: "rim5".into(), height: 14.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+            },
+            Solid {
+                name: "wall_cross_taper".into(),
+                make: Make::Wall { of: "cross_poly".into(), rim: "rim6".into(), height: 16.0, thickness: 2.0, outward: true, sheet: false, taper: 0.75 },
+            },
+            Solid {
+                name: "sheet_fig8".into(),
+                make: Make::Wall { of: "smooth_fig8".into(), rim: "rim7".into(), height: 12.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+            },
+            Solid {
+                name: "sheet_rev_smooth".into(),
+                make: Make::Wall { of: "rev_smooth".into(), rim: "rim8".into(), height: 12.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+            },
+            Solid {
+                name: "sheet_rev_sharp".into(),
+                make: Make::Wall { of: "rev_sharp".into(), rim: "rim9".into(), height: 12.0, thickness: 2.0, outward: false, sheet: true, taper: 1.0 },
+            },
+            Solid {
+                name: "sheet_custom".into(),
+                make: Make::Wall { of: "custom_handles".into(), rim: "rim10".into(), height: 12.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+            },
+        ],
+        tail: Vec::new(),
+    };
+
+    let parsed = Sketch::parse(&sk.source()).expect("messy open spline sketch parses back");
+    assert_eq!(parsed.solids.len(), sk.solids.len(), "all messy open-spline sheets/walls round-trip");
+
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "messy-sheets", changes("ms", "ms.cad.splash", true, false, &sk));
+    assert!(ev.warnings.is_empty(), "messy open-spline sheet warnings: {:?}", ev.warnings);
+    for name in [
+        "sheet_folded",
+        "wall_folded_in",
+        "sheet_hairpin_neg",
+        "sheet_backtrack",
+        "sheet_acute",
+        "wall_cross_taper",
+        "sheet_fig8",
+        "sheet_rev_smooth",
+        "sheet_rev_sharp",
+        "sheet_custom",
+    ] {
+        let p = ev.plate.placed_parts().find(|p| p.name == name).unwrap_or_else(|| panic!("missing solid {name}"));
+        assert_eq!(p.mesh.open_edges(), 0, "{name} must be watertight");
+        assert!(!p.mesh.triangles.is_empty(), "{name} must have triangles");
+    }
+}

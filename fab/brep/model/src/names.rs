@@ -90,6 +90,56 @@ pub fn classify(k: &Kernel, b: &mut Body, key: Key, op: &BrepOp) -> Result<Vec<N
         }
         _ => None,
     };
+    let loft_info = match op {
+        BrepOp::Loft { sections, plane } => {
+            let (u, v, w) = plane_frame(*plane);
+            let w_arr = [w.x, w.y, w.z];
+            let has_explicit = sections.iter().any(|s| s.frame.is_some());
+            let mut sec_curves: Vec<(f64, [f64; 3], [f64; 3], Vec<Curve>)> = Vec::with_capacity(sections.len());
+            for (idx, s) in sections.iter().enumerate() {
+                let (frame, normal, order) = match &s.frame {
+                    Some(fr) => {
+                        let cx = fr.u[1] * fr.v[2] - fr.u[2] * fr.v[1];
+                        let cy = fr.u[2] * fr.v[0] - fr.u[0] * fr.v[2];
+                        let cz = fr.u[0] * fr.v[1] - fr.u[1] * fr.v[0];
+                        let cl = (cx * cx + cy * cy + cz * cz).sqrt().max(1e-12);
+                        (Frame { origin: fr.origin, u: fr.u, v: fr.v }, [cx / cl, cy / cl, cz / cl], idx as f64)
+                    }
+                    None => (
+                        Frame {
+                            origin: [w.x * s.at, w.y * s.at, w.z * s.at],
+                            u: [u.x, u.y, u.z],
+                            v: [v.x, v.y, v.z],
+                        },
+                        w_arr,
+                        s.at,
+                    ),
+                };
+                sec_curves.push((order, frame.origin, normal, sketch_curves(k, &s.sketch, &frame)?.into_iter().flatten().collect()));
+            }
+            if !has_explicit {
+                sec_curves.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+            let curves_per_sec = sec_curves.first().map_or(0, |(_, _, _, c)| c.len());
+            let face_edge_pts: BTreeMap<FaceId, Vec<[f64; 3]>> = if curves_per_sec > 1 {
+                let mut map: BTreeMap<FaceId, Vec<[f64; 3]>> = BTreeMap::new();
+                for info in query::edges(k, b)? {
+                    if info.points.is_empty() {
+                        continue;
+                    }
+                    let mid = info.points[info.points.len() / 2];
+                    for ef in edge_faces(b, info.id)? {
+                        map.entry(ef).or_default().push(mid);
+                    }
+                }
+                map
+            } else {
+                BTreeMap::new()
+            };
+            Some((w_arr, has_explicit, sec_curves, curves_per_sec, face_edge_pts))
+        }
+        _ => None,
+    };
     let mut out = Vec::with_capacity(faces.len());
     for f in faces {
         let (_, normal) = face_kind(k, b, f)?;
@@ -138,11 +188,101 @@ pub fn classify(k: &Kernel, b: &mut Body, key: Key, op: &BrepOp) -> Result<Vec<N
                 None if sketch.shapes.len() == 1 => Some(Role::Side(0)),
                 _ => None,
             },
-            BrepOp::Loft { .. } => match normal {
-                Some(n) if n[1] < -0.999 => Some(Role::Named(Face::Start)),
-                Some(n) if n[1] > 0.999 => Some(Role::Named(Face::End)),
-                _ => None,
-            },
+            BrepOp::Loft { .. } => {
+                let Some((w, has_explicit, sec_curves, curves_per_sec, face_edge_pts)) = loft_info.as_ref() else { continue };
+                let cap_role = if *has_explicit {
+                    if let (Some((_, o0, n0, _)), Some((_, o1, n1, _)), Some(n)) = (sec_curves.first(), sec_curves.last(), normal) {
+                        let p = p3(face_internal_point(k, b, f)?);
+                        let start_plane_d = dot(sub(p, *o0), *n0).abs();
+                        let end_plane_d = dot(sub(p, *o1), *n1).abs();
+                        if dot(n, *n0) < -0.995 && start_plane_d < 1e-2 {
+                            Some(Role::Named(Face::Start))
+                        } else if dot(n, *n1) > 0.995 && end_plane_d < 1e-2 {
+                            Some(Role::Named(Face::End))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    match normal {
+                        Some(n) if dot(n, *w) < -0.999 => Some(Role::Named(Face::Start)),
+                        Some(n) if dot(n, *w) > 0.999 => Some(Role::Named(Face::End)),
+                        _ => None,
+                    }
+                };
+                if let Some(cap) = cap_role {
+                    Some(cap)
+                } else if *curves_per_sec > 0 {
+                    let span = if !*has_explicit {
+                        let bb = face_bounding_box(k, b, f, false)?;
+                        let (lo, hi) = (p3(bb.min()), p3(bb.max()));
+                        let mut w_lo = f64::MAX;
+                        let mut w_hi = f64::MIN;
+                        for c in 0..8 {
+                            let pt = [
+                                if c & 1 == 0 { lo[0] } else { hi[0] },
+                                if c & 2 == 0 { lo[1] } else { hi[1] },
+                                if c & 4 == 0 { lo[2] } else { hi[2] },
+                            ];
+                            let hw = dot(pt, *w);
+                            w_lo = w_lo.min(hw);
+                            w_hi = w_hi.max(hw);
+                        }
+                        if sec_curves.len() > 2 {
+                            let mid_w = 0.5 * (w_lo + w_hi);
+                            let total_h = (sec_curves.last().unwrap().0 - sec_curves[0].0).abs();
+                            let face_h = (w_hi - w_lo).abs();
+                            if face_h > total_h * 0.85 {
+                                0
+                            } else {
+                                (0..sec_curves.len() - 1)
+                                    .min_by(|&a, &c| {
+                                        let ma = 0.5 * (sec_curves[a].0 + sec_curves[a + 1].0);
+                                        let mc = 0.5 * (sec_curves[c].0 + sec_curves[c + 1].0);
+                                        (mid_w - ma).abs().total_cmp(&(mid_w - mc).abs())
+                                    })
+                                    .unwrap_or(0)
+                            }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let curve_idx = if *curves_per_sec == 1 {
+                        Some(0usize)
+                    } else {
+                        let (at0, o0, n0, curves0) = &sec_curves[span];
+                        let edge_mid = face_edge_pts
+                            .get(&f)
+                            .and_then(|pts| {
+                                if *has_explicit {
+                                    pts.iter().copied().min_by(|a, c| dot(sub(*a, *o0), *n0).abs().total_cmp(&dot(sub(*c, *o0), *n0).abs()))
+                                } else {
+                                    pts.iter().copied().min_by(|a, c| (dot(*a, *w) - at0).abs().total_cmp(&(dot(*c, *w) - at0).abs()))
+                                }
+                            });
+                        if let Some(q) = edge_mid {
+                            nearest_curve(k, curves0, q)?.map(|(i, _)| i)
+                        } else {
+                            let p = p3(face_internal_point(k, b, f)?);
+                            let q = if *has_explicit {
+                                let d = dot(sub(p, *o0), *n0);
+                                [p[0] - n0[0] * d, p[1] - n0[1] * d, p[2] - n0[2] * d]
+                            } else {
+                                let h = dot(p, *w);
+                                [p[0] + w[0] * (*at0 - h), p[1] + w[1] * (*at0 - h), p[2] + w[2] * (*at0 - h)]
+                            };
+                            nearest_curve(k, curves0, q)?.map(|(i, _)| i)
+                        }
+                    };
+                    curve_idx.map(|i| Role::Side((span * *curves_per_sec + i) as u32))
+                } else {
+                    None
+                }
+            }
             _ => return Err(BrepError::Input("names: not a generator".into())),
         };
         out.push(role.map(|role| Names::from([FaceName { origin: key, role }])).unwrap_or_default());
@@ -639,8 +779,10 @@ pub fn edges_named(b: &Body, names: &[Names], a: &FaceName, b_name: &FaceName) -
 }
 
 /// The edges of a body between faces from distinct operands of its outermost boolean step
-/// (exact intersection seam edges between merged objects).
-pub fn seam_edges(b: &Body, names: &[Names]) -> Result<Vec<EdgeId>, BrepError> {
+/// (exact intersection seam edges between merged objects). When `preferred_origin` is provided
+/// and present on the body's faces, it is used directly instead of guessing by face count
+/// (which can mis-pick an earlier nested boolean in multi-stage merges).
+pub fn seam_edges(b: &Body, names: &[Names], preferred_origin: Option<Key>) -> Result<Vec<EdgeId>, BrepError> {
     let mut origin_counts: BTreeMap<Key, usize> = BTreeMap::new();
     for face_names in names {
         let mut seen = BTreeSet::new();
@@ -650,8 +792,12 @@ pub fn seam_edges(b: &Body, names: &[Names]) -> Result<Vec<EdgeId>, BrepError> {
             }
         }
     }
-    let Some((&seam_origin, _)) = origin_counts.iter().max_by_key(|(_, &c)| c) else {
-        return Ok(Vec::new());
+    let seam_origin = match preferred_origin {
+        Some(pref) if origin_counts.contains_key(&pref) => pref,
+        _ => match origin_counts.iter().max_by_key(|(_, &c)| c) {
+            Some((&origin, _)) => origin,
+            None => return Ok(Vec::new()),
+        },
     };
     let ops_of = |fi: usize| -> Vec<u32> {
         names[fi]
@@ -691,9 +837,57 @@ pub fn describe(n: &FaceName) -> String {
     }
 }
 
+/// True when `miter`'s two faces are both `Role::Blend` faces from the same bevel step `origin`
+/// whose rail edges share a common third face `C` while their other two faces `{A, B}` match
+/// `base`'s two faces `(base.0, base.1)` — e.g. a top/bottom chamfer miter edge continuing a
+/// vertical corner edge across a beveled cap.
+fn is_bevel_miter_continuation(
+    base: (&[&FaceName], &[&FaceName]),
+    miter: (&[&FaceName], &[&FaceName]),
+) -> bool {
+    for &m0 in miter.0 {
+        let Role::Blend(a0, b0) = &m0.role else { continue };
+        for &m1 in miter.1 {
+            if m1.origin != m0.origin {
+                continue;
+            }
+            let Role::Blend(a1, b1) = &m1.role else { continue };
+            let pairs = [
+                (a0.as_ref(), b0.as_ref(), a1.as_ref(), b1.as_ref()),
+                (a0.as_ref(), b0.as_ref(), b1.as_ref(), a1.as_ref()),
+                (b0.as_ref(), a0.as_ref(), a1.as_ref(), b1.as_ref()),
+                (b0.as_ref(), a0.as_ref(), b1.as_ref(), a1.as_ref()),
+            ];
+            for (c0, u, c1, v) in pairs {
+                if c0 != c1 || u == v {
+                    continue;
+                }
+                let direct = base.0.iter().any(|&x| x == u) && base.1.iter().any(|&x| x == v);
+                let swapped = base.0.iter().any(|&x| x == v) && base.1.iter().any(|&x| x == u);
+                if direct || swapped {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// `start` and the edges continuing it tangent at shared vertices (`all`: every edge with its
 /// samples, ends included).
 pub fn chain<I: Copy + PartialEq>(all: &[(I, &[[f64; 3]])], start: &[I]) -> Vec<I> {
+    let empty: Vec<(I, &[[f64; 3]], Vec<Vec<&FaceName>>)> =
+        all.iter().map(|&(id, pts)| (id, pts, Vec::new())).collect();
+    bevel_chain(&empty, start)
+}
+
+/// `start` and every sharp edge continuing it across shared vertices — either tangent-continuous
+/// (e.g. a straight edge flowing smoothly into a filleted corner arc) or a same-bevel miter
+/// continuation (e.g. a corner edge continuing across a top or bottom chamfer).
+pub fn bevel_chain<I: Copy + PartialEq>(
+    all: &[(I, &[[f64; 3]], Vec<Vec<&FaceName>>)],
+    start: &[I],
+) -> Vec<I> {
     // Each end of an edge: its point and the edge's tangent leaving through it, from the quadratic
     // through its first three samples (a chord alone turns half a sample's angle off an arc's
     // tangent).
@@ -726,8 +920,24 @@ pub fn chain<I: Copy + PartialEq>(all: &[(I, &[[f64; 3]])], start: &[I]) -> Vec<
                 if out.contains(&f.0) {
                     continue;
                 }
-                let meets = ends(f.1).into_iter().any(|(q, u)| dot(sub(p, q), sub(p, q)) < 1e-8 && dot(t, u) < -straight);
-                if meets {
+                let mut shared_vertex = false;
+                let mut tangent = false;
+                for (q, u) in ends(f.1) {
+                    if dot(sub(p, q), sub(p, q)) < 1e-6 {
+                        shared_vertex = true;
+                        if dot(t, u) < -straight {
+                            tangent = true;
+                            break;
+                        }
+                    }
+                }
+                let miter = shared_vertex
+                    && !tangent
+                    && e.2.len() == 2
+                    && f.2.len() == 2
+                    && (is_bevel_miter_continuation((&e.2[0], &e.2[1]), (&f.2[0], &f.2[1]))
+                        || is_bevel_miter_continuation((&f.2[0], &f.2[1]), (&e.2[0], &e.2[1])));
+                if tangent || miter {
                     out.push(f.0);
                 }
             }

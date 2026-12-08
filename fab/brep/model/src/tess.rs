@@ -1372,6 +1372,18 @@ pub fn convex_radius(k: &Kernel, b: &Body, f: FaceId) -> Result<Option<(f64, [f6
 
 /// Whether the solid's angle across an edge is under 180 degrees, and whether it is smooth.
 pub fn edge_is_convex(k: &Kernel, b: &mut Body, e: EdgeId) -> Result<(bool, bool), BrepError> {
+    let (convex, smooth, _) = edge_convexity_and_cos(k, b, e)?;
+    Ok((convex, smooth))
+}
+
+/// Whether `f`'s surface normal `du × dv` points outward from the solid (`true`) or inward (`false`).
+pub(crate) fn face_outward(b: &Body, f: FaceId) -> Result<bool, BrepError> {
+    Ok(material_use(b, f)?.1)
+}
+
+/// Whether an edge is convex, smooth, and the cosine of the angle between its two outward face
+/// normals at the edge midpoint (`cos_n >= 0` for 90°/obtuse edges, `cos_n < 0` for acute edges).
+pub(crate) fn edge_convexity_and_cos(k: &Kernel, b: &mut Body, e: EdgeId) -> Result<(bool, bool, f64), BrepError> {
     crate::guard::check_entry(k, "edge_is_convex")?;
     let uses = edge::edgeuses(b, e, None, None)?;
     // Each face holds an edge through two uses (its two sides): only the outward side's.
@@ -1402,16 +1414,16 @@ pub fn edge_is_convex(k: &Kernel, b: &mut Body, e: EdgeId) -> Result<(bool, bool
         let n = oriented_normal(k, b, f, Point2::new(q.x, q.y))?;
         seen.push((n, !matches!(eu::orientation(b, u)?, OrientType::Opposite)));
     }
-    let [(n1, same1), (n2, _)] = seen[..] else { return Ok((true, false)) };
+    let [(n1, same1), (n2, _)] = seen[..] else { return Ok((true, false, 0.0)) };
     let (l1, l2) = (n1.length().max(1e-30), n2.length().max(1e-30));
-    let cos = n1.dot(n2) / (l1 * l2);
+    let cos = (n1.dot(n2) / (l1 * l2)).clamp(-1.0, 1.0);
     // Match the blend kernel's tangency threshold (`CREASE_ANGLE = 89.5°`: faces within 0.5° are
     // smooth/tangent and refused by `blend_edgeuse_or_why`).
     let smooth = cos > 0.5_f64.to_radians().cos();
     let dir = if same1 { tangent } else { -tangent };
     // The material-side use keeps its face on the right of n x t, so into the face is
     // t x n. On a convex edge going that way dips under the other face.
-    Ok((dir.cross(n1).dot(n2) < 0.0, smooth))
+    Ok((dir.cross(n1).dot(n2) < 0.0, smooth, cos))
 }
 
 /// A face's surface kind, and its outward normal when it is flat.

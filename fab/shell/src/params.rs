@@ -415,6 +415,12 @@ pub struct CommandView {
     pub says: String,
     /// Moves when a command starts: its box opens once.
     pub rev: u64,
+    /// True when opened passively on sub-element selection (show direct 3D handle without
+    /// auto-opening a modal value box; double-clicking the grip still edits numerically).
+    pub passive: bool,
+    /// For bidirectional edge bevels at `0 mm`, whether the Chamfer side is currently selected
+    /// in the contextual bar so typed unsigned values apply as chamfer (`-v`).
+    pub prefer_chamfer: bool,
 }
 
 /// The centre-of-mass marker the view shows: the AI's read, or the panel's while its Mass and

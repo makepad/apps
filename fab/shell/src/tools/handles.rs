@@ -183,12 +183,35 @@ struct Drag {
     grip: HandleGrip,
     part: usize,
     object: String,
+    /// Handle and value captured at drag start so mid-drag preview rebuilds never shift the drag
+    /// reference frame or cause closed-loop oscillation.
+    start_handle: ParamHandle,
+    start_value: ParamValue,
     value: ParamValue,
     fine: Vec<Fine>,
     pointer: DVec2,
     /// The value changed at some point in this gesture.
     moved: bool,
     snapped: bool,
+}
+
+/// Evaluate one pointer step of an active handle drag against its frozen start frame.
+fn step_drag(
+    drag: &mut Drag,
+    p: &ParamView,
+    boxes: &[ObjectBox],
+    ptr: &DragPointer,
+    view: V3,
+    tol_mm: f64,
+    shift: bool,
+    snap: bool,
+) -> Option<ParamValue> {
+    let h = &drag.start_handle;
+    let raw = drag_value(h, &drag.start_value, drag.grip, ptr, view)?;
+    let now = drag.start_value.num().unwrap_or(0.0);
+    let (value, snapped) = dragged(p, raw, drag.grip, &mut drag.fine, shift, snap, |v| edge_snap(h, now, v, boxes, &p.objects, tol_mm));
+    drag.snapped = snapped;
+    Some(value)
 }
 
 /// What a handle's drag sets for the pointer's raw value: continuous, a tenth of the speed
@@ -364,7 +387,9 @@ fn param_base_color(p: &ParamView, h: &ParamHandle, shown: &ParamValue) -> Color
 /// Concise drag/interaction tooltip hint shown when hovering a 3D model parameter handle.
 fn handle_hint(p: &ParamView) -> &'static str {
     if is_bidirectional_bevel(p) {
-        return if p.label.starts_with("Top") {
+        return if p.label.starts_with("Edge") {
+            "Drag inward for fillet · outward for chamfer · double-click to type"
+        } else if p.label.starts_with("Top") {
             "Drag down for fillet · up for chamfer · double-click to type"
         } else {
             "Drag up for fillet · down for chamfer · double-click to type"
@@ -385,6 +410,10 @@ fn handle_hint(p: &ParamView) -> &'static str {
 fn param_title(p: &ParamView, v: &ParamValue, grip: HandleGrip, axis: &Option<PlateAxis>) -> String {
     if is_bidirectional_bevel(p) {
         if let ParamValue::Num(x) = v {
+            if p.label.starts_with("Edge") {
+                let kind = if x.abs() < 1e-6 { "Edge bevel" } else if *x < 0.0 { "Chamfer" } else { "Fillet" };
+                return format!("{kind}  {}", format_value(p, &ParamValue::Num(x.abs())));
+            }
             let side = if p.label.starts_with("Top") { "Top" } else { "Bottom" };
             let kind = if x.abs() < 1e-6 { "bevel" } else if *x < 0.0 { "chamfer" } else { "fillet" };
             return format!("{side} {kind}  {}", format_value(p, &ParamValue::Num(x.abs())));
@@ -498,7 +527,10 @@ impl FabShapeHandles {
         if blocked || !matches!(state.ui.gizmo, GizmoMode::Off | GizmoMode::Shape) || state.tool != Tool::Select {
             return None;
         }
-        active_part(state)
+        active_part(state).or_else(|| {
+            let obj = &state.params.command.as_ref()?.object;
+            state.plate.parts.iter().position(|p| p.object == *obj)
+        })
     }
 
     fn pointer(&self, cx: &Cx, state: &AppState, screen: DVec2) -> DragPointer {
@@ -620,20 +652,20 @@ impl FabShapeHandles {
                 let (Some(a), Some(b)) = (proj.project(mm(*from)), proj.project(mm(*to))) else { return };
                 self.line(cx, a, b, 1.0, [col[0], col[1], col[2], 0.45]);
                 // The arrow head past the tip, ~16 points long whatever the zoom.
-                // Guard against `to == from` when a bidirectional bevel crosses -1 mm during live drag.
-                let delta = sub(*to, *from);
-                let mut d = if length(delta) > 1e-6 {
-                    unit(delta)
-                } else if let ParamHandle::Linear { from: bf, to: bt, .. } = built {
-                    unit(sub(*bt, *bf))
+                // Take the positive axis from the built handle so dragging rapidly below half height
+                // before a preview rebuild arrives never flips the arrowhead upside down.
+                let mut d = if let ParamHandle::Linear { from: bf, to: bt, .. } = built {
+                    let bd = sub(*bt, *bf);
+                    if length(bd) > 1e-6 { unit(bd) } else { [0.0, 0.0, 1.0] }
                 } else {
-                    [0.0, 0.0, 1.0]
+                    let delta = sub(*to, *from);
+                    if length(delta) > 1e-6 { unit(delta) } else { [0.0, 0.0, 1.0] }
                 };
+                let edge_zero = is_bidirectional_bevel(p)
+                    && p.label.starts_with("Edge")
+                    && matches!(shown, ParamValue::Num(v) if v.abs() < 1e-6);
                 if is_bidirectional_bevel(p) && matches!(shown, ParamValue::Num(v) if *v < 0.0) {
-                    if let ParamHandle::Linear { from: bf, to: bt, .. } = built {
-                        let bd = unit(sub(*bt, *bf));
-                        d = [-bd[0], -bd[1], -bd[2]];
-                    }
+                    d = [-d[0], -d[1], -d[2]];
                 }
                 let k = 16.0 / ppm(*to).max(1e-6);
                 if let Some(tip) = proj.project(mm(add(*to, mul(d, k)))) {
@@ -642,6 +674,17 @@ impl FabShapeHandles {
                     self.line(cx, b, tip, 2.5, col);
                     self.line(cx, tip, tip - u * 7.0 + n * 4.5, 2.5, col);
                     self.line(cx, tip, tip - u * 7.0 - n * 4.5, 2.5, col);
+                }
+                if edge_zero {
+                    let opp = [-d[0], -d[1], -d[2]];
+                    let opp_col = [0.76, 0.50, 1.0, 0.9];
+                    if let Some(tip) = proj.project(mm(add(*to, mul(opp, k)))) {
+                        let u = (tip - b) / (tip - b).length().max(1e-6);
+                        let n = dvec2(-u.y, u.x);
+                        self.line(cx, b, tip, 2.2, opp_col);
+                        self.line(cx, tip, tip - u * 7.0 + n * 4.5, 2.2, opp_col);
+                        self.line(cx, tip, tip - u * 7.0 - n * 4.5, 2.2, opp_col);
+                    }
                 }
                 self.dot(cx, b, 5.5, col, is_bidirectional_bevel(p));
                 self.shapes.push(Shape { target: Target::HandleGrip { key: p.key.clone(), grip: HandleGrip::default() }, at: b });
@@ -1029,10 +1072,8 @@ impl FabShapeHandles {
                 // Every nonempty list offers at least Insert Selector.
                 let pos = window_point(pos);
                 self.cancel_menu_hold(cx);
-                if !picks::on_strip(picks::strip_view(state, self.pane, input.rect), &state.picks.list, pos) {
-                    self.menu_down = Some((pos, pos));
-                    self.menu_hold = cx.start_timeout(MENU_HOLD_SECONDS);
-                }
+                self.menu_down = Some((pos, pos));
+                self.menu_hold = cx.start_timeout(MENU_HOLD_SECONDS);
             }
             ViewportInputKind::PointerMove { pos, buttons, .. } => {
                 if let Some((at, pointer)) = &mut self.menu_down {
@@ -1064,9 +1105,8 @@ impl FabShapeHandles {
                 if self.last_pick.is_some_and(|p| (pos - p).length() >= 4.0) {
                     self.last_pick = None;
                 }
-                let on_strip = super::picks::on_strip(picks::strip_view(state, self.pane, self.area.rect(cx)), &state.picks.list, pos);
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
-                let ray = (self.hover.is_none() && !on_sketch && state.picks.other.is_none() && !on_strip).then(|| self.pick_ray(cx, state, pos));
+                let ray = (self.hover.is_none() && !on_sketch && state.picks.other.is_none()).then(|| self.pick_ray(cx, state, pos));
                 let view = (*state.view.camera(self.pane), self.area.rect(cx));
                 cx.action(PickAction::Hover(ray.map(|(from, dir, pixel)| super::picks::Hover { scene, from, dir, pixel, at: pos, view })));
             }
@@ -1077,11 +1117,9 @@ impl FabShapeHandles {
                 }
             }
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count } => {
-                // Select Other open: this press closes it (a row's press is the overlay's); the
-                // kind filter's strip, a command's box and a handle take their own presses.
-                let on_strip = super::picks::on_strip(picks::strip_view(state, self.pane, self.area.rect(cx)), &state.picks.list, pos);
+                // Select Other open: this press closes it (a row's press is the overlay's); handles take their own presses.
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
-                if state.picks.other.is_some() || on_strip || on_sketch || (self.target_at(pos).is_some() && !self.on_last_pick(state, pos)) {
+                if state.picks.other.is_some() || on_sketch || (self.target_at(pos).is_some() && !self.on_last_pick(state, pos)) {
                     self.held = None;
                     return;
                 }
@@ -1134,10 +1172,11 @@ impl FabShapeHandles {
     }
 
     /// A new command at a pick (Round) opens its value box by its handle, once: drag the handle
-    /// or type the value.
+    /// or type the value. Passive direct-manipulation commands (such as auto-opened Edge bevel)
+    /// leave the viewport free for dragging or Shift-picking more edges; double-clicking opens it.
     fn open_command_box(&mut self, cx: &mut Cx, scope: &mut Scope) {
         let Some(state) = scope.data.get::<AppState>() else { return };
-        let Some(c) = state.params.command.as_ref().filter(|c| c.rev != self.command_rev) else { return };
+        let Some(c) = state.params.command.as_ref().filter(|c| c.rev != self.command_rev && !c.passive) else { return };
         if self.drag.is_some() || self.editing.is_some() { return; }
         let (Some(i), Some(at)) = (Self::wanted(state), self.shapes.iter().find(|s| matches!(&s.target, Target::HandleGrip { key, .. } if *key == c.param.key)).map(|s| s.at)) else { return };
         self.command_rev = c.rev;
@@ -1163,11 +1202,17 @@ impl FabShapeHandles {
                     // Parameter hover and drag values appear in the viewport handles and the part panel.
                     crate::ui::redraw(cx, &[ids!(viewport), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
                 }
-                if self.hover.is_some() { cx.set_cursor(MouseCursor::Hand); }
+                if self.hover.is_some() || (picks::active(state) && state.picks.under.is_some()) {
+                    cx.set_cursor(MouseCursor::Hand);
+                }
             }
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
+                // Only focus subobject features on viewport clicks when outside sub-element pick mode
+                // or when explicitly picking Features — never hijack Edge/Face/Body/Any clicks with
+                // a subobject ghost.
+                let focus_clicks = !picks::active(state) || state.picks.filter == picks::PickKind::Feature;
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
-                self.press = Self::wanted(state).filter(|_| !on_sketch && self.target_at(pos).is_none()).map(|_| pos);
+                self.press = Self::wanted(state).filter(|_| focus_clicks && !on_sketch && self.target_at(pos).is_none()).map(|_| pos);
             }
             ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, .. } => {
                 if self.press.take().is_some_and(|p| (pos - p).length() < 4.0) {
@@ -1430,8 +1475,11 @@ impl Widget for FabShapeHandles {
                             self.draw_prim.redraw(cx);
                             return;
                         }
-                        let raw = p.handle.as_ref().and_then(|h| drag_value(h, &p.value, grip, &self.pointer(cx, state, fe.abs), Self::view_dir(state, self.pane)));
-                        let fine = match &p.value {
+                        let Some(built_handle) = &p.handle else { return };
+                        let start_value = state.params.shown_value(p);
+                        let start_handle = built_handle.at_value(&p.value, &start_value);
+                        let raw = drag_value(&start_handle, &start_value, grip, &self.pointer(cx, state, fe.abs), Self::view_dir(state, self.pane));
+                        let fine = match &start_value {
                             ParamValue::Num(v) => vec![raw.as_ref().and_then(ParamValue::num).map_or_else(|| Fine::new(*v), |x| Fine::at(x, *v))],
                             ParamValue::Point(c) => c.iter().enumerate().map(|(k, v)| {
                                 let x = match &raw { Some(ParamValue::Point(c)) => c.get(k), _ => None };
@@ -1443,8 +1491,20 @@ impl Widget for FabShapeHandles {
                             }).collect()).unwrap_or_default(),
                             _ => Vec::new(),
                         };
-                        self.drag = Some(Drag { key: key.clone(), grip, part: i, object: pp.object.clone(), value: p.value.clone(), fine, pointer: fe.abs, moved: false, snapped: false });
-                        state.params.dragging = Some((key, p.value.clone()));
+                        self.drag = Some(Drag {
+                            key: key.clone(),
+                            grip,
+                            part: i,
+                            object: pp.object.clone(),
+                            start_handle,
+                            start_value: start_value.clone(),
+                            value: start_value.clone(),
+                            fine,
+                            pointer: fe.abs,
+                            moved: false,
+                            snapped: false,
+                        });
+                        state.params.dragging = Some((key, start_value));
                     }
                 }
             }
@@ -1452,15 +1512,11 @@ impl Widget for FabShapeHandles {
                 let Some(mut drag) = self.drag.clone() else { return };
                 let Some(p) = state.params.param_of(&pp, &drag.key).cloned() else { return };
                 let p = &p;
-                let Some(h) = &p.handle else { return };
                 let ptr = self.pointer(cx, state, fe.abs);
                 let view = Self::view_dir(state, self.pane);
-                let Some(raw) = drag_value(h, &p.value, drag.grip, &ptr, view) else { return };
                 let proj = self.projector(cx, state);
-                let tol_mm = 8.0 / (proj.points_per_meter_at(mm(grip_point(h, drag.grip, view))) / 1000.0).max(1e-6);
-                let now = p.value.num().unwrap_or(0.0);
-                let (value, snapped) = dragged(p, raw, drag.grip, &mut drag.fine, fe.modifiers.shift, fe.modifiers.is_primary(), |v| edge_snap(h, now, v, &pp.boxes, &p.objects, tol_mm));
-                drag.snapped = snapped;
+                let tol_mm = 8.0 / (proj.points_per_meter_at(mm(grip_point(&drag.start_handle, drag.grip, view))) / 1000.0).max(1e-6);
+                let Some(value) = step_drag(&mut drag, p, &pp.boxes, &ptr, view, tol_mm, fe.modifiers.shift, fe.modifiers.is_primary()) else { return };
                 drag.pointer = fe.abs;
                 if value != drag.value {
                     drag.moved = true;
@@ -1662,11 +1718,11 @@ impl Widget for FabShapeHandles {
         // a command at a pick (Round): what its value does, under its handle; its box opens once
         if let Some(c) = &state.params.command {
             if let Some(at) = self.shapes.iter().find(|s| matches!(&s.target, Target::HandleGrip { key, .. } if *key == c.param.key)).map(|s| s.at) {
-                // (a drag's value takes the pointer's label)
-                if self.drag.is_none() {
+                // (a drag's value takes the pointer's label; passive Edge bevel stays clean at rest)
+                if self.drag.is_none() && !c.passive {
                     self.label(cx, at + dvec2(0.0, 26.0), &c.says);
                 }
-                if c.rev != self.command_rev {
+                if !c.passive && c.rev != self.command_rev {
                     self.next_frame = cx.new_next_frame();
                 }
             }
@@ -1857,8 +1913,121 @@ mod tests {
             param: make_param("cmd:round", "Radius"),
             says: "Round".into(),
             rev: 1,
+            passive: false,
+            prefer_chamfer: false,
         });
         let cmd_keys: Vec<&str> = desktop_shown_params(&state, &pp).into_iter().map(|p| p.key.as_str()).collect();
         assert_eq!(cmd_keys, vec!["cmd:round"]);
+    }
+
+    /// Dragging a box height handle remains strictly monotonic and never oscillates up and down
+    /// when preview rebuilds replace `ParamView.value` and `ParamView.handle` mid-drag.
+    #[test]
+    fn box_height_drag_never_oscillates_when_preview_rebuilds_arrive() {
+        let mut p = ParamView {
+            key: "box1/box1.size.1".into(),
+            label: "Height".into(),
+            kind: ParamKind::Length,
+            step: 0.1,
+            value: ParamValue::Num(30.0),
+            handle: Some(ParamHandle::Linear { from: [0.0, 0.0, 15.0], to: [0.0, 0.0, 30.0], rate: 1.0 }),
+            ..Default::default()
+        };
+        let grip = HandleGrip::default();
+        let start_handle = p.handle.clone().unwrap();
+        let start_value = p.value.clone();
+        let view = [1.0, 0.0, 0.0];
+        let mut drag = Drag {
+            key: p.key.clone(),
+            grip,
+            part: 0,
+            object: "box1/box1".into(),
+            start_handle,
+            start_value: start_value.clone(),
+            value: start_value,
+            fine: vec![Fine::at(30.0, 30.0)],
+            pointer: dvec2(0.0, 0.0),
+            moved: false,
+            snapped: false,
+        };
+
+        // Drag monotonically up from Z = 32 -> 44 while preview rebuilds arrive mid-drag.
+        let mut prev = 30.0;
+        for z in [32.0, 35.0, 38.0, 41.0, 44.0] {
+            let ptr = DragPointer::ray([100.0, 0.0, z], [-1.0, 0.0, 0.0]);
+            let ParamValue::Num(v) = step_drag(&mut drag, &p, &[], &ptr, view, 1.0, false, false).unwrap() else { panic!() };
+            assert!((v - z).abs() < 1e-6, "dropped box top handle tracks pointer 1:1 at Z={z}, got {v}");
+            assert!(v > prev, "drag must advance monotonically without oscillating: prev={prev} next={v}");
+            prev = v;
+            // Simulate preview rebuild updating live `ParamView` mid-drag (even with a stale rate).
+            p.value = ParamValue::Num(v);
+            p.handle = Some(ParamHandle::Linear { from: [0.0, 0.0, v * 0.5], to: [0.0, 0.0, v], rate: 0.5 });
+        }
+
+        // Even if the initial handle had a mismatched rate (e.g. a non-linear formula where the
+        // rebuilt tip shifts differently from `rate`), frozen `start_handle` still prevents oscillation.
+        let mut mismatch_p = ParamView {
+            key: "box1/box1.size.1".into(),
+            label: "Height".into(),
+            kind: ParamKind::Length,
+            step: 0.1,
+            value: ParamValue::Num(30.0),
+            handle: Some(ParamHandle::Linear { from: [0.0, 0.0, 15.0], to: [0.0, 0.0, 30.0], rate: 0.5 }),
+            ..Default::default()
+        };
+        let mut mismatch_drag = Drag {
+            key: mismatch_p.key.clone(),
+            grip,
+            part: 0,
+            object: "box1/box1".into(),
+            start_handle: mismatch_p.handle.clone().unwrap(),
+            start_value: ParamValue::Num(30.0),
+            value: ParamValue::Num(30.0),
+            fine: vec![Fine::at(30.0, 30.0)],
+            pointer: dvec2(0.0, 0.0),
+            moved: false,
+            snapped: false,
+        };
+        let mut prev = 30.0;
+        for z in [32.0, 34.0, 36.0, 38.0] {
+            let ptr = DragPointer::ray([100.0, 0.0, z], [-1.0, 0.0, 0.0]);
+            let ParamValue::Num(v) = step_drag(&mut mismatch_drag, &mismatch_p, &[], &ptr, view, 1.0, false, false).unwrap() else { panic!() };
+            assert!(v > prev, "mismatched preview arrival must not bounce height back down: prev={prev} next={v}");
+            prev = v;
+            mismatch_p.value = ParamValue::Num(v);
+            mismatch_p.handle = Some(ParamHandle::Linear { from: [0.0, 0.0, v * 0.5], to: [0.0, 0.0, v], rate: 0.5 });
+        }
+    }
+
+    #[test]
+    fn edge_bevel_handle_is_bidirectional_and_monotonic_across_zero() {
+        let p = ParamView {
+            key: "sketch1/@round".into(),
+            label: "Edge bevel".into(),
+            kind: ParamKind::Radius,
+            unit: "mm".into(),
+            value: ParamValue::Num(0.0),
+            min: -50.0,
+            max: 50.0,
+            limits: [Some(-50.0), Some(50.0)],
+            step: 0.1,
+            // Edge at (0, 0, 30), outward normal +X, so grip starts at x=4, tail at x=8 -> d = -X (inward).
+            handle: Some(ParamHandle::Linear { from: [8.0, 0.0, 30.0], to: [4.0, 0.0, 30.0], rate: 1.0 }),
+            ..Default::default()
+        };
+        assert!(is_bidirectional_bevel(&p));
+        assert!(handle_hint(&p).contains("inward for fillet"));
+        assert!(param_title(&p, &ParamValue::Num(0.0), HandleGrip::default(), &None).starts_with("Edge bevel"));
+        assert!(param_title(&p, &ParamValue::Num(3.0), HandleGrip::default(), &None).starts_with("Fillet"));
+        assert!(param_title(&p, &ParamValue::Num(-2.5), HandleGrip::default(), &None).starts_with("Chamfer"));
+
+        let h = p.handle.as_ref().unwrap();
+        // Dragging inward (x: 4 -> 1) yields positive Fillet (+3 mm); dragging outward (x: 4 -> 7) yields negative Chamfer (-3 mm).
+        let inward = DragPointer::ray([1.0, 100.0, 30.0], [0.0, -1.0, 0.0]);
+        let outward = DragPointer::ray([7.0, 100.0, 30.0], [0.0, -1.0, 0.0]);
+        let ParamValue::Num(v_in) = drag_value(h, &ParamValue::Num(0.0), HandleGrip::default(), &inward, [0.0, 1.0, 0.0]).unwrap() else { panic!() };
+        let ParamValue::Num(v_out) = drag_value(h, &ParamValue::Num(0.0), HandleGrip::default(), &outward, [0.0, 1.0, 0.0]).unwrap() else { panic!() };
+        assert!((v_in - 3.0).abs() < 1e-6, "inward drag must yield +3 mm fillet, got {v_in}");
+        assert!((v_out + 3.0).abs() < 1e-6, "outward drag must yield -3 mm chamfer, got {v_out}");
     }
 }

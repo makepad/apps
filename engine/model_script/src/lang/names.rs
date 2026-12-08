@@ -165,7 +165,8 @@ impl Names {
 
 /// The bytes a VM may report as an object's creation site: the start of the node,
 /// an object's `{`, a call's `(`, and for a chain the operators (`last`: only the
-/// last one, whose result is the chain's value).
+/// last one, whose result is the chain's value, including tail expressions of
+/// branching `if` / `match` / block / parenthesised values of a top-level `let`).
 fn made_at_anchors(node: &Node, last: bool) -> Vec<usize> {
     match &node.kind {
         Kind::Object { open, .. } => vec![node.span.start, *open],
@@ -178,6 +179,16 @@ fn made_at_anchors(node: &Node, last: bool) -> Vec<usize> {
                 rest.iter().flat_map(|l| [l.op_span.start, l.op_span.end]).collect()
             }
         }
+        Kind::Paren { items, .. } if last && items.len() == 1 => made_at_anchors(&items[0], true),
+        Kind::Block(block) if last => block.stmts.last().map(|s| made_at_anchors(s, true)).unwrap_or_default(),
+        Kind::If { then, otherwise, .. } if last => {
+            let mut out = made_at_anchors(then, true);
+            if let Some(other) = otherwise {
+                out.extend(made_at_anchors(other, true));
+            }
+            out
+        }
+        Kind::Match { arms, .. } if last => arms.iter().flat_map(|a| made_at_anchors(&a.body, true)).collect(),
         _ => Vec::new(),
     }
 }

@@ -133,7 +133,10 @@ impl PValue {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Anchor {
     /// An arrow at `to` pointing away from `from`: the handle slides along that line.
-    Linear { from: V3, to: V3, rate: f64 },
+    /// When `symmetric` is true, changing the parameter expands equally along `+d` and `-d` about
+    /// `from` (centred Box/Cylinder/both-sides Extrude), so a bed-dropped part's floor compensation
+    /// doubles vertical tip motion along `+Z`.
+    Linear { from: V3, to: V3, rate: f64, symmetric: bool },
     /// A ring of `radius` about `axis` through `center`.
     Radius { center: V3, axis: V3, radius: f64, rate: f64 },
     /// An arc about `axis` through `center`, from the direction `from` (angle 0) to `angle`
@@ -200,13 +203,28 @@ pub fn rotate(d: V3, axis: V3, radians: f64) -> V3 {
 }
 
 impl Anchor {
+    /// A one-sided linear handle.
+    fn linear(from: V3, to: V3, rate: f64) -> Anchor {
+        Anchor::Linear { from, to, rate, symmetric: false }
+    }
+
+    /// A centred symmetric linear handle (`from` is the solid's centre, `to` is the `+` face).
+    fn symmetric_linear(from: V3, to: V3, rate: f64) -> Anchor {
+        Anchor::Linear { from, to, rate, symmetric: true }
+    }
+
     /// The same handle through an affine `m` (an object's frame, a part's
     /// model-to-plate frame). Lengths scale with `m`; angles do not.
     pub fn transformed(&self, m: &[[f64; 4]]) -> Anchor {
         match self {
-            Anchor::Linear { from, to, rate } => {
+            Anchor::Linear { from, to, rate, symmetric } => {
                 let d = unit(sub(*to, *from));
-                Anchor::Linear { from: xf_point(m, *from), to: xf_point(m, *to), rate: rate * len(xf_dir(m, d)) }
+                Anchor::Linear {
+                    from: xf_point(m, *from),
+                    to: xf_point(m, *to),
+                    rate: rate * len(xf_dir(m, d)),
+                    symmetric: *symmetric,
+                }
             }
             Anchor::Radius { center, axis, radius, rate } => {
                 let s = len(xf_dir(m, perp(*axis)));
@@ -219,6 +237,35 @@ impl Anchor {
             Anchor::Point { at, axes } => Anchor::Point { at: xf_point(m, *at), axes: axes.iter().map(|a| xf_dir(m, *a)).collect() },
             Anchor::Profile { origin, u, v, points } => Anchor::Profile { origin: xf_point(m, *origin), u: xf_dir(m, *u), v: xf_dir(m, *v), points: points.clone() },
             Anchor::Count { at, axis } => Anchor::Count { at: xf_point(m, *at), axis: unit(xf_dir(m, *axis)) },
+        }
+    }
+
+    /// Like [`Self::transformed`], accounting for bed-drop floor compensation when `drop_floor` is
+    /// true (a `drop: true` part whose floor at `Z = 0` is determined by this handle's solid).
+    ///
+    /// A `symmetric` linear handle grows equally along `+d` and `-d`, so bed drop lifts the solid
+    /// by `+r * |u.z|` along `+Z` per unit of value, making the tip's effective displacement along
+    /// `u` equal `r * (1 + u.z^2)` (and flipping a downward-pointing symmetric handle onto the
+    /// moving top face so it never sits immobile on the bed).
+    pub fn transformed_on_plate(&self, m: &[[f64; 4]], drop_floor: bool) -> Anchor {
+        let out = self.transformed(m);
+        if !drop_floor {
+            return out;
+        }
+        match out {
+            Anchor::Linear { from, mut to, rate, symmetric: true } => {
+                let d = sub(to, from);
+                if len(d) <= 1e-12 {
+                    return Anchor::Linear { from, to, rate, symmetric: true };
+                }
+                let mut u = unit(d);
+                if u[2] < -1e-6 {
+                    to = sub(scale(from, 2.0), to);
+                    u = scale(u, -1.0);
+                }
+                Anchor::Linear { from, to, rate: rate * (1.0 + u[2] * u[2]), symmetric: true }
+            }
+            other => other,
         }
     }
 
@@ -242,7 +289,7 @@ impl Anchor {
 
     fn with_rate(self, rate: f64) -> Anchor {
         match self {
-            Anchor::Linear { from, to, .. } => Anchor::Linear { from, to, rate },
+            Anchor::Linear { from, to, symmetric, .. } => Anchor::Linear { from, to, rate, symmetric },
             Anchor::Radius { center, axis, radius, .. } => Anchor::Radius { center, axis, radius, rate },
             Anchor::Angle { center, axis, from, radius, angle, .. } => Anchor::Angle { center, axis, from, radius, angle, rate },
             other => other,
@@ -589,7 +636,7 @@ fn hole_anchor(kind: HoleKind, diameter: f64, depth: Option<f64>, at: &[V3], dir
         ("diameter", None) => Anchor::Radius { center: p0, axis: d, radius: diameter * 0.5, rate: 0.5 },
         ("depth", None) => {
             let dep = depth.unwrap_or((hi[1] - lo[1]).max(5.0)).max(2.0);
-            Anchor::Linear { from: p0, to: add(p0, scale(d, dep)), rate: 1.0 }
+            Anchor::linear(p0, add(p0, scale(d, dep)), 1.0)
         }
         ("bore_diameter", None) => {
             let HoleKind::Counterbore { bore_diameter, .. } = kind else { return None };
@@ -597,7 +644,7 @@ fn hole_anchor(kind: HoleKind, diameter: f64, depth: Option<f64>, at: &[V3], dir
         }
         ("bore_depth", None) => {
             let HoleKind::Counterbore { bore_depth, .. } = kind else { return None };
-            Anchor::Linear { from: p0, to: add(p0, scale(d, bore_depth.max(1.0))), rate: 1.0 }
+            Anchor::linear(p0, add(p0, scale(d, bore_depth.max(1.0))), 1.0)
         }
         ("sink_diameter", None) => {
             let HoleKind::Countersink { sink_diameter, .. } = kind else { return None };
@@ -616,10 +663,10 @@ fn field_anchor(op: &Op, field: &str, index: Option<usize>, bounds: Option<(V3, 
     let corner = [hi[0], hi[1], mid[2]];
     let diag = unit([1.0, 1.0, 0.0]);
     Some(match (op, field, index) {
-        (Op::Box { size, .. } | Op::Brep { op: BrepOp::Box { size }, .. }, "size", Some(i)) if i < 3 => Anchor::Linear { from: [0.0; 3], to: scale(AXES[i], size[i] * 0.5), rate: 0.5 },
+        (Op::Box { size, .. } | Op::Brep { op: BrepOp::Box { size }, .. }, "size", Some(i)) if i < 3 => Anchor::symmetric_linear([0.0; 3], scale(AXES[i], size[i] * 0.5), 0.5),
         (Op::Box { size, radius }, "radius", None) => {
             let c = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
-            Anchor::Linear { from: c, to: add(c, scale(unit([1.0, 1.0, 1.0]), 4.0 + radius.max(0.0))), rate: 1.0 }
+            Anchor::linear(c, add(c, scale(unit([1.0, 1.0, 1.0]), 4.0 + radius.max(0.0))), 1.0)
         }
         (Op::Cylinder { radius, top_radius, height, .. } | Op::Brep { op: BrepOp::Cylinder { radius, top_radius, height }, .. }, "radius", None) => {
             let y = if (top_radius - radius).abs() > 1e-6 { -height * 0.5 } else { 0.0 };
@@ -629,10 +676,10 @@ fn field_anchor(op: &Op, field: &str, index: Option<usize>, bounds: Option<(V3, 
             if *top_radius > 0.5 {
                 Anchor::Radius { center: [0.0, height * 0.5, 0.0], axis: Y, radius: *top_radius, rate: 1.0 }
             } else {
-                Anchor::Linear { from: [0.0, height * 0.5, 0.0], to: [4.0 + top_radius.max(0.0), height * 0.5, 0.0], rate: 1.0 }
+                Anchor::linear([0.0, height * 0.5, 0.0], [4.0 + top_radius.max(0.0), height * 0.5, 0.0], 1.0)
             }
         }
-        (Op::Cylinder { height, .. } | Op::Brep { op: BrepOp::Cylinder { height, .. }, .. }, "height", None) => Anchor::Linear { from: [0.0; 3], to: [0.0, height * 0.5, 0.0], rate: 0.5 },
+        (Op::Cylinder { height, .. } | Op::Brep { op: BrepOp::Cylinder { height, .. }, .. }, "height", None) => Anchor::symmetric_linear([0.0; 3], [0.0, height * 0.5, 0.0], 0.5),
         (Op::Sphere { radius, .. } | Op::Brep { op: BrepOp::Sphere { radius }, .. }, "radius", None) => Anchor::Radius { center: [0.0; 3], axis: Y, radius: *radius, rate: 1.0 },
         (Op::Torus { radius, .. } | Op::Brep { op: BrepOp::Torus { radius, .. }, .. }, "radius", None) => Anchor::Radius { center: [0.0; 3], axis: Y, radius: *radius, rate: 1.0 },
         (Op::Torus { radius, tube, .. } | Op::Brep { op: BrepOp::Torus { radius, tube }, .. }, "tube", None) => {
@@ -640,20 +687,23 @@ fn field_anchor(op: &Op, field: &str, index: Option<usize>, bounds: Option<(V3, 
         }
         (Op::Extrude { plane, height, both, .. } | Op::Brep { op: BrepOp::Extrude { plane, height, both, .. }, .. }, "height", None) => {
             let w = plane_w(*plane);
-            let base = if *both { scale(w, -height * 0.5) } else { [0.0; 3] };
-            Anchor::Linear { from: base, to: add(base, scale(w, *height)), rate: if *both { 0.5 } else { 1.0 } }
+            if *both {
+                Anchor::symmetric_linear([0.0; 3], scale(w, *height * 0.5), 0.5)
+            } else {
+                Anchor::linear([0.0; 3], scale(w, *height), 1.0)
+            }
         }
-        (Op::Text { plane, depth, .. }, "depth", None) => Anchor::Linear { from: [0.0; 3], to: scale(plane_w(*plane), *depth), rate: 1.0 },
-        (Op::Gear { plane, gear, .. }, "thickness", None) => Anchor::Linear { from: [0.0; 3], to: scale(plane_w(*plane), gear.thickness), rate: 1.0 },
+        (Op::Text { plane, depth, .. }, "depth", None) => Anchor::linear([0.0; 3], scale(plane_w(*plane), *depth), 1.0),
+        (Op::Gear { plane, gear, .. }, "thickness", None) => Anchor::linear([0.0; 3], scale(plane_w(*plane), gear.thickness), 1.0),
         (Op::Gear { gear, .. }, "teeth", None) => Anchor::Count { at: [gear.module * (gear.teeth as f64 + 2.0) / 2.0, 0.0, 0.0], axis: [1.0, 0.0, 0.0] },
-        (Op::Thread { length, .. }, "length", None) => Anchor::Linear { from: [0.0; 3], to: [0.0, *length, 0.0], rate: 1.0 },
+        (Op::Thread { length, .. }, "length", None) => Anchor::linear([0.0; 3], [0.0, *length, 0.0], 1.0),
         (Op::Revolve { angle, .. } | Op::Brep { op: BrepOp::Revolve { angle, .. }, .. }, "angle", None) => Anchor::Angle { center: [0.0; 3], axis: Y, from: [1.0, 0.0, 0.0], radius: 0.0, angle: *angle, rate: 1.0 },
         // Modify ops (both mesh/field and exact B-rep): direct 3D drag handles
         (Op::Fillet { radius, .. } | Op::Brep { op: BrepOp::Fillet { radius, .. }, .. }, "radius", None) => {
-            Anchor::Linear { from: corner, to: add(corner, scale(diag, 4.0 + radius.max(0.0))), rate: 1.0 }
+            Anchor::linear(corner, add(corner, scale(diag, 4.0 + radius.max(0.0))), 1.0)
         }
         (Op::Chamfer { size, .. } | Op::Brep { op: BrepOp::Chamfer { size, .. }, .. }, "size", None) => {
-            Anchor::Linear { from: corner, to: add(corner, scale(diag, 4.0 + size.max(0.0))), rate: 1.0 }
+            Anchor::linear(corner, add(corner, scale(diag, 4.0 + size.max(0.0))), 1.0)
         }
         (Op::Hole { kind, diameter, depth, at, dir, .. }, f, idx) => return hole_anchor(*kind, *diameter, *depth, at, *dir, f, idx, bounds),
         (Op::Brep { op: BrepOp::Hole { kind, diameter, depth, at, dir, .. }, .. }, f, idx) => {
@@ -662,10 +712,10 @@ fn field_anchor(op: &Op, field: &str, index: Option<usize>, bounds: Option<(V3, 
         (Op::Mirror { plane, center, .. } | Op::Brep { op: BrepOp::Mirror { plane, center, .. }, .. }, "center", Some(k)) if k == mirror_axis(*plane) => {
             let mut spot = mid;
             spot[k] = center[k];
-            Anchor::Linear { from: spot, to: add(spot, scale(AXES[k], 8.0)), rate: 1.0 }
+            Anchor::linear(spot, add(spot, scale(AXES[k], 8.0)), 1.0)
         }
         (Op::Split { center, normal, .. } | Op::Brep { op: BrepOp::Split { center, normal, .. }, .. }, "center", Some(k)) if k == dominant_axis(*normal) => {
-            Anchor::Linear { from: *center, to: add(*center, scale(AXES[k], 8.0)), rate: 1.0 }
+            Anchor::linear(*center, add(*center, scale(AXES[k], 8.0)), 1.0)
         }
         (Op::Split { center, normal, pins, .. } | Op::Brep { op: BrepOp::Split { center, normal, pins, .. }, .. }, "pin", None) => {
             let axis = {
@@ -679,7 +729,7 @@ fn field_anchor(op: &Op, field: &str, index: Option<usize>, bounds: Option<(V3, 
                 let u = unit(*normal);
                 if dot(u, u) > 0.5 { u } else { Y }
             };
-            Anchor::Linear { from: *center, to: add(*center, scale(axis, pins.depth.unwrap_or(4.0).max(1.0))), rate: 1.0 }
+            Anchor::linear(*center, add(*center, scale(axis, pins.depth.unwrap_or(4.0).max(1.0))), 1.0)
         }
         (Op::Split { center, normal, .. } | Op::Brep { op: BrepOp::Split { center, normal, .. }, .. }, "pins", None) => {
             let axis = if dominant_axis(*normal) == 0 { Y } else { AXES[0] };
@@ -687,17 +737,17 @@ fn field_anchor(op: &Op, field: &str, index: Option<usize>, bounds: Option<(V3, 
         }
         (Op::Shell { thickness, .. } | Op::Brep { op: BrepOp::Shell { thickness, .. }, .. }, "thickness", None) => {
             let rim = [hi[0], hi[1], mid[2]];
-            Anchor::Linear { from: rim, to: add(rim, [4.0 + thickness.max(0.0), 0.0, 0.0]), rate: 1.0 }
+            Anchor::linear(rim, add(rim, [4.0 + thickness.max(0.0), 0.0, 0.0]), 1.0)
         }
         (Op::Offset { distance, .. } | Op::Brep { op: BrepOp::Offset { distance }, .. }, "distance", None) => {
             let side = [hi[0], mid[1], mid[2]];
             let len = if *distance >= -2.0 { 4.0 + *distance } else { 2.0 };
-            Anchor::Linear { from: side, to: add(side, [len, 0.0, 0.0]), rate: 1.0 }
+            Anchor::linear(side, add(side, [len, 0.0, 0.0]), 1.0)
         }
         (Op::Brep { op: BrepOp::Pull { by, .. }, .. }, "by", None) => {
             let top = [mid[0], hi[1], mid[2]];
             let len = if *by >= -2.0 { 4.0 + *by } else { 2.0 };
-            Anchor::Linear { from: top, to: add(top, [0.0, len, 0.0]), rate: 1.0 }
+            Anchor::linear(top, add(top, [0.0, len, 0.0]), 1.0)
         }
         _ => return None,
     })
@@ -1547,7 +1597,7 @@ fn written_handle(s: &Script, name: &str) -> Option<Anchor> {
             }
         };
         return Some(match o.proto.as_deref()? {
-            "Arrow" => Anchor::Linear { from: p3("from").unwrap_or([0.0; 3]), to: p3("to")?, rate: 1.0 },
+            "Arrow" => Anchor::linear(p3("from").unwrap_or([0.0; 3]), p3("to")?, 1.0),
             "Ring" => Anchor::Radius { center: p3("center").unwrap_or([0.0; 3]), axis: unit(dir("axis", [0.0, 1.0, 0.0])), radius: o.get("radius")?.num()? * UNIT, rate: 1.0 },
             "Stepper" => Anchor::Count { at: p3("at")?, axis: unit(dir("axis", [1.0, 0.0, 0.0])) },
             _ => return None,
@@ -2493,6 +2543,91 @@ impl Template {
                 return;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod drop_rate_tests {
+    use super::*;
+
+    /// Model-space Y-up -> plate-space Z-up with optional uniform/per-axis scale and Z offset.
+    fn plate_y_up(scale: [f64; 3], z_offset: f64) -> [[f64; 4]; 3] {
+        [
+            [scale[0], 0.0, 0.0, 100.0],
+            [0.0, 0.0, -scale[1], 100.0],
+            [0.0, scale[2], 0.0, z_offset],
+        ]
+    }
+
+    #[test]
+    fn dropped_symmetric_linear_handles_account_for_bed_drop() {
+        let h_anchor = Anchor::symmetric_linear([0.0; 3], [0.0, 15.0, 0.0], 0.5);
+        let w_anchor = Anchor::symmetric_linear([0.0; 3], [15.0, 0.0, 0.0], 0.5);
+        let d_anchor = Anchor::symmetric_linear([0.0; 3], [0.0, 0.0, 15.0], 0.5);
+        let m = plate_y_up([1.0, 1.0, 1.0], 15.0);
+
+        // Upright dropped box: vertical Height rate doubles to 1.0; horizontal Width/Depth stay 0.5.
+        match h_anchor.transformed_on_plate(&m, true) {
+            Anchor::Linear { to, rate, .. } => {
+                assert!((to[2] - 30.0).abs() < 1e-9, "top face sits at Z=30: {to:?}");
+                assert!((rate - 1.0).abs() < 1e-9, "dropped box height moves 1:1 with top face: {rate}");
+            }
+            other => panic!("expected linear anchor, got {other:?}"),
+        }
+        match w_anchor.transformed_on_plate(&m, true) {
+            Anchor::Linear { rate, .. } => assert!((rate - 0.5).abs() < 1e-9, "width stays 0.5: {rate}"),
+            other => panic!("expected linear anchor, got {other:?}"),
+        }
+        match d_anchor.transformed_on_plate(&m, true) {
+            Anchor::Linear { rate, .. } => assert!((rate - 0.5).abs() < 1e-9, "depth stays 0.5: {rate}"),
+            other => panic!("expected linear anchor, got {other:?}"),
+        }
+
+        // Non-dropped (floating / surface-placed) box keeps symmetric rate 0.5.
+        match h_anchor.transformed_on_plate(&m, false) {
+            Anchor::Linear { rate, .. } => assert!((rate - 0.5).abs() < 1e-9, "floating box height stays 0.5: {rate}"),
+            other => panic!("expected linear anchor, got {other:?}"),
+        }
+
+        // Scaled 2x along plate Z: effective rate doubles to 2.0.
+        let m_scaled = plate_y_up([1.0, 1.0, 2.0], 30.0);
+        match h_anchor.transformed_on_plate(&m_scaled, true) {
+            Anchor::Linear { rate, .. } => assert!((rate - 2.0).abs() < 1e-9, "scaled dropped box height rate: {rate}"),
+            other => panic!("expected linear anchor, got {other:?}"),
+        }
+
+        // Tilted 45° around plate X: u = [0, -s, s], rate = 0.5 * (1 + s^2) = 0.75.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let m_tilt = [
+            [1.0, 0.0, 0.0, 100.0],
+            [0.0, -s, -s, 100.0],
+            [0.0, s, -s, 15.0 * s],
+        ];
+        match h_anchor.transformed_on_plate(&m_tilt, true) {
+            Anchor::Linear { rate, .. } => assert!((rate - 0.75).abs() < 1e-9, "45° tilted dropped rate: {rate}"),
+            other => panic!("expected linear anchor, got {other:?}"),
+        }
+
+        // Upside-down 180° dropped box: arrow flips from the immobile bed face onto the moving top face.
+        let m_flip = [
+            [1.0, 0.0, 0.0, 100.0],
+            [0.0, 0.0, 1.0, 100.0],
+            [0.0, -1.0, 0.0, 15.0],
+        ];
+        match h_anchor.transformed_on_plate(&m_flip, true) {
+            Anchor::Linear { from, to, rate, .. } => {
+                assert!((from[2] - 15.0).abs() < 1e-9 && (to[2] - 30.0).abs() < 1e-9, "flipped onto top face: from={from:?} to={to:?}");
+                assert!((rate - 1.0).abs() < 1e-9, "flipped dropped box height rate: {rate}");
+            }
+            other => panic!("expected linear anchor, got {other:?}"),
+        }
+
+        // One-sided (non-symmetric) handles are unaffected by bed-drop adjustment.
+        let one_sided = Anchor::linear([0.0; 3], [0.0, 30.0, 0.0], 1.0);
+        match one_sided.transformed_on_plate(&m, true) {
+            Anchor::Linear { rate, .. } => assert!((rate - 1.0).abs() < 1e-9, "one-sided rate unchanged: {rate}"),
+            other => panic!("expected linear anchor, got {other:?}"),
+        }
     }
 }
 

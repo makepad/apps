@@ -2527,7 +2527,21 @@ impl GnSectionFsg {
             ) {
                 Ok(v) => v,
                 Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => return Err(e),
-                Err(_) => return Ok(None),
+                Err(_) => {
+                    let mut lin = [0.0_f64; 4];
+                    for (q, sq) in lin.iter_mut().enumerate() {
+                        *sq = (1.0 - u) * param(a, q, 0, 0) + u * param(b, q, 0, 0);
+                    }
+                    match solve_top(
+                        k, faces, center, s, lin, r, side, tr, tol_s, n, None, false, law,
+                    ) {
+                        Ok(v) => v,
+                        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                            return Err(e);
+                        }
+                        Err(_) => return Ok(None),
+                    }
+                }
             };
             if equal_area {
                 match gn_station_thumbweight(k, n, rr, &mut st) {
@@ -2581,6 +2595,8 @@ impl GnSectionFsg {
         }
 
         let mut bounds = vec![-1.0_f64; stations.len().saturating_sub(1)];
+        let mut raw_errs = vec![0.0_f64; bounds.len()];
+        let mut wide_turns = vec![false; bounds.len()];
         let mut mids: Vec<Option<(GnStation, StationRows)>> = vec![None; bounds.len()];
         let (mut certifications, mut halvings) = (0_usize, 0_usize);
         let budget = bounds
@@ -2589,6 +2605,7 @@ impl GnSectionFsg {
             .saturating_add(self.halving_budget);
         let mut parents: Vec<Option<f64>> = vec![None; bounds.len()];
         let mut stalled: Vec<u32> = vec![0; bounds.len()];
+        let mut rounds = 0_u32;
 
         loop {
             let mut all = true;
@@ -2619,7 +2636,9 @@ impl GnSectionFsg {
                 if !err.is_finite() {
                     return Ok(None);
                 }
-                if rail_turn_wide(a, b) {
+                let wide_turn = rail_turn_wide(a, b);
+                let mut raw_err = err;
+                if wide_turn {
                     err = smax(err, target);
                 } else if err <= pass_tol {
                     // Check an asymmetric interior point so an odd error vanishing at 0.5 cannot slip past.
@@ -2637,14 +2656,27 @@ impl GnSectionFsg {
                     if !err.is_finite() {
                         return Ok(None);
                     }
+                    raw_err = err;
                 }
                 let est = 2.0 * err;
                 bounds[j] = est;
-                if let Some(parent) = parents[j] {
-                    let stalled_here = parent.is_finite() && est.is_finite() && est > 0.5 * parent;
+                raw_errs[j] = raw_err;
+                wide_turns[j] = wide_turn;
+                if wide_turn {
+                    // Wide-angle subdivision halves the turn each round; the synthetic `target`
+                    // floor must not falsely trigger stall detection.
+                    stalled[j] = 0;
+                } else if let Some(parent) = parents[j] {
+                    let stalled_here =
+                        parent.is_finite() && raw_err.is_finite() && raw_err > 0.5 * parent;
                     stalled[j] = if stalled_here { stalled[j] + 1 } else { 0 };
-                    if est > target && stalled[j] >= MAX_STALLED_HALVINGS {
-                        return Ok(None);
+                    if raw_err > target && stalled[j] >= MAX_STALLED_HALVINGS {
+                        // True pointwise error exceeds `target` and failed to halve across 4 rounds:
+                        // exact 4D interval bounds are strictly looser and cannot converge either.
+                        return Err(SolidError::NotConverged {
+                            operation: OP_CERTIFY,
+                            iterations: rounds,
+                        });
                     }
                 }
                 if est > target {
@@ -2657,6 +2689,19 @@ impl GnSectionFsg {
             }
             let over = bounds.iter().filter(|&&bj| !(bj <= target)).count();
             if halvings + over > budget || stations.len() + over > GN_MAX_STATIONS {
+                let proved_over = bounds
+                    .iter()
+                    .zip(&raw_errs)
+                    .any(|(&bj, &re)| !(bj <= target) && re > target);
+                if proved_over || stations.len() + over > GN_MAX_STATIONS {
+                    return Err(SolidError::blend(
+                        OP_CERTIFY,
+                        BlendFailure::NotCertified {
+                            halvings,
+                            stations: stations.len(),
+                        },
+                    ));
+                }
                 return Ok(None);
             }
             halvings += over;
@@ -2664,6 +2709,8 @@ impl GnSectionFsg {
             let mut next_rows = Vec::with_capacity(stations.len() + over);
             let mut next_own = Vec::with_capacity(stations.len() + over);
             let mut next_bounds = Vec::with_capacity(bounds.len() + over);
+            let mut next_raw = Vec::with_capacity(bounds.len() + over);
+            let mut next_wide = Vec::with_capacity(bounds.len() + over);
             let mut next_parents = Vec::with_capacity(bounds.len() + over);
             let mut next_stalled = Vec::with_capacity(bounds.len() + over);
             for j in 0..bounds.len() {
@@ -2673,6 +2720,8 @@ impl GnSectionFsg {
                 let bj = bounds[j];
                 if bj <= target {
                     next_bounds.push(bj);
+                    next_raw.push(raw_errs[j]);
+                    next_wide.push(false);
                     next_parents.push(None);
                     next_stalled.push(0);
                     continue;
@@ -2680,13 +2729,18 @@ impl GnSectionFsg {
                 let Some((st_mid, r_mid)) = mids[j].take() else {
                     return Ok(None);
                 };
+                let parent = (!wide_turns[j]).then_some(raw_errs[j]);
                 next_st.push(st_mid);
                 next_own.push(r_mid.clone());
                 next_rows.push(r_mid);
                 next_bounds.push(-1.0);
                 next_bounds.push(-1.0);
-                next_parents.push(Some(bj));
-                next_parents.push(Some(bj));
+                next_raw.push(0.0);
+                next_raw.push(0.0);
+                next_wide.push(false);
+                next_wide.push(false);
+                next_parents.push(parent);
+                next_parents.push(parent);
                 next_stalled.push(stalled[j]);
                 next_stalled.push(stalled[j]);
             }
@@ -2699,9 +2753,12 @@ impl GnSectionFsg {
             rows = next_rows;
             own_rows = next_own;
             bounds = next_bounds;
+            raw_errs = next_raw;
+            wide_turns = next_wide;
             parents = next_parents;
             stalled = next_stalled;
             mids = vec![None; bounds.len()];
+            rounds = rounds.saturating_add(1);
         }
         let mut bound = 0.0_f64;
         for &b in &bounds {

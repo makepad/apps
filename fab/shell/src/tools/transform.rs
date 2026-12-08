@@ -202,9 +202,12 @@ struct Drag {
     base: Pose,
     /// What it turns and scales about (mm): its origin (a part's on the plate at its bottom).
     pivot: [f64; 3],
-    /// The part's model origin Z (mm) and drop state at drag start, for preserving or updating
-    /// 3D elevation in Design view.
-    origin_z: f64,
+    /// The part's bottom Z (mm) captured at drag start so mid-drag scaling/nudging never shifts
+    /// the pivot plane on tilted parts.
+    start_min_z: f64,
+    /// The part's model origin (mm) and drop state at drag start, for preserving or updating
+    /// placement coordinates (even when `pivot` differs from `origin`, e.g. linked sketch solids).
+    origin: [f64; 3],
     dropped: bool,
     rotate: f64,
     scale: [f64; 3],
@@ -355,8 +358,23 @@ pub(crate) fn pivot_in(state: &AppState, part: &PlatePart) -> [f64; 3] {
 }
 
 /// The sketch's solid `part` is, if it is one: its sketch, its name and how it is made.
+/// Matches both base parts (`sketch1/extrude1`) and linked instances (`sketch1~1/extrude1`) by
+/// emitted solid id so shared sketch handles and visual pivots work on every linked instance.
 pub(crate) fn sketch_solid(state: &AppState, part: &PlatePart) -> Option<(String, String, SketchMake)> {
-    state.plate.sketch_solids.iter().find(|(i, n, _)| *i == part.script && *n == part.name).cloned()
+    let emitted = part.object.split_once('/').map_or(part.name.as_str(), |(_, n)| n);
+    let stem = emitted.strip_suffix("_done").unwrap_or(emitted);
+    state
+        .plate
+        .sketch_solids
+        .iter()
+        .find(|(i, n, _)| *i == part.script && (*n == stem || *n == emitted || *n == part.name))
+        .cloned()
+}
+
+/// True when moving/rotating/scaling `part` should rewrite its sketch splines directly (unlinked
+/// base solid). Linked instances transform independently via placement edits while sharing geometry.
+fn moves_as_sketch(state: &AppState, part: &PlatePart) -> bool {
+    !crate::ui::parts::is_linked_instance(state, part)
 }
 
 /// The splines a sketch's solid is made from (a wall's rim follows its outline: not one).
@@ -602,23 +620,32 @@ fn sketch_moved(state: &AppState, part: &PlatePart, instance: &str, name: &str, 
     sketch_transformed(state, part, instance, name, make, &delta)
 }
 
-/// If `part` is a sketch solid, build a `SketchMove` shifting its input splines (or composed region) by `by` (mm).
+/// If `part` is an unlinked sketch solid, build a `SketchMove` shifting its input splines (or composed region) by `by` (mm).
 pub(crate) fn sketch_shifted(state: &AppState, part: &PlatePart, by: [f64; 3]) -> Option<PartAction> {
+    if !moves_as_sketch(state, part) {
+        return None;
+    }
     let (instance, name, make) = sketch_solid(state, part)?;
     let delta = pose_turn_shift(vec3(0.0, 0.0, 0.0), 0.0, mm_to_world(by));
     Some(sketch_transformed(state, part, &instance, &name, &make, &delta))
 }
 
-/// If `part` is a sketch solid, build a `SketchMove` rotating it by `delta_deg` CCW about its pivot.
+/// If `part` is an unlinked sketch solid, build a `SketchMove` rotating it by `delta_deg` CCW about its pivot.
 pub(crate) fn sketch_turned(state: &AppState, part: &PlatePart, delta_deg: f64) -> Option<PartAction> {
+    if !moves_as_sketch(state, part) {
+        return None;
+    }
     let (instance, name, make) = sketch_solid(state, part)?;
     let about = mm_to_world(pivot_in(state, part));
     let delta = pose_turn_shift(about, delta_deg as f32, vec3(0.0, 0.0, 0.0));
     Some(sketch_transformed(state, part, &instance, &name, &make, &delta))
 }
 
-/// If `part` is a sketch solid, build a `SketchMove` scaling it by `factors` along its own axes about its pivot.
+/// If `part` is an unlinked sketch solid, build a `SketchMove` scaling it by `factors` along its own axes about its pivot.
 pub(crate) fn sketch_scaled(state: &AppState, part: &PlatePart, factors: [f64; 3]) -> Option<PartAction> {
+    if !moves_as_sketch(state, part) {
+        return None;
+    }
     let (instance, name, make) = sketch_solid(state, part)?;
     let about = mm_to_world(pivot_in(state, part));
     let delta = pose_stretch_about(about, &part_axes(part.turn), factors.map(|f| f as f32));
@@ -663,6 +690,9 @@ fn drag_pose(drag: &Drag) -> Pose {
 /// part's live pose (`nudge * placement`), including a wall's top rim (none: where it is).
 pub(crate) fn spline_shown(state: &AppState, s: &SketchSpline) -> Option<SketchSpline> {
     let matching = |p: &PlatePart| -> Option<Pose> {
+        if !moves_as_sketch(state, p) {
+            return None;
+        }
         let (instance, _, make) = sketch_solid(state, p)?;
         if instance != s.instance || !shown_inputs(&make).contains(&s.name.as_str()) {
             return None;
@@ -1308,7 +1338,7 @@ impl FabPartGizmo {
             GizmoModal::Axis { axis, plane } => {
                 let d = self.drag.clone().filter(|_| self.modal)?;
                 let is_feature = d.feature.is_some();
-                let sketch = !is_feature && state.plate.parts.get(d.part).is_some_and(|p| sketch_solid(state, p).is_some());
+                let sketch = !is_feature && state.plate.parts.get(d.part).is_some_and(|p| sketch_solid(state, p).is_some() && moves_as_sketch(state, p));
                 let h = match (d.handle, axis, plane) {
                     (h, ..) if is_move(h) => match (axis, plane) {
                         (0, false) | (1, true) => Handle::MoveX,
@@ -1404,7 +1434,8 @@ impl FabPartGizmo {
                         feature: Some(b),
                         base: POSE_IDENTITY,
                         pivot: o,
-                        origin_z: o[2],
+                        start_min_z: o[2],
+                        origin: o,
                         dropped: false,
                         rotate: 0.0,
                         scale: [1.0; 3],
@@ -1457,7 +1488,8 @@ impl FabPartGizmo {
                     start_z,
                     base,
                     pivot: o,
-                    origin_z: part.origin[2],
+                    start_min_z: part.min_mm[2],
+                    origin: part.origin,
                     dropped: part.dropped,
                     rotate: part.rotate,
                     scale: part.scale,
@@ -1557,7 +1589,7 @@ impl FabPartGizmo {
             }
             Step::Move(fe) => {
                 let Some(mut drag) = self.drag.clone() else { return };
-                let z = state.plate.parts.get(drag.part).map(|p| shown_part(state, p).min_mm[2]).unwrap_or(0.0);
+                let z = drag.start_min_z;
                 let element = state.plate.parts.get(drag.part).and_then(|p| p.element);
                 let about = mm_to_world([drag.pivot[0], drag.pivot[1], z]);
                 drag.pointer = fe.abs;
@@ -1648,30 +1680,32 @@ impl FabPartGizmo {
                     crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
                     return;
                 }
-                // a sketch's solid: its splines go where it goes, the solid with them
+                // an unlinked sketch's solid: its splines go where it goes, the solid with them
                 if let Some(part) = state.plate.parts.get(drag.part) {
-                    if let Some((instance, name, make)) = sketch_solid(state, part) {
-                        let did = match drag.handle {
-                            Handle::Tilt(_) => false,
-                            Handle::Turn => drag.turn != 0.0,
-                            Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => drag.by.iter().any(|b| (b - 1.0).abs() > 1e-4),
-                            _ => drag.offset != [0.0; 3],
-                        };
-                        if did {
-                            cx.action(sketch_moved(state, part, &instance, &name, &make, &drag));
-                        } else {
-                            Self::restore_part(state, &drag);
+                    if moves_as_sketch(state, part) {
+                        if let Some((instance, name, make)) = sketch_solid(state, part) {
+                            let did = match drag.handle {
+                                Handle::Tilt(_) => false,
+                                Handle::Turn => drag.turn != 0.0,
+                                Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => drag.by.iter().any(|b| (b - 1.0).abs() > 1e-4),
+                                _ => drag.offset != [0.0; 3],
+                            };
+                            if did {
+                                cx.action(sketch_moved(state, part, &instance, &name, &make, &drag));
+                            } else {
+                                Self::restore_part(state, &drag);
+                            }
+                            crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
+                            return;
                         }
-                        crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
-                        return;
                     }
                 }
-                let o = drag.pivot;
+                let o = drag.origin;
                 match drag.handle {
                     Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost => {
                         if drag.offset != [0.0; 3] {
                             let z = if state.modeling() && (drag.handle == Handle::MoveZ || !drag.dropped) {
-                                Some(drag.origin_z + drag.offset[2])
+                                Some(drag.origin[2] + drag.offset[2])
                             } else {
                                 None
                             };
@@ -1696,8 +1730,12 @@ impl FabPartGizmo {
                             while r <= -180.0 {
                                 r += 360.0;
                             }
-                            let z = (state.modeling() && !drag.dropped).then_some(drag.origin_z);
-                            cx.action(PartAction::Place { object: drag.object, at: [o[0], o[1]], z, rotate: r });
+                            let (s, c) = drag.turn.to_radians().sin_cos();
+                            let rx = o[0] - drag.pivot[0];
+                            let ry = o[1] - drag.pivot[1];
+                            let at = [drag.pivot[0] + c * rx - s * ry, drag.pivot[1] + s * rx + c * ry];
+                            let z = (state.modeling() && !drag.dropped).then_some(drag.origin[2]);
+                            cx.action(PartAction::Place { object: drag.object, at, z, rotate: r });
                         } else {
                             Self::restore_part(state, &drag);
                         }
@@ -1740,7 +1778,7 @@ impl FabPartGizmo {
         let size = part.size();
         let tilt_mid = [base[0], base[1], base[2] + size[2] * 0.5];
         let Some(mut shapes) = self.build_shapes(cx, state, base, tilt_mid, size, part.max_mm, state.modeling(), Some(&axes)) else { return DrawStep::done() };
-        if sketch_solid(state, rest).is_some() {
+        if sketch_solid(state, rest).is_some() && moves_as_sketch(state, rest) {
             shapes.tilt = [Vec::new(), Vec::new()];
         }
         self.shapes = Some(shapes.clone());
@@ -1994,5 +2032,71 @@ mod tests {
         let want_centre = proj.project(mm_to_world(off.pivot())).unwrap();
         let corner_origin = proj.project(mm_to_world(off.origin)).unwrap();
         assert!((want_centre - corner_origin).length() > 100.0, "subobject center is well separated from bed corner origin");
+    }
+
+    #[test]
+    fn linked_sketch_solid_shares_extrusion_lookup_but_transforms_independently() {
+        let mut state = AppState::default();
+        let make = SketchMake::Extrude {
+            of: "spline1".into(),
+            height: 20.0,
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: 1.0,
+            twist: 0.0,
+        };
+        state.plate.sketch_solids.push(("sketch1".into(), "extrude1".into(), make.clone()));
+        state.plate.sketches.push(SketchSpline {
+            instance: "sketch1".into(),
+            name: "spline1".into(),
+            points: vec![[40.0, 30.0], [60.0, 30.0], [60.0, 50.0], [40.0, 50.0]],
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        });
+        let base = PlatePart {
+            object: "sketch1/extrude1".into(),
+            script: "sketch1".into(),
+            link: 0,
+            name: "extrude1".into(),
+            origin: [0.0, 0.0, 0.0],
+            min_mm: [40.0, 30.0, 0.0],
+            max_mm: [60.0, 50.0, 20.0],
+            ..Default::default()
+        };
+        state.plate.parts.push(base.clone());
+        // Before any linked clone exists, moving the base sketch solid edits the sketch splines.
+        assert!(sketch_solid(&state, &base).is_some());
+        assert!(sketch_shifted(&state, &base, [10.0, 0.0, 0.0]).is_some());
+
+        // Add a linked instance shifted +30mm in X (real sketch extrusions emit `<name>_done`).
+        let clone = PlatePart {
+            object: "sketch1~1/extrude1_done".into(),
+            script: "sketch1".into(),
+            link: 1,
+            name: "extrude1 2".into(),
+            origin: [30.0, 0.0, 0.0],
+            min_mm: [70.0, 30.0, 0.0],
+            max_mm: [90.0, 50.0, 20.0],
+            ..Default::default()
+        };
+        state.plate.parts.push(clone.clone());
+
+        // Both base and clone still resolve their shared SketchMake (for extrusion handles & pivot),
+        // while transform shifts/turns/scales return None so each instance moves via PartAction::Place.
+        assert_eq!(sketch_solid(&state, &clone).map(|(i, n, _)| (i, n)), Some(("sketch1".into(), "extrude1".into())));
+        assert!(sketch_shifted(&state, &base, [10.0, 0.0, 0.0]).is_none());
+        assert!(sketch_shifted(&state, &clone, [10.0, 0.0, 0.0]).is_none());
+        assert!(sketch_turned(&state, &clone, 45.0).is_none());
+        assert!(sketch_scaled(&state, &clone, [1.5, 1.5, 1.5]).is_none());
+        let piv = pivot_in(&state, &clone);
+        assert!((piv[0] - 80.0).abs() < 1e-3 && (piv[1] - 40.0).abs() < 1e-3, "linked sketch pivot sits on cloned solid: {piv:?}");
     }
 }

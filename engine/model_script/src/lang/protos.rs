@@ -1004,8 +1004,12 @@ pub const PROTOS: &[Proto] = &[
         o("at", "Position", Kind::Point, false, "[x y z]"),
         f("rotate", "Rotation", Kind::Rotation, false, -2.0 * std::f64::consts::PI, 2.0 * std::f64::consts::PI, DEG, "[x y z]"),
     ], example: "Frame{name: \"datum\" at: [0 10mm 0] rotate: [-90° 0 0]}" },
-    Proto { name: "Section", call: "", args: &[], group: Group::Sketch, help: "One section of a Loft: one outline at a distance along the plane's normal.", fields: &[
-        SKETCH, f("at", "At", Kind::Length, true, -2000.0 * MM, 2000.0 * MM, 0.5 * MM, ""),
+    Proto { name: "Section", call: "", args: &[], group: Group::Sketch, help: "One section of a Loft: one outline at a distance along the plane's normal, or on its own 3D (origin, u, v) frame.", fields: &[
+        SKETCH,
+        f("at", "At", Kind::Length, false, -2000.0 * MM, 2000.0 * MM, 0.5 * MM, ""),
+        o("origin", "Origin", Kind::Point, false, "optional 3D section origin [x y z]"),
+        o("u", "U axis", Kind::Point, false, "optional unit 3D section U axis [x y z]"),
+        o("v", "V axis", Kind::Point, false, "optional unit 3D section V axis [x y z]"),
     ], example: "Section{sketch: Circle{radius: 10mm} at: 40mm}" },
     Proto { name: "LoftRing", call: "", args: &[], group: Group::Sketch, help: "One planar outline of a RingLoft in its own (u, v) frame. Its axes are unit and perpendicular; its points are star-shaped about at and counter-clockwise seen from u x v.", fields: &[
         o("at", "Origin", Kind::Point, true, "[x y z]"),

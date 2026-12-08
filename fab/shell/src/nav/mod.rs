@@ -1009,6 +1009,9 @@ impl Navigator {
                 InputResponse::consumed()
             }
             ViewportInputKind::KeyDown { key, mods, repeat } => {
+                if crate::tools::creation_text_active() {
+                    return InputResponse::default();
+                }
                 self.handle_orbit_key(cx, state, key, mods, repeat)
             }
             ViewportInputKind::KeyUp { key, .. } => {

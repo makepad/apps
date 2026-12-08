@@ -116,6 +116,13 @@ fn pie_action(slot: u8) -> ShellAction {
     }
 }
 
+static PIE_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the Q view pie is currently open on any viewport.
+pub fn active() -> bool {
+    PIE_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabViewPie {
     #[deref]
@@ -160,6 +167,7 @@ impl FabViewPie {
             Event::Pinch(_) if self.pie.is_some() => true,
             Event::WindowLostFocus(_) | Event::Pause | Event::Background if self.pie.is_some() => {
                 self.pie = None;
+                PIE_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.view.redraw(cx);
                 false
             }
@@ -172,6 +180,7 @@ impl FabViewPie {
                     let hi = view.pos + view.size - reach;
                     let centre = dvec2(self.pointer.x.clamp(lo.x, hi.x.max(lo.x)), self.pointer.y.clamp(lo.y, hi.y.max(lo.y)));
                     self.pie = Some((centre, pie_hot(centre, self.pointer)));
+                    PIE_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
                     // what it takes acts on this view
                     if let Some(pane) = self.pane {
                         state.view.pressed_pane = Some(pane);
@@ -182,6 +191,7 @@ impl FabViewPie {
             }
             Event::KeyUp(ke) if ke.key_code == KeyCode::KeyQ => {
                 if let Some((_, hot)) = self.pie.take() {
+                    PIE_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
                     if let Some(slot) = hot {
                         cx.action(pie_action(slot));
                     }
@@ -191,6 +201,7 @@ impl FabViewPie {
             }
             Event::KeyDown(ke) if ke.key_code == KeyCode::Escape && self.pie.is_some() => {
                 self.pie = None;
+                PIE_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.view.redraw(cx);
                 true
             }
@@ -198,6 +209,7 @@ impl FabViewPie {
             Event::MouseDown(e) if self.pie.is_some() => {
                 e.handled.set(self.view.area());
                 if let Some((centre, _)) = self.pie.take() {
+                    PIE_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
                     if let Some(slot) = pie_hot(centre, e.abs) {
                         cx.action(pie_action(slot));
                     }

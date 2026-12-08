@@ -191,6 +191,9 @@ pub struct Pick {
     pub tint: Vec<(u32, f32)>,
     /// A crease's way at its point (model frame, unit): the view draws a short tick along it.
     pub tick: Option<(P3, P3)>,
+    /// True when this face pick lands on an editable fillet/chamfer bevel step so the UI can
+    /// re-open the direct bidirectional Edge Bevel gizmo on it.
+    pub editable_bevel: bool,
 }
 
 impl Pick {
@@ -290,6 +293,38 @@ struct IdAt {
     within: Vec<u32>,
     joins: Vec<(usize, usize, SdfOp, f64)>,
     node: SdfNode,
+}
+
+/// True when `edge_id` is a longitudinal boundary edge between bevel face `face_id` and one of
+/// its own `Role::Blend` / `Role::Corner` parent faces (NOT a cross-corner miter/arc edge where
+/// two sibling bevel faces of the same step meet).
+fn is_bevel_face_own_edge(b: &fab_model::eval::ExactBody, edge_id: u32, face_id: u32) -> bool {
+    use makepad_csg_graph::edges::Role;
+    let Some(edge) = b.edges.iter().find(|e| e.id == edge_id) else { return false };
+    if edge.faces.len() != 2 || !edge.faces.contains(&face_id) {
+        return false;
+    }
+    let Some(&other_id) = edge.faces.iter().find(|&&f| f != face_id) else { return false };
+    let Some(face) = b.faces.iter().find(|f| f.id == face_id) else { return false };
+    let Some(other) = b.faces.iter().find(|f| f.id == other_id) else { return false };
+    let face_blend_origin = face
+        .names
+        .iter()
+        .find_map(|n| matches!(n.role, Role::Blend(..) | Role::Corner(..)).then_some(n.origin));
+    if let Some(orig) = face_blend_origin {
+        let other_same_blend = other
+            .names
+            .iter()
+            .any(|n| n.origin == orig && matches!(n.role, Role::Blend(..)));
+        if other_same_blend {
+            return false;
+        }
+    }
+    face.names.iter().any(|n| match &n.role {
+        Role::Blend(a, c) => other.names.iter().any(|o| o == a.as_ref() || o == c.as_ref()),
+        Role::Corner(round) => other.names.iter().any(|o| round.iter().any(|r| o == r)),
+        _ => false,
+    })
 }
 
 /// The solid face `face` of exact solid `on` comes from: the part of the name a pick
@@ -725,11 +760,50 @@ impl Session {
                 format!("The whole printed object `{}` ({}{}).{}", first.short, first.builder, size(&first), wall_words),
             ),
             Kind::Face | Kind::Edge | Kind::Chain => {
-                let (label, write, what, (selector, written), outline) = self.describe_exact(want, &first, want.at)?;
-                return Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at, bounds: first.bounds, label, write, what: format!("{what}{wall_words}"), selector: Some(selector), written, named: want.named.clone(), outline, tint, tick });
+                let (label, write, what, (selector, written), outline, editable_bevel) = self.describe_exact(want, &first, want.at)?;
+                return Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at, bounds: first.bounds, label, write, what: format!("{what}{wall_words}"), selector: Some(selector), written, named: want.named.clone(), outline, tint, tick, editable_bevel });
             }
         };
-        Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at, bounds: first.bounds, label, write, what, selector: None, written: None, named: None, outline: Vec::new(), tint, tick })
+        // On an exact solid, also outline Feature and Body picks so hovering/clicking in Feature
+        // and Body selection modes gives crisp 3D edge feedback in the viewport.
+        let outline = if matches!(want.kind, Kind::Feature | Kind::Body) {
+            if let Ok(Some(b)) = self.exact_body(&want.on) {
+                match want.kind {
+                    Kind::Feature => {
+                        let fids: Vec<u32> = b.faces.iter()
+                            .filter(|f| exact_feature(&b, f.id, &want.on).as_deref() == Some(first.id.as_str()))
+                            .map(|f| f.id)
+                            .collect();
+                        if !fids.is_empty() {
+                            b.edges.iter()
+                                .filter(|e| e.faces.iter().any(|f| fids.contains(f)))
+                                .take(256)
+                                .map(|e| e.points.clone())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Kind::Body => {
+                        let mut lines: Vec<Vec<P3>> = b.edges.iter()
+                            .filter(|e| !e.smooth)
+                            .take(256)
+                            .map(|e| e.points.clone())
+                            .collect();
+                        if lines.is_empty() {
+                            lines = b.edges.iter().take(256).map(|e| e.points.clone()).collect();
+                        }
+                        lines
+                    }
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at, bounds: first.bounds, label, write, what, selector: None, written: None, named: None, outline, tint, tick, editable_bevel: false })
     }
 
     /// What the view's ray (plate frame) points at, as `kind` asks (`None`: as it lands).
@@ -821,7 +895,39 @@ impl Session {
         let reach = if edgy { 3.0 * tol } else { tol };
         let Some(at) = self.eval.object_exact_at(on, p, reach)? else { return Ok(None) };
         let face = at.face.and_then(|f| inspect::face_pick(&b, f));
-        let edge = at.edge.and_then(|id| b.edges.iter().find(|e| e.id == id)).and_then(|e| inspect::edge_pair(&b, e));
+        let is_blend_face = |fid: u32| {
+            b.faces
+                .iter()
+                .find(|f| f.id == fid)
+                .is_some_and(|f| f.names.iter().any(|n| matches!(n.role, makepad_csg_graph::edges::Role::Blend(..))))
+        };
+        let edge_of = |id: u32| {
+            let e = b.edges.iter().find(|e| e.id == id)?;
+            let pair = inspect::edge_pair(&b, e)?;
+            let blends = e.faces.iter().filter(|&&f| is_blend_face(f)).count();
+            Some((blends, pair))
+        };
+        let chained = at.chain.len() > 1;
+        let edge = if chained {
+            // Canonical anchor for the chain: prefer non-blend faces (so clicking either the
+            // straight edge or its beveled continuation yields the same clean selector,
+            // deduplicates Shift-clicks, and supplies planar face normals for drag gizmos).
+            at.chain
+                .iter()
+                .filter_map(|&id| edge_of(id))
+                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                .map(|(_, pair)| pair)
+        } else {
+            at.edge.and_then(|id| edge_of(id)).map(|(_, pair)| pair)
+        };
+        let edge_kind = if chained { Kind::Chain } else { Kind::Edge };
+        let hit_bevel_face = at.face.filter(|&fid| {
+            crate::round::bevel_origin_solid(&b, fid)
+                .is_some_and(|(_, sid)| self.existing_bevel_for_solid(on, &sid).is_some())
+        });
+        let prefer_bevel_face = hit_bevel_face.is_some_and(|fid| {
+            edge.is_none() || at.edge.is_some_and(|eid| is_bevel_face_own_edge(&b, eid, fid))
+        });
         let want = |kind: Kind, named: Named| Some(Want { kind, on: on.to_string(), solids: vec![object.to_string()], at: Some(p), named: Some(named) });
         Ok(match kind {
             Some(Kind::Body) => None,
@@ -831,22 +937,56 @@ impl Session {
                 Some(pair) => want(Kind::Chain, Named::Edge(pair)),
                 None => return Err(format!("no edge within {} pixels: point nearer an edge", 3.0 * NEAR_PX)),
             },
-            Some(_) if edgy => match edge {
-                Some(pair) => want(Kind::Edge, Named::Edge(pair)),
-                None => return Err(format!("no edge within {} pixels: point nearer an edge", 3.0 * NEAR_PX)),
-            },
-            _ => match (edge, face) {
-                (Some(pair), _) => want(Kind::Edge, Named::Edge(pair)),
-                (None, Some(f)) => want(Kind::Face, Named::Face(f)),
-                _ => None,
-            },
+            Some(_) if edgy => {
+                if prefer_bevel_face {
+                    face.and_then(|f| want(Kind::Face, Named::Face(f)))
+                } else if let Some(pair) = edge {
+                    want(edge_kind, Named::Edge(pair))
+                } else {
+                    // When hovering/clicking near a narrow filleted edge whose tangent boundaries
+                    // are smooth, snap to its editable bevel face within `reach` so already-beveled
+                    // edges remain easy to re-select and adjust in Edge selection mode.
+                    let near_smooth_bevel = b
+                        .edges
+                        .iter()
+                        .filter(|e| e.smooth)
+                        .filter_map(|e| {
+                            let d = polyline_distance(&e.points, p);
+                            if d > reach {
+                                return None;
+                            }
+                            let bf = e.faces.iter().copied().find(|&fid| {
+                                crate::round::bevel_origin_solid(&b, fid)
+                                    .is_some_and(|(_, sid)| self.existing_bevel_for_solid(on, &sid).is_some())
+                            })?;
+                            Some((d, bf))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .and_then(|(_, bf)| inspect::face_pick(&b, bf));
+                    match near_smooth_bevel {
+                        Some(f) => want(Kind::Face, Named::Face(f)),
+                        None => return Err(format!("no edge within {} pixels: point nearer an edge", 3.0 * NEAR_PX)),
+                    }
+                }
+            }
+            _ => {
+                if prefer_bevel_face {
+                    face.and_then(|f| want(Kind::Face, Named::Face(f)))
+                } else {
+                    match (edge, face) {
+                        (Some(pair), _) => want(edge_kind, Named::Edge(pair)),
+                        (None, Some(f)) => want(Kind::Face, Named::Face(f)),
+                        _ => None,
+                    }
+                }
+            }
         })
     }
 
     /// An exact pick (face, edge or chain) found by its names on this build: what to write, what it
-    /// is, its selector (as text and as names) and outline. `at`: where it was pointed at (it
-    /// chooses among an edge's pieces).
-    fn describe_exact(&mut self, want: &Want, first: &Facts, at: Option<P3>) -> Result<(String, Vec<String>, String, (String, Option<Written>), Vec<Vec<P3>>), String> {
+    /// is, its selector (as text and as names), outline, and whether it is an editable bevel face.
+    /// `at`: where it was pointed at (it chooses among an edge's pieces).
+    fn describe_exact(&mut self, want: &Want, first: &Facts, at: Option<P3>) -> Result<(String, Vec<String>, String, (String, Option<Written>), Vec<Vec<P3>>, bool), String> {
         let b = self.exact_body(&want.on)?.ok_or_else(|| format!("`{}` is no longer an exact solid", short(&want.on)))?;
         let named = want.named.clone().ok_or("an exact pick without its names")?;
         let statement = |f: &Facts| f.statement.as_ref().map_or(String::new(), |(place, text)| format!(" at {place} `{text}`"));
@@ -862,7 +1002,18 @@ impl Session {
             Named::Face(name) => {
                 let pieces: Vec<&makepad_csg_graph::BrepEntity> = b.faces.iter().filter(|f| inspect::face_holds(&b, f.id, &name)).collect();
                 let Some(face) = pieces.first().copied() else { return Err(format!("`{}` has no face `{name}` any more", short(&want.on))) };
-                let ids: Vec<u32> = pieces.iter().map(|f| f.id).collect();
+                let bevel_info = crate::round::bevel_origin_solid(&b, face.id).and_then(|(origin_key, sid)| {
+                    self.existing_bevel_for_solid(&want.on, &sid).map(|(_, signed_val)| (origin_key, signed_val))
+                });
+                let ids: Vec<u32> = if let Some((origin_key, _)) = bevel_info {
+                    b.faces
+                        .iter()
+                        .filter(|f| crate::round::bevel_origin_solid(&b, f.id).is_some_and(|(k, _)| k == origin_key))
+                        .map(|f| f.id)
+                        .collect()
+                } else {
+                    pieces.iter().map(|f| f.id).collect()
+                };
                 let outline = b.edges.iter().filter(|e| e.faces.iter().any(|f| ids.contains(f))).map(|e| e.points.clone()).collect();
                 let area: f64 = pieces.iter().map(|f| f.size).sum();
                 let normal = face.normal.map_or(String::new(), |n| format!(", facing [{:.2} {:.2} {:.2}]", n[0], n[1], n[2]));
@@ -871,7 +1022,16 @@ impl Session {
                 let write = vec![format!("`{name}`: a face of {of}{comes}. A shell opens it with `{{open: {name}}}`; an edge of it is `m.edge({name}, <the other face>)`")];
                 let what = format!("The face `{name}` of `{}`: {}, {:.1} mm²{normal}{split}.", short(&want.on), face.kind, area);
                 let written = inspect::face_named(&b, face.id, &name).map(|n| Written::new(&b, WrittenNames::Face(n.clone())));
-                Ok((name.clone(), write, what, (name, written), outline))
+                let label = match bevel_info {
+                    Some((_, v)) => {
+                        let style = if v < 0.0 { "chamfer" } else { "fillet" };
+                        let mag = format!("{:.1}", v.abs());
+                        let mag = mag.trim_end_matches('0').trim_end_matches('.');
+                        format!("{style} {mag} mm")
+                    }
+                    None => name.clone(),
+                };
+                Ok((label, write, what, (name, written), outline, bevel_info.is_some()))
             }
             Named::Edge(pair) => {
                 let pieces = inspect::edges_between(&b, &pair[0], &pair[1]);
@@ -882,8 +1042,10 @@ impl Session {
                 let chain = want.kind == Kind::Chain;
                 let selector = inspect::edge_selector(&b, &pair, edge, chain);
                 let edges: Vec<&makepad_csg_graph::BrepEntity> = if chain {
-                    let ids = self.eval.object_exact_at(&want.on, edge.at, 1e-3)?.map(|a| a.chain).unwrap_or_default();
-                    b.edges.iter().filter(|e| ids.contains(&e.id)).collect()
+                    let probe = edge.points.get(edge.points.len() / 2).copied().unwrap_or(edge.at);
+                    let ids = self.eval.object_exact_at(&want.on, probe, 1e-2)?.map(|a| a.chain).unwrap_or_default();
+                    let list: Vec<_> = b.edges.iter().filter(|e| ids.contains(&e.id)).collect();
+                    if list.is_empty() { vec![edge] } else { list }
                 } else {
                     vec![edge]
                 };
@@ -905,7 +1067,7 @@ impl Session {
                 };
                 let named = |text: &str| edge.faces.iter().find_map(|f| inspect::face_named(&b, *f, text)).cloned();
                 let written = named(&pair[0]).zip(named(&pair[1])).map(|(a, c)| Written::new(&b, WrittenNames::Edge([a, c], inspect::edge_near(&b, [pair[0].as_str(), pair[1].as_str()], edge), chain)));
-                Ok((pair.join(", "), write, what, (selector, written), outline))
+                Ok((pair.join(", "), write, what, (selector, written), outline, false))
             }
         }
     }
@@ -993,10 +1155,10 @@ impl Session {
                     rows.push(row(Kind::Face, Named::Face(face)));
                 }
                 if let Some(pair) = at.edge.and_then(|id| b.edges.iter().find(|e| e.id == id)).and_then(|e| inspect::edge_pair(&b, e)) {
-                    rows.push(row(Kind::Edge, Named::Edge(pair.clone())));
                     if at.chain.len() > 1 {
-                        rows.push(row(Kind::Chain, Named::Edge(pair)));
+                        rows.push(row(Kind::Chain, Named::Edge(pair.clone())));
                     }
+                    rows.push(row(Kind::Edge, Named::Edge(pair)));
                 }
                 if on != object {
                     if let Some(id) = at.face.and_then(|f| exact_feature(&b, f, on)) {

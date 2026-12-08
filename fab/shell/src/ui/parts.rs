@@ -392,14 +392,12 @@ pub(crate) fn part_menu_action(cx: &mut Cx, state: &AppState, objects: &[String]
     }
     if state.slice_blocks_edits() { return true; }
     let by_object: HashMap<_, _> = state.plate.parts.iter().map(|p| (p.object.as_str(), p)).collect();
-    let targets: Vec<_> = objects.iter().filter_map(|object| by_object.get(object.as_str()).copied()).collect();
-    let mut seen = HashSet::new();
-    for part in targets {
-        let object = &part.object;
-        let instance = object.split('/').next().unwrap_or(object);
-        if !seen.insert(instance) { continue; }
-        let object = object.clone();
-        cx.action(if copy { PartAction::DuplicateCopy { object } } else { PartAction::DuplicateLinked { object } });
+    let targets: Vec<String> = objects
+        .iter()
+        .filter_map(|object| by_object.get(object.as_str()).map(|p| p.object.clone()))
+        .collect();
+    if !targets.is_empty() {
+        cx.action(PartAction::DuplicateParts { objects: targets, copy });
     }
     true
 }
@@ -2617,7 +2615,14 @@ impl Widget for FabPartPanel {
             if let Some(action) = sketch_shifted(state, p, shift) {
                 cx.action(action);
             } else {
-                cx.action(state.ui.part_anchor.place_field_in(p, axis, value, modeling));
+                let mut at = [p.origin[0], p.origin[1]];
+                let mut z = if modeling && (axis == 2 || !p.dropped) { Some(p.origin[2]) } else { None };
+                if axis < 2 {
+                    at[axis] += shift[axis];
+                } else if axis == 2 {
+                    z = Some(p.origin[2] + shift[2]);
+                }
+                cx.action(PartAction::Place { object: p.object.clone(), at, z, rotate: p.rotate });
             }
         };
         if let Some(nx) = x.ended(actions) {
@@ -2639,8 +2644,13 @@ impl Widget for FabPartPanel {
             if let Some(action) = sketch_turned(state, p, r - p.rotate) {
                 cx.action(action);
             } else {
+                let piv = pivot_in(state, p);
+                let (s, c) = (r - p.rotate).to_radians().sin_cos();
+                let rx = o[0] - piv[0];
+                let ry = o[1] - piv[1];
+                let at = [piv[0] + c * rx - s * ry, piv[1] + s * rx + c * ry];
                 let pz = (modeling && !p.dropped).then_some(p.origin[2]);
-                cx.action(PartAction::Place { object: object.clone(), at: [o[0], o[1]], z: pz, rotate: r });
+                cx.action(PartAction::Place { object: object.clone(), at, z: pz, rotate: r });
             }
         }
         for (axis, field) in scales.iter().enumerate() {

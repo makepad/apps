@@ -526,7 +526,7 @@ fn map_edges_by_index(from: &Body, to: &Body, edges: &[EdgeId]) -> Vec<EdgeId> {
         .collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BlendPassMode {
     Round(TurnChoice),
     ChamferEqual,
@@ -854,6 +854,13 @@ fn blend(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64, bevel: bool)
     if edges.is_empty() {
         return Err(input("no edges selected"));
     }
+    if let Some(fit) = convex_support_radius_limit(k, b, edges, size, bevel)? {
+        let what = if bevel { "chamfer" } else { "fillet" };
+        let fit_hint = format_fit_hint(fit, size);
+        return Err(BrepError::Kernel(format!(
+            "the {size} mm {what} does not fit{fit_hint}: a face it runs onto is narrower than that (a smaller size, or more material beside the edge)"
+        )));
+    }
     let sizes = vec![size; edges.len()];
     // Strip spurious boolean split edges on faces beside picked seam edges so the blend runs
     // through without hitting artificial vertices.
@@ -907,6 +914,20 @@ fn blend(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64, bevel: bool)
     }
 
     if bevel {
+        // On convex edges where two non-planar faces meet (e.g., two cylindrical fillet faces
+        // along a beveled corner arc), `ChamferEqual`'s rolling-ball radius `d * tan(theta / 2)`
+        // diverges near tangent ends and burns >1s failing before `ChamferLinear` succeeds in tens
+        // of ms. Concave union seams keep `ChamferEqual` first.
+        if has_convex_two_curved_faces_edge(k, &mut work, &work_edges) {
+            match run_blend_pass(k, &mut work, &work_edges, size, BlendPassMode::ChamferLinear, &[], false, false, None) {
+                Ok(_) => {
+                    *b = work;
+                    return Ok(());
+                }
+                Err(PassFail { error: BrepError::Cancelled, .. }) => return Err(BrepError::Cancelled),
+                Err(fail) => return Err(fail.error),
+            }
+        }
         // Multi-edge chamfers whose Ends meet across an unblended edge: two-pass plan.
         if work_edges.len() > 1 {
             match crossing_end_plan(k, &mut work, &work_edges, &work_sizes) {
@@ -1043,6 +1064,112 @@ fn format_fit_hint(fit: f64, asked: f64) -> String {
     format!(" (fits up to {text} mm)")
 }
 
+/// True when any picked convex sharp edge lies between two non-planar faces (e.g., two cylindrical
+/// fillet faces meeting along a beveled corner arc), where `ChamferEqual`'s rolling-ball radius
+/// diverges near tangent ends and `ChamferLinear` should be used directly.
+fn has_convex_two_curved_faces_edge(k: &Kernel, b: &mut Body, edges: &[EdgeId]) -> bool {
+    use makepad_csg_brep::surface::surface::SurfaceKind;
+    use makepad_csg_brep::topology::face::p2 as face2;
+    for &e in edges {
+        let Ok(faces) = crate::names::edge_faces(b, e) else { continue };
+        if faces.len() == 2
+            && faces.iter().all(|&f| {
+                face2::surface(b, f)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| !matches!(s.kind(), SurfaceKind::Plane(_)))
+            })
+            && matches!(crate::tess::edge_is_convex(k, b, e), Ok((true, false)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast analytic pre-check before launching the blend solver: on any convex sharp edge bordering a
+/// curved face (cylinder, sphere, torus, procedural round, or revolved arc) whose inward offset by
+/// the blend's rolling ball collapses onto its spine, return the largest fitting size instead of
+/// letting `ball_regular` run thousands of surface solves to prove `BallDoesNotFit`.
+fn convex_support_radius_limit(
+    k: &Kernel,
+    b: &mut Body,
+    edges: &[EdgeId],
+    size: f64,
+    bevel: bool,
+) -> Result<Option<f64>, BrepError> {
+    use makepad_csg_brep::surface::surface::SurfaceKind;
+    use makepad_csg_brep::topology::face::p2 as face2;
+
+    let mut limit: Option<f64> = None;
+    for &e in edges {
+        let Ok(faces) = crate::names::edge_faces(b, e) else { continue };
+        if faces.len() != 2 {
+            continue;
+        }
+        let non_planar = [0, 1].map(|i| {
+            face2::surface(b, faces[i])
+                .ok()
+                .flatten()
+                .is_some_and(|s| !matches!(s.kind(), SurfaceKind::Plane(_)))
+        });
+        if !non_planar[0] && !non_planar[1] {
+            continue;
+        }
+        let both_curved = non_planar[0] && non_planar[1];
+        let Ok((convex, smooth, cos_n)) = crate::tess::edge_convexity_and_cos(k, b, e) else { continue };
+        if !convex || smooth {
+            continue;
+        }
+        // `Round` and `ChamferLinear` (used directly on curved-curved edges) roll a ball of radius
+        // `size`. `ChamferEqual` rolls a ball of radius `size * tan(theta / 2)`, which is smaller
+        // than `size` only on acute edges (`cos_n < 0`).
+        let (eff_size, scale_back) = if bevel && !both_curved && cos_n < -1e-3 {
+            let tan_half = ((1.0 + cos_n) / (1.0 - cos_n).max(1e-12)).max(0.0).sqrt();
+            (size * tan_half, 1.0 / tan_half.max(1e-6))
+        } else {
+            (size, 1.0)
+        };
+        // On a curved-curved intersection edge (e.g., two cylindrical fillet faces meeting along a
+        // beveled corner arc), even `size == R` collapses both offsets to intersecting axes; on a
+        // plane-curved edge (e.g., a cornered block's top rim), exact `size == R` can still build a
+        // sphere corner, so refuse only strictly overflowing sizes (`eff_size > R + 2e-3`).
+        let test_r = if both_curved {
+            eff_size + 1e-4
+        } else {
+            (eff_size - 2e-3).max(0.0)
+        };
+        if test_r <= 0.0 {
+            continue;
+        }
+        for i in 0..2 {
+            if !non_planar[i] {
+                continue;
+            }
+            let f = faces[i];
+            let Ok(outward) = crate::tess::face_outward(b, f) else { continue };
+            let Some(surface) = face2::surface(b, f).ok().flatten() else { continue };
+            let inward = if outward { -1.0 } else { 1.0 };
+            if !surface.offset_collapses(k, inward * test_r, 0.0).unwrap_or(false) {
+                continue;
+            }
+            let (mut lo, mut hi) = (0.0_f64, test_r);
+            for _ in 0..18 {
+                let mid = 0.5 * (lo + hi);
+                if surface.offset_collapses(k, inward * mid, 0.0).unwrap_or(false) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let fit_r = if both_curved { (lo - 1e-3).max(0.0) } else { lo };
+            let fit = (fit_r * scale_back).min(size);
+            limit = Some(limit.map_or(fit, |prev| prev.min(fit)));
+        }
+    }
+    Ok(limit)
+}
+
 /// True when any picked edge is non-planar or meets at a non-90° angle (where equal-distance
 /// chamfer setbacks differ from uniform-offset linear bevels).
 fn has_curved_or_non_orthogonal_edge(_k: &Kernel, b: &Body, edges: &[EdgeId]) -> bool {
@@ -1077,7 +1204,6 @@ pub(crate) fn is_blend_geometric_refusal(msg: &str) -> bool {
         || msg.contains("cannot be built along a selected edge")
 }
 
-#[cfg(test)]
 pub(crate) fn is_blend_no_room_msg(msg: &str) -> bool {
     msg.contains("does not fit") && msg.contains("a face it runs onto is narrower than that")
 }
@@ -1394,7 +1520,7 @@ mod seam_blend_tests {
         let mut inputs = vec![a_copy, b_copy];
         let in_names = vec![na, nb];
         let unames = names::carry(k, &mut u, &mut inputs, &in_names, &step).unwrap();
-        let seams = names::seam_edges(&u, &unames).unwrap();
+        let seams = names::seam_edges(&u, &unames, None).unwrap();
         let edges_info = query::edges(k, &mut u).unwrap();
         let sharp_seams: Vec<EdgeId> = seams
             .into_iter()
@@ -1651,7 +1777,7 @@ mod seam_blend_tests {
                     named: Vec::new(),
                 };
                 let mut taken = Vec::new();
-                let picked = crate::engine::select_edges(&k, &mut u, &sel, Some(&unames), &mut taken).unwrap();
+                let picked = crate::engine::select_edges(&k, &mut u, &sel, Some(&unames), None, &mut taken).unwrap();
                 assert_eq!(picked.len(), 1, "only the 1 sharp concave seam arc should be selected, not smooth co-cylindrical walls");
 
                 let (v0, _) = crate::query::volume_area(&k, &mut u, 1e-4).unwrap();
@@ -1675,6 +1801,101 @@ mod seam_blend_tests {
                         prev = vol;
                     }
                 }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn complex_overlapping_and_shoulder_crossing_holes_bevel_and_refuse_fast() {
+        use makepad_csg_cad::{Seg, Shape, Sketch};
+        use makepad_csg_graph::edges::{EdgeFilter, EdgeSel};
+        std::thread::Builder::new()
+            .stack_size(crate::guard::stack_size())
+            .spawn(move || {
+                let frame0 = Frame { origin: [0.0, 0.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+                let frame1 = Frame { origin: [0.0, 40.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+                let f_cut = Frame { origin: [0.0, 25.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+                let f_cut_deep = Frame { origin: [0.0, 20.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+                let make_saucer = |k: &mut Kernel| -> Body {
+                    let s0 = Sketch::new(vec![Shape::Circle { center: [0.0, 0.0], r: 90.0 }]);
+                    let s1 = Sketch::new(vec![Shape::Circle { center: [0.0, 0.0], r: 75.0 }]);
+                    let mut b = loft(k, &[(s0, frame0), (s1, frame1)], 1).unwrap();
+                    let top_e: Vec<_> = query::edges(k, &mut b).unwrap().into_iter().filter(|e| !e.smooth && e.points.iter().all(|p| p[1] > 35.0)).map(|e| e.id).collect();
+                    fillet(k, &mut b, &top_e, 10.0).unwrap();
+                    let bot_e: Vec<_> = query::edges(k, &mut b).unwrap().into_iter().filter(|e| !e.smooth && e.points.iter().all(|p| p[1] < 5.0)).map(|e| e.id).collect();
+                    fillet(k, &mut b, &bot_e, 10.0).unwrap();
+                    b
+                };
+                let cut_and_select = |k: &mut Kernel, a: Body, cutter: Body, key_b: u8| -> (Body, Vec<EdgeId>) {
+                    let a_copy = p3::brep_copy(k, &a).unwrap();
+                    let b_copy = p3::brep_copy(k, &cutter).unwrap();
+                    let na = vec![names::Names::new(); names::faces_of(&a).unwrap().len()];
+                    let nb = vec![names::Names::new(); names::faces_of(&cutter).unwrap().len()];
+                    let mut u = boolean(k, BoolMode::Difference, a, cutter).unwrap();
+                    let step = names::Step { key: [key_b; 32], offset: 0.0, shell: 0.0, blend: None, boolean: true };
+                    let mut inputs = vec![a_copy, b_copy];
+                    let in_names = vec![na, nb];
+                    let unames = names::carry(k, &mut u, &mut inputs, &in_names, &step).unwrap();
+                    let sel = EdgeSel { any: vec![EdgeFilter { seam: true, ..EdgeFilter::default() }], named: Vec::new() };
+                    let mut taken = Vec::new();
+                    let picked = crate::engine::select_edges(k, &mut u, &sel, Some(&unames), Some(step.key), &mut taken).unwrap();
+                    (u, picked)
+                };
+
+                let mut k = new_kernel(Modelling::Fast);
+
+                // 1. Second hole crossing BOTH a first 3.8 mm filleted hole AND the saucer's outer curved top fillet.
+                let s1 = make_saucer(&mut k);
+                let c1 = Sketch::new(vec![Shape::Circle { center: [35.0, 0.0], r: 18.0 }]);
+                let cyl1 = extrude(&mut k, &c1, &f_cut, [0.0, 1.0, 0.0], 25.0).unwrap();
+                let (mut m1, m1_seams) = cut_and_select(&mut k, s1, cyl1, 41);
+                fillet(&mut k, &mut m1, &m1_seams, 3.8).unwrap();
+                let c2 = Sketch::new(vec![Shape::Circle { center: [54.0, 10.0], r: 18.0 }]);
+                let cyl2 = extrude(&mut k, &c2, &f_cut_deep, [0.0, 1.0, 0.0], 30.0).unwrap();
+                let (m2, m2_seams) = cut_and_select(&mut k, m1, cyl2, 42);
+                assert!(!m2_seams.is_empty(), "nested merge2 must select outermost boolean seam edges");
+                for (is_ch, kind) in [(false, "fillet"), (true, "chamfer")] {
+                    let mut b = p3::brep_copy(&mut k, &m2).unwrap();
+                    let mapped = map_edges_by_index(&m2, &b, &m2_seams);
+                    let res = if is_ch { chamfer(&mut k, &mut b, &mapped, 1.0) } else { fillet(&mut k, &mut b, &mapped, 1.0) };
+                    res.unwrap_or_else(|e| panic!("nested overlapping shoulder-crossing hole {kind} 1mm failed: {e}"));
+                    let tm = crate::tess::tessellate(&k, &mut b, &crate::tess::TessOptions::default()).unwrap();
+                    let mut directed = std::collections::HashMap::<(u32, u32), i32>::new();
+                    for tri in &tm.mesh.triangles {
+                        for (a, c) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                            if a < c { *directed.entry((a, c)).or_default() += 1; } else { *directed.entry((c, a)).or_default() -= 1; }
+                        }
+                    }
+                    assert_eq!(directed.values().filter(|&&n| n != 0).count(), 0, "nested overlapping hole {kind} 1mm must be watertight");
+                }
+                // Oversized 3.8 mm on the same complex seam must fail cleanly with a geometric refusal.
+                let mut b_big = p3::brep_copy(&mut k, &m2).unwrap();
+                let m_big = map_edges_by_index(&m2, &b_big, &m2_seams);
+                let err = fillet(&mut k, &mut b_big, &m_big, 3.8).expect_err("3.8mm exceeds complex seam room");
+                assert!(is_blend_geometric_refusal(&err.to_string()), "expected geometric blend refusal, got: {err}");
+
+                // 2. Cornered freeform spline hole crossing the saucer's outer curved top fillet.
+                let s2 = make_saucer(&mut k);
+                let corner_pts = vec![
+                    [52.0, 0.0], [62.0, -14.0], [74.0, -4.0], [70.0, 14.0], [56.0, 16.0], [42.0, 8.0],
+                ];
+                let sp_corner = Sketch::new(vec![Shape::Path {
+                    start: corner_pts[0],
+                    segs: vec![Seg::Spline(corner_pts[1..].to_vec()), Seg::Line(corner_pts[0])],
+                }]);
+                let cut_sc = extrude(&mut k, &sp_corner, &f_cut, [0.0, 1.0, 0.0], 25.0).unwrap();
+                let (b6, seams6) = cut_and_select(&mut k, s2, cut_sc, 61);
+                let mut b_sp = p3::brep_copy(&mut k, &b6).unwrap();
+                let m_sp = map_edges_by_index(&b6, &b_sp, &seams6);
+                fillet(&mut k, &mut b_sp, &m_sp, 1.0).expect("cornered spline hole 1mm fillet succeeds");
+                let err_sp = {
+                    let mut b_sp_big = p3::brep_copy(&mut k, &b6).unwrap();
+                    let m_sp_big = map_edges_by_index(&b6, &b_sp_big, &seams6);
+                    fillet(&mut k, &mut b_sp_big, &m_sp_big, 3.8).expect_err("3.8mm exceeds cornered spline corner room")
+                };
+                assert!(is_blend_geometric_refusal(&err_sp.to_string()), "expected geometric blend refusal, got: {err_sp}");
             })
             .unwrap()
             .join()

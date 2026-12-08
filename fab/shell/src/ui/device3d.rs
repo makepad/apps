@@ -60,8 +60,6 @@ script_mod! {
                 right := View{
                     width: Fit height: Fit flow: Down spacing: 4
                     align: Align{x: 1.0}
-                    // the Plate view's axis gizmo, for this view's camera
-                    gizmo := mod.widgets.FabNavGizmo{ width: 96 }
                     // the shot's progress while it traces
                     shot_row := mod.widgets.FabFloat{
                         visible: false
@@ -78,6 +76,15 @@ script_mod! {
                         next := ViewButton{text: "Next"}
                     }
                 }
+            }
+            // the Plate view's axis gizmo at the bottom left, for this view's camera
+            nav := View{
+                new_batch: true
+                width: Fill height: Fill flow: Down
+                align: Align{x: 0.0 y: 1.0}
+                padding: Inset{left: 8 bottom: 8}
+                Filler{}
+                gizmo := mod.widgets.FabNavGizmo{ width: 96 }
             }
             // the view pie (Q held over this view), as the Plate view's
             pie_layer := mod.widgets.FabViewPie{}
@@ -132,7 +139,7 @@ impl FabDevice3d {
         state.set_pane_poses(pane, PanePoses::Set(PoseSetId::DEVICE));
         state.device.pane = Some(pane);
         self.lease = Some(lease);
-        if let Some(mut w) = self.view.widget(cx, ids!(corners.right.gizmo)).borrow_mut::<crate::nav::gizmo::FabNavGizmo>() { w.pane = pane; }
+        if let Some(mut w) = self.view.widget(cx, ids!(nav.gizmo)).borrow_mut::<crate::nav::gizmo::FabNavGizmo>() { w.pane = pane; }
         if let Some(mut w) = self.view.widget(cx, ids!(pie_layer)).borrow_mut::<crate::ui::view_pie::FabViewPie>() { w.pane = Some(pane); }
         Some(pane)
     }

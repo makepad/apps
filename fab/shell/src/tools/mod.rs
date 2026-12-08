@@ -21,6 +21,7 @@
 pub mod annotate;
 pub mod areas;
 pub mod array;
+pub mod dim_input;
 pub mod fine_drag;
 pub mod fit;
 pub mod force_edit;
@@ -469,9 +470,8 @@ impl ToolController for ToolSet {
 
                 match state.tool {
                     Tool::Select => {
-                        // A click on a pick command's box or a step's marker is theirs: the part
-                        // under it stays picked.
-                        if crate::tools::picks::active(state) && (state.steps.marker.is_some() || crate::tools::picks::on_strip(picks::strip_view(state, self.pane, input.rect), &state.picks.list, pos)) {
+                        // A click on a step's marker is theirs: the part under it stays picked.
+                        if crate::tools::picks::active(state) && state.steps.marker.is_some() {
                             return InputResponse::consumed();
                         }
                         if state.ui.lay_flat && !mods.shift {
@@ -612,35 +612,55 @@ impl ToolController for ToolSet {
                     }
                     KeyCode::Escape if state.tool == Tool::MeasureFit => {
                         cx.action(ShellAction::ClearFit);
+                        cx.action(ShellAction::SetTool(Tool::Select));
+                        if state.ui.gizmo != GizmoMode::Off {
+                            cx.action(crate::ui::stage::StageAction::Gizmo(GizmoMode::Off));
+                        }
+                        cx.set_cursor(MouseCursor::Default);
                         return InputResponse::consumed();
                     }
                     KeyCode::Escape => {
-                        // a command at a pick (Round) ends first
+                        // a command at a pick (Round) ends and returns to Selection mode
                         if state.params.command.is_some() {
                             cx.action(crate::params::ParamAction::EndCommand);
+                            if state.tool != Tool::Select {
+                                cx.action(ShellAction::SetTool(Tool::Select));
+                            }
+                            if state.ui.gizmo != GizmoMode::Off {
+                                cx.action(crate::ui::stage::StageAction::Gizmo(GizmoMode::Off));
+                            }
                             return InputResponse::consumed();
                         }
                         if state.ui.lay_flat {
                             state.ui.lay_flat = false;
                             self.down = None;
+                            if state.tool != Tool::Select {
+                                cx.action(ShellAction::SetTool(Tool::Select));
+                            }
+                            if state.ui.gizmo != GizmoMode::Off {
+                                cx.action(crate::ui::stage::StageAction::Gizmo(GizmoMode::Off));
+                            }
                             cx.set_cursor(MouseCursor::Default);
-                            // Tool drafts and lay-flat controls live in the viewport; committed actions refresh other panels.
                             crate::ui::redraw(cx, &[ids!(tab_viewport)]);
                             return InputResponse::consumed();
                         }
                         self.pending_edges.clear();
                         if let Some(task) = self.edge_task.take() { task.task.cancel(); }
-                        let had = session::with(|s| {
-                            let had = !s.measure.is_empty();
+                        session::with(|s| {
                             s.measure.clear();
                             s.measure_drag = None;
                             s.section_drag = None;
-                            had
                         });
-                        // nothing to let go of: leave the tool, or (in Select) the selection
-                        if !had && state.tool != Tool::Select {
-                            cx.action(ShellAction::SetTool(Tool::Select));
-                        } else if !had {
+                        // End any active tool or gizmo mode and return to Selection mode.
+                        if state.tool != Tool::Select || state.ui.gizmo != GizmoMode::Off {
+                            if state.tool != Tool::Select {
+                                cx.action(ShellAction::SetTool(Tool::Select));
+                            }
+                            if state.ui.gizmo != GizmoMode::Off {
+                                cx.action(crate::ui::stage::StageAction::Gizmo(GizmoMode::Off));
+                            }
+                            cx.set_cursor(MouseCursor::Default);
+                        } else {
                             cx.action(ShellAction::ClearSelection);
                             if state.ui.picked_override.is_some() || crate::ui::param_panel::picked_volume(state).is_some() || crate::ui::test_prints::picked(state).is_some() {
                                 cx.action(ShellAction::PickOverride(None));
@@ -736,8 +756,8 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
             true
         }
         ShellAction::SetTool(tool) => {
+            state.ui.lay_flat = false;
             if *tool != Tool::Select {
-                state.ui.lay_flat = false;
                 array::cancel(cx);
             } else {
                 cx.set_cursor(MouseCursor::Default);
@@ -753,9 +773,13 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
                     s.sketch.project_pick = false;
                     s.sketch.project_hover = None;
                     s.sketch.points.clear();
+                    s.sketch.draw_plane = None;
+                    s.sketch.draw_z = None;
+                    s.sketch.draw_on_surface = false;
+                    s.sketch.hover_surface = None;
                     sketch::clear_shape_progress(&mut s.sketch);
                 }
-                if !matches!(tool, Tool::Primitive(_)) {
+                if !matches!(tool, Tool::Primitive(_)) || s.primitive.dim_input.is_some() {
                     s.primitive.clear();
                 }
                 s.merge.pick = None;
@@ -779,6 +803,39 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
     }
 }
 
+/// True while inline `Tab` textual dimension input is active during 3D primitive or sketch creation.
+pub fn creation_text_active() -> bool {
+    primitive::text_input_active() || sketch::text_input_active()
+}
+
+/// Route `Tab`, `Enter`, `Escape`, `Backspace`, arrow nudges, and bare typing swallows at the app
+/// level during primitive or sketch creation (leaving character insertion to `Event::TextInput`).
+pub fn handle_creation_key(cx: &mut Cx, state: &AppState, ke: &KeyEvent) -> bool {
+    let pane = state.view.active_plate();
+    if primitive::active(state)
+        && primitive::handle_key_event(cx, state, pane, ke.key_code, ke.modifiers, ke.is_repeat, false)
+    {
+        return true;
+    }
+    if (sketch::active(state) || sketch::editing(state))
+        && sketch::handle_key_event(cx, state, pane, ke.key_code, ke.modifiers, ke.is_repeat, false)
+    {
+        return true;
+    }
+    false
+}
+
+/// Route OS `Event::TextInput` characters into the active primitive or sketch dimension field.
+pub fn handle_creation_text(cx: &mut Cx, state: &AppState, text: &str) -> bool {
+    if primitive::text_input_active() {
+        return primitive::handle_text_input(cx, state, text);
+    }
+    if sketch::text_input_active() {
+        return sketch::handle_text_input(cx, state, text);
+    }
+    false
+}
+
 /// Used by global keys (Parts or viewport focus) and the viewport's tool input.
 /// Backspace's draft undo takes priority over deleting a saved ruler.
 pub fn delete_measurement(cx: &mut Cx, state: &AppState, key: KeyCode) -> bool {
@@ -797,5 +854,122 @@ pub fn delete_measurement(cx: &mut Cx, state: &AppState, key: KeyCode) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::stage::StageAction;
+
+    fn esc_input() -> ViewportInput {
+        ViewportInput {
+            rect: Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) },
+            hit: None,
+            kind: ViewportInputKind::KeyDown {
+                key: KeyCode::Escape,
+                mods: KeyModifiers::default(),
+                repeat: false,
+            },
+        }
+    }
+
+    #[test]
+    fn escape_ends_active_tool_and_gizmo_modes_into_selection_mode() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut tools = ToolSet::default();
+
+        // 1. Non-Select tools (Measure, MeasureFit, Section, NoTrees, SettingsHere) exit straight to Select.
+        for tool in [
+            Tool::Measure(MeasureKind::Distance),
+            Tool::MeasureFit,
+            Tool::Section,
+            Tool::NoTrees,
+            Tool::SettingsHere,
+        ] {
+            let mut state = AppState::default();
+            state.ui.enter(Workspace::Design);
+            state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            state.apply_core(&ShellAction::SetTool(tool));
+            state.ui.gizmo = GizmoMode::Move;
+            let acts = cx.capture_actions(|cx| {
+                let r = tools.handle(cx, &esc_input(), &mut state);
+                assert!(r.consumed, "{tool:?}: Escape consumed");
+            });
+            assert!(
+                acts.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Select)))),
+                "{tool:?}: Escape switches to Tool::Select"
+            );
+            assert!(
+                acts.iter().any(|a| matches!(a.downcast_ref::<StageAction>(), Some(StageAction::Gizmo(GizmoMode::Off)))),
+                "{tool:?}: Escape switches to GizmoMode::Off"
+            );
+        }
+
+        // 2. Non-Off GizmoMode (Move, Rotate, Scale, Shape, Paint, Sculpt, Force) switches back to GizmoMode::Off.
+        for gizmo in [
+            GizmoMode::Move,
+            GizmoMode::Rotate,
+            GizmoMode::Scale,
+            GizmoMode::Shape,
+            GizmoMode::Paint,
+            GizmoMode::Sculpt,
+            GizmoMode::Force,
+        ] {
+            let mut state = AppState::default();
+            state.ui.enter(Workspace::Design);
+            state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            state.apply_core(&ShellAction::SetTool(Tool::Select));
+            state.ui.gizmo = gizmo;
+            let acts = cx.capture_actions(|cx| {
+                let r = tools.handle(cx, &esc_input(), &mut state);
+                assert!(r.consumed, "{gizmo:?}: Escape consumed");
+            });
+            assert!(
+                acts.iter().any(|a| matches!(a.downcast_ref::<StageAction>(), Some(StageAction::Gizmo(GizmoMode::Off)))),
+                "{gizmo:?}: Escape returns to Selection mode (GizmoMode::Off)"
+            );
+            assert!(
+                !acts.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ClearSelection))),
+                "{gizmo:?}: Escape exits mode without clearing selection"
+            );
+        }
+
+        // 3. Tool::Sketch with an already-selected shape exits to Tool::Select first while keeping selection.
+        {
+            let mut state = AppState::default();
+            state.ui.enter(Workspace::Design);
+            state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            state.apply_core(&ShellAction::SetTool(Tool::Sketch));
+            session::with(|s| {
+                s.sketch = Default::default();
+                s.sketch.selected = vec![("sketch1".into(), "spline1".into())];
+            });
+            let acts = cx.capture_actions(|cx| {
+                let r = tools.handle(cx, &esc_input(), &mut state);
+                assert!(r.consumed);
+            });
+            assert!(acts.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Select)))));
+            assert_eq!(
+                session::with(|s| s.sketch.selected.clone()),
+                vec![("sketch1".to_string(), "spline1".to_string())],
+                "exiting Sketch keeps the selected shape"
+            );
+            session::with(|s| s.sketch = Default::default());
+        }
+
+        // 4. Already in Selection mode (Tool::Select + GizmoMode::Off): Escape clears selection.
+        {
+            let mut state = AppState::default();
+            state.ui.enter(Workspace::Design);
+            state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            state.apply_core(&ShellAction::SetTool(Tool::Select));
+            state.ui.gizmo = GizmoMode::Off;
+            let acts = cx.capture_actions(|cx| {
+                let r = tools.handle(cx, &esc_input(), &mut state);
+                assert!(r.consumed);
+            });
+            assert!(acts.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ClearSelection))));
+        }
     }
 }

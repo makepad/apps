@@ -288,6 +288,21 @@ pub fn cancel_overlap_pick(cx: &mut Cx) {
     }
 }
 
+/// True while dragging a merged seam bevel/chamfer handle in the viewport.
+pub fn dragging() -> bool {
+    session::with(|s| s.merge.drag.is_some())
+}
+
+/// Cancel an active seam bevel/chamfer drag without committing.
+pub fn cancel_drag(cx: &mut Cx) -> bool {
+    let had = session::with(|s| s.merge.drag.take().is_some());
+    if had {
+        cx.action(PartAction::SeamBevelPreview(None));
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    }
+    had
+}
+
 /// The active selected merged object's intersection seam, if a single merged part is selected
 /// and eligible for seam bevel/chamfer editing.
 pub fn active_seam(state: &AppState) -> Option<&MergedSeam> {
@@ -662,6 +677,9 @@ pub fn handle_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2) -> bool
     if d.drag.is_some() || d.pick.is_some() {
         return true;
     }
+    if super::picks::explicit_subpick(state) {
+        return false;
+    }
     if seam_knob(state, rect, pane, &d).is_some_and(|k| (k.at - pos).length() <= KNOB_REACH) {
         return true;
     }
@@ -687,6 +705,9 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
                 | ViewportInputKind::PointerMove { buttons: 0, .. }
                 | ViewportInputKind::KeyDown { key: KeyCode::Escape, .. }
         );
+    }
+    if super::picks::explicit_subpick(state) {
+        return d.drag.is_some();
     }
     match input.kind {
         ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
@@ -856,6 +877,13 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
     }
 
     // 2. Idle interaction: handle press, intersection-line click/drag, hover feedback.
+    //    Yield completely to explicit Face/Edge selection mode so picking inside holes works cleanly.
+    if super::picks::explicit_subpick(state) {
+        if d.hover.is_some() {
+            edit(cx, |d| d.hover = None);
+        }
+        return None;
+    }
     match input.kind {
         ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
             if let Some(knob) = seam_knob(state, input.rect, pane, &d) {
@@ -1200,5 +1228,57 @@ mod tests {
         assert!(seam_line_at(&state, rect, pane, new_mid_screen).is_none());
         let sub_pick = crate::tools::picks::on_plate_for(&state, "merge1/merged_done", Some("op1"), [105.0, 100.0, 10.0]).unwrap();
         assert!((sub_pick[0] - 145.0).abs() < 1e-3 && (sub_pick[1] - 115.0).abs() < 1e-3, "focused subobject pick follows ~sub nudge");
+    }
+
+    #[test]
+    fn seam_overlay_yields_to_explicit_face_and_edge_pick_modes() {
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.tool = Tool::Select;
+        let pane = PaneId::PLATE_ZERO;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 800.0) };
+        let part = make_part(10, "merge1/merged_done", [90.0, 90.0, 0.0], [125.0, 115.0, 25.0]);
+        state.plate.parts.push(part);
+        state.plate.merged_seams.push(MergedSeam {
+            object: "merge1/merged_done".into(),
+            instance: "merge1".into(),
+            param_key: "merge1/merged_seam".into(),
+            value: 0.0,
+            chamfer: false,
+            max: 10.0,
+            curves: vec![vec![[105.0, 90.0, 10.0], [105.0, 115.0, 10.0]]],
+            curve_normals: vec![vec![[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+            anchor: [105.0, 102.5, 10.0],
+            normal: [1.0, 0.0, 0.0],
+        });
+        state.scene_state.select_only(ElementId(10));
+
+        // In default Select (GizmoMode::Off) and Shape + Any, seam handle_at hits the knob.
+        state.ui.gizmo = GizmoMode::Off;
+        let knob = seam_knob(&state, rect, pane, &MergeDraft::default()).expect("knob present");
+        assert!(handle_at(&state, rect, pane, knob.at), "seam knob responds in GizmoMode::Off");
+
+        state.ui.gizmo = GizmoMode::Shape;
+        state.picks.filter = crate::tools::picks::PickKind::Any;
+        assert!(handle_at(&state, rect, pane, knob.at), "seam knob responds in Shape + Any");
+
+        // In Shape + Edge or Shape + Face, idle seam handle yields so inner hole edges/faces can be picked.
+        for kind in [crate::tools::picks::PickKind::Edge, crate::tools::picks::PickKind::Face] {
+            state.picks.filter = kind;
+            assert!(!handle_at(&state, rect, pane, knob.at), "seam knob must yield in Shape + {kind:?}");
+            let down = ViewportInput {
+                rect,
+                kind: ViewportInputKind::PointerDown {
+                    button: PointerButton::Primary,
+                    pos: knob.at,
+                    mods: Default::default(),
+                    tap_count: 1,
+                },
+                hit: None,
+            };
+            assert!(!owns_input(&state, &down, pane), "seam owns_input must yield in Shape + {kind:?}");
+            // Meanwhile active_seam stays available so the top seam_bar remains usable when nothing is picked.
+            assert!(active_seam(&state).is_some(), "active_seam stays available in Shape + {kind:?}");
+        }
     }
 }

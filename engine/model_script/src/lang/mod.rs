@@ -69,7 +69,7 @@ pub use makepad_csg_sdf as csg_sdf;
 pub use makepad_csg_graph as csg_graph;
 
 use makepad_csg_graph::edges::{EdgeFilter, EdgeKind, EdgeName, EdgeSel, Face as FaceRole, FaceName, Role};
-use makepad_csg_graph::{Align, BoolMode, BrepOp, SplitPiece, SplitPins, Font, SdfKernel, SdfNode, SdfShape, GearSpec, Graph, HoleKind, LoftSection, MirrorPlane, NodeId, Op, Open, Path3, Plane, Ring, Seg, Shape, Sketch, P3};
+use makepad_csg_graph::{Align, BoolMode, BrepOp, SplitPiece, SplitPins, Font, SdfKernel, SdfNode, SdfShape, GearSpec, Graph, HoleKind, LoftFrame, LoftSection, MirrorPlane, NodeId, Op, Open, Path3, Plane, Ring, Seg, Shape, Sketch, P3};
 use makepad_csg_mech::weave::{self, Frame, SquareLink, Weave, WeaveProfile};
 use names::Names;
 use protos::{Kind, Proto};
@@ -1689,7 +1689,19 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 for s in list {
                     let Some(so) = s.obj().filter(|o| o.proto.as_deref() == Some("Section")) else { return f.err(format!("a section is a Section{{sketch at}}, not {}", s.describe())) };
                     let sf = self.fields(so)?;
-                    sections.push(LoftSection { sketch: self.sketch(&sf, "sketch")?, at: sf.len("at")? });
+                    let has_frame = sf.get("origin").is_some() || sf.get("u").is_some() || sf.get("v").is_some();
+                    let (at, frame) = if has_frame {
+                        let origin = sf.p3("origin")?;
+                        let u = sf.nums("u", sf.need("u")?, 3)?;
+                        let v = sf.nums("v", sf.need("v")?, 3)?;
+                        (
+                            sf.opt_len("at")?.unwrap_or(0.0),
+                            Some(LoftFrame { origin, u: [u[0], u[1], u[2]], v: [v[0], v[1], v[2]] }),
+                        )
+                    } else {
+                        (sf.len("at")?, None)
+                    };
+                    sections.push(LoftSection { sketch: self.sketch(&sf, "sketch")?, at, frame });
                 }
                 Op::Brep { op: BrepOp::Loft { sections, plane: plane_of(f.choice("plane", "xz")?) }, inputs: Vec::new() }
             }
@@ -1878,7 +1890,19 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 for s in list {
                     let Some(so) = s.obj().filter(|o| o.proto.as_deref() == Some("Section")) else { return f.err(format!("a section is a Section{{sketch at}}, not {}", s.describe())) };
                     let sf = self.fields(so)?;
-                    sections.push(LoftSection { sketch: self.sketch(&sf, "sketch")?, at: sf.len("at")? });
+                    let has_frame = sf.get("origin").is_some() || sf.get("u").is_some() || sf.get("v").is_some();
+                    let (at, frame) = if has_frame {
+                        let origin = sf.p3("origin")?;
+                        let u = sf.nums("u", sf.need("u")?, 3)?;
+                        let v = sf.nums("v", sf.need("v")?, 3)?;
+                        (
+                            sf.opt_len("at")?.unwrap_or(0.0),
+                            Some(LoftFrame { origin, u: [u[0], u[1], u[2]], v: [v[0], v[1], v[2]] }),
+                        )
+                    } else {
+                        (sf.len("at")?, None)
+                    };
+                    sections.push(LoftSection { sketch: self.sketch(&sf, "sketch")?, at, frame });
                 }
                 Op::Loft { sections, plane: plane_of(f.choice("plane", "xz")?) }
             }

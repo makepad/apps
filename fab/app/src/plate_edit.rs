@@ -141,6 +141,172 @@ fn duplicate_at(c: &Compiled, ev: &Evaluated, object: &str) -> Result<Option<[f6
     Ok(Some([spot[0] + anchor[0] - centre[0], spot[1] + anchor[1] - centre[1]]))
 }
 
+/// Duplicate all selected objects in one atomic batch, either as linked instances (`copy == false`)
+/// or independent full script copies (`copy == true`).
+///
+/// - Whole-instance selections (all visible objects of a non-multi-solid-sketch instance, including
+///   single-object primitives, merged solids, and full assemblies) emit `Change::Clone` / `Change::Copy`.
+/// - Partial selections (e.g. one extruded solid from a multi-solid sketch, or one body of an
+///   assembly) emit `Change::ClonePlaced` / `Change::CopyPlaced` for each selected object so
+///   unselected siblings are not duplicated.
+/// - In Design mode (`modeling == true`), steps along +X to a clear spot without failing with
+///   print-bed `no_room` errors; in Print mode, honors printable nozzle reach and `free_spot`.
+pub fn duplicate_parts(
+    c: &Compiled,
+    ev: &Evaluated,
+    objects: &[String],
+    copy: bool,
+    modeling: bool,
+) -> Result<Vec<Change>, String> {
+    let round = |v: f64| {
+        let r = (v * 1000.0).round() / 1000.0;
+        if r.abs() < 1e-9 { 0.0 } else { r }
+    };
+    let mut unique: Vec<String> = Vec::new();
+    for obj in objects {
+        if !unique.contains(obj) {
+            unique.push(obj.clone());
+        }
+    }
+    // Group selected placed objects by instance name in selection order.
+    let mut group_order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<(String, usize)>> = std::collections::HashMap::new();
+    for obj in &unique {
+        let Some((inst, emitted)) = c.object(obj) else { continue };
+        let Some(idx) = ev.plate.placed_parts().position(|p| p.object == *obj) else { continue };
+        let entry = groups.entry(inst.name.clone()).or_insert_with(|| {
+            group_order.push(inst.name.clone());
+            Vec::new()
+        });
+        entry.push((emitted.name.clone(), idx));
+    }
+    if group_order.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    enum PlanItem {
+        WholeInstance { instance: String, anchor: [f64; 2] },
+        SinglePlaced { instance: String, object: String, idx: usize },
+    }
+
+    let mut plan: Vec<PlanItem> = Vec::new();
+    let mut all_indices: Vec<usize> = Vec::new();
+    for inst_name in &group_order {
+        let Some(inst) = c.instance(inst_name) else { continue };
+        let sel = &groups[inst_name];
+        let placed_of_inst: Vec<usize> = ev
+            .plate
+            .placed_parts()
+            .enumerate()
+            .filter(|(_, p)| split_id(&p.object).is_some_and(|(i, _)| i == inst.name))
+            .map(|(i, _)| i)
+            .collect();
+        let all_selected = !placed_of_inst.is_empty()
+            && placed_of_inst.iter().all(|idx| sel.iter().any(|(_, s)| s == idx));
+        let multi_solid_sketch = sketch_of(c, &inst.name).is_some() && inst.script.objects.len() > 1;
+        if all_selected && !multi_solid_sketch {
+            let anchor = inst
+                .placed
+                .first()
+                .and_then(|placed| {
+                    let id = fab_model::program::part_id(&inst.name, &inst.script.program.solids[placed.solid].id);
+                    let i = ev.plate.placed_parts().position(|p| p.object == id)?;
+                    origin(ev, i).map(|o| [o[0], o[1]])
+                })
+                .or_else(|| sel.first().and_then(|(_, idx)| origin(ev, *idx).map(|o| [o[0], o[1]])));
+            let Some(anchor) = anchor else { continue };
+            plan.push(PlanItem::WholeInstance { instance: inst.name.clone(), anchor });
+            all_indices.extend(placed_of_inst);
+        } else {
+            for (emitted, idx) in sel {
+                plan.push(PlanItem::SinglePlaced {
+                    instance: inst.name.clone(),
+                    object: emitted.clone(),
+                    idx: *idx,
+                });
+                all_indices.push(*idx);
+            }
+        }
+    }
+    if plan.is_empty() || all_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    let mut any_bounds = false;
+    for &idx in &all_indices {
+        if let Some(part) = ev.plate.placed_part(idx) {
+            let b = part.bounds();
+            for k in 0..3 {
+                lo[k] = lo[k].min(b.min[k]);
+                hi[k] = hi[k].max(b.max[k]);
+            }
+            any_bounds = true;
+        }
+    }
+    if !any_bounds {
+        return Ok(Vec::new());
+    }
+    let size = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
+    let height = (hi[2] - lo[2]).max(0.0);
+    let centre = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+    let stride_x = (size[0] + 10.0).max(20.0);
+    let is_clear = |spot: [f64; 2]| {
+        ev.plate.placed_parts().all(|p| {
+            let b = p.bounds();
+            spot[0] + size[0] * 0.5 + 10.0 <= b.min[0]
+                || spot[0] - size[0] * 0.5 - 10.0 >= b.max[0]
+                || spot[1] + size[1] * 0.5 + 10.0 <= b.min[1]
+                || spot[1] - size[1] * 0.5 - 10.0 >= b.max[1]
+        })
+    };
+    let spot = if modeling {
+        (1..=32)
+            .map(|step| [centre[0] + stride_x * step as f64, centre[1]])
+            .find(|cand| is_clear(*cand))
+            .unwrap_or([centre[0] + stride_x, centre[1]])
+    } else {
+        let beside = [hi[0] + 10.0 + size[0] * 0.5, centre[1]];
+        let colours: Vec<&str> = all_indices.iter().flat_map(|&i| ev.part_colours(i)).collect();
+        let nozzles = ev.nozzles_for(&colours);
+        match (is_clear(beside) && spot_reached(ev, beside, size, height, &nozzles))
+            .then_some(beside)
+            .or_else(|| free_spot(ev, size, height, &nozzles))
+        {
+            Some(spot) => spot,
+            None => return Err(no_room(&ev.machine, &group_order[0], size, &nozzles)),
+        }
+    };
+    let delta = [spot[0] - centre[0], spot[1] - centre[1]];
+
+    let mut out = Vec::with_capacity(plan.len());
+    for item in plan {
+        match item {
+            PlanItem::WholeInstance { instance, anchor } => {
+                let at = [round(anchor[0] + delta[0]), round(anchor[1] + delta[1])];
+                out.push(if copy {
+                    Change::Copy { instance, at: Some(at) }
+                } else {
+                    Change::Clone { instance, at: Some(at) }
+                });
+            }
+            PlanItem::SinglePlaced { instance, object, idx } => {
+                let Some(orig) = origin(ev, idx) else { continue };
+                let h = ev.placed_handles(idx).cloned().unwrap_or_default();
+                let at = [round(orig[0] + delta[0]), round(orig[1] + delta[1])];
+                let z = round(orig[2]);
+                out.push(if copy {
+                    Change::CopyPlaced { instance, object, at, z, rotate: h.rotate, drop: h.drop }
+                } else {
+                    Change::ClonePlaced { instance, object, at, z, rotate: h.rotate, drop: h.drop }
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A free spot for a new object of footprint `size` (mm) named `name`, in the colour a new
 /// object prints in: where its nozzle reaches, or why there is none. Its height is not known
 /// before it builds: the spot keeps its skirt in reach, and an outer brim the job gives every
@@ -407,6 +573,9 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
                 Change::Clone { instance: inst.name.clone(), at: Some(at) }
             }]
         }
+        PartAction::DuplicateParts { objects, copy } => {
+            return duplicate_parts(c, ev, objects, *copy, false);
+        }
         // A demo object's script (once in the project, however it was edited), placed in a free spot.
         PartAction::Add { shape } if crate::demo_part::ADDABLE.iter().any(|(id, ..)| id == shape) => {
             let (_, file, source, size) = crate::demo_part::ADDABLE.iter().find(|(id, ..)| id == shape).unwrap();
@@ -422,31 +591,65 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
             vec![Change::AddInstance { file: script_file(&name), source: Some(source), name: Some(name), at: Some(at) }]
         }
         // A new 3D primitive placed interactively at the user's clicked or dragged location.
-        PartAction::AddPrimitive { kind, at, z, size } => {
+        PartAction::AddPrimitive { kind, at, z, size, plane } => {
             if !at.iter().all(|v| v.is_finite()) || !z.is_finite() {
                 return Err("Primitive placement coordinates must be finite.".into());
             }
             let name = next_primitive_name(c, kind.shape_id());
             let (source, origin_z_offset) = primitive_source(&name, *kind, *size);
-            let mut out = vec![Change::AddInstance {
-                file: script_file(&name),
-                source: Some(source),
-                name: Some(name.clone()),
-                at: Some(*at),
-            }];
-            if z.abs() > 1e-3 {
+            if let Some(pl) = plane {
+                let origin_3d = pl.to_plate(*at, *z + origin_z_offset);
+                let r = [
+                    [pl.u[0], pl.v[0], pl.normal[0]],
+                    [pl.u[1], pl.v[1], pl.normal[1]],
+                    [pl.u[2], pl.v[2], pl.normal[2]],
+                ];
+                let rotate = fab_model::eval::euler_xyz(&r);
+                let mut out = vec![Change::AddInstance {
+                    file: script_file(&name),
+                    source: Some(source),
+                    name: Some(name.clone()),
+                    at: Some([origin_3d[0], origin_3d[1]]),
+                }];
                 out.push(Change::Place {
                     instance: name.clone(),
                     object: name.clone(),
                     arg: PlaceArg::Drop(false),
                 });
+                if rotate.iter().any(|deg| deg.abs() > 1e-4) {
+                    out.push(Change::Place {
+                        instance: name.clone(),
+                        object: name.clone(),
+                        arg: PlaceArg::Rotate(rotate),
+                    });
+                }
                 out.push(Change::Place {
                     instance: name.clone(),
                     object: name,
-                    arg: PlaceArg::Z(z + origin_z_offset),
+                    arg: PlaceArg::Z(origin_3d[2]),
                 });
+                out
+            } else {
+                let mut out = vec![Change::AddInstance {
+                    file: script_file(&name),
+                    source: Some(source),
+                    name: Some(name.clone()),
+                    at: Some(*at),
+                }];
+                if z.abs() > 1e-3 {
+                    out.push(Change::Place {
+                        instance: name.clone(),
+                        object: name.clone(),
+                        arg: PlaceArg::Drop(false),
+                    });
+                    out.push(Change::Place {
+                        instance: name.clone(),
+                        object: name,
+                        arg: PlaceArg::Z(z + origin_z_offset),
+                    });
+                }
+                out
             }
-            out
         }
         PartAction::SeamBevel { instance, value, chamfer } => {
             return crate::merge::seam_bevel_edits(c, instance, *value, *chamfer);
@@ -702,6 +905,38 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
             }
             Ok(changes_preserving_paint(&c.strokes, instance, &file, new, renew, old.as_ref(), &sketch))
         }
+        PartAction::SketchMakeBatch { batches } => {
+            let mut grouped: Vec<(String, Vec<&fab::api::SketchMake>)> = Vec::new();
+            for (instance, makes) in batches {
+                if makes.is_empty() {
+                    continue;
+                }
+                if let Some((_, list)) = grouped.iter_mut().find(|(i, _)| i == instance) {
+                    list.extend(makes.iter());
+                } else {
+                    grouped.push((instance.clone(), makes.iter().collect()));
+                }
+            }
+            if grouped.is_empty() {
+                return Some(Ok(Vec::new()));
+            }
+            let mut out = Vec::new();
+            for (instance, makes) in grouped {
+                let (file, mut sketch, new, renew) = match sketch_of(c, &instance) {
+                    Some((file, sketch, renew)) => (file, sketch, false, renew),
+                    None if c.instance(&instance).is_none() => (script_file(&instance), Sketch::default(), true, false),
+                    None => return Some(Err(format!("{instance} is not a sketch."))),
+                };
+                let old = (!new).then(|| sketch.clone());
+                for make in makes {
+                    if let Err(why) = push_sketch_make(&mut sketch, make) {
+                        return Some(Err(why));
+                    }
+                }
+                out.extend(changes_preserving_paint(&c.strokes, &instance, &file, new, renew, old.as_ref(), &sketch));
+            }
+            Ok(out)
+        }
         PartAction::SketchRemake { instance, name, make } => {
             let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
             let old = sketch.clone();
@@ -920,6 +1155,32 @@ pub fn sketch_make_created(c: &Compiled, action: &PartAction) -> Vec<(String, St
             for make in makes {
                 let Ok(name) = push_sketch_make(&mut sketch, make) else { return Vec::new() };
                 created.push((instance.clone(), name));
+            }
+            created
+        }
+        PartAction::SketchMakeBatch { batches } => {
+            let mut grouped: Vec<(String, Vec<&fab::api::SketchMake>)> = Vec::new();
+            for (instance, makes) in batches {
+                if makes.is_empty() {
+                    continue;
+                }
+                if let Some((_, list)) = grouped.iter_mut().find(|(i, _)| i == instance) {
+                    list.extend(makes.iter());
+                } else {
+                    grouped.push((instance.clone(), makes.iter().collect()));
+                }
+            }
+            let mut created = Vec::new();
+            for (instance, makes) in grouped {
+                let mut sketch = match sketch_of(c, &instance) {
+                    Some((_, sketch, _)) => sketch,
+                    None if c.instance(&instance).is_none() => fab_model::sketch::Sketch::default(),
+                    None => return Vec::new(),
+                };
+                for make in makes {
+                    let Ok(name) = push_sketch_make(&mut sketch, make) else { return Vec::new() };
+                    created.push((instance.clone(), name));
+                }
             }
             created
         }
@@ -2213,7 +2474,7 @@ mod tests {
         for (kind, size, z, expected_extent, min_handles) in cases {
             let mut model = FabModel::load("empty", "use mod.fab.*\n", Default::default()).unwrap();
             let (c0, ev0) = model.evaluate(&mut eval, None).unwrap();
-            let action = PartAction::AddPrimitive { kind, at: [140.0, 120.0], z, size };
+            let action = PartAction::AddPrimitive { kind, at: [140.0, 120.0], z, size, plane: None };
             let predicted = sketch_make_created(&c0, &action);
             assert_eq!(predicted.len(), 1, "{kind:?}: predicted created object");
 
@@ -2245,5 +2506,160 @@ mod tests {
                 handles.len()
             );
         }
+
+        // Front XZ plane placement: a cylinder (R=10, H=20) placed at local [0, 0] on Front XZ
+        // (origin = [175, 160, 0], normal = -Y) rests flush on Y=160 and extends to Y=140.
+        let mut model = FabModel::load("empty", "use mod.fab.*\n", Default::default()).unwrap();
+        let (c0, ev0) = model.evaluate(&mut eval, None).unwrap();
+        let front = fab::api::SketchPlane {
+            origin: [175.0, 160.0, 0.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        };
+        let action = PartAction::AddPrimitive {
+            kind: PrimitiveKind::Cylinder,
+            at: [0.0, 20.0],
+            z: 0.0,
+            size: Some(PrimitiveSize::Radial { radius: 10.0, height: Some(20.0) }),
+            plane: Some(front),
+        };
+        let changes = edits(&c0, &ev0, &action).unwrap();
+        let (_, upd) = model.apply(&mut eval, "add front cylinder", model.head(), &changes, None).unwrap();
+        let (_, ev1) = upd.expect("updated plate");
+        let b = ev1.plate.parts[0].bounds();
+        assert!((b.min[0] - 165.0).abs() < 1.0 && (b.max[0] - 185.0).abs() < 1.0, "front cyl X: {b:?}");
+        assert!((b.min[1] - 140.0).abs() < 1.0 && (b.max[1] - 160.0).abs() < 1.0, "front cyl Y: {b:?}");
+        assert!((b.min[2] - 10.0).abs() < 1.0 && (b.max[2] - 30.0).abs() < 1.0, "front cyl Z: {b:?}");
+    }
+
+    #[test]
+    fn duplicate_parts_creates_linked_instances_for_single_repeated_multi_and_partial_sketch() {
+        let (mut m, mut eval, _c0, _ev0) = model("let body = m.box({size: [20mm 14mm 12mm]})\nobject(body)\n");
+        // Lift the base part to origin Z=18mm (drop: false) to ensure 3D elevation is preserved.
+        let lift = vec![
+            Change::Place { instance: "bracket".into(), object: "body".into(), arg: PlaceArg::At(Some([100.0, 100.0])) },
+            Change::Place { instance: "bracket".into(), object: "body".into(), arg: PlaceArg::Z(18.0) },
+            Change::Place { instance: "bracket".into(), object: "body".into(), arg: PlaceArg::Drop(false) },
+        ];
+        let (_, upd) = m.apply(&mut eval, "lift", m.head(), &lift, None).unwrap();
+        let (c1, ev1) = upd.unwrap();
+        let base_obj = ev1.plate.parts[0].object.clone();
+        let base_min_z = ev1.plate.parts[0].bounds().min[2];
+
+        // 1. First Shift+D creates linked instance `bracket~1/body` ("body 2") preserving Z elevation.
+        let b1 = duplicate_parts(&c1, &ev1, &[base_obj.clone()], false, true).unwrap();
+        assert_eq!(b1.len(), 1);
+        assert!(matches!(&b1[0], Change::Clone { instance, .. } if instance == "bracket"));
+        let (_, upd) = m.apply(&mut eval, "dup-1", m.head(), &b1, None).unwrap();
+        let (c2, ev2) = upd.unwrap();
+        let p2 = plate_info(Some(&c2), &ev2, 2);
+        assert_eq!(p2.parts.len(), 2);
+        let inst1 = p2.parts.iter().find(|p| p.link == 1).expect("linked instance 1");
+        assert_eq!(inst1.name, "body 2");
+        assert_eq!(inst1.script, "bracket");
+        assert!(
+            !inst1.dropped && (inst1.origin[2] - 18.0).abs() < 0.25 && (inst1.min_mm[2] - base_min_z).abs() < 0.25,
+            "Z preserved on linked instance: origin={:?} min_mm={:?} base_min_z={base_min_z}",
+            inst1.origin,
+            inst1.min_mm
+        );
+
+        // 2. Repeated Shift+D on the auto-selected clone creates "body 3" (never "body 2 3").
+        let b2 = duplicate_parts(&c2, &ev2, &[inst1.object.clone()], false, true).unwrap();
+        let (_, upd) = m.apply(&mut eval, "dup-2", m.head(), &b2, None).unwrap();
+        let (c3, ev3) = upd.unwrap();
+        let p3 = plate_info(Some(&c3), &ev3, 3);
+        assert_eq!(p3.parts.len(), 3);
+        let inst2 = p3.parts.iter().find(|p| p.link == 2).expect("linked instance 2");
+        assert_eq!(inst2.name, "body 3");
+
+        // 3. Multi-solid sketch: selecting ONLY one extruded solid duplicates only that solid as a
+        // linked instance (`ClonePlaced`) without cloning unselected siblings.
+        let sk_src = fab_model::sketch::Sketch {
+            splines: vec![
+                fab_model::sketch::Spline {
+                    name: "spline1".into(),
+                    points: vec![[20.0, 20.0], [40.0, 20.0], [40.0, 40.0], [20.0, 40.0]],
+                    z: 0.0,
+                    smooth: false,
+                    closed: true,
+                    handles: Vec::new(),
+                    shape: None,
+                    plane: None,
+                    project: None,
+                },
+                fab_model::sketch::Spline {
+                    name: "spline2".into(),
+                    points: vec![[60.0, 20.0], [80.0, 20.0], [80.0, 40.0], [60.0, 40.0]],
+                    z: 0.0,
+                    smooth: false,
+                    closed: true,
+                    handles: Vec::new(),
+                    shape: None,
+                    plane: None,
+                    project: None,
+                },
+            ],
+            solids: vec![
+                fab_model::sketch::Solid {
+                    name: "extrude1".into(),
+                    make: fab_model::sketch::Make::Extrude {
+                        of: "spline1".into(),
+                        height: 10.0,
+                        top: 0.0,
+                        bottom: 0.0,
+                        top_chamfer: false,
+                        bottom_chamfer: false,
+                        taper: 1.0,
+                        twist: 0.0,
+                    },
+                },
+                fab_model::sketch::Solid {
+                    name: "extrude2".into(),
+                    make: fab_model::sketch::Make::Extrude {
+                        of: "spline2".into(),
+                        height: 15.0,
+                        top: 0.0,
+                        bottom: 0.0,
+                        top_chamfer: false,
+                        bottom_chamfer: false,
+                        taper: 1.0,
+                        twist: 0.0,
+                    },
+                },
+            ],
+            tail: Vec::new(),
+        }
+        .source();
+        let add_sk = vec![Change::AddInstance {
+            file: "sk1.cad.splash".into(),
+            source: Some(sk_src),
+            name: Some("sk1".into()),
+            at: None,
+        }];
+        let (_, upd) = m.apply(&mut eval, "add-sketch", m.head(), &add_sk, None).unwrap();
+        let (c4, ev4) = upd.unwrap();
+        let ex1_obj = ev4.plate.placed_parts().find(|p| p.name == "extrude1").expect("extrude1 placed").object.clone();
+        let ex2_obj = ev4.plate.placed_parts().find(|p| p.name == "extrude2").expect("extrude2 placed").object.clone();
+        let b_sk = duplicate_parts(&c4, &ev4, &[ex1_obj], false, true).unwrap();
+        assert_eq!(b_sk.len(), 1);
+        assert!(matches!(&b_sk[0], Change::ClonePlaced { instance, object, .. } if instance == "sk1" && object == "extrude1"));
+        let (_, upd) = m.apply(&mut eval, "dup-sketch-solid", m.head(), &b_sk, None).unwrap();
+        let (c5, ev5) = upd.unwrap();
+        let sk_clones: Vec<_> = ev5.plate.placed_parts().filter(|p| p.object.starts_with("sk1~")).collect();
+        assert_eq!(sk_clones.len(), 1, "only the selected sketch solid was instanced: {:?}", sk_clones.iter().map(|p| &p.object).collect::<Vec<_>>());
+        assert_eq!(sk_clones[0].object, "sk1~1/extrude1_done");
+        assert_eq!(sk_clones[0].name, "extrude1 2");
+
+        // 4. Atomic multi-select duplication of two different objects creates both in one undoable batch.
+        let b_multi = duplicate_parts(&c5, &ev5, &[base_obj.clone(), ex2_obj], false, true).unwrap();
+        assert_eq!(b_multi.len(), 2);
+        let before_count = ev5.plate.parts.len();
+        let (_, upd) = m.apply(&mut eval, "dup-multi", m.head(), &b_multi, None).unwrap();
+        let (_, ev6) = upd.unwrap();
+        assert_eq!(ev6.plate.parts.len(), before_count + 2);
+        let (_, _, ev_undo) = m.history(&mut eval, m.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        assert_eq!(ev_undo.plate.parts.len(), before_count, "single Undo reverts entire multi-instance batch");
     }
 }

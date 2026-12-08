@@ -3787,7 +3787,7 @@ impl Evaluator {
                 continue;
             }
             if let Some(Ok((edges, faces))) = self.graph.brep_entities(&built[ii].graph, body_node) {
-                let extracted = extract_evaluated_seam(object, &edges, &faces);
+                let extracted = extract_evaluated_seam(object, &edges, &faces, Some(body_key));
                 if self.seam_cache.len() > 64 {
                     self.seam_cache.clear();
                 }
@@ -5510,11 +5510,13 @@ fn extract_evaluated_seam(
     object: &str,
     edges: &[makepad_csg_graph::BrepEntity],
     faces: &[makepad_csg_graph::BrepEntity],
+    preferred_origin: Option<makepad_csg_graph::Key>,
 ) -> Option<EvaluatedSeam> {
     use makepad_csg_graph::edges::Role;
     use std::collections::{BTreeMap, BTreeSet};
 
-    // Outermost boolean origin: appears on the most faces via `Role::Operand(_)`.
+    // Outermost boolean origin: prefer the explicit `merged_body` key when present so nested merges
+    // (`merge2` over `merge1`) never pick an earlier operand's boolean seam.
     let mut origin_counts: BTreeMap<makepad_csg_graph::Key, usize> = BTreeMap::new();
     for f in faces {
         let mut seen = BTreeSet::new();
@@ -5524,7 +5526,10 @@ fn extract_evaluated_seam(
             }
         }
     }
-    let (&seam_origin, _) = origin_counts.iter().max_by_key(|(_, &c)| c)?;
+    let seam_origin = match preferred_origin {
+        Some(pref) if origin_counts.contains_key(&pref) => pref,
+        _ => *origin_counts.iter().max_by_key(|(_, &c)| c)?.0,
+    };
 
     let mut face_ops: HashMap<u32, Vec<u32>> = HashMap::with_capacity(faces.len());
     let mut face_normals: HashMap<u32, Option<[f64; 3]>> = HashMap::with_capacity(faces.len());

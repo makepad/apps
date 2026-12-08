@@ -55,14 +55,40 @@ pub(super) fn operation(command: &str) -> Option<Op> {
     [Op::Round, Op::Chamfer, Op::Pull, Op::Hole, Op::Shell, Op::Offset, Op::Mirror].into_iter().find(|&op| command_name(op) == command)
 }
 
+/// Outstanding worker plan request for [`App::round`].
+#[derive(Clone, Debug)]
+pub(super) struct RoundAsk {
+    pub id: u64,
+    pub op: Op,
+    pub passive: bool,
+    pub picks: Vec<String>,
+}
+
+/// Below this magnitude (mm), a bidirectional edge bevel clears back to sharp (`0 mm`).
+const CLEAR_EPS: f64 = 0.05;
+
 /// The command while it lasts.
 pub(super) struct RoundCmd {
     op: Op,
     plan: fab_ai::round::Plan,
+    /// Optional paired chamfer plan for bidirectional edge bevels (`+v` = Fillet, `-v` = Chamfer).
+    chamfer: Option<fab_ai::round::Plan>,
+    /// True when opened passively on edge selection rather than explicitly triggered by a toolbar.
+    passive: bool,
+    /// After committing a bidirectional edge bevel, holds `(CommittedBevel, current_style)` where
+    /// `current_style` is `Some(false)` (Fillet), `Some(true)` (Chamfer), or `None` (cleared sharp).
+    committed: Option<(fab_ai::round::CommittedBevel, Option<bool>)>,
+    /// Present when re-editing a signed declared bevel parameter (`+v` = Fillet, `-v` = Chamfer,
+    /// `0` = sharp), such as a sketch extrusion's `extrude*_top` / `extrude*_bottom` or `merged_seam`.
+    signed_param: Option<fab_model::params::Template>,
+    /// Keep the handle alive after a commit consumed its pick (e.g. a sharp edge becoming a bevel
+    /// or a bevel cleared back to sharp) until the user clicks away or picks something else.
+    keep_without_picks: bool,
     /// The key its handle's value goes by.
     key: String,
-    /// The commit on its way: its call id and the value it writes.
-    commit: Option<(u64, f64)>,
+    /// The commit on its way: its call id, signed value (`+` fillet / `-` chamfer), and whether it
+    /// is clearing back to `0 mm`.
+    commit: Option<(u64, f64, bool)>,
 }
 
 impl RoundCmd {
@@ -70,12 +96,81 @@ impl RoundCmd {
         self.commit.is_some()
     }
 
+    pub(super) fn is_passive(&self) -> bool {
+        self.passive
+    }
+
+    pub(super) fn release_without_picks(&mut self) {
+        self.keep_without_picks = false;
+    }
+
+    fn bidirectional(&self) -> bool {
+        self.chamfer.is_some()
+    }
+
     fn kind(&self) -> ParamKind {
+        if self.bidirectional() {
+            return if self.plan.value < 0.0 || (self.plan.value == 0.0 && self.op == Op::Chamfer) {
+                ParamKind::Length
+            } else {
+                ParamKind::Radius
+            };
+        }
         if self.plan.template.kind == fab_model::params::Kind::Radius { ParamKind::Radius } else { ParamKind::Length }
     }
 
     fn decimals(&self) -> usize {
         fab::params::precision(self.kind(), self.plan.step)
+    }
+
+    fn target_solid_id(&self) -> Option<String> {
+        fn solid_from_writes(w: &fab_model::params::Writes) -> Option<String> {
+            use fab_model::params::Writes;
+            match w {
+                Writes::After { solid, .. }
+                | Writes::Replace { solid, .. }
+                | Writes::Field { solid, .. } => Some(solid.clone()),
+                Writes::Set { site } => site.split('.').next().map(str::to_string),
+                Writes::Hoisted { then, .. } => solid_from_writes(then),
+                _ => None,
+            }
+        }
+        self.plan
+            .then
+            .as_ref()
+            .and_then(|t| solid_from_writes(&t.writes))
+            .or_else(|| solid_from_writes(&self.plan.template.writes))
+    }
+
+    /// Resolve a signed drag/typed value into `(template, template_value, is_clear)`.
+    /// Returns `None` when the requested value represents the unchanged sharp (`0 mm`) state.
+    fn resolve(&self, signed_v: f64) -> Option<(fab_model::params::Template, f64, bool)> {
+        if !self.bidirectional() {
+            return Some((self.plan.template.clone(), signed_v, false));
+        }
+        if let Some(tpl) = &self.signed_param {
+            let v = if signed_v.abs() < CLEAR_EPS { 0.0 } else { signed_v };
+            return Some((tpl.clone(), v, v == 0.0));
+        }
+        if let Some((bevel, current_style)) = &self.committed {
+            if signed_v.abs() < CLEAR_EPS {
+                return current_style.map(|_| (bevel.clear_template(), 0.0, true));
+            }
+            let want_chamfer = signed_v < 0.0;
+            let abs_v = signed_v.abs();
+            let tpl = if *current_style == Some(want_chamfer) {
+                bevel.set_template(want_chamfer)
+            } else {
+                bevel.switch_template(want_chamfer)
+            };
+            Some((tpl, abs_v, false))
+        } else if signed_v >= CLEAR_EPS {
+            Some((self.plan.template.clone(), signed_v, false))
+        } else if signed_v <= -CLEAR_EPS {
+            Some((self.chamfer.as_ref()?.template.clone(), -signed_v, false))
+        } else {
+            None
+        }
     }
 }
 
@@ -84,26 +179,108 @@ impl App {
         self.plate.as_ref().is_some_and(|ev| ev.objects.iter().any(|o| o.name == object && o.exact.is_some()))
     }
 
+    fn pick_is_editable_bevel(&self, id: &str) -> bool {
+        self.picks.iter().any(|p| p.id == id && p.editable_bevel)
+    }
+
     /// Whether the current picks are compatible with starting `op` immediately.
     pub(super) fn round_picks_ready(&self, op: Op) -> bool {
         let picks = &self.state.picks.list;
         if picks.is_empty() {
             return false;
         }
+        let editable_bevel_face = picks.len() == 1
+            && picks[0].kind == "face"
+            && self.pick_is_editable_bevel(&picks[0].id);
         match op {
             Op::Offset | Op::Mirror => true,
             Op::Pull => picks.iter().any(|p| p.kind == "face"),
-            Op::Round => picks.iter().any(|p| {
-                matches!(p.kind.as_str(), "edge" | "chain" | "crease" | "edges")
-                    || !self.is_exact_object(&p.object)
-            }),
-            Op::Chamfer => picks.iter().any(|p| {
-                matches!(p.kind.as_str(), "edge" | "chain")
-                    || !self.is_exact_object(&p.object)
-            }),
+            Op::Round => {
+                editable_bevel_face
+                    || picks.iter().any(|p| {
+                        matches!(p.kind.as_str(), "edge" | "chain" | "crease" | "edges")
+                            || !self.is_exact_object(&p.object)
+                    })
+            }
+            Op::Chamfer => {
+                editable_bevel_face
+                    || picks.iter().any(|p| {
+                        matches!(p.kind.as_str(), "edge" | "chain")
+                            || !self.is_exact_object(&p.object)
+                    })
+            }
             Op::Hole | Op::Shell => picks.iter().any(|p| {
                 p.kind == "face" || !self.is_exact_object(&p.object)
             }),
+        }
+    }
+
+    /// Returns the picked ids when active picks lie on one part and either are edge/chain/crease/
+    /// edges picks or a single editable bevel face, opening the direct Edge Bevel handle.
+    fn edge_bevel_picks_ready(&self) -> Option<Vec<String>> {
+        let picks = &self.state.picks.list;
+        let first = picks.first()?;
+        if picks.iter().any(|p| p.object != first.object) {
+            return None;
+        }
+        let all_edges = picks
+            .iter()
+            .all(|p| matches!(p.kind.as_str(), "edge" | "chain" | "crease" | "edges"));
+        let existing_bevel = picks.len() == 1
+            && first.kind == "face"
+            && self.pick_is_editable_bevel(&first.id);
+        if !all_edges && !existing_bevel {
+            return None;
+        }
+        Some(picks.iter().map(|p| p.id.clone()).collect())
+    }
+
+    /// Automatically open a passive direct-manipulation Edge Bevel handle whenever edge(s) or an
+    /// already-beveled edge strip on one part are picked in Edit shape mode.
+    pub(super) fn edge_bevel_auto_start(&mut self, cx: &mut Cx) {
+        if self.pending_modify.is_some() || !fab::tools::picks::active(&self.state) {
+            return;
+        }
+        if self.round.as_ref().is_some_and(|r| r.is_committing() || (!r.passive && !matches!(r.op, Op::Round | Op::Chamfer))) {
+            return;
+        }
+        if self.round_ask.as_ref().is_some_and(|a| !a.passive) {
+            return;
+        }
+        let Some(ids) = self.edge_bevel_picks_ready() else { return };
+        if self.round.as_ref().is_some_and(|r| r.plan.picks == ids) {
+            return;
+        }
+        if self.round_ask.as_ref().is_some_and(|a| a.passive && a.picks == ids) {
+            return;
+        }
+        if self.round.is_some() {
+            self.round_end(cx);
+        }
+        let Some(host) = &mut self.host else { return };
+        let id = host.edge_bevel_plan(ids.clone());
+        self.round_ask = Some(RoundAsk { id, op: Op::Round, passive: true, picks: ids });
+    }
+
+    /// Repeat the last committed pick command (`op`, `value`) on the current picks.
+    pub(super) fn round_repeat(&mut self, cx: &mut Cx, op: Op, value: f64) {
+        if matches!(op, Op::Round | Op::Chamfer) {
+            if let Some(r) = &self.round {
+                if r.bidirectional() && r.committed.is_none() && self.state.picks.list.iter().map(|p| p.id.as_str()).eq(r.plan.picks.iter().map(String::as_str)) {
+                    let max = r.plan.max;
+                    let signed = if op == Op::Chamfer { -value.abs() } else { value.abs() }.clamp(-max, max);
+                    let commit = ParamAction::Commit {
+                        object: r.plan.object.clone(),
+                        key: r.key.clone(),
+                        value: ParamValue::Num(signed),
+                    };
+                    self.round_param(cx, &commit);
+                    return;
+                }
+            }
+        }
+        if self.round_start(cx, op) {
+            self.round_again = Some((op, value));
         }
     }
 
@@ -114,10 +291,47 @@ impl App {
     pub(super) fn round_start(&mut self, cx: &mut Cx, op: Op) -> bool {
         self.round_again = None;
         self.pending_modify = None;
+        // Fast-path: if a bidirectional edge bevel is already open (including right after a commit
+        // when the sharp edge was consumed), switch directly between Fillet and Chamfer in place!
+        if matches!(op, Op::Round | Op::Chamfer) {
+            let swap_active = self.round.as_ref().is_some_and(|r| {
+                r.bidirectional()
+                    && (r.committed.is_some()
+                        || r.signed_param.is_some()
+                        || (!self.state.picks.list.is_empty()
+                            && self.state.picks.list.iter().all(|p| r.plan.picks.contains(&p.id))))
+            });
+            if swap_active {
+                let (object, key, current_v, committed) = {
+                    let r = self.round.as_mut().unwrap();
+                    r.passive = false;
+                    r.op = op;
+                    (r.plan.object.clone(), r.key.clone(), r.plan.value, r.committed.is_some() || r.signed_param.is_some())
+                };
+                self.round_view(cx);
+                if committed && current_v.abs() >= CLEAR_EPS {
+                    let target = if op == Op::Chamfer { -current_v.abs() } else { current_v.abs() };
+                    if (target - current_v).abs() > 1e-6 {
+                        self.round_param(
+                            cx,
+                            &ParamAction::Commit { object, key, value: ParamValue::Num(target) },
+                        );
+                    }
+                }
+                return false;
+            }
+        }
         if self.round_picks_ready(op) {
             self.round_end(cx);
+            let ids: Vec<String> = self.state.picks.list.iter().map(|p| p.id.clone()).collect();
             let Some(host) = &mut self.host else { return false };
-            self.round_ask = Some((host.round_plan(self.state.picks.list.iter().map(|p| p.id.clone()).collect(), op), op));
+            if matches!(op, Op::Round | Op::Chamfer) {
+                let id = host.edge_bevel_plan(ids.clone());
+                self.round_ask = Some(RoundAsk { id, op, passive: false, picks: ids });
+            } else {
+                let id = host.round_plan(ids.clone(), op);
+                self.round_ask = Some(RoundAsk { id, op, passive: false, picks: ids });
+            }
             return true;
         }
         let active_object = fab::ui::parts::active_part(&self.state).map(|i| self.state.plate.parts[i].object.clone());
@@ -127,7 +341,8 @@ impl App {
                 self.round_end(cx);
                 let Some(host) = &mut self.host else { return false };
                 let target = format!("{}{obj}", fab_ai::round::OBJECT_TARGET_PREFIX);
-                self.round_ask = Some((host.round_plan(vec![target], op), op));
+                let id = host.round_plan(vec![target.clone()], op);
+                self.round_ask = Some(RoundAsk { id, op, passive: false, picks: vec![target] });
                 return true;
             }
         } else if matches!(op, Op::Offset | Op::Mirror) {
@@ -167,9 +382,98 @@ impl App {
         false
     }
 
+    /// The worker's bidirectional edge bevel plan asked as `id`.
+    pub(super) fn edge_bevel_planned(&mut self, cx: &mut Cx, id: u64, plan: &Result<fab_ai::round::EdgeBevelPlan, String>) {
+        let Some(ask) = self.round_ask.as_ref().filter(|a| a.id == id).cloned() else { return };
+        self.round_ask = None;
+        let eb = match plan {
+            Ok(eb) => eb.clone(),
+            Err(e) => {
+                self.round_again = None;
+                if !ask.passive {
+                    fab::tools::session::with(|s| s.hint = e.clone());
+                    fab::ui::redraw(cx, &[ids!(tool_overlay)]);
+                }
+                return;
+            }
+        };
+        if ask.passive {
+            if !fab::tools::picks::active(&self.state) {
+                return;
+            }
+            let current: Vec<&str> = self.state.picks.list.iter().map(|p| p.id.as_str()).collect();
+            let asked: Vec<&str> = ask.picks.iter().map(String::as_str).collect();
+            if current != asked {
+                return;
+            }
+        }
+        // If chamfer was explicitly requested on a pick that does not support chamfer, surface why.
+        if !ask.passive && ask.op == Op::Chamfer && eb.chamfer.is_none() {
+            self.round_again = None;
+            fab::tools::session::with(|s| s.hint = "Chamfer is only supported on exact edges".into());
+            fab::ui::redraw(cx, &[ids!(tool_overlay)]);
+            return;
+        }
+        let instance = eb.round.object.split('/').next().unwrap_or(&eb.round.object).to_string();
+        let key = format!("{instance}/{SITE}");
+        if let Some(e) = self.state.plate.parts.iter().find(|p| p.object == eb.round.object).and_then(|p| p.element) {
+            self.state.scene_state.select_only(e);
+        }
+        if !ask.passive {
+            cx.action(ShellAction::SetTool(Tool::Select));
+            cx.action(StageAction::Gizmo(GizmoMode::Shape));
+            fab::tools::session::with(|s| s.hint = String::new());
+        }
+        let (committed, signed_param, initial_op) = match eb.existing {
+            Some(fab_ai::round::ExistingBevel::Statement { bevel, chamfer }) => (
+                Some((bevel, Some(chamfer))),
+                None,
+                if ask.passive { if chamfer { Op::Chamfer } else { Op::Round } } else { ask.op },
+            ),
+            Some(fab_ai::round::ExistingBevel::SignedParam { template }) => (
+                None,
+                Some(template),
+                if ask.passive { if eb.round.value < 0.0 { Op::Chamfer } else { Op::Round } } else { ask.op },
+            ),
+            None => (None, None, ask.op),
+        };
+        if !self.round.as_ref().is_some_and(|r| r.op == initial_op && r.plan.picks == eb.round.picks) {
+            self.round_rev += 1;
+        }
+        let r = self.round.insert(RoundCmd {
+            op: initial_op,
+            plan: eb.round,
+            chamfer: eb.chamfer,
+            passive: ask.passive,
+            committed,
+            signed_param,
+            keep_without_picks: false,
+            key,
+            commit: None,
+        });
+        let again = self.round_again.take_if(|(again, _)| *again == ask.op).map(|(_, value)| {
+            let v = if r.bidirectional() {
+                let signed = if ask.op == Op::Chamfer { -value.abs() } else { value.abs() };
+                signed.clamp(-r.plan.max, r.plan.max)
+            } else {
+                value.clamp(r.plan.min, r.plan.max)
+            };
+            ParamAction::Commit {
+                object: r.plan.object.clone(),
+                key: r.key.clone(),
+                value: ParamValue::Num(v),
+            }
+        });
+        self.round_view(cx);
+        if let Some(commit) = again {
+            self.round_param(cx, &commit);
+        }
+    }
+
     /// The worker's plan for the round asked as `id`.
     pub(super) fn round_planned(&mut self, cx: &mut Cx, id: u64, plan: &Result<fab_ai::round::Plan, String>) {
-        let Some((_, op)) = self.round_ask.filter(|(ask, _)| *ask == id) else { return };
+        let Some(ask) = self.round_ask.as_ref().filter(|a| a.id == id).cloned() else { return };
+        let op = ask.op;
         self.round_ask = None;
         let plan = match plan {
             Ok(plan) => plan.clone(),
@@ -193,7 +497,17 @@ impl App {
         if !self.round.as_ref().is_some_and(|r| r.op == op && r.plan.picks == plan.picks) {
             self.round_rev += 1;
         }
-        let r = self.round.insert(RoundCmd { op, plan, key, commit: None });
+        let r = self.round.insert(RoundCmd {
+            op,
+            plan,
+            chamfer: None,
+            passive: ask.passive,
+            committed: None,
+            signed_param: None,
+            keep_without_picks: false,
+            key,
+            commit: None,
+        });
         let again = self.round_again.take_if(|(again, _)| *again == op).map(|(_, value)| ParamAction::Commit {
             object: r.plan.object.clone(),
             key: r.key.clone(),
@@ -222,28 +536,48 @@ impl App {
         let p = &r.plan;
         let on = |q: [f64; 3]| fab::tools::picks::on_plate(&self.state, &p.object, q);
         let along = |k: f64| [p.at[0] + p.dir[0] * k, p.at[1] + p.dir[1] * k, p.at[2] + p.dir[2] * k];
-        // Keep the handle arrow strictly along +p.dir even for signed values (Offset, Mirror, negative Pull).
-        let arrow_len = if matches!(r.op, Op::Mirror) { ARROW_MM } else { (ARROW_MM + p.value).max(ARROW_MM) };
-        let handle = match (on(p.at), on(along(1.0)), on(along(arrow_len))) {
-            (Some(from), Some(one), Some(to)) => {
-                let rate = ((one[0] - from[0]).powi(2) + (one[1] - from[1]).powi(2) + (one[2] - from[2]).powi(2)).sqrt();
-                Some(fab::params::ParamHandle::Linear { from, to, rate })
-            }
-            _ => None,
+        let (handle, label, min, max) = if r.bidirectional() {
+            // Positive values (+v) drag INWARD along `-p.dir` for Fillet; negative values (-v) drag
+            // OUTWARD along `+p.dir` for Chamfer. Placing `to` at `ARROW_MM - v` and `from` 4 mm
+            // further outward keeps `to - from = -p.dir * ARROW_MM` strictly inward at every value
+            // while keeping the grip cleanly off the click spot at `v == 0`.
+            let v = p.value;
+            let grip = along(ARROW_MM - v);
+            let tail = along(ARROW_MM - v + ARROW_MM);
+            let one = along(ARROW_MM - v - 1.0);
+            let handle = match (on(tail), on(grip), on(one)) {
+                (Some(from), Some(to), Some(next)) => {
+                    let rate = ((next[0] - to[0]).powi(2) + (next[1] - to[1]).powi(2) + (next[2] - to[2]).powi(2)).sqrt();
+                    Some(fab::params::ParamHandle::Linear { from, to, rate })
+                }
+                _ => None,
+            };
+            (handle, "Edge bevel".to_string(), -p.max, p.max)
+        } else {
+            // Keep the handle arrow strictly along +p.dir even for signed values (Offset, Mirror, negative Pull).
+            let arrow_len = if matches!(r.op, Op::Mirror) { ARROW_MM } else { (ARROW_MM + p.value).max(ARROW_MM) };
+            let handle = match (on(p.at), on(along(1.0)), on(along(arrow_len))) {
+                (Some(from), Some(one), Some(to)) => {
+                    let rate = ((one[0] - from[0]).powi(2) + (one[1] - from[1]).powi(2) + (one[2] - from[2]).powi(2)).sqrt();
+                    Some(fab::params::ParamHandle::Linear { from, to, rate })
+                }
+                _ => None,
+            };
+            (handle, p.label.clone(), p.min, p.max)
         };
         let param = fab::params::ParamView {
             key: r.key.clone(),
-            label: p.label.clone(),
+            label,
             group: String::new(),
             kind: r.kind(),
             unit: "mm".into(),
             value: fab::params::ParamValue::Num(p.value),
             formula: None,
             links: false,
-            min: p.min,
-            max: p.max,
+            min,
+            max,
             // a command's range is its kernel's: values past it do not build
-            limits: [Some(p.min), Some(p.max)],
+            limits: [Some(min), Some(max)],
             step: p.step,
             choices: Vec::new(),
             declared: false,
@@ -255,7 +589,14 @@ impl App {
             site: None,
             setting: None,
         };
-        self.state.params.command = Some(fab::params::CommandView { object: p.object.clone(), param, says: p.says.replace('`', ""), rev: self.round_rev });
+        self.state.params.command = Some(fab::params::CommandView {
+            object: p.object.clone(),
+            param,
+            says: p.says.replace('`', ""),
+            rev: self.round_rev,
+            passive: r.passive || r.bidirectional(),
+            prefer_chamfer: r.op == Op::Chamfer,
+        });
         cx.redraw_all();
     }
 
@@ -287,12 +628,27 @@ impl App {
         self.round_view(cx);
     }
 
-    /// The picks changed: a pick the person added that the round is not on ends it (a pick the
-    /// build lost does not: a rounded edge is gone, its round's value still drags).
+    /// The picks changed: end any command whose picks were replaced or cleared while uncommitted,
+    /// and automatically open a direct bidirectional Edge Bevel handle when edges on one part
+    /// are selected.
     pub(super) fn round_picks(&mut self, cx: &mut Cx) {
-        let Some(r) = &self.round else { return };
-        if self.state.picks.list.iter().any(|p| !r.plan.picks.contains(&p.id)) {
+        let should_end = self.round.as_ref().is_some_and(|r| {
+            if r.is_committing() {
+                return false;
+            }
+            let has_new_pick = self.state.picks.list.iter().any(|p| !r.plan.picks.contains(&p.id));
+            let uncommitted_changed = r.committed.is_none()
+                && r.signed_param.is_none()
+                && r.plan.then.is_some()
+                && self.state.picks.list.len() != r.plan.picks.len();
+            let passive_cleared = !r.keep_without_picks && r.passive && self.state.picks.list.is_empty();
+            has_new_pick || uncommitted_changed || passive_cleared
+        });
+        if should_end {
             self.round_end(cx);
+        }
+        if self.pending_modify.is_none() {
+            self.edge_bevel_auto_start(cx);
         }
     }
 
@@ -315,7 +671,7 @@ impl App {
         match a {
             P::Preview { object, key, value } if *key == r.key => {
                 let Some(v) = value.num() else { return true };
-                let mut changes = r.plan.template.changes(v);
+                let resolved = r.resolve(v);
                 let start = fab::params::ParamValue::Num(r.plan.value);
                 let key = key.clone();
                 // The drag learns how far the command builds, as a part's value's drag does: past a
@@ -334,6 +690,21 @@ impl App {
                 self.state.params.dragging = Some((key.clone(), value.clone()));
                 live_slice::set_drag_live(true);
                 self.state.params.set_pending(&key, value.clone());
+                let Some((tpl, abs_v, _)) = resolved else {
+                    // Back at sharp 0 mm while uncommitted: restore committed sharp geometry cleanly.
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                    }
+                    self.preview_asks.clear();
+                    self.restore_committed(cx);
+                    if let Some(cap) = &mut self.drag_cap {
+                        cap.built(value);
+                    }
+                    self.shown_ok = Some((key, value.clone()));
+                    cx.redraw_all();
+                    return true;
+                };
+                let mut changes = tpl.changes(abs_v);
                 // (a field part follows one change live; a batch of several builds a draft)
                 self.suspend_step_picking();
                 if self.state.steps.marker.is_none() && self.field_drawn(object) && changes.len() == 1 {
@@ -353,30 +724,34 @@ impl App {
                 if let Some(hold) = cap.as_ref().and_then(|c| c.blocked(value)).and_then(|h| h.num()) {
                     v = hold;
                 }
-                // let go before its draft said: refused, the worker searches back toward the
-                // nearest value the drag saw build (or where the model is) for the kernel's stop
-                let good = cap.as_ref().and_then(|c| c.hold_for(value).num()).unwrap_or(r.plan.value);
-                let (from, template) = (r.plan.value, r.plan.template.clone());
+                let good_signed = cap.as_ref().and_then(|c| c.hold_for(value).num()).unwrap_or(r.plan.value);
+                let bidirectional = r.bidirectional();
+                let is_signed_param = r.signed_param.is_some();
+                let start_v = r.plan.value;
                 let decimals = r.decimals();
+                let resolved = r.resolve(v);
+                let unchanged = if bidirectional {
+                    resolved.is_none() || (v - start_v).abs() < 1e-9
+                } else {
+                    match r.op {
+                        Op::Mirror if r.plan.then.is_some() => false,
+                        Op::Pull | Op::Offset | Op::Mirror => (v - start_v).abs() < 1e-9,
+                        _ => (v - start_v).abs() < 1e-9 || (v <= 0.0 && r.plan.then.is_some()),
+                    }
+                };
                 self.held = None;
                 self.shown_ok = None;
                 let key = key.clone();
                 self.state.params.dragging = None;
                 live_slice::set_drag_live(false);
-                // a value where the model is (a box closed unchanged) commits nothing;
-                // a fresh Mirror commits at any plane coordinate including its starting face
-                let unchanged = match r.op {
-                    Op::Mirror if r.plan.then.is_some() => false,
-                    Op::Pull | Op::Offset | Op::Mirror => (v - r.plan.value).abs() < 1e-9,
-                    _ => (v - r.plan.value).abs() < 1e-9 || (v <= 0.0 && r.plan.then.is_some()),
-                };
                 if unchanged {
                     self.state.params.pending.retain(|(k, _)| *k != key);
                     self.param_action(cx, &P::Cancel { object: object.clone() });
                     return true;
                 }
-                let changes = r.plan.template.changes(v);
-                let value = &fab::params::ParamValue::Num(v);
+                let (template, abs_v, is_clear) = resolved.unwrap();
+                let changes = template.changes(abs_v);
+                let value = &fab::params::ParamValue::Num(if is_clear { 0.0 } else { v });
                 self.state.params.set_pending(&key, value.clone());
                 self.suspend_step_picking();
                 let field = self.state.steps.marker.is_none() && self.field_drawn(object) && changes.len() == 1;
@@ -389,9 +764,20 @@ impl App {
                 self.preview_asks.clear();
                 let Some(host) = &mut self.host else { return true };
                 self.preview_floor = host.cancel_preview();
-                let id = if field { host.edit(changes) } else { host.command(template, v, from, good, decimals) };
+                let id = if field || is_clear {
+                    host.edit(changes)
+                } else if bidirectional && !is_signed_param {
+                    let want_chamfer = v < 0.0;
+                    let same_side = (start_v > 0.0 && !want_chamfer) || (start_v < 0.0 && want_chamfer);
+                    let from_abs = if same_side { start_v.abs() } else { 0.0 };
+                    let good_same = (good_signed > 0.0 && !want_chamfer) || (good_signed < 0.0 && want_chamfer);
+                    let good_abs = if good_same { good_signed.abs() } else { 0.0 };
+                    host.command(template, abs_v, from_abs, good_abs, decimals)
+                } else {
+                    host.command(template, abs_v, start_v, good_signed, decimals)
+                };
                 if let Some(r) = &mut self.round {
-                    r.commit = Some((id, v));
+                    r.commit = Some((id, if is_clear { 0.0 } else { v }, is_clear));
                 }
                 cx.redraw_all();
                 true
@@ -403,7 +789,9 @@ impl App {
     /// The changes the command's value `v` writes, when `key` is its handle's: a drag's probe of
     /// the values between one that built and one that did not builds them as its draft.
     pub(super) fn round_changes(&self, key: &str, v: f64) -> Option<Vec<fab_model::Change>> {
-        self.round.as_ref().filter(|r| r.key == key).map(|r| r.plan.template.changes(v))
+        let r = self.round.as_ref().filter(|r| r.key == key)?;
+        let (tpl, abs_v, _) = r.resolve(v)?;
+        Some(tpl.changes(abs_v))
     }
 
     /// The command's parameter as its handle shows it, when `key` is its handle's.
@@ -415,47 +803,101 @@ impl App {
     /// script's own (a new statement's radius drags from here); refused, the view says why.
     pub(super) fn round_done(&mut self, cx: &mut Cx, done: &model_host::Done) {
         let Some(r) = &mut self.round else { return };
-        let Some((_, v)) = r.commit.filter(|(id, _)| *id == done.id) else { return };
+        let Some((_, committed_v, was_clear)) = r.commit.filter(|(id, _, _)| *id == done.id) else { return };
         r.commit = None;
         // refused where it was let go, committed where the kernel stops: that value, and why
         let held = done.capped.as_ref().and_then(|(c, why)| Some((c.num()?, why.clone())));
-        let v = held.as_ref().map_or(v, |(c, _)| *c);
+        let bidirectional = r.bidirectional();
+        let is_signed_param = r.signed_param.is_some();
+        let v = if was_clear {
+            0.0
+        } else if bidirectional && !is_signed_param {
+            let abs_v = held.as_ref().map_or(committed_v.abs(), |(c, _)| c.abs());
+            if committed_v < 0.0 { -abs_v } else { abs_v }
+        } else {
+            held.as_ref().map_or(committed_v, |(c, _)| *c)
+        };
         let key = r.key.clone();
         self.state.params.pending.retain(|(k, _)| *k != key);
         if done.ok {
             let decimals = r.decimals();
-            let number = format!("{v:.decimals$}");
-            // trailing zeros only after a decimal point: 20 stays 20, 2.50 reads 2.5
-            let number = if number.contains('.') { number.trim_end_matches('0').trim_end_matches('.') } else { number.as_str() };
-            let words = format!("{} {} mm", r.plan.label, number);
-            self.state.picks.repeat = Some(Repeat { command: command_name(r.op).into(), value: v, words });
-            if r.op == Op::Mirror {
-                let delta = v - r.plan.value;
-                for k in 0..3 {
-                    r.plan.at[k] += r.plan.dir[k] * delta;
+            if was_clear {
+                r.plan.value = 0.0;
+                r.keep_without_picks = true;
+                if let Some((_, style)) = &mut r.committed {
+                    *style = None;
                 }
-            }
-            r.plan.value = v;
-            if let Some(then) = r.plan.then.take() {
-                // its words now say the step it wrote (the face's old name is gone with it)
-                if let Some(words) = fab_ai::round::step_words(&then) {
-                    r.plan.says = words;
+                self.round_said = None;
+                self.state.ui.notices.clear(NoticeView::Plate);
+            } else {
+                let shown_abs = if bidirectional { v.abs() } else { v };
+                let number = format!("{shown_abs:.decimals$}");
+                // trailing zeros only after a decimal point: 20 stays 20, 2.50 reads 2.5
+                let number = if number.contains('.') { number.trim_end_matches('0').trim_end_matches('.') } else { number.as_str() };
+                let (active_op, label) = if bidirectional {
+                    if v < 0.0 { (Op::Chamfer, "Chamfer") } else { (Op::Round, "Round") }
+                } else {
+                    (r.op, r.plan.label.as_str())
+                };
+                r.op = active_op;
+                let words = format!("{label} {number} mm");
+                self.state.picks.repeat = Some(Repeat { command: command_name(active_op).into(), value: shown_abs, words });
+                if r.op == Op::Mirror {
+                    let delta = v - r.plan.value;
+                    for k in 0..3 {
+                        r.plan.at[k] += r.plan.dir[k] * delta;
+                    }
                 }
-                r.plan.template = then;
-            }
-            // a pull's face moved by its values: its handle and values are read again where it is
-            // now (a pull step's own `by`, set as it is, drags on from here)
-            if r.op == Op::Pull && !matches!(r.plan.template.writes, fab_model::params::Writes::Set { .. }) {
-                let picks = r.plan.picks.clone();
-                if let Some(host) = &mut self.host {
-                    self.round_ask = Some((host.round_plan(picks, Op::Pull), Op::Pull));
+                r.plan.value = v;
+                if bidirectional && !is_signed_param {
+                    let was_uncommitted = r.committed.is_none();
+                    let solid_id = r.target_solid_id();
+                    let file = r.plan.template.file.clone();
+                    let compiled = done.update.as_ref().and_then(|u| u.4.as_ref()).or(self.program.as_ref()).map(|(c, _)| c.as_ref());
+                    if let (Some(c), Some(sid)) = (compiled, solid_id.as_deref()) {
+                        if let Some((bevel, is_chamfer)) = fab_ai::round::committed_bevel(c, &file, sid) {
+                            r.committed = Some((bevel, Some(is_chamfer)));
+                        }
+                    } else if let Some((_, style)) = &mut r.committed {
+                        *style = Some(v < 0.0);
+                    }
+                    if was_uncommitted {
+                        r.keep_without_picks = true;
+                    }
+                    r.plan.then = None;
+                    if let Some((bevel, Some(is_chamfer))) = &r.committed {
+                        let field = if *is_chamfer { "size" } else { "radius" };
+                        r.plan.says = format!("sets `{}`'s {field}", bevel.solid);
+                    }
+                } else if !bidirectional {
+                    if let Some(then) = r.plan.then.take() {
+                        // its words now say the step it wrote (the face's old name is gone with it)
+                        if let Some(words) = fab_ai::round::step_words(&then) {
+                            r.plan.says = words;
+                        }
+                        r.plan.template = then;
+                    }
                 }
+                // a pull's face moved by its values: its handle and values are read again where it is
+                // now (a pull step's own `by`, set as it is, drags on from here)
+                if r.op == Op::Pull && !matches!(r.plan.template.writes, fab_model::params::Writes::Set { .. }) {
+                    let picks = r.plan.picks.clone();
+                    if let Some(host) = &mut self.host {
+                        let id = host.round_plan(picks.clone(), Op::Pull);
+                        self.round_ask = Some(RoundAsk { id, op: Op::Pull, passive: false, picks });
+                    }
+                }
+                // (said with the plate it built, which stands its own notice first)
+                self.round_said = held.map(|(c, why)| format!("{label} capped at {} mm: {}", c.abs(), fab::params::round_numbers(&fab::params::failure_reason(&model_host::reason(&why)), 1)));
+                self.state.ui.notices.clear(NoticeView::Plate);
             }
-            // (said with the plate it built, which stands its own notice first)
-            self.round_said = held.map(|(c, why)| format!("{} capped at {} mm: {}", r.plan.label, c, fab::params::round_numbers(&fab::params::failure_reason(&model_host::reason(&why)), 1)));
-            self.state.ui.notices.clear(NoticeView::Plate);
         } else {
-            self.state.ui.notices.say(NoticeView::Plate, format!("{} not committed: {}", r.plan.label, model_host::reason(&done.text)));
+            let label = if bidirectional {
+                if committed_v < 0.0 { "Chamfer" } else { "Fillet" }
+            } else {
+                r.plan.label.as_str()
+            };
+            self.state.ui.notices.say(NoticeView::Plate, format!("{label} not committed: {}", model_host::reason(&done.text)));
             self.state.params.rebuilding = None;
             self.restore_committed(cx);
         }

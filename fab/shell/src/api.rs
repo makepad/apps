@@ -2556,6 +2556,21 @@ impl PlateInfo {
     pub fn is_insert(&self, id: ElementId) -> bool {
         self.part_of(id).is_some_and(|i| self.parts[i].insert)
     }
+    /// Whether `part` is a flat sketch sheet (`SketchMake::Wall { sheet: true, .. }`), which is
+    /// drawn in the translucent ghost pass until thickened into a printable solid yet remains
+    /// directly selectable in the 3D viewport.
+    pub fn is_sheet_part(&self, part: &PlatePart) -> bool {
+        if part.arriving {
+            return false;
+        }
+        let emitted = part.object.split_once('/').map_or(part.name.as_str(), |(_, n)| n);
+        let stem = emitted.strip_suffix("_done").unwrap_or(emitted);
+        self.sketch_solids.iter().any(|(i, n, m)| {
+            *i == part.script
+                && (*n == stem || *n == emitted || *n == part.name)
+                && matches!(m, SketchMake::Wall { sheet: true, .. })
+        })
+    }
     pub fn is_context(&self, element: ElementId) -> bool {
         self.context_elements.contains(&element)
     }
@@ -2664,6 +2679,9 @@ pub enum PartAction {
     SetArrangeGap(f64),
     DuplicateLinked { object: String },
     DuplicateCopy { object: String },
+    /// Duplicate all selected objects in one atomic undo step: linked instances (`copy: false`)
+    /// or independent full script copies (`copy: true`).
+    DuplicateParts { objects: Vec<String>, copy: bool },
     Delete { object: String },
     /// All selected objects removed in one transaction (including assembly bodies).
     DeleteParts { objects: Vec<String> },
@@ -2679,13 +2697,15 @@ pub enum PartAction {
     /// A new primitive part ("box", "cylinder", "sphere", "cone", "torus"), or a preset built
     /// from sketches ("loft", "sweep", "revolve").
     Add { shape: String },
-    /// A new 3D primitive created interactively in the viewport at plate XY `at` (mm), resting
-    /// at elevation `z` (mm), with optional drag-defined `size` (`None` = default dimensions).
+    /// A new 3D primitive created interactively in the viewport at plane-local `at` (mm), resting
+    /// at normal offset `z` (mm) on `plane` (`None` = horizontal Floor XY), with optional
+    /// drag-defined `size` (`None` = default dimensions).
     AddPrimitive {
         kind: PrimitiveKind,
         at: [f64; 2],
         z: f64,
         size: Option<PrimitiveSize>,
+        plane: Option<SketchPlane>,
     },
     /// A spline drawn with the sketch tool, added to sketch `instance` (made when there is none
     /// of that name), one undo step.
@@ -2701,6 +2721,8 @@ pub enum PartAction {
     SketchMake { instance: String, make: SketchMake },
     /// Multiple solids made in sketch `instance` (e.g. composed overlapping regions), one undo step.
     SketchMakeMany { instance: String, makes: Vec<SketchMake> },
+    /// Multiple solids made across one or more sketch instances in a single atomic undo step.
+    SketchMakeBatch { batches: Vec<(String, Vec<SketchMake>)> },
     /// Solid `name` of sketch `instance` made anew (an extrusion's height, taper, twist, or bevels),
     /// one undo step.
     SketchRemake { instance: String, name: String, make: SketchMake },
@@ -2731,6 +2753,11 @@ pub enum PartAction {
     /// positive height unions (`Combine`) with `target`, negative height subtracts (`Subtract`)
     /// from `target`, producing one exact B-rep composed solid (`// Fab merge:`) in one undo step.
     SketchSurfaceExtrude { instance: String, spline: String, target: String, height: f64 },
+    /// Batch-extrude multiple closed splines drawn on the same 3D object's surface (`target`) by
+    /// signed `height` mm in ONE atomic boolean merge (`Combine` when `height > 0`, `Subtract`
+    /// when `height < 0`), producing a single exact B-rep composed solid (`// Fab merge:`) in one
+    /// undo step.
+    SketchSurfaceExtrudeMany { splines: Vec<(String, String)>, target: String, height: f64 },
     /// Array selected 2D splines in sketch `instance`: for each `(delta_uv, delta_z, rot_deg)` in
     /// `copies`, duplicates each spline in `splines`, rotating around `pivot` (sketch 2D mm) by
     /// `rot_deg` and translating by `(delta_uv, delta_z)`, one undo step.
@@ -5486,6 +5513,14 @@ impl AppState {
         let part = self.glass_parts.elements.get(&id).map(|&(part, _)| part).or_else(|| self.plate.part_of(id));
         part.is_some_and(|i| self.plate.parts[i].arriving || (!self.plate.parts[i].printed && !self.plate.parts[i].insert && !self.assembled_under(poses, id)))
             || self.extra_ghosts().any(|(e, _)| *e == id)
+    }
+
+    /// Whether `id` is a flat sketch sheet drawn in the ghost pass that stays directly pickable
+    /// and selectable in the 3D viewport (outside slice views, where ghosts are hidden).
+    pub fn is_pickable_sheet(&self, id: ElementId) -> bool {
+        !self.parts_under_slice()
+            && !self.drawn_by_link.contains(&id)
+            && self.plate.part_of(id).is_some_and(|i| self.plate.is_sheet_part(&self.plate.parts[i]))
     }
 
     /// Whether `poses` includes this part in an assembly, even if it prints on another plate.

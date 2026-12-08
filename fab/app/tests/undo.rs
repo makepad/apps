@@ -210,8 +210,8 @@ fn round_trip(app: &TestApp, name: &str, edit: impl FnOnce(), changed: impl Fn(&
 fn pick_part(app: &TestApp, name: &str) {
     parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name(name)).wait_visible().click();
-    // The tools start at Select: the move gizmo is Move's.
-    app.locator(Selector::id("t_move")).wait_visible().click();
+    // The tools start at Select: G switches to the move gizmo.
+    app.press_key(KeyCode::KeyG);
 }
 
 #[makepad_test]

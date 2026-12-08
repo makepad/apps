@@ -110,27 +110,30 @@ script_mod! {
         // Fab's density: the property kit's row height and body type (`fab.font_size_ui`), a
         // 22-point section row like Fab's panel headers, the detail in Fab's small dim type.
         // v10: Fab's search well: 20 high, the inset ground, the control radius, no border.
-        search := TextInput{
+        search := TextInputFlat{
             width: Fill
             height: 20
+            min_height: 0
             margin: 0
+            padding: Inset{left: 6 right: 6 top: 0 bottom: 0}
             text: ""
             empty_text: "Search parts  (name, value, footprint)"
             draw_bg +: {
-                color: theme.color_inset
-                color_hover: theme.color_inset
-                color_focus: theme.color_inset
-                color_down: theme.color_inset
-                color_empty: theme.color_inset
-                color_2: vec4(-1.0, -1.0, -1.0, -1.0)
-                border_size: 0.0
-                border_radius: min(theme.corner_radius 2.5)
-                border_color: theme.color_bevel_inset_2
-                border_color_hover: theme.color_bevel_inset_2
-                border_color_focus: theme.color_focus
-                border_color_down: theme.color_bevel_inset_2
-                border_color_empty: theme.color_bevel_inset_2
-                border_color_2: vec4(-1.0, -1.0, -1.0, -1.0)
+                color: theme.prop_field
+                color_hover: uniform(theme.prop_field_hover)
+                color_focus: uniform(theme.prop_field_hover)
+                color_down: uniform(theme.prop_field_hover)
+                color_empty: uniform(theme.prop_field)
+                color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+                border_size: 1.0
+                border_radius: theme.prop_radius
+                border_color: uniform(#x00000000)
+                border_color_hover: uniform(#xffffff20)
+                border_color_focus: uniform(#xffffff20)
+                border_color_down: uniform(#xffffff20)
+                border_color_empty: uniform(#x00000000)
+                border_color_disabled: uniform(#x00000000)
+                border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
             }
             draw_text +: {
                 color: theme.color_text

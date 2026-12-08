@@ -656,7 +656,7 @@ pub fn toned(mut sheet: StyleSheet) -> StyleSheet {
         let mut tones = String::from("\n// Fab: resting text under white, white on hover and press (fab::theme::toned)\n");
         tones.push_str("mod.theme.fab_toned = 1.0\n");
         for ink in ["color_text", "color_label_inner", "color_label_outer", "color_label"] {
-            for (state, tone) in [("", body_hex.as_str()), ("_focus", body_hex.as_str()), ("_active", body_hex.as_str()), ("_hover", TEXT_HOT), ("_down", TEXT_HOT)] {
+            for (state, tone) in [("", body_hex.as_str()), ("_active", body_hex.as_str()), ("_focus", TEXT_HOT), ("_hover", TEXT_HOT), ("_down", TEXT_HOT)] {
                 tones.push_str(&format!("mod.theme.{ink}{state} = {tone}\n"));
             }
         }
@@ -863,27 +863,35 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let text_is_light = is_light(palette.inks.text);
     let rbt_down_flips = rbt_inks.is_some_and(|i| is_light(i.down) != text_is_light);
 
+    let toned = palette.toned;
+    let theme_mod = vm.module(id!(theme));
+    let text_hover_c = vm.value(theme_mod, id!(color_text_hover)).as_color().unwrap_or(palette.inks.text);
+    // On toned dark host sheets, controls share the section headers' default -> hover/focus step:
+    // subtly dimmed `palette.inks.text` at rest, full `theme.color_text_hover` (`#ffffff`) when
+    // hovered, pressed, active, or focused.
+    let hot_ink = if toned { text_hover_c } else { palette.inks.text };
+
     let (toggle_ink, toggle_hover, toggle_down, toggle_active) = match (rbt_own, rbt_inks) {
         (true, Some(i)) => (i.rest, i.hover, i.down, i.active),
         _ => (
             palette.inks.text,
-            palette.inks.text,
-            if rbt_down_flips { palette.inks.on_ctrl_selected } else { palette.inks.text },
+            hot_ink,
+            if rbt_down_flips { palette.inks.on_ctrl_selected } else { hot_ink },
             palette.inks.on_ctrl_selected,
         ),
     };
     let (seg_ink, seg_hover, seg_down, seg_active) = match (rbt_own, rbt_inks) {
         (true, Some(i)) => (i.rest, i.hover, i.down, i.active),
         _ => (
-            palette.inks.dim,
-            palette.inks.text,
-            if rbt_down_flips { palette.inks.segment_active } else { palette.inks.text },
-            palette.inks.segment_active,
+            if toned { palette.inks.text } else { palette.inks.dim },
+            hot_ink,
+            if rbt_down_flips { palette.inks.segment_active } else { hot_ink },
+            if toned { hot_ink } else { palette.inks.segment_active },
         ),
     };
     let (btn_bg, btn_ink, btn_hover, btn_down, btn_focus) = match (bf_own, widget_color_default(vm, id!(ButtonFlat)), bf_inks) {
         (true, Some(bg), Some(i)) => (bg, i.rest, i.hover, i.down, i.focus),
-        _ => (palette.grounds.field, palette.inks.text, palette.inks.text, palette.inks.text, palette.inks.text),
+        _ => (palette.grounds.field, palette.inks.text, hot_ink, hot_ink, hot_ink),
     };
     let flat_bases = [palette.grounds.panel, palette.grounds.toolbar, palette.grounds.high];
     let pick_flat = |face: Option<u32>, sheet_c: Option<u32>, fab_c: u32| match face {
@@ -896,10 +904,9 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let bfr_focus = bfr_face.and_then(|f| f.focus.or(f.rest));
     let flat_ink = pick_flat(bfr_rest, bfr_inks.map(|i| i.rest), palette.inks.text);
     let flat_ink_dim = pick_flat(bfr_rest, bfr_inks.map(|i| i.rest), palette.inks.dim);
-    let flat_ink_hover = pick_flat(bfr_hover, bfr_inks.map(|i| i.hover), palette.inks.text);
-    let flat_ink_down = pick_flat(bfr_down, bfr_inks.map(|i| i.down), palette.inks.text);
-    let flat_ink_focus = pick_flat(bfr_focus, bfr_inks.map(|i| i.focus), palette.inks.text);
-    let toned = palette.toned;
+    let flat_ink_hover = pick_flat(bfr_hover, bfr_inks.map(|i| i.hover), hot_ink);
+    let flat_ink_down = pick_flat(bfr_down, bfr_inks.map(|i| i.down), hot_ink);
+    let flat_ink_focus = pick_flat(bfr_focus, bfr_inks.map(|i| i.focus), hot_ink);
     let action_ink = if toned { palette.inks.action_dim } else { flat_ink_dim };
     let action_down = palette.action_down;
     // Only tint `FabIconButton.draw_icon` on focus when `ButtonFlatter`'s focus face pushes
@@ -923,12 +930,15 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let input_text_down = if toned { palette.inks.input_hot_down } else { input_text_c };
     let toggle_label_hover = if toned { palette.inks.toggle_label_hover } else { toggle_hover };
     let toggle_label_down = if toned { palette.inks.toggle_label_down } else { toggle_down };
-    let mute_ink_down = if toned { palette.inks.text } else { toggle_down };
+    let mute_ink_down = if toned { hot_ink } else { toggle_down };
     let mute_ink_active = if toned { 0xffffffff } else { toggle_active };
     let cam_close_hover = if toned { palette.button_hover } else { 0x000000c0 };
     let cam_close_down = if toned { palette.button_down } else { 0x000000d8 };
     let cam_close_focus = if toned { 0x00000000 } else { 0x000000a0 };
-    let cam_close_ink_hot = if toned { palette.inks.text } else { 0xffffffff };
+    let cam_close_ink_hot = if toned { hot_ink } else { 0xffffffff };
+    let text_active = ScriptValue::from_color(hot_ink);
+    let menu_row_hover = ScriptValue::from_color(if is_light(palette.inks.text) { 0xffffff10 } else { 0x00000010 });
+    let group_border = ScriptValue::from_color(if is_light(palette.inks.text) { 0xffffff1c } else { 0x0000001c });
     let flat_icon_or_raw = if toned {
         script_eval!(vm, { use mod.pod.*; vec4(-1.0, -1.0, -1.0, -1.0) })
     } else {
@@ -937,6 +947,18 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let input_text = ScriptValue::from_color(input_text_c);
     let input_dim = ScriptValue::from_color(input_dim_c);
     let input_muted = ScriptValue::from_color(input_muted_c);
+    // Resting ink for unfocused input values across the app: visibly quieter than active/focused
+    // values and labels while clearing 4.5:1 (`READABLE`) on resting input wells.
+    let value_unfocused_c = {
+        let well_bg = palette.grounds.prop_field_panel;
+        let well_surfaces = [
+            palette.grounds.prop_field_panel,
+            palette.grounds.prop_field_toolbar,
+        ];
+        let dimmed = mix_rgb(input_text_c, well_bg, 0.36);
+        ink_reading(&well_surfaces, dimmed, READABLE)
+    };
+    let value_unfocused = ScriptValue::from_color(value_unfocused_c);
     script_eval!(vm, {
         use mod.prelude.widgets.*
 
@@ -1025,9 +1047,10 @@ pub fn script_mod(vm: &mut ScriptVm) {
             color_text_input: #(input_text)
             color_text_input_dim: #(input_dim)
             color_text_input_muted: #(input_muted)
+            color_value_unfocused: #(value_unfocused)
             // a disabled button's text and icon: a dark wash over its ground, not a dimmed ink
             color_disabled_ink: #x00000066
-            color_text_active: #(text)
+            color_text_active: #(text_active)
             // what the pointer is on lights to the sheet's hover ink (white over Fab's resting ink)
             color_text_hover: theme.color_text_hover
             color_text_header: #(text)
@@ -1079,9 +1102,11 @@ pub fn script_mod(vm: &mut ScriptVm) {
             color_num_hover: theme.color_inset_hover
             color_num_fill: theme.color_bg_highlight
             color_num_arrow: #(well_text)
-            // Menus.
-            color_menu_row_hover: theme.color_bg_highlight
+            // Menus / flyouts.
+            color_menu_row_hover: #(menu_row_hover)
             color_menu_sep: theme.color_bevel_inset_2
+            // Button groups: subtle outline instead of a dark input fill.
+            color_group_border: #(group_border)
 
             // ---- density (Fab at 1x) ----
             splitter_size: 3.0
@@ -1098,10 +1123,10 @@ pub fn script_mod(vm: &mut ScriptVm) {
             radius_lg: min(theme.container_corner_radius 3.5)
             icon_size: theme.prop_icon_size
             icon_size_sm: 12.0
-            // 10 px chevron on the icon grid, 4 px from the label — optical
-            // match to the label's cap-height midpoint, not a vertical nudge.
-            chevron_size: 10.0
-            chevron_gap: 4.0
+            // 7 pt chevron slot (5 pt symmetric 45° V + 1 pt stroke), 3.5 pt
+            // slot gap (~4 pt visual ink gap from the label).
+            chevron_size: 7.0
+            chevron_gap: 3.5
             gizmo_size: 96.0
             swatch_width: 46.0
 

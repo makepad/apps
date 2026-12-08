@@ -25,10 +25,10 @@ script_mod! {
         library := mod.widgets.LibraryPanel{
             search +: {
                 draw_text +: {
-                    color: fab.color_text_input
-                    color_hover: fab.color_text_input
-                    color_focus: fab.color_text_input
-                    color_down: fab.color_text_input
+                    color: fab.color_value_unfocused
+                    color_hover: fab.color_value_unfocused
+                    color_focus: fab.color_text_input_hover
+                    color_down: fab.color_text_input_down
                     color_empty: fab.color_text_input_dim
                     color_empty_hover: fab.color_text_input_dim
                     color_empty_focus: fab.color_text_input_dim

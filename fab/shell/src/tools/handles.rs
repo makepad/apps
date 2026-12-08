@@ -86,6 +86,10 @@ script_mod! {
             color: #xffffff
             text_style: theme.font_bold{ font_size: fab.font_size_ui }
         }
+        draw_hint: mod.draw.DrawText{
+            color: #xb2bcc9
+            text_style: theme.font_regular{ font_size: fab.font_size_small }
+        }
         draw_tag: mod.draw.DrawHandlePrim{ kind: #(HandlePrim::RoundedSquare as u32 as f32) }
         editor: ValueInput{ width: 120 height: theme.prop_row_height min: 0.0 max: 0.0 step: 0.01 precision: 2 }
     }
@@ -257,6 +261,8 @@ pub struct FabShapeHandles {
     #[live]
     draw_text: DrawText,
     #[live]
+    draw_hint: DrawText,
+    #[live]
     draw_tag: DrawHandlePrim,
     #[live]
     editor: ValueInput,
@@ -336,6 +342,61 @@ fn mm(p: V3) -> Vec3f {
     vec3(p[0] as f32 * 0.001, p[1] as f32 * 0.001, p[2] as f32 * 0.001)
 }
 
+/// True when `p` is a bidirectional extrusion bevel parameter (positive = fillet, negative = chamfer).
+fn is_bidirectional_bevel(p: &ParamView) -> bool {
+    p.min < 0.0 && p.label.to_ascii_lowercase().contains("bevel")
+}
+
+/// Colour override for 3D model handles so sketch bevels/chamfers match the overlay palette.
+fn param_base_color(p: &ParamView, h: &ParamHandle, shown: &ParamValue) -> Color {
+    if is_bidirectional_bevel(p) {
+        return match shown {
+            ParamValue::Num(v) if *v < 0.0 => [0.76, 0.50, 1.0, 1.0],
+            _ => [0.16, 0.88, 0.96, 1.0],
+        };
+    }
+    if p.label == "Height" && matches!(h, ParamHandle::Linear { .. }) {
+        return [0.24, 0.74, 1.0, 1.0];
+    }
+    handle_shape(h).color()
+}
+
+/// Concise drag/interaction tooltip hint shown when hovering a 3D model parameter handle.
+fn handle_hint(p: &ParamView) -> &'static str {
+    if is_bidirectional_bevel(p) {
+        return if p.label.starts_with("Top") {
+            "Drag down for fillet · up for chamfer · double-click to type"
+        } else {
+            "Drag up for fillet · down for chamfer · double-click to type"
+        };
+    }
+    match p.handle.as_ref() {
+        Some(ParamHandle::Linear { .. }) => "Drag arrow to adjust · double-click to type",
+        Some(ParamHandle::Radius { .. }) => "Drag ring to resize · double-click to type",
+        Some(ParamHandle::Angle { .. }) => "Drag arc to turn · double-click to type",
+        Some(ParamHandle::Point { .. }) => "Drag point to move",
+        Some(ParamHandle::Profile { .. }) => "Drag vertex to reshape profile",
+        Some(ParamHandle::Count { .. }) => "Click + or − to change count",
+        None => "",
+    }
+}
+
+/// Display text for a handle parameter, turning signed bidirectional bevels into fillet/chamfer labels.
+fn param_title(p: &ParamView, v: &ParamValue, grip: HandleGrip, axis: &Option<PlateAxis>) -> String {
+    if is_bidirectional_bevel(p) {
+        if let ParamValue::Num(x) = v {
+            let side = if p.label.starts_with("Top") { "Top" } else { "Bottom" };
+            let kind = if x.abs() < 1e-6 { "bevel" } else if *x < 0.0 { "chamfer" } else { "fillet" };
+            return format!("{side} {kind}  {}", format_value(p, &ParamValue::Num(x.abs())));
+        }
+    }
+    match (v, grip, axis) {
+        (ParamValue::Profile(pts), g, _) => pts.get(g.point).map(|q| format!("{} {}: {:.1}, {:.1} mm", p.label, g.point + 1, q[0], q[1])).unwrap_or_default(),
+        (ParamValue::Num(x), _, Some(a)) => format!("{}  {}", a.label, format_value(p, &ParamValue::Num(a.sign * x))),
+        _ => format!("{}  {}", p.label, format_value(p, v)),
+    }
+}
+
 /// The shared visual vocabulary for a parameter's existing handle definition.
 pub fn handle_shape(h: &ParamHandle) -> HandleShape {
     match h {
@@ -346,6 +407,39 @@ pub fn handle_shape(h: &ParamHandle) -> HandleShape {
         ParamHandle::Profile { .. } => HandleShape::Profile,
         ParamHandle::Count { .. } => HandleShape::Count,
     }
+}
+
+/// True when parameter `p` of part `pp` is a sketch extrusion's height or bevel parameter
+/// already served by the unified 3D sketch handles in `tools::sketch` + `overlay::draw_sketch`.
+fn is_unified_sketch_param(state: &AppState, pp: &PartParamsView, p: &ParamView) -> bool {
+    if state.plate.merged_seams.iter().any(|s| s.param_key == p.key) {
+        return true;
+    }
+    let Some(part) = state.plate.parts.iter().find(|part| part.object == pp.object) else {
+        return false;
+    };
+    let Some((_, name, make)) = super::transform::sketch_solid(state, part) else {
+        return false;
+    };
+    if !matches!(make, SketchMake::Extrude { .. } | SketchMake::ExtrudeRegion { .. } | SketchMake::Wall { .. } | SketchMake::Loft { .. }) {
+        return false;
+    }
+    let Some(param) = p.key.rsplit(['.', '/', ':']).next() else {
+        return false;
+    };
+    matches!(param.strip_prefix(name.as_str()), Some("_height" | "_top" | "_bottom"))
+}
+
+/// The parameters whose handles show on desktop for a part, suppressing legacy sketch extrusion
+/// arrows that are unified into `tools::sketch` + `overlay::draw_sketch`.
+fn desktop_shown_params<'a>(state: &'a AppState, pp: &'a PartParamsView) -> Vec<&'a ParamView> {
+    if state.params.command.is_some() {
+        return shown_params(state, pp);
+    }
+    shown_params(state, pp)
+        .into_iter()
+        .filter(|p| !is_unified_sketch_param(state, pp, p))
+        .collect()
 }
 
 /// The parameters whose handles show for a part.
@@ -456,6 +550,25 @@ impl FabShapeHandles {
         self.draw_text.draw_abs(cx, r.pos + dvec2(7.0, 5.0), text);
     }
 
+    /// A hover tooltip with title, concise action hint, and domain-coded accent bar.
+    fn tooltip(&mut self, cx: &mut Cx2d, at: DVec2, title: &str, hint: &str, accent: Color) {
+        if hint.is_empty() {
+            self.label(cx, at, title);
+            return;
+        }
+        let tw = self.draw_text.prepare_single_line_run(cx, title).map(|r| r.width_in_lpxs as f64).unwrap_or(title.chars().count() as f64 * 7.0);
+        let hw = self.draw_hint.prepare_single_line_run(cx, hint).map(|r| r.width_in_lpxs as f64).unwrap_or(hint.chars().count() as f64 * 6.0);
+        let view = self.area.rect(cx);
+        let size = dvec2(tw.max(hw) + 22.0, 38.0);
+        let r = inside(Rect { pos: at + dvec2(14.0, -44.0), size }, view);
+        self.draw_tag.color = vec4(LABEL_BG[0], LABEL_BG[1], LABEL_BG[2], 0.94);
+        self.draw_tag.kind = HandlePrim::RoundedSquare as u32 as f32;
+        self.draw_tag.draw_abs(cx, r);
+        self.draw_tag.set_segment(cx, r.pos + dvec2(5.0, 6.0), r.pos + dvec2(5.0, size.y - 6.0), 2.5, vec4(accent[0], accent[1], accent[2], 1.0));
+        self.draw_text.draw_abs(cx, r.pos + dvec2(12.0, 5.0), title);
+        self.draw_hint.draw_abs(cx, r.pos + dvec2(12.0, 21.0), hint);
+    }
+
     /// The 12 edges of a box on the plate.
     fn draw_box(&mut self, cx: &mut Cx2d, proj: &ViewProjector, b: &ObjectBox) {
         let c = |i: usize| -> V3 { [if i & 1 == 0 { b.min[0] } else { b.max[0] }, if i & 2 == 0 { b.min[1] } else { b.max[1] }, if i & 4 == 0 { b.min[2] } else { b.max[2] }] };
@@ -498,7 +611,7 @@ impl FabShapeHandles {
         let Some(built) = &p.handle else { return };
         let moved = built.at_value(&p.value, shown);
         let h = &moved;
-        let base = handle_shape(h).color();
+        let base = param_base_color(p, h, shown);
         let visual = if self.drag.as_ref().is_some_and(|d| d.key == p.key) { HandleState::Active } else if lit || self.hot(&p.key) { HandleState::Hover } else { HandleState::Idle };
         let col = visual.color(base);
         let ppm = |q: V3| proj.points_per_meter_at(mm(q)) / 1000.0; // points per mm
@@ -507,7 +620,21 @@ impl FabShapeHandles {
                 let (Some(a), Some(b)) = (proj.project(mm(*from)), proj.project(mm(*to))) else { return };
                 self.line(cx, a, b, 1.0, [col[0], col[1], col[2], 0.45]);
                 // The arrow head past the tip, ~16 points long whatever the zoom.
-                let d = unit(sub(*to, *from));
+                // Guard against `to == from` when a bidirectional bevel crosses -1 mm during live drag.
+                let delta = sub(*to, *from);
+                let mut d = if length(delta) > 1e-6 {
+                    unit(delta)
+                } else if let ParamHandle::Linear { from: bf, to: bt, .. } = built {
+                    unit(sub(*bt, *bf))
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                if is_bidirectional_bevel(p) && matches!(shown, ParamValue::Num(v) if *v < 0.0) {
+                    if let ParamHandle::Linear { from: bf, to: bt, .. } = built {
+                        let bd = unit(sub(*bt, *bf));
+                        d = [-bd[0], -bd[1], -bd[2]];
+                    }
+                }
                 let k = 16.0 / ppm(*to).max(1e-6);
                 if let Some(tip) = proj.project(mm(add(*to, mul(d, k)))) {
                     let u = (tip - b) / (tip - b).length().max(1e-6);
@@ -516,7 +643,7 @@ impl FabShapeHandles {
                     self.line(cx, tip, tip - u * 7.0 + n * 4.5, 2.5, col);
                     self.line(cx, tip, tip - u * 7.0 - n * 4.5, 2.5, col);
                 }
-                self.dot(cx, b, 5.5, col, false);
+                self.dot(cx, b, 5.5, col, is_bidirectional_bevel(p));
                 self.shapes.push(Shape { target: Target::HandleGrip { key: p.key.clone(), grip: HandleGrip::default() }, at: b });
             }
             ParamHandle::Radius { center, axis, radius, .. } => {
@@ -938,7 +1065,8 @@ impl FabShapeHandles {
                     self.last_pick = None;
                 }
                 let on_strip = super::picks::on_strip(picks::strip_view(state, self.pane, self.area.rect(cx)), &state.picks.list, pos);
-                let ray = (self.hover.is_none() && state.picks.other.is_none() && !on_strip).then(|| self.pick_ray(cx, state, pos));
+                let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
+                let ray = (self.hover.is_none() && !on_sketch && state.picks.other.is_none() && !on_strip).then(|| self.pick_ray(cx, state, pos));
                 let view = (*state.view.camera(self.pane), self.area.rect(cx));
                 cx.action(PickAction::Hover(ray.map(|(from, dir, pixel)| super::picks::Hover { scene, from, dir, pixel, at: pos, view })));
             }
@@ -952,7 +1080,8 @@ impl FabShapeHandles {
                 // Select Other open: this press closes it (a row's press is the overlay's); the
                 // kind filter's strip, a command's box and a handle take their own presses.
                 let on_strip = super::picks::on_strip(picks::strip_view(state, self.pane, self.area.rect(cx)), &state.picks.list, pos);
-                if state.picks.other.is_some() || on_strip || (self.target_at(pos).is_some() && !self.on_last_pick(state, pos)) {
+                let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
+                if state.picks.other.is_some() || on_strip || on_sketch || (self.target_at(pos).is_some() && !self.on_last_pick(state, pos)) {
                     self.held = None;
                     return;
                 }
@@ -1037,7 +1166,8 @@ impl FabShapeHandles {
                 if self.hover.is_some() { cx.set_cursor(MouseCursor::Hand); }
             }
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
-                self.press = Self::wanted(state).filter(|_| self.target_at(pos).is_none()).map(|_| pos);
+                let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
+                self.press = Self::wanted(state).filter(|_| !on_sketch && self.target_at(pos).is_none()).map(|_| pos);
             }
             ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, .. } => {
                 if self.press.take().is_some_and(|p| (pos - p).length() < 4.0) {
@@ -1067,7 +1197,7 @@ impl WidgetNode for FabShapeHandles {
     fn area(&self) -> Area { self.draw_prim.area() }
     fn redraw(&mut self, cx: &mut Cx) { self.area.redraw(cx); }
     fn layer_areas(&self) -> Vec<(&'static str, Area)> {
-        vec![("draw_prim", self.draw_prim.area()), ("draw_text", self.draw_text.area()), ("draw_tag", self.draw_tag.area())]
+        vec![("draw_prim", self.draw_prim.area()), ("draw_text", self.draw_text.area()), ("draw_hint", self.draw_hint.area()), ("draw_tag", self.draw_tag.area())]
     }
 
     fn visible(&self) -> bool { self.visible }
@@ -1165,7 +1295,7 @@ impl Widget for FabShapeHandles {
             let pp = Self::wanted(state).and_then(|i| state.params.part(i)).filter(|pp| pp.object == self.drawn_object);
             if let (Some((param, delta)), Some(pp)) = (count, pp) {
                 if let Some(p) = state.params.param_of(pp, param) {
-                    if shown_params(state, pp).into_iter().any(|shown| std::ptr::eq(shown, p)) && Self::step_count(cx, pp, p, *delta) {
+                    if desktop_shown_params(state, pp).into_iter().any(|shown| std::ptr::eq(shown, p)) && Self::step_count(cx, pp, p, *delta) {
                         return ActionResult::Handled;
                     }
                 }
@@ -1439,7 +1569,7 @@ impl Widget for FabShapeHandles {
                             }
                         }
                     }
-                    if wanted.is_none() {
+                    if wanted.is_none() && !is_unified_sketch_param(state, &pp, p) {
                         let p = p.clone();
                         let shown = state.params.shown_value(&p);
                         self.draw_param(cx, &proj, view, &p, &shown, true);
@@ -1457,7 +1587,7 @@ impl Widget for FabShapeHandles {
                     self.draw_wire(cx, &proj, state, &pp, w);
                 }
                 self.drawn_object.clone_from(&pp.object);
-                for p in shown_params(state, &pp) {
+                for p in desktop_shown_params(state, &pp) {
                     let lit = hover.as_deref() == Some(p.key.as_str());
                     let first = self.shapes.len();
                     let shown = state.params.shown_value(p);
@@ -1509,15 +1639,17 @@ impl Widget for FabShapeHandles {
                             Target::Count { key: k, .. } => *k == key,
                         });
                         if let Some(at) = at.map(|s| s.at) {
-                            let text = match (&v, grip, &box_axis(state, p)) {
-                                (ParamValue::Profile(pts), g, _) => pts.get(g.point).map(|q| format!("{} {}: {:.1}, {:.1} mm", p.label, g.point + 1, q[0], q[1])).unwrap_or_default(),
-                                (ParamValue::Num(x), _, Some(a)) => format!("{}  {}", a.label, format_value(p, &ParamValue::Num(a.sign * x))),
-                                _ => format!("{}  {}", p.label, format_value(p, &v)),
-                            };
+                            let axis = box_axis(state, p);
+                            let text = param_title(p, &v, grip, &axis);
                             if snapped {
                                 self.dot(cx, at, 9.0, [COL_SNAP[0], COL_SNAP[1], COL_SNAP[2], 0.35], false);
                             }
-                            self.label(cx, at, &text);
+                            if self.drag.is_some() {
+                                self.label(cx, at, &text);
+                            } else {
+                                let accent = p.handle.as_ref().map_or(COL_LINEAR, |h| param_base_color(p, h, &v));
+                                self.tooltip(cx, at, &text, handle_hint(p), accent);
+                            }
                         }
                     }
                 }
@@ -1677,5 +1809,56 @@ mod tests {
         assert_eq!(dragged(&p, ParamValue::Num(12.6), grip, &mut fine, false, true, |_| Some(12.0)), (ParamValue::Num(12.0), true), "a nearby face takes priority");
         p.kind = ParamKind::Angle;
         assert_eq!(dragged(&p, ParamValue::Num(17.4), grip, &mut fine, false, true, |_| None), (ParamValue::Num(15.0), false), "angles snap to five degrees");
+    }
+
+    /// Legacy script handles for sketch extrusions (`_height`, `_top`, `_bottom`) are suppressed
+    /// in desktop `FabShapeHandles` because the unified sketch handles own them, while unrelated
+    /// parameters and active pick commands still appear.
+    #[test]
+    fn desktop_shape_handles_suppress_duplicate_sketch_extrude_arrows() {
+        let mut state = AppState::default();
+        let linear = Some(ParamHandle::Linear { from: [0.0; 3], to: [0.0, 0.0, 10.0], rate: 1.0 });
+        let make_param = |key: &str, label: &str| ParamView {
+            key: key.into(),
+            label: label.into(),
+            declared: true,
+            handle: linear.clone(),
+            ..Default::default()
+        };
+        let pp = PartParamsView {
+            object: "sketch1/extrude1".into(),
+            params: vec![
+                make_param("sketch1:extrude1_height", "Height"),
+                make_param("sketch1:extrude1_top", "Top bevel"),
+                make_param("sketch1:extrude1_bottom", "Bottom bevel"),
+                make_param("sketch1:cut1_depth", "Cut depth"),
+            ],
+            ..Default::default()
+        };
+        state.plate.parts.push(PlatePart {
+            element: Some(ElementId(0)),
+            object: "sketch1/extrude1".into(),
+            script: "sketch1".into(),
+            name: "extrude1".into(),
+            ..Default::default()
+        });
+        state.plate.sketch_solids.push((
+            "sketch1".into(),
+            "extrude1".into(),
+            SketchMake::Extrude { of: "spline1".into(), height: 30.0, top: 4.0, bottom: 2.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 },
+        ));
+
+        let keys: Vec<&str> = desktop_shown_params(&state, &pp).into_iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["sketch1:cut1_depth"]);
+
+        // An active pick command (e.g. Round on an edge) still surfaces its handle.
+        state.params.command = Some(CommandView {
+            object: "sketch1/extrude1".into(),
+            param: make_param("cmd:round", "Radius"),
+            says: "Round".into(),
+            rev: 1,
+        });
+        let cmd_keys: Vec<&str> = desktop_shown_params(&state, &pp).into_iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(cmd_keys, vec!["cmd:round"]);
     }
 }

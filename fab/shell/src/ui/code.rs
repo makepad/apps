@@ -86,19 +86,33 @@ script_mod! {
         }
     }
 
+    /// Small filled disclosure triangle matching `PropSection`'s fold chevron.
+    mod.draw.DrawFoldTriangle = mod.std.set_type_default() do #(DrawFoldTriangle::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        opened: 1.0
+        color: fab.color_text_dim
+        pixel: fn() {
+            let dpi = self.draw_pass.dpi_factor
+            let c = (floor((self.rect_pos + self.rect_size * 0.5) * dpi) + 0.5) / dpi - self.rect_pos
+            let b = self.rect_size.y * 0.35
+            let h = b * 1.6
+            let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+            sdf.rotate(self.opened * PI * 0.5, c.x, c.y)
+            sdf.move_to(c.x - h * 0.4, c.y - b)
+            sdf.line_to(c.x + h * 0.6, c.y)
+            sdf.line_to(c.x - h * 0.4, c.y + b)
+            sdf.close_path()
+            sdf.fill(self.color)
+            return sdf.result
+        }
+    }
+
     mod.widgets.FabFeatureTreeBase = #(FabFeatureTree::register_widget(vm))
     mod.widgets.FabFeatureTree = set_type_default() do mod.widgets.FabFeatureTreeBase{
         width: Fill
         height: Fit
         draw_row: mod.draw.DrawFabChip{ radius: 3.0 }
-        draw_folded: mod.draw.DrawSvg{
-            svg: crate_resource("self://resources/icons/chevron_right.svg")
-            color: fab.color_text_dim
-        }
-        draw_open: mod.draw.DrawSvg{
-            svg: crate_resource("self://resources/icons/chevron_down.svg")
-            color: fab.color_text_dim
-        }
+        draw_fold: mod.draw.DrawFoldTriangle{ color: fab.color_text_dim }
         draw_eye: mod.draw.DrawSvg{ svg: crate_resource("self://resources/icons/eye.svg") color: fab.color_text_dim }
         draw_eye_off: mod.draw.DrawSvg{ svg: crate_resource("self://resources/icons/eye_off.svg") color: fab.color_text_dim }
         draw_link: mod.draw.DrawSvg{ svg: crate_resource("self://resources/icons/link.svg") color: fab.color_text_dim }
@@ -244,6 +258,8 @@ pub struct FeatureRow {
     pub parent: Option<String>,
     /// Bypassed in the program.
     pub off: bool,
+    /// Can be bypassed from the tree (toggling `off` edits this feature's call and changes its output).
+    pub can_bypass: bool,
     /// Emitted roots cannot be toggled here.
     pub root: bool,
     /// Its role in its boolean can be changed (join, cut, intersect): an editable operand, not
@@ -251,6 +267,52 @@ pub struct FeatureRow {
     pub can_role: bool,
     /// A fixture or load, not a solid.
     pub study: Option<StudyRow>,
+}
+
+/// How a focused subobject participates in its enclosing boolean composition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeTarget {
+    /// Instance name owning the boolean (e.g. `"merge1"`).
+    pub instance: String,
+    /// Feature row id of the boolean operand (e.g. `"op2"`, `"op1"`, `"cut1"`, `"holes"`).
+    pub id: String,
+    /// Feature row id of the enclosing boolean solid (e.g. `"merged_body"`, `"body"`).
+    pub parent: String,
+    /// True for smooth SDF booleans (`m.blend` / `m.carve`); false for sharp/B-rep (`union`,
+    /// `subtract`, `intersect`).
+    pub smooth: bool,
+    /// True when this operand is the first (base) argument of the parent boolean.
+    pub is_base: bool,
+    /// Parent boolean's own role: `"+"` (union/blend), `"-"` (subtract/carve), `"&"` (intersect).
+    pub parent_role: &'static str,
+    /// Whether the parent boolean has at least two operands so swapping A ↔ B is meaningful.
+    pub can_swap: bool,
+}
+
+impl ComposeTarget {
+    /// The composition mode currently active for this subobject (`"+"`, `"-"`, `"&"`, or `""` when
+    /// it is the kept base solid of a subtraction/carve).
+    pub fn active_role(&self) -> &'static str {
+        if !self.is_base {
+            return self.parent_role;
+        }
+        match self.parent_role {
+            "+" => "+",
+            "&" => "&",
+            _ => "",
+        }
+    }
+}
+
+fn boolean_family(op: &str) -> Option<(bool, &'static str)> {
+    match op {
+        "union" | "brepunion" => Some((false, "+")),
+        "difference" | "brepdifference" => Some((false, "-")),
+        "intersect" | "brepintersect" => Some((false, "&")),
+        "blend" => Some((true, "+")),
+        "carve" => Some((true, "-")),
+        _ => None,
+    }
 }
 
 impl FeatureRow {
@@ -356,6 +418,9 @@ pub struct SourceState {
     pub collapsed: std::collections::BTreeSet<String>,
     /// group rows already shown once (a function call starts folded only the first time)
     pub seen: std::collections::BTreeSet<String>,
+    /// Saved `(collapsed, seen)` fold sets for non-active instances so sub-level folds in the
+    /// Parts sidebar work independently for every part and survive selection changes.
+    pub other_collapsed: HashMap<String, (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>)>,
     /// Scroll the code to a line: (serial, 0-based line).
     pub reveal: (u64, usize),
     /// The committed program's value sites: their bytes and parameter keys (a param's name,
@@ -383,6 +448,140 @@ impl SourceState {
         } else {
             self.trees.get(instance).map_or((&[], None), |tree| (tree.rows.as_slice(), Some(&tree.feature_ids)))
         }
+    }
+
+    /// The feature tree rows of `instance` (whether it is the currently viewed script or another
+    /// placed instance on the plate).
+    pub fn rows_for(&self, instance: &str) -> &[FeatureRow] {
+        self.projection(instance).0
+    }
+
+    /// Whether feature row `f` in `instance`'s tree is currently folded.
+    pub fn is_feature_folded(&self, instance: &str, f: &FeatureRow) -> bool {
+        if instance == self.instance {
+            self.collapsed.contains(&f.id) != is_loop(f)
+        } else if let Some((collapsed, _)) = self.other_collapsed.get(instance) {
+            collapsed.contains(&f.id) != is_loop(f)
+        } else {
+            f.group
+        }
+    }
+
+    /// Toggle fold state for `id` in `instance` (or the active `self.instance` when `None`).
+    pub fn toggle_fold(&mut self, instance: Option<&str>, id: &str) {
+        let inst = instance.unwrap_or(&self.instance);
+        if inst == self.instance {
+            if !self.collapsed.remove(id) {
+                self.collapsed.insert(id.to_string());
+            }
+            return;
+        }
+        let inst_key = inst.to_string();
+        let entry = self.other_collapsed.entry(inst_key.clone()).or_insert_with(|| {
+            let mut collapsed = std::collections::BTreeSet::new();
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some(tree) = self.trees.get(&inst_key) {
+                for row in tree.rows.iter().filter(|r| r.group) {
+                    seen.insert(row.id.clone());
+                    if row.op == "call" {
+                        collapsed.insert(row.id.clone());
+                    }
+                }
+            }
+            (collapsed, seen)
+        });
+        if !entry.0.remove(id) {
+            entry.0.insert(id.to_string());
+        }
+    }
+
+    /// Preserve the current instance's sub-level fold state before switching `self.instance` to
+    /// `next_instance`, and restore (or initialize) `next_instance`'s fold state.
+    pub fn switch_instance_folds(&mut self, next_instance: &str, next_rows: &[FeatureRow]) {
+        if self.instance == next_instance {
+            return;
+        }
+        if !self.instance.is_empty() {
+            let prev = std::mem::take(&mut self.collapsed);
+            let prev_seen = std::mem::take(&mut self.seen);
+            self.other_collapsed.insert(self.instance.clone(), (prev, prev_seen));
+        }
+        if let Some((collapsed, seen)) = self.other_collapsed.remove(next_instance) {
+            self.collapsed = collapsed;
+            self.seen = seen;
+        } else {
+            self.collapsed.clear();
+            self.seen.clear();
+            for row in next_rows.iter().filter(|r| r.group) {
+                self.seen.insert(row.id.clone());
+                if row.op == "call" {
+                    self.collapsed.insert(row.id.clone());
+                }
+            }
+        }
+    }
+
+    /// Resolve the enclosing boolean operand for the currently focused subobject (`focus` from
+    /// viewport picking, or `self.selected` from the tree) on `instance`, excluding the whole
+    /// part `part_object`. Walks up through single-input wrappers (placements, calls, loop
+    /// instances) until reaching an editable direct operand of a boolean with at least two
+    /// operands.
+    pub fn compose_target(&self, instance: &str, focus: Option<&str>, part_object: &str) -> Option<ComposeTarget> {
+        let rows = self.rows_for(instance);
+        if rows.is_empty() {
+            return None;
+        }
+        let start = if let Some(f) = focus {
+            if f == part_object {
+                return None;
+            }
+            let (f_inst, f_id) = f.split_once('/')?;
+            if f_inst != instance {
+                return None;
+            }
+            rows.iter().find(|r| r.object == f || r.id == f_id)?
+        } else if self.instance == instance {
+            let sel = self.selected.as_deref()?;
+            let row = rows.iter().find(|r| r.id == sel)?;
+            if row.object == part_object {
+                return None;
+            }
+            row
+        } else {
+            return None;
+        };
+
+        let mut cur = start;
+        for _ in 0..64 {
+            if cur.study.is_some()
+                || cur.detail == TEST_PRINT
+                || cur.detail == NO_TREES
+                || cur.detail == SETTINGS_HERE
+            {
+                return None;
+            }
+            let parent_id = cur.parent.as_deref()?;
+            let parent = rows.iter().find(|r| r.id == parent_id)?;
+            if let Some((smooth, parent_role)) = boolean_family(&parent.op) {
+                if cur.editable {
+                    let siblings = rows.iter().filter(|r| r.parent.as_deref() == Some(parent.id.as_str())).count();
+                    if siblings >= 2 {
+                        return Some(ComposeTarget {
+                            instance: instance.to_string(),
+                            id: cur.id.clone(),
+                            parent: parent.id.clone(),
+                            smooth,
+                            is_base: cur.role.is_empty(),
+                            parent_role,
+                            can_swap: true,
+                        });
+                    }
+                    return None;
+                }
+            }
+            cur = parent;
+        }
+        None
     }
 
     pub fn tab(&self) -> Option<&SourceTab> {
@@ -417,6 +616,8 @@ pub enum SourceAction {
     /// Go to the source a derived row's host key names
     FollowLink(String),
     Fold(String),
+    /// Toggle a feature fold in a specific placed instance's tree (Parts sidebar).
+    FoldIn { instance: String, id: String },
     /// The feature row under the pointer (its tool bodies show as ghosts in the view).
     HoverFeature(Option<String>),
     Move { id: String, up: bool },
@@ -949,6 +1150,26 @@ pub fn fold_ease(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// How tall `instance`'s feature tree draws inside the Parts outliner at `reveal` (0..1).
+pub(crate) fn feature_tree_height(state: &AppState, instance: &str, reveal: f64) -> f64 {
+    let s = &state.source;
+    let (features, _) = s.projection(instance);
+    let mut visible = 0usize;
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for f in features {
+        while stack.last().is_some_and(|(d, _)| *d >= f.depth) {
+            stack.pop();
+        }
+        let open_above = stack.last().is_none_or(|(_, open)| *open);
+        if open_above {
+            visible += 1;
+        }
+        let open = if f.children > 0 { !s.is_feature_folded(instance, f) } else { true };
+        stack.push((f.depth, open_above && open));
+    }
+    ((visible as f64 * ROW + 8.0) * fold_ease(reveal)).round()
+}
+
 /// A loop's row: its copies (`holes[0]`..) start folded under it (its kind says what each is, how
 /// many there are is in its tooltip); unfolded they show, each to hover (its ghost in the view)
 /// or pick. In `SourceState::collapsed` a loop's id means unfolded, the other way round from every
@@ -1049,6 +1270,17 @@ struct FeatureDrag {
     to: Option<(String, bool)>,
 }
 
+#[derive(Script, ScriptHook, Debug)]
+#[repr(C)]
+pub struct DrawFoldTriangle {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    pub opened: f32,
+    #[live]
+    pub color: Vec4f,
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabFeatureTree {
     #[uid]
@@ -1059,9 +1291,7 @@ pub struct FabFeatureTree {
     #[live]
     draw_row: DrawFabChip,
     #[live]
-    draw_folded: DrawSvg,
-    #[live]
-    draw_open: DrawSvg,
+    draw_fold: DrawFoldTriangle,
     #[live]
     draw_eye: DrawSvg,
     #[live]
@@ -1138,8 +1368,17 @@ pub struct FabFeatureTree {
     /// How far the Parts outliner has this tree open (0..1, eased here); none: all of it.
     #[rust]
     reveal: Option<f64>,
+    /// Left content indent (pt) set by the Parts outliner so row backdrops stay full-width while
+    /// nested feature items align under their parent part's name.
+    #[rust]
+    base_indent: f64,
+    #[area]
     #[rust]
     area: Area,
+    /// Top-left corner of `self.area` as measured during `draw_walk`, before any ancestor
+    /// deferred alignment (`Align{x: 1.0}` / `Align{y: 1.0}`) shifts it at `end_turtle`.
+    #[rust]
+    draw_origin: DVec2,
 }
 
 impl FabFeatureTree {
@@ -1152,8 +1391,73 @@ impl FabFeatureTree {
             self.hover = None;
             self.folds.clear();
         }
-        self.walk.margin.left = indent;
+        self.base_indent = indent;
+        self.walk.margin.left = 0.0;
         self.reveal = Some(reveal);
+    }
+
+    /// Live animated height (matching `draw_walk`) so the Parts sidebar card scales smoothly
+    /// while a sub-level fold opens or closes.
+    pub(crate) fn current_height(&self, state: &AppState, instance: &str, reveal: f64) -> f64 {
+        let s = &state.source;
+        let (features, _) = s.projection(instance);
+        let mut full = 8.0;
+        let mut stack: Vec<(usize, f64)> = Vec::new();
+        for f in features {
+            while stack.last().is_some_and(|(d, _)| *d >= f.depth) { stack.pop(); }
+            let above = stack.last().map_or(1.0, |(_, k)| *k);
+            if above > 0.0 { full += ROW * above; }
+            let open = if f.children > 0 {
+                let to = if s.is_feature_folded(instance, f) { 0.0 } else { 1.0 };
+                let cur = self.folds.get(&f.id).map_or(to, |(now, _)| *now);
+                fold_ease(cur)
+            } else {
+                1.0
+            };
+            stack.push((f.depth, above * open));
+        }
+        (full * fold_ease(reveal)).round()
+    }
+
+    /// Shift applied to `self.area` after `draw_walk` by any deferred-alignment ancestor.
+    fn draw_shift(&self, cx: &Cx) -> DVec2 {
+        if self.area.is_valid(cx) {
+            self.area.rect(cx).pos - self.draw_origin
+        } else {
+            DVec2::default()
+        }
+    }
+
+    fn shift_rect(r: Rect, shift: DVec2) -> Rect {
+        Rect { pos: r.pos + shift, size: r.size }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draw_origin_for_test(&self) -> DVec2 {
+        self.draw_origin
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_ids_for_test(&self) -> Vec<String> {
+        self.rows.iter().map(|r| r.id.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fold_rects_for_test(&self, shift: DVec2) -> Vec<(String, Rect)> {
+        self.rows.iter().filter_map(|r| r.fold.map(|f| (r.id.clone(), Self::shift_rect(f, shift)))).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eye_ids_for_test(&self) -> Vec<String> {
+        self.rows.iter().filter(|r| r.eye.is_some()).map(|r| r.id.clone()).collect()
+    }
+
+    fn fold_action(&self, cx: &mut Cx, id: String) {
+        if let Some(instance) = &self.instance {
+            cx.action(SourceAction::FoldIn { instance: instance.clone(), id });
+        } else {
+            cx.action(SourceAction::Fold(id));
+        }
     }
 
     /// A source action of a press in this tree: on another instance's tree, that instance is
@@ -1162,14 +1466,16 @@ impl FabFeatureTree {
     /// state.
     fn fold_drag(&mut self, cx: &mut Cx, p: DVec2) {
         let Some(open) = cx.global::<TreeFold>().open else { return };
-        let Some(h) = self.rows.iter().position(|r| r.rect.contains(p)) else { return };
-        let keys: Vec<String> = self.rows.iter().map(|r| format!("f{}", r.id)).collect();
+        let local = p - self.draw_shift(cx);
+        let Some(h) = self.rows.iter().position(|r| r.rect.contains(local)) else { return };
+        let inst = self.instance.as_deref().unwrap_or("");
+        let keys: Vec<String> = self.rows.iter().map(|r| format!("f{inst}:{}", r.id)).collect();
         for i in TreeFold::reach(cx, &keys, h) {
             let hit = &self.rows[i];
             // (folded and to open, or open and to fold: it turns)
             if hit.fold.is_some() && hit.folded == open {
                 let id = hit.id.clone();
-                self.act(cx, SourceAction::Fold(id));
+                self.fold_action(cx, id);
             }
         }
     }
@@ -1278,11 +1584,12 @@ impl Widget for FabFeatureTree {
         node.set_size = self.rows.len() as u32;
     }
 
-    fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+    fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        let shift = self.draw_shift(cx);
         for (n, hit) in self.rows.iter().enumerate() {
             let mut node = a11y_tree::Node {
                 role: a11y_tree::Role::ListItem,
-                bounds: makepad_platform::a11y::semantic_rect(hit.rect),
+                bounds: makepad_platform::a11y::semantic_rect(Self::shift_rect(hit.rect, shift)),
                 pos_in_set: n as u32 + 1,
                 set_size: self.rows.len() as u32,
                 actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::SELECT,
@@ -1297,7 +1604,7 @@ impl Widget for FabFeatureTree {
             if let Some(kind) = hit.kind.filter(|_| !hit.verb.is_empty()) {
                 let mut kind_node = a11y_tree::Node {
                     role: a11y_tree::Role::StaticText,
-                    bounds: makepad_platform::a11y::semantic_rect(kind),
+                    bounds: makepad_platform::a11y::semantic_rect(Self::shift_rect(kind, shift)),
                     ..Default::default()
                 };
                 makepad_platform::a11y::set_string(&mut kind_node.name, &hit.verb);
@@ -1383,17 +1690,19 @@ impl Widget for FabFeatureTree {
                 self.redraw_drag(cx);
             }
         }
+        let shift = self.draw_shift(cx);
         match event.hits(cx, self.area) {
             Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
-                let h = self.rows.iter().position(|r| r.rect.contains(fe.abs));
-                if h.is_some_and(|i| self.rows[i].editable || self.rows[i].link.is_some_and(|r| r.contains(fe.abs))) { cx.set_cursor(MouseCursor::Hand); }
+                let pos = fe.abs - shift;
+                let h = self.rows.iter().position(|r| r.rect.contains(pos));
+                if h.is_some_and(|i| self.rows[i].editable || self.rows[i].link.is_some_and(|r| r.contains(pos))) { cx.set_cursor(MouseCursor::Hand); }
                 if h != self.hover {
                     self.hover = h;
                     self.area.redraw(cx);
                     let tip = h.and_then(|i| self.rows.get(i)).and_then(|hit| {
                         let state = scope.data.get::<AppState>()?;
                         let f = self.feature_rows(&state.source).iter().find(|f| f.id == hit.id)?;
-                        Some((group_tip(f)?, hit.rect))
+                        Some((group_tip(f)?, Self::shift_rect(hit.rect, shift)))
                     });
                     let uid = self.widget_uid();
                     cx.widget_action(uid, match tip {
@@ -1417,9 +1726,10 @@ impl Widget for FabFeatureTree {
             }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
                 cx.set_key_focus(self.area);
-                if let Some(hit) = self.rows.iter().find(|r| r.rect.contains(fe.abs)).cloned() {
+                let pos = fe.abs - shift;
+                if let Some(hit) = self.rows.iter().find(|r| r.rect.contains(pos)).cloned() {
                     // the eye and the role disc act as they are pressed
-                    if hit.eye.is_some_and(|r| r.contains(fe.abs)) {
+                    if hit.eye.is_some_and(|r| r.contains(pos)) {
                         if hit.bypass {
                             self.act(cx, SourceAction::Bypass { id: hit.id, off: !hit.off });
                         }
@@ -1427,22 +1737,23 @@ impl Widget for FabFeatureTree {
                     }
                     // a fold folds as it is pressed, and a drag on from it folds or unfolds the rows
                     // it crosses the same way (`TreeFold`)
-                    if hit.fold.is_some_and(|r| r.contains(fe.abs)) {
-                        TreeFold::start(cx, hit.folded, format!("f{}", hit.id));
-                        self.act(cx, SourceAction::Fold(hit.id));
+                    if hit.fold.is_some_and(|r| r.contains(pos)) {
+                        let inst = self.instance.as_deref().unwrap_or("");
+                        TreeFold::start(cx, hit.folded, format!("f{inst}:{}", hit.id));
+                        self.fold_action(cx, hit.id);
                         return;
                     }
-                    if let Some(mark) = hit.mark.filter(|r| r.contains(fe.abs)) {
+                    if let Some(mark) = hit.mark.filter(|r| r.contains(pos)) {
                         let (note, smooth) = scope.data.get::<AppState>().map_or((None, false), |state| (self.role_note(&state.source, &hit), self.smooth_operand(&state.source, &hit)));
                         self.act(cx, SourceAction::Select { id: hit.id.clone(), reveal: false });
-                        self.open_role_menu(cx, &hit, mark, note, smooth);
+                        self.open_role_menu(cx, &hit, Self::shift_rect(mark, shift), note, smooth);
                         return;
                     }
-                    let on_control = hit.fold.is_some_and(|r| r.contains(fe.abs)) || hit.link.is_some_and(|r| r.contains(fe.abs));
+                    let on_control = hit.fold.is_some_and(|r| r.contains(pos)) || hit.link.is_some_and(|r| r.contains(pos));
                     if !on_control {
                         // a row is picked as it is pressed (a drag of it moves it after)
                         self.act(cx, SourceAction::Select { id: hit.id.clone(), reveal: true });
-                        if fe.tap_count == 2 && hit.name.contains(fe.abs) {
+                        if fe.tap_count == 2 && hit.name.contains(pos) {
                             self.begin_rename(cx, hit.id.clone());
                         } else if hit.editable {
                             self.drag = Some(FeatureDrag { id: hit.id, parent: hit.parent, start: fe.abs, at: fe.abs, moved: false, to: None });
@@ -1453,10 +1764,11 @@ impl Widget for FabFeatureTree {
             }
             Hit::FingerMove(fe) => {
                 if let Some(drag) = &mut self.drag {
+                    let pos = fe.abs - shift;
                     drag.at = fe.abs;
                     drag.moved |= (drag.at - drag.start).length() > 4.0;
                     let from = self.rows.iter().position(|r| r.id == drag.id);
-                    drag.to = self.rows.iter().enumerate().find(|(_, r)| r.rect.contains(fe.abs) && r.editable && r.id != drag.id && r.parent == drag.parent)
+                    drag.to = self.rows.iter().enumerate().find(|(_, r)| r.rect.contains(pos) && r.editable && r.id != drag.id && r.parent == drag.parent)
                         .map(|(i, r)| (r.id.clone(), from.is_some_and(|from| from < i)));
                     cx.set_cursor(MouseCursor::Hand);
                     self.redraw_drag(cx);
@@ -1465,8 +1777,9 @@ impl Widget for FabFeatureTree {
             Hit::FingerUp(fe) => {
                 let drag = self.drag.take();
                 self.redraw_drag(cx);
+                let pos = fe.abs - shift;
                 if !fe.cancelled && fe.is_over && fe.device.mouse_button().is_some_and(|b| b.is_secondary()) {
-                    if let Some(hit) = self.rows.iter().find(|r| r.rect.contains(fe.abs)).cloned() {
+                    if let Some(hit) = self.rows.iter().find(|r| r.rect.contains(pos)).cloned() {
                         let id = hit.id.clone();
                         self.act(cx, SourceAction::Select { id, reveal: false });
                         self.open_row_menu(cx, &hit, fe.abs);
@@ -1475,14 +1788,14 @@ impl Widget for FabFeatureTree {
                 }
                 if fe.cancelled || !fe.is_over || !fe.device.is_primary_hit() { return; }
                 if let Some(drag) = drag.filter(|d| d.moved) {
-                    if let Some(hit) = self.rows.iter().find(|r| r.rect.contains(fe.abs) && r.editable && r.id != drag.id && r.parent == drag.parent) {
+                    if let Some(hit) = self.rows.iter().find(|r| r.rect.contains(pos) && r.editable && r.id != drag.id && r.parent == drag.parent) {
                         let to = hit.id.clone();
                         self.act(cx, SourceAction::Reorder { id: drag.id, to });
                     }
                     return;
                 }
-                if let Some(hit) = self.rows.iter().find(|r| r.rect.contains(fe.abs)).cloned() {
-                    if hit.link.is_some_and(|r| r.contains(fe.abs)) {
+                if let Some(hit) = self.rows.iter().find(|r| r.rect.contains(pos)).cloned() {
+                    if hit.link.is_some_and(|r| r.contains(pos)) {
                         cx.action(SourceAction::FollowLink(hit.key));
                     }
                 }
@@ -1496,12 +1809,13 @@ impl Widget for FabFeatureTree {
             let closed_ours = ui_actions(actions).any(|a| matches!(a, FabUiAction::MenuClosed { owner } if *owner == self.role_menu_id()));
             let away = ui_actions(actions).find_map(|a| match a { FabUiAction::MenuClickAway { at } => Some(*at), _ => None });
             if let Some(at) = away {
-                if let Some(hit) = self.rows.iter().find(|r| r.mark.is_some_and(|m| m.contains(at))).cloned() {
+                let pos = at - shift;
+                if let Some(hit) = self.rows.iter().find(|r| r.mark.is_some_and(|m| m.contains(pos))).cloned() {
                     let toggled = closed_ours && self.menu_row.as_deref() == Some(hit.id.as_str());
                     if !toggled {
                         let (note, smooth) = scope.data.get::<AppState>().map_or((None, false), |state| (self.role_note(&state.source, &hit), self.smooth_operand(&state.source, &hit)));
                         self.act(cx, SourceAction::Select { id: hit.id.clone(), reveal: false });
-                        self.open_role_menu(cx, &hit, hit.mark.unwrap_or(hit.rect), note, smooth);
+                        self.open_role_menu(cx, &hit, Self::shift_rect(hit.mark.unwrap_or(hit.rect), shift), note, smooth);
                         return;
                     }
                 }
@@ -1538,7 +1852,7 @@ impl Widget for FabFeatureTree {
             cx.a11y.retire_parts(self.uid.0);
             self.published = Some((instance.to_string(), hash));
         }
-        let is_folded = |f: &FeatureRow| if current { s.collapsed.contains(&f.id) != is_loop(f) } else { f.group };
+        let is_folded = |f: &FeatureRow| s.is_feature_folded(instance, f);
         // a copy of a folded loop picked (in the view): its loop's row shows it
         let selected = if current { s.selected.clone() } else { None }.map(|id| {
             let parent = features.iter().find(|f| f.id == id).and_then(|f| f.parent.as_ref()).and_then(|p| features.iter().find(|f| f.id == *p));
@@ -1574,6 +1888,7 @@ impl Widget for FabFeatureTree {
         walk.height = Size::Fixed((full * fold_ease(self.reveal.unwrap_or(1.0))).round());
         let rect = cx.walk_turtle(walk);
         cx.add_rect_area(&mut self.area, rect);
+        self.draw_origin = rect.pos;
         // (the outliner opening it: what is not open yet is cut off)
         cx.begin_turtle(Walk::abs_rect(rect), Layout::default().with_clip(true, true));
         let mut top = rect.pos.y + 4.0;
@@ -1607,13 +1922,12 @@ impl Widget for FabFeatureTree {
             self.draw_row.spool = 0.0;
             self.draw_row.draw_abs(cx, r);
             let settings = f.detail == SETTINGS_HERE;
-            let eye = (f.editable && !settings).then_some(Rect { pos: dvec2(r.pos.x + r.size.x - 22.0, r.pos.y), size: dvec2(22.0, r.size.y) });
+            let can_bypass = f.can_bypass && !settings;
+            let eye = can_bypass.then_some(Rect { pos: dvec2(r.pos.x + r.size.x - 24.0, r.pos.y), size: dvec2(22.0, r.size.y) });
             if let Some(eye) = eye {
                 let icon = Rect { pos: eye.pos + dvec2(3.0, 4.0), size: dvec2(14.0, 14.0) };
-                let mut color = dim_color;
-                if f.root || f.op == "call" { color.w *= 0.35; }
                 let draw = if f.off { &mut self.draw_eye_off } else { &mut self.draw_eye };
-                draw.color = color;
+                draw.color = dim_color;
                 draw.draw_abs(cx, icon);
             }
             let link = (!f.link.is_empty()).then_some(Rect { pos: dvec2(eye.map_or(r.pos.x + r.size.x, |eye| eye.pos.x) - 22.0, r.pos.y), size: dvec2(22.0, r.size.y) });
@@ -1621,19 +1935,17 @@ impl Widget for FabFeatureTree {
                 self.draw_link.color = dim_color;
                 self.draw_link.draw_abs(cx, Rect { pos: link.pos + dvec2(3.0, 4.0), size: dvec2(14.0, 14.0) });
             }
-            let text_end = link.map_or(r.pos.x + r.size.x - 24.0, |link| link.pos.x - 2.0);
+            let text_end = link.map_or(eye.map_or(r.pos.x + r.size.x - 4.0, |eye| eye.pos.x - 2.0), |link| link.pos.x - 2.0);
             // The Parts outliner's grid: a level is 18 wide, a fold's slot is the level's first 18
-            // (its 10-wide chevron centred in it) and the kind starts 6 after it, so a part's
-            // top rows fold under its swatch and their kinds start where its name does.
-            let x = r.pos.x + 6.0 + f.depth as f64 * STEP;
+            // (its 8-wide disclosure triangle aligned with the row's text line) and the name starts
+            // 6 after it, while the row backdrop `r` spans full width matching top-level part rows.
+            let x = r.pos.x + 6.0 + self.base_indent + f.depth as f64 * STEP;
             let fold = (f.children > 0).then_some(Rect { pos: dvec2(x, r.pos.y), size: dvec2(INDENT, r.size.y) });
             if let Some(fold) = fold {
-                let icon = Rect { pos: fold.pos + dvec2((INDENT - 10.0) * 0.5, (fold.size.y - 10.0) * 0.5), size: dvec2(10.0, 10.0) };
-                if is_folded(f) {
-                    self.draw_folded.draw_abs(cx, icon);
-                } else {
-                    self.draw_open.draw_abs(cx, icon);
-                }
+                let cur = self.folds.get(&f.id).map_or(if is_folded(f) { 0.0 } else { 1.0 }, |(now, _)| *now);
+                self.draw_fold.opened = fold_ease(cur) as f32;
+                let icon = Rect { pos: fold.pos + dvec2((INDENT - 8.0) * 0.5, 6.5), size: dvec2(8.0, 8.0) };
+                self.draw_fold.draw_abs(cx, icon);
             }
             let (glyph, role) = match f.role {
                 "-" => ("−", "cut"),
@@ -1729,7 +2041,7 @@ impl Widget for FabFeatureTree {
                 self.draw_row.draw_abs(cx, Rect { pos: dvec2(x, if *after { r.pos.y + ROW - 2.0 } else { r.pos.y - 2.0 }), size: dvec2((r.pos.x + r.size.x - x).max(0.0), 2.0) });
             }
             if partial { cx.end_turtle(); }
-            self.rows.push(FeatureHit { part_key: f.part_key(instance), occurrence: f.occurrence, rect: r, name: name_rect, verb: f.verb.clone(), kind: kind_rect, fold, folded: is_folded(f), eye, link, key: f.link.clone(), label: format!("{role} {} {} level {}{}{}{}", f.verb, f.name(), f.depth + 1, if f.off { " bypassed" } else { "" }, if f.link.is_empty() { "" } else { " linked" }, mark.as_ref().map(|what| format!(", {what}")).unwrap_or_default()), id: f.id.clone(), parent: f.parent.clone(), editable: f.editable, bypass: f.editable && !f.root && f.op != "call" && !settings, off: f.off, mark: mark_rect, role: f.role, can_role: f.can_role });
+            self.rows.push(FeatureHit { part_key: f.part_key(instance), occurrence: f.occurrence, rect: r, name: name_rect, verb: f.verb.clone(), kind: kind_rect, fold, folded: is_folded(f), eye, link, key: f.link.clone(), label: format!("{role} {} {} level {}{}{}{}", f.verb, f.name(), f.depth + 1, if f.off { " bypassed" } else { "" }, if f.link.is_empty() { "" } else { " linked" }, mark.as_ref().map(|what| format!(", {what}")).unwrap_or_default()), id: f.id.clone(), parent: f.parent.clone(), editable: f.editable, bypass: can_bypass, off: f.off, mark: mark_rect, role: f.role, can_role: f.can_role });
         }
         cx.end_turtle();
         self.draw_name.color = name_color;
@@ -1872,4 +2184,118 @@ fn fab_feature_tree_exposes_kind_child_bounds() {
     let inside = test.named("base box box@8 level 2").id;
     assert_ne!(inside, outside, "duplicate model ids publish distinct wire ids");
     assert_eq!(test.named("base box box@8 level 1").id, outside, "unfolding an earlier occurrence preserves the later row's id");
+}
+
+#[cfg(test)]
+#[test]
+fn feature_tree_hit_testing_survives_deferred_parent_alignment() {
+    use crate::ui::shell::tests::PartTest;
+
+    let mut test = PartTest::new(|vm| {
+        makepad_code_editor::script_mod(vm);
+        makepad_code_values::script_mod(vm);
+        crate::ui::script_mod_kit(vm);
+        crate::print::trays::script_mod(vm);
+        script_mod(vm);
+        let value = vm.eval(script! {
+            use mod.prelude.fab.*
+            use mod.widgets.*
+            View{
+                width: Fill height: Fill flow: Right
+                align: Align{x: 1.0 y: 1.0}
+                tree := mod.widgets.FabFeatureTree{ width: 220 }
+            }
+        });
+        WidgetRef::script_from_value(vm, value)
+    });
+    let parent = FeatureRow {
+        id: "body".into(),
+        named: true,
+        op: "difference".into(),
+        verb: "subtract".into(),
+        children: 1,
+        editable: true,
+        ..Default::default()
+    };
+    let child = FeatureRow {
+        id: "hole".into(),
+        named: true,
+        depth: 1,
+        parent: Some("body".into()),
+        verb: "cylinder".into(),
+        role: "-",
+        editable: true,
+        ..Default::default()
+    };
+    {
+        let s = &mut test.state.borrow_mut().source;
+        s.instance = "part".into();
+        s.install_features(vec![parent, child]);
+    }
+    test.draw_sized(dvec2(800.0, 600.0));
+
+    let tree_ref = test.root.widget(&test.cx, ids!(tree));
+    let (area_rect, shift, fold_click) = {
+        let tree = tree_ref.borrow::<FabFeatureTree>().unwrap();
+        let area_rect = tree.area.rect(&test.cx);
+        let shift = tree.draw_shift(&test.cx);
+        let fold = tree.rows[0].fold.expect("parent row has a fold chevron");
+        let shifted = FabFeatureTree::shift_rect(fold, shift);
+        (area_rect, shift, shifted.pos + shifted.size * 0.5)
+    };
+    assert!(area_rect.pos.x > 500.0 && area_rect.pos.y > 500.0,
+        "parent Align{{x:1,y:1}} shifted tree to bottom-right, got {area_rect:?}");
+    assert!(shift.x > 500.0 && shift.y > 500.0,
+        "draw_shift captures deferred alignment shift, got {shift:?}");
+    let tree_node = test.tree.node(a11y_tree::NodeId::widget(tree_ref.widget_uid().0)).expect("feature tree a11y node");
+    assert!(tree_node.bounds.x > 500.0 && tree_node.bounds.y > 500.0,
+        "tree widget a11y bounds follow post-alignment area, got {:?}", tree_node.bounds);
+
+    let mut folded = false;
+    for ev in [
+        Event::MouseDown(MouseDownEvent { abs: fold_click, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+        Event::MouseUp(MouseUpEvent { abs: fold_click, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+    ] {
+        let actions = test.cx.capture_actions(|cx| {
+            test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        });
+        if actions.iter().any(|a| matches!(a.downcast_ref::<SourceAction>(), Some(SourceAction::Fold(id)) if id == "body")) {
+            folded = true;
+        }
+    }
+    assert!(folded, "clicking the shifted fold chevron emits SourceAction::Fold(\"body\")");
+}
+
+#[cfg(test)]
+#[test]
+fn fab_feature_tree_only_shows_eye_toggles_for_bypassable_rows() {
+    use crate::ui::shell::tests::PartTest;
+    let mut test = PartTest::new(|vm| {
+        makepad_code_values::script_mod(vm);
+        crate::ui::script_mod_kit(vm);
+        crate::print::trays::script_mod(vm);
+        script_mod(vm);
+        let value = vm.eval(script! { mod.widgets.FabFeatureTree{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    let rows = vec![
+        FeatureRow { id: "merged_done".into(), named: true, op: "brepplace".into(), verb: "Place".into(), editable: true, root: true, can_bypass: false, children: 1, ..Default::default() },
+        FeatureRow { id: "merged_body".into(), named: true, depth: 1, parent: Some("merged_done".into()), op: "brepdifference".into(), verb: "Cut".into(), editable: true, can_bypass: true, children: 2, ..Default::default() },
+        FeatureRow { id: "op1".into(), named: true, depth: 2, parent: Some("merged_body".into()), op: "brepplace".into(), verb: "Place".into(), editable: true, can_bypass: true, children: 1, ..Default::default() },
+        FeatureRow { id: "op1.body".into(), named: false, depth: 3, parent: Some("op1".into()), op: "breploft".into(), verb: "Loft".into(), editable: true, can_bypass: false, ..Default::default() },
+        FeatureRow { id: "op2".into(), named: true, depth: 2, parent: Some("merged_body".into()), op: "brepplace".into(), verb: "Place".into(), role: "-", editable: true, can_bypass: true, ..Default::default() },
+        FeatureRow { id: "settings_box".into(), named: true, op: SETTINGS_KIND.into(), verb: SETTINGS_KIND.into(), detail: SETTINGS_HERE.into(), editable: true, can_bypass: true, ..Default::default() },
+    ];
+    {
+        let s = &mut test.state.borrow_mut().source;
+        s.instance = "merge1".into();
+        s.install_features(rows);
+    }
+    test.draw_sized(dvec2(260.0, 240.0));
+    let tree = test.root.borrow::<FabFeatureTree>().unwrap();
+    assert_eq!(
+        tree.eye_ids_for_test(),
+        vec!["merged_body", "op1", "op2"],
+        "only bypassable non-settings rows render visibility eyes"
+    );
 }

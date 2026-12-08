@@ -147,8 +147,8 @@ pub fn redraw_now(cx: &mut Cx, root: &WidgetRef, paths: &[&[LiveId]]) {
         }
         if let Some(editor) = editors::Editor::all().find(|editor| path.len() == 1 && editor.tab() == path[0]) {
             let dock = root.dock(cx, ids!(dock));
-            // the Part's editor is the Plate views' sidebar: each Plate body's
-            if editor == editors::Editor::Part {
+            // the Parts and Part editors are the Plate views' right sidebar: each Plate body's
+            if matches!(editor, editors::Editor::Part | editors::Editor::Parts) {
                 let plate = editors::Editor::Viewport.kind();
                 let bodies: Vec<WidgetRef> = dock.borrow_mut().map(|mut dock| {
                     dock.items().values().filter(|(kind, _)| *kind == plate).map(|(_, body)| body.clone()).collect()

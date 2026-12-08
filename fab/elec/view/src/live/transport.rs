@@ -86,8 +86,22 @@ script_mod! {
             padding: Inset{left: 10 right: 10 top: 6 bottom: 7}
             align: Align{y: 0.5} show_bg: true
             draw_bg +: {color: fab.color_editor}
-            well := Well{
-                height: 30 width: 241 padding: 3 spacing: 0 draw_bg +: {radius: fab.radius_lg}
+            well := View{
+                height: 30 width: 241 padding: 3 spacing: 0 flow: Right align: Align{y: 0.5}
+                show_bg: true
+                draw_bg +: {
+                    outline_color: uniform(fab.color_group_border)
+                    radius: uniform(fab.radius_lg)
+                    pixel: fn() {
+                        let dpi = self.draw_pass.dpi_factor
+                        let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos + vec2(0.5)
+                        let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos - vec2(0.5)
+                        let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                        sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.radius)
+                        sdf.stroke(self.outline_color, 0.5)
+                        return sdf.result
+                    }
+                }
                 strip := TimeStrip{
                     width: 235 height: 24 transport: true
                     face_selected: fab.color_choice_on face_hover: fab.color_button_hover
@@ -115,7 +129,7 @@ script_mod! {
                     accepts_typed: true a11y: {label: "Recording length"}
                     input +: {draw_text +: {
                         color: fab.color_text_input color_hover: fab.color_text_input_hover
-                        color_focus: fab.color_text_input color_down: fab.color_text_input_down
+                        color_focus: fab.color_text_input_hover color_down: fab.color_text_input_down
                         text_style: theme.font_code{font_size: fab.font_size_ui}
                     }}
                     draw_bg +: {

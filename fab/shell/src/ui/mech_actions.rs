@@ -42,22 +42,10 @@ script_mod! {
         strip := mod.widgets.FabEditorBar{
             cursor: MouseCursor.Default
             bar := View{
-                width: Fit height: Fit flow: Right align: Align{y: 0.5}
+                width: Fill height: Fit flow: Right align: Align{y: 0.5}
                 padding: Inset{top: 8 bottom: 8 left: 0 right: 0} spacing: 1
                 a11y: {role: "toolbar" label: "Mechanics actions"}
                 run_parts := Run{
-                    // the plate's mode first, as on the plate's own bar in the other modes, so the
-                    // sim can be left for Design or Monitor
-                    FabTip{ text: "What the plate is for: Design edits it, Mechanics runs it in a physics sim, Monitor shows the printer's job. It stays as it is across workspaces."
-                        plate_mode := mod.widgets.FabDropdownButton{
-                            height: 24
-                            a11y: {label: "Plate mode"}
-                            tag: @fab_plate_mode
-                            owner: @fab_plate_mode
-                            label +: { text: "Mechanics" }
-                        }
-                    }
-                    Rule{}
                     FabTip{ text: "Drop: let the selected parts fall onto the plate (all parts when none is selected)"
                         drop := Button{ a11y: {label: "Drop"} draw_icon +: { svg: crate_resource("self://resources/icons/drop.svg") } }
                     }
@@ -82,10 +70,6 @@ script_mod! {
                 }
                 run_scene := Run{
                     rule := Rule{}
-                    // the view's tool rails, on or off, as on the plate's own bar
-                    FabTip{ text: "Show the tool rails at the view's left"
-                        mech_tools := Toggle{ a11y: {label: "Tools"} draw_icon +: { svg: crate_resource("self://resources/icons/select.svg") } }
-                    }
                     FabTip{ text: "Supports: this plate's planned supports as loose pieces, already broken free; whether each can leave the part"
                         supports := Toggle{ a11y: {label: "Supports"} draw_icon +: { svg: crate_resource("self://resources/icons/supports.svg") } }
                     }
@@ -115,6 +99,35 @@ script_mod! {
                     }
                     FabTip{ text: "Contact geometry: Fast builds in a moment; Exact reads within a quarter layer of the true distance at sharp edges and in narrow gaps, and takes longer to build"
                         contact := mod.widgets.FabDropdownButton{ height: 24 tag: @fab_mech_contact owner: @fab_mech_contact label +: { text: "Fast" } }
+                    }
+                }
+                // what the view shows, at the bar's right end as on the plate's bar in the other
+                // modes: the plate's mode and the view's options (the stage answers both: their
+                // tags are the plate bar's)
+                Filler{}
+                run_view := Run{
+                    spacing: 6
+                    FabTip{ text: "Design models (no plate shown); Print is the plate: arranging, slicing, test prints, Monitor and Mechanics"
+                        plate_mode := mod.widgets.FabDropdownButton{
+                            height: 24
+                            a11y: {label: "Plate mode"}
+                            tag: @fab_plate_mode
+                            owner: @fab_plate_mode
+                            label +: { text: "Print" }
+                        }
+                    }
+                    // Mechanics is one of Print's: on here; off, back to the plate
+                    FabTip{ text: "Mechanics on: turn it off to go back to the plate"
+                        mech_off := Toggle{ a11y: {label: "Mechanics"} draw_icon +: { svg: crate_resource("self://resources/icons/shake.svg") } }
+                    }
+                    FabTip{ text: "View options: the tool rails, the projection, framing and the filament colours"
+                        view_options := mod.widgets.FabDropdownButton{
+                            a11y: {label: "View options"}
+                            tag: @fab_view_options
+                            owner: @fab_view_options
+                            height: 24
+                            label +: { text: "View options" }
+                        }
                     }
                 }
             }

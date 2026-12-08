@@ -154,9 +154,9 @@
         let press_and_turn = |state: &mut AppState, cx: &mut Cx, pos: DVec2| {
             let mut nav = Navigator::default();
             let mods = KeyModifiers::default();
-            send(&mut nav, cx, state, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count: 1 });
+            send(&mut nav, cx, state, ViewportInputKind::PointerDown { button: PointerButton::Middle, pos, mods, tap_count: 1 });
             for _ in 0..4 {
-                send(&mut nav, cx, state, ViewportInputKind::PointerMove { pos, delta: dvec2(6.0, -4.0), mods, buttons: 1 });
+                send(&mut nav, cx, state, ViewportInputKind::PointerMove { pos, delta: dvec2(6.0, -4.0), mods, buttons: 4 });
             }
             send(&mut nav, cx, state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 });
             nav.pivot.expect("an orbit's pivot")
@@ -182,6 +182,119 @@
         let target = state.view.camera(pane).target;
         let pos = ViewProjector::new(*state.view.camera(pane), TEST_RECT).project(vec3(0.1, 0.4, 0.0)).expect("in view");
         assert_eq!(press_and_turn(&mut state, &mut cx, pos), target);
+    }
+
+    /// Blender's trackpad: two fingers orbit (the eye moves round, its distance kept), with Shift
+    /// they pan (the target moves, the distance kept), with Ctrl up and down they zoom (the eye
+    /// nearer, the direction kept), and a pinch zooms in every scheme; the coast after the fingers
+    /// lift moves nothing.
+    #[test]
+    fn blender_trackpad_orbits_pans_and_zooms() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        let mut state = AppState::default();
+        state.ui.nav = NavScheme::Blender;
+        let start = *state.view.camera(pane);
+        let pos = dvec2(400.0, 300.0);
+        let mut nav = Navigator::default();
+        let mut scroll = |state: &mut AppState, delta: DVec2, mods: KeyModifiers, momentum: bool| {
+            let kind = ViewportInputKind::Scroll { delta, pos, mods, trackpad: true, began: false, momentum };
+            nav.handle(&mut cx, &ViewportInput { rect: TEST_RECT, kind, hit: None }, state);
+        };
+        let dist = |c: &Camera| (c.eye - c.target).length();
+        let none = KeyModifiers::default();
+        scroll(&mut state, dvec2(-30.0, 0.0), none, false);
+        let orbited = *state.view.camera(pane);
+        assert!((orbited.eye - start.eye).length() > 1e-4, "two fingers orbit");
+        assert!((dist(&orbited) - dist(&start)).abs() < 1e-4, "an orbit keeps the distance");
+        *state.view.camera_mut(pane) = start;
+        scroll(&mut state, dvec2(-30.0, -10.0), KeyModifiers { shift: true, ..none }, false);
+        let panned = *state.view.camera(pane);
+        assert!((panned.target - start.target).length() > 1e-5 && (dist(&panned) - dist(&start)).abs() < 1e-4, "Shift pans");
+        *state.view.camera_mut(pane) = start;
+        scroll(&mut state, dvec2(0.0, -60.0), KeyModifiers { control: true, ..none }, false);
+        assert!((dist(state.view.camera(pane)) - dist(&start)).abs() > 1e-4, "Ctrl zooms");
+        *state.view.camera_mut(pane) = start;
+        scroll(&mut state, dvec2(-30.0, -30.0), none, true);
+        assert!((state.view.camera(pane).eye - start.eye).length() < 1e-6, "the coast moves nothing");
+        state.ui.nav = NavScheme::Fab;
+        nav.handle(&mut cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::Pinch { scale: 1.2, pos }, hit: None }, &mut state);
+        assert!(dist(state.view.camera(pane)) < dist(&start) - 1e-4, "a spread pinch comes nearer");
+    }
+
+    /// Two-finger trackpad orbiting smoothly conserves momentum with subtle exponential damping
+    /// instead of stopping harshly on finger lift, brakes immediately when fingers touch down
+    /// again, and drag-orbit inertia settles smoothly down to sub-pixel speed.
+    #[test]
+    fn trackpad_orbit_momentum_slows_smoothly_and_brakes_on_touch() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        let mut state = AppState::default();
+        state.ui.nav = NavScheme::Blender;
+        let pos = dvec2(400.0, 300.0);
+        let none = KeyModifiers::default();
+        let mut nav = Navigator::default();
+
+        // 1. Active two-finger swipe orbits 1:1.
+        let before = *state.view.camera(pane);
+        nav.handle(&mut cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::Scroll { delta: dvec2(-30.0, 0.0), pos, mods: none, trackpad: true, began: true, momentum: false }, hit: None }, &mut state);
+        let after_active = *state.view.camera(pane);
+        let active_move = (after_active.eye - before.eye).length();
+        assert!(active_move > 1e-3);
+
+        // 2. First momentum step continues smoothly in the same direction, subtly damped (< full active step).
+        nav.handle(&mut cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::Scroll { delta: dvec2(-30.0, 0.0), pos, mods: none, trackpad: true, began: false, momentum: true }, hit: None }, &mut state);
+        let after_m1 = *state.view.camera(pane);
+        let m1_move = (after_m1.eye - after_active.eye).length();
+        assert!(m1_move > 0.5 * active_move && m1_move < active_move, "first momentum step conserves energy softly: m1={m1_move}, active={active_move}");
+
+        // 3. Subsequent momentum steps decay monotonically toward zero.
+        let mut prev_move = m1_move;
+        let mut prev_eye = after_m1.eye;
+        for _ in 0..8 {
+            nav.trackpad_momentum_at = Some(std::time::Instant::now() - std::time::Duration::from_millis(16));
+            nav.handle(&mut cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::Scroll { delta: dvec2(-20.0, 0.0), pos, mods: none, trackpad: true, began: false, momentum: true }, hit: None }, &mut state);
+            let cur_eye = state.view.camera(pane).eye;
+            let step = (cur_eye - prev_eye).length();
+            assert!(step < prev_move, "momentum slows monotonically: {step} < {prev_move}");
+            prev_move = step;
+            prev_eye = cur_eye;
+        }
+
+        // 4. Touching two fingers down (`began: true`, delta 0) brakes any remaining momentum immediately.
+        nav.handle(&mut cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::Scroll { delta: DVec2::default(), pos, mods: none, trackpad: true, began: true, momentum: false }, hit: None }, &mut state);
+        let braked_eye = state.view.camera(pane).eye;
+        nav.handle(&mut cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::Scroll { delta: dvec2(-30.0, 0.0), pos, mods: none, trackpad: true, began: false, momentum: true }, hit: None }, &mut state);
+        assert!((state.view.camera(pane).eye - braked_eye).length() < 1e-6, "touching down immediately stops momentum");
+
+        // 5. Drag-orbit inertia (Fab default / trackpad click-drag) starts smoothly on modest drags
+        //    and settles all the way below the old 40 pt/s cutoff without snapping.
+        state.ui.nav = NavScheme::Fab;
+        let mut nav2 = Navigator::default();
+        send(&mut nav2, &mut cx, &mut state, ViewportInputKind::PointerDown { button: PointerButton::Middle, pos, mods: none, tap_count: 1 });
+        for i in 1..=6 {
+            let t = i as f64 / 60.0;
+            send(&mut nav2, &mut cx, &mut state, ViewportInputKind::PointerMove { pos, delta: dvec2(1.5, 0.0), mods: none, buttons: 4 });
+            send(&mut nav2, &mut cx, &mut state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time: t });
+        }
+        send(&mut nav2, &mut cx, &mut state, ViewportInputKind::PointerUp { button: PointerButton::Middle, pos, mods: none });
+        let v0 = nav2.inertia.expect("modest ~90 pt/s trackpad drag gets subtle ease-out coast").1.length();
+        assert!(v0 > INERTIA_START && v0 < 120.0, "gentle trackpad release velocity {v0}");
+        let mut saw_soft_tail = false;
+        let mut time = 7.0 / 60.0;
+        for _ in 0..60 {
+            send(&mut nav2, &mut cx, &mut state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time });
+            time += 1.0 / 60.0;
+            if let Some((_, v)) = nav2.inertia {
+                if v.length() < 20.0 {
+                    saw_soft_tail = true;
+                }
+            } else {
+                break;
+            }
+        }
+        assert!(saw_soft_tail, "inertia eases gently below 20 pt/s before stopping");
+        assert!(nav2.inertia.is_none(), "inertia settles cleanly to rest");
     }
 
     /// An orbit that starts on an object the view shows whole turns about the object's centre (of
@@ -217,9 +330,10 @@
         let orbit = |state: &mut AppState, cx: &mut Cx, pos: DVec2, hit: Option<RayHit>| {
             let mut nav = Navigator::default();
             let mods = KeyModifiers::default();
-            nav.handle(cx, &input(ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count: 1 }, hit), state);
+            let (button, buttons) = if hit.is_some() { (PointerButton::Primary, 1) } else { (PointerButton::Middle, 4) };
+            nav.handle(cx, &input(ViewportInputKind::PointerDown { button, pos, mods, tap_count: 1 }, hit), state);
             for _ in 0..4 {
-                nav.handle(cx, &input(ViewportInputKind::PointerMove { pos, delta: dvec2(6.0, -4.0), mods, buttons: 1 }, hit), state);
+                nav.handle(cx, &input(ViewportInputKind::PointerMove { pos, delta: dvec2(6.0, -4.0), mods, buttons }, hit), state);
             }
             nav.handle(cx, &input(ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 }, None), state);
             nav.pivot.expect("an orbit's pivot")
@@ -247,7 +361,7 @@
         *state.view.camera_mut(pane) = framed;
         let mut nav = Navigator::default();
         for _ in 0..3 {
-            nav.handle(&mut cx, &input(ViewportInputKind::Scroll { delta: dvec2(0.0, -120.0), pos, mods: KeyModifiers::default() }, Some(on_body)), &mut state);
+            nav.handle(&mut cx, &input(ViewportInputKind::Scroll { delta: dvec2(0.0, -120.0), pos, mods: KeyModifiers::default(), trackpad: false, began: false, momentum: false }, Some(on_body)), &mut state);
         }
         let bounds = state.scene.bounds;
         state.view.camera_mut(pane).fit_clip_planes(&bounds, (TEST_RECT.size.x / TEST_RECT.size.y) as f32);
@@ -381,10 +495,71 @@
         assert_eq!(gesture(NavScheme::Onshape, Secondary, m(false, false, true), false), Some((Drag::Pan, false)));
         assert_eq!(gesture(NavScheme::Maya, Middle, none, true), None);
         assert_eq!(gesture(NavScheme::Maya, Secondary, m(false, true, false), true), Some((Drag::Dolly, false)));
-        assert!(marquee_gesture(NavScheme::Fab, m(true, false, false), true) && !marquee_gesture(NavScheme::Fab, none, true));
-        assert!(!marquee_gesture(NavScheme::Fab, m(true, false, false), false), "only in the Select tool");
-        assert!(marquee_gesture(NavScheme::Blender, none, true) && !marquee_gesture(NavScheme::Maya, m(false, true, false), true));
+        assert!(marquee_gesture(NavScheme::Fab, m(true, false, false), true, false), "Shift+LMB starts marquee over parts");
+        assert!(marquee_gesture(NavScheme::Fab, none, true, true), "bare LMB on empty canvas starts marquee");
+        assert!(!marquee_gesture(NavScheme::Fab, none, true, false), "bare LMB on a 3D part still orbits in Fab");
+        assert!(!marquee_gesture(NavScheme::Fab, m(true, false, false), false, true), "only in the Select tool");
+        assert!(marquee_gesture(NavScheme::Blender, none, true, false) && !marquee_gesture(NavScheme::Maya, m(false, true, false), true, true));
         assert_eq!(gesture(NavScheme::Slicer, Primary, m(true, false, false), false), Some((Drag::Orbit, false)));
+    }
+
+    #[test]
+    fn empty_canvas_drag_does_marquee_selection_for_3d_and_2d_shapes() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PLATE_ZERO;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 700.0) };
+        let none = KeyModifiers::default();
+
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.tool = Tool::Select;
+        state.ui.nav = NavScheme::Fab;
+
+        // Add two 2D sketch shapes on the canvas.
+        let s1_pts = vec![[80.0, 80.0], [100.0, 80.0], [100.0, 100.0], [80.0, 100.0]];
+        let s2_pts = vec![[180.0, 180.0], [200.0, 180.0], [200.0, 200.0], [180.0, 200.0]];
+        state.plate.sketches = vec![
+            SketchSpline { instance: "sketch1".into(), name: "spline1".into(), z: 0.0, points: s1_pts, smooth: false, closed: true, handles: Vec::new(), shape: None, text: None, plane: None, project: None },
+            SketchSpline { instance: "sketch1".into(), name: "spline2".into(), z: 0.0, points: s2_pts, smooth: false, closed: true, handles: Vec::new(), shape: None, text: None, plane: None, project: None },
+        ];
+        crate::tools::sketch::clear_selection(&mut cx);
+
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let p_min = proj.project(vec3(0.070, 0.070, 0.0)).unwrap();
+        let p_max = proj.project(vec3(0.110, 0.110, 0.0)).unwrap();
+        let from = dvec2(p_min.x.min(p_max.x) - 18.0, p_min.y.min(p_max.y) - 18.0);
+        let to = dvec2(p_min.x.max(p_max.x) + 18.0, p_min.y.max(p_max.y) + 18.0);
+
+        let mut nav = Navigator::default();
+        nav.pane = pane;
+        // 1. Bare LMB drag starting on empty canvas (`hit: None`) activates marquee and selects spline1.
+        let down = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: from, mods: none, tap_count: 1 }, hit: None };
+        let r_down = nav.handle(&mut cx, &down, &mut state);
+        assert!(!r_down.consumed, "press waits for drag threshold before consuming");
+        assert!(nav.marquee.is_some(), "empty-canvas bare LMB primes marquee");
+        assert!(nav.pending.is_none(), "empty-canvas bare LMB does not prime orbit");
+
+        let mv = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: to, delta: to - from, mods: none, buttons: 1 }, hit: None };
+        let r_mv = nav.handle(&mut cx, &mv, &mut state);
+        assert!(r_mv.consumed && r_mv.cursor == Some(MouseCursor::Crosshair));
+        assert_eq!(state.ui.marquee, Some((pane, from, to)), "marquee overlay rect is active during drag");
+
+        let up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: to, mods: none }, hit: None };
+        let mut r_up = InputResponse::default();
+        let actions = cx.capture_actions(|cx| {
+            r_up = nav.handle(cx, &up, &mut state);
+        });
+        assert!(r_up.consumed && r_up.cursor == Some(MouseCursor::Default));
+        assert!(state.ui.marquee.is_none(), "marquee cleared on release");
+        assert!(actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SelectSet(_)))));
+        assert_eq!(crate::tools::sketch::draft().selected, vec![("sketch1".to_string(), "spline1".to_string())], "marquee selected enclosed 2D shape");
+
+        // 2. Bare LMB press on a 3D part (`hit: Some(...)`) in Fab still primes Orbit (not marquee).
+        crate::tools::sketch::clear_selection(&mut cx);
+        let part_hit = Some(RayHit { element: ElementId(1), batch: 0, triangle: 0, t: 0.2, point: vec3(0.0, 0.0, 0.0), normal: vec3(0.0, 0.0, 1.0), bary: [0.0; 2] });
+        let down_part = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: from, mods: none, tap_count: 1 }, hit: part_hit };
+        nav.handle(&mut cx, &down_part, &mut state);
+        assert!(nav.marquee.is_none() && nav.pending.is_some(), "dragging from a 3D part still orbits in Fab");
     }
 
     /// In Sculpt and Paint, bare primary drags belong to the brush and secondary drags still pan,
@@ -590,5 +765,103 @@
             let during = one_after_another(&mut cx, &framed, &ortho, Some(frames), pane);
             let off = (during.target - still.target).length().max((look(&during) - look(&still)).length()).max((during.ortho_height - still.ortho_height).abs());
             assert!(during.ortho && off < 2e-4, "orthographic {frames} frames into the Frame Selected glide ended {off} off: {during:?}, once still {still:?}");
+        }
+    }
+
+    /// Selecting a preset view (e.g. Front from the Q view pie) must always finish on its exact
+    /// orientation even when trailing macOS trackpad momentum, zero-delta phase events, or leftover
+    /// pre-glide trackpad events arrive mid-glide or right after it; a fresh active scroll gesture
+    /// still cancels the glide as expected.
+    #[test]
+    fn preset_glide_ignores_trailing_trackpad_momentum_and_zero_delta_scrolls() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        let pos = dvec2(480.0, 320.0);
+        let none = KeyModifiers::default();
+
+        for scheme in [NavScheme::Blender, NavScheme::Fab] {
+            for ortho in [false, true] {
+                let mut state = AppState::default();
+                state.ui.nav = scheme;
+                {
+                    let cam = state.view.camera_mut(pane);
+                    cam.target = vec3(0.15, 0.15, 0.02);
+                    cam.eye = cam.target + vec3(0.0, 0.0, 0.55); // Top view
+                    cam.up = vec3(0.0, 1.0, 0.0);
+                    if ortho {
+                        orbit::set_ortho(cam, true);
+                    }
+                }
+
+                let mut nav = Navigator::default();
+                nav.pane = pane;
+                let mut time = 0.0;
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Frame { dt: 0.0, time });
+
+                // Start a trackpad scroll gesture right before invoking the view pie.
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Scroll {
+                    delta: dvec2(-24.0, 12.0), pos, mods: none, trackpad: true, began: true, momentum: false,
+                });
+
+                let expected = orbit::preset_camera(state.view.camera(pane), PresetView::Front, false);
+                nav.preset(&mut cx, &mut state, PresetView::Front, true);
+                assert!(nav.anim.is_some(), "{scheme:?}/ortho={ortho}: preset glide started");
+                assert!(nav.trackpad_scroll_drag.is_none(), "glide clears prior trackpad scroll drag");
+
+                // Advance ~halfway through the 0.25s glide, then inject trailing macOS trackpad
+                // events: momentum, leftover pre-glide Changed, zero-delta Touched/Ended.
+                run_frames(&mut nav, &mut cx, &mut state, &mut time, Some(6));
+                assert!(nav.anim.is_some(), "still mid-glide at 100ms");
+
+                // 1. Trailing momentum from the pre-pie orbit/zoom.
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Scroll {
+                    delta: dvec2(-18.0, 14.0), pos, mods: none, trackpad: true, began: false, momentum: true,
+                });
+                // 2. Leftover Changed from a gesture that started before the glide (no new `began`).
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Scroll {
+                    delta: dvec2(-8.0, 6.0), pos, mods: none, trackpad: true, began: false, momentum: false,
+                });
+                // 3. Zero-delta Touched and Ended phase boundaries.
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Scroll {
+                    delta: DVec2::default(), pos, mods: none, trackpad: true, began: true, momentum: false,
+                });
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Scroll {
+                    delta: DVec2::default(), pos, mods: none, trackpad: true, began: false, momentum: false,
+                });
+                assert!(nav.anim.is_some(), "{scheme:?}/ortho={ortho}: trailing/zero-delta scrolls must not cancel glide");
+
+                // Finish the glide and verify it landed on Front with zero residual tilt.
+                run_frames(&mut nav, &mut cx, &mut state, &mut time, None);
+                assert!(nav.anim.is_none());
+                let landed = *state.view.camera(pane);
+                camera_near(landed, expected);
+                let fwd = landed.forward();
+                assert!((fwd - vec3(0.0, 1.0, 0.0)).length() < 1e-5, "{scheme:?}/ortho={ortho}: exact Front forward, got {fwd:?}");
+                assert!((landed.up - vec3(0.0, 0.0, 1.0)).length() < 1e-5, "{scheme:?}/ortho={ortho}: exact Front up, got {:?}", landed.up);
+
+                // 4. Trailing momentum arriving AFTER the glide finished (before MomentumEnded)
+                //    still must not drift the camera off Front.
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Scroll {
+                    delta: dvec2(-15.0, 10.0), pos, mods: none, trackpad: true, began: false, momentum: true,
+                });
+                camera_near(*state.view.camera(pane), expected);
+                // MomentumEnded clears suppression.
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Scroll {
+                    delta: DVec2::default(), pos, mods: none, trackpad: true, began: false, momentum: true,
+                });
+
+                // 5. A genuine NEW non-momentum scroll gesture mid-glide DOES cancel the glide.
+                nav.preset(&mut cx, &mut state, PresetView::Top, true);
+                run_frames(&mut nav, &mut cx, &mut state, &mut time, Some(3));
+                assert!(nav.anim.is_some());
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Scroll {
+                    delta: DVec2::default(), pos, mods: none, trackpad: true, began: true, momentum: false,
+                });
+                assert!(nav.anim.is_some(), "zero-delta Began alone does not cancel glide");
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Scroll {
+                    delta: dvec2(-20.0, -40.0), pos, mods: none, trackpad: true, began: false, momentum: false,
+                });
+                assert!(nav.anim.is_none(), "{scheme:?}/ortho={ortho}: fresh active scroll cancels glide");
+            }
         }
     }

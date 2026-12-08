@@ -175,7 +175,7 @@ fn shares(app: &TestApp, right: &str) -> (f64, f64, std::path::PathBuf) {
     let (w, h) = dec.dimensions().expect("dims");
     let n = dec.colorspace().expect("colorspace").num_components();
     let window = app.locator(Selector::role(Role::Window)).snapshot();
-    let left = shown(app, Selector::role(Role::TabPanel).name("Plates")).snapshot();
+    let left = shown(app, Selector::role(Role::TabPanel).name("Project browser")).snapshot();
     let panel = shown(app, Selector::role(Role::TabPanel).name(right)).snapshot();
     let (sx, sy) = (w as f64 / window.width() as f64, h as f64 / window.height() as f64);
     let x0 = ((((left.x() + left.width() - window.x()) as f64) * sx) as usize).min(w);

@@ -1578,13 +1578,13 @@ fn a_shell_of_smooth_corners_keeps_exact_corner_walls_and_its_derived_volume() {
                 Ok(query::faces(k, b)?.iter().filter(|f| f.normal.is_some_and(|n| n[1] < -0.9)).map(|f| f.id).collect())
             };
             let open = round_and_open(&mut setup, &mut b)?;
-            let blend = names::Step { key: [2; 32], offset: 0.0, shell: 0.0, blend: Some((&picked, 2.0, true)) };
+            let blend = names::Step { key: [2; 32], offset: 0.0, shell: 0.0, blend: Some((&picked, 2.0, true)), boolean: false };
             let mut rounded = ops::copy_body(&mut naming, &b, 1)?;
             let rounded_names = [names::carry(&naming, &mut rounded, &mut extrusion, &source_names, &blend)?];
             let shell_names = |shell: &mut Body, wall| {
                 let mut k = new_kernel(Modelling::Exact);
                 let mut inputs = [ops::copy_body(&mut k, &b, 2)?];
-                let step = names::Step { key: [3; 32], offset: 0.0, shell: wall, blend: None };
+                let step = names::Step { key: [3; 32], offset: 0.0, shell: wall, blend: None, boolean: false };
                 names::carry(&k, shell, &mut inputs, &rounded_names, &step)
             };
             struct Snapshot {

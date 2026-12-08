@@ -71,22 +71,29 @@ pub fn linked_place(ev: &Evaluated, i: usize) -> Option<(&str, [[f64; 4]; 3])> {
     (key == name).then(|| (key, fab_model::weave::compose(to_plate, frame)))
 }
 
-/// The plate moves of an edit (`None`: not a move).
+/// The plate moves of an edit (`None`: not a move, or handled by [`edits`] when Z is preserved).
 pub fn moves(ev: &Evaluated, action: &PartAction) -> Option<Vec<PartMove>> {
     let part = |object: &str| ev.plate.placed_parts().position(|p| p.object == object);
     match action {
         // Where it is is its origin (what its `at` places), and it turns and scales about that.
-        PartAction::Place { object, at, rotate } => {
+        // Explicit 3D Z moves (Design view, `z: Some(_)`) go through `edits` to preserve `drop: false`.
+        PartAction::Place { object, at, z: None, rotate } => {
             let i = part(object)?;
             let o = origin(ev, i)?;
             let now = ev.placed_handles(i).map(|h| h.rotate[2]).unwrap_or(0.0);
             Some(vec![PartMove { object: object.clone(), delta: delta(o, rotate - now, 1.0, [at[0] - o[0], at[1] - o[1]]) }])
         }
         PartAction::LayFlat { object, normal } => Some(vec![fab_ai::lay_flat_move(ev, object, *normal)?]),
-        PartAction::Drop { object } => {
+        PartAction::Tilt { object, axis, deg } => {
             let i = part(object)?;
+            if ev.placed_handles(i).is_some_and(|h| !h.drop) {
+                return None;
+            }
             let c = ev.plate.placed_part(i)?.bounds().center();
-            Some(vec![PartMove { object: object.clone(), delta: delta(c, 0.0, 1.0, [0.0, 0.0]) }])
+            let (s, co) = deg.to_radians().sin_cos();
+            let r = if *axis == 0 { [[1.0, 0.0, 0.0], [0.0, co, -s], [0.0, s, co]] } else { [[co, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, co]] };
+            let row = |i: usize| [r[i][0], r[i][1], r[i][2], c[i] - (r[i][0] * c[0] + r[i][1] * c[1] + r[i][2] * c[2])];
+            Some(vec![PartMove { object: object.clone(), delta: [row(0), row(1), row(2)] }])
         }
         _ => None,
     }
@@ -164,6 +171,50 @@ pub fn delete_edits(c: &Compiled, objects: &[String], scripts: bool) -> Result<V
     let mut out = Vec::new();
     for (instance, objects) in targets {
         let inst = c.instance(&instance).expect("resolved instance");
+        // Deleting an extruded/lofted/walled 3D solid from a sketch removes only the 3D solid(s)
+        // while keeping the source 2D shapes/splines intact (unless the sketch has no shapes left,
+        // or the user deleted a linked clone / chose "Delete script").
+        if split_link(&instance).1 == 0 {
+            if let Some((file, sketch, renew)) = sketch_of(c, &instance) {
+                let shared_file = c.instances.iter().filter(|i| i.script.file == file).count() > 1;
+                if !shared_file {
+                    let gone: Vec<String> = objects.iter().cloned().collect();
+                    let next = sketch.without_solids(&gone);
+                    if next.solids.len() < sketch.solids.len() {
+                        if next.splines.is_empty() && next.solids.is_empty() {
+                            out.push(Change::RemoveInstance { instance });
+                        } else {
+                            out.extend(fab_model::sketch::changes_preserving_paint(
+                                &c.strokes,
+                                &instance,
+                                &file,
+                                false,
+                                renew,
+                                Some(&sketch),
+                                &next,
+                            ));
+                            // Clear any per-instance param overrides belonging to removed solids
+                            // so recompiling the rewritten sketch script never rejects stale params.
+                            for (param_name, _) in &inst.params {
+                                if gone.iter().any(|solid| {
+                                    param_name == solid
+                                        || param_name
+                                            .strip_prefix(solid.as_str())
+                                            .is_some_and(|rest| rest.starts_with('_'))
+                                }) {
+                                    out.push(Change::Param {
+                                        instance: instance.clone(),
+                                        name: param_name.clone(),
+                                        value: None,
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
         if inst.placed.iter().all(|p| objects.contains(&p.object)) {
             out.push(Change::RemoveInstance { instance });
         } else {
@@ -191,8 +242,80 @@ fn placements(c: &Compiled, objects: &[String], arg: PlaceArg) -> Vec<Change> {
 /// The changes of one direct edit (empty when there is nothing to do), or why it cannot be
 /// made (no free spot for a new object).
 pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Change>, String> {
+    if let Some(out) = sketch_edits(c, action) {
+        return out;
+    }
     let place = |object: &str, arg: PlaceArg| Change::place(c, object, arg).into_iter().collect::<Vec<_>>();
     Ok(match action {
+        PartAction::Place { object, at, z: Some(z), rotate } => {
+            let Some(i) = ev.plate.placed_parts().position(|p| p.object == *object) else { return Ok(Vec::new()) };
+            let h = ev.placed_handles(i).cloned().unwrap_or_default();
+            let round = |v: f64| (v * 1000.0).round() / 1000.0;
+            let dturn = rotate - h.rotate[2];
+            let rot = if dturn.abs() < 1e-6 {
+                h.rotate
+            } else {
+                let (s, co) = dturn.to_radians().sin_cos();
+                let rz = [[co, -s, 0.0], [s, co, 0.0], [0.0, 0.0, 1.0]];
+                let r0 = fab_model::eval::rotation_xyz(h.rotate);
+                let mul: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|k| (0..3).map(|m| rz[r][m] * r0[m][k]).sum()));
+                let e = fab_model::eval::euler_xyz(&mul);
+                if e[0].abs() < 1e-3 && e[1].abs() < 1e-3 { [0.0, 0.0, round(e[2])] } else { e.map(round) }
+            };
+            let mut out = place(object, PlaceArg::At(Some([round(at[0]), round(at[1])])));
+            out.extend(place(object, PlaceArg::Z(round(*z))));
+            out.extend(place(object, PlaceArg::Rotate(rot)));
+            out.extend(place(object, PlaceArg::Drop(false)));
+            out
+        }
+        PartAction::Tilt { object, axis, deg } => {
+            let Some(i) = ev.plate.placed_parts().position(|p| p.object == *object) else { return Ok(Vec::new()) };
+            let (Some(o), Some(part)) = (origin(ev, i), ev.plate.placed_part(i)) else { return Ok(Vec::new()) };
+            let c = part.bounds().center();
+            let (s, co) = deg.to_radians().sin_cos();
+            let r = if *axis == 0 { [[1.0, 0.0, 0.0], [0.0, co, -s], [0.0, s, co]] } else { [[co, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, co]] };
+            let new_o: [f64; 3] = std::array::from_fn(|row| c[row] + r[row][0] * (o[0] - c[0]) + r[row][1] * (o[1] - c[1]) + r[row][2] * (o[2] - c[2]));
+            let h = ev.placed_handles(i).cloned().unwrap_or_default();
+            let r0 = fab_model::eval::rotation_xyz(h.rotate);
+            let mul: [[f64; 3]; 3] = std::array::from_fn(|row| std::array::from_fn(|k| (0..3).map(|m| r[row][m] * r0[m][k]).sum()));
+            let e = fab_model::eval::euler_xyz(&mul);
+            let round = |v: f64| (v * 1000.0).round() / 1000.0;
+            let rot = if e[0].abs() < 1e-3 && e[1].abs() < 1e-3 { [0.0, 0.0, round(e[2])] } else { e.map(round) };
+            let mut out = place(object, PlaceArg::At(Some([round(new_o[0]), round(new_o[1])])));
+            out.extend(place(object, PlaceArg::Z(round(new_o[2]))));
+            out.extend(place(object, PlaceArg::Rotate(rot)));
+            out.extend(place(object, PlaceArg::Drop(false)));
+            out
+        }
+        PartAction::Drop { object } => {
+            // A sketch solid's geometry lives in its splines (or composed region's Z): dropping it
+            // shifts them so the solid rests on Z = 0 and its sketch handles stay aligned.
+            if let Some((inst, emitted)) = c.object(object) {
+                if let Some((file, mut sketch, renew)) = sketch_of(c, &inst.name) {
+                    if let Some(idx) = sketch.solids.iter().position(|s| s.name == emitted.name) {
+                        let old = sketch.clone();
+                        let min_z = ev.plate.placed_parts().find(|p| p.object == *object).map(|p| p.bounds().min[2]).unwrap_or(0.0);
+                        let round = |v: f64| (v * 1000.0).round() / 1000.0;
+                        if let fab_model::sketch::Make::ExtrudeRegion { z, .. } = &mut sketch.solids[idx].make {
+                            *z = round(*z - min_z);
+                        } else {
+                            let names: Vec<String> = sketch.solids[idx].make.splines().into_iter().map(str::to_string).collect();
+                            for s in &mut sketch.splines {
+                                if names.iter().any(|n| n == &s.name) {
+                                    if let Some(pl) = &mut s.plane {
+                                        pl.origin[2] = round(pl.origin[2] - min_z);
+                                    } else {
+                                        s.z = round(s.z - min_z);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(fab_model::sketch::changes_preserving_paint(&c.strokes, &inst.name, &file, false, renew, Some(&old), &sketch));
+                    }
+                }
+            }
+            place(object, PlaceArg::Drop(true))
+        }
         PartAction::SetPrint { objects, print } => placements(c, objects, PlaceArg::Print(*print)),
         PartAction::SetHidden { objects, hidden } => placements(c, objects, PlaceArg::Hidden(*hidden)),
         PartAction::Rename { object, name } => place(object, PlaceArg::Name(Some(name.clone()))),
@@ -263,12 +386,13 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
         },
         PartAction::ClearPlateSettings => vec![Change::PlateSettings { set: Vec::new(), reset: ev.plate.settings.iter().map(|(k, _)| k.clone()).collect() }],
         PartAction::SetArrangeGap(gap) => vec![Change::ArrangeGap(Some(*gap))],
-        // Every object back to its slot in the plate's arrangement.
+        // Every object back to its slot in the plate's arrangement, seated on the bed.
         PartAction::Arrange => {
             let mut out = Vec::new();
             for i in &c.instances {
                 for o in &i.script.objects {
                     out.push(Change::Place { instance: i.name.clone(), object: o.name.clone(), arg: PlaceArg::At(None) });
+                    out.push(Change::Place { instance: i.name.clone(), object: o.name.clone(), arg: PlaceArg::Drop(true) });
                 }
             }
             out
@@ -291,21 +415,764 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
         }
         // A new object script of one primitive, placed in a free spot.
         PartAction::Add { shape } => {
-            let taken = |n: &str| c.instance(n).is_some() || c.instances.iter().any(|i| i.script.file == script_file(n));
-            let name = (1..).map(|i| format!("{shape}{i}")).find(|n| !taken(n)).unwrap();
-            let code = match shape.as_str() {
-                "cylinder" => "m.cylinder({radius: 10mm height: 20mm segments: 64})",
-                "sphere" => "m.sphere({radius: 12mm segments: 64 rings: 32})",
-                "cone" => "m.cylinder({radius: 12mm top_radius: 0 height: 24mm segments: 64})",
-                "torus" => "m.torus({radius: 14mm tube: 4mm segments: 64 sides: 24})",
-                _ => "m.box({size: [20mm 20mm 20mm] radius: 1mm})",
-            };
+            let name = next_primitive_name(c, shape);
+            let code = fab_model::program::add_preset(shape);
             let source = format!("{}let {name} = {code}\nobject({name})\n", fab_model::program::EMPTY);
             let at = new_object_at(ev, &name, [30.0, 30.0])?;
             vec![Change::AddInstance { file: script_file(&name), source: Some(source), name: Some(name), at: Some(at) }]
         }
+        // A new 3D primitive placed interactively at the user's clicked or dragged location.
+        PartAction::AddPrimitive { kind, at, z, size } => {
+            if !at.iter().all(|v| v.is_finite()) || !z.is_finite() {
+                return Err("Primitive placement coordinates must be finite.".into());
+            }
+            let name = next_primitive_name(c, kind.shape_id());
+            let (source, origin_z_offset) = primitive_source(&name, *kind, *size);
+            let mut out = vec![Change::AddInstance {
+                file: script_file(&name),
+                source: Some(source),
+                name: Some(name.clone()),
+                at: Some(*at),
+            }];
+            if z.abs() > 1e-3 {
+                out.push(Change::Place {
+                    instance: name.clone(),
+                    object: name.clone(),
+                    arg: PlaceArg::Drop(false),
+                });
+                out.push(Change::Place {
+                    instance: name.clone(),
+                    object: name,
+                    arg: PlaceArg::Z(z + origin_z_offset),
+                });
+            }
+            out
+        }
+        PartAction::SeamBevel { instance, value, chamfer } => {
+            return crate::merge::seam_bevel_edits(c, instance, *value, *chamfer);
+        }
+        PartAction::MakeReal { objects } => {
+            // Collect unique script instances, processing `link > 0` before `link == 0` so making
+            // an entire linked group real leaves the original `link == 0` script in place without
+            // an extra fork.
+            let mut entries: Vec<(u32, String)> = Vec::new();
+            for obj in objects {
+                let Some((inst, _)) = c.object(obj) else { continue };
+                if !entries.iter().any(|(_, n)| n == &inst.name) {
+                    entries.push((inst.link, inst.name.clone()));
+                }
+            }
+            entries.sort_by(|a, b| (a.0 == 0).cmp(&(b.0 == 0)).then(a.0.cmp(&b.0)));
+            entries.into_iter().map(|(_, instance)| Change::MakeReal { instance }).collect()
+        }
+        PartAction::ObjectArray { objects, pivot, copies, full_copy } => {
+            let mut unique: Vec<String> = Vec::new();
+            for obj in objects {
+                if !unique.contains(obj) {
+                    unique.push(obj.clone());
+                }
+            }
+            if unique.is_empty() || copies.is_empty() {
+                return Ok(Vec::new());
+            }
+            let round = |v: f64| {
+                let r = (v * 1000.0).round() / 1000.0;
+                if r.abs() < 1e-9 { 0.0 } else { r }
+            };
+            let mut out = Vec::with_capacity(unique.len() * copies.len());
+            for (delta_mm, rot_deg) in copies {
+                let r_arr = fab_model::eval::rotation_xyz(*rot_deg);
+                for obj in &unique {
+                    let Some((inst, emitted)) = c.object(obj) else {
+                        return Err(format!("Selected object '{obj}' is no longer in the model."));
+                    };
+                    let Some(idx) = ev.plate.placed_parts().position(|p| p.object == *obj) else {
+                        return Err(format!("Selected object '{obj}' is not placed on the plate."));
+                    };
+                    let Some(orig) = origin(ev, idx) else {
+                        return Err(format!("Selected object '{obj}' has no transform frame."));
+                    };
+                    let h = ev.placed_handles(idx).cloned().unwrap_or_default();
+                    let rel = [orig[0] - pivot[0], orig[1] - pivot[1], orig[2] - pivot[2]];
+                    let new_orig: [f64; 3] = std::array::from_fn(|row| {
+                        round(
+                            pivot[row]
+                                + r_arr[row][0] * rel[0]
+                                + r_arr[row][1] * rel[1]
+                                + r_arr[row][2] * rel[2]
+                                + delta_mm[row],
+                        )
+                    });
+                    let r0 = fab_model::eval::rotation_xyz(h.rotate);
+                    let mul: [[f64; 3]; 3] = std::array::from_fn(|row| {
+                        std::array::from_fn(|col| (0..3).map(|m| r_arr[row][m] * r0[m][col]).sum())
+                    });
+                    let e = fab_model::eval::euler_xyz(&mul);
+                    let rot = if e[0].abs() < 1e-3 && e[1].abs() < 1e-3 {
+                        [0.0, 0.0, round(e[2])]
+                    } else {
+                        e.map(round)
+                    };
+                    let drop = h.drop
+                        && delta_mm[2].abs() < 1e-4
+                        && rot_deg[0].abs() < 1e-4
+                        && rot_deg[1].abs() < 1e-4;
+                    out.push(if *full_copy {
+                        Change::CopyPlaced {
+                            instance: inst.name.clone(),
+                            object: emitted.name.clone(),
+                            at: [new_orig[0], new_orig[1]],
+                            z: new_orig[2],
+                            rotate: rot,
+                            drop,
+                        }
+                    } else {
+                        Change::ClonePlaced {
+                            instance: inst.name.clone(),
+                            object: emitted.name.clone(),
+                            at: [new_orig[0], new_orig[1]],
+                            z: new_orig[2],
+                            rotate: rot,
+                            drop,
+                        }
+                    });
+                }
+            }
+            out
+        }
         _ => Vec::new(),
     })
+}
+
+/// Sketch `instance`'s script file and what it holds, if it is a sketch, and whether it is one
+/// written while splines were parts (rewritten whole: `sketch::changes`' `renew`).
+pub(crate) fn sketch_of(c: &Compiled, instance: &str) -> Option<(String, fab_model::sketch::Sketch, bool)> {
+    let inst = c.instances.iter().find(|i| i.name == instance)?;
+    let source = inst.script.source();
+    Some((inst.script.file.clone(), fab_model::sketch::Sketch::parse(source)?, fab_model::sketch::has_rods(source)))
+}
+
+fn to_model_plane(pl: fab::api::SketchPlane) -> fab_model::sketch::SketchPlane {
+    fab_model::sketch::SketchPlane { origin: pl.origin, u: pl.u, v: pl.v, normal: pl.normal }
+}
+
+fn from_model_plane(pl: fab_model::sketch::SketchPlane) -> fab::api::SketchPlane {
+    fab::api::SketchPlane { origin: pl.origin, u: pl.u, v: pl.v, normal: pl.normal }
+}
+
+fn to_model_project(pr: &fab::api::SketchProject) -> fab_model::sketch::SketchProject {
+    fab_model::sketch::SketchProject { target: pr.target.clone(), dir: pr.dir }
+}
+
+fn from_model_project(pr: fab_model::sketch::SketchProject) -> fab::api::SketchProject {
+    fab::api::SketchProject { target: pr.target, dir: pr.dir }
+}
+
+/// Sketch `instance`'s script file and its text with `splines` set as given (a drag's live
+/// preview), if it is a sketch the tool can write.
+pub fn sketch_preview(c: &Compiled, live: &fab::api::SketchLive) -> Option<(String, String)> {
+    let (file, mut sketch, renew) = sketch_of(c, &live.instance)?;
+    if renew {
+        return None;
+    }
+    let old = sketch.clone();
+    for set in &live.splines {
+        let s = sketch.splines.iter_mut().find(|s| s.name == set.name)?;
+        (s.points, s.z, s.smooth, s.closed, s.handles, s.shape, s.plane, s.project) = (
+            set.points.clone(),
+            set.z,
+            set.smooth,
+            set.closed,
+            set.handles.clone(),
+            set.shape.map(|s| s.to_text()),
+            set.plane.map(to_model_plane),
+            set.project.as_ref().map(to_model_project),
+        );
+    }
+    if let Some((name, make)) = &live.remake {
+        sketch.solids.iter_mut().find(|s| s.name == *name)?.make = to_make(make);
+    }
+    let warp = fab_model::sketch::SketchWarp::between(&old, &sketch);
+    if warp.is_active() {
+        warp.remap_tail(&mut sketch.tail);
+    }
+    Some((file, sketch.source()))
+}
+
+/// The edits of the sketch tool's actions (a spline added, splines set or taken out, a solid made
+/// of them), each one batch; None for any other action. Preserves all paint/support statements in
+/// the sketch script and atomically warps brush strokes & flood seeds when solid geometry changes.
+fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>, String>> {
+    use fab_model::sketch::{changes_preserving_paint, Sketch, Spline};
+    let gone = || Err::<Vec<Change>, String>("That sketch is no longer in the plate.".into());
+    Some(match action {
+        PartAction::SketchAdd { instance, section } => {
+            let (file, mut sketch, new, renew) = match sketch_of(c, instance) {
+                Some((file, sketch, renew)) => (file, sketch, false, renew),
+                None if c.instance(instance).is_none() => (script_file(instance), Sketch::default(), true, false),
+                None => return Some(Err(format!("{instance} is not a sketch."))),
+            };
+            let name = sketch.free_name("spline");
+            sketch.splines.push(Spline {
+                name,
+                points: section.points.clone(),
+                z: section.z,
+                smooth: section.smooth,
+                closed: section.closed,
+                handles: section.handles.clone(),
+                shape: section.text.as_ref().map(|t| t.to_text()).or_else(|| section.shape.map(|s| s.to_text())),
+                plane: section.plane.map(to_model_plane),
+                project: None,
+            });
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, new, renew, None, &sketch))
+        }
+        PartAction::SketchSet { instance, splines } | PartAction::SketchMove { instance, splines, .. } => {
+            let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            let old = sketch.clone();
+            for set in splines {
+                let Some(s) = sketch.splines.iter_mut().find(|s| s.name == set.name) else { return Some(gone()) };
+                (s.points, s.z, s.smooth, s.closed, s.handles, s.shape, s.plane, s.project) = (
+                    set.points.clone(),
+                    set.z,
+                    set.smooth,
+                    set.closed,
+                    set.handles.clone(),
+                    set.text.as_ref().map(|t| t.to_text()).or_else(|| set.shape.map(|s| s.to_text())),
+                    set.plane.map(to_model_plane),
+                    set.project.as_ref().map(to_model_project),
+                );
+            }
+            if let PartAction::SketchMove { remake: Some((name, make)), .. } = action {
+                if let Some(s) = sketch.solids.iter_mut().find(|s| s.name == *name) {
+                    s.make = to_make(make);
+                }
+            }
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
+        }
+        PartAction::SketchDelete { instance, splines } => {
+            let Some((file, sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            let next = sketch.without(splines);
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&sketch), &next))
+        }
+        PartAction::SketchProject { instance, splines, target, dir } => {
+            let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            let old = sketch.clone();
+            let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            if !len.is_finite() || len < 1e-9 {
+                return Some(Err("Invalid projection direction.".into()));
+            }
+            let unit = [dir[0] / len, dir[1] / len, dir[2] / len];
+            for name in splines {
+                let Some(s) = sketch.splines.iter_mut().find(|s| s.name == *name) else { return Some(gone()) };
+                s.project = Some(fab_model::sketch::SketchProject { target: target.clone(), dir: unit });
+            }
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
+        }
+        PartAction::SketchUnproject { instance, splines } => {
+            let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            let old = sketch.clone();
+            for name in splines {
+                let Some(s) = sketch.splines.iter_mut().find(|s| s.name == *name) else { return Some(gone()) };
+                s.project = None;
+            }
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
+        }
+        PartAction::SketchMake { instance, make } => {
+            let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            let old = sketch.clone();
+            if let Err(why) = push_sketch_make(&mut sketch, make) {
+                return Some(Err(why));
+            }
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
+        }
+        PartAction::SketchMakeMany { instance, makes } => {
+            if makes.is_empty() {
+                return Some(Ok(Vec::new()));
+            }
+            let (file, mut sketch, new, renew) = match sketch_of(c, instance) {
+                Some((file, sketch, renew)) => (file, sketch, false, renew),
+                None if c.instance(instance).is_none() => (script_file(instance), Sketch::default(), true, false),
+                None => return Some(Err(format!("{instance} is not a sketch."))),
+            };
+            let old = (!new).then(|| sketch.clone());
+            for make in makes {
+                if let Err(why) = push_sketch_make(&mut sketch, make) {
+                    return Some(Err(why));
+                }
+            }
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, new, renew, old.as_ref(), &sketch))
+        }
+        PartAction::SketchRemake { instance, name, make } => {
+            let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            let old = sketch.clone();
+            let make = to_make(make);
+            if let Err(why) = sketch.check(&make) {
+                return Some(Err(why));
+            }
+            let Some(solid) = sketch.solids.iter_mut().find(|s| s.name == *name) else { return Some(gone()) };
+            if solid.make == make {
+                return Some(Ok(Vec::new()));
+            }
+            solid.make = make;
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
+        }
+        PartAction::SketchExtrudeToLoft { instance, name } => {
+            match extrude_to_loft_edits(c, instance, name) {
+                Ok((edits, _)) => Ok(edits),
+                Err(why) => Err(why),
+            }
+        }
+        PartAction::SketchLoft { splines } => {
+            let mut unique: Vec<(String, String)> = Vec::new();
+            for pair in splines {
+                if !unique.contains(pair) {
+                    unique.push(pair.clone());
+                }
+            }
+            if unique.len() < 2 {
+                return Some(Err("Loft: select two or more splines.".into()));
+            }
+            let primary_inst = unique[0].0.clone();
+            let Some((p_file, mut p_sketch, p_renew)) = sketch_of(c, &primary_inst) else {
+                return Some(gone());
+            };
+            let p_old = p_sketch.clone();
+            let mut secondary: std::collections::BTreeMap<String, (String, Sketch, bool, Sketch, Vec<String>)> =
+                std::collections::BTreeMap::new();
+            let mut loft_names: Vec<String> = Vec::with_capacity(unique.len());
+            for (inst, name) in &unique {
+                if inst == &primary_inst {
+                    if p_sketch.spline(name).is_none() {
+                        return Some(gone());
+                    }
+                    loft_names.push(name.clone());
+                } else {
+                    if !secondary.contains_key(inst) {
+                        let Some((s_file, s_sk, s_renew)) = sketch_of(c, inst) else {
+                            return Some(gone());
+                        };
+                        secondary.insert(inst.clone(), (s_file, s_sk.clone(), s_renew, s_sk, Vec::new()));
+                    }
+                    let entry = secondary.get_mut(inst).unwrap();
+                    let Some(sp) = entry.1.spline(name).cloned() else {
+                        return Some(gone());
+                    };
+                    let dest_name = if p_sketch.spline(name).is_none()
+                        && !p_sketch.solids.iter().any(|s| s.name == *name)
+                    {
+                        name.clone()
+                    } else {
+                        p_sketch.free_name("spline")
+                    };
+                    p_sketch.splines.push(Spline { name: dest_name.clone(), ..sp });
+                    entry.4.push(name.clone());
+                    loft_names.push(dest_name);
+                }
+            }
+            let make = fab::api::SketchMake::Loft {
+                of: loft_names,
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer: false,
+                bottom_chamfer: false,
+            };
+            if let Err(why) = push_sketch_make(&mut p_sketch, &make) {
+                return Some(Err(why));
+            }
+            let mut out = changes_preserving_paint(
+                &c.strokes,
+                &primary_inst,
+                &p_file,
+                false,
+                p_renew,
+                Some(&p_old),
+                &p_sketch,
+            );
+            for (s_inst, (s_file, mut s_sketch, s_renew, s_old, imported)) in secondary {
+                let used: std::collections::HashSet<String> = s_sketch
+                    .solids
+                    .iter()
+                    .flat_map(|s| s.make.splines().into_iter().map(str::to_string))
+                    .collect();
+                s_sketch.splines.retain(|sp| !imported.contains(&sp.name) || used.contains(&sp.name));
+                if s_sketch.splines.is_empty() && s_sketch.solids.is_empty() {
+                    out.push(Change::RemoveInstance { instance: s_inst });
+                } else if s_sketch.splines.len() != s_old.splines.len() {
+                    out.extend(changes_preserving_paint(
+                        &c.strokes,
+                        &s_inst,
+                        &s_file,
+                        false,
+                        s_renew,
+                        Some(&s_old),
+                        &s_sketch,
+                    ));
+                }
+            }
+            Ok(out)
+        }
+        PartAction::SketchArray { instance, splines, pivot, copies } => {
+            if splines.is_empty() || copies.is_empty() {
+                return Some(Ok(Vec::new()));
+            }
+            let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
+            let old = sketch.clone();
+            let round = |v: f64| {
+                let r = (v * 1000.0).round() / 1000.0;
+                if r.abs() < 1e-9 { 0.0 } else { r }
+            };
+            let sources: Vec<Spline> = splines
+                .iter()
+                .filter_map(|n| sketch.spline(n).cloned())
+                .collect();
+            if sources.is_empty() {
+                return Some(gone());
+            }
+            for &(delta_uv, delta_z, rot_deg) in copies {
+                let (sn, cs) = rot_deg.to_radians().sin_cos();
+                let xform = |p: [f64; 2]| -> [f64; 2] {
+                    let dx = p[0] - pivot[0];
+                    let dy = p[1] - pivot[1];
+                    [
+                        round(pivot[0] + dx * cs - dy * sn + delta_uv[0]),
+                        round(pivot[1] + dx * sn + dy * cs + delta_uv[1]),
+                    ]
+                };
+                for src in &sources {
+                    let name = sketch.free_name("spline");
+                    let points: Vec<[f64; 2]> = src.points.iter().map(|&p| xform(p)).collect();
+                    let shape = if let Some(mut sh) = src.shape.as_deref().and_then(fab::api::SketchShape::from_text) {
+                        sh.center = xform(sh.center);
+                        sh.turn = round(sh.turn + rot_deg);
+                        Some(sh.to_text())
+                    } else if let Some(mut tx) = src.shape.as_deref().and_then(fab::api::SketchText::from_text) {
+                        tx.center = xform(tx.center);
+                        tx.turn = round(tx.turn + rot_deg);
+                        Some(tx.to_text())
+                    } else {
+                        None
+                    };
+                    sketch.splines.push(Spline {
+                        name,
+                        points,
+                        z: round(src.z + delta_z),
+                        smooth: src.smooth,
+                        closed: src.closed,
+                        handles: src.handles.clone(),
+                        shape,
+                        plane: src.plane,
+                        project: None,
+                    });
+                }
+            }
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
+        }
+        _ => return None,
+    })
+}
+
+/// Build the atomic model changes to convert an extrusion (`instance`/`name`) into a loft by
+/// materializing its top end shape as a real editable spline while preserving bevel/chamfer
+/// properties and any painted regions. Returns `(changes, new_top_spline_name)`.
+pub fn extrude_to_loft_edits(
+    c: &Compiled,
+    instance: &str,
+    name: &str,
+) -> Result<(Vec<fab_model::Change>, String), String> {
+    let Some((file, mut sketch, renew)) = sketch_of(c, instance) else {
+        return Err("That sketch is no longer on the plate.".into());
+    };
+    let old = sketch.clone();
+    let top_name = sketch.convert_extrude_to_loft(name)?;
+    Ok((fab_model::sketch::changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch), top_name))
+}
+
+/// Predict the `(instance, solid_name)` pair(s) that a `SketchMake`, `SketchMakeMany`,
+/// `SketchLoft`, `AddPrimitive`, or primitive `Add` action will emit so the app can select the
+/// newly created 3D solid(s) once the edit commits.
+pub fn sketch_make_created(c: &Compiled, action: &PartAction) -> Vec<(String, String)> {
+    match action {
+        PartAction::AddPrimitive { kind, .. } => {
+            let name = next_primitive_name(c, kind.shape_id());
+            vec![(name.clone(), name)]
+        }
+        PartAction::Add { shape } if !crate::demo_part::ADDABLE.iter().any(|(id, ..)| id == shape) => {
+            let name = next_primitive_name(c, shape);
+            vec![(name.clone(), name)]
+        }
+        PartAction::SketchMake { instance, make } => {
+            let Some((_, mut sketch, _)) = sketch_of(c, instance) else { return Vec::new() };
+            push_sketch_make(&mut sketch, make)
+                .ok()
+                .map(|name| vec![(instance.clone(), name)])
+                .unwrap_or_default()
+        }
+        PartAction::SketchMakeMany { instance, makes } => {
+            if makes.is_empty() {
+                return Vec::new();
+            }
+            let mut sketch = match sketch_of(c, instance) {
+                Some((_, sketch, _)) => sketch,
+                None if c.instance(instance).is_none() => fab_model::sketch::Sketch::default(),
+                None => return Vec::new(),
+            };
+            let mut created = Vec::with_capacity(makes.len());
+            for make in makes {
+                let Ok(name) = push_sketch_make(&mut sketch, make) else { return Vec::new() };
+                created.push((instance.clone(), name));
+            }
+            created
+        }
+        PartAction::SketchLoft { splines } => {
+            let Some((primary_inst, _)) = splines.first() else { return Vec::new() };
+            let Some((_, mut sketch, _)) = sketch_of(c, primary_inst) else { return Vec::new() };
+            let mut loft_names = Vec::new();
+            let mut seen = Vec::new();
+            for pair in splines {
+                if seen.contains(pair) { continue; }
+                seen.push(pair.clone());
+                if &pair.0 == primary_inst {
+                    if sketch.spline(&pair.1).is_none() { return Vec::new(); }
+                    loft_names.push(pair.1.clone());
+                } else {
+                    let Some((_, s_sk, _)) = sketch_of(c, &pair.0) else { return Vec::new() };
+                    let Some(sp) = s_sk.spline(&pair.1).cloned() else { return Vec::new() };
+                    let dest_name = if sketch.spline(&pair.1).is_none() && !sketch.solids.iter().any(|s| s.name == pair.1) {
+                        pair.1.clone()
+                    } else {
+                        sketch.free_name("spline")
+                    };
+                    sketch.splines.push(fab_model::sketch::Spline { name: dest_name.clone(), ..sp });
+                    loft_names.push(dest_name);
+                }
+            }
+            let make = fab::api::SketchMake::Loft {
+                of: loft_names,
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer: false,
+                bottom_chamfer: false,
+            };
+            push_sketch_make(&mut sketch, &make)
+                .ok()
+                .map(|name| vec![(primary_inst.clone(), name)])
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn next_primitive_name(c: &Compiled, shape: &str) -> String {
+    let taken = |n: &str| c.instance(n).is_some() || c.instances.iter().any(|i| i.script.file == script_file(n));
+    (1..).map(|i| format!("{shape}{i}")).find(|n| !taken(n)).unwrap()
+}
+
+fn fmt_mm(v: f64) -> String {
+    let r = (v * 10.0).round() / 10.0;
+    let r = if r.abs() < 1e-9 { 0.0 } else { r };
+    if (r - r.round()).abs() < 1e-6 {
+        format!("{}mm", r.round() as i64)
+    } else {
+        format!("{r:.1}mm")
+    }
+}
+
+/// Build the Splash source for an interactively placed 3D primitive and its model-origin
+/// elevation above its base (mm), so resting on a raised surface at `z` puts its bottom at `z`.
+fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab::api::PrimitiveSize>) -> (String, f64) {
+    use fab::api::{PrimitiveKind, PrimitiveSize};
+    let head = fab_model::program::EMPTY;
+    let effective = size.unwrap_or_else(|| fab::tools::primitive::default_size(kind));
+    match (kind, effective) {
+        (PrimitiveKind::Box, PrimitiveSize::Box { width, depth, height }) => {
+            let w = width.clamp(1.0, 500.0);
+            let d = depth.clamp(1.0, 500.0);
+            let h = height.clamp(1.0, 500.0);
+            let min_side = w.min(d).min(h);
+            let r = if min_side >= 10.0 { 1.0 } else { (min_side * 0.1).min(1.0) };
+            // Model frame is Y-up: [width_X, height_Y, depth_Z].
+            let src = format!(
+                "{head}let {name} = m.box({{size: [{} {} {}] radius: {}}})\nobject({name})\n",
+                fmt_mm(w), fmt_mm(h), fmt_mm(d), fmt_mm(r),
+            );
+            (src, h * 0.5)
+        }
+        (PrimitiveKind::Cylinder, PrimitiveSize::Radial { radius, height }) => {
+            let r = radius.clamp(1.0, 250.0);
+            let h = height.unwrap_or(r * 2.0).clamp(1.0, 500.0);
+            let src = format!(
+                "{head}let {name} = m.cylinder({{radius: {} height: {} segments: 64}})\nobject({name})\n",
+                fmt_mm(r), fmt_mm(h),
+            );
+            (src, h * 0.5)
+        }
+        (PrimitiveKind::Sphere, PrimitiveSize::Radial { radius, .. }) => {
+            let r = radius.clamp(1.0, 250.0);
+            let src = format!(
+                "{head}let {name} = m.sphere({{radius: {} segments: 64 rings: 32}})\nobject({name})\n",
+                fmt_mm(r),
+            );
+            (src, r)
+        }
+        (PrimitiveKind::Cone, PrimitiveSize::Radial { radius, height }) => {
+            let r = radius.clamp(1.0, 250.0);
+            let h = height.unwrap_or(r * 2.0).clamp(1.0, 500.0);
+            let src = format!(
+                "{head}let {name} = m.cylinder({{radius: {} top_radius: 0mm height: {} segments: 64}})\nobject({name})\n",
+                fmt_mm(r), fmt_mm(h),
+            );
+            (src, h * 0.5)
+        }
+        (PrimitiveKind::Torus, PrimitiveSize::Radial { radius, .. }) => {
+            let (major, tube) = fab::tools::primitive::torus_major_tube(radius.clamp(2.5, 250.0));
+            let src = format!(
+                "{head}let {name} = m.torus({{radius: {} tube: {} segments: 64 sides: 24}})\nobject({name})\n",
+                fmt_mm(major), fmt_mm(tube),
+            );
+            (src, tube)
+        }
+        (PrimitiveKind::Loft, PrimitiveSize::Radial { radius, height }) => {
+            let r = radius.clamp(2.0, 250.0);
+            let scale = r / 12.0;
+            let r_mid = (7.0 * scale).max(1.0);
+            let r_top = (10.0 * scale).max(1.0);
+            let h = height.unwrap_or(24.0 * scale).clamp(4.0, 500.0);
+            let src = format!(
+                "{head}let bottom_radius = param({}, min: 1mm, label: \"Bottom radius\", kind: \"radius\")\n\
+                 let mid_radius = param({}, min: 1mm, label: \"Mid radius\", kind: \"radius\")\n\
+                 let top_radius = param({}, min: 1mm, label: \"Top radius\", kind: \"radius\")\n\
+                 let height = param({}, min: 2mm, label: \"Height\", kind: \"length\")\n\
+                 let {name} = m.brep.loft({{sections: [\n\
+                     Section{{sketch: Circle{{radius: bottom_radius}} at: 0}}\n\
+                     Section{{sketch: Circle{{radius: mid_radius}} at: height / 2}}\n\
+                     Section{{sketch: Circle{{radius: top_radius}} at: height}}\n\
+                 ] plane: @xz}})\n\
+                 handle(bottom_radius, Ring{{center: [0 0 0] axis: [0 1 0] radius: bottom_radius}})\n\
+                 handle(mid_radius, Ring{{center: [0 height / 2 0] axis: [0 1 0] radius: mid_radius}})\n\
+                 handle(top_radius, Ring{{center: [0 height 0] axis: [0 1 0] radius: top_radius}})\n\
+                 handle(height, Arrow{{from: [0 0 0] to: [0 height 0]}})\n\
+                 object({name})\n",
+                fmt_mm(r), fmt_mm(r_mid), fmt_mm(r_top), fmt_mm(h),
+            );
+            (src, 0.0)
+        }
+        (PrimitiveKind::Sweep, PrimitiveSize::Radial { radius, height }) => {
+            let r = radius.clamp(2.0, 250.0);
+            let scale = (r / 10.0).max(0.2);
+            let tube = (4.0 * scale).clamp(0.8, 40.0);
+            let bend = (6.0 * scale).clamp(1.0, 60.0);
+            let h = height.unwrap_or(30.0 * scale).clamp(6.0, 500.0);
+            let src = format!(
+                "{head}let radius = param({}, min: 0.5mm, label: \"Radius\", kind: \"radius\")\n\
+                 let bend = param({}, min: 0mm, label: \"Bend\", kind: \"length\")\n\
+                 let height = param({}, min: 4mm, label: \"Height\", kind: \"length\")\n\
+                 let {name} = m.brep.sweep({{sketch: Circle{{radius: radius}} path: [[0, 0, 0] [0, height / 3, bend] [0, height * 2 / 3, -bend] [0, height, 0]]}})\n\
+                 handle(radius, Ring{{center: [0 0 0] axis: [0 1 0] radius: radius}})\n\
+                 handle(bend, Arrow{{from: [0 height / 3 0] to: [0 height / 3 bend]}})\n\
+                 handle(height, Arrow{{from: [0 0 0] to: [0 height 0]}})\n\
+                 object({name})\n",
+                fmt_mm(tube), fmt_mm(bend), fmt_mm(h),
+            );
+            (src, 0.0)
+        }
+        (PrimitiveKind::Revolve, PrimitiveSize::Radial { radius, height }) => {
+            let r = radius.clamp(2.0, 250.0);
+            let scale = r / 12.0;
+            let r_top = (9.0 * scale).max(1.0);
+            let h = height.unwrap_or(24.0 * scale).clamp(4.0, 500.0);
+            let src = format!(
+                "{head}let base_radius = param({}, min: 1mm, label: \"Base radius\", kind: \"radius\")\n\
+                 let top_radius = param({}, min: 1mm, label: \"Top radius\", kind: \"radius\")\n\
+                 let height = param({}, min: 2mm, label: \"Height\", kind: \"length\")\n\
+                 let angle = param(360°, min: 10°, max: 360°, label: \"Angle\", kind: \"angle\")\n\
+                 let {name} = m.brep.revolve({{sketch: Polygon{{points: [[0 0] [base_radius 0] [top_radius height] [0 height]]}} angle: angle}})\n\
+                 handle(base_radius, Ring{{center: [0 0 0] axis: [0 1 0] radius: base_radius}})\n\
+                 handle(top_radius, Ring{{center: [0 height 0] axis: [0 1 0] radius: top_radius}})\n\
+                 handle(height, Arrow{{from: [0 0 0] to: [0 height 0]}})\n\
+                 object({name})\n",
+                fmt_mm(r), fmt_mm(r_top), fmt_mm(h),
+            );
+            (src, 0.0)
+        }
+        _ => {
+            let code = fab_model::program::add_preset(kind.shape_id());
+            (format!("{head}let {name} = {code}\nobject({name})\n"), 10.0)
+        }
+    }
+}
+
+fn push_sketch_make(sketch: &mut fab_model::sketch::Sketch, make: &fab::api::SketchMake) -> Result<String, String> {
+    use fab::api::SketchMake;
+    use fab_model::sketch::{Solid, Spline};
+    let stem = match make {
+        SketchMake::Loft { .. } => "loft",
+        SketchMake::Extrude { .. } | SketchMake::ExtrudeRegion { .. } => "extrude",
+        SketchMake::Lathe { .. } => "lathe",
+        SketchMake::Sweep { .. } => "sweep",
+        SketchMake::Wall { sheet: true, .. } => "sheet",
+        SketchMake::Wall { .. } => "wall",
+    };
+    let mut make = to_make(make);
+    // a new wall's top rim: a spline of its own (the outline at the top, `sync_rims`)
+    if let fab_model::sketch::Make::Wall { of, rim, .. } = &mut make {
+        if rim.is_empty() {
+            let base = sketch.spline(of).cloned();
+            *rim = sketch.free_name("rim");
+            if let Some(b) = base {
+                sketch.splines.push(Spline { name: rim.clone(), ..b });
+            }
+        }
+    }
+    sketch.check(&make)?;
+    let name = sketch.free_name(stem);
+    sketch.solids.push(Solid { name: name.clone(), make });
+    Ok(name)
+}
+
+/// A solid's making as the model writes it, from the shell's.
+fn to_make(make: &fab::api::SketchMake) -> fab_model::sketch::Make {
+    use fab::api::SketchMake as S;
+    use fab_model::sketch::Make;
+    match make {
+        S::Loft { of, top, bottom, top_chamfer, bottom_chamfer } => Make::Loft {
+            of: of.clone(), top: *top, bottom: *bottom,
+            top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer,
+        },
+        S::Extrude { of, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist } => Make::Extrude {
+            of: of.clone(), height: *height, top: *top, bottom: *bottom,
+            top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer, taper: *taper, twist: *twist,
+        },
+        S::ExtrudeRegion { z, outer, holes, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist } => Make::ExtrudeRegion {
+            z: *z, outer: outer.clone(), holes: holes.clone(), height: *height, top: *top, bottom: *bottom,
+            top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer, taper: *taper, twist: *twist,
+        },
+        S::Lathe { of, wall } => Make::Lathe { of: of.clone(), wall: *wall },
+        S::Sweep { profile, path } => Make::Sweep { profile: profile.clone(), path: path.clone() },
+        S::Wall { of, rim, height, thickness, outward, sheet, taper } => Make::Wall { of: of.clone(), rim: rim.clone(), height: *height, thickness: *thickness, outward: *outward, sheet: *sheet, taper: *taper },
+    }
+}
+
+/// The shell's view of a solid's making.
+fn from_make(make: &fab_model::sketch::Make) -> fab::api::SketchMake {
+    use fab::api::SketchMake as S;
+    use fab_model::sketch::Make;
+    match make {
+        Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer } => S::Loft {
+            of: of.clone(), top: *top, bottom: *bottom,
+            top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer,
+        },
+        Make::Extrude { of, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist } => S::Extrude {
+            of: of.clone(), height: *height, top: *top, bottom: *bottom,
+            top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer, taper: *taper, twist: *twist,
+        },
+        Make::ExtrudeRegion { z, outer, holes, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist } => S::ExtrudeRegion {
+            z: *z, outer: outer.clone(), holes: holes.clone(), height: *height, top: *top, bottom: *bottom,
+            top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer, taper: *taper, twist: *twist,
+        },
+        Make::Lathe { of, wall } => S::Lathe { of: of.clone(), wall: *wall },
+        Make::Sweep { profile, path } => S::Sweep { profile: profile.clone(), path: path.clone() },
+        Make::Wall { of, rim, height, thickness, outward, sheet, taper } => S::Wall { of: of.clone(), rim: rim.clone(), height: *height, thickness: *thickness, outward: *outward, sheet: *sheet, taper: *taper },
+    }
 }
 
 /// The name of object `id` (`instance/object`), which its bodies are named by: its placement's
@@ -394,8 +1261,24 @@ pub fn plate_info(c: Option<&Compiled>, ev: &Evaluated, revision: u64) -> PlateI
         })
         .collect();
     let bed = &ev.machine.bed;
+    let sketches = c.into_iter().flat_map(|c| &c.instances).filter(|i| i.link == 0).flat_map(|i| {
+        fab_model::sketch::Sketch::parse(i.script.source()).into_iter().flat_map(|s| s.splines).map(|s| fab::api::SketchSpline {
+            instance: i.name.clone(), name: s.name, points: s.points, z: s.z, smooth: s.smooth, closed: s.closed, handles: s.handles,
+            shape: s.shape.as_deref().and_then(fab::api::SketchShape::from_text),
+            text: s.shape.as_deref().and_then(fab::api::SketchText::from_text),
+            plane: s.plane.map(from_model_plane),
+            project: s.project.map(from_model_project),
+        })
+    }).collect();
+    let sketch_solids = c.into_iter().flat_map(|c| &c.instances).filter(|i| i.link == 0).flat_map(|i| {
+        fab_model::sketch::Sketch::parse(i.script.source()).into_iter().flat_map(|s| s.solids).map(|s| (i.name.clone(), s.name, from_make(&s.make)))
+    }).collect();
+    let merged_seams = crate::merge::merged_seams(c, ev);
     PlateInfo {
         parts,
+        sketches,
+        sketch_solids,
+        merged_seams,
         arrange_gap: ev.arrange_gap,
         settings: ev.plate.settings.clone(),
         nozzles: ev.machine.nozzles.iter().map(|z| z.name.clone()).collect(),
@@ -475,6 +1358,8 @@ mod tests {
     fn the_floor_is_the_bed_the_plate_and_its_face() {
         let (_, _, c, ev) = model("let body = m.box({size: [20mm 12mm 8mm]})\nobject(body)\n");
         let mut state = fab::AppState::default();
+        // (Print's view: Design models free of the bed and draws no floor)
+        state.ui.modeling = false;
         state.plate = plate_info(Some(&c), &ev, 1);
         state.scene = crate::plate_scene::build(&ev, "floor");
         state.sync_plate_elements();
@@ -558,13 +1443,13 @@ mod tests {
             let d = moves(&ev, &action).unwrap()[0].delta;
             std::array::from_fn(|r| d[r][0] * o[0] + d[r][1] * o[1] + d[r][2] * o[2] + d[r][3])
         };
-        let to = origin_after(PartAction::Place { object: object.clone(), at: [o[0] + 10.0, o[1] - 4.0], rotate: p.rotate });
+        let to = origin_after(PartAction::Place { object: object.clone(), at: [o[0] + 10.0, o[1] - 4.0], z: None, rotate: p.rotate });
         assert!(near(to, [o[0] + 10.0, o[1] - 4.0, o[2]]), "an origin move must apply both XY deltas: {to:?}");
         let to = origin_after(PositionAnchor::Centre.place_field(p, 0, p.center()[0] + 7.0));
         assert!(near(to, [o[0] + 7.0, o[1], o[2]]), "Centre X must move by the footprint delta and preserve Y: {to:?}");
         let to = origin_after(PositionAnchor::Corner.place_field(p, 1, p.min_mm[1] - 4.0));
         assert!(near(to, [o[0], o[1] - 4.0, o[2]]), "Corner Y must move by the min-corner delta and preserve X: {to:?}");
-        let turned = origin_after(PartAction::Place { object: object.clone(), at: [o[0], o[1]], rotate: 90.0 });
+        let turned = origin_after(PartAction::Place { object: object.clone(), at: [o[0], o[1]], z: None, rotate: 90.0 });
         assert!(near(turned, o), "a turn keeps the Position: {turned:?}");
         // a scale is its `place` scale itself, by axis too
         let batch = edits(&c, &ev, &PartAction::Scale { object, scale: [2.0, 0.5, 1.0] }).unwrap();
@@ -598,7 +1483,7 @@ mod tests {
         for part in &plate.parts {
             assert!(scene.elements.iter().any(|e| e.name == part.object));
             let at = [part.center()[0] + 10.0, part.center()[1]];
-            let moves = moves(&ev, &PartAction::Place { object: part.object.clone(), at, rotate: 90.0 }).unwrap();
+            let moves = moves(&ev, &PartAction::Place { object: part.object.clone(), at, z: None, rotate: 90.0 }).unwrap();
             assert_eq!(moves.len(), 1);
             assert_eq!(moves[0].object, part.object);
         }
@@ -775,4 +1660,610 @@ mod tests {
         assert!(state.scripts.is_empty());
     }
 
+    #[test]
+    fn design_view_allows_moving_parts_and_sketches_below_zero_and_drop_restores_plate() {
+        use fab::api::{SketchLive, SketchMake, SketchSpline};
+        use fab::ui::parts::PositionAnchor;
+        use std::sync::atomic::Ordering;
+
+        // 1. Regular 3D part moved below Z = 0 via Position Z (Design view) keeps negative Z across
+        //    subsequent XY moves and tilts, and drops back onto Z = 0 via PartAction::Drop.
+        let (mut model_, mut evaluator, c, ev) = model("let body = m.box({size: [20mm 20mm 20mm]})\nobject(body)\n");
+        let p = &plate_info(Some(&c), &ev, 1).parts[0];
+        assert!(p.dropped && p.min_mm[2].abs() < 1e-6);
+
+        let move_z = PositionAnchor::Corner.place_field_in(p, 2, -25.0, true);
+        assert!(moves(&ev, &move_z).is_none(), "3D Z placement goes through edits to preserve drop: false");
+        let batch = edits(&c, &ev, &move_z).unwrap();
+        let (_, update) = model_.apply(&mut evaluator, "move-z", model_.head(), &batch, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let below = &plate_info(Some(&c), &ev, 2).parts[0];
+        assert!(!below.dropped && (below.min_mm[2] - (-25.0)).abs() < 1e-3, "box should sit at Z=-25mm: {:?}", below.min_mm);
+
+        // In Design view (SHOW_BLOCKED = false), a part below Z = 0 is NOT tinted red;
+        // in Print/Plate view (SHOW_BLOCKED = true), it IS tinted red.
+        let part_color_in = |scene: &fab::model::Scene| {
+            let sp = scene.parts.iter().find(|sp| scene.elements[sp.element.0 as usize].name == below.object).unwrap();
+            scene.materials[sp.material.0 as usize].base_color
+        };
+        let orig = ev.plate.parts[0].color;
+        crate::plate_scene::SHOW_BLOCKED.store(false, Ordering::Relaxed);
+        let design_scene = crate::plate_scene::build(&ev, "design");
+        let design_col = part_color_in(&design_scene);
+        assert!((design_col[0] - orig[0]).abs() < 1e-4 && (design_col[1] - orig[1]).abs() < 1e-4, "Design scene keeps part colour below Z=0: {design_col:?} vs {orig:?}");
+        crate::plate_scene::SHOW_BLOCKED.store(true, Ordering::Relaxed);
+        let print_scene = crate::plate_scene::build(&ev, "print");
+        crate::plate_scene::SHOW_BLOCKED.store(false, Ordering::Relaxed);
+        let print_col = part_color_in(&print_scene);
+        assert!(print_col[0] > orig[0] + 0.1 || print_col[1] < orig[1] - 0.1, "Print scene tints below-plate part red: {print_col:?} vs {orig:?}");
+
+        // Subsequent XY move in Design view preserves the negative Z instead of dropping to 0.
+        let move_x = PositionAnchor::Origin.place_field_in(below, 0, below.origin[0] + 10.0, true);
+        let batch = edits(&c, &ev, &move_x).unwrap();
+        let (_, update) = model_.apply(&mut evaluator, "move-x", model_.head(), &batch, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let shifted = &plate_info(Some(&c), &ev, 3).parts[0];
+        assert!(!shifted.dropped && (shifted.min_mm[2] - (-25.0)).abs() < 1e-3, "XY move in Design keeps Z=-25mm: {:?}", shifted.min_mm);
+
+        // Tilt in Design view while un-dropped preserves the Z center instead of snapping to bed.
+        let tilt = PartAction::Tilt { object: shifted.object.clone(), axis: 0, deg: 45.0 };
+        assert!(moves(&ev, &tilt).is_none(), "un-dropped tilt goes through edits");
+        let batch = edits(&c, &ev, &tilt).unwrap();
+        let (_, update) = model_.apply(&mut evaluator, "tilt", model_.head(), &batch, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let tilted = &plate_info(Some(&c), &ev, 4).parts[0];
+        assert!(!tilted.dropped && tilted.min_mm[2] < -20.0, "tilted un-dropped part stays below Z=0: {:?}", tilted.min_mm);
+
+        // Drop to plate brings it cleanly back to Z = 0.
+        let drop_batch = edits(&c, &ev, &PartAction::Drop { object: tilted.object.clone() }).unwrap();
+        let (_, update) = model_.apply(&mut evaluator, "drop", model_.head(), &drop_batch, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let dropped = &plate_info(Some(&c), &ev, 5).parts[0];
+        assert!(dropped.dropped && dropped.min_mm[2].abs() < 1e-3, "Drop rests box on Z=0: {:?}", dropped.min_mm);
+
+        // 2. Sketch solid moved below Z = 0 keeps negative Z in both preview and committed edit,
+        //    and PartAction::Drop shifts its spline back to Z = 0.
+        let base_sketch = fab_model::sketch::Sketch {
+            splines: vec![fab_model::sketch::Spline {
+                name: "spline1".into(),
+                points: vec![[90.0, 90.0], [110.0, 90.0], [110.0, 110.0], [90.0, 110.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            }],
+            solids: vec![fab_model::sketch::Solid {
+                name: "ex1".into(),
+                make: fab_model::sketch::Make::Extrude {
+                    of: "spline1".into(),
+                    height: 12.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 1.0,
+                    twist: 0.0,
+                },
+            }],
+            tail: Vec::new(),
+        };
+        let add_sketch = fab_model::sketch::changes("sk1", "sk1.cad.splash", true, false, &base_sketch);
+        let (_, update) = model_.apply(&mut evaluator, "add-sk", model_.head(), &add_sketch, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let moved_spline = SketchSpline {
+            instance: "sk1".into(),
+            name: "spline1".into(),
+            points: vec![[90.0, 90.0], [110.0, 90.0], [110.0, 110.0], [90.0, 110.0]],
+            z: -18.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        };
+        let (_, preview_src) = sketch_preview(&c, &SketchLive { instance: "sk1".into(), splines: vec![moved_spline.clone()], remake: None }).unwrap();
+        assert!(preview_src.contains("z: -18mm"), "sketch_preview preserves negative Z:\n{preview_src}");
+
+        let move_sk = PartAction::SketchMove { instance: "sk1".into(), splines: vec![moved_spline], remake: None };
+        let batch = edits(&c, &ev, &move_sk).unwrap();
+        let (_, update) = model_.apply(&mut evaluator, "move-sk", model_.head(), &batch, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let info = plate_info(Some(&c), &ev, 6);
+        let sk_part = info.parts.iter().find(|p| p.name == "ex1").unwrap();
+        assert!((sk_part.min_mm[2] - (-18.0)).abs() < 0.1, "sketch solid moved below Z=0: {:?}", sk_part.min_mm);
+        assert!((info.sketches[0].z - (-18.0)).abs() < 1e-6, "sketch spline at -18mm");
+        let _ = SketchMake::Loft { of: Vec::new(), top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false };
+
+        let drop_sk = edits(&c, &ev, &PartAction::Drop { object: sk_part.object.clone() }).unwrap();
+        let (_, update) = model_.apply(&mut evaluator, "drop-sk", model_.head(), &drop_sk, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let info = plate_info(Some(&c), &ev, 7);
+        let sk_part = info.parts.iter().find(|p| p.name == "ex1").unwrap();
+        assert!(sk_part.min_mm[2].abs() < 0.1 && info.sketches[0].z.abs() < 1e-3, "Drop aligns sketch solid and spline onto Z=0: part={:?} spline_z={}", sk_part.min_mm, info.sketches[0].z);
+    }
+
+    #[test]
+    fn deleting_extruded_3d_objects_preserves_source_sketch_shapes_and_reextrudes_cleanly() {
+        use fab::api::SketchMake;
+
+        let (mut model_, mut evaluator, _, _) = model("let seed = m.box({size: [10mm 10mm 10mm]})\nobject(seed)\n");
+        let (_, update) = model_.apply(&mut evaluator, "clear", model_.head(), &[Change::RemoveInstance { instance: "bracket".into() }], None).unwrap();
+        let _ = update.unwrap();
+
+        let base_sketch = fab_model::sketch::Sketch {
+            splines: vec![
+                fab_model::sketch::Spline {
+                    name: "spline1".into(),
+                    points: vec![[80.0, 80.0], [100.0, 80.0], [100.0, 100.0], [80.0, 100.0]],
+                    z: 0.0,
+                    smooth: false,
+                    closed: true,
+                    handles: Vec::new(),
+                    shape: Some("rect 90 90 20 20 0 4 0".into()),
+                    plane: None,
+                    project: None,
+                },
+                fab_model::sketch::Spline {
+                    name: "spline2".into(),
+                    points: vec![[125.0, 80.0], [145.0, 80.0], [145.0, 100.0], [125.0, 100.0]],
+                    z: 0.0,
+                    smooth: false,
+                    closed: true,
+                    handles: Vec::new(),
+                    shape: Some("rect 135 90 20 20 0 4 0".into()),
+                    plane: None,
+                    project: None,
+                },
+            ],
+            solids: vec![
+                fab_model::sketch::Solid {
+                    name: "extrude1".into(),
+                    make: fab_model::sketch::Make::Extrude {
+                        of: "spline1".into(),
+                        height: 15.0,
+                        top: 0.0,
+                        bottom: 0.0,
+                        top_chamfer: false,
+                        bottom_chamfer: false,
+                        taper: 1.0,
+                        twist: 0.0,
+                    },
+                },
+                fab_model::sketch::Solid {
+                    name: "extrude2".into(),
+                    make: fab_model::sketch::Make::Extrude {
+                        of: "spline2".into(),
+                        height: 20.0,
+                        top: 0.0,
+                        bottom: 0.0,
+                        top_chamfer: false,
+                        bottom_chamfer: false,
+                        taper: 1.0,
+                        twist: 0.0,
+                    },
+                },
+            ],
+            tail: Vec::new(),
+        };
+        let mut add = fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &base_sketch);
+        // Simulate a stale per-instance param override on extrude1_height to prove deletion clears it cleanly.
+        add.push(Change::Param { instance: "sketch1".into(), name: "extrude1_height".into(), value: Some(0.018) });
+        let (_, update) = model_.apply(&mut evaluator, "add-sketch", model_.head(), &add, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let info0 = plate_info(Some(&c), &ev, 1);
+        assert_eq!(info0.parts.len(), 2);
+        assert_eq!(info0.sketches.len(), 2);
+
+        // 1. Deleting the first extruded 3D object removes only extrude1 while keeping both 2D shapes and extrude2.
+        let p1 = info0.parts.iter().find(|p| p.name == "extrude1").unwrap().object.clone();
+        let batch1 = delete_edits(&c, &[p1], false).unwrap();
+        let (_, update) = model_.apply(&mut evaluator, "delete-ex1", model_.head(), &batch1, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let info1 = plate_info(Some(&c), &ev, 2);
+        assert_eq!(info1.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["extrude2"]);
+        assert_eq!(info1.sketches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["spline1", "spline2"]);
+        assert_eq!(info1.sketch_solids.len(), 1);
+
+        // 2. Deleting the last extruded 3D object keeps sketch1 and BOTH 2D shapes intact!
+        let p2 = info1.parts.iter().find(|p| p.name == "extrude2").unwrap().object.clone();
+        let batch2 = delete_edits(&c, &[p2], false).unwrap();
+        let (_, update) = model_.apply(&mut evaluator, "delete-ex2", model_.head(), &batch2, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let info2 = plate_info(Some(&c), &ev, 3);
+        assert!(info2.parts.is_empty(), "all 3D extrusions removed");
+        assert!(info2.sketch_solids.is_empty(), "no ghost sketch solids remain");
+        assert_eq!(info2.sketches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["spline1", "spline2"]);
+        assert!(model_.source("sketch1.cad.splash").is_some(), "sketch script stays alive for its 2D shapes");
+
+        // 3. Re-extruding spline1 succeeds cleanly and sketch_make_created predicts the new solid name.
+        let make_action = PartAction::SketchMake {
+            instance: "sketch1".into(),
+            make: SketchMake::Extrude {
+                of: "spline1".into(),
+                height: 12.0,
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer: false,
+                bottom_chamfer: false,
+                taper: 1.0,
+                twist: 0.0,
+            },
+        };
+        assert_eq!(sketch_make_created(&c, &make_action), vec![("sketch1".to_string(), "extrude1".to_string())]);
+        let make_batch = edits(&c, &ev, &make_action).unwrap();
+        let (_, update) = model_.apply(&mut evaluator, "re-extrude", model_.head(), &make_batch, None).unwrap();
+        let (c, ev) = update.unwrap();
+        let info3 = plate_info(Some(&c), &ev, 4);
+        assert_eq!(info3.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["extrude1"]);
+        assert_eq!(info3.sketches.len(), 2);
+
+        // 4. Undo removes the re-extrusion, and a second Undo restores extrude2 cleanly.
+        model_.history(&mut evaluator, model_.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        let (_, c_back, ev_back) = model_.history(&mut evaluator, model_.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        let info_back = plate_info(Some(&c_back), &ev_back, 5);
+        assert_eq!(info_back.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["extrude2"]);
+        assert_eq!(info_back.sketches.len(), 2);
+
+        // 5. Explicit "Delete script" (scripts: true) still removes the whole script when asked.
+        let p_ex2 = info_back.parts[0].object.clone();
+        assert_eq!(delete_edits(&c_back, &[p_ex2], true).unwrap(), vec![Change::RemoveScript { instance: "sketch1".into() }]);
+
+        // 6. Deleting an ExtrudeRegion solid from a sketch with ZERO splines removes the empty sketch instance cleanly.
+        let region_only = fab_model::sketch::Sketch {
+            splines: Vec::new(),
+            solids: vec![fab_model::sketch::Solid {
+                name: "extrude1".into(),
+                make: fab_model::sketch::Make::ExtrudeRegion {
+                    z: 0.0,
+                    outer: vec![[40.0, 40.0], [60.0, 40.0], [60.0, 60.0], [40.0, 60.0]],
+                    holes: Vec::new(),
+                    height: 10.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 1.0,
+                    twist: 0.0,
+                },
+            }],
+            tail: Vec::new(),
+        };
+        let add_reg = fab_model::sketch::changes("reg1", "reg1.cad.splash", true, false, &region_only);
+        let (_, update) = model_.apply(&mut evaluator, "add-reg", model_.head(), &add_reg, None).unwrap();
+        let (c_reg, ev_reg) = update.unwrap();
+        let reg_part = plate_info(Some(&c_reg), &ev_reg, 6).parts.into_iter().find(|p| p.script == "reg1").unwrap().object;
+        assert_eq!(delete_edits(&c_reg, &[reg_part], false).unwrap(), vec![Change::RemoveInstance { instance: "reg1".into() }]);
+    }
+
+    #[test]
+    fn cross_sketch_loft_and_2d_3d_object_arrays_commit_and_undo_atomically() {
+        // 1. Cross-sketch Loft imports spline from sketch2 into sketch1, builds solid, removes empty sketch2.
+        let (mut model_, mut eval, _, _) = model("let body = m.box({size: [16mm 10mm 16mm]})\nobject(body)\n");
+        let sq1 = fab_model::sketch::Sketch {
+            splines: vec![fab_model::sketch::Spline {
+                name: "spline1".into(),
+                points: vec![[30.0, 30.0], [50.0, 30.0], [50.0, 50.0], [30.0, 50.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            }],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        let sq2 = fab_model::sketch::Sketch {
+            splines: vec![fab_model::sketch::Spline {
+                name: "spline1".into(),
+                points: vec![[35.0, 35.0], [45.0, 35.0], [45.0, 45.0], [35.0, 45.0]],
+                z: 18.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            }],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        let mut init = fab_model::sketch::changes("sk1", "sk1.cad.splash", true, false, &sq1);
+        init.extend(fab_model::sketch::changes("sk2", "sk2.cad.splash", true, false, &sq2));
+        let (_, upd) = model_.apply(&mut eval, "two-sketches", model_.head(), &init, None).unwrap();
+        let (c, ev) = upd.unwrap();
+
+        let loft_act = PartAction::SketchLoft {
+            splines: vec![("sk1".into(), "spline1".into()), ("sk2".into(), "spline1".into())],
+        };
+        assert_eq!(sketch_make_created(&c, &loft_act), vec![("sk1".into(), "loft1".into())]);
+        let loft_batch = edits(&c, &ev, &loft_act).expect("cross-sketch loft edits");
+        let (_, upd) = model_.apply(&mut eval, "cross-loft", model_.head(), &loft_batch, None).unwrap();
+        let (c, ev) = upd.unwrap();
+        assert!(ev.warnings.is_empty(), "cross-sketch loft warnings: {:?}", ev.warnings);
+        assert!(c.instance("sk2").is_none(), "empty secondary sketch cleaned up");
+        let loft_p = ev.plate.placed_parts().find(|p| p.name == "loft1").expect("loft1 emitted");
+        assert!((loft_p.bounds().max[2] - 18.0).abs() < 0.25);
+
+        // 2. 2D SketchArray (2x2 grid + circular rotated copy) in one undoable batch.
+        let arr2d = PartAction::SketchArray {
+            instance: "sk1".into(),
+            splines: vec!["spline1".into()],
+            pivot: [40.0, 40.0],
+            copies: vec![([30.0, 0.0], 0.0, 0.0), ([0.0, 30.0], 5.0, 90.0)],
+        };
+        let b2d = edits(&c, &ev, &arr2d).expect("2d array edits");
+        let (_, upd) = model_.apply(&mut eval, "array-2d", model_.head(), &b2d, None).unwrap();
+        let (c, ev) = upd.unwrap();
+        let (_, sk1_after, _) = sketch_of(&c, "sk1").unwrap();
+        assert_eq!(sk1_after.splines.len(), 4, "original 2 splines + 2 arrayed copies");
+        assert!((sk1_after.splines[3].z - 5.0).abs() < 1e-6, "z offset preserved on 2D array copy");
+
+        // 3. 3D ObjectArray (Line + Z lift + Circular rotation around pivot) in one undoable batch.
+        let box_obj = "bracket/body".to_string();
+        let box_part = ev.plate.placed_parts().find(|p| p.object == box_obj).unwrap();
+        let bc = box_part.bounds().center();
+        let arr3d = PartAction::ObjectArray {
+            objects: vec![box_obj.clone()],
+            pivot: [bc[0] - 30.0, bc[1], bc[2]],
+            copies: vec![([25.0, 0.0, 12.0], [0.0, 0.0, 0.0]), ([0.0, 0.0, 0.0], [0.0, 0.0, 90.0])],
+            full_copy: false,
+        };
+        let b3d = edits(&c, &ev, &arr3d).expect("3d array edits");
+        assert_eq!(b3d.len(), 2);
+        let (_, upd) = model_.apply(&mut eval, "array-3d", model_.head(), &b3d, None).unwrap();
+        let (_, ev3d) = upd.unwrap();
+        assert!(ev3d.warnings.is_empty(), "3d array warnings: {:?}", ev3d.warnings);
+        let clones: Vec<_> = ev3d.plate.placed_parts().filter(|p| p.object.starts_with("bracket~")).collect();
+        assert_eq!(clones.len(), 2, "2 linked 3D array copies created");
+        assert!((clones[0].bounds().min[2] - 12.0).abs() < 0.25, "3D Z step honored without dropping to bed: {:?}", clones[0].bounds());
+        let c1 = clones[1].bounds().center();
+        assert!((c1[0] - (bc[0] - 30.0)).abs() < 0.5 && (c1[1] - (bc[1] + 30.0)).abs() < 0.5, "90° circular copy orbits pivot cleanly: {c1:?} vs base {bc:?}");
+
+        // One undo removes all 3D array copies cleanly.
+        let (_, _, ev_undo) = model_.history(&mut eval, model_.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        assert_eq!(ev_undo.plate.placed_parts().filter(|p| p.object.starts_with("bracket~")).count(), 0);
+
+        // 4. MakeReal converts linked instances in-place into independent full copies (preserving Z/position) and undoes in one step.
+        let (c3d, ev3d_again) = model_.apply(&mut eval, "array-3d-2", model_.head(), &b3d, None).unwrap().1.unwrap();
+        let clone_objs: Vec<String> = ev3d_again.plate.placed_parts()
+            .filter(|p| p.object.starts_with("bracket~"))
+            .map(|p| p.object.clone())
+            .collect();
+        assert_eq!(clone_objs.len(), 2);
+        let b_real = edits(&c3d, &ev3d_again, &PartAction::MakeReal { objects: vec![clone_objs[0].clone()] }).expect("make real edits");
+        assert_eq!(b_real.len(), 1);
+        let (_, upd_real) = model_.apply(&mut eval, "make-real", model_.head(), &b_real, None).unwrap();
+        let (_, ev_real) = upd_real.unwrap();
+        assert_eq!(ev_real.plate.placed_parts().filter(|p| p.object.starts_with("bracket~")).count(), 1, "one linked sibling remains");
+        let real_copy = ev_real.plate.placed_parts().find(|p| p.object.starts_with("bracket_")).expect("converted in-place to independent script");
+        assert!((real_copy.bounds().min[2] - 12.0).abs() < 0.25, "MakeReal preserves exact Z position");
+        let (_, _, ev_real_undo) = model_.history(&mut eval, model_.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        assert_eq!(ev_real_undo.plate.placed_parts().filter(|p| p.object.starts_with("bracket~")).count(), 2, "Undo restores linked instance");
+        let (_, c_back, ev_undo) = model_.history(&mut eval, model_.head(), fab_model::HistoryAction::Undo, None).unwrap();
+
+        // 5. Full-copy 3D ObjectArray creates independent scripts (link == 0) and undoes in one step.
+        let arr_full = PartAction::ObjectArray {
+            objects: vec![box_obj],
+            pivot: bc,
+            copies: vec![([0.0, 0.0, 22.0], [0.0, 0.0, 0.0]), ([30.0, 0.0, 22.0], [0.0, 0.0, 0.0])],
+            full_copy: true,
+        };
+        let bfull = edits(&c_back, &ev_undo, &arr_full).expect("3d full-copy array edits");
+        assert_eq!(bfull.len(), 2);
+        assert!(bfull.iter().all(|ch| matches!(ch, Change::CopyPlaced { .. })));
+        let (_, upd_full) = model_.apply(&mut eval, "array-3d-full", model_.head(), &bfull, None).unwrap();
+        let (_, ev_full) = upd_full.unwrap();
+        let indep: Vec<_> = ev_full.plate.placed_parts().filter(|p| p.object.starts_with("bracket_")).collect();
+        assert_eq!(indep.len(), 2, "2 independent full-copy scripts created");
+        assert!((indep[0].bounds().min[2] - 22.0).abs() < 0.25, "full copy preserves Z stacking");
+        let (_, _, ev_full_undo) = model_.history(&mut eval, model_.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        assert_eq!(ev_full_undo.plate.placed_parts().filter(|p| p.object.starts_with("bracket_")).count(), 0);
+    }
+
+    #[test]
+    fn arrange_drops_submerged_and_floating_parts_and_packs_transformed_footprints() {
+        let (mut model_, mut eval, c, ev) = model(
+            "let sunk = m.box({size: [20mm 20mm 20mm]})\n\
+             let lifted = m.box({size: [20mm 20mm 20mm]})\n\
+             let tall = m.box({size: [20mm 80mm 20mm]})\n\
+             object(sunk)\n\
+             object(lifted)\n\
+             object(tall)\n",
+        );
+        // Submerge `sunk` below Z = 0, float `lifted` above Z = 0, and lay `tall` flat along Y
+        // (and scale it up) with `drop: false`, matching merged / Design-moved / 3D-arrayed parts.
+        let setup = vec![
+            Change::Place { instance: "bracket".into(), object: "sunk".into(), arg: PlaceArg::At(Some([100.0, 100.0])) },
+            Change::Place { instance: "bracket".into(), object: "sunk".into(), arg: PlaceArg::Z(-15.0) },
+            Change::Place { instance: "bracket".into(), object: "sunk".into(), arg: PlaceArg::Drop(false) },
+            Change::Place { instance: "bracket".into(), object: "lifted".into(), arg: PlaceArg::At(Some([100.0, 100.0])) },
+            Change::Place { instance: "bracket".into(), object: "lifted".into(), arg: PlaceArg::Z(35.0) },
+            Change::Place { instance: "bracket".into(), object: "lifted".into(), arg: PlaceArg::Drop(false) },
+            Change::Place { instance: "bracket".into(), object: "tall".into(), arg: PlaceArg::At(Some([100.0, 100.0])) },
+            Change::Place { instance: "bracket".into(), object: "tall".into(), arg: PlaceArg::Rotate([90.0, 0.0, 0.0]) },
+            Change::Place { instance: "bracket".into(), object: "tall".into(), arg: PlaceArg::Scale([1.5, 1.5, 1.5]) },
+            Change::Place { instance: "bracket".into(), object: "tall".into(), arg: PlaceArg::Z(-10.0) },
+            Change::Place { instance: "bracket".into(), object: "tall".into(), arg: PlaceArg::Drop(false) },
+        ];
+        let _ = (&c, &ev);
+        let (_, upd) = model_.apply(&mut eval, "setup-off-plate", model_.head(), &setup, None).unwrap();
+        let (c, ev) = upd.unwrap();
+        let before_info = plate_info(Some(&c), &ev, 2);
+        assert!(before_info.parts.iter().any(|p| p.min_mm[2] < -5.0 && !p.dropped), "sunk part starts below bed");
+        assert!(before_info.parts.iter().any(|p| p.min_mm[2] > 20.0 && !p.dropped), "lifted part starts above bed");
+
+        // Arrange must pack every part cleanly on the bed in X, Y, AND drop each onto Z = 0.
+        let batch = edits(&c, &ev, &PartAction::Arrange).expect("arrange edits");
+        let (_, upd) = model_.apply(&mut eval, "arrange", model_.head(), &batch, None).unwrap();
+        let (c_arr, ev_arr) = upd.unwrap();
+        let info = plate_info(Some(&c_arr), &ev_arr, 3);
+        assert_eq!(info.parts.len(), 3);
+        let bed = ev_arr.machine.bed;
+        for (i, p) in info.parts.iter().enumerate() {
+            assert!(p.dropped, "arranged part {} must be dropped onto plate", p.object);
+            assert!(p.min_mm[2].abs() < 1e-3, "arranged part {} must sit on Z=0, got {:?}", p.object, p.min_mm);
+            assert!(p.min_mm[0] >= bed.min[0] && p.max_mm[0] <= bed.max[0], "part {} within bed X: {:?}", p.object, (p.min_mm[0], p.max_mm[0]));
+            assert!(p.min_mm[1] >= bed.min[1] && p.max_mm[1] <= bed.max[1], "part {} within bed Y: {:?}", p.object, (p.min_mm[1], p.max_mm[1]));
+            assert!(p.issues.is_empty(), "arranged part {} has no bed issues: {:?}", p.object, p.issues);
+            for other in &info.parts[(i + 1)..] {
+                let sep_x = (p.min_mm[0] - other.max_mm[0]).max(other.min_mm[0] - p.max_mm[0]);
+                let sep_y = (p.min_mm[1] - other.max_mm[1]).max(other.min_mm[1] - p.max_mm[1]);
+                assert!(sep_x >= 7.9 || sep_y >= 7.9, "arranged parts {} and {} must keep arrange gap (transformed bounds): sep=({sep_x:.2}, {sep_y:.2})", p.object, other.object);
+            }
+        }
+        // Verify `tall` (rotated 90° about X and scaled 1.5x -> 30×120×30mm) kept its transformed size on the bed.
+        let tall_p = info.parts.iter().find(|p| p.object.ends_with("/tall")).unwrap();
+        let tall_size = [tall_p.max_mm[0] - tall_p.min_mm[0], tall_p.max_mm[1] - tall_p.min_mm[1], tall_p.max_mm[2] - tall_p.min_mm[2]];
+        assert!((tall_size[0] - 30.0).abs() < 1e-3 && (tall_size[1] - 120.0).abs() < 1e-3 && (tall_size[2] - 30.0).abs() < 1e-3, "tall keeps transformed dimensions: {tall_size:?}");
+
+        // Undo restores the previous vertical and horizontal positions atomically.
+        let (_, c_undo, ev_undo) = model_.history(&mut eval, model_.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        let undo_info = plate_info(Some(&c_undo), &ev_undo, 4);
+        assert!(undo_info.parts.iter().any(|p| p.min_mm[2] < -5.0 && !p.dropped), "undo restores below-bed placement");
+    }
+
+    #[test]
+    fn sketch_remake_commits_bevel_and_skips_noop_edits() {
+        let mut sk = fab_model::sketch::Sketch::default();
+        sk.splines.push(fab_model::sketch::Spline {
+            name: "spline1".into(),
+            points: vec![[80.0, 80.0], [120.0, 80.0], [120.0, 120.0], [80.0, 120.0]],
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            plane: None,
+            project: None,
+        });
+        sk.solids.push(fab_model::sketch::Solid {
+            name: "extrude1".into(),
+            make: fab_model::sketch::Make::Extrude {
+                of: "spline1".into(),
+                height: 24.0,
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer: false,
+                bottom_chamfer: false,
+                taper: 1.0,
+                twist: 0.0,
+            },
+        });
+        let mut model_ = FabModel::with_script("parts", "sketch1.cad.splash", &sk.source());
+        let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
+        let (c, ev) = model_.evaluate(&mut eval, None).expect("sketch builds");
+
+        // Re-submitting the already-committed SketchMake emits no edits (no no-op undo entry).
+        let same = fab::api::SketchMake::Extrude {
+            of: "spline1".into(),
+            height: 24.0,
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: 1.0,
+            twist: 0.0,
+        };
+        let noop = edits(&c, &ev, &PartAction::SketchRemake {
+            instance: "sketch1".into(),
+            name: "extrude1".into(),
+            make: same,
+        })
+        .expect("noop sketch remake succeeds");
+        assert!(noop.is_empty(), "unchanged SketchRemake writes no undo step");
+
+        // Committing a top chamfer + bottom bevel edits the script and persists in `plate_info`.
+        let beveled = fab::api::SketchMake::Extrude {
+            of: "spline1".into(),
+            height: 24.0,
+            top: 3.5,
+            bottom: 2.0,
+            top_chamfer: true,
+            bottom_chamfer: false,
+            taper: 1.0,
+            twist: 0.0,
+        };
+        let changes = edits(&c, &ev, &PartAction::SketchRemake {
+            instance: "sketch1".into(),
+            name: "extrude1".into(),
+            make: beveled.clone(),
+        })
+        .expect("bevel sketch remake succeeds");
+        assert!(!changes.is_empty(), "changed SketchRemake produces edits");
+        let (_, upd) = model_.apply(&mut eval, "bevel extrude", model_.head(), &changes, None).expect("bevel builds");
+        let (c2, ev2) = upd.expect("new plate");
+        let info = plate_info(Some(&c2), &ev2, 2);
+        assert!(
+            info.sketch_solids.iter().any(|(i, n, m)| i == "sketch1" && n == "extrude1" && *m == beveled),
+            "committed bevel/chamfer persists in plate_info: {:?}",
+            info.sketch_solids
+        );
+        let noop2 = edits(&c2, &ev2, &PartAction::SketchRemake {
+            instance: "sketch1".into(),
+            name: "extrude1".into(),
+            make: beveled,
+        })
+        .expect("second identical remake succeeds");
+        assert!(noop2.is_empty(), "re-committing identical bevel writes no undo step");
+    }
+
+    #[test]
+    fn add_primitive_builds_sized_solids_predicts_selection_and_exposes_parameter_handles() {
+        use fab::api::{PrimitiveKind, PrimitiveSize};
+        let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
+
+        let cases = [
+            (PrimitiveKind::Box, Some(PrimitiveSize::Box { width: 42.0, depth: 26.0, height: 34.0 }), 0.0, [42.0, 26.0, 34.0], 4),
+            (PrimitiveKind::Cylinder, Some(PrimitiveSize::Radial { radius: 15.0, height: Some(30.0) }), 0.0, [30.0, 30.0, 30.0], 2),
+            (PrimitiveKind::Sphere, Some(PrimitiveSize::Radial { radius: 14.0, height: None }), 20.0, [28.0, 28.0, 28.0], 1),
+            (PrimitiveKind::Cone, None, 0.0, [24.0, 24.0, 24.0], 3),
+            (PrimitiveKind::Torus, Some(PrimitiveSize::Radial { radius: 20.0, height: None }), 0.0, [40.0, 40.0, 8.8], 2),
+            (PrimitiveKind::Loft, None, 0.0, [24.0, 24.0, 24.0], 4),
+            (PrimitiveKind::Sweep, None, 0.0, [8.0, 22.5, 37.0], 3),
+            (PrimitiveKind::Revolve, None, 0.0, [24.0, 24.0, 24.0], 4),
+        ];
+
+        for (kind, size, z, expected_extent, min_handles) in cases {
+            let mut model = FabModel::load("empty", "use mod.fab.*\n", Default::default()).unwrap();
+            let (c0, ev0) = model.evaluate(&mut eval, None).unwrap();
+            let action = PartAction::AddPrimitive { kind, at: [140.0, 120.0], z, size };
+            let predicted = sketch_make_created(&c0, &action);
+            assert_eq!(predicted.len(), 1, "{kind:?}: predicted created object");
+
+            let changes = edits(&c0, &ev0, &action).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+            let (_, upd) = model.apply(&mut eval, "add primitive", model.head(), &changes, None)
+                .unwrap_or_else(|e| panic!("{kind:?} apply failed: {e}"));
+            let (c1, ev1) = upd.expect("updated plate");
+            assert_eq!(ev1.plate.parts.len(), 1, "{kind:?}: one part on plate");
+
+            let resolved = crate::clipboard::resolve_part_ids(&c1, &predicted);
+            assert_eq!(resolved, vec![ev1.plate.parts[0].object.clone()], "{kind:?}: predicted id resolves for auto-selection");
+
+            let b = ev1.plate.parts[0].bounds();
+            assert!((b.min[2] - z).abs() < 1.5, "{kind:?}: base z={} expected ~{z}", b.min[2]);
+            let mut got = [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
+            let mut want = expected_extent;
+            got.sort_by(f64::total_cmp);
+            want.sort_by(f64::total_cmp);
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 2.5, "{kind:?}: bounds extent {got:?} vs wanted {want:?}");
+            }
+
+            let params = fab_model::params::model(&c1, &ev1);
+            assert_eq!(params.len(), 1, "{kind:?}: params entry");
+            let handles: Vec<&str> = params[0].params.iter().filter(|p| p.anchor.is_some()).map(|p| p.label.as_str()).collect();
+            assert!(
+                handles.len() >= min_handles,
+                "{kind:?}: expected at least {min_handles} interactive 3D parameter handles, got {}: {handles:?}",
+                handles.len()
+            );
+        }
+    }
 }

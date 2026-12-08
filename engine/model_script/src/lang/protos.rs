@@ -265,7 +265,7 @@ pub const PLACEMENT: &[Field] = &[
     o("optics", "Optics", Kind::Optics, false, "{throughput: 0..1 source: @estimate | @measured}: the share of source flux leaving the exit face; source defaults to @estimate"),
     o("keepouts", "Board keepouts", Kind::Keepouts, false, "[{board: \"unit name\" name: \"thing\" area: [[x, y], ..] z: [low, high]}]: space kept clear of other parts, in the board's own frame and above its top surface"),
     o("frame", "Host frame", Kind::Place, false, "Frame{name at rotate}: a named frame the host reads, in the part's own frame (it moves with the part's placement)"),
-    o("off", "Bypass", Kind::Bool, false, "omit this operand from its boolean; a bypassed boolean returns its first operand (default: false)"),
+    o("off", "Bypass", Kind::Bool, false, "omit this operand from its boolean; a bypassed boolean returns its first operand and a bypassed modifier returns its source (default: false)"),
     o("at", "Position", Kind::Point, false, "moves the result: [x y z]"),
     f("rotate", "Rotation", Kind::Rotation, false, -2.0 * std::f64::consts::PI, 2.0 * std::f64::consts::PI, DEG, "turns it about X, then Y, then Z: [90° 0 0]"),
     f("scale", "Scale", Kind::Scale, false, 0.01, 100.0, 0.01, "a factor, or [x y z]"),
@@ -409,6 +409,9 @@ pub const PROTOS: &[Proto] = &[
         o("center", "Through", Kind::Point, false, "[x y z]"),
         o("keep", "Keep original", Kind::Bool, false, "join both (default true)"),
     ], example: "m.brep.mirror(m.brep.box({size: [10mm 10mm 10mm] at: [8mm 0 0]}), {plane: @yz})" },
+    Proto { name: "BrepPlace", call: "place", args: &["source"], group: Group::Brep, help: "Places an exact body with at, rotate and scale.", fields: &[
+        SOURCE,
+    ], example: "m.brep.place(body, {at: [10mm 0 0]})" },
     // ---- joints
     Proto { name: "Hinge", call: "hinge", args: &["a", "b"], group: Group::Joint, help: "A print-in-place hinge between two parts that overlap or touch at `at`: a gets the fork (two plates and a pin along `axis`), b the eye round the pin. Clearances, pin and plate sizes come from the printer; the cuts clear every angle, so it turns where the parts allow.", fields: &[
         o("a", "Fork part", Kind::Solid, true, "the part that gets the plates and the pin"),
@@ -878,6 +881,7 @@ pub const PROTOS: &[Proto] = &[
     ], example: "ArcTo{to: [0 20mm] r: 15mm}" },
     Proto { name: "TangentTo", call: "", args: &[], group: Group::Segment, help: "An arc to a point, tangent to the last segment.", fields: &[o("to", "To", Kind::Point2, true, "")], example: "TangentTo{to: [10mm 10mm]}" },
     Proto { name: "SplineTo", call: "", args: &[], group: Group::Segment, help: "A smooth curve through points, ending at the last.", fields: &[o("points", "Points", Kind::Points2, true, "")], example: "SplineTo{points: [[5mm 3mm] [10mm 0]]}" },
+    Proto { name: "CubicTo", call: "", args: &[], group: Group::Segment, help: "A cubic Bezier curve to `to` with control points `c1` and `c2`.", fields: &[o("c1", "Control 1", Kind::Point2, true, ""), o("c2", "Control 2", Kind::Point2, true, ""), o("to", "To", Kind::Point2, true, "")], example: "CubicTo{c1: [3mm 5mm] c2: [7mm 5mm] to: [10mm 0]}" },
     Proto { name: "RoundCorner", call: "", args: &[], group: Group::Segment, help: "Rounds the corner at the current point.", fields: &[f("r", "Radius", Kind::Radius, true, 0.0, 500.0 * MM, 0.1 * MM, "")], example: "RoundCorner{r: 2mm}" },
     Proto { name: "CutCorner", call: "", args: &[], group: Group::Segment, help: "Cuts the corner at the current point back by d on each side.", fields: &[f("d", "Distance", Kind::Length, true, 0.0, 500.0 * MM, 0.1 * MM, "")], example: "CutCorner{d: 1mm}" },
     // ---- handles: where a parameter's drag handle sits (`handle(height, Arrow{..})`)

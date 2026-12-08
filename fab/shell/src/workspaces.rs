@@ -44,8 +44,6 @@ pub enum Origin {
 const TRANSPORT_START_H: f64 = 77.0;
 /// The Program's width beside the plate in a new Design, before the person sizes it.
 pub const CODE_START_W: f64 = 440.0;
-/// The Steps area under Design's plate: its header and the strip's one row.
-const STEPS_H: f64 = 64.0;
 
 impl Origin {
     /// The caption's starting order.
@@ -124,7 +122,7 @@ impl Origin {
                 // picked part in the plate view's sidebar; right: the slicer and the printers over
                 // the overrides and strength; the program beside the plate while its toggle is on
                 let (code, width) = code;
-                let plate = T::split(Vertical, FromB(STEPS_H), plate(), T::area(Editor::Steps));
+                let plate = plate();
                 let centre = if code { T::split(Horizontal, FromB(width.unwrap_or(CODE_START_W)), plate, T::area(Editor::Code)) } else { plate };
                 let left = T::area(Editor::Plates);
                 let top = T::stack(&[Editor::Slicer, Editor::Printer], 0);
@@ -164,7 +162,7 @@ pub(crate) fn design_with_parts(code: (bool, Option<f64>)) -> AreaTree {
     use AreaTree as T;
     use SplitterAlign::{FromA, FromB, Weighted};
     use SplitterAxis::{Horizontal, Vertical};
-    let plate = T::split(Vertical, FromB(STEPS_H), T::area(Editor::Viewport), T::area(Editor::Steps));
+    let plate = T::area(Editor::Viewport);
     let (code, width) = code;
     let plate = if code { T::split(Horizontal, FromB(width.unwrap_or(CODE_START_W)), plate, T::area(Editor::Code)) } else { plate };
     let left = T::stack(&[Editor::Plates, Editor::Parts], 1);
@@ -585,6 +583,11 @@ impl Workspaces {
             return Some(current.id);
         }
         self.list.iter().find(|d| answers(d) && offered(d)).map(|d| d.id)
+    }
+
+    /// The first workspace made from `origin` (a default), if one is in the row.
+    pub fn of_origin(&self, origin: Origin) -> Option<WorkspaceId> {
+        self.list.iter().find(|d| d.origin == Some(origin)).map(|d| d.id)
     }
 
     /// Shows `id`; false when it is not in the list or shows already.

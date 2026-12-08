@@ -55,15 +55,26 @@
         }
 
         pub fn draw(&mut self) {
+            self.draw_sized(dvec2(640.0, 480.0));
+        }
+
+        pub fn draw_sized(&mut self, size: DVec2) {
+            self.cx.redraw_all();
+            self.draw_frame(size);
+        }
+
+        pub fn draw_incremental(&mut self, size: DVec2) {
+            self.draw_frame(size);
+        }
+
+        fn draw_frame(&mut self, size: DVec2) {
             use makepad_draw::cx_draw::CxDraw;
             use makepad_platform::a11y::{semantic_rect, snapshot_rect};
             let cx = &mut self.cx;
             cx.a11y.begin_frame();
             let token = cx.a11y.begin_node(self.uid.0, None);
             cx.a11y.begin_window(self.window.window_id());
-            let size = dvec2(640.0, 480.0);
             self.pass.set_size(cx, size);
-            cx.redraw_all();
             let event = std::mem::take(&mut cx.new_draw_event);
             {
                 let mut draw = CxDraw::new(cx, &event);
@@ -187,6 +198,7 @@
                     Vec4f::script_from_value(vm, value)
                 };
                 let body = color(vm, id!(color_text));
+                let hot = color(vm, id!(color_text_hover));
                 let dim = color(vm, id!(color_on_surface_variant));
                 let on_accent = color(vm, id!(color_text_on_accent));
                 let inner_hover = color(vm, id!(color_label_inner_hover));
@@ -204,6 +216,7 @@
                 let selected = color(vm, id!(color_ctrl_selected));
                 let highlight = color(vm, id!(color_bg_highlight));
                 assert_eq!(body, Vec4f::from_u32(palette.inks.text), "{host}: palette body");
+                assert_eq!(hot, Vec4f::from_u32(0xffffffff), "{host}: dark hot ink must be #ffffff");
                 assert_eq!(dim, Vec4f::from_u32(palette.inks.dim), "{host}: palette dim");
                 let clear = Vec4f::all(0.0);
                 let raw = Vec4f::all(-1.0);
@@ -229,29 +242,28 @@
                         assert_eq!(shader_vec4(vm, value), expected, "{host}: {path}.{field}");
                     }
                 };
-                let body_ink = [("color", body), ("color_hover", body), ("color_down", body), ("color_focus", body)];
+                let control_ink = [("color", body), ("color_hover", hot), ("color_down", hot), ("color_focus", hot)];
                 let accent_ink = [("color", on_accent), ("color_hover", on_accent), ("color_down", on_accent), ("color_focus", on_accent)];
-                let field_face = [("color", field), ("color_hover", field_hover), ("color_down", field_active), ("color_focus", field)];
                 let flat_face = [("color", clear), ("color_hover", hover), ("color_down", down), ("color_focus", clear)];
-                let toggle_icon = [("color", body), ("color_hover", body), ("color_down", body), ("color_active", on_accent)];
-                let toggle_label = [("color", body), ("color_hover", outer_hover), ("color_down", outer_down), ("color_focus", body), ("color_active", on_accent)];
-                let combo_text = [("color", body), ("color_hover", inner_hover), ("color_down", inner_down), ("color_focus", body)];
-                check("FabButton.draw_bg", &field_face);
-                check("FabButton.draw_text", &body_ink);
+                let toggle_icon = [("color", body), ("color_hover", hot), ("color_down", hot), ("color_active", on_accent)];
+                let toggle_label = [("color", body), ("color_hover", outer_hover), ("color_down", outer_down), ("color_focus", outer_hover), ("color_active", on_accent)];
+                let combo_text = [("color", body), ("color_hover", inner_hover), ("color_down", inner_down), ("color_focus", inner_hover)];
+                check("FabButton.draw_bg", &flat_face);
+                check("FabButton.draw_text", &control_ink);
                 check("FabButtonAccent.draw_bg", &[("color", accent), ("color_hover", accent), ("color_down", highlight), ("color_focus", accent)]);
                 check("FabButtonAccent.draw_text", &accent_ink);
                 check("FabFlatButton.draw_bg", &flat_face);
-                check("FabFlatButton.draw_text", &body_ink);
+                check("FabFlatButton.draw_text", &control_ink);
                 check("FabIconButton.draw_bg", &flat_face);
-                check("FabIconButton.draw_icon", &body_ink);
+                check("FabIconButton.draw_icon", &control_ink);
                 check("FabActionButton.draw_bg", &[("color", clear), ("color_hover", field_hover), ("color_down", field_active), ("color_focus", clear)]);
-                check("FabActionButton.draw_icon", &[("color", action_ink), ("color_hover", body), ("color_down", body)]);
-                check("FabSegmentTab.draw_bg", &[("color", field), ("color_hover", field_hover), ("color_down", field_active), ("color_focus", field), ("color_active", choice)]);
-                check("FabSegmentTab.draw_text", &[("color", dim), ("color_hover", body), ("color_down", body), ("color_focus", dim), ("color_active", body)]);
-                check("FabSegmentTab.draw_icon", &[("color", dim), ("color_hover", body), ("color_down", body), ("color_active", body)]);
-                check("FabUnderlineTab.draw_text", &[("color_hover", body), ("color_down", body), ("color_focus", body), ("color_active", body)]);
+                check("FabActionButton.draw_icon", &[("color", action_ink), ("color_hover", hot), ("color_down", hot)]);
+                check("FabSegmentTab.draw_bg", &[("color", clear), ("color_hover", hover), ("color_down", down), ("color_focus", clear), ("color_active", choice)]);
+                check("FabSegmentTab.draw_text", &[("color", body), ("color_hover", hot), ("color_down", hot), ("color_focus", hot), ("color_active", hot)]);
+                check("FabSegmentTab.draw_icon", &[("color", body), ("color_hover", hot), ("color_down", hot), ("color_active", hot)]);
+                check("FabUnderlineTab.draw_text", &[("color_hover", hot), ("color_down", hot), ("color_focus", hot), ("color_active", hot)]);
                 check("FabIconToggle.draw_bg", &[("color", clear), ("color_hover", hover), ("color_down", down), ("color_focus", clear), ("color_active", selected)]);
-                check("FabIconToggle.draw_text", &[("color", body), ("color_hover", outer_hover), ("color_down", outer_down), ("color_focus", body), ("color_active", body)]);
+                check("FabIconToggle.draw_text", &[("color", body), ("color_hover", outer_hover), ("color_down", outer_down), ("color_focus", outer_hover), ("color_active", body)]);
                 check("FabIconToggle.draw_icon", &toggle_icon);
                 for path in ["FabStage.primary.view_flyout.options_card.grid.o_rails",
                              "FabStage.primary.render_row.modes_row.tests_group.tests_toggle"] {
@@ -259,27 +271,34 @@
                     check(&format!("{path}.draw_text"), &toggle_label);
                 }
                 check("FabShell.main.dock.Board.status.bar.s_layer.draw_bg", &[("color", field), ("color_hover", field_hover), ("color_down", field_active), ("color_focus", field_hover), ("arrow_color", dim), ("arrow_color_hover", dim)]);
-                check("FabShell.main.dock.Board.status.bar.s_layer.input.draw_text", &body_ink);
+                check("FabShell.main.dock.Board.status.bar.s_layer.input.draw_text", &combo_text);
                 check("BenchJackLoad.draw_bg", &[("color", field), ("color_hover", field_hover), ("color_focus", field), ("arrow_color", body), ("arrow_color_hover", inner_hover)]);
                 check("BenchJackLoad.input.draw_text", &combo_text);
                 check("ElecTransport.controls.length_well.length.draw_bg", &[("color", field), ("color_hover", field), ("color_focus", field), ("arrow_color", body), ("arrow_color_hover", inner_hover)]);
                 check("ElecTransport.controls.length_well.length.input.draw_text", &combo_text);
                 let head = "FabShell.main.dock.Firmware.head";
                 for key in ["statement", "entry", "out"] {
-                    check(&format!("{head}.steps.words.{key}.draw_bg"), &field_face);
-                    check(&format!("{head}.steps.words.{key}.draw_text"), &body_ink);
+                    check(&format!("{head}.steps.words.{key}.draw_bg"), &flat_face);
+                    check(&format!("{head}.steps.words.{key}.draw_text"), &control_ink);
                     check(&format!("{head}.steps.icons.{key}_tip.{key}_icon.draw_icon"), &[("color", raw)]);
                 }
                 for key in ["fold", "unfold"] {
                     check(&format!("{head}.{key}.draw_icon"), &[("color", raw)]);
                 }
                 check("FabCameraFloat.card.head.close.draw_bg", &[("color", cam_bg), ("color_hover", hover), ("color_down", down), ("color_focus", clear)]);
-                check("FabCameraFloat.card.head.close.draw_icon", &[("color", cam_ink), ("color_hover", body), ("color_down", body), ("color_focus", cam_ink)]);
+                check("FabCameraFloat.card.head.close.draw_icon", &[("color", cam_ink), ("color_hover", hot), ("color_down", hot), ("color_focus", cam_ink)]);
                 check("ElecTransport.controls.well.strip", &[("face_selected", choice), ("face_hover", hover)]);
                 check("ElecTransport.controls.mute.draw_bg", &[("color", clear), ("color_hover", hover), ("color_active", selected)]);
-                check("ElecTransport.controls.mute.draw_text", &[("color", dim), ("color_hover", body), ("color_down", body), ("color_focus", dim), ("color_active", white)]);
-                check("FabTopBar.ends.right.settings.draw_icon", &[("color", body), ("color_hover", body), ("color_down", body)]);
-                check("FabPartsPanel.list.Row.eye.draw_icon", &[("color", dim)]);
+                check("ElecTransport.controls.mute.draw_text", &[("color", body), ("color_hover", hot), ("color_down", hot), ("color_focus", hot), ("color_active", white)]);
+                check("FabTopBar.ends.right.settings.draw_icon", &[("color", body), ("color_hover", hot), ("color_down", hot)]);
+                check("FabPartsPanel.list_wrap.list.Row.eye.draw_icon", &[("color", dim)]);
+                check("FabInput.draw_bg", &[("border_color", clear), ("border_color_empty", clear), ("border_color_disabled", clear), ("border_color_2", raw)]);
+                check("FabSearch.row.input.draw_bg", &[("border_color", clear), ("border_color_empty", clear), ("border_color_disabled", clear), ("border_color_2", raw)]);
+                for path in ["FabButton.draw_bg", "FabFlatButton.draw_bg", "FabSegmentTab.draw_bg", "FabIconToggle.draw_bg"] {
+                    let obj = walk(vm, widgets, host, path);
+                    let border = unwrapped(vm, vm.value(obj, id!(border_size))).as_f64();
+                    assert_eq!(border, Some(0.0), "{host}: {path}.border_size");
+                }
                 let dt = walk(vm, widgets, host, "FabUnderlineTab.draw_text");
                 let value = vm.value(dt, id!(color));
                 let ink = shader_vec4(vm, value);
@@ -405,10 +424,11 @@
             def.tree = tree.numbered();
             shell.update_part_placement(&mut state, Some(&def));
             shell.show_workspace(&mut cx, &def);
+            assert_eq!(shell.parts_host, def.tree.showing(host));
             assert_eq!(shell.part_host, def.tree.showing(host));
             let set = shell.set_of_tab(Editor::Part.tab()).unwrap();
             assert!(matches!(&shell.layout[&set], DockItem::Tabs { tabs, hide_tab_bar: false, .. }
-                if tabs == &[host.tab(), Editor::Part.tab()]));
+                if tabs == &[host.tab(), Editor::Parts.tab(), Editor::Part.tab()]));
             check_dock(&mut cx, &shell);
         }
         shell.compact = true;
@@ -1136,9 +1156,9 @@
         assert!(matches!(edits.as_slice(), [workspace_tool::WsEdit::List(ListOp::Region { instance, tools: Some(false), left: None })] if *instance == plate));
         assert_eq!(probe.instance_state(plate), state.ui.workspaces.instance_state(plate), "the statement and the menu change the same instance");
         let read = workspace_tool::describe(&probe, mode, &[], false, &|_| true);
-        assert!(read.contains(&format!("area: {plate_area} editors: [\"Plate\"] front: \"Plate\" tools: off")), "the read shows the Plate shelf: {read}");
+        assert!(read.contains(&format!("area: {plate_area} editors: [\"3D\"] front: \"3D\" tools: off")), "the read shows the 3D shelf: {read}");
         let error = edit(&mut probe, &mut mode, format!("region({plate_area}, side: left)")).expect_err("the Plate shelf stays in place");
-        assert!(error.contains("Plate has a fixed tool shelf"), "{error}");
+        assert!(error.contains("3D has a fixed tool shelf"), "{error}");
         let error = edit(&mut probe, &mut mode, format!("region({mechanics_area}, tools: off)")).expect_err("the Mechanics panel has no shelf");
         assert!(error.contains("Mechanics has no tool shelf") && error.contains("Plate and Schematic"), "{error}");
         let schematic = of_origin(&state, Origin::Schematic);
@@ -1194,4 +1214,116 @@
             }
             }
         }
+    }
+
+    #[test]
+    fn dock_tab_close_button_closes_specific_tab_and_drops_closeable_on_last_tab() {
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show_design_with_parts(&mut cx, &mut shell, &mut state);
+
+        // Start from a known 2-area tree: [Plates, Parts] (Plates front) beside [Viewport].
+        let ws_id = state.ui.workspaces.current;
+        if let Some(def) = state.ui.workspaces.list.iter_mut().find(|d| d.id == ws_id) {
+            def.tree = AreaTree::beside(
+                AreaTree::stack(&[Editor::Plates, Editor::Parts], 0),
+                AreaTree::area(Editor::Viewport),
+                0.3,
+            ).numbered();
+            def.shape += 1;
+        }
+        shell.sync_with(&mut cx, &mut state);
+
+        let template_of = |shell: &FabShell, tab: LiveId| match shell.layout.get(&tab) {
+            Some(DockItem::Tab { template, .. }) => Some(*template),
+            _ => None,
+        };
+        assert_eq!(template_of(&shell, Editor::Plates.tab()), Some(live_id!(CloseableTab)));
+        assert_eq!(template_of(&shell, Editor::Parts.tab()), Some(live_id!(CloseableTab)));
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(CloseableTab)));
+
+        let dock_uid = shell.view.dock(&cx, ids!(main.dock)).widget_uid();
+        let close_tab = |cx: &mut Cx, shell: &mut FabShell, state: &mut AppState, tab: LiveId| {
+            let actions = cx.capture_actions(|cx| cx.widget_action(dock_uid, DockAction::TabCloseWasPressed(tab)));
+            act(cx, shell, state, actions);
+        };
+
+        // Closing the background tab (Parts) closes Parts and keeps Plates active.
+        close_tab(&mut cx, &mut shell, &mut state, Editor::Parts.tab());
+        assert_eq!(template_of(&shell, Editor::Parts.tab()), None, "Parts closed from its tab button");
+        assert_eq!(template_of(&shell, Editor::Plates.tab()), Some(live_id!(CloseableTab)), "Plates remains and stays closable");
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(CloseableTab)));
+
+        // Closing Plates removes its area and leaves Viewport alone as a non-closable PermanentTab.
+        close_tab(&mut cx, &mut shell, &mut state, Editor::Plates.tab());
+        assert_eq!(template_of(&shell, Editor::Plates.tab()), None);
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(PermanentTab)), "last remaining tab drops close button");
+
+        // Closing the lone remaining tab is ignored cleanly.
+        close_tab(&mut cx, &mut shell, &mut state, Editor::Viewport.tab());
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(PermanentTab)));
+    }
+
+    #[test]
+    fn parts_and_part_sidebars_offer_in_default_design_and_fall_back_together() {
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        assert!(Editor::Parts.retired(), "Parts is retired as a standalone dock editor");
+        assert!(crate::ui::editors::MENU.iter().all(|(_, list)| !list.contains(&Editor::Parts)),
+            "Parts is not offered in the dock editor menu");
+        assert!(state.ui.parts_sidebar, "Parts sidebar is open by default");
+
+        let saved = state.ui.workspaces.to_ron();
+        // Wide default Design: both Parts and Part are offered as 3D view sidebars (no dock tabs).
+        shell.width = 1920.0;
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert!(state.ui.parts_side_offered, "Parts sidebar offered on wide default Design");
+        assert!(state.ui.part_side_offered, "Part sidebar offered on wide default Design");
+        assert!(!shell.layout.contains_key(&Editor::Parts.tab()), "no Parts dock tab when sidebar is offered");
+        assert!(!shell.layout.contains_key(&Editor::Part.tab()), "no Part dock tab when sidebar is offered");
+        check_dock(&mut cx, &shell);
+
+        // Revealing Parts while sidebar is offered expands the sidebar instead of adding a dock tab.
+        let actions = cx.capture_actions(|cx| shell.show_panel(cx, Editor::Parts));
+        assert!(actions.iter().any(|a| matches!(a.downcast_ref::<StageAction>(), Some(StageAction::PartsSidebar(true)))));
+
+        // Narrow window: both Parts and Part fall back to transient dock tabs in Plates' stack.
+        shell.width = 560.0;
+        shell.narrow = true;
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert!(!state.ui.parts_side_offered);
+        assert!(!state.ui.part_side_offered);
+        let set = shell.set_of_tab(Editor::Plates.tab()).expect("Plates has a tab set");
+        assert!(matches!(&shell.layout[&set], DockItem::Tabs { tabs, .. }
+            if tabs == &[Editor::Plates.tab(), Editor::Parts.tab(), Editor::Part.tab()]));
+        // Transient Parts tab cannot be dragged out.
+        shell.drag_tab(Editor::Parts.tab());
+        assert!(shell.drag.is_none());
+        check_dock(&mut cx, &shell);
+
+        // Pressing the transient Parts tab and widening back re-expands the Parts sidebar.
+        state.ui.parts_sidebar = false;
+        shell.view.dock(&mut cx, ids!(main.dock)).select_tab(&mut cx, Editor::Parts.tab());
+        shell.tab_pressed(&mut cx, Editor::Parts.tab());
+        shell.width = 1920.0;
+        shell.narrow = false;
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert!(state.ui.parts_side_offered && state.ui.part_side_offered);
+        assert!(state.ui.parts_sidebar, "widening from active transient Parts tab opens the Parts sidebar");
+        assert!(!shell.layout.contains_key(&Editor::Parts.tab()));
+        assert!(!shell.layout.contains_key(&Editor::Part.tab()));
+        check_dock(&mut cx, &shell);
+
+        // Test prints taking the right side sends both back to transient tabs, then restores both.
+        state.print.test_mode = true;
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert!(!state.ui.parts_side_offered && !state.ui.part_side_offered);
+        assert!(shell.layout.contains_key(&Editor::Parts.tab()) && shell.layout.contains_key(&Editor::Part.tab()));
+        check_dock(&mut cx, &shell);
+
+        state.print.test_mode = false;
+        shell.sync_part_placement(&mut cx, &mut state);
+        assert!(state.ui.parts_side_offered && state.ui.part_side_offered);
+        assert!(!shell.layout.contains_key(&Editor::Parts.tab()) && !shell.layout.contains_key(&Editor::Part.tab()));
+        check_dock(&mut cx, &shell);
+        assert_eq!(state.ui.workspaces.to_ron(), saved, "transient placement never mutates saved workspaces");
     }

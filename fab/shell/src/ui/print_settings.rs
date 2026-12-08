@@ -148,10 +148,6 @@ script_mod! {
                     label := View{width: Fit height: Fill flow: Right align: Align{y: 0.5}
                         word := mod.widgets.FabLabel{text: "Copy to…"}
                     }
-                    chevron_slot +: {
-                        width: theme.prop_chevron padding: Inset{top: 6 bottom: 6}
-                        chevron +: {width: theme.prop_chevron height: theme.prop_chevron icon_walk: Walk{width: theme.prop_chevron height: theme.prop_chevron}}
-                    }
                 }
             }
             // the search last, as in every toolbar

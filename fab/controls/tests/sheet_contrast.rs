@@ -539,14 +539,16 @@ fn host_dark_button_and_toggle_tokens_match_slice_3() {
             let fab = vm.module(id!(fab));
             let theme_color = |key| vm.value(theme, key).as_color().expect("theme colour");
             let body = theme_color(id!(color_text));
+            let hot = theme_color(id!(color_text_hover));
             let dim = theme_color(id!(color_on_surface_variant));
             for (expected, keys) in [
-                (body, &["color_toggle_ink", "color_toggle_ink_hover", "color_toggle_ink_down",
-                         "color_segment_ink_hover", "color_segment_ink_down", "color_segment_ink_active",
-                         "color_btn_ink", "color_btn_ink_hover", "color_btn_ink_down", "color_btn_ink_focus",
-                         "color_flat_ink", "color_flat_ink_hover", "color_flat_ink_down", "color_flat_ink_focus",
-                         "color_mute_ink_down", "color_cam_close_ink_hot"][..]),
-                (dim, &["color_segment_ink", "color_flat_ink_dim"]),
+                (body, &["color_toggle_ink", "color_segment_ink", "color_btn_ink", "color_flat_ink"][..]),
+                (hot, &["color_toggle_ink_hover", "color_toggle_ink_down",
+                        "color_segment_ink_hover", "color_segment_ink_down", "color_segment_ink_active",
+                        "color_btn_ink_hover", "color_btn_ink_down", "color_btn_ink_focus",
+                        "color_flat_ink_hover", "color_flat_ink_down", "color_flat_ink_focus",
+                        "color_text_active", "color_mute_ink_down", "color_cam_close_ink_hot"][..]),
+                (dim, &["color_flat_ink_dim"]),
                 (theme_color(id!(color_text_on_accent)), &["color_toggle_ink_active", "color_text_on_accent"]),
                 (theme_color(id!(prop_field)), &["color_btn_bg"]),
                 (theme_color(id!(prop_field_hover)), &["color_field_hover"]),
@@ -561,6 +563,8 @@ fn host_dark_button_and_toggle_tokens_match_slice_3() {
                 (theme_color(id!(color_label_outer_hover)), &["color_toggle_label_hover"]),
                 (theme_color(id!(color_label_outer_down)), &["color_toggle_label_down"]),
                 (0xffffffff, &["color_mute_ink_active"]),
+                (0xffffff10, &["color_menu_row_hover"]),
+                (0xffffff1c, &["color_group_border"]),
                 (0x00000000, &["color_cam_close_focus"]),
             ] {
                 for key in keys {

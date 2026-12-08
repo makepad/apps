@@ -24,6 +24,7 @@
 
 use crate::api::*;
 use crate::api::PaneId;
+use crate::model::state::{pose_apply, POSE_IDENTITY};
 use crate::ui::command_palette::COMMANDS;
 use makepad_widgets_core::*;
 use std::f64::consts::{FRAC_1_SQRT_2 as DIAGONAL, FRAC_PI_4};
@@ -344,7 +345,7 @@ pub fn commands(view: Rect, picks: &[PickView]) -> Vec<(Rect, &'static str, &'st
 }
 
 pub fn modelling_command(name: &str) -> bool {
-    name == "repeat last" || PICK_COMMANDS.iter().any(|entry| entry.strip && entry.command == name)
+    matches!(name, "repeat last" | "offset" | "mirror") || PICK_COMMANDS.iter().any(|entry| entry.strip && entry.command == name)
 }
 
 /// The ring commands that take the current picks, including a compatible Repeat Last.
@@ -555,11 +556,41 @@ pub fn active(state: &AppState) -> bool {
     state.ui.gizmo == GizmoMode::Shape && state.tool == Tool::Select && state.ui.in_mode(PlateMode::Design)
 }
 
-/// A model point of part `object` on the plate (mm), when the part is there.
-pub fn on_plate(state: &AppState, object: &str, p: V3) -> Option<V3> {
+/// A point in `object`'s model frame mapped onto the plate (mm), including any live whole-part
+/// pose (`SceneState::pose`) or focused subobject transform nudge so pick markers & outlines
+/// follow drags in realtime.
+pub fn on_plate_for(state: &AppState, object: &str, label: Option<&str>, p: V3) -> Option<V3> {
     let part = state.plate.parts.iter().find(|part| part.object == object)?;
     let m = invert(&part.model_from_printer)?;
-    Some(xf(&m, p))
+    let q = xf(&m, p);
+    let mut pose = part.element.and_then(|el| state.scene_state.pose(el)).unwrap_or(POSE_IDENTITY);
+    if pose == POSE_IDENTITY {
+        if let Some((el, sub_pose)) = state.scene_state.nudge {
+            let is_sub = state.scene.element(el).is_some_and(|e| {
+                e.name.strip_prefix(object) == Some("~sub")
+            });
+            let active_feature = state
+                .params
+                .focus
+                .as_deref()
+                .or_else(|| state.params.dragging.as_ref().map(|(k, _)| k.split('.').next().unwrap_or(k.as_str())));
+            let same_feature = label.is_some_and(|l| {
+                active_feature.and_then(|f| f.rsplit_once('/').map(|(_, n)| n)).or(active_feature) == Some(l)
+            });
+            if is_sub && same_feature {
+                pose = sub_pose;
+            }
+        }
+    }
+    if pose == POSE_IDENTITY {
+        return Some(q);
+    }
+    let w = pose_apply(&pose, vec3((q[0] * 1e-3) as f32, (q[1] * 1e-3) as f32, (q[2] * 1e-3) as f32));
+    Some([w.x as f64 * 1000.0, w.y as f64 * 1000.0, w.z as f64 * 1000.0])
+}
+
+pub fn on_plate(state: &AppState, object: &str, p: V3) -> Option<V3> {
+    on_plate_for(state, object, None, p)
 }
 
 fn xf(m: &[[f64; 4]; 3], p: V3) -> V3 {

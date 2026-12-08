@@ -201,7 +201,17 @@ fn mesh_distance(m: &TessMesh, face: u32, p: [f64; 3]) -> f64 {
 
 /// How `p` lies on face `g` (at `offset` from its surface, within `tol`): None off its surface;
 /// Some(true) inside its trimmed area; Some(false) on its surface but outside or on its boundary.
-fn lies_on(k: &Kernel, body: &mut Body, g: FaceId, p: [f64; 3], offset: f64, tol: f64) -> Result<Option<bool>, BrepError> {
+#[allow(clippy::too_many_arguments)]
+fn lies_on(
+    k: &Kernel,
+    body: &mut Body,
+    g: FaceId,
+    bbox: ([f64; 3], [f64; 3]),
+    mesh_cache: &mut Option<TessMesh>,
+    p: [f64; 3],
+    offset: f64,
+    tol: f64,
+) -> Result<Option<bool>, BrepError> {
     let found = {
         let Some(surface) = body.face(g)?.surface.as_ref() else { return Ok(None) };
         match surface_closest_point(k, surface, Point3::new(p[0], p[1], p[2])) {
@@ -214,8 +224,7 @@ fn lies_on(k: &Kernel, body: &mut Body, g: FaceId, p: [f64; 3], offset: f64, tol
     if (cp.closest.distance - offset).abs() > tol {
         return Ok(None);
     }
-    let bb = face_bounding_box(k, body, g, false)?;
-    let (lo, hi) = (p3(bb.min()), p3(bb.max()));
+    let (lo, hi) = bbox;
     let reach = offset + tol + 1e-6;
     if (0..3).any(|i| p[i] < lo[i] - reach || p[i] > hi[i] + reach) {
         return Ok(Some(false));
@@ -224,10 +233,29 @@ fn lies_on(k: &Kernel, body: &mut Body, g: FaceId, p: [f64; 3], offset: f64, tol
         let c = match face_classify_uv(k, body, g, *uv) {
             Ok(c) => c,
             // The classifier is not ported for every surface: the face's own triangles then.
+            // Retry coarser chords if a tight triangulation fails on degenerate poles (e.g. cone apex).
             Err(e) if e.root_cause().is_cancelled() => return Err(e.into()),
             Err(_) => {
-                let mesh = tessellate(k, body, &TessOptions { chord: 0.005, ..TessOptions::default() })?;
-                if mesh_distance(&mesh, g.index() as u32, p) < 0.02 { PointClassType::Face } else { PointClassType::Nothing }
+                if mesh_cache.is_none() {
+                    let mut last_err = None;
+                    for chord in [0.005, 0.02, 0.05, 0.1] {
+                        match tessellate(k, body, &TessOptions { chord, ..TessOptions::default() }) {
+                            Ok(m) => {
+                                *mesh_cache = Some(m);
+                                last_err = None;
+                                break;
+                            }
+                            Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    if let Some(err) = last_err {
+                        return Err(err);
+                    }
+                }
+                let mesh = mesh_cache.as_ref().unwrap();
+                let dist_tol = (2.0 * mesh.chord).max(0.02);
+                if mesh_distance(mesh, g.index() as u32, p) < dist_tol { PointClassType::Face } else { PointClassType::Nothing }
             }
         };
         if c == PointClassType::Face {
@@ -235,6 +263,19 @@ fn lies_on(k: &Kernel, body: &mut Body, g: FaceId, p: [f64; 3], offset: f64, tol
         }
     }
     Ok(Some(false))
+}
+
+fn face_boxes(k: &Kernel, body: &mut Body, faces: &[FaceId]) -> Result<Vec<([f64; 3], [f64; 3])>, BrepError> {
+    let mut out = Vec::with_capacity(faces.len());
+    for &f in faces {
+        let bb = face_bounding_box(k, body, f, false)?;
+        out.push((p3(bb.min()), p3(bb.max())));
+    }
+    Ok(out)
+}
+
+fn boxes_overlap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), pad: f64) -> bool {
+    (0..3).all(|i| a.0[i] <= b.1[i] + pad && a.1[i] + pad >= b.0[i])
 }
 
 /// Sample points of each face: its interior point and the centres of a few of its triangles, put
@@ -279,18 +320,29 @@ fn carriers(
     k: &Kernel,
     out: &mut Body,
     face: FaceId,
+    out_box: ([f64; 3], [f64; 3]),
+    out_mesh: &mut Option<TessMesh>,
     pts: &[[f64; 3]],
     inputs: &mut [Body],
+    in_faces: &[Vec<FaceId>],
+    in_boxes: &[Vec<([f64; 3], [f64; 3])>],
+    in_meshes: &mut [Option<TessMesh>],
     in_pts: &mut [Option<Vec<Vec<[f64; 3]>>>],
     offset: f64,
     tol: f64,
+    prune_bbox: bool,
 ) -> Result<Vec<(usize, usize)>, BrepError> {
     let mut candidates: Vec<((usize, usize), bool)> = Vec::new();
+    let pad = offset + tol + 1e-3;
     for (j, body) in inputs.iter_mut().enumerate() {
-        for (q, g) in faces_of(body)?.iter().enumerate() {
+        for (q, &g) in in_faces[j].iter().enumerate() {
+            let ib = in_boxes[j][q];
+            if prune_bbox && !boxes_overlap(out_box, ib, pad) {
+                continue;
+            }
             let mut on = None;
             for p in pts {
-                match lies_on(k, body, *g, *p, offset, tol)? {
+                match lies_on(k, body, g, ib, &mut in_meshes[j], *p, offset, tol)? {
                     Some(true) => {
                         on = Some(true);
                         break;
@@ -315,7 +367,7 @@ fn carriers(
                 in_pts[j] = Some(samples(k, &mut inputs[j])?);
             }
             for p in in_pts[j].as_ref().map(|s| s[q].clone()).unwrap_or_default() {
-                if lies_on(k, out, face, p, offset, tol)? == Some(true) {
+                if lies_on(k, out, face, out_box, out_mesh, p, offset, tol)? == Some(true) {
                     keep = true;
                     break;
                 }
@@ -396,6 +448,9 @@ pub struct Step<'a> {
     pub shell: f64,
     /// A fillet's or chamfer's edges and size; `fillet` tells which.
     pub blend: Option<(&'a [Picked], f64, bool)>,
+    /// Multi-operand boolean step: tag each output face with `Role::Operand(j)` for every
+    /// contributing input operand `j` so intersection seam edges are exact.
+    pub boolean: bool,
 }
 
 /// How far `p` is from a polyline.
@@ -417,21 +472,66 @@ pub(crate) fn polyline_distance(points: &[[f64; 3]], p: [f64; 3]) -> f64 {
 pub fn carry(k: &Kernel, out: &mut Body, inputs: &mut [Body], in_names: &[Vec<Names>], step: &Step) -> Result<Vec<Names>, BrepError> {
     crate::guard::check_entry(k, "carry")?;
     let faces = faces_of(out)?;
+    let out_boxes = face_boxes(k, out, &faces)?;
     let pts = samples(k, out)?;
+    let mut out_mesh: Option<TessMesh> = None;
+    let mut in_faces = Vec::with_capacity(inputs.len());
+    let mut in_boxes = Vec::with_capacity(inputs.len());
+    for body in inputs.iter_mut() {
+        let fs = faces_of(body)?;
+        let bs = face_boxes(k, body, &fs)?;
+        in_faces.push(fs);
+        in_boxes.push(bs);
+    }
+    let mut in_meshes: Vec<Option<TessMesh>> = (0..inputs.len()).map(|_| None).collect();
     let mut names: Vec<Names> = vec![Names::new(); faces.len()];
     let mut new_face = vec![false; faces.len()];
     let mut in_pts: Vec<Option<Vec<Vec<[f64; 3]>>>> = vec![None; inputs.len()];
     let tol = if step.offset != 0.0 { ON_OFFSET } else { ON };
+    let prune_bbox = step.boolean && step.offset == 0.0;
     for (i, f) in faces.iter().enumerate() {
-        let mut from = carriers(k, out, *f, &pts[i], inputs, &mut in_pts, step.offset.abs(), tol)?;
+        let mut from = carriers(
+            k,
+            out,
+            *f,
+            out_boxes[i],
+            &mut out_mesh,
+            &pts[i],
+            inputs,
+            &in_faces,
+            &in_boxes,
+            &mut in_meshes,
+            &mut in_pts,
+            step.offset.abs(),
+            tol,
+            prune_bbox,
+        )?;
         let mut inner = false;
         if from.is_empty() && step.shell > 0.0 {
-            from = carriers(k, out, *f, &pts[i], inputs, &mut in_pts, step.shell, ON_OFFSET)?;
+            from = carriers(
+                k,
+                out,
+                *f,
+                out_boxes[i],
+                &mut out_mesh,
+                &pts[i],
+                inputs,
+                &in_faces,
+                &in_boxes,
+                &mut in_meshes,
+                &mut in_pts,
+                step.shell,
+                ON_OFFSET,
+                false,
+            )?;
             inner = !from.is_empty();
         }
         for (j, q) in &from {
             for n in &in_names[*j][*q] {
                 names[i].insert(if inner { FaceName { origin: step.key, role: Role::Inner(Some(Box::new(n.clone()))) } } else { n.clone() });
+            }
+            if step.boolean {
+                names[i].insert(FaceName { origin: step.key, role: Role::Operand(*j as u32) });
             }
         }
         if inner {
@@ -538,6 +638,45 @@ pub fn edges_named(b: &Body, names: &[Names], a: &FaceName, b_name: &FaceName) -
     Ok(out)
 }
 
+/// The edges of a body between faces from distinct operands of its outermost boolean step
+/// (exact intersection seam edges between merged objects).
+pub fn seam_edges(b: &Body, names: &[Names]) -> Result<Vec<EdgeId>, BrepError> {
+    let mut origin_counts: BTreeMap<Key, usize> = BTreeMap::new();
+    for face_names in names {
+        let mut seen = BTreeSet::new();
+        for n in face_names {
+            if matches!(n.role, Role::Operand(_)) && seen.insert(n.origin) {
+                *origin_counts.entry(n.origin).or_default() += 1;
+            }
+        }
+    }
+    let Some((&seam_origin, _)) = origin_counts.iter().max_by_key(|(_, &c)| c) else {
+        return Ok(Vec::new());
+    };
+    let ops_of = |fi: usize| -> Vec<u32> {
+        names[fi]
+            .iter()
+            .filter_map(|n| match n.role {
+                Role::Operand(j) if n.origin == seam_origin => Some(j),
+                _ => None,
+            })
+            .collect()
+    };
+    let faces = faces_of(b)?;
+    let mut out = Vec::new();
+    for e in brep::p1::edges(b, None)? {
+        let fs: Vec<usize> = edge_faces(b, e)?.into_iter().filter_map(|f| faces.iter().position(|g| *g == f)).collect();
+        if fs.len() == 2 {
+            let a = ops_of(fs[0]);
+            let c = ops_of(fs[1]);
+            if !a.is_empty() && !c.is_empty() && a.iter().all(|x| !c.contains(x)) {
+                out.push(e);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A name as a script writes it, without the part it belongs to: `top`, `side(2)`,
 /// `face(m.edge(top, front))`, `inner()`.
 pub fn describe(n: &FaceName) -> String {
@@ -548,6 +687,7 @@ pub fn describe(n: &FaceName) -> String {
         Role::Inner(Some(of)) => format!("inner({})", describe(of)),
         Role::Blend(a, b) => format!("face(m.edge({}, {}))", describe(a), describe(b)),
         Role::Corner(round) => format!("corner({})", round.iter().map(describe).collect::<Vec<_>>().join(", ")),
+        Role::Operand(j) => format!("operand({j})"),
     }
 }
 

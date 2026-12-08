@@ -38,14 +38,19 @@ const FACES: [(Face, AnchorFace); 11] = [
 ];
 
 /// A role without the step keys inside it: what [`Role::matches_durable`] compares.
-pub fn anchor_role_from_graph(r: &Role) -> AnchorRole {
-    match r {
+/// Returns `None` for internal boolean provenance tags (`Role::Operand`), which are not durable.
+pub fn anchor_role_from_graph(r: &Role) -> Option<AnchorRole> {
+    Some(match r {
         Role::Named(face) => AnchorRole::Named(FACES.iter().find(|(f, _)| f == face).unwrap().1),
         Role::Side(i) => AnchorRole::Side(*i),
-        Role::Inner(of) => AnchorRole::Inner(of.as_ref().map(|n| Box::new(anchor_role_from_graph(&n.role)))),
-        Role::Blend(a, b) => AnchorRole::Blend(Box::new(anchor_role_from_graph(&a.role)), Box::new(anchor_role_from_graph(&b.role))),
-        Role::Corner(round) => AnchorRole::Corner(round.iter().map(|n| anchor_role_from_graph(&n.role)).collect()),
-    }
+        Role::Inner(of) => AnchorRole::Inner(match of {
+            Some(n) => Some(Box::new(anchor_role_from_graph(&n.role)?)),
+            None => None,
+        }),
+        Role::Blend(a, b) => AnchorRole::Blend(Box::new(anchor_role_from_graph(&a.role)?), Box::new(anchor_role_from_graph(&b.role)?)),
+        Role::Corner(round) => AnchorRole::Corner(round.iter().map(|n| anchor_role_from_graph(&n.role)).collect::<Option<Vec<_>>>()?),
+        Role::Operand(_) => return None,
+    })
 }
 
 /// The role back, its inner names under a zero key: [`Role::matches_durable`] never reads one.
@@ -106,7 +111,7 @@ pub fn capture_anchor_near(body: &EvaluatedBody, p0: P3, normal_hint: Option<[f3
     let (d, tri) = nearest_triangle(body, p0, normal_hint, max_dist_mm)?;
     let (face, frame) = body.durable_face_for_triangle(tri)?;
     let feature = AnchorFeature { id: face.feature.id, instance: face.feature.instance };
-    Some((d, StrokeAnchorRecord { feature, role: anchor_role_from_graph(&face.role), bake_pose: pose_from_frame(frame) }))
+    Some((d, StrokeAnchorRecord { feature, role: anchor_role_from_graph(&face.role)?, bake_pose: pose_from_frame(frame) }))
 }
 
 /// The face of `body` a sculpt stroke lands on: the one under the triangle nearest the

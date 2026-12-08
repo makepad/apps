@@ -492,6 +492,7 @@ pub fn written(
         Role::Inner(Some(outer)) => format!("{of}.inner({})", written(outer, parts, sides)),
         Role::Blend(a, b) => format!("{of}.face(m.edge({}))", list(&[a, b])),
         Role::Corner(_) => format!("{of}.corner({})", list(&corner_faces(n, parts))),
+        Role::Operand(j) => format!("{of}.operand({j})"),
     }
 }
 
@@ -507,6 +508,9 @@ fn corner_faces<'n>(n: &'n makepad_csg_graph::edges::FaceName, parts: &std::coll
 /// (`leg2`; not a builder under its part's placement, nor an anonymous call inside another).
 pub(crate) fn writable(n: &makepad_csg_graph::edges::FaceName, parts: &std::collections::HashMap<makepad_csg_graph::Key, String>) -> bool {
     use makepad_csg_graph::edges::Role;
+    if matches!(n.role, Role::Operand(_)) {
+        return false;
+    }
     let named = parts.get(&n.origin).is_some_and(|id| !id.is_empty() && !id.starts_with(|c: char| c.is_ascii_digit()) && id.chars().all(|c| c.is_alphanumeric() || c == '_'));
     named && match &n.role {
         Role::Inner(Some(outer)) => writable(outer, parts),

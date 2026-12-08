@@ -110,6 +110,14 @@ pub struct ToolSession {
     pub draft: String,
     /// The area being drawn in the Sliced view (no trees on the bed, print settings on a layer).
     pub area: Option<super::areas::Draft>,
+    /// The sketch tool's sections and the one being drawn.
+    pub sketch: super::sketch::SketchDraft,
+    /// Interactive 3D primitive placement draft (`Tool::Primitive`).
+    pub primitive: super::primitive::PrimitiveDraft,
+    /// Interactive bevel/chamfer drag and hover state for merged B-rep intersection seams.
+    pub merge: super::merge::MergeDraft,
+    /// Interactive Object Array (Line / Grid / Circular) draft for 2D splines and 3D objects.
+    pub array: super::array::ArrayDraft,
     /// The marker's marks for the AI (not reset by a rebuild: a mark follows its part).
     pub marker: super::annotate::Marker,
 }
@@ -128,6 +136,9 @@ impl ToolSession {
         self.section_anim = None;
         self.hint.clear();
         self.area = None;
+        self.primitive.clear();
+        self.merge = Default::default();
+        self.array = Default::default();
     }
 
     /// True while something wants per-frame updates.

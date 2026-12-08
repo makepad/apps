@@ -31,6 +31,7 @@ pub mod paint;
 pub mod params;
 pub mod picture;
 pub mod program;
+pub mod sketch;
 pub mod project;
 pub mod steps;
 mod test_prints;
@@ -161,6 +162,8 @@ pub enum HistoryAction {
 pub enum PlaceArg {
     /// Where its model origin sits on the bed (mm); none: arranged with the free objects.
     At(Option<[f64; 2]>),
+    /// Model origin Z (mm) when `Drop(false)` is set (may be negative in Design view).
+    Z(f64),
     /// Tool edit targets in bed mm, resolved to `At` against the built footprint before applying.
     Center([f64; 2]),
     Corner([f64; 2]),
@@ -225,6 +228,15 @@ pub enum Change {
     /// Another placement of the same script and parameters. Copy the source link's overrides;
     /// `at` anchors its first object, preserving stored offsets; none makes all objects free.
     Clone { instance: String, at: Option<[f64; 2]> },
+    /// Clone one emitted object (`object` of `instance`) into a linked placement at exact plate
+    /// coordinates `at` (`[x, y]` mm), `z` (mm), `rotate` (`[rx, ry, rz]` deg), and `drop`.
+    ClonePlaced { instance: String, object: String, at: [f64; 2], z: f64, rotate: [f64; 3], drop: bool },
+    /// Fork the source file and parameters into an independent ScriptRef and place `object` at
+    /// exact plate coordinates `at` (`[x, y]` mm), `z` (mm), `rotate` (`[rx, ry, rz]` deg), and `drop`.
+    CopyPlaced { instance: String, object: String, at: [f64; 2], z: f64, rotate: [f64; 3], drop: bool },
+    /// Convert a linked instance (`instance`, e.g. `box~2`) in-place into an independent full copy
+    /// with its own script file, preserving exact placement, rotation, scale, and overrides.
+    MakeReal { instance: String },
     /// Fork the source file and parameters into an independent ScriptRef, copying the source
     /// link's placements and positioning them as Clone does.
     Copy { instance: String, at: Option<[f64; 2]> },
@@ -244,6 +256,9 @@ pub enum Change {
     /// its clay instead: the op stays what it is. `finish` (`[roughness, metallic]` bytes) is
     /// the finish that clay takes (`None`: the part's own), kept on the same ops.
     Stroke { file: String, op: fab_paint_field::StrokeOp, rgb: Option<[f32; 3]>, radius: f64, strength: f64, points: Vec<[f64; 3]>, plane: Option<([f32; 3], [f32; 3])>, finish: Option<[u8; 2]> },
+    /// Replace a strokes file's log atomically (e.g. remapping painted strokes onto a deformed
+    /// surface when taper, twist, height, or shape geometry changes). Undoes/redoes with the edit.
+    StrokesSet { file: String, strokes: Arc<fab_paint_field::Strokes> },
     /// The pitch (mm) the clay of a strokes file (made when new) is baked at: the nearest of
     /// the clay's pitches. Its strokes replay at the new pitch.
     ClayPitch { file: String, pitch_mm: f32 },
@@ -402,7 +417,7 @@ fn label_of(changes: &[Change]) -> String {
         Change::Script { file, edit: e } => format!("{}: {}", project::stem(file), edit(e)),
         Change::Place { object, arg, .. } => {
             let what = match arg {
-                PlaceArg::At(_) | PlaceArg::Center(_) | PlaceArg::Corner(_) => "move",
+                PlaceArg::At(_) | PlaceArg::Z(_) | PlaceArg::Center(_) | PlaceArg::Corner(_) => "move",
                 PlaceArg::Rotate(_) => "turn",
                 PlaceArg::Scale(_) => "scale",
                 PlaceArg::Drop(_) => "drop",
@@ -425,14 +440,16 @@ fn label_of(changes: &[Change]) -> String {
         Change::AddInstance { file, .. } => format!("place {}", project::stem(file)),
         Change::RemoveInstance { instance } => format!("remove {instance}"),
         Change::RemoveScript { instance } => format!("remove script {instance}"),
-        Change::Clone { instance, .. } => format!("clone {instance}"),
-        Change::Copy { instance, .. } => format!("copy {instance}"),
+        Change::Clone { instance, .. } | Change::ClonePlaced { instance, .. } => format!("clone {instance}"),
+        Change::Copy { instance, .. } | Change::CopyPlaced { instance, .. } => format!("copy {instance}"),
+        Change::MakeReal { instance } => format!("make real {instance}"),
         Change::MeasureAdd { .. } => "add measure".into(),
         Change::MeasureSet { index, .. } => format!("edit measure {index}"),
         Change::MeasureRemove { index } => format!("remove measure {index}"),
         Change::TestPrint { name, set: Some(_) } => format!("test print {name}"),
         Change::TestPrint { name, set: None } => format!("remove test print {name}"),
         Change::Stroke { file, op, .. } => format!("{}: {}", project::stem(file), if op.is_paint() { "paint stroke" } else { "sculpt stroke" }),
+        Change::StrokesSet { file, .. } => format!("{}: update paint strokes", project::stem(file)),
         Change::ClayPitch { file, pitch_mm } => format!("{}: clay pitch {pitch_mm} mm", project::stem(file)),
     };
     match changes {
@@ -952,6 +969,7 @@ impl FabModel {
                     if let Some(insert) = &o.insert {
                         let host = &placements[insert.into.as_str()];
                         p.at = host.at;
+                        p.z = host.z;
                         p.rotate = host.rotate;
                         p.scale = host.scale;
                         p.drop = host.drop;
@@ -960,7 +978,7 @@ impl FabModel {
                     p.print &= p.show;
                     placed.extend(o.bodies.iter().map(|b| p.placed(*b)));
                 }
-                instances.push(Instance { name: link_name(&sref.name, link), script_instance: sref.name.clone(), link, script: script.clone(), placed });
+                instances.push(Instance { name: link_name(&sref.name, link), script_instance: sref.name.clone(), link, params: sref.params.clone(), script: script.clone(), placed });
             }
         }
         // Every placement names an emitted object.
@@ -1113,7 +1131,7 @@ impl FabModel {
         }
         // A selection or a file of placed objects is one undo step, however many parts it has.
         let deletion = changes.iter().all(|c| matches!(c, Change::RemoveInstance { .. } | Change::RemoveScript { .. } | Change::Place { arg: PlaceArg::Show(false), .. }));
-        let placement = changes.iter().all(|c| matches!(c, Change::AddInstance { .. } | Change::Place { .. } | Change::PlateSettings { .. } | Change::ArrangeGap(_)));
+        let placement = changes.iter().all(|c| matches!(c, Change::AddInstance { .. } | Change::ClonePlaced { .. } | Change::Place { .. } | Change::PlateSettings { .. } | Change::ArrangeGap(_)));
         if changes.len() > MAX_BATCH && !deletion && !placement {
             return Err(ApplyError::Invalid { index: MAX_BATCH, message: format!("at most {MAX_BATCH} changes per batch") });
         }
@@ -1184,11 +1202,18 @@ impl FabModel {
                     let p = state.project.place_link_mut(base, &object, link);
                     match arg.clone() {
                         PlaceArg::At(v) => p.at = v,
+                        PlaceArg::Z(v) if v.is_finite() => p.z = v,
+                        PlaceArg::Z(v) => return Err(invalid(format!("z must be a finite length in mm, not {v}"))),
                         PlaceArg::Center(_) | PlaceArg::Corner(_) => return Err(invalid("place the part with fab.place to resolve its footprint to at".into())),
                         PlaceArg::Rotate(v) => p.rotate = v,
                         PlaceArg::Scale(v) if v.iter().all(|&k| k > 0.0 && k <= 1000.0) => p.scale = v,
                         PlaceArg::Scale(v) => return Err(invalid(format!("scale is a positive factor along each axis, not {v:?}"))),
-                        PlaceArg::Drop(v) => p.drop = v,
+                        PlaceArg::Drop(v) => {
+                            p.drop = v;
+                            if v {
+                                p.z = 0.0;
+                            }
+                        }
                         PlaceArg::Name(v) => p.name = v,
                         PlaceArg::Color(v) => p.color = v,
                         PlaceArg::Paint(v) => p.paint = v,
@@ -1328,6 +1353,133 @@ impl FabModel {
                     state.project.scripts.push(ScriptRef { name: instance.clone(), file: file.clone(), params: Vec::new() });
                     if let Some(at) = at {
                         placed_at.push((instance, *at));
+                    }
+                }
+                Change::ClonePlaced { instance, object, at, z, rotate, drop } => {
+                    let (base, link) = split_link(instance);
+                    let Some(sref) = state.project.script(base).cloned() else { return Err(invalid(format!("no instance '{instance}'"))) };
+                    if link > 0 && !state.project.places.iter().any(|p| p.instance == base && p.link == link) {
+                        return Err(invalid(format!("no instance '{instance}'")));
+                    }
+                    if !at.iter().all(|n| n.is_finite()) || !z.is_finite() || !rotate.iter().all(|n| n.is_finite()) {
+                        return Err(invalid("array placement coordinates and rotation must be finite".into()));
+                    }
+                    let script = self.compile_ref(modelling, &state, &sref, &[]).map_err(ApplyError::Build)?;
+                    if !script.objects.iter().any(|o| o.name == *object) {
+                        return Err(invalid(format!("'{instance}' emits no object '{object}' to array")));
+                    }
+                    let new_link = state.project.places.iter().filter(|p| p.instance == base).map(|p| p.link).max().unwrap_or(0).checked_add(1)
+                        .ok_or_else(|| invalid("linked placement numbers are exhausted".into()))?;
+                    for o in &script.objects {
+                        let mut p = state.project.place_link(base, &o.name, link).cloned().unwrap_or_else(|| Placement::new(base, &o.name));
+                        p.link = new_link;
+                        if o.name == *object {
+                            p.at = Some(*at);
+                            p.z = *z;
+                            p.rotate = *rotate;
+                            p.drop = *drop;
+                            p.show = true;
+                            p.name = Some(format!("{} {}", p.name.as_deref().unwrap_or(&p.object), u64::from(new_link) + 1));
+                        } else {
+                            p.show = false;
+                        }
+                        state.project.places.push(p);
+                    }
+                }
+                Change::CopyPlaced { instance, object, at, z, rotate, drop } => {
+                    let (base, link) = split_link(instance);
+                    let Some(sref) = state.project.script(base).cloned() else { return Err(invalid(format!("no instance '{instance}'"))) };
+                    if link > 0 && !state.project.places.iter().any(|p| p.instance == base && p.link == link) {
+                        return Err(invalid(format!("no instance '{instance}'")));
+                    }
+                    if !at.iter().all(|n| n.is_finite()) || !z.is_finite() || !rotate.iter().all(|n| n.is_finite()) {
+                        return Err(invalid("array placement coordinates and rotation must be finite".into()));
+                    }
+                    let script = self.compile_ref(modelling, &state, &sref, &[]).map_err(ApplyError::Build)?;
+                    if !script.objects.iter().any(|o| o.name == *object) {
+                        return Err(invalid(format!("'{instance}' emits no object '{object}' to array")));
+                    }
+                    let mut names: BTreeSet<String> = state.project.places.iter().map(|p| p.name.as_ref().unwrap_or(&p.object).clone()).collect();
+                    names.extend(script.objects.iter().map(|o| o.name.clone()));
+                    let stem = project::stem(&sref.file);
+                    let prefix = sref.file.rfind(['/', '\\']).map_or("", |i| &sref.file[..=i]);
+                    let file = (2u64..).map(|n| format!("{prefix}{stem}_{n}.{}", program::SCRIPT_EXTENSION))
+                        .find(|file| !state.scripts.contains_key(file) && state.project.script(&project::stem(file)).is_none()).unwrap();
+                    project::script_file_name(&file).map_err(invalid)?;
+                    let name = state.project.fresh_name(&project::stem(&file));
+                    let source = state.scripts.get(&sref.file).unwrap().clone();
+                    state.scripts.insert(file.clone(), source);
+                    state.project.scripts.push(ScriptRef { name: name.clone(), file, params: sref.params.clone() });
+                    for o in &script.objects {
+                        let mut p = state.project.place_link(base, &o.name, link).cloned().unwrap_or_else(|| Placement::new(base, &o.name));
+                        p.instance = name.clone();
+                        p.link = 0;
+                        if o.name == *object {
+                            let base_display = format!("{} copy", p.name.as_deref().unwrap_or(&p.object));
+                            let display = if names.contains(&base_display) {
+                                (2u64..).map(|n| format!("{base_display} {n}")).find(|n| !names.contains(n)).unwrap()
+                            } else { base_display };
+                            names.insert(display.clone());
+                            p.at = Some(*at);
+                            p.z = *z;
+                            p.rotate = *rotate;
+                            p.drop = *drop;
+                            p.show = true;
+                            p.name = Some(display);
+                        } else {
+                            p.show = false;
+                        }
+                        state.project.places.push(p);
+                    }
+                }
+                Change::MakeReal { instance } => {
+                    let (base, link) = split_link(instance);
+                    let Some(sref) = state.project.script(base).cloned() else { return Err(invalid(format!("no instance '{instance}'"))) };
+                    if link > 0 && !state.project.places.iter().any(|p| p.instance == base && p.link == link) {
+                        return Err(invalid(format!("no instance '{instance}'")));
+                    }
+                    let has_other_links = state.project.places.iter().any(|p| p.instance == base && p.link != link);
+                    if link == 0 && !has_other_links {
+                        continue;
+                    }
+                    let script = self.compile_ref(modelling, &state, &sref, &[]).map_err(ApplyError::Build)?;
+                    let stem = project::stem(&sref.file);
+                    let prefix = sref.file.rfind(['/', '\\']).map_or("", |i| &sref.file[..=i]);
+                    let file = (2u64..).map(|n| format!("{prefix}{stem}_{n}.{}", program::SCRIPT_EXTENSION))
+                        .find(|file| !state.scripts.contains_key(file) && state.project.script(&project::stem(file)).is_none()).unwrap();
+                    project::script_file_name(&file).map_err(invalid)?;
+                    let name = state.project.fresh_name(&project::stem(&file));
+                    let source = state.scripts.get(&sref.file).unwrap().clone();
+                    state.scripts.insert(file.clone(), source);
+                    state.project.scripts.push(ScriptRef { name: name.clone(), file, params: sref.params.clone() });
+                    let mut moved: Vec<Placement> = script.objects.iter().map(|o| {
+                        state.project.place_link(base, &o.name, link).cloned().unwrap_or_else(|| Placement::new(base, &o.name))
+                    }).collect();
+                    state.project.places.retain(|p| p.instance != base || p.link != link);
+                    for p in &mut moved {
+                        p.instance = name.clone();
+                        p.link = 0;
+                    }
+                    state.project.places.extend(moved);
+                    for t in &mut state.project.test_prints {
+                        if t.instance == base && t.link == link {
+                            t.instance = name.clone();
+                            t.link = 0;
+                        }
+                    }
+                    if link == 0 {
+                        if let Some(promote) = state.project.places.iter().filter(|p| p.instance == base && p.link > 0).map(|p| p.link).min() {
+                            for p in &mut state.project.places {
+                                if p.instance == base && p.link == promote {
+                                    p.link = 0;
+                                }
+                            }
+                            for t in &mut state.project.test_prints {
+                                if t.instance == base && t.link == promote {
+                                    t.link = 0;
+                                }
+                            }
+                        }
                     }
                 }
                 Change::Clone { instance, at } | Change::Copy { instance, at } => {
@@ -1503,6 +1655,14 @@ impl FabModel {
                     let files = Arc::make_mut(&mut state.strokes);
                     Arc::make_mut(files.entry(file.clone()).or_default()).set_clay_pitch(*pitch_mm);
                 }
+                Change::StrokesSet { file, strokes } => {
+                    project::script_file_name(file).map_err(invalid)?;
+                    if !program::is_strokes_file(file) {
+                        return Err(invalid(format!("'{file}' is no strokes file (.{})", program::STROKES_EXTENSION)));
+                    }
+                    let files = Arc::make_mut(&mut state.strokes);
+                    files.insert(file.clone(), strokes.clone());
+                }
                 Change::MeasureRemove { index: measure_index } => {
                     if *measure_index >= state.project.measures.len() {
                         return Err(invalid(format!("no measure {measure_index}")));
@@ -1600,6 +1760,39 @@ impl FabModel {
     pub fn bodies_built(&self, changes: &[Change], head: &Compiled) -> bool {
         let Ok((_, c)) = self.edited(changes) else { return false };
         eval::exact_keys(&c, head).is_some_and(|keys| makepad_csg_brep_model::engine_for(self.context.modelling).built(&keys))
+    }
+
+    /// Lightweight B-rep probe for one instance after applying `changes`: builds only its emitted
+    /// B-rep solid(s) via `Want::Body` (reusing cached steps and warming the cache for commit)
+    /// without tessellation, printability, overlap checks, or touching any other part on the plate.
+    pub fn probe_instance_brep(
+        &self,
+        changes: &[Change],
+        instance: &str,
+        mode: Modelling,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), String> {
+        let (_, c) = self.edited_in(changes, mode).map_err(|e| e.to_string())?;
+        let inst = c.instance(instance).ok_or_else(|| format!("'{instance}' is not on the plate"))?;
+        let p = &inst.script.program;
+        let brep_mode = match mode {
+            Modelling::Fast => makepad_csg_brep_model::Modelling::Fast,
+            Modelling::Exact => makepad_csg_brep_model::Modelling::Exact,
+        };
+        let mut probed = false;
+        for emitted in &inst.script.objects {
+            let Some(solid) = p.solids.get(emitted.solid) else { continue };
+            if matches!(p.graph.node(solid.node).op, makepad_csg_graph::Op::Brep { .. }) {
+                let steps = makepad_csg_graph::eval::brep_steps(&p.graph, solid.node);
+                makepad_csg_brep_model::probe_recipe(steps, brep_mode, cancelled)
+                    .map_err(|f| f.message)?;
+                probed = true;
+            }
+        }
+        if !probed {
+            return Err(format!("'{instance}' has no exact B-rep solid to probe"));
+        }
+        Ok(())
     }
 
     fn fingerprint(expected: Head, changes: &[Change]) -> [u8; 32] {
@@ -1720,7 +1913,17 @@ impl FabModel {
                         }
                     }
                 }
-                Change::Clone { .. } | Change::Copy { .. } => {
+                Change::Clone { .. } | Change::ClonePlaced { .. } | Change::Copy { .. } | Change::CopyPlaced { .. } => {
+                    for i in &c.instances {
+                        if before_compiled.as_ref().is_none_or(|before| before.instance(&i.name).is_none()) {
+                            note(i.name.clone());
+                        }
+                    }
+                }
+                Change::MakeReal { instance } => {
+                    let (base, _) = split_link(instance);
+                    note(base.to_string());
+                    note(instance.clone());
                     for i in &c.instances {
                         if before_compiled.as_ref().is_none_or(|before| before.instance(&i.name).is_none()) {
                             note(i.name.clone());
@@ -1730,7 +1933,7 @@ impl FabModel {
                 Change::MeasureAdd { .. } => note("measures".into()),
                 Change::MeasureSet { index, .. } | Change::MeasureRemove { index } => note(format!("measure/{index}")),
                 Change::TestPrint { name, .. } => note(format!("test_print/{name}")),
-                Change::Stroke { file, .. } | Change::ClayPitch { file, .. } => {
+                Change::Stroke { file, .. } | Change::StrokesSet { file, .. } | Change::ClayPitch { file, .. } => {
                     for i in c.instances.iter().filter(|i| program::strokes_files(i.script.source()).contains(file)) {
                         note(i.name.clone());
                     }

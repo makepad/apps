@@ -133,7 +133,7 @@ script_mod! {
                 }
                 // Fab's own settings (how the 3D views take the mouse, ...) in their flyout
                 FabTip{ text: "Settings: how the 3D views take the mouse"
-                    settings := CapIcon{ a11y: {label: "Settings"} draw_icon +: { svg: crate_resource("self://resources/icons/cog.svg") } }
+                    settings := CapIcon{ a11y: {label: "Settings"} padding: Inset{left: 8.5 right: 8.5 top: 7.5 bottom: 7.5} draw_icon +: { svg: crate_resource("self://resources/icons/cog.svg") } }
                 }
                 CapRule{}
                 FabTip{ text: "Print the sliced plate (asks first)"
@@ -252,6 +252,10 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
         cx.action(ShowPanel(Editor::Printer));
         // The slice to print is the one the view shows; a plate not sliced yet slices now, and
         // the confirm card says how far it is and what still stands in the way.
+        // printing is Print's: the 3D editor leaves Design (modelling) for it
+        if state.modeling() {
+            cx.action(ShellAction::SetModeling(false));
+        }
         if !state.print.can_send() {
             cx.action(ShellAction::SetRenderMode(RenderMode::Slice));
         }

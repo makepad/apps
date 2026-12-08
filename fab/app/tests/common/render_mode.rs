@@ -12,6 +12,11 @@ pub fn control() -> Selector {
 
 /// Picks `mode` ("Normal", "Sliced" or "Force") from Render mode, and waits until it shows.
 pub fn pick(app: &TestApp, mode: &str) {
+    // (Sliced is Print's: Design models, and nothing is sliced there)
+    if mode == "Sliced" {
+        app.locator(Selector::role(Role::Button).name("Plate mode")).wait_visible().press();
+        app.locator(Selector::role(Role::MenuItem).name("Print")).wait_visible().press();
+    }
     app.locator(control()).wait_visible().press();
     app.locator(Selector::role(Role::MenuItem).name(mode)).wait_visible().press();
     wait_shown(app, mode);

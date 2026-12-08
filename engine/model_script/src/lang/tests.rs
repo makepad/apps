@@ -1960,6 +1960,67 @@ fn a_module_isolate_calls_a_library_fn_by_name_with_copied_values() {
     assert!(errors.iter().any(|e| e.message.contains("bad.splash")), "a load error names the library: {errors:?}");
 }
 
+/// Single-source B-rep, mesh and SDF modifiers pass their source through when `off: true`, while
+/// keeping `source` linked as their child in the solid tree; bypassing all operands of a B-rep
+/// boolean under `m.brep.place` evaluates cleanly to an empty mesh.
+#[test]
+fn modifier_bypass_passes_source_through_and_empty_brep_boolean_survives_place() {
+    let pre = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n";
+
+    // B-rep fillet bypassed returns an identity Place around the box while keeping its child link.
+    let brep = eval(&format!(
+        "{pre}let base = m.brep.box({{size: [20mm 20mm 20mm]}})\n\
+         let rounded = m.brep.fillet(base, 3mm, {{off: true}})\n\
+         place(rounded)\n"
+    )).expect("bypassed brep fillet evaluates");
+    let rounded = brep.solid("rounded").expect("rounded solid");
+    assert!(rounded.off);
+    assert_eq!(rounded.children.len(), 1, "source stays in the feature tree");
+    assert!(
+        matches!(
+            brep.graph.node(rounded.node).op,
+            makepad_csg_graph::Op::Brep { op: makepad_csg_graph::BrepOp::Place { at, rotate, scale }, .. }
+            if at == [0.0; 3] && rotate == [0.0; 3] && scale == [1.0; 3]
+        ),
+        "bypassed brep fillet lowers to identity place, got {:?}",
+        brep.graph.node(rounded.node).op
+    );
+
+    // Mesh chamfer bypassed passes source through directly.
+    let mesh = eval(&format!(
+        "{pre}let base = m.box({{size: [20mm 20mm 20mm]}})\n\
+         let ch = m.chamfer(base, 2mm, {{off: true}})\n\
+         place(ch)\n"
+    )).expect("bypassed mesh chamfer evaluates");
+    assert_eq!(mesh.solid("ch").unwrap().node, mesh.solid("base").unwrap().node, "bypassed mesh modifier returns source node");
+
+    // SDF offset bypassed keeps the original sphere bounds (not grown by 5mm).
+    let sdf_on = eval(&format!(
+        "{pre}let s = m.sphere({{radius: 10mm}})\nlet o = m.offset(s, 5mm)\nplace(o)\n"
+    )).expect("active sdf offset");
+    let sdf_off = eval(&format!(
+        "{pre}let s = m.sphere({{radius: 10mm}})\nlet o = m.offset(s, 5mm, {{off: true}})\nplace(o)\n"
+    )).expect("bypassed sdf offset");
+    let extent_x = |p: &Program| match &p.graph.node(p.solid("o").unwrap().node).op {
+        makepad_csg_graph::Op::Field { shape, .. } => shape.max[0] - shape.min[0],
+        other => panic!("expected field, got {other:?}"),
+    };
+    assert!(extent_x(&sdf_on) > extent_x(&sdf_off) + 8.0, "active offset grows bounds: on={} off={}", extent_x(&sdf_on), extent_x(&sdf_off));
+
+    // All operands of a B-rep boolean bypassed under m.brep.place evaluates cleanly to an empty mesh.
+    let all_off = eval(&format!(
+        "{pre}let a = m.brep.box({{size: [20mm 20mm 20mm] off: true}})\n\
+         let b = m.brep.cylinder({{radius: 5mm height: 30mm off: true}})\n\
+         let cut = m.brep.subtract(a, b)\n\
+         let done = m.brep.place(cut, {{}})\n\
+         place(done)\n"
+    )).expect("all-bypassed brep boolean under place must not error");
+    assert!(
+        matches!(&all_off.graph.node(all_off.solid("done").unwrap().node).op, makepad_csg_graph::Op::Mesh { mesh } if mesh.triangles.is_empty()),
+        "all-bypassed brep boolean produces an empty mesh"
+    );
+}
+
 const SKETCH_HEAD: &str = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n";
 
 /// The sketch a mesh extrude (`m.extrude`) was lowered with.

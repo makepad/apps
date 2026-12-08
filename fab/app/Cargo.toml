@@ -121,7 +121,7 @@ makepad-windows-sys = { path = "../../../../libs/windows/sys" }
 
 [lints.rust]
 # Under the JIT (`cfg(relax)`) the live state's owner checks it is entered with no lock held.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)", "cfg(makepad_os)"] }
 
 [dev-dependencies]
 fab-elec-fixtures = { path = "../elec/fixtures" }

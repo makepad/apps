@@ -39,7 +39,7 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
         .collect();
     items.push(MenuItem::new(live_id!(file_recent), "Open Recent").flyout(rows).enabled_if(!state.plates.plates.is_empty()));
     items.extend([
-        MenuItem::new(live_id!(file_plates), "Browse Plates…").key(&keymap::shortcut(Key::Plates)),
+        MenuItem::new(live_id!(file_plates), "Project Browser…").key(&keymap::shortcut(Key::Plates)),
         MenuItem::new(live_id!(file_save_plate), "Save Plate").key(&keymap::shortcut(Key::Save)),
         MenuItem::new(live_id!(file_save_as), "Save Plate As…").key(&keymap::shortcut(Key::SaveAs)),
         MenuItem::new(live_id!(file_import_profiles), "Import Profiles…"),
@@ -71,28 +71,35 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
 }
 
 pub(crate) fn edit_menu(state: &AppState) -> Vec<MenuItem> {
-    let has_sel = !state.scene_state.selection.set.is_empty();
+    let has_parts = !state.scene_state.selection.set.is_empty();
+    let has_sel = has_parts || !crate::tools::sketch::selected(state).is_empty();
     let has_scene = !state.scene.elements.is_empty();
+    let in_mechanics = state.ui.in_mode(PlateMode::Mechanics);
+    let can_edit = !state.slice_blocks_edits() && !in_mechanics;
     vec![
         MenuItem::new(live_id!(edit_undo), "Undo").key(&keymap::shortcut(Key::Undo)),
         MenuItem::new(live_id!(edit_redo), "Redo").key(&keymap::shortcut(Key::Redo)),
         MenuItem::new(live_id!(edit_undo_turn), "Undo the AI's Last Turn").enabled_if(state.ui.undo_turn.is_some()),
         MenuItem::new(live_id!(edit_chat), "Ask the AI…").key(&keymap::shortcut(Key::Chat)),
         MenuItem::sep(),
+        MenuItem::new(live_id!(edit_cut), "Cut").key(&keymap::shortcut(Key::Cut)).enabled_if(has_sel && can_edit),
+        MenuItem::new(live_id!(edit_copy), "Copy").key(&keymap::shortcut(Key::Copy)).enabled_if(has_sel && !in_mechanics),
+        MenuItem::new(live_id!(edit_paste), "Paste").key(&keymap::shortcut(Key::Paste)).enabled_if(state.ui.has_clipboard && can_edit),
+        MenuItem::sep(),
         MenuItem::new(live_id!(edit_select_all), "Select All").enabled_if(has_scene),
-        MenuItem::new(live_id!(edit_deselect), "Deselect All").enabled_if(has_sel),
+        MenuItem::new(live_id!(edit_deselect), "Deselect All").enabled_if(has_parts || crate::tools::sketch::has_any_selection(state)),
         MenuItem::sep(),
         MenuItem::new(live_id!(edit_hide), "Hide Selected")
             .key(&keymap::shortcut(Key::Hide))
-            .enabled_if(has_sel),
+            .enabled_if(has_parts),
         MenuItem::new(live_id!(edit_isolate), "Isolate Selected")
             .key(&keymap::shortcut(Key::Isolate))
-            .enabled_if(has_sel),
+            .enabled_if(has_parts),
         MenuItem::new(live_id!(edit_unhide), "Unhide All").key(&keymap::shortcut(Key::Unhide)),
         MenuItem::sep(),
-        MenuItem::new(live_id!(edit_drop), "Drop to Plate").enabled_if(has_sel),
-        MenuItem::new(live_id!(edit_duplicate_linked), "Duplicate (linked)").key(&keymap::shortcut(Key::DuplicateLinked)).enabled_if(has_sel && !state.slice_blocks_edits() && !state.ui.in_mode(PlateMode::Mechanics)),
-        MenuItem::new(live_id!(edit_duplicate_copy), "Duplicate as copy").key(&keymap::shortcut(Key::DuplicateCopy)).enabled_if(has_sel && !state.slice_blocks_edits() && !state.ui.in_mode(PlateMode::Mechanics)),
+        MenuItem::new(live_id!(edit_drop), "Drop to Plate").enabled_if(has_parts),
+        MenuItem::new(live_id!(edit_duplicate_linked), "Duplicate (linked)").key(&keymap::shortcut(Key::DuplicateLinked)).enabled_if(has_parts && can_edit),
+        MenuItem::new(live_id!(edit_duplicate_copy), "Duplicate as copy").key(&keymap::shortcut(Key::DuplicateCopy)).enabled_if(has_parts && can_edit),
         MenuItem::new(live_id!(edit_arrange), "Arrange Plate").enabled_if(state.plate.parts.len() > 1),
         MenuItem::sep(),
         MenuItem::new(live_id!(edit_model_sources), "3D Model Sources…"),
@@ -135,6 +142,30 @@ pub(crate) fn view_menu(state: &AppState) -> Vec<MenuItem> {
     ]
     .iter()
     .map(|(id, s)| MenuItem::new(*id, s.label()).radio(v.shading == *s))
+    .chain(std::iter::once(MenuItem::sep()))
+    // Viewport matcaps, in a flyout
+    .chain(std::iter::once(MenuItem::new(live_id!(mc_menu), "Matcap").flyout({
+        let mut items: Vec<MenuItem> = [
+            (live_id!(mc_off), Matcap::Off),
+            (live_id!(mc_clay), Matcap::Clay),
+            (live_id!(mc_ceramic), Matcap::Ceramic),
+            (live_id!(mc_chrome), Matcap::Chrome),
+            (live_id!(mc_gold), Matcap::Gold),
+            (live_id!(mc_wax), Matcap::Wax),
+            (live_id!(mc_jade), Matcap::Jade),
+            (live_id!(mc_zebra), Matcap::Zebra),
+            (live_id!(mc_normals), Matcap::Normals),
+        ]
+        .iter()
+        .map(|(id, m)| MenuItem::new(*id, m.label()).radio(v.matcap == *m))
+        .collect();
+        if v.custom_matcap.is_some() {
+            items.push(MenuItem::new(live_id!(mc_custom), Matcap::Custom.label()).radio(v.matcap == Matcap::Custom));
+        }
+        items.push(MenuItem::sep());
+        items.push(MenuItem::new(live_id!(mc_load), "Load Matcap Image…"));
+        items
+    })))
     .chain(std::iter::once(MenuItem::sep()))
     // The render modes: the view's own switch shows the same choice.
     // Normal's look (kept on this machine), then Sliced and what it shows.
@@ -308,6 +339,26 @@ mod tests {
         assert!(matches!(action_for(&state, example("Hinge")), Some(ShellAction::OpenDemo(id)) if id == "a"), "an example sharing a plate ID opens the named demo after a reorder");
         assert!(matches!(action_for(&state, example("Motor")), Some(ShellAction::Notice { view: NoticeView::Plate, text }) if text.contains("Examples")), "a removed example produces the Examples notice");
     }
+
+    #[test]
+    fn edit_menu_cut_copy_paste_enablement_and_commands() {
+        let mut state = AppState::default();
+        let row = |st: &AppState, id: LiveId| edit_menu(st).into_iter().find(|i| i.id == id).expect("menu item exists");
+        assert!(!row(&state, live_id!(edit_cut)).enabled);
+        assert!(!row(&state, live_id!(edit_copy)).enabled);
+        assert!(!row(&state, live_id!(edit_paste)).enabled);
+
+        state.ui.has_clipboard = true;
+        assert!(row(&state, live_id!(edit_paste)).enabled);
+
+        state.scene_state.selection.set.insert(ElementId(0));
+        assert!(row(&state, live_id!(edit_cut)).enabled);
+        assert!(row(&state, live_id!(edit_copy)).enabled);
+
+        assert!(matches!(action_for(&state, live_id!(edit_cut)), Some(ShellAction::Command(c)) if c == "cut"));
+        assert!(matches!(action_for(&state, live_id!(edit_copy)), Some(ShellAction::Command(c)) if c == "copy"));
+        assert!(matches!(action_for(&state, live_id!(edit_paste)), Some(ShellAction::Command(c)) if c == "paste"));
+    }
 }
 
 fn current_path(state: &AppState) -> Option<std::path::PathBuf> {
@@ -359,6 +410,9 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             _ if id == live_id!(edit_redo) => Some(ShellAction::Command("redo".into())),
             _ if id == live_id!(edit_undo_turn) => Some(ShellAction::Command("undo ai turn".into())),
             _ if id == live_id!(edit_chat) => Some(ShellAction::Command("toggle chat".into())),
+            _ if id == live_id!(edit_cut) => Some(ShellAction::Command("cut".into())),
+            _ if id == live_id!(edit_copy) => Some(ShellAction::Command("copy".into())),
+            _ if id == live_id!(edit_paste) => Some(ShellAction::Command("paste".into())),
             _ if id == live_id!(file_reload) => match state.plates.bed() {
                 Some(bed) if !bed.demo => Some(ShellAction::Command("reload plate".into())),
                 _ => current_path(state).map(ShellAction::OpenFile),
@@ -413,6 +467,21 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
                 Some(ShellAction::PresetView(PresetView::Isometric))
             }
             _ if id == live_id!(sh_solid) => Some(ShellAction::SetShading(Shading::Solid)),
+            _ if id == live_id!(mc_off) => Some(ShellAction::SetMatcap(Matcap::Off)),
+            _ if id == live_id!(mc_clay) => Some(ShellAction::SetMatcap(Matcap::Clay)),
+            _ if id == live_id!(mc_ceramic) => Some(ShellAction::SetMatcap(Matcap::Ceramic)),
+            _ if id == live_id!(mc_chrome) => Some(ShellAction::SetMatcap(Matcap::Chrome)),
+            _ if id == live_id!(mc_gold) => Some(ShellAction::SetMatcap(Matcap::Gold)),
+            _ if id == live_id!(mc_wax) => Some(ShellAction::SetMatcap(Matcap::Wax)),
+            _ if id == live_id!(mc_jade) => Some(ShellAction::SetMatcap(Matcap::Jade)),
+            _ if id == live_id!(mc_zebra) => Some(ShellAction::SetMatcap(Matcap::Zebra)),
+            _ if id == live_id!(mc_normals) => Some(ShellAction::SetMatcap(Matcap::Normals)),
+            _ if id == live_id!(mc_custom) => Some(if state.view.custom_matcap.is_some() {
+                ShellAction::SetMatcap(Matcap::Custom)
+            } else {
+                ShellAction::LoadMatcapDialog
+            }),
+            _ if id == live_id!(mc_load) => Some(ShellAction::LoadMatcapDialog),
             _ if id == live_id!(dd_realtime) => Some(ShellAction::SetDragDetail(DragDetail::Realtime)),
             _ if id == live_id!(dd_halfway) => Some(ShellAction::SetDragDetail(DragDetail::Halfway)),
             _ if id == live_id!(dd_full) => Some(ShellAction::SetDragDetail(DragDetail::Full)),

@@ -43,7 +43,7 @@ fn an_old_plate_says_on_its_row_that_it_does_not_read_and_files_no_script_error(
     config.env.insert("MAKEPAD_HAL_BACKEND".into(), "offscreen".into());
     let result = run_with_config(config, |app| {
         app.locator(Selector::role(Role::Window)).wait_visible();
-        app.locator(Selector::role(Role::Tab).name("Plates")).click();
+        app.locator(Selector::role(Role::Tab).name("Project browser")).click();
         // The row is the list's, sent once the fold-in and the list's read of the file are done.
         let row = app.locator(Selector::role(Role::ListItem).name("vase")).wait_visible().snapshot();
         assert!(row.node.description.contains("this Fab cannot read its file"), "the old plate's row: {:?}", row.node.description);

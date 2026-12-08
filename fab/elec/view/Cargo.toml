@@ -45,3 +45,6 @@ makepad-explore-kit = { path = "../../../libs/explore_kit" }
 
 [dev-dependencies]
 fab-elec-fixtures = { path = "../fixtures" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

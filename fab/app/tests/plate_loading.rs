@@ -265,7 +265,7 @@ fn loading(app: TestApp) {
     wait_until(&app, "the first plate's card gone", || card(&app).is_none());
     let first_title = title(&app);
     settled_camera(&app);
-    app.locator(Selector::role(Role::Tab).name("Plates")).click();
+    app.locator(Selector::role(Role::Tab).name("Project browser")).click();
     // a line with the load's job title: the strip's, or the view's rebuilding words
     let strip_has = |app: &TestApp, words: &str| names(app).iter().any(|n| n.contains(&format!("Opening {words}")));
     // from here each load stops at the hold

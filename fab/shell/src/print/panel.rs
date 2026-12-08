@@ -244,15 +244,10 @@ script_mod! {
         flow: Down
         show_bg: true
         draw_bg +: { color: fab.color_editor }
-        // the toolbar: the area's editor selector, Add printer, and the filter
+        // the toolbar: the area's editor selector, Add printer, the filter, then what the editor
+        // shows at its right end (as a view's toolbar has it): the printers, or the jobs sent to
+        // each, a button naming the other and switching to it
         editor_bar := mod.widgets.FabEditorBar{
-            // the printers, or the jobs sent to each
-            view_tabs := View{
-                width: Fit height: Fit flow: Right align: Align{y: 0.5}
-                printers_tab := mod.widgets.FabUnderlineTab{ text: "Printers" a11y: {label: "Printers"} }
-                jobs_tab := mod.widgets.FabUnderlineTab{ text: "Jobs" a11y: {label: "Jobs"} }
-            }
-            mod.widgets.FabVRule{}
             FabTip{ text: "Add a printer: a virtual twin of a printer model, or your network printer"
                 add_printer := mod.widgets.FabIconButton{
                     width: 28 height: 24 padding: Inset{left: 6 right: 6 top: 4 bottom: 4}
@@ -262,6 +257,16 @@ script_mod! {
             }
             // narrows the list to the printers whose names hold every word typed
             search := mod.widgets.FabSearch{width: Fill{min: 80} row +: {input +: {empty_text: "Filter"}}}
+            mod.widgets.FabVRule{}
+            view_switch := View{
+                width: Fit height: Fit flow: Right align: Align{y: 0.5} margin: Inset{right: 4}
+                FabTip{ text: "Show the jobs sent to each printer"
+                    jobs_tab := mod.widgets.FabFlatButton{ height: 24 text: "Jobs" a11y: {label: "Jobs"} }
+                }
+                FabTip{ text: "Show the printers"
+                    printers_tab := mod.widgets.FabFlatButton{ visible: false height: 24 text: "Printers" a11y: {label: "Printers"} }
+                }
+            }
         }
         body := mod.widgets.FabScroll{
             padding: Inset{left: theme.prop_pad right: theme.prop_pad top: #(crate::ui::widgets::PANEL_TOP)}
@@ -415,7 +420,7 @@ script_mod! {
                         header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/gear.svg")}} title +: {text: "Settings"}}}
                         body +: {
                             mode_row := PrintRow{ name +: { text: "Link" }
-                                modes := View{width: Fit height: Fit flow: Right
+                                modes := mod.widgets.FabButtonGroup{
                                     connected := mod.widgets.FabSegmentTab{text: "Connected" a11y: {label: "Connected mode"}}
                                     disconnected := mod.widgets.FabSegmentTab{text: "Virtual" a11y: {label: "Virtual mode"}}
                                 }
@@ -1905,7 +1910,7 @@ impl Widget for FabPrinterPanel {
         }
         // the Printers tab or the Jobs tab
         for (path, jobs) in [(ids!(editor_bar.printers_tab), false), (ids!(editor_bar.jobs_tab), true)] {
-            if self.view.radio_button(cx, path).clicked(actions) && self.jobs_view != jobs {
+            if self.view.button(cx, path).clicked(actions) && self.jobs_view != jobs {
                 self.jobs_view = jobs;
                 self.view.redraw(cx);
             }
@@ -2000,10 +2005,9 @@ impl Widget for FabPrinterPanel {
         // the tab shown, and its body
         self.view.widget(cx, ids!(body)).set_visible(cx, !self.jobs_view);
         self.view.widget(cx, ids!(jobs_body)).set_visible(cx, self.jobs_view);
-        for (path, on) in [(ids!(editor_bar.printers_tab), !self.jobs_view), (ids!(editor_bar.jobs_tab), self.jobs_view)] {
-            let tab = self.view.radio_button(cx, path);
-            if tab.active(cx) != on { tab.set_active(cx, on, Animate::No); }
-        }
+        // the switch names the view not shown
+        self.view.widget(cx, ids!(editor_bar.printers_tab)).set_visible(cx, self.jobs_view);
+        self.view.widget(cx, ids!(editor_bar.jobs_tab)).set_visible(cx, !self.jobs_view);
         if let Some(state) = scope.data.get::<AppState>() {
             self.sync_job_tab(cx, &state.print);
         }

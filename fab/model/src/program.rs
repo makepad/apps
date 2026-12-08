@@ -280,6 +280,22 @@ pub const PAINT_ROOTS: &[RootFn] = &[
 /// The script a new object starts with.
 pub const EMPTY: &str = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n\n";
 
+/// The builder a new part of the Add menu's `shape` starts as (its one statement, a box for a
+/// shape it does not know): the primitives, and the solids built from sketches as presets to
+/// edit (through three rings, along an S, a cup's outline turned about Y).
+pub fn add_preset(shape: &str) -> &'static str {
+    match shape {
+        "cylinder" => "m.cylinder({radius: 10mm height: 20mm segments: 64})",
+        "sphere" => "m.sphere({radius: 12mm segments: 64 rings: 32})",
+        "cone" => "m.cylinder({radius: 12mm top_radius: 0 height: 24mm segments: 64})",
+        "torus" => "m.torus({radius: 14mm tube: 4mm segments: 64 sides: 24})",
+        "loft" => "m.brep.loft({sections: [\n    Section{sketch: Circle{radius: 12mm} at: 0}\n    Section{sketch: Circle{radius: 7mm} at: 12mm}\n    Section{sketch: Circle{radius: 10mm} at: 24mm}\n] plane: @xz})",
+        "sweep" => "m.brep.sweep({sketch: Circle{radius: 4mm} path: [[0, 0, 0] [0, 10mm, 6mm] [0, 20mm, -6mm] [0, 30mm, 0]]})",
+        "revolve" => "m.brep.revolve({sketch: Polygon{points: [[0 0] [12mm 0] [9mm 24mm] [0 24mm]]}})",
+        _ => "m.box({size: [20mm 20mm 20mm] radius: 1mm})",
+    }
+}
+
 /// One object a script emits: a body, a jointed assembly of several, or the bodies
 /// `object([..])` lists.
 #[derive(Clone, Debug, PartialEq)]
@@ -813,6 +829,8 @@ pub struct Placed {
     pub name: Option<String>,
     /// Where the object's model origin sits on the bed (mm).
     pub at: Option<[f64; 2]>,
+    /// Model origin Z (mm) when `drop` is false (may be negative in Design view).
+    pub z: f64,
     /// Degrees about the printer's X, Y, Z.
     pub rotate: [f64; 3],
     /// Factors along the printer's X, Y, Z of the unturned object, before its turn.
@@ -840,6 +858,8 @@ pub struct Instance {
     pub script_instance: String,
     /// Original (0), or a linked clone.
     pub link: u32,
+    /// Declared parameter overrides set on this script instance (`ScriptRef::params`).
+    pub params: Vec<(String, f64)>,
     pub script: Arc<Script>,
     /// One per body of every emitted object on the plate, in emission order.
     pub placed: Vec<Placed>,

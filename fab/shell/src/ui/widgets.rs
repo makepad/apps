@@ -107,7 +107,7 @@ script_mod! {
     // Buttons (momentary) — `Button` owns hover / down / focus / disabled.
     // =====================================================================
 
-    mod.widgets.FabButton = ButtonFlat{
+    mod.widgets.FabButton = ButtonFlatter{
         height: theme.prop_row_height
         width: Fit
         // Text-only: y-align is safe. DrawVector icons must not sit here.
@@ -115,28 +115,29 @@ script_mod! {
         margin: Inset{top: 0 bottom: 0 left: 0 right: 0}
         padding: Inset{left: 9 right: 9 top: 0 bottom: 0}
         label_walk: Walk{ width: Fit height: Fit }
-        // The property kit's field face: no frame at rest, only the keyboard focus ring.
+        // No fill and no outline at rest (solid dark fills visually encode inputs);
+        // subtle hover/press feedback only.
         draw_bg +: {
-            color: fab.color_btn_bg
-            color_hover: fab.color_field_hover
-            color_down: theme.prop_field_active
-            color_focus: fab.color_btn_bg
-            color_disabled: fab.color_editor_alt
+            color: vec4(0.0, 0.0, 0.0, 0.0)
+            color_hover: fab.color_button_hover
+            color_down: fab.color_button_down
+            color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
             border_radius: fab.radius
-            border_size: 1.0
+            border_size: 0.0
             border_color: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_hover: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_down: vec4(0.0, 0.0, 0.0, 0.0)
-            border_color_focus: fab.color_focus_ring
+            border_color_focus: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
         }
         draw_text +: {
             ink_centered: true
-            color: fab.color_btn_ink
-            color_hover: fab.color_btn_ink_hover
-            color_down: fab.color_btn_ink_down
-            color_focus: fab.color_btn_ink_focus
+            color: fab.color_flat_ink
+            color_hover: fab.color_flat_ink_hover
+            color_down: fab.color_flat_ink_down
+            color_focus: fab.color_flat_ink_focus
             color_disabled: fab.color_disabled_ink
             text_style: theme.font_regular{
                 font_size: fab.font_size_ui
@@ -204,19 +205,100 @@ script_mod! {
         }
     }
 
-    mod.widgets.FabButtonAccent = mod.widgets.FabButton{
+    mod.widgets.FabButtonAccent = ButtonFlat{
+        height: theme.prop_row_height
+        width: Fit
+        // Text-only: y-align is safe. DrawVector icons must not sit here.
+        align: Align{x: 0.5 y: 0.5}
+        margin: Inset{top: 0 bottom: 0 left: 0 right: 0}
+        padding: Inset{left: 9 right: 9 top: 0 bottom: 0}
+        label_walk: Walk{ width: Fit height: Fit }
         draw_bg +: {
             color: fab.color_accent
             color_hover: fab.color_accent_hover
             color_down: fab.color_accent_down
             color_focus: fab.color_accent
+            color_disabled: fab.color_editor_alt
+            border_radius: fab.radius
+            border_size: 1.0
+            border_color: vec4(0.0, 0.0, 0.0, 0.0)
+            border_color_hover: vec4(0.0, 0.0, 0.0, 0.0)
+            border_color_down: vec4(0.0, 0.0, 0.0, 0.0)
+            border_color_focus: fab.color_focus_ring
+            border_color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
+            border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
         }
         // its words on the accent's bright face: black, under the pointer and pressed too
         draw_text +: {
+            ink_centered: true
             color: fab.color_text_on_accent
             color_hover: fab.color_text_on_accent
             color_down: fab.color_text_on_accent
             color_focus: fab.color_text_on_accent
+            color_disabled: fab.color_disabled_ink
+            text_style: theme.font_regular{
+                font_size: fab.font_size_ui
+            }
+        }
+        animator: Animator{
+            disabled: {
+                default: @off
+                off: AnimatorState{
+                    from: {all: Forward {duration: 0.0}}
+                    apply: {
+                        draw_bg: {disabled: 0.0}
+                        draw_text: {disabled: 0.0}
+                    }
+                }
+                on: AnimatorState{
+                    from: {all: Forward {duration: fab.anim_fast}}
+                    apply: {
+                        draw_bg: {disabled: 1.0}
+                        draw_text: {disabled: 1.0}
+                    }
+                }
+            }
+            hover: {
+                default: @off
+                off: AnimatorState{
+                    from: {all: Forward {duration: fab.anim_fast}}
+                    apply: {
+                        draw_bg: {down: snap(0.0), hover: 0.0}
+                        draw_text: {down: snap(0.0), hover: 0.0}
+                    }
+                }
+                on: AnimatorState{
+                    from: {all: Snap}
+                    apply: {
+                        draw_bg: {down: snap(0.0), hover: 1.0}
+                        draw_text: {down: snap(0.0), hover: 1.0}
+                    }
+                }
+                down: AnimatorState{
+                    from: {all: Snap}
+                    apply: {
+                        draw_bg: {down: snap(1.0), hover: 1.0}
+                        draw_text: {down: snap(1.0), hover: 1.0}
+                    }
+                }
+            }
+            focus: {
+                default: @off
+                off: AnimatorState{
+                    from: {all: Forward {duration: fab.anim_fast}}
+                    apply: {
+                        draw_bg: {focus: 0.0}
+                        draw_text: {focus: 0.0}
+                    }
+                }
+                on: AnimatorState{
+                    from: {all: Forward {duration: 0.0}}
+                    apply: {
+                        draw_bg: {focus: 1.0}
+                        draw_text: {focus: 1.0}
+                    }
+                }
+            }
         }
     }
 
@@ -235,6 +317,7 @@ script_mod! {
             color_hover: fab.color_button_hover
             color_down: fab.color_button_down
             color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
             border_radius: fab.radius
             border_size: 0.0
         }
@@ -446,6 +529,31 @@ script_mod! {
     // Toggles / segmented — `RadioButton` owns the `active` state.
     // =====================================================================
 
+    // Container for a horizontal group of mutually exclusive segment buttons: no dark input fill,
+    // just a subtle rounded outline framing the group while the active segment wears its highlight
+    // fill (`fab.color_choice_on`).
+    mod.widgets.FabButtonGroup = View{
+        width: Fit
+        height: Fit
+        flow: Right
+        align: Align{y: 0.5}
+        padding: Inset{left: 1 right: 1 top: 1 bottom: 1}
+        show_bg: true
+        draw_bg +: {
+            outline_color: uniform(fab.color_group_border)
+            radius: uniform(fab.radius)
+            pixel: fn() {
+                let dpi = self.draw_pass.dpi_factor
+                let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos + vec2(0.5)
+                let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos - vec2(0.5)
+                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.radius)
+                sdf.stroke(self.outline_color, 0.5)
+                return sdf.result
+            }
+        }
+    }
+
     // Text pill (workspaces, N-panel tabs). Text-only: y-align is safe.
     mod.widgets.FabSegmentTab = RadioButtonTab{
         height: theme.prop_row_height
@@ -458,22 +566,22 @@ script_mod! {
         label_walk: Walk{ width: Fit height: Fit margin: Inset{left: 0 right: 0 top: 0 bottom: 0} }
         label_align: Align{x: 0.5 y: 0.5}
         icon_walk: Walk{ width: 0 height: 0 }
-        // The property kit's choice look: field faces framed only by the keyboard focus ring, the
-        // answer a lighter face in the full ink, the others in the quiet ink.
+        // No fill and no outline at rest (solid dark fills encode inputs); the active choice gets
+        // the highlight pill in the full ink, the others sit cleanly in the quiet ink.
         draw_bg +: {
-            color: fab.color_field
-            color_hover: fab.color_field_hover
-            color_down: theme.prop_field_active
+            color: vec4(0.0, 0.0, 0.0, 0.0)
+            color_hover: fab.color_button_hover
+            color_down: fab.color_button_down
             color_active: fab.color_choice_on
-            color_focus: fab.color_field
-            color_disabled: fab.color_editor_alt
+            color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
             border_radius: fab.radius
-            border_size: 1.0
+            border_size: 0.0
             border_color: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_hover: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_down: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_active: vec4(0.0, 0.0, 0.0, 0.0)
-            border_color_focus: fab.color_focus_ring
+            border_color_focus: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
         }
@@ -483,7 +591,7 @@ script_mod! {
             color_hover: fab.color_segment_ink_hover
             color_down: fab.color_segment_ink_down
             color_active: fab.color_segment_ink_active
-            color_focus: fab.color_segment_ink
+            color_focus: fab.color_segment_ink_active
             color_disabled: fab.color_disabled_ink
             text_style: theme.font_regular{
                 font_size: fab.font_size_ui
@@ -618,8 +726,8 @@ script_mod! {
         draw_text +: {
             pixel: fn() { return self.sample_text_pixel() }
             color: mix(fab.color_text_dim, fab.color_text, 0.5)
-            color_hover: fab.color_text
-            color_down: fab.color_text
+            color_hover: fab.color_text_hover
+            color_down: fab.color_text_hover
             color_active: fab.color_text_active
             // (the one just clicked keeps the keyboard: it reads as chosen, not as rest)
             color_focus: fab.color_text_active
@@ -642,12 +750,12 @@ script_mod! {
             color_focus: vec4(0.0, 0.0, 0.0, 0.0)
             color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
             border_radius: fab.radius
-            border_size: 1.0
+            border_size: 0.0
             border_color: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_hover: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_down: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_active: vec4(0.0, 0.0, 0.0, 0.0)
-            border_color_focus: fab.color_focus_ring
+            border_color_focus: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
             border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
         }
@@ -904,8 +1012,19 @@ script_mod! {
             ink_centered: true
             color: fab.color_text
             color_hover: fab.color_text_hover
+            color_down: fab.color_text_hover
+            color_focus: fab.color_text_hover
             color_active: fab.color_text
             color_disabled: fab.color_text_dim
+            get_color: fn() {
+                return self.color
+                    .mix(self.color_active, self.active)
+                    .mix(self.color_focus, self.focus)
+                    .mix(self.color_hover, self.hover)
+                    .mix(self.color_down, self.down)
+                    .mix(self.color_error, self.error)
+                    .mix(self.color_disabled, self.disabled)
+            }
             text_style: theme.font_regular{
                 font_size: fab.font_size_ui
             }
@@ -914,6 +1033,23 @@ script_mod! {
 
     mod.widgets.PropCheckBox = mod.widgets.PropCheckBox{
         label_walk: Walk{width: Fill height: Fit margin: Inset{left: 19}}
+        draw_text +: {
+            color: fab.color_text
+            color_hover: fab.color_text_hover
+            color_down: fab.color_text_hover
+            color_focus: fab.color_text_hover
+            color_active: fab.color_text
+            color_disabled: fab.color_text_dim
+            get_color: fn() {
+                return self.color
+                    .mix(self.color_active, self.active)
+                    .mix(self.color_focus, self.focus)
+                    .mix(self.color_hover, self.hover)
+                    .mix(self.color_down, self.down)
+                    .mix(self.color_error, self.error)
+                    .mix(self.color_disabled, self.disabled)
+            }
+        }
         draw_bg +: {
             size: uniform(13.0)
             border_radius: uniform(1.5)
@@ -969,9 +1105,9 @@ script_mod! {
     // The row sets the height, as for the property kit's fields: a desktop sheet gives a
     // TextInput a field's height of its own, which stood the field taller than its row (a button
     // beside it, a tree row it renames in) and put the text below the row's middle.
-    // A text field: a #00000020 fill; its outline #00000040 at rest, #ffffff20 under the
-    // pointer and with focus.
-    mod.widgets.FabInput = TextInput{
+    // Flat input well matching `ValueInput` / `PropDropDown`: no bevel, no outline at rest,
+    // subtle `#ffffff20` hairline outline under the pointer and while focused.
+    mod.widgets.FabInput = TextInputFlat{
         height: theme.prop_row_height
         min_height: 0
         width: Fill
@@ -985,19 +1121,22 @@ script_mod! {
             color_down: uniform(fab.color_input_field_hover)
             color_empty: uniform(fab.color_input_field)
             color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+            border_size: 1.0
             border_radius: theme.prop_radius
             border_color: uniform(#x00000000)
             border_color_hover: uniform(#xffffff20)
             border_color_focus: uniform(#xffffff20)
             border_color_down: uniform(#xffffff20)
             border_color_empty: uniform(#x00000000)
+            border_color_disabled: uniform(#x00000000)
+            border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
         }
         draw_text +: {
             ink_centered: true
-            color: fab.color_text_input
-            color_hover: fab.color_text_input
-            color_focus: fab.color_text_input
-            color_down: fab.color_text_input
+            color: fab.color_value_unfocused
+            color_hover: fab.color_value_unfocused
+            color_focus: fab.color_text_input_hover
+            color_down: fab.color_text_input_down
             color_disabled: fab.color_text_input_muted
             color_empty: fab.color_text_input_dim
             color_empty_hover: fab.color_text_input_dim
@@ -1052,7 +1191,7 @@ script_mod! {
     // starts with one, so the tab bar above holds only the area's tabs.
     // A row of tools that scrolls sideways once it is wider than its room: a drag (from a button
     // too) or the mouse wheel moves it, with no bar drawn. `mask` covers its side padding with
-    // the editor ground, so tools scrolled under the area's selector or close button go under.
+    // the editor ground, so tools scrolled under the area's selector go under.
     mod.widgets.FabToolScrollBase = #(FabToolScroll::register_widget(vm))
     mod.widgets.FabToolScroll = set_type_default() do mod.widgets.FabToolScrollBase{
         width: Fill height: Fit flow: Right
@@ -1084,7 +1223,6 @@ script_mod! {
                 return vec4(g.xyz * g.w * (1.0 - foot), g.w + foot * (1.0 - g.w))
             }
         }
-        // (the right end is the tab's close button's, drawn by the notch layer)
         padding: Inset{left: #(crate::ui::area_notch::TOOLBAR_SLOT) right: #(crate::ui::area_notch::TOOLBAR_END)}
         // a rule after the selector: what follows is this editor's own
         rule := mod.widgets.FabVRule{}
@@ -1105,7 +1243,7 @@ script_mod! {
             height: Fill
             flow: Overlay
             align: Align{x: 0.0 y: 0.5}
-            input := TextInput{
+            input := TextInputFlat{
                 width: Fill
                 height: Fill
                 min_height: 0
@@ -1127,14 +1265,15 @@ script_mod! {
                     border_color_focus: uniform(#xffffff20)
                     border_color_down: uniform(#xffffff20)
                     border_color_empty: uniform(#x00000000)
+                    border_color_disabled: uniform(#x00000000)
                     border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
                 }
                 draw_text +: {
                     ink_centered: true
-                    color: fab.color_text_input
-                    color_hover: fab.color_text_input
-                    color_focus: fab.color_text_input
-                    color_down: fab.color_text_input
+                    color: fab.color_value_unfocused
+                    color_hover: fab.color_value_unfocused
+                    color_focus: fab.color_text_input_hover
+                    color_down: fab.color_text_input_down
                     color_disabled: fab.color_text_input_muted
                     color_empty: fab.color_text_input_dim
                     color_empty_hover: fab.color_text_input_dim
@@ -1206,22 +1345,22 @@ script_mod! {
                 default: @off
                 off: AnimatorState{
                     from: {all: Forward {duration: fab.anim_fast}}
-                    apply: { draw_bg: {hover: 0.0} }
+                    apply: { draw_bg: {hover: 0.0} title: { draw_text: {hover: 0.0} } }
                 }
                 on: AnimatorState{
                     from: {all: Snap}
-                    apply: { draw_bg: {hover: 1.0} }
+                    apply: { draw_bg: {hover: 1.0} title: { draw_text: {hover: 1.0} } }
                 }
             }
             down: {
                 default: @off
                 off: AnimatorState{
                     from: {all: Forward {duration: fab.anim_fast}}
-                    apply: { draw_bg: {down: 0.0} }
+                    apply: { draw_bg: {down: 0.0} title: { draw_text: {down: 0.0} } }
                 }
                 on: AnimatorState{
                     from: {all: Snap}
-                    apply: { draw_bg: {down: 1.0} }
+                    apply: { draw_bg: {down: 1.0} title: { draw_text: {down: 1.0} } }
                 }
             }
         }
@@ -1248,6 +1387,14 @@ script_mod! {
         title := mod.widgets.FabHeaderLabel{
             height: Fit
             text: "Panel"
+            draw_text +: {
+                hover: instance(0.0)
+                down: instance(0.0)
+                color_hover: uniform(fab.color_text_hover)
+                get_color: fn() {
+                    return self.color.mix(self.color_hover, max(self.hover, self.down))
+                }
+            }
         }
         Filler{}
     }
@@ -1283,28 +1430,294 @@ script_mod! {
     // shared sheet and before every panel, so all of the app's rows take it.
     mod.widgets.PropRow = mod.widgets.PropRow{ label +: { draw_text +: { color: fab.color_text } } }
     mod.widgets.PropNumberRow = mod.widgets.PropNumberRow{ label +: { draw_text +: { color: fab.color_text } } }
+    mod.widgets.PopupMenuItem = mod.widgets.PopupMenuItem{
+        draw_bg +: {
+            color_hover: uniform(fab.color_menu_row_hover)
+            color_active: uniform(fab.color_menu_row_hover)
+        }
+        draw_text +: {
+            color: fab.color_text
+            color_hover: uniform(fab.color_text_hover)
+            color_active: uniform(fab.color_text_active)
+            color_disabled: uniform(fab.color_text_dim)
+        }
+    }
     mod.widgets.PropDropDown = mod.widgets.PropDropDown{
-        draw_bg +: { color: uniform(fab.color_field) }
-        draw_text +: { color: fab.color_text color_dim: uniform(fab.color_text_dim) }
+        draw_bg +: {
+            color: uniform(fab.color_field)
+            arrow_color: uniform(fab.color_text_muted)
+            arrow_color_hot: uniform(fab.color_text_hover)
+            arrow_color_disabled: uniform(fab.color_text_dim)
+            pixel: fn() {
+                let dpi = self.draw_pass.dpi_factor
+                let px = 1.0 / dpi
+                let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos
+                let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos
+                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                let face = self.color.mix(self.color_hover, self.hover).mix(self.color_disabled, self.disabled)
+                sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.border_radius)
+                sdf.fill(face.mix(self.accent, self.marked * 0.18))
+                if self.keyboard_focus > 0.5 {
+                    sdf.box(lo.x + px * 0.5, lo.y + px * 0.5, hi.x - lo.x - px, hi.y - lo.y - px, self.border_radius)
+                    sdf.stroke(self.focus_color, px * 0.5)
+                }
+                let rx = floor(2.5 * dpi) / dpi
+                let dy_top = floor(rx * 0.5 * dpi) / dpi
+                let dy_bot = rx - dy_top
+                let cx = (floor((self.rect_pos.x + hi.x - 7.0 - rx) * dpi) + 0.5) / dpi - self.rect_pos.x
+                let cy = (floor((self.rect_pos.y + (lo.y + hi.y) * 0.5 + 0.25) * dpi) + 0.5) / dpi - self.rect_pos.y
+                let p0 = vec2(cx - rx, cy - dy_top)
+                let p1 = vec2(cx, cy + dy_bot)
+                let p2 = vec2(cx + rx, cy - dy_top)
+                sdf.move_to(p0.x, p0.y)
+                sdf.line_to(p1.x, p1.y)
+                sdf.line_to(p2.x, p2.y)
+                let hot = max(max(self.hover, self.down), self.focus)
+                let ink = self.arrow_color.mix(self.arrow_color_hot, hot).mix(self.arrow_color_disabled, self.disabled)
+                sdf.stroke(ink, 0.5)
+                return sdf.result
+            }
+        }
+        draw_text +: {
+            color: fab.color_value_unfocused
+            color_hover: fab.color_text_hover
+            color_dim: uniform(fab.color_text_dim)
+            get_color: fn() {
+                let hot = max(self.down, self.focus)
+                return self.color
+                    .mix(self.color_dim, self.mixed)
+                    .mix(self.color_hover, hot)
+                    .mix(self.color_disabled, self.disabled)
+            }
+        }
     }
     mod.widgets.PropSegmented = mod.widgets.PropSegmented{
-        draw_bg +: { color: fab.color_field }
-        draw_text +: { color: fab.color_text_dim }
-        draw_text_selected +: { color: fab.color_text }
+        draw_bg +: {
+            color: #x00000000
+            outline_color: uniform(fab.color_group_border)
+            pixel: fn() {
+                let dpi = self.draw_pass.dpi_factor
+                let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos + vec2(0.5)
+                let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos - vec2(0.5)
+                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.radius)
+                if self.marked > 0.0 {
+                    sdf.fill_keep(vec4(self.accent.rgb, self.accent.a * self.marked * 0.18))
+                }
+                sdf.stroke(self.outline_color, 0.5)
+                return sdf.result
+            }
+        }
+        draw_pill +: {
+            color: fab.color_choice_on
+            color_hover: uniform(fab.color_menu_row_hover)
+        }
+        draw_text +: { color: fab.color_text }
+        draw_text_selected +: { color: fab.color_text_active }
     }
     mod.widgets.PropChoice = mod.widgets.PropChoice{
-        seg +: { draw_bg +: { color: fab.color_field } draw_text +: { color: fab.color_text_dim } draw_text_selected +: { color: fab.color_text } }
-        pick +: { draw_bg +: { color: uniform(fab.color_field) } draw_text +: { color: fab.color_text color_dim: uniform(fab.color_text_dim) } }
+        seg +: {
+            draw_bg +: {
+                color: #x00000000
+                outline_color: uniform(fab.color_group_border)
+                pixel: fn() {
+                    let dpi = self.draw_pass.dpi_factor
+                    let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos + vec2(0.5)
+                    let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos - vec2(0.5)
+                    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                    sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.radius)
+                    if self.marked > 0.0 {
+                        sdf.fill_keep(vec4(self.accent.rgb, self.accent.a * self.marked * 0.18))
+                    }
+                    sdf.stroke(self.outline_color, 0.5)
+                    return sdf.result
+                }
+            }
+            draw_pill +: {
+                color: fab.color_choice_on
+                color_hover: uniform(fab.color_menu_row_hover)
+            }
+            draw_text +: { color: fab.color_text }
+            draw_text_selected +: { color: fab.color_text_active }
+        }
+        pick +: {
+            draw_bg +: {
+                color: uniform(fab.color_field)
+                arrow_color: uniform(fab.color_text_muted)
+                arrow_color_hot: uniform(fab.color_text_hover)
+                arrow_color_disabled: uniform(fab.color_text_dim)
+                pixel: fn() {
+                    let dpi = self.draw_pass.dpi_factor
+                    let px = 1.0 / dpi
+                    let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos
+                    let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos
+                    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                    let face = self.color.mix(self.color_hover, self.hover).mix(self.color_disabled, self.disabled)
+                    sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.border_radius)
+                    sdf.fill(face.mix(self.accent, self.marked * 0.18))
+                    if self.keyboard_focus > 0.5 {
+                        sdf.box(lo.x + px * 0.5, lo.y + px * 0.5, hi.x - lo.x - px, hi.y - lo.y - px, self.border_radius)
+                        sdf.stroke(self.focus_color, px * 0.5)
+                    }
+                    let rx = floor(2.5 * dpi) / dpi
+                    let dy_top = floor(rx * 0.5 * dpi) / dpi
+                    let dy_bot = rx - dy_top
+                    let cx = (floor((self.rect_pos.x + hi.x - 7.0 - rx) * dpi) + 0.5) / dpi - self.rect_pos.x
+                    let cy = (floor((self.rect_pos.y + (lo.y + hi.y) * 0.5 + 0.25) * dpi) + 0.5) / dpi - self.rect_pos.y
+                    let p0 = vec2(cx - rx, cy - dy_top)
+                    let p1 = vec2(cx, cy + dy_bot)
+                    let p2 = vec2(cx + rx, cy - dy_top)
+                    sdf.move_to(p0.x, p0.y)
+                    sdf.line_to(p1.x, p1.y)
+                    sdf.line_to(p2.x, p2.y)
+                    let hot = max(max(self.hover, self.down), self.focus)
+                    let ink = self.arrow_color.mix(self.arrow_color_hot, hot).mix(self.arrow_color_disabled, self.disabled)
+                    sdf.stroke(ink, 0.5)
+                    return sdf.result
+                }
+            }
+            draw_text +: {
+                color: fab.color_value_unfocused
+                color_hover: fab.color_text_hover
+                color_dim: uniform(fab.color_text_dim)
+                get_color: fn() {
+                    let hot = max(self.down, self.focus)
+                    return self.color
+                        .mix(self.color_dim, self.mixed)
+                        .mix(self.color_hover, hot)
+                        .mix(self.color_disabled, self.disabled)
+                }
+            }
+        }
     }
     mod.widgets.PropDropDownRow = mod.widgets.PropDropDownRow{
         label +: { draw_text +: { color: fab.color_text } }
-        value +: { pick +: { draw_bg +: { color: uniform(fab.color_field) } draw_text +: { color: fab.color_text color_dim: uniform(fab.color_text_dim) } } }
+        value +: { pick +: {
+            draw_bg +: {
+                color: uniform(fab.color_field)
+                arrow_color: uniform(fab.color_text_muted)
+                arrow_color_hot: uniform(fab.color_text_hover)
+                arrow_color_disabled: uniform(fab.color_text_dim)
+                pixel: fn() {
+                    let dpi = self.draw_pass.dpi_factor
+                    let px = 1.0 / dpi
+                    let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos
+                    let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos
+                    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                    let face = self.color.mix(self.color_hover, self.hover).mix(self.color_disabled, self.disabled)
+                    sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.border_radius)
+                    sdf.fill(face.mix(self.accent, self.marked * 0.18))
+                    if self.keyboard_focus > 0.5 {
+                        sdf.box(lo.x + px * 0.5, lo.y + px * 0.5, hi.x - lo.x - px, hi.y - lo.y - px, self.border_radius)
+                        sdf.stroke(self.focus_color, px * 0.5)
+                    }
+                    let rx = floor(2.5 * dpi) / dpi
+                    let dy_top = floor(rx * 0.5 * dpi) / dpi
+                    let dy_bot = rx - dy_top
+                    let cx = (floor((self.rect_pos.x + hi.x - 7.0 - rx) * dpi) + 0.5) / dpi - self.rect_pos.x
+                    let cy = (floor((self.rect_pos.y + (lo.y + hi.y) * 0.5 + 0.25) * dpi) + 0.5) / dpi - self.rect_pos.y
+                    let p0 = vec2(cx - rx, cy - dy_top)
+                    let p1 = vec2(cx, cy + dy_bot)
+                    let p2 = vec2(cx + rx, cy - dy_top)
+                    sdf.move_to(p0.x, p0.y)
+                    sdf.line_to(p1.x, p1.y)
+                    sdf.line_to(p2.x, p2.y)
+                    let hot = max(max(self.hover, self.down), self.focus)
+                    let ink = self.arrow_color.mix(self.arrow_color_hot, hot).mix(self.arrow_color_disabled, self.disabled)
+                    sdf.stroke(ink, 0.5)
+                    return sdf.result
+                }
+            }
+            draw_text +: {
+                color: fab.color_value_unfocused
+                color_hover: fab.color_text_hover
+                color_dim: uniform(fab.color_text_dim)
+                get_color: fn() {
+                    let hot = max(self.down, self.focus)
+                    return self.color
+                        .mix(self.color_dim, self.mixed)
+                        .mix(self.color_hover, hot)
+                        .mix(self.color_disabled, self.disabled)
+                }
+            }
+        } }
     }
     mod.widgets.PropSegmentedRow = mod.widgets.PropSegmentedRow{
         label +: { draw_text +: { color: fab.color_text } }
         value +: { choice +: {
-            seg +: { draw_bg +: { color: fab.color_field } draw_text +: { color: fab.color_text_dim } draw_text_selected +: { color: fab.color_text } }
-            pick +: { draw_bg +: { color: uniform(fab.color_field) } draw_text +: { color: fab.color_text color_dim: uniform(fab.color_text_dim) } }
+            seg +: {
+                draw_bg +: {
+                    color: #x00000000
+                    outline_color: uniform(fab.color_group_border)
+                    pixel: fn() {
+                        let dpi = self.draw_pass.dpi_factor
+                        let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos + vec2(0.5)
+                        let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos - vec2(0.5)
+                        let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                        sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.radius)
+                        if self.marked > 0.0 {
+                            sdf.fill_keep(vec4(self.accent.rgb, self.accent.a * self.marked * 0.18))
+                        }
+                        sdf.stroke(self.outline_color, 0.5)
+                        return sdf.result
+                    }
+                }
+                draw_pill +: {
+                    color: fab.color_choice_on
+                    color_hover: uniform(fab.color_menu_row_hover)
+                }
+                draw_text +: { color: fab.color_text }
+                draw_text_selected +: { color: fab.color_text_active }
+            }
+            pick +: {
+                draw_bg +: {
+                    color: uniform(fab.color_field)
+                    arrow_color: uniform(fab.color_text_muted)
+                    arrow_color_hot: uniform(fab.color_text_hover)
+                    arrow_color_disabled: uniform(fab.color_text_dim)
+                    pixel: fn() {
+                        let dpi = self.draw_pass.dpi_factor
+                        let px = 1.0 / dpi
+                        let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos
+                        let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos
+                        let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                        let face = self.color.mix(self.color_hover, self.hover).mix(self.color_disabled, self.disabled)
+                        sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.border_radius)
+                        sdf.fill(face.mix(self.accent, self.marked * 0.18))
+                        if self.keyboard_focus > 0.5 {
+                            sdf.box(lo.x + px * 0.5, lo.y + px * 0.5, hi.x - lo.x - px, hi.y - lo.y - px, self.border_radius)
+                            sdf.stroke(self.focus_color, px * 0.5)
+                        }
+                        let rx = floor(2.5 * dpi) / dpi
+                        let dy_top = floor(rx * 0.5 * dpi) / dpi
+                        let dy_bot = rx - dy_top
+                        let cx = (floor((self.rect_pos.x + hi.x - 7.0 - rx) * dpi) + 0.5) / dpi - self.rect_pos.x
+                        let cy = (floor((self.rect_pos.y + (lo.y + hi.y) * 0.5 + 0.25) * dpi) + 0.5) / dpi - self.rect_pos.y
+                        let p0 = vec2(cx - rx, cy - dy_top)
+                        let p1 = vec2(cx, cy + dy_bot)
+                        let p2 = vec2(cx + rx, cy - dy_top)
+                        sdf.move_to(p0.x, p0.y)
+                        sdf.line_to(p1.x, p1.y)
+                        sdf.line_to(p2.x, p2.y)
+                        let hot = max(max(self.hover, self.down), self.focus)
+                        let ink = self.arrow_color.mix(self.arrow_color_hot, hot).mix(self.arrow_color_disabled, self.disabled)
+                        sdf.stroke(ink, 0.5)
+                        return sdf.result
+                    }
+                }
+                draw_text +: {
+                    color: fab.color_value_unfocused
+                    color_hover: fab.color_text_hover
+                    color_dim: uniform(fab.color_text_dim)
+                    get_color: fn() {
+                        let hot = max(self.down, self.focus)
+                        return self.color
+                            .mix(self.color_dim, self.mixed)
+                            .mix(self.color_hover, hot)
+                            .mix(self.color_disabled, self.disabled)
+                    }
+                }
+            }
         } }
     }
     mod.widgets.PropCheckRow = mod.widgets.PropCheckRow{
@@ -1326,11 +1739,18 @@ script_mod! {
         // value starts just past them, not the library's wider 14 pt in
         arrow_zone: 10.0
         // the name inside the field (a number's, an axis's): at its left in the first voice, the
-        // value at its right in the second; a value that is not the field's own (mixed,
-        // inherited, read-only) quieter still
+        // value dimmed while unfocused and lighting up when focused, scrubbed, or typed
         draw_label +: {color: fab.color_text text_style: theme.font_regular{font_size: theme.prop_font_size line_spacing: 1.0}}
-        labelled_value_color: fab.color_text_dim
-        muted_color: fab.color_text_dim
+        draw_text +: {color: fab.color_text_hover}
+        draw_arrows +: {color_hover: uniform(fab.color_text_hover)}
+        text_input +: {
+            draw_text +: {
+                get_color: fn() { return self.color.mix(fab.color_text_hover, self.focus) }
+            }
+        }
+        labelled_value_color: fab.color_value_unfocused
+        unfocused_value_color: fab.color_value_unfocused
+        muted_color: fab.color_value_unfocused
         draw_bg +: {
             color: uniform(fab.color_field)
             fill_color: uniform(#xffffff10)
@@ -1370,8 +1790,17 @@ script_mod! {
         }
     }
     mod.widgets.PropNumberRow = mod.widgets.PropNumberRow{
+        label +: { draw_text +: { color: fab.color_text } }
         value +: {
             num := mod.widgets.ValueInput{width: Fill height: Fill min_height: 0}
+        }
+    }
+    mod.widgets.PropTextInput = mod.widgets.PropTextInput{
+        draw_text +: {
+            color: fab.color_value_unfocused
+            color_hover: fab.color_value_unfocused
+            color_focus: fab.color_text_hover
+            color_down: fab.color_text_hover
         }
     }
 
@@ -1738,8 +2167,10 @@ fn with_children<R>(w: &WidgetRef, f: impl FnOnce(&mut SmallVec<[(LiveId, Widget
 /// slide aside (`SectionMove`). Call from the editor's `handle_event` with every event (its
 /// animation runs on its frames), before `section_headers` and before the sections get it: the
 /// press is the grip's, so its header neither folds nor starts a fold drag. `redraw` is the
-/// editor's area. O(sections) per event.
-pub(crate) fn section_reorder(cx: &mut Cx, event: &Event, key: LiveId, sections: &[(LiveId, WidgetRef, WidgetRef)], redraw: Area) {
+/// editor's area. Returns `true` when the drag or settle state updated and requested a redraw
+/// (callers whose sections live inside a nested `new_batch` view must redraw that batch too).
+/// O(sections) per event.
+pub(crate) fn section_reorder(cx: &mut Cx, event: &Event, key: LiveId, sections: &[(LiveId, WidgetRef, WidgetRef)], redraw: Area) -> bool {
     match event {
         Event::MouseDown(e) if e.button.is_primary() && cx.global::<Headers>().moving.is_none() => {
             // the sections shown, top to bottom, and which one's grip the press is on
@@ -1750,12 +2181,15 @@ pub(crate) fn section_reorder(cx: &mut Cx, event: &Event, key: LiveId, sections:
                 let rect = slot.area().rect(cx);
                 if !hdr.is_valid(cx) || rect.size.y <= 0.0 { continue; }
                 let h = hdr.rect(cx);
+                let clipped = hdr.clipped_rect(cx);
                 let zone = Rect { pos: dvec2(h.pos.x + h.size.x - GRIP_ZONE, h.pos.y), size: dvec2(GRIP_ZONE, h.size.y) };
-                let on = section.as_prop_section().header().widget(cx, ids!(hdr.grip)).visible() && zone.contains(e.abs);
+                let on = section.as_prop_section().header().widget(cx, ids!(hdr.grip)).visible()
+                    && clipped.contains(e.abs)
+                    && zone.contains(e.abs);
                 shown.push((*id, rect, on.then_some(hdr)));
             }
             shown.sort_by(|a, b| a.1.pos.y.total_cmp(&b.1.pos.y));
-            let Some(k) = shown.iter().position(|s| s.2.is_some()) else { return };
+            let Some(k) = shown.iter().position(|s| s.2.is_some()) else { return false };
             if let Some(hdr) = shown[k].2 {
                 e.handled.set(hdr);
             }
@@ -1784,13 +2218,16 @@ pub(crate) fn section_reorder(cx: &mut Cx, event: &Event, key: LiveId, sections:
                 frame: cx.new_next_frame(), last: None, redraw,
             });
             cx.redraw_area(redraw);
+            true
         }
         Event::MouseMove(e) => {
-            let Some(m) = cx.global::<Headers>().moving.as_mut().filter(|m| m.key == key && m.settle.is_none()) else { return };
+            let Some(m) = cx.global::<Headers>().moving.as_mut().filter(|m| m.key == key && m.settle.is_none()) else { return false };
             m.pointer = e.abs.y;
-            // it lands where its middle is among the others' middles
-            let middle = m.held_top() + m.room * 0.5;
-            let slot = m.others.iter().filter(|(_, top, room)| top + room * 0.5 < middle).count();
+            // Crossing neighbor j swaps held_top between top_j (above j) and top_j + room_j
+            // (below j); the symmetric midpoint for held_top is top_j + room_j * 0.5 regardless
+            // of how tall the held section itself is.
+            let top_now = m.held_top();
+            let slot = m.others.iter().filter(|(_, top, room)| top + room * 0.5 < top_now).count();
             if slot != m.slot {
                 m.slot = slot;
                 for (j, (id, _, _)) in m.others.iter().enumerate() {
@@ -1799,15 +2236,16 @@ pub(crate) fn section_reorder(cx: &mut Cx, event: &Event, key: LiveId, sections:
                     }
                 }
             }
-            let (redraw, frame) = (m.redraw, m.frame);
-            let _ = frame;
+            let redraw = m.redraw;
+            e.handled.set(redraw);
             cx.set_cursor(MouseCursor::Move);
             let next = cx.new_next_frame();
             if let Some(m) = cx.global::<Headers>().moving.as_mut() { m.frame = next; }
             cx.redraw_area(redraw);
+            true
         }
         Event::MouseUp(_) => {
-            let Some(m) = cx.global::<Headers>().moving.as_mut().filter(|m| m.key == key && m.settle.is_none()) else { return };
+            let Some(m) = cx.global::<Headers>().moving.as_mut().filter(|m| m.key == key && m.settle.is_none()) else { return false };
             // the order kept: the others, the held one at its place
             let mut order: Vec<LiveId> = m.others.iter().map(|(id, _, _)| *id).collect();
             order.insert(m.slot.min(order.len()), m.id);
@@ -1826,9 +2264,10 @@ pub(crate) fn section_reorder(cx: &mut Cx, event: &Event, key: LiveId, sections:
             if let Some(m) = cx.global::<Headers>().moving.as_mut() { m.frame = next; }
             cx.global::<SectionOrder>().0.insert(key, order);
             cx.redraw_area(redraw);
+            true
         }
         Event::NextFrame(ne) => {
-            let Some(m) = cx.global::<Headers>().moving.as_mut().filter(|m| m.key == key && ne.set.contains(&m.frame)) else { return };
+            let Some(m) = cx.global::<Headers>().moving.as_mut().filter(|m| m.key == key && ne.set.contains(&m.frame)) else { return false };
             let dt = m.last.map_or(1.0 / 60.0, |t| (ne.time - t).clamp(0.0, 0.05));
             m.last = Some(ne.time);
             // eased toward where each is going (about 80 ms to all but there)
@@ -1851,8 +2290,9 @@ pub(crate) fn section_reorder(cx: &mut Cx, event: &Event, key: LiveId, sections:
                 if let Some(m) = cx.global::<Headers>().moving.as_mut() { m.frame = next; }
             }
             cx.redraw_area(redraw);
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1876,8 +2316,8 @@ struct FoldDrag {
 /// O(sections log sections) per mouse event; other events return at once.
 pub(crate) fn section_headers<'a>(cx: &mut Cx, event: &Event, sections: impl IntoIterator<Item = &'a WidgetRef>) {
     let at = match event {
-        Event::MouseMove(e) => Some(e.abs),
-        Event::MouseDown(e) if e.button.is_primary() => Some(e.abs),
+        Event::MouseMove(e) => (cx.global::<Headers>().moving.is_none() && e.handled.get().is_empty()).then_some(e.abs),
+        Event::MouseDown(e) if e.button.is_primary() => (cx.global::<Headers>().moving.is_none() && e.handled.get().is_empty()).then_some(e.abs),
         Event::MouseUp(_) => {
             cx.global::<Headers>().drag = None;
             return;

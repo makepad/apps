@@ -37,14 +37,19 @@ use orbit::CameraAnim;
 const ANIM_FAST: f32 = 0.10;
 const ANIM_SLOW: f32 = 0.25;
 
-/// A flick keeps coasting for about a fifth of a second, then stops. Long
-/// enough to feel like momentum, short enough never to feel out of control.
-const INERTIA_TAU: f32 = 0.11;
-/// Below this the coast has visually stopped (layout points per second).
-const INERTIA_MIN: f64 = 40.0;
+/// A flick or trackpad orbit eases smoothly to rest with subtle energy conservation.
+/// Long enough to feel fluid and never stop harshly, short enough to stay crisp and controlled.
+const INERTIA_TAU: f32 = 0.14;
+/// Below this the coast has visually settled to a sub-pixel stop (layout points per second).
+const INERTIA_MIN: f64 = 4.0;
 const INERTIA_MAX: f64 = 6000.0;
-/// A drag has to be a flick, not a nudge, to coast at all.
-const INERTIA_START: f64 = 120.0;
+/// Release speed (layout points per second) above which a drag eases smoothly to rest.
+const INERTIA_START: f64 = 45.0;
+/// Subtle exponential damping time constant (seconds) applied on top of macOS trackpad momentum
+/// events during two-finger orbiting/panning so the gesture slows gently without feeling floaty.
+const TRACKPAD_MOMENTUM_TAU: f64 = 0.15;
+const TRACKPAD_MOMENTUM_MIN_ENERGY: f64 = 0.03;
+const TRACKPAD_MOMENTUM_MIN_DELTA: f64 = 0.04;
 /// Pointer travel (points) before a held primary/secondary button turns
 /// from a click into a drag — under it the press stays a click for the
 /// select tool or the context menu.
@@ -122,13 +127,14 @@ fn gesture(scheme: NavScheme, button: PointerButton, mods: KeyModifiers, select:
     }
 }
 
-/// A primary press with `mods` under `scheme` may drag a marquee (in the Select tool): where a bare
-/// left drag orbits (Fab's, the slicers'), Shift with it, as the slicers do; elsewhere a left drag
-/// without Alt (Alt+left is a camera gesture in Blender's and Maya's). O(1).
-fn marquee_gesture(scheme: NavScheme, mods: KeyModifiers, select: bool) -> bool {
+/// A primary press with `mods` under `scheme` may drag a marquee (in the Select tool):
+/// dragging over the empty canvas (`empty_canvas == true`) always starts a marquee without
+/// modifiers (and Shift+LMB starts an additive marquee anywhere, even starting over a part);
+/// Alt+LMB stays a camera gesture. O(1).
+fn marquee_gesture(scheme: NavScheme, mods: KeyModifiers, select: bool, empty_canvas: bool) -> bool {
     let ctrl = mods.control || mods.logo;
     select && !mods.alt && match scheme {
-        NavScheme::Fab | NavScheme::Slicer => mods.shift && !ctrl,
+        NavScheme::Fab | NavScheme::Slicer => !ctrl && (empty_canvas || mods.shift),
         _ => true,
     }
 }
@@ -289,6 +295,16 @@ pub struct Navigator {
     /// rest first: the frame time the rest counts from ([`Self::coast_after_rest`]).
     coast_rest: Option<f64>,
     inertia: Option<(Drag, DVec2)>,
+    /// Active two-finger trackpad gesture (`Orbit` or `Pan`) and its decaying momentum envelope
+    /// so lifting fingers off a macOS trackpad slows smoothly instead of stopping harshly.
+    trackpad_scroll_drag: Option<Drag>,
+    trackpad_momentum_energy: f64,
+    trackpad_momentum_at: Option<std::time::Instant>,
+    /// Ignore trailing OS scroll momentum from a gesture that ended before a glide/stop_motion.
+    suppress_scroll_momentum: bool,
+    /// Whether a fresh trackpad scroll gesture has begun (`began: true`) since the current glide
+    /// started; prevents leftover `Changed`/`Ended` events from a pre-glide gesture from aborting it.
+    trackpad_glide_armed: bool,
     /// Frames the navigation asked for after one it took (the description's `nav_frames`).
     frames_asked: u64,
     /// The point the current orbit (drag or coast) turns about.
@@ -332,6 +348,11 @@ impl Default for Navigator {
             cadence: 1.0 / 60.0,
             coast_rest: None,
             inertia: None,
+            trackpad_scroll_drag: None,
+            trackpad_momentum_energy: 1.0,
+            trackpad_momentum_at: None,
+            suppress_scroll_momentum: false,
+            trackpad_glide_armed: false,
             frames_asked: 0,
             pivot: None,
             anim: None,
@@ -417,6 +438,12 @@ impl Navigator {
         self.opening = None;
         self.anim = None;
         self.inertia = None;
+        self.coast_rest = None;
+        self.trackpad_scroll_drag = None;
+        self.trackpad_momentum_energy = 1.0;
+        self.trackpad_momentum_at = None;
+        self.suppress_scroll_momentum = true;
+        self.trackpad_glide_armed = false;
         self.held_orbit.clear();
         self.held_since = None;
     }
@@ -465,7 +492,23 @@ impl Navigator {
         preset: Option<PresetView>,
     ) {
         self.inertia = None;
+        self.coast_rest = None;
+        self.trackpad_scroll_drag = None;
+        self.trackpad_momentum_energy = 1.0;
+        self.trackpad_momentum_at = None;
+        self.suppress_scroll_momentum = true;
+        self.trackpad_glide_armed = false;
+        self.drag = None;
+        self.drag_origin = None;
+        self.pending = None;
+        self.move_accum = DVec2::default();
+        self.drag_total = DVec2::default();
+        self.drag_vel = DVec2::default();
+        self.vel_time = None;
+        self.resting = false;
         self.pivot = None;
+        self.held_orbit.clear();
+        self.held_since = None;
         let from = *state.view.camera(self.pane);
         if dur <= 1e-4 {
             self.anim = None;
@@ -617,6 +660,9 @@ impl Navigator {
                 tap_count,
             } => {
                 self.inertia = None;
+                self.trackpad_scroll_drag = None;
+                self.trackpad_momentum_energy = 1.0;
+                self.trackpad_momentum_at = None;
                 self.pivot = None;
                 self.pending = None;
                 // What the press is on: a part's surface, else the plate's face (drawn or not, so
@@ -625,7 +671,7 @@ impl Navigator {
                     Some(hit) => Some(Press { point: hit.point, part: Some(hit.element) }),
                     None => state.plate.bed_point(&ViewProjector::new(*state.view.camera(self.pane), input.rect).ray(pos)).map(|point| Press { point, part: None }),
                 };
-                if crate::tools::annotate::owns_input(state, input) || crate::tools::paint::owns_input(state, input) || crate::tools::sculpt::owns_input(state, input) {
+                if crate::tools::annotate::owns_input(state, input) || crate::tools::paint::owns_input(state, input) || crate::tools::sculpt::owns_input(state, input) || crate::tools::array::owns_input(state, input, self.pane) || crate::tools::merge::owns_input(state, input, self.pane) || crate::tools::primitive::owns_input(state, input) || crate::tools::sketch::owns_input(state, input, self.pane) {
                     // A brush press stops camera motion and leaves the drag to the tool.
                     self.anim = None;
                     return InputResponse::default();
@@ -639,8 +685,9 @@ impl Navigator {
                     && !crate::tools::picks::active(state)
                     && !crate::tools::paint::active(state)
                     && !crate::tools::sculpt::active(state);
-                if button == PointerButton::Primary && tap_count < 2 && marquee_gesture(state.ui.nav, mods, selecting) {
-                    let additive = mods.is_primary() || (mods.shift && !matches!(state.ui.nav, NavScheme::Fab | NavScheme::Slicer)) || state.ui.nav == NavScheme::Onshape;
+                let empty_canvas = input.hit.is_none();
+                if button == PointerButton::Primary && tap_count < 2 && marquee_gesture(state.ui.nav, mods, selecting, empty_canvas) {
+                    let additive = mods.is_primary() || mods.shift || state.ui.nav == NavScheme::Onshape;
                     self.marquee = Some(Marquee { from: pos, to: pos, additive, active: false });
                     return InputResponse::default();
                 }
@@ -745,6 +792,8 @@ impl Navigator {
                     return InputResponse::default();
                 }
                 let picked = marquee_pick(state, self.pane, input.rect, &m);
+                let picked_splines = crate::tools::sketch::marquee_pick(state, self.pane, input.rect, m.from, m.to, &picked);
+                crate::tools::sketch::apply_marquee(cx, state, picked_splines, m.additive);
                 cx.action(ShellAction::SelectSet(picked));
                 crate::ui::redraw(cx, &[ids!(tool_overlay)]);
                 InputResponse { consumed: true, redraw: true, cursor: Some(MouseCursor::Default), ..Default::default() }
@@ -780,20 +829,139 @@ impl Navigator {
                     ..Default::default()
                 }
             }
-            ViewportInputKind::Scroll { delta, pos, mods } => {
+            ViewportInputKind::Scroll { delta, pos, mods, trackpad, began, momentum } => {
                 // The brush takes Shift+scroll (its size) before the camera pans.
                 if crate::tools::paint::owns_scroll(state, &mods) || crate::tools::sculpt::owns_scroll(state, &mods) {
                     return InputResponse::default();
                 }
-                self.inertia = None;
-                self.pivot = None;
-                self.anim = None;
+                // Passive OS momentum (e.g. macOS trackpad inertia still draining after a prior
+                // orbit/zoom) must never abort an active preset/frame camera glide or drift the
+                // camera after a glide or stop_motion ended the previous gesture.
+                if momentum {
+                    if self.anim.is_some() || self.suppress_scroll_momentum || delta == DVec2::default() {
+                        if delta == DVec2::default() {
+                            self.suppress_scroll_momentum = false;
+                        }
+                        self.trackpad_scroll_drag = None;
+                        self.trackpad_momentum_energy = 1.0;
+                        self.trackpad_momentum_at = None;
+                        self.pivot = None;
+                        return InputResponse::consumed();
+                    }
+                } else {
+                    if trackpad && began {
+                        self.trackpad_glide_armed = true;
+                    }
+                    // Zero-delta phase boundaries (Touched, Began before travel, Ended) brake
+                    // active coasting without cancelling a camera preset/frame animation.
+                    if delta == DVec2::default() {
+                        if began {
+                            if self.anim.is_none() {
+                                self.suppress_scroll_momentum = false;
+                            }
+                            self.inertia = None;
+                            self.trackpad_scroll_drag = None;
+                            self.trackpad_momentum_energy = 1.0;
+                            self.trackpad_momentum_at = None;
+                            self.pivot = None;
+                        }
+                        return InputResponse::consumed();
+                    }
+                    // Leftover trackpad Changed/Ended events from a gesture that started before
+                    // a preset/frame glide must not abort the glide before a fresh gesture begins.
+                    if trackpad && self.anim.is_some() && !self.trackpad_glide_armed {
+                        return InputResponse::consumed();
+                    }
+                    self.suppress_scroll_momentum = false;
+                }
                 let preset = state.view.pane(self.pane).preset;
                 let rect_h = input.rect.size.y as f32;
                 let mut cam = *state.view.camera(self.pane);
-                if mods.shift {
+                // Blender's trackpad: two fingers orbit, with Shift pan, with Ctrl zoom (up and
+                // down), as their drag would (the content follows the fingers). After fingers lift,
+                // native momentum events are softly energy-damped so the orbit eases to rest
+                // smoothly without stopping harshly or drifting like a document scroll; touching
+                // down again (`began`) brakes it immediately.
+                if trackpad && state.ui.nav == NavScheme::Blender && !mods.control {
+                    if began {
+                        self.inertia = None;
+                        self.pivot = None;
+                        self.trackpad_scroll_drag = None;
+                        self.trackpad_momentum_energy = 1.0;
+                        self.trackpad_momentum_at = None;
+                    }
+                    if momentum {
+                        let Some(kind) = self.trackpad_scroll_drag else {
+                            return InputResponse::consumed();
+                        };
+                        let dt = self
+                            .trackpad_momentum_at
+                            .map_or(1.0 / 60.0, |t| t.elapsed().as_secs_f64().clamp(0.002, 0.05));
+                        self.trackpad_momentum_at = Some(std::time::Instant::now());
+                        self.trackpad_momentum_energy *= (-dt / TRACKPAD_MOMENTUM_TAU).exp();
+                        let scaled = delta * self.trackpad_momentum_energy;
+                        if self.trackpad_momentum_energy < TRACKPAD_MOMENTUM_MIN_ENERGY
+                            || scaled.length() < TRACKPAD_MOMENTUM_MIN_DELTA
+                        {
+                            self.trackpad_scroll_drag = None;
+                            self.trackpad_momentum_at = None;
+                            self.pivot = None;
+                            return InputResponse::consumed();
+                        }
+                        self.inertia = None;
+                        let (dx, dy) = (-scaled.x as f32, -scaled.y as f32);
+                        match kind {
+                            Drag::Pan => {
+                                self.pivot = None;
+                                orbit::pan(&mut cam, dx, dy, rect_h);
+                                self.commit(state, cam, preset);
+                            }
+                            _ => {
+                                self.break_auto_ortho(&mut cam, preset);
+                                self.orbit_cam(&mut cam, state.view.orbit_style, dx, dy);
+                                self.commit(state, cam, None);
+                            }
+                        }
+                        return InputResponse::consumed();
+                    }
+                    self.inertia = None;
+                    self.anim = None;
+                    let (dx, dy) = (-delta.x as f32, -delta.y as f32);
+                    self.trackpad_momentum_energy = 1.0;
+                    self.trackpad_momentum_at = None;
+                    if mods.shift {
+                        self.trackpad_scroll_drag = Some(Drag::Pan);
+                        self.pivot = None;
+                        orbit::pan(&mut cam, dx, dy, rect_h);
+                        self.commit(state, cam, preset);
+                    } else {
+                        self.trackpad_scroll_drag = Some(Drag::Orbit);
+                        if self.pivot.is_none() {
+                            let press = input.hit.map(|h| Press { point: h.point, part: Some(h.element) });
+                            self.pivot = Some(self.orbit_pivot(state, press));
+                        }
+                        self.break_auto_ortho(&mut cam, preset);
+                        self.orbit_cam(&mut cam, state.view.orbit_style, dx, dy);
+                        self.commit(state, cam, None);
+                    }
+                    return InputResponse::consumed();
+                }
+                self.trackpad_scroll_drag = None;
+                self.trackpad_momentum_energy = 1.0;
+                self.trackpad_momentum_at = None;
+                self.pivot = None;
+                if trackpad && momentum && state.ui.nav == NavScheme::Blender {
+                    return InputResponse::consumed();
+                }
+                // (Blender's Ctrl+two fingers: the zoom below, up and down)
+                let blender_zoom = trackpad && mods.control && state.ui.nav == NavScheme::Blender;
+                if mods.shift && !blender_zoom {
+                    self.inertia = None;
+                    self.anim = None;
                     orbit::pan(&mut cam, 0.0, -delta.y as f32, rect_h);
-                } else if mods.control {
+                } else if mods.control && !blender_zoom {
+                    self.inertia = None;
+                    self.anim = None;
                     orbit::pan(&mut cam, -delta.y as f32, 0.0, rect_h);
                 } else {
                     // Positive scroll is away from the model, everywhere in
@@ -805,6 +973,8 @@ impl Navigator {
                     if steps.abs() < 1e-4 {
                         return InputResponse::default();
                     }
+                    self.inertia = None;
+                    self.anim = None;
                     let anchor = match input.hit {
                         Some(hit) => hit.point,
                         None => {
@@ -814,6 +984,27 @@ impl Navigator {
                     };
                     orbit::dolly(&mut cam, 1.25f32.powf(steps), Some(anchor));
                 }
+                self.commit(state, cam, preset);
+                InputResponse::consumed()
+            }
+            // A pinch zooms about the point under the fingers, in every scheme: spread, nearer.
+            ViewportInputKind::Pinch { scale, pos } => {
+                if !(scale.is_finite() && scale > 0.0) || (scale - 1.0).abs() < 1e-6 {
+                    return InputResponse::consumed();
+                }
+                self.inertia = None;
+                self.trackpad_scroll_drag = None;
+                self.trackpad_momentum_energy = 1.0;
+                self.trackpad_momentum_at = None;
+                self.pivot = None;
+                self.anim = None;
+                let preset = state.view.pane(self.pane).preset;
+                let mut cam = *state.view.camera(self.pane);
+                let anchor = match input.hit {
+                    Some(hit) => hit.point,
+                    None => orbit::anchor_on_pivot_plane(&cam, &ViewProjector::new(cam, input.rect).ray(pos)),
+                };
+                orbit::dolly(&mut cam, (1.0 / scale) as f32, Some(anchor));
                 self.commit(state, cam, preset);
                 InputResponse::consumed()
             }
@@ -1152,6 +1343,9 @@ impl NavController for Navigator {
             ViewportInputKind::KeyDown { key: KeyCode::Escape, .. } if self.is_animating() => {
                 self.anim = None;
                 self.inertia = None;
+                self.trackpad_scroll_drag = None;
+                self.trackpad_momentum_energy = 1.0;
+                self.trackpad_momentum_at = None;
                 self.drag = None;
                 self.drag_origin = None;
                 self.move_accum = DVec2::default();

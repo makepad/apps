@@ -25,7 +25,7 @@ mod workspace_row;
 mod parts_tab;
 use makepad_script::syntax::{self, Node};
 use makepad_strict_json::Value;
-use makepad_test::{makepad_test, Role, Selector, TestApp};
+use makepad_test::{makepad_test, KeyCode, Role, Selector, TestApp};
 use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
 use makepad_zune_png::PngDecoder;
 use std::time::{Duration, Instant};
@@ -254,18 +254,19 @@ fn panel_xy(app: &TestApp) -> (f64, f64) {
 fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestApp) {
     set_up(&app);
 
-    // Turn chosen in Design is still chosen after Monitor; Move is a button there too.
-    app.locator(Selector::id("t_rotate")).wait_visible().click();
-    workspace_row::press(&app, "Monitor");
-    workspace_row::press(&app, "3D modeling");
-    app.locator(Selector::id("t_rotate")).wait_checked(true);
-
     // Pick the vase in the parts list (a narrow window stacks it behind its tab).
     parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Bud vase")).wait_visible().click();
+
+    // Turn (R) chosen in Design is still chosen after Monitor; Move (G) switches to the move gizmo.
+    app.press_key(KeyCode::KeyR);
+    app.locator(Selector::all().name("Turn")).wait_visible();
+    workspace_row::press(&app, "Monitor");
+    workspace_row::press(&app, "3D modeling");
+    app.locator(Selector::all().name("Turn")).wait_visible();
+
     part_editor::open(&app);
-    app.locator(Selector::id("t_move")).wait_visible().click();
-    app.locator(Selector::id("t_move")).wait_checked(true);
+    app.press_key(KeyCode::KeyG);
     let g0 = steady_gizmo(&app);
     let before = grab(&picture::finished_screenshot(&app));
     // The vase stands over the gizmo (which sits at its foot).
@@ -428,7 +429,7 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
     assert!((panel_number(&app, "Scale Y") - s2).abs() < 0.05 && (panel_number(&app, "Scale Z") - s2).abs() < 0.05, "one undo did not take the X stretch back to {s2} %");
 
     // ---- A click on the vase in the view selects it too: another part first, then the click ----
-    app.locator(Selector::id("t_move")).click();
+    app.press_key(KeyCode::KeyG);
     let g3 = steady_gizmo(&app);
     let returned_id = move_freely.snapshot().node.id;
     println!("[fab-gizmo] Move freely wire ids: saved #{}, returned #{}", saved_id.short(), returned_id.short());
@@ -441,12 +442,12 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
     mouse(&app, "up", v3.0, v3.1);
     wait_within(&app, "the gizmo back on the clicked vase", Duration::from_secs(20), || gizmo(&app).is_some_and(|g| dist(g, g3) < 6.0));
 
-    // ---- Edit shape swaps the controls, and Move swaps them back ----
+    // ---- Edit shape swaps the controls, and Move (G) swaps them back ----
     let shape_handle = |app: &TestApp| app.widget_snapshot().nodes().into_iter().any(|w| w.visible() && w.node.role == Role::Slider && w.node.name == "Height handle");
     assert!(!shape_handle(&app), "a shape handle shows in Move mode");
     app.locator(Selector::id("t_shape")).wait_visible().click();
     wait_for(&app, "the shape handles", || shape_handle(&app));
     assert!(gizmo(&app).is_none(), "the move gizmo shows in Edit shape mode");
-    app.locator(Selector::id("t_move")).click();
+    app.press_key(KeyCode::KeyG);
     wait_for(&app, "the move gizmo back", || gizmo(&app).is_some() && !shape_handle(&app));
 }

@@ -127,6 +127,7 @@ pub(crate) struct RowInk<'a> {
     pub label: &'a mut DrawText,
     pub side: &'a mut DrawText,
     pub label_on: Vec4f,
+    pub label_hot: Vec4f,
     pub side_on: Vec4f,
     pub disabled: Vec4f,
 }
@@ -191,7 +192,13 @@ impl RowInk<'_> {
             Some(MenuSwatch::Unknown) | None => vec4(0.0, 0.0, 0.0, 0.0),
         };
         self.row.draw_abs(cx, r);
-        self.label.color = if item.enabled { self.label_on } else { self.disabled };
+        self.label.color = if !item.enabled {
+            self.disabled
+        } else if hover > 0.5 {
+            self.label_hot
+        } else {
+            self.label_on
+        };
         if !item.tag.is_empty() {
             let y = self.top(cx, false, &item.tag, r);
             let x = r.pos.x + MARK_COL + SWATCH_COL;
@@ -747,11 +754,13 @@ script_mod! {
             }
             sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, fab.radius)
             if self.current > 0.0 {
-                // the current choice in the accent, under the hover fill (which differs from it)
-                sdf.fill_keep(vec4(fab.color_accent.xyz, 0.35 * self.current))
+                // the current choice: subtle neutral wash under hover
+                sdf.fill_keep(vec4(fab.color_menu_row_hover.xyz, fab.color_menu_row_hover.w * 0.75 * self.current))
             }
             let hot = self.hover * (1.0 - self.disabled)
-            sdf.fill(vec4(fab.color_menu_row_hover.xyz, hot).mix(vec4(fab.color_accent_dim.xyz, hot), self.down))
+            let hover_fill = vec4(fab.color_menu_row_hover.xyz, fab.color_menu_row_hover.w * hot)
+            let down_fill = vec4(fab.color_menu_row_hover.xyz, min(fab.color_menu_row_hover.w * 1.6, 1.0) * hot)
+            sdf.fill(hover_fill.mix(down_fill, self.down))
             if self.swatch.w > 0.75 {
                 // A colour chip in the swatch column (`MARK_COL`, `SWATCH` wide).
                 sdf.box(24.5, cy - 6.5, 13.0, 13.0, 3.0)
@@ -799,6 +808,7 @@ script_mod! {
         // the floating cards' ground and shadow; `fade` is a closing menu's (`FabMenuLayer::fading`)
         draw_bg: mod.draw.FabFloatBg{ color: uniform(fab.color_popover) border_color: uniform(fab.color_popover_border) }
         label_color: fab.color_text
+        label_hover_color: fab.color_text_hover
         shortcut_color: fab.color_text_dim
         disabled_color: fab.color_text_muted
         draw_row +: { }
@@ -911,6 +921,8 @@ pub struct FabMenuLayer {
     #[live]
     label_color: Vec4f,
     #[live]
+    label_hover_color: Vec4f,
+    #[live]
     shortcut_color: Vec4f,
     #[live]
     disabled_color: Vec4f,
@@ -964,7 +976,7 @@ impl FabMenuLayer {
     /// Draw a grid menu's tiles, their boxes laid out from `origin`, skipping those outside
     /// `view`: each tile's ground, icon and label, and a group's way back as a row. O(tiles).
     #[allow(clippy::too_many_arguments)]
-    fn draw_tiles(&mut self, cx: &mut Cx2d, items: &[MenuItem], boxes: &[Rect], origin: Vec2d, view: Rect, hi: Option<usize>, press: Option<usize>, label_on: Vec4f, disabled: Vec4f) {
+    fn draw_tiles(&mut self, cx: &mut Cx2d, items: &[MenuItem], boxes: &[Rect], origin: Vec2d, view: Rect, hi: Option<usize>, press: Option<usize>, label_on: Vec4f, label_hot: Vec4f, disabled: Vec4f) {
         for (i, item) in items.iter().enumerate() {
             let r = boxes[i].translate(origin);
             if r.pos.y + r.size.y < view.pos.y || r.pos.y > view.pos.y + view.size.y || r.pos.x > view.pos.x + view.size.x || r.pos.x + r.size.x < view.pos.x {
@@ -977,7 +989,8 @@ impl FabMenuLayer {
             let back = item.id == back_id();
             // the tile's ground is the row shader's, without the row's text
             let row = &mut self.draw_row;
-            row.hover = if hi == Some(i) && item.enabled { 1.0 } else { 0.0 };
+            let is_hot = hi == Some(i) && item.enabled;
+            row.hover = if is_hot { 1.0 } else { 0.0 };
             row.down = if press == Some(i) && item.enabled { 1.0 } else { 0.0 };
             row.current = if item.current { 1.0 } else { 0.0 };
             row.disabled = if item.enabled { 0.0 } else { 1.0 };
@@ -987,7 +1000,7 @@ impl FabMenuLayer {
             row.draw_abs(cx, r);
             row.arrow = 0.0;
             if back {
-                self.draw_label.color = label_on;
+                self.draw_label.color = if is_hot { label_hot } else { label_on };
                 let text = Rect { pos: dvec2(r.pos.x + MARK_COL, r.pos.y), size: dvec2(r.size.x - MARK_COL - RIGHT_PAD, r.size.y) };
                 self.draw_label.draw_walk(cx, Walk::abs_rect(text), Align { x: 0.0, y: 0.5 }, &item.label);
                 continue;
@@ -996,7 +1009,7 @@ impl FabMenuLayer {
                 let at = Rect { pos: dvec2(r.pos.x + (r.size.x - TILE_ICON) * 0.5, r.pos.y + TILE_ICON_TOP), size: dvec2(TILE_ICON, TILE_ICON) };
                 let _ = icon.draw_walk(cx, &mut Scope::empty(), Walk::abs_rect(at));
             }
-            self.draw_shortcut.color = if item.enabled { label_on } else { disabled };
+            self.draw_shortcut.color = if !item.enabled { disabled } else if is_hot { label_hot } else { label_on };
             let band = Rect { pos: dvec2(r.pos.x + 4.0, r.pos.y + TILE_LABEL_TOP), size: dvec2(r.size.x - 8.0, r.size.y - TILE_LABEL_TOP - 6.0) };
             self.draw_shortcut.draw_walk(cx, Walk::abs_rect(band), Align { x: 0.5, y: 0.5 }, &item.label);
         }
@@ -1548,11 +1561,12 @@ impl Widget for FabMenuLayer {
         }
 
         let label_on = self.label_color;
+        let label_hot = self.label_hover_color;
         let side_on = self.shortcut_color;
         let disabled = self.disabled_color;
         let room_w = window.size.x - WINDOW_MARGIN * 2.0;
         for li in 0..self.levels.len() {
-            let ink = RowInk { row: &mut self.draw_row, label: &mut self.draw_label, side: &mut self.draw_shortcut, label_on, side_on, disabled };
+            let ink = RowInk { row: &mut self.draw_row, label: &mut self.draw_label, side: &mut self.draw_shortcut, label_on, label_hot, side_on, disabled };
             self.levels[li].size_regions(room_w, |items| {
                 let tag_w = ink.tag_w(cx, items);
                 let lefts = label_offsets(items, tag_w);
@@ -1572,7 +1586,7 @@ impl Widget for FabMenuLayer {
         let base_sep = self.draw_sep.color;
         for (levels, a) in [(&fading, self.fade_alpha), (&live, 1.0)] {
         let faded = |c: Vec4f| vec4(c.x, c.y, c.z, c.w * a);
-        let (label_on, side_on, disabled) = (faded(label_on), faded(side_on), faded(disabled));
+        let (label_on, label_hot, side_on, disabled) = (faded(label_on), faded(label_hot), faded(side_on), faded(disabled));
         self.draw_row.fade = a;
         self.draw_bg.set_dyn_instance(cx, live_id!(fade), &[a]);
         self.draw_sep.color = faded(base_sep);
@@ -1595,15 +1609,15 @@ impl Widget for FabMenuLayer {
                     let e = m.eased();
                     let w = rect.size.x.max(m.from_size.x);
                     cx.push_clip_rect(Rect { pos: dvec2(rect.pos.x + 1.0, rect.pos.y + 1.0), size: dvec2(rect.size.x - 2.0, rect.size.y - 2.0) });
-                    self.draw_tiles(cx, &m.items, &m.boxes, origin - dvec2(m.dir * e * w, 0.0), rect, None, None, label_on, disabled);
-                    self.draw_tiles(cx, &level.items, &level.row_boxes, origin + dvec2(m.dir * (1.0 - e) * w, 0.0), rect, None, None, label_on, disabled);
+                    self.draw_tiles(cx, &m.items, &m.boxes, origin - dvec2(m.dir * e * w, 0.0), rect, None, None, label_on, label_hot, disabled);
+                    self.draw_tiles(cx, &level.items, &level.row_boxes, origin + dvec2(m.dir * (1.0 - e) * w, 0.0), rect, None, None, label_on, label_hot, disabled);
                     cx.pop_clip_rect();
                 } else {
-                    self.draw_tiles(cx, &level.items, &level.row_boxes, origin, rect, level.hi, level.press, label_on, disabled);
+                    self.draw_tiles(cx, &level.items, &level.row_boxes, origin, rect, level.hi, level.press, label_on, label_hot, disabled);
                 }
                 self.draw_shortcut.color = side_on;
             } else {
-            let mut ink = RowInk { row: &mut self.draw_row, label: &mut self.draw_label, side: &mut self.draw_shortcut, label_on, side_on, disabled };
+            let mut ink = RowInk { row: &mut self.draw_row, label: &mut self.draw_label, side: &mut self.draw_shortcut, label_on, label_hot, side_on, disabled };
             for group in &level.regions {
                 for i in group.rows.clone() {
                     let item = &level.items[i];

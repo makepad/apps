@@ -12,6 +12,7 @@ pub mod document;
 pub mod firmware_net;
 pub mod firmware_transport;
 pub mod loader;
+pub mod matcap;
 pub mod mech_track;
 pub mod model;
 pub mod model_sources;

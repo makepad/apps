@@ -412,6 +412,56 @@ pub fn open_menu_columns(
     open_menu(cx, owner, items, anchor, place);
 }
 
+/// Grouped rows packed into a compact grid of columns: no column taller than the tallest group,
+/// each group in the first column it fits under (in order, so related groups share a column),
+/// a group after another in its column parted from it by a rule. `last`, when given, is a column
+/// of its own at the right end (an area's commands). O(groups x columns).
+pub fn open_menu_packed(
+    cx: &mut Cx,
+    owner: LiveId,
+    groups: Vec<(String, Vec<MenuItem>)>,
+    last: Option<(String, Vec<MenuItem>)>,
+    anchor: Rect,
+    place: MenuPlace,
+) {
+    let columns = pack_groups(groups, last);
+    let mut items = Vec::new();
+    for (c, rows) in columns.into_iter().enumerate() {
+        let region = MenuRegion::Column(u8::try_from(c).unwrap_or(u8::MAX));
+        items.extend(rows.into_iter().map(|row| row.in_region(region)));
+    }
+    open_menu(cx, owner, items, anchor, place);
+}
+
+/// The rows of each column [`open_menu_packed`] draws: a heading over each group's rows.
+fn pack_groups(groups: Vec<(String, Vec<MenuItem>)>, last: Option<(String, Vec<MenuItem>)>) -> Vec<Vec<MenuItem>> {
+    // (the menu's row metrics: a heading, a row, a separator)
+    let height = |rows: &[MenuItem]| 22.0 + rows.iter().map(|r| if r.separator { 9.0 } else { 24.0 }).sum::<f64>();
+    let tallest = groups.iter().chain(last.iter()).map(|(_, rows)| height(rows)).fold(0.0, f64::max);
+    let mut columns: Vec<(f64, Vec<MenuItem>)> = Vec::new();
+    for (name, rows) in groups {
+        let h = height(&rows);
+        let at = match columns.iter().position(|(used, _)| used + 9.0 + h <= tallest + 0.5) {
+            Some(at) => {
+                columns[at].0 += 9.0;
+                columns[at].1.push(MenuItem::sep());
+                at
+            }
+            None => {
+                columns.push((0.0, Vec::new()));
+                columns.len() - 1
+            }
+        };
+        columns[at].0 += h;
+        columns[at].1.push(MenuItem::heading(&name));
+        columns[at].1.extend(rows);
+    }
+    if let Some((name, rows)) = last {
+        columns.push((height(&rows), std::iter::once(MenuItem::heading(&name)).chain(rows).collect()));
+    }
+    columns.into_iter().map(|(_, rows)| rows).collect()
+}
+
 /// The pick for `owner`, if this actions pass carried one.
 pub fn menu_picked(actions: &Actions, owner: LiveId) -> Option<LiveId> {
     for a in ui_actions(actions) {

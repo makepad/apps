@@ -511,6 +511,7 @@ mod tests {
 
     /// The floor (the bed, `fab:bed`) leaves the table while the camera is under the bed plane,
     /// as a hidden element does, and is back the moment it rises over it; the rings on it stay.
+    /// In the 3D editor's Design (modelling) there is no plate: the bed is out from any eye.
     #[test]
     fn lut_leaves_the_floor_out_from_under_the_bed() {
         let mut state = AppState::default();
@@ -519,6 +520,8 @@ mod tests {
         let id = |name: &str| state.scene.elements.iter().find(|e| e.name == name).expect(name).id;
         let (bed, ring) = (id("fab:bed"), id("mail~0"));
         assert_eq!(state.plate.floor_elements, [bed]);
+        // Print: the plate shows
+        state.ui.modeling = false;
         let n = state.scene.elements.len() * STRIDE;
         let mut data = vec![0.0f32; LUT_WIDTH * ((n + LUT_WIDTH - 1) / LUT_WIDTH) * 4];
         let at = |e: ElementId| e.index() * 4 * STRIDE;
@@ -528,6 +531,9 @@ mod tests {
             assert_eq!(data[at(bed)], bed_state, "the bed with the eye at {eye_z} m");
             assert_eq!(data[at(ring)], STATE_VISIBLE, "a ring with the eye at {eye_z} m");
         }
+        state.ui.modeling = true;
+        fill(&mut data, &state, PaneId::PRIMARY, &[]);
+        assert_eq!((data[at(bed)], data[at(ring)]), (STATE_HIDDEN, STATE_VISIBLE), "Design shows no bed, the rings as ever");
     }
 
     #[test]

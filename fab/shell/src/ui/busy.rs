@@ -9,6 +9,8 @@
 //! Main-loop cost: on `Event::Signal` it compares the board's sequence number, and only redraws
 //! when that number moved. While a job runs, a one-second timer updates the elapsed time.
 
+use crate::api::AppState;
+use crate::print::SliceStatus;
 use makepad_widgets_core::jobs::{board, JobEnd, JobId};
 use makepad_widgets_core::job_strip::job_time;
 use makepad_widgets_core::tip::TipWidgetRefExt;
@@ -18,6 +20,42 @@ script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.prelude.fab.*
     use mod.widgets.*
+    use mod.math.*
+    use mod.shader.*
+    use mod.draw
+
+    // Spinning arc with dark halo, drawn beside the mouse cursor while Fab is processing.
+    mod.draw.DrawCursorSpinner = mod.std.set_type_default() do #(DrawCursorSpinner::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        color: fab.color_accent
+        phase: 0.0
+        pixel: fn() {
+            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+            let c = self.rect_size * 0.5
+            let stroke = 2.0
+            let radius = min(c.x, c.y) - stroke * 0.5 - 2.0
+            // Subtle dark halo keeps the spinner crisp over bright solids and dark grid alike.
+            sdf.circle(c.x, c.y, radius + stroke * 0.5 + 1.5)
+            sdf.fill(vec4(0.04, 0.05, 0.07, 0.72))
+            sdf.circle(c.x, c.y, radius)
+            sdf.stroke(vec4(1.0, 1.0, 1.0, 0.18), stroke * 0.65)
+            let rotation = self.phase * 1.25 * TAU
+            let cycle = fract(self.phase * 0.625)
+            let expand = clamp(cycle / 0.55, 0.0, 1.0)
+            let contract = clamp((cycle - 0.55) / 0.45, 0.0, 1.0)
+            let gap = mix(0.16, 0.86, expand * (1.0 - contract)) * TAU
+            sdf.arc_round_caps(c.x, c.y, radius, rotation, rotation + TAU - gap, stroke)
+            sdf.fill(self.color)
+            return sdf.result
+        }
+    }
+
+    mod.widgets.FabCursorSpinnerBase = #(FabCursorSpinner::register_widget(vm))
+    mod.widgets.FabCursorSpinner = set_type_default() do mod.widgets.FabCursorSpinnerBase{
+        width: Fill
+        height: Fill
+        draw_spinner: mod.draw.DrawCursorSpinner{ color: fab.color_accent }
+    }
 
     mod.widgets.FabBusyLineBase = #(FabBusyLine::register_widget(vm))
     mod.widgets.FabBusyLine = set_type_default() do mod.widgets.FabBusyLineBase{
@@ -165,5 +203,195 @@ impl FabBusyLineRef {
     /// The idle line's action button was pressed.
     pub fn acted(&self, actions: &Actions) -> bool {
         matches!(actions.find_widget_action(self.widget_uid()).map(|a| a.cast()), Some(BusyLineAction::Act))
+    }
+}
+
+/// Grace delay before the cursor spinner shows so sub-frame micro-rebuilds never flash.
+const CURSOR_SPINNER_DELAY: f64 = 0.08;
+const CURSOR_SPINNER_SIZE: f64 = 18.0;
+const CURSOR_SPINNER_OFFSET: DVec2 = DVec2 { x: 14.0, y: 14.0 };
+
+#[derive(Script, ScriptHook, Debug)]
+#[repr(C)]
+pub struct DrawCursorSpinner {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    pub color: Vec4f,
+    #[live(0.0)]
+    pub phase: f32,
+}
+
+/// Floating processing spinner drawn beside the mouse cursor whenever background work
+/// (model rebuilds, meshing, slicing, printability checks, or any running job on the board)
+/// is active. Captures no events, draws in its own popup overlay draw list, and pumps zero
+/// frames while idle.
+#[derive(Script, WidgetRef, WidgetRegister)]
+pub struct FabCursorSpinner {
+    #[uid]
+    uid: WidgetUid,
+    #[walk]
+    walk: Walk,
+    #[live]
+    draw_spinner: DrawCursorSpinner,
+    #[rust]
+    draw_list: Option<DrawList2d>,
+    #[rust]
+    area: Area,
+    #[rust]
+    cursor: Option<(WindowId, DVec2)>,
+    #[rust]
+    seen_seq: u64,
+    #[rust]
+    jobs_running: bool,
+    #[rust]
+    busy_since: Option<f64>,
+    #[rust]
+    delay: Timer,
+    #[rust]
+    next_frame: NextFrame,
+    #[rust]
+    was_shown: bool,
+}
+
+impl ScriptHook for FabCursorSpinner {
+    fn on_after_new(&mut self, vm: &mut ScriptVm) {
+        self.draw_list = Some(DrawList2d::script_new(vm));
+    }
+}
+
+impl FabCursorSpinner {
+    fn refresh_jobs(&mut self) -> bool {
+        let seq = board().seq();
+        if seq != self.seen_seq {
+            self.seen_seq = seq;
+            self.jobs_running = board().snapshot().iter().any(|j| j.end.is_running());
+        }
+        self.jobs_running
+    }
+
+    fn is_busy(&mut self, state: Option<&AppState>) -> bool {
+        let jobs = self.refresh_jobs();
+        let app = state.is_some_and(|s| {
+            s.params.rebuilding.is_some()
+                || matches!(s.print.status, SliceStatus::Running { .. })
+                || s.print.streamed.as_ref().and_then(|st| st.checking()).is_some()
+        });
+        jobs || app
+    }
+
+    fn redraw_layer(&mut self, cx: &mut Cx) {
+        if let Some(draw_list) = &self.draw_list {
+            draw_list.redraw(cx);
+        }
+        self.area.redraw(cx);
+    }
+}
+
+impl WidgetNode for FabCursorSpinner {
+    fn widget_uid(&self) -> WidgetUid { self.uid }
+    fn walk(&mut self, _cx: &mut Cx) -> Walk { self.walk }
+    fn area(&self) -> Area { self.area }
+    fn redraw(&mut self, cx: &mut Cx) { self.redraw_layer(cx); }
+}
+
+impl Widget for FabCursorSpinner {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        match event {
+            Event::MouseMove(e) => {
+                let next = Some((e.window_id, e.abs));
+                let moved = self.cursor != next;
+                self.cursor = next;
+                if self.was_shown && moved {
+                    self.redraw_layer(cx);
+                }
+            }
+            Event::MouseDown(e) => {
+                self.cursor = Some((e.window_id, e.abs));
+            }
+            Event::MouseUp(e) => {
+                self.cursor = Some((e.window_id, e.abs));
+            }
+            Event::MouseLeave(_) | Event::WindowLostFocus(_) | Event::Pause | Event::Background => {
+                if self.cursor.take().is_some() && self.was_shown {
+                    self.redraw_layer(cx);
+                }
+            }
+            _ => {}
+        }
+        if self.delay.is_event(event).is_some() {
+            self.delay = Timer::empty();
+            self.redraw_layer(cx);
+        }
+        if self.next_frame.is_event(event).is_some() {
+            self.redraw_layer(cx);
+        }
+        if matches!(event, Event::Draw(_)) {
+            return;
+        }
+        let busy = self.is_busy(scope.data.get::<AppState>());
+        if busy {
+            if self.busy_since.is_none() {
+                self.busy_since = Some(Cx::time_now());
+                self.delay = cx.start_timeout(CURSOR_SPINNER_DELAY);
+            }
+        } else if self.busy_since.take().is_some() || self.was_shown {
+            if !self.delay.is_empty() {
+                cx.stop_timer(std::mem::take(&mut self.delay));
+            }
+            self.next_frame = NextFrame::default();
+            self.redraw_layer(cx);
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        cx.begin_turtle(walk, Layout::default());
+        cx.end_turtle_with_area(&mut self.area);
+        let busy = self.is_busy(scope.data.get::<AppState>());
+        let now = Cx::time_now();
+        if busy {
+            if self.busy_since.is_none() {
+                self.busy_since = Some(now);
+                self.delay = cx.start_timeout(CURSOR_SPINNER_DELAY);
+            }
+        } else {
+            self.busy_since = None;
+            if !self.delay.is_empty() {
+                cx.stop_timer(std::mem::take(&mut self.delay));
+            }
+        }
+        let cursor_here = self
+            .cursor
+            .filter(|(window, _)| Some(*window) == cx.get_current_window_id())
+            .map(|(_, pos)| pos);
+        let show = busy
+            && cursor_here.is_some()
+            && self.busy_since.is_some_and(|t| now - t >= CURSOR_SPINNER_DELAY);
+        if show {
+            if let (Some(cur), Some(draw_list)) = (cursor_here, self.draw_list.as_mut()) {
+                draw_list.begin_popup_overlay(cx);
+                let pass = cx.current_pass_size();
+                cx.begin_root_turtle(pass, Layout::flow_down());
+                let max_x = (pass.x - CURSOR_SPINNER_SIZE - 2.0).max(2.0);
+                let max_y = (pass.y - CURSOR_SPINNER_SIZE - 2.0).max(2.0);
+                let x = (cur.x + CURSOR_SPINNER_OFFSET.x).clamp(2.0, max_x);
+                let y = (cur.y + CURSOR_SPINNER_OFFSET.y).clamp(2.0, max_y);
+                self.draw_spinner.phase = (now % 1000.0) as f32;
+                self.draw_spinner.draw_abs(
+                    cx,
+                    Rect {
+                        pos: dvec2(x, y),
+                        size: dvec2(CURSOR_SPINNER_SIZE, CURSOR_SPINNER_SIZE),
+                    },
+                );
+                cx.end_pass_sized_turtle();
+                draw_list.end(cx);
+                self.next_frame = cx.new_next_frame();
+            }
+        } else {
+            self.next_frame = NextFrame::default();
+        }
+        self.was_shown = show;
+        DrawStep::done()
     }
 }

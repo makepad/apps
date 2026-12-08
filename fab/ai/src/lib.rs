@@ -48,6 +48,7 @@ pub mod out;
 pub mod picks;
 pub mod hole;
 mod hoist;
+pub mod modify;
 pub mod pull;
 pub mod shell;
 pub mod round;
@@ -2140,6 +2141,19 @@ impl Session {
         params::edit(self.compiled.as_ref().unwrap(), &model, key, value)
     }
 
+    /// Extract static + moving plate-space render meshes for an additive subobject inside a
+    /// unioned / composed part so interactive drags transform the subobject on the GPU without
+    /// re-running B-rep booleans or seam fillets on every pointer move.
+    pub fn subobject_split(
+        &mut self,
+        object: &str,
+        feature: &str,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Option<fab_model::eval::SubobjectSplit> {
+        let (c, ev) = (self.compiled.as_ref()?, self.last.as_ref()?);
+        self.eval.subobject_split_meshes(c, ev, object, feature, cancelled)
+    }
+
     /// The plate with parameter `key` at `value`, evaluated but not committed (a drag): only
     /// its instance rebuilds (the others come from the cache), its fields meshed in draft.
     /// `stop` stops the build at its next check (a commit took over, or a newer value builds
@@ -2147,6 +2161,7 @@ impl Session {
     pub fn preview_param(&mut self, key: &str, value: &PValue, stop: Option<PreviewStop>) -> Result<(Arc<Compiled>, Arc<Evaluated>, Arc<Vec<PartParams>>), String> {
         let change = self.param_edit(key, value)?;
         let (compiled, parts) = (self.compiled.clone().ok_or("nothing is built yet")?, self.params()?);
+        let prev_part_count = self.last.as_ref().map(|ev| ev.plate.parts.len());
         let model = &self.model;
         let known = |key: &str, value: &PValue| on_own_permit("fab preview check", || params::edit(&compiled, &parts, key, value).is_ok_and(|c| model.bodies_built(&[c], &compiled)));
         let cancelled = stop.map(|stop| move || stop(&known));
@@ -2154,7 +2169,19 @@ impl Session {
         let built = model.preview(&mut self.eval, &[change], cancelled.as_ref().map(|c| c as &dyn Fn() -> bool));
         self.eval.draft = None;
         let (_, c, ev) = built.map_err(|e| e.to_string())?;
-        let model = Arc::new(params::model(&c, &ev));
+        // Reuse unchanged instances' parameter models and measured handle rates when only one
+        // unshared instance changed and the part count stayed intact.
+        let fast_model = key
+            .split_once('/')
+            .and_then(|(inst_name, _)| {
+                let inst = c.instance(inst_name)?;
+                let unshared = c.instances.iter().filter(|i| i.script.file == inst.script.file).count() == 1;
+                (unshared
+                    && c.instances.len() == compiled.instances.len()
+                    && prev_part_count == Some(ev.plate.parts.len()))
+                .then(|| params::model_with(&c, &ev, &parts, inst_name, &inst.script))
+            });
+        let model = Arc::new(fast_model.unwrap_or_else(|| params::model(&c, &ev)));
         let (c, ev) = self.previewed(c, ev);
         Ok((c, ev, model))
     }

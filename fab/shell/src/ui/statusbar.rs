@@ -163,7 +163,29 @@ fn said(state: &AppState) -> Said {
         Some(n) => (n.text.clone(), n.standing),
         None => (tool_hint(state), false),
     };
-    Said { message, warn, slice: slice_line(state), info: state.ui.document_info.clone() }
+    Said { message, warn, slice: slice_line(state), info: status_info(state) }
+}
+
+/// Plate counts, any printability issue count in Print mode, and the active machine profile
+/// for the application's footer status bar.
+fn status_info(state: &AppState) -> String {
+    let mut info = state.ui.document_info.clone();
+    if info.is_empty() && !state.plate.parts.is_empty() {
+        let n = state.plate.parts.len();
+        info = format!("{n} part{}", if n == 1 { "" } else { "s" });
+    }
+    if !state.modeling() {
+        let issues = state.plate.parts.iter().filter(|p| p.blocking || !p.issues.is_empty()).count();
+        if issues > 0 {
+            if !info.is_empty() { info.push_str(" · "); }
+            info.push_str(&format!("{issues} with issues"));
+        }
+    }
+    if !state.plate.machine.is_empty() {
+        if !info.is_empty() { info.push_str(" · "); }
+        info.push_str(&state.plate.machine);
+    }
+    info
 }
 
 /// The tool's one-line feedback: its hint, else its draft (with the Shape key while no pick
@@ -225,4 +247,21 @@ pub fn slice_line(state: &AppState) -> Option<(String, Option<f32>)> {
     }
     // A part that won't fit the printer sliced anyway: the slice says so.
     p.fit_warning.clone().map(|w| (w, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_info_includes_parts_and_machine_name() {
+        let mut state = AppState::default();
+        state.ui.document_info = "2 parts · 9 solids".into();
+        state.plate.machine = "Two materials (virtual)".into();
+        assert_eq!(status_info(&state), "2 parts · 9 solids · Two materials (virtual)");
+
+        state.ui.document_info.clear();
+        state.plate.parts = vec![PlatePart::default(), PlatePart::default()];
+        assert_eq!(status_info(&state), "2 parts · Two materials (virtual)");
+    }
 }

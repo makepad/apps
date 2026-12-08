@@ -81,7 +81,7 @@ impl Gpu {
             w.buffer_update(*id, 0, bytes);
         }
         let l = &compiled.layout;
-        let code = match &compiled.code { KernelCode::Spirv(words) => words.iter().flat_map(|w| w.to_le_bytes()).collect(), KernelCode::Msl(s) | KernelCode::Hlsl(s) => s.as_bytes().to_vec() };
+        let code = match &compiled.code { KernelCode::Spirv(words) => words.iter().flat_map(|w| w.to_le_bytes()).collect(), KernelCode::Msl(s) | KernelCode::Hlsl(s) | KernelCode::Ptx(s) => s.as_bytes().to_vec() };
         let bindings: Vec<_> = l.buffers.iter().map(|b| StorageBinding { index: b.index, offset: b.offset, writable: b.writable as u32 }).collect();
         let blob = CmdWriter::compute_pipeline_blob(PipelineDesc { name, ..Default::default() }, &code, ComputeDesc {
             push_size: l.push_size, param_binding: l.param_binding.unwrap_or(u32::MAX), param_binding_size: l.param_binding_size,

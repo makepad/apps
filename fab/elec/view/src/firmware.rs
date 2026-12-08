@@ -60,13 +60,13 @@ script_mod! {
     use mod.widgets.*
 
     let step_face = ButtonFlatter.draw_bg{
-        color: theme.prop_field color_focus: theme.prop_field
-        color_hover: theme.prop_field_hover color_down: theme.prop_field_active
+        color: #00000000 color_focus: #00000000
+        color_hover: theme.color_outset_hover color_down: theme.color_outset_down
         border_size: 0.0 border_radius: theme.corner_radius
     }
     let step_text = ButtonFlatter.draw_text{
-        color: theme.color_text color_focus: theme.color_text
-        color_hover: theme.color_text color_down: theme.color_text
+        color: theme.color_text color_focus: theme.color_text_hover
+        color_hover: theme.color_text_hover color_down: theme.color_text_down
         text_style: theme.font_regular {font_size: theme.prop_font_size}
     }
     let step_pad = Inset{left: 9 right: 9}
@@ -259,9 +259,20 @@ script_mod! {
                         labels: []
                         a11y: {label: "The endpoint whose token to save"}
                     }
-                    token := TextInput {
-                        width: 180 height: 22 margin: 0 text: "" is_password: true empty_text: "token"
+                    token := TextInputFlat {
+                        width: 180 height: 22 min_height: 0 margin: 0 padding: Inset{left: 6 right: 6 top: 0 bottom: 0}
+                        text: "" is_password: true empty_text: "token"
                         a11y: {label: "The endpoint's token, kept in this computer's Fab settings"}
+                        draw_bg +: {
+                            color: theme.prop_field color_hover: uniform(theme.prop_field_hover)
+                            color_focus: uniform(theme.prop_field_hover) color_down: uniform(theme.prop_field_hover)
+                            color_empty: uniform(theme.prop_field) color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+                            border_size: 1.0 border_radius: theme.prop_radius
+                            border_color: uniform(#x00000000) border_color_empty: uniform(#x00000000)
+                            border_color_disabled: uniform(#x00000000)
+                            border_color_hover: uniform(#xffffff20) border_color_focus: uniform(#xffffff20)
+                            border_color_down: uniform(#xffffff20) border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+                        }
                     }
                     save := ButtonFlatter {
                         width: Fit height: 22 padding: Inset{left: 8 right: 8} margin: 0 text: "Save token"

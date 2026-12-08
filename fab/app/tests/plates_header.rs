@@ -189,7 +189,7 @@ pub struct Header {
 }
 
 pub fn measure(app: &TestApp) -> Header {
-    app.locator(Selector::role(Role::Tab).name("Plates")).click();
+    app.locator(Selector::role(Role::Tab).name("Project browser")).click();
     app.locator(Selector::role(Role::Button).name("New plate")).wait_visible();
     app.locator(Selector::role(Role::Button).name("Search plates")).wait_visible().press();
     let search = app.locator(Selector::role(Role::TextField).name("Search plates")).wait_visible();

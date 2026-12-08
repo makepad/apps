@@ -132,8 +132,10 @@ fn the_picked_parts_editor_follows_the_plate_width() {
 
         app.press_key(KeyCode::Backtick);
         editor(&app, true);
+        // Test prints is one of Print's modes, in the 3D editor's toolbar
         app.locator(Selector::id("plate_mode")).wait_visible().press();
-        app.locator(Selector::role(Role::MenuItem).name("Test prints")).wait_visible().press();
+        app.locator(Selector::role(Role::MenuItem).name("Print")).wait_visible().press();
+        app.locator(Selector::id("pm_tests")).wait_visible().press();
         // Test prints: the tests take the plate's side, so the editor is the Part tab alone. The
         // plate holds the test pieces and keeps the whole plate to restore, so nothing can be
         // moved and the editor has no X: one editor (the tab's panel, no sidebar group), no X.
@@ -149,9 +151,8 @@ fn the_picked_parts_editor_follows_the_plate_width() {
         assert!(panel.x + panel.w <= plate.x, "the Part editor {panel:?} must clear the test sidebar in {plate:?}");
         assert_eq!(app.locator(x_field()).count(), 0, "Test prints has no X, the tests' sidebar open");
 
-        // Back to Design: the whole plate is restored, and the part's X is back once, in the sidebar.
-        app.locator(Selector::id("plate_mode")).wait_visible().press();
-        app.locator(Selector::role(Role::MenuItem).name("Design")).wait_visible().press();
+        // Back to the plate: the whole plate is restored, and the part's X is back once, in the sidebar.
+        app.locator(Selector::id("pm_plate")).wait_visible().press();
         app.locator(Selector::id("tests_toggle")).wait_hidden();
         app.locator(Selector::role(Role::Button).name("Close tests")).wait_hidden();
         editor(&app, true);

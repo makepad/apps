@@ -574,10 +574,11 @@ struct Volume {
 }
 
 impl Volume {
-    /// None in Mechanics (the piece moves free of the printer) or without a printer height.
+    /// None in Mechanics (the piece moves free of the printer), in Design (modelling: no
+    /// printer shows) or without a printer height.
     fn of(state: &AppState) -> Option<Volume> {
         let p = &state.plate;
-        (!state.ui.in_mode(PlateMode::Mechanics) && p.max_height > 0.0).then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
+        (!state.ui.in_mode(PlateMode::Mechanics) && !state.modeling() && p.max_height > 0.0).then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
     }
 
     /// Its four uprights and its top's four sides, a quad each: two vertices at each end
@@ -640,11 +641,14 @@ fn pick_line_buffers(lines: &[Vec<Vec3f>]) -> (Vec<u32>, Vec<f32>) {
 /// The picks' outlines in the world, by group: what a click would take (in the pane it was
 /// asked in), the picks, the one whose chat chip is under the pointer. O(their points) a frame.
 fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
-    use crate::tools::picks::on_plate;
+    use crate::tools::picks::on_plate_for;
     let picks = &state.picks;
-    let world = |object: &str, lines: &[Vec<[f64; 3]>], out: &mut Vec<Vec<Vec3f>>| {
+    let world = |object: &str, label: Option<&str>, lines: &[Vec<[f64; 3]>], out: &mut Vec<Vec<Vec3f>>| {
         for line in lines {
-            let pts: Option<Vec<Vec3f>> = line.iter().map(|p| on_plate(state, object, *p).map(crate::tools::transform::mm_to_world)).collect();
+            let pts: Option<Vec<Vec3f>> = line
+                .iter()
+                .map(|p| on_plate_for(state, object, label, *p).map(crate::tools::transform::mm_to_world))
+                .collect();
             if let Some(pts) = pts.filter(|p| p.len() > 1) {
                 out.push(pts);
             }
@@ -653,12 +657,12 @@ fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
     let mut out: [Vec<Vec<Vec3f>>; 3] = Default::default();
     if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
         if let Some((object, lines)) = under.outline.as_ref().filter(|_| under.view.0 == *state.view.camera(pane)) {
-            world(object, lines, &mut out[0]);
+            world(object, None, lines, &mut out[0]);
         }
     }
     for pick in picks.list.iter() {
         let lit = picks.lit.as_deref() == Some(pick.id.as_str());
-        world(&pick.object, &pick.outline, &mut out[if lit { 2 } else { 1 }]);
+        world(&pick.object, Some(pick.label.as_str()), &pick.outline, &mut out[if lit { 2 } else { 1 }]);
     }
     out
 }
@@ -1318,6 +1322,9 @@ pub struct FabViewport {
     ssao_table: Option<CortaoTable>,
     #[rust]
     ssao_texture: Option<Texture>,
+    /// Cached GPU texture for `Matcap::Custom`, keyed by `MatcapImage::rev`.
+    #[rust]
+    matcap_texture: Option<(u64, Texture)>,
     /// Retry a pending AO pipeline when DrawShadersReady arrives, before starting StillAa.
     #[rust]
     ssao_waiting: bool,
@@ -1444,7 +1451,7 @@ pub struct FabViewport {
     print_frame: Option<print::PrintFrame>,
     /// What the composite was last recorded from: the hovered part and the shown resin layer.
     #[rust]
-    comp_key: Option<(Option<ElementId>, Option<u64>)>,
+    comp_key: Option<(Option<ElementId>, Option<u64>, Matcap, Option<u64>)>,
     /// Record the scene passes on the next draw whatever the key says (first draw, GPU reset,
     /// a script reapply, a renderer still settling).
     #[rust(true)]
@@ -1892,6 +1899,7 @@ impl FabViewport {
         self.still_aa = StillAa::default();
         self.ssao = CortaoPass::default();
         self.ssao_texture = None;
+        self.matcap_texture = None;
         self.ssao_on = false;
         self.ssao_table = None;
         self.ssao_waiting = false;
@@ -2391,6 +2399,10 @@ impl FabViewport {
         if scene.host != Some(self.pane) {
             self.review.as_deref_mut().unwrap().swap_review_materials(&mut scene.renderer);
         }
+        // Fab parts are single-sided closed solids; match Realtime's back-face
+        // culling in Solid mode so smooth silhouettes never invert normals.
+        self.draw_models.draw_vars.options.cull_mode = CullMode::Back;
+        self.draw_models.draw_vars.set_uniform(cx.cx, live_id!(double_sided), &[0.0]);
         let stats = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id).draw_scene_full(
             cx,
             &mut self.lit_list,
@@ -2484,7 +2496,7 @@ impl FabViewport {
         let section_on = caps_shown(state, planes);
         // the part the composite's key tints (`hover_tint`)
         let hover = self.comp_key
-            .and_then(|(element, _)| element)
+            .and_then(|(element, _, _, _)| element)
             .map(|element| element.0 as f32 + 1.0)
             .unwrap_or(0.0);
         let (lw, lh) = self.elem_lut.size();
@@ -2527,6 +2539,15 @@ impl FabViewport {
             &[1.0 / px.x, 1.0 / px.y, px.x, px.y],
         );
         comp.set_uniform(cx.cx, live_id!(elem_ctl), &[lw, lh, STRIDE as f32, lut_on]);
+        let custom_matcap_tex = if let Some(img) = state.view.custom_matcap.as_ref() {
+            if self.matcap_texture.as_ref().is_none_or(|(rev, _)| *rev != img.rev) {
+                self.matcap_texture = Some((img.rev, img.to_texture(cx.cx)));
+            }
+            self.matcap_texture.as_ref().map(|(_, tex)| tex)
+        } else {
+            self.matcap_texture = None;
+            None
+        };
         let ssao = self.ssao_texture.as_ref().filter(|_| self.ssao_on);
         if let Some(shader) = comp.draw_shader_id {
             let slot_of = |id: LiveId| cx.cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == id);
@@ -2535,6 +2556,9 @@ impl FabViewport {
             }
             if let Some(slot) = slot_of(live_id!(ssao_tex)) {
                 comp.set_texture(slot, ssao.unwrap_or(&self.aux_texture));
+            }
+            if let Some(slot) = slot_of(live_id!(matcap_tex)) {
+                comp.set_texture(slot, custom_matcap_tex.unwrap_or(&self.aux_texture));
             }
         }
         // the screen AO's two terms, as the renderer's model lanes weigh an AO
@@ -2547,6 +2571,18 @@ impl FabViewport {
         comp.set_uniform(cx.cx, live_id!(u_sun_dir), &light.dir);
         comp.set_uniform(cx.cx, live_id!(u_key), &[luminance(light.color), (luminance(light.sky) + luminance(light.ground)) * 0.5, 0.0, 0.0]);
         comp.set_uniform(cx.cx, live_id!(u_plate), &[scene.plate_index.unwrap().1, PLATE_LINE_MINOR, PLATE_LINE_MAJOR, 0.0]);
+        // Viewport matcap (applies in both Realtime and Solid shading)
+        let matcap = state.view.matcap.index();
+        let has_custom = if custom_matcap_tex.is_some() { 1.0 } else { 0.0 };
+        comp.set_uniform(cx.cx, live_id!(u_matcap), &[matcap, has_custom, 0.0, 0.0]);
+        // Design's ground, crossing at the bed's middle
+        let modeling = state.modeling();
+        comp.set_uniform(cx.cx, live_id!(u_ground), &[
+            if modeling { 1.0 } else { 0.0 },
+            ((state.plate.bed_min[0] + state.plate.bed_max[0]) * 0.0005) as f32,
+            ((state.plate.bed_min[1] + state.plate.bed_max[1]) * 0.0005) as f32,
+            0.0,
+        ]);
         comp.set_uniform(cx.cx, live_id!(u_plate_rect), &[
             (state.plate.bed_min[0] * 0.001) as f32,
             (state.plate.bed_min[1] * 0.001) as f32,
@@ -2988,6 +3024,7 @@ impl FabViewport {
         // A pipeline that failed to build never answers DrawShadersReady: no AO, no wait.
         self.ssao_waiting = wants_ao && !ssao_ready && !self.ssao.pipelines_failed();
         self.ssao_texture = None;
+        self.matcap_texture = None;
         // Reparent to the prepass only after run succeeds; otherwise aux still feeds lit.
         self.aux_pass.set_pass_parent(cx.cx, lit_id);
 
@@ -4230,6 +4267,7 @@ impl Widget for FabViewport {
                     self.area.redraw(cx);
                     continue;
                 }
+                let was_needing_frames = self.navigator.needs_frames();
                 match action {
                     ShellAction::FrameAll => {
                         let b = state.frame_all_bounds_in(self.pane);
@@ -4296,6 +4334,8 @@ impl Widget for FabViewport {
                     | ShellAction::FieldUnavailable { .. }
                     | ShellAction::SdfLive
                     | ShellAction::SetShading(_)
+                    | ShellAction::SetMatcap(_)
+                    | ShellAction::SetCustomMatcap { .. }
                     | ShellAction::SetOverlays(_)
                     | ShellAction::SetLighting(_)
                     | ShellAction::ToggleXray
@@ -4308,6 +4348,9 @@ impl Widget for FabViewport {
                     _ => {}
                 }
                 if self.navigator.needs_frames() {
+                    if !was_needing_frames || self.next_frame == NextFrame::default() {
+                        self.last_frame_time = 0.0;
+                    }
                     self.next_frame = cx.new_next_frame();
                 }
             }
@@ -4411,6 +4454,9 @@ impl Widget for FabViewport {
                 ViewportInputKind::Frame { dt, time: ne.time },
                 None,
             );
+        }
+        if self.navigator.needs_frames() && !cx.next_frame_is_pending(self.next_frame) {
+            self.next_frame = cx.new_next_frame();
         }
 
         // The electronics host publishes the run's values before the widgets see the event (the
@@ -4810,9 +4856,17 @@ impl Widget for FabViewport {
                         delta: fs.scroll,
                         pos,
                         mods: fs.modifiers,
+                        trackpad: fs.phase != studio::ScrollPhase::None,
+                        began: matches!(fs.phase, studio::ScrollPhase::Began | studio::ScrollPhase::Touched),
+                        momentum: matches!(fs.phase, studio::ScrollPhase::Momentum | studio::ScrollPhase::MomentumEnded),
                     },
                     Some(pos),
                 );
+            }
+            Hit::FingerPinch(fp) => {
+                let rect = self.area.rect(cx);
+                let pos = self.pane_point(fp.abs, rect);
+                self.deliver(cx, state, ViewportInputKind::Pinch { scale: fp.scale, pos }, Some(pos));
             }
             Hit::KeyDown(ke) => {
                 self.deliver(
@@ -4974,6 +5028,14 @@ impl Widget for FabViewport {
         if let Some(board) = scene.board_layer.bounds(&self.board_moves) {
             bounds = aabb_union(&bounds, &Aabb { min: board.min * 0.001, max: board.max * 0.001 });
         }
+        // the sketch's splines too: the overlay draws them through this camera (a sketch of
+        // nothing but splines, seen square from above, else falls outside its planes)
+        for sp in &state.plate.sketches {
+            for p in &sp.points {
+                let q = vec3((p[0] * 1e-3) as f32, (p[1] * 1e-3) as f32, (sp.z * 1e-3) as f32);
+                bounds = if aabb_is_empty(&bounds) { Aabb { min: q, max: q } } else { aabb_union(&bounds, &Aabb { min: q, max: q }) };
+            }
+        }
         state.view.camera_mut(self.pane).fit_clip_planes(&bounds, (rect.size.x / rect.size.y.max(1.0)) as f32);
         if self.cameras_frame != Some(cx.drawing_id()) && state.view.has_followers(self.pane) {
             // A board's own mid-plane wins; a scene without boards reflects through its
@@ -5131,7 +5193,12 @@ impl Widget for FabViewport {
         // meshes the SDF parts hide): record again.
         // (a cut that moves over passes holding a still view's jittered sample records them again)
         let scene_changed = self.force_record || sdf_look || lut_changed || self.scene_key.as_ref() != Some(&scene_key) || (self.scene_jittered && self.cut_drawn != cut);
-        let comp_key = (hover_tint(state, &scene), state.resin_shown().and_then(|r| r.image.as_ref()).map(|im| im.id));
+        let comp_key = (
+            hover_tint(state, &scene),
+            state.resin_shown().and_then(|r| r.image.as_ref()).map(|im| im.id),
+            state.view.matcap,
+            state.view.custom_matcap.as_ref().map(|m| m.rev),
+        );
         let spot = state.print.issue_spot.as_ref().filter(|s| self.role == PaneRole::Plate && !state.print.monitor_holds() && s.opacity(Cx::time_now()) > 0.0);
         let spot_changed = spot.is_some() || self.issue_spot_drawn.is_some();
         let comp_changed = self.comp_key != Some(comp_key) || spot_changed;

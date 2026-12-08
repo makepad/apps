@@ -446,6 +446,7 @@ pub fn set_seam_source_with_max(
 }
 
 /// Update `// Fab merge: ...` and `let merged_seam = param(...)` in a merged script source.
+#[cfg(test)]
 pub fn set_seam_source(source: &str, value: f64, chamfer: bool) -> Option<String> {
     set_seam_source_with_max(source, value, chamfer, None)
 }
@@ -938,6 +939,7 @@ fn bounds_overlap(a: &fab_plate::Bounds, b: &fab_plate::Bounds, eps: f64) -> boo
 
 /// Build one atomic undoable [`MergePlan`] uniting `objects` into a single exact B-rep solid
 /// (`mergeN.cad.splash`) with an interactive intersection seam (`merged_seam`).
+#[cfg(test)]
 pub fn merge_plan(c: &Compiled, ev: &Evaluated, objects: &[String]) -> Result<MergePlan, String> {
     compose_plan(c, ev, fab::api::ComposeOp::Combine, objects)
 }

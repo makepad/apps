@@ -8934,4 +8934,3292 @@ mod tests {
         assert!(
             (image_btn.pos.y - top_right.pos.y).abs() < 0.5,
             "images floating sub-toolbar aligns with t_image: btn={image_btn:?} first={top_right:?}"
-... [truncated for diff preview]
+        );
+        assert!(
+            img_rect.size.y < tools_rect.size.y * 0.4,
+            "images floating sub-toolbar stays compact (height: Fit) instead of stretching to main toolbar height: img={img_rect:?} tools={tools_rect:?}"
+        );
+
+        // 2. Clicking Colour picture emits ColourPictureDialog and glides closed.
+        let emitted = click_radio(&mut test, &image_sub, ids!(img_colour), now + 0.05);
+        assert!(emitted.contains(&"colour_picture"), "got: {emitted:?}");
+        let now = run_anim(&mut test, now + 0.1);
+        test.draw();
+        assert!(!image_sub.visible() && !sub_host.visible() && !tools.radio_button(&test.cx, ids!(t_image)).active(&test.cx));
+
+        // 3. Reopen and click From image -> emits ImageToPartDialog and glides closed.
+        click_radio(&mut test, &tools, ids!(t_image), now + 0.05);
+        let now = run_anim(&mut test, now + 0.1);
+        test.draw();
+        let emitted = click_radio(&mut test, &image_sub, ids!(img_from_image), now + 0.05);
+        assert!(emitted.contains(&"from_image"), "got: {emitted:?}");
+        let _ = run_anim(&mut test, now + 0.1);
+        test.draw();
+        assert!(!image_sub.visible() && !sub_host.visible());
+    }
+
+    #[test]
+    fn sketch_text_option_activates_text_controls_in_sketch_and_spline_bars() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Sketch));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            SketchToolKind::Text.apply_to_draft(d, None);
+            d.text_value = "HELLO".into();
+            d.text_size = 18.0;
+            d.text_mono = true;
+        });
+        test.draw();
+
+        let sk = test.root.widget(&test.cx, ids!(model_ui.context.sketch_bar));
+        assert!(sk.visible());
+        assert_eq!(sk.label(&test.cx, ids!(sk_kind)).text(), "Text");
+        assert!(sk.widget(&test.cx, ids!(sk_text_group)).visible(), "Text input/size/font group shows for Sketch Text");
+        assert!(sk.radio_button(&test.cx, ids!(sk_font_mono)).active(&test.cx));
+        assert!(!sk.radio_button(&test.cx, ids!(sk_font_sans)).active(&test.cx));
+
+        // Selecting a placed Text spline reveals sp_text_group in spline_bar and hides Loft/Wall/Lathe/Sweep.
+        let txt = SketchText { text: "FAB".into(), size: 14.0, mono: false, center: [100.0, 100.0], turn: 0.0 };
+        let pts = txt.bounding_box_points();
+        {
+            let mut s = test.state.borrow_mut();
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.plate.sketches.push(SketchSpline {
+                instance: "sketch1".into(),
+                name: "spline1".into(),
+                points: pts,
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                text: Some(txt),
+                plane: None,
+                project: None,
+            });
+        }
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            d.selected = vec![("sketch1".into(), "spline1".into())];
+            d.fills = vec![("sketch1".into(), "spline1".into())];
+        });
+        test.draw();
+
+        let sp = test.root.widget(&test.cx, ids!(model_ui.context.spline_bar));
+        assert!(sp.visible());
+        assert_eq!(sp.label(&test.cx, ids!(spline_count)).text(), "1 text");
+        assert!(sp.widget(&test.cx, ids!(sp_text_group)).visible());
+        assert!(!sp.widget(&test.cx, ids!(sp_wall_tip)).visible());
+        assert!(!sp.widget(&test.cx, ids!(sp_curve_group)).visible());
+        assert!(sp.radio_button(&test.cx, ids!(sp_font_sans)).active(&test.cx));
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+    }
+
+    #[test]
+    fn measure_button_lives_in_vertical_toolbar_and_opens_measure_mode_bar() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.plate.parts.push(PlatePart {
+                element: Some(ElementId(11)),
+                object: "box1/box".into(),
+                script: "box1".into(),
+                name: "box".into(),
+                ..Default::default()
+            });
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        test.draw_sized(dvec2(1100.0, 600.0));
+
+        let rail = test.root.view(&test.cx, ids!(model_ui.left.tools.rail));
+        let mbar = test.root.widget(&test.cx, ids!(model_ui.context.measure_bar));
+        assert!(!rail.widget(&test.cx, ids!(t_measure)).is_empty(), "Measure lives in the vertical rail");
+        assert!(mbar.widget(&test.cx, ids!(t_measure)).is_empty(), "Measure toggle removed from top context bar");
+        assert!(!mbar.visible(), "measure_bar is hidden when idle");
+        assert!(!rail.radio_button(&test.cx, ids!(t_measure)).active(&test.cx));
+
+        let clip_rect = rail.radio_button(&test.cx, ids!(t_clip)).area().rect(&test.cx);
+        let measure_rect = rail.radio_button(&test.cx, ids!(t_measure)).area().rect(&test.cx);
+        assert!(clip_rect.pos.y < measure_rect.pos.y, "Measure sits below Clip in the vertical rail: clip={clip_rect:?} measure={measure_rect:?}");
+
+        let click_at = |test: &mut PartTest, pos: Vec2d, time: f64| {
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: time + 0.01 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !actions.is_empty() {
+                    let follow = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(actions);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    for a in &follow {
+                        if let Some(sa) = a.downcast_ref::<ShellAction>() {
+                            test.state.borrow_mut().apply_core(sa);
+                        }
+                    }
+                }
+            }
+        };
+
+        // 1. Clicking Measure in the vertical toolbar activates Tool::Measure(Distance) and shows measure_bar.
+        click_at(&mut test, measure_rect.pos + measure_rect.size * 0.5, 1.0);
+        test.draw();
+        assert_eq!(test.state.borrow().tool, Tool::Measure(MeasureKind::Distance));
+        assert!(rail.radio_button(&test.cx, ids!(t_measure)).active(&test.cx));
+        assert!(mbar.visible(), "measure_bar opens while Measure is active");
+        assert!(mbar.radio_button(&test.cx, ids!(m_dist)).active(&test.cx));
+
+        // 2. Switching mode inside measure_bar updates the active tool.
+        let angle_rect = mbar.radio_button(&test.cx, ids!(m_angle)).area().rect(&test.cx);
+        click_at(&mut test, angle_rect.pos + angle_rect.size * 0.5, 1.2);
+        test.draw();
+        assert_eq!(test.state.borrow().tool, Tool::Measure(MeasureKind::Angle));
+        assert!(mbar.radio_button(&test.cx, ids!(m_angle)).active(&test.cx));
+
+        // 3. Clicking Measure in the vertical toolbar again exits Measure and hides measure_bar.
+        click_at(&mut test, measure_rect.pos + measure_rect.size * 0.5, 1.4);
+        test.draw();
+        assert_eq!(test.state.borrow().tool, Tool::Select);
+        assert!(!rail.radio_button(&test.cx, ids!(t_measure)).active(&test.cx));
+        assert!(!mbar.visible(), "measure_bar hides once Measure exits");
+    }
+
+    #[test]
+    fn pick_filters_live_in_top_tab_toolbar_and_shape_bar_removes_primitive_boolean_and_bevel_buttons() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::merge::cancel_overlap_pick(&mut test.cx);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.plate.parts.push(PlatePart {
+                name: "box".into(),
+                object: "plate/box".into(),
+                element: Some(ElementId(11)),
+                ..Default::default()
+            });
+            s.scene_state.select_only(ElementId(11));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        test.draw_sized(dvec2(1100.0, 600.0));
+
+        // 1. All five pick filter options live in the top tab toolbar (`render_row.modes_row.pick_group`)
+        //    and are visible immediately in Design view (even before entering Edit shape mode).
+        let pg = test.root.view(&test.cx, ids!(render_row.modes_row.pick_group));
+        assert!(pg.visible(), "pick filter group is visible in top tab toolbar");
+        for (id, _kind) in PICK_KINDS {
+            let btn = pg.radio_button(&test.cx, id);
+            assert!(!btn.is_empty(), "top tab toolbar contains pick filter {id:?}");
+            assert!(!btn.active(&test.cx), "pick filter {id:?} stays unlit while Edit shape picking is inactive");
+        }
+
+        // Clicking Pick edges in the top tab toolbar emits PickAction::Filter(Edge) and enables Shape picking.
+        let edge_rect = pg.radio_button(&test.cx, ids!(k_edge)).area().rect(&test.cx);
+        let pos = edge_rect.pos + edge_rect.size * 0.5;
+        let mut got_filter = None;
+        let mut got_gizmo = None;
+        for ev in [
+            Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+            Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+        ] {
+            let actions = test.cx.capture_actions(|cx| {
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            if !actions.is_empty() {
+                let follow = test.cx.capture_actions(|cx| {
+                    let aev = Event::Actions(actions);
+                    test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                for a in &follow {
+                    if let Some(crate::tools::picks::PickAction::Filter(k)) = a.downcast_ref::<crate::tools::picks::PickAction>() {
+                        got_filter = Some(*k);
+                        test.state.borrow_mut().picks.filter = *k;
+                    }
+                    if let Some(sa @ StageAction::Gizmo(g)) = a.downcast_ref::<StageAction>() {
+                        got_gizmo = Some(*g);
+                        apply(&mut test.state.borrow_mut(), sa);
+                    }
+                }
+            }
+        }
+        assert_eq!(got_filter, Some(crate::tools::picks::PickKind::Edge));
+        assert_eq!(got_gizmo, Some(GizmoMode::Shape));
+
+        // 2. Verify shape_bar no longer hosts pick filters, primitive add/subtract, or fillet/chamfer buttons,
+        //    while keeping the remaining direct modify buttons (Hole, Mirror, Split, Shell, Offset).
+        test.draw_sized(dvec2(1100.0, 600.0));
+        let sb = test.root.widget(&test.cx, ids!(model_ui.context.shape_bar));
+        assert!(sb.visible(), "shape_bar is visible in Edit shape mode");
+        for removed in [
+            ids!(k_any), ids!(k_face), ids!(k_edge), ids!(k_vertex), ids!(k_feature), ids!(k_body),
+            ids!(s_cut_box), ids!(s_cut_cyl), ids!(s_cut_sphere),
+            ids!(s_add_box), ids!(s_add_cyl), ids!(s_add_sphere),
+            ids!(s_fillet), ids!(s_chamfer),
+        ] {
+            assert!(sb.widget(&test.cx, removed).is_empty(), "shape_bar must not contain {removed:?}");
+        }
+        for (id, expected) in [
+            (ids!(s_hole), "hole"),
+            (ids!(s_mirror), "mirror"),
+            (ids!(s_split), "split"),
+            (ids!(s_shell), "shell"),
+            (ids!(s_offset), "offset"),
+        ] {
+            let btn = sb.radio_button(&test.cx, id);
+            assert!(!btn.is_empty(), "shape_bar contains {id:?}");
+            let rect = btn.area().rect(&test.cx);
+            let pos = rect.pos + rect.size * 0.5;
+            let mut cmds = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !actions.is_empty() {
+                    let follow = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(actions);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    for a in &follow {
+                        if let Some(ShellAction::Command(cmd)) = a.downcast_ref::<ShellAction>() {
+                            cmds.push(cmd.clone());
+                        } else if let Some(PartAction::Shape { op: ShapeOp::Split, .. }) = a.downcast_ref::<PartAction>() {
+                            cmds.push("split".into());
+                        }
+                    }
+                }
+            }
+            assert_eq!(cmds, vec![expected.to_string()], "shape_bar button {id:?} emits {expected}");
+        }
+    }
+
+    #[test]
+    fn top_bar_pick_modes_reclick_toggle_and_contextual_pick_bar_drive_bevel_commands() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::merge::cancel_overlap_pick(&mut test.cx);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.plate.parts.push(PlatePart {
+                name: "merged".into(),
+                object: "merge1/merged_done".into(),
+                element: Some(ElementId(21)),
+                engine: PartEngine::Exact,
+                ..Default::default()
+            });
+            s.plate.merged_seams.push(MergedSeam {
+                object: "merge1/merged_done".into(),
+                instance: "merge1".into(),
+                param_key: "merge1/merged_seam".into(),
+                value: 3.8,
+                chamfer: false,
+                max: 20.0,
+                curves: vec![vec![[0.0, 0.0, 10.0], [10.0, 0.0, 10.0]]],
+                curve_normals: vec![vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]],
+                anchor: [5.0, 0.0, 10.0],
+                normal: [0.0, 0.0, 1.0],
+            });
+            s.scene_state.select_only(ElementId(21));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let click_at = |test: &mut PartTest, pos: DVec2| -> Vec<Action> {
+            let mut out = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !actions.is_empty() {
+                    let follow = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(actions);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    out.extend(follow);
+                }
+            }
+            out
+        };
+        let apply_follow = |test: &mut PartTest, follow: &[Action]| {
+            let mut s = test.state.borrow_mut();
+            for a in follow {
+                if let Some(crate::tools::picks::PickAction::Filter(k)) = a.downcast_ref() {
+                    s.picks.filter = *k;
+                }
+                if let Some(sa) = a.downcast_ref::<StageAction>() {
+                    apply(&mut s, sa);
+                }
+            }
+        };
+
+        // 1. Clicking k_any from default GizmoMode::Off activates GizmoMode::Shape + PickKind::Any.
+        test.draw_sized(dvec2(1200.0, 700.0));
+        let pg = test.root.view(&test.cx, ids!(render_row.modes_row.pick_group));
+        assert!(!pg.radio_button(&test.cx, ids!(k_any)).active(&test.cx));
+        let any_pos = pg.radio_button(&test.cx, ids!(k_any)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, any_pos);
+        apply_follow(&mut test, &follow);
+        assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Shape);
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickKind::Any);
+
+        // 2. Switch to k_edge -> leave Shape mode -> re-clicking k_edge STILL re-enters Shape + Edge!
+        test.draw_sized(dvec2(1200.0, 700.0));
+        let edge_pos = pg.radio_button(&test.cx, ids!(k_edge)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, edge_pos);
+        apply_follow(&mut test, &follow);
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickKind::Edge);
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(pg.radio_button(&test.cx, ids!(k_edge)).active(&test.cx));
+
+        test.state.borrow_mut().ui.gizmo = GizmoMode::Move;
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(!pg.radio_button(&test.cx, ids!(k_edge)).active(&test.cx), "k_edge unlights when leaving Shape mode");
+        let follow = click_at(&mut test, edge_pos);
+        apply_follow(&mut test, &follow);
+        assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Shape, "re-clicking k_edge re-enters Shape mode");
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickKind::Edge);
+
+        // 3. Picking an edge shows contextual pick_bar (Round / Chamfer / Clear) and yields seam_bar.
+        {
+            let mut s = test.state.borrow_mut();
+            s.picks.rev += 1;
+            s.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+                id: "p1".into(),
+                kind: "edge".into(),
+                label: "op2.bottom, op2.side(0)".into(),
+                object: "merge1/merged_done".into(),
+                at: None,
+                bounds: None,
+                outline: std::sync::Arc::default(),
+                tint: Vec::new(),
+            }]);
+        }
+        test.draw_sized(dvec2(1200.0, 700.0));
+        let pkb = test.root.widget(&test.cx, ids!(model_ui.context.pick_bar));
+        let sb = test.root.widget(&test.cx, ids!(model_ui.context.seam_bar));
+        assert!(pkb.visible(), "pick_bar appears when an edge is selected");
+        assert!(!sb.visible(), "seam_bar yields while pick_bar shows edge actions");
+        assert!(pkb.widget(&test.cx, ids!(pk_round_tip)).visible());
+        assert!(pkb.widget(&test.cx, ids!(pk_chamfer_tip)).visible());
+        assert!(!pkb.widget(&test.cx, ids!(pk_pull_tip)).visible());
+
+        let round_pos = pkb.button(&test.cx, ids!(pk_round)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, round_pos);
+        assert!(follow.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::Command(c)) if c == "round")));
+
+        let clear_pos = pkb.button(&test.cx, ids!(pk_clear)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, clear_pos);
+        assert!(follow.iter().any(|a| matches!(a.downcast_ref::<crate::tools::picks::PickAction>(), Some(crate::tools::picks::PickAction::Clear))));
+
+        // 4. Active Round command switches pick_bar to live ValueInput + Round/Chamfer mode toggle + Done.
+        {
+            let mut s = test.state.borrow_mut();
+            s.params.command = Some(crate::params::CommandView {
+                object: "merge1/merged_done".into(),
+                says: "rounds 1 edge".into(),
+                rev: 1,
+                passive: false,
+                prefer_chamfer: false,
+                bevel_style: crate::params::BevelStyle::Round,
+                can_bevel_modes: false,
+                bevel_tension: 0.50,
+                param: crate::params::ParamView {
+                    key: "merge1/@round".into(),
+                    label: "Round".into(),
+                    kind: crate::params::ParamKind::Radius,
+                    unit: "mm".into(),
+                    value: crate::params::ParamValue::Num(2.0),
+                    min: 0.1,
+                    max: 50.0,
+                    step: 0.1,
+                    ..Default::default()
+                },
+            });
+        }
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(pkb.visible());
+        assert!(pkb.widget(&test.cx, ids!(pk_val_tip)).visible());
+        assert!(pkb.widget(&test.cx, ids!(pk_style_group)).visible());
+        assert!(pkb.widget(&test.cx, ids!(pk_done_tip)).visible());
+
+        let ch_pos = pkb.radio_button(&test.cx, ids!(pk_mode_chamfer)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, ch_pos);
+        assert!(follow.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::Command(c)) if c == "chamfer")));
+
+        let done_pos = pkb.button(&test.cx, ids!(pk_done)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, done_pos);
+        assert!(follow.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::Command(c)) if c == "cancel command")));
+
+        // 5. Switching to k_vertex enables Vertex mode and shows Round / Chamfer on a vertex pick.
+        test.state.borrow_mut().params.command = None;
+        test.draw_sized(dvec2(1200.0, 700.0));
+        let vertex_pos = pg.radio_button(&test.cx, ids!(k_vertex)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, vertex_pos);
+        apply_follow(&mut test, &follow);
+        assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Shape);
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickKind::Vertex);
+        {
+            let mut s = test.state.borrow_mut();
+            s.picks.rev += 1;
+            s.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+                id: "p2".into(),
+                kind: "vertex".into(),
+                label: "block.front, block.right, block.top".into(),
+                object: "merge1/merged_done".into(),
+                at: Some(([10.0, 10.0, 10.0], [0.577, 0.577, 0.577])),
+                bounds: None,
+                outline: std::sync::Arc::default(),
+                tint: Vec::new(),
+            }]);
+        }
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(pg.radio_button(&test.cx, ids!(k_vertex)).active(&test.cx));
+        assert!(pkb.visible(), "pick_bar appears when a vertex is selected");
+        assert!(pkb.widget(&test.cx, ids!(pk_round_tip)).visible(), "Round is offered for vertex picks");
+        assert!(pkb.widget(&test.cx, ids!(pk_chamfer_tip)).visible(), "Chamfer is offered for vertex picks");
+        assert!(!pkb.widget(&test.cx, ids!(pk_pull_tip)).visible(), "Pull is hidden for vertex picks");
+
+        // 6. Clicking already-active k_vertex in Shape mode toggles cleanly back to GizmoMode::Off.
+        let follow = click_at(&mut test, vertex_pos);
+        apply_follow(&mut test, &follow);
+        assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Off, "re-clicking active pick filter exits Shape mode");
+    }
+
+    #[test]
+    fn bidirectional_edge_bevel_yields_extrusion_bevel_bar_and_toggles_style_in_pick_bar() {
+        use crate::ui::shell::tests::PartTest;
+        use crate::model::ElementId;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::merge::cancel_overlap_pick(&mut test.cx);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.plate.parts.push(crate::api::PlatePart {
+                element: Some(ElementId(0)),
+                object: "sketch1/extrude1_done".into(),
+                script: "sketch1".into(),
+                name: "extrude1".into(),
+                printed: true,
+                ..Default::default()
+            });
+            s.plate.sketch_solids.push((
+                "sketch1".into(),
+                "extrude1".into(),
+                crate::api::SketchMake::Extrude {
+                    of: "spline1".into(),
+                    height: 60.0,
+                    top: 5.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: 1.0,
+                    twist: 0.0,
+                },
+            ));
+            s.scene_state.select_only(ElementId(0));
+            s.tool = Tool::Select;
+            s.ui.gizmo = GizmoMode::Shape;
+            s.picks.filter = crate::tools::picks::PickKind::Edge;
+            s.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+                id: "p1".into(),
+                kind: "edge".into(),
+                label: "extrude1_body.side(0), extrude1_body.side(1)".into(),
+                object: "sketch1/extrude1_done".into(),
+                at: Some(([140.0, 30.0, -100.0], [1.0, 0.0, 0.0])),
+                bounds: None,
+                outline: std::sync::Arc::default(),
+                tint: Vec::new(),
+            }]);
+            s.params.command = Some(crate::params::CommandView {
+                object: "sketch1/extrude1_done".into(),
+                says: "rounds 1 edge".into(),
+                rev: 1,
+                passive: true,
+                prefer_chamfer: false,
+                bevel_style: crate::params::BevelStyle::Round,
+                can_bevel_modes: true,
+                bevel_tension: 0.50,
+                param: crate::params::ParamView {
+                    key: "sketch1/@round".into(),
+                    label: "Edge bevel".into(),
+                    kind: crate::params::ParamKind::Radius,
+                    unit: "mm".into(),
+                    value: crate::params::ParamValue::Num(3.0),
+                    min: -50.0,
+                    max: 50.0,
+                    step: 0.1,
+                    ..Default::default()
+                },
+            });
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let click_at = |test: &mut PartTest, pos: DVec2| -> Vec<Action> {
+            let mut out = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !actions.is_empty() {
+                    let follow = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(actions);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    out.extend(follow);
+                }
+            }
+            out
+        };
+        test.draw_sized(dvec2(1200.0, 700.0));
+        let pkb = test.root.widget(&test.cx, ids!(model_ui.context.pick_bar));
+        let bb = test.root.widget(&test.cx, ids!(model_ui.context.bevel_bar));
+        assert!(pkb.visible(), "pick_bar must show for active bidirectional Edge bevel");
+        assert!(!bb.visible(), "whole-solid bevel_bar must yield while picking/beveling edges");
+        assert!(pkb.widget(&test.cx, ids!(pk_val_tip)).visible());
+        assert!(pkb.widget(&test.cx, ids!(pk_style_group)).visible());
+        assert!(pkb.radio_button(&test.cx, ids!(pk_mode_round)).active(&test.cx));
+        assert!(!pkb.radio_button(&test.cx, ids!(pk_mode_chamfer)).active(&test.cx));
+
+        // Clicking Chamfer emits "chamfer" even while active bevel is positive Fillet.
+        let ch_pos = pkb.radio_button(&test.cx, ids!(pk_mode_chamfer)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, ch_pos);
+        assert!(follow.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::Command(c)) if c == "chamfer")));
+
+        // Negative signed value switches active toggle to Chamfer and exposes Round click.
+        test.state.borrow_mut().params.command.as_mut().unwrap().param.value = crate::params::ParamValue::Num(-2.5);
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(pkb.radio_button(&test.cx, ids!(pk_mode_chamfer)).active(&test.cx));
+        let rd_pos = pkb.radio_button(&test.cx, ids!(pk_mode_round)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, rd_pos);
+        assert!(follow.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::Command(c)) if c == "round")));
+
+        // Exact edge bevel exposes Chordal / G2 / G3 tabs, and selecting G2 reveals Tension control.
+        assert!(pkb.widget(&test.cx, ids!(pk_mode_chordal_tip)).visible());
+        assert!(pkb.widget(&test.cx, ids!(pk_mode_g2_tip)).visible());
+        assert!(pkb.widget(&test.cx, ids!(pk_mode_g3_tip)).visible());
+        assert!(!pkb.widget(&test.cx, ids!(pk_tension_tip)).visible(), "Tension is hidden in Round/Chamfer mode");
+        let g2_pos = pkb.radio_button(&test.cx, ids!(pk_mode_g2)).area().rect(&test.cx).center();
+        let follow = click_at(&mut test, g2_pos);
+        assert!(follow.iter().any(|a| matches!(
+            a.downcast_ref::<crate::params::ParamAction>(),
+            Some(crate::params::ParamAction::SetBevelStyle(crate::params::BevelStyle::G2))
+        )));
+        {
+            let mut s = test.state.borrow_mut();
+            let cmd = s.params.command.as_mut().unwrap();
+            cmd.param.value = crate::params::ParamValue::Num(3.0);
+            cmd.bevel_style = crate::params::BevelStyle::G2;
+            cmd.bevel_tension = 0.75;
+        }
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(pkb.radio_button(&test.cx, ids!(pk_mode_g2)).active(&test.cx));
+        assert!(pkb.widget(&test.cx, ids!(pk_tension_tip)).visible(), "Tension appears in G2 mode");
+    }
+
+    #[test]
+    fn overlapping_objects_show_contextual_compose_options_and_pick_target_flow() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::merge::cancel_overlap_pick(&mut test.cx);
+
+        let el_tool = ElementId(20);
+        let el_a = ElementId(21);
+        let el_b = ElementId(22);
+        let el_far = ElementId(23);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.plate.parts.extend([
+                PlatePart {
+                    name: "cylinder".into(),
+                    object: "plate/tool".into(),
+                    element: Some(el_tool),
+                    min_mm: [0.0, 0.0, 0.0],
+                    max_mm: [20.0, 20.0, 20.0],
+                    ..Default::default()
+                },
+                PlatePart {
+                    name: "box_a".into(),
+                    object: "plate/target_a".into(),
+                    element: Some(el_a),
+                    min_mm: [-15.0, 0.0, 0.0],
+                    max_mm: [5.0, 20.0, 20.0],
+                    ..Default::default()
+                },
+                PlatePart {
+                    name: "box_b".into(),
+                    object: "plate/target_b".into(),
+                    element: Some(el_b),
+                    min_mm: [15.0, 0.0, 0.0],
+                    max_mm: [35.0, 20.0, 20.0],
+                    ..Default::default()
+                },
+                PlatePart {
+                    name: "far_box".into(),
+                    object: "plate/far".into(),
+                    element: Some(el_far),
+                    min_mm: [100.0, 100.0, 0.0],
+                    max_mm: [120.0, 120.0, 20.0],
+                    ..Default::default()
+                },
+            ]);
+            s.scene_state.select_only(el_far);
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+
+        let click_btn = |test: &mut PartTest, rect: Rect| -> Vec<PartAction> {
+            let pos = rect.pos + rect.size * 0.5;
+            let mut out = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !actions.is_empty() {
+                    let follow = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(actions);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    for a in &follow {
+                        if let Some(pa) = a.downcast_ref::<PartAction>() {
+                            out.push(pa.clone());
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // 1. Non-overlapping object selected: overlap bar stays hidden.
+        test.draw_sized(dvec2(1100.0, 600.0));
+        let mb = test.root.widget(&test.cx, ids!(model_ui.context.merge_bar));
+        assert!(!mb.visible(), "overlap bar hidden when selected object overlaps nothing");
+
+        // 2. Single object overlapping 2 others selected: Combine / Subtract / Intersect appear contextually.
+        test.state.borrow_mut().scene_state.select_only(el_tool);
+        test.draw_sized(dvec2(1100.0, 600.0));
+        assert!(mb.visible(), "overlap bar appears when selected object overlaps others");
+        assert_eq!(mb.label(&test.cx, ids!(merge_count)).text(), "2 overlapping");
+        assert!(mb.widget(&test.cx, ids!(merge_combine_tip)).visible());
+        assert!(mb.widget(&test.cx, ids!(merge_subtract_tip)).visible());
+        assert!(mb.widget(&test.cx, ids!(merge_intersect_tip)).visible());
+        assert!(!mb.widget(&test.cx, ids!(merge_cancel_tip)).visible());
+
+        // 3. Clicking Subtract enters target-pick mode listing both overlapping targets.
+        let sub_rect = mb.button(&test.cx, ids!(merge_subtract)).area().rect(&test.cx);
+        let immediate = click_btn(&mut test, sub_rect);
+        assert!(immediate.is_empty(), "single-selected Subtract waits for user to pick target object");
+        let pick = crate::tools::merge::active_overlap_pick().expect("OverlapPick is active");
+        assert_eq!(pick.op, ComposeOp::Subtract);
+        assert_eq!(pick.candidates, vec!["plate/target_a".to_string(), "plate/target_b".to_string()]);
+        assert!(crate::tools::merge::handle_busy(), "merge tool claims viewport while picking target");
+
+        test.draw_sized(dvec2(1100.0, 600.0));
+        assert!(mb.widget(&test.cx, ids!(merge_cancel_tip)).visible());
+        assert!(!mb.widget(&test.cx, ids!(merge_subtract_tip)).visible());
+        assert_eq!(mb.label(&test.cx, ids!(merge_count)).text(), "Subtract: click the target object to cut into");
+
+        // 4. Clicking target_b in the viewport emits PartAction::Compose(Subtract, [target_b, tool]) and clears pick mode.
+        let hit_b = crate::model::RayHit {
+            element: el_b,
+            batch: 0,
+            triangle: 0,
+            t: 0.1,
+            point: vec3(0.025, 0.010, 0.010),
+            normal: vec3(0.0, 0.0, 1.0),
+            bary: [0.0, 0.0],
+        };
+        let input_down = crate::api::ViewportInput {
+            kind: crate::api::ViewportInputKind::PointerDown {
+                button: crate::api::PointerButton::Primary,
+                pos: dvec2(300.0, 300.0),
+                mods: KeyModifiers::default(),
+                tap_count: 1,
+            },
+            rect: Rect { pos: dvec2(0.0, 0.0), size: dvec2(1100.0, 600.0) },
+            hit: Some(hit_b),
+        };
+        let mut emitted = Vec::new();
+        {
+            let s = test.state.borrow();
+            let acts = test.cx.capture_actions(|cx| {
+                let resp = crate::tools::merge::handle(cx, &input_down, &s, PaneId(0));
+                assert!(resp.is_some(), "target click is consumed");
+            });
+            for a in &acts {
+                if let Some(pa) = a.downcast_ref::<PartAction>() {
+                    emitted.push(pa.clone());
+                }
+            }
+        }
+        assert_eq!(
+            emitted,
+            vec![PartAction::Compose {
+                op: ComposeOp::Subtract,
+                objects: vec!["plate/target_b".into(), "plate/tool".into()],
+            }]
+        );
+        assert!(crate::tools::merge::active_overlap_pick().is_none(), "pick mode exits after choosing target");
+
+        // 5. Clicking Combine then Cancel cleanly cancels target-pick mode.
+        test.draw_sized(dvec2(1100.0, 600.0));
+        let comb_rect = mb.button(&test.cx, ids!(merge_combine)).area().rect(&test.cx);
+        click_btn(&mut test, comb_rect);
+        assert!(crate::tools::merge::active_overlap_pick().is_some());
+        test.draw_sized(dvec2(1100.0, 600.0));
+        let cancel_rect = mb.button(&test.cx, ids!(merge_cancel)).area().rect(&test.cx);
+        click_btn(&mut test, cancel_rect);
+        assert!(crate::tools::merge::active_overlap_pick().is_none());
+
+        // 6. Multi-selected overlapping objects: Combine applies directly; Subtract asks which object to keep.
+        {
+            let mut s = test.state.borrow_mut();
+            s.scene_state.select_only(el_tool);
+            s.scene_state.select_add(el_a);
+        }
+        test.draw_sized(dvec2(1100.0, 600.0));
+        assert_eq!(mb.label(&test.cx, ids!(merge_count)).text(), "2 overlapping objects");
+        let comb_rect2 = mb.button(&test.cx, ids!(merge_combine)).area().rect(&test.cx);
+        let comb_out = click_btn(&mut test, comb_rect2);
+        assert!(
+            matches!(comb_out.as_slice(), [PartAction::Compose { op: ComposeOp::Combine, objects }] if objects.len() == 2),
+            "multi-selected Combine applies immediately: {comb_out:?}"
+        );
+        let sub_rect2 = mb.button(&test.cx, ids!(merge_subtract)).area().rect(&test.cx);
+        assert!(click_btn(&mut test, sub_rect2).is_empty());
+        let pick2 = crate::tools::merge::active_overlap_pick().expect("multi-selected Subtract enters pick-object-to-keep");
+        assert!(pick2.pick_from_selected);
+        crate::tools::merge::cancel_overlap_pick(&mut test.cx);
+    }
+
+    #[test]
+    fn view_options_hosts_matcap_selection_section() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+        }
+        {
+            let mut st = test.root.borrow_mut::<FabStage>().unwrap();
+            st.bound = true;
+            st.options_open = true;
+        }
+        test.draw_sized(dvec2(1100.0, 720.0));
+
+        let card = test.root.view(&test.cx, ids!(view_flyout.options_card));
+        assert!(test.root.view(&test.cx, ids!(view_flyout)).visible(), "View options flyout is open");
+        let btn_rect = test.root.widget(&test.cx, ids!(render_row.view_options)).area().rect(&test.cx);
+        let card_rect = card.area().rect(&test.cx);
+        assert!(
+            ((card_rect.pos.x + card_rect.size.x) - (btn_rect.pos.x + btn_rect.size.x)).abs() <= 1.0,
+            "View options flyout right edge must align with View options button: card={card_rect:?} btn={btn_rect:?}"
+        );
+        let sec_display = card.widget(&test.cx, ids!(sec_display));
+        let sec_camera = card.widget(&test.cx, ids!(sec_camera));
+        let sec_matcap = card.widget(&test.cx, ids!(sec_matcap));
+        let sec_slice = card.widget(&test.cx, ids!(sec_slice));
+        assert!(sec_display.as_prop_section().is_open(&test.cx), "Display section starts open");
+        assert!(!sec_camera.as_prop_section().is_open(&test.cx), "Camera section starts folded");
+        assert!(!sec_matcap.as_prop_section().is_open(&test.cx), "Matcap section starts folded");
+        assert!(!sec_slice.visible(), "Slice section is hidden outside Slice mode");
+        assert!(sec_matcap.area().rect(&test.cx).size.y <= 26.0, "folded Matcap section has zero first-frame flash");
+        assert!(card.radio_button(&test.cx, ids!(o_mc_off)).active(&test.cx), "Off swatch active by default");
+        assert!(!card.button(&test.cx, ids!(o_mc_load)).is_empty(), "Load matcap button exists");
+
+        // Helper to click a rect and deliver resulting widget actions back into FabStage.
+        let mut click_t = 1.0;
+        let click_rect = |test: &mut PartTest, rect: Rect, t: &mut f64| -> Vec<String> {
+            let pos = rect.pos + rect.size * 0.5;
+            let mut out = Vec::new();
+            *t += 0.05;
+            let down = Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: *t });
+            let up = Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: *t + 0.01 });
+            let mut claimed = Area::Empty;
+            for ev in [&down, &up] {
+                if let Event::MouseDown(e) = ev {
+                    test.cx.fingers.first_mouse_button = Some((e.button, e.window_id));
+                }
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if let Event::MouseDown(e) = ev {
+                    claimed = e.handled.get();
+                } else if matches!(ev, Event::MouseUp(_)) {
+                    down.unhandle(&mut test.cx, &claimed);
+                    test.cx.fingers.first_mouse_button = None;
+                }
+                if !actions.is_empty() {
+                    let follow = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(actions);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    for a in &follow {
+                        if let Some(sa) = a.downcast_ref::<ShellAction>() {
+                            match sa {
+                                ShellAction::SetMatcap(m) => {
+                                    out.push(format!("matcap:{}", m.key()));
+                                    test.state.borrow_mut().apply_core(sa);
+                                }
+                                ShellAction::LoadMatcapDialog => out.push("load_matcap".into()),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let settle = |test: &mut PartTest, t: &mut f64| {
+            let sz = dvec2(1100.0, 720.0);
+            test.draw_sized(sz);
+            for step in 0..30 {
+                *t += 0.02;
+                let set: std::collections::HashSet<NextFrame> = (0..=test.cx.next_frame_id()).map(NextFrame).collect();
+                let nf = Event::NextFrame(NextFrameEvent { set, time: *t, frame: step as u64 });
+                test.root.handle_event(&mut test.cx, &nf, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                test.draw_incremental(sz);
+            }
+            test.draw_sized(sz);
+        };
+
+        // Clicking Camera header expands Camera and accordion-collapses Display.
+        let cam_hdr = sec_camera.as_prop_section().header().widget(&test.cx, ids!(hdr)).area().rect(&test.cx);
+        let _ = click_rect(&mut test, cam_hdr, &mut click_t);
+        settle(&mut test, &mut click_t);
+        assert!(sec_camera.as_prop_section().is_open(&test.cx), "Camera section opened");
+        assert!(!sec_display.as_prop_section().is_open(&test.cx), "Display section folded by accordion");
+
+        // Clicking Matcap header expands Matcap and folds Camera.
+        let mc_hdr = sec_matcap.as_prop_section().header().widget(&test.cx, ids!(hdr)).area().rect(&test.cx);
+        let _ = click_rect(&mut test, mc_hdr, &mut click_t);
+        settle(&mut test, &mut click_t);
+        assert!(sec_matcap.as_prop_section().is_open(&test.cx), "Matcap section opened");
+        assert!(!sec_camera.as_prop_section().is_open(&test.cx), "Camera section folded by accordion");
+
+        let ceramic_rect = card.radio_button(&test.cx, ids!(o_mc_ceramic)).area().rect(&test.cx);
+        assert_eq!(click_rect(&mut test, ceramic_rect, &mut click_t), vec!["matcap:ceramic"]);
+        test.draw_sized(dvec2(1100.0, 720.0));
+        assert_eq!(test.state.borrow().view.matcap, Matcap::Ceramic);
+        assert_eq!(test.state.borrow().view.shading, Shading::Realtime, "picking a matcap keeps Realtime shading intact");
+        assert!(card.radio_button(&test.cx, ids!(o_mc_ceramic)).active(&test.cx));
+
+        // Clicking the active matcap toggles back to Off.
+        assert_eq!(click_rect(&mut test, ceramic_rect, &mut click_t), vec!["matcap:off"]);
+        test.draw_sized(dvec2(1100.0, 720.0));
+        assert_eq!(test.state.borrow().view.matcap, Matcap::Off);
+
+        // Clicking Zebra selects Zebra stripes.
+        let zebra_rect = card.radio_button(&test.cx, ids!(o_mc_zebra)).area().rect(&test.cx);
+        assert_eq!(click_rect(&mut test, zebra_rect, &mut click_t), vec!["matcap:zebra"]);
+
+        // Clicking Custom when no image is loaded triggers LoadMatcapDialog.
+        let custom_rect = card.radio_button(&test.cx, ids!(o_mc_custom)).area().rect(&test.cx);
+        assert_eq!(click_rect(&mut test, custom_rect, &mut click_t), vec!["load_matcap"]);
+
+        // Clicking Load image… inside Matcap triggers LoadMatcapDialog without folding Matcap.
+        let load_rect = card.button(&test.cx, ids!(o_mc_load)).area().rect(&test.cx);
+        assert_eq!(click_rect(&mut test, load_rect, &mut click_t), vec!["load_matcap"]);
+        assert!(sec_matcap.as_prop_section().is_open(&test.cx), "clicking Load… keeps Matcap section open");
+
+        // Clicking the open Matcap header collapses it cleanly.
+        let mc_hdr2 = sec_matcap.as_prop_section().header().widget(&test.cx, ids!(hdr)).area().rect(&test.cx);
+        let _ = click_rect(&mut test, mc_hdr2, &mut click_t);
+        settle(&mut test, &mut click_t);
+        assert!(!sec_matcap.as_prop_section().is_open(&test.cx), "clicking open Matcap header folds it");
+    }
+
+    #[test]
+    fn selecting_subobject_of_composed_object_shows_composition_mode_bar() {
+        use crate::ui::code::FeatureRow;
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+
+        let make_rows = |parent_op: &str, op2_role: &'static str| -> Vec<FeatureRow> {
+            vec![
+                FeatureRow {
+                    id: "merged_done".into(),
+                    op: "brepplace".into(),
+                    object: "merge1/merged_done".into(),
+                    depth: 0,
+                    editable: true,
+                    root: true,
+                    children: 1,
+                    ..Default::default()
+                },
+                FeatureRow {
+                    id: "merged_body".into(),
+                    op: parent_op.into(),
+                    object: "merge1/merged_body".into(),
+                    depth: 1,
+                    parent: Some("merged_done".into()),
+                    editable: true,
+                    children: 2,
+                    ..Default::default()
+                },
+                FeatureRow {
+                    id: "op1".into(),
+                    op: "brepplace".into(),
+                    object: "merge1/op1".into(),
+                    depth: 2,
+                    parent: Some("merged_body".into()),
+                    role: "",
+                    editable: true,
+                    ..Default::default()
+                },
+                FeatureRow {
+                    id: "op2".into(),
+                    op: "brepplace".into(),
+                    object: "merge1/op2".into(),
+                    depth: 2,
+                    parent: Some("merged_body".into()),
+                    role: op2_role,
+                    editable: true,
+                    can_role: !op2_role.is_empty(),
+                    children: 1,
+                    ..Default::default()
+                },
+                FeatureRow {
+                    id: "op2_inner".into(),
+                    op: "brepcylinder".into(),
+                    object: "merge1/op2_inner".into(),
+                    depth: 3,
+                    parent: Some("op2".into()),
+                    editable: true,
+                    ..Default::default()
+                },
+            ]
+        };
+
+        let el = crate::model::ElementId(1);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.plate.parts.push(PlatePart {
+                object: "merge1/merged".into(),
+                element: Some(el),
+                ..Default::default()
+            });
+            s.plate.merged_seams.push(MergedSeam {
+                object: "merge1/merged".into(),
+                instance: "merge1".into(),
+                param_key: "merge1/merged_seam".into(),
+                value: 0.0,
+                chamfer: false,
+                max: 10.0,
+                curves: Vec::new(),
+                curve_normals: Vec::new(),
+                anchor: [0.0; 3],
+                normal: [0.0, 0.0, 1.0],
+            });
+            s.scene_state.selection.set.insert(el);
+            s.scene_state.selection.active = Some(el);
+            s.source.instance = "merge1".into();
+            s.source.install_features(make_rows("brepunion", "+"));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+
+        let click_compose = |test: &mut PartTest, rect: Rect| -> Vec<(String, String, &'static str)> {
+            let pos = rect.pos + rect.size * 0.5;
+            let mut out = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !actions.is_empty() {
+                    let follow = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(actions);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    for a in &follow {
+                        if let Some(PartAction::SetComposeRole { instance, id, role }) = a.downcast_ref::<PartAction>() {
+                            out.push((instance.clone(), id.clone(), *role));
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // 1. Whole merged object selected (no subobject focused): seam_bar visible, compose_bar hidden.
+        test.draw_sized(dvec2(1100.0, 720.0));
+        let cb = test.root.widget(&test.cx, ids!(model_ui.context.compose_bar));
+        let sb = test.root.widget(&test.cx, ids!(model_ui.context.seam_bar));
+        assert!(!cb.visible(), "compose_bar hidden when whole object is selected");
+        assert!(sb.visible(), "seam_bar visible when whole merged object is selected");
+
+        // 2. Focus subobject op2: compose_bar shows with Combine active and hides seam_bar.
+        test.state.borrow_mut().params.focus = Some("merge1/op2".into());
+        test.draw_sized(dvec2(1100.0, 720.0));
+        assert!(cb.visible(), "compose_bar visible when subobject op2 is focused");
+        assert!(!sb.visible(), "seam_bar yields while subobject compose_bar is shown");
+        assert_eq!(cb.label(&test.cx, ids!(compose_label)).text(), "op2");
+        assert!(cb.radio_button(&test.cx, ids!(cm_combine)).active(&test.cx));
+        assert!(!cb.radio_button(&test.cx, ids!(cm_subtract)).active(&test.cx));
+        assert!(!cb.radio_button(&test.cx, ids!(cm_intersect)).active(&test.cx));
+        assert!(cb.widget(&test.cx, ids!(cm_intersect_tip)).visible());
+        assert!(!cb.widget(&test.cx, ids!(cm_swap_tip)).visible(), "Swap hidden in union mode");
+
+        // Clicking Subtract and Intersect emit PartAction::SetComposeRole for merge1/op2.
+        let sub_rect = cb.radio_button(&test.cx, ids!(cm_subtract)).area().rect(&test.cx);
+        assert_eq!(click_compose(&mut test, sub_rect), vec![("merge1".into(), "op2".into(), "-")]);
+        let int_rect = cb.radio_button(&test.cx, ids!(cm_intersect)).area().rect(&test.cx);
+        assert_eq!(click_compose(&mut test, int_rect), vec![("merge1".into(), "op2".into(), "&")]);
+
+        // 3. Focusing a nested inner solid under op2 climbs to op2.
+        test.state.borrow_mut().params.focus = Some("merge1/op2_inner".into());
+        test.draw_sized(dvec2(1100.0, 720.0));
+        assert!(cb.visible());
+        assert_eq!(cb.label(&test.cx, ids!(compose_label)).text(), "op2");
+
+        // 4. Subtraction mode: Subtract active + Swap visible on op2; base op1 shows "(base)" and Swap.
+        {
+            let mut s = test.state.borrow_mut();
+            s.source.install_features(make_rows("brepdifference", "-"));
+            s.params.focus = Some("merge1/op2".into());
+        }
+        test.draw_sized(dvec2(1100.0, 720.0));
+        assert!(cb.radio_button(&test.cx, ids!(cm_subtract)).active(&test.cx));
+        assert!(cb.widget(&test.cx, ids!(cm_swap_tip)).visible(), "Swap visible in subtract mode");
+        let swap_rect = cb.button(&test.cx, ids!(cm_swap)).area().rect(&test.cx);
+        assert_eq!(click_compose(&mut test, swap_rect), vec![("merge1".into(), "op2".into(), "swap")]);
+
+        test.state.borrow_mut().params.focus = Some("merge1/op1".into());
+        test.draw_sized(dvec2(1100.0, 720.0));
+        assert_eq!(cb.label(&test.cx, ids!(compose_label)).text(), "op1 (base)");
+        assert!(!cb.radio_button(&test.cx, ids!(cm_combine)).active(&test.cx));
+        assert!(!cb.radio_button(&test.cx, ids!(cm_subtract)).active(&test.cx));
+        assert!(cb.widget(&test.cx, ids!(cm_swap_tip)).visible());
+        let sub_rect2 = cb.radio_button(&test.cx, ids!(cm_subtract)).area().rect(&test.cx);
+        assert_eq!(click_compose(&mut test, sub_rect2), vec![("merge1".into(), "op1".into(), "-")]);
+
+        // 5. Smooth SDF Carve: hides Intersect and switches labels to Blend / Carve.
+        {
+            let mut s = test.state.borrow_mut();
+            s.source.install_features(make_rows("carve", "-"));
+            s.params.focus = Some("merge1/op2".into());
+        }
+        test.draw_sized(dvec2(1100.0, 720.0));
+        assert!(!cb.widget(&test.cx, ids!(cm_intersect_tip)).visible(), "smooth carve hides intersect");
+        assert_eq!(cb.radio_button(&test.cx, ids!(cm_combine)).text(), "Blend");
+        assert_eq!(cb.radio_button(&test.cx, ids!(cm_subtract)).text(), "Carve");
+        assert!(cb.radio_button(&test.cx, ids!(cm_subtract)).active(&test.cx));
+
+        // 6. Unfocusing returns to whole-object seam_bar.
+        test.state.borrow_mut().params.focus = None;
+        test.draw_sized(dvec2(1100.0, 720.0));
+        assert!(!cb.visible());
+        assert!(sb.visible());
+    }
+
+    #[test]
+    fn sketch_bar_uses_screen_space_without_plane_tabs_and_tracks_camera_label() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            *d = crate::tools::sketch::SketchDraft { z: 25.0, ..Default::default() };
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Sketch));
+            let pane = PaneId::PLATE_ZERO;
+            s.view.camera_mut(pane).eye = vec3(0.1, 0.1, 0.5);
+            s.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.0);
+            s.view.camera_mut(pane).up = vec3(0.0, 1.0, 0.0);
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        test.draw_sized(dvec2(1280.0, 720.0));
+
+        let sk = test.root.widget(&test.cx, ids!(model_ui.context.sketch_bar));
+        assert!(sk.visible(), "sketch_bar visible while sketching");
+        assert!(sk.radio_button(&test.cx, ids!(sk_pl_auto)).is_empty(), "workplane mode tabs removed");
+        assert!(sk.radio_button(&test.cx, ids!(sk_pl_front)).is_empty(), "Front tab removed");
+        assert_eq!(sk.value_input(&test.cx, ids!(sk_height)).borrow().unwrap().label, "Height");
+
+        // Orbiting to a side or 3/4 perspective switches the offset label to Depth.
+        {
+            let mut s = test.state.borrow_mut();
+            let pane = PaneId::PLATE_ZERO;
+            s.view.camera_mut(pane).eye = vec3(0.35, -0.35, 0.25);
+            s.view.camera_mut(pane).target = vec3(0.1, 0.1, 0.02);
+            s.view.camera_mut(pane).up = vec3(0.0, 0.0, 1.0);
+        }
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert_eq!(sk.value_input(&test.cx, ids!(sk_height)).borrow().unwrap().label, "Depth");
+
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+    }
+
+    #[test]
+    fn lathe_defaults_open_spline_to_hollow_wall_and_lathe_bar_controls_wall() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let front = crate::api::SketchPlane {
+            origin: [100.0, 100.0, 0.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        };
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.plate.sketches.push(crate::api::SketchSpline {
+                instance: "sketch1".into(),
+                name: "spline1".into(),
+                points: vec![[12.0, 0.0], [16.0, 20.0], [10.0, 40.0]],
+                z: 0.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                text: None,
+                plane: Some(front),
+                project: None,
+            });
+        }
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            *d = crate::tools::sketch::SketchDraft {
+                selected: vec![("sketch1".into(), "spline1".into())],
+                picked: Some(("sketch1".into(), "spline1".into())),
+                ..Default::default()
+            };
+        });
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        test.draw_sized(dvec2(1280.0, 720.0));
+
+        let click_rect = |test: &mut PartTest, r: Rect| -> Vec<PartAction> {
+            assert!(r.size.x > 0.0 && r.size.y > 0.0, "control laid out");
+            let pos = r.pos + r.size * 0.5;
+            let mut out = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !actions.is_empty() {
+                    let aev = Event::Actions(actions);
+                    let emitted = test.cx.capture_actions(|cx| {
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    for a in emitted {
+                        if let Some(pa) = a.downcast_ref::<PartAction>() {
+                            out.push(pa.clone());
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // 1. Clicking Lathe on an open spline defaults to hollow wall = 2.0 mm (not closed solid).
+        let sp = test.root.widget(&test.cx, ids!(model_ui.context.spline_bar));
+        assert!(sp.visible(), "spline_bar shown for selected spline");
+        let lathe_btn = sp.button(&test.cx, ids!(sp_lathe)).area().rect(&test.cx);
+        let made = click_rect(&mut test, lathe_btn);
+        assert!(
+            made.iter().any(|a| matches!(a, PartAction::SketchMake { make: crate::api::SketchMake::Lathe { of, wall }, .. } if of == "spline1" && (*wall - 2.0).abs() < 1e-6)),
+            "Lathe on open spline defaults to 2mm hollow wall: {made:?}"
+        );
+
+        // 2. Selecting the resulting Lathe part (or its spline) puts la_wall inside the single upper
+        // spline_bar — no second horizontal lathe_bar exists.
+        assert!(
+            test.root.widget(&test.cx, ids!(model_ui.context.lathe_bar)).is_empty(),
+            "second horizontal lathe_bar must be removed"
+        );
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.parts.push(PlatePart {
+                object: "sketch1/lathe1".into(),
+                script: "sketch1".into(),
+                name: "lathe1".into(),
+                element: Some(ElementId(0)),
+                ..Default::default()
+            });
+            s.plate.sketch_solids.push((
+                "sketch1".into(),
+                "lathe1".into(),
+                crate::api::SketchMake::Lathe { of: "spline1".into(), wall: 2.0 },
+            ));
+            s.scene_state.select_only(ElementId(0));
+            s.plate.revision += 1;
+        }
+        // 2a. With the Lathe spline selected alongside the Lathe part: spline_bar shows both spline
+        // actions and la_wall in one horizontal toolbar.
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(sp.visible(), "spline_bar visible for selected Lathe spline");
+        assert!(sp.widget(&test.cx, ids!(sp_extrude_tip)).visible());
+        assert!(sp.widget(&test.cx, ids!(sp_lathe_wall_group)).visible());
+        assert!(sp.value_input(&test.cx, ids!(la_wall)).visible());
+        assert!((sp.value_input(&test.cx, ids!(la_wall)).borrow().unwrap().value() - 2.0).abs() < 1e-6);
+
+        let commit_wall = |test: &mut PartTest, val: f64| -> Vec<PartAction> {
+            let uid = sp.value_input(&test.cx, ids!(la_wall)).widget_uid();
+            let actions = test.cx.capture_actions(|cx| {
+                cx.widget_action(uid, makepad_widgets_core::value_input::ValueInputAction::Ended(val));
+            });
+            let aev = Event::Actions(actions);
+            let emitted = test.cx.capture_actions(|cx| {
+                test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            emitted.into_iter().filter_map(|a| a.downcast_ref::<PartAction>().cloned()).collect()
+        };
+
+        let in_acts = commit_wall(&mut test, -3.5);
+        assert!(
+            in_acts.iter().any(|a| matches!(a, PartAction::SketchRemake { make: crate::api::SketchMake::Lathe { wall, .. }, .. } if (*wall + 3.5).abs() < 1e-6)),
+            "negative la_wall remakes Lathe inward: {in_acts:?}"
+        );
+
+        let solid_acts = commit_wall(&mut test, 0.0);
+        assert!(
+            solid_acts.iter().any(|a| matches!(a, PartAction::SketchRemake { make: crate::api::SketchMake::Lathe { wall, .. }, .. } if wall.abs() < 1e-6)),
+            "zero la_wall remakes Lathe as closed solid: {solid_acts:?}"
+        );
+
+        // 2b. Selecting only the 3D Revolve part (spline deselected) still shows la_wall in the same
+        // single upper toolbar with spline creation actions hidden and label "Revolve".
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.sketch_solids[0].2 = crate::api::SketchMake::Lathe { of: "spline1".into(), wall: -4.2 };
+            s.plate.revision += 1;
+        }
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(sp.visible(), "spline_bar visible when only the 3D Revolve part is selected");
+        assert!(!sp.widget(&test.cx, ids!(sp_extrude_tip)).visible());
+        assert!(sp.widget(&test.cx, ids!(sp_lathe_wall_group)).visible());
+        assert!(!sp.widget(&test.cx, ids!(sp_lathe_wall_sep)).visible());
+        assert_eq!(sp.label(&test.cx, ids!(spline_count)).text(), "Revolve");
+        assert!((sp.value_input(&test.cx, ids!(la_wall)).borrow().unwrap().value() + 4.2).abs() < 1e-6);
+
+        let out_acts = commit_wall(&mut test, 2.8);
+        assert!(
+            out_acts.iter().any(|a| matches!(a, PartAction::SketchRemake { make: crate::api::SketchMake::Lathe { wall, .. }, .. } if (*wall - 2.8).abs() < 1e-6)),
+            "positive la_wall remakes Lathe outward: {out_acts:?}"
+        );
+
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+    }
+
+    #[test]
+    fn tab_toolbar_snap_button_is_contextual_and_reflects_shift_held() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.plate.parts.push(PlatePart {
+                object: "box1/box".into(),
+                script: "box1".into(),
+                name: "box".into(),
+                element: Some(ElementId(0)),
+                ..Default::default()
+            });
+            s.plate.sketches.push(crate::api::SketchSpline {
+                instance: "sketch1".into(),
+                name: "spline1".into(),
+                points: vec![[10.0, 0.0], [20.0, 20.0]],
+                z: 0.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                text: None,
+                plane: None,
+                project: None,
+            });
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        test.draw_sized(dvec2(1280.0, 720.0));
+
+        let snap_tip = test.root.widget(&test.cx, ids!(render_row.modes_row.snap_tip));
+        let snap_btn = test.root.radio_button(&test.cx, ids!(render_row.modes_row.snap_toggle));
+
+        // 1. Hidden when idle or when a plain 3D part is selected.
+        assert!(!snap_tip.visible(), "Snap button hidden when idle");
+        test.state.borrow_mut().scene_state.select_only(ElementId(0));
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(!snap_tip.visible(), "Snap button hidden when selecting a regular 3D part");
+        test.state.borrow_mut().scene_state.clear_selection();
+
+        // 2. Visible and active during sketching (Tool::Sketch).
+        test.state.borrow_mut().apply_core(&ShellAction::SetTool(Tool::Sketch));
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(snap_tip.visible(), "Snap button shown in top tab toolbar while sketching");
+        assert!(snap_btn.active(&test.cx), "Snap button active by default");
+
+        // 3. Holding Shift immediately deactivates the Snap button; releasing Shift reactivates it.
+        let shift_down = Event::KeyDown(KeyEvent { key_code: KeyCode::Shift, is_repeat: false, modifiers: KeyModifiers { shift: true, ..Default::default() }, time: 1.0 });
+        test.root.handle_event(&mut test.cx, &shift_down, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(snap_tip.visible(), "Snap button stays visible while Shift held");
+        assert!(!snap_btn.active(&test.cx), "Snap button reflects temporarily disabled state while Shift is held");
+
+        let shift_up = Event::KeyUp(KeyEvent { key_code: KeyCode::Shift, is_repeat: false, modifiers: KeyModifiers::default(), time: 1.1 });
+        test.root.handle_event(&mut test.cx, &shift_up, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(snap_btn.active(&test.cx), "Snap button reactivates when Shift is released");
+
+        // 4. Visible and active during spline editing (Tool::Select with a spline selected), and
+        //    also responds live to Shift and click toggling.
+        test.state.borrow_mut().apply_core(&ShellAction::SetTool(Tool::Select));
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            d.selected = vec![("sketch1".into(), "spline1".into())];
+        });
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(snap_tip.visible(), "Snap button shown in top tab toolbar during spline editing");
+        assert!(snap_btn.active(&test.cx));
+
+        test.root.handle_event(&mut test.cx, &shift_down, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(!snap_btn.active(&test.cx), "Shift deactivates Snap button during spline editing");
+        test.root.handle_event(&mut test.cx, &shift_up, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(snap_btn.active(&test.cx));
+
+        // Clicking the Snap button toggles snapping off & back on.
+        let r = snap_btn.area().rect(&test.cx);
+        assert!(r.size.x > 0.0 && r.size.y > 0.0, "Snap button laid out in top tab toolbar");
+        let pos = r.pos + r.size * 0.5;
+        for ev in [
+            Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 2.0 }),
+            Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 2.01 }),
+        ] {
+            let actions = test.cx.capture_actions(|cx| {
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            if !actions.is_empty() {
+                let aev = Event::Actions(actions);
+                test.root.handle_event(&mut test.cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            }
+        }
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(!crate::tools::sketch::draft().snap, "clicking Snap button disables snapping");
+        assert!(!snap_btn.active(&test.cx));
+
+        // 5. Deselecting the spline hides the Snap button again.
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        test.draw_sized(dvec2(1280.0, 720.0));
+        assert!(!snap_tip.visible(), "Snap button hides once spline editing ends");
+    }
+
+    #[test]
+    fn spline_bar_sheet_open_cross_sketch_loft_and_array_bar_end_to_end() {
+        use crate::ui::shell::tests::PartTest;
+        crate::tools::session::with(|s| {
+            s.sketch = Default::default();
+            s.array = Default::default();
+        });
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.plate.parts.push(crate::api::PlatePart {
+                object: "box1/box1".into(),
+                script: "box1".into(),
+                name: "box1".into(),
+                element: Some(ElementId(0)),
+                min_mm: [100.0, 100.0, 0.0],
+                max_mm: [120.0, 120.0, 20.0],
+                ..Default::default()
+            });
+            s.plate.sketches = vec![
+                crate::api::SketchSpline {
+                    instance: "sketch1".into(),
+                    name: "open1".into(),
+                    points: vec![[10.0, 10.0], [30.0, 20.0], [50.0, 10.0]],
+                    z: 0.0,
+                    smooth: true,
+                    closed: false,
+                    handles: Vec::new(),
+                    shape: None,
+                    text: None,
+                    plane: None,
+                    project: None,
+                },
+                crate::api::SketchSpline {
+                    instance: "sketch2".into(),
+                    name: "closed2".into(),
+                    points: vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]],
+                    z: 15.0,
+                    smooth: false,
+                    closed: true,
+                    handles: Vec::new(),
+                    shape: None,
+                    text: None,
+                    plane: None,
+                    project: None,
+                },
+            ];
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let click_rect = |test: &mut PartTest, r: Rect| -> Vec<Action> {
+            let pos = r.pos + r.size * 0.5;
+            let mut emitted = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.02 }),
+            ] {
+                let acts = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !acts.is_empty() {
+                    let aev = Event::Actions(acts);
+                    let inner = test.cx.capture_actions(|cx| {
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    emitted.extend(inner);
+                }
+            }
+            emitted
+        };
+
+        // 1. Open spline: Close visible, Open hidden, Sheet creates flat sheet (Wall { sheet: true }).
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            d.selected = vec![("sketch1".into(), "open1".into())];
+        });
+        test.draw_sized(dvec2(1400.0, 760.0));
+        let sp = test.root.widget(&test.cx, ids!(model_ui.context.spline_bar));
+        assert!(sp.visible());
+        assert!(sp.widget(&test.cx, ids!(sp_close_tip)).visible(), "Close shown for open spline");
+        assert!(!sp.widget(&test.cx, ids!(sp_open_tip)).visible(), "Open hidden for open spline");
+        let r = sp.button(&test.cx, ids!(sp_sheet)).area().rect(&test.cx);
+        let sh_acts = click_rect(&mut test, r);
+        assert!(sh_acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchMake { make: SketchMake::Wall { sheet: true, .. }, .. })
+        )), "Sheet button emits flat sheet Wall");
+
+        // 2. Closed spline: Open visible, Close hidden, clicking Open emits SketchSet { closed: false }.
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            d.selected = vec![("sketch2".into(), "closed2".into())];
+        });
+        test.draw_sized(dvec2(1400.0, 760.0));
+        assert!(!sp.widget(&test.cx, ids!(sp_close_tip)).visible(), "Close hidden for closed spline");
+        assert!(sp.widget(&test.cx, ids!(sp_open_tip)).visible(), "Open shown for closed spline");
+        let r = sp.button(&test.cx, ids!(sp_open)).area().rect(&test.cx);
+        let open_acts = click_rect(&mut test, r);
+        assert!(open_acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchSet { splines, .. }) if !splines[0].closed
+        )), "Open button breaks closed spline");
+
+        // 3. Multi-sketch Loft: selecting splines across sketch1 & sketch2 emits PartAction::SketchLoft with BOTH.
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            d.selected = vec![("sketch1".into(), "open1".into()), ("sketch2".into(), "closed2".into())];
+        });
+        test.draw_sized(dvec2(1400.0, 760.0));
+        let r = sp.button(&test.cx, ids!(sp_loft)).area().rect(&test.cx);
+        let loft_acts = click_rect(&mut test, r);
+        assert!(loft_acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchLoft { splines }) if splines.len() == 2 && splines[0].0 == "sketch1" && splines[1].0 == "sketch2"
+        )), "Loft button emits cross-sketch SketchLoft");
+        // Selection stays intact until the committed loft solid replaces it (so failures don't silently deselect).
+        assert_eq!(crate::tools::sketch::draft().selected.len(), 2, "sp_loft preserves selection until commit");
+
+        // 3b. Loft, Sweep, and Revolve live together in the context toolbar (not the 3D Primitives drawer),
+        //     and cross-sketch Sweep & Revolve emit cross-sketch PartActions.
+        let prim_sub = test.root.view(&test.cx, ids!(model_ui.left.sub_host.prim_sub));
+        assert!(prim_sub.widget(&test.cx, ids!(pr_loft)).is_empty(), "Loft removed from prim_sub");
+        assert!(prim_sub.widget(&test.cx, ids!(pr_sweep)).is_empty(), "Sweep removed from prim_sub");
+        assert!(prim_sub.widget(&test.cx, ids!(pr_revolve)).is_empty(), "Revolve removed from prim_sub");
+        let curve_grp = sp.widget(&test.cx, ids!(sp_curve_group));
+        assert!(curve_grp.visible(), "Loft/Sweep/Revolve group visible in context toolbar");
+        assert!(!curve_grp.button(&test.cx, ids!(sp_loft)).is_empty());
+        assert!(!curve_grp.button(&test.cx, ids!(sp_sweep)).is_empty());
+        assert_eq!(curve_grp.button(&test.cx, ids!(sp_lathe)).text(), "Revolve");
+
+        let sweep_r = sp.button(&test.cx, ids!(sp_sweep)).area().rect(&test.cx);
+        let sweep_acts = click_rect(&mut test, sweep_r);
+        assert!(sweep_acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchSweep { profile, path })
+                if profile.0 == "sketch2" && profile.1 == "closed2" && path.0 == "sketch1" && path.1 == "open1"
+        )), "Sweep button emits cross-sketch SketchSweep: {sweep_acts:?}");
+
+        let rev_r = sp.button(&test.cx, ids!(sp_lathe)).area().rect(&test.cx);
+        let rev_acts = click_rect(&mut test, rev_r);
+        assert!(rev_acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchMakeBatch { batches }) if batches.len() == 2
+        )), "Revolve button emits cross-sketch SketchMakeBatch for splines across sketches: {rev_acts:?}");
+
+        // 4. 2D Array via sp_array -> switches Line/Grid/Circular and emits PartAction::SketchArray.
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            d.selected = vec![("sketch2".into(), "closed2".into())];
+        });
+        test.draw_sized(dvec2(1400.0, 760.0));
+        let r = sp.button(&test.cx, ids!(sp_array)).area().rect(&test.cx);
+        click_rect(&mut test, r);
+        test.draw_sized(dvec2(1400.0, 760.0));
+        let ab = test.root.widget(&test.cx, ids!(model_ui.context.array_bar));
+        assert!(ab.visible(), "array_bar opens for 2D spline selection");
+        assert!(ab.widget(&test.cx, ids!(ar_line_group)).visible());
+        let r = ab.radio_button(&test.cx, ids!(ar_grid)).area().rect(&test.cx);
+        click_rect(&mut test, r);
+        test.draw_sized(dvec2(1400.0, 760.0));
+        assert!(ab.widget(&test.cx, ids!(ar_grid_group)).visible(), "Grid mode shows cols/rows/step controls");
+        let r = ab.button(&test.cx, ids!(ar_apply)).area().rect(&test.cx);
+        let arr2_acts = click_rect(&mut test, r);
+        assert!(arr2_acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::SketchArray { instance, copies, .. }) if instance == "sketch2" && copies.len() >= 3
+        )), "Apply emits 2D SketchArray");
+
+        // 5. 3D Array via t_array -> Grid supports 3rd dimension (Layers / Z), Full copy mode, in-flow undo/redo, and multiselection.
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        test.state.borrow_mut().scene_state.select_only(ElementId(0));
+        test.draw_sized(dvec2(1400.0, 760.0));
+        let tv = test.root.view(&test.cx, ids!(model_ui.left.tools));
+        let r = tv.radio_button(&test.cx, ids!(t_array)).area().rect(&test.cx);
+        click_rect(&mut test, r);
+        test.draw_sized(dvec2(1400.0, 760.0));
+        assert!(ab.visible(), "array_bar opens for 3D object selection");
+        assert!(ab.widget(&test.cx, ids!(ar_grid_group)).visible(), "stays in Grid mode");
+        assert!(ab.widget(&test.cx, ids!(ar_layers_tip)).visible(), "3D Grid exposes Layers input");
+        assert!(ab.widget(&test.cx, ids!(ar_sz_tip)).visible(), "3D Grid exposes Z spacing input");
+        assert!(ab.widget(&test.cx, ids!(ar_copy_group)).visible(), "3D Array exposes Linked / Full copy toggle");
+        // Adjust spacing via commit_value_edit and verify in-flow Undo/Redo restores the spacing.
+        let orig_sx = crate::tools::array::draft().step_x;
+        crate::tools::array::commit_value_edit(&mut test.cx, true, |d| d.step_x = 95.0);
+        test.draw_sized(dvec2(1400.0, 760.0));
+        assert!((ab.value_input(&test.cx, ids!(ar_sx)).value() - 95.0).abs() < 1e-4);
+        assert!(crate::tools::array::undo(&mut test.cx), "undo reverts grid spacing adjustment in-flow");
+        test.draw_sized(dvec2(1400.0, 760.0));
+        assert!((ab.value_input(&test.cx, ids!(ar_sx)).value() - orig_sx).abs() < 1e-4);
+        assert!(crate::tools::array::redo(&mut test.cx), "redo restores grid spacing adjustment in-flow");
+        test.draw_sized(dvec2(1400.0, 760.0));
+        assert!((ab.value_input(&test.cx, ids!(ar_sx)).value() - 95.0).abs() < 1e-4);
+        // Switch to Full copy and configure 2x2x3 stack.
+        let r = ab.radio_button(&test.cx, ids!(ar_full_copy)).area().rect(&test.cx);
+        click_rect(&mut test, r);
+        crate::tools::array::edit(&mut test.cx, |d| {
+            d.cols = 2;
+            d.rows = 2;
+            d.layers = 3;
+            d.step_z = 28.0;
+        });
+        test.draw_sized(dvec2(1400.0, 760.0));
+        let r = ab.button(&test.cx, ids!(ar_apply)).area().rect(&test.cx);
+        let arr3_grid_acts = click_rect(&mut test, r);
+        assert!(arr3_grid_acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::ObjectArray { objects, copies, full_copy, .. })
+                if objects == &["box1/box1"]
+                    && *full_copy
+                    && copies.len() == 2 * 2 * 3 - 1
+                    && copies.iter().any(|(d, _)| (d[2] - 56.0).abs() < 1e-6)
+        )), "3D Grid Apply emits full-copy copies stacked upwards along +Z");
+
+        // Reopen for Circular mode check.
+        let r = tv.radio_button(&test.cx, ids!(t_array)).area().rect(&test.cx);
+        click_rect(&mut test, r);
+        test.draw_sized(dvec2(1400.0, 760.0));
+        let r = ab.radio_button(&test.cx, ids!(ar_circular)).area().rect(&test.cx);
+        click_rect(&mut test, r);
+        test.draw_sized(dvec2(1400.0, 760.0));
+        assert!(ab.widget(&test.cx, ids!(ar_circ_group)).visible());
+        assert!(ab.widget(&test.cx, ids!(ar_axis_group)).visible(), "3D circular array shows X/Y/Z axis selector");
+        let r = ab.button(&test.cx, ids!(ar_apply)).area().rect(&test.cx);
+        let arr3_acts = click_rect(&mut test, r);
+        assert!(arr3_acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::ObjectArray { objects, copies, .. }) if objects == &["box1/box1"] && copies.len() >= 2
+        )), "Apply emits 3D ObjectArray");
+
+        crate::tools::session::with(|s| {
+            s.sketch = Default::default();
+            s.array = Default::default();
+        });
+    }
+
+    #[test]
+    fn import_button_lives_in_vertical_toolbar_and_emits_import_dialog() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        test.draw_sized(dvec2(1100.0, 600.0));
+
+        // 1. Removed from the 3D tab toolbar (`create_card`).
+        let create_card = test.root.view(&test.cx, ids!(render_row.modes_row.create_card));
+        assert!(create_card.widget(&test.cx, ids!(add)).is_empty(), "Add/Import button removed from tab toolbar");
+
+        // 2. Present in the vertical 3D toolbar between Images and Shape, with 32x32 rail sizing.
+        let tools = test.root.view(&test.cx, ids!(model_ui.left.tools));
+        let image_rect = tools.radio_button(&test.cx, ids!(t_image)).area().rect(&test.cx);
+        let import_btn = tools.button(&test.cx, ids!(t_import));
+        let import_rect = import_btn.area().rect(&test.cx);
+        let shape_rect = tools.radio_button(&test.cx, ids!(t_shape)).area().rect(&test.cx);
+        assert!(tools.widget(&test.cx, ids!(import_tip)).visible());
+        assert!((import_rect.size.x - 32.0).abs() < 0.5 && (import_rect.size.y - 32.0).abs() < 0.5, "got {import_rect:?}");
+        assert!(image_rect.pos.y < import_rect.pos.y && import_rect.pos.y < shape_rect.pos.y, "order: image={image_rect:?} import={import_rect:?} shape={shape_rect:?}");
+
+        // 3. Clicking t_import emits ShellAction::ImportDialog directly.
+        let pos = import_rect.pos + import_rect.size * 0.5;
+        let mut emitted_import = false;
+        for ev in [
+            Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+            Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+        ] {
+            let actions = test.cx.capture_actions(|cx| {
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            if !actions.is_empty() {
+                let follow = test.cx.capture_actions(|cx| {
+                    let aev = Event::Actions(actions);
+                    test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if follow.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ImportDialog))) {
+                    emitted_import = true;
+                }
+            }
+        }
+        assert!(emitted_import, "clicking t_import emits ShellAction::ImportDialog");
+
+        // 4. Remains visible in Print mode (modeling == false) as well.
+        test.state.borrow_mut().ui.modeling = false;
+        test.draw_sized(dvec2(1100.0, 600.0));
+        assert!(tools.widget(&test.cx, ids!(import_tip)).visible(), "Import stays available in Print mode");
+    }
+
+    #[test]
+    fn linked_instance_selection_shows_make_real_bar_and_emits_action() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::array::cancel(&mut test.cx);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.plate.parts = vec![
+                PlatePart {
+                    object: "box1/box1".into(),
+                    script: "box1".into(),
+                    name: "box1".into(),
+                    link: 0,
+                    element: Some(ElementId(10)),
+                    ..Default::default()
+                },
+                PlatePart {
+                    object: "box1~1/box1".into(),
+                    script: "box1".into(),
+                    name: "box1 2".into(),
+                    link: 1,
+                    element: Some(ElementId(11)),
+                    ..Default::default()
+                },
+                PlatePart {
+                    object: "solo/solo".into(),
+                    script: "solo".into(),
+                    name: "solo".into(),
+                    link: 0,
+                    element: Some(ElementId(12)),
+                    ..Default::default()
+                },
+            ];
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+
+        // 1. Selecting a standalone (non-linked) object hides instance_bar.
+        test.state.borrow_mut().scene_state.select_only(ElementId(12));
+        test.draw_sized(dvec2(1200.0, 700.0));
+        let ib = test.root.widget(&test.cx, ids!(model_ui.context.instance_bar));
+        assert!(!ib.visible(), "instance_bar hidden for non-linked object");
+
+        // 2. Selecting a linked instance shows instance_bar with Make real button.
+        test.state.borrow_mut().scene_state.select_only(ElementId(11));
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(ib.visible(), "instance_bar shown when linked instance is selected");
+
+        // 3. Clicking Make real emits PartAction::MakeReal for the selected linked instance.
+        let r = ib.button(&test.cx, ids!(inst_make_real)).area().rect(&test.cx);
+        let pos = r.pos + r.size * 0.5;
+        let mut emitted = false;
+        for ev in [
+            Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
+            Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
+        ] {
+            let acts = test.cx.capture_actions(|cx| {
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            if !acts.is_empty() {
+                let inner = test.cx.capture_actions(|cx| {
+                    let aev = Event::Actions(acts);
+                    test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if inner.iter().any(|a| matches!(
+                    a.downcast_ref::<PartAction>(),
+                    Some(PartAction::MakeReal { objects }) if objects == &["box1~1/box1"]
+                )) {
+                    emitted = true;
+                }
+            }
+        }
+        assert!(emitted, "clicking Make real emits PartAction::MakeReal");
+    }
+
+    #[test]
+    fn part_sidebar_tabs_switch_between_parts_and_part_and_minimize() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::array::cancel(&mut test.cx);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.ui.parts_side_offered = true;
+            s.ui.part_side_offered = true;
+            s.plate.parts = vec![
+                PlatePart {
+                    object: "box1/box1".into(),
+                    script: "box1".into(),
+                    name: "box1".into(),
+                    element: Some(ElementId(10)),
+                    ..Default::default()
+                },
+                PlatePart {
+                    object: "cyl1/cyl1".into(),
+                    script: "cyl1".into(),
+                    name: "cyl1".into(),
+                    element: Some(ElementId(11)),
+                    ..Default::default()
+                },
+            ];
+            s.plate.revision = 1;
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+
+        let click_stage = |test: &mut PartTest, pos: DVec2, t: f64| -> Vec<StageAction> {
+            let mut emitted = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: t + 0.01 }),
+            ] {
+                let acts = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !acts.is_empty() {
+                    let inner = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(acts);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    for a in &inner {
+                        if let Some(sa) = a.downcast_ref::<StageAction>() {
+                            emitted.push(sa.clone());
+                            apply(&mut *test.state.borrow_mut(), sa);
+                        }
+                    }
+                }
+            }
+            emitted
+        };
+
+        // 1. Open by default on the Parts tab inside a single unified sidebar card.
+        assert!(test.state.borrow().ui.parts_sidebar, "sidebar defaults to open");
+        assert_eq!(test.state.borrow().ui.part_side_tab, PartSideTab::Parts);
+        test.draw_sized(dvec2(1280.0, 800.0));
+        let side = test.root.view(&test.cx, ids!(model_ui.part_side));
+        let card = test.root.view(&test.cx, ids!(model_ui.part_side.part_room.part_card));
+        let side_bar = test.root.view(&test.cx, ids!(model_ui.part_side.part_room.part_card.side_body.side_bar));
+        let tab_parts = side_bar.radio_button(&test.cx, ids!(side_tabs.tab_parts));
+        let tab_part = side_bar.radio_button(&test.cx, ids!(side_tabs.tab_part));
+        let parts_view = test.root.widget(&test.cx, ids!(model_ui.part_side.part_room.part_card.side_body.parts));
+        let part_view = test.root.widget(&test.cx, ids!(model_ui.part_side.part_room.part_card.side_body.part));
+        let close_btn = side_bar.widget(&test.cx, ids!(side_close));
+        let open_btn = side_bar.widget(&test.cx, ids!(side_open));
+        assert!(side.visible() && card.visible(), "unified sidebar card is visible");
+        assert!(parts_view.visible() && !part_view.visible(), "Parts view active by default");
+        assert!(tab_parts.active(&test.cx) && !tab_part.active(&test.cx), "Parts tab underlined");
+        assert!(test.state.borrow().ui.parts_side_shown && !test.state.borrow().ui.part_side_shown);
+        let card_parts_rect = card.area().rect(&test.cx);
+        assert!(card_parts_rect.size.y > 90.0, "expanded Parts tab shows rows, got {}", card_parts_rect.size.y);
+        assert!(!parts_view.view(&test.cx, ids!(footer)).visible(), "Parts card hides its own footer (shown in app status bar)");
+        let parts_top = card_parts_rect.pos.y;
+        let expected_top = crate::ui::area_notch::TOOLBAR_H + 10.0;
+        assert!((parts_top - expected_top).abs() < 2.0, "sidebar card is top-aligned under the toolbar, got top={parts_top} (expected {expected_top})");
+
+        // 2. With no part selected, Part tab is disabled and stays on Parts.
+        assert!(tab_part.disabled(&test.cx), "Part tab disabled while no part is selected");
+        let r = tab_part.area().rect(&test.cx);
+        let acts = click_stage(&mut test, r.pos + r.size * 0.5, 0.5);
+        assert!(acts.is_empty(), "clicking disabled Part tab with no selection does nothing");
+        assert_eq!(test.state.borrow().ui.part_side_tab, PartSideTab::Parts);
+
+        // 3. Selecting a part enables the Part tab; clicking it switches to Part view anchored at top-right.
+        test.state.borrow_mut().scene_state.select_only(ElementId(10));
+        test.state.borrow_mut().ui.part_side_w = 360.0;
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(!tab_part.disabled(&test.cx), "Part tab enabled once a part is selected");
+        let r = tab_part.area().rect(&test.cx);
+        let acts = click_stage(&mut test, r.pos + r.size * 0.5, 1.0);
+        assert!(acts.iter().any(|a| matches!(a, StageAction::PartSideTab(PartSideTab::Part))));
+        assert_eq!(test.state.borrow().ui.part_side_tab, PartSideTab::Part);
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(!parts_view.visible() && part_view.visible(), "Part view active after tab click");
+        assert!(!tab_parts.active(&test.cx) && tab_part.active(&test.cx), "Part tab underlined");
+        assert!(!test.state.borrow().ui.parts_side_shown && test.state.borrow().ui.part_side_shown);
+        assert!(!part_view.widget(&test.cx, ids!(none)).visible() && part_view.widget(&test.cx, ids!(body)).visible());
+        let card_part_rect = card.area().rect(&test.cx);
+        assert!((card_part_rect.pos.y - parts_top).abs() < 1.5,
+            "sidebar stays top-aligned when switching tabs ({card_part_rect:?} vs top {parts_top})");
+        assert!((card_part_rect.size.x - 360.0).abs() < 1.5,
+            "unified card resized to 360pt, got {}", card_part_rect.size.x);
+
+        // 4. Deselecting the part automatically switches the sidebar back to the Parts tab.
+        test.state.borrow_mut().scene_state.clear_selection();
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert_eq!(test.state.borrow().ui.part_side_tab, PartSideTab::Parts);
+        assert!(parts_view.visible() && !part_view.visible(), "deselecting switches back to Parts tab");
+        assert!(tab_parts.active(&test.cx) && !tab_part.active(&test.cx) && tab_part.disabled(&test.cx));
+
+        // 5. Re-select, switch to Part, minimize via side_close, and expand directly onto Parts by clicking Parts tab.
+        test.state.borrow_mut().scene_state.select_only(ElementId(10));
+        test.draw_sized(dvec2(1280.0, 800.0));
+        let r = tab_part.area().rect(&test.cx);
+        let _ = click_stage(&mut test, r.pos + r.size * 0.5, 1.5);
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(close_btn.visible() && !open_btn.visible());
+        let r = close_btn.area().rect(&test.cx);
+        let acts = click_stage(&mut test, r.pos + r.size * 0.5, 2.0);
+        assert!(acts.iter().any(|a| matches!(a, StageAction::PartSidebar(false))));
+        assert!(!test.state.borrow().ui.part_sidebar && !test.state.borrow().ui.parts_sidebar);
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(!close_btn.visible() && open_btn.visible(), "header toggles chevron to expand button");
+        assert!(!tab_parts.active(&test.cx) && !tab_part.active(&test.cx), "neither tab underlined while minimized");
+
+        let r = tab_parts.area().rect(&test.cx);
+        let acts = click_stage(&mut test, r.pos + r.size * 0.5, 3.0);
+        assert!(acts.iter().any(|a| matches!(a, StageAction::PartSideTab(PartSideTab::Parts))));
+        assert!(test.state.borrow().ui.parts_sidebar && test.state.borrow().ui.part_sidebar);
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(parts_view.visible() && !part_view.visible(), "clicking Parts tab while minimized expands onto Parts");
+        assert!(tab_parts.active(&test.cx) && close_btn.visible());
+    }
+
+    #[test]
+    fn part_sidebar_section_reorder_tracks_pointer_and_preserves_height() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::array::cancel(&mut test.cx);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.ui.parts_side_offered = true;
+            s.ui.part_side_offered = true;
+            s.ui.part_side_tab = PartSideTab::Part;
+            s.plate.parts = vec![
+                PlatePart {
+                    object: "box1/box1".into(),
+                    script: "box1".into(),
+                    name: "box1".into(),
+                    element: Some(ElementId(10)),
+                    ..Default::default()
+                },
+            ];
+            s.plate.revision = 1;
+            s.scene_state.select_only(ElementId(10));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let size = dvec2(1280.0, 800.0);
+        // First draw initializes follow_folds for box1/box1.
+        test.draw_sized(size);
+        let part = test.root.widget(&test.cx, ids!(model_ui.part_side.part_room.part_card.side_body.part));
+        let part_card = test.root.view(&test.cx, ids!(model_ui.part_side.part_room.part_card));
+        let rest = part.widget(&test.cx, ids!(body.rest));
+        let t_hdr = part.widget(&test.cx, ids!(body.rest.transform_slot.transform)).as_prop_section().header().widget(&test.cx, ids!(hdr));
+        let p_hdr = part.widget(&test.cx, ids!(body.rest.params_slot.params)).as_prop_section().header().widget(&test.cx, ids!(hdr));
+        let c_hdr = part.widget(&test.cx, ids!(body.rest.colours_slot.colours)).as_prop_section().header().widget(&test.cx, ids!(hdr));
+
+        // Open Transform so sections have asymmetric heights (Transform tall, Parameters & Colours closed).
+        part.widget(&test.cx, ids!(body.rest.transform_slot.transform)).as_prop_section().set_is_open(&mut test.cx, true, Animate::No);
+        part.widget(&test.cx, ids!(body.rest.params_slot.params)).as_prop_section().set_is_open(&mut test.cx, false, Animate::No);
+        part.widget(&test.cx, ids!(body.rest.colours_slot.colours)).as_prop_section().set_is_open(&mut test.cx, false, Animate::No);
+        test.draw_sized(size);
+        test.draw_sized(size);
+
+        let rest_list = rest.area().draw_list_id().expect("body.rest has its own new_batch draw list");
+        let card0 = part_card.area().rect(&test.cx);
+        let th0 = t_hdr.area().rect(&test.cx);
+        let ph0 = p_hdr.area().rect(&test.cx);
+        let ch0 = c_hdr.area().rect(&test.cx);
+        assert!(th0.pos.y < ph0.pos.y && ph0.pos.y < ch0.pos.y, "initial order is Transform, Parameters, Colours");
+
+        let mut time = 1.0;
+        let advance = |test: &mut PartTest, time: &mut f64, frames: usize, card_expected: Rect| {
+            for step in 0..frames {
+                *time += 0.016;
+                let set: std::collections::HashSet<NextFrame> = (0..=test.cx.next_frame_id()).map(NextFrame).collect();
+                let nf = Event::NextFrame(NextFrameEvent { set, time: *time, frame: step as u64 });
+                test.root.handle_event(&mut test.cx, &nf, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                test.draw_incremental(size);
+                let card = part_card.area().rect(&test.cx);
+                assert!((card.pos.y - card_expected.pos.y).abs() < 1.0 && (card.size.y - card_expected.size.y).abs() < 1.0,
+                    "Part card stayed anchored at {card_expected:?}, got {card:?}");
+            }
+        };
+
+        // 1. Drag tall open Transform down: +10px stays in slot 0, +30px crosses Parameters into slot 1,
+        //    +52px crosses Colours into slot 2, then dragging back up to +30px returns to slot 1!
+        let grip_t = dvec2(th0.pos.x + th0.size.x - 10.0, th0.pos.y + th0.size.y * 0.5);
+        let down = Event::MouseDown(MouseDownEvent { abs: grip_t, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time });
+        test.root.handle_event(&mut test.cx, &down, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        assert!(test.cx.new_draw_event.draw_lists.contains(&rest_list), "MouseDown dirties body.rest's draw list");
+        test.draw_incremental(size);
+
+        // +10px (< half of Parameters' 26px height): Transform follows pointer, Parameters stays below.
+        time += 0.05;
+        let mv1 = Event::MouseMove(MouseMoveEvent { abs: grip_t + dvec2(0.0, 10.0), window_id: WindowId(1, 1), modifiers: Default::default(), time, handled: Default::default(), lock_delta: dvec2(0.0, 0.0) });
+        test.root.handle_event(&mut test.cx, &mv1, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        assert!(test.cx.new_draw_event.draw_lists.contains(&rest_list), "MouseMove dirties body.rest's draw list");
+        test.draw_incremental(size);
+        assert!((t_hdr.area().rect(&test.cx).pos.y - (th0.pos.y + 10.0)).abs() < 1.5, "Transform header tracks +10px");
+        advance(&mut test, &mut time, 8, card0);
+        assert!((p_hdr.area().rect(&test.cx).pos.y - ph0.pos.y).abs() < 1.5, "Parameters did not prematurely swap at +10px");
+
+        // +52px (all the way down): crosses both Parameters and Colours.
+        time += 0.05;
+        let mv_bot = Event::MouseMove(MouseMoveEvent { abs: grip_t + dvec2(0.0, 52.0), window_id: WindowId(1, 1), modifiers: Default::default(), time, handled: Default::default(), lock_delta: dvec2(0.0, 0.0) });
+        test.root.handle_event(&mut test.cx, &mv_bot, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_incremental(size);
+        advance(&mut test, &mut time, 16, card0);
+        assert!(c_hdr.area().rect(&test.cx).pos.y < t_hdr.area().rect(&test.cx).pos.y, "Colours slid above Transform at bottom");
+
+        // Back up to +30px: must cleanly cross back above Colours into slot 1!
+        time += 0.05;
+        let mv_mid = Event::MouseMove(MouseMoveEvent { abs: grip_t + dvec2(0.0, 30.0), window_id: WindowId(1, 1), modifiers: Default::default(), time, handled: Default::default(), lock_delta: dvec2(0.0, 0.0) });
+        test.root.handle_event(&mut test.cx, &mv_mid, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_incremental(size);
+        advance(&mut test, &mut time, 16, card0);
+
+        time += 0.05;
+        let up = Event::MouseUp(MouseUpEvent { abs: grip_t + dvec2(0.0, 30.0), button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time });
+        test.root.handle_event(&mut test.cx, &up, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        assert!(test.cx.new_draw_event.draw_lists.contains(&rest_list), "MouseUp dirties body.rest's draw list");
+        test.draw_incremental(size);
+        advance(&mut test, &mut time, 30, card0);
+
+        let ph1 = p_hdr.area().rect(&test.cx);
+        let th1 = t_hdr.area().rect(&test.cx);
+        let ch1 = c_hdr.area().rect(&test.cx);
+        assert!(ph1.pos.y < th1.pos.y && th1.pos.y < ch1.pos.y,
+            "settled order is Parameters ({}) < Transform ({}) < Colours ({})", ph1.pos.y, th1.pos.y, ch1.pos.y);
+
+        // 2. Drag short closed Colours UP over tall open Transform and Parameters to slot 0!
+        let grip_c = dvec2(ch1.pos.x + ch1.size.x - 10.0, ch1.pos.y + ch1.size.y * 0.5);
+        time += 0.05;
+        let down_c = Event::MouseDown(MouseDownEvent { abs: grip_c, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time });
+        test.root.handle_event(&mut test.cx, &down_c, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_incremental(size);
+
+        let top_target = dvec2(grip_c.x, ph1.pos.y + 4.0);
+        time += 0.05;
+        let mv_top = Event::MouseMove(MouseMoveEvent { abs: top_target, window_id: WindowId(1, 1), modifiers: Default::default(), time, handled: Default::default(), lock_delta: dvec2(0.0, 0.0) });
+        test.root.handle_event(&mut test.cx, &mv_top, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_incremental(size);
+        advance(&mut test, &mut time, 16, card0);
+
+        time += 0.05;
+        let up_c = Event::MouseUp(MouseUpEvent { abs: top_target, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time });
+        test.root.handle_event(&mut test.cx, &up_c, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_incremental(size);
+        advance(&mut test, &mut time, 30, card0);
+
+        let ch2 = c_hdr.area().rect(&test.cx);
+        let ph2 = p_hdr.area().rect(&test.cx);
+        let th2 = t_hdr.area().rect(&test.cx);
+        assert!(ch2.pos.y < ph2.pos.y && ph2.pos.y < th2.pos.y,
+            "settled order after upward drag is Colours ({}) < Parameters ({}) < Transform ({})", ch2.pos.y, ph2.pos.y, th2.pos.y);
+
+        // 3. Also test with all sections closed (equal height, compact bottom-anchored card)
+        //    and with a constrained height where part_card hits its Fit max cap.
+        part.widget(&test.cx, ids!(body.rest.transform_slot.transform)).as_prop_section().set_is_open(&mut test.cx, false, Animate::No);
+        test.draw_sized(size);
+        test.draw_sized(size);
+        let card_closed = part_card.area().rect(&test.cx);
+        let ch3 = c_hdr.area().rect(&test.cx);
+        let grip_c3 = dvec2(ch3.pos.x + ch3.size.x - 10.0, ch3.pos.y + ch3.size.y * 0.5);
+        time += 0.05;
+        let down3 = Event::MouseDown(MouseDownEvent { abs: grip_c3, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time });
+        test.root.handle_event(&mut test.cx, &down3, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_incremental(size);
+        // +5px (< half row): must stay in slot 0.
+        time += 0.05;
+        let mv3a = Event::MouseMove(MouseMoveEvent { abs: grip_c3 + dvec2(0.0, 5.0), window_id: WindowId(1, 1), modifiers: Default::default(), time, handled: Default::default(), lock_delta: dvec2(0.0, 0.0) });
+        test.root.handle_event(&mut test.cx, &mv3a, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_incremental(size);
+        advance(&mut test, &mut time, 10, card_closed);
+        assert!(c_hdr.area().rect(&test.cx).pos.y < p_hdr.area().rect(&test.cx).pos.y, "equal-height +5px drag stays in slot 0");
+        // +20px (> half row): swaps cleanly with Parameters.
+        time += 0.05;
+        let mv3b = Event::MouseMove(MouseMoveEvent { abs: grip_c3 + dvec2(0.0, 20.0), window_id: WindowId(1, 1), modifiers: Default::default(), time, handled: Default::default(), lock_delta: dvec2(0.0, 0.0) });
+        test.root.handle_event(&mut test.cx, &mv3b, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_incremental(size);
+        advance(&mut test, &mut time, 16, card_closed);
+        time += 0.05;
+        let up3 = Event::MouseUp(MouseUpEvent { abs: grip_c3 + dvec2(0.0, 20.0), button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time });
+        test.root.handle_event(&mut test.cx, &up3, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        test.draw_incremental(size);
+        advance(&mut test, &mut time, 30, card_closed);
+        assert!(p_hdr.area().rect(&test.cx).pos.y < c_hdr.area().rect(&test.cx).pos.y && c_hdr.area().rect(&test.cx).pos.y < t_hdr.area().rect(&test.cx).pos.y,
+            "equal-height settled order is Parameters < Colours < Transform");
+    }
+
+    #[test]
+    fn parts_sidebar_sublevel_feature_tree_folding_works_for_selected_and_unselected_parts() {
+        use crate::ui::code::{FabFeatureTree, FeatureProjection, FeatureRow, SourceAction};
+        use crate::ui::shell::tests::PartTest;
+        use std::sync::Arc;
+
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::array::cancel(&mut test.cx);
+
+        let vase_rows = vec![
+            FeatureRow { id: "vase".into(), named: true, op: "difference".into(), verb: "subtract".into(), children: 2, editable: true, ..Default::default() },
+            FeatureRow { id: "shell".into(), named: true, depth: 1, parent: Some("vase".into()), op: "union".into(), verb: "union".into(), children: 1, editable: true, ..Default::default() },
+            FeatureRow { id: "lip".into(), named: true, depth: 2, parent: Some("shell".into()), verb: "torus".into(), role: "+", editable: true, ..Default::default() },
+            FeatureRow { id: "hollow".into(), named: true, depth: 1, parent: Some("vase".into()), verb: "cylinder".into(), role: "-", editable: true, ..Default::default() },
+        ];
+        let cyl_rows = vec![
+            FeatureRow { id: "body".into(), named: true, op: "call".into(), verb: "call".into(), group: true, children: 1, ..Default::default() },
+            FeatureRow { id: "shaft".into(), named: true, depth: 1, parent: Some("body".into()), verb: "cylinder".into(), ..Default::default() },
+        ];
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.ui.parts_side_offered = true;
+            s.ui.part_side_offered = true;
+            s.plate.parts = vec![
+                PlatePart { object: "vase/vase".into(), script: "vase".into(), name: "vase".into(), element: Some(ElementId(10)), ..Default::default() },
+                PlatePart { object: "cyl/cyl".into(), script: "cyl".into(), name: "cyl".into(), element: Some(ElementId(11)), ..Default::default() },
+            ];
+            s.plate.revision = 1;
+            s.scene_state.select_only(ElementId(10));
+            s.source.instance = "vase".into();
+            s.source.install_features(vase_rows.clone());
+            s.source.trees.insert("vase".into(), Arc::new(FeatureProjection::new(vase_rows.clone())));
+            s.source.trees.insert("cyl".into(), Arc::new(FeatureProjection::new(cyl_rows.clone())));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let size = dvec2(1280.0, 800.0);
+        test.draw_sized(size);
+
+        let parts_card = test.root.view(&test.cx, ids!(model_ui.part_side.part_room.part_card));
+        let parts_list = test.root.portal_list(&test.cx, ids!(model_ui.part_side.part_room.part_card.side_body.parts.list_wrap.list));
+        let card0 = parts_card.area().rect(&test.cx);
+        assert!(card0.pos.x > 800.0, "Parts sidebar sits at the right edge, got {card0:?}");
+
+        let tree_state = |test: &PartTest, pos: usize| -> (Vec<String>, Vec<(String, Rect)>, DVec2) {
+            let (_, item) = parts_list.get_item(pos).expect("feature tree item materialized");
+            let t = item.borrow::<FabFeatureTree>().expect("item is FabFeatureTree");
+            let shift = t.area().rect(&test.cx).pos - t.draw_origin_for_test();
+            let ids = t.row_ids_for_test();
+            let folds = t.fold_rects_for_test(shift);
+            (ids, folds, shift)
+        };
+        let click = |test: &mut PartTest, at: DVec2, time: &mut f64| -> ActionsBuf {
+            let mut collected = ActionsBuf::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: at, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: *time }),
+                Event::MouseUp(MouseUpEvent { abs: at, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: *time + 0.01 }),
+            ] {
+                let acts = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                collected.extend(acts);
+            }
+            *time += 0.05;
+            collected
+        };
+        let settle = |test: &mut PartTest, time: &mut f64| {
+            test.draw_incremental(size);
+            for step in 0..25 {
+                *time += 0.02;
+                let set: std::collections::HashSet<NextFrame> = (0..=test.cx.next_frame_id()).map(NextFrame).collect();
+                let nf = Event::NextFrame(NextFrameEvent { set, time: *time, frame: step as u64 });
+                test.root.handle_event(&mut test.cx, &nf, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                test.draw_incremental(size);
+            }
+        };
+
+        let mut time = 1.0;
+
+        // 1. Selected part (`vase`, pos 1): initially 4 rows with zero deferred X shift.
+        let (vase_ids, vase_folds, shift) = tree_state(&test, 1);
+        assert_eq!(vase_ids, vec!["vase", "shell", "lip", "hollow"]);
+        assert!(shift.x.abs() < 0.5, "part_side places cards without deferred X shift, got {shift:?}");
+        assert!(test.named("base subtract vase level 1").bounds.x > 800.0,
+            "feature row a11y bounds sit at the right-edge sidebar");
+
+        // Click nested level-2 sub-level chevron (`shell`): collapses `lip` and shrinks card.
+        let shell_fold = vase_folds.iter().find(|(id, _)| id == "shell").expect("shell fold chevron").1;
+        let acts = click(&mut test, shell_fold.pos + shell_fold.size * 0.5, &mut time);
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<SourceAction>(), Some(SourceAction::FoldIn { instance, id }) if instance == "vase" && id == "shell")),
+            "clicking nested sub-level chevron emits FoldIn for vase/shell");
+        assert!(!acts.iter().any(|a| matches!(a.downcast_ref::<SourceAction>(), Some(SourceAction::Focus(_)))),
+            "folding does not hijack selection");
+        test.state.borrow_mut().source.toggle_fold(Some("vase"), "shell");
+        settle(&mut test, &mut time);
+
+        let (vase_ids, vase_folds, _) = tree_state(&test, 1);
+        assert_eq!(vase_ids, vec!["vase", "shell", "hollow"], "folding shell hides its nested child lip");
+        let card1 = parts_card.area().rect(&test.cx);
+        assert!(card1.size.y < card0.size.y - 15.0, "Parts card shrank from {} to {} after folding shell", card0.size.y, card1.size.y);
+
+        // Click level-1 sub-level chevron (`vase`): collapses remaining children.
+        let vase_fold = vase_folds.iter().find(|(id, _)| id == "vase").expect("vase fold chevron").1;
+        let acts = click(&mut test, vase_fold.pos + vase_fold.size * 0.5, &mut time);
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<SourceAction>(), Some(SourceAction::FoldIn { instance, id }) if instance == "vase" && id == "vase")));
+        test.state.borrow_mut().source.toggle_fold(Some("vase"), "vase");
+        settle(&mut test, &mut time);
+
+        let (vase_ids, _, _) = tree_state(&test, 1);
+        assert_eq!(vase_ids, vec!["vase"], "folding vase hides shell and hollow");
+        let card2 = parts_card.area().rect(&test.cx);
+        assert!(card2.size.y < card1.size.y - 30.0, "Parts card shrank further from {} to {}", card1.size.y, card2.size.y);
+
+        // 2. Unselected part (`cyl`, pos 3): its `call` group starts folded (1 row) and unfolds on
+        //    the very first click without disturbing `vase`'s folds.
+        let (cyl_ids, cyl_folds, _) = tree_state(&test, 3);
+        assert_eq!(cyl_ids, vec!["body"], "call group on unselected part starts folded");
+        let body_fold = cyl_folds.iter().find(|(id, _)| id == "body").expect("body fold chevron").1;
+        let acts = click(&mut test, body_fold.pos + body_fold.size * 0.5, &mut time);
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<SourceAction>(), Some(SourceAction::FoldIn { instance, id }) if instance == "cyl" && id == "body")),
+            "clicking unselected part sub-level chevron emits FoldIn for cyl/body");
+        assert!(!acts.iter().any(|a| matches!(a.downcast_ref::<SourceAction>(), Some(SourceAction::Focus(_)))),
+            "folding an unselected part's sub-level does not emit Focus");
+        test.state.borrow_mut().source.toggle_fold(Some("cyl"), "body");
+        settle(&mut test, &mut time);
+
+        let (cyl_ids, _, _) = tree_state(&test, 3);
+        let (vase_ids_after, _, _) = tree_state(&test, 1);
+        assert_eq!(cyl_ids, vec!["body", "shaft"], "unselected call group unfolds on the first click");
+        assert_eq!(vase_ids_after, vec!["vase"], "selected part's folds stay intact");
+
+        // 3. Switching selection preserves both parts' sub-level folds.
+        {
+            let mut s = test.state.borrow_mut();
+            s.source.switch_instance_folds("cyl", &cyl_rows);
+            s.source.instance = "cyl".into();
+            s.source.install_features(cyl_rows.clone());
+        }
+        test.draw_incremental(size);
+        assert_eq!(tree_state(&test, 1).0, vec!["vase"], "vase stays folded after switching active instance to cyl");
+        assert_eq!(tree_state(&test, 3).0, vec!["body", "shaft"], "cyl stays unfolded after becoming active instance");
+    }
+
+    #[test]
+    fn seam_bar_and_3d_handle_commit_after_live_preview_and_focus_loss_on_deselect() {
+        use crate::ui::shell::tests::PartTest;
+
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::merge::cancel_overlap_pick(&mut test.cx);
+
+        let el = crate::model::ElementId(11);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.ui.part_sidebar = false;
+            s.ui.part_side_offered = false;
+            s.ui.parts_side_offered = false;
+            s.plate.revision = 1;
+            s.plate.parts.push(PlatePart {
+                object: "merge1/merged".into(),
+                script: "merge1".into(),
+                name: "merged".into(),
+                element: Some(el),
+                ..Default::default()
+            });
+            s.plate.merged_seams.push(MergedSeam {
+                object: "merge1/merged".into(),
+                instance: "merge1".into(),
+                param_key: "merge1/merged_seam".into(),
+                value: 0.0,
+                chamfer: false,
+                max: 40.0,
+                curves: Vec::new(),
+                curve_normals: Vec::new(),
+                anchor: [0.0, 0.0, 40.0],
+                normal: [0.0, 0.0, 1.0],
+            });
+            s.scene_state.select_only(el);
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let size = dvec2(1280.0, 820.0);
+        test.draw_incremental(size);
+
+        let mut last_down: Option<(Event, Area)> = None;
+        let mut dispatch_part_actions = |test: &mut PartTest, ev: Event| -> Vec<PartAction> {
+            let mut all = Vec::new();
+            if let Event::MouseDown(e) = &ev {
+                test.cx.fingers.first_mouse_button = Some((e.button, e.window_id));
+            }
+            let acts = test.cx.capture_actions(|cx| {
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            if let Event::MouseDown(e) = &ev {
+                let claimed = e.handled.get();
+                last_down = Some((ev, claimed));
+            } else if matches!(ev, Event::MouseUp(_)) {
+                if let Some((down, claimed)) = last_down.take() {
+                    down.unhandle(&mut test.cx, &claimed);
+                }
+                test.cx.fingers.first_mouse_button = None;
+            }
+            let mut queue = acts;
+            for _ in 0..3 {
+                if queue.is_empty() {
+                    break;
+                }
+                let next = test.cx.capture_actions(|cx| {
+                    let aev = Event::Actions(queue);
+                    test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    if let Event::Actions(ref inner) = aev {
+                        for a in inner {
+                            if let Some(pa) = a.downcast_ref::<PartAction>() {
+                                all.push(pa.clone());
+                            }
+                        }
+                    }
+                });
+                queue = next;
+            }
+            all
+        };
+
+        // 1. Scrub `seam_val` in the top `seam_bar`; live preview updates `state.plate.merged_seams`
+        //    and sets `state.plate.preview = true` before MouseUp. Releasing must emit `SeamBevel`
+        //    (commit), NEVER `SeamBevelPreview(None)` (cancel/revert on deselect).
+        let seam_val = test.root.widget(&test.cx, ids!(model_ui.context.seam_bar.seam_val));
+        let seam_val_rect = seam_val.area().rect(&test.cx);
+        let start = seam_val_rect.pos + seam_val_rect.size * 0.5;
+        let mut t = 1.0;
+        let _ = dispatch_part_actions(&mut test, Event::MouseDown(MouseDownEvent { abs: start, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        t += 0.02;
+        let _ = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(start.x + 8.0, start.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        t += 0.02;
+        let move_acts = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(start.x + 60.0, start.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        let preview_val = move_acts
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                PartAction::SeamBevelPreview(Some((inst, v, false))) if inst == "merge1" => Some(*v),
+                _ => None,
+            })
+            .expect("scrubbing seam_val emits live SeamBevelPreview");
+        assert!(preview_val > 1.0, "expected positive seam preview value, got {preview_val}");
+
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = true;
+            s.plate.revision += 1;
+            s.plate.merged_seams[0].value = preview_val;
+        }
+        test.draw_incremental(size);
+        t += 0.02;
+        let up_acts = dispatch_part_actions(&mut test, Event::MouseUp(MouseUpEvent { abs: dvec2(start.x + 60.0, start.y), button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: t }));
+        assert!(
+            up_acts.iter().any(|a| matches!(a, PartAction::SeamBevel { instance, value, chamfer: false } if instance == "merge1" && (*value - preview_val).abs() < 1e-6)),
+            "releasing seam_val after live preview must commit SeamBevel({preview_val}), got {up_acts:?}"
+        );
+        assert!(
+            !up_acts.iter().any(|a| matches!(a, PartAction::SeamBevelPreview(None))),
+            "releasing seam_val after live preview must not cancel preview, got {up_acts:?}"
+        );
+
+        // 2. Switching Round -> Chamfer while preview is still active commits SeamBevel(chamfer: true).
+        let ch_rect = test.root.widget(&test.cx, ids!(model_ui.context.seam_bar.seam_chamfer)).area().rect(&test.cx);
+        let ch_pt = ch_rect.pos + ch_rect.size * 0.5;
+        t += 0.1;
+        let _ = dispatch_part_actions(&mut test, Event::MouseDown(MouseDownEvent { abs: ch_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        t += 0.02;
+        let ch_acts = dispatch_part_actions(&mut test, Event::MouseUp(MouseUpEvent { abs: ch_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: t }));
+        assert!(
+            ch_acts.iter().any(|a| matches!(a, PartAction::SeamBevel { instance, value, chamfer: true } if instance == "merge1" && (*value - preview_val).abs() < 1e-6)),
+            "clicking Chamfer radio button commits SeamBevel(chamfer: true), got {ch_acts:?}"
+        );
+
+        // 3. Typing a value in `seam_val` and losing focus AFTER selection is cleared still commits
+        //    via `last_seam` rather than dropping the edit on deselect.
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = false;
+            s.plate.revision += 1;
+            s.plate.merged_seams[0].value = 2.0;
+            s.plate.merged_seams[0].chamfer = false;
+        }
+        test.draw_incremental(size);
+        let seam_uid = test.root.value_input(&test.cx, ids!(model_ui.context.seam_bar.seam_val)).widget_uid();
+        {
+            test.state.borrow_mut().scene_state.selection = Default::default();
+        }
+        let ended_acts = test.cx.capture_actions(|cx| cx.widget_action(seam_uid, ValueInputAction::Ended(12.5)));
+        let deselect_acts = dispatch_part_actions(&mut test, Event::Actions(ended_acts));
+        assert!(
+            deselect_acts.iter().any(|a| matches!(a, PartAction::SeamBevel { instance, value, chamfer: false } if instance == "merge1" && (*value - 12.5).abs() < 1e-6)),
+            "seam_val focus-loss commit after deselect must still emit SeamBevel(12.5), got {deselect_acts:?}"
+        );
+
+        // 4. 3D cyan seam handle drag (`tools/merge.rs`) with GizmoMode::Move active: when a live
+        //    preview arrives mid-drag and dispatches `ShellAction::SceneUpdated { frame: false }`,
+        //    the active drag must NOT be wiped by `reset_for_scene()`; further dragging must keep
+        //    tracking and MouseUp must commit `PartAction::SeamBevel`.
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = false;
+            s.plate.revision += 1;
+            s.plate.merged_seams[0].value = 0.0;
+            s.plate.merged_seams[0].chamfer = false;
+            s.ui.gizmo = GizmoMode::Move;
+            s.scene_state.select_only(el);
+        }
+        test.draw_sized(size);
+        let vp_rect = test.root.widget(&test.cx, ids!(viewport)).area().rect(&test.cx);
+        let knob = {
+            let s = test.state.borrow();
+            crate::tools::merge::seam_knob(&s, vp_rect, PaneId::default(), &crate::tools::merge::draft())
+                .expect("3D seam knob visible")
+        };
+        t += 0.1;
+        let _ = dispatch_part_actions(&mut test, Event::MouseDown(MouseDownEvent { abs: knob.at, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        assert!(crate::tools::merge::draft().drag.is_some(), "pressing 3D seam knob starts drag");
+        t += 0.02;
+        let to1 = knob.at + knob.dir * 20.0;
+        let m3_acts = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: to1, lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        let (v3, ch3) = m3_acts
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                PartAction::SeamBevelPreview(Some((inst, v, ch))) if inst == "merge1" => Some((*v, *ch)),
+                _ => None,
+            })
+            .expect("3D seam handle drag emits first live preview");
+        // Simulate real app `show_preview_plate` -> `ShellAction::SceneUpdated { frame: false }` -> `tools::apply`.
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = true;
+            s.plate.revision += 1;
+            s.plate.merged_seams[0].value = v3;
+            s.plate.merged_seams[0].chamfer = ch3;
+            let preview_scene = std::sync::Arc::new(crate::model::Scene::empty());
+            crate::tools::apply(&mut test.cx, &mut s, &ShellAction::SceneUpdated { scene: preview_scene, frame: false });
+        }
+        assert!(
+            crate::tools::merge::draft().drag.is_some(),
+            "live preview SceneUpdated must preserve active 3D seam drag"
+        );
+        test.draw_incremental(size);
+        t += 0.02;
+        let to2 = knob.at + knob.dir * 45.0;
+        let m3_acts2 = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: to2, lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        let (v4, ch4) = m3_acts2
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                PartAction::SeamBevelPreview(Some((inst, v, ch))) if inst == "merge1" => Some((*v, *ch)),
+                _ => None,
+            })
+            .expect("3D seam handle keeps emitting live previews after SceneUpdated");
+        assert!(v4 > v3, "dragging further after SceneUpdated increases bevel ({v3} -> {v4})");
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = true;
+            s.plate.revision += 1;
+            s.plate.merged_seams[0].value = v4;
+            s.plate.merged_seams[0].chamfer = ch4;
+            let preview_scene = std::sync::Arc::new(crate::model::Scene::empty());
+            crate::tools::apply(&mut test.cx, &mut s, &ShellAction::SceneUpdated { scene: preview_scene, frame: false });
+        }
+        test.draw_incremental(size);
+        t += 0.02;
+        let u3_acts = dispatch_part_actions(&mut test, Event::MouseUp(MouseUpEvent { abs: to2, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: t }));
+        assert!(
+            u3_acts.iter().any(|a| matches!(a, PartAction::SeamBevel { instance, value, chamfer } if instance == "merge1" && (*value - v4).abs() < 1e-6 && *chamfer == ch4)),
+            "releasing 3D seam handle after live preview SceneUpdated must commit SeamBevel({v4}), got {u3_acts:?}"
+        );
+        assert!(crate::tools::merge::draft().drag.is_none(), "drag clears cleanly on MouseUp");
+    }
+
+    #[test]
+    fn bevel_bar_drag_commits_after_live_preview_and_negative_chamfer_does_not_oscillate() {
+        use crate::ui::shell::tests::PartTest;
+
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::merge::cancel_overlap_pick(&mut test.cx);
+
+        let el = ElementId(7);
+        let base_make = SketchMake::Extrude {
+            of: "spline1".into(),
+            height: 30.0,
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: 1.0,
+            twist: 0.0,
+        };
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.ui.gizmo = GizmoMode::Off;
+            s.ui.part_sidebar = false;
+            s.ui.part_side_offered = false;
+            s.ui.parts_side_offered = false;
+            s.plate.sketches.push(SketchSpline {
+                instance: "sketch1".into(),
+                name: "spline1".into(),
+                z: 0.0,
+                points: vec![[80.0, 80.0], [120.0, 80.0], [120.0, 120.0], [80.0, 120.0]],
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                text: None,
+                plane: None,
+                project: None,
+            });
+            s.plate.sketch_solids.push(("sketch1".into(), "extrude1".into(), base_make.clone()));
+            s.plate.parts.push(PlatePart {
+                element: Some(el),
+                object: "sketch1/extrude1".into(),
+                script: "sketch1".into(),
+                name: "extrude1".into(),
+                ..Default::default()
+            });
+            s.plate.revision = 1;
+            s.scene_state.select_only(el);
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let size = dvec2(1280.0, 820.0);
+        test.draw_sized(size);
+
+        let mut last_down: Option<(Event, Area)> = None;
+        let mut dispatch_part_actions = |test: &mut PartTest, ev: Event| -> Vec<PartAction> {
+            let mut all = Vec::new();
+            if let Event::MouseDown(e) = &ev {
+                test.cx.fingers.first_mouse_button = Some((e.button, e.window_id));
+            }
+            let acts = test.cx.capture_actions(|cx| {
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            if let Event::MouseDown(e) = &ev {
+                let claimed = e.handled.get();
+                last_down = Some((ev, claimed));
+            } else if matches!(ev, Event::MouseUp(_)) {
+                if let Some((down, claimed)) = last_down.take() {
+                    down.unhandle(&mut test.cx, &claimed);
+                }
+                test.cx.fingers.first_mouse_button = None;
+            }
+            let mut queue = acts;
+            for _ in 0..3 {
+                if queue.is_empty() {
+                    break;
+                }
+                let next = test.cx.capture_actions(|cx| {
+                    let aev = Event::Actions(queue);
+                    test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    if let Event::Actions(ref inner) = aev {
+                        for a in inner {
+                            if let Some(pa) = a.downcast_ref::<PartAction>() {
+                                all.push(pa.clone());
+                            }
+                        }
+                    }
+                });
+                queue = next;
+            }
+            all
+        };
+
+        // 1. Positive drag on `ex_top` (round bevel): live preview updates `sketch_solids` and
+        //    sets `state.plate.preview = true`. MouseUp must commit `SketchRemake` (NOT `SketchPreview(None)`).
+        let ex_top_rect = test.root.widget(&test.cx, ids!(model_ui.context.bevel_bar.ex_top)).area().rect(&test.cx);
+        let es = ex_top_rect.pos + ex_top_rect.size * 0.5;
+        let mut t = 1.0;
+        let _ = dispatch_part_actions(&mut test, Event::MouseDown(MouseDownEvent { abs: es, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        t += 0.02;
+        let _ = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(es.x + 8.0, es.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        t += 0.02;
+        let ex_move = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(es.x + 50.0, es.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        let preview_make = ex_move
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                PartAction::SketchPreview(Some(live)) => live.remake.as_ref().map(|(_, m)| m.clone()),
+                _ => None,
+            })
+            .expect("dragging ex_top emits live SketchPreview");
+        let preview_top = match &preview_make {
+            SketchMake::Extrude { top, top_chamfer: false, .. } => *top,
+            other => panic!("expected round bevel preview, got {other:?}"),
+        };
+        assert!(preview_top > 0.5);
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = true;
+            s.plate.revision += 1;
+            s.plate.sketch_solids[0].2 = preview_make;
+        }
+        test.draw_incremental(size);
+        t += 0.02;
+        let ex_up = dispatch_part_actions(&mut test, Event::MouseUp(MouseUpEvent { abs: dvec2(es.x + 50.0, es.y), button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: t }));
+        assert!(
+            ex_up.iter().any(|a| matches!(a, PartAction::SketchRemake { instance, name, make: SketchMake::Extrude { top, top_chamfer: false, .. } } if instance == "sketch1" && name == "extrude1" && (*top - preview_top).abs() < 1e-6)),
+            "releasing ex_top after live preview must commit SketchRemake({preview_top}), got {ex_up:?}"
+        );
+        assert!(
+            !ex_up.iter().any(|a| matches!(a, PartAction::SketchPreview(None))),
+            "releasing ex_top after live preview must not cancel preview, got {ex_up:?}"
+        );
+
+        // 2. Negative drag on `ex_top` (flipping round bevel -> chamfer): after the first preview
+        //    flips `state.plate.sketch_solids[0].top_chamfer = true`, dragging further negative
+        //    must stay a chamfer (`top_chamfer == true`) and commit `top_chamfer == true` on release.
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = false;
+            s.plate.revision += 1;
+            s.plate.sketch_solids[0].2 = base_make.clone();
+        }
+        test.draw_incremental(size);
+        t += 0.1;
+        let _ = dispatch_part_actions(&mut test, Event::MouseDown(MouseDownEvent { abs: es, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        t += 0.02;
+        let _ = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(es.x - 8.0, es.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        t += 0.02;
+        let neg1 = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(es.x - 30.0, es.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        let make1 = neg1
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                PartAction::SketchPreview(Some(live)) => live.remake.as_ref().map(|(_, m)| m.clone()),
+                _ => None,
+            })
+            .expect("first negative drag step emits chamfer preview");
+        assert!(
+            matches!(make1, SketchMake::Extrude { top, top_chamfer: true, .. } if top > 0.2),
+            "first negative step must select top_chamfer=true, got {make1:?}"
+        );
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = true;
+            s.plate.revision += 1;
+            s.plate.sketch_solids[0].2 = make1;
+        }
+        test.draw_incremental(size);
+        t += 0.02;
+        let neg2 = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(es.x - 65.0, es.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        let make2 = neg2
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                PartAction::SketchPreview(Some(live)) => live.remake.as_ref().map(|(_, m)| m.clone()),
+                _ => None,
+            })
+            .expect("second negative drag step emits chamfer preview");
+        let chamfer_val = match &make2 {
+            SketchMake::Extrude { top, top_chamfer: true, .. } => *top,
+            other => panic!("continuing negative drag must stay top_chamfer=true without oscillating, got {other:?}"),
+        };
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = true;
+            s.plate.revision += 1;
+            s.plate.sketch_solids[0].2 = make2;
+        }
+        test.draw_incremental(size);
+        t += 0.02;
+        let neg_up = dispatch_part_actions(&mut test, Event::MouseUp(MouseUpEvent { abs: dvec2(es.x - 65.0, es.y), button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: t }));
+        assert!(
+            neg_up.iter().any(|a| matches!(a, PartAction::SketchRemake { instance, name, make: SketchMake::Extrude { top, top_chamfer: true, .. } } if instance == "sketch1" && name == "extrude1" && (*top - chamfer_val).abs() < 1e-6)),
+            "releasing negative ex_top drag must commit top_chamfer=true ({chamfer_val}), got {neg_up:?}"
+        );
+
+        // 3. Focus-loss commit on `ex_bottom` after selection is cleared still emits SketchRemake.
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = false;
+            s.plate.revision += 1;
+            s.plate.sketch_solids[0].2 = base_make;
+        }
+        test.draw_incremental(size);
+        let ex_bot_uid = test.root.value_input(&test.cx, ids!(model_ui.context.bevel_bar.ex_bottom)).widget_uid();
+        test.state.borrow_mut().scene_state.selection = Default::default();
+        let ended_acts = test.cx.capture_actions(|cx| cx.widget_action(ex_bot_uid, ValueInputAction::Ended(-3.5)));
+        let deselect_acts = dispatch_part_actions(&mut test, Event::Actions(ended_acts));
+        assert!(
+            deselect_acts.iter().any(|a| matches!(a, PartAction::SketchRemake { instance, name, make: SketchMake::Extrude { bottom, bottom_chamfer: true, .. } } if instance == "sketch1" && name == "extrude1" && (*bottom - 3.5).abs() < 1e-6)),
+            "ex_bottom focus-loss commit after deselect must still emit SketchRemake(bottom=3.5, chamfer=true), got {deselect_acts:?}"
+        );
+    }
+
+    #[test]
+    fn param_panel_seam_drag_and_deselect_focus_loss_commit() {
+        use crate::params::{ParamAction, ParamKind, ParamValue, ParamView, PartParamsView};
+        use crate::ui::shell::tests::PartTest;
+        use std::sync::Arc;
+
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        crate::tools::merge::cancel_overlap_pick(&mut test.cx);
+
+        let el = ElementId(11);
+        let make_params = |val: f64| {
+            Arc::new(PartParamsView {
+                object: "merge1/merged".into(),
+                params: vec![ParamView {
+                    key: "merge1/merged_seam".into(),
+                    label: "Intersection bevel".into(),
+                    group: "merged".into(),
+                    kind: ParamKind::Length,
+                    unit: "mm".into(),
+                    value: ParamValue::Num(val),
+                    min: -40.0,
+                    max: 40.0,
+                    limits: [Some(-40.0), Some(40.0)],
+                    step: 0.2,
+                    declared: true,
+                    objects: vec!["merge1/merged".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.ui.part_sidebar = true;
+            s.ui.part_side_offered = true;
+            s.ui.parts_side_offered = false;
+            s.plate.revision = 1;
+            s.plate.parts.push(PlatePart {
+                object: "merge1/merged".into(),
+                script: "merge1".into(),
+                name: "merged".into(),
+                element: Some(el),
+                ..Default::default()
+            });
+            s.params.parts = vec![make_params(0.0)];
+            s.scene_state.select_only(el);
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let size = dvec2(1280.0, 820.0);
+        test.draw_sized(size);
+
+        // Ensure the Part sidebar's Parameters section is open so the row is clickable.
+        let part = test.root.widget(&test.cx, ids!(model_ui.part_side.part_room.part_card.side_body.part));
+        part.widget(&test.cx, ids!(body.rest.transform_slot.transform))
+            .as_prop_section()
+            .set_is_open(&mut test.cx, false, Animate::No);
+        part.widget(&test.cx, ids!(body.rest.params_slot.params))
+            .as_prop_section()
+            .set_is_open(&mut test.cx, true, Animate::No);
+        test.draw_sized(size);
+        test.draw_incremental(size);
+
+        let mut last_down: Option<(Event, Area)> = None;
+        let mut dispatch_param_actions = |test: &mut PartTest, ev: Event| -> Vec<ParamAction> {
+            let mut all = Vec::new();
+            if let Event::MouseDown(e) = &ev {
+                test.cx.fingers.first_mouse_button = Some((e.button, e.window_id));
+            }
+            let acts = test.cx.capture_actions(|cx| {
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            if let Event::MouseDown(e) = &ev {
+                let claimed = e.handled.get();
+                last_down = Some((ev, claimed));
+            } else if matches!(ev, Event::MouseUp(_)) {
+                if let Some((down, claimed)) = last_down.take() {
+                    down.unhandle(&mut test.cx, &claimed);
+                }
+                test.cx.fingers.first_mouse_button = None;
+            }
+            let mut queue = acts;
+            for _ in 0..3 {
+                if queue.is_empty() {
+                    break;
+                }
+                let next = test.cx.capture_actions(|cx| {
+                    let aev = Event::Actions(queue);
+                    test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    if let Event::Actions(ref inner) = aev {
+                        for a in inner {
+                            if let Some(pa) = a.downcast_ref::<ParamAction>() {
+                                all.push(pa.clone());
+                            }
+                        }
+                    }
+                });
+                queue = next;
+            }
+            all
+        };
+
+        // 1. Scrub `Intersection bevel` in the Part sidebar past the panel's right edge while live
+        //    preview updates `state.params.parts`; releasing must emit `ParamAction::Commit`.
+        let param_panel = part.widget(&test.cx, ids!(body.rest.params_slot.params.panel));
+        let param_row_id = live_id!(param).str_append("merge1/merged_seam");
+        let num_w = param_panel.widget(&test.cx, &[param_row_id, live_id!(num)]);
+        let p_clip = num_w.area().clipped_rect(&test.cx);
+        assert!(p_clip.size.x > 20.0 && p_clip.size.y > 10.0, "Intersection bevel input should be laid out: {p_clip:?}");
+        let p_start = p_clip.pos + p_clip.size * 0.5;
+        let mut t = 1.0;
+        let _ = dispatch_param_actions(&mut test, Event::MouseDown(MouseDownEvent { abs: p_start, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        t += 0.02;
+        let _ = dispatch_param_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(p_start.x + 8.0, p_start.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        t += 0.02;
+        let move1 = dispatch_param_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(p_start.x + 40.0, p_start.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        let v1 = move1
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                ParamAction::Preview { key, value: ParamValue::Num(v), .. } if key == "merge1/merged_seam" => Some(*v),
+                _ => None,
+            })
+            .expect("dragging Intersection bevel emits ParamAction::Preview");
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = true;
+            s.plate.revision += 1;
+            s.params.parts = vec![make_params(v1)];
+            s.params.dragging = Some(("merge1/merged_seam".into(), ParamValue::Num(v1)));
+            s.params.set_pending("merge1/merged_seam", ParamValue::Num(v1));
+        }
+        test.draw_incremental(size);
+        t += 0.02;
+        let move2 = dispatch_param_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(p_start.x + 180.0, p_start.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
+        let v2 = move2
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                ParamAction::Preview { key, value: ParamValue::Num(v), .. } if key == "merge1/merged_seam" => Some(*v),
+                _ => None,
+            })
+            .expect("continuing drag past panel edge still updates preview");
+        assert!(v2 > v1, "dragging further right increases value ({v1} -> {v2})");
+        t += 0.02;
+        let up = dispatch_param_actions(&mut test, Event::MouseUp(MouseUpEvent { abs: dvec2(p_start.x + 180.0, p_start.y), button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: t }));
+        assert!(
+            up.iter().any(|a| matches!(a, ParamAction::Commit { key, value: ParamValue::Num(v), .. } if key == "merge1/merged_seam" && (*v - v2).abs() < 1e-6)),
+            "releasing Intersection bevel drag must emit ParamAction::Commit({v2}), got {up:?}"
+        );
+
+        // 2. Focus-loss commit from `FabParamPanel` AFTER the part is deselected still emits
+        //    `ParamAction::Commit` via `shown_part` instead of returning early.
+        {
+            let mut s = test.state.borrow_mut();
+            s.plate.preview = false;
+            s.params.dragging = None;
+            s.params.pending.clear();
+            s.params.parts = vec![make_params(0.0)];
+        }
+        test.draw_incremental(size);
+        let num_uid = num_w.widget_uid();
+        test.state.borrow_mut().scene_state.selection = Default::default();
+        let ended_acts = test.cx.capture_actions(|cx| cx.widget_action(num_uid, ValueInputAction::Ended(9.4)));
+        let deselect_acts = dispatch_param_actions(&mut test, Event::Actions(ended_acts));
+        assert!(
+            deselect_acts.iter().any(|a| matches!(a, ParamAction::Commit { key, value: ParamValue::Num(v), .. } if key == "merge1/merged_seam" && (*v - 9.4).abs() < 1e-6)),
+            "FabParamPanel focus-loss commit after deselect must still emit ParamAction::Commit(9.4), got {deselect_acts:?}"
+        );
+    }
+
+    #[test]
+    fn arrange_rail_button_only_shows_in_print_workflow() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetModeling(true));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let size = dvec2(1280.0, 800.0);
+        test.draw_sized(size);
+
+        let tv = test.root.view(&test.cx, ids!(model_ui.left.tools));
+        assert!(tv.widget(&test.cx, ids!(arrange_tip)).is_empty(), "Arrange button removed from tool rail");
+        assert!(!tv.widget(&test.cx, ids!(arrange_sep)).visible(), "Print separator hidden in Design modeling workflow");
+        assert!(!tv.widget(&test.cx, ids!(settings_here_tip)).visible(), "Print settings hidden in Design modeling workflow");
+        assert!(!tv.widget(&test.cx, ids!(no_trees_tip)).visible(), "No trees hidden in Design modeling workflow");
+        assert!(tv.widget(&test.cx, ids!(rail_sep_create)).visible(), "Create separator visible in Design mode");
+        for id in [ids!(sketch_tip), ids!(prim_tip), ids!(image_tip), ids!(shape_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
+            assert!(tv.widget(&test.cx, id).visible(), "modeling tool {id:?} visible in Design mode");
+        }
+        assert!(crate::tools::sketch::editing(&test.state.borrow()), "sketches are editable in Design modeling view");
+        // X-Ray lives in the View options flyout, not redundantly in the top bar.
+        assert!(test.root.widget(&test.cx, ids!(render_row.modes_row.xray_toggle)).is_empty(), "redundant X-Ray toggle removed from top bar");
+        assert!(!test.root.view(&test.cx, ids!(view_flyout.options_card)).radio_button(&test.cx, ids!(o_xray)).is_empty(), "X-Ray tile stays in View options flyout");
+
+        // Force mode while still in Design modeling keeps Print settings and No trees hidden.
+        test.state.borrow_mut().apply_core(&ShellAction::SetRenderMode(RenderMode::Force));
+        test.draw_sized(size);
+        assert!(!tv.widget(&test.cx, ids!(settings_here_tip)).visible(), "Print settings still hidden in Design Force");
+        assert!(!tv.widget(&test.cx, ids!(no_trees_tip)).visible(), "No trees still hidden in Design Force");
+        test.state.borrow_mut().apply_core(&ShellAction::SetRenderMode(RenderMode::Field));
+
+        // Entering Sliced render mode transitions from Design to Print: Print tools (including No trees) appear and modeling/Paint hide.
+        test.state.borrow_mut().apply_core(&ShellAction::SetRenderMode(RenderMode::Slice));
+        test.draw_sized(size);
+        assert!(!test.state.borrow().modeling(), "Sliced render mode enters Print workflow");
+        assert!(!crate::tools::sketch::editing(&test.state.borrow()), "sketches are hidden and non-editable in Print view");
+        assert!(tv.widget(&test.cx, ids!(settings_here_tip)).visible(), "Print settings shown in Print Sliced");
+        assert!(tv.widget(&test.cx, ids!(no_trees_tip)).visible(), "No trees shown in Print Sliced");
+        assert!(!tv.widget(&test.cx, ids!(rail_sep_create)).visible(), "Create separator hidden in Print mode");
+        for id in [ids!(sketch_tip), ids!(prim_tip), ids!(image_tip), ids!(shape_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
+            assert!(!tv.widget(&test.cx, id).visible(), "modeling/Paint tool {id:?} hidden in Print Sliced");
+        }
+
+        // Returning to Normal while still in Print workflow: Print settings stay visible, No trees hides, modeling & Paint stay hidden.
+        test.state.borrow_mut().apply_core(&ShellAction::SetRenderMode(RenderMode::Field));
+        test.draw_sized(size);
+        assert!(tv.widget(&test.cx, ids!(arrange_sep)).visible(), "Print separator shown in Print workflow");
+        assert!(tv.widget(&test.cx, ids!(settings_here_tip)).visible(), "Print settings shown in Print workflow");
+        assert!(!tv.widget(&test.cx, ids!(no_trees_tip)).visible(), "No trees hidden in Print Normal");
+        for id in [ids!(sketch_tip), ids!(prim_tip), ids!(image_tip), ids!(shape_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
+            assert!(!tv.widget(&test.cx, id).visible(), "modeling/Paint tool {id:?} hidden in Print mode");
+        }
+        for id in [ids!(import_tip), ids!(section_tip), ids!(measure_tip)] {
+            assert!(tv.widget(&test.cx, id).visible(), "shared print/inspect tool {id:?} visible in Print mode");
+        }
+        assert!(!crate::tools::sketch::editing(&test.state.borrow()), "sketches stay hidden/non-editable in Print Normal");
+
+        test.state.borrow_mut().apply_core(&ShellAction::SetModeling(true));
+        test.draw_sized(size);
+        assert!(!tv.widget(&test.cx, ids!(settings_here_tip)).visible(), "Print settings hides again in Design");
+        assert!(tv.widget(&test.cx, ids!(paint_tip)).visible(), "Paint tool returns in Design");
+    }
+
+    #[test]
+    fn contextual_toolbar_wraps_and_never_overlaps_right_sidebar() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetModeling(true));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.ui.parts_side_offered = true;
+            s.ui.parts_sidebar = true;
+            s.plate.sketches.push(SketchSpline {
+                instance: "sketch1".into(),
+                name: "open1".into(),
+                z: 0.0,
+                points: vec![[0.0, 0.0], [20.0, 10.0], [40.0, 0.0]],
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                text: None,
+                plane: None,
+                project: None,
+            });
+        }
+        crate::tools::sketch::edit(&mut test.cx, |d| {
+            d.selected = vec![("sketch1".into(), "open1".into())];
+        });
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+
+        // Narrow/medium viewport where a single-row spline_bar would otherwise overlap the right sidebar.
+        test.draw_sized(dvec2(1000.0, 760.0));
+        let sp = test.root.widget(&test.cx, ids!(model_ui.context.spline_bar));
+        let sp_rect = sp.area().rect(&test.cx);
+        let side_rect = test.root.view(&test.cx, ids!(model_ui.part_side.part_room.part_card)).area().rect(&test.cx);
+        let rail_rect = test.root.view(&test.cx, ids!(model_ui.left.tools)).area().rect(&test.cx);
+        assert!(sp.visible(), "spline_bar is visible");
+        assert!(
+            sp_rect.pos.x + sp_rect.size.x <= side_rect.pos.x - 9.5,
+            "contextual toolbar must stay strictly left of sidebar: bar={sp_rect:?} side={side_rect:?}"
+        );
+        assert!(
+            sp_rect.pos.x >= rail_rect.pos.x + rail_rect.size.x + 9.5,
+            "contextual toolbar must stay strictly right of left tool rail: bar={sp_rect:?} rail={rail_rect:?}"
+        );
+        let extrude_rect = sp.button(&test.cx, ids!(sp_extrude)).area().rect(&test.cx);
+        let array_rect = sp.button(&test.cx, ids!(sp_array)).area().rect(&test.cx);
+        assert!(
+            sp_rect.size.y >= 54.0 && array_rect.pos.y > extrude_rect.pos.y + 16.0,
+            "contextual toolbar wraps onto multiple rows when space is constrained: bar={sp_rect:?} extrude={extrude_rect:?} array={array_rect:?}"
+        );
+        assert!(
+            array_rect.pos.x + array_rect.size.x <= sp_rect.pos.x + sp_rect.size.x + 0.5,
+            "wrapped button remains inside contextual toolbar card: array={array_rect:?} bar={sp_rect:?}"
+        );
+
+        // Wide viewport where everything fits on a single row: collapses back to one line and still clears sidebar.
+        test.draw_sized(dvec2(1800.0, 760.0));
+        let wide_sp = sp.area().rect(&test.cx);
+        let wide_side = test.root.view(&test.cx, ids!(model_ui.part_side.part_room.part_card)).area().rect(&test.cx);
+        assert!(
+            wide_sp.size.y < 46.0,
+            "contextual toolbar returns to a single row when wide enough: wide_sp={wide_sp:?}"
+        );
+        assert!(
+            wide_sp.pos.x + wide_sp.size.x <= wide_side.pos.x - 9.5,
+            "wide contextual toolbar still stays clear of sidebar: bar={wide_sp:?} side={wide_side:?}"
+        );
+
+        // Narrow viewport with Measure bar's nested FabButtonGroup (Base.Line): wraps inside bar without overlapping sidebar.
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        test.state.borrow_mut().apply_core(&ShellAction::SetTool(Tool::Measure(MeasureKind::Distance)));
+        test.draw_sized(dvec2(620.0, 760.0));
+        let mb = test.root.widget(&test.cx, ids!(model_ui.context.measure_bar));
+        let mb_rect = mb.area().rect(&test.cx);
+        let narrow_side = test.root.view(&test.cx, ids!(model_ui.part_side.part_room.part_card)).area().rect(&test.cx);
+        assert!(mb.visible(), "measure_bar is visible");
+        assert!(
+            mb_rect.pos.x + mb_rect.size.x <= narrow_side.pos.x - 9.5,
+            "narrow measure_bar with nested FabButtonGroup must not overlap sidebar: bar={mb_rect:?} side={narrow_side:?}"
+        );
+        let dist_rect = mb.widget(&test.cx, ids!(m_dist)).area().rect(&test.cx);
+        let fit_rect = mb.widget(&test.cx, ids!(m_fit)).area().rect(&test.cx);
+        assert!(
+            mb_rect.size.y >= 44.0 && fit_rect.pos.y > dist_rect.pos.y + 14.0,
+            "measure_bar nested FabButtonGroup wraps onto multiple rows when narrow: bar={mb_rect:?} dist={dist_rect:?} fit={fit_rect:?}"
+        );
+    }
+
+    #[test]
+    fn tab_toolbar_auto_arrange_toggle_encodes_state_in_print_and_hides_in_design() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetModeling(true));
+            s.plate.parts.push(PlatePart {
+                object: "box1/box1".into(),
+                script: "box1".into(),
+                file: "box1.cad.splash".into(),
+                name: "box1".into(),
+                ..Default::default()
+            });
+            s.plate.auto_arranged = 1;
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let size = dvec2(1280.0, 800.0);
+        test.draw_sized(size);
+
+        let aa_tip = test.root.widget(&test.cx, ids!(render_row.modes_row.auto_arrange_tip));
+        let aa_btn = test.root.radio_button(&test.cx, ids!(render_row.modes_row.auto_arrange_toggle));
+        assert!(!aa_tip.visible(), "Auto-arrange toggle hidden in Design mode even if plate has unplaced parts");
+        assert!(
+            !FabStage::context_menu(&test.state.borrow(), false, None, false, None).iter().any(|i| i.id == live_id!(ctx_arrange)),
+            "Arrange plate omitted from viewport context menu in Design mode"
+        );
+
+        // Switch to Print mode with 1 auto-arranged part: toggle appears and is visibly active.
+        test.state.borrow_mut().apply_core(&ShellAction::SetModeling(false));
+        test.draw_sized(size);
+        assert!(aa_tip.visible(), "Auto-arrange toggle visible in Print mode");
+        assert!(aa_btn.active(&test.cx), "Auto-arrange toggle encodes active state when parts are auto-arranged");
+        assert!(
+            FabStage::context_menu(&test.state.borrow(), false, None, false, None).iter().any(|i| i.id == live_id!(ctx_arrange)),
+            "Arrange plate present in viewport context menu in Print mode"
+        );
+
+        // Clicking active Auto-arrange emits PartAction::PinArranged to freeze current positions.
+        let click_auto_arrange = |test: &mut PartTest| -> Vec<PartAction> {
+            let rect = test.root.radio_button(&test.cx, ids!(render_row.modes_row.auto_arrange_toggle)).area().rect(&test.cx);
+            let pos = rect.pos + rect.size * 0.5;
+            let mut out = Vec::new();
+            for (t, ev) in [
+                (1.0, Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 })),
+                (1.01, Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 })),
+            ] {
+                let _ = t;
+                let acts = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !acts.is_empty() {
+                    let follow = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(acts);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    for a in follow {
+                        if let Some(pa) = a.downcast_ref::<PartAction>() {
+                            out.push(pa.clone());
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let off_acts = click_auto_arrange(&mut test);
+        assert!(
+            off_acts.iter().any(|a| matches!(a, PartAction::PinArranged)),
+            "clicking active Auto-arrange emits PartAction::PinArranged, got {off_acts:?}"
+        );
+
+        // Once pinned (`auto_arranged == 0`), toggle shows inactive and clicking emits PartAction::Arrange.
+        test.state.borrow_mut().plate.auto_arranged = 0;
+        test.draw_sized(size);
+        assert!(aa_tip.visible(), "Auto-arrange toggle stays visible in Print mode when off");
+        assert!(!aa_btn.active(&test.cx), "Auto-arrange toggle shows inactive when all parts are pinned");
+        let on_acts = click_auto_arrange(&mut test);
+        assert!(
+            on_acts.iter().any(|a| matches!(a, PartAction::Arrange)),
+            "clicking inactive Auto-arrange emits PartAction::Arrange, got {on_acts:?}"
+        );
+
+        // Returning to Design mode hides the toggle again.
+        test.state.borrow_mut().apply_core(&ShellAction::SetModeling(true));
+        test.draw_sized(size);
+        assert!(!aa_tip.visible(), "Auto-arrange toggle hides again when returning to Design mode");
+    }
+
+    #[test]
+    fn mechanics_keeps_print_mode_group_and_toolbar_toggle_labels_are_centered() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetModeling(false));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        let size = dvec2(1400.0, 800.0);
+        test.draw_sized(size);
+
+        // Verify icon+label toolbar buttons actually draw both icon and text centered vertically.
+        for path in [
+            ids!(render_row.modes_row.auto_arrange_toggle).as_slice(),
+            ids!(render_row.modes_row.print_modes.pm_mechanics).as_slice(),
+        ] {
+            let rb = test.root.radio_button(&test.cx, path);
+            let btn_rect = rb.area().rect(&test.cx);
+            let inner = rb.borrow().expect("toolbar toggle exists");
+            let icon_rect = inner.draw_icon_area().rect(&test.cx);
+            let text_rect = inner.draw_text_area().rect(&test.cx);
+            assert!(btn_rect.size.y >= 18.0 && text_rect.size.y > 4.0, "{path:?} drawn: btn={btn_rect:?} text={text_rect:?}");
+            assert!(
+                (icon_rect.center().y - btn_rect.center().y).abs() <= 1.5,
+                "{path:?} icon vertically centered: icon={icon_rect:?} btn={btn_rect:?}"
+            );
+            assert!(
+                (text_rect.center().y - btn_rect.center().y).abs() <= 2.0,
+                "{path:?} text vertically centered: text={text_rect:?} btn={btn_rect:?}"
+            );
+        }
+
+        // Switch into Mechanics mode: the Mechanics strip keeps Plate / Test prints / Monitor / Mechanics visible,
+        // and its Mechanics button also centers its icon and text vertically.
+        test.state.borrow_mut().apply_core(&ShellAction::SetPlateMode(PlateMode::Mechanics));
+        test.draw_sized(size);
+        let mpm = test.root.view(&test.cx, ids!(mechanics_ui.actions.print_modes));
+        assert!(test.root.view(&test.cx, ids!(mechanics_ui)).visible(), "mechanics UI visible");
+        assert!(mpm.visible(), "Print mode group stays visible in Mechanics");
+        assert!(mpm.radio_button(&test.cx, ids!(pm_mechanics)).active(&test.cx), "Mechanics tab active in Mechanics");
+        assert!(!mpm.radio_button(&test.cx, ids!(pm_plate)).active(&test.cx), "Plate tab inactive in Mechanics");
+        {
+            let rb = mpm.radio_button(&test.cx, ids!(pm_mechanics));
+            let btn_rect = rb.area().rect(&test.cx);
+            let inner = rb.borrow().expect("mechanics pm_mechanics exists");
+            let icon_rect = inner.draw_icon_area().rect(&test.cx);
+            let text_rect = inner.draw_text_area().rect(&test.cx);
+            assert!((icon_rect.center().y - btn_rect.center().y).abs() <= 1.5, "Mechanics icon centered: icon={icon_rect:?} btn={btn_rect:?}");
+            assert!((text_rect.center().y - btn_rect.center().y).abs() <= 2.0, "Mechanics text centered: text={text_rect:?} btn={btn_rect:?}");
+        }
+
+        // Clicking Plate in the Mechanics print mode group returns cleanly to PlateMode::Design.
+        let plate_rect = mpm.radio_button(&test.cx, ids!(pm_plate)).area().rect(&test.cx);
+        let pos = plate_rect.pos + plate_rect.size * 0.5;
+        let mut returned_to_plate = false;
+        for ev in [
+            Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 2.0 }),
+            Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 2.01 }),
+        ] {
+            let acts = test.cx.capture_actions(|cx| {
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+            });
+            if !acts.is_empty() {
+                let follow = test.cx.capture_actions(|cx| {
+                    let aev = Event::Actions(acts);
+                    test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                returned_to_plate |= follow.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetPlateMode(PlateMode::Design))));
+            }
+        }
+        assert!(returned_to_plate, "clicking Plate in Mechanics mode returns to PlateMode::Design");
+    }
+}
